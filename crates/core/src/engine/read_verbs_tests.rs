@@ -167,6 +167,7 @@ fn search_req(owner: &OwnerId) -> SearchReadRequest {
             min_score: None,
             semantic_weight: None,
             after: None,
+            route_revisions: Vec::new(),
             semantic: None,
         },
         include_body: false,
@@ -307,6 +308,78 @@ async fn search_denies_a_context_without_access() {
     assert_forbidden(&err);
 }
 
+/// A search of several Owners authorizes each of them: one Owner the caller
+/// cannot read refuses the whole search, and no Owner reads nothing.
+#[tokio::test]
+async fn an_owners_search_authorizes_every_owner() {
+    #[derive(Debug)]
+    struct OneShotResolver(std::sync::atomic::AtomicUsize);
+    impl crate::authz::OwnerResolver for OneShotResolver {
+        fn resolve(
+            &self,
+            _authz: &AuthzContext,
+            requested: &OwnerId,
+        ) -> Result<OwnerId, crate::ProtocolError> {
+            let prior = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if prior == 0 {
+                Ok(*requested)
+            } else {
+                Err(crate::ProtocolError::forbidden(
+                    "duplicate requested owner invoked resolver twice",
+                ))
+            }
+        }
+    }
+
+    let caller = owner();
+    let authz = granted_authz(&caller);
+    let mut req = search_req(&caller);
+    req.search.scope = crate::verbs::query::MemorySearchScope::Owners(vec![caller, caller]);
+    let page = engine()
+        .search(&authz, &req)
+        .await
+        .expect("the caller's own Owner, named twice");
+    assert!(page.memories.is_empty());
+
+    req.search.scope = crate::verbs::query::MemorySearchScope::Owners(vec![caller, owner()]);
+    let err = engine()
+        .search(&authz, &req)
+        .await
+        .expect_err("another person's Owner must refuse the search");
+    assert_forbidden(&err);
+
+    req.search.scope = crate::verbs::query::MemorySearchScope::Owners(Vec::new());
+    let err = engine()
+        .search(&crate::test_fixtures::no_access_context(), &req)
+        .await
+        .expect_err("a context without access must still fail on an empty owner list");
+    assert_forbidden(&err);
+
+    let page = engine()
+        .search(&authz, &req)
+        .await
+        .expect("an authorized caller with no Owners reads nothing, without asking storage");
+    assert!(page.memories.is_empty() && !page.has_more);
+
+    // Duplicate requested Owner IDs in `MemorySearchScope::Owners` must be
+    // deduplicated before invoking an `OwnerResolver`.
+    let one_shot = std::sync::Arc::new(OneShotResolver(std::sync::atomic::AtomicUsize::new(0)));
+    let mut registry = SpiiceRegistry::new();
+    registry.set_owner_resolver_or_panic_for_tests(one_shot.clone());
+    let custom_engine = Engine::new_or_panic_for_tests(
+        registry.try_freeze().expect("freeze"),
+        crate::StoragePorts::rejecting_with_memory_read(std::sync::Arc::new(
+            crate::engine::storage_port_tests::ReadOnlyFake::default(),
+        )),
+    );
+    req.search.scope = crate::verbs::query::MemorySearchScope::Owners(vec![caller, caller]);
+    custom_engine
+        .search(&authz, &req)
+        .await
+        .expect("duplicate requested owner invokes resolver once");
+    assert_eq!(one_shot.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
 #[tokio::test]
 async fn search_body_or_neighbor_hydration_requires_viewer_relation() {
     let caller = owner();
@@ -318,6 +391,141 @@ async fn search_body_or_neighbor_hydration_requires_viewer_relation() {
         .await
         .expect_err("neighbor edges require viewer");
     assert_forbidden(&err);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn readable_search_preserves_authorized_cross_owner_inbound_pins() {
+    let owner_a = owner();
+    let owner_b = group_owner();
+    let hit_a = MemoryId::new(uuid::Uuid::now_v7());
+    let pin_from_a = MemoryId::new(uuid::Uuid::now_v7());
+    let pin_from_b = MemoryId::new(uuid::Uuid::now_v7());
+
+    let make_read = || {
+        let mut inbound_pins_by_owner = std::collections::BTreeMap::new();
+        inbound_pins_by_owner.insert(
+            owner_a,
+            vec![crate::PinNode {
+                id: pin_from_a,
+                kind: crate::MemoryKind::Abstraction,
+                schema_id: crate::SchemaId::new("core/agent-note-v1".into()),
+                origins: Vec::new(),
+                refs: vec![hit_a],
+                goal_refs: Vec::new(),
+                guided_by: Vec::new(),
+                reads: Vec::new(),
+                forked_from: None,
+            }],
+        );
+        inbound_pins_by_owner.insert(
+            owner_b,
+            vec![crate::PinNode {
+                id: pin_from_b,
+                kind: crate::MemoryKind::Abstraction,
+                schema_id: crate::SchemaId::new("core/agent-note-v1".into()),
+                origins: Vec::new(),
+                refs: vec![hit_a],
+                goal_refs: Vec::new(),
+                guided_by: Vec::new(),
+                reads: Vec::new(),
+                forked_from: None,
+            }],
+        );
+        std::sync::Arc::new(crate::engine::storage_port_tests::ReadOnlyFake {
+            search_rows: vec![crate::verbs::query::MemorySearchResult {
+                memory_id: hit_a,
+                owner_id: owner_a,
+                writer: crate::WriterAttribution {
+                    by: owner_a.into_inner(),
+                    via: None,
+                },
+                kind: crate::verbs::query::EntityKind::Fact,
+                schema_id: crate::SchemaId::new("core/agent-note-v1".into()),
+                created_at: time::OffsetDateTime::UNIX_EPOCH,
+                occurred_at: None,
+                snippet: String::new(),
+                score: 0.9,
+                lexical_score: 0.9,
+                similarity_score: 0.0,
+            }],
+            inbound_pins_by_owner,
+            ..Default::default()
+        })
+    };
+
+    let authz = crate::AuthzContext::for_subject_with_role(
+        owner_a.as_user(),
+        [(owner_b, crate::access::Role::admin())],
+        crate::AuthPath::HostBearer,
+    );
+
+    // 1. `Readable` preserves the full authorized read set for inbound pins.
+    let readable_read = make_read();
+    let readable_engine = Engine::new_or_panic_for_tests(
+        SpiiceRegistry::new().try_freeze().expect("freeze"),
+        crate::StoragePorts::rejecting_with_memory_read(readable_read.clone()),
+    );
+    let mut readable_req = search_req(&owner_a);
+    readable_req.search.scope = crate::verbs::query::MemorySearchScope::Readable;
+    readable_req.include_neighbor_edges = true;
+    let readable_out = readable_engine
+        .search(&authz, &readable_req)
+        .await
+        .expect("readable search");
+    let mut readable_sources: Vec<MemoryId> = readable_out
+        .neighbor_edges
+        .iter()
+        .filter_map(|edge| match edge.source.entity() {
+            crate::EntityRef::Memory(id) => Some(id),
+            crate::EntityRef::Goal(_) => None,
+        })
+        .collect();
+    readable_sources.sort_unstable();
+    let mut expected_both = vec![pin_from_a, pin_from_b];
+    expected_both.sort_unstable();
+    assert_eq!(
+        readable_sources, expected_both,
+        "Readable search must keep authorized cross-owner inbound pins"
+    );
+    {
+        let readable_neighbor_owners = readable_read.neighbor_read_owners.lock().unwrap();
+        assert_eq!(readable_neighbor_owners.len(), 1);
+        assert!(readable_neighbor_owners[0].contains(&owner_a));
+        assert!(readable_neighbor_owners[0].contains(&owner_b));
+    }
+
+    // 2. `Owners` stays scoped per hit Owner so grouping never leaks pins.
+    let owners_read = make_read();
+    let owners_engine = Engine::new_or_panic_for_tests(
+        SpiiceRegistry::new().try_freeze().expect("freeze"),
+        crate::StoragePorts::rejecting_with_memory_read(owners_read.clone()),
+    );
+    let mut owners_req = search_req(&owner_a);
+    owners_req.search.scope =
+        crate::verbs::query::MemorySearchScope::Owners(vec![owner_a, owner_b]);
+    owners_req.include_neighbor_edges = true;
+    let owners_out = owners_engine
+        .search(&authz, &owners_req)
+        .await
+        .expect("owners search");
+    let owners_sources: Vec<MemoryId> = owners_out
+        .neighbor_edges
+        .iter()
+        .filter_map(|edge| match edge.source.entity() {
+            crate::EntityRef::Memory(id) => Some(id),
+            crate::EntityRef::Goal(_) => None,
+        })
+        .collect();
+    assert_eq!(
+        owners_sources,
+        vec![pin_from_a],
+        "Owners search keeps neighbor hydration scoped per hit Owner"
+    );
+    assert_eq!(
+        *owners_read.neighbor_read_owners.lock().unwrap(),
+        vec![vec![owner_a]]
+    );
 }
 
 #[tokio::test]

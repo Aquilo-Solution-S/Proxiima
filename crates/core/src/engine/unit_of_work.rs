@@ -1,6 +1,7 @@
 //! Backend-owned [`UnitOfWork`]: one transaction, several Engine writes.
 
 use super::Engine;
+use super::embeddings::WriteRouteGuard;
 use super::memory_authoring::PreparedDerived;
 use crate::MemoryKind;
 use crate::authz::ToolEffect;
@@ -206,12 +207,16 @@ impl<P: FactPayload> OwnedFactWrite<P> {
 /// Host-state commands ([`Self::apply_host_state`]) run on the same
 /// transaction as Fact writes. A participant error poisons the unit: later writes
 /// fail and [`Self::commit`] refuses so a partial host operation cannot land.
+/// So does a write whose future is dropped while storage runs it: what it
+/// left in the transaction is unknown, and the unit can only roll back.
 pub struct UnitOfWork<'a> {
     engine: &'a Engine,
     authorization: UnitAuthorization<'a>,
     session: Option<Box<dyn WriteSession>>,
-    /// Set when a host-state participant returns a storage error after the
-    /// session opened. Commit is then refused and drop rolls the unit back.
+    /// Set while a storage mutation is awaited ([`MutationLatch`]), and
+    /// kept when a host-state participant returns a storage error or the
+    /// mutation's future is dropped mid-await. Commit is then refused and
+    /// drop rolls the unit back.
     poisoned: bool,
     /// Memory `t`s written in this transaction. Later writes may cite them
     /// before commit; `authorize_entry_read` only sees committed rows.
@@ -234,6 +239,9 @@ pub struct UnitOfWork<'a> {
     /// [`Self::erase_own_series`] ran. The unit then accepts only
     /// [`Self::commit`]: its session is the erase's, not a cognitive one.
     erased: bool,
+    /// One per write queued in this transaction, released after the
+    /// session commits or rolls back (`Engine::write_route`).
+    write_route_guards: Vec<WriteRouteGuard>,
 }
 
 enum UnitAuthorization<'a> {
@@ -442,6 +450,7 @@ impl Engine {
             replayed_forgotten: Vec::new(),
             written_owners: Vec::new(),
             erased: false,
+            write_route_guards: Vec::new(),
         })
     }
 
@@ -476,6 +485,7 @@ impl Engine {
             replayed_forgotten: Vec::new(),
             written_owners: Vec::new(),
             erased: false,
+            write_route_guards: Vec::new(),
         })
     }
 
@@ -549,6 +559,7 @@ impl Engine {
                 replayed_forgotten: Vec::new(),
                 written_owners: Vec::new(),
                 erased: false,
+                write_route_guards: Vec::new(),
             },
         })
     }
@@ -575,6 +586,7 @@ impl Engine {
                 replayed_forgotten: Vec::new(),
                 written_owners: Vec::new(),
                 erased: false,
+                write_route_guards: Vec::new(),
             },
             incomplete: false,
         }
@@ -686,7 +698,7 @@ impl<'a> UnitOfWork<'a> {
         }
         if self.poisoned {
             return Err(ProtocolError::internal(
-                "unit of work failed after a host-state error; drop it or call commit to abort",
+                "unit of work failed or was interrupted mid-write; drop it or call commit to abort",
             ));
         }
         if self.session.is_none() {
@@ -732,6 +744,20 @@ impl<'a> UnitOfWork<'a> {
             .ok_or_else(|| ProtocolError::internal("unit of work session missing after begin"))
     }
 
+    /// The session for one storage mutation, the unit poisoned until the
+    /// returned latch settles.
+    async fn mutation_session(
+        &mut self,
+    ) -> Result<(&mut Box<dyn WriteSession>, MutationLatch<'_>), ProtocolError> {
+        self.ensure_session().await?;
+        let session = self
+            .session
+            .as_mut()
+            .ok_or_else(|| ProtocolError::internal("unit of work session missing after begin"))?;
+        self.poisoned = true;
+        Ok((session, MutationLatch(&mut self.poisoned)))
+    }
+
     /// Append a typed derived row in this transaction, inferring its phase from readable origins.
     ///
     /// # Errors
@@ -747,23 +773,34 @@ impl<'a> UnitOfWork<'a> {
     /// Prepare one derived item. When it names a slot that replayed a
     /// forgotten memory, the slot's kind is known from this unit and the
     /// item is marked replay-only: it must be a replay of its own earlier
-    /// write, or it is refused as an absent entry.
+    /// write, or it is refused as an absent entry. The unit holds the item's
+    /// write route guard from here until it commits or rolls back, so no
+    /// cancelled write can release it while its jobs sit in the transaction.
     // `&mut self`: the unit holds a `dyn WriteSession`, which is Send but
     // not Sync, so a shared borrow held across an await is not Send.
     async fn prepare_derived(
         &mut self,
         memory: crate::DerivedMemory,
     ) -> Result<(PreparedDerived, bool), ProtocolError> {
+        let authz = self.authz()?;
+        // A session already open holds a connection, which may be the
+        // pool's last: the route's minimum is read in it.
+        let session = self
+            .session
+            .as_mut()
+            .map(|session| session.as_mut() as &mut dyn WriteSession);
         if self.replayed_forgotten.is_empty() {
-            let item = self
+            let (item, write_guard) = self
                 .engine
                 .prepare_derived_memory(
-                    self.authz()?,
+                    authz,
                     memory,
                     &self.written_kinds,
                     &self.written_goals,
+                    session,
                 )
                 .await?;
+            self.write_route_guards.push(write_guard);
             return Ok((item, false));
         }
         let kinds = self
@@ -772,10 +809,11 @@ impl<'a> UnitOfWork<'a> {
             .chain(&self.replayed_forgotten)
             .copied()
             .collect::<Vec<_>>();
-        let item = self
+        let (item, write_guard) = self
             .engine
-            .prepare_derived_memory(self.authz()?, memory, &kinds, &self.written_goals)
+            .prepare_derived_memory(authz, memory, &kinds, &self.written_goals, session)
             .await?;
+        self.write_route_guards.push(write_guard);
         let replay_only = item
             .origins
             .iter()
@@ -1001,22 +1039,17 @@ impl<'a> UnitOfWork<'a> {
         command: C,
     ) -> Result<HostStateOutcome<C::Outcome>, ProtocolError> {
         let request = HostStateRequest::from_command(command);
-        self.ensure_session().await?;
         // `Proxiima.HostState.dispatchLeavesUnitUsable`.
-        // Poison after the session is live, before dispatch, so a cancelled
+        // Poisoned after the session is live, before dispatch, so a cancelled
         // await after participant SQL cannot be followed by a silent commit.
-        self.poisoned = true;
-        let dispatched = {
-            let session = self.session.as_mut().ok_or_else(|| {
-                ProtocolError::internal("unit of work session missing after begin")
-            })?;
-            session.apply_host_state(host_permit, request).await
-        };
+        let (session, latch) = self.mutation_session().await?;
+        let dispatched = session.apply_host_state(host_permit, request).await;
         let reply = match dispatched {
             Ok(reply) => {
-                self.poisoned = false;
+                latch.settle();
                 reply
             }
+            // The latch stays unsettled: a participant fault poisons the unit.
             Err(err) => {
                 return Err(super::errors::map_write_storage_error(
                     err,
@@ -1100,16 +1133,25 @@ impl<'a> UnitOfWork<'a> {
             .reobserving_displaced(spec.reobserve_displaced);
         self.engine
             .validate_write_permit(authorized.owner_write_permit())?;
-        let embedding_spaces = self
-            .engine
-            .embedding_spaces_for_fact(authorized.owner_write_permit(), authorized.draft())
+        // A session already open holds a connection, which may be the
+        // pool's last: the route's minimum is read in it.
+        let engine = self.engine;
+        let (embedding_spaces, write_guard) = engine
+            .embedding_spaces_for_fact(
+                authorized.owner_write_permit(),
+                authorized.draft(),
+                self.session
+                    .as_mut()
+                    .map(|session| session.as_mut() as &mut dyn WriteSession),
+            )
             .await?;
-        let outcome = self
-            .ensure_session()
-            .await?
+        self.write_route_guards.push(write_guard);
+        let (session, latch) = self.mutation_session().await?;
+        let ingested = session
             .ingest_authorized_fact(&authorized, &embedding_spaces)
-            .await
-            .map_err(super::errors::map_fact_ingest_error)?;
+            .await;
+        latch.settle();
+        let outcome = ingested.map_err(super::errors::map_fact_ingest_error)?;
         if !outcome.idempotent_replay {
             self.written.push(outcome.memory_id);
             self.written_kinds
@@ -1129,33 +1171,33 @@ impl<'a> UnitOfWork<'a> {
         replay_only: bool,
     ) -> Result<DerivedMemoryOutcome, ProtocolError> {
         let storage_req = item.storage_request();
-        let outcome = self
-            .ensure_session()
-            .await?
+        let (session, latch) = self.mutation_session().await?;
+        let authored = session
             .author_derived(&storage_req, item.write_permit.owner_write_permit())
-            .await
-            .map_err(|err| {
-                if replay_only
-                    && matches!(
-                        err,
-                        crate::StorageError::ConstraintViolation(_)
-                            | crate::StorageError::Refused {
-                                rule: crate::StorageRule::DerivedMemoryPinsNothing
-                                    | crate::StorageRule::ClosedHandle,
-                                ..
-                            }
-                    )
-                {
-                    // Not a replay of its own write: a new write naming a
-                    // forgotten slot reads it as absent, as any id does.
-                    return ProtocolError::forbidden(super::pipeline::ENTRY_NOT_FOUND_MESSAGE);
-                }
-                super::errors::map_write_storage_error(
+            .await;
+        latch.settle();
+        let outcome = authored.map_err(|err| {
+            if replay_only
+                && matches!(
                     err,
-                    "derived",
-                    "derived write referenced row not found",
+                    crate::StorageError::ConstraintViolation(_)
+                        | crate::StorageError::Refused {
+                            rule: crate::StorageRule::DerivedMemoryPinsNothing
+                                | crate::StorageRule::ClosedHandle,
+                            ..
+                        }
                 )
-            })?;
+            {
+                // Not a replay of its own write: a new write naming a
+                // forgotten slot reads it as absent, as any id does.
+                return ProtocolError::forbidden(super::pipeline::ENTRY_NOT_FOUND_MESSAGE);
+            }
+            super::errors::map_write_storage_error(
+                err,
+                "derived",
+                "derived write referenced row not found",
+            )
+        })?;
         // Citing a same-unit forgotten replay is allowed only when this item also replays.
         if replay_only && !outcome.idempotent_replay {
             self.poisoned = true;
@@ -1272,12 +1314,12 @@ impl<'a> UnitOfWork<'a> {
                 .author_self_perspective_authorized(self.authz()?, req.author_self_perspective_id)
                 .await?;
         }
-        let outcome = self
-            .ensure_session()
-            .await?
+        let (session, latch) = self.mutation_session().await?;
+        let created = session
             .create_goal(&atomic, permit.owner_write_permit())
-            .await
-            .map_err(super::goal_write::map_goal_storage_error)?;
+            .await;
+        latch.settle();
+        let outcome = created.map_err(super::goal_write::map_goal_storage_error)?;
         if !outcome.idempotent_replay {
             self.written_goals.push((outcome.goal_id, *permit.owner()));
         }
@@ -1355,13 +1397,14 @@ impl<'a> UnitOfWork<'a> {
             .engine
             .authorize_write_limit(self.authz()?, &owner)
             .await?;
-        self.ensure_session()
-            .await?
+        let (session, latch) = self.mutation_session().await?;
+        let forgotten = session
             .forget_memory(write_permit.owner_write_permit(), memory_id)
-            .await
-            .map_err(|err| {
-                super::errors::map_write_storage_error(err, "memory", "memory not found")
-            })
+            .await;
+        latch.settle();
+        forgotten.map_err(|err| {
+            super::errors::map_write_storage_error(err, "memory", "memory not found")
+        })
     }
 
     /// Hard-erase whole series of `spiice_id`'s own memory schemas under
@@ -1504,7 +1547,7 @@ impl<'a> UnitOfWork<'a> {
         if self.poisoned {
             self.session.take();
             return Err(ProtocolError::internal(
-                "unit of work failed after a host-state error; the transaction was not committed",
+                "unit of work failed or was interrupted mid-write; the transaction was not committed",
             ));
         }
         let Some(session) = self.session.take() else {
@@ -1851,6 +1894,21 @@ impl std::fmt::Debug for GoalWorkUnitOfWork<'_> {
             .field("inner", &self.inner)
             .field("incomplete", &self.incomplete)
             .finish()
+    }
+}
+
+/// Keeps its unit poisoned while one storage mutation is awaited. A
+/// mutation whose future is dropped mid-await never settles it, so the unit
+/// refuses every later write and [`UnitOfWork::commit`]: whatever the
+/// interrupted mutation left in the transaction only rolls back.
+#[must_use = "settle the latch once the mutation's await returned"]
+struct MutationLatch<'u>(&'u mut bool);
+
+impl MutationLatch<'_> {
+    /// The mutation's await returned, `Ok` or a typed error: the unit is
+    /// usable again.
+    fn settle(self) {
+        *self.0 = false;
     }
 }
 

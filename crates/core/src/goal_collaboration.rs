@@ -168,7 +168,7 @@ pub struct ForkCommandPermit {
     source: MemoryId,
     source_owner: OwnerId,
     destination: ForkDestinationPermit,
-    queued_spaces: Vec<crate::EmbeddingSpace>,
+    queued_spaces: crate::WriteSpaces,
     /// The authorizing context's read set (#677): the fork keeps it.
     reads: crate::authz::BoundReadSet,
 }
@@ -327,7 +327,7 @@ impl ForkCommandPermit {
         source: MemoryId,
         source_owner: OwnerId,
         destination: ForkDestinationPermit,
-        queued_spaces: Vec<crate::EmbeddingSpace>,
+        queued_spaces: crate::WriteSpaces,
         reads: crate::authz::BoundReadSet,
     ) -> Self {
         Self {
@@ -356,7 +356,7 @@ impl ForkCommandPermit {
         &self.destination
     }
     #[must_use]
-    pub fn queued_spaces(&self) -> &[crate::EmbeddingSpace] {
+    pub const fn queued_spaces(&self) -> &crate::WriteSpaces {
         &self.queued_spaces
     }
     /// The memories the host certified this fork's session read; storage

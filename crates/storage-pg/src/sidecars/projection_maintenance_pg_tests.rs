@@ -297,7 +297,7 @@ async fn a_transfer_moves_the_projection_row_with_the_admission() {
                 EntityId::Memory(t),
                 dest,
                 &transfer_surfaces(),
-                &[]
+                &proxiima_core::WriteSpaces::declined()
             )
             .await?
         );
@@ -1001,10 +1001,14 @@ async fn a_restore_rebuilds_the_projection_in_the_written_language_after_the_sid
         .execute(pool)
         .await?;
 
-        let spaces = [proxiima_core::EmbeddingSpace::new(
-            "restore-model",
-            proxiima_core::EmbeddingDim::D1024,
-        )];
+        let spaces = proxiima_core::WriteSpaces::new(
+            *permit.owner(),
+            vec![proxiima_core::EmbeddingSpace::new(
+                "restore-model",
+                proxiima_core::EmbeddingDim::D1024,
+            )],
+            None,
+        );
         pg.restore_memory(&permit, t, &spaces).await?;
 
         let forgotten: bool = sqlx::query_scalar(

@@ -193,6 +193,18 @@ impl GateWorker {
         self.seen.borrow().status != FeatureStatus::Running
     }
 
+    /// Resolves once a pause has been requested (immediately when already
+    /// closing). Cancel-safe and usable through a shared reference inside a
+    /// worker pass.
+    pub async fn closing(&self) {
+        let mut rx = self.state.subscribe();
+        while rx.borrow_and_update().status == FeatureStatus::Running {
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+
     /// Resolves once the gate changed since this worker last looked, so an
     /// idle sleep ends on a quiesce or a resume instead of waiting out its
     /// interval. Cancel-safe.

@@ -1,12 +1,14 @@
 //! Owner routes, durable embedding work, and host maintenance.
 
+use std::sync::Arc;
+
 use tracing::Instrument as _;
 
 use super::Engine;
 use crate::authz::AuthzContext;
 use crate::embedding::{
     BoundEmbeddingClient, ChunkedEmbedding, EmbeddingConfigurationFault, EmbeddingInputRefusal,
-    EmbeddingRoute, EmbeddingRouteError, EmbeddingSpace, LlmError,
+    EmbeddingRoute, EmbeddingRouteError, EmbeddingRouter, EmbeddingSpace, LlmError,
 };
 use crate::error::ProtocolError;
 use crate::storage::{EmbeddingJobClaim, StorageError};
@@ -17,7 +19,7 @@ mod control;
 #[cfg(test)]
 #[path = "embeddings/tests.rs"]
 mod tests;
-pub(crate) use control::EmbeddingControl;
+pub(crate) use control::{EmbeddingControl, WriteRouteGuard};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EmbeddingDrainOutcome {
@@ -81,6 +83,38 @@ struct Stopped {
     unsent: Vec<EmbeddingJobClaim>,
 }
 
+/// The route a drain batch or an inline embedding embeds under: every
+/// provider call of the batch, isolation and chunked rescue included, every
+/// inline call, and every permanent failure a batch settles first reads
+/// `owner`'s durable minimum revision and stops with
+/// [`StorageError::RouteRevisionStale`] once that minimum passed
+/// `route_revision`, so no further text reaches a model a move retired. A
+/// permanent failure also hands `route_revision` to the store, which refuses
+/// it the same way under the Owner's shared route revision lock.
+#[derive(Debug, Clone, Copy)]
+struct DrainFence {
+    owner: OwnerId,
+    route_revision: Option<u64>,
+}
+
+/// Why a fenced provider call of a drain did not answer.
+enum DrainCallError {
+    /// The provider failed the call.
+    Llm(LlmError),
+    /// The call was not sent: the store refused it, or the Owner's minimum
+    /// revision passed the batch's route ([`DrainFence`]).
+    Store(StorageError),
+}
+
+impl crate::embedding::RescueFailure for DrainCallError {
+    fn into_input_refusal(self) -> Result<EmbeddingInputRefusal, Self> {
+        match self {
+            Self::Llm(LlmError::InputRefused(refusal)) => Ok(refusal),
+            other => Err(other),
+        }
+    }
+}
+
 /// Claims in queue order as the drain sends them: consecutive fresh claims
 /// in one call, a deferred claim alone, so a job the provider failed before
 /// cannot fail other jobs' call again.
@@ -108,6 +142,41 @@ impl ClaimRun {
         match self {
             Self::Fresh(items) => items.into_iter().map(|(claim, _)| claim).collect(),
             Self::Deferred((claim, _)) => vec![claim],
+        }
+    }
+}
+
+/// Why no route at or above an Owner's durable minimum revision was found
+/// ([`Engine::embedding_route_at_floor`]).
+#[derive(Debug)]
+pub(crate) enum FloorRouteError {
+    /// The router refused the Owner.
+    Route(EmbeddingRouteError),
+    /// The durable minimum could not be read.
+    Floor(StorageError),
+    /// Past the cache, the route still lags the durable minimum.
+    Lags { required: u64, actual: Option<u64> },
+}
+
+impl std::fmt::Display for FloorRouteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Route(err) => write!(f, "embedding route: {err}"),
+            Self::Floor(err) => write!(f, "embedding route minimum revision unreadable: {err}"),
+            Self::Lags { required, actual } => write!(
+                f,
+                "embedding route revision {actual:?} lags the owner's minimum revision {required}"
+            ),
+        }
+    }
+}
+
+impl From<FloorRouteError> for StorageError {
+    fn from(err: FloorRouteError) -> Self {
+        match err {
+            FloorRouteError::Route(err) => err.into(),
+            FloorRouteError::Floor(err) => err,
+            lags @ FloorRouteError::Lags { .. } => Self::RouteRevisionStale(lags.to_string()),
         }
     }
 }
@@ -151,6 +220,448 @@ fn group_claims<T, K: PartialEq>(items: Vec<T>, key: impl Fn(&T) -> K) -> Vec<(K
     groups
 }
 
+/// Page every Owner in stable order, resolve each Owner's route with bounded
+/// concurrency, group Owners by write space and route revision, and
+/// reconcile each group within `limit` (defaulting to
+/// [`crate::EMBEDDING_RECONCILE_DEFAULT_LIMIT`]). `reconcile_space` receives
+/// the space, the revision of the routes that named it, the Owners and the
+/// remaining budget.
+///
+/// An Owner whose route fails is logged and skipped
+/// (`Proxiima.Embeddings.routeFailure`). A group whose reconcile storage
+/// refuses as [`StorageError::RouteRevisionStale`] is reconciled again Owner
+/// by Owner, each routed anew, and an Owner refused again is skipped.
+///
+/// # Errors
+///
+/// Returns storage errors from owner paging or space reconciliation.
+pub async fn reconcile_routed_owners<
+    PageFn,
+    PageFut,
+    RouteFn,
+    RouteFut,
+    ReconcileFn,
+    ReconcileFut,
+>(
+    limit: Option<i64>,
+    owner_page: PageFn,
+    route_owner: RouteFn,
+    reconcile_space: ReconcileFn,
+) -> Result<crate::EmbeddingReconcileOutcome, StorageError>
+where
+    PageFn: FnMut(Option<OwnerId>, i64) -> PageFut,
+    PageFut: std::future::Future<Output = Result<Vec<OwnerId>, StorageError>>,
+    RouteFn: Fn(OwnerId) -> RouteFut,
+    RouteFut: std::future::Future<Output = Result<EmbeddingRoute, EmbeddingRouteError>>,
+    ReconcileFn: FnMut(EmbeddingSpace, Option<u64>, Vec<OwnerId>, i64) -> ReconcileFut,
+    ReconcileFut:
+        std::future::Future<Output = Result<crate::EmbeddingReconcileOutcome, StorageError>>,
+{
+    let never = crate::storage_ports::ReconcileStop::never();
+    let mut owner_page = owner_page;
+    let mut reconcile_space = reconcile_space;
+    match reconcile_routed_owners_until(
+        limit,
+        &never,
+        |after, page_limit| {
+            let fut = owner_page(after, page_limit);
+            async move { fut.await.map(crate::OwnerPageUntilOutcome::Settled) }
+        },
+        route_owner,
+        |space, revision, owners, budget| {
+            let fut = reconcile_space(space, revision, owners, budget);
+            async move { fut.await.map(crate::ReconcileUntilOutcome::Settled) }
+        },
+    )
+    .await?
+    {
+        crate::ReconcileUntilOutcome::Settled(outcome)
+        | crate::ReconcileUntilOutcome::Stopped(outcome) => Ok(outcome),
+        crate::ReconcileUntilOutcome::Unsettled(_) => Err(StorageError::Unavailable(
+            "reconcile transaction outcome remained unconfirmed".into(),
+        )),
+    }
+}
+
+/// A space and the route revision an Owner was routed to it under.
+type RevisionedSpace = (EmbeddingSpace, Option<u64>);
+
+fn group_routed_owners(
+    batch: Vec<(OwnerId, Result<EmbeddingRoute, EmbeddingRouteError>)>,
+) -> Vec<(RevisionedSpace, Vec<OwnerId>)> {
+    let mut current_routed: Vec<(RevisionedSpace, OwnerId)> = Vec::new();
+    let mut next_routed: Vec<(RevisionedSpace, OwnerId)> = Vec::new();
+    // `Proxiima.Embeddings.writeSpaces`: group each ready batch by route
+    // position (`current` before `next`) and space so crossed moves (`X -> Y`
+    // and `Y -> X`) never spend a tight limit on an Owner's `next` space ahead
+    // of `current` bindings.
+    for (owner, route) in batch {
+        match route {
+            Ok(route) => {
+                if let Some(client) = route.current_client() {
+                    current_routed.push(((client.space().clone(), route.revision()), owner));
+                }
+                if let Some(client) = route.next_client() {
+                    next_routed.push(((client.space().clone(), route.revision()), owner));
+                }
+            }
+            Err(err) => tracing::warn!(
+                owner = %owner.to_string(),
+                error = %err,
+                "embedding route refused; not reconciling this owner"
+            ),
+        }
+    }
+    group_claims(current_routed, |(key, _)| key.clone())
+        .into_iter()
+        .chain(group_claims(next_routed, |(key, _)| key.clone()))
+        .map(|(key, owners)| (key, owners.into_iter().map(|(_, owner)| owner).collect()))
+        .collect()
+}
+
+/// [`reconcile_routed_owners`] with cooperative early stop `stop` (for example
+/// startup budget expiry, quiesce, or shutdown).
+///
+/// Completed route lookups are reconciled in bounded batches as they arrive so
+/// one stalled route does not block healthy Owners on the same page. `stop`
+/// interrupts pending route lookups immediately, and the caller passes the
+/// same [`crate::storage_ports::ReconcileStop`] into both `owner_page` and
+/// `reconcile_space` so every already-started database transaction finishes
+/// bounded cleanup and reports whether PostgreSQL confirmed settlement (or
+/// propagates [`crate::ReconcileUntilOutcome::Stopped`] when stopped cleanly on
+/// deadline/stop or [`crate::ReconcileUntilOutcome::Unsettled`] when an
+/// owner-page or write transaction ended without confirmed settlement).
+///
+/// # Errors
+///
+/// Returns storage errors from owner paging or space reconciliation.
+pub async fn reconcile_routed_owners_until<
+    PageFn,
+    PageFut,
+    RouteFn,
+    RouteFut,
+    ReconcileFn,
+    ReconcileFut,
+>(
+    limit: Option<i64>,
+    stop: &crate::storage_ports::ReconcileStop,
+    mut owner_page: PageFn,
+    route_owner: RouteFn,
+    mut reconcile_space: ReconcileFn,
+) -> Result<crate::ReconcileUntilOutcome, StorageError>
+where
+    PageFn: FnMut(Option<OwnerId>, i64) -> PageFut,
+    PageFut: std::future::Future<Output = Result<crate::OwnerPageUntilOutcome, StorageError>>,
+    RouteFn: Fn(OwnerId) -> RouteFut,
+    RouteFut: std::future::Future<Output = Result<EmbeddingRoute, EmbeddingRouteError>>,
+    ReconcileFn: FnMut(EmbeddingSpace, Option<u64>, Vec<OwnerId>, i64) -> ReconcileFut,
+    ReconcileFut: std::future::Future<Output = Result<crate::ReconcileUntilOutcome, StorageError>>,
+{
+    use futures::FutureExt as _;
+    use futures::stream::{FuturesUnordered, StreamExt as _};
+    const OWNER_PAGE: i64 = crate::ledger!(Proxiima.Embeddings.reconcileOwnerPageSize);
+    const ROUTE_LOOKUP_CONCURRENCY: usize = 16;
+
+    let mut total = crate::EmbeddingReconcileOutcome::default();
+    let mut budget = limit.unwrap_or(crate::EMBEDDING_RECONCILE_DEFAULT_LIMIT);
+    let mut after: Option<OwnerId> = None;
+    while budget > 0 {
+        if stop.is_stopped() || stop.deadline_expired() {
+            return Ok(crate::ReconcileUntilOutcome::Stopped(total));
+        }
+        // Let the stop-aware owner-page call finish its own bounded rollback or
+        // discard instead of dropping the future mid-transaction.
+        let page = match owner_page(after, OWNER_PAGE).await? {
+            crate::OwnerPageUntilOutcome::Settled(page) => page,
+            crate::OwnerPageUntilOutcome::Stopped => {
+                return Ok(crate::ReconcileUntilOutcome::Stopped(total));
+            }
+            crate::OwnerPageUntilOutcome::Unsettled => {
+                return Ok(crate::ReconcileUntilOutcome::Unsettled(total));
+            }
+        };
+        let Some(last) = page.last().copied() else {
+            if stop.is_stopped() || stop.deadline_expired() {
+                return Ok(crate::ReconcileUntilOutcome::Stopped(total));
+            }
+            break;
+        };
+        let page_len = page.len();
+        let start_route = |owner: OwnerId| {
+            let fut = route_owner(owner);
+            async move { (owner, fut.await) }
+        };
+        let mut pending_owners = page.into_iter();
+        let mut in_flight = FuturesUnordered::new();
+        while budget > 0 {
+            if stop.is_stopped() || stop.deadline_expired() {
+                return Ok(crate::ReconcileUntilOutcome::Stopped(total));
+            }
+            let refill = ROUTE_LOOKUP_CONCURRENCY.saturating_sub(in_flight.len());
+            for owner in pending_owners.by_ref().take(refill) {
+                in_flight.push(start_route(owner));
+            }
+            if in_flight.is_empty() {
+                break;
+            }
+            let first = tokio::select! {
+                biased;
+                () = stop.wait() => return Ok(crate::ReconcileUntilOutcome::Stopped(total)),
+                next = in_flight.next() => next,
+            };
+            let Some(first) = first else {
+                break;
+            };
+            let mut batch = Vec::with_capacity(ROUTE_LOOKUP_CONCURRENCY);
+            batch.push(first);
+            while batch.len() < ROUTE_LOOKUP_CONCURRENCY {
+                let Some(ready) = in_flight.next().now_or_never().flatten() else {
+                    break;
+                };
+                batch.push(ready);
+            }
+            for group in group_routed_owners(batch) {
+                if budget <= 0 {
+                    return Ok(crate::ReconcileUntilOutcome::Settled(total));
+                }
+                if stop.is_stopped() || stop.deadline_expired() {
+                    return Ok(crate::ReconcileUntilOutcome::Stopped(total));
+                }
+                // Settle every started write transaction before observing `stop`.
+                let end = reconcile_group(
+                    group,
+                    stop,
+                    &route_owner,
+                    &mut reconcile_space,
+                    &mut total,
+                    &mut budget,
+                )
+                .await?;
+                if let Some(end) = end {
+                    return Ok(end);
+                }
+            }
+        }
+        if i64::try_from(page_len).unwrap_or(i64::MAX) < OWNER_PAGE {
+            break;
+        }
+        after = Some(last);
+    }
+    Ok(crate::ReconcileUntilOutcome::Settled(total))
+}
+
+/// Reconcile one group of Owners routed to one space at one revision, and
+/// answer the outcome that ends the reconcile, if one does.
+///
+/// A group storage refuses as [`StorageError::RouteRevisionStale`], one whose
+/// Owner's minimum route revision rose after routing, is reconciled again
+/// Owner by Owner ([`reconcile_owners_alone`]), so one lagging Owner holds up
+/// no other. Every other error, such as a lost lease or a store that is down,
+/// ends the reconcile.
+async fn reconcile_group<RouteFn, RouteFut, ReconcileFn, ReconcileFut>(
+    ((space, revision), owners): (RevisionedSpace, Vec<OwnerId>),
+    stop: &crate::storage_ports::ReconcileStop,
+    route_owner: &RouteFn,
+    reconcile_space: &mut ReconcileFn,
+    total: &mut crate::EmbeddingReconcileOutcome,
+    budget: &mut i64,
+) -> Result<Option<crate::ReconcileUntilOutcome>, StorageError>
+where
+    RouteFn: Fn(OwnerId) -> RouteFut,
+    RouteFut: std::future::Future<Output = Result<EmbeddingRoute, EmbeddingRouteError>>,
+    ReconcileFn: FnMut(EmbeddingSpace, Option<u64>, Vec<OwnerId>, i64) -> ReconcileFut,
+    ReconcileFut: std::future::Future<Output = Result<crate::ReconcileUntilOutcome, StorageError>>,
+{
+    match reconcile_space(space.clone(), revision, owners.clone(), *budget).await {
+        Ok(pass) => Ok(count_pass(total, budget, &pass)),
+        Err(StorageError::RouteRevisionStale(err)) => {
+            tracing::warn!(
+                %space,
+                error = %err,
+                "grouped embedding reconcile refused; reconciling its owners one by one"
+            );
+            reconcile_owners_alone(
+                &space,
+                owners,
+                stop,
+                route_owner,
+                reconcile_space,
+                total,
+                budget,
+            )
+            .await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Route each of `owners` again and reconcile it alone in `space`, skipping
+/// an Owner whose route no longer names `space`, fails, or whose reconcile
+/// storage refuses as [`StorageError::RouteRevisionStale`]; answers the
+/// outcome that ends the reconcile, if one does.
+async fn reconcile_owners_alone<RouteFn, RouteFut, ReconcileFn, ReconcileFut>(
+    space: &EmbeddingSpace,
+    owners: Vec<OwnerId>,
+    stop: &crate::storage_ports::ReconcileStop,
+    route_owner: &RouteFn,
+    reconcile_space: &mut ReconcileFn,
+    total: &mut crate::EmbeddingReconcileOutcome,
+    budget: &mut i64,
+) -> Result<Option<crate::ReconcileUntilOutcome>, StorageError>
+where
+    RouteFn: Fn(OwnerId) -> RouteFut,
+    RouteFut: std::future::Future<Output = Result<EmbeddingRoute, EmbeddingRouteError>>,
+    ReconcileFn: FnMut(EmbeddingSpace, Option<u64>, Vec<OwnerId>, i64) -> ReconcileFut,
+    ReconcileFut: std::future::Future<Output = Result<crate::ReconcileUntilOutcome, StorageError>>,
+{
+    for owner in owners {
+        if *budget <= 0 {
+            return Ok(Some(crate::ReconcileUntilOutcome::Settled(*total)));
+        }
+        if stop.is_stopped() || stop.deadline_expired() {
+            return Ok(Some(crate::ReconcileUntilOutcome::Stopped(*total)));
+        }
+        let route = tokio::select! {
+            biased;
+            () = stop.wait() => return Ok(Some(crate::ReconcileUntilOutcome::Stopped(*total))),
+            route = route_owner(owner) => route,
+        };
+        let route = match route {
+            Ok(route) if route.client_for(space).is_some() => route,
+            Ok(_) => continue,
+            Err(err) => {
+                tracing::warn!(
+                    owner = %owner,
+                    error = %err,
+                    "embedding route refused; not reconciling this owner"
+                );
+                continue;
+            }
+        };
+        let pass =
+            match reconcile_space(space.clone(), route.revision(), vec![owner], *budget).await {
+                Ok(pass) => pass,
+                Err(StorageError::RouteRevisionStale(err)) => {
+                    tracing::warn!(
+                        owner = %owner,
+                        error = %err,
+                        "embedding reconcile refused; not reconciling this owner"
+                    );
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+        if let Some(end) = count_pass(total, budget, &pass) {
+            return Ok(Some(end));
+        }
+    }
+    Ok(None)
+}
+
+/// Count `pass` into `total` and `budget`, and answer the outcome that ends
+/// the reconcile when `pass` stopped or did not settle.
+fn count_pass(
+    total: &mut crate::EmbeddingReconcileOutcome,
+    budget: &mut i64,
+    pass: &crate::ReconcileUntilOutcome,
+) -> Option<crate::ReconcileUntilOutcome> {
+    let outcome = pass.counts();
+    *budget = budget.saturating_sub(i64::try_from(outcome.scanned).unwrap_or(i64::MAX));
+    total.scanned += outcome.scanned;
+    total.enqueued += outcome.enqueued;
+    total.skipped += outcome.skipped;
+    if pass.is_unsettled() {
+        return Some(crate::ReconcileUntilOutcome::Unsettled(*total));
+    }
+    if pass.is_stopped() {
+        return Some(crate::ReconcileUntilOutcome::Stopped(*total));
+    }
+    None
+}
+
+struct DrainStopState<'a, F> {
+    fut: Option<std::pin::Pin<&'a mut F>>,
+    parent_waker: Option<std::task::Waker>,
+}
+
+/// Cooperative stop latch shared across concurrent chunks inside one
+/// [`Engine::drain_embedding_jobs_until`] call without requiring `F: Send` on
+/// the public signature. The wrapped stop future is polled exclusively with the
+/// parent task's waker — never with a `join_all` / `FuturesOrdered` sub-waker —
+/// so completing sibling batches cannot drop or hijack the stop wakeup while
+/// another batch is waiting on a route lookup.
+struct DrainStop<'a, F> {
+    state: std::sync::Mutex<DrainStopState<'a, F>>,
+    tx: tokio::sync::watch::Sender<bool>,
+    rx: tokio::sync::watch::Receiver<bool>,
+}
+
+impl<'a, F: std::future::Future<Output = ()>> DrainStop<'a, F> {
+    fn new(fut: std::pin::Pin<&'a mut F>) -> Self {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        Self {
+            state: std::sync::Mutex::new(DrainStopState {
+                fut: Some(fut),
+                parent_waker: None,
+            }),
+            tx,
+            rx,
+        }
+    }
+
+    fn poll_from_parent(&self, cx: &mut std::task::Context<'_>) -> bool {
+        if *self.rx.borrow() {
+            return true;
+        }
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.parent_waker.as_mut() {
+            Some(waker) => waker.clone_from(cx.waker()),
+            None => guard.parent_waker = Some(cx.waker().clone()),
+        }
+        if let Some(fut) = guard.fut.as_mut()
+            && fut.as_mut().poll(cx).is_ready()
+        {
+            guard.fut = None;
+            let _ = self.tx.send(true);
+            return true;
+        }
+        false
+    }
+
+    fn is_stopped(&self) -> bool {
+        if *self.rx.borrow() {
+            return true;
+        }
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(waker) = guard.parent_waker.clone() else {
+            return false;
+        };
+        let mut parent_cx = std::task::Context::from_waker(&waker);
+        if let Some(fut) = guard.fut.as_mut()
+            && fut.as_mut().poll(&mut parent_cx).is_ready()
+        {
+            guard.fut = None;
+            let _ = self.tx.send(true);
+            return true;
+        }
+        false
+    }
+
+    async fn wait(&self) {
+        let mut rx = self.rx.clone();
+        if self.is_stopped() {
+            return;
+        }
+        let _ = rx.wait_for(|&stopped| stopped).await;
+    }
+}
+
 impl Engine {
     /// The route for memories `owner` owns, every client behind the host's
     /// request deadline. No router means [`EmbeddingRoute::none`].
@@ -175,6 +686,63 @@ impl Engine {
             .observe(*owner, route, self.embedding_runtime_policy))
     }
 
+    /// Authoritative route lookup bypassing positive caches, used before
+    /// destructively retiring a claimed embedding job whose space is absent
+    /// from a cached route, and before resuming a vector-search cursor.
+    pub(crate) async fn embedding_route_fresh(
+        &self,
+        owner: &OwnerId,
+    ) -> Result<EmbeddingRoute, EmbeddingRouteError> {
+        let Some(router) = &self.embedding_router else {
+            return Ok(EmbeddingRoute::none());
+        };
+        let route = router.route_fresh(owner).await?;
+        Ok(self
+            .embedding_control
+            .observe(*owner, route, self.embedding_runtime_policy))
+    }
+
+    /// The durable minimum route revision of each of `owners` that has one
+    /// (`Self::fence_embedding_writes_at_revision`). Without a router no
+    /// route carries a revision, so no Owner has one.
+    pub(crate) async fn embedding_route_min_revisions(
+        &self,
+        owners: &[OwnerId],
+    ) -> Result<std::collections::HashMap<OwnerId, u64>, StorageError> {
+        if self.embedding_router.is_none() || owners.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        self.storage
+            .owner_inverse
+            .embedding_maintenance
+            .embedding_route_min_revisions(
+                owners,
+                crate::storage_ports::OperatorMaintenanceProof::new(),
+            )
+            .await
+    }
+
+    /// Raise `owner`'s durable minimum route revision to `revision`, routing
+    /// `routed` again, or refuse with [`StorageError::RouteRevisionStale`]
+    /// when it is higher.
+    async fn advance_embedding_route_revision(
+        &self,
+        owner: &OwnerId,
+        revision: u64,
+        routed: &[EmbeddingSpace],
+    ) -> Result<u64, StorageError> {
+        self.storage
+            .owner_inverse
+            .embedding_maintenance
+            .advance_embedding_route_revision(
+                owner,
+                revision,
+                routed,
+                crate::storage_ports::OperatorMaintenanceProof::new(),
+            )
+            .await
+    }
+
     /// Configuration faults on currently observed bindings. This snapshot
     /// never calls a provider or waits for an in-flight embedding request.
     /// Route changes are observed by ordinary route lookup and the drain.
@@ -183,36 +751,339 @@ impl Engine {
         self.embedding_control.configuration_faults()
     }
 
-    async fn refresh_blocked_embedding_routes(&self) {
+    fn spawn_blocked_route_refresh(
+        &self,
+        router: &Arc<dyn EmbeddingRouter>,
+        owner: OwnerId,
+    ) -> tokio::sync::oneshot::Receiver<()> {
+        struct RefreshGuard {
+            owner: OwnerId,
+            control: Arc<EmbeddingControl>,
+            active: bool,
+            done: Option<tokio::sync::oneshot::Sender<()>>,
+        }
+
+        impl Drop for RefreshGuard {
+            fn drop(&mut self) {
+                if self.active {
+                    self.control.cancel_refresh(self.owner);
+                }
+                if let Some(done) = self.done.take() {
+                    let _ = done.send(());
+                }
+            }
+        }
+
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let router = Arc::clone(router);
+        let control = Arc::clone(&self.embedding_control);
+        let policy = self.embedding_runtime_policy;
+        let detached_timeout =
+            policy
+                .request_timeout()
+                .max(std::time::Duration::from_secs(crate::ledger!(
+                    Proxiima.Embeddings.blockedRouteRefreshSeconds
+                )));
+        let mut shutdown_rx = self.refresh_shutdown.subscribe();
+        tokio::spawn(async move {
+            let mut guard = RefreshGuard {
+                owner,
+                control: Arc::clone(&control),
+                active: true,
+                done: Some(done_tx),
+            };
+            tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => {}
+                () = tokio::time::sleep(detached_timeout) => {
+                    guard.active = false;
+                    control.complete_refresh_err(
+                        owner,
+                        policy.worker_interval(),
+                        tokio::time::Instant::now(),
+                    );
+                    tracing::warn!(
+                        %owner,
+                        timeout_secs = detached_timeout.as_secs(),
+                        "detached blocked embedding route refresh timed out; releasing slot"
+                    );
+                }
+                res = router.route(&owner) => {
+                    guard.active = false;
+                    match res {
+                        Ok(route) => {
+                            let unblocked = control.complete_refresh_ok(
+                                owner,
+                                route,
+                                policy,
+                                tokio::time::Instant::now(),
+                            );
+                            // Drop `guard` before waking drains so any caller waiting
+                            // on `done_rx` sees the updated control state immediately.
+                            drop(guard);
+                            if unblocked {
+                                let _ = crate::write_wake::commit_and_wake(
+                                    std::future::ready(Ok::<(), std::convert::Infallible>(())),
+                                )
+                                .await;
+                            }
+                        }
+                        Err(err) => {
+                            control.complete_refresh_err(
+                                owner,
+                                policy.worker_interval(),
+                                tokio::time::Instant::now(),
+                            );
+                            tracing::warn!(
+                                %owner,
+                                error = %err,
+                                "blocked embedding owner route could not be refreshed"
+                            );
+                        }
+                    }
+                }
+            }
+        });
+        done_rx
+    }
+
+    /// Refresh up to `Proxiima.Embeddings.blockedRouteRefreshBatch` eligible
+    /// blocked Owners concurrently, bounding how long this drain pass waits at
+    /// `Proxiima.Embeddings.blockedRouteRefreshSeconds` while letting slow
+    /// refreshes finish in the background and apply their result to
+    /// `EmbeddingControl` (so a valid route arriving after the pass budget
+    /// still unblocks the Owner instead of expiring unused). Yields
+    /// immediately to `stop` (quiesce or shutdown) before any jobs are claimed.
+    ///
+    /// Returns `true` when `stop` fired and the drain should yield before
+    /// claiming.
+    async fn refresh_blocked_embedding_routes_until<F: std::future::Future<Output = ()>>(
+        &self,
+        stop: &DrainStop<'_, F>,
+    ) -> bool {
+        use futures::stream::{FuturesUnordered, StreamExt as _};
+
+        const MAX_PER_PASS: usize = crate::ledger!(Proxiima.Embeddings.blockedRouteRefreshBatch);
+        const REFRESH_BUDGET: std::time::Duration = std::time::Duration::from_secs(crate::ledger!(
+            Proxiima.Embeddings.blockedRouteRefreshSeconds
+        ));
+
+        if stop.is_stopped() {
+            return true;
+        }
+        let Some(router) = self.embedding_router.as_ref() else {
+            return false;
+        };
         let now = tokio::time::Instant::now();
-        for owner in self.embedding_control.owners_to_refresh(now) {
-            if let Err(err) = self.embedding_route(&owner).await {
-                self.embedding_control.route_failed(
-                    owner,
-                    self.embedding_runtime_policy.worker_interval(),
-                    tokio::time::Instant::now(),
-                );
-                tracing::warn!(%owner, error = %err, "blocked embedding owner route could not be refreshed");
+        let owners = self
+            .embedding_control
+            .claim_owners_to_refresh(now, MAX_PER_PASS);
+        if owners.is_empty() {
+            return false;
+        }
+        let mut in_flight: FuturesUnordered<tokio::sync::oneshot::Receiver<()>> = owners
+            .into_iter()
+            .map(|owner| self.spawn_blocked_route_refresh(router, owner))
+            .collect();
+        let deadline = tokio::time::Instant::now() + REFRESH_BUDGET;
+        let sleep = tokio::time::sleep_until(deadline);
+        tokio::pin!(sleep);
+
+        loop {
+            if in_flight.is_empty() {
+                return false;
+            }
+            tokio::select! {
+                biased;
+                () = stop.wait() => {
+                    return true;
+                }
+                () = &mut sleep => {
+                    tracing::warn!(
+                        budget_secs = REFRESH_BUDGET.as_secs(),
+                        "blocked embedding route refresh exceeded pass budget; continuing to drain while refresh finishes"
+                    );
+                    return false;
+                }
+                Some(_) = in_flight.next() => {}
             }
         }
     }
 
-    /// `owner`'s route for a write: a route the host refuses refuses the
-    /// write. The host's message can name its own configuration, so it
-    /// stays in the log.
+    /// The spaces `owner`'s route names for a write of `owner`, bound to it
+    /// ([`EmbeddingRoute::write_spaces`]), and the guard that admits the
+    /// write: hold it until the write commits. `owner` is the Owner the write
+    /// lands on, the permit's resolved Owner, never an alias the caller
+    /// named. A route the host refuses refuses the write. The host's message
+    /// can name its own configuration, so it stays in the log.
+    ///
+    /// The route is [`Self::embedding_route_at_floor`]'s: one below `owner`'s
+    /// durable minimum revision ([`Self::fence_embedding_writes_at_revision`])
+    /// refuses the write, and so does a minimum that cannot be read. Storage
+    /// checks the minimum once more under the Owner's route revision lock in
+    /// the write's own transaction ([`crate::WriteSpaces`]).
     /// `Proxiima.Embeddings.routeFailure`.
     pub(in crate::engine) async fn write_route(
         &self,
         owner: &OwnerId,
-    ) -> Result<EmbeddingRoute, ProtocolError> {
-        self.embedding_route(owner).await.map_err(|err| {
+    ) -> Result<(crate::WriteSpaces, WriteRouteGuard), ProtocolError> {
+        self.write_route_in(owner, None).await
+    }
+
+    /// [`Self::write_route`], reading the minimum in `session` when a unit of
+    /// work holds one open: its connection may be the pool's last.
+    pub(in crate::engine) async fn write_route_in(
+        &self,
+        owner: &OwnerId,
+        session: Option<&mut dyn crate::storage_ports::WriteSession>,
+    ) -> Result<(crate::WriteSpaces, WriteRouteGuard), ProtocolError> {
+        let guard = self.embedding_control.admit_write(*owner);
+        let route = match session {
+            None => self.embedding_route_at_floor(owner).await,
+            Some(session) => self.embedding_route_at_session_floor(owner, session).await,
+        };
+        let route = route.map_err(|err| {
             tracing::warn!(
                 owner = %owner.to_string(),
                 error = %err,
-                "embedding route refused"
+                "embedding route refused for a write"
             );
-            ProtocolError::internal("no embedding route for this owner")
-        })
+            ProtocolError::internal(match err {
+                FloorRouteError::Route(_) => "no embedding route for this owner",
+                FloorRouteError::Floor(_) => "embedding route minimum revision unavailable",
+                FloorRouteError::Lags { .. } => {
+                    "embedding route lags this owner's minimum revision"
+                }
+            })
+        })?;
+        Ok((route.write_spaces(*owner), guard))
+    }
+
+    /// `owner`'s route at or above its durable minimum revision
+    /// ([`Self::fence_embedding_writes_at_revision`]): a cached route below
+    /// it is looked up once more past the cache.
+    ///
+    /// # Errors
+    ///
+    /// [`FloorRouteError`]: the router refused `owner`, the minimum could
+    /// not be read, or the authoritative route still lags it.
+    pub(crate) async fn embedding_route_at_floor(
+        &self,
+        owner: &OwnerId,
+    ) -> Result<EmbeddingRoute, FloorRouteError> {
+        let route = self
+            .embedding_route(owner)
+            .await
+            .map_err(FloorRouteError::Route)?;
+        let floor = self
+            .embedding_route_min_revisions(std::slice::from_ref(owner))
+            .await
+            .map_err(FloorRouteError::Floor)?
+            .get(owner)
+            .copied();
+        self.embedding_route_meeting(owner, route, floor).await
+    }
+
+    /// [`Self::embedding_route_at_floor`] with the minimum read in `session`.
+    async fn embedding_route_at_session_floor(
+        &self,
+        owner: &OwnerId,
+        session: &mut dyn crate::storage_ports::WriteSession,
+    ) -> Result<EmbeddingRoute, FloorRouteError> {
+        let route = self
+            .embedding_route(owner)
+            .await
+            .map_err(FloorRouteError::Route)?;
+        let floor = session
+            .embedding_route_min_revision(owner)
+            .await
+            .map_err(FloorRouteError::Floor)?;
+        self.embedding_route_meeting(owner, route, floor).await
+    }
+
+    /// `route` if it meets `floor`, otherwise `owner`'s authoritative route
+    /// if that does ([`Self::embedding_route_at_floor`], for a caller that
+    /// read the floor already).
+    pub(crate) async fn embedding_route_meeting(
+        &self,
+        owner: &OwnerId,
+        route: EmbeddingRoute,
+        floor: Option<u64>,
+    ) -> Result<EmbeddingRoute, FloorRouteError> {
+        if crate::revision_meets_floor(route.revision(), floor) {
+            return Ok(route);
+        }
+        let route = self
+            .embedding_route_fresh(owner)
+            .await
+            .map_err(FloorRouteError::Route)?;
+        match floor {
+            Some(required) if !crate::revision_meets_floor(route.revision(), floor) => {
+                Err(FloorRouteError::Lags {
+                    required,
+                    actual: route.revision(),
+                })
+            }
+            _ => Ok(route),
+        }
+    }
+
+    /// Host-invoked during a model move: record `owner`'s minimum route
+    /// revision durably, and wait until every write this process admitted
+    /// before the call has committed or failed.
+    ///
+    /// The minimum lives in the store and only rises, so after this returns
+    /// every write on `owner`, on any replica and after any restart, queues
+    /// for the spaces of revision `min_revision` or later. Raising it takes
+    /// `owner`'s route revision lock exclusively in `PostgreSQL`, which every
+    /// write transaction that queues embedding work holds shared, so it also
+    /// waits for each such transaction already in `PostgreSQL`, on any
+    /// replica and whatever became of the future that opened it. Writes
+    /// another replica admitted that have not reached `PostgreSQL` are
+    /// drained only by calling this on that replica too, so a final
+    /// [`Self::reconcile_embeddings_for_owner_at_revision`] sees every row a
+    /// lagging route wrote. The procedure is in `docs/host-integration.md`.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Unavailable`] when no embedding router is installed,
+    /// or when an authoritative lookup (`route_fresh`) of `owner`'s route
+    /// fails or omits a revision; [`StorageError::RouteRevisionStale`] when
+    /// the route lags `min_revision` or `owner`'s durable minimum, which
+    /// storage reads under the exclusive route revision lock, or when the
+    /// router refuses the answer as older than one it saw
+    /// ([`EmbeddingRouteError::stale`]). The minimum is then not raised. A
+    /// storage error from recording the minimum.
+    pub async fn fence_embedding_writes_at_revision(
+        &self,
+        owner: &OwnerId,
+        min_revision: u64,
+    ) -> Result<EmbeddingRoute, StorageError> {
+        if self.embedding_router.is_none() {
+            return Err(StorageError::Unavailable(format!(
+                "no embedding router is installed; cannot fence writes at revision {min_revision}"
+            )));
+        }
+        let route = self
+            .embedding_route_fresh(owner)
+            .await
+            .map_err(|err| match err.stale() {
+                Some(_) => StorageError::from(err),
+                None => StorageError::Unavailable(format!("embedding route lookup: {err}")),
+            })?;
+        let actual = check_route_revision(
+            "fence_embedding_writes",
+            "fence_embedding_writes_at_revision",
+            Some(min_revision),
+            route.revision(),
+        )?
+        .unwrap_or(min_revision);
+        // Storage refuses `actual` below the durable minimum instead of
+        // keeping the higher one, so no route older than the minimum leaves.
+        self.advance_embedding_route_revision(owner, actual, &route.spaces())
+            .await?;
+        self.embedding_control.drain_admitted_writes(*owner).await;
+        Ok(route)
     }
 
     /// `owner`'s route for a search: a route the host refuses reads as
@@ -238,7 +1109,10 @@ impl Engine {
     ///
     /// Returns storage errors from text load/upsert and `Internal` for
     /// client failures, including the managed width fault in
-    /// `Proxiima.Embeddings.validateVector`.
+    /// `Proxiima.Embeddings.validateVector`;
+    /// [`StorageError::RouteRevisionStale`], with no provider call, when the
+    /// Owner's minimum route revision passed the route's while the text
+    /// loaded.
     /// A Fact whose schema resolves to no embed unit is left alone:
     /// this is a no-op for it, not a forced vector.
     pub async fn ensure_fact_embedding(
@@ -257,12 +1131,12 @@ impl Engine {
         entity_kind: MemoryKind,
         memory_id: MemoryId,
     ) -> Result<bool, StorageError> {
-        let route = self.embedding_route(owner).await?;
+        let route = self.embedding_route_at_floor(owner).await?;
         let Some(client) = route.current_client() else {
             return Ok(false);
         };
         let step = self
-            .embed_claimed_memory(client, owner, entity_kind, memory_id)
+            .embed_claimed_memory(client, route.revision(), owner, entity_kind, memory_id)
             .await?;
         Ok(matches!(step, EmbedStep::Embedded))
     }
@@ -270,6 +1144,7 @@ impl Engine {
     async fn embed_claimed_memory(
         &self,
         client: &BoundEmbeddingClient,
+        route_revision: Option<u64>,
         owner: &OwnerId,
         entity_kind: MemoryKind,
         memory_id: MemoryId,
@@ -293,6 +1168,14 @@ impl Engine {
         else {
             return Ok(EmbedStep::NothingToEmbed);
         };
+        // The route was read before the text: a move may have raised the
+        // Owner's minimum while the text loaded. Read it again right before
+        // the text leaves, so none reaches a model the move retired.
+        self.check_drain_fence(DrainFence {
+            owner: *owner,
+            route_revision,
+        })
+        .await?;
         let embedding = client
             .embed(&text)
             .instrument(
@@ -311,6 +1194,7 @@ impl Engine {
                     memory_id,
                 },
                 &[super::memory_authoring::space_vector(client, embedding)?],
+                route_revision,
                 crate::storage_ports::EmbeddingWriteProof::new(),
             )
             .await?;
@@ -341,22 +1225,21 @@ impl Engine {
         let limit = i64::try_from(limit)
             .map_err(|_| ProtocolError::invalid_argument("limit", "too large"))?;
         let permit = self.authorize_write_limit(authz, owner).await?;
-        let spaces = self.write_route(owner).await?.write_spaces();
-        let mut enqueued = 0_u64;
-        for space in &spaces {
-            enqueued += self
-                .storage
-                .ingest
-                .embedding_job
-                .enqueue_missing_embedding_jobs(
-                    permit.owner_write_permit(),
-                    space,
-                    limit,
-                    self.registry().non_embeddable_schema_ids(),
-                )
-                .await
-                .map_err(|err| ProtocolError::internal(err.to_string()))?;
-        }
+        // Route the Owner the permit resolved `owner` to: the jobs land there.
+        let permit = permit.owner_write_permit();
+        let (spaces, _guard) = self.write_route(permit.owner()).await?;
+        let enqueued = self
+            .storage
+            .ingest
+            .embedding_job
+            .enqueue_missing_embedding_jobs(
+                permit,
+                &spaces,
+                limit,
+                self.registry().non_embeddable_schema_ids(),
+            )
+            .await
+            .map_err(|err| ProtocolError::internal(err.to_string()))?;
         usize::try_from(enqueued)
             .map_err(|_| ProtocolError::internal("enqueued count does not fit usize"))
     }
@@ -385,6 +1268,48 @@ impl Engine {
         &self,
         limit: usize,
     ) -> Result<EmbeddingDrainOutcome, StorageError> {
+        self.drain_embedding_jobs_until(limit, std::future::pending())
+            .await
+    }
+
+    /// [`Self::drain_embedding_jobs`], yielding to `stop` during pre-claim
+    /// blocked-owner route refreshes, before claiming new batches, and before
+    /// starting each remaining Owner's route lookup or embedding work inside a
+    /// claimed batch (releasing unstarted claims through the fenced release
+    /// path) so a stalled route gateway cannot delay quiesce or shutdown.
+    ///
+    /// # Errors
+    ///
+    /// Same storage error semantics as [`Self::drain_embedding_jobs`].
+    pub async fn drain_embedding_jobs_until<F>(
+        &self,
+        limit: usize,
+        stop: F,
+    ) -> Result<EmbeddingDrainOutcome, StorageError>
+    where
+        F: std::future::Future<Output = ()>,
+    {
+        let stop_fut = std::pin::pin!(stop);
+        let drain_stop = DrainStop::new(stop_fut);
+        let mut work = std::pin::pin!(self.drain_embedding_jobs_inner(limit, &drain_stop));
+        std::future::poll_fn(|cx| {
+            let _ = drain_stop.poll_from_parent(cx);
+            work.as_mut().poll(cx)
+        })
+        .await
+    }
+
+    async fn drain_embedding_jobs_inner<F: std::future::Future<Output = ()>>(
+        &self,
+        limit: usize,
+        stop: &DrainStop<'_, F>,
+    ) -> Result<EmbeddingDrainOutcome, StorageError> {
+        if stop.is_stopped() {
+            return Ok(EmbeddingDrainOutcome {
+                configuration_faults: self.embedding_configuration_faults(),
+                ..EmbeddingDrainOutcome::default()
+            });
+        }
         // Each pass pays the index debt head changes left since the last. A
         // host index that refuses or is down keeps its debt for the next
         // pass and holds no job back.
@@ -404,10 +1329,18 @@ impl Engine {
         }
         let policy = self.embedding_runtime_policy();
         self.reclaim_stale_embedding_claims(policy).await?;
-        self.refresh_blocked_embedding_routes().await;
+        if self.refresh_blocked_embedding_routes_until(stop).await {
+            return Ok(EmbeddingDrainOutcome {
+                configuration_faults: self.embedding_configuration_faults(),
+                ..EmbeddingDrainOutcome::default()
+            });
+        }
         let mut outcome = EmbeddingDrainOutcome::default();
         let mut remaining = limit;
         while remaining > 0 {
+            if stop.is_stopped() {
+                break;
+            }
             let take = i64::try_from(remaining.min(policy.drain_pass_size()))
                 .map_err(|_| StorageError::ConstraintViolation("limit too large".into()))?;
             let now = tokio::time::Instant::now();
@@ -431,7 +1364,7 @@ impl Engine {
             let batches = claims.chunks(policy.batch_size()).map(|batch| async move {
                 let mut settled = EmbeddingDrainOutcome::default();
                 let result = self
-                    .drain_claimed(batch.to_vec(), policy, &mut settled)
+                    .drain_claimed(batch.to_vec(), policy, stop, &mut settled)
                     .await;
                 (batch, settled, result)
             });
@@ -453,17 +1386,36 @@ impl Engine {
     }
 
     /// Settle one claimed batch: pair it with its texts, then embed it Owner
-    /// by Owner. The one place a storage error leaves claims behind; the
-    /// caller releases whatever this left `processing`.
-    async fn drain_claimed(
+    /// by Owner, stopping before any remaining Owner once `stop` fires and
+    /// releasing unstarted claims through the fenced release path. The one
+    /// place a storage error leaves claims behind; the caller releases
+    /// whatever this left `processing`.
+    async fn drain_claimed<F: std::future::Future<Output = ()>>(
         &self,
         claims: Vec<EmbeddingJobClaim>,
         policy: crate::EmbeddingRuntimePolicy,
+        stop: &DrainStop<'_, F>,
         outcome: &mut EmbeddingDrainOutcome,
     ) -> Result<(), StorageError> {
+        if stop.is_stopped() {
+            self.release_claims_fenced(&claims, "embedding drain stopped")
+                .await;
+            return Ok(());
+        }
         let batch = self.texted_claims(claims, outcome).await?;
-        for (owner, owner_batch) in group_claims(batch, |(claim, _)| claim.owner) {
-            self.drain_owner_batch(owner, owner_batch, policy, outcome)
+        let mut owner_groups = group_claims(batch, |(claim, _)| claim.owner).into_iter();
+        while let Some((owner, owner_batch)) = owner_groups.next() {
+            if stop.is_stopped() {
+                let mut unstarted: Vec<EmbeddingJobClaim> =
+                    owner_batch.into_iter().map(|(claim, _)| claim).collect();
+                for (_, rest) in owner_groups {
+                    unstarted.extend(rest.into_iter().map(|(claim, _)| claim));
+                }
+                self.release_claims_fenced(&unstarted, "embedding drain stopped")
+                    .await;
+                return Ok(());
+            }
+            self.drain_owner_batch(owner, owner_batch, policy, stop, outcome)
                 .await?;
         }
         Ok(())
@@ -477,20 +1429,27 @@ impl Engine {
     /// the caller returns, and the stale-claim timeout reclaims the rest.
     async fn release_unsettled(&self, claims: &[EmbeddingJobClaim], cause: &StorageError) {
         let reason = format!("embedding drain aborted: {cause}");
+        self.release_claims_fenced(claims, &reason).await;
+    }
+
+    /// `Proxiima.Embeddings.claimRecovery`: one fenced release per claim,
+    /// ignoring `Conflict` for claims already settled and logging any other
+    /// storage failure for stale-claim lease expiry.
+    async fn release_claims_fenced(&self, claims: &[EmbeddingJobClaim], reason: &str) {
         for claim in claims {
             match self
                 .storage
                 .ingest
                 .embedding_job
-                .release_embedding_jobs(std::slice::from_ref(claim), &reason)
+                .release_embedding_jobs(std::slice::from_ref(claim), reason)
                 .await
             {
                 Ok(()) | Err(StorageError::Conflict(_)) => {}
                 Err(err) => {
                     tracing::warn!(
                         error = %err,
-                        %cause,
-                        "could not release the claims of an aborted embedding drain; \
+                        reason,
+                        "could not release unsettled embedding claims; \
                          the stale-claim timeout reclaims them"
                     );
                     return;
@@ -541,42 +1500,209 @@ impl Engine {
         Ok(batch)
     }
 
+    /// `owner`'s route for a drain batch at or above `floor`, and whether it
+    /// was looked up past the cache. `None` once the batch's `claims` went
+    /// back to the queue on a stop, or the Owner backed off because its route
+    /// failed or still lags `floor`.
+    async fn drain_route<F: std::future::Future<Output = ()>>(
+        &self,
+        owner: OwnerId,
+        floor: Option<u64>,
+        claims: &[EmbeddingJobClaim],
+        policy: crate::EmbeddingRuntimePolicy,
+        stop: &DrainStop<'_, F>,
+    ) -> Result<Option<(EmbeddingRoute, bool)>, StorageError> {
+        let cached = tokio::select! {
+            biased;
+            () = stop.wait() => None,
+            route = self.embedding_route(&owner) => Some(route),
+        };
+        match cached {
+            None => {
+                self.release_claims_fenced(claims, "embedding drain stopped")
+                    .await;
+                return Ok(None);
+            }
+            Some(Err(err)) => {
+                self.back_off_owner(owner, policy, claims, &format!("embedding route: {err}"))
+                    .await?;
+                return Ok(None);
+            }
+            Some(Ok(route)) if crate::revision_meets_floor(route.revision(), floor) => {
+                return Ok(Some((route, false)));
+            }
+            Some(Ok(_)) => {}
+        }
+        Ok(self
+            .drain_fresh_route(owner, floor, claims, policy, stop)
+            .await?
+            .map(|route| (route, true)))
+    }
+
+    /// `owner`'s authoritative route at or above `floor`: the only route a
+    /// drain looks up past the cache, so no refresh hands memory text to a
+    /// model a lagging gateway still names after the Owner moved past it.
+    /// `None` once `claims` went back to the queue on a stop, or the Owner
+    /// backed off because its route failed or lags `floor`.
+    async fn drain_fresh_route<F: std::future::Future<Output = ()>>(
+        &self,
+        owner: OwnerId,
+        floor: Option<u64>,
+        claims: &[EmbeddingJobClaim],
+        policy: crate::EmbeddingRuntimePolicy,
+        stop: &DrainStop<'_, F>,
+    ) -> Result<Option<EmbeddingRoute>, StorageError> {
+        let fresh = tokio::select! {
+            biased;
+            () = stop.wait() => None,
+            fresh = self.embedding_route_fresh(&owner) => Some(fresh),
+        };
+        let reason = match fresh {
+            None => {
+                self.release_claims_fenced(claims, "embedding drain stopped")
+                    .await;
+                return Ok(None);
+            }
+            Some(Ok(route)) if crate::revision_meets_floor(route.revision(), floor) => {
+                return Ok(Some(route));
+            }
+            Some(Ok(route)) => format!(
+                "embedding route revision {:?} lags the owner's minimum revision {floor:?}",
+                route.revision()
+            ),
+            Some(Err(err)) => format!("embedding route: {err}"),
+        };
+        self.back_off_owner(owner, policy, claims, &reason).await?;
+        Ok(None)
+    }
+
+    /// `owner`'s durable minimum route revision, read now.
+    async fn owner_route_floor(&self, owner: OwnerId) -> Result<Option<u64>, StorageError> {
+        Ok(self
+            .embedding_route_min_revisions(&[owner])
+            .await?
+            .get(&owner)
+            .copied())
+    }
+
     /// Embed one Owner's claims through that Owner's route, space by space.
+    ///
+    /// The Owner's durable minimum revision is read before its route and
+    /// again before each space after a provider call, so a model move that
+    /// fenced or purged the Owner while an earlier Owner or space of the
+    /// batch was embedding is seen before any text leaves for a retired
+    /// model. A route below the minimum is looked up once more past the
+    /// cache; one that still lags backs the Owner off. Within a space, every
+    /// provider call and permanent failure checks the minimum again through
+    /// the batch's [`DrainFence`].
     /// `Proxiima.Embeddings.routeFailure`.
-    async fn drain_owner_batch(
+    async fn drain_owner_batch<F: std::future::Future<Output = ()>>(
         &self,
         owner: OwnerId,
         batch: Vec<(EmbeddingJobClaim, String)>,
         policy: crate::EmbeddingRuntimePolicy,
+        stop: &DrainStop<'_, F>,
         outcome: &mut EmbeddingDrainOutcome,
     ) -> Result<(), StorageError> {
-        let route = match self.embedding_route(&owner).await {
-            Ok(route) => route,
-            Err(err) => {
-                let claims: Vec<EmbeddingJobClaim> =
-                    batch.into_iter().map(|(claim, _)| claim).collect();
-                return self
-                    .back_off_owner(owner, policy, &claims, &format!("embedding route: {err}"))
-                    .await;
-            }
+        let claims: Vec<EmbeddingJobClaim> = batch.iter().map(|(claim, _)| claim.clone()).collect();
+        let mut floor = self.owner_route_floor(owner).await?;
+        let Some((mut route, mut refreshed_route)) = self
+            .drain_route(owner, floor, &claims, policy, stop)
+            .await?
+        else {
+            return Ok(());
         };
-        for (space, space_batch) in group_claims(batch, |(claim, _)| claim.space.clone()) {
+        let mut embedded_since_floor = false;
+        let mut space_groups = group_claims(batch, |(claim, _)| claim.space.clone()).into_iter();
+        while let Some((space, space_batch)) = space_groups.next() {
+            if stop.is_stopped() {
+                let unstarted = Self::collect_remaining_claims(space_batch, space_groups);
+                self.release_claims_fenced(&unstarted, "embedding drain stopped")
+                    .await;
+                return Ok(());
+            }
+            if embedded_since_floor {
+                floor = self.owner_route_floor(owner).await?;
+                embedded_since_floor = false;
+            }
+            let below_floor = !crate::revision_meets_floor(route.revision(), floor);
+            if below_floor || (route.client_for(&space).is_none() && !refreshed_route) {
+                let remaining: Vec<EmbeddingJobClaim> = space_batch
+                    .iter()
+                    .chain(space_groups.as_slice().iter().flat_map(|(_, group)| group))
+                    .map(|(claim, _)| claim.clone())
+                    .collect();
+                let Some(fresh) = self
+                    .drain_fresh_route(owner, floor, &remaining, policy, stop)
+                    .await?
+                else {
+                    return Ok(());
+                };
+                route = fresh;
+                refreshed_route = true;
+            }
             let Some(client) = route.client_for(&space) else {
-                // The route moved on from this space since the job was
-                // queued; embedding it would write a vector nothing reads.
-                for (claim, _) in space_batch {
-                    self.complete_unembedded(&claim, outcome).await?;
-                }
+                // Keep unrouted claims retryable at the tail of the queue
+                // instead of deleting them: a concurrent route change plus
+                // `reconcile_embeddings_for_owner` between the gateway read
+                // and settlement would skip a `processing` row and lose the
+                // backfill job if the drainer deleted it. Genuine retirement
+                // removes unrouted jobs via `Engine::purge_embedding_spaces`.
+                let claims: Vec<EmbeddingJobClaim> =
+                    space_batch.into_iter().map(|(claim, _)| claim).collect();
+                self.defer_unrouted_space(owner, space, policy, &claims)
+                    .await?;
                 continue;
             };
-            self.embed_claim_batch(client, space_batch, outcome)
+            let fence = DrainFence {
+                owner,
+                route_revision: route.revision(),
+            };
+            let claims: Vec<EmbeddingJobClaim> =
+                space_batch.iter().map(|(claim, _)| claim.clone()).collect();
+            embedded_since_floor = true;
+            match self
+                .embed_claim_batch(client, fence, space_batch, outcome)
                 .instrument(
                     tracing::debug_span!(target: "proxiima::stage_timing", "embedding_index",
                     batch = %uuid::Uuid::now_v7(), work = "index"),
                 )
-                .await?;
+                .await
+            {
+                Ok(()) => {}
+                // A model move raised the minimum while the provider
+                // embedded: the fence stopped the next call or permanent
+                // failure, or storage refused the vectors, so the claims go
+                // back to the queue, where the moved route defers them until
+                // the purge removes them.
+                Err(StorageError::RouteRevisionStale(reason)) => {
+                    tracing::info!(
+                        owner = %owner.to_string(),
+                        reason,
+                        "embedding route moved past this batch; releasing its claims"
+                    );
+                    let reason = "embedding route moved past this batch";
+                    self.release_claims_fenced(&claims, reason).await;
+                    let unstarted = Self::collect_remaining_claims(Vec::new(), space_groups);
+                    self.release_claims_fenced(&unstarted, reason).await;
+                    return Ok(());
+                }
+                Err(err) => return Err(err),
+            }
         }
         Ok(())
+    }
+
+    fn collect_remaining_claims(
+        current: Vec<(EmbeddingJobClaim, String)>,
+        rest: impl Iterator<Item = (EmbeddingSpace, Vec<(EmbeddingJobClaim, String)>)>,
+    ) -> Vec<EmbeddingJobClaim> {
+        let mut claims: Vec<EmbeddingJobClaim> =
+            current.into_iter().map(|(claim, _)| claim).collect();
+        for (_, group) in rest {
+            claims.extend(group.into_iter().map(|(claim, _)| claim));
+        }
+        claims
     }
 
     /// A route lookup failure backs off the Owner, independently of clients.
@@ -608,8 +1734,44 @@ impl Engine {
             .await
     }
 
-    /// Complete a claim without a vector: its memory yields no text, or its
-    /// Owner's route no longer names the claim's space.
+    /// Defer claims for a space absent from the owner's current/next route and
+    /// back off only that `(owner, space)` pair so active spaces keep draining
+    /// without spinning while keeping the jobs retryable if the space is
+    /// concurrently enabled (and removable via [`Self::purge_embedding_spaces`]
+    /// once retired).
+    async fn defer_unrouted_space(
+        &self,
+        owner: OwnerId,
+        space: EmbeddingSpace,
+        policy: crate::EmbeddingRuntimePolicy,
+        claims: &[EmbeddingJobClaim],
+    ) -> Result<(), StorageError> {
+        let retry_in = self.embedding_control.space_unrouted(
+            owner,
+            space.clone(),
+            policy.worker_interval(),
+            tokio::time::Instant::now(),
+        );
+        tracing::debug!(
+            owner = %owner.to_string(),
+            model = space.model_id(),
+            dim = space.dim().width(),
+            ?retry_in,
+            count = claims.len(),
+            "embedding space not in owner route; deferring claims"
+        );
+        if claims.is_empty() {
+            return Ok(());
+        }
+        self.storage
+            .ingest
+            .embedding_job
+            .defer_embedding_jobs(claims, "owner route does not name space")
+            .await
+    }
+
+    /// Complete a claim without a vector because its memory yields no
+    /// embeddable text.
     async fn complete_unembedded(
         &self,
         claim: &EmbeddingJobClaim,
@@ -628,15 +1790,18 @@ impl Engine {
     async fn embed_claim_batch(
         &self,
         client: &BoundEmbeddingClient,
+        fence: DrainFence,
         batch: Vec<(EmbeddingJobClaim, String)>,
         outcome: &mut EmbeddingDrainOutcome,
     ) -> Result<(), StorageError> {
         let mut runs = ClaimRun::split(batch).into_iter();
         while let Some(run) = runs.next() {
             let stopped = match run {
-                ClaimRun::Fresh(items) => self.embed_fresh_run(client, items, outcome).await?,
+                ClaimRun::Fresh(items) => {
+                    self.embed_fresh_run(client, fence, items, outcome).await?
+                }
                 ClaimRun::Deferred(item) => {
-                    self.embed_claims_individually(client, vec![item], None, outcome)
+                    self.embed_claims_individually(client, fence, vec![item], None, outcome)
                         .await?
                 }
             };
@@ -655,15 +1820,17 @@ impl Engine {
     async fn embed_fresh_run(
         &self,
         client: &BoundEmbeddingClient,
+        fence: DrainFence,
         run: Vec<(EmbeddingJobClaim, String)>,
         outcome: &mut EmbeddingDrainOutcome,
     ) -> Result<Option<Stopped>, StorageError> {
         if !client.batches_requests() {
             return self
-                .embed_claims_individually(client, run, None, outcome)
+                .embed_claims_individually(client, fence, run, None, outcome)
                 .await;
         }
         let texts: Vec<String> = run.iter().map(|(_, text)| text.clone()).collect();
+        self.check_drain_fence(fence).await?;
         match drain_action(client.embed_many(&texts).await) {
             DrainAction::Publish(vectors) => {
                 let stored: Vec<_> = run
@@ -672,13 +1839,14 @@ impl Engine {
                     .map(|((claim, _), vector)| (claim, vec![vector]))
                     .collect();
                 let count = stored.len();
-                self.store_claim_embeddings(client, stored).await?;
+                self.store_claim_embeddings(client, fence.route_revision, stored)
+                    .await?;
                 outcome.processed += count;
                 Ok(None)
             }
             DrainAction::Rescue(refusal) => {
                 let known_refusal = (run.len() == 1).then_some(refusal);
-                self.embed_claims_individually(client, run, known_refusal, outcome)
+                self.embed_claims_individually(client, fence, run, known_refusal, outcome)
                     .await
             }
             DrainAction::Stop(stop) => Ok(Some(Stopped {
@@ -747,6 +1915,7 @@ impl Engine {
     async fn store_claim_embeddings(
         &self,
         client: &BoundEmbeddingClient,
+        route_revision: Option<u64>,
         stored: Vec<(&EmbeddingJobClaim, Vec<Vec<f32>>)>,
     ) -> Result<(), StorageError> {
         let mut vectors = Vec::with_capacity(stored.len());
@@ -766,6 +1935,7 @@ impl Engine {
                     memory_id: claim.entity_id,
                 },
                 vectors,
+                route_revision,
                 proof: crate::storage_ports::EmbeddingWriteProof::for_claim(claim),
             })
             .collect();
@@ -777,55 +1947,96 @@ impl Engine {
         Ok(())
     }
 
+    /// `Err(StorageError::RouteRevisionStale)` once `fence`'s Owner's durable
+    /// minimum revision passed the batch's route revision ([`DrainFence`]).
+    async fn check_drain_fence(&self, fence: DrainFence) -> Result<(), StorageError> {
+        let floor = self.owner_route_floor(fence.owner).await?;
+        if crate::revision_meets_floor(fence.route_revision, floor) {
+            return Ok(());
+        }
+        Err(StorageError::RouteRevisionStale(format!(
+            "embedding route revision {:?} lags the owner's minimum revision {floor:?}",
+            fence.route_revision
+        )))
+    }
+
+    /// One provider call of a drain, sent only while `fence` holds.
+    async fn fenced_embed(
+        &self,
+        client: &BoundEmbeddingClient,
+        fence: DrainFence,
+        text: &str,
+    ) -> Result<Vec<f32>, DrainCallError> {
+        self.check_drain_fence(fence)
+            .await
+            .map_err(DrainCallError::Store)?;
+        client.embed(text).await.map_err(DrainCallError::Llm)
+    }
+
     /// Isolate an input-refused batch, or send a deferred claim alone. A
     /// later non-input failure stops at the current job, preserving complete
-    /// coverage; the jobs after it were not sent.
+    /// coverage; the jobs after it were not sent. Every call and every
+    /// permanent failure goes through `fence`.
     async fn embed_claims_individually(
         &self,
         client: &BoundEmbeddingClient,
+        fence: DrainFence,
         batch: Vec<(EmbeddingJobClaim, String)>,
         mut known_refusal: Option<EmbeddingInputRefusal>,
         outcome: &mut EmbeddingDrainOutcome,
     ) -> Result<Option<Stopped>, StorageError> {
+        use crate::embedding::RescueFailure as _;
         let mut pending = batch.into_iter();
         while let Some((claim, text)) = pending.next() {
             let attempt = match known_refusal.take() {
-                Some(refusal) => Err(LlmError::InputRefused(refusal)),
-                None => client.embed(&text).await,
+                Some(refusal) => Err(DrainCallError::Llm(LlmError::InputRefused(refusal))),
+                None => self.fenced_embed(client, fence, &text).await,
             };
-            let coverage = match attempt {
+            let coverage = match attempt.map_err(DrainCallError::into_input_refusal) {
                 Ok(vector) => Ok(ChunkedEmbedding::Embedded(vec![vector])),
-                Err(LlmError::InputRefused(refusal)) => {
-                    crate::embedding::embed_in_chunks_after_failure(client.as_ref(), &text, refusal)
-                        .await
+                Err(Ok(refusal)) => {
+                    crate::embedding::rescue_in_chunks(&text, Some(refusal), |segment| {
+                        self.fenced_embed(client, fence, segment)
+                    })
+                    .await
                 }
-                Err(err) => Err(err),
+                Err(Err(failure)) => Err(failure),
             };
             match coverage {
                 Ok(ChunkedEmbedding::Embedded(vectors)) => {
-                    self.store_claim_embeddings(client, vec![(&claim, vectors)])
-                        .await?;
+                    self.store_claim_embeddings(
+                        client,
+                        fence.route_revision,
+                        vec![(&claim, vectors)],
+                    )
+                    .await?;
                     outcome.processed += 1;
                 }
                 Ok(ChunkedEmbedding::InputRefused(refusal)) => {
+                    // The read ends the batch early on any store; the store
+                    // checks the revision again with the update, so a purge
+                    // that raises the minimum in between still fails nothing.
+                    self.check_drain_fence(fence).await?;
                     self.storage
                         .ingest
                         .embedding_job
                         .fail_embedding_job_permanently(
                             &claim,
+                            fence.route_revision,
                             &format!("embed memory text: {refusal}"),
                         )
                         .await?;
                     outcome.processed += 1;
                     outcome.failed += 1;
                 }
-                Err(err) => {
+                Err(DrainCallError::Llm(err)) => {
                     return Ok(Some(Stopped {
                         sent: vec![claim],
                         stop: Stop::of(err),
                         unsent: pending.map(|(claim, _)| claim).collect(),
                     }));
                 }
+                Err(DrainCallError::Store(err)) => return Err(err),
             }
         }
         Ok(None)
@@ -857,54 +2068,221 @@ impl Engine {
         scope: crate::EmbeddingReconcileScope,
         limit: Option<i64>,
     ) -> Result<crate::EmbeddingReconcileOutcome, StorageError> {
-        const OWNER_PAGE: i64 = crate::ledger!(Proxiima.Embeddings.reconcileOwnerPageSize);
-        let mut total = crate::EmbeddingReconcileOutcome::default();
+        match self
+            .reconcile_embeddings_until(scope, limit, std::future::pending(), None)
+            .await?
+        {
+            crate::ReconcileUntilOutcome::Settled(outcome)
+            | crate::ReconcileUntilOutcome::Stopped(outcome) => Ok(outcome),
+            crate::ReconcileUntilOutcome::Unsettled(_) => Err(StorageError::Unavailable(
+                "reconcile transaction outcome remained unconfirmed".into(),
+            )),
+        }
+    }
+
+    /// [`Self::reconcile_embeddings`] with cooperative early stop `stop` and an
+    /// optional wall-clock `deadline`: pending route lookups and connection
+    /// waits yield immediately when `stop` resolves or `deadline` expires,
+    /// admitted write transactions carry transaction-local timeouts capped to
+    /// the remaining budget and settle (commit or roll back) before returning,
+    /// and no new transaction opens afterward. If a started write transaction
+    /// disconnects without confirmed settlement from PostgreSQL, returns
+    /// [`crate::ReconcileUntilOutcome::Unsettled`] so the caller does not
+    /// acknowledge quiescence or start draining while PostgreSQL may still
+    /// hold that transaction's locks.
+    ///
+    /// # Errors
+    ///
+    /// Returns storage errors from owner paging or reconciliation.
+    pub async fn reconcile_embeddings_until<F>(
+        &self,
+        scope: crate::EmbeddingReconcileScope,
+        limit: Option<i64>,
+        stop: F,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<crate::ReconcileUntilOutcome, StorageError>
+    where
+        F: std::future::Future<Output = ()> + Send,
+    {
         if self.embedding_router.is_none() {
-            return Ok(total);
+            return Ok(crate::ReconcileUntilOutcome::Settled(
+                crate::EmbeddingReconcileOutcome::default(),
+            ));
         }
         let maintenance = &self.storage.owner_inverse.embedding_maintenance;
-        let mut budget = limit.unwrap_or(crate::EMBEDDING_RECONCILE_DEFAULT_LIMIT);
-        let mut after: Option<OwnerId> = None;
-        while budget > 0 {
-            let page = maintenance
-                .embedding_owner_page(
-                    after,
-                    OWNER_PAGE,
-                    crate::storage_ports::OperatorMaintenanceProof::new(),
+        crate::storage_ports::ReconcileStop::drive_with_deadline(
+            stop,
+            deadline,
+            |stop| async move {
+                reconcile_routed_owners_until(
+                    limit,
+                    &stop,
+                    |after, page_limit| {
+                        let stop = &stop;
+                        async move {
+                            maintenance
+                                .embedding_owner_page_until(
+                                    after,
+                                    page_limit,
+                                    stop,
+                                    crate::storage_ports::OperatorMaintenanceProof::new(),
+                                )
+                                .await
+                        }
+                    },
+                    // An Owner whose route still lags its durable minimum
+                    // revision is skipped like one the host cannot route.
+                    |owner| async move {
+                        self.embedding_route_at_floor(&owner)
+                            .await
+                            .map_err(|err| EmbeddingRouteError::new(err.to_string()))
+                    },
+                    |space, revision, owners, budget| {
+                        let stop = &stop;
+                        async move {
+                            maintenance
+                                .reconcile_embeddings_until(
+                                    crate::EmbeddingReconcileOptions {
+                                        space: &space,
+                                        owners: Some(&owners),
+                                        scope,
+                                        limit: Some(budget),
+                                        route_revision: revision,
+                                        non_embeddable_schemas: self
+                                            .registry()
+                                            .non_embeddable_schema_ids(),
+                                    },
+                                    self.embedding_runtime_policy(),
+                                    stop,
+                                    crate::storage_ports::OperatorMaintenanceProof::new(),
+                                )
+                                .await
+                        }
+                    },
                 )
-                .await?;
-            let Some(last) = page.last().copied() else {
-                break;
-            };
-            let mut routed: Vec<(EmbeddingSpace, OwnerId)> = Vec::new();
-            // `Proxiima.Embeddings.writeSpaces`.
-            for owner in &page {
-                match self.embedding_route(owner).await {
-                    Ok(route) => routed.extend(
-                        route
-                            .write_spaces()
-                            .into_iter()
-                            .map(|space| (space, *owner)),
-                    ),
-                    Err(err) => tracing::warn!(
-                        owner = %owner.to_string(),
-                        error = %err,
-                        "embedding route refused; not reconciling this owner"
-                    ),
-                }
+                .await
+            },
+        )
+        .await
+    }
+
+    /// [`Self::reconcile_embeddings`] for one Owner: enqueue `owner`'s
+    /// missing jobs in every space its unrevisioned route names, current then
+    /// next, without reading any other Owner. A host calls it when it moved
+    /// that Owner's route, so the next space fills without a sweep of every
+    /// Owner. No router, or a route naming no space, reconciles nothing.
+    ///
+    /// For revisioned routers (such as the HTTP route gateway, whose
+    /// [`EmbeddingRoute::revision`] is `Some`), use
+    /// [`Self::reconcile_embeddings_for_owner_at_revision`] with the published
+    /// route revision; this unguarded entry point refuses revisioned routes
+    /// fail-closed so a lagging gateway replica cannot accept an older revision
+    /// and report zero enqueues as success.
+    ///
+    /// # Errors
+    ///
+    /// `Internal` when the host cannot route `owner`: unlike the sweep,
+    /// a named Owner that cannot be routed is the caller's answer, not a
+    /// skip (`Proxiima.Embeddings.routeFailure`). `ConstraintViolation` when
+    /// the router returns a revisioned route (call
+    /// [`Self::reconcile_embeddings_for_owner_at_revision`]), and for a
+    /// negative `limit` before the route is read. Storage errors
+    /// from the scan and enqueue. `limit` bounds the candidates across both
+    /// spaces as it does across Owners in the sweep. Under
+    /// [`EmbeddingReconcileScope::IncludeStale`](crate::EmbeddingReconcileScope::IncludeStale)
+    /// the heads missing from any routed space take the budget first, so a
+    /// bounded pass never refreshes covered `current` heads while `next`
+    /// lacks one; the refresh of covered heads gets what is left.
+    /// `Proxiima.Embeddings.writeSpaces`.
+    pub async fn reconcile_embeddings_for_owner(
+        &self,
+        owner: &OwnerId,
+        scope: crate::EmbeddingReconcileScope,
+        limit: Option<i64>,
+    ) -> Result<crate::EmbeddingReconcileOutcome, StorageError> {
+        self.reconcile_embeddings_for_owner_with_guard(owner, scope, limit, None)
+            .await
+    }
+
+    /// Revision-guarded variant of [`Self::reconcile_embeddings_for_owner`]
+    /// for revisioned route gateways: resolves an authoritative route
+    /// (`route_fresh`) and refuses to reconcile unless the router reports
+    /// `route.revision() >= Some(min_revision)` (the revision published for
+    /// the route change).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::RouteRevisionStale`] without scanning or
+    /// enqueuing if the gateway serves a lagging revision below
+    /// `min_revision` or `owner`'s stored minimum revision, or one the router
+    /// refuses as older than an answer it saw ([`EmbeddingRouteError::stale`]), and
+    /// [`StorageError::Unavailable`] if it omits a revision; otherwise
+    /// returns the same errors as [`Self::reconcile_embeddings_for_owner`].
+    pub async fn reconcile_embeddings_for_owner_at_revision(
+        &self,
+        owner: &OwnerId,
+        scope: crate::EmbeddingReconcileScope,
+        limit: Option<i64>,
+        min_revision: u64,
+    ) -> Result<crate::EmbeddingReconcileOutcome, StorageError> {
+        self.reconcile_embeddings_for_owner_with_guard(owner, scope, limit, Some(min_revision))
+            .await
+    }
+
+    async fn reconcile_embeddings_for_owner_with_guard(
+        &self,
+        owner: &OwnerId,
+        scope: crate::EmbeddingReconcileScope,
+        limit: Option<i64>,
+        min_revision: Option<u64>,
+    ) -> Result<crate::EmbeddingReconcileOutcome, StorageError> {
+        if limit.is_some_and(|limit| limit < 0) {
+            return Err(StorageError::ConstraintViolation(
+                "embedding reconcile limit must not be negative".into(),
+            ));
+        }
+        let mut total = crate::EmbeddingReconcileOutcome::default();
+        if self.embedding_router.is_none() {
+            if let Some(required) = min_revision {
+                return Err(StorageError::Unavailable(format!(
+                    "no embedding router is installed; cannot verify minimum revision {required} for reconcile"
+                )));
             }
-            for (space, owners) in group_claims(routed, |(space, _)| space.clone()) {
+            return Ok(total);
+        }
+        let route = self.embedding_route_fresh(owner).await?;
+        check_route_revision(
+            "reconcile_embeddings_for_owner",
+            "reconcile_embeddings_for_owner_at_revision",
+            self.at_least_floor(owner, min_revision).await?,
+            route.revision(),
+        )?;
+        let maintenance = &self.storage.owner_inverse.embedding_maintenance;
+        let owners = [*owner];
+        let spaces = route.spaces();
+        let mut budget = limit.unwrap_or(crate::EMBEDDING_RECONCILE_DEFAULT_LIMIT);
+        // Missing heads in every routed space take the budget before a
+        // refresh of covered ones, so `next` never starves behind `current`.
+        let passes = match scope {
+            crate::EmbeddingReconcileScope::IncludeStale => vec![
+                crate::EmbeddingReconcileScope::MissingOnly,
+                crate::EmbeddingReconcileScope::IncludeStale,
+            ],
+            scope => vec![scope],
+        };
+        for pass in passes {
+            for space in &spaces {
                 if budget <= 0 {
-                    break;
+                    return Ok(total);
                 }
-                let owners: Vec<OwnerId> = owners.into_iter().map(|(_, owner)| owner).collect();
                 let outcome = maintenance
                     .reconcile_embeddings(
                         crate::EmbeddingReconcileOptions {
-                            space: &space,
+                            space,
                             owners: Some(&owners),
-                            scope,
+                            scope: pass,
                             limit: Some(budget),
+                            route_revision: route.revision(),
                             non_embeddable_schemas: self.registry().non_embeddable_schema_ids(),
                         },
                         self.embedding_runtime_policy(),
@@ -916,40 +2294,82 @@ impl Engine {
                 total.enqueued += outcome.enqueued;
                 total.skipped += outcome.skipped;
             }
-            if i64::try_from(page.len()).unwrap_or(i64::MAX) < OWNER_PAGE {
-                break;
-            }
-            after = Some(last);
         }
         Ok(total)
     }
 
-    /// Host-invoked: `owner`'s embedding state in every space its route
-    /// names and every space it still has vectors or jobs in.
+    /// Host-invoked: `owner`'s embedding state in every space its unrevisioned
+    /// route names and every space it still has vectors, heads, jobs or host
+    /// index debt in.
     ///
     /// Read it while an Owner moves to a new model: once the `Next` space's
-    /// `embedded` reaches `embeddable` — less the inputs its provider
-    /// refuses, counted in `failed_permanent` — the host can flip the route
-    /// to `current(next)` and search moves with it. `Unrouted` rows are what
-    /// [`Self::purge_embedding_spaces`] deletes.
+    /// counts [embed every head](crate::EmbeddingSpaceCounts::every_head_embedded)
+    /// the host can flip the route to `current(next)` and search moves with
+    /// it. `Unrouted` rows are what [`Self::purge_embedding_spaces`] (or
+    /// [`Self::purge_embedding_spaces_at_revision`]) deletes; one stays listed
+    /// until it [is cleared](crate::EmbeddingSpaceCounts::is_cleared), its
+    /// host index debt paid by the embedding drain included.
+    ///
+    /// For revisioned routers (whose [`EmbeddingRoute::revision`] is `Some`),
+    /// use [`Self::embedding_coverage_at_revision`] with the expected route
+    /// revision so a lagging gateway replica cannot misclassify the new space
+    /// as `Unrouted`.
     ///
     /// # Errors
     ///
     /// Storage errors from the counts; `Internal` when the host cannot
-    /// route `owner`.
+    /// route `owner`; `ConstraintViolation` when the router returns a
+    /// revisioned route (call [`Self::embedding_coverage_at_revision`]).
     pub async fn embedding_coverage(
         &self,
         owner: &OwnerId,
     ) -> Result<Vec<crate::EmbeddingSpaceCoverage>, StorageError> {
-        let route = self.embedding_route(owner).await?;
+        self.embedding_coverage_with_guard(owner, None).await
+    }
+
+    /// Revision-guarded variant of [`Self::embedding_coverage`] for revisioned
+    /// route gateways: resolves an authoritative route (`route_fresh`) and
+    /// refuses unless `route.revision() >= Some(min_revision)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::RouteRevisionStale`] if the gateway serves a
+    /// lagging revision below `min_revision` or `owner`'s stored minimum
+    /// revision, or one the router refuses as older than an answer it saw
+    /// ([`EmbeddingRouteError::stale`]), or if a fence, purge or write raised
+    /// the minimum past the route before the counts, which storage reads in
+    /// one statement with the minimum under `owner`'s route revision lock; [`StorageError::Unavailable`] if it omits a revision;
+    /// otherwise returns the same errors as [`Self::embedding_coverage`].
+    pub async fn embedding_coverage_at_revision(
+        &self,
+        owner: &OwnerId,
+        min_revision: u64,
+    ) -> Result<Vec<crate::EmbeddingSpaceCoverage>, StorageError> {
+        self.embedding_coverage_with_guard(owner, Some(min_revision))
+            .await
+    }
+
+    async fn embedding_coverage_with_guard(
+        &self,
+        owner: &OwnerId,
+        min_revision: Option<u64>,
+    ) -> Result<Vec<crate::EmbeddingSpaceCoverage>, StorageError> {
+        let route = self.embedding_route_fresh(owner).await?;
+        check_route_revision(
+            "embedding_coverage",
+            "embedding_coverage_at_revision",
+            self.at_least_floor(owner, min_revision).await?,
+            route.revision(),
+        )?;
         let rows = self
             .storage
             .owner_inverse
             .embedding_maintenance
             .embedding_coverage(
                 owner,
-                &route.write_spaces(),
+                &route.spaces(),
                 self.registry().non_embeddable_schema_ids(),
+                route.revision(),
                 crate::storage_ports::OperatorMaintenanceProof::new(),
             )
             .await?;
@@ -976,11 +2396,22 @@ impl Engine {
     }
 
     /// Host-invoked: delete `owner`'s vectors, heads and jobs in every space
-    /// its route no longer names — the last step of a model move, and the
-    /// offboarding step when an Owner's route becomes `none()`.
+    /// its unrevisioned route no longer names — the last step of a model move,
+    /// and the offboarding step when an Owner's route becomes `none()`.
     ///
-    /// Runs in batches until nothing is left. A `processing` job stays: its
-    /// drain completes it as stale. A drain batch that resolved the route
+    /// For revisioned routers (such as the HTTP route gateway, whose
+    /// [`EmbeddingRoute::revision`] is `Some`), use
+    /// [`Self::purge_embedding_spaces_at_revision`] with the revision from the
+    /// completed cutover; this unguarded entry point refuses revisioned routes
+    /// fail-closed so a lagging gateway replica cannot cause purge to delete
+    /// the active embedding space.
+    ///
+    /// Runs in batches until nothing is left, re-resolving an authoritative
+    /// route (`route_fresh`) before every batch. Because external route state
+    /// lives outside the database transaction, hosts must serialize enabling a
+    /// new space on `owner`'s route against running purge for that same Owner.
+    /// A `processing` job stays: its drain defers it back to `pending`, and a
+    /// subsequent purge removes it. A drain batch that resolved the route
     /// before the host flipped it can still land a vector in the old space
     /// after this returns; [`Self::embedding_coverage`] shows it and a second
     /// purge removes it.
@@ -989,12 +2420,51 @@ impl Engine {
     ///
     /// `Internal` when no embedding router is installed — the engine would
     /// read that as "no spaces" and delete everything — or when the host
-    /// cannot route `owner`; neither deletes anything. Storage errors from
-    /// the purge, which leave earlier batches committed.
-    /// `Proxiima.Embeddings.routeFailure`.
+    /// cannot route `owner`; `ConstraintViolation` when the router returns a
+    /// revisioned route (call [`Self::purge_embedding_spaces_at_revision`]);
+    /// neither deletes anything. Storage errors from the purge leave earlier
+    /// batches committed. `Proxiima.Embeddings.routeFailure`.
     pub async fn purge_embedding_spaces(
         &self,
         owner: &OwnerId,
+    ) -> Result<crate::EmbeddingPurgeOutcome, StorageError> {
+        self.purge_embedding_spaces_with_guard(owner, None).await
+    }
+
+    /// Revision-guarded variant of [`Self::purge_embedding_spaces`] for
+    /// revisioned route gateways: resolves an authoritative route
+    /// (`route_fresh`) before every batch and refuses to delete unless the
+    /// router reports `route.revision() >= Some(min_revision)` (the revision
+    /// committed by the completed cutover). Each batch transaction takes
+    /// `owner`'s route revision lock exclusively, refuses when the route's
+    /// revision is below `owner`'s durable minimum, and otherwise raises the
+    /// minimum to it before deleting, so no writer and no vector search on
+    /// any replica uses a purged space again.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::RouteRevisionStale`] if the gateway serves a
+    /// lagging revision below `min_revision` or the stored minimum, or one the
+    /// router refuses as older than an answer it saw
+    /// ([`EmbeddingRouteError::stale`]), and
+    /// [`StorageError::Unavailable`] if it omits a revision; otherwise
+    /// returns the same errors as [`Self::purge_embedding_spaces`]. Each batch
+    /// validates the route and runs in one transaction of its own: an error on
+    /// the first batch deletes nothing, while an error on a later batch leaves
+    /// the earlier batches committed and deletes nothing of its own.
+    pub async fn purge_embedding_spaces_at_revision(
+        &self,
+        owner: &OwnerId,
+        min_revision: u64,
+    ) -> Result<crate::EmbeddingPurgeOutcome, StorageError> {
+        self.purge_embedding_spaces_with_guard(owner, Some(min_revision))
+            .await
+    }
+
+    async fn purge_embedding_spaces_with_guard(
+        &self,
+        owner: &OwnerId,
+        min_revision: Option<u64>,
     ) -> Result<crate::EmbeddingPurgeOutcome, StorageError> {
         const BATCH: i64 = 1_000;
         if self.embedding_router.is_none() {
@@ -1002,15 +2472,26 @@ impl Engine {
                 "no embedding router is installed; refusing to purge every space".into(),
             ));
         }
-        let keep = self.embedding_route(owner).await?.write_spaces();
         let maintenance = &self.storage.owner_inverse.embedding_maintenance;
         let mut total = crate::EmbeddingPurgeOutcome::default();
+        let mut required_revision = min_revision;
         loop {
+            let route = self.embedding_route_fresh(owner).await?;
+            required_revision = check_route_revision(
+                "purge_embedding_spaces",
+                "purge_embedding_spaces_at_revision",
+                required_revision,
+                route.revision(),
+            )?;
+            // Storage raises the durable minimum to this revision in each
+            // batch's own transaction, after waiting for every write admitted
+            // under an older one, and refuses a revision below the minimum.
             let batch = maintenance
                 .purge_embedding_spaces(
                     owner,
-                    &keep,
+                    &route.spaces(),
                     BATCH,
+                    route.revision(),
                     crate::storage_ports::OperatorMaintenanceProof::new(),
                 )
                 .await?;
@@ -1020,5 +2501,54 @@ impl Engine {
                 return Ok(total);
             }
         }
+    }
+}
+
+impl Engine {
+    /// `min_revision` raised to `owner`'s durable minimum revision, so a
+    /// revision-guarded maintenance call never acts on a route older than
+    /// one a fence or purge already recorded. An unguarded call (`None`)
+    /// stays unguarded.
+    async fn at_least_floor(
+        &self,
+        owner: &OwnerId,
+        min_revision: Option<u64>,
+    ) -> Result<Option<u64>, StorageError> {
+        let Some(min_revision) = min_revision else {
+            return Ok(None);
+        };
+        let floor = self
+            .embedding_route_min_revisions(std::slice::from_ref(owner))
+            .await?
+            .get(owner)
+            .copied();
+        Ok(Some(
+            floor.map_or(min_revision, |floor| floor.max(min_revision)),
+        ))
+    }
+}
+
+fn check_route_revision(
+    unguarded_op: &str,
+    guarded_op: &str,
+    min_revision: Option<u64>,
+    actual: Option<u64>,
+) -> Result<Option<u64>, StorageError> {
+    match (min_revision, actual) {
+        (None, Some(rev)) => Err(StorageError::ConstraintViolation(format!(
+            "{unguarded_op} refuses revisioned route (revision {rev}): \
+             use {guarded_op} with the expected minimum revision"
+        ))),
+        (Some(required), None) => Err(StorageError::Unavailable(format!(
+            "embedding router returned no revision; cannot verify minimum revision {required} for {guarded_op}"
+        ))),
+        (Some(required), Some(actual)) if actual < required => {
+            Err(StorageError::RouteRevisionStale(format!(
+                "embedding route gateway returned stale revision {actual} below required \
+                 minimum revision {required}; refusing {guarded_op}"
+            )))
+        }
+        (Some(required), Some(actual)) => Ok(Some(required.max(actual))),
+        (None, None) => Ok(None),
     }
 }

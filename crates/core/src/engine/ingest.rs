@@ -1,9 +1,9 @@
 use super::Engine;
+use super::embeddings::WriteRouteGuard;
 use crate::MemoryKind;
 use crate::SchemaVersion;
 use crate::authz::EngineAuthority;
 use crate::edge::EdgeEndpoint;
-use crate::embedding::EmbeddingSpace;
 use crate::error::ProtocolError;
 use crate::storage_ports::OwnerWritePermit;
 use crate::verbs::fact_ingest::{
@@ -522,25 +522,42 @@ impl Engine {
     /// `Internal` when the host cannot route `owner`: the write fails
     /// rather than landing without the job that would make it searchable.
     /// [`Self::embedding_spaces_for_write`] for the owner and schema an authorized Fact write names.
+    /// A unit of work passes its open `session` ([`Self::write_route_in`]).
     pub(in crate::engine) async fn embedding_spaces_for_fact(
         &self,
         permit: &OwnerWritePermit,
         draft: &FactWriteCommand,
-    ) -> Result<Vec<EmbeddingSpace>, ProtocolError> {
-        self.embedding_spaces_for_write(permit.owner(), draft.schema_id.as_str())
+        session: Option<&mut dyn crate::storage_ports::WriteSession>,
+    ) -> Result<(crate::WriteSpaces, WriteRouteGuard), ProtocolError> {
+        self.embedding_spaces_for_write_in(permit.owner(), draft.schema_id.as_str(), session)
             .await
     }
 
+    /// The guard admits the write: hold it until the write commits
+    /// ([`Self::write_route`]).
     /// `Proxiima.Embeddings.writeSpaces` and `Proxiima.Embeddings.schemaEmbeddable`.
     pub(in crate::engine) async fn embedding_spaces_for_write(
         &self,
         owner: &OwnerId,
         schema_id: &str,
-    ) -> Result<Vec<EmbeddingSpace>, ProtocolError> {
+    ) -> Result<(crate::WriteSpaces, WriteRouteGuard), ProtocolError> {
+        self.embedding_spaces_for_write_in(owner, schema_id, None)
+            .await
+    }
+
+    pub(in crate::engine) async fn embedding_spaces_for_write_in(
+        &self,
+        owner: &OwnerId,
+        schema_id: &str,
+        session: Option<&mut dyn crate::storage_ports::WriteSession>,
+    ) -> Result<(crate::WriteSpaces, WriteRouteGuard), ProtocolError> {
         if !self.registry().schema_is_embeddable(schema_id) {
-            return Ok(Vec::new());
+            return Ok((
+                crate::WriteSpaces::declined(),
+                self.embedding_control.admit_write(*owner),
+            ));
         }
-        Ok(self.write_route(owner).await?.write_spaces())
+        self.write_route_in(owner, session).await
     }
 
     /// Persist an already-authorized Fact with its typed sidecars and the
@@ -557,8 +574,8 @@ impl Engine {
         authorized: &AuthorizedFactWrite,
     ) -> Result<FactIngestOutcome, ProtocolError> {
         self.validate_write_permit(authorized.owner_write_permit())?;
-        let embedding_spaces = self
-            .embedding_spaces_for_fact(authorized.owner_write_permit(), authorized.draft())
+        let (embedding_spaces, _write_guard) = self
+            .embedding_spaces_for_fact(authorized.owner_write_permit(), authorized.draft(), None)
             .await?;
         self.storage()
             .ingest

@@ -59,7 +59,7 @@ impl Engine {
         let schema = source.schema_id().ok_or_else(|| {
             ProtocolError::invalid_argument("source", "source schema metadata is unavailable")
         })?;
-        let queued_spaces = self
+        let (queued_spaces, _write_guard) = self
             .embedding_spaces_for_write(&owner, schema.as_str())
             .await?;
         let permit = crate::ForkCommandPermit::new(

@@ -218,9 +218,11 @@ async fn validate_goal_work_target(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn admit_goal_work(
     storage: &PgStorage,
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    admitted: verbs::derive_append::DerivedRouteAdmitted,
     req: &AuthorDerivedRequest<'_>,
     permit: &GoalWorkPermit,
     draft: &verbs::derive_append::DerivedDraft<'_>,
@@ -238,6 +240,7 @@ async fn admit_goal_work(
         .targets_for_payloads(std::slice::from_ref(&sidecar_payload))?;
     let outcome = verbs::derive_append::append_goal_work_with_content_payloads_in_tx(
         tx,
+        &admitted,
         permit,
         draft,
         verbs::derive_append::DerivedAdmissionInput {
@@ -318,6 +321,7 @@ async fn admit_goal_work(
         )
         .await?,
     );
+    admitted.persist(tx).await?;
     Ok((outcome, edge_count))
 }
 
@@ -337,6 +341,9 @@ pub(crate) async fn author_work_memory(
     }
     let mut draft = verbs::derive_append::DerivedDraft::from_request(req, storage.store_number);
     let mut tx = storage.platform_transaction().await?;
+    // The written owner's route revision lock before the owner fences, the
+    // Goal row and the prior row this transaction locks.
+    let admitted = verbs::derive_append::admit_derived_route_tx(&mut tx, &draft).await?;
     sqlx::query("SELECT set_config('app.goal_subject', $1::uuid::text, true)")
         .bind(permit.command().subject().into_inner())
         .execute(&mut *tx)
@@ -351,7 +358,13 @@ pub(crate) async fn author_work_memory(
     let new_references = authority.new_references;
     let source_reads = authority.source_reads;
     let roles = authority.roles;
-    verbs::derive_append::validate_retained_pins_in_tx(&mut tx, &draft, req.retained_pins).await?;
+    verbs::derive_append::validate_retained_pins_in_tx(
+        &mut tx,
+        &admitted,
+        &draft,
+        req.retained_pins,
+    )
+    .await?;
     // Validate source pins under the caller's original RLS scope on this same
     // transaction, then restore the platform scope before materialization.
     crate::owner_scope::bind_owner_scope(&mut tx, permit.command().scope()).await?;
@@ -390,8 +403,10 @@ pub(crate) async fn author_work_memory(
         goal_generation,
     )
     .await?;
-    let (outcome, edge_count) =
-        admit_goal_work(storage, &mut tx, req, permit, &draft, goal, goal_owner).await?;
+    let (outcome, edge_count) = admit_goal_work(
+        storage, &mut tx, admitted, req, permit, &draft, goal, goal_owner,
+    )
+    .await?;
     // Re-read the exact source footprint after all admission work and before
     // commit.  Expiry, revocation, publication, or source-head changes after
     // the first check therefore abort the whole transaction rather than

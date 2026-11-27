@@ -146,6 +146,11 @@ impl PgStorage {
         // and monotonic generations, then release the connection before RPC I/O.
         let (puts, staged) = {
             let mut tx1 = self.platform_transaction().await?;
+            let route = verbs::fact_embeddings::admit_write_routes_tx(
+                tx1.as_mut(),
+                &route_revisions(writes, spaces.iter().copied()),
+            )
+            .await?;
             let fences =
                 verbs::fact_embeddings::lock_embedding_write_fences(&mut tx1, &fence_targets)
                     .await?;
@@ -170,6 +175,7 @@ impl PgStorage {
             if puts.is_empty() {
                 verbs::fact_embeddings::complete_embedding_job_claims(&mut tx1, writes, spaces)
                     .await?;
+                route.persist(tx1.as_mut()).await?;
                 tx1.commit().await.map_err(crate::error::map_err)?;
                 return Ok(vec![
                     EmbeddingWriteOutcome {
@@ -178,6 +184,7 @@ impl PgStorage {
                     writes.len()
                 ]);
             }
+            route.persist(tx1.as_mut()).await?;
             tx1.commit().await.map_err(crate::error::map_err)?;
             (puts, staged)
         };
@@ -244,6 +251,11 @@ impl PgStorage {
         puts: &[proxiima_core::storage_ports::VectorPut<'_>],
     ) -> Result<Vec<EmbeddingWriteOutcome>, StorageError> {
         let mut tx2 = self.platform_transaction().await?;
+        let route = verbs::fact_embeddings::admit_write_routes_tx(
+            tx2.as_mut(),
+            &route_revisions(writes, spaces.iter().copied()),
+        )
+        .await?;
         let fences =
             verbs::fact_embeddings::lock_embedding_write_fences(&mut tx2, fence_targets).await?;
         verbs::fact_embeddings::lock_embedding_keys_batch(tx2.as_mut(), lock_keys).await?;
@@ -255,6 +267,7 @@ impl PgStorage {
             puts,
         )
         .await?;
+        route.persist(tx2.as_mut()).await?;
         tx2.commit().await.map_err(crate::error::map_err)?;
         Ok(outcomes)
     }
@@ -306,6 +319,11 @@ impl EmbeddingWritePort for PgStorage {
         match &self.vectors {
             crate::vector_index::StoreVectors::Local => {
                 let mut tx = self.platform_transaction().await?;
+                let route = verbs::fact_embeddings::admit_write_routes_tx(
+                    tx.as_mut(),
+                    &route_revisions(writes, spaces.iter().copied()),
+                )
+                .await?;
                 let fence_targets: Vec<(OwnerId, proxiima_core::EmbeddableEntityRef)> = writes
                     .iter()
                     .map(|write| (*write.owner, write.entity))
@@ -339,6 +357,7 @@ impl EmbeddingWritePort for PgStorage {
                         .await?,
                     );
                 }
+                route.persist(tx.as_mut()).await?;
                 tx.commit().await.map_err(crate::error::map_err)?;
                 Ok(outcomes)
             }
@@ -415,11 +434,17 @@ impl EmbeddingJobPort for PgStorage {
     async fn fail_embedding_job_permanently(
         &self,
         claim: &EmbeddingJobClaim,
+        route_revision: Option<u64>,
         error: &str,
     ) -> Result<(), StorageError> {
-        let mut tx = self.platform_transaction().await?;
-        verbs::fact_embeddings::fail_embedding_job_permanently(tx.as_mut(), claim, error).await?;
-        tx.commit().await.map_err(crate::error::map_err)
+        verbs::fact_embeddings::fail_embedding_job_permanently(
+            &self.pool,
+            &self.platform_scope,
+            claim,
+            route_revision,
+            error,
+        )
+        .await
     }
 
     async fn release_embedding_jobs(
@@ -447,14 +472,14 @@ impl EmbeddingJobPort for PgStorage {
     async fn enqueue_missing_embedding_jobs(
         &self,
         permit: &OwnerWritePermit,
-        space: &EmbeddingSpace,
+        spaces: &proxiima_core::WriteSpaces,
         limit: i64,
         non_embeddable_schemas: &[String],
     ) -> Result<u64, StorageError> {
         verbs::fact_embeddings::enqueue_missing_embedding_jobs(
             &self.pool,
             permit,
-            space,
+            spaces,
             limit,
             non_embeddable_schemas,
         )
@@ -530,6 +555,23 @@ impl EmbeddingMaintenancePort for PgStorage {
         .await
     }
 
+    async fn reconcile_embeddings_until(
+        &self,
+        options: proxiima_core::EmbeddingReconcileOptions<'_>,
+        policy: proxiima_core::EmbeddingRuntimePolicy,
+        stop: &proxiima_core::storage_ports::ReconcileStop,
+        _proof: OperatorMaintenanceProof,
+    ) -> Result<proxiima_core::ReconcileUntilOutcome, StorageError> {
+        verbs::fact_embeddings::reconcile_embeddings_with_platform_until(
+            &self.pool,
+            &self.platform_scope,
+            options,
+            policy.stale_claim_timeout_seconds(),
+            stop,
+        )
+        .await
+    }
+
     async fn embedding_owner_page(
         &self,
         after: Option<OwnerId>,
@@ -540,11 +582,29 @@ impl EmbeddingMaintenancePort for PgStorage {
             .await
     }
 
+    async fn embedding_owner_page_until(
+        &self,
+        after: Option<OwnerId>,
+        limit: i64,
+        stop: &proxiima_core::storage_ports::ReconcileStop,
+        _proof: OperatorMaintenanceProof,
+    ) -> Result<proxiima_core::OwnerPageUntilOutcome, StorageError> {
+        verbs::fact_embeddings::embedding_owner_page_until(
+            &self.pool,
+            &self.platform_scope,
+            after,
+            limit,
+            stop,
+        )
+        .await
+    }
+
     async fn embedding_coverage(
         &self,
         owner: &OwnerId,
         spaces: &[proxiima_core::EmbeddingSpace],
         non_embeddable_schemas: &[String],
+        route_revision: Option<u64>,
         _proof: OperatorMaintenanceProof,
     ) -> Result<
         Vec<(
@@ -556,9 +616,11 @@ impl EmbeddingMaintenancePort for PgStorage {
         verbs::fact_embeddings::embedding_coverage(
             &self.pool,
             &self.platform_scope,
+            &self.vectors,
             owner,
             spaces,
             non_embeddable_schemas,
+            route_revision,
         )
         .await
     }
@@ -568,6 +630,7 @@ impl EmbeddingMaintenancePort for PgStorage {
         owner: &OwnerId,
         keep: &[proxiima_core::EmbeddingSpace],
         limit: i64,
+        route_revision: Option<u64>,
         _proof: OperatorMaintenanceProof,
     ) -> Result<proxiima_core::EmbeddingPurgeOutcome, StorageError> {
         verbs::fact_embeddings::purge_embedding_spaces(
@@ -576,7 +639,57 @@ impl EmbeddingMaintenancePort for PgStorage {
             owner,
             keep,
             limit,
+            route_revision,
         )
         .await
     }
+
+    async fn advance_embedding_route_revision(
+        &self,
+        owner: &OwnerId,
+        min_revision: u64,
+        routed: &[proxiima_core::EmbeddingSpace],
+        _proof: OperatorMaintenanceProof,
+    ) -> Result<u64, StorageError> {
+        verbs::fact_embeddings::advance_embedding_route_revision(
+            &self.pool,
+            &self.platform_scope,
+            owner,
+            min_revision,
+            routed,
+        )
+        .await
+    }
+
+    async fn embedding_route_min_revisions(
+        &self,
+        owners: &[OwnerId],
+        _proof: OperatorMaintenanceProof,
+    ) -> Result<std::collections::HashMap<OwnerId, u64>, StorageError> {
+        verbs::fact_embeddings::embedding_route_min_revisions(
+            &self.pool,
+            &self.platform_scope,
+            owners,
+        )
+        .await
+    }
+}
+
+/// Each write's Owner and the revision of the route that embedded it, for the
+/// route revision check before a write takes its fences.
+fn route_revisions<'a>(
+    writes: &[proxiima_core::storage_ports::EmbeddingWrite<'_>],
+    spaces: impl IntoIterator<Item = &'a EmbeddingSpace>,
+) -> Vec<verbs::fact_embeddings::RouteWrite<'a>> {
+    writes
+        .iter()
+        .zip(spaces)
+        .map(|(write, space)| {
+            (
+                *write.owner,
+                write.route_revision,
+                std::slice::from_ref(space),
+            )
+        })
+        .collect()
 }

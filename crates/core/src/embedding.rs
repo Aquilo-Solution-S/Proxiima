@@ -17,7 +17,10 @@ pub use query::{
     QUERY_PLACEHOLDER, QueryInstruction, QueryInstructionError, QueryInstructions, QueryTask,
     SemanticWeight, SemanticWeightError,
 };
-pub use route::{EmbeddingRoute, EmbeddingRouteError, EmbeddingRouter, SingleClientRouter};
+pub use route::{
+    EmbeddingRoute, EmbeddingRouteError, EmbeddingRouter, SingleClientRouter, StaleRouteRevision,
+    WriteSpaces, revision_meets_floor,
+};
 pub use space::{
     BoundEmbeddingClient, EmbeddingDim, EmbeddingSpace, SpaceVector, UnsupportedEmbeddingWidth,
     VectorWidthMismatch,
@@ -400,6 +403,14 @@ fn parse_duration_setting(
 pub const EMBEDDING_PURPOSE_HEADER: &str = "x-proxiima-embedding-purpose";
 /// Query-purpose value of [`EMBEDDING_PURPOSE_HEADER`].
 pub const EMBEDDING_SEARCH_PURPOSE: &str = "search";
+/// Header by which an embedding adapter names the Owner whose text or query
+/// it embeds, so a routing gateway can bill and route per Owner.
+pub const EMBEDDING_OWNER_HEADER: &str = "x-proxiima-embedding-owner";
+/// Header by which an embedding adapter names the revision of the Owner's
+/// route that chose the model, so a routing gateway that enforces a move can
+/// refuse a request routed before the Owner's current revision (HTTP `409
+/// Conflict`) before it forwards the text to a retired model.
+pub const EMBEDDING_ROUTE_REVISION_HEADER: &str = "x-proxiima-embedding-route-revision";
 
 /// Embedding client surface. Concrete impls live outside core.
 #[async_trait]
@@ -597,6 +608,37 @@ where
         Box<dyn std::future::Future<Output = Result<Vec<f32>, LlmError>> + Send + 'b>,
     >,
 {
+    rescue_in_chunks(text, initial_refusal, |segment| embed(client, segment)).await
+}
+
+/// A failure of one call in a chunked rescue: an input refusal splits the
+/// segment, any other failure ends the rescue.
+pub(crate) trait RescueFailure: Sized {
+    /// The input refusal this failure is, or the failure itself.
+    fn into_input_refusal(self) -> Result<EmbeddingInputRefusal, Self>;
+}
+
+impl RescueFailure for LlmError {
+    fn into_input_refusal(self) -> Result<EmbeddingInputRefusal, Self> {
+        match self {
+            Self::InputRefused(refusal) => Ok(refusal),
+            other => Err(other),
+        }
+    }
+}
+
+/// Bisect `text` into pieces `embed` accepts, in text order, starting from
+/// `initial_refusal` of the whole text when given. The first failure that is
+/// not an input refusal ends the rescue and discards earlier pieces.
+pub(crate) async fn rescue_in_chunks<'a, E, Fut>(
+    text: &'a str,
+    initial_refusal: Option<EmbeddingInputRefusal>,
+    mut embed: impl FnMut(&'a str) -> Fut,
+) -> Result<ChunkedEmbedding, E>
+where
+    E: RescueFailure,
+    Fut: std::future::Future<Output = Result<Vec<f32>, E>>,
+{
     let mut pending = Vec::new();
     let mut vectors = Vec::new();
     if let Some(refusal) = initial_refusal {
@@ -608,15 +650,18 @@ where
         pending.push(text);
     }
     while let Some(segment) = pending.pop() {
-        match embed(client, segment).await {
+        match embed(segment)
+            .await
+            .map_err(RescueFailure::into_input_refusal)
+        {
             Ok(vector) => vectors.push(vector),
-            Err(LlmError::InputRefused(refusal)) => {
+            Err(Ok(refusal)) => {
                 let Some((left, right)) = split_segment(segment) else {
                     return Ok(ChunkedEmbedding::InputRefused(refusal));
                 };
                 push_left_half_first(&mut pending, left, right);
             }
-            Err(error) => return Err(error),
+            Err(Err(error)) => return Err(error),
         }
     }
     Ok(ChunkedEmbedding::Embedded(vectors))

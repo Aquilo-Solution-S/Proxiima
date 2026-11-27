@@ -867,6 +867,7 @@ fn semantic_request_for(owner: OwnerId) -> proxiima_core::verbs::query::MemorySe
         min_score: None,
         semantic_weight: None,
         after: None,
+        route_revisions: Vec::new(),
         semantic: Some(vector([1.0, 0.0])),
     }
 }
@@ -911,6 +912,7 @@ async fn oversized_http_batch_rejects_before_committing_intent_leaving_committed
             memory_id: existing,
         },
         vectors: &v1,
+        route_revision: None,
         proof: EmbeddingWriteProof::for_direct_write_for_tests(),
     }])
     .await
@@ -933,6 +935,7 @@ async fn oversized_http_batch_rejects_before_committing_intent_leaving_committed
                     memory_id: existing,
                 },
                 vectors: &v2,
+                route_revision: None,
                 proof: EmbeddingWriteProof::for_direct_write_for_tests(),
             },
             EmbeddingWrite {
@@ -942,6 +945,7 @@ async fn oversized_http_batch_rejects_before_committing_intent_leaving_committed
                     memory_id: oversized_target,
                 },
                 vectors: &huge_vec,
+                route_revision: None,
                 proof: EmbeddingWriteProof::for_direct_write_for_tests(),
             },
         ])
@@ -1041,6 +1045,7 @@ async fn search_refuses_an_out_of_range_score_from_the_http_index() {
         min_score: None,
         semantic_weight: None,
         after: None,
+        route_revisions: Vec::new(),
         semantic: Some(vector([1.0, 0.0])),
     };
     let result = pg
@@ -1661,6 +1666,7 @@ async fn http_pre_dispatch_refusals_preserve_committed_vectors_after_token_recov
         owner: &owner,
         entity,
         vectors: &v1,
+        route_revision: None,
         proof: EmbeddingWriteProof::for_direct_write_for_tests(),
     }])
     .await
@@ -1673,6 +1679,7 @@ async fn http_pre_dispatch_refusals_preserve_committed_vectors_after_token_recov
             owner: &owner,
             entity,
             vectors: &v2,
+            route_revision: None,
             proof: EmbeddingWriteProof::for_direct_write_for_tests(),
         }])
         .await;

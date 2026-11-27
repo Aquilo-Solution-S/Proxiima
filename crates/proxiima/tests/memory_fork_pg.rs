@@ -1510,3 +1510,153 @@ async fn an_owner_erase_waits_for_a_fork_and_the_mounted_object_survives() {
         "the object another owner's row names is not owed to purge"
     );
 }
+
+// ---- fork revision against a purge and an owner erase -----------------------
+
+/// Backends holding (`granted`) or waiting for (`!granted`) the owner's
+/// embedding route revision lock in `mode`.
+async fn route_locks(pool: &sqlx::PgPool, owner: OwnerId, mode: &str, granted: bool) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM pg_locks l,
+                LATERAL (SELECT hashtextextended('proxiima-embedding-route-rev:' || $1::text, 0)
+                           AS key) k
+          WHERE l.locktype = 'advisory' AND l.granted = $2 AND l.mode = $3
+            AND l.classid::bigint = ((k.key >> 32) & 4294967295)
+            AND l.objid::bigint = (k.key & 4294967295)",
+    )
+    .bind(owner.into_inner())
+    .bind(granted)
+    .bind(mode)
+    .fetch_one(pool)
+    .await
+    .expect("route lock probe")
+}
+
+/// A standalone revision of a fork takes its Owner's route revision lock
+/// before it takes the owner fence or locks the fork it revises. A purge
+/// holds the route revision lock exclusively and then acquires the owner
+/// fence and locks the Owner's rows (`Proxiima.SchemaEvolution.eraseFenceOrder`);
+/// the held lock here stands in for it. Because the waiting revision holds
+/// neither the owner fence nor any lock on the fork, the purge takes both
+/// without waiting while the revision still waits, and once the purge
+/// releases its locks the revision completes. A revision that locked the
+/// fork `FOR SHARE` or took the owner fence first would block the purge
+/// while waiting on the purge's route lock: a deadlock.
+#[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::too_many_lines)]
+async fn a_fork_revision_waits_on_its_route_lock_before_it_locks_the_fork() {
+    let host = ExampleEngine::new("proxiima_fork_revision_route_order", |_| {}).await;
+    let user = UserId::new(Uuid::now_v7());
+    let owner = OwnerId::from(user);
+    let authz = direct(user);
+    let notebook = host.notebook(&owner).await;
+    let mut unit = host.engine.unit_of_work(&authz).await.expect("open unit");
+    let fact = unit
+        .ingest_fact(FactWrite::new(
+            owner,
+            "fork-revision",
+            &NoteV1 {
+                notebook_id: notebook,
+                key: "source".into(),
+                body: "source evidence".into(),
+                written_at: time::OffsetDateTime::now_utc(),
+            },
+        ))
+        .await
+        .expect("fact")
+        .memory_id;
+    let source = unit
+        .derive_memory(DerivedMemory::interpretation(
+            MemoryTarget::Series(SeriesHandle::new(Uuid::now_v7())),
+            owner,
+            "source perspective",
+            interpretation(fact, "source"),
+        ))
+        .await
+        .expect("perspective")
+        .memory_id;
+    unit.commit().await.expect("commit source");
+    let fork = host
+        .engine
+        .fork_memory(
+            &authz,
+            &ForkMemoryRequest {
+                source,
+                destination: MemoryDestination::Owner(owner),
+                request_id: IdempotencyKey::new("fork-revision-route-order").expect("fork key"),
+            },
+        )
+        .await
+        .expect("fork");
+
+    let mut purge = host.pool.begin().await.expect("purge stand-in");
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('proxiima-embedding-route-rev:' || $1::text, 0))",
+    )
+    .bind(owner.into_inner())
+    .execute(&mut *purge)
+    .await
+    .expect("hold the owner's route revision lock");
+    let revision = {
+        let engine = host.engine.clone();
+        let authz = authz.clone();
+        tokio::spawn(async move {
+            engine
+                .derive_memory(
+                    &authz,
+                    DerivedMemory::interpretation(
+                        MemoryTarget::Revision(fork.memory_id),
+                        owner,
+                        "revised fork",
+                        interpretation(fact, "revised"),
+                    ),
+                )
+                .await
+        })
+    };
+    eventually(
+        "the revision to wait on the route revision lock",
+        || async { route_locks(&host.pool, owner, "ShareLock", false).await == 1 },
+    )
+    .await;
+
+    let fence_acquired: bool = sqlx::query_scalar(
+        "SELECT pg_try_advisory_xact_lock(hashtextextended('proxiima-owner-fence:' || $1::text, 0))",
+    )
+    .bind(owner.into_inner())
+    .fetch_one(&mut *purge)
+    .await
+    .expect("probe owner fence");
+    assert!(
+        fence_acquired,
+        "waiting revision must not hold the owner fence before its route revision lock"
+    );
+    let fork_handle: Uuid = sqlx::query_scalar(
+        "SELECT handle FROM proxiima_core.memory WHERE t = $1 FOR UPDATE NOWAIT",
+    )
+    .bind(fork.memory_id.into_inner())
+    .fetch_one(&mut *purge)
+    .await
+    .expect("waiting revision must not lock the fork version row before its route lock");
+    let head_locked: i32 = sqlx::query_scalar(
+        "SELECT 1 FROM proxiima_core.memory_head WHERE handle = $1 FOR UPDATE NOWAIT",
+    )
+    .bind(fork_handle)
+    .fetch_one(&mut *purge)
+    .await
+    .expect("waiting revision must not lock the fork head row before its route lock");
+    assert_eq!(head_locked, 1);
+    assert_eq!(
+        route_locks(&host.pool, owner, "ShareLock", false).await,
+        1,
+        "the revision still waits behind the purge"
+    );
+
+    purge.rollback().await.expect("release the purge stand-in");
+    let revised = revision
+        .await
+        .expect("join")
+        .expect("the revision commits once the purge releases the route lock");
+    assert_ne!(revised.memory_id, fork.memory_id);
+    host.pool.close().await;
+}

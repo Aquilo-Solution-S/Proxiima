@@ -272,6 +272,41 @@ SELECT proxiima_core.owner_rls_apply_class('policies.sql', 'class owner_id', 'pr
 -- embedding_jobs
 SELECT proxiima_core.owner_rls_apply_class('policies.sql', 'class owner_id', 'proxiima_core', 'embedding_jobs', 'owner_id', 'owner_id');
 
+-- embedding_route_revisions
+SELECT proxiima_core.owner_rls_apply_class('policies.sql', 'class owner_id', 'proxiima_core', 'embedding_route_revisions', 'owner_id', 'owner_id');
+
+-- Every write a scope may make on an owner, and every search a scope may run
+-- over one, checks that owner's minimum route revision in its own
+-- transaction, whatever kind it writes: a hidden row would read as no
+-- minimum. A search names the owners `assert_search_scope` admits: its
+-- owner and write sets, and the owners of the memories an exact Goal
+-- publication shows it. The row is routing bookkeeping and names no memory.
+ALTER POLICY proxiima_owner_read ON proxiima_core.embedding_route_revisions USING (
+    owner_id = ANY ((SELECT COALESCE((NULLIF(current_setting('app.owner'::text, true), ''::text))::uuid[], '{}'::uuid[]))::uuid[])
+    OR owner_id = ANY ((SELECT COALESCE((NULLIF(current_setting('app.write_owner'::text, true), ''::text))::uuid[], '{}'::uuid[]))::uuid[])
+    OR owner_id = ANY ((SELECT COALESCE((NULLIF(current_setting('app.write_abstraction'::text, true), ''::text))::uuid[], '{}'::uuid[]))::uuid[])
+    OR owner_id = ANY ((SELECT COALESCE((NULLIF(current_setting('app.write_perspective'::text, true), ''::text))::uuid[], '{}'::uuid[]))::uuid[])
+    OR owner_id = ANY ((SELECT COALESCE((NULLIF(current_setting('app.work_goal'::text, true), ''::text))::uuid[], '{}'::uuid[]))::uuid[])
+    OR (NULLIF(current_setting('app.goal_subject'::text, true), ''::text) IS NOT NULL
+        AND EXISTS (SELECT 1 FROM proxiima_core.goal_visible_memory_ids() gv
+                     WHERE gv.owner_id = proxiima_core.embedding_route_revisions.owner_id))
+);
+
+-- A write admitted above the owner's minimum raises it in its own
+-- transaction, whatever kind it writes: every write scope may insert and
+-- raise the owner's row.
+ALTER POLICY proxiima_owner_write ON proxiima_core.embedding_route_revisions USING (
+    owner_id = ANY ((SELECT COALESCE((NULLIF(current_setting('app.write_owner'::text, true), ''::text))::uuid[], '{}'::uuid[]))::uuid[])
+    OR owner_id = ANY ((SELECT COALESCE((NULLIF(current_setting('app.write_abstraction'::text, true), ''::text))::uuid[], '{}'::uuid[]))::uuid[])
+    OR owner_id = ANY ((SELECT COALESCE((NULLIF(current_setting('app.write_perspective'::text, true), ''::text))::uuid[], '{}'::uuid[]))::uuid[])
+    OR owner_id = ANY ((SELECT COALESCE((NULLIF(current_setting('app.work_goal'::text, true), ''::text))::uuid[], '{}'::uuid[]))::uuid[])
+) WITH CHECK (
+    owner_id = ANY ((SELECT COALESCE((NULLIF(current_setting('app.write_owner'::text, true), ''::text))::uuid[], '{}'::uuid[]))::uuid[])
+    OR owner_id = ANY ((SELECT COALESCE((NULLIF(current_setting('app.write_abstraction'::text, true), ''::text))::uuid[], '{}'::uuid[]))::uuid[])
+    OR owner_id = ANY ((SELECT COALESCE((NULLIF(current_setting('app.write_perspective'::text, true), ''::text))::uuid[], '{}'::uuid[]))::uuid[])
+    OR owner_id = ANY ((SELECT COALESCE((NULLIF(current_setting('app.work_goal'::text, true), ''::text))::uuid[], '{}'::uuid[]))::uuid[])
+);
+
 -- embeddings
 SELECT proxiima_core.owner_rls_apply_class('policies.sql', 'class owner_id', 'proxiima_core', 'embeddings', 'owner_id', 'owner_id');
 

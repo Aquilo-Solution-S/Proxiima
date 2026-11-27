@@ -212,12 +212,22 @@ pub trait WriteSession: Send {
         columns: &[(&str, SidecarAtom)],
     ) -> Result<Option<MemoryId>, StorageError>;
 
+    /// `owner`'s durable minimum embedding route revision, read in this
+    /// session's transaction: a unit routing a further write while it holds
+    /// its connection reads the minimum there instead of waiting for a
+    /// second connection of the pool. The write checks it once more under
+    /// the Owner's route revision lock ([`crate::WriteSpaces`]).
+    async fn embedding_route_min_revision(
+        &mut self,
+        owner: &crate::OwnerId,
+    ) -> Result<Option<u64>, StorageError>;
+
     /// The transaction-scoped twin of
     /// [`crate::storage_ports::FactIngestPort::ingest_authorized_fact`].
     async fn ingest_authorized_fact(
         &mut self,
         authorized: &AuthorizedFactWrite,
-        embedding_spaces: &[crate::EmbeddingSpace],
+        embedding_spaces: &crate::WriteSpaces,
     ) -> Result<FactIngestOutcome, StorageError>;
 
     async fn author_derived(

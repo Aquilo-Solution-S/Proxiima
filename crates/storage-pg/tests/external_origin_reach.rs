@@ -271,7 +271,8 @@ async fn forget_and_restore_keep_external_origins() -> TestResult {
         2,
         "forget keeps them"
     );
-    pg.restore_memory(&permit, t, &[]).await?;
+    pg.restore_memory(&permit, t, &proxiima_core::WriteSpaces::declined())
+        .await?;
     assert_eq!(
         origins_on(&pg, &[t.into_inner()]).await?,
         2,
@@ -302,7 +303,7 @@ async fn transfer_moves_read_access_to_external_origins() -> TestResult {
             EntityId::Memory(written.memory_id),
             destination,
             &surfaces(),
-            &[],
+            &proxiima_core::WriteSpaces::declined(),
         )
         .await?;
     assert!(moved);

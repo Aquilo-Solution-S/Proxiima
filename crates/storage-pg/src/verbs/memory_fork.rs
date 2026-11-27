@@ -280,7 +280,7 @@ async fn admit_fork(
                 tx,
                 target_owner.into_inner(),
                 outcome.memory_id.into_inner(),
-                permit.queued_spaces(),
+                permit.queued_spaces().spaces(),
             )
             .await?;
             if let ForkDestinationPermit::WorkingGoal(command) = permit.destination() {
@@ -363,6 +363,13 @@ async fn fork_once(
         ForkDestinationPermit::WorkingGoal(command) => command.controller(),
     };
     let mut tx = storage.platform_transaction().await?;
+    // The route revision lock comes before every other lock of the owner.
+    let route = super::fact_embeddings::admit_route_revision_tx(
+        tx.as_mut(),
+        &target_owner,
+        permit.queued_spaces(),
+    )
+    .await?;
     let source = load_fork_source(storage, &mut tx, request, permit, target_owner).await?;
     let authority = authorize_fork(storage, &mut tx, permit, &source, target_owner).await?;
     let source_owner = source.source_owner;
@@ -439,6 +446,7 @@ async fn fork_once(
     if !same_owner_destination && !source_admin(permit.scope(), &roles, source_owner) {
         check_fork_consent(&mut tx, permit, &roles, consent, access_kind).await?;
     }
+    route.persist(tx.as_mut()).await?;
     tx.commit().await.map_err(map_err)?;
     Ok(ForkMemoryOutcome {
         memory_id: outcome.memory_id,

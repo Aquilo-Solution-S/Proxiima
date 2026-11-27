@@ -58,7 +58,7 @@ async fn search_and_by_id_reads_fall_back_to_the_memorys_own_text()
         Vec::new(),
     );
     let id = pg
-        .ingest_authorized_fact_atomic(&authorized, &[])
+        .ingest_authorized_fact_atomic(&authorized, &proxiima_core::WriteSpaces::declined())
         .await?
         .memory_id;
 

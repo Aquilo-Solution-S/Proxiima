@@ -186,7 +186,7 @@ mod pg_tests {
         pg: &crate::PgStorage,
         owner: &OwnerId,
         draft: &FactWriteCommand,
-        embedding_spaces: &[EmbeddingSpace],
+        embedding_spaces: &proxiima_core::WriteSpaces,
         title: &str,
         body: &str,
     ) -> Result<proxiima_core::verbs::fact_ingest::FactIngestOutcome, StorageError> {
@@ -346,9 +346,11 @@ mod pg_tests {
             let coverage = super::super::embedding_coverage(
                 pool,
                 &platform,
+                &crate::vector_index::StoreVectors::Local,
                 &owner,
                 std::slice::from_ref(&*STUB_SPACE),
                 &[],
+                None,
             )
             .await?;
             assert_eq!(coverage.len(), 1);
@@ -502,6 +504,7 @@ mod pg_tests {
                     &owner,
                     entity,
                     &vectors,
+                    None,
                     EmbeddingWriteProof::for_claim_for_tests(claim),
                 )
                 .await
@@ -532,6 +535,7 @@ mod pg_tests {
                     &owner,
                     entity,
                     &vectors,
+                    None,
                     EmbeddingWriteProof::for_claim_for_tests(claim),
                 )
                 .await?;
@@ -574,14 +578,14 @@ mod pg_tests {
             .await?;
             tx.commit().await?;
             let purged =
-                super::super::purge_embedding_spaces(pool, &platform, &owner, &[], 2).await?;
+                super::super::purge_embedding_spaces(pool, &platform, &owner, &[], 2, None).await?;
             assert_eq!(
                 purged.vectors, 2,
                 "the row limit counts chunks, not versions"
             );
             assert_eq!(count_fact_embeddings(pool, memory.memory_id).await?, 1);
             let purged =
-                super::super::purge_embedding_spaces(pool, &platform, &owner, &[], 2).await?;
+                super::super::purge_embedding_spaces(pool, &platform, &owner, &[], 2, None).await?;
             assert_eq!(purged.vectors, 1);
             assert_eq!(count_fact_embeddings(pool, memory.memory_id).await?, 0);
             Ok(())
@@ -607,6 +611,7 @@ mod pg_tests {
                 SpaceVector::new(claim.space.clone(), padded_embedding(prefix))
                     .expect("1024-wide test vector"),
             ],
+            None,
             EmbeddingWriteProof::for_claim_for_tests(claim),
         )
         .await
@@ -647,6 +652,7 @@ mod pg_tests {
             owners: None,
             scope: EmbeddingReconcileScope::MissingOnly,
             limit: Some(limit),
+            route_revision: None,
             non_embeddable_schemas: &[],
         }
     }
@@ -785,6 +791,7 @@ mod pg_tests {
                 .bind(None::<Vec<Uuid>>)
                 .bind(cursor)
                 .bind(PAGE)
+                .bind(None::<Vec<Uuid>>)
                 .fetch_one(&mut *tx)
                 .await?;
             tx.rollback().await?;
@@ -959,6 +966,7 @@ mod pg_tests {
                     &owner,
                     entity,
                     &[stub_vector(padded_embedding([0.4, 0.5, 0.6]))],
+                    None,
                     EmbeddingWriteProof::for_claim_for_tests(&claims[0]),
                 )
                 .await?;
@@ -988,6 +996,7 @@ mod pg_tests {
                     memory_id: claim.entity_id,
                 },
                 vectors,
+                route_revision: None,
                 proof: EmbeddingWriteProof::for_claim_for_tests(claim),
             })
             .collect()
@@ -1234,8 +1243,14 @@ mod pg_tests {
                 Some(claims[0].claim_token)
             );
 
-            fail_embedding_job_permanently(pool, &claims[0], "embed memory text: over token limit")
-                .await?;
+            fail_embedding_job_permanently(
+                pool,
+                &platform,
+                &claims[0],
+                None,
+                "embed memory text: over token limit",
+            )
+            .await?;
             assert_eq!(
                 job_state(pool, entity_id).await?,
                 (
@@ -1278,7 +1293,8 @@ mod pg_tests {
             let pool = pg.pool_for_tests();
             let claims = claim_pending_embedding_jobs(pool, 3, &[], &[]).await?;
             assert_eq!(claims.len(), 3);
-            fail_embedding_job_permanently(pool, &claims[0], "rejected forever").await?;
+            fail_embedding_job_permanently(pool, &platform, &claims[0], None, "rejected forever")
+                .await?;
             fail_embedding_job(pool, &claims[1], "transient").await?;
 
             let backlog = pg.embedding_job_backlog().await?;
@@ -1318,7 +1334,14 @@ mod pg_tests {
             let claims = claim_pending_embedding_jobs(pool, 1, &[], &[]).await?;
             assert_eq!(claims.len(), 1);
             assert_eq!(claims[0].entity_id, permanently_rejected.memory_id);
-            fail_embedding_job_permanently(pool, &claims[0], "provider rejects forever").await?;
+            fail_embedding_job_permanently(
+                pool,
+                &platform,
+                &claims[0],
+                None,
+                "provider rejects forever",
+            )
+            .await?;
 
             let reconciled = reconcile_embeddings(
                 pool,
@@ -1328,6 +1351,7 @@ mod pg_tests {
                     owners: None,
                     scope: EmbeddingReconcileScope::MissingOnly,
                     limit: Some(1),
+                    route_revision: None,
                     non_embeddable_schemas: &[],
                 },
                 stale_claim_seconds(),
@@ -1429,12 +1453,19 @@ mod pg_tests {
             );
         }
         let pool = pg.pool_for_tests();
+        let platform = pg.platform_scope_for_host();
         let claims = claim_pending_embedding_jobs(pool, 1, &[], &[]).await?;
         if claims.len() != 1 || claims[0].entity_id != earlier {
             return Err("the real claim must target only the earlier Fact".into());
         }
-        fail_embedding_job_permanently(pool, &claims[0], "provider rejects this input forever")
-            .await?;
+        fail_embedding_job_permanently(
+            pool,
+            &platform,
+            &claims[0],
+            None,
+            "provider rejects this input forever",
+        )
+        .await?;
         let permanent_before = backfill_job_snapshot(pool, earlier, "stub-fact-embed").await?;
         let other_model_before = backfill_job_snapshot(pool, later, "other-model").await?;
         let registry = SpiiceRegistry::new().freeze_or_panic_for_tests();
@@ -1480,10 +1511,14 @@ mod pg_tests {
     ) -> Result<MemoryId, StorageError> {
         let mut draft = fact_draft(text);
         draft.schema_id = SchemaId::new("core/agent-note-v1".into());
-        let spaces: Vec<EmbeddingSpace> = model
-            .map(|model| EmbeddingSpace::new(model, EmbeddingDim::D1024))
-            .into_iter()
-            .collect();
+        let spaces = proxiima_core::WriteSpaces::new(
+            *owner,
+            model
+                .map(|model| EmbeddingSpace::new(model, EmbeddingDim::D1024))
+                .into_iter()
+                .collect(),
+            None,
+        );
         let written = ingest_note_fact(pg, owner, &draft, &spaces, text, text).await?;
         let loaded = load_embedding_text(
             pg.pool_for_tests(),
@@ -1548,6 +1583,7 @@ mod pg_tests {
                             owners: None,
                             scope: EmbeddingReconcileScope::MissingOnly,
                             limit: Some(10),
+                            route_revision: None,
                             non_embeddable_schemas: &[],
                         },
                         stale_claim_seconds(),
@@ -1653,7 +1689,7 @@ mod pg_tests {
     async fn reclaimed_claim_cannot_mutate_successor_job() -> Result<(), Box<dyn std::error::Error>>
     {
         let (pg, db_name) = fresh_pg("proxiima_spg_embed").await;
-        let _platform = pg.platform_scope_for_host();
+        let platform = pg.platform_scope_for_host();
         let result: Result<(), Box<dyn std::error::Error>> = async {
             let owner = owner_fixture();
             let permit = owner_fact_write_permit(&owner).await?;
@@ -1710,7 +1746,7 @@ mod pg_tests {
             for stale in [
                 complete_embedding_job(pool, &old_claim).await,
                 fail_embedding_job(pool, &old_claim, "stale failure").await,
-                fail_embedding_job_permanently(pool, &old_claim, "stale permanent failure").await,
+                fail_embedding_job_permanently(pool, &platform, &old_claim, None, "stale").await,
                 release_embedding_jobs(pool, std::slice::from_ref(&old_claim), "stale release")
                     .await,
             ] {
@@ -1786,7 +1822,7 @@ mod pg_tests {
                     EntityId::Memory(written.memory_id),
                     destination,
                     &surfaces,
-                    std::slice::from_ref(&*STUB_SPACE),
+                    &proxiima_core::WriteSpaces::new(destination, vec![STUB_SPACE.clone()], None),
                 )
                 .await?,
                 "the transfer moves the processing job with its Memory"
@@ -2104,7 +2140,15 @@ mod pg_tests {
         let user_id = owner.as_user();
         let mut draft = fact_draft("origin");
         draft.schema_id = SchemaId::new("core/agent-note-v1".into());
-        let origin = ingest_note_fact(pg, owner, &draft, &[], "origin", "origin").await?;
+        let origin = ingest_note_fact(
+            pg,
+            owner,
+            &draft,
+            &proxiima_core::WriteSpaces::declined(),
+            "origin",
+            "origin",
+        )
+        .await?;
         let provider = Arc::new(AdmissionProvider::default());
         let registry = SpiiceRegistry::new().freeze_or_panic_for_tests();
         let configured_pg = pg.clone().with_spiices(&registry);
@@ -2185,9 +2229,12 @@ mod pg_tests {
         async fn fail_embedding_job_permanently(
             &self,
             claim: &proxiima_core::EmbeddingJobClaim,
+            route_revision: Option<u64>,
             error: &str,
         ) -> Result<(), StorageError> {
-            self.pg.fail_embedding_job_permanently(claim, error).await
+            self.pg
+                .fail_embedding_job_permanently(claim, route_revision, error)
+                .await
         }
 
         async fn release_embedding_jobs(
@@ -2211,12 +2258,12 @@ mod pg_tests {
         async fn enqueue_missing_embedding_jobs(
             &self,
             permit: &OwnerWritePermit,
-            space: &EmbeddingSpace,
+            spaces: &proxiima_core::WriteSpaces,
             limit: i64,
             excluded: &[String],
         ) -> Result<u64, StorageError> {
             self.pg
-                .enqueue_missing_embedding_jobs(permit, space, limit, excluded)
+                .enqueue_missing_embedding_jobs(permit, spaces, limit, excluded)
                 .await
         }
 
@@ -3103,6 +3150,5698 @@ mod pg_tests {
             assert!(provider.offered().is_empty());
             Ok(())
         }.await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// When the platform pool is exhausted, `reconcile_embeddings_with_platform_until`
+    /// interrupts connection acquisition immediately on stop and admits no
+    /// write once the held connection is released.
+    #[tokio::test]
+    async fn reconcile_until_interrupts_pool_contention_without_admitting_writes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::time::Duration;
+        let (pg, db_name) = fresh_pg("proxiima_spg_reconcile_pool_stop").await;
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let owner = owner_fixture();
+            seed_uncovered_heads(pg.pool_for_tests(), &owner, 3).await?;
+
+            // Build a 1-connection platform pool so acquiring one connection
+            // deterministically exhausts it.
+            let (_runtime_url, platform_url) =
+                proxiima_pg_testkit::split_role_urls(&db_name).await?;
+            let single_pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(1)
+                .acquire_timeout(Duration::from_secs(30))
+                .connect(&platform_url)
+                .await?;
+            let single_platform =
+                crate::PgPlatformScope::new(single_pool.clone(), &["proxiima_core"]).await?;
+            let held = single_pool.acquire().await?;
+
+            let (stop_tx, stop) = proxiima_core::storage_ports::ReconcileStop::channel();
+            let task = tokio::spawn({
+                let single_pool = single_pool.clone();
+                let single_platform = single_platform.clone();
+                let stop = stop.clone();
+                async move {
+                    super::super::reconcile_embeddings_with_platform_until(
+                        &single_pool,
+                        &single_platform,
+                        missing_only(100),
+                        stale_claim_seconds(),
+                        &stop,
+                    )
+                    .await
+                }
+            });
+            // Let the reconcile task block waiting on the exhausted pool.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(
+                !task.is_finished(),
+                "reconcile must be waiting on the exhausted platform pool"
+            );
+
+            stop_tx.stop();
+            let outcome = tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .expect("stop interrupts pool wait immediately")??;
+            assert_eq!(
+                outcome,
+                proxiima_core::ReconcileUntilOutcome::Stopped(
+                    proxiima_core::EmbeddingReconcileOutcome::default()
+                )
+            );
+
+            // Releasing the held connection must leave the queue empty: no
+            // deferred write was admitted after stop.
+            drop(held);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM proxiima_core.embedding_jobs")
+                .fetch_one(pg.pool_for_tests())
+                .await?;
+            assert_eq!(jobs, 0, "no write admitted after stop during pool wait");
+
+            single_pool.close().await;
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// An admitted reconcile write blocked on a PostgreSQL lock respects the
+    /// remaining startup budget via transaction-local `lock_timeout` and
+    /// `statement_timeout`, rolling back and returning promptly at deadline
+    /// expiry instead of waiting for the 5-minute default statement timeout.
+    #[tokio::test]
+    async fn reconcile_until_aborts_and_rolls_back_locked_write_at_deadline()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::time::Duration;
+        let (pg, db_name) = fresh_pg("proxiima_spg_reconcile_lock_deadline").await;
+        let platform = pg.platform_scope_for_host();
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests();
+            let owner = owner_fixture();
+            seed_uncovered_heads(pool, &owner, 3).await?;
+
+            // Hold an advisory lock on a dedicated connection and block
+            // embedding_jobs INSERTs behind it past the 300ms budget deadline.
+            let mut holder = pool.acquire().await?;
+            sqlx::query("SELECT pg_advisory_lock(4242, 7)")
+                .execute(&mut *holder)
+                .await?;
+            sqlx::raw_sql(
+                "CREATE FUNCTION public.hold_reconcile_for_deadline() RETURNS trigger
+                 LANGUAGE plpgsql AS $$
+                 BEGIN
+                     PERFORM pg_advisory_lock(4242, 7);
+                     PERFORM pg_advisory_unlock(4242, 7);
+                     RETURN NULL;
+                 END $$;
+                 CREATE TRIGGER hold_reconcile_for_deadline_trig
+                 AFTER INSERT ON proxiima_core.embedding_jobs
+                 FOR EACH STATEMENT
+                 EXECUTE FUNCTION public.hold_reconcile_for_deadline();",
+            )
+            .execute(pool)
+            .await?;
+
+            let (_tx, stop) = proxiima_core::storage_ports::ReconcileStop::channel();
+            let stop = stop.with_deadline(tokio::time::Instant::now() + Duration::from_millis(300));
+            let started = tokio::time::Instant::now();
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(5),
+                super::super::reconcile_embeddings_with_platform_until(
+                    pool,
+                    &platform,
+                    missing_only(100),
+                    stale_claim_seconds(),
+                    &stop,
+                ),
+            )
+            .await
+            .expect("locked write must abort at the 300ms deadline, not hang")?;
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "transaction-local timeout returned promptly: {:?}",
+                started.elapsed()
+            );
+            assert_eq!(
+                outcome,
+                proxiima_core::ReconcileUntilOutcome::Stopped(
+                    proxiima_core::EmbeddingReconcileOutcome::default()
+                )
+            );
+
+            // Release the lock afterward: the aborted transaction already
+            // rolled back so zero jobs were committed.
+            sqlx::query("SELECT pg_advisory_unlock(4242, 7)")
+                .execute(&mut *holder)
+                .await?;
+            drop(holder);
+            let jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM proxiima_core.embedding_jobs")
+                .fetch_one(pool)
+                .await?;
+            assert_eq!(jobs, 0, "aborted write rolled back cleanly");
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// An explicit PostgreSQL cancellation (`pg_cancel_backend`, SQLSTATE 57014
+    /// `"user request"`) before the deadline must roll back and propagate as an
+    /// error rather than returning partial success (`Ok`).
+    #[tokio::test]
+    async fn reconcile_until_propagates_explicit_pg_cancel_before_deadline()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::time::Duration;
+        let (pg, db_name) = fresh_pg("proxiima_spg_reconcile_cancel_err").await;
+        let platform = pg.platform_scope_for_host();
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests();
+            let owner = owner_fixture();
+            seed_uncovered_heads(pool, &owner, 3).await?;
+
+            let mut holder = pool.acquire().await?;
+            sqlx::query("SELECT pg_advisory_lock(4242, 8)")
+                .execute(&mut *holder)
+                .await?;
+            sqlx::raw_sql(
+                "CREATE FUNCTION public.hold_reconcile_for_cancel() RETURNS trigger
+                 LANGUAGE plpgsql AS $$
+                 BEGIN
+                     PERFORM pg_advisory_lock(4242, 8);
+                     PERFORM pg_advisory_unlock(4242, 8);
+                     RETURN NULL;
+                 END $$;
+                 CREATE TRIGGER hold_reconcile_for_cancel_trig
+                 AFTER INSERT ON proxiima_core.embedding_jobs
+                 FOR EACH STATEMENT
+                 EXECUTE FUNCTION public.hold_reconcile_for_cancel();",
+            )
+            .execute(pool)
+            .await?;
+
+            let (_tx, stop) = proxiima_core::storage_ports::ReconcileStop::channel();
+            let stop = stop.with_deadline(tokio::time::Instant::now() + Duration::from_secs(30));
+            let task = tokio::spawn({
+                let pool = pool.clone();
+                let platform = platform.clone();
+                async move {
+                    super::super::reconcile_embeddings_with_platform_until(
+                        &pool,
+                        &platform,
+                        missing_only(100),
+                        stale_claim_seconds(),
+                        &stop,
+                    )
+                    .await
+                }
+            });
+
+            // Wait until the reconcile backend is blocked on our advisory lock,
+            // then cancel it explicitly well before the 30-second deadline.
+            let blocked_pid: i32 = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let pid: Option<i32> = sqlx::query_scalar(
+                        "SELECT pid FROM pg_locks
+                          WHERE locktype = 'advisory'
+                            AND classid = 4242
+                            AND objid = 8
+                            AND NOT granted
+                          LIMIT 1",
+                    )
+                    .fetch_optional(pool)
+                    .await?;
+                    if let Some(pid) = pid {
+                        return Ok::<_, sqlx::Error>(pid);
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("reconcile blocked on lock")?;
+
+            sqlx::query("SELECT pg_cancel_backend($1)")
+                .bind(blocked_pid)
+                .execute(pool)
+                .await?;
+
+            let err = tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("canceled query returns promptly")?
+                .expect_err("explicit pg_cancel_backend must propagate as Err, not Ok");
+            assert!(err.to_string().contains("57014"), "{err}");
+
+            sqlx::query("SELECT pg_advisory_unlock(4242, 8)")
+                .execute(&mut *holder)
+                .await?;
+            drop(holder);
+            let jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM proxiima_core.embedding_jobs")
+                .fetch_one(pool)
+                .await?;
+            assert_eq!(jobs, 0, "canceled write rolled back cleanly");
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// Even when a write statement completes before PostgreSQL aborts it,
+    /// `settle_reconcile_tx` checks the absolute deadline before sending
+    /// `COMMIT` and rolls back instead of committing past the deadline.
+    #[tokio::test]
+    async fn reconcile_until_rolls_back_instead_of_committing_past_deadline()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::time::Duration;
+        let (pg, db_name) = fresh_pg("proxiima_spg_reconcile_precommit_deadline").await;
+        let platform = pg.platform_scope_for_host();
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests();
+            let owner = owner_fixture();
+            seed_uncovered_heads(pool, &owner, 1).await?;
+
+            let (_tx, stop) = proxiima_core::storage_ports::ReconcileStop::channel();
+            let expired =
+                stop.with_deadline(tokio::time::Instant::now() - Duration::from_millis(1));
+            let committed =
+                super::super::reconcile::settle_reconcile_tx_for_tests(&platform, &expired).await?;
+            assert!(!committed, "expired deadline must roll back before COMMIT");
+
+            let jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM proxiima_core.embedding_jobs")
+                .fetch_one(pool)
+                .await?;
+            assert_eq!(jobs, 0, "rolled-back write must not be committed");
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// When a PostgreSQL 17/18 session already has a nonzero
+    /// `transaction_timeout` (such as 60s), `apply_transaction_deadline_timeouts`
+    /// disarms and rearms the active timer to the shorter startup budget so a
+    /// locked write still aborts with `25P04` at the budget deadline rather
+    /// than waiting for the longer session timer.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn reconcile_until_rearms_nonzero_session_transaction_timeout()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::time::Duration;
+        let (pg, db_name) = fresh_pg("proxiima_spg_reconcile_rearm_tx_timeout").await;
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests();
+            let owner = owner_fixture();
+            seed_uncovered_heads(pool, &owner, 3).await?;
+
+            let (_runtime_url, platform_url) =
+                proxiima_pg_testkit::split_role_urls(&db_name).await?;
+            let session_pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(2)
+                .after_connect(|conn, _meta| {
+                    Box::pin(async move {
+                        sqlx::query("SET transaction_timeout = '60s'")
+                            .execute(&mut *conn)
+                            .await?;
+                        sqlx::query("SET statement_timeout = '5min'")
+                            .execute(&mut *conn)
+                            .await?;
+                        Ok(())
+                    })
+                })
+                .connect(&platform_url)
+                .await?;
+            let session_platform =
+                crate::PgPlatformScope::new(session_pool.clone(), &["proxiima_core"]).await?;
+
+            let mut holder = pool.acquire().await?;
+            sqlx::query("SELECT pg_advisory_lock(4242, 9)")
+                .execute(&mut *holder)
+                .await?;
+            sqlx::raw_sql(
+                "CREATE FUNCTION public.hold_reconcile_rearm() RETURNS trigger
+                 LANGUAGE plpgsql AS $$
+                 BEGIN
+                     PERFORM pg_advisory_lock(4242, 9);
+                     PERFORM pg_advisory_unlock(4242, 9);
+                     RETURN NULL;
+                 END $$;
+                 CREATE TRIGGER hold_reconcile_rearm_trig
+                 AFTER INSERT ON proxiima_core.embedding_jobs
+                 FOR EACH STATEMENT
+                 EXECUTE FUNCTION public.hold_reconcile_rearm();",
+            )
+            .execute(pool)
+            .await?;
+
+            let (_tx, stop) = proxiima_core::storage_ports::ReconcileStop::channel();
+            let stop = stop.with_deadline(tokio::time::Instant::now() + Duration::from_millis(250));
+            let started = tokio::time::Instant::now();
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(5),
+                super::super::reconcile_embeddings_with_platform_until(
+                    &session_pool,
+                    &session_platform,
+                    missing_only(100),
+                    stale_claim_seconds(),
+                    &stop,
+                ),
+            )
+            .await
+            .expect("rearmed transaction_timeout must abort near 250ms, not 60s")?;
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "rearmed transaction_timeout returned promptly: {:?}",
+                started.elapsed()
+            );
+            assert_eq!(
+                outcome,
+                proxiima_core::ReconcileUntilOutcome::Stopped(
+                    proxiima_core::EmbeddingReconcileOutcome::default()
+                )
+            );
+
+            // A tighter session transaction_timeout (150ms < 5s startup budget)
+            // must be preserved (never widened to 5s) and propagate as Err.
+            let tight_pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(2)
+                .after_connect(|conn, _meta| {
+                    Box::pin(async move {
+                        sqlx::query("SET transaction_timeout = '150ms'")
+                            .execute(&mut *conn)
+                            .await?;
+                        Ok(())
+                    })
+                })
+                .connect(&platform_url)
+                .await?;
+            let tight_platform =
+                crate::PgPlatformScope::new(tight_pool.clone(), &["proxiima_core"]).await?;
+            let (_tx2, long_stop) = proxiima_core::storage_ports::ReconcileStop::channel();
+            let long_stop =
+                long_stop.with_deadline(tokio::time::Instant::now() + Duration::from_secs(5));
+            let tight_started = tokio::time::Instant::now();
+            let tight_err = tokio::time::timeout(
+                Duration::from_secs(3),
+                super::super::reconcile_embeddings_with_platform_until(
+                    &tight_pool,
+                    &tight_platform,
+                    missing_only(100),
+                    stale_claim_seconds(),
+                    &long_stop,
+                ),
+            )
+            .await
+            .expect("tighter 150ms session transaction_timeout must not be widened")
+            .expect_err("tighter session transaction_timeout before deadline must return Err");
+            assert!(
+                tight_started.elapsed() < Duration::from_secs(2),
+                "tighter session timeout fired promptly: {:?}",
+                tight_started.elapsed()
+            );
+            assert!(
+                tight_err.to_string().contains("25P04"),
+                "expected transaction_timeout SQLSTATE 25P04, got: {tight_err}"
+            );
+            tight_pool.close().await;
+
+            sqlx::query("SELECT pg_advisory_unlock(4242, 9)")
+                .execute(&mut *holder)
+                .await?;
+            drop(holder);
+            let jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM proxiima_core.embedding_jobs")
+                .fetch_one(pool)
+                .await?;
+            assert_eq!(jobs, 0, "aborted write rolled back cleanly");
+
+            // Also prove server-side transaction_timeout rearm directly (with
+            // no client-side deadline wrapper) fires SQLSTATE 25P04 near 150ms
+            // rather than waiting out the session's 60s default.
+            let mut raw = session_pool.acquire().await?;
+            sqlx::query("BEGIN").execute(&mut *raw).await?;
+            let tx_capped = super::super::reconcile::apply_transaction_deadline_timeouts_for_tests(
+                &mut raw, 150,
+            )
+            .await?;
+            assert!(tx_capped, "longer 60s session timer must be rearmed");
+            let server_started = tokio::time::Instant::now();
+            let sleep_err = sqlx::query("SELECT pg_sleep(5)")
+                .execute(&mut *raw)
+                .await
+                .expect_err("server-side rearmed transaction_timeout must abort pg_sleep");
+            assert!(
+                server_started.elapsed() < Duration::from_secs(2),
+                "server-side 25P04 fired promptly: {:?}",
+                server_started.elapsed()
+            );
+            let sqlx::Error::Database(db) = sleep_err else {
+                panic!("expected Database error 25P04, got: {sleep_err:?}");
+            };
+            assert_eq!(db.code().as_deref(), Some("25P04"));
+            drop(raw.detach());
+            session_pool.close().await;
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// When a PostgreSQL `COMMIT` remains unconfirmed at the startup deadline
+    /// (for example while PostgreSQL waits in `SyncRepWaitForLSN` for a
+    /// synchronous standby after committing locally, where
+    /// `transaction_timeout` does not fire), `settle_reconcile_tx` abandons
+    /// the commit wait at the deadline, drops the connection cleanly without
+    /// poisoning the pool, and omits the unconfirmed page from confirmed
+    /// totals.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn reconcile_until_abandons_unconfirmed_commit_at_deadline()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::str::FromStr;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::time::Duration;
+
+        let (pg, db_name) = fresh_pg("proxiima_spg_reconcile_unconfirmed_commit").await;
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests();
+            let owner = owner_fixture();
+            seed_uncovered_heads(pool, &owner, 2).await?;
+
+            let (_runtime_url, platform_url) =
+                proxiima_pg_testkit::split_role_urls(&db_name).await?;
+            let mut parsed = sqlx::postgres::PgConnectOptions::from_str(&platform_url)?;
+            let pg_host = parsed.get_host().to_owned();
+            let pg_port = parsed.get_port();
+
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let proxy_addr = listener.local_addr()?;
+            listener.set_nonblocking(true)?;
+
+            let stall_commit = Arc::new(AtomicBool::new(false));
+            let commit_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let release = Arc::new(AtomicBool::new(false));
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let saw_stalled_commit = Arc::new(AtomicBool::new(false));
+
+            let accept_stall = stall_commit.clone();
+            let accept_commits = commit_count.clone();
+            let accept_release = release.clone();
+            let accept_shutdown = shutdown.clone();
+            let accept_saw = saw_stalled_commit.clone();
+            let upstream_addr = format!("{pg_host}:{pg_port}");
+            let proxy_thread = std::thread::spawn(move || {
+                let mut workers = Vec::new();
+                while !accept_shutdown.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((client, _)) => {
+                            let Ok(upstream) = TcpStream::connect(&upstream_addr) else {
+                                break;
+                            };
+                            let _ = client.set_nodelay(true);
+                            let _ = upstream.set_nodelay(true);
+                            let _ = client.set_read_timeout(Some(Duration::from_millis(50)));
+                            let _ = upstream.set_read_timeout(Some(Duration::from_millis(50)));
+                            let hold = Arc::new(AtomicBool::new(false));
+                            let (mut c_read, mut c_write) = match client.try_clone() {
+                                Ok(dup) => (client, dup),
+                                Err(_) => continue,
+                            };
+                            let (mut u_read, mut u_write) = match upstream.try_clone() {
+                                Ok(dup) => (upstream, dup),
+                                Err(_) => continue,
+                            };
+                            let c2u_stall = accept_stall.clone();
+                            let c2u_commits = accept_commits.clone();
+                            let c2u_hold = hold.clone();
+                            let c2u_saw = accept_saw.clone();
+                            let c2u_stop = accept_shutdown.clone();
+                            workers.push(std::thread::spawn(move || {
+                                let mut buf = [0_u8; 8192];
+                                while !c2u_stop.load(Ordering::SeqCst) {
+                                    match c_read.read(&mut buf) {
+                                        Ok(0) => break,
+                                        Ok(n) => {
+                                            let chunk = &buf[..n];
+                                            // Let tx 1 (reclaim) commit normally; stall tx 2
+                                            // (reconcile_page) COMMIT after forwarding it so
+                                            // PostgreSQL commits the enqueued jobs locally while
+                                            // CommandComplete stays withheld (like SyncRepWaitForLSN).
+                                            if c2u_stall.load(Ordering::SeqCst)
+                                                && chunk.windows(7).any(|w| w == b"COMMIT\0")
+                                                && c2u_commits.fetch_add(1, Ordering::SeqCst) == 1
+                                            {
+                                                c2u_hold.store(true, Ordering::SeqCst);
+                                                c2u_saw.store(true, Ordering::SeqCst);
+                                            }
+                                            if u_write.write_all(chunk).is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Err(e)
+                                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                                || e.kind() == std::io::ErrorKind::TimedOut => {}
+                                        Err(_) => break,
+                                    }
+                                }
+                            }));
+                            let u2c_hold = hold;
+                            let u2c_release = accept_release.clone();
+                            let u2c_stop = accept_shutdown.clone();
+                            workers.push(std::thread::spawn(move || {
+                                let mut buf = [0_u8; 8192];
+                                while !u2c_stop.load(Ordering::SeqCst) {
+                                    match u_read.read(&mut buf) {
+                                        Ok(0) => break,
+                                        Ok(n) => {
+                                            // Check hold AFTER reading so a read that was
+                                            // already blocked cannot leak CommandComplete.
+                                            while u2c_hold.load(Ordering::SeqCst)
+                                                && !u2c_release.load(Ordering::SeqCst)
+                                                && !u2c_stop.load(Ordering::SeqCst)
+                                            {
+                                                std::thread::sleep(Duration::from_millis(10));
+                                            }
+                                            if u2c_stop.load(Ordering::SeqCst) {
+                                                break;
+                                            }
+                                            if c_write.write_all(&buf[..n]).is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Err(e)
+                                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                                || e.kind() == std::io::ErrorKind::TimedOut => {}
+                                        Err(_) => break,
+                                    }
+                                }
+                            }));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+                for worker in workers {
+                    let _ = worker.join();
+                }
+            });
+
+            parsed = parsed.host("127.0.0.1").port(proxy_addr.port());
+            // Use a single-connection pool so any leaked/occupied connection
+            // left in background `return_to_pool` cleanup immediately blocks
+            // the follow-up probe below.
+            let proxy_pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(1)
+                .acquire_timeout(Duration::from_secs(2))
+                .connect_with(parsed)
+                .await?;
+            let proxy_platform =
+                crate::PgPlatformScope::new(proxy_pool.clone(), &["proxiima_core"]).await?;
+
+            // Arm the commit hold only after pool and platform scope initialized.
+            stall_commit.store(true, Ordering::SeqCst);
+
+            let (_tx, stop) = proxiima_core::storage_ports::ReconcileStop::channel();
+            let stop = stop.with_deadline(tokio::time::Instant::now() + Duration::from_millis(250));
+            let started = tokio::time::Instant::now();
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(4),
+                super::super::reconcile_embeddings_with_platform_until(
+                    &proxy_pool,
+                    &proxy_platform,
+                    missing_only(100),
+                    stale_claim_seconds(),
+                    &stop,
+                ),
+            )
+            .await
+            .expect("unconfirmed commit must stop at the 250ms deadline")?;
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "unconfirmed commit abandoned promptly at deadline: {:?}",
+                started.elapsed()
+            );
+            assert!(
+                saw_stalled_commit.load(Ordering::SeqCst),
+                "proxy must have intercepted COMMIT"
+            );
+            assert_eq!(
+                outcome,
+                proxiima_core::ReconcileUntilOutcome::Unsettled(
+                    proxiima_core::EmbeddingReconcileOutcome::default()
+                ),
+                "unconfirmed commit must surface UnsettledCommit so callers do not acknowledge quiescence"
+            );
+
+            // PostgreSQL actually committed locally before the withheld reply,
+            // mirroring SyncRepWaitForLSN after local WAL commit.
+            let committed_jobs: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM proxiima_core.embedding_jobs")
+                    .fetch_one(pool)
+                    .await?;
+            assert_eq!(
+                committed_jobs, 2,
+                "local commit landed on PostgreSQL while reply stayed unconfirmed"
+            );
+
+            // Disarm the proxy and confirm the pool stays clean after dropping
+            // the unconfirmed COMMIT connection.
+            stall_commit.store(false, Ordering::SeqCst);
+            release.store(true, Ordering::SeqCst);
+            let probe: i32 = sqlx::query_scalar("SELECT 1")
+                .fetch_one(&proxy_pool)
+                .await?;
+            assert_eq!(probe, 1);
+
+            proxy_pool.close().await;
+            shutdown.store(true, Ordering::SeqCst);
+            let _ = proxy_thread.join();
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// A stalled/blackholed PostgreSQL socket during `BEGIN`, timeout setup, or
+    /// the reconcile statement must still honor the client-side wall-clock
+    /// deadline and synchronously detach the connection so even a 1-connection
+    /// platform pool remains immediately usable afterward.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn reconcile_until_discards_stalled_begin_and_query_on_single_slot_pool()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::str::FromStr;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::time::Duration;
+
+        for (stall_needle, is_owner_page) in [
+            (b"BEGIN".as_slice(), false),
+            (b"proxiima_core.live_memory".as_slice(), false),
+            (b"proxiima_core.owners".as_slice(), true),
+        ] {
+            let (pg, db_name) = fresh_pg("proxiima_spg_reconcile_stalled_socket").await;
+            let result: Result<(), Box<dyn std::error::Error>> = async {
+                let pool = pg.pool_for_tests();
+                let owner = owner_fixture();
+                seed_uncovered_heads(pool, &owner, 2).await?;
+
+                let (_runtime_url, platform_url) =
+                    proxiima_pg_testkit::split_role_urls(&db_name).await?;
+                let mut parsed = sqlx::postgres::PgConnectOptions::from_str(&platform_url)?;
+                let pg_host = parsed.get_host().to_owned();
+                let pg_port = parsed.get_port();
+
+                let listener = TcpListener::bind("127.0.0.1:0")?;
+                let proxy_addr = listener.local_addr()?;
+                listener.set_nonblocking(true)?;
+
+                let armed = Arc::new(AtomicBool::new(false));
+                let release = Arc::new(AtomicBool::new(false));
+                let shutdown = Arc::new(AtomicBool::new(false));
+                let intercepted = Arc::new(AtomicBool::new(false));
+                let needle = stall_needle.to_vec();
+
+                let accept_armed = armed.clone();
+                let accept_release = release.clone();
+                let accept_shutdown = shutdown.clone();
+                let accept_intercepted = intercepted.clone();
+                let upstream_addr = format!("{pg_host}:{pg_port}");
+                let proxy_thread = std::thread::spawn(move || {
+                    let mut workers = Vec::new();
+                    while !accept_shutdown.load(Ordering::SeqCst) {
+                        match listener.accept() {
+                            Ok((client, _)) => {
+                                let Ok(upstream) = TcpStream::connect(&upstream_addr) else {
+                                    break;
+                                };
+                                let _ = client.set_nodelay(true);
+                                let _ = upstream.set_nodelay(true);
+                                let _ = client.set_read_timeout(Some(Duration::from_millis(50)));
+                                let _ = upstream.set_read_timeout(Some(Duration::from_millis(50)));
+                                let hold = Arc::new(AtomicBool::new(false));
+                                let (mut c_read, mut c_write) = match client.try_clone() {
+                                    Ok(dup) => (client, dup),
+                                    Err(_) => continue,
+                                };
+                                let (mut u_read, mut u_write) = match upstream.try_clone() {
+                                    Ok(dup) => (upstream, dup),
+                                    Err(_) => continue,
+                                };
+                                let c2u_armed = accept_armed.clone();
+                                let c2u_hold = hold.clone();
+                                let c2u_intercepted = accept_intercepted.clone();
+                                let c2u_stop = accept_shutdown.clone();
+                                let c2u_needle = needle.clone();
+                                workers.push(std::thread::spawn(move || {
+                                    let mut buf = [0_u8; 8192];
+                                    while !c2u_stop.load(Ordering::SeqCst) {
+                                        match c_read.read(&mut buf) {
+                                            Ok(0) => break,
+                                            Ok(n) => {
+                                                let chunk = &buf[..n];
+                                                if c2u_armed.load(Ordering::SeqCst)
+                                                    && chunk
+                                                        .windows(c2u_needle.len())
+                                                        .any(|w| w == c2u_needle.as_slice())
+                                                {
+                                                    c2u_hold.store(true, Ordering::SeqCst);
+                                                    c2u_intercepted.store(true, Ordering::SeqCst);
+                                                }
+                                                if u_write.write_all(chunk).is_err() {
+                                                    break;
+                                                }
+                                            }
+                                            Err(e)
+                                                if e.kind() == std::io::ErrorKind::WouldBlock
+                                                    || e.kind() == std::io::ErrorKind::TimedOut => {
+                                            }
+                                            Err(_) => break,
+                                        }
+                                    }
+                                }));
+                                let u2c_hold = hold;
+                                let u2c_release = accept_release.clone();
+                                let u2c_stop = accept_shutdown.clone();
+                                workers.push(std::thread::spawn(move || {
+                                    let mut buf = [0_u8; 8192];
+                                    while !u2c_stop.load(Ordering::SeqCst) {
+                                        match u_read.read(&mut buf) {
+                                            Ok(0) => break,
+                                            Ok(n) => {
+                                                while u2c_hold.load(Ordering::SeqCst)
+                                                    && !u2c_release.load(Ordering::SeqCst)
+                                                    && !u2c_stop.load(Ordering::SeqCst)
+                                                {
+                                                    std::thread::sleep(Duration::from_millis(10));
+                                                }
+                                                if u2c_stop.load(Ordering::SeqCst) {
+                                                    break;
+                                                }
+                                                if c_write.write_all(&buf[..n]).is_err() {
+                                                    break;
+                                                }
+                                            }
+                                            Err(e)
+                                                if e.kind() == std::io::ErrorKind::WouldBlock
+                                                    || e.kind() == std::io::ErrorKind::TimedOut => {
+                                            }
+                                            Err(_) => break,
+                                        }
+                                    }
+                                }));
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    for worker in workers {
+                        let _ = worker.join();
+                    }
+                });
+
+                parsed = parsed.host("127.0.0.1").port(proxy_addr.port());
+                let proxy_pool = sqlx::postgres::PgPoolOptions::new()
+                    .max_connections(1)
+                    .acquire_timeout(Duration::from_secs(2))
+                    .connect_with(parsed)
+                    .await?;
+                let proxy_platform =
+                    crate::PgPlatformScope::new(proxy_pool.clone(), &["proxiima_core"]).await?;
+
+                armed.store(true, Ordering::SeqCst);
+                let (_tx, stop) = proxiima_core::storage_ports::ReconcileStop::channel();
+                let stop =
+                    stop.with_deadline(tokio::time::Instant::now() + Duration::from_millis(250));
+                let started = tokio::time::Instant::now();
+                if is_owner_page {
+                    let page = tokio::time::timeout(
+                        Duration::from_secs(4),
+                        super::super::embedding_owner_page_until(
+                            &proxy_pool,
+                            &proxy_platform,
+                            None,
+                            100,
+                            &stop,
+                        ),
+                    )
+                    .await
+                    .expect("stalled owner-page socket must stop at the 250ms client deadline")?;
+                    assert_eq!(
+                        page,
+                        proxiima_core::OwnerPageUntilOutcome::Unsettled,
+                        "stalled owner-page query without confirmed abort must report Unsettled"
+                    );
+                } else {
+                    let outcome = tokio::time::timeout(
+                        Duration::from_secs(4),
+                        super::super::reconcile_embeddings_with_platform_until(
+                            &proxy_pool,
+                            &proxy_platform,
+                            missing_only(100),
+                            stale_claim_seconds(),
+                            &stop,
+                        ),
+                    )
+                    .await
+                    .expect("stalled socket must stop at the 250ms client deadline")?;
+                    assert_eq!(
+                        outcome,
+                        proxiima_core::ReconcileUntilOutcome::Unsettled(
+                            proxiima_core::EmbeddingReconcileOutcome::default()
+                        ),
+                        "stalled phase without confirmed cleanup must report Unsettled"
+                    );
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(2),
+                    "stalled socket returned promptly: {:?}",
+                    started.elapsed()
+                );
+                assert!(
+                    intercepted.load(Ordering::SeqCst),
+                    "proxy must have intercepted stalled phase"
+                );
+
+                // Disarm for new connections while keeping the old socket held:
+                // because the stalled connection was detached synchronously,
+                // slot 1 must already be free for a fresh connection.
+                armed.store(false, Ordering::SeqCst);
+                let probe: i32 = sqlx::query_scalar("SELECT 1")
+                    .fetch_one(&proxy_pool)
+                    .await?;
+                assert_eq!(probe, 1);
+
+                release.store(true, Ordering::SeqCst);
+                proxy_pool.close().await;
+                shutdown.store(true, Ordering::SeqCst);
+                let _ = proxy_thread.join();
+                Ok(())
+            }
+            .await;
+            drop(pg);
+            drop_db(&db_name).await?;
+            result?;
+        }
+        Ok(())
+    }
+
+    /// If the TCP connection drops after PostgreSQL receives `COMMIT` (before
+    /// the local deadline expires), the server-side commit outcome is still
+    /// ambiguous and must be reported as `ReconcileUntilOutcome::UnsettledCommit`
+    /// rather than an ordinary error that would let the worker acknowledge
+    /// quiescence.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn reconcile_until_reports_unsettled_commit_on_connection_drop_after_commit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::{Read, Write};
+        use std::net::{Shutdown, TcpListener, TcpStream};
+        use std::str::FromStr;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+        use std::time::Duration;
+
+        let (pg, db_name) = fresh_pg("proxiima_spg_reconcile_commit_drop").await;
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests();
+            let owner = owner_fixture();
+            seed_uncovered_heads(pool, &owner, 2).await?;
+
+            let (_runtime_url, platform_url) =
+                proxiima_pg_testkit::split_role_urls(&db_name).await?;
+            let mut parsed = sqlx::postgres::PgConnectOptions::from_str(&platform_url)?;
+            let pg_host = parsed.get_host().to_owned();
+            let pg_port = parsed.get_port();
+
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let proxy_addr = listener.local_addr()?;
+            listener.set_nonblocking(true)?;
+
+            let drop_commit = Arc::new(AtomicBool::new(false));
+            let commit_count = Arc::new(AtomicUsize::new(0));
+            let saw_dropped_commit = Arc::new(AtomicBool::new(false));
+            let shutdown = Arc::new(AtomicBool::new(false));
+
+            let accept_drop = drop_commit.clone();
+            let accept_commits = commit_count.clone();
+            let accept_saw = saw_dropped_commit.clone();
+            let accept_shutdown = shutdown.clone();
+            let upstream_addr = format!("{pg_host}:{pg_port}");
+            let proxy_thread = std::thread::spawn(move || {
+                let mut workers = Vec::new();
+                while !accept_shutdown.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((client, _)) => {
+                            let Ok(upstream) = TcpStream::connect(&upstream_addr) else {
+                                break;
+                            };
+                            let _ = client.set_nodelay(true);
+                            let _ = upstream.set_nodelay(true);
+                            let _ = client.set_read_timeout(Some(Duration::from_millis(50)));
+                            let _ = upstream.set_read_timeout(Some(Duration::from_millis(50)));
+                            let killed = Arc::new(AtomicBool::new(false));
+                            let (mut c_read, mut c_write) = match client.try_clone() {
+                                Ok(dup) => (client, dup),
+                                Err(_) => continue,
+                            };
+                            let (mut u_read, mut u_write) = match upstream.try_clone() {
+                                Ok(dup) => (upstream, dup),
+                                Err(_) => continue,
+                            };
+                            let c2u_drop = accept_drop.clone();
+                            let c2u_commits = accept_commits.clone();
+                            let c2u_saw = accept_saw.clone();
+                            let c2u_killed = killed.clone();
+                            let c2u_stop = accept_shutdown.clone();
+                            workers.push(std::thread::spawn(move || {
+                                let mut buf = [0_u8; 8192];
+                                while !c2u_stop.load(Ordering::SeqCst) {
+                                    match c_read.read(&mut buf) {
+                                        Ok(0) => break,
+                                        Ok(n) => {
+                                            let chunk = &buf[..n];
+                                            let kill_after = c2u_drop.load(Ordering::SeqCst)
+                                                && chunk.windows(7).any(|w| w == b"COMMIT\0")
+                                                && c2u_commits.fetch_add(1, Ordering::SeqCst) == 1;
+                                            if kill_after {
+                                                // Mark killed BEFORE forwarding so u2c cannot
+                                                // relay CommandComplete back to the client.
+                                                c2u_killed.store(true, Ordering::SeqCst);
+                                                c2u_saw.store(true, Ordering::SeqCst);
+                                            }
+                                            if u_write.write_all(chunk).is_err() {
+                                                break;
+                                            }
+                                            if kill_after {
+                                                let _ = c_read.shutdown(Shutdown::Both);
+                                                break;
+                                            }
+                                        }
+                                        Err(e)
+                                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                                || e.kind() == std::io::ErrorKind::TimedOut => {}
+                                        Err(_) => break,
+                                    }
+                                }
+                            }));
+                            let u2c_killed = killed;
+                            let u2c_stop = accept_shutdown.clone();
+                            workers.push(std::thread::spawn(move || {
+                                let mut buf = [0_u8; 8192];
+                                while !u2c_stop.load(Ordering::SeqCst) {
+                                    match u_read.read(&mut buf) {
+                                        Ok(0) => break,
+                                        Ok(n) => {
+                                            if u2c_killed.load(Ordering::SeqCst) {
+                                                let _ = c_write.shutdown(Shutdown::Both);
+                                                break;
+                                            }
+                                            if c_write.write_all(&buf[..n]).is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Err(e)
+                                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                                || e.kind() == std::io::ErrorKind::TimedOut => {}
+                                        Err(_) => break,
+                                    }
+                                }
+                            }));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+                for worker in workers {
+                    let _ = worker.join();
+                }
+            });
+
+            parsed = parsed.host("127.0.0.1").port(proxy_addr.port());
+            let proxy_pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(1)
+                .acquire_timeout(Duration::from_secs(2))
+                .connect_with(parsed)
+                .await?;
+            let proxy_platform =
+                crate::PgPlatformScope::new(proxy_pool.clone(), &["proxiima_core"]).await?;
+
+            drop_commit.store(true, Ordering::SeqCst);
+            let (_tx, stop) = proxiima_core::storage_ports::ReconcileStop::channel();
+            // Long deadline (10s) so the transport drop happens WELL before deadline expiry.
+            let stop = stop.with_deadline(tokio::time::Instant::now() + Duration::from_secs(10));
+            let outcome = super::super::reconcile_embeddings_with_platform_until(
+                &proxy_pool,
+                &proxy_platform,
+                missing_only(100),
+                stale_claim_seconds(),
+                &stop,
+            )
+            .await?;
+            assert!(
+                saw_dropped_commit.load(Ordering::SeqCst),
+                "proxy must have dropped the client socket after forwarding COMMIT"
+            );
+            assert_eq!(
+                outcome,
+                proxiima_core::ReconcileUntilOutcome::Unsettled(
+                    proxiima_core::EmbeddingReconcileOutcome::default()
+                ),
+                "transport error after COMMIT must report UnsettledCommit even before deadline"
+            );
+
+            drop_commit.store(false, Ordering::SeqCst);
+            proxy_pool.close().await;
+            shutdown.store(true, Ordering::SeqCst);
+            let _ = proxy_thread.join();
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// A slow reconcile transaction holding the maintenance lease row lock past
+    /// the lease TTL must refresh `expires_at` right before committing so the
+    /// blocked background renewer and the next page keep the lease alive.
+    #[tokio::test]
+    async fn reconcile_with_lease_refreshes_expiry_before_releasing_row_lock()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::time::Duration;
+
+        let (pg, db_name) = fresh_pg("proxiima_spg_reconcile_lease_refresh").await;
+        let platform = pg.platform_scope_for_host();
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests();
+            let owner = owner_fixture();
+            seed_uncovered_heads(pool, &owner, 1).await?;
+
+            // Pause the reconcile INSERT for 350ms, exceeding the 200ms lease TTL.
+            sqlx::raw_sql(
+                "CREATE FUNCTION public.slow_reconcile_insert() RETURNS trigger
+                 LANGUAGE plpgsql AS $$
+                 BEGIN
+                     PERFORM pg_sleep(0.35);
+                     RETURN NULL;
+                 END $$;
+                 CREATE TRIGGER slow_reconcile_insert_trig
+                 AFTER INSERT ON proxiima_core.embedding_jobs
+                 FOR EACH STATEMENT
+                 EXECUTE FUNCTION public.slow_reconcile_insert();",
+            )
+            .execute(pool)
+            .await?;
+
+            let lease =
+                crate::maintenance_lease::MaintenanceLease::try_acquire_with_timing_for_tests(
+                    &platform,
+                    crate::maintenance_lease::LeaseName::Embedding,
+                    Duration::from_millis(200),
+                    Duration::from_millis(80),
+                )
+                .await?
+                .expect("acquired short-TTL lease");
+
+            let outcome = super::super::reconcile_embeddings_with_lease(
+                pool,
+                &platform,
+                missing_only(100),
+                stale_claim_seconds(),
+                &lease,
+            )
+            .await?;
+            assert_eq!(outcome.enqueued, 1);
+            // Lease must still be valid immediately after the slow page commits
+            // (neither self-expired nor lost by the blocked background renewer).
+            lease.renew().await.expect(
+                "lease must remain live after slow reconcile page refreshes expiry before COMMIT",
+            );
+            lease.release().await?;
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// When the background renewer starts its renewal transaction *after* the
+    /// last committed `expires_at` has passed while a slow reconcile page still
+    /// holds the lease row lock, `renew_on_connection` must lock the row by
+    /// `(name, holder)` before checking `expires_at` so it waits for the
+    /// in-flight page's refresh instead of falsely latching the lease as lost.
+    #[tokio::test]
+    async fn reconcile_with_lease_keeps_lease_when_renewer_starts_after_committed_expiry()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::time::Duration;
+
+        let (pg, db_name) = fresh_pg("proxiima_spg_reconcile_lease_late_renew").await;
+        let platform = pg.platform_scope_for_host();
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests();
+            let owner = owner_fixture();
+            seed_uncovered_heads(pool, &owner, 2).await?;
+
+            // Pause only the first reconcile INSERT for 500ms (> 200ms TTL and
+            // > 300ms renew_every) so the renewer wakes up AFTER the committed
+            // expiry while page 1 still holds the lease row lock.
+            sqlx::raw_sql(
+                "CREATE TABLE public.slow_once_marker (fired boolean NOT NULL);
+                 GRANT SELECT, INSERT ON public.slow_once_marker TO PUBLIC;
+                 CREATE FUNCTION public.slow_first_reconcile_insert() RETURNS trigger
+                 LANGUAGE plpgsql AS $$
+                 BEGIN
+                     IF NOT EXISTS (SELECT 1 FROM public.slow_once_marker) THEN
+                         INSERT INTO public.slow_once_marker VALUES (true);
+                         PERFORM pg_sleep(0.5);
+                     END IF;
+                     RETURN NULL;
+                 END $$;
+                 CREATE TRIGGER slow_first_reconcile_insert_trig
+                 AFTER INSERT ON proxiima_core.embedding_jobs
+                 FOR EACH STATEMENT
+                 EXECUTE FUNCTION public.slow_first_reconcile_insert();",
+            )
+            .execute(pool)
+            .await?;
+
+            // `renew_every = 300ms > ttl = 200ms` guarantees the renewer's
+            // first tick begins after the initial committed `expires_at`.
+            let lease =
+                crate::maintenance_lease::MaintenanceLease::try_acquire_with_timing_for_tests(
+                    &platform,
+                    crate::maintenance_lease::LeaseName::Embedding,
+                    Duration::from_millis(200),
+                    Duration::from_millis(300),
+                )
+                .await?
+                .expect("acquired short-TTL lease");
+
+            // Page 1 holds the row lock past both ttl (200ms) and renew_every (300ms),
+            // then refreshes `expires_at` before committing.
+            let first = super::super::reconcile_embeddings_with_lease(
+                pool,
+                &platform,
+                missing_only(1),
+                stale_claim_seconds(),
+                &lease,
+            )
+            .await?;
+            assert_eq!(first.enqueued, 1);
+
+            // Give the blocked renewer (which started at ~300ms) a moment to
+            // complete after page 1 releases its lock; it must NOT latch `lost`.
+            tokio::time::sleep(Duration::from_millis(80)).await;
+
+            // Page 2 and an explicit renew must both succeed on the same lease.
+            let second = super::super::reconcile_embeddings_with_lease(
+                pool,
+                &platform,
+                missing_only(10),
+                stale_claim_seconds(),
+                &lease,
+            )
+            .await?;
+            assert_eq!(second.enqueued, 1);
+            lease.renew().await.expect(
+                "renewer started after committed expiry must wait for the row lock and keep the lease",
+            );
+            lease.release().await?;
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// While a maintenance transaction holds `FOR UPDATE` on the lease row,
+    /// competing `try_acquire` calls must return `Ok(None)` immediately (busy)
+    /// without blocking until the transaction finishes; once an expired row is
+    /// unlocked, takeover computes a fresh `expires_at` under the row lock.
+    #[tokio::test]
+    async fn maintenance_lease_returns_busy_on_lock_contention_and_takes_over_after_unlock()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::time::Duration;
+
+        let (pg, db_name) = fresh_pg("proxiima_spg_lease_nowait_contention").await;
+        let platform = pg.platform_scope_for_host();
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let ttl = Duration::from_millis(200);
+            // Holder 1 takes a 200ms lease with no background renewal.
+            let lease1 =
+                crate::maintenance_lease::MaintenanceLease::try_acquire_with_timing_for_tests(
+                    &platform,
+                    crate::maintenance_lease::LeaseName::Embedding,
+                    ttl,
+                    Duration::from_secs(60),
+                )
+                .await?
+                .expect("holder 1 acquired lease");
+
+            // Simulate an open reconcile transaction holding FOR UPDATE on the
+            // lease row (both while live and after the 200ms TTL passes).
+            let mut lock_tx = platform.begin().await?;
+            sqlx::query(
+                "SELECT 1 FROM proxiima_core.maintenance_lease WHERE name = 'embedding' FOR UPDATE",
+            )
+            .fetch_one(lock_tx.as_mut())
+            .await?;
+
+            // Competing acquisition must return busy (`Ok(None)`) immediately
+            // while `lock_tx` is still held — never waiting for `lock_tx`.
+            let started = tokio::time::Instant::now();
+            let busy_while_live = tokio::time::timeout(
+                Duration::from_secs(1),
+                crate::maintenance_lease::MaintenanceLease::try_acquire_with_timing_for_tests(
+                    &platform,
+                    crate::maintenance_lease::LeaseName::Embedding,
+                    ttl,
+                    Duration::from_secs(60),
+                ),
+            )
+            .await
+            .expect("competing acquire must not block behind open transaction")?;
+            assert!(busy_while_live.is_none());
+            assert!(
+                started.elapsed() < Duration::from_millis(250),
+                "busy check should return immediately, elapsed {:?}",
+                started.elapsed()
+            );
+
+            // Even after the committed expiry passes, holding the row lock
+            // still causes contenders to skip immediately instead of blocking.
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let busy_past_ttl = tokio::time::timeout(
+                Duration::from_secs(1),
+                crate::maintenance_lease::MaintenanceLease::try_acquire_with_timing_for_tests(
+                    &platform,
+                    crate::maintenance_lease::LeaseName::Embedding,
+                    ttl,
+                    Duration::from_secs(60),
+                ),
+            )
+            .await
+            .expect("competing acquire past TTL must still return busy while row lock is held")?;
+            assert!(busy_past_ttl.is_none());
+
+            // Once `lock_tx` rolls back and releases the expired row lock, a
+            // contender takes over cleanly with a fresh TTL.
+            lock_tx.rollback().await?;
+            let lease2 =
+                crate::maintenance_lease::MaintenanceLease::try_acquire_with_timing_for_tests(
+                    &platform,
+                    crate::maintenance_lease::LeaseName::Embedding,
+                    ttl,
+                    Duration::from_secs(60),
+                )
+                .await?
+                .expect("contender took over unlocked expired lease");
+
+            let contender3 =
+                crate::maintenance_lease::MaintenanceLease::try_acquire_with_timing_for_tests(
+                    &platform,
+                    crate::maintenance_lease::LeaseName::Embedding,
+                    Duration::from_secs(5),
+                    Duration::from_secs(60),
+                )
+                .await?;
+            assert!(
+                contender3.is_none(),
+                "contender 3 must not steal freshly taken lease2"
+            );
+            lease2
+                .renew()
+                .await
+                .expect("taken-over lease2 must have a fresh TTL");
+
+            lease2.release().await?;
+            drop(lease1);
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// Both `sweep_orphan_embedding_rows_with_lock` and single-space
+    /// `reconcile_embeddings_with_lock` must fence their write transactions on
+    /// the held maintenance lease and refuse to delete orphans or enqueue jobs
+    /// once another holder has taken over.
+    #[tokio::test]
+    async fn maintenance_lease_fences_orphan_sweep_and_single_model_reconcile()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (pg, db_name) = fresh_pg("proxiima_spg_lease_fences_sweep_and_single").await;
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests();
+            let owner = owner_fixture();
+            seed_uncovered_heads(pool, &owner, 1).await?;
+
+            // Insert an orphan embedding_jobs row referencing a nonexistent entity.
+            let orphan_entity = Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO proxiima_core.embedding_jobs
+                     (entity_id, model_id, dim, owner_id, status)
+                 VALUES ($1, 'orphan-model', 768, $2, 'pending')",
+            )
+            .bind(orphan_entity)
+            .bind(owner.into_inner())
+            .execute(pool)
+            .await?;
+
+            let lock1 = pg
+                .try_embedding_maintenance_lock()
+                .await?
+                .expect("holder 1 acquired lease");
+
+            // Expire holder 1's lease and let holder 2 take over.
+            sqlx::query(
+                "UPDATE proxiima_core.maintenance_lease
+                    SET expires_at = clock_timestamp() - interval '1 second'
+                  WHERE name = 'embedding'",
+            )
+            .execute(pool)
+            .await?;
+            let lock2 = pg
+                .try_embedding_maintenance_lock()
+                .await?
+                .expect("holder 2 took over expired lease");
+
+            // Holder 1's fenced orphan sweep must fail without deleting the orphan row.
+            let sweep_err = pg
+                .sweep_orphan_embedding_rows_with_lock(&lock1)
+                .await
+                .expect_err("lost lease must fence orphan sweep");
+            assert!(
+                matches!(sweep_err, StorageError::Unavailable(_)),
+                "expected Unavailable, got {sweep_err:?}"
+            );
+            let orphan_still_present: i64 = sqlx::query_scalar(
+                "SELECT count(*)::bigint FROM proxiima_core.embedding_jobs WHERE entity_id = $1",
+            )
+            .bind(orphan_entity)
+            .fetch_one(pool)
+            .await?;
+            assert_eq!(
+                orphan_still_present, 1,
+                "unfenced sweep must not delete orphan"
+            );
+
+            // Holder 1's fenced single-model reconcile must fail without enqueuing jobs.
+            let reconcile_err = pg
+                .reconcile_embeddings_with_lock(missing_only(100), &lock1)
+                .await
+                .expect_err("lost lease must fence single-model reconcile");
+            assert!(
+                matches!(reconcile_err, StorageError::Unavailable(_)),
+                "expected Unavailable, got {reconcile_err:?}"
+            );
+            let total_jobs: i64 =
+                sqlx::query_scalar("SELECT count(*)::bigint FROM proxiima_core.embedding_jobs")
+                    .fetch_one(pool)
+                    .await?;
+            assert_eq!(total_jobs, 1, "lost lease must not enqueue new jobs");
+
+            // Holder 2 succeeds on both fenced operations.
+            let swept = pg.sweep_orphan_embedding_rows_with_lock(&lock2).await?;
+            assert_eq!(swept.jobs_deleted, 1);
+            let reconciled = pg
+                .reconcile_embeddings_with_lock(missing_only(100), &lock2)
+                .await?;
+            assert_eq!(reconciled.enqueued, 1);
+
+            lock2.release().await?;
+            drop(lock1);
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// When a reconcile write fails and PostgreSQL never confirms `ROLLBACK`
+    /// (here the TCP proxy drops the client socket upon seeing `ROLLBACK`),
+    /// `reconcile_embeddings_with_platform_until` must return `Unsettled`
+    /// rather than an ordinary error that would let startup proceed to drain or
+    /// acknowledge quiescence while the transaction may still hold locks.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn reconcile_until_reports_unsettled_when_rollback_after_error_is_unconfirmed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::{Read, Write};
+        use std::net::{Shutdown, TcpListener, TcpStream};
+        use std::str::FromStr;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::time::Duration;
+
+        let (pg, db_name) = fresh_pg("proxiima_spg_reconcile_rollback_drop").await;
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests();
+            let owner = owner_fixture();
+            seed_uncovered_heads(pool, &owner, 1).await?;
+
+            sqlx::raw_sql(
+                "CREATE FUNCTION public.fail_reconcile_insert() RETURNS trigger
+                 LANGUAGE plpgsql AS $$
+                 BEGIN
+                     RAISE EXCEPTION 'simulated reconcile insert failure';
+                 END $$;
+                 CREATE TRIGGER fail_reconcile_insert_trig
+                 BEFORE INSERT ON proxiima_core.embedding_jobs
+                 FOR EACH STATEMENT
+                 EXECUTE FUNCTION public.fail_reconcile_insert();",
+            )
+            .execute(pool)
+            .await?;
+
+            let (_runtime_url, platform_url) =
+                proxiima_pg_testkit::split_role_urls(&db_name).await?;
+            let mut parsed = sqlx::postgres::PgConnectOptions::from_str(&platform_url)?;
+            let pg_host = parsed.get_host().to_owned();
+            let pg_port = parsed.get_port();
+
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let proxy_addr = listener.local_addr()?;
+            listener.set_nonblocking(true)?;
+
+            let drop_rollback = Arc::new(AtomicBool::new(false));
+            let saw_dropped_rollback = Arc::new(AtomicBool::new(false));
+            let shutdown = Arc::new(AtomicBool::new(false));
+
+            let accept_drop = drop_rollback.clone();
+            let accept_saw = saw_dropped_rollback.clone();
+            let accept_shutdown = shutdown.clone();
+            let upstream_addr = format!("{pg_host}:{pg_port}");
+            let proxy_thread = std::thread::spawn(move || {
+                let mut workers = Vec::new();
+                while !accept_shutdown.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((client, _)) => {
+                            let Ok(upstream) = TcpStream::connect(&upstream_addr) else {
+                                break;
+                            };
+                            let _ = client.set_nodelay(true);
+                            let _ = upstream.set_nodelay(true);
+                            let _ = client.set_read_timeout(Some(Duration::from_millis(50)));
+                            let _ = upstream.set_read_timeout(Some(Duration::from_millis(50)));
+                            let killed = Arc::new(AtomicBool::new(false));
+                            let (mut c_read, mut c_write) = match client.try_clone() {
+                                Ok(dup) => (client, dup),
+                                Err(_) => continue,
+                            };
+                            let (mut u_read, mut u_write) = match upstream.try_clone() {
+                                Ok(dup) => (upstream, dup),
+                                Err(_) => continue,
+                            };
+                            let c2u_drop = accept_drop.clone();
+                            let c2u_saw = accept_saw.clone();
+                            let c2u_killed = killed.clone();
+                            let c2u_stop = accept_shutdown.clone();
+                            workers.push(std::thread::spawn(move || {
+                                let mut buf = [0_u8; 8192];
+                                while !c2u_stop.load(Ordering::SeqCst) {
+                                    match c_read.read(&mut buf) {
+                                        Ok(0) => break,
+                                        Ok(n) => {
+                                            let chunk = &buf[..n];
+                                            if c2u_drop.load(Ordering::SeqCst)
+                                                && chunk.windows(8).any(|w| w == b"ROLLBACK")
+                                            {
+                                                c2u_killed.store(true, Ordering::SeqCst);
+                                                c2u_saw.store(true, Ordering::SeqCst);
+                                                let _ = c_read.shutdown(Shutdown::Both);
+                                                let _ = u_write.shutdown(Shutdown::Both);
+                                                break;
+                                            }
+                                            if u_write.write_all(chunk).is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Err(e)
+                                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                                || e.kind() == std::io::ErrorKind::TimedOut => {}
+                                        Err(_) => break,
+                                    }
+                                }
+                            }));
+                            let u2c_killed = killed;
+                            let u2c_stop = accept_shutdown.clone();
+                            workers.push(std::thread::spawn(move || {
+                                let mut buf = [0_u8; 8192];
+                                while !u2c_stop.load(Ordering::SeqCst) {
+                                    match u_read.read(&mut buf) {
+                                        Ok(0) => break,
+                                        Ok(n) => {
+                                            if u2c_killed.load(Ordering::SeqCst) {
+                                                let _ = c_write.shutdown(Shutdown::Both);
+                                                break;
+                                            }
+                                            if c_write.write_all(&buf[..n]).is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Err(e)
+                                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                                || e.kind() == std::io::ErrorKind::TimedOut => {}
+                                        Err(_) => break,
+                                    }
+                                }
+                            }));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+                for worker in workers {
+                    let _ = worker.join();
+                }
+            });
+
+            parsed = parsed.host("127.0.0.1").port(proxy_addr.port());
+            let proxy_pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(1)
+                .acquire_timeout(Duration::from_secs(2))
+                .connect_with(parsed)
+                .await?;
+            let proxy_platform =
+                crate::PgPlatformScope::new(proxy_pool.clone(), &["proxiima_core"]).await?;
+
+            drop_rollback.store(true, Ordering::SeqCst);
+            let (_tx, stop) = proxiima_core::storage_ports::ReconcileStop::channel();
+            let stop = stop.with_deadline(tokio::time::Instant::now() + Duration::from_secs(10));
+            let outcome = super::super::reconcile_embeddings_with_platform_until(
+                &proxy_pool,
+                &proxy_platform,
+                missing_only(100),
+                stale_claim_seconds(),
+                &stop,
+            )
+            .await?;
+            assert!(
+                saw_dropped_rollback.load(Ordering::SeqCst),
+                "proxy must have intercepted and dropped ROLLBACK after the write error"
+            );
+            assert_eq!(
+                outcome,
+                proxiima_core::ReconcileUntilOutcome::Unsettled(
+                    proxiima_core::EmbeddingReconcileOutcome::default()
+                ),
+                "unconfirmed ROLLBACK after a write error must report Unsettled"
+            );
+
+            drop_rollback.store(false, Ordering::SeqCst);
+            proxy_pool.close().await;
+            shutdown.store(true, Ordering::SeqCst);
+            let _ = proxy_thread.join();
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// Even when `SELECT owner_id FROM proxiima_core.owners` returns normally,
+    /// an unconfirmed `ROLLBACK` must report `OwnerPageUntilOutcome::Unsettled`
+    /// rather than `Settled`, so startup reconciliation never acknowledges
+    /// quiescence while PostgreSQL may still hold the page transaction's locks.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn owner_page_until_reports_unsettled_when_rollback_is_unconfirmed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::{Read, Write};
+        use std::net::{Shutdown, TcpListener, TcpStream};
+        use std::str::FromStr;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::time::Duration;
+
+        let (pg, db_name) = fresh_pg("proxiima_spg_owner_page_rollback_drop").await;
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests();
+            let owner = owner_fixture();
+            seed_uncovered_heads(pool, &owner, 1).await?;
+
+            let (_runtime_url, platform_url) =
+                proxiima_pg_testkit::split_role_urls(&db_name).await?;
+            let mut parsed = sqlx::postgres::PgConnectOptions::from_str(&platform_url)?;
+            let pg_host = parsed.get_host().to_owned();
+            let pg_port = parsed.get_port();
+
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let proxy_addr = listener.local_addr()?;
+            listener.set_nonblocking(true)?;
+
+            let drop_rollback = Arc::new(AtomicBool::new(false));
+            let saw_dropped_rollback = Arc::new(AtomicBool::new(false));
+            let shutdown = Arc::new(AtomicBool::new(false));
+
+            let accept_drop = drop_rollback.clone();
+            let accept_saw = saw_dropped_rollback.clone();
+            let accept_shutdown = shutdown.clone();
+            let upstream_addr = format!("{pg_host}:{pg_port}");
+            let proxy_thread = std::thread::spawn(move || {
+                let mut workers = Vec::new();
+                while !accept_shutdown.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((client, _)) => {
+                            let Ok(upstream) = TcpStream::connect(&upstream_addr) else {
+                                break;
+                            };
+                            let _ = client.set_nodelay(true);
+                            let _ = upstream.set_nodelay(true);
+                            let _ = client.set_read_timeout(Some(Duration::from_millis(50)));
+                            let _ = upstream.set_read_timeout(Some(Duration::from_millis(50)));
+                            let killed = Arc::new(AtomicBool::new(false));
+                            let (mut c_read, mut c_write) = match client.try_clone() {
+                                Ok(dup) => (client, dup),
+                                Err(_) => continue,
+                            };
+                            let (mut u_read, mut u_write) = match upstream.try_clone() {
+                                Ok(dup) => (upstream, dup),
+                                Err(_) => continue,
+                            };
+                            let c2u_drop = accept_drop.clone();
+                            let c2u_saw = accept_saw.clone();
+                            let c2u_killed = killed.clone();
+                            let c2u_stop = accept_shutdown.clone();
+                            workers.push(std::thread::spawn(move || {
+                                let mut buf = [0_u8; 8192];
+                                while !c2u_stop.load(Ordering::SeqCst) {
+                                    match c_read.read(&mut buf) {
+                                        Ok(0) => break,
+                                        Ok(n) => {
+                                            let chunk = &buf[..n];
+                                            if c2u_drop.load(Ordering::SeqCst)
+                                                && chunk.windows(8).any(|w| w == b"ROLLBACK")
+                                            {
+                                                c2u_killed.store(true, Ordering::SeqCst);
+                                                c2u_saw.store(true, Ordering::SeqCst);
+                                                let _ = c_read.shutdown(Shutdown::Both);
+                                                let _ = u_write.shutdown(Shutdown::Both);
+                                                break;
+                                            }
+                                            if u_write.write_all(chunk).is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Err(e)
+                                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                                || e.kind() == std::io::ErrorKind::TimedOut => {}
+                                        Err(_) => break,
+                                    }
+                                }
+                            }));
+                            let u2c_killed = killed;
+                            let u2c_stop = accept_shutdown.clone();
+                            workers.push(std::thread::spawn(move || {
+                                let mut buf = [0_u8; 8192];
+                                while !u2c_stop.load(Ordering::SeqCst) {
+                                    match u_read.read(&mut buf) {
+                                        Ok(0) => break,
+                                        Ok(n) => {
+                                            if u2c_killed.load(Ordering::SeqCst) {
+                                                let _ = c_write.shutdown(Shutdown::Both);
+                                                break;
+                                            }
+                                            if c_write.write_all(&buf[..n]).is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Err(e)
+                                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                                || e.kind() == std::io::ErrorKind::TimedOut => {}
+                                        Err(_) => break,
+                                    }
+                                }
+                            }));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+                for worker in workers {
+                    let _ = worker.join();
+                }
+            });
+
+            parsed = parsed.host("127.0.0.1").port(proxy_addr.port());
+            let proxy_pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(1)
+                .acquire_timeout(Duration::from_secs(2))
+                .connect_with(parsed)
+                .await?;
+            let proxy_platform =
+                crate::PgPlatformScope::new(proxy_pool.clone(), &["proxiima_core"]).await?;
+
+            drop_rollback.store(true, Ordering::SeqCst);
+            let (_tx, stop) = proxiima_core::storage_ports::ReconcileStop::channel();
+            let stop = stop.with_deadline(tokio::time::Instant::now() + Duration::from_secs(10));
+            let outcome = super::super::embedding_owner_page_until(
+                &proxy_pool,
+                &proxy_platform,
+                None,
+                100,
+                &stop,
+            )
+            .await?;
+            assert!(
+                saw_dropped_rollback.load(Ordering::SeqCst),
+                "proxy must have intercepted and dropped ROLLBACK after the owner-page SELECT"
+            );
+            assert_eq!(
+                outcome,
+                proxiima_core::OwnerPageUntilOutcome::Unsettled,
+                "unconfirmed ROLLBACK after owner-page SELECT must report Unsettled"
+            );
+
+            drop_rollback.store(false, Ordering::SeqCst);
+            proxy_pool.close().await;
+            shutdown.store(true, Ordering::SeqCst);
+            let _ = proxy_thread.join();
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// Explicit stop/quiesce arriving while a healthy owner-page `SELECT` is
+    /// pending must let the read finish within the bounded cleanup grace and
+    /// confirm `ROLLBACK`, returning `Settled(vec![])` so the embedding worker
+    /// parks quiescent and remains resumable instead of exiting `Stopped`.
+    #[tokio::test]
+    async fn owner_page_until_settles_healthy_read_when_stopped_mid_query()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::time::Duration;
+
+        let (pg, db_name) = fresh_pg("proxiima_spg_owner_page_stop_settle").await;
+        let platform = pg.platform_scope_for_host();
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests();
+            let owner = owner_fixture();
+            seed_uncovered_heads(pool, &owner, 1).await?;
+
+            // Briefly block `SELECT ... FROM proxiima_core.owners` so explicit
+            // stop arrives while the query is genuinely in flight on PostgreSQL.
+            let mut lock_tx = pool.begin().await?;
+            sqlx::raw_sql("LOCK TABLE proxiima_core.owners IN ACCESS EXCLUSIVE MODE")
+                .execute(lock_tx.as_mut())
+                .await?;
+
+            let (stop_tx, stop) = proxiima_core::storage_ports::ReconcileStop::channel();
+            let stop = stop.with_deadline(tokio::time::Instant::now() + Duration::from_secs(30));
+            let pool_c = pool.clone();
+            let platform_c = platform.clone();
+            let page_task = tokio::spawn(async move {
+                super::super::embedding_owner_page_until(&pool_c, &platform_c, None, 100, &stop)
+                    .await
+            });
+
+            // Wait until the SELECT is queued behind our table lock.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let waiting: i64 = sqlx::query_scalar(
+                        "SELECT count(*)::bigint
+                           FROM pg_stat_activity
+                          WHERE datname = current_database()
+                            AND wait_event_type = 'Lock'
+                            AND query LIKE '%FROM proxiima_core.owners%'",
+                    )
+                    .fetch_one(pool)
+                    .await
+                    .unwrap_or(0);
+                    if waiting > 0 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("owner-page SELECT entered lock wait");
+
+            // Quiesce arrives while the read is pending, then the lock clears
+            // well inside the bounded cleanup grace.
+            stop_tx.stop();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            lock_tx.rollback().await?;
+
+            let outcome = tokio::time::timeout(Duration::from_secs(5), page_task)
+                .await
+                .expect("owner-page finishes within cleanup grace")??;
+            assert_eq!(
+                outcome,
+                proxiima_core::OwnerPageUntilOutcome::Stopped,
+                "healthy read stopped mid-query must confirm ROLLBACK and return Stopped"
+            );
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// Even with `deadline = None`, explicit `stop` must interrupt a stalled
+    /// `BEGIN` in `begin_platform_tx_until`, free the single pool slot
+    /// immediately, and propagate `ReconcileUntilOutcome::Unsettled`.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn reconcile_until_stops_stalled_begin_without_deadline_and_reports_unsettled()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::str::FromStr;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::time::Duration;
+
+        let (pg, db_name) = fresh_pg("proxiima_spg_reconcile_stop_begin").await;
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests();
+            let owner = owner_fixture();
+            seed_uncovered_heads(pool, &owner, 1).await?;
+
+            let (_runtime_url, platform_url) =
+                proxiima_pg_testkit::split_role_urls(&db_name).await?;
+            let mut parsed = sqlx::postgres::PgConnectOptions::from_str(&platform_url)?;
+            let pg_host = parsed.get_host().to_owned();
+            let pg_port = parsed.get_port();
+
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let proxy_addr = listener.local_addr()?;
+            listener.set_nonblocking(true)?;
+
+            let armed = Arc::new(AtomicBool::new(false));
+            let intercepted = Arc::new(AtomicBool::new(false));
+            let release = Arc::new(AtomicBool::new(false));
+            let shutdown = Arc::new(AtomicBool::new(false));
+
+            let accept_armed = armed.clone();
+            let accept_intercepted = intercepted.clone();
+            let accept_release = release.clone();
+            let accept_shutdown = shutdown.clone();
+            let upstream_addr = format!("{pg_host}:{pg_port}");
+            let proxy_thread = std::thread::spawn(move || {
+                let mut workers = Vec::new();
+                while !accept_shutdown.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((client, _)) => {
+                            let Ok(upstream) = TcpStream::connect(&upstream_addr) else {
+                                break;
+                            };
+                            let _ = client.set_nodelay(true);
+                            let _ = upstream.set_nodelay(true);
+                            let _ = client.set_read_timeout(Some(Duration::from_millis(50)));
+                            let _ = upstream.set_read_timeout(Some(Duration::from_millis(50)));
+                            let (mut c_read, mut c_write) = match client.try_clone() {
+                                Ok(dup) => (client, dup),
+                                Err(_) => continue,
+                            };
+                            let (mut u_read, mut u_write) = match upstream.try_clone() {
+                                Ok(dup) => (upstream, dup),
+                                Err(_) => continue,
+                            };
+                            let c2u_armed = accept_armed.clone();
+                            let c2u_intercepted = accept_intercepted.clone();
+                            let c2u_release = accept_release.clone();
+                            let c2u_stop = accept_shutdown.clone();
+                            workers.push(std::thread::spawn(move || {
+                                let mut buf = [0_u8; 8192];
+                                while !c2u_stop.load(Ordering::SeqCst) {
+                                    match c_read.read(&mut buf) {
+                                        Ok(0) => break,
+                                        Ok(n) => {
+                                            let chunk = &buf[..n];
+                                            if c2u_armed.load(Ordering::SeqCst)
+                                                && chunk.windows(5).any(|w| w == b"BEGIN")
+                                            {
+                                                c2u_intercepted.store(true, Ordering::SeqCst);
+                                                while !c2u_release.load(Ordering::SeqCst)
+                                                    && !c2u_stop.load(Ordering::SeqCst)
+                                                {
+                                                    std::thread::sleep(Duration::from_millis(10));
+                                                }
+                                                break;
+                                            }
+                                            if u_write.write_all(chunk).is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Err(e)
+                                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                                || e.kind() == std::io::ErrorKind::TimedOut => {}
+                                        Err(_) => break,
+                                    }
+                                }
+                            }));
+                            let u2c_stop = accept_shutdown.clone();
+                            workers.push(std::thread::spawn(move || {
+                                let mut buf = [0_u8; 8192];
+                                while !u2c_stop.load(Ordering::SeqCst) {
+                                    match u_read.read(&mut buf) {
+                                        Ok(0) => break,
+                                        Ok(n) => {
+                                            if c_write.write_all(&buf[..n]).is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Err(e)
+                                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                                || e.kind() == std::io::ErrorKind::TimedOut => {}
+                                        Err(_) => break,
+                                    }
+                                }
+                            }));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+                for worker in workers {
+                    let _ = worker.join();
+                }
+            });
+
+            parsed = parsed.host("127.0.0.1").port(proxy_addr.port());
+            let proxy_pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(1)
+                .acquire_timeout(Duration::from_secs(2))
+                .connect_with(parsed)
+                .await?;
+            let proxy_platform =
+                crate::PgPlatformScope::new(proxy_pool.clone(), &["proxiima_core"]).await?;
+
+            armed.store(true, Ordering::SeqCst);
+            // Explicitly NO deadline attached (`deadline = None`).
+            let (stop_tx, stop) = proxiima_core::storage_ports::ReconcileStop::channel();
+            let pool_c = proxy_pool.clone();
+            let platform_c = proxy_platform.clone();
+            let task = tokio::spawn(async move {
+                super::super::reconcile_embeddings_with_platform_until(
+                    &pool_c,
+                    &platform_c,
+                    missing_only(100),
+                    stale_claim_seconds(),
+                    &stop,
+                )
+                .await
+            });
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !intercepted.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("proxy intercepted stalled BEGIN");
+
+            stop_tx.stop();
+            let outcome = tokio::time::timeout(Duration::from_secs(4), task)
+                .await
+                .expect("explicit stop without deadline must interrupt stalled BEGIN")??;
+            assert_eq!(
+                outcome,
+                proxiima_core::ReconcileUntilOutcome::Unsettled(
+                    proxiima_core::EmbeddingReconcileOutcome::default()
+                ),
+                "stalled BEGIN interrupted by stop without confirmed cleanup must report Unsettled"
+            );
+
+            armed.store(false, Ordering::SeqCst);
+            let probe: i32 = sqlx::query_scalar("SELECT 1")
+                .fetch_one(&proxy_pool)
+                .await?;
+            assert_eq!(probe, 1);
+
+            release.store(true, Ordering::SeqCst);
+            proxy_pool.close().await;
+            shutdown.store(true, Ordering::SeqCst);
+            let _ = proxy_thread.join();
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// A routine explicit pause/quiesce arriving while `BEGIN` is briefly in
+    /// flight against a healthy PostgreSQL server must let `BEGIN` finish
+    /// within the bounded cleanup grace, confirm `ROLLBACK`, and return
+    /// `Settled` rather than `Unsettled` (keeping the worker resumable).
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn reconcile_until_settles_healthy_begin_when_stopped_mid_setup()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::str::FromStr;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::time::Duration;
+
+        let (pg, db_name) = fresh_pg("proxiima_spg_reconcile_pause_begin").await;
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests();
+            let owner = owner_fixture();
+            seed_uncovered_heads(pool, &owner, 1).await?;
+
+            let (_runtime_url, platform_url) =
+                proxiima_pg_testkit::split_role_urls(&db_name).await?;
+            let mut parsed = sqlx::postgres::PgConnectOptions::from_str(&platform_url)?;
+            let pg_host = parsed.get_host().to_owned();
+            let pg_port = parsed.get_port();
+
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let proxy_addr = listener.local_addr()?;
+            listener.set_nonblocking(true)?;
+
+            let armed = Arc::new(AtomicBool::new(false));
+            let intercepted = Arc::new(AtomicBool::new(false));
+            let release = Arc::new(AtomicBool::new(false));
+            let shutdown = Arc::new(AtomicBool::new(false));
+
+            let accept_armed = armed.clone();
+            let accept_intercepted = intercepted.clone();
+            let accept_release = release.clone();
+            let accept_shutdown = shutdown.clone();
+            let upstream_addr = format!("{pg_host}:{pg_port}");
+            let proxy_thread = std::thread::spawn(move || {
+                let mut workers = Vec::new();
+                while !accept_shutdown.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((client, _)) => {
+                            let Ok(upstream) = TcpStream::connect(&upstream_addr) else {
+                                break;
+                            };
+                            let _ = client.set_nodelay(true);
+                            let _ = upstream.set_nodelay(true);
+                            let _ = client.set_read_timeout(Some(Duration::from_millis(50)));
+                            let _ = upstream.set_read_timeout(Some(Duration::from_millis(50)));
+                            let (mut c_read, mut c_write) = match client.try_clone() {
+                                Ok(dup) => (client, dup),
+                                Err(_) => continue,
+                            };
+                            let (mut u_read, mut u_write) = match upstream.try_clone() {
+                                Ok(dup) => (upstream, dup),
+                                Err(_) => continue,
+                            };
+                            let c2u_armed = accept_armed.clone();
+                            let c2u_intercepted = accept_intercepted.clone();
+                            let c2u_release = accept_release.clone();
+                            let c2u_stop = accept_shutdown.clone();
+                            workers.push(std::thread::spawn(move || {
+                                let mut buf = [0_u8; 8192];
+                                while !c2u_stop.load(Ordering::SeqCst) {
+                                    match c_read.read(&mut buf) {
+                                        Ok(0) => break,
+                                        Ok(n) => {
+                                            let chunk = &buf[..n];
+                                            if c2u_armed.load(Ordering::SeqCst)
+                                                && !c2u_intercepted.load(Ordering::SeqCst)
+                                                && chunk.windows(5).any(|w| w == b"BEGIN")
+                                            {
+                                                c2u_intercepted.store(true, Ordering::SeqCst);
+                                                while !c2u_release.load(Ordering::SeqCst)
+                                                    && !c2u_stop.load(Ordering::SeqCst)
+                                                {
+                                                    std::thread::sleep(Duration::from_millis(10));
+                                                }
+                                            }
+                                            if u_write.write_all(chunk).is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Err(e)
+                                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                                || e.kind() == std::io::ErrorKind::TimedOut => {}
+                                        Err(_) => break,
+                                    }
+                                }
+                            }));
+                            let u2c_stop = accept_shutdown.clone();
+                            workers.push(std::thread::spawn(move || {
+                                let mut buf = [0_u8; 8192];
+                                while !u2c_stop.load(Ordering::SeqCst) {
+                                    match u_read.read(&mut buf) {
+                                        Ok(0) => break,
+                                        Ok(n) => {
+                                            if c_write.write_all(&buf[..n]).is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Err(e)
+                                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                                || e.kind() == std::io::ErrorKind::TimedOut => {}
+                                        Err(_) => break,
+                                    }
+                                }
+                            }));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+                for worker in workers {
+                    let _ = worker.join();
+                }
+            });
+
+            parsed = parsed.host("127.0.0.1").port(proxy_addr.port());
+            let proxy_pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(1)
+                .acquire_timeout(Duration::from_secs(2))
+                .connect_with(parsed)
+                .await?;
+            let proxy_platform =
+                crate::PgPlatformScope::new(proxy_pool.clone(), &["proxiima_core"]).await?;
+
+            armed.store(true, Ordering::SeqCst);
+            let (stop_tx, stop) = proxiima_core::storage_ports::ReconcileStop::channel();
+            let stop = stop.with_deadline(tokio::time::Instant::now() + Duration::from_secs(10));
+            let pool_c = proxy_pool.clone();
+            let platform_c = proxy_platform.clone();
+            let task = tokio::spawn(async move {
+                super::super::reconcile_embeddings_with_platform_until(
+                    &pool_c,
+                    &platform_c,
+                    missing_only(100),
+                    stale_claim_seconds(),
+                    &stop,
+                )
+                .await
+            });
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !intercepted.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("proxy intercepted in-flight BEGIN");
+
+            // Quiesce arrives while BEGIN is in flight, then healthy PG replies.
+            stop_tx.stop();
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            release.store(true, Ordering::SeqCst);
+
+            let outcome = tokio::time::timeout(Duration::from_secs(4), task)
+                .await
+                .expect("routine pause during healthy BEGIN settles cleanly")??;
+            assert_eq!(
+                outcome,
+                proxiima_core::ReconcileUntilOutcome::Stopped(
+                    proxiima_core::EmbeddingReconcileOutcome::default()
+                ),
+                "healthy BEGIN paused by quiesce must confirm ROLLBACK and return Stopped"
+            );
+
+            proxy_pool.close().await;
+            shutdown.store(true, Ordering::SeqCst);
+            let _ = proxy_thread.join();
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// Even with `deadline = None`, explicit `stop` during a lock-blocked
+    /// reconcile write must bound the wait to the cleanup grace and return
+    /// `ReconcileUntilOutcome::Unsettled` rather than blocking indefinitely.
+    #[tokio::test]
+    async fn reconcile_until_bounds_locked_write_on_explicit_stop_without_deadline()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::time::Duration;
+
+        let (pg, db_name) = fresh_pg("proxiima_spg_reconcile_stop_locked_write").await;
+        let platform = pg.platform_scope_for_host();
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests();
+            let owner = owner_fixture();
+            seed_uncovered_heads(pool, &owner, 1).await?;
+
+            // Hold an advisory lock behind an embedding_jobs INSERT trigger so
+            // `reconcile_page` blocks in PostgreSQL without any wall-clock deadline.
+            let mut holder = pool.acquire().await?;
+            sqlx::query("SELECT pg_advisory_lock(4242, 9)")
+                .execute(&mut *holder)
+                .await?;
+            sqlx::raw_sql(
+                "CREATE FUNCTION public.hold_reconcile_for_stop() RETURNS trigger
+                 LANGUAGE plpgsql AS $$
+                 BEGIN
+                     PERFORM pg_advisory_lock(4242, 9);
+                     PERFORM pg_advisory_unlock(4242, 9);
+                     RETURN NULL;
+                 END $$;
+                 CREATE TRIGGER hold_reconcile_for_stop_trig
+                 AFTER INSERT ON proxiima_core.embedding_jobs
+                 FOR EACH STATEMENT
+                 EXECUTE FUNCTION public.hold_reconcile_for_stop();",
+            )
+            .execute(pool)
+            .await?;
+
+            let (stop_tx, stop) = proxiima_core::storage_ports::ReconcileStop::channel();
+            let pool_c = pool.clone();
+            let platform_c = platform.clone();
+            let task = tokio::spawn(async move {
+                super::super::reconcile_embeddings_with_platform_until(
+                    &pool_c,
+                    &platform_c,
+                    missing_only(100),
+                    stale_claim_seconds(),
+                    &stop,
+                )
+                .await
+            });
+
+            // Wait until the reconcile write statement blocks on the advisory lock.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let blocked: Option<i32> = sqlx::query_scalar(
+                        "SELECT pid FROM pg_locks
+                          WHERE locktype = 'advisory'
+                            AND classid = 4242
+                            AND objid = 9
+                            AND NOT granted
+                          LIMIT 1",
+                    )
+                    .fetch_optional(pool)
+                    .await
+                    .unwrap_or(None);
+                    if blocked.is_some() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("reconcile write entered lock wait");
+
+            stop_tx.stop();
+            let outcome = tokio::time::timeout(Duration::from_secs(4), task)
+                .await
+                .expect("explicit stop without deadline must bound locked write")??;
+            assert_eq!(
+                outcome,
+                proxiima_core::ReconcileUntilOutcome::Unsettled(
+                    proxiima_core::EmbeddingReconcileOutcome::default()
+                ),
+                "locked write interrupted by stop without confirmed abort must report Unsettled"
+            );
+
+            sqlx::query("SELECT pg_advisory_unlock(4242, 9)")
+                .execute(&mut *holder)
+                .await?;
+            drop(holder);
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// `confirm_backend_exited` returns `false` while the target PostgreSQL
+    /// backend is still present in `pg_stat_activity` (or past deadline),
+    /// returns `false` whenever the probe reaches a different PostgreSQL
+    /// instance or timeline (failover safety, even if the PID is absent from
+    /// `pg_stat_activity`), and returns `true` only once the original instance
+    /// confirms the backend has exited and released all transaction locks.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn reconcile_until_confirms_backend_exit_in_pg_stat_activity()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::time::Duration;
+
+        let (pg, db_name) = fresh_pg("proxiima_spg_reconcile_backend_exit").await;
+        let platform = pg.platform_scope_for_host();
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let conn = platform.acquire_connection().await?;
+            let mut tx_conn = conn.detach();
+            let (pid, backend_start, postmaster_start, system_identifier, timeline_id): (
+                i32,
+                time::OffsetDateTime,
+                time::OffsetDateTime,
+                i64,
+                i32,
+            ) = sqlx::query_as(
+                "SELECT pg_backend_pid(),
+                        a.backend_start,
+                        pg_postmaster_start_time(),
+                        cs.system_identifier,
+                        cc.timeline_id
+                   FROM pg_stat_activity a
+                  CROSS JOIN pg_control_system() cs
+                  CROSS JOIN pg_control_checkpoint() cc
+                  WHERE a.pid = pg_backend_pid()
+                    AND a.backend_start IS NOT NULL",
+            )
+            .fetch_one(&mut tx_conn)
+            .await?;
+
+            // While the backend is still alive on the same instance,
+            // confirmation must return false within the short deadline rather
+            // than assuming locks are gone.
+            let short = tokio::time::Instant::now() + Duration::from_millis(60);
+            assert!(
+                !super::super::reconcile::confirm_backend_exited_for_tests(
+                    &platform,
+                    pid,
+                    backend_start,
+                    postmaster_start,
+                    system_identifier,
+                    timeline_id,
+                    Some(short),
+                )
+                .await,
+                "live backend must not be confirmed exited"
+            );
+
+            // Simulate probing a different PostgreSQL instance after failover
+            // where the original backend PID does not exist in `pg_stat_activity`
+            // at all: differing postmaster_start, system_identifier, or
+            // timeline_id must each refuse confirmation (returning false ->
+            // Unsettled) instead of falsely assuming instance A exited.
+            let generous = tokio::time::Instant::now() + Duration::from_secs(2);
+            let absent_pid = -1;
+            assert!(
+                !super::super::reconcile::confirm_backend_exited_for_tests(
+                    &platform,
+                    absent_pid,
+                    backend_start,
+                    postmaster_start - time::Duration::seconds(1),
+                    system_identifier,
+                    timeline_id,
+                    Some(generous),
+                )
+                .await,
+                "different postmaster_start must not confirm exit"
+            );
+            assert!(
+                !super::super::reconcile::confirm_backend_exited_for_tests(
+                    &platform,
+                    absent_pid,
+                    backend_start,
+                    postmaster_start,
+                    system_identifier.wrapping_add(1),
+                    timeline_id,
+                    Some(generous),
+                )
+                .await,
+                "different system_identifier must not confirm exit"
+            );
+            assert!(
+                !super::super::reconcile::confirm_backend_exited_for_tests(
+                    &platform,
+                    absent_pid,
+                    backend_start,
+                    postmaster_start,
+                    system_identifier,
+                    timeline_id.wrapping_add(1),
+                    Some(generous),
+                )
+                .await,
+                "different timeline_id must not confirm exit"
+            );
+
+            // Closing the connection terminates the backend on the same
+            // instance; confirmation then returns true strictly within the
+            // deadline.
+            drop(tx_conn);
+            let generous = tokio::time::Instant::now() + Duration::from_secs(2);
+            assert!(
+                super::super::reconcile::confirm_backend_exited_for_tests(
+                    &platform,
+                    pid,
+                    backend_start,
+                    postmaster_start,
+                    system_identifier,
+                    timeline_id,
+                    Some(generous),
+                )
+                .await,
+                "exited backend on same instance must be confirmed gone from pg_stat_activity"
+            );
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// When PostgreSQL raises an ordinary `ERROR` during `COMMIT` (here a
+    /// deferred constraint trigger) and flushes `ErrorResponse` before
+    /// settlement (`ReadyForQuery` / `ROLLBACK`) is confirmed, reconcile must
+    /// report `ReconcileUntilOutcome::Unsettled` rather than returning an
+    /// ordinary error that would allow startup to acknowledge quiescence while
+    /// locks may still be held. Once PostgreSQL confirms settlement, the
+    /// underlying commit error is propagated.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn reconcile_until_reports_unsettled_when_commit_error_settlement_is_unconfirmed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::{Read, Write};
+        use std::net::{Shutdown, TcpListener, TcpStream};
+        use std::str::FromStr;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+        use std::time::Duration;
+
+        let (pg, db_name) = fresh_pg("proxiima_spg_reconcile_commit_err_settle").await;
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests();
+            let owner = owner_fixture();
+            seed_uncovered_heads(pool, &owner, 1).await?;
+
+            // A DEFERRABLE INITIALLY DEFERRED constraint trigger fires during
+            // COMMIT with an ordinary non-fatal SQLSTATE P0001 ErrorResponse.
+            sqlx::raw_sql(
+                "CREATE FUNCTION public.fail_reconcile_commit() RETURNS trigger
+                 LANGUAGE plpgsql AS $$
+                 BEGIN
+                     RAISE EXCEPTION 'simulated deferred commit failure';
+                 END $$;
+                 CREATE CONSTRAINT TRIGGER fail_reconcile_commit_trig
+                 AFTER INSERT ON proxiima_core.embedding_jobs
+                 DEFERRABLE INITIALLY DEFERRED
+                 FOR EACH ROW
+                 EXECUTE FUNCTION public.fail_reconcile_commit();",
+            )
+            .execute(pool)
+            .await?;
+
+            let (_runtime_url, platform_url) =
+                proxiima_pg_testkit::split_role_urls(&db_name).await?;
+            let mut parsed = sqlx::postgres::PgConnectOptions::from_str(&platform_url)?;
+            let pg_host = parsed.get_host().to_owned();
+            let pg_port = parsed.get_port();
+
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let proxy_addr = listener.local_addr()?;
+            listener.set_nonblocking(true)?;
+
+            let cut_after_commit_err = Arc::new(AtomicBool::new(true));
+            let saw_commit_err_cut = Arc::new(AtomicBool::new(false));
+            let commit_count = Arc::new(AtomicUsize::new(0));
+            let shutdown = Arc::new(AtomicBool::new(false));
+
+            let accept_cut = cut_after_commit_err.clone();
+            let accept_saw = saw_commit_err_cut.clone();
+            let accept_commits = commit_count.clone();
+            let accept_shutdown = shutdown.clone();
+            let upstream_addr = format!("{pg_host}:{pg_port}");
+            let proxy_thread = std::thread::spawn(move || {
+                let mut workers = Vec::new();
+                while !accept_shutdown.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((client, _)) => {
+                            let Ok(upstream) = TcpStream::connect(&upstream_addr) else {
+                                break;
+                            };
+                            let _ = client.set_nodelay(true);
+                            let _ = upstream.set_nodelay(true);
+                            let _ = client.set_read_timeout(Some(Duration::from_millis(50)));
+                            let _ = upstream.set_read_timeout(Some(Duration::from_millis(50)));
+                            let watch_err = Arc::new(AtomicBool::new(false));
+                            let (mut c_read, mut c_write) = match client.try_clone() {
+                                Ok(dup) => (client, dup),
+                                Err(_) => continue,
+                            };
+                            let (mut u_read, mut u_write) = match upstream.try_clone() {
+                                Ok(dup) => (upstream, dup),
+                                Err(_) => continue,
+                            };
+                            let c2u_cut = accept_cut.clone();
+                            let c2u_commits = accept_commits.clone();
+                            let c2u_watch = watch_err.clone();
+                            let c2u_stop = accept_shutdown.clone();
+                            workers.push(std::thread::spawn(move || {
+                                let mut buf = [0_u8; 8192];
+                                while !c2u_stop.load(Ordering::SeqCst) {
+                                    match c_read.read(&mut buf) {
+                                        Ok(0) => break,
+                                        Ok(n) => {
+                                            let chunk = &buf[..n];
+                                            if c2u_cut.load(Ordering::SeqCst)
+                                                && chunk.windows(7).any(|w| w == b"COMMIT\0")
+                                                && c2u_commits.fetch_add(1, Ordering::SeqCst) == 1
+                                            {
+                                                c2u_watch.store(true, Ordering::SeqCst);
+                                            }
+                                            if u_write.write_all(chunk).is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Err(e)
+                                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                                || e.kind() == std::io::ErrorKind::TimedOut => {}
+                                        Err(_) => break,
+                                    }
+                                }
+                            }));
+                            let u2c_watch = watch_err;
+                            let u2c_saw = accept_saw.clone();
+                            let u2c_stop = accept_shutdown.clone();
+                            workers.push(std::thread::spawn(move || {
+                                let mut buf = [0_u8; 8192];
+                                let mut pending = Vec::<u8>::new();
+                                while !u2c_stop.load(Ordering::SeqCst) {
+                                    match u_read.read(&mut buf) {
+                                        Ok(0) => break,
+                                        Ok(n) => {
+                                            if !u2c_watch.load(Ordering::SeqCst) {
+                                                if c_write.write_all(&buf[..n]).is_err() {
+                                                    break;
+                                                }
+                                                continue;
+                                            }
+                                            pending.extend_from_slice(&buf[..n]);
+                                            let mut pos = 0;
+                                            let mut cut = false;
+                                            while pending.len().saturating_sub(pos) >= 5 {
+                                                let tag = pending[pos];
+                                                let len = u32::from_be_bytes([
+                                                    pending[pos + 1],
+                                                    pending[pos + 2],
+                                                    pending[pos + 3],
+                                                    pending[pos + 4],
+                                                ])
+                                                    as usize;
+                                                let msg_len = 1 + len;
+                                                if pending.len().saturating_sub(pos) < msg_len {
+                                                    break;
+                                                }
+                                                if c_write
+                                                    .write_all(&pending[pos..pos + msg_len])
+                                                    .is_err()
+                                                {
+                                                    cut = true;
+                                                    break;
+                                                }
+                                                pos += msg_len;
+                                                if tag == b'E' {
+                                                    // Deliver ErrorResponse only, then sever before
+                                                    // ReadyForQuery / ROLLBACK confirmation.
+                                                    let _ = c_write.flush();
+                                                    u2c_saw.store(true, Ordering::SeqCst);
+                                                    let _ = c_write.shutdown(Shutdown::Both);
+                                                    let _ = u_read.shutdown(Shutdown::Both);
+                                                    cut = true;
+                                                    break;
+                                                }
+                                            }
+                                            if cut {
+                                                break;
+                                            }
+                                            pending.drain(..pos);
+                                        }
+                                        Err(e)
+                                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                                || e.kind() == std::io::ErrorKind::TimedOut => {}
+                                        Err(_) => break,
+                                    }
+                                }
+                            }));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+                for worker in workers {
+                    let _ = worker.join();
+                }
+            });
+
+            parsed = parsed.host("127.0.0.1").port(proxy_addr.port());
+            let proxy_pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(1)
+                .acquire_timeout(Duration::from_secs(2))
+                .connect_with(parsed)
+                .await?;
+            let proxy_platform =
+                crate::PgPlatformScope::new(proxy_pool.clone(), &["proxiima_core"]).await?;
+
+            // 1. ErrorResponse delivered without ReadyForQuery / ROLLBACK confirmation -> Unsettled.
+            let (_tx, stop) = proxiima_core::storage_ports::ReconcileStop::channel();
+            let stop = stop.with_deadline(tokio::time::Instant::now() + Duration::from_secs(5));
+            let outcome = super::super::reconcile_embeddings_with_platform_until(
+                &proxy_pool,
+                &proxy_platform,
+                missing_only(100),
+                stale_claim_seconds(),
+                &stop,
+            )
+            .await?;
+            assert!(
+                saw_commit_err_cut.load(Ordering::SeqCst),
+                "proxy must have delivered COMMIT ErrorResponse and cut before settlement"
+            );
+            assert_eq!(
+                outcome,
+                proxiima_core::ReconcileUntilOutcome::Unsettled(
+                    proxiima_core::EmbeddingReconcileOutcome::default()
+                ),
+                "COMMIT ErrorResponse without confirmed settlement must report Unsettled"
+            );
+
+            // 2. When PostgreSQL confirms settlement, the underlying commit error propagates.
+            cut_after_commit_err.store(false, Ordering::SeqCst);
+            let (_tx2, stop2) = proxiima_core::storage_ports::ReconcileStop::channel();
+            let stop2 = stop2.with_deadline(tokio::time::Instant::now() + Duration::from_secs(5));
+            let err = super::super::reconcile_embeddings_with_platform_until(
+                &proxy_pool,
+                &proxy_platform,
+                missing_only(100),
+                stale_claim_seconds(),
+                &stop2,
+            )
+            .await
+            .expect_err("confirmed COMMIT error must propagate");
+            assert!(
+                err.to_string().contains("SQLSTATE P0001"),
+                "unexpected error: {err}"
+            );
+
+            proxy_pool.close().await;
+            shutdown.store(true, Ordering::SeqCst);
+            let _ = proxy_thread.join();
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// If the TCP connection drops after `BEGIN` reaches PostgreSQL but before
+    /// `CommandComplete` reaches `SQLx`, reconcile cannot prove whether
+    /// PostgreSQL finished aborting the session and must report
+    /// `ReconcileUntilOutcome::Unsettled` rather than returning an ordinary
+    /// storage error that would let startup proceed to quiescence.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn reconcile_until_reports_unsettled_on_disconnect_after_begin()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::{Read, Write};
+        use std::net::{Shutdown, TcpListener, TcpStream};
+        use std::str::FromStr;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::time::Duration;
+
+        let (pg, db_name) = fresh_pg("proxiima_spg_reconcile_begin_disconnect").await;
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests();
+            let owner = owner_fixture();
+            seed_uncovered_heads(pool, &owner, 1).await?;
+
+            let (_runtime_url, platform_url) =
+                proxiima_pg_testkit::split_role_urls(&db_name).await?;
+            let mut parsed = sqlx::postgres::PgConnectOptions::from_str(&platform_url)?;
+            let pg_host = parsed.get_host().to_owned();
+            let pg_port = parsed.get_port();
+
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let proxy_addr = listener.local_addr()?;
+            listener.set_nonblocking(true)?;
+
+            let armed = Arc::new(AtomicBool::new(false));
+            let cut_done = Arc::new(AtomicBool::new(false));
+            let shutdown = Arc::new(AtomicBool::new(false));
+
+            let accept_armed = armed.clone();
+            let accept_cut = cut_done.clone();
+            let accept_shutdown = shutdown.clone();
+            let upstream_addr = format!("{pg_host}:{pg_port}");
+            let proxy_thread = std::thread::spawn(move || {
+                let mut workers = Vec::new();
+                while !accept_shutdown.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((client, _)) => {
+                            let Ok(upstream) = TcpStream::connect(&upstream_addr) else {
+                                break;
+                            };
+                            let _ = client.set_nodelay(true);
+                            let _ = upstream.set_nodelay(true);
+                            let _ = client.set_read_timeout(Some(Duration::from_millis(50)));
+                            let _ = upstream.set_read_timeout(Some(Duration::from_millis(50)));
+                            let drop_reply = Arc::new(AtomicBool::new(false));
+                            let (mut c_read, mut c_write) = match client.try_clone() {
+                                Ok(dup) => (client, dup),
+                                Err(_) => continue,
+                            };
+                            let (mut u_read, mut u_write) = match upstream.try_clone() {
+                                Ok(dup) => (upstream, dup),
+                                Err(_) => continue,
+                            };
+                            let c2u_armed = accept_armed.clone();
+                            let c2u_drop = drop_reply.clone();
+                            let c2u_stop = accept_shutdown.clone();
+                            workers.push(std::thread::spawn(move || {
+                                let mut buf = [0_u8; 8192];
+                                while !c2u_stop.load(Ordering::SeqCst) {
+                                    match c_read.read(&mut buf) {
+                                        Ok(0) => break,
+                                        Ok(n) => {
+                                            let chunk = &buf[..n];
+                                            if c2u_armed.load(Ordering::SeqCst)
+                                                && chunk.windows(5).any(|w| w == b"BEGIN")
+                                            {
+                                                c2u_drop.store(true, Ordering::SeqCst);
+                                            }
+                                            if u_write.write_all(chunk).is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Err(e)
+                                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                                || e.kind() == std::io::ErrorKind::TimedOut => {}
+                                        Err(_) => break,
+                                    }
+                                }
+                            }));
+                            let u2c_drop = drop_reply;
+                            let u2c_cut = accept_cut.clone();
+                            let u2c_stop = accept_shutdown.clone();
+                            workers.push(std::thread::spawn(move || {
+                                let mut buf = [0_u8; 8192];
+                                while !u2c_stop.load(Ordering::SeqCst) {
+                                    match u_read.read(&mut buf) {
+                                        Ok(0) => break,
+                                        Ok(n) => {
+                                            if u2c_drop.load(Ordering::SeqCst) {
+                                                // PostgreSQL replied to BEGIN; sever client before
+                                                // CommandComplete reaches SQLx.
+                                                u2c_cut.store(true, Ordering::SeqCst);
+                                                let _ = c_write.shutdown(Shutdown::Both);
+                                                let _ = u_read.shutdown(Shutdown::Both);
+                                                break;
+                                            }
+                                            if c_write.write_all(&buf[..n]).is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Err(e)
+                                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                                || e.kind() == std::io::ErrorKind::TimedOut => {}
+                                        Err(_) => break,
+                                    }
+                                }
+                            }));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+                for worker in workers {
+                    let _ = worker.join();
+                }
+            });
+
+            parsed = parsed.host("127.0.0.1").port(proxy_addr.port());
+            let proxy_pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(1)
+                .acquire_timeout(Duration::from_secs(2))
+                .connect_with(parsed)
+                .await?;
+            let proxy_platform =
+                crate::PgPlatformScope::new(proxy_pool.clone(), &["proxiima_core"]).await?;
+
+            armed.store(true, Ordering::SeqCst);
+            let (_tx, stop) = proxiima_core::storage_ports::ReconcileStop::channel();
+            let stop = stop.with_deadline(tokio::time::Instant::now() + Duration::from_secs(5));
+            let outcome = super::super::reconcile_embeddings_with_platform_until(
+                &proxy_pool,
+                &proxy_platform,
+                missing_only(100),
+                stale_claim_seconds(),
+                &stop,
+            )
+            .await?;
+            assert!(
+                cut_done.load(Ordering::SeqCst),
+                "proxy must have forwarded BEGIN and dropped its CommandComplete reply"
+            );
+            assert_eq!(
+                outcome,
+                proxiima_core::ReconcileUntilOutcome::Unsettled(
+                    proxiima_core::EmbeddingReconcileOutcome::default()
+                ),
+                "disconnect after BEGIN must report Unsettled rather than an ordinary error"
+            );
+
+            proxy_pool.close().await;
+            shutdown.store(true, Ordering::SeqCst);
+            let _ = proxy_thread.join();
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// When another session holds an uncommitted `INSERT` for the `embedding`
+    /// maintenance lease row (so `FOR UPDATE NOWAIT` sees no committed row),
+    /// competing `try_acquire` must hit its bounded `lock_timeout`, map lock
+    /// contention to `Ok(None)` without waiting for the first session to commit
+    /// or roll back, and succeed once that transaction releases.
+    #[tokio::test]
+    async fn maintenance_lease_returns_busy_on_uncommitted_insert_contention()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::time::Duration;
+
+        let (pg, db_name) = fresh_pg("proxiima_spg_lease_uncommitted_insert").await;
+        let platform = pg.platform_scope_for_host();
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let mut holder_tx = platform.begin().await?;
+            sqlx::query(
+                "INSERT INTO proxiima_core.maintenance_lease (name, holder, expires_at)
+                      VALUES ('embedding', $1, clock_timestamp() + interval '60 seconds')",
+            )
+            .bind(Uuid::now_v7())
+            .execute(holder_tx.as_mut())
+            .await?;
+
+            // Competing acquire must not block behind the uncommitted INSERT.
+            let started = tokio::time::Instant::now();
+            let contender = tokio::time::timeout(
+                Duration::from_secs(1),
+                crate::maintenance_lease::MaintenanceLease::try_acquire_with_timing_for_tests(
+                    &platform,
+                    crate::maintenance_lease::LeaseName::Embedding,
+                    Duration::from_secs(30),
+                    Duration::from_secs(60),
+                ),
+            )
+            .await
+            .expect("competing acquire must not wait behind uncommitted INSERT")?;
+            assert!(
+                contender.is_none(),
+                "contending acquire against uncommitted INSERT must return busy (Ok(None))"
+            );
+            assert!(
+                started.elapsed() < Duration::from_millis(500),
+                "lock timeout should fail fast, elapsed {:?}",
+                started.elapsed()
+            );
+
+            // Once the uncommitted INSERT rolls back, acquisition succeeds cleanly.
+            holder_tx.rollback().await?;
+            let acquired =
+                crate::maintenance_lease::MaintenanceLease::try_acquire_with_timing_for_tests(
+                    &platform,
+                    crate::maintenance_lease::LeaseName::Embedding,
+                    Duration::from_secs(30),
+                    Duration::from_secs(60),
+                )
+                .await?
+                .expect("acquire succeeds after uncommitted INSERT rolls back");
+            acquired.release().await?;
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// When PostgreSQL's reserved `transaction_timeout` terminates a blocked
+    /// owner-page query and backend exit is confirmed while time still remains
+    /// on the caller's deadline, `embedding_owner_page_until` must return
+    /// `OwnerPageUntilOutcome::Stopped` (never `Settled(Vec::new())`, which
+    /// callers treat as normal owner-list exhaustion).
+    #[tokio::test]
+    async fn owner_page_until_reports_stopped_when_pg_timeout_fires_before_caller_deadline()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::time::Duration;
+
+        let (pg, db_name) = fresh_pg("proxiima_spg_owner_page_pg_timeout_stopped").await;
+        let platform = pg.platform_scope_for_host();
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests();
+            let owner = owner_fixture();
+            seed_uncovered_heads(pool, &owner, 1).await?;
+
+            // Block the owner-page SELECT so PostgreSQL fires its reserved
+            // transaction_timeout (~250ms ahead of the caller's deadline).
+            let mut lock_tx = pool.begin().await?;
+            sqlx::raw_sql("LOCK TABLE proxiima_core.owners IN ACCESS EXCLUSIVE MODE")
+                .execute(lock_tx.as_mut())
+                .await?;
+
+            let (_stop_tx, stop) = proxiima_core::storage_ports::ReconcileStop::channel();
+            // 450ms caller budget -> ~200ms PG transaction_timeout + 250ms cleanup reserve.
+            let stop = stop.with_deadline(tokio::time::Instant::now() + Duration::from_millis(450));
+            let outcome =
+                super::super::embedding_owner_page_until(pool, &platform, None, 100, &stop).await?;
+            assert_eq!(
+                outcome,
+                proxiima_core::OwnerPageUntilOutcome::Stopped,
+                "confirmed PG deadline timeout must report Stopped, not normal exhaustion"
+            );
+            assert!(
+                !stop.deadline_expired(),
+                "PG reserved timeout should confirm exit ahead of the caller's wall-clock deadline"
+            );
+
+            lock_tx.rollback().await?;
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// An `ACCESS EXCLUSIVE` table lock on `proxiima_core.maintenance_lease`
+    /// must cause `try_acquire` to fail fast via its transaction-local
+    /// `lock_timeout` cap and return `Ok(None)` without blocking, and the cap
+    /// must preserve any tighter positive session `lock_timeout`.
+    #[tokio::test]
+    async fn maintenance_lease_returns_busy_on_table_lock_and_preserves_tighter_lock_timeout()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::time::Duration;
+
+        let (pg, db_name) = fresh_pg("proxiima_spg_lease_table_lock_timeout").await;
+        let platform = pg.platform_scope_for_host();
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests();
+            let mut lock_tx = pool.begin().await?;
+            sqlx::raw_sql("LOCK TABLE proxiima_core.maintenance_lease IN ACCESS EXCLUSIVE MODE")
+                .execute(lock_tx.as_mut())
+                .await?;
+
+            let started = tokio::time::Instant::now();
+            let contender = tokio::time::timeout(
+                Duration::from_secs(1),
+                crate::maintenance_lease::MaintenanceLease::try_acquire_with_timing_for_tests(
+                    &platform,
+                    crate::maintenance_lease::LeaseName::Embedding,
+                    Duration::from_secs(30),
+                    Duration::from_secs(60),
+                ),
+            )
+            .await
+            .expect("competing acquire must not hang behind ACCESS EXCLUSIVE table lock")?;
+            assert!(
+                contender.is_none(),
+                "table-locked acquire must return busy (Ok(None))"
+            );
+            assert!(
+                started.elapsed() < Duration::from_millis(500),
+                "table-lock timeout should fail fast, elapsed {:?}",
+                started.elapsed()
+            );
+
+            lock_tx.rollback().await?;
+
+            // Verify the SQL cap preserves a tighter positive session `lock_timeout`.
+            let mut conn = pool.acquire().await?;
+            sqlx::query("SET lock_timeout = '10ms'")
+                .execute(conn.as_mut())
+                .await?;
+            let mut check_tx = sqlx::Acquire::begin(&mut *conn).await?;
+            let applied: String = sqlx::query_scalar(
+                "SELECT set_config(
+                            'lock_timeout',
+                            (CASE
+                                WHEN s.setting::bigint <= 0 OR s.setting::bigint > 50 THEN '50'
+                                ELSE s.setting
+                             END) || 'ms',
+                            true
+                        )
+                   FROM pg_catalog.pg_settings s
+                  WHERE s.name = 'lock_timeout'",
+            )
+            .fetch_one(check_tx.as_mut())
+            .await?;
+            assert_eq!(applied, "10ms", "tighter session lock_timeout must be kept");
+            check_tx.rollback().await?;
+            sqlx::query("RESET lock_timeout")
+                .execute(conn.as_mut())
+                .await?;
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// After acquiring the embedding maintenance lease, if another session
+    /// locks the lease row, fenced orphan sweeps and reconciliation must fail
+    /// fast with `StorageError::Unavailable` inside `assert_held_in_tx` rather
+    /// than stalling; and expired-lease takeover under a table `SHARE` lock
+    /// (where `FOR UPDATE NOWAIT` succeeds and `UPDATE` hits `55P03`) must
+    /// classify contention as busy (`Ok(None)`), not an error.
+    #[tokio::test]
+    async fn maintenance_lease_fenced_write_bounds_row_lock_contention_and_share_lock_takeover()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::time::Duration;
+
+        let (pg, db_name) = fresh_pg("proxiima_spg_lease_fence_lock_and_share").await;
+        let platform = pg.platform_scope_for_host();
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests();
+            let owner = owner_fixture();
+            seed_uncovered_heads(pool, &owner, 1).await?;
+
+            let lock = pg
+                .try_embedding_maintenance_lock()
+                .await?
+                .expect("holder acquired lease");
+
+            // Lock the lease row in a second session while the holder tries to
+            // run fenced writes.
+            let mut row_lock_tx = platform.begin().await?;
+            sqlx::query(
+                "SELECT 1 FROM proxiima_core.maintenance_lease WHERE name = 'embedding' FOR UPDATE",
+            )
+            .fetch_one(row_lock_tx.as_mut())
+            .await?;
+
+            let sweep_err = tokio::time::timeout(
+                Duration::from_secs(2),
+                pg.sweep_orphan_embedding_rows_with_lock(&lock),
+            )
+            .await
+            .expect("fenced orphan sweep must not stall on locked lease row")
+            .expect_err("locked lease row must fail fenced orphan sweep");
+            assert!(
+                matches!(sweep_err, StorageError::Unavailable(_)),
+                "expected Unavailable, got {sweep_err:?}"
+            );
+
+            let rec_err = tokio::time::timeout(
+                Duration::from_secs(2),
+                pg.reconcile_embeddings_with_lock(missing_only(100), &lock),
+            )
+            .await
+            .expect("fenced reconcile must not stall on locked lease row")
+            .expect_err("locked lease row must fail fenced reconcile");
+            assert!(
+                matches!(rec_err, StorageError::Unavailable(_)),
+                "expected Unavailable, got {rec_err:?}"
+            );
+
+            row_lock_tx.rollback().await?;
+
+            // Expire the lease row, then hold a table SHARE lock: `SELECT ...
+            // FOR UPDATE NOWAIT` acquires ROW SHARE (compatible with SHARE),
+            // while the takeover `UPDATE` requires ROW EXCLUSIVE and hits
+            // `55P03`, which must be classified as busy (`Ok(None)`).
+            sqlx::query(
+                "UPDATE proxiima_core.maintenance_lease
+                    SET expires_at = clock_timestamp() - interval '1 second'
+                  WHERE name = 'embedding'",
+            )
+            .execute(pool)
+            .await?;
+            let mut share_tx = pool.begin().await?;
+            sqlx::raw_sql("LOCK TABLE proxiima_core.maintenance_lease IN SHARE MODE")
+                .execute(share_tx.as_mut())
+                .await?;
+
+            let takeover = tokio::time::timeout(
+                Duration::from_secs(2),
+                crate::maintenance_lease::MaintenanceLease::try_acquire_with_timing_for_tests(
+                    &platform,
+                    crate::maintenance_lease::LeaseName::Embedding,
+                    Duration::from_secs(30),
+                    Duration::from_secs(60),
+                ),
+            )
+            .await
+            .expect("takeover under SHARE lock must not hang")?;
+            assert!(
+                takeover.is_none(),
+                "takeover UPDATE hitting 55P03 under SHARE lock must return busy (Ok(None))"
+            );
+
+            share_tx.rollback().await?;
+            drop(lock);
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// When a live memory is transferred from `owner_a` to `owner_b` while
+    /// single-owner reconciliation for `owner_a` is blocked on `FOR UPDATE OF m`,
+    /// PostgreSQL READ COMMITTED re-evaluates `m.owner_id = e.owner_id` after
+    /// the transfer commits and reconciliation skips the row instead of
+    /// enqueuing a job under `owner_a`.
+    #[tokio::test]
+    async fn reconcile_skips_memory_transferred_to_another_owner_while_waiting_on_row_lock()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::time::Duration;
+
+        let (pg, db_name) = fresh_pg("proxiima_spg_reconcile_transfer_race").await;
+        let platform = pg.platform_scope_for_host();
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests();
+            let owner_a = owner_fixture();
+            let owner_b = OwnerId::new(Uuid::now_v7());
+            crate::test_fixtures::create_user(pool, owner_b.as_user()).await?;
+            seed_uncovered_heads(pool, &owner_a, 1).await?;
+            let memory_id: Uuid = sqlx::query_scalar(
+                "SELECT t FROM proxiima_core.memory WHERE owner_id = $1 LIMIT 1",
+            )
+            .bind(owner_a.into_inner())
+            .fetch_one(pool)
+            .await?;
+
+            // Start an uncommitted ownership transfer holding the row lock on
+            // `proxiima_core.memory` (so reconcile for `owner_a` sees `owner_a`
+            // in its snapshot, then blocks on `FOR UPDATE OF m`).
+            let mut transfer_tx = pool.begin().await?;
+            sqlx::query(
+                "UPDATE proxiima_core.memory
+                    SET owner_id = $2
+                  WHERE t = $1",
+            )
+            .bind(memory_id)
+            .bind(owner_b.into_inner())
+            .execute(transfer_tx.as_mut())
+            .await?;
+
+            let pool_c = pool.clone();
+            let platform_c = platform.clone();
+            let owners_filter = vec![owner_a];
+            let rec_task = tokio::spawn(async move {
+                let mut opts = missing_only(100);
+                opts.owners = Some(&owners_filter);
+                super::super::reconcile_embeddings_with_platform(
+                    &pool_c,
+                    &platform_c,
+                    opts,
+                    stale_claim_seconds(),
+                )
+                .await
+            });
+
+            // Wait until reconcile blocks on the memory row lock.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let waiting: i64 = sqlx::query_scalar(
+                        "SELECT count(*)::bigint
+                           FROM pg_stat_activity
+                          WHERE datname = current_database()
+                            AND wait_event_type = 'Lock'
+                            AND query LIKE '%WITH page AS%'",
+                    )
+                    .fetch_one(pool)
+                    .await
+                    .unwrap_or(0);
+                    if waiting > 0 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("reconcile entered row-lock wait on memory");
+
+            // Commit the transfer so `m.owner_id` becomes `owner_b`.
+            transfer_tx.commit().await?;
+
+            let outcome = tokio::time::timeout(Duration::from_secs(5), rec_task)
+                .await
+                .expect("reconcile finishes after transfer commits")??;
+            assert_eq!(
+                outcome.enqueued, 0,
+                "transferred memory must not be enqueued for owner_a"
+            );
+            assert_eq!(
+                outcome.scanned, 0,
+                "transferred memory must fail the lock-time owner join"
+            );
+
+            let jobs_for_a: i64 = sqlx::query_scalar(
+                "SELECT count(*)::bigint
+                   FROM proxiima_core.embedding_jobs
+                  WHERE owner_id = $1
+                    AND entity_id = $2",
+            )
+            .bind(owner_a.into_inner())
+            .bind(memory_id)
+            .fetch_one(pool)
+            .await?;
+            assert_eq!(
+                jobs_for_a, 0,
+                "no embedding job may be queued under old owner_a"
+            );
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// Wait until a backend of this database waits on an advisory lock.
+    async fn wait_for_an_advisory_waiter(
+        pool: &sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        wait_for_advisory_waiters(pool, 1).await
+    }
+
+    /// Wait until at least `count` backends wait on an advisory lock.
+    async fn wait_for_advisory_waiters(
+        pool: &sqlx::PgPool,
+        count: i64,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let waiting: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_locks
+                      WHERE locktype = 'advisory' AND NOT granted
+                        AND database = (SELECT oid FROM pg_database
+                                         WHERE datname = current_database())",
+                )
+                .fetch_one(pool)
+                .await?;
+                if waiting >= count {
+                    return Ok::<(), sqlx::Error>(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(|_| "too few backends waited on an advisory lock")??;
+        Ok(())
+    }
+
+    async fn stored_floor(
+        pool: &sqlx::PgPool,
+        owner: &OwnerId,
+    ) -> Result<Option<i64>, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT min_revision FROM proxiima_core.embedding_route_revisions WHERE owner_id = $1",
+        )
+        .bind(owner.into_inner())
+        .fetch_optional(pool)
+        .await
+    }
+
+    /// An Owner with one embedded Fact and one queued job, its floor at 1.
+    async fn owner_with_embedding_state(
+        pg: &crate::PgStorage,
+        platform: &crate::PgPlatformScope,
+    ) -> Result<OwnerId, Box<dyn std::error::Error>> {
+        let owner = owner_fixture();
+        let permit = owner_fact_write_permit(&owner).await?;
+        pg.ingest_fact_atomic(&permit, &fact_draft("embedded"), Some("stub-fact-embed"))
+            .await?;
+        let claims = claim_pending_embedding_jobs(pg.pool_for_tests(), 1, &[], &[]).await?;
+        insert_claimed_fact_embedding(pg, &claims[0], [0.1, 0.2, 0.3]).await?;
+        pg.ingest_fact_atomic(&permit, &fact_draft("queued"), Some("stub-fact-embed"))
+            .await?;
+        super::super::advance_embedding_route_revision(
+            pg.pool_for_tests(),
+            platform,
+            &owner,
+            1,
+            &[],
+        )
+        .await?;
+        Ok(owner)
+    }
+
+    /// The embedding-state legs of a whole-owner erase, run in `erase`,
+    /// which holds the Owner's fence exclusively: the vectors, heads and
+    /// jobs go, the floor row stays (`EraseRule::Never`).
+    async fn erase_embedding_state(
+        erase: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        owner: &OwnerId,
+    ) -> Result<(), sqlx::Error> {
+        for delete in [
+            "DELETE FROM proxiima_core.embeddings WHERE owner_id = $1",
+            "DELETE FROM proxiima_core.embedding_heads WHERE owner_id = $1",
+            "DELETE FROM proxiima_core.embedding_jobs WHERE owner_id = $1",
+        ] {
+            sqlx::query(delete)
+                .bind(owner.into_inner())
+                .execute(&mut **erase)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Rows `owner` still has in the embedding vectors, heads and jobs.
+    async fn embedding_state_rows(
+        pool: &sqlx::PgPool,
+        owner: &OwnerId,
+    ) -> Result<i64, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM proxiima_core.embeddings WHERE owner_id = $1)
+                  + (SELECT count(*) FROM proxiima_core.embedding_heads WHERE owner_id = $1)
+                  + (SELECT count(*) FROM proxiima_core.embedding_jobs WHERE owner_id = $1)",
+        )
+        .bind(owner.into_inner())
+        .fetch_one(pool)
+        .await
+    }
+
+    async fn jobs_of(pool: &sqlx::PgPool, entity_id: Uuid) -> Result<Vec<String>, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT status::text FROM proxiima_core.embedding_jobs WHERE entity_id = $1",
+        )
+        .bind(entity_id)
+        .fetch_all(pool)
+        .await
+    }
+
+    /// A whole-owner erase holds the Owner's fence exclusively and deletes
+    /// its vectors, heads and jobs while a purge of the Owner at revision 2
+    /// starts: the purge waits on the fence before it reads or raises the
+    /// floor, the erase's deletes go through, both commit with no deadlock,
+    /// and the floor the erase kept rises to 2.
+    #[tokio::test]
+    async fn a_purge_waits_on_the_owner_fence_behind_an_erase()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (pg, db_name) = fresh_pg("proxiima_spg_purge_erase").await;
+        let platform = pg.platform_scope_for_host();
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests().clone();
+            let owner = owner_with_embedding_state(&pg, &platform).await?;
+            assert!(embedding_state_rows(&pool, &owner).await? > 0);
+
+            let mut erase = platform.begin().await?;
+            sqlx::query("SELECT proxiima_core.lock_owner_fences($1, true)")
+                .bind(vec![owner.into_inner()])
+                .execute(&mut *erase)
+                .await?;
+            let (purge_pool, purge_platform) = (pool.clone(), platform.clone());
+            let purge = tokio::spawn(async move {
+                super::super::purge_embedding_spaces(
+                    &purge_pool,
+                    &purge_platform,
+                    &owner,
+                    std::slice::from_ref(&*STUB_SPACE),
+                    100,
+                    Some(2),
+                )
+                .await
+            });
+            wait_for_an_advisory_waiter(&pool).await?;
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                erase_embedding_state(&mut erase, &owner),
+            )
+            .await
+            .map_err(|_| "the erase's deletes waited on the purge")??;
+            erase.commit().await?;
+            let purged = tokio::time::timeout(std::time::Duration::from_secs(10), purge)
+                .await
+                .map_err(|_| "the purge never finished after the erase")??;
+            assert!(
+                purged.is_ok(),
+                "the purge commits after the erase: {purged:?}"
+            );
+            assert_eq!(embedding_state_rows(&pool, &owner).await?, 0);
+            assert_eq!(stored_floor(&pool, &owner).await?, Some(2));
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// A whole-owner erase holds the Owner's fence exclusively and deletes
+    /// its vectors, heads and jobs while a write fence raising the floor to 2
+    /// and a purge at revision 3 start: the raise waits on the owner fence,
+    /// the purge waits behind it on the route revision lock, the erase's
+    /// deletes go through, and all three commit in that order with no
+    /// deadlock. The floor the erase kept only rises: a purge at revision 1
+    /// afterwards is refused and deletes nothing.
+    #[tokio::test]
+    async fn a_fence_and_a_purge_wait_on_the_owner_fence_behind_an_erase()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (pg, db_name) = fresh_pg("proxiima_spg_fence_erase").await;
+        let platform = pg.platform_scope_for_host();
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests().clone();
+            let owner = owner_with_embedding_state(&pg, &platform).await?;
+
+            let mut erase = platform.begin().await?;
+            sqlx::query("SELECT proxiima_core.lock_owner_fences($1, true)")
+                .bind(vec![owner.into_inner()])
+                .execute(&mut *erase)
+                .await?;
+            let (fence_pool, fence_platform) = (pool.clone(), platform.clone());
+            let fence = tokio::spawn(async move {
+                super::super::advance_embedding_route_revision(
+                    &fence_pool,
+                    &fence_platform,
+                    &owner,
+                    2,
+                    &[],
+                )
+                .await
+            });
+            wait_for_an_advisory_waiter(&pool).await?;
+            let (purge_pool, purge_platform) = (pool.clone(), platform.clone());
+            let purge = tokio::spawn(async move {
+                super::super::purge_embedding_spaces(
+                    &purge_pool,
+                    &purge_platform,
+                    &owner,
+                    std::slice::from_ref(&*STUB_SPACE),
+                    100,
+                    Some(3),
+                )
+                .await
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    let waiting: i64 = sqlx::query_scalar(
+                        "SELECT count(*)::bigint FROM pg_locks
+                          WHERE locktype = 'advisory' AND NOT granted
+                            AND database = (SELECT oid FROM pg_database
+                                             WHERE datname = current_database())",
+                    )
+                    .fetch_one(&pool)
+                    .await?;
+                    if waiting >= 2 {
+                        return Ok::<(), sqlx::Error>(());
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .map_err(|_| "the purge never waited behind the raise")??;
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                erase_embedding_state(&mut erase, &owner),
+            )
+            .await
+            .map_err(|_| "the erase's deletes waited on the raise")??;
+            erase.commit().await?;
+            let raised = tokio::time::timeout(std::time::Duration::from_secs(10), fence)
+                .await
+                .map_err(|_| "the raise never finished after the erase")??;
+            assert_eq!(raised?, 2, "the raise runs after the erase");
+            let purged = tokio::time::timeout(std::time::Duration::from_secs(10), purge)
+                .await
+                .map_err(|_| "the purge never finished after the raise")??;
+            assert!(purged.is_ok(), "the purge commits last: {purged:?}");
+            assert_eq!(embedding_state_rows(&pool, &owner).await?, 0);
+            assert_eq!(stored_floor(&pool, &owner).await?, Some(3));
+
+            let lagging =
+                super::super::purge_embedding_spaces(&pool, &platform, &owner, &[], 100, Some(1))
+                    .await;
+            assert!(
+                matches!(lagging, Err(StorageError::RouteRevisionStale(_))),
+                "the floor the erase kept refuses a lower revision: {lagging:?}"
+            );
+            assert_eq!(stored_floor(&pool, &owner).await?, Some(3));
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// A job claimed under route revision 1 whose Owner's minimum a purge
+    /// raised to 2 before the provider's refusal settled: the permanent
+    /// failure at revision 1 is refused under the route revision lock and
+    /// leaves the job `processing`; at revision 2 it fails the job.
+    #[tokio::test]
+    async fn a_permanent_failure_below_the_minimum_fails_nothing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (pg, db_name) = fresh_pg("proxiima_spg_permanent_floor").await;
+        let platform = pg.platform_scope_for_host();
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests();
+            let owner = owner_fixture();
+            let permit = owner_fact_write_permit(&owner).await?;
+            let written = pg
+                .ingest_fact_atomic(&permit, &fact_draft("refused"), Some("stub-fact-embed"))
+                .await?;
+            let entity_id = written.memory_id.into_inner();
+            let claims = claim_pending_embedding_jobs(pool, 1, &[], &[]).await?;
+            super::super::advance_embedding_route_revision(pool, &platform, &owner, 2, &[]).await?;
+
+            let stale = fail_embedding_job_permanently(
+                pool,
+                &platform,
+                &claims[0],
+                Some(1),
+                "refused under the retired route",
+            )
+            .await;
+            assert!(
+                matches!(stale, Err(StorageError::RouteRevisionStale(_))),
+                "a refusal routed below the minimum fails nothing: {stale:?}"
+            );
+            assert_eq!(job_state(pool, entity_id).await?.0, "processing");
+
+            fail_embedding_job_permanently(
+                pool,
+                &platform,
+                &claims[0],
+                Some(2),
+                "refused under the current route",
+            )
+            .await?;
+            assert_eq!(job_state(pool, entity_id).await?.0, "failed_permanent");
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// A destination routed to no embeddings at revision 1, transferred to
+    /// after another replica enabled `stub-fact-embed` for it at revision 2
+    /// and raised its minimum to 2: the transfer fails closed and the
+    /// source's vector in that space stays.
+    #[tokio::test]
+    async fn a_transfer_routed_to_no_space_below_the_minimum_keeps_the_vectors()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (pg, db_name) = fresh_pg("proxiima_spg_transfer_floor").await;
+        let platform = pg.platform_scope_for_host();
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests();
+            let source = owner_fixture();
+            let permit = owner_fact_write_permit(&source).await?;
+            let written = pg
+                .ingest_fact_atomic(
+                    &permit,
+                    &fact_draft("embedded before the transfer"),
+                    Some("stub-fact-embed"),
+                )
+                .await?;
+            let claims = claim_pending_embedding_jobs(pool, 1, &[], &[]).await?;
+            insert_claimed_fact_embedding(&pg, &claims[0], [0.1, 0.2, 0.3]).await?;
+            assert_eq!(count_fact_embeddings(pool, written.memory_id).await?, 1);
+
+            let destination = OwnerId::from(GroupId::new(Uuid::now_v7()));
+            let routed_to_none = proxiima_core::embedding::EmbeddingRoute::none()
+                .with_revision(1)
+                .write_spaces(destination);
+            super::super::advance_embedding_route_revision(pool, &platform, &destination, 2, &[])
+                .await?;
+            let registry = SpiiceRegistry::new().freeze_or_panic_for_tests();
+            let surfaces = proxiima_core::owner_inverse::OwnerSurfaces::for_registry(&registry);
+            let refused = pg
+                .transfer_to_owner(
+                    &OwnerWritePermit::transfer_for_tests(source, MemoryKind::Fact, destination),
+                    EntityId::Memory(written.memory_id),
+                    destination,
+                    &surfaces,
+                    &routed_to_none,
+                )
+                .await;
+            assert!(
+                matches!(refused, Err(StorageError::RouteRevisionStale(_))),
+                "a route read below the destination's minimum moves nothing: {refused:?}"
+            );
+            assert_eq!(
+                count_fact_embeddings(pool, written.memory_id).await?,
+                1,
+                "the source's vector stays"
+            );
+            let owner: Uuid =
+                sqlx::query_scalar("SELECT owner_id FROM proxiima_core.memory WHERE t = $1")
+                    .bind(written.memory_id.into_inner())
+                    .fetch_one(pool)
+                    .await?;
+            assert_eq!(owner, source.into_inner());
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// A source fact with a vector in `stub-fact-embed`, and a destination
+    /// whose minimum route revision is `floor`.
+    async fn a_transfer_into_a_floor(
+        pg: &crate::PgStorage,
+        platform: &crate::PgPlatformScope,
+        floor: u64,
+    ) -> Result<(OwnerId, OwnerId, MemoryId), Box<dyn std::error::Error>> {
+        let pool = pg.pool_for_tests();
+        let source = owner_fixture();
+        let permit = owner_fact_write_permit(&source).await?;
+        let written = pg
+            .ingest_fact_atomic(
+                &permit,
+                &fact_draft("embedded before the transfer"),
+                Some("stub-fact-embed"),
+            )
+            .await?;
+        let claims = claim_pending_embedding_jobs(pool, 1, &[], &[]).await?;
+        insert_claimed_fact_embedding(pg, &claims[0], [0.1, 0.2, 0.3]).await?;
+        let destination = OwnerId::from(GroupId::new(Uuid::now_v7()));
+        super::super::advance_embedding_route_revision(pool, platform, &destination, floor, &[])
+            .await?;
+        Ok((source, destination, written.memory_id))
+    }
+
+    /// A write of `owner` at `revision` in `stub-fact-embed`, admitted in an
+    /// open transaction.
+    async fn an_open_write_at(
+        platform: &crate::PgPlatformScope,
+        owner: OwnerId,
+        revision: u64,
+    ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, StorageError> {
+        let mut tx = platform.begin().await?;
+        super::super::admit_write_routes_tx(
+            tx.as_mut(),
+            &[(owner, Some(revision), std::slice::from_ref(&*STUB_SPACE))],
+        )
+        .await?
+        .persist(tx.as_mut())
+        .await?;
+        Ok(tx)
+    }
+
+    /// A transfer into a destination whose route at its minimum, revision 7,
+    /// names no space, admitted and then waiting on the source's owner fence,
+    /// while a write enables `stub-fact-embed` for the destination at
+    /// revision 8: the write's raise waits until the transfer commits, so the
+    /// transfer never drops the incoming vector after revision 8 committed.
+    #[tokio::test]
+    async fn a_raise_above_an_admitted_transfer_waits_for_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (pg, db_name) = fresh_pg("proxiima_spg_transfer_raise_after").await;
+        let platform = pg.platform_scope_for_host();
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests().clone();
+            let (source, destination, memory) = a_transfer_into_a_floor(&pg, &platform, 7).await?;
+            let mut fence = platform.begin().await?;
+            sqlx::query("SELECT proxiima_core.lock_owner_fences($1, true)")
+                .bind(vec![source.into_inner()])
+                .execute(&mut *fence)
+                .await?;
+
+            let routed_to_none = proxiima_core::embedding::EmbeddingRoute::none()
+                .with_revision(7)
+                .write_spaces(destination);
+            let registry = SpiiceRegistry::new().freeze_or_panic_for_tests();
+            let surfaces = proxiima_core::owner_inverse::OwnerSurfaces::for_registry(&registry);
+            let permit =
+                OwnerWritePermit::transfer_for_tests(source, MemoryKind::Fact, destination);
+            let transfer = pg.transfer_to_owner(
+                &permit,
+                EntityId::Memory(memory),
+                destination,
+                &surfaces,
+                &routed_to_none,
+            );
+            tokio::pin!(transfer);
+            tokio::select! {
+                done = &mut transfer => {
+                    return Err(format!("the transfer passed the held fence: {done:?}").into());
+                }
+                waited = wait_for_an_advisory_waiter(&pool) => waited?,
+            }
+            let raise_platform = platform.clone();
+            let mut raise = tokio::spawn(async move {
+                an_open_write_at(&raise_platform, destination, 8)
+                    .await?
+                    .commit()
+                    .await
+                    .map_err(crate::error::map_err)
+            });
+            tokio::select! {
+                done = &mut transfer => {
+                    return Err(format!("the transfer passed the held fence: {done:?}").into());
+                }
+                raised = &mut raise => {
+                    return Err(format!(
+                        "revision 8 committed while a revision-7 transfer was admitted: {raised:?}"
+                    )
+                    .into());
+                }
+                waited = wait_for_advisory_waiters(&pool, 2) => waited?,
+            }
+
+            fence.commit().await?;
+            let moved = tokio::time::timeout(std::time::Duration::from_secs(10), &mut transfer)
+                .await
+                .map_err(|_| "the transfer never finished after the fence")??;
+            assert!(moved, "the transfer admitted at revision 7 commits first");
+            tokio::time::timeout(std::time::Duration::from_secs(10), raise)
+                .await
+                .map_err(|_| "the raise never finished after the transfer")???;
+            assert_eq!(stored_floor(&pool, &destination).await?, Some(8));
+            let owner: Uuid =
+                sqlx::query_scalar("SELECT owner_id FROM proxiima_core.memory WHERE t = $1")
+                    .bind(memory.into_inner())
+                    .fetch_one(&pool)
+                    .await?;
+            assert_eq!(owner, destination.into_inner());
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// A write at revision 8 that enabled `stub-fact-embed` for the
+    /// destination and has not committed yet, and a transfer into it through
+    /// the route of revision 7, the minimum the transfer reads: the transfer
+    /// waits for the raise, then refuses as stale, and the series and its
+    /// vector stay with the source.
+    #[tokio::test]
+    async fn a_transfer_behind_a_raise_above_its_revision_moves_nothing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (pg, db_name) = fresh_pg("proxiima_spg_transfer_raise_before").await;
+        let platform = pg.platform_scope_for_host();
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests().clone();
+            let (source, destination, memory) = a_transfer_into_a_floor(&pg, &platform, 7).await?;
+            let raise = an_open_write_at(&platform, destination, 8).await?;
+
+            let routed_to_none = proxiima_core::embedding::EmbeddingRoute::none()
+                .with_revision(7)
+                .write_spaces(destination);
+            let registry = SpiiceRegistry::new().freeze_or_panic_for_tests();
+            let surfaces = proxiima_core::owner_inverse::OwnerSurfaces::for_registry(&registry);
+            let permit =
+                OwnerWritePermit::transfer_for_tests(source, MemoryKind::Fact, destination);
+            let transfer = pg.transfer_to_owner(
+                &permit,
+                EntityId::Memory(memory),
+                destination,
+                &surfaces,
+                &routed_to_none,
+            );
+            tokio::pin!(transfer);
+            tokio::select! {
+                done = &mut transfer => {
+                    return Err(format!(
+                        "the transfer finished before the raise committed: {done:?}"
+                    )
+                    .into());
+                }
+                waited = wait_for_an_advisory_waiter(&pool) => waited?,
+            }
+            raise.commit().await?;
+            let refused = tokio::time::timeout(std::time::Duration::from_secs(10), transfer)
+                .await
+                .map_err(|_| "the transfer never finished after the raise")?;
+            assert!(
+                matches!(refused, Err(StorageError::RouteRevisionStale(_))),
+                "revision 7 is below the raised minimum: {refused:?}"
+            );
+            assert_eq!(count_fact_embeddings(&pool, memory).await?, 1);
+            let owner: Uuid =
+                sqlx::query_scalar("SELECT owner_id FROM proxiima_core.memory WHERE t = $1")
+                    .bind(memory.into_inner())
+                    .fetch_one(&pool)
+                    .await?;
+            assert_eq!(owner, source.into_inner());
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// Spaces routed for another Owner are refused where storage admits a
+    /// write, before any lock or row: a backfill of Owner A through spaces
+    /// Owner B's route named queues nothing, and a restore of A's memory
+    /// through them leaves it forgotten.
+    #[tokio::test]
+    async fn spaces_routed_for_another_owner_are_refused() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use proxiima_core::storage_ports::MemoryAuthoringPort;
+
+        let (pg, db_name) = fresh_pg("proxiima_spg_spaces_owner").await;
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests();
+            let owner = owner_fixture();
+            let permit = owner_fact_write_permit(&owner).await?;
+            let memory = pg
+                .ingest_fact_atomic(&permit, &fact_draft("owner A's fact"), None)
+                .await?
+                .memory_id;
+            let other = OwnerId::from(proxiima_core::UserId::new(Uuid::now_v7()));
+            let foreign = proxiima_core::WriteSpaces::new(other, vec![STUB_SPACE.clone()], None);
+
+            let refused =
+                super::super::enqueue_missing_embedding_jobs(pool, &permit, &foreign, 100, &[])
+                    .await;
+            assert!(
+                matches!(refused, Err(StorageError::Internal(_))),
+                "{refused:?}"
+            );
+            assert!(jobs_of(pool, memory.into_inner()).await?.is_empty());
+
+            pg.forget_memory(&permit, memory).await?;
+            let refused = pg.restore_memory(&permit, memory, &foreign).await;
+            assert!(
+                matches!(refused, Err(StorageError::Internal(_))),
+                "{refused:?}"
+            );
+            let forgotten: bool = sqlx::query_scalar(
+                "SELECT forgotten_at IS NOT NULL FROM proxiima_core.memory WHERE t = $1",
+            )
+            .bind(memory.into_inner())
+            .fetch_one(pool)
+            .await?;
+            assert!(forgotten, "the refused restore changed nothing");
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// A writer whose sessions default to `REPEATABLE READ` waits on the
+    /// route revision lock while a fence raises the Owner's minimum to 2:
+    /// its transaction still reads the raised minimum after the wait and
+    /// refuses the revision-1 enqueue.
+    #[tokio::test]
+    async fn a_write_under_a_snapshot_default_reads_the_raised_minimum()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (pg, db_name) = fresh_pg("proxiima_spg_floor_isolation").await;
+        let platform = pg.platform_scope_for_host();
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests().clone();
+            let owner = owner_fixture();
+            let permit = owner_fact_write_permit(&owner).await?;
+            let written = pg
+                .ingest_fact_atomic(&permit, &fact_draft("enqueued under a snapshot"), None)
+                .await?;
+            let snapshot_pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(1)
+                .after_connect(|conn, _| {
+                    Box::pin(async move {
+                        sqlx::raw_sql("SET default_transaction_isolation = 'repeatable read'")
+                            .execute(conn)
+                            .await
+                            .map(|_| ())
+                    })
+                })
+                .connect_with((*pool.connect_options()).clone())
+                .await?;
+
+            let mut fence = platform.begin().await?;
+            sqlx::query(
+                "SELECT pg_advisory_xact_lock(
+                     hashtextextended('proxiima-embedding-route-rev:' || $1::text, 0))",
+            )
+            .bind(owner.into_inner())
+            .execute(&mut *fence)
+            .await?;
+            sqlx::query(
+                "INSERT INTO proxiima_core.embedding_route_revisions (owner_id, min_revision)
+                 VALUES ($1, 2)",
+            )
+            .bind(owner.into_inner())
+            .execute(&mut *fence)
+            .await?;
+            let enqueue_pool = snapshot_pool.clone();
+            let enqueue = tokio::spawn(async move {
+                super::super::enqueue_missing_embedding_jobs(
+                    &enqueue_pool,
+                    &permit,
+                    &proxiima_core::WriteSpaces::new(owner, vec![STUB_SPACE.clone()], Some(1)),
+                    100,
+                    &[],
+                )
+                .await
+            });
+            wait_for_an_advisory_waiter(&pool).await?;
+            fence.commit().await?;
+            let enqueued = tokio::time::timeout(std::time::Duration::from_secs(10), enqueue)
+                .await
+                .map_err(|_| "the enqueue never finished after the fence")??;
+            assert!(
+                matches!(enqueued, Err(StorageError::RouteRevisionStale(_))),
+                "revision 1 is below the raised minimum: {enqueued:?}"
+            );
+            assert!(
+                jobs_of(&pool, written.memory_id.into_inner())
+                    .await?
+                    .is_empty()
+            );
+
+            // The floor read refuses a transaction that is not READ COMMITTED.
+            let mut snapshot = snapshot_pool.begin().await?;
+            let refused =
+                super::super::admit_write_routes_tx(snapshot.as_mut(), &[(owner, Some(2), &[])])
+                    .await;
+            assert!(
+                matches!(refused, Err(StorageError::Internal(_))),
+                "{refused:?}"
+            );
+            snapshot.rollback().await?;
+            snapshot_pool.close().await;
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// A single-model reconcile over every Owner, unrevisioned, after Owner
+    /// A moved off `stub-fact-embed` (A's minimum is 2): it neither queues
+    /// nor reclaims A's work in that space, and still queues Owner B's.
+    #[tokio::test]
+    async fn an_unrevisioned_global_reconcile_skips_a_fenced_owner()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (pg, db_name) = fresh_pg("proxiima_spg_global_fenced").await;
+        let platform = pg.platform_scope_for_host();
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests();
+            let fenced = owner_fixture();
+            let fenced_permit = owner_fact_write_permit(&fenced).await?;
+            let claimed = pg
+                .ingest_fact_atomic(
+                    &fenced_permit,
+                    &fact_draft("claimed before the move"),
+                    Some("stub-fact-embed"),
+                )
+                .await?
+                .memory_id
+                .into_inner();
+            claim_pending_embedding_jobs(pool, 1, &[], &[]).await?;
+            sqlx::query(
+                "UPDATE proxiima_core.embedding_jobs
+                    SET claimed_at = now() - make_interval(secs => $2::double precision)
+                  WHERE entity_id = $1",
+            )
+            .bind(claimed)
+            .bind(f64::from(u32::try_from(stale_claim_seconds())?) * 2.0)
+            .execute(pool)
+            .await?;
+            let fenced_missing = pg
+                .ingest_fact_atomic(&fenced_permit, &fact_draft("written after the move"), None)
+                .await?
+                .memory_id
+                .into_inner();
+            super::super::advance_embedding_route_revision(pool, &platform, &fenced, 2, &[])
+                .await?;
+
+            let open = OwnerId::from(proxiima_core::UserId::new(Uuid::now_v7()));
+            crate::test_fixtures::create_user(pool, open.as_user()).await?;
+            let open_missing = pg
+                .ingest_fact_atomic(
+                    &owner_fact_write_permit(&open).await?,
+                    &fact_draft("an unfenced owner's fact"),
+                    None,
+                )
+                .await?
+                .memory_id
+                .into_inner();
+
+            let outcome =
+                reconcile_embeddings(pool, &platform, missing_only(100), stale_claim_seconds())
+                    .await?;
+            assert_eq!(outcome.enqueued, 1, "{outcome:?}");
+            assert_eq!(
+                jobs_of(pool, open_missing).await?,
+                vec!["pending".to_owned()]
+            );
+            assert!(jobs_of(pool, fenced_missing).await?.is_empty());
+            assert_eq!(
+                jobs_of(pool, claimed).await?,
+                vec!["processing".to_owned()],
+                "the fenced Owner's stale claim is not requeued"
+            );
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// A single-model reconcile over every Owner, `--limit 1`, reclaims the
+    /// stale claims of five Owners two Owners per transaction: each page
+    /// commits before the next takes its route revision locks, so one
+    /// transaction never holds a lock per Owner with a stale claim. While
+    /// the last page waits on its Owner's route revision lock, the claims of
+    /// the first two pages are already back in the queue; a fenced Owner's
+    /// claim is skipped on its page, and every other Owner's is reclaimed.
+    #[tokio::test]
+    async fn a_global_reconcile_reclaims_stale_claims_one_owner_page_at_a_time()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (pg, db_name) = fresh_pg("proxiima_spg_reclaim_paged").await;
+        let platform = pg.platform_scope_for_host();
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests();
+            let mut claimed = Vec::new();
+            for index in 0..5 {
+                let owner = OwnerId::from(proxiima_core::UserId::new(Uuid::now_v7()));
+                crate::test_fixtures::create_user(pool, owner.as_user()).await?;
+                let memory = pg
+                    .ingest_fact_atomic(
+                        &owner_fact_write_permit(&owner).await?,
+                        &fact_draft(&format!("claimed by a dead drainer {index}")),
+                        Some("stub-fact-embed"),
+                    )
+                    .await?
+                    .memory_id
+                    .into_inner();
+                claimed.push((owner, memory));
+            }
+            claimed.sort_by_key(|(owner, _)| owner.into_inner());
+            assert_eq!(
+                claim_pending_embedding_jobs(pool, 10, &[], &[])
+                    .await?
+                    .len(),
+                5
+            );
+            sqlx::query(
+                "UPDATE proxiima_core.embedding_jobs
+                    SET claimed_at = now() - make_interval(secs => $1::double precision)",
+            )
+            .bind(f64::from(u32::try_from(stale_claim_seconds())?) * 2.0)
+            .execute(pool)
+            .await?;
+            let (fenced, fenced_claim) = claimed[1];
+            super::super::advance_embedding_route_revision(pool, &platform, &fenced, 2, &[])
+                .await?;
+            let (last, last_claim) = claimed[4];
+
+            let mut gate = pool.begin().await?;
+            sqlx::query(
+                "SELECT pg_advisory_xact_lock(
+                     hashtextextended('proxiima-embedding-route-rev:' || $1::text, 0))",
+            )
+            .bind(last.into_inner())
+            .execute(&mut *gate)
+            .await?;
+            let reconcile =
+                super::super::reconcile::reconcile_embeddings_with_reclaim_page_for_tests(
+                    &platform,
+                    missing_only(1),
+                    stale_claim_seconds(),
+                    2,
+                );
+            let observe = async {
+                wait_for_an_advisory_waiter(pool).await?;
+                for (owner, memory) in &claimed[..4] {
+                    let expected = if *owner == fenced {
+                        "processing"
+                    } else {
+                        "pending"
+                    };
+                    assert_eq!(
+                        jobs_of(pool, *memory).await?,
+                        vec![expected.to_owned()],
+                        "the first two pages committed before the third waits"
+                    );
+                }
+                assert_eq!(
+                    jobs_of(pool, last_claim).await?,
+                    vec!["processing".to_owned()]
+                );
+                gate.commit().await?;
+                Ok::<(), Box<dyn std::error::Error>>(())
+            };
+            let (outcome, observed) = tokio::join!(reconcile, observe);
+            observed?;
+            assert!(
+                matches!(outcome?, proxiima_core::ReconcileUntilOutcome::Settled(_)),
+                "the pass settles"
+            );
+            assert_eq!(jobs_of(pool, last_claim).await?, vec!["pending".to_owned()]);
+            assert_eq!(
+                jobs_of(pool, fenced_claim).await?,
+                vec!["processing".to_owned()],
+                "the fenced Owner's stale claim is not requeued"
+            );
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// Every Owner on `stub-fact-embed` at revision 1, from cache and fresh.
+    #[derive(Debug)]
+    struct RevisionOneRouter(proxiima_core::embedding::BoundEmbeddingClient);
+
+    #[async_trait::async_trait]
+    impl proxiima_core::embedding::EmbeddingRouter for RevisionOneRouter {
+        async fn route(
+            &self,
+            _owner: &OwnerId,
+        ) -> Result<
+            proxiima_core::embedding::EmbeddingRoute,
+            proxiima_core::embedding::EmbeddingRouteError,
+        > {
+            Ok(proxiima_core::embedding::EmbeddingRoute::current(self.0.clone()).with_revision(1))
+        }
+    }
+
+    /// Owners A and B both routed to `stub-fact-embed` at revision 1, A's
+    /// minimum already 2: the routed maintenance pass skips A, which still
+    /// lags after a fresh lookup, and reconciles B.
+    #[tokio::test]
+    async fn a_routed_reconcile_skips_a_lagging_owner_and_reconciles_the_rest()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (pg, db_name) = fresh_pg("proxiima_spg_routed_lagging").await;
+        let platform = pg.platform_scope_for_host();
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests();
+            let lagging = owner_fixture();
+            let lagging_missing = pg
+                .ingest_fact_atomic(
+                    &owner_fact_write_permit(&lagging).await?,
+                    &fact_draft("a lagging owner's fact"),
+                    None,
+                )
+                .await?
+                .memory_id
+                .into_inner();
+            super::super::advance_embedding_route_revision(pool, &platform, &lagging, 2, &[])
+                .await?;
+            let healthy = OwnerId::from(proxiima_core::UserId::new(Uuid::now_v7()));
+            crate::test_fixtures::create_user(pool, healthy.as_user()).await?;
+            let healthy_missing = pg
+                .ingest_fact_atomic(
+                    &owner_fact_write_permit(&healthy).await?,
+                    &fact_draft("a healthy owner's fact"),
+                    None,
+                )
+                .await?
+                .memory_id
+                .into_inner();
+
+            let router = RevisionOneRouter(proxiima_core::embedding::BoundEmbeddingClient::bind(
+                Arc::new(RecordingBatchEmbedding {
+                    batch_widths: Arc::default(),
+                }),
+            )?);
+            let lock = pg
+                .try_embedding_maintenance_lock()
+                .await?
+                .ok_or("the maintenance lease is free")?;
+            let outcome = pg
+                .reconcile_embeddings_with_router(
+                    &router,
+                    EmbeddingReconcileScope::MissingOnly,
+                    Some(100),
+                    &[],
+                    &lock,
+                )
+                .await?;
+            assert_eq!(outcome.enqueued, 1, "{outcome:?}");
+            assert_eq!(
+                jobs_of(pool, healthy_missing).await?,
+                vec!["pending".to_owned()]
+            );
+            assert!(jobs_of(pool, lagging_missing).await?.is_empty());
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// A reconcile of one named Owner routed at revision 1, after a model
+    /// move raised the Owner's minimum to 2, refuses before it reclaims: the
+    /// Owner's abandoned claim in the old space stays `processing`.
+    #[tokio::test]
+    async fn a_stale_named_owner_reconcile_reclaims_no_claim()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (pg, db_name) = fresh_pg("proxiima_spg_stale_reclaim").await;
+        let platform = pg.platform_scope_for_host();
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests();
+            let owner = owner_fixture();
+            let written = pg
+                .ingest_fact_atomic(
+                    &owner_fact_write_permit(&owner).await?,
+                    &fact_draft("claimed in the old space"),
+                    Some("stub-fact-embed"),
+                )
+                .await?;
+            let entity_id = written.memory_id.into_inner();
+            claim_pending_embedding_jobs(pool, 1, &[], &[]).await?;
+            sqlx::query(
+                "UPDATE proxiima_core.embedding_jobs
+                    SET claimed_at = now() - make_interval(secs => $2::double precision)
+                  WHERE entity_id = $1",
+            )
+            .bind(entity_id)
+            .bind(f64::from(u32::try_from(stale_claim_seconds())?) * 2.0)
+            .execute(pool)
+            .await?;
+            super::super::advance_embedding_route_revision(pool, &platform, &owner, 2, &[]).await?;
+
+            let refused = reconcile_embeddings(
+                pool,
+                &platform,
+                EmbeddingReconcileOptions {
+                    owners: Some(std::slice::from_ref(&owner)),
+                    route_revision: Some(1),
+                    ..missing_only(100)
+                },
+                stale_claim_seconds(),
+            )
+            .await;
+            assert!(
+                matches!(refused, Err(StorageError::RouteRevisionStale(_))),
+                "{refused:?}"
+            );
+            assert_eq!(job_state(pool, entity_id).await?.0, "processing");
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// Startup reconcile waits on an Owner's route revision lock, which a
+    /// purge holds past the reconcile's deadline: PostgreSQL ends the wait
+    /// with its `FATAL` transaction timeout, and the reconcile confirms the
+    /// backend exited and stops, settled, rather than reporting an
+    /// unconfirmed transaction.
+    #[tokio::test]
+    async fn a_route_lock_wait_past_the_deadline_stops_the_reconcile()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::time::Duration;
+        let (pg, db_name) = fresh_pg("proxiima_spg_route_lock_deadline").await;
+        let platform = pg.platform_scope_for_host();
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests();
+            let owner = owner_fixture();
+            seed_uncovered_heads(pool, &owner, 3).await?;
+            let mut purge = pool.acquire().await?;
+            sqlx::query(
+                "SELECT pg_advisory_lock(
+                     hashtextextended('proxiima-embedding-route-rev:' || $1::text, 0))",
+            )
+            .bind(owner.into_inner())
+            .execute(&mut *purge)
+            .await?;
+
+            let (_tx, stop) = proxiima_core::storage_ports::ReconcileStop::channel();
+            let stop = stop.with_deadline(tokio::time::Instant::now() + Duration::from_millis(300));
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(5),
+                super::super::reconcile_embeddings_with_platform_until(
+                    pool,
+                    &platform,
+                    missing_only(100),
+                    stale_claim_seconds(),
+                    &stop,
+                ),
+            )
+            .await
+            .map_err(|_| "the route lock wait ends at the deadline")??;
+            assert_eq!(
+                outcome,
+                proxiima_core::ReconcileUntilOutcome::Stopped(
+                    proxiima_core::EmbeddingReconcileOutcome::default()
+                )
+            );
+            drop(purge);
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// Coverage routed at revision 1 while a purge holds the Owner's route
+    /// revision lock and raises its minimum to 2: the coverage waits for the
+    /// purge and refuses, rather than counting the purged space as the
+    /// route's.
+    #[tokio::test]
+    async fn coverage_during_a_purge_refuses_the_route_it_passed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (pg, db_name) = fresh_pg("proxiima_spg_coverage_floor").await;
+        let platform = pg.platform_scope_for_host();
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests().clone();
+            let owner = owner_fixture();
+            pg.ingest_fact_atomic(
+                &owner_fact_write_permit(&owner).await?,
+                &fact_draft("queued in the old space"),
+                Some("stub-fact-embed"),
+            )
+            .await?;
+
+            let mut purge = platform.begin().await?;
+            sqlx::query(
+                "SELECT pg_advisory_xact_lock(
+                     hashtextextended('proxiima-embedding-route-rev:' || $1::text, 0))",
+            )
+            .bind(owner.into_inner())
+            .execute(&mut *purge)
+            .await?;
+            sqlx::query(
+                "INSERT INTO proxiima_core.embedding_route_revisions (owner_id, min_revision)
+                 VALUES ($1, 2)",
+            )
+            .bind(owner.into_inner())
+            .execute(&mut *purge)
+            .await?;
+            let (coverage_pool, coverage_platform) = (pool.clone(), platform.clone());
+            let coverage = tokio::spawn(async move {
+                super::super::embedding_coverage(
+                    &coverage_pool,
+                    &coverage_platform,
+                    &crate::vector_index::StoreVectors::Local,
+                    &owner,
+                    std::slice::from_ref(&*STUB_SPACE),
+                    &[],
+                    Some(1),
+                )
+                .await
+            });
+            wait_for_an_advisory_waiter(&pool).await?;
+            purge.commit().await?;
+            let coverage = tokio::time::timeout(std::time::Duration::from_secs(10), coverage)
+                .await
+                .map_err(|_| "the coverage never finished after the purge")??;
+            assert!(
+                matches!(coverage, Err(StorageError::RouteRevisionStale(_))),
+                "{coverage:?}"
+            );
+            let current = super::super::embedding_coverage(
+                &pool,
+                &platform,
+                &crate::vector_index::StoreVectors::Local,
+                &owner,
+                std::slice::from_ref(&*STUB_SPACE),
+                &[],
+                Some(2),
+            )
+            .await?;
+            assert_eq!(current.len(), 1);
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// `owner`'s counts in `space`, read the way the engine reads them for
+    /// a route naming `space`.
+    async fn space_counts(
+        pg: &crate::PgStorage,
+        vectors: &crate::vector_index::StoreVectors,
+        owner: &OwnerId,
+        space: &EmbeddingSpace,
+    ) -> Result<Option<proxiima_core::EmbeddingSpaceCounts>, StorageError> {
+        let platform = pg.platform_scope_for_host();
+        Ok(super::super::embedding_coverage(
+            pg.pool_for_tests(),
+            &platform,
+            vectors,
+            owner,
+            &[],
+            &[],
+            None,
+        )
+        .await?
+        .into_iter()
+        .find(|(listed, _)| listed == space)
+        .map(|(_, counts)| counts))
+    }
+
+    /// A permanently failed job of `memory` in `space`.
+    // Raw INSERT on purpose: a permanently failed job, a state a fresh
+    // enqueue never writes.
+    async fn refused_job(
+        pool: &sqlx::PgPool,
+        owner: &OwnerId,
+        memory: MemoryId,
+        space: &EmbeddingSpace,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO proxiima_core.embedding_jobs (entity_id, model_id, owner_id, status, dim)
+             VALUES ($1, $2, $3, 'failed_permanent', $4)",
+        )
+        .bind(memory.into_inner())
+        .bind(space.model_id())
+        .bind(owner.into_inner())
+        .bind(i16::try_from(space.dim().width()).expect("a lane width fits i16"))
+        .execute(pool)
+        .await
+        .map(|_| ())
+    }
+
+    /// The cutover readiness counts a refused input once, and only while it
+    /// is a live head without a vector: a superseded version's refused job
+    /// does not stand in for its successor's missing vector.
+    #[tokio::test]
+    async fn readiness_counts_only_live_heads_their_provider_refused()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (pg, db_name) = fresh_pg("proxiima_spg_readiness").await;
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let owner = owner_fixture();
+            let pool = pg.pool_for_tests();
+            let local = crate::vector_index::StoreVectors::Local;
+            let v1 = crate::test_fixtures::TestNote::new("Readiness", "first version")
+                .create(&pg, owner)
+                .await?;
+            refused_job(pool, &owner, v1.memory_id, &STUB_SPACE).await?;
+            let v2 = crate::test_fixtures::TestNote::new("Readiness", "second version")
+                .handle(v1.handle)
+                .create(&pg, owner)
+                .await?;
+
+            let counts = space_counts(&pg, &local, &owner, &STUB_SPACE)
+                .await?
+                .expect("the refused job names the space");
+            assert_eq!(
+                (
+                    counts.embeddable,
+                    counts.embedded,
+                    counts.failed_permanent,
+                    counts.failed_permanent_heads
+                ),
+                (1, 0, 1, 0),
+                "{counts:?}"
+            );
+            assert!(
+                !counts.covers_every_head(),
+                "the live head has neither a vector nor a refusal"
+            );
+
+            refused_job(pool, &owner, v2.memory_id, &STUB_SPACE).await?;
+            let counts = space_counts(&pg, &local, &owner, &STUB_SPACE)
+                .await?
+                .expect("space");
+            assert_eq!(
+                (
+                    counts.embedded,
+                    counts.failed_permanent,
+                    counts.failed_permanent_heads
+                ),
+                (0, 2, 1),
+                "{counts:?}"
+            );
+            assert!(counts.covers_every_head());
+
+            let mut tx = pool.begin().await?;
+            insert_memory_embedding(
+                &mut tx,
+                &owner,
+                MemoryKind::Fact,
+                v2.memory_id,
+                &[stub_vector(padded_embedding([0.1, 0.2, 0.3]))],
+            )
+            .await?;
+            tx.commit().await?;
+            let counts = space_counts(&pg, &local, &owner, &STUB_SPACE)
+                .await?
+                .expect("space");
+            assert_eq!(
+                (
+                    counts.embedded,
+                    counts.failed_permanent_heads,
+                    counts.heads,
+                    counts.vectors
+                ),
+                (1, 0, 1, 1),
+                "an embedded head counts as embedded alone, though its job was refused: {counts:?}"
+            );
+            assert!(counts.covers_every_head());
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// On a host index a purge leaves the vectors in the index until the
+    /// store pays the debt it wrote: the space stays in the coverage until
+    /// then. On pgvector the purge deletes the vectors themselves, and the
+    /// debt rows its triggers write owe nothing.
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the host-index purge and its pgvector counterpart are one comparison"
+    )]
+    async fn a_purged_space_stays_listed_until_its_host_index_debt_is_paid()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use proxiima_core::storage_ports::{InMemoryVectorIndex, VectorIndex};
+
+        let index = Arc::new(InMemoryVectorIndex::default());
+        let (remote, remote_db) =
+            crate::test_fixtures::fresh_pg_host_index("proxiima_spg_purge_debt", index.clone())
+                .await;
+        let (local, local_db) = fresh_pg("proxiima_spg_purge_local").await;
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let owner = owner_fixture();
+            let host_index = crate::vector_index::StoreVectors::Remote(index.clone());
+            let old = EmbeddingSpace::new("old-model", EmbeddingDim::D384);
+            let note = crate::test_fixtures::TestNote::new("Purge", "an old-space vector")
+                .create(&remote, owner)
+                .await?;
+            sqlx::query(
+                "INSERT INTO proxiima_core.embedding_heads
+                     (entity_id, model_id, dim, embedding_version, owner_id, vector_generation)
+                 VALUES ($1, $2, $3, 1, $4, 1)",
+            )
+            .bind(note.memory_id.into_inner())
+            .bind(old.model_id())
+            .bind(i16::try_from(old.dim().width())?)
+            .bind(owner.into_inner())
+            .execute(remote.pool_for_tests())
+            .await?;
+            let mut values = vec![0.0; old.dim().width()];
+            values[0] = 1.0;
+            index
+                .put(
+                    EmbeddableEntityRef::Memory {
+                        kind: MemoryKind::Fact,
+                        memory_id: note.memory_id,
+                    },
+                    owner,
+                    1,
+                    1,
+                    true,
+                    &[SpaceVector::new(old.clone(), values)?],
+                )
+                .await?;
+            let indexed = || async { index.entries(None, 10).await.map(|page| page.entries.len()) };
+
+            let platform = remote.platform_scope_for_host();
+            super::super::purge_embedding_spaces(
+                remote.pool_for_tests(),
+                &platform,
+                &owner,
+                &[],
+                100,
+                None,
+            )
+            .await?;
+            let counts = space_counts(&remote, &host_index, &owner, &old)
+                .await?
+                .expect("the index still holds the space's vectors");
+            assert_eq!(
+                (counts.heads, counts.vectors, counts.vector_index_debt),
+                (0, 0, 1),
+                "{counts:?}"
+            );
+            assert!(!counts.is_cleared());
+            assert_eq!(
+                indexed().await?,
+                1,
+                "the index keeps the vector until the debt is paid"
+            );
+
+            remote.drain_vector_index_debt(100).await?;
+            assert_eq!(indexed().await?, 0);
+            assert_eq!(
+                space_counts(&remote, &host_index, &owner, &old).await?,
+                None,
+                "a paid space leaves the coverage"
+            );
+
+            let note = crate::test_fixtures::TestNote::new("Purge", "a pgvector vector")
+                .create(&local, owner)
+                .await?;
+            let mut tx = local.pool_for_tests().begin().await?;
+            insert_memory_embedding(
+                &mut tx,
+                &owner,
+                MemoryKind::Fact,
+                note.memory_id,
+                &[stub_vector(padded_embedding([0.1, 0.2, 0.3]))],
+            )
+            .await?;
+            tx.commit().await?;
+            let platform = local.platform_scope_for_host();
+            super::super::purge_embedding_spaces(
+                local.pool_for_tests(),
+                &platform,
+                &owner,
+                &[],
+                100,
+                None,
+            )
+            .await?;
+            let debt: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM proxiima_core.vector_index_debt WHERE owner_id = $1",
+            )
+            .bind(owner.into_inner())
+            .fetch_one(local.pool_for_tests())
+            .await?;
+            assert!(debt > 0, "the purge's trigger wrote debt on pgvector too");
+            assert_eq!(
+                space_counts(
+                    &local,
+                    &crate::vector_index::StoreVectors::Local,
+                    &owner,
+                    &STUB_SPACE
+                )
+                .await?,
+                None,
+                "on pgvector the purged space is gone without a debt drain"
+            );
+            Ok(())
+        }
+        .await;
+        drop(remote);
+        drop(local);
+        drop_db(&remote_db).await?;
+        drop_db(&local_db).await?;
+        result
+    }
+
+    /// On a host index a memory transferred into an Owner that moves to its
+    /// space keeps its vector, but the index still files it under its old
+    /// Owner until the drain pays the owner move: the Owner's search misses
+    /// it until then, so readiness waits for that debt.
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the unpaid owner move and its payment are one comparison"
+    )]
+    async fn readiness_waits_for_a_transferred_heads_owner_move_on_a_host_index()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use proxiima_core::storage_ports::{InMemoryVectorIndex, MemoryReadPort, VectorIndex};
+        use proxiima_core::verbs::query::{
+            MemorySearchRequest, MemorySearchScope, SearchMode, SearchOrder, SupersessionStatus,
+            TagMatch,
+        };
+
+        let index = Arc::new(InMemoryVectorIndex::default());
+        let (pg, db_name) =
+            crate::test_fixtures::fresh_pg_host_index("proxiima_spg_moved_debt", index.clone())
+                .await;
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let source = owner_fixture();
+            let destination = OwnerId::from(GroupId::new(Uuid::now_v7()));
+            let host_index = crate::vector_index::StoreVectors::Remote(index.clone());
+            let current = EmbeddingSpace::new("current-model", EmbeddingDim::D768);
+            let next = EmbeddingSpace::new("next-model", EmbeddingDim::D384);
+            let note = crate::test_fixtures::TestNote::new("Moved", "a next-space vector")
+                .create(&pg, source)
+                .await?;
+            sqlx::query(
+                "INSERT INTO proxiima_core.embedding_heads
+                     (entity_id, model_id, dim, embedding_version, owner_id, vector_generation)
+                 VALUES ($1, $2, $3, 1, $4, 1)",
+            )
+            .bind(note.memory_id.into_inner())
+            .bind(next.model_id())
+            .bind(i16::try_from(next.dim().width())?)
+            .bind(source.into_inner())
+            .execute(pg.pool_for_tests())
+            .await?;
+            let mut values = vec![0.0; next.dim().width()];
+            values[0] = 1.0;
+            let query = SpaceVector::new(next.clone(), values)?;
+            index
+                .put(
+                    EmbeddableEntityRef::Memory {
+                        kind: MemoryKind::Fact,
+                        memory_id: note.memory_id,
+                    },
+                    source,
+                    1,
+                    1,
+                    true,
+                    std::slice::from_ref(&query),
+                )
+                .await?;
+
+            let registry = SpiiceRegistry::new().freeze_or_panic_for_tests();
+            let surfaces = proxiima_core::owner_inverse::OwnerSurfaces::for_registry(&registry);
+            let moved = pg
+                .transfer_to_owner(
+                    &OwnerWritePermit::transfer_for_tests(source, MemoryKind::Fact, destination),
+                    EntityId::Memory(note.memory_id),
+                    destination,
+                    &surfaces,
+                    &proxiima_core::WriteSpaces::new(
+                        destination,
+                        vec![current, next.clone()],
+                        None,
+                    ),
+                )
+                .await?;
+            assert!(moved);
+
+            let search = || async {
+                pg.search_memories(
+                    Some(&proxiima_core::test_fixtures::owner_scope_for_tests(&[
+                        destination,
+                    ])),
+                    &MemorySearchRequest {
+                        scope: MemorySearchScope::Owner(destination),
+                        read_owners: vec![destination],
+                        query: Some("unrelated lexical text".into()),
+                        mode: SearchMode::Semantic,
+                        supersession: SupersessionStatus::HeadsOnly,
+                        limit: 10,
+                        kind: None,
+                        schema_id: None,
+                        exclude_schema_ids: Vec::new(),
+                        tags: Vec::new(),
+                        tag_match: TagMatch::All,
+                        since: None,
+                        until: None,
+                        order: SearchOrder::Relevance,
+                        min_score: None,
+                        semantic_weight: None,
+                        after: None,
+                        route_revisions: Vec::new(),
+                        semantic: Some(query.clone()),
+                    },
+                    registry.search_projections(),
+                )
+                .await
+                .map(|page| {
+                    page.results
+                        .into_iter()
+                        .map(|hit| hit.memory_id)
+                        .collect::<Vec<_>>()
+                })
+            };
+
+            let owed = space_counts(&pg, &host_index, &destination, &next)
+                .await?
+                .expect("the moved head lists its space");
+            assert_eq!(
+                (owed.embeddable, owed.embedded, owed.vector_index_debt),
+                (1, 1, 1),
+                "{owed:?}"
+            );
+            assert!(
+                !owed.every_head_embedded() && !owed.covers_every_head(),
+                "an unpaid owner move is not ready: {owed:?}"
+            );
+            assert!(
+                search().await?.is_empty(),
+                "the index still files the vector under its old Owner"
+            );
+
+            assert_eq!(pg.drain_vector_index_debt(100).await?, 1);
+            let paid = space_counts(&pg, &host_index, &destination, &next)
+                .await?
+                .expect("the space keeps its head");
+            assert_eq!(
+                (paid.embeddable, paid.embedded, paid.vector_index_debt),
+                (1, 1, 0),
+                "{paid:?}"
+            );
+            assert!(paid.every_head_embedded() && paid.covers_every_head());
+            assert_eq!(search().await?, vec![note.memory_id]);
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// A purge routed at revision 1 that read its keep set before revision 2
+    /// enabled a space, and reaches the Owner's lock only after a revision-2
+    /// write committed there with no fence at 2 between them: the write
+    /// raised the minimum to 2 in its own transaction, so the purge refuses
+    /// and deletes none of the revision-2 work.
+    #[tokio::test]
+    async fn a_write_at_a_newer_revision_keeps_a_lagging_purge_off_its_work()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (pg, db_name) = fresh_pg("proxiima_spg_write_raises_floor").await;
+        let platform = pg.platform_scope_for_host();
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests().clone();
+            let owner = owner_fixture();
+            let permit = owner_fact_write_permit(&owner).await?;
+            let embedded = pg
+                .ingest_fact_atomic(&permit, &fact_draft("embedded at revision 2"), None)
+                .await?
+                .memory_id;
+            let queued = pg
+                .ingest_fact_atomic(&permit, &fact_draft("queued at revision 2"), None)
+                .await?
+                .memory_id;
+            super::super::advance_embedding_route_revision(&pool, &platform, &owner, 1, &[])
+                .await?;
+            let floor = || async {
+                sqlx::query_scalar::<_, Option<i64>>(
+                    "SELECT min_revision FROM proxiima_core.embedding_route_revisions
+                      WHERE owner_id = $1",
+                )
+                .bind(owner.into_inner())
+                .fetch_one(&pool)
+                .await
+            };
+            assert_eq!(floor().await?, Some(1));
+
+            let vectors = [stub_vector(padded_embedding([0.1, 0.2, 0.3]))];
+            pg.insert_embeddings(&[EmbeddingWrite {
+                owner: &owner,
+                entity: EmbeddableEntityRef::Memory {
+                    kind: MemoryKind::Fact,
+                    memory_id: embedded,
+                },
+                vectors: &vectors,
+                route_revision: Some(2),
+                proof: EmbeddingWriteProof::for_direct_write_for_tests(),
+            }])
+            .await?;
+            assert_eq!(floor().await?, Some(2), "the revision-2 write raised it");
+            super::super::enqueue_missing_embedding_jobs(
+                &pool,
+                &permit,
+                &proxiima_core::WriteSpaces::new(owner, vec![STUB_SPACE.clone()], Some(2)),
+                100,
+                &[],
+            )
+            .await?;
+            let queued_jobs = jobs_of(&pool, queued.into_inner()).await?;
+            assert_eq!(queued_jobs, vec!["pending".to_owned()]);
+
+            let revision_one_keep = [EmbeddingSpace::new("old-model", EmbeddingDim::D384)];
+            let refused = super::super::purge_embedding_spaces(
+                &pool,
+                &platform,
+                &owner,
+                &revision_one_keep,
+                100,
+                Some(1),
+            )
+            .await;
+            assert!(
+                matches!(refused, Err(StorageError::RouteRevisionStale(_))),
+                "{refused:?}"
+            );
+            assert_eq!(count_fact_embeddings(&pool, embedded).await?, 1);
+            assert_eq!(jobs_of(&pool, queued.into_inner()).await?, queued_jobs);
+            assert_eq!(floor().await?, Some(2));
+
+            let stale = pg
+                .insert_embeddings(&[EmbeddingWrite {
+                    owner: &owner,
+                    entity: EmbeddableEntityRef::Memory {
+                        kind: MemoryKind::Fact,
+                        memory_id: queued,
+                    },
+                    vectors: &vectors,
+                    route_revision: Some(1),
+                    proof: EmbeddingWriteProof::for_direct_write_for_tests(),
+                }])
+                .await;
+            assert!(
+                matches!(stale, Err(StorageError::RouteRevisionStale(_))),
+                "{stale:?}"
+            );
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// Wait until `count` backends of this database wait on a heavyweight
+    /// lock: an advisory lock, a row or a table.
+    async fn wait_for_lock_waiters(
+        pool: &sqlx::PgPool,
+        count: i64,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let waiting: i64 = sqlx::query_scalar(
+                    "SELECT count(*)::bigint FROM pg_stat_activity
+                      WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                )
+                .fetch_one(pool)
+                .await?;
+                if waiting >= count {
+                    return Ok::<(), sqlx::Error>(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(|_| format!("fewer than {count} backends waited on a lock"))??;
+        Ok(())
+    }
+
+    /// A fence routed through a gateway that lags the stored minimum is
+    /// refused and raises nothing, and one at the minimum is admitted.
+    #[tokio::test]
+    async fn a_fence_below_the_stored_minimum_is_refused() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (pg, db_name) = fresh_pg("proxiima_spg_fence_below_floor").await;
+        let platform = pg.platform_scope_for_host();
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests();
+            let owner = owner_fixture();
+            assert_eq!(
+                super::super::advance_embedding_route_revision(pool, &platform, &owner, 8, &[])
+                    .await?,
+                8
+            );
+            let refused =
+                super::super::advance_embedding_route_revision(pool, &platform, &owner, 7, &[])
+                    .await;
+            assert!(
+                matches!(refused, Err(StorageError::RouteRevisionStale(_))),
+                "{refused:?}"
+            );
+            assert_eq!(stored_floor(pool, &owner).await?, Some(8));
+            assert_eq!(
+                super::super::advance_embedding_route_revision(pool, &platform, &owner, 8, &[])
+                    .await?,
+                8
+            );
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// Two writes at revision 2 read the minimum at 1; the second waits on
+    /// the floor-write lock behind the first's raise and, once that commits,
+    /// finds the minimum at its revision and leaves the row unwritten.
+    #[tokio::test]
+    async fn a_write_behind_a_raise_to_its_revision_leaves_the_floor_row_unwritten()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const ROW_VERSION: &str = "SELECT xmin::text FROM proxiima_core.embedding_route_revisions
+                                    WHERE owner_id = $1";
+        let (pg, db_name) = fresh_pg("proxiima_spg_floor_no_rewrite").await;
+        let platform = pg.platform_scope_for_host();
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests().clone();
+            let owner = owner_fixture();
+            super::super::advance_embedding_route_revision(&pool, &platform, &owner, 1, &[])
+                .await?;
+
+            let mut first = platform.begin().await?;
+            super::super::admit_write_routes_tx(first.as_mut(), &[(owner, Some(2), &[])])
+                .await?
+                .persist(first.as_mut())
+                .await?;
+            // The version the first write leaves, read before the second can
+            // write after it.
+            let raised: String = sqlx::query_scalar(ROW_VERSION)
+                .bind(owner.into_inner())
+                .fetch_one(&mut *first)
+                .await?;
+            let second_platform = platform.clone();
+            let second = tokio::spawn(async move {
+                let mut tx = second_platform.begin().await?;
+                super::super::admit_write_routes_tx(tx.as_mut(), &[(owner, Some(2), &[])])
+                    .await?
+                    .persist(tx.as_mut())
+                    .await?;
+                tx.commit().await.map_err(crate::error::map_err)
+            });
+            wait_for_an_advisory_waiter(&pool).await?;
+            first.commit().await?;
+            tokio::time::timeout(std::time::Duration::from_secs(10), second)
+                .await
+                .map_err(|_| "the second write never finished")???;
+            assert_eq!(stored_floor(&pool, &owner).await?, Some(2));
+            let kept: String = sqlx::query_scalar(ROW_VERSION)
+                .bind(owner.into_inner())
+                .fetch_one(&pool)
+                .await?;
+            assert_eq!(
+                kept, raised,
+                "the second write rewrote a minimum already at its revision"
+            );
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// A vector read admitted at revision 1 holds the minimum there until it
+    /// ends: an ordinary write at revision 2 waits to raise it. A read at
+    /// revision 2 that comes while a write at revision 3 holds its raise
+    /// waits for it, and once the raise commits refuses as stale.
+    #[tokio::test]
+    async fn an_admitted_vector_read_keeps_the_minimum_until_it_ends()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (pg, db_name) = fresh_pg("proxiima_spg_read_holds_floor").await;
+        let platform = pg.platform_scope_for_host();
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests().clone();
+            let owner = owner_fixture();
+            super::super::advance_embedding_route_revision(&pool, &platform, &owner, 1, &[])
+                .await?;
+            let raise_to = |revision: u64| {
+                let platform = platform.clone();
+                tokio::spawn(async move {
+                    let mut tx = platform.begin().await?;
+                    super::super::admit_write_routes_tx(
+                        tx.as_mut(),
+                        &[(owner, Some(revision), &[])],
+                    )
+                    .await?
+                    .persist(tx.as_mut())
+                    .await?;
+                    tx.commit().await.map_err(crate::error::map_err)
+                })
+            };
+
+            let mut read = platform.begin().await?;
+            super::super::admit_read_routes_tx(read.as_mut(), &[(owner, Some(1))]).await?;
+            let mut write = raise_to(2);
+            tokio::select! {
+                waited = wait_for_an_advisory_waiter(&pool) => waited?,
+                written = &mut write => {
+                    written??;
+                    return Err("a write raised the minimum under an admitted read".into());
+                }
+            }
+            read.commit().await?;
+            tokio::time::timeout(std::time::Duration::from_secs(10), write)
+                .await
+                .map_err(|_| "the write never finished")???;
+            assert_eq!(stored_floor(&pool, &owner).await?, Some(2));
+
+            let mut raising = platform.begin().await?;
+            let raise =
+                super::super::admit_write_routes_tx(raising.as_mut(), &[(owner, Some(3), &[])])
+                    .await?;
+            raise.persist(raising.as_mut()).await?;
+            let mut stale = tokio::spawn({
+                let platform = platform.clone();
+                async move {
+                    let mut tx = platform.begin().await?;
+                    super::super::admit_read_routes_tx(tx.as_mut(), &[(owner, Some(2))]).await
+                }
+            });
+            tokio::select! {
+                waited = wait_for_an_advisory_waiter(&pool) => waited?,
+                read = &mut stale => {
+                    read??;
+                    return Err("a read was admitted below an uncommitted raise".into());
+                }
+            }
+            raising.commit().await?;
+            let refused = tokio::time::timeout(std::time::Duration::from_secs(10), stale)
+                .await
+                .map_err(|_| "the read never finished")??;
+            assert!(
+                matches!(refused, Err(StorageError::RouteRevisionStale(_))),
+                "{refused:?}"
+            );
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// Two reconciles of one Owner, in a space missing head B and covering
+    /// head A and in one missing A and covering B, each still enqueue the
+    /// missing head first, and lock the two memory rows in id order: started
+    /// while another transaction holds B, both finish once it ends, where
+    /// locking missing-first would lock the rows in opposite orders and
+    /// deadlock.
+    #[tokio::test]
+    async fn reconciles_of_two_spaces_lock_their_heads_in_id_order()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (pg, db_name) = fresh_pg("proxiima_spg_reconcile_lock_order").await;
+        let platform = pg.platform_scope_for_host();
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests().clone();
+            let owner = owner_fixture();
+            let a = crate::test_fixtures::TestNote::new("A", "first")
+                .create(&pg, owner)
+                .await?
+                .memory_id
+                .into_inner();
+            let b = crate::test_fixtures::TestNote::new("B", "second")
+                .create(&pg, owner)
+                .await?
+                .memory_id
+                .into_inner();
+            assert!(a < b);
+            let x: &'static EmbeddingSpace = Box::leak(Box::new(EmbeddingSpace::new(
+                "space-x",
+                EmbeddingDim::D1024,
+            )));
+            let y: &'static EmbeddingSpace = Box::leak(Box::new(EmbeddingSpace::new(
+                "space-y",
+                EmbeddingDim::D1024,
+            )));
+            for (covered, space) in [(a, x), (b, y)] {
+                sqlx::query(
+                    "INSERT INTO proxiima_core.embedding_heads
+                         (entity_id, model_id, dim, embedding_version, owner_id, vector_generation)
+                     VALUES ($1, $2, $3, 1, $4, 1)",
+                )
+                .bind(covered)
+                .bind(space.model_id())
+                .bind(i16::try_from(space.dim().width())?)
+                .bind(owner.into_inner())
+                .execute(&pool)
+                .await?;
+            }
+            let owners = [owner];
+            reconcile_embeddings(
+                &pool,
+                &platform,
+                EmbeddingReconcileOptions {
+                    owners: Some(&owners),
+                    limit: Some(1),
+                    ..include_stale_over_two(x)
+                },
+                stale_claim_seconds(),
+            )
+            .await?;
+            assert_eq!(
+                jobs_of(&pool, b).await?,
+                vec!["pending".to_owned()],
+                "the missing head goes first"
+            );
+            assert!(jobs_of(&pool, a).await?.is_empty());
+            sqlx::query("DELETE FROM proxiima_core.embedding_jobs")
+                .execute(&pool)
+                .await?;
+
+            let mut blocker = pool.begin().await?;
+            sqlx::query("SELECT 1 FROM proxiima_core.memory WHERE t = $1 FOR UPDATE")
+                .bind(b)
+                .execute(&mut *blocker)
+                .await?;
+            let run = |space: &'static EmbeddingSpace| {
+                let (pool, platform) = (pool.clone(), platform.clone());
+                let owners = [owner];
+                tokio::spawn(async move {
+                    reconcile_embeddings(
+                        &pool,
+                        &platform,
+                        EmbeddingReconcileOptions {
+                            owners: Some(&owners),
+                            ..include_stale_over_two(space)
+                        },
+                        stale_claim_seconds(),
+                    )
+                    .await
+                })
+            };
+            let in_x = run(x);
+            wait_for_lock_waiters(&pool, 1).await?;
+            let in_y = run(y);
+            wait_for_lock_waiters(&pool, 2).await?;
+            blocker.rollback().await?;
+            for (space, reconcile) in [("x", in_x), ("y", in_y)] {
+                let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), reconcile)
+                    .await
+                    .map_err(|_| format!("the reconcile of space {space} never finished"))??;
+                let enqueued = outcome.map(|outcome| outcome.enqueued);
+                assert!(matches!(enqueued, Ok(2)), "space {space}: {enqueued:?}");
+            }
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// A bounded `IncludeStale` reconcile of `space` over two heads.
+    fn include_stale_over_two(
+        space: &'static EmbeddingSpace,
+    ) -> EmbeddingReconcileOptions<'static> {
+        EmbeddingReconcileOptions {
+            space,
+            owners: None,
+            scope: EmbeddingReconcileScope::IncludeStale,
+            limit: Some(2),
+            route_revision: None,
+            non_embeddable_schemas: &[],
+        }
+    }
+
+    /// A coverage check at revision 1 reads its minimum and its counts in one
+    /// snapshot. A write at revision 2 that queues a job in a newly routed
+    /// space commits while the coverage statement waits: the check then
+    /// refuses with the raised minimum, and never lists the new space under
+    /// the revision-1 route.
+    #[tokio::test]
+    async fn coverage_reads_its_minimum_and_counts_in_one_snapshot()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (pg, db_name) = fresh_pg("proxiima_spg_coverage_snapshot").await;
+        let platform = pg.platform_scope_for_host();
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests().clone();
+            let owner = owner_fixture();
+            let permit = owner_fact_write_permit(&owner).await?;
+            pg.ingest_fact_atomic(&permit, &fact_draft("moving"), None)
+                .await?;
+            super::super::advance_embedding_route_revision(&pool, &platform, &owner, 1, &[])
+                .await?;
+            let next = EmbeddingSpace::new("next-model", EmbeddingDim::D1024);
+
+            // Only the counts read this table: the coverage waits on it
+            // after its route lock and before its statement's snapshot.
+            let mut blocker = pool.begin().await?;
+            sqlx::query("LOCK TABLE proxiima_core.vector_index_debt IN ACCESS EXCLUSIVE MODE")
+                .execute(&mut *blocker)
+                .await?;
+            let (coverage_pool, coverage_platform) = (pool.clone(), platform.clone());
+            let coverage = tokio::spawn(async move {
+                super::super::embedding_coverage(
+                    &coverage_pool,
+                    &coverage_platform,
+                    &crate::vector_index::StoreVectors::Local,
+                    &owner,
+                    std::slice::from_ref(&*STUB_SPACE),
+                    &[],
+                    Some(1),
+                )
+                .await
+            });
+            wait_for_lock_waiters(&pool, 1).await?;
+            let queued = super::super::enqueue_missing_embedding_jobs(
+                &pool,
+                &permit,
+                &proxiima_core::WriteSpaces::new(owner, vec![next.clone()], Some(2)),
+                100,
+                &[],
+            )
+            .await?;
+            assert_eq!(queued, 1);
+            blocker.rollback().await?;
+            let counted = tokio::time::timeout(std::time::Duration::from_secs(10), coverage)
+                .await
+                .map_err(|_| "the coverage never finished")??;
+            match counted {
+                Err(StorageError::RouteRevisionStale(_)) => {}
+                Ok(rows) => assert!(
+                    rows.iter().all(|(space, _)| space != &next),
+                    "the revision-2 space counted under the revision-1 route: {rows:?}"
+                ),
+                Err(other) => return Err(other.into()),
+            }
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// A purge batch at revision 2 that waits on a locked job and key while
+    /// a fence at revision 3 queues behind its route lock commits whole: it
+    /// answers what it deleted, or fails having deleted nothing, never a
+    /// refusal after deleting.
+    #[tokio::test]
+    async fn a_purge_batch_commits_whole_while_a_fence_queues_behind_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (pg, db_name) = fresh_pg("proxiima_spg_purge_whole").await;
+        let platform = pg.platform_scope_for_host();
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests().clone();
+            let owner = owner_with_embedding_state(&pg, &platform).await?;
+            let before = embedding_state_rows(&pool, &owner).await?;
+            assert_eq!(before, 3, "one vector, its head and one queued job");
+            let keys: Vec<(Uuid, String, i16)> = sqlx::query_as(
+                "SELECT entity_id, model_id, dim FROM proxiima_core.embedding_heads
+                  WHERE owner_id = $1",
+            )
+            .bind(owner.into_inner())
+            .fetch_all(&pool)
+            .await?;
+
+            let mut blocker = pool.begin().await?;
+            sqlx::query(
+                "SELECT 1 FROM proxiima_core.embedding_jobs WHERE owner_id = $1 FOR UPDATE",
+            )
+            .bind(owner.into_inner())
+            .execute(&mut *blocker)
+            .await?;
+            super::super::lock_embedding_keys_batch(&mut blocker, &keys).await?;
+            let (purge_pool, purge_platform) = (pool.clone(), platform.clone());
+            let purge = tokio::spawn(async move {
+                super::super::purge_embedding_spaces(
+                    &purge_pool,
+                    &purge_platform,
+                    &owner,
+                    &[],
+                    100,
+                    Some(2),
+                )
+                .await
+            });
+            wait_for_lock_waiters(&pool, 1).await?;
+            let (fence_pool, fence_platform) = (pool.clone(), platform.clone());
+            let fence = tokio::spawn(async move {
+                super::super::advance_embedding_route_revision(
+                    &fence_pool,
+                    &fence_platform,
+                    &owner,
+                    3,
+                    &[],
+                )
+                .await
+            });
+            wait_for_lock_waiters(&pool, 2).await?;
+            blocker.rollback().await?;
+            let purged = tokio::time::timeout(std::time::Duration::from_secs(10), purge)
+                .await
+                .map_err(|_| "the purge never finished")??;
+            let fenced = tokio::time::timeout(std::time::Duration::from_secs(10), fence)
+                .await
+                .map_err(|_| "the fence never finished")??;
+            assert_eq!(fenced?, 3);
+            let left = embedding_state_rows(&pool, &owner).await?;
+            match purged {
+                Ok(outcome) => assert_eq!(
+                    i64::try_from(outcome.vectors + outcome.heads + outcome.jobs)?,
+                    before - left,
+                    "{outcome:?}"
+                ),
+                Err(err) => assert_eq!(left, before, "a refused batch deleted rows: {err:?}"),
+            }
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// `owner`'s retired spaces, as stored; none without a row.
+    async fn retired_models(
+        pool: &sqlx::PgPool,
+        owner: &OwnerId,
+    ) -> Result<Vec<String>, sqlx::Error> {
+        Ok(sqlx::query_scalar(
+            "SELECT retired_model_ids FROM proxiima_core.embedding_route_revisions
+              WHERE owner_id = $1",
+        )
+        .bind(owner.into_inner())
+        .fetch_optional(pool)
+        .await?
+        .unwrap_or_default())
+    }
+
+    /// An Owner whose claim in the stub space a purge through a route read
+    /// at `revision` that names no space kept `processing`: the stub space is
+    /// retired.
+    async fn owner_with_a_retired_claim(
+        pg: &crate::PgStorage,
+        platform: &crate::PgPlatformScope,
+        revision: Option<u64>,
+    ) -> Result<OwnerId, Box<dyn std::error::Error>> {
+        let owner = owner_fixture();
+        let permit = owner_fact_write_permit(&owner).await?;
+        pg.ingest_fact_atomic(&permit, &fact_draft("claimed"), Some("stub-fact-embed"))
+            .await?;
+        claim_pending_embedding_jobs(pg.pool_for_tests(), 1, &[], &[]).await?;
+        super::super::purge_embedding_spaces(
+            pg.pool_for_tests(),
+            platform,
+            &owner,
+            &[],
+            100,
+            revision,
+        )
+        .await?;
+        assert_eq!(
+            retired_models(pg.pool_for_tests(), &owner).await?,
+            ["stub-fact-embed"]
+        );
+        Ok(owner)
+    }
+
+    /// A note of `owner` written through a route read at `revision` that
+    /// names `spaces`.
+    async fn routed_note(
+        pg: &crate::PgStorage,
+        owner: &OwnerId,
+        spaces: Vec<EmbeddingSpace>,
+        revision: Option<u64>,
+    ) -> Result<proxiima_core::verbs::fact_ingest::FactIngestOutcome, StorageError> {
+        let mut draft = fact_draft("routed");
+        draft.schema_id = SchemaId::new("core/agent-note-v1".into());
+        let spaces = proxiima_core::WriteSpaces::new(*owner, spaces, revision);
+        ingest_note_fact(pg, owner, &draft, &spaces, "routed", "routed").await
+    }
+
+    /// A purge at revision 2 keeps a claim in the space it retires, and the
+    /// Owner's route moves back to that space at revision 3 with no fence
+    /// yet. A write routed at revision 1 is refused and leaves the space
+    /// retired; one at revision 2 in another space holds the floor-write lock
+    /// only shared and leaves the row unwritten; one at revision 3 naming the space routes
+    /// it again, so an evolution queues there.
+    #[tokio::test]
+    async fn a_write_above_a_purge_routes_its_retired_space_again()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const ROW_VERSION: &str = "SELECT xmin::text FROM proxiima_core.embedding_route_revisions
+                                    WHERE owner_id = $1";
+        let (pg, db_name) = fresh_pg("proxiima_spg_retired_write").await;
+        let platform = pg.platform_scope_for_host();
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests();
+            let owner = owner_with_a_retired_claim(&pg, &platform, Some(2)).await?;
+            let other = EmbeddingSpace::new("other-embed", EmbeddingDim::D1024);
+
+            let stale = routed_note(&pg, &owner, vec![STUB_SPACE.clone()], Some(1)).await;
+            assert!(
+                matches!(stale, Err(StorageError::RouteRevisionStale(_))),
+                "{stale:?}"
+            );
+            assert_eq!(retired_models(pool, &owner).await?, ["stub-fact-embed"]);
+
+            let before: String = sqlx::query_scalar(ROW_VERSION)
+                .bind(owner.into_inner())
+                .fetch_one(pool)
+                .await?;
+            routed_note(&pg, &owner, vec![other.clone()], Some(2)).await?;
+            let after: String = sqlx::query_scalar(ROW_VERSION)
+                .bind(owner.into_inner())
+                .fetch_one(pool)
+                .await?;
+            assert_eq!(after, before, "a write in no retired space rewrote the row");
+
+            routed_note(&pg, &owner, vec![other, STUB_SPACE.clone()], Some(3)).await?;
+            assert!(retired_models(pool, &owner).await?.is_empty());
+            assert_eq!(stored_floor(pool, &owner).await?, Some(3));
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// A purge through an unrevisioned route keeps a claim in the space it
+    /// retires; a write through an unrevisioned route naming the space again
+    /// routes it again and sets no minimum.
+    #[tokio::test]
+    async fn an_unrevisioned_write_routes_a_retired_space_again()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (pg, db_name) = fresh_pg("proxiima_spg_retired_unrevisioned").await;
+        let platform = pg.platform_scope_for_host();
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests();
+            let owner = owner_with_a_retired_claim(&pg, &platform, None).await?;
+            routed_note(&pg, &owner, vec![STUB_SPACE.clone()], None).await?;
+            assert!(retired_models(pool, &owner).await?.is_empty());
+            let floor: Option<i64> = sqlx::query_scalar(
+                "SELECT min_revision FROM proxiima_core.embedding_route_revisions
+                  WHERE owner_id = $1",
+            )
+            .bind(owner.into_inner())
+            .fetch_one(pool)
+            .await?;
+            assert_eq!(floor, None);
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// A write session that already holds locks takes the Owner's
+    /// floor-write lock for a write that routes a retired space again
+    /// without waiting: held by another transaction, the write is retryable
+    /// and the space stays retired; free, the lock is taken, the write's own
+    /// admission then answers the space routed again, and the space is
+    /// routed again once the write persists it.
+    #[tokio::test]
+    async fn a_session_routes_a_retired_space_again_without_waiting()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (pg, db_name) = fresh_pg("proxiima_spg_retired_session").await;
+        let platform = pg.platform_scope_for_host();
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests();
+            let owner = owner_with_a_retired_claim(&pg, &platform, Some(2)).await?;
+            let spaces = [STUB_SPACE.clone()];
+
+            let mut holder = platform.begin().await?;
+            sqlx::query(
+                "SELECT pg_advisory_xact_lock(
+                     hashtextextended('proxiima-embedding-route-floor:' || $1::text, 0))",
+            )
+            .bind(owner.into_inner())
+            .execute(&mut *holder)
+            .await?;
+            let mut session = platform.begin().await?;
+            super::super::hold_route_revision_tx(session.as_mut(), &owner).await?;
+            let refused = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                super::super::settle_route_without_waiting_tx(
+                    session.as_mut(),
+                    (owner, Some(2), &spaces),
+                ),
+            )
+            .await
+            .map_err(|_| "the session waited on the floor-write lock")?;
+            assert!(
+                matches!(refused, Err(StorageError::Retryable(_))),
+                "{refused:?}"
+            );
+            session.rollback().await?;
+            holder.rollback().await?;
+            assert_eq!(retired_models(pool, &owner).await?, ["stub-fact-embed"]);
+
+            let mut session = platform.begin().await?;
+            super::super::hold_route_revision_tx(session.as_mut(), &owner).await?;
+            super::super::settle_route_without_waiting_tx(
+                session.as_mut(),
+                (owner, Some(2), &spaces),
+            )
+            .await?;
+            let admission =
+                super::super::admit_write_routes_tx(session.as_mut(), &[(owner, Some(2), &spaces)])
+                    .await?;
+            admission.persist(session.as_mut()).await?;
+            session.commit().await?;
+            assert!(retired_models(pool, &owner).await?.is_empty());
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// A purge batch whose limit leaves heads in a space outside its route,
+    /// with no job left there, retires the space, so an evolution between
+    /// batches queues nothing there; the batch that deletes the last head
+    /// leaves no space retired.
+    #[tokio::test]
+    async fn a_purge_retires_a_space_its_heads_hold_and_the_last_batch_prunes_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (pg, db_name) = fresh_pg("proxiima_spg_retired_heads").await;
+        let platform = pg.platform_scope_for_host();
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests();
+            let owner = owner_fixture();
+            let permit = owner_fact_write_permit(&owner).await?;
+            for label in ["first", "second"] {
+                pg.ingest_fact_atomic(&permit, &fact_draft(label), Some("stub-fact-embed"))
+                    .await?;
+            }
+            for claim in claim_pending_embedding_jobs(pool, 2, &[], &[]).await? {
+                insert_claimed_fact_embedding(&pg, &claim, [0.1, 0.2, 0.3]).await?;
+            }
+
+            let first =
+                super::super::purge_embedding_spaces(pool, &platform, &owner, &[], 1, Some(1))
+                    .await?;
+            assert_eq!((first.jobs, first.heads), (0, 1));
+            assert_eq!(retired_models(pool, &owner).await?, ["stub-fact-embed"]);
+
+            let last =
+                super::super::purge_embedding_spaces(pool, &platform, &owner, &[], 1, Some(1))
+                    .await?;
+            assert_eq!((last.jobs, last.heads), (0, 1));
+            assert!(retired_models(pool, &owner).await?.is_empty());
+            assert_eq!(stored_floor(pool, &owner).await?, Some(1));
+            Ok(())
+        }
+        .await;
         drop(pg);
         drop_db(&db_name).await?;
         result

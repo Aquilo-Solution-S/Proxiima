@@ -230,14 +230,18 @@ impl World {
 
     /// Accept a write: it enqueues one embedding job.
     async fn write_note(&self, engine: &proxiima::Engine, title: &str) {
+        self.write_note_for(engine, self.owner, title).await;
+    }
+
+    async fn write_note_for(&self, engine: &proxiima::Engine, owner: OwnerId, title: &str) {
         let authz = proxiima_core::test_fixtures::authenticated_context(
             AuthzContext::for_subject_with_role(
                 self.subject,
-                [(self.owner, Role::admin())],
+                [(owner, Role::admin())],
                 AuthPath::HostBearer,
             ),
         )
-        .narrowed_to_owner(self.owner)
+        .narrowed_to_owner(owner)
         .expect("trusted host resolved this exact owner");
         let note = AgentNoteV1 {
             note_id: Uuid::now_v7(),
@@ -249,7 +253,7 @@ impl World {
         engine
             .ingest_fact(
                 &authz,
-                proxiima::FactWrite::new(self.owner, "test/feature-control", &note),
+                proxiima::FactWrite::new(owner, "test/feature-control", &note),
             )
             .await
             .expect("a quiescent worker does not stop writes");
@@ -771,6 +775,753 @@ async fn a_committed_write_wakes_a_worker_whose_interval_is_an_hour() {
         written.elapsed()
     );
 
+    built.shutdown().await;
+    world.close().await;
+}
+
+/// Shutdown does not wait out a stalled embedding route gateway during the
+/// worker's startup reconciliation.
+#[tokio::test]
+async fn shutdown_cancels_startup_reconcile_while_a_route_lookup_is_held_open() {
+    let world = World::new("feature_control_startup_cancel").await;
+    // Seed a live head so startup reconciliation looks up this Owner's route.
+    let seeded = expect_described(
+        "seed build",
+        world.base_app(Duration::from_hours(1)).build().await,
+    )
+    .await;
+    world
+        .write_note(seeded.host().engine(), "needs startup route lookup")
+        .await;
+    seeded.shutdown().await;
+
+    let entered = Arc::new(Notify::new());
+    let entered_route = Arc::clone(&entered);
+    let app = axum::Router::new().route(
+        "/v1/embeddings/route",
+        axum::routing::get(move || {
+            let entered = Arc::clone(&entered_route);
+            async move {
+                entered.notify_one();
+                std::future::pending::<()>().await;
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind held gateway");
+    let addr = listener.local_addr().expect("gateway address");
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("gateway serves");
+    });
+
+    let router = proxiima::EmbeddingRouterClient::new(
+        proxiima::EmbeddingRouterConfig::new(format!("http://{addr}/v1"), None)
+            .with_timeout(Duration::from_secs(60)),
+    )
+    .expect("loopback router client");
+    let built = expect_described(
+        "router build",
+        world
+            .base_app(Duration::from_hours(1))
+            .configure(|b| b.embedding_router(Arc::new(router)))
+            .build()
+            .await,
+    )
+    .await;
+    let control = built
+        .feature_control(Feature::EmbeddingWorker)
+        .expect("embedding worker started");
+
+    tokio::time::timeout(Duration::from_secs(15), entered.notified())
+        .await
+        .expect("startup reconcile reaches the held gateway");
+
+    tokio::time::timeout(Duration::from_secs(5), built.shutdown())
+        .await
+        .expect("shutdown cancels startup reconcile without waiting for the 60s gateway timeout");
+    assert_eq!(control.status(), FeatureStatus::Stopped);
+
+    server.abort();
+    world.close().await;
+}
+
+/// A quiesce request reaches the worker's checkpoint without waiting out a
+/// route gateway lookup held open during startup reconciliation.
+#[tokio::test]
+async fn quiesce_reaches_worker_checkpoint_while_startup_route_lookup_is_held_open() {
+    let world = World::new("feature_control_startup_quiesce").await;
+    let seeded = expect_described(
+        "seed build",
+        world.base_app(Duration::from_hours(1)).build().await,
+    )
+    .await;
+    world
+        .write_note(seeded.host().engine(), "needs startup route lookup")
+        .await;
+    seeded.shutdown().await;
+
+    let entered = Arc::new(Notify::new());
+    let entered_route = Arc::clone(&entered);
+    let app = axum::Router::new().route(
+        "/v1/embeddings/route",
+        axum::routing::get(move || {
+            let entered = Arc::clone(&entered_route);
+            async move {
+                entered.notify_one();
+                std::future::pending::<()>().await;
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind held gateway");
+    let addr = listener.local_addr().expect("gateway address");
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("gateway serves");
+    });
+
+    let router = proxiima::EmbeddingRouterClient::new(
+        proxiima::EmbeddingRouterConfig::new(format!("http://{addr}/v1"), None)
+            .with_timeout(Duration::from_secs(60)),
+    )
+    .expect("loopback router client");
+    let built = expect_described(
+        "router build",
+        world
+            .base_app(Duration::from_hours(1))
+            .configure(|b| b.embedding_router(Arc::new(router)))
+            .build()
+            .await,
+    )
+    .await;
+    let control = built
+        .feature_control(Feature::EmbeddingWorker)
+        .expect("embedding worker started");
+
+    tokio::time::timeout(Duration::from_secs(15), entered.notified())
+        .await
+        .expect("startup reconcile reaches the held gateway");
+
+    let quiesced = tokio::time::timeout(Duration::from_secs(5), control.quiesce())
+        .await
+        .expect("quiesce reaches checkpoint without waiting for the 60s gateway timeout");
+    assert_eq!(quiesced, Ok(()));
+    assert_eq!(control.status(), FeatureStatus::Quiescent);
+
+    tokio::time::timeout(Duration::from_secs(5), built.shutdown())
+        .await
+        .expect("shutdown after quiesce");
+    assert_eq!(control.status(), FeatureStatus::Stopped);
+
+    server.abort();
+    world.close().await;
+}
+
+/// While a startup reconcile write transaction is in flight in PostgreSQL,
+/// `quiesce()` waits for that transaction to finish committing before the
+/// worker reports `Quiescent`, and no subsequent reconcile page transaction
+/// begins after the stop signal arrives.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn quiesce_waits_for_in_flight_startup_reconcile_write_to_commit() {
+    const PAGE: i64 = proxiima_core::ledger!(Proxiima.Embeddings.reconcilePageSize);
+    const SECOND_PAGE_ROWS: i64 = 5;
+    let world = World::new("feature_control_startup_commit").await;
+    // Seed PAGE + SECOND_PAGE_ROWS uncovered heads in bulk so startup reconcile
+    // spans two separate PostgreSQL page transactions.
+    let mut tx = world.inspection.begin().await.expect("seed tx");
+    sqlx::query("LOCK TABLE proxiima_core.memory, proxiima_core.goal IN SHARE ROW EXCLUSIVE MODE")
+        .execute(&mut *tx)
+        .await
+        .expect("lock tables for bulk seed");
+    sqlx::query(
+        "INSERT INTO proxiima_core.owners (owner_id, kind)
+         VALUES ($1, 'group') ON CONFLICT DO NOTHING",
+    )
+    .bind(world.owner.into_inner())
+    .execute(&mut *tx)
+    .await
+    .expect("seed owner");
+    sqlx::query(
+        "INSERT INTO proxiima_core.memory_head (handle, kind, schema_id, owner_id, t)
+         SELECT uuidv7(), 'fact', 'core/agent-note-v1', $1, uuidv7()
+           FROM generate_series(1, $2)",
+    )
+    .bind(world.owner.into_inner())
+    .bind(PAGE + SECOND_PAGE_ROWS)
+    .execute(&mut *tx)
+    .await
+    .expect("seed memory_head");
+    sqlx::query(
+        "INSERT INTO proxiima_core.memory
+             (handle, t, kind, owner_id, schema_id, sidecar_tables, occurred_at, \"by\", via)
+         SELECT h.handle, h.t, 'fact', $1, h.schema_id,
+                ARRAY['proxiima_core.agent_note_v1'], uuid_extract_timestamp(h.t),
+                $2, NULL
+           FROM proxiima_core.memory_head h
+          WHERE h.owner_id = $1",
+    )
+    .bind(world.owner.into_inner())
+    .bind(world.subject.into_inner())
+    .execute(&mut *tx)
+    .await
+    .expect("seed memory");
+    sqlx::query(
+        "INSERT INTO proxiima_core.agent_note_v1 (t, note_id, title, body, tags)
+         SELECT m.t, uuidv7(), 'reconcile commit fence', 'body', '{}'
+           FROM proxiima_core.memory m
+          WHERE m.owner_id = $1",
+    )
+    .bind(world.owner.into_inner())
+    .execute(&mut *tx)
+    .await
+    .expect("seed agent_note_v1");
+    tx.commit().await.expect("commit bulk seed");
+
+    // Hold an advisory lock on a dedicated session connection and block any
+    // INSERT into `embedding_jobs` on it via an AFTER INSERT trigger so we can
+    // observe Page 1's write transaction actively open before COMMIT.
+    let mut holder = world.inspection.acquire().await.expect("holder conn");
+    sqlx::query("SELECT pg_advisory_lock(4242, 1)")
+        .execute(&mut *holder)
+        .await
+        .expect("take advisory lock");
+    sqlx::raw_sql(
+        "CREATE FUNCTION hold_startup_reconcile_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             PERFORM pg_advisory_lock(4242, 1);
+             PERFORM pg_advisory_unlock(4242, 1);
+             RETURN NULL;
+         END;
+         $$;
+         CREATE TRIGGER hold_startup_reconcile_commit_trig
+             AFTER INSERT ON proxiima_core.embedding_jobs
+             FOR EACH STATEMENT
+             EXECUTE FUNCTION hold_startup_reconcile_commit();",
+    )
+    .execute(&world.inspection)
+    .await
+    .expect("install commit-hold trigger");
+
+    let built = expect_described("build", world.app(Duration::from_hours(1)).build().await).await;
+    let control = built
+        .feature_control(Feature::EmbeddingWorker)
+        .expect("embedding worker started");
+
+    // Wait until Page 1's INSERT transaction is blocked inside the trigger
+    // waiting on our advisory lock (before COMMIT).
+    within(async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                     SELECT 1 FROM pg_locks
+                      WHERE locktype = 'advisory'
+                        AND classid = 4242
+                        AND objid = 1
+                        AND NOT granted
+                 )",
+            )
+            .fetch_one(&world.inspection)
+            .await
+            .expect("check pg_locks");
+            if waiting {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+
+    let mut quiesce = Box::pin(control.quiesce());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        quiesce.as_mut().now_or_never().is_none(),
+        "quiesce must not report Quiescent while the startup reconcile write is still uncommitted"
+    );
+    assert_eq!(control.status(), FeatureStatus::Quiescing);
+    assert_eq!(
+        world.queue().await.pending,
+        0,
+        "uncommitted insert is not visible yet"
+    );
+
+    // Let Page 1's write transaction finish and commit; quiesce now settles
+    // with Page 1's jobs committed while Page 2's rows remain untouched.
+    sqlx::query("SELECT pg_advisory_unlock(4242, 1)")
+        .execute(&mut *holder)
+        .await
+        .expect("release advisory lock");
+    assert_eq!(within(quiesce).await, Ok(()));
+    assert_eq!(control.status(), FeatureStatus::Quiescent);
+    assert_eq!(
+        world.queue().await,
+        Queue {
+            pending: PAGE,
+            processing: 0,
+            embedded: 0
+        },
+        "Page 1 committed before Quiescent, Page 2 never started, and no claim ran after"
+    );
+
+    sqlx::raw_sql(
+        "DROP TRIGGER hold_startup_reconcile_commit_trig ON proxiima_core.embedding_jobs;
+         DROP FUNCTION hold_startup_reconcile_commit();",
+    )
+    .execute(&world.inspection)
+    .await
+    .expect("drop trigger");
+    drop(holder);
+    built.shutdown().await;
+    world.close().await;
+}
+
+/// One stalled route lookup on an owner page must not prevent startup
+/// reconciliation from queueing jobs for healthy Owners on the same page.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn startup_reconcile_queues_healthy_owner_while_another_route_is_held_open() {
+    use axum::extract::RawQuery;
+
+    let world = World::new("feature_control_startup_healthy").await;
+    let stalled_owner = company_owner(Uuid::from_u128(1));
+    let healthy_owner = company_owner(Uuid::from_u128(2));
+    let seeded = expect_described(
+        "seed build",
+        world.base_app(Duration::from_hours(1)).build().await,
+    )
+    .await;
+    for (owner, title) in [
+        (stalled_owner, "stalled note"),
+        (healthy_owner, "healthy note"),
+    ] {
+        let authz = proxiima_core::test_fixtures::authenticated_context(
+            AuthzContext::for_subject_with_role(
+                world.subject,
+                [(owner, Role::admin())],
+                AuthPath::HostBearer,
+            ),
+        )
+        .narrowed_to_owner(owner)
+        .expect("trusted owner");
+        let note = AgentNoteV1 {
+            note_id: Uuid::now_v7(),
+            title: title.into(),
+            body: title.into(),
+            tags: Vec::new(),
+            idempotency_key: Some(title.into()),
+        };
+        seeded
+            .host()
+            .engine()
+            .ingest_fact(
+                &authz,
+                proxiima::FactWrite::new(owner, "test/startup", &note),
+            )
+            .await
+            .expect("seed fact");
+    }
+    seeded.shutdown().await;
+
+    let stalled_entered = Arc::new(Notify::new());
+    let stalled_entered_srv = Arc::clone(&stalled_entered);
+    let stalled_query = format!("owner={}", stalled_owner.into_inner());
+    let healthy_query = format!("owner={}", healthy_owner.into_inner());
+    let app = axum::Router::new().route(
+        "/v1/embeddings/route",
+        axum::routing::get(move |RawQuery(query): RawQuery| {
+            let stalled_entered = Arc::clone(&stalled_entered_srv);
+            let stalled_query = stalled_query.clone();
+            let healthy_query = healthy_query.clone();
+            async move {
+                if query.as_deref() == Some(stalled_query.as_str()) {
+                    stalled_entered.notify_one();
+                    std::future::pending::<String>().await
+                } else if query.as_deref() == Some(healthy_query.as_str()) {
+                    r#"{"current":{"model_id":"m768","dim":768},"next":null,"revision":1}"#
+                        .to_owned()
+                } else {
+                    r#"{"current":null,"next":null,"revision":1}"#.to_owned()
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind gateway");
+    let addr = listener.local_addr().expect("gateway addr");
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("gateway serves");
+    });
+
+    let router = proxiima::EmbeddingRouterClient::new(
+        proxiima::EmbeddingRouterConfig::new(format!("http://{addr}/v1"), None)
+            .with_timeout(Duration::from_secs(60)),
+    )
+    .expect("loopback router");
+    let built = expect_described(
+        "router build",
+        world
+            .base_app(Duration::from_hours(1))
+            .configure(|b| b.embedding_router(Arc::new(router)))
+            .build()
+            .await,
+    )
+    .await;
+    let control = built
+        .feature_control(Feature::EmbeddingWorker)
+        .expect("embedding worker started");
+
+    within(stalled_entered.notified()).await;
+
+    // While `stalled_owner`'s lookup is still held open, `healthy_owner`'s job
+    // is already queued in Postgres.
+    within(async {
+        loop {
+            let count: i64 = sqlx::query_scalar(
+                "SELECT count(*)::bigint FROM proxiima_core.embedding_jobs
+                  WHERE owner_id = $1 AND model_id = 'm768' AND status = 'pending'",
+            )
+            .bind(healthy_owner.into_inner())
+            .fetch_one(&world.inspection)
+            .await
+            .expect("count healthy jobs");
+            if count == 1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+
+    // Quiesce still reaches the checkpoint immediately without waiting for the
+    // stalled route lookup.
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), control.quiesce())
+            .await
+            .expect("quiesce while stalled owner held open"),
+        Ok(())
+    );
+    let stalled_jobs: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM proxiima_core.embedding_jobs WHERE owner_id = $1",
+    )
+    .bind(stalled_owner.into_inner())
+    .fetch_one(&world.inspection)
+    .await
+    .expect("count stalled jobs");
+    assert_eq!(stalled_jobs, 0);
+
+    built.shutdown().await;
+    server.abort();
+    world.close().await;
+}
+
+/// When blocked Owners' route gateway hangs, `drain_embedding_jobs` refreshes
+/// concurrently within the pass budget instead of waiting serially for every
+/// blocked Owner's HTTP timeout, backs off timed-out Owners, still drains
+/// healthy queued work, and yields immediately to `stop` before claiming.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn drain_blocked_route_refresh_is_bounded_and_yields_to_stop() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Debug)]
+    struct FaultyEmbedding;
+
+    #[async_trait::async_trait]
+    impl proxiima_core::embedding::EmbeddingClient for FaultyEmbedding {
+        async fn embed(&self, _text: &str) -> Result<Vec<f32>, proxiima_core::embedding::LlmError> {
+            // Returning a configuration fault pauses the Owner in `EmbeddingControl`.
+            Err(LlmError::Configuration(
+                proxiima_core::EmbeddingConfigurationFault::Unauthorized,
+            ))
+        }
+        fn model_id(&self) -> &'static str {
+            "faulty-768"
+        }
+        fn dim(&self) -> usize {
+            768
+        }
+    }
+
+    #[derive(Debug)]
+    struct HealthyEmbedding(&'static str);
+
+    #[async_trait::async_trait]
+    impl proxiima_core::embedding::EmbeddingClient for HealthyEmbedding {
+        async fn embed(&self, _text: &str) -> Result<Vec<f32>, proxiima_core::embedding::LlmError> {
+            Ok(vec![0.5; 768])
+        }
+        fn model_id(&self) -> &'static str {
+            self.0
+        }
+        fn dim(&self) -> usize {
+            768
+        }
+    }
+
+    #[derive(Debug)]
+    struct ToggleHangRouter {
+        blocked: Vec<OwnerId>,
+        healthy: OwnerId,
+        hang_blocked: AtomicBool,
+        release_as_good: AtomicBool,
+        release_blocked: tokio::sync::Notify,
+        blocked_entered: tokio::sync::Notify,
+        faulty: proxiima_core::embedding::BoundEmbeddingClient,
+        repaired: proxiima_core::embedding::BoundEmbeddingClient,
+        good: proxiima_core::embedding::BoundEmbeddingClient,
+    }
+
+    #[async_trait::async_trait]
+    impl proxiima_core::embedding::EmbeddingRouter for ToggleHangRouter {
+        async fn route(
+            &self,
+            owner: &OwnerId,
+        ) -> Result<
+            proxiima_core::embedding::EmbeddingRoute,
+            proxiima_core::embedding::EmbeddingRouteError,
+        > {
+            if self.blocked.contains(owner) {
+                if self.release_as_good.load(Ordering::SeqCst) {
+                    return Ok(proxiima_core::embedding::EmbeddingRoute::current(
+                        self.repaired.clone(),
+                    ));
+                }
+                if self.hang_blocked.load(Ordering::SeqCst) {
+                    let notified = self.release_blocked.notified();
+                    self.blocked_entered.notify_waiters();
+                    notified.await;
+                    if self.release_as_good.load(Ordering::SeqCst) {
+                        return Ok(proxiima_core::embedding::EmbeddingRoute::current(
+                            self.repaired.clone(),
+                        ));
+                    }
+                    std::future::pending::<()>().await;
+                }
+                return Ok(proxiima_core::embedding::EmbeddingRoute::current(
+                    self.faulty.clone(),
+                ));
+            }
+            if *owner == self.healthy {
+                return Ok(proxiima_core::embedding::EmbeddingRoute::current(
+                    self.good.clone(),
+                ));
+            }
+            Ok(proxiima_core::embedding::EmbeddingRoute::none())
+        }
+    }
+
+    let world = World::new("feature_control_blocked_refresh").await;
+    let blocked_owners = vec![
+        company_owner(Uuid::from_u128(11)),
+        company_owner(Uuid::from_u128(12)),
+        company_owner(Uuid::from_u128(13)),
+    ];
+    let healthy_owner = company_owner(Uuid::from_u128(20));
+
+    let router = Arc::new(ToggleHangRouter {
+        blocked: blocked_owners.clone(),
+        healthy: healthy_owner,
+        hang_blocked: AtomicBool::new(false),
+        release_as_good: AtomicBool::new(false),
+        release_blocked: tokio::sync::Notify::new(),
+        blocked_entered: tokio::sync::Notify::new(),
+        faulty: proxiima_core::embedding::BoundEmbeddingClient::bind(Arc::new(FaultyEmbedding))
+            .expect("768"),
+        repaired: proxiima_core::embedding::BoundEmbeddingClient::bind(Arc::new(HealthyEmbedding(
+            "faulty-768",
+        )))
+        .expect("768"),
+        good: proxiima_core::embedding::BoundEmbeddingClient::bind(Arc::new(HealthyEmbedding(
+            "healthy-768",
+        )))
+        .expect("768"),
+    });
+    let built = expect_described(
+        "build",
+        world
+            .base_app(Duration::from_hours(1))
+            .configure(|b| b.embedding_router(router.clone()))
+            .build()
+            .await,
+    )
+    .await;
+    let control = built
+        .feature_control(Feature::EmbeddingWorker)
+        .expect("embedding worker started");
+    // Quiesce the background worker so this test drives every drain pass explicitly.
+    assert_eq!(within(control.quiesce()).await, Ok(()));
+
+    // 1. Seed one job per blocked owner and trigger the configuration fault
+    //    so all three owners become blocked in EmbeddingControl.
+    for (idx, owner) in blocked_owners.iter().enumerate() {
+        world
+            .write_note_for(built.host().engine(), *owner, &format!("blocked {idx}"))
+            .await;
+    }
+    let first = built
+        .host()
+        .engine()
+        .drain_embedding_jobs(10)
+        .await
+        .expect("initial fault drain");
+    assert!(
+        !first.configuration_faults.is_empty(),
+        "configuration fault must pause the blocked owners' client"
+    );
+
+    // 2. Hang the blocked owners' route lookups and enqueue a healthy owner job.
+    //    `drain_embedding_jobs` must bound refresh at the 2s pass budget and
+    //    still drain the healthy job rather than stalling indefinitely.
+    router.hang_blocked.store(true, Ordering::SeqCst);
+    world
+        .write_note_for(built.host().engine(), healthy_owner, "healthy note")
+        .await;
+    let started = tokio::time::Instant::now();
+    let drained = tokio::time::timeout(
+        Duration::from_secs(6),
+        built.host().engine().drain_embedding_jobs(10),
+    )
+    .await
+    .expect("blocked route refresh must respect the pass budget")
+    .expect("drain succeeds for healthy work");
+    assert_eq!(
+        (drained.processed, drained.failed),
+        (1, 0),
+        "healthy owner's job must drain after refresh budget expires"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "drain returned within refresh budget: {:?}",
+        started.elapsed()
+    );
+
+    // 3. In-flight blocked refreshes continue in the background without
+    //    re-stalling an immediate second pass for healthy work.
+    world
+        .write_note_for(built.host().engine(), healthy_owner, "healthy note 2")
+        .await;
+    let fast_start = tokio::time::Instant::now();
+    let fast = built
+        .host()
+        .engine()
+        .drain_embedding_jobs(10)
+        .await
+        .expect("second pass");
+    assert_eq!((fast.processed, fast.failed), (1, 0));
+    assert!(
+        fast_start.elapsed() < Duration::from_secs(1),
+        "in-flight blocked refreshes must not re-stall the next pass: {:?}",
+        fast_start.elapsed()
+    );
+
+    // 3b. When the slow refreshes finally complete AFTER the 2s pass budget
+    //     with the repaired route, the background tasks apply the new route to
+    //     EmbeddingControl so configuration faults clear and all three blocked
+    //     owners' pending jobs drain immediately on the next pass.
+    router.release_as_good.store(true, Ordering::SeqCst);
+    router.release_blocked.notify_waiters();
+    within(async {
+        while !built
+            .host()
+            .engine()
+            .embedding_configuration_faults()
+            .is_empty()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let recovered = built
+        .host()
+        .engine()
+        .drain_embedding_jobs(10)
+        .await
+        .expect("recovered blocked owners drain");
+    assert_eq!(
+        (recovered.processed, recovered.failed),
+        (3, 0),
+        "slow background route recovery must unblock all three owners"
+    );
+
+    // 4. On a fresh engine with a hanging blocked owner, triggering `stop`
+    //    yields immediately before claiming any pending healthy job.
+    let stop_router = Arc::new(ToggleHangRouter {
+        blocked: vec![blocked_owners[0]],
+        healthy: healthy_owner,
+        hang_blocked: AtomicBool::new(false),
+        release_as_good: AtomicBool::new(false),
+        release_blocked: tokio::sync::Notify::new(),
+        blocked_entered: tokio::sync::Notify::new(),
+        faulty: proxiima_core::embedding::BoundEmbeddingClient::bind(Arc::new(FaultyEmbedding))
+            .expect("768"),
+        repaired: proxiima_core::embedding::BoundEmbeddingClient::bind(Arc::new(HealthyEmbedding(
+            "faulty-768",
+        )))
+        .expect("768"),
+        good: proxiima_core::embedding::BoundEmbeddingClient::bind(Arc::new(HealthyEmbedding(
+            "healthy-768",
+        )))
+        .expect("768"),
+    });
+    let built2 = expect_described(
+        "build2",
+        world
+            .base_app(Duration::from_hours(1))
+            .configure(|b| b.embedding_router(stop_router.clone()))
+            .build()
+            .await,
+    )
+    .await;
+    let control2 = built2
+        .feature_control(Feature::EmbeddingWorker)
+        .expect("embedding worker 2");
+    assert_eq!(within(control2.quiesce()).await, Ok(()));
+    world
+        .write_note_for(built2.host().engine(), blocked_owners[0], "blocked stop")
+        .await;
+    let _ = built2
+        .host()
+        .engine()
+        .drain_embedding_jobs(10)
+        .await
+        .expect("prime blocked owner");
+    stop_router.hang_blocked.store(true, Ordering::SeqCst);
+    world
+        .write_note_for(built2.host().engine(), healthy_owner, "unclaimed on stop")
+        .await;
+    let stop_signal = Arc::new(tokio::sync::Notify::new());
+    let trigger = stop_signal.clone();
+    let entered = stop_router.clone();
+    let stopper = tokio::spawn(async move {
+        entered.blocked_entered.notified().await;
+        trigger.notify_one();
+    });
+    let yield_start = tokio::time::Instant::now();
+    let yielded = tokio::time::timeout(
+        Duration::from_secs(2),
+        built2
+            .host()
+            .engine()
+            .drain_embedding_jobs_until(10, stop_signal.notified()),
+    )
+    .await
+    .expect("drain must yield immediately to stop during blocked refresh")
+    .expect("yielded drain");
+    stopper.await.expect("stopper");
+    assert_eq!(
+        (yielded.processed, yielded.failed),
+        (0, 0),
+        "yielded pass must not claim any jobs"
+    );
+    assert!(
+        yield_start.elapsed() < Duration::from_secs(1),
+        "yielded promptly before pass budget: {:?}",
+        yield_start.elapsed()
+    );
+
+    built2.shutdown().await;
     built.shutdown().await;
     world.close().await;
 }

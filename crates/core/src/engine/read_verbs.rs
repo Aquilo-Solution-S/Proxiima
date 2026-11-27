@@ -33,6 +33,10 @@ pub struct SearchReadResponse {
     /// see [`crate::verbs::query::MemorySearchPage`].
     pub has_more: bool,
     pub candidate_bound: crate::storage_ports::CandidateBound,
+    /// See [`crate::verbs::query::MemorySearchPage::recency_resume_before`].
+    pub recency_resume_before: Option<(time::OffsetDateTime, MemoryId)>,
+    /// See [`crate::verbs::query::MemorySearchPage::purge_epochs`].
+    pub purge_epochs: Vec<(OwnerId, u64)>,
     pub payloads: Vec<MemoryGraphPayloadRow>,
     pub neighbor_edges: Vec<Edge>,
     /// The citation of each returned Fact that cites an object.
@@ -91,7 +95,129 @@ pub struct FactsCitingObjectReadRequest {
     pub after: Option<crate::verbs::query::FactCitationCursor>,
 }
 
+/// An Owner already resolved and admitted for search by
+/// [`Engine::authorize_search_owner`]. Only constructible inside this module
+/// so [`Engine::search_authorized_owners`] cannot skip the read gate or
+/// re-invoke a non-idempotent owner resolver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct AuthorizedSearchOwner(OwnerId);
+
+impl AuthorizedSearchOwner {
+    pub(crate) const fn owner(self) -> OwnerId {
+        self.0
+    }
+}
+
+/// Why [`Engine::search_authorized_owners`] failed.
+#[derive(Debug)]
+pub(crate) enum SearchReadError {
+    /// Storage answered [`StorageError::RouteRevisionStale`], a route revision
+    /// below its Owner's durable minimum checked in the read's own transaction
+    /// ([`crate::verbs::query::MemorySearchRequest::route_revisions`]), or
+    /// [`StorageError::Unavailable`], the backend itself. The same search may succeed when retried, or read
+    /// without vectors.
+    Unavailable(ProtocolError),
+    Protocol(ProtocolError),
+}
+
+impl From<ProtocolError> for SearchReadError {
+    fn from(err: ProtocolError) -> Self {
+        Self::Protocol(err)
+    }
+}
+
+impl From<SearchReadError> for ProtocolError {
+    fn from(err: SearchReadError) -> Self {
+        match err {
+            SearchReadError::Unavailable(err) | SearchReadError::Protocol(err) => err,
+        }
+    }
+}
+
 impl Engine {
+    /// The Owner a search of `requested` reads: the read gate's resolution,
+    /// which a host's owner resolver may move to another Owner. A caller
+    /// that routes or attributes search rows per Owner keys them by this one,
+    /// since storage returns rows of the resolved Owner.
+    ///
+    /// # Errors
+    ///
+    /// `Forbidden` when the resolver or the read gate refuses the caller.
+    pub(crate) async fn authorize_search_owner(
+        &self,
+        authz: &AuthzContext,
+        requested: &OwnerId,
+    ) -> Result<AuthorizedSearchOwner, ProtocolError> {
+        let owner = crate::stage_timing::timed(
+            "search_authorization",
+            self.authorize_owner_read(authz, requested, MemoryKind::Fact),
+        )
+        .await?;
+        Ok(AuthorizedSearchOwner(owner))
+    }
+
+    /// Execute a search over Owners already authorized by
+    /// [`Self::authorize_search_owner`], without invoking the owner resolver
+    /// a second time.
+    pub(crate) async fn search_authorized_owners(
+        &self,
+        authz: &AuthzContext,
+        authorized: &[AuthorizedSearchOwner],
+        req: &SearchReadRequest,
+    ) -> Result<SearchReadResponse, SearchReadError> {
+        validate_search_request(&req.search)?;
+        let mut owners: Vec<OwnerId> = authorized.iter().map(|entry| entry.owner()).collect();
+        owners.sort_unstable();
+        owners.dedup();
+        if owners.is_empty() {
+            let _ = self.authorize_row_read(authz).await?;
+            return Ok(SearchReadResponse {
+                memories: Vec::new(),
+                has_more: false,
+                candidate_bound: crate::storage_ports::CandidateBound::Complete,
+                recency_resume_before: None,
+                purge_epochs: Vec::new(),
+                payloads: Vec::new(),
+                neighbor_edges: Vec::new(),
+                citations: FactCitations::new(),
+            });
+        }
+        search_authorized(
+            &self.storage.read_verb,
+            self.registry.search_projections(),
+            &self.memory_schema_specs(),
+            authz.owner_scope(),
+            &owners,
+            req,
+        )
+        .await
+    }
+
+    /// Hydrate one-hop neighbor edges for one already-authorized Owner's
+    /// surviving search hits, scoped strictly to that Owner so neighbor
+    /// visibility never depends on how search statements grouped Owners.
+    pub(crate) async fn neighbor_edges_for_authorized_owner(
+        &self,
+        authz: &AuthzContext,
+        owner: AuthorizedSearchOwner,
+        memory_ids: &[MemoryId],
+    ) -> Result<Vec<Edge>, ProtocolError> {
+        if memory_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        crate::stage_timing::timed(
+            "storage_neighbors",
+            super::pin_read::neighbor_edges_from_nodes(
+                &self.storage.read_verb.memory_read,
+                authz.owner_scope(),
+                &[owner.owner()],
+                memory_ids,
+                NEIGHBOR_EDGE_LIMIT,
+            ),
+        )
+        .await
+    }
+
     /// Owner-scoped memory search plus domain hydration for MCP projections.
     ///
     /// # Errors
@@ -112,17 +238,48 @@ impl Engine {
         req: &SearchReadRequest,
     ) -> Result<SearchReadResponse, ProtocolError> {
         validate_search_request(&req.search)?;
-        let owners = match req.search.scope {
+        let owners = match &req.search.scope {
             crate::verbs::query::MemorySearchScope::Readable => {
                 self.authorize_row_read(authz).await?
             }
             crate::verbs::query::MemorySearchScope::Owner(owner) => {
                 let owner = crate::stage_timing::timed(
                     "search_authorization",
-                    self.authorize_owner_read(authz, &owner, MemoryKind::Fact),
+                    self.authorize_owner_read(authz, owner, MemoryKind::Fact),
                 )
                 .await?;
                 vec![owner]
+            }
+            crate::verbs::query::MemorySearchScope::Owners(requested) => {
+                if requested.is_empty() {
+                    let _ = self.authorize_row_read(authz).await?;
+                    return Ok(SearchReadResponse {
+                        memories: Vec::new(),
+                        has_more: false,
+                        candidate_bound: crate::storage_ports::CandidateBound::Complete,
+                        recency_resume_before: None,
+                        purge_epochs: Vec::new(),
+                        payloads: Vec::new(),
+                        neighbor_edges: Vec::new(),
+                        citations: FactCitations::new(),
+                    });
+                }
+                let mut unique_requested = requested.clone();
+                unique_requested.sort_unstable();
+                unique_requested.dedup();
+                let mut owners = Vec::with_capacity(unique_requested.len());
+                for owner in &unique_requested {
+                    owners.push(
+                        crate::stage_timing::timed(
+                            "search_authorization",
+                            self.authorize_owner_read(authz, owner, MemoryKind::Fact),
+                        )
+                        .await?,
+                    );
+                }
+                owners.sort_unstable();
+                owners.dedup();
+                owners
             }
         };
         search_authorized(
@@ -134,6 +291,7 @@ impl Engine {
             req,
         )
         .await
+        .map_err(ProtocolError::from)
     }
 
     /// Single-memory read plus optional neighbor-edge domain rows.
@@ -559,7 +717,7 @@ pub(in crate::engine) async fn search_authorized(
     owner_scope: Option<&crate::OwnerScope>,
     read_owners: &[OwnerId],
     req: &SearchReadRequest,
-) -> Result<SearchReadResponse, ProtocolError> {
+) -> Result<SearchReadResponse, SearchReadError> {
     let mut effective = req.search.clone();
     effective.read_owners = read_owners.to_vec();
     let page = crate::stage_timing::timed(
@@ -569,7 +727,12 @@ pub(in crate::engine) async fn search_authorized(
             .search_memories(owner_scope, &effective, search_projections),
     )
     .await
-    .map_err(|err| storage_error("search_memories", &err))?;
+    .map_err(|err| match err {
+        StorageError::Unavailable(_) | StorageError::RouteRevisionStale(_) => {
+            SearchReadError::Unavailable(storage_error("search_memories", &err))
+        }
+        err => SearchReadError::Protocol(storage_error("search_memories", &err)),
+    })?;
     let memories = page.results;
 
     let identities = memories
@@ -579,10 +742,6 @@ pub(in crate::engine) async fn search_authorized(
             kind: row.kind,
             schema_id: row.schema_id.clone(),
         })
-        .collect::<Vec<_>>();
-    let memory_ids = identities
-        .iter()
-        .map(|identity| identity.memory_id)
         .collect::<Vec<_>>();
     let payloads = if identities.is_empty() {
         Vec::new()
@@ -616,16 +775,13 @@ pub(in crate::engine) async fn search_authorized(
         .await
         .map_err(|err| storage_error("citations_of_facts", &err))?
     };
-    let neighbor_edges = if req.include_neighbor_edges {
-        crate::stage_timing::timed(
-            "storage_neighbors",
-            super::pin_read::neighbor_edges_from_nodes(
-                &ports.memory_read,
-                owner_scope,
-                read_owners,
-                &memory_ids,
-                NEIGHBOR_EDGE_LIMIT,
-            ),
+    let neighbor_edges = if req.include_neighbor_edges && !memories.is_empty() {
+        hydrate_search_neighbors(
+            &ports.memory_read,
+            owner_scope,
+            read_owners,
+            &req.search.scope,
+            &memories,
         )
         .await?
     } else {
@@ -636,10 +792,72 @@ pub(in crate::engine) async fn search_authorized(
         memories,
         has_more: page.has_more,
         candidate_bound: page.candidate_bound,
+        recency_resume_before: page.recency_resume_before,
+        purge_epochs: page.purge_epochs,
         payloads,
         neighbor_edges,
         citations,
     })
+}
+
+async fn hydrate_search_neighbors(
+    memory_read: &crate::storage_ports::MemoryReadHandle,
+    owner_scope: Option<&crate::OwnerScope>,
+    read_owners: &[OwnerId],
+    scope: &crate::verbs::query::MemorySearchScope,
+    memories: &[crate::verbs::query::MemorySearchResult],
+) -> Result<Vec<Edge>, ProtocolError> {
+    match scope {
+        crate::verbs::query::MemorySearchScope::Owners(_) => {
+            let mut by_owner: std::collections::BTreeMap<OwnerId, Vec<MemoryId>> =
+                std::collections::BTreeMap::new();
+            for row in memories {
+                by_owner
+                    .entry(row.owner_id)
+                    .or_default()
+                    .push(row.memory_id);
+            }
+            // Query neighbor pins strictly per hit Owner so grouping multiple
+            // selected Owners into one statement never exposes cross-owner
+            // inbound pins that would disappear when Owners split across
+            // statements.
+            let per_owner = crate::stage_timing::timed(
+                "storage_neighbors",
+                futures::future::try_join_all(by_owner.into_iter().map(
+                    |(owner, ids)| async move {
+                        super::pin_read::neighbor_edges_from_nodes(
+                            memory_read,
+                            owner_scope,
+                            &[owner],
+                            &ids,
+                            NEIGHBOR_EDGE_LIMIT,
+                        )
+                        .await
+                    },
+                )),
+            )
+            .await?;
+            Ok(per_owner.into_iter().flatten().collect())
+        }
+        crate::verbs::query::MemorySearchScope::Readable
+        | crate::verbs::query::MemorySearchScope::Owner(_) => {
+            let memory_ids: Vec<MemoryId> = memories.iter().map(|row| row.memory_id).collect();
+            // Preserve the full authorized read set for `Readable` so
+            // cross-owner inbound pins from other readable Owners remain
+            // visible (`Owner` already carries a single-Owner slice).
+            crate::stage_timing::timed(
+                "storage_neighbors",
+                super::pin_read::neighbor_edges_from_nodes(
+                    memory_read,
+                    owner_scope,
+                    read_owners,
+                    &memory_ids,
+                    NEIGHBOR_EDGE_LIMIT,
+                ),
+            )
+            .await
+        }
+    }
 }
 
 pub(in crate::engine) async fn get_memory_authorized(

@@ -861,6 +861,101 @@ async fn erase_personal_owner_drops_memory_keys_and_embeddings() {
     result.expect("owner erase failed");
 }
 
+/// Whole-owner erase deletes the Owner's memories, vectors, heads and jobs
+/// but keeps its minimum route revision (`EraseRule::Never`, like the
+/// `owners` row). A write fence and a purge at revision 7 race the erase and
+/// all three commit with no deadlock; afterwards the minimum is 7 and a
+/// gateway lagging at revision 6 is refused, so the minimum never drops
+/// across the erase.
+#[tokio::test]
+async fn erase_personal_owner_keeps_the_minimum_route_revision() {
+    use proxiima_core::embedding::{BoundEmbeddingClient, EmbeddingRoute};
+    use proxiima_core::test_fixtures::{ConstantEmbedding, TestEmbeddingRouter};
+
+    let (db_name, pg) = fresh_owner_erase_pg().await;
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let pool = pg.pool_for_tests();
+        let user = UserId::new(Uuid::now_v7());
+        let owner = OwnerId::from(user);
+        let permit = OwnerWritePermit::new_for_tests(owner, MemoryKind::Fact);
+        let embedded = pg
+            .ingest_fact_atomic(&permit, &draft(Some(("src", "k1"))), None)
+            .await?;
+        create_embedding(&pg, owner, embedded.memory_id, "test-embed", 2).await?;
+        pg.ingest_fact_atomic(&permit, &draft(Some(("src", "k2"))), Some("test-embed"))
+            .await?;
+
+        let client = BoundEmbeddingClient::bind(Arc::new(ConstantEmbedding::zero("test-embed")))?;
+        let router = Arc::new(TestEmbeddingRouter::default());
+        let route_at = |revision| EmbeddingRoute::current(client.clone()).with_revision(revision);
+        router.set_route(owner, route_at(5));
+        let engine = proxiima_core::Engine::new_or_panic_for_tests(
+            proxiima_core::SpiiceRegistry::new().freeze_or_panic_for_tests(),
+            Arc::new(pg.clone()).storage_ports(),
+        )
+        .with_embedding_router(router.clone());
+        engine.fence_embedding_writes_at_revision(&owner, 5).await?;
+
+        router.set_route(owner, route_at(7));
+        let auth = EraseAuthorization::new_for_tests(OwnerEraseTarget::PersonalOwner {
+            user_id: user,
+            drop_event_id: "test-drop".into(),
+        });
+        let surfaces = contract_sidecar_tables();
+        let (erased, fenced, purged) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(
+                pg.erase_personal_owner(&auth, user, &surfaces),
+                engine.fence_embedding_writes_at_revision(&owner, 7),
+                engine.purge_embedding_spaces_at_revision(&owner, 7),
+            )
+        })
+        .await
+        .map_err(|_| "the erase, the fence and the purge did not all finish")?;
+        let OwnerEraseOutcome::Completed { .. } = erased? else {
+            panic!("expected a completed erase");
+        };
+        fenced?;
+        purged?;
+
+        let left: (i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM proxiima_core.memory WHERE owner_id = $1),
+                    (SELECT count(*) FROM proxiima_core.embeddings WHERE owner_id = $1),
+                    (SELECT count(*) FROM proxiima_core.embedding_heads WHERE owner_id = $1),
+                    (SELECT count(*) FROM proxiima_core.embedding_jobs WHERE owner_id = $1)",
+        )
+        .bind(owner.into_inner())
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(
+            left,
+            (0, 0, 0, 0),
+            "the erase leaves no memory or embedding state"
+        );
+        let floor = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT min_revision FROM proxiima_core.embedding_route_revisions
+                  WHERE owner_id = $1",
+            )
+            .bind(owner.into_inner())
+            .fetch_optional(pool)
+            .await
+        };
+        assert_eq!(floor().await?, Some(7), "the erase keeps the minimum");
+
+        router.set_route(owner, route_at(6));
+        let lagging = engine.purge_embedding_spaces_at_revision(&owner, 6).await;
+        assert!(
+            matches!(lagging, Err(StorageError::RouteRevisionStale(_))),
+            "a gateway below the kept minimum is refused: {lagging:?}"
+        );
+        assert_eq!(floor().await?, Some(7), "the minimum never drops");
+        Ok(())
+    }
+    .await;
+    let _ = drop_db(&db_name).await;
+    result.expect("owner erase keeps the minimum route revision");
+}
+
 /// #488: forget keeps the row, so an owner erase finds a forgotten memory in
 /// `memory` and hard-deletes it with its keys like any other.
 #[tokio::test]
@@ -2347,7 +2442,7 @@ async fn owner_erase_excludes_a_memory_transferred_away_before_its_fence() {
                     EntityId::Memory(proxiima_core::MemoryId::new(t)),
                     destination,
                     &contract_sidecar_tables(),
-                    &[],
+                    &proxiima_core::WriteSpaces::declined(),
                 )
                 .await
         });
@@ -2449,7 +2544,7 @@ async fn destination_erase_includes_a_memory_transferred_in_before_its_fence() {
                     EntityId::Memory(proxiima_core::MemoryId::new(t)),
                     destination,
                     &contract_sidecar_tables(),
-                    &[],
+                    &proxiima_core::WriteSpaces::declined(),
                 )
                 .await
         });
@@ -2542,7 +2637,7 @@ async fn destination_source_erase_includes_a_series_transferred_in_before_its_fe
                     EntityId::Memory(proxiima_core::MemoryId::new(t)),
                     destination,
                     &contract_sidecar_tables(),
-                    &[],
+                    &proxiima_core::WriteSpaces::declined(),
                 )
                 .await
         });
@@ -2752,7 +2847,7 @@ async fn a_locker_that_raced_a_transfer_ends_up_holding_the_new_owners_fence() {
                     EntityId::Memory(proxiima_core::MemoryId::new(t)),
                     destination,
                     &contract_sidecar_tables(),
-                    &[],
+                    &proxiima_core::WriteSpaces::declined(),
                 )
                 .await
         });
@@ -3089,7 +3184,7 @@ async fn a_writer_pinning_late_and_a_transfer_both_finish_after_the_cycle() {
                     EntityId::Memory(moved.memory_id),
                     y,
                     &contract_sidecar_tables(),
-                    &[],
+                    &proxiima_core::WriteSpaces::declined(),
                 )
                 .await
         });
@@ -3163,7 +3258,7 @@ async fn a_writer_pinning_late_queues_behind_a_transfer_that_went_first() {
                     EntityId::Memory(moved.memory_id),
                     y,
                     &contract_sidecar_tables(),
-                    &[],
+                    &proxiima_core::WriteSpaces::declined(),
                 )
                 .await
         });

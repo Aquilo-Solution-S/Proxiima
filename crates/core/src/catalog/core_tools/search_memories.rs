@@ -6,6 +6,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use time::format_description::well_known::Rfc3339;
 
+use crate::EmbeddingSpace;
 use crate::embedding::BoundEmbeddingClient;
 use crate::engine::SearchReadRequest;
 use crate::protocol::tool as protocol_tool;
@@ -13,7 +14,7 @@ use crate::verbs::query::{
     EntityKind, MemorySearchRequest, SearchCursor, SearchMode, SearchOrder, SupersessionStatus,
     TagMatch,
 };
-use crate::{EmbeddingSpace, MemoryId, MemoryKind, SchemaId, Tool};
+use crate::{MemoryId, MemoryKind, SchemaId, Tool};
 use crate::{ToolCtx, ToolError};
 
 use super::citation_of_fact::{FactCitationOutput, fact_citation_output};
@@ -26,9 +27,9 @@ const SEMANTIC_SEARCH_UNAVAILABLE: &str =
 const EMBEDDING_PROVIDER_UNAVAILABLE: &str =
     "semantic search unavailable: embedding provider error";
 const DEFAULT_BODY_MAX_CHARS: usize = crate::MAX_TEXT_CAP_CHARS;
-/// Each distinct space costs one full storage search, so the space list is
-/// this tool's only per-request work multiplier; cap it like every other
-/// list argument.
+/// Each distinct space can cost one full storage search (Owners that share a
+/// statement share one), so the space list is this tool's only per-request
+/// work multiplier; cap it like every other list argument.
 const MAX_SEARCH_SPACES: usize = crate::ledger!(Proxiima.Search.spacesMax);
 /// Maximum schema exclusions accepted by one search request.
 pub const MAX_EXCLUDED_SCHEMA_IDS: usize = 64;
@@ -196,7 +197,15 @@ pub struct SearchMemoriesOutput {
     pub ranking: SearchRanking,
     pub memories: Vec<SearchMemoryOutput>,
     pub neighbor_edges: Vec<NeighborEdge>,
+    /// Opaque continuation token for the next page. Present whenever
+    /// `has_more` is `true`, including empty pages from bounded recency scans
+    /// whose scanned window fell below `min_score` — callers should keep
+    /// paging with `next_cursor` until `has_more` is `false`.
     pub next_cursor: Option<String>,
+    /// `true` when more results or unscanned recency candidates remain inside
+    /// the ranking horizon. A bounded recency scan with `min_score` can return
+    /// an empty `memories` list with `has_more = true` and a `next_cursor` to
+    /// advance past the scanned window.
     pub has_more: bool,
     /// Present when other stores were searched: each that did not answer,
     /// as `{store, why}`. Their hits are missing; the rest is returned.
@@ -589,37 +598,32 @@ async fn search_local(
     let mode = query.map_or(SearchMode::Lexical, |_| {
         args.mode.unwrap_or_else(default_mode).into()
     });
-    let spaces = resolve_search_spaces(ctx, &args.spaces)?;
-    let lanes = crate::stage_timing::timed(
-        "search_planning",
-        plan_owner_lanes(ctx, mode, query, spaces),
-    )
-    .instrument(span.clone())
-    .await?;
-    let mut degraded_to_lexical = lanes
+    let (spaces, authorized) = resolve_search_spaces(ctx, &args.spaces).await?;
+    let routed_query = query.is_some() && !matches!(mode, SearchMode::Lexical);
+    let degraded_fp = (routed_query && matches!(mode, SearchMode::Hybrid))
+        .then(|| degraded_hybrid_fingerprint(query, args, since, until, &spaces));
+    let base_fp = owner_set_fingerprint(query, args, since, until, mode, &spaces);
+    let (after, mut fingerprint, mut statements, resumed, revisions) =
+        resolve_or_resume_local_plan(
+            ctx,
+            args,
+            mode,
+            query,
+            since,
+            until,
+            spaces,
+            routed_query,
+            degraded_fp.as_deref(),
+            &base_fp,
+            &span,
+        )
+        .await?;
+    let mut degraded_to_lexical = statements
         .iter()
-        .any(|lane| matches!(lane.arm, LaneArm::Degraded));
-    let ranking = ranking_for(&lanes);
-    // The fingerprint binds a cursor to everything that shapes the
-    // result set, so page N+1 provably continues the same query —
-    // including each Owner's scoring lane, so a page that would be
-    // ranked differently (a route moved, a provider went down)
-    // rejects the cursor instead of skipping or repeating rows.
-    let fingerprint = bind_stores(
-        bind_hybrid_window(
-            query_fingerprint(query, args, since, until, &lanes),
-            &lanes,
-            crate::ledger!(Proxiima.Search.hybridWindow),
-        ),
-        args.stores.as_deref(),
-    );
-    let after = args
-        .cursor
-        .as_deref()
-        .map(|raw| decode_cursor(raw, &fingerprint))
-        .transpose()?;
-    let merge = MergeKind::of(ranking, args.order);
-    let positions = cursor_positions(after.as_ref(), merge, &lanes)?;
+        .any(|statement| matches!(statement.arm, LaneArm::Degraded));
+    let mut ranking = ranking_for(&statements);
+    let mut merge = MergeKind::of(ranking, args.order);
+    let mut positions = cursor_positions(after.as_ref(), merge, &statements)?;
     let prepared = PreparedSearch {
         query: query.map(str::to_owned),
         since,
@@ -627,48 +631,58 @@ async fn search_local(
         body_max_chars: effective_body_max_chars(args.body_max_chars),
         limit: args.limit.min(50),
     };
-    // The lanes read independent spaces, each in its own store transaction:
-    // they run together and the search takes the slowest lane, not the sum.
-    // The results keep lane order, so the first failing lane is the error.
-    let results = futures::future::join_all(
-        lanes
+    // The statements read independent lanes, each in its own store
+    // transaction: they run together and the search takes the slowest
+    // statement, not the sum. The results keep statement order, so the
+    // first failing statement is the error.
+    let shared = StatementShared {
+        ctx,
+        args,
+        prepared: &prepared,
+        authorized: &authorized,
+        revisions: &revisions,
+    };
+    let mut results = futures::future::join_all(
+        statements
             .iter()
             .zip(&positions)
-            .map(|(lane, position)| search_one_space(ctx, args, &prepared, lane, position.after)),
+            .map(|(statement, position)| search_statement(&shared, statement, position.after)),
     )
     .instrument(span)
     .await;
-    let mut lists = Vec::with_capacity(lanes.len());
-    let mut all_neighbor_edges = Vec::new();
-    let mut any_space_has_more = false;
-    for ((lane, position), result) in lanes.into_iter().zip(positions).zip(results) {
-        let result = result?;
-        degraded_to_lexical |= result.degraded_to_lexical;
-        any_space_has_more |= result.has_more;
-        all_neighbor_edges.extend(result.neighbor_edges);
-        lists.push(RankedList {
-            owner: lane.space.owner,
-            position,
-            rows: result.memories,
-        });
+    // Only page one degrades, so every list starts afresh.
+    if degrade_unavailable_statements(&shared, &mut statements, &mut results).await? {
+        degraded_to_lexical = true;
+        ranking = ranking_for(&statements);
+        merge = MergeKind::of(ranking, args.order);
+        positions = vec![ListPosition::default(); statements.len()];
+        fingerprint = statements_fingerprint(query, args, since, until, mode, &statements);
     }
-    let (memories, has_more, next_cursor) = match merge {
-        MergeKind::Keyset => paginate_merged_outputs(
-            lists.into_iter().flat_map(|list| list.rows).collect(),
-            args.order,
-            prepared.limit as usize,
-            any_space_has_more,
-            after.as_ref().and_then(PageCursor::keyset),
-            &fingerprint,
-        ),
-        MergeKind::Rank => paginate_rank_fused(
-            lists,
-            prepared.limit as usize,
-            any_space_has_more,
-            &fingerprint,
-        ),
+    let ranked = ranked_lists(&statements, positions, results)?;
+    refuse_purged_cursor(resumed.as_ref(), &ranked.purge_epochs)?;
+    degraded_to_lexical |= ranked.degraded_to_lexical;
+    let (memories, has_more, next_cursor) = paginate_search_results(
+        ctx,
+        args.order,
+        merge,
+        ranked.lists,
+        prepared.limit as usize,
+        ranked.any_space_has_more,
+        ranked.recency_resume_before,
+        after.as_ref().and_then(PageCursor::keyset),
+        &base_fp,
+        &fingerprint,
+        degraded_fp.as_deref(),
+        routed_query,
+        resumed.map(|resumed| resumed.plan),
+        &ranked.purge_epochs,
+        &statements,
+    );
+    let all_neighbor_edges = if args.include_neighbor_edges && !memories.is_empty() {
+        hydrate_neighbor_edges(ctx, &authorized, &memories).await?
+    } else {
+        Vec::new()
     };
-    retain_surviving_neighbor_edges(&memories, &mut all_neighbor_edges);
 
     Ok(SearchMemoriesOutput {
         mode: query.map(|_| mode),
@@ -681,6 +695,486 @@ async fn search_local(
         unanswered: None,
         inventory_unanswered: None,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_or_resume_local_plan(
+    ctx: &ToolCtx,
+    args: &SearchMemoriesArgs,
+    mode: SearchMode,
+    query: Option<&str>,
+    since: Option<time::OffsetDateTime>,
+    until: Option<time::OffsetDateTime>,
+    spaces: Vec<ResolvedMemorySpace>,
+    routed_query: bool,
+    degraded_fp: Option<&str>,
+    base_fp: &str,
+    span: &tracing::Span,
+) -> Result<
+    (
+        Option<PageCursor>,
+        String,
+        Vec<Statement>,
+        Option<ResumedPlan>,
+        RouteRevisions,
+    ),
+    ToolError,
+> {
+    use tracing::Instrument as _;
+    // Decode a stateless degraded-hybrid cursor BEFORE route lookup so
+    // pagination continues lexically even if the route gateway or embedding
+    // provider recovers between pages.
+    if let Some(dfp) = degraded_fp
+        && let Some(raw) = args.cursor.as_deref()
+        && let Ok(cursor) = decode_cursor(raw, dfp)
+        && !matches!(cursor, PageCursor::Routed(_))
+    {
+        let lanes = spaces
+            .into_iter()
+            .map(|space| OwnerLane {
+                space,
+                arm: LaneArm::Degraded,
+            })
+            .collect();
+        return Ok((
+            Some(cursor),
+            dfp.to_owned(),
+            statements(lanes),
+            None,
+            RouteRevisions::new(),
+        ));
+    }
+    if routed_query
+        && let Some(text) = query
+        && let Some(raw) = args.cursor.as_deref()
+        && let Some(PageCursor::Routed(routed)) = SEARCH_CURSOR.peek::<PageCursor>(raw)
+    {
+        let (after, fingerprint, statements, purge_epochs, revisions) = crate::stage_timing::timed(
+            "search_routing",
+            resume_routed_plan(
+                ctx,
+                args,
+                mode,
+                text,
+                since,
+                until,
+                spaces,
+                raw,
+                routed.plan,
+                base_fp,
+            ),
+        )
+        .instrument(span.clone())
+        .await?;
+        return Ok((
+            Some(after),
+            fingerprint,
+            statements,
+            Some(ResumedPlan {
+                plan: routed.plan,
+                purge_epochs,
+            }),
+            revisions,
+        ));
+    }
+    let route_plans = crate::stage_timing::timed(
+        "search_routing",
+        resolve_owner_routes(ctx, mode, query, spaces, args.cursor.is_some()),
+    )
+    .instrument(span.clone())
+    .await?;
+    let revisions: RouteRevisions = route_plans
+        .iter()
+        .filter_map(|plan| {
+            plan.route
+                .as_ref()
+                .map(|route| (plan.space.owner, route.revision))
+        })
+        .collect();
+    let after = args
+        .cursor
+        .as_deref()
+        .map(|raw| {
+            decode_cursor(
+                raw,
+                &route_fingerprint(query, args, since, until, mode, &route_plans),
+            )
+        })
+        .transpose()?;
+    let statements = match (after.as_ref(), routed_query) {
+        // A routed search resumes only through its frozen plan, above.
+        (Some(PageCursor::Routed(_)), false) | (Some(_), true) => {
+            return Err(ToolError::InvalidInput(
+                "malformed cursor: pass next_cursor from a previous core_search_memories response"
+                    .into(),
+            ));
+        }
+        (None, _) | (Some(_), false) => {
+            let lanes = crate::stage_timing::timed(
+                "search_planning",
+                embed_owner_routes(mode, query, route_plans),
+            )
+            .instrument(span.clone())
+            .await?;
+            statements(lanes)
+        }
+    };
+    let fingerprint = statements_fingerprint(query, args, since, until, mode, &statements);
+    Ok((after, fingerprint, statements, None, revisions))
+}
+
+/// Every statement's rows as one list, in statement order.
+struct RankedLists {
+    lists: Vec<RankedList>,
+    degraded_to_lexical: bool,
+    any_space_has_more: bool,
+    recency_resume_before: Option<(time::OffsetDateTime, MemoryId)>,
+    /// Every statement's purge epochs, sorted by Owner.
+    purge_epochs: Vec<(crate::OwnerId, u64)>,
+}
+
+/// The first failed statement's error, or every statement's list.
+fn ranked_lists(
+    statements: &[Statement],
+    positions: Vec<ListPosition>,
+    results: Vec<Result<SpaceSearchResult, StatementFailure>>,
+) -> Result<RankedLists, ToolError> {
+    let mut ranked = RankedLists {
+        lists: Vec::with_capacity(statements.len()),
+        degraded_to_lexical: false,
+        any_space_has_more: false,
+        recency_resume_before: None,
+        purge_epochs: Vec::new(),
+    };
+    for ((statement, position), result) in statements.iter().zip(positions).zip(results) {
+        let result = result.map_err(ToolError::from)?;
+        ranked.purge_epochs.extend(result.purge_epochs);
+        ranked.degraded_to_lexical |= result.degraded_to_lexical;
+        ranked.any_space_has_more |= result.has_more;
+        ranked.recency_resume_before =
+            newest_recency_boundary(ranked.recency_resume_before, result.recency_resume_before);
+        ranked.lists.push(RankedList {
+            owner: statement.first_owner(),
+            position,
+            rows: result.memories,
+        });
+    }
+    ranked.purge_epochs.sort_unstable();
+    ranked.purge_epochs.dedup();
+    Ok(ranked)
+}
+
+/// A vector statement storage refused as unavailable, such as one whose
+/// route revision another replica's model move fenced after routing:
+/// page-one Hybrid reads its Owners lexically, and answers whether any did;
+/// every other search asks for a retry. Neither answers the refused read's
+/// empty page.
+///
+/// The degraded Owners, with any page one degraded before routing, read as
+/// one lexical statement, the statement a degraded continuation reads
+/// (`Proxiima.Search.statementKeys`): a search whose every statement
+/// degraded is one statement on one score scale, and its cursor resumes it.
+async fn degrade_unavailable_statements(
+    shared: &StatementShared<'_>,
+    statements: &mut Vec<Statement>,
+    results: &mut Vec<Result<SpaceSearchResult, StatementFailure>>,
+) -> Result<bool, ToolError> {
+    if !results
+        .iter()
+        .any(|result| matches!(result, Err(StatementFailure::Unavailable(_))))
+    {
+        return Ok(false);
+    }
+    let mut kept = Vec::with_capacity(statements.len());
+    let mut degraded_at = None;
+    let mut degraded_spaces = Vec::new();
+    for (statement, result) in std::mem::take(statements)
+        .into_iter()
+        .zip(std::mem::take(results))
+    {
+        match &result {
+            Err(StatementFailure::Unavailable(err)) => {
+                tracing::warn!(error = %err, "vector search statement unavailable");
+                if shared.args.cursor.is_some() || !matches!(statement.arm, LaneArm::Hybrid { .. })
+                {
+                    return Err(ToolError::Unavailable(VECTOR_READ_UNAVAILABLE.to_string()));
+                }
+            }
+            _ if matches!(statement.arm, LaneArm::Degraded) => {}
+            _ => {
+                kept.push((statement, result));
+                continue;
+            }
+        }
+        degraded_at.get_or_insert(kept.len());
+        degraded_spaces.extend(statement.spaces);
+    }
+    degraded_spaces.sort_by_key(|space| space.owner);
+    let degraded = Statement {
+        spaces: degraded_spaces,
+        arm: LaneArm::Degraded,
+    };
+    let result = search_statement(shared, &degraded, None).await;
+    kept.insert(degraded_at.unwrap_or(kept.len()), (degraded, result));
+    (*statements, *results) = kept.into_iter().unzip();
+    Ok(true)
+}
+
+/// A vector search resumed from page one's frozen plan.
+struct ResumedPlan {
+    plan: uuid::Uuid,
+    /// Page one's purge epochs, which the continuation's reads must answer
+    /// again.
+    purge_epochs: Vec<(crate::OwnerId, u64)>,
+}
+
+/// Refuse a continuation whose vector reads answered other purge epochs
+/// than page one's: a purge deleted an Owner's vectors in between, and its
+/// space may have been embedded anew since. Retrying the cursor never helps,
+/// since an epoch never goes back.
+fn refuse_purged_cursor(
+    resumed: Option<&ResumedPlan>,
+    purge_epochs: &[(crate::OwnerId, u64)],
+) -> Result<(), ToolError> {
+    match resumed {
+        Some(resumed) if resumed.purge_epochs != purge_epochs => Err(ToolError::InvalidInput(
+            "cursor expired: an embedding space this search read was purged since page one; \
+             repeat the search without the cursor"
+                .into(),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The route revision each vector-scored Owner of a search was routed at,
+/// which storage checks again in the read's own transaction
+/// ([`MemorySearchRequest::route_revisions`]).
+type RouteRevisions = std::collections::HashMap<crate::OwnerId, Option<u64>>;
+
+/// A vector read storage refused as unavailable after routing.
+const VECTOR_READ_UNAVAILABLE: &str =
+    "embedding route moved while searching; retry the search, with the same cursor when resuming";
+
+/// Resume a vector-scored search from the plan page one froze. Only Owners
+/// whose page-one lane read vectors are routed again; a lane that degraded to
+/// lexical stays lexical for the whole search, whatever its route does
+/// meanwhile, so a gateway outage or recovery for that Owner neither fails nor
+/// rejects the cursor.
+#[allow(clippy::too_many_arguments)]
+async fn resume_routed_plan(
+    ctx: &ToolCtx,
+    args: &SearchMemoriesArgs,
+    mode: SearchMode,
+    query: &str,
+    since: Option<time::OffsetDateTime>,
+    until: Option<time::OffsetDateTime>,
+    spaces: Vec<ResolvedMemorySpace>,
+    raw: &str,
+    plan: uuid::Uuid,
+    base_fp: &str,
+) -> Result<
+    (
+        PageCursor,
+        String,
+        Vec<Statement>,
+        Vec<(crate::OwnerId, u64)>,
+        RouteRevisions,
+    ),
+    ToolError,
+> {
+    use crate::engine::search_continuations::{LookupContinuation, StoredStatementArm};
+    let expired = || {
+        ToolError::InvalidInput(
+            "cursor expired or unknown: repeat the search without the cursor".into(),
+        )
+    };
+    let engine = ctx.engine();
+    let stored = match engine.peek_search_continuation_by_base(plan, base_fp) {
+        LookupContinuation::Found(stored) => stored,
+        LookupContinuation::BaseMismatch => {
+            return Err(
+                crate::catalog::cursor::cursor_query_mismatch(SEARCH_CURSOR.rebind_hint).into(),
+            );
+        }
+        LookupContinuation::NotFoundOrExpired => return Err(expired()),
+    };
+    let vector_owners: Vec<crate::OwnerId> = stored
+        .statements
+        .iter()
+        .filter(|statement| !matches!(statement.arm, StoredStatementArm::Degraded))
+        .flat_map(|statement| statement.owners.iter().copied())
+        .collect();
+    // Authoritative routes and the store's minimum revisions: another
+    // replica may have moved and purged a lane's space since page one, and
+    // this replica's cache would search the purged space as empty.
+    let (routes, floors) = futures::future::join(
+        futures::future::join_all(
+            vector_owners
+                .iter()
+                .map(|owner| engine.embedding_route_fresh(owner)),
+        ),
+        engine.embedding_route_min_revisions(&vector_owners),
+    )
+    .await;
+    let floors = floors.map_err(|err| {
+        tracing::warn!(error = %err, "embedding route minimum revisions unreadable while resuming search");
+        ToolError::Unavailable(
+            "embedding route minimum revisions temporarily unavailable while resuming search; \
+             retry with the same cursor"
+                .to_string(),
+        )
+    })?;
+    let mut live = std::collections::HashMap::with_capacity(vector_owners.len());
+    let mut revisions = RouteRevisions::with_capacity(vector_owners.len());
+    for (owner, route) in vector_owners.into_iter().zip(routes) {
+        let route = route.map_err(|err| {
+            tracing::warn!(%owner, error = %err, "embedding route refused while resuming search");
+            ToolError::Unavailable(
+                "embedding route temporarily unavailable while resuming search; \
+                 retry with the same cursor"
+                    .to_string(),
+            )
+        })?;
+        if let Some(&required) = floors.get(&owner)
+            && route.revision().is_none_or(|actual| actual < required)
+        {
+            tracing::warn!(
+                %owner,
+                required,
+                actual = ?route.revision(),
+                "embedding route gateway lags the store's cutover revision while resuming search"
+            );
+            return Err(ToolError::Unavailable(
+                "embedding route gateway is behind the store's cutover revision; \
+                 retry with the same cursor once synced"
+                    .to_string(),
+            ));
+        }
+        revisions.insert(owner, route.revision());
+        // An Owner no longer routed, or whose wording no longer renders,
+        // binds as unrouted and so no longer matches the cursor.
+        if let Some(client) = route.current_client()
+            && let Ok(wording) =
+                client.try_render_query(query, crate::embedding::QueryTask::DEFAULT)
+        {
+            live.insert(owner, (client.space().to_string(), wording));
+        }
+    }
+    let entries: Vec<RouteFingerprintEntry<'_>> = spaces
+        .iter()
+        .map(|space| {
+            let bound = live.get(&space.owner);
+            RouteFingerprintEntry {
+                owner: space.owner.to_string(),
+                space: bound.map(|(space, _)| space.clone()),
+                wording: bound.map(|(_, wording)| wording.as_str()),
+            }
+        })
+        .collect();
+    let fingerprint = fingerprint_for_entries(Some(query), args, since, until, mode, &entries);
+    let after = decode_cursor(raw, &fingerprint)?;
+    let stored = engine
+        .confirm_search_continuation(plan, &fingerprint)
+        .ok_or_else(expired)?;
+    let purge_epochs = stored.purge_epochs.clone();
+    let statements = reconstruct_statements_from_stored(&spaces, stored)?;
+    Ok((after, fingerprint, statements, purge_epochs, revisions))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paginate_search_results(
+    ctx: &ToolCtx,
+    order: SearchOrder,
+    merge: MergeKind,
+    lists: Vec<RankedList>,
+    page_len: usize,
+    any_space_has_more: bool,
+    recency_resume_before: Option<(time::OffsetDateTime, MemoryId)>,
+    after: Option<SearchCursor>,
+    base_fp: &str,
+    fingerprint: &str,
+    degraded_fp: Option<&str>,
+    routed_query: bool,
+    existing_plan_id: Option<uuid::Uuid>,
+    purge_epochs: &[(crate::OwnerId, u64)],
+    statements: &[Statement],
+) -> (Vec<SearchMemoryOutput>, bool, Option<String>) {
+    let has_vector_plan = routed_query
+        && statements
+            .iter()
+            .any(|statement| statement.arm.semantic().is_some());
+    let cursor_fingerprint = if routed_query && !has_vector_plan {
+        degraded_fp.unwrap_or(fingerprint)
+    } else {
+        fingerprint
+    };
+    let mint_plan_id = || {
+        has_vector_plan.then(|| {
+            existing_plan_id.unwrap_or_else(|| {
+                ctx.engine().store_search_continuation(to_stored_plan(
+                    base_fp,
+                    fingerprint,
+                    statements,
+                    purge_epochs,
+                ))
+            })
+        })
+    };
+    match merge {
+        MergeKind::Keyset => paginate_merged_outputs_with_plan(
+            lists.into_iter().flat_map(|list| list.rows).collect(),
+            order,
+            page_len,
+            any_space_has_more,
+            recency_resume_before,
+            after,
+            cursor_fingerprint,
+            mint_plan_id,
+        ),
+        MergeKind::Rank => paginate_rank_fused_with_plan(
+            lists,
+            page_len,
+            any_space_has_more,
+            cursor_fingerprint,
+            mint_plan_id,
+        ),
+    }
+}
+
+/// Hydrate one-hop neighbor edges once from the final surviving page, strictly
+/// per hit Owner so embedding-route statement grouping never changes which
+/// neighbor edges are returned.
+async fn hydrate_neighbor_edges(
+    ctx: &ToolCtx,
+    authorized: &std::collections::HashMap<crate::OwnerId, crate::engine::AuthorizedSearchOwner>,
+    memories: &[SearchMemoryOutput],
+) -> Result<Vec<NeighborEdge>, ToolError> {
+    let mut by_owner: std::collections::BTreeMap<crate::OwnerId, Vec<MemoryId>> =
+        std::collections::BTreeMap::new();
+    for hit in memories {
+        by_owner
+            .entry(crate::OwnerId::new(hit.owner))
+            .or_default()
+            .push(MemoryId::new(hit.memory_id));
+    }
+    let per_owner =
+        futures::future::try_join_all(by_owner.into_iter().map(|(owner, memory_ids)| {
+            let proof = *authorized
+                .get(&owner)
+                .expect("every surviving hit came from an authorized search owner");
+            async move {
+                ctx.engine()
+                    .neighbor_edges_for_authorized_owner(ctx.authz(), proof, &memory_ids)
+                    .await
+            }
+        }))
+        .await?;
+    let mut edges = Vec::new();
+    for rows in per_owner {
+        edges.extend(neighbor_edges_from_rows(ctx, rows));
+    }
+    retain_surviving_neighbor_edges(memories, &mut edges);
+    Ok(edges)
 }
 
 struct PreparedSearch {
@@ -697,79 +1191,274 @@ struct OwnerLane {
     arm: LaneArm,
 }
 
-/// The mode an Owner's search runs in, with the query embedded in that
-/// Owner's space whenever the mode reads vectors.
+/// The mode an Owner's search runs in, with the rendered query wording and
+/// query embedding in that Owner's space whenever the mode reads vectors.
+/// Equal arms run one statement (`Proxiima.Search.statementKeys`).
+#[derive(PartialEq)]
 enum LaneArm {
     Lexical,
     /// Hybrid was requested and this Owner runs lexically: no route, or its
     /// provider failed.
     Degraded,
-    Semantic(crate::SpaceVector),
-    Hybrid(crate::SpaceVector),
+    Semantic {
+        query: crate::SpaceVector,
+        wording: String,
+    },
+    Hybrid {
+        query: crate::SpaceVector,
+        wording: String,
+    },
 }
 
 impl LaneArm {
     const fn mode(&self) -> SearchMode {
         match self {
             Self::Lexical | Self::Degraded => SearchMode::Lexical,
-            Self::Semantic(_) => SearchMode::Semantic,
-            Self::Hybrid(_) => SearchMode::Hybrid,
+            Self::Semantic { .. } => SearchMode::Semantic,
+            Self::Hybrid { .. } => SearchMode::Hybrid,
         }
     }
 
     const fn semantic(&self) -> Option<&crate::SpaceVector> {
         match self {
             Self::Lexical | Self::Degraded => None,
-            Self::Semantic(query) | Self::Hybrid(query) => Some(query),
+            Self::Semantic { query, .. } | Self::Hybrid { query, .. } => Some(query),
+        }
+    }
+
+    /// The scale this arm's scores are on.
+    fn scoring_key(&self) -> Option<&EmbeddingSpace> {
+        self.semantic().map(crate::SpaceVector::space)
+    }
+
+    /// The query text this arm's embedding was made from.
+    fn wording(&self) -> Option<&str> {
+        match self {
+            Self::Lexical | Self::Degraded => None,
+            Self::Semantic { wording, .. } | Self::Hybrid { wording, .. } => Some(wording),
         }
     }
 }
 
-impl OwnerLane {
-    /// The scale this list's scores are on; lists with equal keys merge by
-    /// score.
+/// The Owners one storage search reads: every lane with this arm, so one
+/// effective mode, one embedding space, one rendered query wording and one
+/// returned query vector. Its rows are on one scale and in one order, whatever
+/// Owner each row belongs to.
+/// `Proxiima.Search.statementKeys`.
+struct Statement {
+    /// At least one, sorted by Owner: the first names the statement in a
+    /// ranked cursor.
+    spaces: Vec<ResolvedMemorySpace>,
+    arm: LaneArm,
+}
+
+impl Statement {
+    fn first_owner(&self) -> crate::OwnerId {
+        self.spaces[0].owner
+    }
+
+    fn owners(&self) -> Vec<crate::OwnerId> {
+        self.spaces.iter().map(|space| space.owner).collect()
+    }
+
     fn scoring_key(&self) -> Option<&EmbeddingSpace> {
-        self.arm.semantic().map(crate::SpaceVector::space)
+        self.arm.scoring_key()
     }
 }
 
-/// Route every searched Owner and embed the query once per distinct
-/// client. Each Owner's query goes only to its own route's endpoint.
+/// Fold the lanes into statements, in the order their first lane came.
+fn statements(lanes: Vec<OwnerLane>) -> Vec<Statement> {
+    let mut statements: Vec<Statement> = Vec::new();
+    for lane in lanes {
+        match statements
+            .iter_mut()
+            .find(|statement| statement.arm == lane.arm)
+        {
+            Some(statement) => statement.spaces.push(lane.space),
+            None => statements.push(Statement {
+                spaces: vec![lane.space],
+                arm: lane.arm,
+            }),
+        }
+    }
+    for statement in &mut statements {
+        statement.spaces.sort_by_key(|space| space.owner);
+    }
+    statements
+}
+
+struct PlannedRoute {
+    client: BoundEmbeddingClient,
+    wording: String,
+    /// The revision of the route that named `client`.
+    revision: Option<u64>,
+}
+
+struct OwnerRoutePlan {
+    space: ResolvedMemorySpace,
+    route: Option<PlannedRoute>,
+}
+
+/// Resolve each searched Owner's current embedding route and rendered query
+/// wording without calling any embedding provider yet, so continuations can
+/// validate route identity and reuse page one's query vectors directly.
 ///
-/// A pure Semantic request fails when any Owner cannot be served — there
-/// is no lexical fallback to degrade to. Hybrid degrades just that Owner.
-async fn plan_owner_lanes(
+/// A pure Semantic request fails when any Owner has no current route — there
+/// is no lexical fallback to degrade to. On page one (`!is_continuation`),
+/// Hybrid marks unrouted or route-failed Owners `None` so they degrade to
+/// lexical (`Proxiima.Embeddings.routeFailure`). On a continuation that does
+/// not resume a frozen vector plan (`is_continuation`), a route lookup error
+/// (such as a transient gateway 503) returns retryable `ToolError::Unavailable`
+/// rather than collapsing to an absent route and rejecting the cursor.
+///
+/// A route below its Owner's durable minimum revision, which a model move's
+/// fence or purge recorded, is looked up once more past the cache; one that
+/// still lags counts as a route failure, so no search reads a space another
+/// replica may have purged. A minimum that cannot be read fails Semantic
+/// and continuations as `Unavailable` and degrades page-one Hybrid to
+/// lexical.
+async fn resolve_owner_routes(
     ctx: &ToolCtx,
     requested: SearchMode,
     query: Option<&str>,
     spaces: Vec<ResolvedMemorySpace>,
-) -> Result<Vec<OwnerLane>, ToolError> {
+    is_continuation: bool,
+) -> Result<Vec<OwnerRoutePlan>, ToolError> {
     let Some(query) = query.filter(|_| !matches!(requested, SearchMode::Lexical)) else {
         return Ok(spaces
             .into_iter()
-            .map(|space| OwnerLane {
-                space,
+            .map(|space| OwnerRoutePlan { space, route: None })
+            .collect());
+    };
+    let engine = ctx.engine();
+    let owners: Vec<crate::OwnerId> = spaces.iter().map(|space| space.owner).collect();
+    let floors = match engine.embedding_route_min_revisions(&owners).await {
+        Ok(floors) => Some(floors),
+        Err(err) => {
+            tracing::warn!(error = %err, "embedding route minimum revisions unreadable during search");
+            if is_continuation || matches!(requested, SearchMode::Semantic) {
+                return Err(ToolError::Unavailable(
+                    "embedding route state temporarily unavailable; retry the search".to_string(),
+                ));
+            }
+            None
+        }
+    };
+    // Resolve every searched Owner's route concurrently (bounded by
+    // MAX_SEARCH_SPACES) so a stalled HTTP route gateway delays lexical
+    // fallback by one request timeout instead of N serial timeouts.
+    let routes = futures::future::join_all(spaces.iter().map(|space| {
+        let floors = floors.as_ref();
+        async move {
+            let Some(floors) = floors else {
+                return Err("embedding route minimum revision unreadable".to_string());
+            };
+            let route = engine
+                .embedding_route(&space.owner)
+                .await
+                .map_err(|err| err.to_string())?;
+            engine
+                .embedding_route_meeting(&space.owner, route, floors.get(&space.owner).copied())
+                .await
+                .map_err(|err| err.to_string())
+        }
+    }))
+    .await;
+    let mut plans = Vec::with_capacity(spaces.len());
+    for (space, route_result) in spaces.into_iter().zip(routes) {
+        let route = match route_result {
+            Ok(route) => route,
+            Err(err) => {
+                tracing::warn!(
+                    owner = %space.owner,
+                    error = %err,
+                    "embedding route refused during search"
+                );
+                if is_continuation {
+                    return Err(ToolError::Unavailable(
+                        "embedding route temporarily unavailable while resuming search; \
+                         retry with the same cursor"
+                            .to_string(),
+                    ));
+                }
+                crate::embedding::EmbeddingRoute::none()
+            }
+        };
+        let planned = match route.current_client() {
+            Some(client) => {
+                match client.try_render_query(query, crate::embedding::QueryTask::DEFAULT) {
+                    Ok(wording) => Some(PlannedRoute {
+                        client: client.clone(),
+                        wording,
+                        revision: route.revision(),
+                    }),
+                    Err(refusal) => {
+                        tracing::warn!(
+                            space = %space.key,
+                            error = %refusal,
+                            "rendered search query exceeded expansion ceiling",
+                        );
+                        if matches!(requested, SearchMode::Semantic) {
+                            return Err(ToolError::Unavailable(
+                                EMBEDDING_PROVIDER_UNAVAILABLE.to_string(),
+                            ));
+                        }
+                        None
+                    }
+                }
+            }
+            None if matches!(requested, SearchMode::Semantic) => {
+                return Err(ToolError::Unavailable(format!(
+                    "{SEMANTIC_SEARCH_UNAVAILABLE} {}",
+                    space.key
+                )));
+            }
+            None => None,
+        };
+        plans.push(OwnerRoutePlan {
+            space,
+            route: planned,
+        });
+    }
+    Ok(plans)
+}
+
+/// Embed page one's query once per distinct `(client, space, wording)`.
+/// Each Owner's query goes only to its own route's endpoint.
+///
+/// A pure Semantic request fails when any provider errors; Hybrid degrades
+/// just that Owner.
+async fn embed_owner_routes(
+    requested: SearchMode,
+    query: Option<&str>,
+    plans: Vec<OwnerRoutePlan>,
+) -> Result<Vec<OwnerLane>, ToolError> {
+    let Some(query) = query.filter(|_| !matches!(requested, SearchMode::Lexical)) else {
+        return Ok(plans
+            .into_iter()
+            .map(|plan| OwnerLane {
+                space: plan.space,
                 arm: LaneArm::Lexical,
             })
             .collect());
     };
-    let engine = ctx.engine();
-    let mut routes = Vec::with_capacity(spaces.len());
-    for space in &spaces {
-        routes.push(engine.search_route(&space.owner).await);
-    }
-    // One query embedding per distinct client, all in flight together: the
-    // providers' latencies overlap instead of adding up. `slots[n]` is the
+    // One query embedding per distinct client and wording, all in flight
+    // together: the providers' latencies overlap instead of adding up. One
+    // client bound with two instructions embeds two texts. `slots[n]` is the
     // embedding the n-th space reads.
-    let mut clients: Vec<&BoundEmbeddingClient> = Vec::new();
-    let mut slots = Vec::with_capacity(routes.len());
-    for route in &routes {
-        slots.push(route.current_client().map(|client| {
+    let mut clients: Vec<(BoundEmbeddingClient, String)> = Vec::new();
+    let mut slots = Vec::with_capacity(plans.len());
+    for plan in &plans {
+        slots.push(plan.route.as_ref().map(|planned| {
             clients
                 .iter()
-                .position(|seen| seen.same_client(client) && seen.space() == client.space())
+                .position(|(seen, seen_wording)| {
+                    seen.same_client(&planned.client)
+                        && seen.space() == planned.client.space()
+                        && *seen_wording == planned.wording
+                })
                 .unwrap_or_else(|| {
-                    clients.push(client);
+                    clients.push((planned.client.clone(), planned.wording.clone()));
                     clients.len() - 1
                 })
         }));
@@ -777,22 +1466,29 @@ async fn plan_owner_lanes(
     let embedded = futures::future::join_all(
         clients
             .iter()
-            .map(|client| embed_query_for_search(client, query)),
+            .map(|(client, _)| embed_query_for_search(client, query)),
     )
     .await;
-    let mut lanes = Vec::with_capacity(spaces.len());
-    for (space, slot) in spaces.into_iter().zip(slots) {
+    // Keep each Owner's own returned query vector; `statements` groups Owners
+    // only when effective mode, space, wording and vector all agree
+    // (`Proxiima.Search.statementKeys`), so one Owner's vector never alters
+    // another Owner's scores or `min_score` admission.
+    let mut lanes = Vec::with_capacity(plans.len());
+    for (plan, slot) in plans.into_iter().zip(slots) {
         let semantic = match slot {
-            None => Err(format!("{SEMANTIC_SEARCH_UNAVAILABLE} {}", space.key)),
-            Some(at) => embedded[at].clone(),
+            None => Err(format!("{SEMANTIC_SEARCH_UNAVAILABLE} {}", plan.space.key)),
+            Some(at) => match &embedded[at] {
+                Err(err) => Err(err.clone()),
+                Ok(vector) => Ok((vector.clone(), clients[at].1.clone())),
+            },
         };
         // `Proxiima.Search.laneRoute`.
         let arm = match (semantic, requested) {
-            (Ok(semantic), SearchMode::Hybrid) => LaneArm::Hybrid(semantic),
-            (Ok(semantic), _) => LaneArm::Semantic(semantic),
+            (Ok((query, wording)), SearchMode::Hybrid) => LaneArm::Hybrid { query, wording },
+            (Ok((query, wording)), _) => LaneArm::Semantic { query, wording },
             (Err(err), SearchMode::Hybrid) => {
                 tracing::warn!(
-                    space = %space.key,
+                    space = %plan.space.key,
                     error = %err,
                     "hybrid search degrading the space to lexical",
                 );
@@ -800,23 +1496,112 @@ async fn plan_owner_lanes(
             }
             (Err(err), _) => return Err(ToolError::Unavailable(err)),
         };
-        lanes.push(OwnerLane { space, arm });
+        lanes.push(OwnerLane {
+            space: plan.space,
+            arm,
+        });
     }
     Ok(lanes)
 }
 
-fn ranking_for(lanes: &[OwnerLane]) -> SearchRanking {
-    let mut keys = lanes.iter().map(OwnerLane::scoring_key);
-    let first = keys.next();
-    // `Proxiima.Search.relevanceOrder`.
-    if keys.all(|key| Some(key) == first) {
+#[cfg(test)]
+async fn plan_owner_lanes(
+    ctx: &ToolCtx,
+    requested: SearchMode,
+    query: Option<&str>,
+    spaces: Vec<ResolvedMemorySpace>,
+) -> Result<Vec<OwnerLane>, ToolError> {
+    let plans = resolve_owner_routes(ctx, requested, query, spaces, false).await?;
+    embed_owner_routes(requested, query, plans).await
+}
+
+/// Freeze page one's statements into the server-side continuation store shape.
+fn to_stored_plan(
+    base_fingerprint: &str,
+    fingerprint: &str,
+    statements: &[Statement],
+    purge_epochs: &[(crate::OwnerId, u64)],
+) -> crate::engine::search_continuations::StoredSearchPlan {
+    use crate::engine::search_continuations::{
+        StoredSearchPlan, StoredStatement, StoredStatementArm,
+    };
+    StoredSearchPlan {
+        base_fingerprint: base_fingerprint.to_owned(),
+        fingerprint: fingerprint.to_owned(),
+        statements: statements
+            .iter()
+            .map(|statement| {
+                let arm = match &statement.arm {
+                    LaneArm::Lexical | LaneArm::Degraded => StoredStatementArm::Degraded,
+                    LaneArm::Semantic { query, .. } => StoredStatementArm::Semantic {
+                        query: query.clone(),
+                    },
+                    LaneArm::Hybrid { query, .. } => StoredStatementArm::Hybrid {
+                        query: query.clone(),
+                    },
+                };
+                StoredStatement {
+                    owners: statement.owners(),
+                    arm,
+                }
+            })
+            .collect(),
+        purge_epochs: purge_epochs.to_vec(),
+    }
+}
+
+/// Reconstruct page one's exact statements from the server-side continuation
+/// store, rebinding each Owner to its current resolved space metadata.
+fn reconstruct_statements_from_stored(
+    spaces: &[ResolvedMemorySpace],
+    stored: crate::engine::search_continuations::StoredSearchPlan,
+) -> Result<Vec<Statement>, ToolError> {
+    use crate::engine::search_continuations::StoredStatementArm;
+    let space_by_owner: std::collections::HashMap<crate::OwnerId, &ResolvedMemorySpace> =
+        spaces.iter().map(|space| (space.owner, space)).collect();
+    let mut reconstructed = Vec::with_capacity(stored.statements.len());
+    for statement in stored.statements {
+        let mut spaces = Vec::with_capacity(statement.owners.len());
+        for owner in statement.owners {
+            let space = space_by_owner.get(&owner).ok_or_else(|| {
+                ToolError::InvalidInput(
+                    "cursor does not match this query: repeat the query, mode, filters, order, and spaces that produced it, or restart without the cursor"
+                        .into(),
+                )
+            })?;
+            spaces.push((*space).clone());
+        }
+        // Query wording is already bound by the route fingerprint; reconstructed
+        // continuation statements execute directly against the frozen vectors.
+        let arm = match statement.arm {
+            StoredStatementArm::Degraded => LaneArm::Degraded,
+            StoredStatementArm::Semantic { query } => LaneArm::Semantic {
+                query,
+                wording: String::new(),
+            },
+            StoredStatementArm::Hybrid { query } => LaneArm::Hybrid {
+                query,
+                wording: String::new(),
+            },
+        };
+        reconstructed.push(Statement { spaces, arm });
+    }
+    Ok(reconstructed)
+}
+
+fn ranking_for(statements: &[Statement]) -> SearchRanking {
+    // `Proxiima.Search.relevanceOrder`, `Proxiima.Search.statementKeys`:
+    // Owners sharing a mode, space, query wording and query vector collapse
+    // into one statement on one score scale; multiple statements carry
+    // distinct scales and interleave by rank.
+    if statements.len() <= 1 {
         SearchRanking::Score
     } else {
         SearchRanking::Rank
     }
 }
 
-/// How the per-Owner lists become one page.
+/// How the per-statement lists become one page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MergeKind {
     /// One sort key across every list, one shared keyset cursor.
@@ -835,8 +1620,8 @@ impl MergeKind {
     }
 }
 
-/// Where one Owner's list resumes: its own keyset and how many of its rows
-/// earlier pages emitted, which is the rank its next row continues from.
+/// Where one statement's list resumes: its own keyset and how many of its
+/// rows earlier pages emitted, which is the rank its next row continues from.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct ListPosition {
     after: Option<SearchCursor>,
@@ -846,23 +1631,23 @@ struct ListPosition {
 fn cursor_positions(
     after: Option<&PageCursor>,
     merge: MergeKind,
-    lanes: &[OwnerLane],
+    statements: &[Statement],
 ) -> Result<Vec<ListPosition>, ToolError> {
-    match (after, merge) {
-        (None, _) => Ok(vec![ListPosition::default(); lanes.len()]),
+    match (after.map(PageCursor::resume_ref), merge) {
+        (None, _) => Ok(vec![ListPosition::default(); statements.len()]),
         // A keyset is a per-row predicate, so every list takes the same one
         // and the re-merge is exactly the next page of the merged order.
-        (Some(PageCursor::Keyset(cursor)), MergeKind::Keyset) => Ok(vec![
+        (Some(ResumePointRef::Keyset(cursor)), MergeKind::Keyset) => Ok(vec![
             ListPosition {
-                after: Some(*cursor),
+                after: Some(cursor),
                 consumed: 0,
             };
-            lanes.len()
+            statements.len()
         ]),
-        (Some(PageCursor::Ranked(ranked)), MergeKind::Rank) => Ok(lanes
+        (Some(ResumePointRef::Ranked(ranked)), MergeKind::Rank) => Ok(statements
             .iter()
-            .map(|lane| {
-                let owner = lane.space.owner.to_string();
+            .map(|statement| {
+                let owner = statement.first_owner().to_string();
                 ranked
                     .lists
                     .iter()
@@ -880,8 +1665,9 @@ fn cursor_positions(
     }
 }
 
-/// One Owner's rows in storage order, with where that list stood.
+/// One statement's rows in storage order, with where that list stood.
 struct RankedList {
+    /// The statement's first Owner, which names its list in the cursor.
     owner: crate::OwnerId,
     position: ListPosition,
     rows: Vec<RankedMemoryOutput>,
@@ -901,8 +1687,26 @@ struct RankedMemoryOutput {
 struct SpaceSearchResult {
     degraded_to_lexical: bool,
     has_more: bool,
+    recency_resume_before: Option<(time::OffsetDateTime, MemoryId)>,
+    /// See [`crate::verbs::query::MemorySearchPage::purge_epochs`].
+    purge_epochs: Vec<(crate::OwnerId, u64)>,
     memories: Vec<RankedMemoryOutput>,
-    neighbor_edges: Vec<NeighborEdge>,
+}
+
+fn newest_recency_boundary(
+    left: Option<(time::OffsetDateTime, MemoryId)>,
+    right: Option<(time::OffsetDateTime, MemoryId)>,
+) -> Option<(time::OffsetDateTime, MemoryId)> {
+    match (left, right) {
+        (Some(a), Some(b)) => {
+            if (a.0, a.1.into_inner()) >= (b.0, b.1.into_inner()) {
+                Some(a)
+            } else {
+                Some(b)
+            }
+        }
+        (a, b) => a.or(b),
+    }
 }
 
 fn validate_score_args(args: &SearchMemoriesArgs) -> Result<(), ToolError> {
@@ -954,47 +1758,86 @@ fn validate_listing_args(args: &SearchMemoriesArgs, has_query: bool) -> Result<(
     Ok(())
 }
 
-fn resolve_search_spaces(
+/// Every searched space with the Owner the read gate resolves its key to:
+/// a host's owner resolver may answer another Owner than the key names.
+/// Routing, statements, the storage search and each row's `owner` all
+/// follow that resolved Owner; the row keeps the caller's key as `space`.
+async fn resolve_search_spaces(
     ctx: &ToolCtx,
     raw_spaces: &[String],
-) -> Result<Vec<super::memory_spaces::ResolvedMemorySpace>, ToolError> {
-    if raw_spaces.is_empty() {
-        return Ok(vec![super::memory_spaces::resolve_space_owner(
+) -> Result<
+    (
+        Vec<super::memory_spaces::ResolvedMemorySpace>,
+        std::collections::HashMap<crate::OwnerId, crate::engine::AuthorizedSearchOwner>,
+    ),
+    ToolError,
+> {
+    let selected = if raw_spaces.is_empty() {
+        vec![super::memory_spaces::resolve_space_owner(
             ctx,
             None,
             super::memory_spaces::SpaceDefault::Current,
-        )?]);
-    }
-    // Dedup by the *resolved* owner, not the raw key: `current` and the
-    // caller's own bare `<uuid>` spelling of its own space both
-    // name the same owner, and searching it twice would return every hit
-    // (and its neighbor edges) twice in the merged page.
-    let mut seen = std::collections::HashSet::with_capacity(raw_spaces.len());
-    let mut out = Vec::with_capacity(raw_spaces.len());
-    for key in raw_spaces {
-        let resolved = super::memory_spaces::resolve_space_owner(
-            ctx,
-            Some(key.as_str()),
-            super::memory_spaces::SpaceDefault::Current,
-        )?;
-        if seen.insert(resolved.owner) {
-            out.push(resolved);
+        )?]
+    } else {
+        raw_spaces
+            .iter()
+            .map(|key| {
+                super::memory_spaces::resolve_space_owner(
+                    ctx,
+                    Some(key.as_str()),
+                    super::memory_spaces::SpaceDefault::Current,
+                )
+            })
+            .collect::<Result<_, _>>()?
+    };
+    // Dedup requested Owners before authorization (so two spellings of one
+    // space like `current` and the caller's bare UUID invoke the read gate
+    // and resolver once), and again by the resolved Owner after authorization
+    // (so two spaces resolving to one Owner never return duplicate hits).
+    let engine = ctx.engine();
+    let mut seen_requested = std::collections::HashSet::with_capacity(selected.len());
+    let mut authorized = std::collections::HashMap::with_capacity(selected.len());
+    let mut out = Vec::with_capacity(selected.len());
+    for mut space in selected {
+        if !seen_requested.insert(space.owner) {
+            continue;
+        }
+        let proof = engine
+            .authorize_search_owner(ctx.authz(), &space.owner)
+            .await?;
+        space.owner = proof.owner();
+        if let std::collections::hash_map::Entry::Vacant(slot) = authorized.entry(space.owner) {
+            slot.insert(proof);
+            out.push(space);
         }
     }
-    Ok(out)
+    Ok((out, authorized))
 }
 
-async fn search_one_space(
-    ctx: &ToolCtx,
+fn build_statement_request(
     args: &SearchMemoriesArgs,
     prepared: &PreparedSearch,
-    lane: &OwnerLane,
+    statement: &Statement,
+    stmt_owners: Vec<crate::OwnerId>,
+    revisions: &RouteRevisions,
     after: Option<SearchCursor>,
-) -> Result<SpaceSearchResult, ToolError> {
-    let space = &lane.space;
-    let mode = lane.arm.mode();
-    let req = MemorySearchRequest {
-        scope: crate::verbs::query::MemorySearchScope::Owner(space.owner),
+) -> MemorySearchRequest {
+    let mode = statement.arm.mode();
+    let route_revisions = if statement.arm.semantic().is_some() {
+        stmt_owners
+            .iter()
+            .map(|owner| {
+                let revision = revisions
+                    .get(owner)
+                    .expect("every vector statement Owner was routed");
+                (*owner, *revision)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    MemorySearchRequest {
+        scope: crate::verbs::query::MemorySearchScope::Owners(stmt_owners),
         read_owners: Vec::new(),
         query: prepared.query.clone(),
         mode,
@@ -1012,31 +1855,106 @@ async fn search_one_space(
         // Degraded hybrid requests remain valid, but the verb rejects weights on lexical searches.
         semantic_weight: weight_for_effective_mode(args.semantic_weight, mode),
         after,
-        semantic: lane.arm.semantic().cloned(),
-    };
-    let engine = ctx.engine();
-    let response = engine
-        .search(
+        semantic: statement.arm.semantic().cloned(),
+        route_revisions,
+    }
+}
+
+/// Why one statement's search failed.
+enum StatementFailure {
+    /// Storage refused a vector statement as unavailable
+    /// ([`crate::engine::SearchReadError::Unavailable`]).
+    Unavailable(ToolError),
+    Failed(ToolError),
+}
+
+impl From<StatementFailure> for ToolError {
+    fn from(failure: StatementFailure) -> Self {
+        match failure {
+            StatementFailure::Unavailable(err) | StatementFailure::Failed(err) => err,
+        }
+    }
+}
+
+impl From<ToolError> for StatementFailure {
+    fn from(err: ToolError) -> Self {
+        Self::Failed(err)
+    }
+}
+
+/// What every statement of one search shares.
+#[derive(Clone, Copy)]
+struct StatementShared<'a> {
+    ctx: &'a ToolCtx,
+    args: &'a SearchMemoriesArgs,
+    prepared: &'a PreparedSearch,
+    authorized: &'a std::collections::HashMap<crate::OwnerId, crate::engine::AuthorizedSearchOwner>,
+    revisions: &'a RouteRevisions,
+}
+
+async fn search_statement(
+    shared: &StatementShared<'_>,
+    statement: &Statement,
+    after: Option<SearchCursor>,
+) -> Result<SpaceSearchResult, StatementFailure> {
+    let StatementShared {
+        ctx,
+        args,
+        prepared,
+        authorized,
+        revisions,
+    } = *shared;
+    let stmt_owners = statement.owners();
+    let stmt_authorized: Vec<crate::engine::AuthorizedSearchOwner> = stmt_owners
+        .iter()
+        .map(|owner| {
+            *authorized
+                .get(owner)
+                .expect("every statement owner came from resolve_search_spaces")
+        })
+        .collect();
+    let req = build_statement_request(args, prepared, statement, stmt_owners, revisions, after);
+    let response = ctx
+        .engine()
+        .search_authorized_owners(
             ctx.authz(),
+            &stmt_authorized,
             &SearchReadRequest {
                 search: req,
                 include_body: args.include_body,
-                include_neighbor_edges: args.include_neighbor_edges,
+                include_neighbor_edges: false,
             },
         )
-        .await?;
+        .await
+        .map_err(|err| match err {
+            crate::engine::SearchReadError::Unavailable(err)
+                if statement.arm.semantic().is_some() =>
+            {
+                StatementFailure::Unavailable(ToolError::from(err))
+            }
+            err => StatementFailure::Failed(ToolError::from(crate::ProtocolError::from(err))),
+        })?;
     let rows = response.memories;
     let mut citations = response.citations;
-    let degraded_to_lexical = matches!(lane.arm, LaneArm::Degraded);
     let payloads = response
         .payloads
         .into_iter()
         .map(|payload| (payload.memory_id.into_inner(), payload))
         .collect::<std::collections::BTreeMap<_, _>>();
-    let neighbor_edges = neighbor_edges_from_rows(ctx, response.neighbor_edges);
     let memories = rows
         .into_iter()
         .map(|row| {
+            // Storage admits only the Owners the statement names.
+            let space = statement
+                .spaces
+                .iter()
+                .find(|space| space.owner == row.owner_id)
+                .ok_or_else(|| {
+                    ToolError::Storage(crate::StorageError::Internal(format!(
+                        "search returned a memory of an Owner it did not search: {}",
+                        row.owner_id
+                    )))
+                })?;
             let mid = row.memory_id.into_inner();
             let created_at = row.created_at;
             let tags = payloads
@@ -1057,7 +1975,7 @@ async fn search_one_space(
                 None => (None, None),
             };
             let citation = citations.remove(&row.memory_id);
-            RankedMemoryOutput {
+            Ok(RankedMemoryOutput {
                 memory_id: mid,
                 created_at,
                 output: search_memory_output(
@@ -1068,32 +1986,92 @@ async fn search_one_space(
                     body_truncated,
                     citation.as_ref(),
                 ),
-            }
+            })
         })
-        .collect();
+        .collect::<Result<_, ToolError>>()?;
     Ok(SpaceSearchResult {
-        degraded_to_lexical,
+        degraded_to_lexical: matches!(statement.arm, LaneArm::Degraded),
         has_more: response.has_more,
+        recency_resume_before: response.recency_resume_before,
+        purge_epochs: response.purge_epochs,
         memories,
-        neighbor_edges,
     })
 }
 
 /// Sort the merged cross-space rows, cut the page, and mint the next
 /// opaque cursor from the last emitted row. `seen` accumulates across
 /// pages so storage can widen its relevance overfetch window.
+#[cfg(test)]
 fn paginate_merged_outputs(
-    mut all_memories: Vec<RankedMemoryOutput>,
+    all_memories: Vec<RankedMemoryOutput>,
     order: SearchOrder,
     page_len: usize,
     any_space_has_more: bool,
     after: Option<SearchCursor>,
     fingerprint: &str,
 ) -> (Vec<SearchMemoryOutput>, bool, Option<String>) {
+    paginate_merged_outputs_with_plan(
+        all_memories,
+        order,
+        page_len,
+        any_space_has_more,
+        None,
+        after,
+        fingerprint,
+        || None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paginate_merged_outputs_with_plan(
+    mut all_memories: Vec<RankedMemoryOutput>,
+    order: SearchOrder,
+    page_len: usize,
+    any_space_has_more: bool,
+    recency_resume_before: Option<(time::OffsetDateTime, MemoryId)>,
+    after: Option<SearchCursor>,
+    fingerprint: &str,
+    mint_plan_id: impl FnOnce() -> Option<uuid::Uuid>,
+) -> (Vec<SearchMemoryOutput>, bool, Option<String>) {
     sort_ranked_outputs(&mut all_memories, order);
-    let has_more = any_space_has_more || all_memories.len() > page_len;
+    let had_recency_resume =
+        recency_resume_before.is_some() && matches!(order, SearchOrder::Recency);
+    let recency_resume_before = if let Some(resume) = recency_resume_before
+        && matches!(order, SearchOrder::Recency)
+    {
+        all_memories
+            .retain(|item| (item.created_at, item.memory_id) >= (resume.0, resume.1.into_inner()));
+        // When a full page already exists at or newer than `resume`, the last
+        // emitted row is >= `resume` and must be the cursor so hits between the
+        // last emitted row and `resume` from other statements are never skipped.
+        if page_len > 0 && all_memories.len() >= page_len {
+            None
+        } else {
+            Some(resume)
+        }
+    } else {
+        None
+    };
+    let has_more = any_space_has_more || all_memories.len() > page_len || had_recency_resume;
     all_memories.truncate(page_len);
-    let next_cursor = (has_more && !all_memories.is_empty()).then(|| {
+    let next_cursor = if let Some((resume_at, resume_id)) = recency_resume_before {
+        let seen = after
+            .map_or(0, |cursor| cursor.seen())
+            .saturating_add(u32::try_from(all_memories.len()).unwrap_or(u32::MAX));
+        let cursor = SearchCursor::Recency {
+            created_at: resume_at,
+            memory_id: resume_id,
+            seen,
+        };
+        let wire = match mint_plan_id() {
+            Some(plan) => PageCursor::Routed(RoutedCursor {
+                resume: ResumePoint::Keyset(cursor),
+                plan,
+            }),
+            None => PageCursor::Keyset(cursor),
+        };
+        Some(encode_cursor(&wire, fingerprint))
+    } else if has_more && !all_memories.is_empty() {
         let last = all_memories.last().expect("non-empty page");
         let seen = after
             .map_or(0, |cursor| cursor.seen())
@@ -1110,8 +2088,17 @@ fn paginate_merged_outputs(
                 seen,
             },
         };
-        encode_cursor(&PageCursor::Keyset(cursor), fingerprint)
-    });
+        let wire = match mint_plan_id() {
+            Some(plan) => PageCursor::Routed(RoutedCursor {
+                resume: ResumePoint::Keyset(cursor),
+                plan,
+            }),
+            None => PageCursor::Keyset(cursor),
+        };
+        Some(encode_cursor(&wire, fingerprint))
+    } else {
+        None
+    };
     let memories = all_memories
         .into_iter()
         .map(|ranked| ranked.output)
@@ -1129,11 +2116,22 @@ fn paginate_merged_outputs(
 /// the merged order is `(rank asc, memory_id desc)` across all pages. Each
 /// list's emitted rows are a prefix of that list, so the next page resumes
 /// every list from its own last emitted row.
+#[cfg(test)]
 fn paginate_rank_fused(
     lists: Vec<RankedList>,
     page_len: usize,
     any_space_has_more: bool,
     fingerprint: &str,
+) -> (Vec<SearchMemoryOutput>, bool, Option<String>) {
+    paginate_rank_fused_with_plan(lists, page_len, any_space_has_more, fingerprint, || None)
+}
+
+fn paginate_rank_fused_with_plan(
+    lists: Vec<RankedList>,
+    page_len: usize,
+    any_space_has_more: bool,
+    fingerprint: &str,
+    mint_plan_id: impl FnOnce() -> Option<uuid::Uuid>,
 ) -> (Vec<SearchMemoryOutput>, bool, Option<String>) {
     let mut ranked: Vec<(u32, usize, RankedMemoryOutput)> = Vec::new();
     let mut positions: Vec<(crate::OwnerId, ListPosition)> = Vec::with_capacity(lists.len());
@@ -1172,7 +2170,15 @@ fn paginate_rank_fused(
                 })
             })
             .collect();
-        encode_cursor(&PageCursor::Ranked(RankedCursor { lists }), fingerprint)
+        let ranked_cursor = RankedCursor { lists };
+        let wire = match mint_plan_id() {
+            Some(plan) => PageCursor::Routed(RoutedCursor {
+                resume: ResumePoint::Ranked(ranked_cursor),
+                plan,
+            }),
+            None => PageCursor::Ranked(ranked_cursor),
+        };
+        encode_cursor(&wire, fingerprint)
     });
     let memories = ranked.into_iter().map(|(_, _, row)| row.output).collect();
     (memories, has_more, next_cursor)
@@ -1197,12 +2203,35 @@ fn sort_ranked_outputs(memories: &mut [RankedMemoryOutput], order: SearchOrder) 
     }
 }
 
-/// The resume point under the cursor envelope: one shared keyset when every
-/// list is on one scale, else one keyset per Owner list. Untagged so a
-/// keyset cursor keeps the wire shape it always had.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum ResumePoint {
+    Keyset(SearchCursor),
+    Ranked(RankedCursor),
+}
+
+enum ResumePointRef<'a> {
+    Keyset(SearchCursor),
+    Ranked(&'a RankedCursor),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct RoutedCursor {
+    resume: ResumePoint,
+    /// Random 128-bit server-side handle referencing page one's frozen query
+    /// vectors and statement layout in `Engine::search_continuations`. Keeps
+    /// tokens small regardless of embedding width and prevents callers from
+    /// injecting or altering ranking inputs.
+    plan: uuid::Uuid,
+}
+
+/// The resume point under the cursor envelope: vector-capable searches carry a
+/// [`RoutedCursor`] naming a server-side frozen query plan; vectorless searches
+/// keep the plain keyset wire shape every earlier release minted.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 enum PageCursor {
+    Routed(RoutedCursor),
     Keyset(SearchCursor),
     Ranked(RankedCursor),
 }
@@ -1210,8 +2239,31 @@ enum PageCursor {
 impl PageCursor {
     const fn keyset(&self) -> Option<SearchCursor> {
         match self {
-            Self::Keyset(cursor) => Some(*cursor),
-            Self::Ranked(_) => None,
+            Self::Keyset(cursor)
+            | Self::Routed(RoutedCursor {
+                resume: ResumePoint::Keyset(cursor),
+                ..
+            }) => Some(*cursor),
+            Self::Ranked(_)
+            | Self::Routed(RoutedCursor {
+                resume: ResumePoint::Ranked(_),
+                ..
+            }) => None,
+        }
+    }
+
+    const fn resume_ref(&self) -> ResumePointRef<'_> {
+        match self {
+            Self::Keyset(cursor)
+            | Self::Routed(RoutedCursor {
+                resume: ResumePoint::Keyset(cursor),
+                ..
+            }) => ResumePointRef::Keyset(*cursor),
+            Self::Ranked(ranked)
+            | Self::Routed(RoutedCursor {
+                resume: ResumePoint::Ranked(ranked),
+                ..
+            }) => ResumePointRef::Ranked(ranked),
         }
     }
 }
@@ -1223,6 +2275,7 @@ struct RankedCursor {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct RankedListCursor {
+    /// The first Owner of the statement whose list this is.
     owner: String,
     after: SearchCursor,
     consumed: u32,
@@ -1239,6 +2292,43 @@ const SEARCH_CURSOR: crate::catalog::cursor::FingerprintedCursor =
         rebind_hint: "repeat the query, mode, filters, order, and spaces that produced it, or restart without the cursor",
     };
 
+/// Route-independent binding of a search: query, mode, filters, order,
+/// stores, and the authorized Owners. A frozen vector plan is filed under it,
+/// so a continuation finds its plan before it looks up any route.
+fn owner_set_fingerprint(
+    query: Option<&str>,
+    args: &SearchMemoriesArgs,
+    since: Option<time::OffsetDateTime>,
+    until: Option<time::OffsetDateTime>,
+    mode: SearchMode,
+    spaces: &[ResolvedMemorySpace],
+) -> String {
+    let entries: Vec<RouteFingerprintEntry<'_>> = spaces
+        .iter()
+        .map(|space| RouteFingerprintEntry {
+            owner: space.owner.to_string(),
+            space: None,
+            wording: None,
+        })
+        .collect();
+    fingerprint_for_entries(query, args, since, until, mode, &entries)
+}
+
+/// Route-independent fingerprint for a hybrid search that degraded completely
+/// to lexical: binds query, mode, filters, order, stores, and authorized
+/// Owners so continuation works even if route lookup or embedding recovers.
+fn degraded_hybrid_fingerprint(
+    query: Option<&str>,
+    args: &SearchMemoriesArgs,
+    since: Option<time::OffsetDateTime>,
+    until: Option<time::OffsetDateTime>,
+    spaces: &[ResolvedMemorySpace],
+) -> String {
+    let base = owner_set_fingerprint(query, args, since, until, SearchMode::Hybrid, spaces);
+    let canon = serde_json::to_string(&(base, "degraded")).expect("fingerprint canon serializes");
+    crate::catalog::cursor::fingerprint(&canon)
+}
+
 fn encode_cursor(cursor: &PageCursor, fingerprint: &str) -> String {
     SEARCH_CURSOR.encode(fingerprint, cursor)
 }
@@ -1247,29 +2337,166 @@ fn decode_cursor(raw: &str, fingerprint: &str) -> Result<PageCursor, ToolError> 
     SEARCH_CURSOR.decode(fingerprint, raw).map_err(Into::into)
 }
 
+/// Route-level binding for one searched Owner used to compute the cursor
+/// fingerprint before calling any embedding provider.
+struct RouteFingerprintEntry<'a> {
+    owner: String,
+    space: Option<String>,
+    wording: Option<&'a str>,
+}
+
+/// The fingerprint a cursor that resumes no frozen vector plan is checked
+/// against: the query, filters, order, stores, hybrid candidate window, and
+/// every Owner's resolved embedding route `(space, query_wording)`. A page
+/// binds its own cursor to the statements it ran ([`statements_fingerprint`]).
+fn route_fingerprint(
+    query: Option<&str>,
+    args: &SearchMemoriesArgs,
+    since: Option<time::OffsetDateTime>,
+    until: Option<time::OffsetDateTime>,
+    mode: SearchMode,
+    plans: &[OwnerRoutePlan],
+) -> String {
+    let entries: Vec<RouteFingerprintEntry<'_>> = plans
+        .iter()
+        .map(|plan| RouteFingerprintEntry {
+            owner: plan.space.owner.to_string(),
+            space: plan
+                .route
+                .as_ref()
+                .map(|route| route.client.space().to_string()),
+            wording: plan.route.as_ref().map(|route| route.wording.as_str()),
+        })
+        .collect();
+    fingerprint_for_entries(query, args, since, until, mode, &entries)
+}
+
+/// The fingerprint of the statements a page actually ran: an Owner whose
+/// lane read vectors binds its `(space, query_wording)`, a lexical or
+/// degraded lane binds as unrouted. A continuation rebuilds it from the
+/// frozen plan's lanes and the vector lanes' live routes
+/// (`resume_routed_plan`).
+fn statements_fingerprint(
+    query: Option<&str>,
+    args: &SearchMemoriesArgs,
+    since: Option<time::OffsetDateTime>,
+    until: Option<time::OffsetDateTime>,
+    mode: SearchMode,
+    statements: &[Statement],
+) -> String {
+    let entries: Vec<RouteFingerprintEntry<'_>> = statements
+        .iter()
+        .flat_map(|statement| {
+            let space = statement.scoring_key().map(ToString::to_string);
+            let wording = statement.arm.wording();
+            statement
+                .spaces
+                .iter()
+                .map(move |resolved| RouteFingerprintEntry {
+                    owner: resolved.owner.to_string(),
+                    space: space.clone(),
+                    wording,
+                })
+        })
+        .collect();
+    fingerprint_for_entries(query, args, since, until, mode, &entries)
+}
+
+#[cfg(test)]
+fn search_fingerprint(
+    query: Option<&str>,
+    args: &SearchMemoriesArgs,
+    since: Option<time::OffsetDateTime>,
+    until: Option<time::OffsetDateTime>,
+    statements: &[Statement],
+) -> String {
+    let mode = query.map_or(SearchMode::Lexical, |_| {
+        args.mode.unwrap_or_else(default_mode).into()
+    });
+    statements_fingerprint(query, args, since, until, mode, statements)
+}
+
+/// A hybrid search binds its fusion window once any Owner scores by vector.
+fn fingerprint_for_entries(
+    query: Option<&str>,
+    args: &SearchMemoriesArgs,
+    since: Option<time::OffsetDateTime>,
+    until: Option<time::OffsetDateTime>,
+    mode: SearchMode,
+    entries: &[RouteFingerprintEntry<'_>],
+) -> String {
+    let has_hybrid_route =
+        matches!(mode, SearchMode::Hybrid) && entries.iter().any(|entry| entry.space.is_some());
+    fingerprint_from_routes(query, args, since, until, mode, entries, has_hybrid_route)
+}
+
+fn fingerprint_from_routes(
+    query: Option<&str>,
+    args: &SearchMemoriesArgs,
+    since: Option<time::OffsetDateTime>,
+    until: Option<time::OffsetDateTime>,
+    mode: SearchMode,
+    entries: &[RouteFingerprintEntry<'_>],
+    has_hybrid_route: bool,
+) -> String {
+    bind_stores(
+        bind_routes(
+            bind_hybrid_window_flag(
+                query_fingerprint_from_entries(query, args, since, until, entries),
+                has_hybrid_route,
+                crate::ledger!(Proxiima.Search.hybridWindow),
+            ),
+            mode,
+            entries,
+        ),
+        args.stores.as_deref(),
+    )
+}
+
 /// `Proxiima.Query.cursorBinding`.
 /// The fingerprint binds each owner's scoring lane.
 /// Sorting tags and owner lanes makes equivalent filter sets fingerprint identically.
+#[cfg(test)]
 fn query_fingerprint(
     query: Option<&str>,
     args: &SearchMemoriesArgs,
     since: Option<time::OffsetDateTime>,
     until: Option<time::OffsetDateTime>,
-    lanes: &[OwnerLane],
+    statements: &[Statement],
+) -> String {
+    let entries: Vec<RouteFingerprintEntry<'_>> = statements
+        .iter()
+        .flat_map(|statement| {
+            let space = statement.scoring_key().map(ToString::to_string);
+            let wording = statement.arm.wording();
+            statement
+                .spaces
+                .iter()
+                .map(move |resolved| RouteFingerprintEntry {
+                    owner: resolved.owner.to_string(),
+                    space: space.clone(),
+                    wording,
+                })
+        })
+        .collect();
+    query_fingerprint_from_entries(query, args, since, until, &entries)
+}
+
+fn query_fingerprint_from_entries(
+    query: Option<&str>,
+    args: &SearchMemoriesArgs,
+    since: Option<time::OffsetDateTime>,
+    until: Option<time::OffsetDateTime>,
+    entries: &[RouteFingerprintEntry<'_>],
 ) -> String {
     let mut tags = args.tags.clone();
     tags.sort_unstable();
     let mut exclusions = args.exclude_schema_ids.clone();
     exclusions.sort_unstable();
     exclusions.dedup();
-    let mut space_keys: Vec<(String, Option<String>)> = lanes
+    let mut space_keys: Vec<(String, Option<String>)> = entries
         .iter()
-        .map(|lane| {
-            (
-                lane.space.owner.to_string(),
-                lane.scoring_key().map(ToString::to_string),
-            )
-        })
+        .map(|entry| (entry.owner.clone(), entry.space.clone()))
         .collect();
     space_keys.sort_unstable();
     let canon = serde_json::to_string(&(
@@ -1292,19 +2519,47 @@ fn query_fingerprint(
     crate::catalog::cursor::fingerprint(&canon)
 }
 
+#[cfg(test)]
+fn bind_hybrid_window(fingerprint: String, statements: &[Statement], window: u32) -> String {
+    let has_hybrid = statements
+        .iter()
+        .any(|statement| matches!(statement.arm, LaneArm::Hybrid { .. }));
+    bind_hybrid_window_flag(fingerprint, has_hybrid, window)
+}
+
 /// A lane that fuses ranks reads at most `window` hits per leg, so its
 /// ranking depends on the window: a cursor minted at another horizon would
 /// resume a different ranking and could skip or repeat rows. Without a
 /// fusing lane, the fingerprint is the one every earlier release minted.
-fn bind_hybrid_window(fingerprint: String, lanes: &[OwnerLane], window: u32) -> String {
-    if !lanes
-        .iter()
-        .any(|lane| matches!(lane.arm, LaneArm::Hybrid(_)))
-    {
+fn bind_hybrid_window_flag(fingerprint: String, has_hybrid: bool, window: u32) -> String {
+    if !has_hybrid {
         return fingerprint;
     }
     let canon =
         serde_json::to_string(&(fingerprint, window)).expect("fingerprint canon serializes");
+    crate::catalog::cursor::fingerprint(&canon)
+}
+
+/// Bind each Owner's resolved route `(space, query_wording)` and multi-owner
+/// grouping so route moves, instruction changes, or legacy single-owner cursors
+/// replayed against grouped multi-owner lexical queries are rejected. Only a
+/// lone single-owner vectorless query keeps the exact base fingerprint earlier
+/// releases minted.
+fn bind_routes(
+    fingerprint: String,
+    mode: SearchMode,
+    entries: &[RouteFingerprintEntry<'_>],
+) -> String {
+    if entries.len() <= 1 && entries.iter().all(|entry| entry.space.is_none()) {
+        return fingerprint;
+    }
+    let mut keys: Vec<(&str, Option<&str>, Option<&str>)> = entries
+        .iter()
+        .map(|entry| (entry.owner.as_str(), entry.space.as_deref(), entry.wording))
+        .collect();
+    keys.sort_unstable();
+    let canon =
+        serde_json::to_string(&(fingerprint, mode, keys)).expect("fingerprint canon serializes");
     crate::catalog::cursor::fingerprint(&canon)
 }
 

@@ -188,6 +188,7 @@ fn request(
         min_score: None,
         semantic_weight: (mode == SearchMode::Hybrid).then_some(0.5),
         after: None,
+        route_revisions: Vec::new(),
         semantic: Some(semantic),
     }
 }

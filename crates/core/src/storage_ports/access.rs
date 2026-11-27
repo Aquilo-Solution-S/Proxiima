@@ -123,7 +123,7 @@ pub trait OwnerTransferPort: Send + Sync {
         entity: EntityId,
         to_owner: OwnerId,
         surfaces: &crate::owner_inverse::OwnerSurfaces,
-        embedding_spaces: &[crate::EmbeddingSpace],
+        embedding_spaces: &crate::WriteSpaces,
     ) -> Result<bool, StorageError>;
 }
 

@@ -5,8 +5,21 @@ use crate::storage_ports::{
 };
 use crate::{OwnerId, StorageError};
 
-#[derive(Debug)]
-struct ReadOnlyFake;
+pub(crate) type SearchedVectorRecord = (Vec<OwnerId>, Option<Vec<f32>>);
+
+/// A memory-read port that holds nothing, except the rows a search answers;
+/// it records the Owners each search read.
+#[derive(Debug, Default)]
+pub(crate) struct ReadOnlyFake {
+    pub(crate) search_rows: Vec<crate::verbs::query::MemorySearchResult>,
+    /// Refuse every search that reads vectors as a stale route revision, as
+    /// storage does once a model move raised an Owner's minimum.
+    pub(crate) refuse_vectors: bool,
+    pub(crate) searched: std::sync::Mutex<Vec<Vec<OwnerId>>>,
+    pub(crate) searched_vectors: std::sync::Mutex<Vec<SearchedVectorRecord>>,
+    pub(crate) inbound_pins_by_owner: std::collections::BTreeMap<OwnerId, Vec<crate::PinNode>>,
+    pub(crate) neighbor_read_owners: std::sync::Mutex<Vec<Vec<OwnerId>>>,
+}
 
 #[async_trait::async_trait]
 impl crate::MemoryReadPort for ReadOnlyFake {
@@ -60,13 +73,34 @@ impl crate::MemoryReadPort for ReadOnlyFake {
     async fn search_memories(
         &self,
         _scope: Option<&crate::OwnerScope>,
-        _req: &crate::verbs::query::MemorySearchRequest,
+        req: &crate::verbs::query::MemorySearchRequest,
         _projections: &[crate::verbs::schema::MemorySearchProjection],
     ) -> Result<crate::verbs::query::MemorySearchPage, StorageError> {
+        self.searched
+            .lock()
+            .expect("searched lock")
+            .push(req.read_owners.clone());
+        self.searched_vectors.lock().expect("searched lock").push((
+            req.read_owners.clone(),
+            req.semantic.as_ref().map(|v| v.values().to_vec()),
+        ));
+        if self.refuse_vectors && req.semantic.is_some() {
+            return Err(StorageError::RouteRevisionStale(
+                "embedding route revision below the owner's minimum".into(),
+            ));
+        }
+        let results = self
+            .search_rows
+            .iter()
+            .filter(|row| req.read_owners.contains(&row.owner_id))
+            .cloned()
+            .collect();
         Ok(crate::verbs::query::MemorySearchPage {
-            results: Vec::new(),
+            results,
             has_more: false,
             candidate_bound: crate::storage_ports::CandidateBound::Unknown,
+            recency_resume_before: None,
+            purge_epochs: Vec::new(),
         })
     }
 
@@ -134,10 +168,35 @@ impl crate::MemoryReadPort for ReadOnlyFake {
     async fn load_pin_nodes(
         &self,
         _scope: Option<&crate::OwnerScope>,
-        _read_owners: &[OwnerId],
-        _memory_ids: &[crate::MemoryId],
+        read_owners: &[OwnerId],
+        memory_ids: &[crate::MemoryId],
     ) -> Result<Vec<crate::PinNode>, StorageError> {
-        Ok(Vec::new())
+        Ok(self
+            .search_rows
+            .iter()
+            .filter(|row| {
+                read_owners.contains(&row.owner_id) && memory_ids.contains(&row.memory_id)
+            })
+            .filter_map(|row| {
+                let kind = match row.kind {
+                    crate::EntityKind::Fact => crate::MemoryKind::Fact,
+                    crate::EntityKind::Abstraction => crate::MemoryKind::Abstraction,
+                    crate::EntityKind::Perspective => crate::MemoryKind::Perspective,
+                    crate::EntityKind::Goal => return None,
+                };
+                Some(crate::PinNode {
+                    id: row.memory_id,
+                    kind,
+                    schema_id: row.schema_id.clone(),
+                    origins: Vec::new(),
+                    refs: Vec::new(),
+                    goal_refs: Vec::new(),
+                    guided_by: Vec::new(),
+                    reads: Vec::new(),
+                    forked_from: None,
+                })
+            })
+            .collect())
     }
 
     async fn load_visible_goal_ids(
@@ -152,10 +211,19 @@ impl crate::MemoryReadPort for ReadOnlyFake {
     async fn load_inbound_pin_nodes(
         &self,
         _scope: Option<&crate::OwnerScope>,
-        _read_owners: &[OwnerId],
+        read_owners: &[OwnerId],
         _query: crate::InboundPinQuery<'_>,
     ) -> Result<Vec<crate::PinNode>, StorageError> {
-        Ok(Vec::new())
+        self.neighbor_read_owners
+            .lock()
+            .expect("neighbor owners lock")
+            .push(read_owners.to_vec());
+        Ok(read_owners
+            .iter()
+            .filter_map(|owner| self.inbound_pins_by_owner.get(owner))
+            .flatten()
+            .cloned()
+            .collect())
     }
 
     async fn owned_series_handle(
@@ -256,7 +324,7 @@ impl OwnerAccessReadPort for GoalFake {
 
 #[tokio::test]
 async fn query_helper_accepts_only_query_read_handles() {
-    let read = Arc::new(ReadOnlyFake);
+    let read = Arc::new(ReadOnlyFake::default());
     let ports = QueryStoragePorts { memory_read: read };
     let owner = OwnerId::from(crate::UserId::new(uuid::Uuid::now_v7()));
     let req = crate::verbs::query::QueryRequest::readable();
@@ -422,6 +490,7 @@ mod storage_port_tests_support {
         async fn fail_embedding_job_permanently(
             &self,
             _claim: &crate::storage::EmbeddingJobClaim,
+            _route_revision: Option<u64>,
             _error: &str,
         ) -> Result<(), StorageError> {
             Ok(())
@@ -446,7 +515,7 @@ mod storage_port_tests_support {
         async fn enqueue_missing_embedding_jobs(
             &self,
             _permit: &crate::storage_ports::OwnerWritePermit,
-            _space: &crate::EmbeddingSpace,
+            _spaces: &crate::WriteSpaces,
             _limit: i64,
             _non_embeddable_schemas: &[String],
         ) -> Result<u64, StorageError> {
@@ -513,6 +582,23 @@ mod storage_port_tests_support {
             })
         }
 
+        async fn reconcile_embeddings_until(
+            &self,
+            options: crate::EmbeddingReconcileOptions<'_>,
+            policy: crate::EmbeddingRuntimePolicy,
+            stop: &crate::storage_ports::ReconcileStop,
+            proof: crate::OperatorMaintenanceProof,
+        ) -> Result<crate::ReconcileUntilOutcome, StorageError> {
+            if stop.is_stopped() || stop.deadline_expired() {
+                return Ok(crate::ReconcileUntilOutcome::Settled(
+                    crate::EmbeddingReconcileOutcome::default(),
+                ));
+            }
+            self.reconcile_embeddings(options, policy, proof)
+                .await
+                .map(crate::ReconcileUntilOutcome::Settled)
+        }
+
         async fn embedding_owner_page(
             &self,
             _after: Option<crate::OwnerId>,
@@ -522,11 +608,27 @@ mod storage_port_tests_support {
             Ok(Vec::new())
         }
 
+        async fn embedding_owner_page_until(
+            &self,
+            after: Option<crate::OwnerId>,
+            limit: i64,
+            stop: &crate::storage_ports::ReconcileStop,
+            proof: crate::OperatorMaintenanceProof,
+        ) -> Result<crate::OwnerPageUntilOutcome, StorageError> {
+            if stop.is_stopped() || stop.deadline_expired() {
+                return Ok(crate::OwnerPageUntilOutcome::Stopped);
+            }
+            self.embedding_owner_page(after, limit, proof)
+                .await
+                .map(crate::OwnerPageUntilOutcome::Settled)
+        }
+
         async fn embedding_coverage(
             &self,
             _owner: &crate::OwnerId,
             _spaces: &[crate::EmbeddingSpace],
             _non_embeddable_schemas: &[String],
+            _route_revision: Option<u64>,
             _proof: crate::OperatorMaintenanceProof,
         ) -> Result<Vec<(crate::EmbeddingSpace, crate::EmbeddingSpaceCounts)>, StorageError>
         {
@@ -538,9 +640,28 @@ mod storage_port_tests_support {
             _owner: &crate::OwnerId,
             _keep: &[crate::EmbeddingSpace],
             _limit: i64,
+            _route_revision: Option<u64>,
             _proof: crate::OperatorMaintenanceProof,
         ) -> Result<crate::EmbeddingPurgeOutcome, StorageError> {
             Ok(crate::EmbeddingPurgeOutcome::default())
+        }
+
+        async fn advance_embedding_route_revision(
+            &self,
+            _owner: &crate::OwnerId,
+            min_revision: u64,
+            _routed: &[crate::EmbeddingSpace],
+            _proof: crate::OperatorMaintenanceProof,
+        ) -> Result<u64, StorageError> {
+            Ok(min_revision)
+        }
+
+        async fn embedding_route_min_revisions(
+            &self,
+            _owners: &[crate::OwnerId],
+            _proof: crate::OperatorMaintenanceProof,
+        ) -> Result<std::collections::HashMap<crate::OwnerId, u64>, StorageError> {
+            Ok(std::collections::HashMap::new())
         }
     }
 

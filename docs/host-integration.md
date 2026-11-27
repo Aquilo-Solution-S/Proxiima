@@ -868,9 +868,13 @@ chunks returns one.
 Rust callers receive this metadata as `MemorySearchPage::candidate_bound` and
 `SearchReadResponse::candidate_bound`. A known candidate budget takes
 precedence when combined with an unknown source; it makes no exhaustion claim
-about the other source. See the [Search ledger](ledger.md#search). `has_more` still describes continuation inside the
-ranking horizon. The metadata is omitted from page serialization and from
-MCP/REST responses; deserializing a page yields `Unknown`.
+about the other source. See the [Search ledger](ledger.md#search). `has_more`
+describes continuation inside the ranking horizon, including bounded recency
+scans (such as with `min_score`) that hit their scan cap with zero qualifying
+results and return an empty page alongside `next_cursor` /
+`recency_resume_before`; callers continue paging until `has_more` is `false`.
+`candidate_bound` is omitted from page serialization and from MCP/REST
+responses; deserializing a page yields `Unknown`.
 
 The store keeps each entity's head, its current version and monotonic
 publication generation per space, and calls the index in this order:
@@ -996,6 +1000,257 @@ before writing if they cannot all be read. Lineage deduplicates foreign origins
 across the page, bounds distinct reads, and renders unread origins as unavailable
 with a reason. The limits and concurrency contract live in
 [`other_stores` rustdoc](https://github.com/Aquilo-Solution-S/proxiima/blob/main/crates/core/src/storage_ports/other_stores.rs).
+
+## Embedding router
+
+A host names each Owner's embedding model through an `EmbeddingRouter`
+(`RuntimeBuilder::embedding_router`). `EmbeddingRouterClient` asks an HTTP
+gateway: `GET {base}/embeddings/route?owner={uuid}` answers the Owner's
+`current` and `next` targets with a `revision`, and embedding calls go to
+`POST {base}/embeddings` with `x-proxiima-embedding-owner` naming the Owner
+and `x-proxiima-embedding-route-revision` naming the revision of the route
+that chose the model (`EMBEDDING_ROUTE_REVISION_HEADER`).
+A `revision` is a signed 64-bit integer (`0` to `9223372036854775807`,
+`MAX_ROUTE_REVISION`): the client refuses a larger one before caching it.
+Its rustdoc lists the wire. The canonical host builds one from
+`PROXIIMA_EMBED_ROUTER_URL`, with `PROXIIMA_EMBED_API_KEY` as the bearer of
+both calls.
+
+```rust
+let router = EmbeddingRouterClient::new(
+    EmbeddingRouterConfig::new("https://embeddings.example.com/v1", Some(token))
+        .with_plaintext_hosts(plaintext_hosts),
+)?;
+let builder = RuntimeBuilder::default().embedding_router(std::sync::Arc::new(router.clone()));
+```
+
+An embedding call's error keeps its HTTP status, `Retry-After` and
+classification but never the gateway's response body, which may echo the
+memory text or search query; the error is logged and stored with the job.
+A gateway answering `409 Conflict` or `412 Precondition Failed` is a
+retryable refusal: the job is retried, routed again, never failed for good.
+The refusal marks the refused revision's cached route stale, so the next
+lookup asks the gateway instead of waiting for the cache to expire; a newer
+revision cached meanwhile stays, and the client still refuses any answer
+below the refused revision.
+
+The client reuses an Owner's answer for its cache time to live and refuses
+any answer but a `200` with a valid body; the engine then treats that Owner as
+the [embedding rules](ledger.md#embeddings) say for a route it cannot resolve.
+Do not call `router.invalidate_owner(&owner)` after publishing a route:
+invalidation drops the client's monotonic revision floor and is only for
+clearing a paused client fault. Route revisions never go down: once the store
+has recorded a revision for an Owner, every write, read and purge through a
+lower revision answers `StorageError::RouteRevisionStale`, whatever the client
+cache holds, and a client that already saw a revision refuses a replica
+serving it with different targets.
+
+To roll an Owner back from its new space `B` to its old space `A`, publish
+above `N` instead of lowering the number, where `N` is the higher of the
+latest revision the gateway published for that Owner and the revision
+stored in PostgreSQL: `N = max(latest published, stored)`. Every revision
+published stays at or below `MAX_ROUTE_REVISION` (`i64::MAX`), so an
+immediate rollback needs the headroom for `N + 1`, and a staged one for
+`N + 2`.
+
+- **Immediate rollback**, only while `A` has not been purged (no purge ran
+  at or after the cutover revision) and
+  `engine.embedding_coverage_at_revision(&owner, N)` still reports `A`
+  with `every_head_embedded()`: publish `current` = `A` and no `next` at
+  `N + 1`, and fence at `N + 1` on every serving writer replica.
+- **Staged rollback**, once `A` was purged or its coverage is incomplete:
+  publishing `A` as `current` at once would search `A`, where the Owner's
+  existing memories have no vector, and take them out of semantic search.
+  Publish `current` = `B` and `next` = `A` at `N + 1` and run the model
+  move below with `A` as the new space: fence at `N + 1`, reconcile and
+  drain until the coverage at `N + 1` reports `A` with
+  `every_head_embedded()`, then promote `A` (`current` = `A`, no `next`)
+  at a revision above `N + 1`, such as `N + 2`, and fence and purge at it.
+  The fence at `N + 1` routes the purged `A` again: until a fence or a
+  purge records a route that names a purged space, a schema evolution
+  queues no successor in it.
+
+The revision-guarded entry points below bypass the positive cache and refuse a
+gateway replica serving a revision below the one they are given, or below the
+Owner's stored minimum, with `StorageError::RouteRevisionStale`, the same
+refusal storage answers; so does an `EmbeddingRouterClient` that already saw a
+higher revision for the Owner and meets a replica serving a lower one
+(`EmbeddingRouteError::stale`). Retry once the replica serves the revision. The unguarded
+`reconcile_embeddings_for_owner`, `embedding_coverage`, and
+`purge_embedding_spaces` refuse revisioned routes fail-closed.
+
+Before the first revisioned fence or purge on a store, finish upgrading, or
+quiesce, every writer, embedding drain and maintenance worker of an earlier
+release. Such a process neither takes an Owner's route revision lock nor
+reads `proxiima_core.embedding_route_revisions`: a fence does not wait for
+its writes, and a purge does not stop it from queueing or embedding in a
+space the purge retired.
+
+A model move runs these steps for the Owner, in order, while its writes keep
+flowing. Every Fact and derived memory committed before or during the move is
+queued for the new space, so the backfill loses none. After step 5 no write
+admitted under the moving route is still open; once step 6's purge commits
+the old space as retired, no schema evolution queues a successor there and
+no cursor resumes on it. A memory committed after step 3's
+last coverage check and before step 4's promotion can still be
+absent from the new space's semantic search when the old space stops serving
+it: it shows up once its new-space job, already queued, drains, the same
+indexing delay any new write has. A host that needs every memory searchable
+in the new space from the moment of promotion holds the Owner's writes around
+it (zero-gap promotion, after step 7).
+
+1. Publish revision `N` (`current` = old model, `next` = new model) to every
+   gateway replica.
+2. On every serving writer replica, call
+   `engine.fence_embedding_writes_at_revision(&owner, N)`. It verifies the
+   gateway serves at least `N` and records the gateway's revision as the
+   Owner's minimum route revision in PostgreSQL; a gateway revision below the
+   minimum already stored is refused with `StorageError::RouteRevisionStale`. The minimum only rises, is
+   never evicted, and holds across restarts and for every replica sharing the
+   store. Like the Owner's `proxiima_core.owners` row, its
+   `proxiima_core.embedding_route_revisions` row is `EraseRule::Never` and
+   `ExportRule::Excluded`: routing bookkeeping, not owner content, it
+   outlives a whole-owner erase, so the minimum never drops. Every write routed for the Owner, one whose route names no space
+   included, every vector write, every vector-scored search read and every
+   reconcile that reaches the Owner takes the Owner's route revision lock
+   shared in its own `READ COMMITTED` transaction and checks the minimum under
+   it; raising the minimum for a fence or purge takes the lock exclusively. A
+   write admitted at a revision above the minimum raises the minimum to it in
+   its own transaction, so a purge routed at an older revision that reaches
+   the lock after the write committed refuses instead of deleting what the
+   write queued or embedded under the newer revision. So the fence returns only after every write transaction
+   that took the lock before it has committed or rolled back in PostgreSQL, on
+   any replica and even when the process that opened it dropped its commit;
+   and the replica's fence also waits for the writes it admitted that had not
+   reached PostgreSQL yet. A later write whose route lags the minimum is
+   looked up past the cache and refused if the gateway still lags, in the
+   engine and again inside its transaction. A unit of work that already holds
+   one Owner's locks and would wait on a route lock a fence or purge holds, or
+   on another transaction's raise of a minimum, rolls back instead: a
+   `WriteSession` answers `StorageError::Retryable`, and an `Engine`
+   `UnitOfWork` surfaces the rolled-back unit as `ProtocolError::Internal`.
+   Retry with a fresh unit of work.
+3. Run `engine.reconcile_embeddings_for_owner_at_revision(&owner,
+   EmbeddingReconcileScope::MissingOnly, limit, N)` until it enqueues
+   nothing, drain the jobs, and wait until
+   `engine.embedding_coverage_at_revision(&owner, N)` reports the `Next`
+   space's counts with `every_head_embedded()`: `embedded == embeddable`
+   and `vector_index_debt == 0`, so no memory loses semantic search at
+   promotion. On a host vector index a memory moved into the Owner (a
+   transfer) whose index entry still names its old Owner is owed as
+   `vector_index_debt`, and the Owner's search finds it only once the
+   embedding drain pays it: readiness waits for zero unsettled debt in the
+   space (always zero on pgvector). `embedded` and
+   `failed_permanent_heads` are disjoint parts of the live embeddable heads;
+   `failed_permanent_heads` counts a live head with no vector in the space
+   whose job there failed permanently (an input the provider refuses), and
+   such a head keeps `every_head_embedded()` false. Investigate and remedy
+   those inputs, or accept that the refused memories lose semantic search
+   (they may have had a vector in the old space) and wait for
+   `covers_every_head()` instead: `embedded + failed_permanent_heads ==
+   embeddable` and `vector_index_debt == 0`. `failed_permanent` counts every permanently failed job in
+   the space, superseded versions and embedded heads included, so it cannot
+   stand in for a missing vector. `IncludeStale` also refreshes heads the
+   space already covers, so it enqueues on every pass and never ends a loop
+   that waits for nothing enqueued; a bounded `IncludeStale` pass fills
+   heads missing from any routed space before it refreshes covered ones.
+4. Promote: publish `cutover_rev` with `current` = new model and no `next`.
+5. On every serving writer replica, call
+   `engine.fence_embedding_writes_at_revision(&owner, cutover_rev)`, so
+   every write admitted under the moving route, open unit of work included,
+   has committed or rolled back before step 6 purges. The fence drains those
+   writes only: a schema evolution can still queue a successor in the old
+   space until a batch of step 6 records the space as retired.
+6. Call `engine.purge_embedding_spaces_at_revision(&owner, cutover_rev)`.
+   Each batch is one transaction: it takes the Owner's route revision lock
+   exclusively and then its owner fence shared, refuses and deletes nothing
+   when the gateway's revision is below the stored minimum, and otherwise
+   raises the minimum to it before deleting, so a batch that fails deletes
+   nothing and earlier batches stay committed. A write, a reconcile, a drain
+   publication, a forget, an erase and the orphan embedding sweep that reach
+   the Owner wait for a running batch at the same lock (an erase within its
+   lock timeout, answering `Retryable` past it), so none deletes or queues
+   the Owner's embedding rows beside it. A schema evolution does not wait
+   there: holding its table locks, it could close a cycle with a transfer
+   the batch waits on. It tries each source Owner's lock without waiting,
+   and while a batch holds one it rolls its whole transaction back and runs
+   it again after a growing delay, up to its configured attempts (route lock
+   retry attempts in the [schema evolution rules](ledger.md#schema-evolution)).
+   Still refused, the migration fails with `StorageError::Retryable` (as
+   `MigrationError::SchemaEvolution`), and the host runs it again once the
+   purge finishes. The embedding drain reads the Owner's minimum before each Owner and space of a batch, before every provider call
+   it sends after that (the batch call, each isolation call of a refused
+   batch and each chunked rescue call), and before it fails a job
+   permanently; once the minimum passed the batch's route revision it sends
+   nothing more, fails no job and requeues the batch's claims. Storage also
+   refuses a vector write and a permanent job failure below the minimum under
+   the route revision lock, so a batch whose vectors or refusal arrive after
+   the purge is refused and requeued.
+   A provider call already sent when the minimum rose cannot be recalled:
+   that one request reaches the old model, and only its follow-up calls and
+   the publication of its vectors are stopped. A gateway that must never
+   forward text to a retired model closes that window itself: it compares
+   `x-proxiima-embedding-route-revision` with the Owner's current revision
+   and answers a lagging request `409 Conflict` before it forwards the input,
+   and the caller routes again. A search on a replica whose
+   gateway lags the minimum, or routed before the purge and read after it,
+   page one or resumed cursor, is retryable `unavailable` for `semantic` and
+   lexical for page-one `hybrid` and for `core_recall`'s question leg, and
+   once the gateway serves it a resumed cursor no longer matches. A purge
+   batch that deletes vectors or heads also counts up the Owner's purge
+   epoch, which a vector search cursor carries from page one: a cursor
+   minted before the purge is refused as expired, even after the Owner moves
+   back to the purged space and embeds it anew; the client repeats the search
+   without the cursor.
+7. Confirm the cleanup. The purge leaves a `processing` job in place: the
+   drain that claimed it settles it, deferring an old-space job back to
+   `pending`. Each batch records as retired for the Owner every old space
+   that still holds one of its jobs or heads, so a schema evolution queues
+   no successor there; the batch that deletes the last of them leaves none
+   retired, and a write admitted under a route that names the space again
+   routes it again, fence or not. A claim whose drain died stays
+   `processing` until the claim lease (the stale-claim timeout) expires; the
+   embedding drain (`engine.drain_embedding_jobs`, or the in-process worker)
+   then reclaims it in any space, routed or not, and defers it back to
+   `pending`. A routed `maintain-embeddings` pass reconciles only the routed
+   spaces and leaves it in place.
+   On a host vector index the purge deletes the old space's heads
+   but owes the index the deletes of their vectors, as `vector_index_debt`;
+   each embedding drain pays that debt first, and a paused worker or an
+   unavailable index leaves it owed. So after the claim lease expires, run
+   the embedding drain, run
+   `engine.purge_embedding_spaces_at_revision(&owner, cutover_rev)` again, and
+   repeat until `engine.embedding_coverage_at_revision(&owner, cutover_rev)`
+   reports no `Unrouted` space: a space is listed while the Owner has a job,
+   head, vector or index debt in it (`is_cleared()` on its counts). Only then
+   is the old space gone, from the index too.
+
+For a zero-gap promotion, the host holds the Owner's writes around steps 3
+and 4 (Proxiima has no write pause of its own):
+
+1. Run step 3 with writes flowing, to fill the new space.
+2. Hold the Owner's new writes at the host boundary: queue or refuse them.
+3. On every serving writer replica, call
+   `engine.fence_embedding_writes_at_revision(&owner, N)` again, so every
+   write admitted before the hold has committed or rolled back.
+4. Run step 3 again under the hold: reconcile with `MissingOnly`, drain (the embedding drain
+   pays the host index's debt first), and check `every_head_embedded()` on
+   the `Next` space, which also needs `vector_index_debt == 0`. While
+   `failed_permanent_heads > 0` it stays false: remedy the refused inputs,
+   or accept their loss of semantic search explicitly and check
+   `covers_every_head()`, which a refused head satisfies.
+5. Promote (step 4), then release the held writes.
+
+Then continue with steps 5 to 7. Promoted on `every_head_embedded()`, every
+live embeddable head committed before the hold, the latest version of each
+memory under an embeddable schema, is searchable in the new space when it
+starts serving; a write after the release has the ordinary indexing delay.
+Promoted on `covers_every_head()`, the heads it counts in
+`failed_permanent_heads` are not: they have no vector in the new space and
+lose semantic search, whatever vector they had in the old one. Neither check
+counts superseded versions: `MissingOnly` does not backfill them, so a
+superseded version whose vector is only in the old space is no longer found
+by a semantic search with `supersession=all` once the new space serves.
 
 ## Fact publication outbox
 

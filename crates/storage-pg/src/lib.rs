@@ -862,7 +862,10 @@ impl std::fmt::Debug for PgHostStateEraseContext {
 
 impl PgHostStateEraseContext {
     /// Take the transaction's first erase locks: the tables a schema evolution
-    /// locks, then `owner`'s exclusive fence. Callers that perform spiice-owned
+    /// locks, then `owner`'s embedding route revision lock shared, then
+    /// `owner`'s exclusive fence (`Proxiima.SchemaEvolution.eraseFenceOrder`).
+    /// An evolution holding the tables takes source Owners' route locks, so
+    /// the erase holds none while it waits for them. Callers that perform spiice-owned
     /// queries or DML before delegating a physical erase must call this
     /// immediately after BEGIN and before any source/handle/target locks. The
     /// erase waits for a running schema evolution before it holds the fence;
@@ -877,6 +880,7 @@ impl PgHostStateEraseContext {
         owner: &proxiima_core::OwnerId,
     ) -> Result<(), StorageError> {
         crate::access::fences::lock_evolution_tables_for_erase_tx(tx).await?;
+        crate::verbs::fact_embeddings::hold_route_revision_tx(tx.as_mut(), owner).await?;
         crate::access::fences::lock_owner_fence_exclusive_tx(tx, owner).await
     }
 
@@ -1581,6 +1585,113 @@ impl PgStorage {
         .await
     }
 
+    /// Single-space enqueue-only embedding reconciliation fenced by `lock`
+    /// inside every reclaim and enqueue transaction, matching
+    /// [`Self::reconcile_embeddings_with_router`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Unavailable`] if `lock` is lost before or
+    /// during reconciliation, or storage errors from the reconciliation query.
+    pub async fn reconcile_embeddings_with_lock(
+        &self,
+        options: EmbeddingReconcileOptions<'_>,
+        lock: &EmbeddingMaintenanceLock,
+    ) -> Result<EmbeddingReconcileOutcome, StorageError> {
+        verbs::fact_embeddings::reconcile_embeddings_with_lease(
+            &self.pool,
+            &self.platform_scope,
+            options,
+            self.embedding_runtime_policy.stale_claim_timeout_seconds(),
+            &lock.lease,
+        )
+        .await
+    }
+
+    /// Global enqueue-only embedding reconciliation across every Owner's
+    /// configured write spaces (`current` then `next`) from `router`,
+    /// verifying `lock` before each owner page and inside every reclaim and
+    /// enqueue transaction.
+    ///
+    /// Owners whose route lookup fails, or whose route still lags their
+    /// durable minimum route revision after a fresh lookup, are logged and
+    /// skipped (`Proxiima.Embeddings.routeFailure`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Unavailable`] if `lock` is lost before or
+    /// during reconciliation, or storage errors from owner paging or
+    /// reconciliation.
+    pub async fn reconcile_embeddings_with_router(
+        &self,
+        router: &dyn proxiima_core::embedding::EmbeddingRouter,
+        scope: EmbeddingReconcileScope,
+        limit: Option<i64>,
+        non_embeddable_schemas: &[String],
+        lock: &EmbeddingMaintenanceLock,
+    ) -> Result<EmbeddingReconcileOutcome, StorageError> {
+        // The minimum route revision of each Owner of the page being routed,
+        // read with the page: every route of a page is looked up before the
+        // next page is read.
+        let floors = std::sync::Mutex::new(std::collections::HashMap::new());
+        let outcome = proxiima_core::engine::reconcile_routed_owners(
+            limit,
+            |after, page_limit| {
+                let floors = &floors;
+                async move {
+                    lock.renew().await?;
+                    let page = verbs::fact_embeddings::embedding_owner_page(
+                        &self.pool,
+                        &self.platform_scope,
+                        after,
+                        page_limit,
+                    )
+                    .await?;
+                    let page_floors = verbs::fact_embeddings::embedding_route_min_revisions(
+                        &self.pool,
+                        &self.platform_scope,
+                        &page,
+                    )
+                    .await?;
+                    *floors
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = page_floors;
+                    Ok(page)
+                }
+            },
+            |owner| {
+                let floor = floors
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&owner)
+                    .copied();
+                async move { router.route_at_floor(&owner, floor).await }
+            },
+            |space, route_revision, owners, budget| async move {
+                verbs::fact_embeddings::reconcile_embeddings_with_lease(
+                    &self.pool,
+                    &self.platform_scope,
+                    EmbeddingReconcileOptions {
+                        space: &space,
+                        owners: Some(&owners),
+                        scope,
+                        limit: Some(budget),
+                        route_revision,
+                        non_embeddable_schemas,
+                    },
+                    self.embedding_runtime_policy.stale_claim_timeout_seconds(),
+                    &lock.lease,
+                )
+                .await
+            },
+        )
+        .await?;
+        // An Owner refused as unavailable is skipped, which a lost lease also
+        // looks like: the pass reports the lease it no longer holds.
+        lock.renew().await?;
+        Ok(outcome)
+    }
+
     /// Delete embedding infrastructure rows whose source entity no longer
     /// exists (crash residue); with a host vector index, also compare the
     /// index with the heads and repair what differs. Operator surface for the maintenance CLI,
@@ -1603,6 +1714,43 @@ impl PgStorage {
                 let swept =
                     vector_index::sweep_index(&self.pool, &self.platform_scope, index.as_ref())
                         .await?;
+                outcome.embeddings_deleted += swept.entries_deleted;
+                outcome.heads_deleted += swept.heads_deleted;
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// [`Self::sweep_orphan_embedding_rows`] fenced by `lock` inside the
+    /// database orphan-sweep transaction, before each remote vector-index
+    /// sweep page, and inside each remote repair transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Unavailable`] if `lock` is lost before or
+    /// during the sweep, or storage errors from the sweep transaction.
+    pub async fn sweep_orphan_embedding_rows_with_lock(
+        &self,
+        lock: &EmbeddingMaintenanceLock,
+    ) -> Result<proxiima_core::EmbeddingOrphanSweepOutcome, StorageError> {
+        let mut outcome = verbs::fact_embeddings::sweep_orphan_embedding_rows_with_lease(
+            &self.pool,
+            &self.platform_scope,
+            Some(&lock.lease),
+        )
+        .await?;
+        match &self.vectors {
+            vector_index::StoreVectors::Local => {}
+            vector_index::StoreVectors::Remote(index) => {
+                let swept = vector_index::sweep_index_bounded_with_lease(
+                    &self.pool,
+                    &self.platform_scope,
+                    index.as_ref(),
+                    None,
+                    None,
+                    Some(&lock.lease),
+                )
+                .await?;
                 outcome.embeddings_deleted += swept.entries_deleted;
                 outcome.heads_deleted += swept.heads_deleted;
             }

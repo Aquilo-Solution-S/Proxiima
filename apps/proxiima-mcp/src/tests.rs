@@ -12,6 +12,7 @@ const PROXIIMA_EMBED_MATRYOSHKA: &str = settings::PROXIIMA_EMBED_MATRYOSHKA.name
 const PROXIIMA_EMBED_MAX_INPUT_CHARS: &str = settings::PROXIIMA_EMBED_MAX_INPUT_CHARS.name();
 const PROXIIMA_EMBED_MODEL: &str = settings::PROXIIMA_EMBED_MODEL.name();
 const PROXIIMA_EMBED_QUERY_INSTRUCTION: &str = settings::PROXIIMA_EMBED_QUERY_INSTRUCTION.name();
+const PROXIIMA_EMBED_ROUTER_URL: &str = settings::PROXIIMA_EMBED_ROUTER_URL.name();
 const PROXIIMA_TOOL_ALLOW: &str = settings::PROXIIMA_TOOL_ALLOW.name();
 const PROXIIMA_TOOL_DENY: &str = settings::PROXIIMA_TOOL_DENY.name();
 const PROXIIMA_TOOL_PROFILE: &str = settings::PROXIIMA_TOOL_PROFILE.name();
@@ -1427,6 +1428,430 @@ fn maintenance_space_is_explicit_or_from_generic_env() {
     let err = maintenance_embedding_space(None, &|_: &str| None)
         .expect_err("there is no provider-specific default");
     assert!(err.to_string().contains(PROXIIMA_EMBED_MODEL), "{err}");
+    assert!(err.to_string().contains(PROXIIMA_EMBED_ROUTER_URL), "{err}");
+}
+
+#[test]
+fn maintenance_target_accepts_router_and_refuses_mixed_model_settings() {
+    let policy = EmbeddingRuntimePolicy::default();
+    let router_env = |key: &str| match key {
+        PROXIIMA_EMBED_ROUTER_URL => Some("https://gateway.example/v1".to_owned()),
+        PROXIIMA_EMBED_API_KEY => Some("gateway-token".to_owned()),
+        _ => None,
+    };
+    assert!(matches!(
+        maintenance_embedding_target(None, &router_env, policy),
+        Ok(MaintenanceEmbeddingTarget::Router(_))
+    ));
+    let mixed_flag = maintenance_embedding_target(Some("flag-model".into()), &router_env, policy)
+        .map(|_| ())
+        .expect_err("--model beside router URL");
+    assert!(mixed_flag.to_string().contains("--model"), "{mixed_flag}");
+    let mixed_env = maintenance_embedding_target(
+        None,
+        &|key: &str| match key {
+            PROXIIMA_EMBED_ROUTER_URL => Some("https://gateway.example/v1".to_owned()),
+            PROXIIMA_EMBED_MODEL => Some("env-model".to_owned()),
+            _ => None,
+        },
+        policy,
+    )
+    .map(|_| ())
+    .expect_err("PROXIIMA_EMBED_MODEL beside router URL");
+    assert!(
+        mixed_env.to_string().contains(PROXIIMA_EMBED_MODEL),
+        "{mixed_env}"
+    );
+}
+
+/// Spawn a loopback HTTP route gateway that checks `token` and answers
+/// `routes` keyed by Owner UUID string, counting every incoming request.
+async fn spawn_route_gateway(
+    token: &'static str,
+    routes: Vec<(String, &'static str)>,
+) -> (
+    std::net::SocketAddr,
+    Arc<std::sync::atomic::AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let requests = Arc::new(AtomicUsize::new(0));
+    let requests_srv = Arc::clone(&requests);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind router gateway");
+    let addr = listener.local_addr().expect("gateway address");
+    let expected_auth = format!("authorization: bearer {token}");
+    let routes = Arc::new(routes);
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let requests = Arc::clone(&requests_srv);
+            let routes = Arc::clone(&routes);
+            let expected_auth = expected_auth.clone();
+            tokio::spawn(async move {
+                let mut buf = [0_u8; 4096];
+                let Ok(read) = socket.read(&mut buf).await else {
+                    return;
+                };
+                let req = String::from_utf8_lossy(&buf[..read]);
+                requests.fetch_add(1, Ordering::SeqCst);
+                let has_token = req
+                    .lines()
+                    .any(|line| line.eq_ignore_ascii_case(&expected_auth));
+                let first_line = req.lines().next().unwrap_or_default();
+                let (status, body) = if !has_token {
+                    ("401 Unauthorized", r#"{"error":"unauthorized"}"#)
+                } else if let Some((_, body)) = routes.iter().find(|(id, _)| {
+                    first_line.starts_with(&format!("GET /v1/embeddings/route?owner={id} "))
+                }) {
+                    ("200 OK", *body)
+                } else {
+                    ("404 Not Found", r#"{"error":"unknown owner"}"#)
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    (addr, requests, server)
+}
+
+async fn seed_owner_notes(
+    runtime_url: &str,
+    env: &[(&str, String)],
+    owners: &[(proxiima::OwnerId, &str)],
+) {
+    let subject = proxiima::UserId::new(uuid::Uuid::now_v7());
+    let seeded = maintenance_app(runtime_url.to_owned(), pairs(env))
+        .into_app()
+        .build()
+        .await
+        .expect("seed boot");
+    for &(owner, title) in owners {
+        let authz = proxiima_core::test_fixtures::authenticated_context(
+            proxiima::AuthzContext::for_subject_with_role(
+                subject,
+                [(owner, proxiima::Role::admin())],
+                proxiima::AuthPath::HostBearer,
+            ),
+        )
+        .narrowed_to_owner(owner)
+        .expect("trusted owner");
+        let note = proxiima_core::AgentNoteV1 {
+            note_id: uuid::Uuid::now_v7(),
+            title: title.into(),
+            body: title.into(),
+            tags: Vec::new(),
+            idempotency_key: Some(title.into()),
+        };
+        seeded
+            .host()
+            .engine()
+            .ingest_fact(&authz, proxiima::FactWrite::new(owner, "test/cli", &note))
+            .await
+            .expect("ingest fact");
+    }
+    seeded.shutdown().await;
+}
+
+/// `maintain-embeddings` in a router-only configuration reconciles each Owner's
+/// `current` and `next` spaces under the embedding maintenance lease without
+/// queueing jobs for spaces another Owner's route names.
+#[tokio::test]
+async fn maintain_embeddings_reconciles_each_owner_through_the_configured_router() {
+    use std::sync::atomic::Ordering;
+
+    let db = proxiima_pg_testkit::SplitRoleDb::create("proxiima_mcp_maintain_router", &[])
+        .await
+        .expect("PG required for tests");
+    let admin = sqlx::PgPool::connect(&db.admin_url())
+        .await
+        .expect("admin pool");
+    let base_env = command_env(db.platform_url());
+    run_migrate(
+        MigrateConfig {
+            database_url: db.runtime_url().to_owned(),
+        },
+        pairs(&base_env),
+    )
+    .await
+    .expect("migrate");
+
+    let owner_a = proxiima::company_owner(uuid::Uuid::now_v7());
+    let owner_b = proxiima::company_owner(uuid::Uuid::now_v7());
+    seed_owner_notes(
+        db.runtime_url(),
+        &base_env,
+        &[(owner_a, "alpha note"), (owner_b, "beta note")],
+    )
+    .await;
+
+    let (addr, requests, server) = spawn_route_gateway(
+        "router-cli-token",
+        vec![
+            (
+                owner_a.into_inner().to_string(),
+                r#"{"current":{"model_id":"m768","dim":768},"next":{"model_id":"m1024","dim":1024},"revision":1}"#,
+            ),
+            (
+                owner_b.into_inner().to_string(),
+                r#"{"current":{"model_id":"m1536","dim":1536},"next":null,"revision":1}"#,
+            ),
+        ],
+    )
+    .await;
+
+    let mut router_env = base_env;
+    router_env.extend([
+        (PROXIIMA_EMBED_ROUTER_URL, format!("http://{addr}/v1")),
+        (PROXIIMA_EMBED_API_KEY, "router-cli-token".to_owned()),
+    ]);
+
+    let maintain = || MaintainConfig {
+        database_url: db.runtime_url().to_owned(),
+        model: None,
+        scope: ReconcileScope::MissingOnly,
+        limit: None,
+    };
+
+    // While another pass holds the embedding maintenance lease, a router-backed
+    // pass skips without consulting the gateway or enqueuing jobs.
+    let holder = maintenance_app(db.runtime_url().to_owned(), pairs(&router_env))
+        .connect_storage()
+        .await
+        .expect("holder storage");
+    let lock = holder
+        .try_embedding_maintenance_lock()
+        .await
+        .expect("acquire lease")
+        .expect("lease available");
+    run_maintain(maintain(), pairs(&router_env))
+        .await
+        .expect("contended pass skips cleanly");
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
+    lock.release().await.expect("release lease");
+
+    // With the lease free, maintain-embeddings reconciles each Owner through
+    // its own routed spaces without --model or PROXIIMA_EMBED_MODEL.
+    run_maintain(maintain(), pairs(&router_env))
+        .await
+        .expect("router-backed maintain-embeddings");
+
+    let mut jobs: Vec<(uuid::Uuid, String, i16, String)> = sqlx::query_as(
+        "SELECT owner_id, model_id, dim, status::text \
+         FROM proxiima_core.embedding_jobs \
+         ORDER BY owner_id, model_id, dim",
+    )
+    .fetch_all(&admin)
+    .await
+    .expect("embedding jobs");
+    let mut expected = vec![
+        (
+            owner_a.into_inner(),
+            "m768".into(),
+            768_i16,
+            "pending".into(),
+        ),
+        (
+            owner_a.into_inner(),
+            "m1024".into(),
+            1024_i16,
+            "pending".into(),
+        ),
+        (
+            owner_b.into_inner(),
+            "m1536".into(),
+            1536_i16,
+            "pending".into(),
+        ),
+    ];
+    expected.sort();
+    jobs.sort();
+    assert_eq!(jobs, expected);
+
+    server.abort();
+    admin.close().await;
+}
+
+/// Spawn a loopback route gateway that notifies `entered` and waits on
+/// `release` before sending `body` for every request.
+async fn spawn_gated_route_gateway(
+    body: &'static str,
+) -> (
+    std::net::SocketAddr,
+    Arc<tokio::sync::Notify>,
+    Arc<tokio::sync::Notify>,
+    tokio::task::JoinHandle<()>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let entered_srv = Arc::clone(&entered);
+    let release_srv = Arc::clone(&release);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind gated gateway");
+    let addr = listener.local_addr().expect("gateway address");
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let entered = Arc::clone(&entered_srv);
+            let release = Arc::clone(&release_srv);
+            tokio::spawn(async move {
+                let mut buf = [0_u8; 4096];
+                let Ok(_) = socket.read(&mut buf).await else {
+                    return;
+                };
+                entered.notify_one();
+                release.notified().await;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    (addr, entered, release, server)
+}
+
+/// If the first routed maintenance pass loses its lease while paused at the
+/// route gateway and a second pass takes over, the first pass stops before
+/// reclaiming stale claims or enqueuing jobs and leaves the new holder's lease
+/// intact.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn maintain_embeddings_stops_before_writing_when_lease_transfers_during_route_lookup() {
+    let db = proxiima_pg_testkit::SplitRoleDb::create("proxiima_mcp_maintain_lease_lost", &[])
+        .await
+        .expect("PG required for tests");
+    let admin = sqlx::PgPool::connect(&db.admin_url())
+        .await
+        .expect("admin pool");
+    let base_env = command_env(db.platform_url());
+    run_migrate(
+        MigrateConfig {
+            database_url: db.runtime_url().to_owned(),
+        },
+        pairs(&base_env),
+    )
+    .await
+    .expect("migrate");
+
+    let owner = proxiima::company_owner(uuid::Uuid::now_v7());
+    seed_owner_notes(db.runtime_url(), &base_env, &[(owner, "alpha note")]).await;
+    let entity_id: uuid::Uuid =
+        sqlx::query_scalar("SELECT t FROM proxiima_core.live_memory WHERE owner_id = $1 LIMIT 1")
+            .bind(owner.into_inner())
+            .fetch_one(&admin)
+            .await
+            .expect("seeded memory");
+    let stale_token = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO proxiima_core.embedding_jobs
+             (entity_id, model_id, dim, owner_id, status, claim_token, claimed_at)
+         VALUES ($1, 'm768', 768, $2, 'processing', $3, now() - interval '1 day')",
+    )
+    .bind(entity_id)
+    .bind(owner.into_inner())
+    .bind(stale_token)
+    .execute(&admin)
+    .await
+    .expect("seed stale processing job");
+
+    let (addr, entered, release, server) = spawn_gated_route_gateway(
+        r#"{"current":{"model_id":"m768","dim":768},"next":{"model_id":"m1024","dim":1024},"revision":1}"#,
+    )
+    .await;
+    let mut router_env = base_env;
+    router_env.push((PROXIIMA_EMBED_ROUTER_URL, format!("http://{addr}/v1")));
+
+    let pass1_url = db.runtime_url().to_owned();
+    let pass1_env = router_env.clone();
+    let pass1 = tokio::spawn(async move {
+        run_maintain(
+            MaintainConfig {
+                database_url: pass1_url,
+                model: None,
+                scope: ReconcileScope::MissingOnly,
+                limit: None,
+            },
+            pairs(&pass1_env),
+        )
+        .await
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(15), entered.notified())
+        .await
+        .expect("pass 1 pauses at the route gateway");
+
+    // Expire pass 1's lease and let pass 2 take ownership while pass 1 is held.
+    sqlx::query(
+        "UPDATE proxiima_core.maintenance_lease
+            SET expires_at = clock_timestamp() - interval '1 second'
+          WHERE name = 'embedding'",
+    )
+    .execute(&admin)
+    .await
+    .expect("expire pass 1 lease");
+    let pass2_storage = maintenance_app(db.runtime_url().to_owned(), pairs(&router_env))
+        .connect_storage()
+        .await
+        .expect("pass 2 storage");
+    let pass2_lock = pass2_storage
+        .try_embedding_maintenance_lock()
+        .await
+        .expect("pass 2 acquire")
+        .expect("pass 2 takes over expired lease");
+
+    release.notify_one();
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(15), pass1)
+        .await
+        .expect("pass 1 exits promptly")
+        .expect("pass 1 join");
+    assert!(
+        matches!(outcome, Err(CliError::Runtime(ProxiimaError::Storage(_)))),
+        "pass 1 must refuse after losing the lease: {outcome:?}"
+    );
+
+    // Neither the stale processing claim was reclaimed nor the next space enqueued.
+    let jobs: Vec<(String, i16, String, Option<uuid::Uuid>)> = sqlx::query_as(
+        "SELECT model_id, dim, status::text, claim_token
+           FROM proxiima_core.embedding_jobs
+          ORDER BY model_id, dim",
+    )
+    .fetch_all(&admin)
+    .await
+    .expect("embedding jobs");
+    assert_eq!(
+        jobs,
+        vec![(
+            "m768".into(),
+            768_i16,
+            "processing".into(),
+            Some(stale_token)
+        )],
+        "pass 1 must not reclaim or enqueue after losing the lease"
+    );
+    pass2_lock
+        .renew()
+        .await
+        .expect("pass 1 cleanup must leave pass 2's lease intact");
+    pass2_lock.release().await.expect("release pass 2 lease");
+
+    server.abort();
+    admin.close().await;
 }
 
 /// The configured width is requested from the provider and must be a
@@ -1483,4 +1908,76 @@ fn embedding_provider_configuration_matches_ledger_vectors() {
         };
         assert_eq!(row["out"], config, "{row}");
     }
+}
+
+/// What the host routes through: the gateway, the single-model settings, or
+/// a startup refusal.
+fn route_source(lookup: &(impl EnvLookup + ?Sized)) -> &'static str {
+    match embedding_router_from_env(lookup, EmbeddingRuntimePolicy::default()) {
+        Ok(Some(router)) if format!("{router:?}").starts_with("EmbeddingRouterClient") => "router",
+        Ok(Some(_) | None) => "settings",
+        Err(CliError::Runtime(ProxiimaError::Config(_))) => "refuse",
+        Err(error) => panic!("unexpected error: {error}"),
+    }
+}
+
+#[test]
+fn embedding_route_source_matches_ledger_vectors() {
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../crates/core/tests/ledger_vectors.json"
+    ))
+    .expect("parse ledger vectors");
+    for row in vectors["Proxiima.Embeddings.routeSource"]
+        .as_array()
+        .expect("route source vectors")
+    {
+        let input = |index: usize| row["in"][index].as_bool().expect("setting presence");
+        let lookup = |key: &str| {
+            match key {
+                PROXIIMA_EMBED_ROUTER_URL if input(0) => Some("https://gateway.example/v1"),
+                PROXIIMA_EMBED_BASE_URL if input(1) => Some("https://example.invalid/v1"),
+                PROXIIMA_EMBED_MODEL if input(1) => Some("test-model"),
+                _ => None,
+            }
+            .map(str::to_owned)
+        };
+        assert_eq!(row["out"], route_source(&lookup), "{row}");
+    }
+}
+
+/// A router URL beside any single-model setting stops boot naming the
+/// setting; the API key and the timeout serve the router.
+#[test]
+fn a_router_url_refuses_every_single_model_setting() {
+    for setting in SINGLE_MODEL_SETTINGS {
+        let err = embedding_router_from_env(
+            &|key: &str| match key {
+                PROXIIMA_EMBED_ROUTER_URL => Some("https://gateway.example/v1".to_owned()),
+                key if key == setting.name() => Some("1024".to_owned()),
+                _ => None,
+            },
+            EmbeddingRuntimePolicy::default(),
+        )
+        .map(|_| ())
+        .expect_err("a router URL with a single-model setting");
+        assert!(err.to_string().contains(setting.name()), "{err}");
+    }
+    let keyed = |url: &'static str| {
+        move |key: &str| match key {
+            PROXIIMA_EMBED_ROUTER_URL => Some(url.to_owned()),
+            PROXIIMA_EMBED_API_KEY => Some("gateway-token".to_owned()),
+            _ => None,
+        }
+    };
+    assert_eq!(route_source(&keyed("https://gateway.example/v1")), "router");
+    let err = embedding_router_from_env(
+        &keyed("http://gateway.example/v1"),
+        EmbeddingRuntimePolicy::default(),
+    )
+    .map(|_| ())
+    .expect_err("remote plaintext must not build");
+    assert!(
+        err.to_string().contains("PROXIIMA_PLAINTEXT_HOSTS"),
+        "{err}"
+    );
 }

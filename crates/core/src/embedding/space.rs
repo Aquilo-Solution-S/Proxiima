@@ -271,18 +271,36 @@ impl BoundEmbeddingClient {
         SpaceVector::new(self.space.clone(), values)
     }
 
+    /// Render `query` for `task` while refusing expansions above
+    /// `Proxiima.Embeddings.routeBodyBytes` characters before allocating, so a
+    /// template with repeated `{query}` placeholders cannot amplify memory use.
+    pub(crate) fn try_render_query(
+        &self,
+        query: &str,
+        task: QueryTask,
+    ) -> Result<String, super::EmbeddingInputRefusal> {
+        const MAX_RENDERED_CHARS: usize = crate::ledger!(Proxiima.Embeddings.routeBodyBytes);
+        self.query_instructions
+            .try_render(query, task, MAX_RENDERED_CHARS)
+            .map_err(|actual_chars| super::EmbeddingInputRefusal::LocalCap {
+                actual_chars,
+                max_chars: MAX_RENDERED_CHARS,
+            })
+    }
+
     /// Embed the search `query` for `task` in this client's space, wrapped
     /// in the binding's instruction for that task, if any.
     ///
     /// # Errors
     ///
-    /// The client's [`LlmError`]; [`LlmError::Retryable`] when the vector is not
-    /// the client's declared width.
+    /// The client's [`LlmError`]; [`LlmError::InputRefused`] when rendering
+    /// exceeds the expansion ceiling; [`LlmError::Retryable`] when the vector
+    /// is not the client's declared width.
     pub async fn embed_query(&self, query: &str, task: QueryTask) -> Result<SpaceVector, LlmError> {
-        let values = self
-            .client
-            .embed_query(&self.query_instructions.render(query, task))
-            .await?;
+        let rendered = self
+            .try_render_query(query, task)
+            .map_err(LlmError::InputRefused)?;
+        let values = self.client.embed_query(&rendered).await?;
         self.vector(values)
             .map_err(|err| LlmError::retryable(err.to_string()))
     }

@@ -470,16 +470,41 @@ pub async fn fail_embedding_job<'e, E: PgExecutor<'e>>(
 /// keeps `reconcile_embeddings` from cycling the job reject-retry forever:
 /// its requeue arm names `failed` only.
 ///
+/// `route_revision` is the revision of the route the claim was embedded
+/// under. The update runs in one transaction that first admits it for the
+/// claim's Owner under the shared route revision lock
+/// ([`super::route_revision::admit_write_routes_tx`]), so a purge that
+/// raised the Owner's minimum past it, however late, leaves the job
+/// unfailed for the moved route to defer.
+///
 /// # Errors
 ///
-/// Returns `Conflict` for a stale/non-processing claim; maps SQL failures
-/// through the shared mapper.
-pub async fn fail_embedding_job_permanently<'e, E: PgExecutor<'e>>(
-    pool: E,
+/// [`StorageError::RouteRevisionStale`] when the Owner's minimum does not
+/// admit `route_revision`, marking nothing; `Conflict` for a
+/// stale/non-processing claim; maps SQL failures through the shared mapper.
+pub async fn fail_embedding_job_permanently(
+    pool: &PgPool,
+    platform: &crate::PgPlatformScope,
     claim: &EmbeddingJobClaim,
+    route_revision: Option<u64>,
     error: &str,
 ) -> Result<(), StorageError> {
-    exit_claim(pool, claim, ClaimExit::FailedPermanent, error).await
+    let mut tx = crate::platform_scope::begin_platform_transaction(pool, platform).await?;
+    let result = async {
+        let route = super::route_revision::admit_write_routes_tx(
+            tx.as_mut(),
+            &[(
+                claim.owner,
+                route_revision,
+                std::slice::from_ref(&claim.space),
+            )],
+        )
+        .await?;
+        exit_claim(tx.as_mut(), claim, ClaimExit::FailedPermanent, error).await?;
+        route.persist(tx.as_mut()).await
+    }
+    .await;
+    crate::owner_scope::finish_transaction(tx, result).await
 }
 
 /// Return claimed-but-unattempted jobs to `pending`, keeping their queue
@@ -562,27 +587,39 @@ pub async fn reclaim_stale_embedding_jobs<'e, E: PgExecutor<'e>>(
             "stale processing reclaim window must be positive".into(),
         ));
     }
+    reclaim_stale_embedding_jobs_sqlx(pool, older_than_seconds)
+        .await
+        .map_err(map_err)
+}
+
+async fn reclaim_stale_embedding_jobs_sqlx<'e, E: PgExecutor<'e>>(
+    pool: E,
+    older_than_seconds: i64,
+) -> Result<u64, sqlx::Error> {
     let result = sqlx::query(RECLAIM_STALE_EMBEDDING_JOBS_SQL)
         .bind(older_than_seconds)
         .execute(pool)
-        .await
-        .map_err(map_err)?;
+        .await?;
     Ok(result.rows_affected())
 }
 
 /// Enqueue pending jobs for owner-scoped memories missing a current
-/// embedding, of the kinds up to the permit's write limit: a job row follows
-/// its memory's kind under owner RLS, so a readable row above the limit is
-/// skipped, not refused mid-batch.
+/// embedding, at most `limit` in each of `spaces`, of the kinds up to the
+/// permit's write limit: a job row follows its memory's kind under owner
+/// RLS, so a readable row above the limit is skipped, not refused mid-batch.
+/// The spaces are admitted for the permit's Owner as a write's are
+/// ([`super::route_revision::admit_route_revision_tx`]), in one transaction.
 ///
 /// # Errors
 ///
-/// Returns `ConstraintViolation` for negative limits, otherwise maps SQL
-/// failures through the shared mapper.
+/// Returns `ConstraintViolation` for negative limits, `Internal` for spaces
+/// routed for another Owner, [`StorageError::RouteRevisionStale`] below the
+/// Owner's minimum route revision, otherwise maps SQL failures through the
+/// shared mapper.
 pub async fn enqueue_missing_embedding_jobs(
     pool: &PgPool,
     permit: &OwnerWritePermit,
-    space: &EmbeddingSpace,
+    spaces: &proxiima_core::WriteSpaces,
     limit: i64,
     non_embeddable_schemas: &[String],
 ) -> Result<u64, StorageError> {
@@ -591,13 +628,24 @@ pub async fn enqueue_missing_embedding_jobs(
         crate::owner_scope::require_owner_scope(permit.owner_scope())?,
     )
     .await?;
-    let result = enqueue_missing_embedding_jobs_on_connection(
-        tx.as_mut(),
-        permit,
-        space,
-        limit,
-        non_embeddable_schemas,
-    )
+    let result = async {
+        let route =
+            super::route_revision::admit_route_revision_tx(tx.as_mut(), permit.owner(), spaces)
+                .await?;
+        let mut enqueued = 0_u64;
+        for space in spaces.spaces() {
+            enqueued += enqueue_missing_embedding_jobs_on_connection(
+                tx.as_mut(),
+                permit,
+                space,
+                limit,
+                non_embeddable_schemas,
+            )
+            .await?;
+        }
+        route.persist(tx.as_mut()).await?;
+        Ok(enqueued)
+    }
     .await;
     crate::write_wake::finish_enqueuing(tx, result, |count| *count > 0).await
 }

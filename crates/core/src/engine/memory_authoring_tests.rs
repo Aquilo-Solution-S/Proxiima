@@ -224,6 +224,7 @@ async fn write_embedding_spaces_preserve_schema_exclusion_and_route_policy() {
             .embedding_spaces_for_write(&owner, "core/write-act-v1")
             .await
             .expect("a nonembeddable schema does not need a route")
+            .0
             .is_empty()
     );
     let error = engine
@@ -237,6 +238,7 @@ async fn write_embedding_spaces_preserve_schema_exclusion_and_route_policy() {
             .embedding_spaces_for_write(&owner, "core/agent-derivation-v1")
             .await
             .expect("a route naming no clients requests no jobs")
+            .0
             .is_empty()
     );
 }
@@ -389,7 +391,7 @@ impl crate::MemoryAuthoringPort for RecordingAuthoring {
         &self,
         _permit: &OwnerWritePermit,
         _memory_id: MemoryId,
-        _embedding_spaces: &[crate::EmbeddingSpace],
+        _embedding_spaces: &crate::WriteSpaces,
     ) -> Result<(), StorageError> {
         Ok(())
     }

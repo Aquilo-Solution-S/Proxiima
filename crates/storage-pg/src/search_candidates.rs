@@ -104,6 +104,60 @@ pub(crate) fn call_sql(table: &str, substring: bool) -> Result<SqlText, StorageE
     Ok(sql)
 }
 
+/// One set-based call invoking the lexical candidate function once per active
+/// `(owner_id, before_id)` pair via `LATERAL`, giving each owner its own
+/// independent candidate window in a single SQL round-trip so one owner's
+/// below-floor rows can never starve another grouped owner.
+///
+/// Bind order: `$1` query, `$2` per-owner candidate limit, `$3` tags,
+/// `$4` since, `$5` until, `$6` per-owner `before_id` cursors (`uuid[]`),
+/// `$7` active `owner_id`s (`uuid[]`), `$8` schema ids, `$9` rescue,
+/// `$10` recency, `$11` `heads_only`, `$12` kind, `$13` `tag_all`.
+///
+/// # Errors
+/// As [`function_name`].
+pub(crate) fn per_owner_call_sql(table: &str) -> Result<SqlText, StorageError> {
+    let name = function_name(table, false)?;
+    let mut sql = SqlText::new(
+        "SELECT u.owner_id, c.t, proxiima_core.memory_created_at(c.t) AS created_at, \
+         c.schema_id, c.lexical_score \
+         FROM unnest($7::uuid[], $6::uuid[]) AS u(owner_id, before_id) \
+         CROSS JOIN LATERAL ",
+    );
+    sql.push_ident(&name).push(
+        "($1::text, $2::bigint, $3::text[], $4::timestamptz, $5::timestamptz, \
+         u.before_id, ARRAY[u.owner_id], $8::text[], $9::boolean, $10::boolean, \
+         $11::boolean, $12::text, $13::boolean) AS c",
+    );
+    Ok(sql)
+}
+
+/// One set-based presence probe returning every `(owner_id, schema_id)` pair
+/// that has at least one ranked lexical candidate (ignoring any recency
+/// cursor), eliminating serial per-owner/per-schema queries when computing
+/// substring fallback eligibility.
+///
+/// Bind order: `$1` query, `$2` tags, `$3` since, `$4` until, `$5` missing
+/// `owner_id`s (`uuid[]`), `$6` missing `schema_id`s (`text[]`), `$7` rescue,
+/// `$8` `heads_only`, `$9` kind, `$10` `tag_all`.
+///
+/// # Errors
+/// As [`function_name`].
+pub(crate) fn ranked_presence_sql(table: &str) -> Result<SqlText, StorageError> {
+    let name = function_name(table, false)?;
+    let mut sql = SqlText::new(
+        "SELECT pair.owner_id, pair.schema_id \
+         FROM unnest($5::uuid[], $6::text[]) AS pair(owner_id, schema_id) \
+         WHERE EXISTS (SELECT 1 FROM ",
+    );
+    sql.push_ident(&name).push(
+        "($1::text, 1::bigint, $2::text[], $3::timestamptz, $4::timestamptz, \
+         NULL::uuid, ARRAY[pair.owner_id], ARRAY[pair.schema_id], $7::boolean, \
+         false, $8::boolean, $9::text, $10::boolean))",
+    );
+    Ok(sql)
+}
+
 /// Generate the lexical and declared substring functions for one spiice.
 ///
 /// Migration files carry these artifacts. Serving boot only verifies them;
@@ -555,6 +609,22 @@ mod tests {
         );
         assert!(call_sql("unqualified", false).is_err());
         assert!(call_sql("a.b; DROP TABLE x", false).is_err());
+        assert!(
+            super::per_owner_call_sql("proxiima_fixture.note_projection")
+                .unwrap()
+                .as_str()
+                .contains("CROSS JOIN LATERAL proxiima_fixture.search_lexical_candidates(")
+        );
+        assert!(
+            super::ranked_presence_sql("proxiima_fixture.note_projection")
+                .unwrap()
+                .as_str()
+                .contains(
+                    "WHERE EXISTS (SELECT 1 FROM proxiima_fixture.search_lexical_candidates("
+                )
+        );
+        assert!(super::per_owner_call_sql("unqualified").is_err());
+        assert!(super::ranked_presence_sql("a.b; DROP TABLE x").is_err());
     }
 
     /// The lexical function stages only when its exact band's rendered floor

@@ -10,7 +10,7 @@ pub trait FactIngestPort: Send + Sync {
     async fn ingest_authorized_fact_atomic(
         &self,
         authorized: &AuthorizedFactWrite,
-        embedding_spaces: &[crate::EmbeddingSpace],
+        embedding_spaces: &crate::WriteSpaces,
     ) -> Result<FactIngestOutcome, StorageError>;
 
     /// Compatibility adapter for storage fixtures. Production callers must
@@ -31,10 +31,14 @@ pub trait FactIngestPort: Send + Sync {
         );
         let authorized =
             AuthorizedFactWrite::new_for_tests(permit, draft.clone(), None, Vec::new());
-        let spaces: Vec<crate::EmbeddingSpace> = embedding_model_id
-            .map(|model_id| crate::EmbeddingSpace::new(model_id, crate::EmbeddingDim::D1024))
-            .into_iter()
-            .collect();
+        let spaces = crate::WriteSpaces::new(
+            *authorized.owner_write_permit().owner(),
+            embedding_model_id
+                .map(|model_id| crate::EmbeddingSpace::new(model_id, crate::EmbeddingDim::D1024))
+                .into_iter()
+                .collect(),
+            None,
+        );
         self.ingest_authorized_fact_atomic(&authorized, &spaces)
             .await
     }
@@ -92,6 +96,6 @@ pub trait FactIngestPort: Send + Sync {
     async fn ingest_authorized_fact(
         &self,
         authorized: &AuthorizedFactWrite,
-        embedding_spaces: &[crate::EmbeddingSpace],
+        embedding_spaces: &crate::WriteSpaces,
     ) -> Result<FactIngestOutcome, StorageError>;
 }

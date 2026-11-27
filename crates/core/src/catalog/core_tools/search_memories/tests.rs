@@ -1,7 +1,8 @@
 use super::{
     LaneArm, MemoryKind, MergeKind, OwnerLane, PageCursor, SearchMemoriesArgs, SearchMemoriesMode,
-    SearchMemoriesSupersession, cursor_positions, decode_cursor, encode_cursor, truncate_body,
-    validate_body_max_chars, validate_list_caps, validate_listing_args, validate_score_args,
+    SearchMemoriesSupersession, cursor_positions, decode_cursor, encode_cursor, statements,
+    truncate_body, validate_body_max_chars, validate_list_caps, validate_listing_args,
+    validate_score_args,
 };
 use crate::ToolError;
 use crate::catalog::contract::Tool;
@@ -132,6 +133,7 @@ fn local_and_remote_search_outputs_keep_the_recorded_writer() {
             },
             MemorySearchResult {
                 memory_id: MemoryId::new(crate::new_memory_uuid(0)),
+                owner_id: crate::OwnerId::new(uuid::Uuid::from_u128(4)),
                 writer,
                 kind: EntityKind::Fact,
                 schema_id: SchemaId::new("core/agent-note-v1".into()),
@@ -195,6 +197,7 @@ fn a_citing_hit_names_its_cited_object_and_an_uncited_hit_has_no_citation() {
             },
             MemorySearchResult {
                 memory_id: MemoryId::new(crate::new_memory_uuid(0)),
+                owner_id: crate::OwnerId::new(uuid::Uuid::from_u128(4)),
                 writer,
                 kind: EntityKind::Fact,
                 schema_id: SchemaId::new("core/agent-note-v1".into()),
@@ -473,47 +476,1128 @@ fn lane(owner: u128, space: Option<&str>) -> OwnerLane {
             label: owner.to_string(),
             owner,
         },
-        arm: space.map_or(LaneArm::Lexical, |model| {
-            LaneArm::Semantic(
-                crate::SpaceVector::new(
-                    crate::EmbeddingSpace::new(model, crate::EmbeddingDim::D1024),
-                    vec![0.0; 1024],
-                )
-                .expect("1024 wide"),
+        arm: space.map_or(LaneArm::Lexical, |model| LaneArm::Semantic {
+            query: crate::SpaceVector::new(
+                crate::EmbeddingSpace::new(model, crate::EmbeddingDim::D1024),
+                vec![0.0; 1024],
             )
+            .expect("1024 wide"),
+            wording: "needle".into(),
         }),
     }
 }
 
 #[test]
 fn only_a_fusing_lane_binds_the_hybrid_window() {
-    let bind = |lanes: &[OwnerLane], window| super::bind_hybrid_window("fp".into(), lanes, window);
-    let mut fusing = lane(2, Some("m"));
-    let LaneArm::Semantic(query) = fusing.arm else {
+    let bind = |lanes: Vec<OwnerLane>, window| {
+        super::bind_hybrid_window("fp".into(), &statements(lanes), window)
+    };
+    let fusing = || {
+        let mut fusing = lane(2, Some("m"));
+        let LaneArm::Semantic { query, wording } = fusing.arm else {
+            unreachable!("a semantic lane")
+        };
+        fusing.arm = LaneArm::Hybrid { query, wording };
+        vec![lane(1, None), fusing]
+    };
+    assert_ne!(bind(fusing(), 200), bind(fusing(), 1_000));
+    assert_ne!(bind(fusing(), 200), "fp");
+    let unfused = || {
+        let degraded = OwnerLane {
+            arm: LaneArm::Degraded,
+            ..lane(3, None)
+        };
+        [
+            Vec::new(),
+            vec![lane(1, None)],
+            vec![lane(1, Some("m"))],
+            vec![degraded],
+        ]
+    };
+    for (short, long) in unfused().into_iter().zip(unfused()) {
+        assert_eq!(bind(short, 200), "fp");
+        assert_eq!(bind(long, 1_000), "fp");
+    }
+}
+
+fn hybrid_lane(owner: u128, space: &str) -> OwnerLane {
+    let mut lane = lane(owner, Some(space));
+    let LaneArm::Semantic { query, wording } = lane.arm else {
         unreachable!("a semantic lane")
     };
-    fusing.arm = LaneArm::Hybrid(query);
-    let fusing = [lane(1, None), fusing];
-    assert_ne!(bind(&fusing, 200), bind(&fusing, 1_000));
-    assert_ne!(bind(&fusing, 200), "fp");
-    let degraded = OwnerLane {
-        arm: LaneArm::Degraded,
-        ..lane(3, None)
+    lane.arm = LaneArm::Hybrid { query, wording };
+    lane
+}
+
+fn worded_lane(owner: u128, space: &str, wording: &str) -> OwnerLane {
+    let mut lane = lane(owner, Some(space));
+    let LaneArm::Semantic { query, .. } = lane.arm else {
+        unreachable!("a semantic lane")
     };
-    for unfused in [
-        Vec::new(),
-        vec![lane(1, None)],
-        vec![lane(1, Some("m"))],
-        vec![degraded],
-    ] {
-        assert_eq!(bind(&unfused, 200), "fp");
-        assert_eq!(bind(&unfused, 1_000), "fp");
+    lane.arm = LaneArm::Semantic {
+        query,
+        wording: wording.into(),
+    };
+    lane
+}
+
+fn vectored_lane(owner: u128, space: &str, first_coord: f32) -> OwnerLane {
+    let mut lane = lane(owner, Some(space));
+    let mut values = vec![0.0_f32; 1024];
+    values[0] = first_coord;
+    lane.arm = LaneArm::Semantic {
+        query: crate::SpaceVector::new(
+            crate::EmbeddingSpace::new(space, crate::EmbeddingDim::D1024),
+            values,
+        )
+        .expect("1024 wide"),
+        wording: "needle".into(),
+    };
+    lane
+}
+
+fn owner_numbers(statements: &[super::Statement]) -> Vec<Vec<u128>> {
+    statements
+        .iter()
+        .map(|statement| {
+            statement
+                .owners()
+                .into_iter()
+                .map(|owner| owner.into_inner().as_u128())
+                .collect()
+        })
+        .collect()
+}
+
+/// `Proxiima.Search.statementKeys`: Owners with one mode, space, wording and
+/// returned query vector run one statement on one scale; a second model,
+/// wording, vector or degraded lane is a second statement, and the page merges
+/// statements by rank.
+#[test]
+fn owners_share_a_statement_when_their_arms_agree() {
+    use super::SearchRanking::{Rank, Score};
+    let cases = [
+        (
+            vec![lane(3, Some("a")), lane(1, Some("a")), lane(2, Some("a"))],
+            vec![vec![1, 2, 3]],
+            Score,
+        ),
+        (
+            vec![lane(1, Some("a")), lane(3, Some("b")), lane(2, Some("a"))],
+            vec![vec![1, 2], vec![3]],
+            Rank,
+        ),
+        (
+            vec![
+                hybrid_lane(1, "a"),
+                OwnerLane {
+                    arm: LaneArm::Degraded,
+                    ..lane(2, None)
+                },
+                hybrid_lane(3, "a"),
+            ],
+            vec![vec![1, 3], vec![2]],
+            Rank,
+        ),
+        (
+            vec![lane(2, None), lane(1, None), lane(3, None)],
+            vec![vec![1, 2, 3]],
+            Score,
+        ),
+        (
+            // Same embedding space with different query wording splits into
+            // two statements and interleaves by rank even if vectors coincide.
+            vec![
+                worded_lane(1, "a", "Query: needle"),
+                worded_lane(2, "a", "needle"),
+            ],
+            vec![vec![1], vec![2]],
+            Rank,
+        ),
+        (
+            // Same embedding space and wording with different query vectors
+            // splits into two statements so neither Owner substitutes its
+            // vector for the other's.
+            vec![vectored_lane(1, "a", 0.9), vectored_lane(2, "a", 0.8)],
+            vec![vec![1], vec![2]],
+            Rank,
+        ),
+    ];
+    for (lanes, split, ranking) in cases {
+        let statements = statements(lanes);
+        assert_eq!(owner_numbers(&statements), split);
+        assert_eq!(super::ranking_for(&statements), ranking, "{split:?}");
+    }
+}
+
+/// A route reworded or moved to another model scores on other boundaries, so a
+/// cursor of the old wording or model does not continue the new one, whether
+/// the search runs one statement (a keyset cursor) or several (a ranked
+/// cursor). A lone lexical statement keeps its earlier fingerprint.
+/// `Proxiima.Query.cursorBinding`.
+#[test]
+fn a_cursor_does_not_continue_a_reworded_route() {
+    let query_args = args(SearchMemoriesMode::Semantic);
+    let fingerprint = |lanes: Vec<OwnerLane>| {
+        super::search_fingerprint(Some("needle"), &query_args, None, None, &statements(lanes))
+    };
+    let after = SearchCursor::Relevance {
+        score_bits: 0.5_f32.to_bits(),
+        memory_id: MemoryId::new(uuid::Uuid::from_u128(10)),
+        seen: 1,
+    };
+    let rejected = |cursor: &PageCursor, old: &str, new: &str| {
+        let token = encode_cursor(cursor, old);
+        assert_eq!(decode_cursor(&token, old).expect("own cursor"), *cursor);
+        assert!(matches!(
+            decode_cursor(&token, new),
+            Err(ToolError::InvalidInput(message)) if message.contains("does not match this query")
+        ));
+    };
+
+    let old = fingerprint(vec![worded_lane(1, "a", "needle")]);
+    let new = fingerprint(vec![worded_lane(1, "a", "Query: needle")]);
+    rejected(&PageCursor::Keyset(after), &old, &new);
+
+    let old = fingerprint(vec![worded_lane(1, "a", "needle"), lane(2, Some("b"))]);
+    let new = fingerprint(vec![
+        worded_lane(1, "a", "Query: needle"),
+        lane(2, Some("b")),
+    ]);
+    let ranked = PageCursor::Ranked(super::RankedCursor {
+        lists: vec![super::RankedListCursor {
+            owner: lane(1, None).space.owner.to_string(),
+            after,
+            consumed: 1,
+        }],
+    });
+    rejected(&ranked, &old, &new);
+
+    // A single-owner vectorless query keeps the legacy base fingerprint.
+    let single_lexical_args = args(SearchMemoriesMode::Lexical);
+    let single_lexical = statements(vec![lane(1, None)]);
+    assert_eq!(
+        super::search_fingerprint(
+            Some("needle"),
+            &single_lexical_args,
+            None,
+            None,
+            &single_lexical
+        ),
+        super::query_fingerprint(
+            Some("needle"),
+            &single_lexical_args,
+            None,
+            None,
+            &single_lexical
+        ),
+    );
+
+    // A grouped multi-owner lexical statement runs one shared candidate window
+    // instead of legacy per-owner windows, so a cursor minted with the legacy
+    // base fingerprint must be refused.
+    let lexical_args = args(SearchMemoriesMode::Lexical);
+    let grouped_statements = statements(vec![lane(1, None), lane(2, None)]);
+    let legacy_multi_fp = super::query_fingerprint(
+        Some("needle"),
+        &lexical_args,
+        None,
+        None,
+        &grouped_statements,
+    );
+    let grouped_multi_fp = super::search_fingerprint(
+        Some("needle"),
+        &lexical_args,
+        None,
+        None,
+        &grouped_statements,
+    );
+    assert_ne!(legacy_multi_fp, grouped_multi_fp);
+    rejected(
+        &PageCursor::Keyset(after),
+        &legacy_multi_fp,
+        &grouped_multi_fp,
+    );
+}
+
+/// Continuations reuse page one's exact query vectors and statement layout
+/// without re-calling the embedding provider, so valid numeric variation
+/// between provider calls never invalidates an unchanged cursor (single-owner
+/// or multi-owner split), while route changes still reject the cursor and
+/// tampered cursor payloads fail closed.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn continuation_reuses_first_page_query_vectors_despite_provider_variation() {
+    use base64::Engine as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct DriftingEmbedding {
+        model: &'static str,
+        base: f32,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[derive(Debug)]
+    struct WideEmbedding;
+
+    #[async_trait::async_trait]
+    impl crate::embedding::EmbeddingClient for WideEmbedding {
+        async fn embed(&self, _text: &str) -> Result<Vec<f32>, crate::embedding::LlmError> {
+            Ok(vec![0.25; 3072])
+        }
+        fn model_id(&self) -> &'static str {
+            "wide-3072"
+        }
+        fn dim(&self) -> usize {
+            3072
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::embedding::EmbeddingClient for DriftingEmbedding {
+        async fn embed(&self, _text: &str) -> Result<Vec<f32>, crate::embedding::LlmError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            let mut vec = vec![self.base; 384];
+            // Simulate valid 1-ULP+ numeric variation on every call.
+            vec[0] = f32::from_bits(self.base.to_bits() + u32::try_from(n).unwrap_or(0));
+            Ok(vec)
+        }
+        fn model_id(&self) -> &'static str {
+            self.model
+        }
+        fn dim(&self) -> usize {
+            384
+        }
+    }
+
+    let owner_a = lane(1, None).space.owner;
+    let owner_b = lane(2, None).space.owner;
+    let row =
+        |owner: crate::OwnerId, id: u128, score: f32| crate::verbs::query::MemorySearchResult {
+            memory_id: MemoryId::new(uuid::Uuid::from_u128(id)),
+            owner_id: owner,
+            writer: crate::WriterAttribution {
+                by: owner.into_inner(),
+                via: None,
+            },
+            kind: crate::verbs::query::EntityKind::Fact,
+            schema_id: crate::SchemaId::new("core/agent-note-v1".into()),
+            created_at: time::OffsetDateTime::UNIX_EPOCH,
+            occurred_at: None,
+            snippet: String::new(),
+            score,
+            lexical_score: 0.0,
+            similarity_score: score,
+        };
+
+    // 1. Single-owner semantic search: page 2 reuses page 1's query vector
+    //    without calling `embed` again, even though the provider drifts per call.
+    let calls_a = Arc::new(AtomicUsize::new(0));
+    let read_single = Arc::new(crate::engine::storage_port_tests::ReadOnlyFake {
+        search_rows: vec![row(owner_a, 10, 0.9), row(owner_a, 11, 0.8)],
+        ..Default::default()
+    });
+    let router_single = Arc::new(crate::test_fixtures::TestEmbeddingRouter::default());
+    router_single.set_owner(
+        owner_a,
+        Some(
+            crate::embedding::BoundEmbeddingClient::bind(Arc::new(DriftingEmbedding {
+                model: "m-384",
+                base: 0.5,
+                calls: calls_a.clone(),
+            }))
+            .expect("384"),
+        ),
+    );
+    let engine_single = Arc::new(
+        crate::Engine::new_or_panic_for_tests(
+            crate::SpiiceRegistry::new().freeze_or_panic_for_tests(),
+            crate::StoragePorts::rejecting_with_memory_read(read_single.clone()),
+        )
+        .with_embedding_router(router_single.clone()),
+    );
+    let authz_a = crate::AuthzContext::for_subject_with_role(
+        owner_a.as_user(),
+        [],
+        crate::AuthPath::HostBearer,
+    );
+    let make_ctx = |engine: Arc<crate::Engine>, authz: crate::AuthzContext| {
+        crate::test_fixtures::tool_ctx_on(
+            owner_a,
+            authz,
+            engine,
+            SpiiceServices::default(),
+            ToolCaller::new("test", "test", "0"),
+        )
+    };
+    let make_single_req = |cursor: Option<String>| {
+        let mut req = args(SearchMemoriesMode::Semantic);
+        req.limit = 1;
+        req.cursor = cursor;
+        req
+    };
+    let page1 = <super::SearchMemoriesTool as Tool>::call(
+        make_ctx(engine_single.clone(), authz_a.clone()),
+        make_single_req(None),
+    )
+    .await
+    .expect("single-owner page 1");
+    assert_eq!(calls_a.load(Ordering::SeqCst), 1);
+    let cursor1 = page1.next_cursor.expect("page 1 emits next_cursor");
+
+    let _page2 = <super::SearchMemoriesTool as Tool>::call(
+        make_ctx(engine_single.clone(), authz_a.clone()),
+        make_single_req(Some(cursor1.clone())),
+    )
+    .await
+    .expect("single-owner page 2 reuses page 1 query vector");
+    assert_eq!(
+        calls_a.load(Ordering::SeqCst),
+        1,
+        "continuation must not re-call the embedding provider"
+    );
+    {
+        let recorded = read_single.searched_vectors.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(
+            recorded[0].1, recorded[1].1,
+            "page 2 must send page 1's exact query vector"
+        );
+    }
+
+    // Moving Owner A's route to another model still rejects the cursor.
+    router_single.set_owner(
+        owner_a,
+        Some(
+            crate::embedding::BoundEmbeddingClient::bind(Arc::new(DriftingEmbedding {
+                model: "m-other-384",
+                base: 0.5,
+                calls: calls_a.clone(),
+            }))
+            .expect("384"),
+        ),
+    );
+    let moved_err = <super::SearchMemoriesTool as Tool>::call(
+        make_ctx(engine_single, authz_a),
+        make_single_req(Some(cursor1)),
+    )
+    .await
+    .expect_err("route move must invalidate cursor");
+    assert!(
+        matches!(moved_err, ToolError::InvalidInput(ref msg) if msg.contains("does not match this query")),
+        "expected query mismatch error, got: {moved_err:?}"
+    );
+    assert_eq!(
+        calls_a.load(Ordering::SeqCst),
+        1,
+        "rejected cursor must not invoke the embedding provider"
+    );
+
+    // 2. Two-owner split-vector search: page 2 preserves split statement layout
+    //    and each Owner's own page-one vector without re-embedding.
+    let calls_split_a = Arc::new(AtomicUsize::new(0));
+    let calls_split_b = Arc::new(AtomicUsize::new(0));
+    let read_split = Arc::new(crate::engine::storage_port_tests::ReadOnlyFake {
+        search_rows: vec![
+            row(owner_a, 100, 0.9),
+            row(owner_a, 101, 0.8),
+            row(owner_b, 200, 0.7),
+            row(owner_b, 201, 0.6),
+        ],
+        ..Default::default()
+    });
+    let router_split = crate::test_fixtures::TestEmbeddingRouter::default();
+    router_split.set_owner(
+        owner_a,
+        Some(
+            crate::embedding::BoundEmbeddingClient::bind(Arc::new(DriftingEmbedding {
+                model: "shared-384",
+                base: 0.25,
+                calls: calls_split_a.clone(),
+            }))
+            .expect("384"),
+        ),
+    );
+    router_split.set_owner(
+        owner_b,
+        Some(
+            crate::embedding::BoundEmbeddingClient::bind(Arc::new(DriftingEmbedding {
+                model: "shared-384",
+                base: 0.75,
+                calls: calls_split_b.clone(),
+            }))
+            .expect("384"),
+        ),
+    );
+    let engine_split = search_engine(
+        crate::SpiiceRegistry::new(),
+        crate::StoragePorts::rejecting_with_memory_read(read_split.clone()),
+        router_split,
+    );
+    let authz_ab = crate::AuthzContext::for_subject_with_role(
+        owner_a.as_user(),
+        [(owner_b, crate::access::Role::admin())],
+        crate::AuthPath::HostBearer,
+    );
+    let make_split_req = |cursor: Option<String>| {
+        let mut req = args(SearchMemoriesMode::Semantic);
+        req.spaces = vec!["current".into(), owner_b.into_inner().to_string()];
+        req.limit = 2;
+        req.cursor = cursor;
+        req
+    };
+    let split_p1 = <super::SearchMemoriesTool as Tool>::call(
+        make_ctx(engine_split.clone(), authz_ab.clone()),
+        make_split_req(None),
+    )
+    .await
+    .expect("split page 1");
+    assert_eq!(split_p1.ranking, super::SearchRanking::Rank);
+    assert_eq!(calls_split_a.load(Ordering::SeqCst), 1);
+    assert_eq!(calls_split_b.load(Ordering::SeqCst), 1);
+    let split_cursor = split_p1.next_cursor.expect("split page 1 next_cursor");
+
+    let split_p2 = <super::SearchMemoriesTool as Tool>::call(
+        make_ctx(engine_split.clone(), authz_ab.clone()),
+        make_split_req(Some(split_cursor.clone())),
+    )
+    .await
+    .expect("split page 2 reuses page 1 layout and vectors");
+    assert_eq!(split_p2.ranking, super::SearchRanking::Rank);
+    assert_eq!(calls_split_a.load(Ordering::SeqCst), 1);
+    assert_eq!(calls_split_b.load(Ordering::SeqCst), 1);
+    {
+        let recorded = read_split.searched_vectors.lock().unwrap();
+        assert_eq!(recorded.len(), 4, "2 statements on page 1 + 2 on page 2");
+        assert_eq!(recorded[0], recorded[2]);
+        assert_eq!(recorded[1], recorded[3]);
+    }
+
+    // 3. A forged/unknown server-side plan handle fails closed even when the
+    //    query fingerprint matches (callers cannot supply or alter vectors).
+    let raw_decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(split_cursor.as_bytes())
+        .expect("cursor base64");
+    let mut env: serde_json::Value = serde_json::from_slice(&raw_decoded).expect("cursor json");
+    env["c"]["plan"] = serde_json::json!(uuid::Uuid::new_v4());
+    let forged = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(serde_json::to_vec(&env).expect("re-encode forged cursor"));
+    let forged_err = <super::SearchMemoriesTool as Tool>::call(
+        make_ctx(engine_split, authz_ab),
+        make_split_req(Some(forged)),
+    )
+    .await
+    .expect_err("forged continuation plan handle must fail closed");
+    assert!(
+        matches!(forged_err, ToolError::InvalidInput(ref msg) if msg.contains("cursor expired or unknown")),
+        "expected expired/unknown cursor error, got: {forged_err:?}"
+    );
+
+    // 4. Even at 3,072 dimensions, the server-side handle keeps the wire token
+    //    tiny (well under a 16 KiB listener request ceiling).
+    let wide_read = Arc::new(crate::engine::storage_port_tests::ReadOnlyFake {
+        search_rows: vec![row(owner_a, 300, 0.9), row(owner_a, 301, 0.8)],
+        ..Default::default()
+    });
+    let wide_router = crate::test_fixtures::TestEmbeddingRouter::default();
+    wide_router.set_owner(
+        owner_a,
+        Some(crate::embedding::BoundEmbeddingClient::bind(Arc::new(WideEmbedding)).expect("3072")),
+    );
+    let wide_engine = search_engine(
+        crate::SpiiceRegistry::new(),
+        crate::StoragePorts::rejecting_with_memory_read(wide_read),
+        wide_router,
+    );
+    let wide_authz = crate::AuthzContext::for_subject_with_role(
+        owner_a.as_user(),
+        [],
+        crate::AuthPath::HostBearer,
+    );
+    let wide_page1 = <super::SearchMemoriesTool as Tool>::call(
+        make_ctx(wide_engine.clone(), wide_authz.clone()),
+        make_single_req(None),
+    )
+    .await
+    .expect("wide 3072-dim page 1");
+    let wide_cursor = wide_page1.next_cursor.expect("wide cursor");
+    assert!(
+        wide_cursor.len() < 512,
+        "3072-dim continuation cursor must stay compact, got {} bytes",
+        wide_cursor.len()
+    );
+    let _wide_page2 = <super::SearchMemoriesTool as Tool>::call(
+        make_ctx(wide_engine, wide_authz),
+        make_single_req(Some(wide_cursor)),
+    )
+    .await
+    .expect("wide 3072-dim page 2");
+}
+
+/// An embedding client that answers every text with one vector and records
+/// the texts it was sent.
+#[derive(Debug, Default)]
+struct RecordingEmbedding(std::sync::Mutex<Vec<String>>);
+
+#[async_trait::async_trait]
+impl crate::embedding::EmbeddingClient for RecordingEmbedding {
+    async fn embed(&self, text: &str) -> Result<Vec<f32>, crate::embedding::LlmError> {
+        self.0.lock().expect("recording").push(text.to_owned());
+        Ok(vec![0.5; 384])
+    }
+    fn model_id(&self) -> &'static str {
+        "recording"
+    }
+    fn dim(&self) -> usize {
+        384
+    }
+}
+
+/// An engine over `ports` whose router answers `router`'s routes.
+fn search_engine(
+    registry: crate::SpiiceRegistry,
+    ports: crate::StoragePorts,
+    router: crate::test_fixtures::TestEmbeddingRouter,
+) -> Arc<crate::Engine> {
+    Arc::new(
+        crate::Engine::new_or_panic_for_tests(registry.freeze_or_panic_for_tests(), ports)
+            .with_embedding_router(Arc::new(router)),
+    )
+}
+
+/// One host client bound for two Owners with two instructions embeds each
+/// wording, and the Owners search as two statements merged by rank: one
+/// Owner's embedding cannot stand for the other's.
+/// `Proxiima.Search.statementKeys`.
+#[tokio::test]
+async fn one_client_with_two_instructions_embeds_both_wordings() {
+    use crate::embedding::{BoundEmbeddingClient, QueryInstruction, QueryInstructions, QueryTask};
+    let client = Arc::new(RecordingEmbedding::default());
+    let worded = |template: &str| {
+        BoundEmbeddingClient::bind(client.clone())
+            .expect("384 is a lane")
+            .with_query_instructions(QueryInstructions::default().with_instruction(
+                QueryTask::DEFAULT,
+                QueryInstruction::new(template).expect("template holds the placeholder"),
+            ))
+    };
+    let (first, second) = (lane(1, None).space, lane(2, None).space);
+    let router = crate::test_fixtures::TestEmbeddingRouter::default();
+    router.set_owner(first.owner, Some(worded("first: {query}")));
+    router.set_owner(second.owner, Some(worded("second: {query}")));
+    let engine = search_engine(
+        crate::SpiiceRegistry::new(),
+        crate::StoragePorts::rejecting_for_tests(),
+        router,
+    );
+    let ctx = crate::test_fixtures::tool_ctx_on(
+        first.owner,
+        crate::AuthzContext::single_owner(&first.owner, crate::AuthPath::HostBearer),
+        engine,
+        SpiiceServices::default(),
+        ToolCaller::new("test", "test", "0"),
+    );
+
+    let lanes = super::plan_owner_lanes(
+        &ctx,
+        SearchMode::Semantic,
+        Some("needle"),
+        vec![first, second],
+    )
+    .await
+    .expect("both Owners are routed");
+
+    let mut texts = client.0.lock().expect("recording").clone();
+    texts.sort();
+    assert_eq!(texts, ["first: needle", "second: needle"]);
+    let statements = statements(lanes);
+    assert_eq!(owner_numbers(&statements), [vec![1], vec![2]]);
+    assert_eq!(super::ranking_for(&statements), super::SearchRanking::Rank);
+}
+
+/// A non-idempotent one-shot host resolver that moves `from` -> `to` once
+/// and fails on any second call, proving `core_search_memories` deduplicates
+/// requested Owners before invoking the resolver and never calls it twice.
+#[derive(Debug)]
+struct MovingResolver {
+    from: OwnerId,
+    to: OwnerId,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl crate::authz::OwnerResolver for MovingResolver {
+    fn resolve(
+        &self,
+        _authz: &crate::AuthzContext,
+        requested: &OwnerId,
+    ) -> Result<OwnerId, crate::ProtocolError> {
+        let prior = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if prior == 0 && *requested == self.from {
+            Ok(self.to)
+        } else {
+            Err(crate::ProtocolError::forbidden(
+                "resolver must be called once on the deduplicated requested owner",
+            ))
+        }
+    }
+}
+
+/// A space whose Owner the host resolves to another Owner is routed,
+/// searched and attributed as that Owner: duplicate selectors (`current` and
+/// bare UUID) invoke the resolver once, storage reads the resolved Owner,
+/// its route embeds the query, and its rows report it under the caller's
+/// space key.
+#[tokio::test]
+async fn a_resolved_owner_is_routed_searched_and_attributed() {
+    use crate::embedding::BoundEmbeddingClient;
+    let requested = lane(1, None).space.owner;
+    let resolved = OwnerId::from(crate::GroupId::new(uuid::Uuid::from_u128(2)));
+    let mut registry = crate::SpiiceRegistry::new();
+    let moving_resolver = Arc::new(MovingResolver {
+        from: requested,
+        to: resolved,
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    registry.set_owner_resolver_or_panic_for_tests(moving_resolver.clone());
+    let memory_id = MemoryId::new(uuid::Uuid::from_u128(20));
+    let read = Arc::new(crate::engine::storage_port_tests::ReadOnlyFake {
+        search_rows: vec![crate::verbs::query::MemorySearchResult {
+            memory_id,
+            owner_id: resolved,
+            writer: crate::WriterAttribution {
+                by: uuid::Uuid::from_u128(1),
+                via: None,
+            },
+            kind: crate::verbs::query::EntityKind::Abstraction,
+            schema_id: crate::SchemaId::new("core/agent-note-v1".into()),
+            created_at: time::OffsetDateTime::UNIX_EPOCH,
+            occurred_at: None,
+            snippet: String::new(),
+            score: 0.5,
+            lexical_score: 0.0,
+            similarity_score: 0.5,
+        }],
+        ..Default::default()
+    });
+    // Only the resolved Owner has a route: routing the requested one fails.
+    let client = Arc::new(RecordingEmbedding::default());
+    let router = crate::test_fixtures::TestEmbeddingRouter::default();
+    router.set_owner(
+        resolved,
+        Some(BoundEmbeddingClient::bind(client.clone()).expect("384 is a lane")),
+    );
+    let engine = search_engine(
+        registry,
+        crate::StoragePorts::rejecting_with_memory_read(read.clone()),
+        router,
+    );
+    let authz = crate::AuthzContext::for_subject_with_role(
+        requested.as_user(),
+        [(resolved, crate::access::Role::admin())],
+        crate::AuthPath::HostBearer,
+    );
+    let ctx = crate::test_fixtures::tool_ctx_on(
+        requested,
+        authz,
+        engine,
+        SpiiceServices::default(),
+        ToolCaller::new("test", "test", "0"),
+    );
+    let mut search = args(SearchMemoriesMode::Semantic);
+    search.spaces = vec!["current".into(), requested.into_inner().to_string()];
+
+    let page = <super::SearchMemoriesTool as Tool>::call(ctx, search)
+        .await
+        .expect("the resolved Owner's rows are attributed");
+
+    assert_eq!(
+        moving_resolver
+            .calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "duplicate selectors for one requested owner invoke the resolver once"
+    );
+    assert_eq!(*read.searched.lock().expect("searched"), [vec![resolved]]);
+    assert_eq!(*client.0.lock().expect("recording"), ["needle"]);
+    let [hit] = page.memories.as_slice() else {
+        panic!("one hit: {page:?}")
+    };
+    assert_eq!(hit.memory_id, memory_id.into_inner());
+    assert_eq!(hit.owner, resolved.into_inner());
+    assert_eq!(hit.space, "current");
+}
+
+/// Each Owner keeps its own returned query vector: two Owners sharing a model
+/// and wording whose clients return different vectors split into separate
+/// statements (never substituting one Owner's vector for the other's), stay
+/// invariant to `[A, B]` vs `[B, A]` order, and collapse into one statement
+/// only when their returned vectors match identically.
+/// `Proxiima.Search.statementKeys`.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn owners_keep_their_own_query_vectors_and_group_only_identical_vectors() {
+    use crate::embedding::BoundEmbeddingClient;
+
+    #[derive(Debug)]
+    struct FixedVecEmbedding {
+        first_coord: f32,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::embedding::EmbeddingClient for FixedVecEmbedding {
+        async fn embed(&self, _text: &str) -> Result<Vec<f32>, crate::embedding::LlmError> {
+            let second = (1.0 - self.first_coord * self.first_coord).sqrt();
+            let mut v = vec![0.0_f32; 384];
+            v[0] = self.first_coord;
+            v[1] = second;
+            Ok(v)
+        }
+
+        fn model_id(&self) -> &'static str {
+            "shared-384"
+        }
+
+        fn dim(&self) -> usize {
+            384
+        }
+    }
+
+    let owner_a = lane(1, None).space.owner;
+    let owner_b = lane(2, None).space.owner;
+    assert!(owner_a < owner_b);
+
+    let read = Arc::new(crate::engine::storage_port_tests::ReadOnlyFake::default());
+    let router = crate::test_fixtures::TestEmbeddingRouter::default();
+    router.set_owner(
+        owner_a,
+        Some(
+            BoundEmbeddingClient::bind(Arc::new(FixedVecEmbedding { first_coord: 0.9 }))
+                .expect("384 is a lane"),
+        ),
+    );
+    router.set_owner(
+        owner_b,
+        Some(
+            BoundEmbeddingClient::bind(Arc::new(FixedVecEmbedding { first_coord: 0.8 }))
+                .expect("384 is a lane"),
+        ),
+    );
+    let engine = search_engine(
+        crate::SpiiceRegistry::new(),
+        crate::StoragePorts::rejecting_with_memory_read(read.clone()),
+        router,
+    );
+    let authz = crate::AuthzContext::for_subject_with_role(
+        owner_a.as_user(),
+        [(owner_b, crate::access::Role::admin())],
+        crate::AuthPath::HostBearer,
+    );
+    let ctx = crate::test_fixtures::tool_ctx_on(
+        owner_a,
+        authz.clone(),
+        engine.clone(),
+        SpiiceServices::default(),
+        ToolCaller::new("test", "test", "0"),
+    );
+
+    let ab = statements(
+        super::plan_owner_lanes(
+            &ctx,
+            SearchMode::Semantic,
+            Some("needle"),
+            vec![lane(1, None).space, lane(2, None).space],
+        )
+        .await
+        .expect("[A, B]"),
+    );
+    let ba = statements(
+        super::plan_owner_lanes(
+            &ctx,
+            SearchMode::Semantic,
+            Some("needle"),
+            vec![lane(2, None).space, lane(1, None).space],
+        )
+        .await
+        .expect("[B, A]"),
+    );
+    assert_eq!(ab.len(), 2, "distinct vectors must not share a statement");
+    assert_eq!(ba.len(), 2);
+    assert_eq!(super::ranking_for(&ab), super::SearchRanking::Rank);
+    assert_eq!(ab[0].owners(), vec![owner_a]);
+    assert_eq!(ab[0].arm.semantic().expect("a vec").values()[0], 0.9);
+    assert_eq!(ab[1].owners(), vec![owner_b]);
+    assert_eq!(ab[1].arm.semantic().expect("b vec").values()[0], 0.8);
+    assert_eq!(ba[0].owners(), vec![owner_b]);
+    assert_eq!(ba[0].arm.semantic().expect("b vec").values()[0], 0.8);
+    assert_eq!(ba[1].owners(), vec![owner_a]);
+    assert_eq!(ba[1].arm.semantic().expect("a vec").values()[0], 0.9);
+
+    let query_args = args(SearchMemoriesMode::Semantic);
+    assert_eq!(
+        super::search_fingerprint(Some("needle"), &query_args, None, None, &ab),
+        super::search_fingerprint(Some("needle"), &query_args, None, None, &ba),
+        "[A, B] and [B, A] produce the same fingerprint"
+    );
+
+    // End-to-end tool call sends each Owner's own vector to storage so adding
+    // Owner A never alters Owner B's semantic scores or `min_score` admission.
+    let mut search = args(SearchMemoriesMode::Semantic);
+    search.spaces = vec!["current".into(), owner_b.into_inner().to_string()];
+    let _ = <super::SearchMemoriesTool as Tool>::call(ctx, search)
+        .await
+        .expect("search succeeds");
+    let dispatched = read.searched_vectors.lock().expect("vectors").clone();
+    assert_eq!(dispatched.len(), 2);
+    let b_dispatched = dispatched
+        .iter()
+        .find(|(owners, _)| owners.as_slice() == [owner_b])
+        .expect("owner B searched independently");
+    assert_eq!(
+        b_dispatched.1.as_ref().expect("b vector")[0],
+        0.8,
+        "owner B must be scored with its own query vector"
+    );
+
+    // Two distinct per-owner clients returning the identical vector collapse
+    // into one statement on one score scale.
+    let same_router = crate::test_fixtures::TestEmbeddingRouter::default();
+    for owner in [owner_a, owner_b] {
+        same_router.set_owner(
+            owner,
+            Some(
+                BoundEmbeddingClient::bind(Arc::new(FixedVecEmbedding { first_coord: 0.9 }))
+                    .expect("384 is a lane"),
+            ),
+        );
+    }
+    let same_engine = search_engine(
+        crate::SpiiceRegistry::new(),
+        crate::StoragePorts::rejecting_for_tests(),
+        same_router,
+    );
+    let same_ctx = crate::test_fixtures::tool_ctx_on(
+        owner_a,
+        authz,
+        same_engine,
+        SpiiceServices::default(),
+        ToolCaller::new("test", "test", "0"),
+    );
+    let grouped = statements(
+        super::plan_owner_lanes(
+            &same_ctx,
+            SearchMode::Semantic,
+            Some("needle"),
+            vec![lane(1, None).space, lane(2, None).space],
+        )
+        .await
+        .expect("identical vectors"),
+    );
+    assert_eq!(grouped.len(), 1, "identical vectors share one statement");
+    assert_eq!(super::ranking_for(&grouped), super::SearchRanking::Score);
+    assert_eq!(grouped[0].owners(), vec![owner_a, owner_b]);
+}
+
+/// Route lookups for multiple Owners overlap concurrently so a slow or
+/// stalled HTTP route gateway delays fallback by one timeout instead of N.
+#[tokio::test]
+async fn route_lookups_for_multiple_owners_run_concurrently() {
+    #[derive(Debug)]
+    struct BarrierRouter {
+        barrier: Arc<tokio::sync::Barrier>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::embedding::EmbeddingRouter for BarrierRouter {
+        async fn route(
+            &self,
+            _owner: &OwnerId,
+        ) -> Result<crate::embedding::EmbeddingRoute, crate::embedding::EmbeddingRouteError>
+        {
+            self.barrier.wait().await;
+            Ok(crate::embedding::EmbeddingRoute::none())
+        }
+    }
+
+    let owner_a = lane(1, None).space.owner;
+    let owner_b = lane(2, None).space.owner;
+    let engine = Arc::new(
+        crate::Engine::new_or_panic_for_tests(
+            crate::SpiiceRegistry::new().try_freeze().expect("freeze"),
+            crate::StoragePorts::rejecting_for_tests(),
+        )
+        .with_embedding_router(Arc::new(BarrierRouter {
+            barrier: Arc::new(tokio::sync::Barrier::new(2)),
+        })),
+    );
+    let ctx = crate::test_fixtures::tool_ctx_on(
+        owner_a,
+        crate::AuthzContext::for_subject_with_role(
+            owner_a.as_user(),
+            [(owner_b, crate::access::Role::admin())],
+            crate::AuthPath::HostBearer,
+        ),
+        engine,
+        SpiiceServices::default(),
+        ToolCaller::new("test", "test", "0"),
+    );
+
+    let lanes = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        super::plan_owner_lanes(
+            &ctx,
+            SearchMode::Hybrid,
+            Some("needle"),
+            vec![lane(1, None).space, lane(2, None).space],
+        ),
+    )
+    .await
+    .expect("concurrent route lookups must pass the two-owner barrier without stalling")
+    .expect("hybrid degrades cleanly when routes are absent");
+    assert_eq!(lanes.len(), 2);
+}
+
+fn ranked_row(owner: u128, id: u128, score: f32) -> super::RankedMemoryOutput {
+    use crate::verbs::query::{EntityKind, MemorySearchResult};
+    let space = lane(owner, None).space;
+    let memory_id = uuid::Uuid::from_u128(id);
+    super::RankedMemoryOutput {
+        memory_id,
+        created_at: time::OffsetDateTime::UNIX_EPOCH,
+        output: super::search_memory_output(
+            &space,
+            MemorySearchResult {
+                memory_id: MemoryId::new(memory_id),
+                owner_id: space.owner,
+                writer: crate::WriterAttribution {
+                    by: uuid::Uuid::from_u128(owner),
+                    via: None,
+                },
+                kind: EntityKind::Fact,
+                schema_id: crate::SchemaId::new("core/agent-note-v1".into()),
+                created_at: time::OffsetDateTime::UNIX_EPOCH,
+                occurred_at: None,
+                snippet: String::new(),
+                score,
+                lexical_score: 0.0,
+                similarity_score: score,
+            },
+            Vec::new(),
+            None,
+            None,
+            None,
+        ),
+    }
+}
+
+/// Three Owners on two models page as two lists: the ranked cursor carries
+/// one entry per statement, and each statement resumes from its own last row.
+#[test]
+fn a_ranked_cursor_resumes_each_statement_from_its_own_list() {
+    let split = statements(vec![
+        lane(1, Some("a")),
+        lane(2, Some("a")),
+        lane(3, Some("b")),
+    ]);
+    let ids = |page: &[super::SearchMemoryOutput]| -> Vec<u128> {
+        page.iter().map(|hit| hit.memory_id.as_u128()).collect()
+    };
+    let list = |statement: &super::Statement, position, rows| super::RankedList {
+        owner: statement.first_owner(),
+        position,
+        rows,
+    };
+    let first = vec![
+        list(
+            &split[0],
+            super::ListPosition::default(),
+            vec![
+                ranked_row(1, 10, 0.9),
+                ranked_row(2, 11, 0.8),
+                ranked_row(1, 12, 0.7),
+            ],
+        ),
+        list(
+            &split[1],
+            super::ListPosition::default(),
+            vec![ranked_row(3, 20, 0.2), ranked_row(3, 21, 0.1)],
+        ),
+    ];
+    let (page, has_more, cursor) = super::paginate_rank_fused(first, 2, false, "fp");
+    assert_eq!(
+        ids(&page),
+        [20, 10],
+        "rank 1 of each list, ties to the later id"
+    );
+    assert!(has_more);
+    let cursor = decode_cursor(&cursor.expect("a next page"), "fp").expect("own cursor");
+    let PageCursor::Ranked(ranked) = &cursor else {
+        panic!("statements on two scales page by rank: {cursor:?}")
+    };
+    assert_eq!(
+        ranked.lists.len(),
+        2,
+        "one entry per statement, not per Owner"
+    );
+    let positions = cursor_positions(Some(&cursor), MergeKind::Rank, &split).expect("positions");
+    assert_eq!(
+        positions.iter().map(|at| at.consumed).collect::<Vec<_>>(),
+        [1, 1]
+    );
+    let second = vec![
+        list(
+            &split[0],
+            positions[0],
+            vec![ranked_row(2, 11, 0.8), ranked_row(1, 12, 0.7)],
+        ),
+        list(&split[1], positions[1], vec![ranked_row(3, 21, 0.1)]),
+    ];
+    let (page, _, _) = super::paginate_rank_fused(second, 2, false, "fp");
+    assert_eq!(ids(&page), [21, 11], "rank 2 of each list");
+}
+
+/// Owners on one scale page as one list: one keyset over every Owner's rows
+/// keeps the true score order across Owners on every page.
+#[test]
+fn one_statement_pages_across_owners_by_score() {
+    let rows = || {
+        vec![
+            ranked_row(1, 10, 0.9),
+            ranked_row(3, 30, 0.8),
+            ranked_row(2, 20, 0.7),
+            ranked_row(1, 11, 0.6),
+        ]
+    };
+    let (page, has_more, cursor) =
+        super::paginate_merged_outputs(rows(), SearchOrder::Relevance, 2, false, None, "fp");
+    let owners = |page: &[super::SearchMemoryOutput]| -> Vec<u128> {
+        page.iter().map(|hit| hit.owner.as_u128()).collect()
+    };
+    assert_eq!(owners(&page), [1, 3]);
+    assert!(has_more);
+    let cursor = decode_cursor(&cursor.expect("a next page"), "fp").expect("own cursor");
+    let after = cursor.keyset().expect("one scale pages by keyset");
+    // Storage resumes the one statement after the shared keyset.
+    let rest = rows()
+        .into_iter()
+        .filter(|row| row.output.score < f32::from_bits(after_score(after)))
+        .collect();
+    let (page, has_more, _) =
+        super::paginate_merged_outputs(rest, SearchOrder::Relevance, 2, false, Some(after), "fp");
+    assert_eq!(owners(&page), [2, 1]);
+    assert!(!has_more);
+}
+
+fn after_score(cursor: SearchCursor) -> u32 {
+    match cursor {
+        SearchCursor::Relevance { score_bits, .. } => score_bits,
+        SearchCursor::Recency { .. } => panic!("relevance pages by score"),
     }
 }
 
 #[test]
 fn a_cursor_of_the_other_merge_kind_is_rejected() {
-    let lanes = [lane(1, Some("m"))];
+    let lanes = statements(vec![lane(1, Some("m"))]);
     let keyset = PageCursor::Keyset(crate::verbs::query::SearchCursor::Relevance {
         score_bits: 0.5_f32.to_bits(),
         memory_id: MemoryId::new(uuid::Uuid::from_u128(1)),
@@ -587,30 +1671,36 @@ fn oversized_space_and_tag_lists_are_rejected() {
     assert!(validate_list_caps(&at_cap).is_ok());
 }
 
-#[test]
-fn spaces_dedup_by_resolved_owner_not_raw_key() {
+#[tokio::test]
+async fn spaces_dedup_by_resolved_owner_not_raw_key() {
     let subject = crate::UserId::new(uuid::Uuid::now_v7());
     let ctx = crate::catalog::core_tools::memory_spaces::test_ctx::ctx_for(subject, vec![]);
     // `current` and the caller's own bare uuid are two spellings of the
     // same space; a page must not search it twice and return every
     // hit doubled.
     let both_spellings = vec!["current".to_string(), subject.into_inner().to_string()];
-    let deduped = super::resolve_search_spaces(&ctx, &both_spellings).expect("valid spaces");
+    let (deduped, _) = super::resolve_search_spaces(&ctx, &both_spellings)
+        .await
+        .expect("valid spaces");
     assert_eq!(deduped.len(), 1, "one owner, one search");
     assert_eq!(deduped[0].owner, OwnerId::from(subject));
 
     // Both spellings must also continue each other's cursors: the
     // fingerprint is computed over resolved owners, so after dedup
     // it matches the single-spelling query exactly.
-    let single = super::resolve_search_spaces(&ctx, &["current".to_string()]).expect("valid space");
-    let lexical = |spaces: Vec<super::ResolvedMemorySpace>| -> Vec<OwnerLane> {
-        spaces
-            .into_iter()
-            .map(|space| OwnerLane {
-                space,
-                arm: LaneArm::Lexical,
-            })
-            .collect()
+    let (single, _) = super::resolve_search_spaces(&ctx, &["current".to_string()])
+        .await
+        .expect("valid space");
+    let lexical = |spaces: Vec<super::ResolvedMemorySpace>| {
+        statements(
+            spaces
+                .into_iter()
+                .map(|space| OwnerLane {
+                    space,
+                    arm: LaneArm::Lexical,
+                })
+                .collect(),
+        )
     };
     let query_args = args(SearchMemoriesMode::Lexical);
     assert_eq!(
@@ -1480,6 +2570,1089 @@ fn relevance_order_matches_ledger_vectors() {
             Some("perLaneRank") => super::SearchRanking::Rank,
             other => panic!("unexpected relevance order {other:?}"),
         };
-        assert_eq!(super::ranking_for(&lanes), expected, "{row}");
+        assert_eq!(super::ranking_for(&statements(lanes)), expected, "{row}");
     }
+}
+
+/// Neighbor edges are hydrated per hit Owner from the final page, so holding
+/// hits and authorization fixed while changing only embedding-route grouping
+/// (one grouped statement vs two split statements) produces identical neighbor
+/// edges and never exposes an inbound pin from another selected Owner.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn neighbor_edges_are_invariant_to_statement_grouping() {
+    use crate::embedding::BoundEmbeddingClient;
+
+    #[derive(Debug)]
+    struct NamedConstEmbedding(&'static str);
+
+    #[async_trait::async_trait]
+    impl crate::embedding::EmbeddingClient for NamedConstEmbedding {
+        async fn embed(&self, _text: &str) -> Result<Vec<f32>, crate::embedding::LlmError> {
+            Ok(vec![0.5; 384])
+        }
+        fn model_id(&self) -> &'static str {
+            self.0
+        }
+        fn dim(&self) -> usize {
+            384
+        }
+    }
+
+    fn edge_tuples(edges: &[super::NeighborEdge]) -> Vec<(&str, &str, crate::EdgeKind)> {
+        edges
+            .iter()
+            .map(|edge| (edge.source.as_str(), edge.target.as_str(), edge.kind))
+            .collect()
+    }
+
+    let owner_a = lane(1, None).space.owner;
+    let owner_b = lane(2, None).space.owner;
+    let hit_a = MemoryId::new(uuid::Uuid::from_u128(100));
+    let pin_from_a = MemoryId::new(uuid::Uuid::from_u128(101));
+    let pin_from_b = MemoryId::new(uuid::Uuid::from_u128(201));
+
+    let make_read = || {
+        let mut inbound_pins_by_owner = std::collections::BTreeMap::new();
+        inbound_pins_by_owner.insert(
+            owner_a,
+            vec![crate::PinNode {
+                id: pin_from_a,
+                kind: crate::MemoryKind::Abstraction,
+                schema_id: crate::SchemaId::new("core/agent-note-v1".into()),
+                origins: Vec::new(),
+                refs: vec![hit_a],
+                goal_refs: Vec::new(),
+                guided_by: Vec::new(),
+                reads: Vec::new(),
+                forked_from: None,
+            }],
+        );
+        inbound_pins_by_owner.insert(
+            owner_b,
+            vec![crate::PinNode {
+                id: pin_from_b,
+                kind: crate::MemoryKind::Abstraction,
+                schema_id: crate::SchemaId::new("core/agent-note-v1".into()),
+                origins: Vec::new(),
+                refs: vec![hit_a],
+                goal_refs: Vec::new(),
+                guided_by: Vec::new(),
+                reads: Vec::new(),
+                forked_from: None,
+            }],
+        );
+        Arc::new(crate::engine::storage_port_tests::ReadOnlyFake {
+            search_rows: vec![crate::verbs::query::MemorySearchResult {
+                memory_id: hit_a,
+                owner_id: owner_a,
+                writer: crate::WriterAttribution {
+                    by: owner_a.into_inner(),
+                    via: None,
+                },
+                kind: crate::verbs::query::EntityKind::Fact,
+                schema_id: crate::SchemaId::new("core/agent-note-v1".into()),
+                created_at: time::OffsetDateTime::UNIX_EPOCH,
+                occurred_at: None,
+                snippet: String::new(),
+                score: 0.9,
+                lexical_score: 0.0,
+                similarity_score: 0.9,
+            }],
+            inbound_pins_by_owner,
+            ..Default::default()
+        })
+    };
+
+    let authz = crate::AuthzContext::for_subject_with_role(
+        owner_a.as_user(),
+        [(owner_b, crate::access::Role::admin())],
+        crate::AuthPath::HostBearer,
+    );
+    let make_search = || {
+        let mut search = args(SearchMemoriesMode::Semantic);
+        search.spaces = vec!["current".into(), owner_b.into_inner().to_string()];
+        search.include_neighbor_edges = true;
+        search
+    };
+
+    // 1. Grouped: both Owners share one model and identical query vector -> 1 statement.
+    let grouped_read = make_read();
+    let grouped_router = crate::test_fixtures::TestEmbeddingRouter::default();
+    let shared_client =
+        BoundEmbeddingClient::bind(Arc::new(NamedConstEmbedding("shared-384"))).expect("384");
+    grouped_router.set_owner(owner_a, Some(shared_client.clone()));
+    grouped_router.set_owner(owner_b, Some(shared_client));
+    let grouped_engine = search_engine(
+        crate::SpiiceRegistry::new(),
+        crate::StoragePorts::rejecting_with_memory_read(grouped_read.clone()),
+        grouped_router,
+    );
+    let grouped_ctx = crate::test_fixtures::tool_ctx_on(
+        owner_a,
+        authz.clone(),
+        grouped_engine,
+        SpiiceServices::default(),
+        ToolCaller::new("test", "test", "0"),
+    );
+    let grouped_out = <super::SearchMemoriesTool as Tool>::call(grouped_ctx, make_search())
+        .await
+        .expect("grouped search");
+    assert_eq!(
+        grouped_read.searched.lock().unwrap().len(),
+        1,
+        "grouped search ran one statement"
+    );
+
+    // 2. Split: distinct models -> 2 statements, same hits and authorization.
+    let split_read = make_read();
+    let split_router = crate::test_fixtures::TestEmbeddingRouter::default();
+    split_router.set_owner(
+        owner_a,
+        Some(BoundEmbeddingClient::bind(Arc::new(NamedConstEmbedding("model-a"))).expect("384")),
+    );
+    split_router.set_owner(
+        owner_b,
+        Some(BoundEmbeddingClient::bind(Arc::new(NamedConstEmbedding("model-b"))).expect("384")),
+    );
+    let split_engine = search_engine(
+        crate::SpiiceRegistry::new(),
+        crate::StoragePorts::rejecting_with_memory_read(split_read.clone()),
+        split_router,
+    );
+    let split_ctx = crate::test_fixtures::tool_ctx_on(
+        owner_a,
+        authz,
+        split_engine,
+        SpiiceServices::default(),
+        ToolCaller::new("test", "test", "0"),
+    );
+    let split_out = <super::SearchMemoriesTool as Tool>::call(split_ctx, make_search())
+        .await
+        .expect("split search");
+    assert_eq!(
+        split_read.searched.lock().unwrap().len(),
+        2,
+        "split search ran two statements"
+    );
+
+    assert_eq!(
+        edge_tuples(&grouped_out.neighbor_edges),
+        edge_tuples(&split_out.neighbor_edges),
+        "neighbor edges must be invariant to statement grouping"
+    );
+    let edge_sources: Vec<&str> = grouped_out
+        .neighbor_edges
+        .iter()
+        .map(|edge| edge.source.as_str())
+        .collect();
+    assert_eq!(
+        edge_sources,
+        vec![pin_from_a.into_inner().to_string()],
+        "only Owner A's own inbound pin appears; Owner B's pin never leaks into A's hit"
+    );
+    assert_eq!(
+        *grouped_read.neighbor_read_owners.lock().unwrap(),
+        vec![vec![owner_a]],
+        "grouped neighbor read stays scoped to the hit's Owner"
+    );
+    assert_eq!(
+        *split_read.neighbor_read_owners.lock().unwrap(),
+        vec![vec![owner_a]],
+        "split neighbor read stays scoped to the hit's Owner"
+    );
+}
+
+/// A default `hybrid` search that degrades completely to lexical (either
+/// because no router is installed or because the embedding provider failed on
+/// page one) must emit a stateless cursor bound to the degraded lexical plan
+/// that continues cleanly on a separate `Engine` without re-calling the
+/// embedding provider — even if the provider has recovered on replica B.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn fully_degraded_hybrid_cursor_continues_across_independent_engines() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::embedding::BoundEmbeddingClient;
+    use crate::verbs::query::{EntityKind, MemorySearchResult};
+
+    #[derive(Debug)]
+    struct FailingEmbedding;
+
+    #[async_trait::async_trait]
+    impl crate::embedding::EmbeddingClient for FailingEmbedding {
+        async fn embed(&self, _text: &str) -> Result<Vec<f32>, crate::embedding::LlmError> {
+            Err(crate::embedding::LlmError::retryable("outage"))
+        }
+        fn model_id(&self) -> &'static str {
+            "recovered-384"
+        }
+        fn dim(&self) -> usize {
+            384
+        }
+    }
+
+    #[derive(Debug)]
+    struct CountingHealthyEmbedding(AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl crate::embedding::EmbeddingClient for CountingHealthyEmbedding {
+        async fn embed(&self, _text: &str) -> Result<Vec<f32>, crate::embedding::LlmError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![0.5; 384])
+        }
+        fn model_id(&self) -> &'static str {
+            "recovered-384"
+        }
+        fn dim(&self) -> usize {
+            384
+        }
+    }
+
+    #[derive(Debug)]
+    struct FailingRouteGateway;
+
+    #[async_trait::async_trait]
+    impl crate::embedding::EmbeddingRouter for FailingRouteGateway {
+        async fn route(
+            &self,
+            _owner: &crate::OwnerId,
+        ) -> Result<crate::embedding::EmbeddingRoute, crate::embedding::EmbeddingRouteError>
+        {
+            Err(crate::embedding::EmbeddingRouteError::new(
+                "gateway unavailable",
+            ))
+        }
+    }
+
+    #[derive(Debug)]
+    struct CountingHealthyRouter {
+        lookups: AtomicUsize,
+        client: BoundEmbeddingClient,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::embedding::EmbeddingRouter for CountingHealthyRouter {
+        async fn route(
+            &self,
+            _owner: &crate::OwnerId,
+        ) -> Result<crate::embedding::EmbeddingRoute, crate::embedding::EmbeddingRouteError>
+        {
+            self.lookups.fetch_add(1, Ordering::SeqCst);
+            Ok(crate::embedding::EmbeddingRoute::current(
+                self.client.clone(),
+            ))
+        }
+    }
+
+    let owner = lane(1, None).space.owner;
+    let id1 = uuid::Uuid::from_u128(101);
+    let id2 = uuid::Uuid::from_u128(102);
+    let rows = vec![
+        MemorySearchResult {
+            memory_id: MemoryId::new(id1),
+            owner_id: owner,
+            writer: crate::WriterAttribution {
+                by: owner.into_inner(),
+                via: None,
+            },
+            kind: EntityKind::Fact,
+            schema_id: crate::SchemaId::new("core/agent-note-v1".into()),
+            created_at: time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(20),
+            occurred_at: None,
+            snippet: "needle one".into(),
+            score: 0.9,
+            lexical_score: 0.9,
+            similarity_score: 0.0,
+        },
+        MemorySearchResult {
+            memory_id: MemoryId::new(id2),
+            owner_id: owner,
+            writer: crate::WriterAttribution {
+                by: owner.into_inner(),
+                via: None,
+            },
+            kind: EntityKind::Fact,
+            schema_id: crate::SchemaId::new("core/agent-note-v1".into()),
+            created_at: time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(10),
+            occurred_at: None,
+            snippet: "needle two".into(),
+            score: 0.5,
+            lexical_score: 0.5,
+            similarity_score: 0.0,
+        },
+    ];
+    let read = Arc::new(crate::engine::storage_port_tests::ReadOnlyFake {
+        search_rows: rows,
+        ..Default::default()
+    });
+    let authz = crate::AuthzContext::for_subject(owner.as_user(), crate::AuthPath::HostBearer);
+
+    // Replica A has an embedding route whose provider fails on page 1 ->
+    // hybrid degrades completely to lexical and mints a stateless cursor.
+    let failing_router = crate::test_fixtures::TestEmbeddingRouter::default();
+    failing_router.set_owner(
+        owner,
+        Some(BoundEmbeddingClient::bind(Arc::new(FailingEmbedding)).expect("384")),
+    );
+    let engine_a = search_engine(
+        crate::SpiiceRegistry::new(),
+        crate::StoragePorts::rejecting_with_memory_read(read.clone()),
+        failing_router,
+    );
+    let ctx_a = crate::test_fixtures::tool_ctx_on(
+        owner,
+        authz.clone(),
+        engine_a,
+        SpiiceServices::default(),
+        ToolCaller::new("test", "test", "0"),
+    );
+    let mut page1_args = args(SearchMemoriesMode::Hybrid);
+    page1_args.limit = 1;
+    let page1 = <super::SearchMemoriesTool as Tool>::call(ctx_a, page1_args)
+        .await
+        .expect("page 1 on replica A");
+    assert!(page1.degraded_to_lexical);
+    assert!(page1.has_more);
+    assert_eq!(page1.memories.len(), 1);
+    let cursor = page1.next_cursor.expect("stateless next_cursor");
+
+    // Replica B has the same route with a HEALTHY provider (recovery / sibling
+    // replica) and an empty continuation store. Page 2 must resume the
+    // degraded lexical plan without calling the embedding provider at all.
+    let healthy_client = Arc::new(CountingHealthyEmbedding(AtomicUsize::new(0)));
+    let healthy_router = crate::test_fixtures::TestEmbeddingRouter::default();
+    healthy_router.set_owner(
+        owner,
+        Some(BoundEmbeddingClient::bind(healthy_client.clone()).expect("384")),
+    );
+    let engine_b = search_engine(
+        crate::SpiiceRegistry::new(),
+        crate::StoragePorts::rejecting_with_memory_read(read.clone()),
+        healthy_router,
+    );
+    let ctx_b = crate::test_fixtures::tool_ctx_on(
+        owner,
+        authz,
+        engine_b,
+        SpiiceServices::default(),
+        ToolCaller::new("test", "test", "0"),
+    );
+    let mut page2_args = args(SearchMemoriesMode::Hybrid);
+    page2_args.limit = 1;
+    page2_args.cursor = Some(cursor);
+    let page2 = <super::SearchMemoriesTool as Tool>::call(ctx_b, page2_args)
+        .await
+        .expect("page 2 on healthy replica B must continue degraded lexical plan");
+    assert!(page2.degraded_to_lexical);
+    assert_eq!(page2.memories.len(), 1);
+    assert_eq!(
+        healthy_client.0.load(Ordering::SeqCst),
+        0,
+        "resuming a stateless degraded-hybrid cursor must not call the embedding provider"
+    );
+    assert_eq!(read.searched.lock().expect("searched").len(), 2);
+
+    // Gateway-outage recovery: Page 1 fails route lookup (absent route ->
+    // lexical degradation), and Page 2 hits a replica whose route gateway AND
+    // embedding provider have both recovered. Page 2 must decode the degraded
+    // cursor before route lookup and make 0 route lookups and 0 embedding calls.
+    let engine_outage = Arc::new(
+        crate::Engine::new_or_panic_for_tests(
+            crate::SpiiceRegistry::new().try_freeze().expect("freeze"),
+            crate::StoragePorts::rejecting_with_memory_read(read.clone()),
+        )
+        .with_embedding_router(Arc::new(FailingRouteGateway)),
+    );
+    let ctx_outage = crate::test_fixtures::tool_ctx_on(
+        owner,
+        crate::AuthzContext::for_subject(owner.as_user(), crate::AuthPath::HostBearer),
+        engine_outage,
+        SpiiceServices::default(),
+        ToolCaller::new("test", "test", "0"),
+    );
+    let mut outage_page1_args = args(SearchMemoriesMode::Hybrid);
+    outage_page1_args.limit = 1;
+    let outage_page1 = <super::SearchMemoriesTool as Tool>::call(ctx_outage, outage_page1_args)
+        .await
+        .expect("page 1 degrades cleanly on gateway outage");
+    assert!(outage_page1.degraded_to_lexical);
+    let outage_cursor = outage_page1.next_cursor.expect("degraded next_cursor");
+
+    let recovered_client = Arc::new(CountingHealthyEmbedding(AtomicUsize::new(0)));
+    let recovered_router = Arc::new(CountingHealthyRouter {
+        lookups: AtomicUsize::new(0),
+        client: BoundEmbeddingClient::bind(recovered_client.clone()).expect("384"),
+    });
+    let engine_recovered = Arc::new(
+        crate::Engine::new_or_panic_for_tests(
+            crate::SpiiceRegistry::new().try_freeze().expect("freeze"),
+            crate::StoragePorts::rejecting_with_memory_read(read.clone()),
+        )
+        .with_embedding_router(recovered_router.clone()),
+    );
+    let ctx_recovered = crate::test_fixtures::tool_ctx_on(
+        owner,
+        crate::AuthzContext::for_subject(owner.as_user(), crate::AuthPath::HostBearer),
+        engine_recovered,
+        SpiiceServices::default(),
+        ToolCaller::new("test", "test", "0"),
+    );
+    let mut outage_page2_args = args(SearchMemoriesMode::Hybrid);
+    outage_page2_args.limit = 1;
+    outage_page2_args.cursor = Some(outage_cursor);
+    let outage_page2 = <super::SearchMemoriesTool as Tool>::call(ctx_recovered, outage_page2_args)
+        .await
+        .expect("page 2 must survive route gateway recovery");
+    assert!(outage_page2.degraded_to_lexical);
+    assert_eq!(outage_page2.memories.len(), 1);
+    assert_eq!(
+        recovered_router.lookups.load(Ordering::SeqCst),
+        0,
+        "resuming a degraded-hybrid cursor must skip route lookup"
+    );
+    assert_eq!(
+        recovered_client.0.load(Ordering::SeqCst),
+        0,
+        "resuming a degraded-hybrid cursor must skip embedding"
+    );
+}
+
+/// When merging statements in recency order and a full page already exists at
+/// or newer than a degraded statement's `recency_resume_before` frontier, the
+/// emitted cursor must advance only to the last emitted row (never jumping
+/// ahead to the older scan frontier and skipping intermediate hits from other
+/// statements).
+#[test]
+fn mixed_recency_full_page_uses_last_emitted_row_instead_of_older_resume_frontier() {
+    let at = |secs: i64| time::OffsetDateTime::from_unix_timestamp(secs).expect("ts");
+    let recency_row = |owner: u128, id: u128, secs: i64| {
+        let mut row = ranked_row(owner, id, 0.9);
+        let ts = at(secs);
+        row.created_at = ts;
+        row.output.created_at = ts;
+        row
+    };
+    let recency_cursor = |raw: Option<String>| -> (time::OffsetDateTime, MemoryId) {
+        let decoded = decode_cursor(&raw.expect("expected next_cursor"), "fp").expect("cursor");
+        match decoded.keyset().expect("recency keyset") {
+            SearchCursor::Recency {
+                created_at,
+                memory_id,
+                ..
+            } => (created_at, memory_id),
+            SearchCursor::Relevance { .. } => panic!("expected recency cursor"),
+        }
+    };
+
+    // Page 1 (limit=1): stmt 1 returns [t=100] with has_more=true (holding t=90),
+    // stmt 2 (degraded lexical) returns [] with recency_resume_before=t=80.
+    let resume_80 = (at(80), MemoryId::new(uuid::Uuid::from_u128(80)));
+    let (page1, has_more1, cursor1) = super::paginate_merged_outputs_with_plan(
+        vec![recency_row(1, 100, 100)],
+        SearchOrder::Recency,
+        1,
+        true,
+        Some(resume_80),
+        None,
+        "fp",
+        || None,
+    );
+    assert_eq!(page1.len(), 1);
+    assert_eq!(page1[0].memory_id.as_u128(), 100);
+    assert!(has_more1);
+    assert_eq!(
+        recency_cursor(cursor1.clone()),
+        (at(100), MemoryId::new(uuid::Uuid::from_u128(100))),
+        "full page must cursor at last emitted row t=100, not jump to older frontier t=80"
+    );
+
+    // Page 2 resumes strictly before t=100: stmt 1 emits its t=90 hit (exhausted),
+    // stmt 2 still reports recency_resume_before=t=80.
+    let after1 = decode_cursor(cursor1.as_deref().unwrap(), "fp")
+        .unwrap()
+        .keyset();
+    let (page2, has_more2, cursor2) = super::paginate_merged_outputs_with_plan(
+        vec![recency_row(1, 90, 90)],
+        SearchOrder::Recency,
+        1,
+        false,
+        Some(resume_80),
+        after1,
+        "fp",
+        || None,
+    );
+    assert_eq!(page2.len(), 1);
+    assert_eq!(page2[0].memory_id.as_u128(), 90);
+    assert!(
+        has_more2,
+        "older degraded statement still has unscanned rows"
+    );
+    assert_eq!(
+        recency_cursor(cursor2.clone()),
+        (at(90), MemoryId::new(uuid::Uuid::from_u128(90))),
+        "full page at t=90 must still cursor at t=90"
+    );
+
+    // Page 3 resumes strictly before t=90: stmt 1 is exhausted, stmt 2 emits
+    // empty with scan frontier t=80 -> now cursor advances to t=80.
+    let after2 = decode_cursor(cursor2.as_deref().unwrap(), "fp")
+        .unwrap()
+        .keyset();
+    let (page3, has_more3, cursor3) = super::paginate_merged_outputs_with_plan(
+        Vec::new(),
+        SearchOrder::Recency,
+        1,
+        false,
+        Some(resume_80),
+        after2,
+        "fp",
+        || None,
+    );
+    assert!(page3.is_empty());
+    assert!(has_more3);
+    assert_eq!(recency_cursor(cursor3.clone()), resume_80);
+
+    // Page 4 resumes strictly before t=80: stmt 2 emits its hit at t=70 and completes.
+    let after3 = decode_cursor(cursor3.as_deref().unwrap(), "fp")
+        .unwrap()
+        .keyset();
+    let (page4, has_more4, cursor4) = super::paginate_merged_outputs_with_plan(
+        vec![recency_row(2, 70, 70)],
+        SearchOrder::Recency,
+        1,
+        false,
+        None,
+        after3,
+        "fp",
+        || None,
+    );
+    assert_eq!(page4.len(), 1);
+    assert_eq!(page4[0].memory_id.as_u128(), 70);
+    assert!(!has_more4);
+    assert!(cursor4.is_none());
+}
+
+/// Minting a continuation cursor through `core_search_memories` binds the
+/// owner's resolved query wording in the production fingerprint path; changing
+/// only `query_instruction` on the same engine rejects the cursor before
+/// calling the embedding provider.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn a_cursor_minted_by_core_search_memories_rejects_a_reworded_route_before_embedding() {
+    use crate::{BoundEmbeddingClient, EmbeddingClient};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct CountingEmbedding(Arc<AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl EmbeddingClient for CountingEmbedding {
+        async fn embed(&self, _text: &str) -> Result<Vec<f32>, crate::embedding::LlmError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![1.0; 384])
+        }
+        fn model_id(&self) -> &'static str {
+            "worded-model"
+        }
+        fn dim(&self) -> usize {
+            384
+        }
+    }
+
+    let owner = OwnerId::new(uuid::Uuid::from_u128(99_101));
+    let make_row = |id: u128, score: f32| crate::verbs::query::MemorySearchResult {
+        memory_id: MemoryId::new(uuid::Uuid::from_u128(id)),
+        owner_id: owner,
+        writer: crate::WriterAttribution {
+            by: owner.into_inner(),
+            via: None,
+        },
+        kind: crate::verbs::query::EntityKind::Fact,
+        schema_id: crate::SchemaId::new("core/agent-note-v1".into()),
+        created_at: time::OffsetDateTime::UNIX_EPOCH,
+        occurred_at: None,
+        snippet: format!("row {id}"),
+        score,
+        lexical_score: 0.0,
+        similarity_score: score,
+    };
+    let read = Arc::new(crate::engine::storage_port_tests::ReadOnlyFake {
+        search_rows: vec![make_row(1, 0.9), make_row(2, 0.8)],
+        ..Default::default()
+    });
+    let authz = crate::AuthzContext::for_subject(owner.as_user(), crate::AuthPath::HostBearer);
+
+    let router = Arc::new(crate::test_fixtures::TestEmbeddingRouter::default());
+    let calls_before = Arc::new(AtomicUsize::new(0));
+    router.set_owner(
+        owner,
+        Some(
+            BoundEmbeddingClient::bind(Arc::new(CountingEmbedding(Arc::clone(&calls_before))))
+                .expect("384"),
+        ),
+    );
+    let engine = Arc::new(
+        crate::Engine::new_or_panic_for_tests(
+            crate::SpiiceRegistry::new().try_freeze().expect("freeze"),
+            crate::StoragePorts::rejecting_with_memory_read(read),
+        )
+        .with_embedding_router(router.clone()),
+    );
+
+    let ctx1 = crate::test_fixtures::tool_ctx_on(
+        owner,
+        authz.clone(),
+        Arc::clone(&engine),
+        SpiiceServices::default(),
+        ToolCaller::new("test", "test", "0"),
+    );
+    let mut page1_args = args(SearchMemoriesMode::Semantic);
+    page1_args.limit = 1;
+    let page1 = <super::SearchMemoriesTool as Tool>::call(ctx1, page1_args)
+        .await
+        .expect("page 1 succeeds");
+    assert_eq!(calls_before.load(Ordering::SeqCst), 1);
+    let cursor = page1.next_cursor.expect("page 1 minted a routed cursor");
+
+    // Change only `query_instruction` on the same owner route (same model_id & dim).
+    let calls_after = Arc::new(AtomicUsize::new(0));
+    let instruction = crate::embedding::QueryInstruction::new("Query: {query}").expect("instr");
+    router.set_owner(
+        owner,
+        Some(
+            BoundEmbeddingClient::bind(Arc::new(CountingEmbedding(Arc::clone(&calls_after))))
+                .expect("384")
+                .with_query_instructions(
+                    crate::embedding::QueryInstructions::default()
+                        .with_instruction(crate::embedding::QueryTask::DEFAULT, instruction),
+                ),
+        ),
+    );
+    let ctx2 = crate::test_fixtures::tool_ctx_on(
+        owner,
+        authz,
+        engine,
+        SpiiceServices::default(),
+        ToolCaller::new("test", "test", "0"),
+    );
+    let mut page2_args = args(SearchMemoriesMode::Semantic);
+    page2_args.limit = 1;
+    page2_args.cursor = Some(cursor);
+    let err = <super::SearchMemoriesTool as Tool>::call(ctx2, page2_args)
+        .await
+        .expect_err("reworded route must reject page 1 cursor");
+    assert!(
+        matches!(err, ToolError::InvalidInput(ref msg) if msg.contains("does not match this query")),
+        "expected cursor mismatch InvalidInput, got {err:?}"
+    );
+    assert_eq!(
+        calls_after.load(Ordering::SeqCst),
+        0,
+        "reworded route must reject cursor before calling the embedding provider"
+    );
+}
+
+/// Resuming a vector-scored hybrid cursor while the embedding route gateway
+/// transiently fails must return retryable `ToolError::Unavailable` rather than
+/// collapsing the outage into an absent route and reporting an invalid cursor;
+/// once the gateway recovers, the same cursor resumes cleanly without
+/// re-embedding the query.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn a_hybrid_continuation_returns_unavailable_on_transient_route_error_and_resumes_after_recovery()
+ {
+    use crate::{BoundEmbeddingClient, EmbeddingClient};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct CountingEmbedding(Arc<AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl EmbeddingClient for CountingEmbedding {
+        async fn embed(&self, _text: &str) -> Result<Vec<f32>, crate::embedding::LlmError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![1.0; 384])
+        }
+        fn model_id(&self) -> &'static str {
+            "hybrid-model"
+        }
+        fn dim(&self) -> usize {
+            384
+        }
+    }
+
+    #[derive(Debug)]
+    struct FlakyRouter {
+        client: BoundEmbeddingClient,
+        fail: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::embedding::EmbeddingRouter for FlakyRouter {
+        async fn route(
+            &self,
+            _owner: &OwnerId,
+        ) -> Result<crate::embedding::EmbeddingRoute, crate::embedding::EmbeddingRouteError>
+        {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(crate::embedding::EmbeddingRouteError::new(
+                    "gateway returned 503",
+                ));
+            }
+            Ok(crate::embedding::EmbeddingRoute::current(
+                self.client.clone(),
+            ))
+        }
+    }
+
+    let owner = OwnerId::new(uuid::Uuid::from_u128(99_102));
+    let make_row = |id: u128, score: f32| crate::verbs::query::MemorySearchResult {
+        memory_id: MemoryId::new(uuid::Uuid::from_u128(id)),
+        owner_id: owner,
+        writer: crate::WriterAttribution {
+            by: owner.into_inner(),
+            via: None,
+        },
+        kind: crate::verbs::query::EntityKind::Fact,
+        schema_id: crate::SchemaId::new("core/agent-note-v1".into()),
+        created_at: time::OffsetDateTime::UNIX_EPOCH,
+        occurred_at: None,
+        snippet: format!("row {id}"),
+        score,
+        lexical_score: score,
+        similarity_score: score,
+    };
+    let read = Arc::new(crate::engine::storage_port_tests::ReadOnlyFake {
+        search_rows: vec![make_row(1, 0.9), make_row(2, 0.8)],
+        ..Default::default()
+    });
+    let authz = crate::AuthzContext::for_subject(owner.as_user(), crate::AuthPath::HostBearer);
+
+    let embed_calls = Arc::new(AtomicUsize::new(0));
+    let client = BoundEmbeddingClient::bind(Arc::new(CountingEmbedding(Arc::clone(&embed_calls))))
+        .expect("384");
+    let router = Arc::new(FlakyRouter {
+        client,
+        fail: AtomicBool::new(false),
+    });
+    let engine = Arc::new(
+        crate::Engine::new_or_panic_for_tests(
+            crate::SpiiceRegistry::new().try_freeze().expect("freeze"),
+            crate::StoragePorts::rejecting_with_memory_read(read),
+        )
+        .with_embedding_router(router.clone()),
+    );
+
+    let make_ctx = || {
+        crate::test_fixtures::tool_ctx_on(
+            owner,
+            authz.clone(),
+            Arc::clone(&engine),
+            SpiiceServices::default(),
+            ToolCaller::new("test", "test", "0"),
+        )
+    };
+
+    let mut page1_args = args(SearchMemoriesMode::Hybrid);
+    page1_args.limit = 1;
+    let page1 = <super::SearchMemoriesTool as Tool>::call(make_ctx(), page1_args)
+        .await
+        .expect("page 1 succeeds");
+    assert_eq!(page1.memories.len(), 1);
+    assert_eq!(embed_calls.load(Ordering::SeqCst), 1);
+    let cursor = page1.next_cursor.expect("page 1 minted a routed cursor");
+
+    // Transient gateway 503 during continuation must return retryable
+    // `Unavailable`, NOT `InvalidInput` ("cursor does not match").
+    router.fail.store(true, Ordering::SeqCst);
+    let mut page2_outage_args = args(SearchMemoriesMode::Hybrid);
+    page2_outage_args.limit = 1;
+    page2_outage_args.cursor = Some(cursor.clone());
+    let outage_err = <super::SearchMemoriesTool as Tool>::call(make_ctx(), page2_outage_args)
+        .await
+        .expect_err("transient route error during continuation must fail retryably");
+    assert!(
+        matches!(outage_err, ToolError::Unavailable(_)),
+        "expected retryable ToolError::Unavailable during gateway outage, got {outage_err:?}"
+    );
+
+    // Once the gateway recovers, retrying with the exact same cursor resumes
+    // page 2 cleanly using the cached continuation plan (no re-embedding).
+    router.fail.store(false, Ordering::SeqCst);
+    let mut page2_retry_args = args(SearchMemoriesMode::Hybrid);
+    page2_retry_args.limit = 1;
+    page2_retry_args.cursor = Some(cursor);
+    let page2 = <super::SearchMemoriesTool as Tool>::call(make_ctx(), page2_retry_args)
+        .await
+        .expect("page 2 resumes cleanly after gateway recovery");
+    assert_eq!(page2.memories.len(), 1);
+    assert_eq!(
+        embed_calls.load(Ordering::SeqCst),
+        1,
+        "resumed continuation must reuse page 1's cached query vector"
+    );
+}
+
+/// A two-owner hybrid search where Owner B's route lookup fails on page one:
+/// B's lane degrades to lexical and page one mints a routed cursor. The cursor
+/// keeps B lexical for the whole search: it continues while B's gateway still
+/// fails and after B's route recovers, without routing B or embedding again.
+/// Owner A's vector lane still binds the cursor: A's route moving rejects it,
+/// and A's gateway failing is retryable.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn a_degraded_hybrid_lane_keeps_its_cursor_through_its_owners_outage_and_recovery() {
+    #[derive(Debug)]
+    struct CountingEmbedding {
+        model: &'static str,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::embedding::EmbeddingClient for CountingEmbedding {
+        async fn embed(&self, _text: &str) -> Result<Vec<f32>, crate::embedding::LlmError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![0.5; 384])
+        }
+        fn model_id(&self) -> &'static str {
+            self.model
+        }
+        fn dim(&self) -> usize {
+            384
+        }
+    }
+
+    let bound = |model: &'static str, calls: &Arc<AtomicUsize>| {
+        crate::embedding::BoundEmbeddingClient::bind(Arc::new(CountingEmbedding {
+            model,
+            calls: calls.clone(),
+        }))
+        .expect("384")
+    };
+    let owner_a = lane(1, None).space.owner;
+    let owner_b = lane(2, None).space.owner;
+    let row = |owner: OwnerId, id: u128| crate::verbs::query::MemorySearchResult {
+        memory_id: MemoryId::new(uuid::Uuid::from_u128(id)),
+        owner_id: owner,
+        writer: crate::WriterAttribution {
+            by: owner.into_inner(),
+            via: None,
+        },
+        kind: crate::verbs::query::EntityKind::Fact,
+        schema_id: crate::SchemaId::new("core/agent-note-v1".into()),
+        created_at: time::OffsetDateTime::UNIX_EPOCH,
+        occurred_at: None,
+        snippet: String::new(),
+        score: 0.5,
+        lexical_score: 0.5,
+        similarity_score: 0.5,
+    };
+    let read = Arc::new(crate::engine::storage_port_tests::ReadOnlyFake {
+        search_rows: (0..6)
+            .flat_map(|n| [row(owner_a, 100 + n), row(owner_b, 200 + n)])
+            .collect(),
+        ..Default::default()
+    });
+    let (calls_a, calls_b) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let router = Arc::new(crate::test_fixtures::TestEmbeddingRouter::default());
+    router.set_owner(owner_a, Some(bound("model-a", &calls_a)));
+    router.refuse(owner_b, "route gateway answered 503");
+    let engine = Arc::new(
+        crate::Engine::new_or_panic_for_tests(
+            crate::SpiiceRegistry::new().freeze_or_panic_for_tests(),
+            crate::StoragePorts::rejecting_with_memory_read(read.clone()),
+        )
+        .with_embedding_router(router.clone()),
+    );
+    let authz = crate::AuthzContext::for_subject_with_role(
+        owner_a.as_user(),
+        [(owner_b, crate::access::Role::admin())],
+        crate::AuthPath::HostBearer,
+    );
+    let page = |cursor: Option<String>| {
+        let mut req = args(SearchMemoriesMode::Hybrid);
+        req.spaces = vec!["current".into(), owner_b.into_inner().to_string()];
+        req.limit = 1;
+        req.cursor = cursor;
+        <super::SearchMemoriesTool as Tool>::call(
+            crate::test_fixtures::tool_ctx_on(
+                owner_a,
+                authz.clone(),
+                engine.clone(),
+                SpiiceServices::default(),
+                ToolCaller::new("test", "test", "0"),
+            ),
+            req,
+        )
+    };
+
+    let page1 = page(None).await.expect("page 1 degrades B");
+    assert!(page1.degraded_to_lexical);
+    assert_eq!(page1.ranking, super::SearchRanking::Rank);
+    let cursor1 = page1.next_cursor.expect("page 1 mints a routed cursor");
+    assert!(matches!(
+        super::SEARCH_CURSOR.peek::<PageCursor>(&cursor1),
+        Some(PageCursor::Routed(_))
+    ));
+
+    let page2 = page(Some(cursor1))
+        .await
+        .expect("page 2 continues while B's gateway still fails");
+    let cursor2 = page2.next_cursor.expect("page 2 next_cursor");
+
+    router.set_owner(owner_b, Some(bound("model-b", &calls_b)));
+    let page3 = page(Some(cursor2.clone()))
+        .await
+        .expect("page 3 continues after B's route recovers");
+    assert!(
+        page3.degraded_to_lexical,
+        "B stays lexical for the whole search"
+    );
+    assert_eq!(calls_a.load(Ordering::SeqCst), 1, "A's query embeds once");
+    assert_eq!(calls_b.load(Ordering::SeqCst), 0, "B is never embedded");
+    {
+        let recorded = read.searched_vectors.lock().expect("searched lock");
+        assert_eq!(recorded.len(), 6, "two statements on each of three pages");
+        let page_one_a = recorded[0].1.clone();
+        for (owners, vector) in recorded.iter() {
+            if owners == &vec![owner_b] {
+                assert_eq!(vector, &None, "B's lane reads no vector");
+            } else {
+                assert_eq!(owners, &vec![owner_a]);
+                assert_eq!(vector, &page_one_a, "A reads page one's vector");
+            }
+        }
+    }
+
+    router.set_owner(owner_a, Some(bound("model-a-moved", &calls_a)));
+    let moved = page(Some(cursor2.clone()))
+        .await
+        .expect_err("A's route moving rejects the cursor");
+    assert!(
+        matches!(moved, ToolError::InvalidInput(ref msg) if msg.contains("does not match this query")),
+        "{moved:?}"
+    );
+
+    router.refuse(owner_a, "route gateway answered 503");
+    let outage = page(Some(cursor2.clone()))
+        .await
+        .expect_err("A's gateway failing is retryable");
+    assert!(matches!(outage, ToolError::Unavailable(_)), "{outage:?}");
+
+    router.set_owner(owner_a, Some(bound("model-a", &calls_a)));
+    page(Some(cursor2))
+        .await
+        .expect("the plan outlives a rejected and a failed continuation");
+    assert_eq!(calls_a.load(Ordering::SeqCst), 1);
+}
+
+/// Two Owners in distinct vector spaces search hybrid by relevance, and
+/// storage refuses both vector statements as stale: page one reads both
+/// Owners as one lexical statement, ranked by score with a stateless cursor,
+/// and page two resumes that statement.
+/// `Proxiima.Search.statementKeys`.
+#[tokio::test]
+async fn a_fully_refused_hybrid_search_pages_as_one_lexical_statement() {
+    use crate::embedding::BoundEmbeddingClient;
+    use crate::verbs::query::{EntityKind, MemorySearchResult};
+
+    #[derive(Debug)]
+    struct ModelEmbedding(&'static str);
+
+    #[async_trait::async_trait]
+    impl crate::embedding::EmbeddingClient for ModelEmbedding {
+        async fn embed(&self, _text: &str) -> Result<Vec<f32>, crate::embedding::LlmError> {
+            Ok(vec![0.5; 384])
+        }
+        fn model_id(&self) -> &'static str {
+            self.0
+        }
+        fn dim(&self) -> usize {
+            384
+        }
+    }
+
+    let first = lane(1, None).space.owner;
+    let second = OwnerId::from(crate::GroupId::new(uuid::Uuid::from_u128(2)));
+    let row = |owner: OwnerId, id: u128, score: f32| MemorySearchResult {
+        memory_id: MemoryId::new(uuid::Uuid::from_u128(id)),
+        owner_id: owner,
+        writer: crate::WriterAttribution {
+            by: uuid::Uuid::from_u128(1),
+            via: None,
+        },
+        kind: EntityKind::Fact,
+        schema_id: crate::SchemaId::new("core/agent-note-v1".into()),
+        created_at: time::OffsetDateTime::UNIX_EPOCH,
+        occurred_at: None,
+        snippet: "needle".into(),
+        score,
+        lexical_score: score,
+        similarity_score: 0.0,
+    };
+    let read = Arc::new(crate::engine::storage_port_tests::ReadOnlyFake {
+        search_rows: vec![row(first, 10, 0.9), row(second, 20, 0.5)],
+        refuse_vectors: true,
+        ..Default::default()
+    });
+    let router = crate::test_fixtures::TestEmbeddingRouter::default();
+    for (owner, model) in [(first, "model-a"), (second, "model-b")] {
+        router.set_owner(
+            owner,
+            Some(BoundEmbeddingClient::bind(Arc::new(ModelEmbedding(model))).expect("384")),
+        );
+    }
+    let engine = search_engine(
+        crate::SpiiceRegistry::new(),
+        crate::StoragePorts::rejecting_with_memory_read(read.clone()),
+        router,
+    );
+    let ctx = crate::test_fixtures::tool_ctx_on(
+        first,
+        crate::AuthzContext::for_subject_with_role(
+            first.as_user(),
+            [(second, crate::access::Role::admin())],
+            crate::AuthPath::HostBearer,
+        ),
+        engine,
+        SpiiceServices::default(),
+        ToolCaller::new("test", "test", "0"),
+    );
+    let page = |cursor: Option<String>| {
+        let ctx = ctx.clone();
+        let mut search = args(SearchMemoriesMode::Hybrid);
+        search.limit = 1;
+        search.spaces = vec!["current".into(), second.into_inner().to_string()];
+        search.cursor = cursor;
+        <super::SearchMemoriesTool as Tool>::call(ctx, search)
+    };
+
+    let first_page = page(None).await.expect("page one reads lexically");
+    assert!(first_page.degraded_to_lexical);
+    assert_eq!(first_page.ranking, super::SearchRanking::Score);
+    assert!(first_page.has_more);
+    let cursor = first_page.next_cursor.expect("a next cursor");
+    assert!(
+        !matches!(
+            super::SEARCH_CURSOR.peek::<PageCursor>(&cursor),
+            Some(PageCursor::Routed(_))
+        ),
+        "a lexical page mints a stateless cursor"
+    );
+
+    let second_page = page(Some(cursor))
+        .await
+        .expect("page two resumes the lexical statement");
+    assert!(second_page.degraded_to_lexical);
+    assert_eq!(second_page.ranking, super::SearchRanking::Score);
+    assert_eq!(
+        *read.searched.lock().expect("searched"),
+        [
+            vec![first],
+            vec![second],
+            vec![first, second],
+            vec![first, second]
+        ]
+    );
 }

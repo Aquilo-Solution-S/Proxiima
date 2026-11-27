@@ -3,10 +3,12 @@ use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use futures::FutureExt;
+use proxiima_core::OwnerId;
 use proxiima_core::PlaintextHosts;
 use proxiima_core::embedding::{
-    EMBEDDING_PURPOSE_HEADER, EMBEDDING_SEARCH_PURPOSE, EmbeddingClient,
-    EmbeddingConfigurationFault, EmbeddingInputRefusal, LlmError, MIN_EMBED_INPUT_CAP_CHARS,
+    EMBEDDING_OWNER_HEADER, EMBEDDING_PURPOSE_HEADER, EMBEDDING_ROUTE_REVISION_HEADER,
+    EMBEDDING_SEARCH_PURPOSE, EmbeddingClient, EmbeddingConfigurationFault, EmbeddingInputRefusal,
+    LlmError, MIN_EMBED_INPUT_CAP_CHARS,
 };
 use proxiima_core::models::EmbedCaps;
 use serde::{Deserialize, Serialize};
@@ -103,6 +105,117 @@ pub struct OpenAiCompatEmbeddingClient {
     endpoint: reqwest::Url,
     model_id: String,
     caps: EmbedCaps,
+    owner: Option<OwnerId>,
+    route_revision: Option<u64>,
+    error_bodies: ErrorBodies,
+}
+
+/// Whether a failed call's error carries a prefix of the response body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ErrorBodies {
+    /// A bounded prefix, for diagnosing a provider of the host's own.
+    Diagnose,
+    /// None: a gateway may echo the submitted memory text or search query in
+    /// its error, and the error is logged and stored with the job.
+    Withhold,
+}
+
+/// Shared HTTP transport for [`OpenAiCompatEmbeddingClient`] bindings that talk
+/// to one gateway.
+///
+/// Building one transport and calling [`Self::client`] per Owner/model target
+/// reuses a single underlying connection pool instead of allocating a separate
+/// pool per target.
+#[derive(Debug, Clone)]
+pub struct OpenAiCompatEmbeddingTransport {
+    config: OpenAiCompatConfig,
+    client: reqwest::Client,
+    endpoint: reqwest::Url,
+    error_bodies: ErrorBodies,
+}
+
+impl OpenAiCompatEmbeddingTransport {
+    /// Validate `config` and build one shared HTTP transport for its gateway.
+    ///
+    /// # Errors
+    /// Returns `LlmError::Internal` if the HTTP client cannot be built, if
+    /// `config.base_url` is invalid, contains a fragment, or is a plaintext
+    /// `http://` endpoint on an unpermitted host, if `config.timeout` is zero,
+    /// or if `config.bearer_token` is blank.
+    pub fn new(config: OpenAiCompatConfig) -> Result<Self, LlmError> {
+        let endpoint = embedding_endpoint(&config.base_url, &config.plaintext_hosts)?;
+        if config
+            .bearer_token
+            .as_deref()
+            .is_some_and(|token| token.trim().is_empty())
+        {
+            return Err(LlmError::Internal(
+                "embedding bearer token must not be blank; pass None for no token".into(),
+            ));
+        }
+        if config.timeout.is_zero() {
+            return Err(LlmError::Internal(
+                "embedding request timeout must be greater than zero".into(),
+            ));
+        }
+        let client = build_client(config.timeout)?;
+        Ok(Self {
+            config,
+            client,
+            endpoint,
+            error_bodies: ErrorBodies::Diagnose,
+        })
+    }
+
+    /// The same transport, whose clients never put response body bytes in
+    /// an error: a failed status keeps its code, `Retry-After` and
+    /// classification, and a malformed success reports only where its JSON
+    /// broke. For a gateway that may echo memory text or a search query in
+    /// an error body.
+    #[must_use]
+    pub fn with_redacted_error_bodies(self) -> Self {
+        Self {
+            error_bodies: ErrorBodies::Withhold,
+            ..self
+        }
+    }
+
+    /// Construct an [`OpenAiCompatEmbeddingClient`] for `(model_id, caps)`
+    /// sharing this transport's HTTP connection pool.
+    ///
+    /// # Errors
+    /// Returns `LlmError::Internal` if [`EmbedCaps::max_input_chars`] is below
+    /// [`proxiima_core::embedding::MIN_EMBED_INPUT_CAP_CHARS`].
+    pub fn client(
+        &self,
+        model_id: impl Into<String>,
+        caps: EmbedCaps,
+    ) -> Result<OpenAiCompatEmbeddingClient, LlmError> {
+        // Rejected at construction rather than tolerated at call time: a cap
+        // under the floor makes over-long input terminal instead of chunked,
+        // and it does so invisibly — every component behaves as documented
+        // and the memory is simply never embedded. Refusing to boot names the
+        // misconfiguration while someone is still looking at it.
+        if let Some(max) = caps.max_input_chars {
+            let floor = MIN_EMBED_INPUT_CAP_CHARS;
+            if (max.get() as usize) < floor {
+                return Err(LlmError::Internal(format!(
+                    "max_input_chars is {max}, below the {floor}-char floor the chunked-embedding \
+                     rescue can satisfy; a longer input would go terminal instead of being split",
+                )));
+            }
+        }
+        Ok(OpenAiCompatEmbeddingClient {
+            config: self.config.clone(),
+            client: self.client.clone(),
+            endpoint: self.endpoint.clone(),
+            model_id: model_id.into(),
+            caps,
+            owner: None,
+            route_revision: None,
+            error_bodies: self.error_bodies,
+        })
+    }
 }
 
 impl OpenAiCompatEmbeddingClient {
@@ -125,43 +238,41 @@ impl OpenAiCompatEmbeddingClient {
         caps: EmbedCaps,
         config: OpenAiCompatConfig,
     ) -> Result<Self, LlmError> {
-        let endpoint = embedding_endpoint(&config.base_url, &config.plaintext_hosts)?;
-        if config
-            .bearer_token
-            .as_deref()
-            .is_some_and(|token| token.trim().is_empty())
-        {
-            return Err(LlmError::Internal(
-                "embedding bearer token must not be blank; pass None for no token".into(),
-            ));
+        OpenAiCompatEmbeddingTransport::new(config)?.client(model_id, caps)
+    }
+
+    /// The same client, naming `owner` in [`EMBEDDING_OWNER_HEADER`] on
+    /// every request, so a gateway that serves many Owners can tell whose
+    /// text or query it embeds. Build one per Owner a route serves.
+    #[must_use]
+    pub fn with_owner(self, owner: OwnerId) -> Self {
+        Self {
+            owner: Some(owner),
+            ..self
         }
-        if config.timeout.is_zero() {
-            return Err(LlmError::Internal(
-                "embedding request timeout must be greater than zero".into(),
-            ));
+    }
+
+    /// The same client, naming `revision` in
+    /// [`EMBEDDING_ROUTE_REVISION_HEADER`] on every request: the revision of
+    /// the Owner's route that chose this model, so a gateway can refuse a
+    /// request routed before a move it already published. Build one per
+    /// route revision.
+    #[must_use]
+    pub fn with_route_revision(self, revision: u64) -> Self {
+        Self {
+            route_revision: Some(revision),
+            ..self
         }
-        // Rejected at construction rather than tolerated at call time: a cap
-        // under the floor makes over-long input terminal instead of chunked,
-        // and it does so invisibly — every component behaves as documented
-        // and the memory is simply never embedded. Refusing to boot names the
-        // misconfiguration while someone is still looking at it.
-        if let Some(max) = caps.max_input_chars {
-            let floor = MIN_EMBED_INPUT_CAP_CHARS;
-            if (max.get() as usize) < floor {
-                return Err(LlmError::Internal(format!(
-                    "max_input_chars is {max}, below the {floor}-char floor the chunked-embedding \
-                     rescue can satisfy; a longer input would go terminal instead of being split",
-                )));
-            }
+    }
+
+    /// The same client, putting no response body bytes in an error
+    /// ([`OpenAiCompatEmbeddingTransport::with_redacted_error_bodies`]).
+    #[must_use]
+    pub fn with_redacted_error_bodies(self) -> Self {
+        Self {
+            error_bodies: ErrorBodies::Withhold,
+            ..self
         }
-        let client = build_client(config.timeout)?;
-        Ok(Self {
-            config,
-            client,
-            endpoint,
-            model_id: model_id.into(),
-            caps,
-        })
     }
 }
 
@@ -291,7 +402,10 @@ fn embed_http_error(
 }
 
 // `Proxiima.Embeddings.badRequestProbe`.
-fn read_bad_request_probe(probe: Result<Vec<Vec<f32>>, SendFailure>) -> LlmError {
+fn read_bad_request_probe(
+    probe: Result<Vec<Vec<f32>>, SendFailure>,
+    error_bodies: ErrorBodies,
+) -> LlmError {
     let refusal = match probe {
         Ok(_) => return LlmError::InputRefused(EmbeddingInputRefusal::BadRequest),
         Err(SendFailure::Unusable(error)) => return error,
@@ -312,7 +426,7 @@ fn read_bad_request_probe(probe: Result<Vec<Vec<f32>>, SendFailure>) -> LlmError
                     refusal.status
                 ),
             };
-            return refusal.diagnose(error);
+            return refusal.diagnose(error, error_bodies);
         }
     };
     LlmError::Configuration(fault)
@@ -342,14 +456,18 @@ struct Refusal {
 
 impl Refusal {
     /// Append a bounded diagnostic to a retryable failure. Diagnostics cannot
-    /// delay an already known provider refusal, and a redirect's body is
-    /// never read.
-    fn diagnose(mut self, mut error: LlmError) -> LlmError {
+    /// delay an already known provider refusal, and a redirect's body, like
+    /// any body under [`ErrorBodies::Withhold`], is never read.
+    fn diagnose(mut self, mut error: LlmError, error_bodies: ErrorBodies) -> LlmError {
         let LlmError::Retryable { message, .. } = &mut error else {
             return error;
         };
         if self.status.is_redirection() {
             message.push_str("HTTP redirect refused: embedding client does not follow redirects");
+            return error;
+        }
+        if error_bodies == ErrorBodies::Withhold {
+            message.push_str("response body withheld");
             return error;
         }
         match read_error_prefix(&mut self.response).now_or_never() {
@@ -475,13 +593,13 @@ impl OpenAiCompatEmbeddingClient {
             Err(SendFailure::Refused(refusal)) => refusal,
         };
         match read_status(refusal.status, refusal.retry_after, search) {
-            StatusReading::Diagnose(error) => Err(refusal.diagnose(error)),
+            StatusReading::Diagnose(error) => Err(refusal.diagnose(error, self.error_bodies)),
             StatusReading::Failed(error) => Err(error),
             StatusReading::Probe => {
                 // The probe shares the call's timeout, so a direct caller
                 // waits no longer than for one request.
                 let probe = self.send_once(&[sentinel(inputs)], false, started).await;
-                Err(read_bad_request_probe(probe))
+                Err(read_bad_request_probe(probe, self.error_bodies))
             }
         }
     }
@@ -514,6 +632,12 @@ impl OpenAiCompatEmbeddingClient {
             .timeout(remaining);
         if search {
             req = req.header(EMBEDDING_PURPOSE_HEADER, EMBEDDING_SEARCH_PURPOSE);
+        }
+        if let Some(owner) = self.owner {
+            req = req.header(EMBEDDING_OWNER_HEADER, owner.into_inner().to_string());
+        }
+        if let Some(revision) = self.route_revision {
+            req = req.header(EMBEDDING_ROUTE_REVISION_HEADER, revision.to_string());
         }
         if let Some(token) = &self.config.bearer_token {
             req = req.bearer_auth(token);
@@ -561,17 +685,17 @@ impl OpenAiCompatEmbeddingClient {
             )
         })?;
         let parsed: OpenAiEmbeddingResponse = serde_json::from_str(text_body).map_err(|e| {
-            with_http_metadata(
-                LlmError::retryable(format!(
-                    "decode OpenAI-compatible envelope: {:?} at line {} column {}; body: {}",
-                    e.classify(),
-                    e.line(),
-                    e.column(),
-                    utf8_prefix(&body),
-                )),
-                status,
-                retry_after,
-            )
+            let mut message = format!(
+                "decode OpenAI-compatible envelope: {:?} at line {} column {}",
+                e.classify(),
+                e.line(),
+                e.column(),
+            );
+            if self.error_bodies == ErrorBodies::Diagnose {
+                write!(message, "; body: {}", utf8_prefix(&body))
+                    .expect("write to String is infallible");
+            }
+            with_http_metadata(LlmError::retryable(message), status, retry_after)
         })?;
         parsed
             .into_embeddings(inputs.len(), self.caps)

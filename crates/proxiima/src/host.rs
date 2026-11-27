@@ -222,6 +222,8 @@ pub use proxiima_storage_pg::{
 // them cannot bind the payload without being able to name its type. An
 // unnameable type in a public signature is the usual shape of an
 // out-of-tree blocker, so it is re-exported beside the error itself.
+#[cfg(feature = "openai-compat-embed")]
+pub use crate::embedding_router_http::{EmbeddingRouterClient, EmbeddingRouterConfig};
 /// The configured consumers, as [`RuntimeConfig::outbox_consumers`] holds them.
 pub use crate::runtime_config::OutboxConsumers;
 /// `proxiima::host::testkit` kept as a path to [`crate::testkit`].

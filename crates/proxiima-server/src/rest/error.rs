@@ -199,6 +199,7 @@ fn storage_status(err: &StorageError) -> (Status, &'static str, &'static str) {
         },
         StorageError::Retryable(_)
         | StorageError::Unavailable(_)
+        | StorageError::RouteRevisionStale(_)
         | StorageError::Internal(_)
         | StorageError::InvalidStoredInterpretation { .. }
         | StorageError::MemoryIdCollision

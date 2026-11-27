@@ -1100,6 +1100,21 @@ async fn run_sources_on_connection(
     transaction.commit().await.map_err(execute_error)
 }
 
+/// Total attempts of the evolution transaction while an embedding purge
+/// holds a source Owner's route revision lock.
+const ROUTE_LOCK_ATTEMPTS: u32 =
+    proxiima_core::ledger!(Proxiima.SchemaEvolution.routeLockRetryAttempts);
+
+/// Base delay between those attempts, multiplied by the attempt number.
+const ROUTE_LOCK_BACKOFF: Duration = Duration::from_millis(proxiima_core::ledger!(
+    Proxiima.SchemaEvolution.routeLockRetryDelayMillis
+));
+
+/// Run every source with its schema evolutions in one transaction, and run
+/// it again, a bounded number of times, when an evolution found a source
+/// Owner's route revision lock held. The transaction is rolled back before
+/// the wait, so the table locks it took no longer hold up the transfer the
+/// purge waits on. `Proxiima.SchemaEvolution.sourceFenceOrder`.
 async fn run_evolution_sources(
     conn: &mut PgConnection,
     sources: &[NamedMigrator],
@@ -1108,17 +1123,45 @@ async fn run_evolution_sources(
 ) -> Result<(), MigrationError> {
     let source_refs = sources.iter().collect::<Vec<_>>();
     let schedule = schema_evolution_schedule(&source_refs, sidecars.schema_evolutions())?;
-    let mut transaction = proxiima_storage_pg::begin_migration_transaction(conn)
-        .await
-        .map_err(MigrationError::CorePreflight)?;
+    let mut attempt = 1;
+    loop {
+        let mut transaction = proxiima_storage_pg::begin_migration_transaction(&mut *conn)
+            .await
+            .map_err(MigrationError::CorePreflight)?;
+        let result = evolve_sources(&mut transaction, sources, &schedule, sidecars, vectors).await;
+        let Err(err) = result else {
+            return transaction.commit().await.map_err(execute_error);
+        };
+        if attempt >= ROUTE_LOCK_ATTEMPTS
+            || !matches!(
+                err,
+                MigrationError::SchemaEvolution(StorageError::Retryable(_))
+            )
+        {
+            return Err(err);
+        }
+        transaction.rollback().await.map_err(execute_error)?;
+        tracing::warn!(attempt, error = %err, "schema evolution waits for an embedding purge; retrying");
+        tokio::time::sleep(ROUTE_LOCK_BACKOFF * attempt).await;
+        attempt += 1;
+    }
+}
+
+async fn evolve_sources(
+    transaction: &mut Transaction<'_, Postgres>,
+    sources: &[NamedMigrator],
+    schedule: &[&SchemaEvolution],
+    sidecars: &PgSidecarRegistryFrozen,
+    vectors: VectorStorage,
+) -> Result<(), MigrationError> {
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(MIGRATION_LOCK_KEY)
-        .execute(&mut *transaction)
+        .execute(&mut **transaction)
         .await
         .map_err(execute_error)?;
     if sources.iter().any(|source| source.source() == CORE_SOURCE) {
         proxiima_storage_pg::run_core_migrations(
-            &mut transaction,
+            transaction,
             MissingMigrationPolicy::Allow,
             vectors,
         )
@@ -1132,10 +1175,10 @@ async fn run_evolution_sources(
     }
     let mut applied = BTreeMap::<&'static str, i64>::new();
     sidecars
-        .sync_owner_follows(&mut transaction)
+        .sync_owner_follows(transaction)
         .await
         .map_err(MigrationError::SidecarOwnerRls)?;
-    for evolution in schedule {
+    for evolution in schedule.iter().copied() {
         // check_lineup rejects duplicate versions across all source ledgers,
         // so this anchor identifies exactly one owning source.
         let Some(source) = sources.iter().find(|source| {
@@ -1148,7 +1191,7 @@ async fn run_evolution_sources(
         };
         let previous = applied.get(source.source()).copied().unwrap_or(i64::MIN);
         run_source_range(
-            &mut transaction,
+            transaction,
             source,
             vectors,
             previous,
@@ -1157,16 +1200,16 @@ async fn run_evolution_sources(
         .await?;
         applied.insert(source.source(), evolution.after_migration);
         sidecars
-            .run_schema_evolution(&mut transaction, evolution)
+            .run_schema_evolution(transaction, evolution)
             .await
             .map_err(MigrationError::SchemaEvolution)?;
         sidecars
-            .checkpoint_schema_evolution(&mut transaction)
+            .checkpoint_schema_evolution(transaction)
             .await
             .map_err(MigrationError::SchemaEvolution)?;
     }
     sidecars
-        .finish_schema_evolutions(&mut transaction)
+        .finish_schema_evolutions(transaction)
         .await
         .map_err(MigrationError::SchemaEvolution)?;
     // `Proxiima.SchemaEvolution.cutoverOrder`.
@@ -1175,25 +1218,24 @@ async fn run_evolution_sources(
         .filter(|source| source.source() != CORE_SOURCE)
     {
         let previous = applied.get(source.source()).copied().unwrap_or(i64::MIN);
-        run_source_range(&mut transaction, source, vectors, previous, i64::MAX).await?;
+        run_source_range(transaction, source, vectors, previous, i64::MAX).await?;
     }
     sidecars
-        .sync_owner_follows(&mut transaction)
+        .sync_owner_follows(transaction)
         .await
         .map_err(MigrationError::SidecarOwnerRls)?;
     sidecars
-        .apply_search_definitions(&mut transaction)
+        .apply_search_definitions(transaction)
         .await
         .map_err(MigrationError::SearchDefinitions)?;
     sidecars
-        .reinstall_owner_rls(&mut transaction)
+        .reinstall_owner_rls(transaction)
         .await
         .map_err(MigrationError::SidecarOwnerRls)?;
     sidecars
-        .ensure_owner_rls(&mut transaction)
+        .ensure_owner_rls(transaction)
         .await
-        .map_err(MigrationError::SidecarOwnerRls)?;
-    transaction.commit().await.map_err(execute_error)
+        .map_err(MigrationError::SidecarOwnerRls)
 }
 
 async fn run_source_range(

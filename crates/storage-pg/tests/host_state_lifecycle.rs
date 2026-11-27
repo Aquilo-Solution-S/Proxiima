@@ -1143,7 +1143,7 @@ async fn source_erase_combines_physical_and_original_copy_selectors_once() {
                 EntityId::Memory(original_only),
                 transferred_owner,
                 pg.surfaces(),
-                &[],
+                &proxiima_core::WriteSpaces::declined(),
             )
             .await?,
             "the original-only selector is a transferred Fact"
@@ -2884,7 +2884,8 @@ async fn forget_restore_and_a_forget_only_unit_wait_for_an_erasing_owners_fence(
             let pg = pg.clone();
             async move {
                 let permit = OwnerWritePermit::new_for_tests(erased, MemoryKind::Fact);
-                pg.restore_memory(&permit, to_restore, &[]).await
+                pg.restore_memory(&permit, to_restore, &proxiima_core::WriteSpaces::declined())
+                    .await
             }
         });
         let unit = tokio::spawn({
@@ -3010,7 +3011,7 @@ async fn origin_check_waits_for_the_erase_of(erased_is_original: bool) {
                 EntityId::Memory(fact),
                 holder,
                 pg.surfaces(),
-                &[],
+                &proxiima_core::WriteSpaces::declined(),
             )
             .await?
         );
@@ -3234,7 +3235,7 @@ async fn hidden_physical_owner_check(erase_first: bool) {
                 EntityId::Memory(fact),
                 holder,
                 pg.surfaces(),
-                &[],
+                &proxiima_core::WriteSpaces::declined(),
             )
             .await?
         );

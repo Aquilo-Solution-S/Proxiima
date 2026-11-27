@@ -177,11 +177,14 @@ impl SearchCursor {
 }
 
 /// Search scope selected at the request boundary. `Owner` preserves the
-/// original owner-only search; `Readable` admits the caller's complete
-/// authenticated read set, including exact Goal publications.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// original owner-only search; `Owners` searches several Owners in one
+/// statement, each authorized as `Owner` is, and an empty list reads
+/// nothing; `Readable` admits the caller's complete authenticated read set,
+/// including exact Goal publications.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MemorySearchScope {
     Owner(OwnerId),
+    Owners(Vec<OwnerId>),
     Readable,
 }
 
@@ -235,11 +238,25 @@ pub struct MemorySearchRequest {
     /// layer; `None` runs lexical only.
     #[serde(skip)]
     pub semantic: Option<crate::SpaceVector>,
+    /// The route revision each Owner of the semantic arm was routed at.
+    /// Storage checks every pair against the Owner's durable minimum route
+    /// revision in the read's own transaction, under the Owner's route
+    /// revision lock held shared until the read ends, so a model move's
+    /// purge can neither have emptied the space nor empty it during the read:
+    /// such a read fails [`crate::StorageError::RouteRevisionStale`] rather
+    /// than answering an empty page. A vector read checks every Owner it
+    /// reads, and one this list leaves out as unrouted (`None`), which a
+    /// fenced Owner refuses. Empty when no arm reads vectors.
+    #[serde(skip)]
+    pub route_revisions: Vec<(OwnerId, Option<u64>)>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MemorySearchResult {
     pub memory_id: MemoryId,
+    /// The Owner whose memory this is, which tells one Owner's hits from
+    /// another's in a search of several.
+    pub owner_id: OwnerId,
     #[serde(flatten)]
     pub writer: WriterAttribution,
     pub kind: EntityKind,
@@ -261,22 +278,46 @@ pub struct MemorySearchResult {
     pub similarity_score: f32,
 }
 
-/// One page of search results. `has_more` reports whether at least one
-/// further post-floor match exists past the last returned row inside
-/// the ranking horizon. Hybrid ends at the union of two fixed candidate
-/// windows in both orders. Pure-mode relevance may exhaust its overfetch
-/// cap at depth; pure-mode recency keysets are exact.
+/// One page of search results. `has_more` reports whether callers should
+/// continue paging inside the ranking horizon: either at least one further
+/// post-floor match exists past the last returned row, or a bounded recency
+/// scan hit its per-owner candidate cap (`recency_resume_before` is `Some`,
+/// possibly with an empty `results` slice when every scanned candidate fell
+/// below `min_score`) and older unscanned rows may still match. Hybrid ends
+/// at the union of two fixed candidate windows in both orders. Pure-mode
+/// relevance may exhaust its overfetch cap at depth; pure-mode recency
+/// keysets are exact unless `min_score` exhausts the spiice's declared
+/// candidate scan cap, in which case `candidate_bound` reports
+/// [`crate::storage_ports::CandidateBound::Bounded`] and
+/// `recency_resume_before` carries the resume boundary.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MemorySearchPage {
     pub results: Vec<MemorySearchResult>,
     pub has_more: bool,
     #[serde(skip)]
     pub candidate_bound: crate::storage_ports::CandidateBound,
+    /// When a bounded recency scan hit its per-owner candidate cap before
+    /// filling the page, the newest `(created_at, memory_id)` boundary through
+    /// which every searched owner was completely examined so callers can emit
+    /// `has_more = true` and resume strictly before this boundary with no
+    /// skipped or duplicated rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recency_resume_before: Option<(time::OffsetDateTime, MemoryId)>,
+    /// Each Owner a vector read covered, with its purge epoch read under its
+    /// route revision lock in the read's own transaction: how many purge
+    /// batches have deleted the Owner's vectors or heads. A vector search
+    /// cursor keeps page one's epochs, and a continuation whose read answers
+    /// another epoch for an Owner resumes nothing: a purge deleted vectors
+    /// in between, and the space may have been embedded anew since. Empty
+    /// when the read reads no vectors.
+    #[serde(skip)]
+    pub purge_epochs: Vec<(OwnerId, u64)>,
 }
 
 #[cfg(test)]
 mod candidate_bound_serialization_tests {
     use super::MemorySearchPage;
+    use crate::MemoryId;
     use crate::storage_ports::CandidateBound;
 
     #[test]
@@ -285,6 +326,8 @@ mod candidate_bound_serialization_tests {
             results: Vec::new(),
             has_more: false,
             candidate_bound: CandidateBound::Bounded,
+            recency_resume_before: None,
+            purge_epochs: Vec::new(),
         };
         let json = serde_json::to_value(&page).expect("search page serializes");
         assert_eq!(
@@ -293,6 +336,28 @@ mod candidate_bound_serialization_tests {
         );
         let restored: MemorySearchPage = serde_json::from_value(json).expect("legacy page decodes");
         assert_eq!(restored.candidate_bound, CandidateBound::Unknown);
+        assert_eq!(restored.recency_resume_before, None);
+    }
+
+    #[test]
+    fn bounded_empty_recency_page_round_trips_resume_frontier() {
+        let resume = (
+            time::OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("ts"),
+            MemoryId::new(uuid::Uuid::from_u128(42)),
+        );
+        let page = MemorySearchPage {
+            results: Vec::new(),
+            has_more: true,
+            candidate_bound: CandidateBound::Bounded,
+            recency_resume_before: Some(resume),
+            purge_epochs: Vec::new(),
+        };
+        let json = serde_json::to_value(&page).expect("bounded page serializes");
+        let restored: MemorySearchPage =
+            serde_json::from_value(json).expect("bounded page deserializes");
+        assert!(restored.results.is_empty());
+        assert!(restored.has_more);
+        assert_eq!(restored.recency_resume_before, Some(resume));
     }
 }
 
@@ -900,6 +965,7 @@ mod tests {
             };
             let result = super::MemorySearchResult {
                 memory_id: crate::MemoryId::new(crate::new_memory_uuid(0)),
+                owner_id: crate::OwnerId::new(uuid::Uuid::from_u128(3)),
                 writer,
                 kind: crate::EntityKind::Fact,
                 schema_id: crate::SchemaId::new("core/agent-note-v1".into()),

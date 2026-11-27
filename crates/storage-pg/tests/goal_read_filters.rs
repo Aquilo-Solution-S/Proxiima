@@ -68,7 +68,7 @@ async fn fact(pg: &PgStorage, owner: OwnerId, schema: &str, targets: &[Uuid]) ->
     );
     let authorized =
         AuthorizedFactWrite::new_with_links_for_tests(permit, draft, None, Vec::new(), links);
-    pg.ingest_authorized_fact_atomic(&authorized, &[])
+    pg.ingest_authorized_fact_atomic(&authorized, &proxiima_core::WriteSpaces::declined())
         .await
         .unwrap()
         .memory_id

@@ -233,11 +233,57 @@ pub(super) async fn lock_sources(
     Ok(())
 }
 
+/// Every source Owner's route revision lock, shared and in ascending order,
+/// before any Owner's rows are read: a purge batch holds it exclusively, so
+/// the rebuild never reads an Owner's embedding spaces while a batch retires
+/// them and never queues a successor job in a space a batch has deleted.
+/// Taken without waiting: a batch can wait on a transfer's owner fence while
+/// the transfer waits on the table locks [`lock_sources`] took, so waiting
+/// here would close a cycle. `Proxiima.SchemaEvolution.sourceFenceOrder`.
+async fn hold_source_owner_routes(
+    tx: &mut Transaction<'_, Postgres>,
+    owners: &[Uuid],
+) -> Result<(), StorageError> {
+    for owner in owners {
+        if !crate::verbs::fact_embeddings::try_hold_route_revision_tx(
+            tx.as_mut(),
+            &OwnerId::new(*owner),
+        )
+        .await?
+        {
+            return Err(StorageError::Retryable(
+                "an embedding purge holds a schema evolution source Owner's route lock; \
+                 roll back and retry"
+                    .into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The caller's transaction is the spring: under a snapshot isolation the
+/// rebuild would read the source Owners' retired spaces as of the
+/// transaction's first statement, not after the route locks it takes.
+async fn require_read_committed(tx: &mut Transaction<'_, Postgres>) -> Result<(), StorageError> {
+    let isolation: String = sqlx::query_scalar("SHOW transaction_isolation")
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(map_err)?;
+    if isolation == "read committed" {
+        return Ok(());
+    }
+    Err(StorageError::Refused {
+        rule: proxiima_core::StorageRule::ReadCommittedRequired,
+        detail: "schema evolution requires READ COMMITTED".into(),
+    })
+}
+
 pub(super) async fn run(
     registry: &PgSidecarRegistryFrozen,
     tx: &mut Transaction<'_, Postgres>,
     declaration: &SchemaEvolution,
 ) -> Result<(), StorageError> {
+    require_read_committed(tx).await?;
     let program = registry
         .evolution_programs
         .get(declaration.id)
@@ -290,6 +336,7 @@ pub(super) async fn run(
     if owners.is_empty() {
         return apply::record_completion(tx, program).await;
     }
+    hold_source_owner_routes(tx, &owners).await?;
     let store_number: i32 =
         sqlx::query_scalar("SELECT store_number FROM proxiima_core.store_identity WHERE singleton")
             .fetch_one(&mut **tx)

@@ -213,7 +213,7 @@ mod tests {
                 memory.memory_id.into_inner(),
                 &Reach::of(&permit),
                 RouteSpaces {
-                    spaces: &[],
+                    spaces: &proxiima_core::WriteSpaces::declined(),
                     non_embeddable_schemas: &[],
                 },
             )

@@ -781,6 +781,15 @@ pub(crate) async fn forget_memory_oneshot_in_transaction(
     t: Uuid,
     reach: &Reach,
 ) -> Result<(), StorageError> {
+    // The route revision lock comes before every other lock of the owner, as
+    // a write session takes it before its forget: a purge batch holds it
+    // exclusively while it deletes the vectors and heads this forget deletes,
+    // in an order neither statement fixes.
+    crate::verbs::fact_embeddings::hold_route_revision_tx(
+        tx.as_mut(),
+        &OwnerId::from(reach.owner_id),
+    )
+    .await?;
     forget_marked(
         &mut tx,
         sidecars,
@@ -885,6 +894,13 @@ async fn restore_in_lifecycle(
     reach: &Reach,
     embeddings: crate::verbs::fact_embeddings::RouteSpaces<'_>,
 ) -> Result<(), StorageError> {
+    // The route revision lock comes before every other lock of the owner.
+    let route = crate::verbs::fact_embeddings::admit_route_revision_tx(
+        tx.as_mut(),
+        &OwnerId::from(reach.owner_id),
+        embeddings.spaces,
+    )
+    .await?;
     lock_owner_fence_shared_tx(tx, &OwnerId::from(reach.owner_id)).await?;
     let handle = probe_memory_handle_for_owner(tx, t, reach.owner_id)
         .await?
@@ -935,13 +951,13 @@ async fn restore_in_lifecycle(
                 tx,
                 reach.owner_id,
                 t,
-                embeddings.spaces,
+                embeddings.spaces.spaces(),
             )
             .await?;
         }
         sync_memory_head(tx, handle).await?;
     }
-    Ok(())
+    route.persist(tx.as_mut()).await
 }
 
 /// Hard-delete one admission of an abandoned owner.

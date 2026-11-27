@@ -422,7 +422,7 @@ pub(crate) use debt::{
     find_in_flight_intents_for_entities, find_in_flight_intents_for_owner,
     invalidate_publish_intents, release_failed_publish_intents, renew_publish_intents,
     resolve_prior_debt_for_takeover, settle_entity_debt, settle_owner_debt, sweep_index,
-    sweep_index_bounded,
+    sweep_index_bounded, sweep_index_bounded_with_lease,
 };
 #[cfg(any(test, feature = "testkit"))]
 #[doc(hidden)]

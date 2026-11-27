@@ -151,18 +151,21 @@ pub async fn stage_previous_head(
     )
     .execute(&mut *transaction)
     .await?;
-    sqlx::query("DROP TABLE proxiima_core.vector_index_unsent_intents")
-        .execute(&mut *transaction)
-        .await?;
     sqlx::query(
-        "DELETE FROM proxiima_core.owner_rls_installed
-          WHERE schema_name = 'proxiima_core' AND table_name = 'vector_index_unsent_intents'",
+        "DROP TABLE proxiima_core.vector_index_unsent_intents,
+                    proxiima_core.embedding_route_revisions",
     )
     .execute(&mut *transaction)
     .await?;
     sqlx::query(
-        "DELETE FROM proxiima_core.owner_rls_table
-          WHERE schema_name = 'proxiima_core' AND table_name = 'vector_index_unsent_intents'",
+        "WITH installed AS (
+             DELETE FROM proxiima_core.owner_rls_installed
+              WHERE schema_name = 'proxiima_core'
+                AND table_name IN ('vector_index_unsent_intents', 'embedding_route_revisions')
+         )
+         DELETE FROM proxiima_core.owner_rls_table
+          WHERE schema_name = 'proxiima_core'
+            AND table_name IN ('vector_index_unsent_intents', 'embedding_route_revisions')",
     )
     .execute(&mut *transaction)
     .await?;
@@ -660,6 +663,14 @@ impl TestMemory {
         self
     }
 
+    /// Admit the memory from `source_id` under `ingest_key`.
+    #[must_use]
+    pub fn source(mut self, source_id: &str, ingest_key: &str) -> Self {
+        self.command.source_id = Some(source_id.to_owned());
+        self.command.ingest_key = Some(ingest_key.to_owned());
+        self
+    }
+
     /// The memories this one references.
     #[must_use]
     pub fn references(mut self, references: Vec<EdgeEndpoint>) -> Self {
@@ -715,7 +726,10 @@ pub(crate) async fn create_interpretation(
         AuthorizedNodeLinks::new_for_tests(Vec::new(), references),
     )
     .with_sidecar_payloads_for_tests(vec![proxiima_core::SidecarPayload::perspective(payload)]);
-    Ok(pg.ingest_authorized_fact(&authorized, &[]).await?.memory_id)
+    Ok(pg
+        .ingest_authorized_fact(&authorized, &proxiima_core::WriteSpaces::declined())
+        .await?
+        .memory_id)
 }
 
 /// Stable writer for synthetic storage rows with no authenticated request.
@@ -868,6 +882,7 @@ impl EmbeddingHome for PgStorage {
                 owner,
                 entity,
                 vectors,
+                route_revision: None,
                 proof: EmbeddingWriteProof::for_direct_write_for_tests(),
             }])
             .await?;
@@ -1013,6 +1028,102 @@ pub async fn enqueue_embedding_job(
         .map_err(|err| StorageError::Unavailable(err.to_string()))
 }
 
+/// One batch of a purge of `owner`'s embedding state outside `keep` through
+/// a route read at `revision`, up to `limit` rows per table: the batch the
+/// engine's purge repeats until one deletes fewer than its limit
+/// (`crate::verbs::fact_embeddings::purge_embedding_spaces`).
+///
+/// # Errors
+///
+/// As the batch: `RouteRevisionStale` below the Owner's minimum, otherwise
+/// storage errors from the deletes.
+pub async fn purge_embedding_batch(
+    pg: &PgStorage,
+    owner: OwnerId,
+    keep: &[proxiima_core::EmbeddingSpace],
+    limit: i64,
+    revision: Option<u64>,
+) -> Result<proxiima_core::EmbeddingPurgeOutcome, StorageError> {
+    crate::verbs::fact_embeddings::purge_embedding_spaces(
+        pg.pool_for_tests(),
+        &pg.platform_scope_for_host(),
+        &owner,
+        keep,
+        limit,
+        revision,
+    )
+    .await
+}
+
+/// Wait until `count` backends of `pool`'s database wait on a lock of any
+/// kind: an advisory lock, a row, a transaction.
+///
+/// # Panics
+///
+/// When fewer wait after five seconds, or the read fails.
+pub async fn wait_for_lock_waiters(pool: &sqlx::PgPool, count: i64) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(DISTINCT l.pid)
+               FROM pg_locks l
+               JOIN pg_stat_activity a ON a.pid = l.pid
+              WHERE NOT l.granted
+                AND a.datname = current_database()",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("read lock waiters");
+        if waiting >= count {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected {count} lock waiters, saw {waiting}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// Wait until a backend waits on `owner`'s embedding route revision lock
+/// (`crate::verbs::fact_embeddings::hold_route_revision_tx`).
+///
+/// # Panics
+///
+/// When none waits after five seconds, or the read fails.
+pub async fn wait_for_route_lock_waiter(pool: &sqlx::PgPool, owner: OwnerId) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1
+                   FROM pg_locks l,
+                        LATERAL (SELECT hashtextextended(
+                            'proxiima-embedding-route-rev:' || $1::text, 0) AS h) k
+                  WHERE l.locktype = 'advisory'
+                    AND l.objsubid = 1
+                    AND NOT l.granted
+                    AND l.database = (SELECT oid FROM pg_database
+                                       WHERE datname = current_database())
+                    AND l.classid::bigint = ((k.h >> 32) & x'ffffffff'::bigint)
+                    AND l.objid::bigint = (k.h & x'ffffffff'::bigint)
+             )",
+        )
+        .bind(owner.into_inner())
+        .fetch_one(pool)
+        .await
+        .expect("read route lock waiters");
+        if waiting {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected a waiter on owner {owner}'s route revision lock"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
 /// A `core/agent-note-v1` Fact with defaults, written the way production
 /// writes a typed Fact: the payload through the ordinary ingest, so the
 /// admission stamps `sidecar_tables` and fills the sidecar and projection
@@ -1085,7 +1196,8 @@ impl TestNote {
             Vec::new(),
         )
         .with_sidecar_payloads_for_tests(vec![proxiima_core::SidecarPayload::fact(self.note)]);
-        pg.ingest_authorized_fact(&authorized, &[]).await
+        pg.ingest_authorized_fact(&authorized, &proxiima_core::WriteSpaces::declined())
+            .await
     }
 }
 
@@ -1243,7 +1355,8 @@ impl TestDerived {
             Vec::new(),
         )
         .with_sidecar_payloads_for_tests(vec![payload]);
-        pg.ingest_authorized_fact(&authorized, &[]).await
+        pg.ingest_authorized_fact(&authorized, &proxiima_core::WriteSpaces::declined())
+            .await
     }
 }
 

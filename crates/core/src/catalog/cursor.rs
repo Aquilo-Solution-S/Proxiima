@@ -141,6 +141,14 @@ impl FingerprintedCursor {
         }
         Ok(wire.c)
     }
+
+    /// The payload of a well-formed token of this version, whatever query it
+    /// is bound to. It only chooses which fingerprint to check: the caller
+    /// still [`Self::decode`]s the token against that fingerprint.
+    pub(crate) fn peek<C: DeserializeOwned>(&self, raw: &str) -> Option<C> {
+        let wire: WireEnvelope<C> = decode_token(raw)?;
+        (wire.v == self.version).then_some(wire.c)
+    }
 }
 
 #[cfg(test)]

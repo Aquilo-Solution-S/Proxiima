@@ -1460,6 +1460,7 @@ async fn purge_embedding_spaces_serializes_with_remote_publish_without_deadlock(
             &owner,
             &[],
             100,
+            None,
         )
         .await
     });
@@ -1495,6 +1496,7 @@ async fn purge_embedding_spaces_serializes_with_remote_publish_without_deadlock(
 /// locked `doomed_heads` set (which would leave an `embedding_heads` row with
 /// zero vectors that `MissingOnly` reconciliation skips).
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn local_purge_never_deletes_vectors_of_concurrently_published_head() {
     use crate::test_fixtures::{TestMemory, fresh_pg};
     use proxiima_core::storage_ports::{EmbeddingWrite, EmbeddingWritePort, EmbeddingWriteProof};
@@ -1526,6 +1528,7 @@ async fn local_purge_never_deletes_vectors_of_concurrently_published_head() {
             memory_id: m1,
         },
         vectors: &vec_data,
+        route_revision: None,
         proof: EmbeddingWriteProof::for_direct_write_for_tests(),
     }])
     .await
@@ -1549,23 +1552,40 @@ async fn local_purge_never_deletes_vectors_of_concurrently_published_head() {
             &owner,
             &[],
             100,
+            None,
         )
         .await
     });
     wait_for_advisory_waiter(&pool).await;
 
-    // Publish m2 locally while purge is paused between selection and deletion.
-    pg.insert_embeddings(&[EmbeddingWrite {
-        owner: &owner,
-        entity: EmbeddableEntityRef::Memory {
-            kind: MemoryKind::Fact,
-            memory_id: m2,
-        },
-        vectors: &vec_data,
-        proof: EmbeddingWriteProof::for_direct_write_for_tests(),
-    }])
-    .await
-    .unwrap();
+    // Publish m2 while purge is paused between selection and deletion: the
+    // publication waits on the owner's route revision lock the purge holds
+    // exclusively, and lands once the purge committed.
+    let pg_pub = pg.clone();
+    let pub_task = tokio::spawn(async move {
+        let vec_data = [SpaceVector::new(
+            EmbeddingSpace::new("local-purge", EmbeddingDim::D384),
+            vec![1.0; 384],
+        )
+        .unwrap()];
+        pg_pub
+            .insert_embeddings(&[EmbeddingWrite {
+                owner: &owner,
+                entity: EmbeddableEntityRef::Memory {
+                    kind: MemoryKind::Fact,
+                    memory_id: m2,
+                },
+                vectors: &vec_data,
+                route_revision: None,
+                proof: EmbeddingWriteProof::for_direct_write_for_tests(),
+            }])
+            .await
+    });
+    wait_for_advisory_waiter_on_key(
+        &pool,
+        &format!("proxiima-embedding-route-rev:{}", owner.into_inner()),
+    )
+    .await;
 
     hold_m1.commit().await.unwrap();
     let purged = tokio::time::timeout(std::time::Duration::from_secs(5), purge_task)
@@ -1575,6 +1595,11 @@ async fn local_purge_never_deletes_vectors_of_concurrently_published_head() {
         .unwrap();
     assert_eq!(purged.heads, 1);
     assert_eq!(purged.vectors, 1);
+    tokio::time::timeout(std::time::Duration::from_secs(5), pub_task)
+        .await
+        .expect("the publication completes once the purge committed")
+        .unwrap()
+        .unwrap();
 
     let (m2_heads, m2_vecs): (i64, i64) = sqlx::query_as(
         "SELECT (SELECT count(*) FROM proxiima_core.embedding_heads WHERE entity_id = $1),
@@ -1629,6 +1654,7 @@ async fn local_publish_batch_and_purge_share_canonical_key_lock_order() {
             memory_id,
         },
         vectors: &vec_data,
+        route_revision: None,
         proof: EmbeddingWriteProof::for_direct_write_for_tests(),
     };
     pg.insert_embeddings(&[make_write(a), make_write(b)])
@@ -1651,6 +1677,7 @@ async fn local_publish_batch_and_purge_share_canonical_key_lock_order() {
             &owner,
             &[],
             100,
+            None,
         )
         .await
     });
@@ -1660,8 +1687,9 @@ async fn local_publish_batch_and_purge_share_canonical_key_lock_order() {
     )
     .await;
 
-    // Reverse-ordered `[B, A]` local publish batch must also lock `[A, B]`
-    // canonically (waiting specifically on A behind purge instead of B).
+    // A reverse-ordered `[B, A]` local publish batch of the same owner waits
+    // behind the purge on the owner's route revision lock, before any key
+    // lock, and locks `[A, B]` canonically once the purge committed.
     let pg_pub = pg.clone();
     let pub_task = tokio::spawn(async move {
         let vec_data = [SpaceVector::new(
@@ -1676,13 +1704,14 @@ async fn local_publish_batch_and_purge_share_canonical_key_lock_order() {
                 memory_id,
             },
             vectors: &vec_data,
+            route_revision: None,
             proof: EmbeddingWriteProof::for_direct_write_for_tests(),
         };
         pg_pub.insert_embeddings(&[w(b), w(a)]).await
     });
     wait_for_advisory_waiter_on_key(
         &pool,
-        &format!("proxiima-embedding:{}:local-order:384", a.into_inner()),
+        &format!("proxiima-embedding-route-rev:{}", owner.into_inner()),
     )
     .await;
 
@@ -1740,6 +1769,7 @@ async fn publish_and_queue_again(
         owner: &owner,
         entity,
         vectors: &vectors,
+        route_revision: None,
         proof: EmbeddingWriteProof::for_direct_write_for_tests(),
     }])
     .await
@@ -1755,11 +1785,11 @@ async fn publish_and_queue_again(
     .unwrap();
 }
 
-/// A worker claims a pending job while a purge holds that head's
-/// embedding-key lock: the worker's local publication locks the job row
-/// before it waits on the key lock. The purge deletes jobs only after the
-/// transaction holding its key locks committed, so neither waits on the other
-/// in a cycle (`40P01`). Both commit, and the claimed job settles through the
+/// A worker settles its claim while a purge holds that head's embedding-key
+/// lock: the worker's local publication waits on the owner's route revision
+/// lock, which the purge holds exclusively, before it locks the job row or a
+/// key. The purge keeps the claimed job, so neither waits on the other in a
+/// cycle (`40P01`). Both commit, and the claimed job settles through the
 /// worker.
 #[tokio::test]
 async fn purge_and_a_worker_settling_a_claim_behind_its_key_lock_both_commit() {
@@ -1783,9 +1813,16 @@ async fn purge_and_a_worker_settling_a_claim_behind_its_key_lock_both_commit() {
         memory_id,
     };
     publish_and_queue_again(&pg, owner, entity).await;
+    // The claim comes first: the purge deletes jobs before it takes key locks,
+    // and skips a job a worker holds.
+    let claims = pg.claim_pending_embedding_jobs(1, &[], &[]).await.unwrap();
+    let [claim] = claims.as_slice() else {
+        panic!("expected one claim, got {}", claims.len());
+    };
+    assert_eq!(claim.entity_id, memory_id);
 
-    // Hold the head's vector row so the purge statement takes its snapshot,
-    // with the job still pending, and then waits inside its first delete.
+    // Hold the head's vector row so the purge, past its job delete, waits
+    // inside its head and vector delete holding the head's key lock.
     let mut hold_vector = pool.begin().await.unwrap();
     let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *hold_vector)
@@ -1804,16 +1841,12 @@ async fn purge_and_a_worker_settling_a_claim_behind_its_key_lock_both_commit() {
             &owner,
             &[],
             100,
+            None,
         )
         .await
     });
     wait_for_row_lock_waiter_behind(&pool, holder).await;
 
-    let claims = pg.claim_pending_embedding_jobs(1, &[], &[]).await.unwrap();
-    let [claim] = claims.as_slice() else {
-        panic!("expected one claim, got {}", claims.len());
-    };
-    assert_eq!(claim.entity_id, memory_id);
     let (worker_pg, worker_claim) = (pg.clone(), claim.clone());
     let worker_task = tokio::spawn(async move {
         let vectors = [SpaceVector::new(worker_claim.space.clone(), vec![2.0; 384]).unwrap()];
@@ -1822,16 +1855,14 @@ async fn purge_and_a_worker_settling_a_claim_behind_its_key_lock_both_commit() {
                 owner: &worker_claim.owner,
                 entity,
                 vectors: &vectors,
+                route_revision: None,
                 proof: EmbeddingWriteProof::for_claim_for_tests(&worker_claim),
             }])
             .await
     });
     wait_for_advisory_waiter_on_key(
         &pool,
-        &format!(
-            "proxiima-embedding:{}:purge-claim:384",
-            memory_id.into_inner()
-        ),
+        &format!("proxiima-embedding-route-rev:{}", owner.into_inner()),
     )
     .await;
 
@@ -1909,6 +1940,7 @@ async fn purge_deletes_a_job_requeued_while_it_waits_on_the_row() {
             &owner,
             &[],
             100,
+            None,
         )
         .await
     });
@@ -2163,4 +2195,231 @@ async fn failed_put_cleanup_matches_ledger_vectors() {
         assert_failed_put_outcome(&mut read, n, case).await;
     }
     read.rollback().await.unwrap();
+}
+
+#[derive(Default)]
+struct PausableEntriesIndex {
+    inner: InMemoryVectorIndex,
+    pause_next_entries: std::sync::atomic::AtomicBool,
+    entries_entered: tokio::sync::Notify,
+    entries_release: tokio::sync::Notify,
+    delete_calls: std::sync::atomic::AtomicUsize,
+    set_owner_calls: std::sync::atomic::AtomicUsize,
+    set_head_calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl VectorIndex for PausableEntriesIndex {
+    async fn put_batch(
+        &self,
+        entries: &[proxiima_core::storage_ports::VectorPut<'_>],
+    ) -> Result<(), proxiima_core::storage_ports::VectorPutBatchError> {
+        self.inner.put_batch(entries).await
+    }
+    async fn delete(&self, keys: &[VectorKey], fence: i64) -> Result<(), StorageError> {
+        self.delete_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.delete(keys, fence).await
+    }
+    async fn set_owner(
+        &self,
+        targets: &[VectorMetadataTarget],
+        owner: OwnerId,
+        revision: i64,
+    ) -> Result<(), StorageError> {
+        self.set_owner_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.set_owner(targets, owner, revision).await
+    }
+    async fn set_head(
+        &self,
+        targets: &[VectorMetadataTarget],
+        is_head: bool,
+        revision: i64,
+    ) -> Result<(), StorageError> {
+        self.set_head_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.set_head(targets, is_head, revision).await
+    }
+    async fn nearest(
+        &self,
+        filter: &proxiima_core::storage_ports::VectorCandidateFilter,
+        query: &SpaceVector,
+        window: u32,
+    ) -> Result<proxiima_core::storage_ports::VectorCandidatePage, StorageError> {
+        self.inner.nearest(filter, query, window).await
+    }
+    async fn entries(
+        &self,
+        after: Option<&VectorKey>,
+        limit: u32,
+    ) -> Result<VectorEntryPage, StorageError> {
+        if self
+            .pause_next_entries
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.entries_entered.notify_one();
+            self.entries_release.notified().await;
+        }
+        self.inner.entries(after, limit).await
+    }
+}
+
+/// If a maintenance lease expires and is taken over while a remote sweep's
+/// `index.entries(...)` page scan is in flight, the displaced holder must fail
+/// with `StorageError::Unavailable` before issuing any remote `delete`,
+/// `set_owner`, or `set_head` calls and before deleting lost heads or
+/// requeueing embedding jobs.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn sweep_orphan_embedding_rows_with_lock_aborts_remote_repair_after_lease_takeover_during_entries()
+ {
+    use std::sync::atomic::Ordering;
+
+    let index = Arc::new(PausableEntriesIndex::default());
+    let (pg, _guard) =
+        fresh_pg_host_index("vector_index_sweep_fenced_during_entries", index.clone()).await;
+    let pool = pg.pool_for_tests().clone();
+    let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+    let live_note = crate::test_fixtures::TestNote::new("lost head", "body")
+        .create(&pg, owner)
+        .await
+        .unwrap();
+    let lost_entity = live_note.memory_id.into_inner();
+    let stale_entity = Uuid::now_v7();
+
+    // Seed a lost PG head (present in PG for a live memory, absent from host index).
+    sqlx::query(
+        "INSERT INTO proxiima_core.embedding_heads
+             (entity_id, model_id, dim, embedding_version, owner_id, vector_generation)
+         VALUES ($1, 'debt', 384, 1, $2, 1)",
+    )
+    .bind(lost_entity)
+    .bind(owner.into_inner())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Seed a stale remote vector entry (present in host index, absent from PG).
+    let vector = SpaceVector::new(
+        EmbeddingSpace::new("debt", EmbeddingDim::D384),
+        vec![1.0; 384],
+    )
+    .unwrap();
+    index
+        .inner
+        .put(
+            EmbeddableEntityRef::Memory {
+                kind: MemoryKind::Fact,
+                memory_id: MemoryId::new(stale_entity),
+            },
+            owner,
+            1,
+            1,
+            true,
+            &[vector],
+        )
+        .await
+        .unwrap();
+
+    let lock1 = pg
+        .try_embedding_maintenance_lock()
+        .await
+        .unwrap()
+        .expect("holder 1 acquired lease");
+    index.pause_next_entries.store(true, Ordering::SeqCst);
+
+    let pg_c = pg.clone();
+    let entered = index.entries_entered.notified();
+    tokio::pin!(entered);
+    let sweep_task = tokio::spawn(async move {
+        let res = pg_c.sweep_orphan_embedding_rows_with_lock(&lock1).await;
+        (res, lock1)
+    });
+
+    // Wait until holder 1 has entered `index.entries(...)`.
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered)
+        .await
+        .expect("holder 1 entered index.entries()");
+
+    // Expire holder 1's lease and let holder 2 take over while `entries()` is paused.
+    sqlx::query(
+        "UPDATE proxiima_core.maintenance_lease
+            SET expires_at = clock_timestamp() - interval '1 second'
+          WHERE name = 'embedding'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let lock2 = pg
+        .try_embedding_maintenance_lock()
+        .await
+        .unwrap()
+        .expect("holder 2 took over expired lease");
+
+    // Unblock `entries()` and verify holder 1 aborts before any remote or PG repair.
+    index.entries_release.notify_one();
+    let (res1, lock1) = sweep_task.await.unwrap();
+    assert!(
+        matches!(res1, Err(StorageError::Unavailable(_))),
+        "displaced holder must fail with Unavailable before repair, got {res1:?}"
+    );
+    drop(lock1);
+    assert_eq!(index.delete_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(index.set_owner_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(index.set_head_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        index.inner.entries(None, 10).await.unwrap().entries.len(),
+        1,
+        "stale remote entry must remain untouched by displaced holder"
+    );
+    let lost_head_count: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM proxiima_core.embedding_heads WHERE entity_id = $1",
+    )
+    .bind(lost_entity)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        lost_head_count, 1,
+        "lost head must remain untouched by displaced holder"
+    );
+    let queued_jobs: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM proxiima_core.embedding_jobs WHERE entity_id = $1",
+    )
+    .bind(lost_entity)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        queued_jobs, 0,
+        "displaced holder must not enqueue replacement embedding jobs"
+    );
+
+    // Holder 2 succeeds and performs both repairs.
+    let outcome = pg
+        .sweep_orphan_embedding_rows_with_lock(&lock2)
+        .await
+        .unwrap();
+    assert_eq!(outcome.embeddings_deleted, 1);
+    assert_eq!(outcome.heads_deleted, 1);
+    assert_eq!(index.delete_calls.load(Ordering::SeqCst), 1);
+    assert!(
+        index
+            .inner
+            .entries(None, 10)
+            .await
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    let queued_jobs_after: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM proxiima_core.embedding_jobs WHERE entity_id = $1",
+    )
+    .bind(lost_entity)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(queued_jobs_after, 1);
+    lock2.release().await.unwrap();
 }

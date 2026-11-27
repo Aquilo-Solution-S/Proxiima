@@ -155,6 +155,12 @@ struct PgWriteSession {
     host_state: Option<crate::RegisteredHostStateParticipant>,
     /// Set only on a session from `begin_series_erase`.
     series_erase: Option<SeriesEraseState>,
+    /// The Owners whose route revision lock this session holds.
+    route_revision_held: Vec<proxiima_core::OwnerId>,
+    /// Whether the session holds a lock: a Goal work unit holds the owner
+    /// fences of its Goal's and sources' Owners from begin, and every write
+    /// or advisory lock of the session takes one.
+    holds_locks: bool,
 }
 
 impl PgWriteSession {
@@ -162,6 +168,79 @@ impl PgWriteSession {
         self.tx.as_mut().ok_or_else(|| {
             StorageError::Internal("write session transaction is no longer open".into())
         })
+    }
+
+    /// Take `owner`'s route revision lock before the session's first write
+    /// of the Owner, so an embedding write later in the unit never takes it
+    /// after a fence or key lock a model move's purge waits for
+    /// (`verbs::fact_embeddings::hold_route_revision_tx`).
+    ///
+    /// Only a session that holds no lock yet waits for it. One that does
+    /// takes it without waiting: a purge holding it exclusively may wait for
+    /// an owner fence a transfer holds while that transfer waits for a fence
+    /// this session holds. When the lock is taken elsewhere, the session
+    /// rolls back, releasing its locks, and the write is
+    /// [`StorageError::Retryable`].
+    ///
+    /// `spaces` are the write's: one routed above the Owner's minimum raises
+    /// it, and one that routes a retired space again drops it, both under
+    /// the Owner's floor-write lock, which the write's admission takes and
+    /// the write persists only once it succeeded. A session that holds a
+    /// lock, of this Owner or another, takes that floor-write lock here
+    /// first, in the mode the admission needs, without waiting on it, since
+    /// another transaction may hold it while it waits on a lock this one
+    /// holds (`verbs::fact_embeddings::settle_route_without_waiting_tx`), and
+    /// rolls back the same way when it cannot. Every routed write does, one
+    /// that names no space and no revision included; only a declined write,
+    /// whose admission takes no lock, skips it
+    /// (`verbs::fact_embeddings::route_write`).
+    async fn hold_route_revision(
+        &mut self,
+        owner: proxiima_core::OwnerId,
+        spaces: Option<&proxiima_core::WriteSpaces>,
+    ) -> Result<(), StorageError> {
+        let holds_locks = self.holds_locks;
+        let settle = match spaces {
+            Some(spaces) if holds_locks => verbs::fact_embeddings::route_write(&owner, spaces)?,
+            _ => None,
+        };
+        let held = self.route_revision_held.contains(&owner);
+        if held && settle.is_none() {
+            return Ok(());
+        }
+        let tx = self.tx_mut()?;
+        let taken = if held {
+            Ok(true)
+        } else if !holds_locks {
+            verbs::fact_embeddings::hold_route_revision_tx(tx.as_mut(), &owner)
+                .await
+                .map(|()| true)
+        } else {
+            verbs::fact_embeddings::try_hold_route_revision_tx(tx.as_mut(), &owner).await
+        };
+        let raised = match (taken, settle) {
+            (Ok(true), Some(write)) => {
+                verbs::fact_embeddings::settle_route_without_waiting_tx(tx.as_mut(), write).await
+            }
+            (Ok(true), None) => Ok(()),
+            (Ok(false), _) => Err(StorageError::Retryable(format!(
+                "concurrent embedding route maintenance on owner {owner}; retry the unit of work"
+            ))),
+            (Err(err), _) => return Err(err),
+        };
+        if let Err(err) = raised {
+            if matches!(err, StorageError::Retryable(_))
+                && let Some(tx) = self.tx.take()
+            {
+                tx.rollback().await.map_err(map_err)?;
+            }
+            return Err(err);
+        }
+        if !held {
+            self.route_revision_held.push(owner);
+        }
+        self.holds_locks = true;
+        Ok(())
     }
 }
 
@@ -197,7 +276,7 @@ impl WriteSessionFactory for PgStorage {
             crate::owner_scope::require_owner_scope(owner_scope)?,
         )
         .await?;
-        Ok(self.session_from_transaction(tx))
+        Ok(self.session_from_transaction(tx, false))
     }
 
     async fn begin_host_state(
@@ -220,7 +299,7 @@ impl WriteSessionFactory for PgStorage {
             ));
         }
         let tx = self.platform_transaction().await?;
-        Ok(self.session_from_transaction(tx))
+        Ok(self.session_from_transaction(tx, false))
     }
 
     async fn begin_goal_work(
@@ -253,7 +332,7 @@ impl WriteSessionFactory for PgStorage {
         // The host-state dispatch and the declared Facts read whose Goal the
         // unit works from the transaction, under either scope.
         crate::owner_scope::bind_goal_work_owner(&mut tx, scope, owner).await?;
-        Ok(self.session_from_transaction(tx))
+        Ok(self.session_from_transaction(tx, true))
     }
 
     async fn retired_fact_owners(
@@ -303,8 +382,9 @@ impl WriteSessionFactory for PgStorage {
             .execute(&mut *tx)
             .await
             .map_err(crate::error::map_err)?;
-        // The erase's first locks, the owner fence exclusive among them: an
-        // ordinary unit of this owner holds it shared from its first write,
+        // The erase's first locks, the route revision lock (which the session
+        // then holds) and the owner fence exclusive among them: an ordinary
+        // unit of this owner holds the fence shared from its first write,
         // and a transfer takes it exclusively before it moves a series, so
         // the footprint below is one ownership snapshot. A unit of another
         // owner is not held up.
@@ -329,6 +409,8 @@ impl WriteSessionFactory for PgStorage {
                 cold_purge: verbs::forget::ColdPurgePlan::default(),
                 erased_entities: Vec::new(),
             }),
+            route_revision_held: vec![*permit.owner()],
+            holds_locks: true,
         }))
     }
 }
@@ -337,6 +419,7 @@ impl PgStorage {
     fn session_from_transaction(
         &self,
         tx: Transaction<'static, Postgres>,
+        holds_locks: bool,
     ) -> Box<dyn WriteSession> {
         Box::new(PgWriteSession {
             store_number: self.store_number,
@@ -347,6 +430,8 @@ impl PgStorage {
             cold: Arc::clone(&self.cold),
             host_state: self.host_state.clone(),
             series_erase: None,
+            route_revision_held: Vec::new(),
+            holds_locks,
         })
     }
 }
@@ -359,6 +444,7 @@ impl WriteSession for PgWriteSession {
             .execute(&mut **self.tx_mut()?)
             .await
             .map_err(crate::error::map_err)?;
+        self.holds_locks = true;
         Ok(())
     }
 
@@ -368,6 +454,7 @@ impl WriteSession for PgWriteSession {
             .execute(&mut **self.tx_mut()?)
             .await
             .map_err(crate::error::map_err)?;
+        self.holds_locks = true;
         Ok(())
     }
 
@@ -410,11 +497,23 @@ impl WriteSession for PgWriteSession {
         Ok(head.map(MemoryId::new))
     }
 
+    async fn embedding_route_min_revision(
+        &mut self,
+        owner: &proxiima_core::OwnerId,
+    ) -> Result<Option<u64>, StorageError> {
+        verbs::fact_embeddings::route_min_revision_tx(self.tx_mut()?.as_mut(), owner).await
+    }
+
     async fn ingest_authorized_fact(
         &mut self,
         authorized: &AuthorizedFactWrite,
-        embedding_spaces: &[proxiima_core::EmbeddingSpace],
+        embedding_spaces: &proxiima_core::WriteSpaces,
     ) -> Result<FactIngestOutcome, StorageError> {
+        self.hold_route_revision(
+            *authorized.owner_write_permit().owner(),
+            Some(embedding_spaces),
+        )
+        .await?;
         let sidecar_payloads = authorized.sidecar_payloads();
         let fact_sidecars = self.sidecars.writing(authorized.draft());
         let payloads = sidecar_payloads.to_vec();
@@ -483,6 +582,8 @@ impl WriteSession for PgWriteSession {
         req: &AuthorDerivedRequest<'_>,
         permit: &OwnerWritePermit,
     ) -> Result<AuthorDerivedOutcome, StorageError> {
+        self.hold_route_revision(*permit.owner(), Some(req.queued_spaces))
+            .await?;
         let draft = verbs::derive_append::DerivedDraft::from_request(req, self.store_number);
         let sidecars = self.sidecars.writing_derived(&draft);
         let sidecar_payload = req.sidecar_payload.clone();
@@ -496,26 +597,10 @@ impl WriteSession for PgWriteSession {
         let tx = self.tx.as_mut().ok_or_else(|| {
             StorageError::Internal("write session transaction is no longer open".into())
         })?;
-        verbs::derive_append::validate_retained_pins_in_tx(tx, &draft, req.retained_pins).await?;
-        let new_origins = verbs::derive_append::new_origins(req.origins, req.retained_pins);
-        let new_references =
-            verbs::derive_append::new_references(req.references, req.retained_pins);
-        verbs::derive_append::validate_derived_origins_in_tx(
-            tx,
-            &draft,
-            &new_origins,
-            &new_references,
-        )
-        .await?;
-        verbs::derive_append::validate_derived_reference_kinds_in_tx(
-            tx,
-            &draft,
-            &new_origins,
-            &new_references,
-        )
-        .await?;
+        let admitted = verbs::derive_append::admit_owner_derived_in_tx(tx, &draft, req).await?;
         let outcome = verbs::derive_append::append_derived_with_content_payloads_in_tx(
             tx,
+            &admitted,
             permit,
             &draft,
             verbs::derive_append::DerivedAdmissionInput {
@@ -568,6 +653,7 @@ impl WriteSession for PgWriteSession {
             )
             .await?,
         );
+        admitted.persist(tx).await?;
         Ok(AuthorDerivedOutcome {
             memory_id: outcome.memory_id,
             idempotent_replay: outcome.idempotent_replay,
@@ -592,6 +678,7 @@ impl WriteSession for PgWriteSession {
         req: &CreateGoalAtomicRequest<'_>,
         permit: &OwnerWritePermit,
     ) -> Result<GoalWriteOutcome, StorageError> {
+        self.hold_route_revision(*permit.owner(), None).await?;
         let tx = self.tx.as_mut().ok_or_else(|| {
             StorageError::Internal("write session transaction is no longer open".into())
         })?;
@@ -630,6 +717,7 @@ impl WriteSession for PgWriteSession {
                 )));
             }
         }
+        self.hold_route_revision(*permit.owner(), None).await?;
         let tx = self.tx_mut()?;
         crate::access::fences::lock_owner_fence_shared_tx(tx, permit.owner()).await?;
         // The participant runs on the unit's own transaction.
@@ -644,6 +732,7 @@ impl WriteSession for PgWriteSession {
         permit: &OwnerWritePermit,
         memory_id: MemoryId,
     ) -> Result<(), StorageError> {
+        self.hold_route_revision(*permit.owner(), None).await?;
         let owner = permit.owner();
         let owner_id = owner.into_inner();
         let t = memory_id.into_inner();

@@ -281,6 +281,52 @@ async fn an_evolution_outside_the_migration_lane_is_refused() {
     result.expect("migration lane refusal");
 }
 
+/// A caller's transaction under a snapshot isolation would read the source
+/// Owners' retired embedding spaces as of its first statement, before the
+/// route locks the evolution waits for: refused before it reads anything.
+#[tokio::test]
+async fn an_evolution_on_a_repeatable_read_transaction_is_refused() {
+    let database = format!("proxiima_test_{}", Uuid::now_v7().simple());
+    create_core_db(&database)
+        .await
+        .expect("PG required for test");
+    let result = async {
+        let (_, platform_url) = split_role_urls(&database).await?;
+        let platform = PgPool::connect(&platform_url).await?;
+        let owner = owner(&platform).await?;
+        let mut tx = platform
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ")
+            .await?;
+        sqlx::query("SELECT set_config('app.proxiima_scope','platform',true)")
+            .execute(&mut *tx)
+            .await?;
+        // Raw INSERT on purpose: the store identity a bare core database lacks, written inside the evolution transaction.
+        sqlx::query("INSERT INTO proxiima_core.store_identity(singleton,store_number) VALUES(true,0) ON CONFLICT (singleton) DO NOTHING")
+            .execute(&mut *tx).await?;
+        // Raw INSERT on purpose: a blob under the old source schema, so the evolution has a pending step to run.
+        sqlx::query("INSERT INTO proxiima_core.blob(owner_id,schema_id,content_hash) VALUES($1,$2,decode(repeat('01',32),'hex'))")
+            .bind(owner).bind(SOURCE_SCHEMA).execute(&mut *tx).await?;
+        let refused = frozen_registry()
+            .run_schema_evolution(&mut tx, &EVOLUTION)
+            .await
+            .expect_err("an evolution runs only under READ COMMITTED");
+        assert!(
+            matches!(
+                refused,
+                StorageError::Refused {
+                    rule: StorageRule::ReadCommittedRequired,
+                    ..
+                }
+            ),
+            "{refused:?}"
+        );
+        Ok::<(), sqlx::Error>(())
+    }
+    .await;
+    drop_db(&database).await.expect("drop test database");
+    result.expect("repeatable read refusal");
+}
+
 #[tokio::test]
 async fn cited_object_chain_moves_upload_to_terminal_primary() {
     let database = format!("proxiima_test_{}", Uuid::now_v7().simple());

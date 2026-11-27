@@ -353,7 +353,9 @@ the source ends, or the frame limit is reached. See the
 ## Embeddings
 
 An embedding client enables semantic retrieval; lexical retrieval works without
-one. A host may route clients per owner. The configured embedding space keys
+one. A host may route clients per owner; the canonical host does so through
+the gateway `PROXIIMA_EMBED_ROUTER_URL` names
+([embedding router](host-integration.md#embedding-router)). The configured embedding space keys
 vectors by model identity and dimension. Include any distinct document
 preprocessing in the configured model identity. See the
 [embedding rules](ledger.md#embeddings). Use the embedding migration/coverage APIs when moving an
@@ -368,11 +370,14 @@ owner between models.
 | Orphan embedding rows | Run authorized embedding maintenance |
 | Poor minimum sampled recall | Inspect the affected model/dimension and HNSW tuning/index health; an aggregate can conceal a degraded owner |
 
-`proxiima-mcp maintain-embeddings` performs one maintenance pass. The host's
-operator-only observability APIs expose backlog, coverage, orphan counts, and
-recall checks. Their authorization is distinct from ordinary owner retrieval.
-Vacuum and index rebuild scheduling depend on measured tuples, bytes, latency,
-and recall; they are database operations.
+`proxiima-mcp maintain-embeddings` performs one maintenance pass under the
+embedding maintenance lease; when `PROXIIMA_EMBED_ROUTER_URL` is configured, it
+reconciles each owner's routed `current` and `next` spaces rather than a single
+model, and skips an owner whose route still lags its minimum route revision;
+a single-model pass skips every owner a model move fenced. The host's operator-only observability APIs expose backlog, coverage,
+orphan counts, and recall checks. Their authorization is distinct from ordinary
+owner retrieval. Vacuum and index rebuild scheduling depend on measured tuples,
+bytes, latency, and recall; they are database operations.
 
 The local canary samples nonempty owner/model/dimension strata deterministically
 and bounds the number of exact/index comparisons. `sample_count` against

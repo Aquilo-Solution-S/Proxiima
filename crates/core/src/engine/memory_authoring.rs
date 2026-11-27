@@ -1,4 +1,5 @@
 use super::Engine;
+use super::embeddings::WriteRouteGuard;
 use crate::authz::EngineAuthority;
 use crate::edge::{EdgeEndpoint, MemoryPinField};
 use crate::error::ProtocolError;
@@ -22,7 +23,7 @@ pub(super) struct PreparedDerived<P = super::pipeline::WritePermit> {
     pub(super) sidecar_payload: SidecarPayload,
     pub(super) supersedes: Option<MemoryId>,
     pub(super) lexical_language: Option<String>,
-    pub(super) queued_spaces: Vec<crate::EmbeddingSpace>,
+    pub(super) queued_spaces: crate::WriteSpaces,
     pub(super) origins: Vec<EdgeEndpoint>,
     pub(super) references: Vec<EdgeEndpoint>,
     pub(super) retained_pins: Option<crate::RetainedPins>,
@@ -699,7 +700,10 @@ impl Engine {
         A: EngineAuthority + ?Sized,
     {
         let write_permit = self.authorize_write_limit(authority, &owner).await?;
-        let embedding_spaces = self.write_route(&owner).await?.write_spaces();
+        // Route the Owner the permit resolved `owner` to: the memory is its.
+        let (embedding_spaces, _write_guard) = self
+            .write_route(write_permit.owner_write_permit().owner())
+            .await?;
         self.storage()
             .memory_authoring
             .memory_authoring
@@ -734,8 +738,8 @@ impl Engine {
             let operation = self.operation_authority(authority)?;
             return self.derive_goal_work(operation.authz(), goal, memory).await;
         }
-        let item = self
-            .prepare_derived_memory(authority, memory, &[], &[])
+        let (item, _write_guard) = self
+            .prepare_derived_memory(authority, memory, &[], &[], None)
             .await?;
         let req = item.storage_request();
         let outcome = self
@@ -775,8 +779,8 @@ impl Engine {
             .await?;
         let owner = command.controller();
         let permit = crate::GoalWorkPermit::new(command, kind, memory.target, authz.bound_reads());
-        let item = self
-            .prepare_derived_with_permit(authz, memory, &[], &[], owner, permit)
+        let (item, _write_guard) = self
+            .prepare_derived_with_permit(authz, memory, &[], &[], owner, permit, None)
             .await?;
         let request = item.storage_request();
         self.storage()
@@ -880,14 +884,19 @@ impl Engine {
         Ok(guided_by.to_vec())
     }
 
-    /// Shared authorization, provenance, references, and embedding preparation.
+    /// Shared authorization, provenance, references, and embedding
+    /// preparation. The guard admits the item's queued spaces: hold it until
+    /// the write commits ([`Self::write_route`]). A unit of work passes its
+    /// open `session`, which may hold the pool's last connection: the route's
+    /// minimum is read in it ([`Self::write_route_in`]).
     pub(super) async fn prepare_derived_memory<A>(
         &self,
         authority: &A,
         memory: DerivedMemory,
         session_kinds: &[(MemoryId, EntityKind)],
         session_goals: &[(crate::GoalId, OwnerId)],
-    ) -> Result<PreparedDerived, ProtocolError>
+        session: Option<&mut dyn crate::storage_ports::WriteSession>,
+    ) -> Result<(PreparedDerived, WriteRouteGuard), ProtocolError>
     where
         A: EngineAuthority + ?Sized,
     {
@@ -907,10 +916,12 @@ impl Engine {
             session_goals,
             owner,
             write_permit,
+            session,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn prepare_derived_with_permit<A, P>(
         &self,
         authority: &A,
@@ -919,7 +930,8 @@ impl Engine {
         session_goals: &[(crate::GoalId, OwnerId)],
         owner: OwnerId,
         write_permit: P,
-    ) -> Result<PreparedDerived<P>, ProtocolError>
+        session: Option<&mut dyn crate::storage_ports::WriteSession>,
+    ) -> Result<(PreparedDerived<P>, WriteRouteGuard), ProtocolError>
     where
         A: EngineAuthority + ?Sized,
     {
@@ -996,10 +1008,11 @@ impl Engine {
         };
         validate_typed_invocation(&memory, memory_id, kind, phase, &origins)
             .map_err(map_derived_storage_error)?;
-        let queued_spaces = self
-            .embedding_spaces_for_write(&owner, memory.sidecar_payload.schema_id.as_str())
+        let schema = memory.sidecar_payload.schema_id.as_str();
+        let (queued_spaces, write_route_guard) = self
+            .embedding_spaces_for_write_in(&owner, schema, session)
             .await?;
-        Ok(PreparedDerived {
+        let prepared = PreparedDerived {
             owner,
             write_permit,
             memory_id,
@@ -1018,7 +1031,8 @@ impl Engine {
             external_references,
             guided_by,
             request: memory.request,
-        })
+        };
+        Ok((prepared, write_route_guard))
     }
 
     async fn prepare_derived_references<A: EngineAuthority + ?Sized>(
@@ -1149,7 +1163,7 @@ impl Engine {
         references: &[EdgeEndpoint],
     ) -> Result<AuthorDerivedOutcome, StorageError> {
         validate_operator_memory_invocation_request(&req)?;
-        let queued_spaces = self
+        let (queued_spaces, _write_guard) = self
             .embedding_spaces_for_write(&req.owner, req.schema_id.as_str())
             .await
             .map_err(|err| StorageError::Internal(err.to_string()))?;

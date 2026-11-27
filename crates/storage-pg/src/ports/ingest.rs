@@ -10,7 +10,7 @@ impl FactIngestPort for PgStorage {
     async fn ingest_authorized_fact_atomic(
         &self,
         authorized: &AuthorizedFactWrite,
-        embedding_spaces: &[proxiima_core::EmbeddingSpace],
+        embedding_spaces: &proxiima_core::WriteSpaces,
     ) -> Result<FactIngestOutcome, StorageError> {
         if !authorized.sidecar_payloads().is_empty() {
             return Err(StorageError::ConstraintViolation(
@@ -29,7 +29,7 @@ impl FactIngestPort for PgStorage {
     async fn ingest_authorized_fact(
         &self,
         authorized: &AuthorizedFactWrite,
-        embedding_spaces: &[proxiima_core::EmbeddingSpace],
+        embedding_spaces: &proxiima_core::WriteSpaces,
     ) -> Result<FactIngestOutcome, StorageError> {
         let sidecar_payloads = authorized.sidecar_payloads();
         let natural_key = verbs::fact_ingest::fact_natural_key(

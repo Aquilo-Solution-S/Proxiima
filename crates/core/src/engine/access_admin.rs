@@ -472,7 +472,7 @@ impl Engine {
             AuthzOperation::EntityTransfer { entity, to_owner },
         )?;
 
-        let embedding_spaces = self.write_route(&to_owner).await?.write_spaces();
+        let (embedding_spaces, _write_guard) = self.write_route(&to_owner).await?;
         // Old-owner readers lose future access unless they hold a destination role, and past reads are never retracted.
         let transferred = self
             .storage()

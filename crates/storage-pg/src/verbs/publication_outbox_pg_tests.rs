@@ -159,7 +159,8 @@ async fn ingest_listenable_with_source_id(
         payload,
         PublicationLimits::default(),
     ));
-    pg.ingest_authorized_fact(&authorized, &[]).await
+    pg.ingest_authorized_fact(&authorized, &proxiima_core::WriteSpaces::declined())
+        .await
 }
 
 /// The same route under an explicit deployment bound.
@@ -173,7 +174,8 @@ async fn ingest_listenable_under(
     let command = fact_command(ListenableProbeV1::SCHEMA_ID, ingest_key);
     let authorized =
         witness(owner, command).with_publication_for_tests(plan_for(*owner, payload, limits));
-    pg.ingest_authorized_fact(&authorized, &[]).await
+    pg.ingest_authorized_fact(&authorized, &proxiima_core::WriteSpaces::declined())
+        .await
 }
 
 /// The same route with host-bound extension attributes on the draft —
@@ -189,7 +191,8 @@ async fn ingest_listenable_with_extensions(
     draft.extensions = extensions;
     let authorized = witness(owner, command)
         .with_publication_for_tests(PublicationPlan::new(draft, PublicationLimits::default()));
-    pg.ingest_authorized_fact(&authorized, &[]).await
+    pg.ingest_authorized_fact(&authorized, &proxiima_core::WriteSpaces::declined())
+        .await
 }
 
 async fn outbox_rows(pool: &sqlx::PgPool) -> i64 {
@@ -366,7 +369,7 @@ async fn a_backdated_fact_publishes_when_it_occurred() {
         PublicationLimits::default(),
     ));
     let outcome = pg
-        .ingest_authorized_fact(&authorized, &[])
+        .ingest_authorized_fact(&authorized, &proxiima_core::WriteSpaces::declined())
         .await
         .expect("a backdated listenable write commits");
     let t = outcome.memory_id.into_inner();
@@ -536,7 +539,7 @@ async fn a_failing_sidecar_rolls_back_the_fact_and_its_capture() {
         &mut tx,
         pg.sidecars(),
         &authorized,
-        &[],
+        &proxiima_core::WriteSpaces::declined(),
         crate::verbs::fact_ingest::FactAdmissionInput {
             store_number: 1,
             natural_key: None,
@@ -594,7 +597,7 @@ async fn a_failure_after_the_capture_takes_the_captured_record_with_it() {
         &mut tx,
         pg.sidecars(),
         &authorized,
-        &[],
+        &proxiima_core::WriteSpaces::declined(),
         crate::verbs::fact_ingest::FactAdmissionInput {
             store_number: 1,
             natural_key: None,
@@ -895,7 +898,7 @@ async fn the_receipt_only_route_refuses_a_listenable_schema() {
         PublicationLimits::default(),
     ));
     let err = pg
-        .ingest_authorized_fact_atomic(&authorized, &[])
+        .ingest_authorized_fact_atomic(&authorized, &proxiima_core::WriteSpaces::declined())
         .await
         .expect_err("the receipt-only route cannot export a payload it never saw");
     assert!(
@@ -925,7 +928,7 @@ async fn the_receipt_only_route_refuses_bound_typed_sidecars() {
     let authorized = witness(&owner, fact_command(ListenableProbeV1::SCHEMA_ID, None))
         .with_sidecar_payloads_for_tests(vec![SidecarPayload::fact(payload)]);
     let err = pg
-        .ingest_authorized_fact_atomic(&authorized, &[])
+        .ingest_authorized_fact_atomic(&authorized, &proxiima_core::WriteSpaces::declined())
         .await
         .expect_err("receipt-only persistence must not drop bound typed sidecars");
     assert!(
@@ -959,7 +962,7 @@ async fn an_uncommitted_write_session_leaves_no_visible_record() {
             .await
             .expect("session begins");
         session
-            .ingest_authorized_fact(&authorized, &[])
+            .ingest_authorized_fact(&authorized, &proxiima_core::WriteSpaces::declined())
             .await
             .expect("the write succeeds inside the transaction");
         // Dropped without commit.
@@ -1157,7 +1160,7 @@ async fn eligibility_and_host_write_share_the_transaction_with_source_erase() {
             EntityId::Memory(fact.memory_id),
             group,
             pg.surfaces(),
-            &[],
+            &proxiima_core::WriteSpaces::declined(),
         )
         .await
         .expect("A-to-B transfer succeeds"),
@@ -1384,7 +1387,7 @@ async fn late_eligibility_after_owner_source_and_exact_erases_is_ineligible() {
             EntityId::Memory(source_fact),
             destination,
             pg.surfaces(),
-            &[],
+            &proxiima_core::WriteSpaces::declined(),
         )
         .await
         .expect("transfer to current owner")
@@ -1474,7 +1477,7 @@ async fn source_erase_after_outbox_prune_revokes_transferred_origin_only() {
             EntityId::Memory(fact.memory_id),
             current_owner,
             pg.surfaces(),
-            &[],
+            &proxiima_core::WriteSpaces::declined(),
         )
         .await
         .expect("transfer to current owner")
@@ -1605,7 +1608,7 @@ async fn source_and_destination_erase_revoke_physical_and_original_publication_s
                 EntityId::Memory(fact.memory_id),
                 destination,
                 pg.surfaces(),
-                &[],
+                &proxiima_core::WriteSpaces::declined(),
             )
             .await
             .expect("A-to-B transfer succeeds")
@@ -2957,7 +2960,7 @@ async fn every_event_of_a_series_carries_the_next_position_in_it() {
                 &probe("v2"),
                 PublicationLimits::default(),
             )),
-            &[],
+            &proxiima_core::WriteSpaces::declined(),
         )
         .await
         .expect("a second write to the series");
@@ -3037,12 +3040,18 @@ async fn forget_restore_write_publishes_above_prior_sequences() {
             .expect("sequence is numeric")
     };
     let first = pg
-        .ingest_authorized_fact(&write_to(None, "v1"), &[])
+        .ingest_authorized_fact(
+            &write_to(None, "v1"),
+            &proxiima_core::WriteSpaces::declined(),
+        )
         .await
         .expect("first write");
     let series = first.handle;
     let second = pg
-        .ingest_authorized_fact(&write_to(Some(series), "v2"), &[])
+        .ingest_authorized_fact(
+            &write_to(Some(series), "v2"),
+            &proxiima_core::WriteSpaces::declined(),
+        )
         .await
         .expect("second write");
     let prior = sequence(envelope_of(&pool, first.memory_id.into_inner()).await).max(sequence(
@@ -3054,11 +3063,19 @@ async fn forget_restore_write_publishes_above_prior_sequences() {
             .await
             .expect("forget");
     }
-    MemoryAuthoringPort::restore_memory(&pg, &permit, second.memory_id, &[])
-        .await
-        .expect("restore");
+    MemoryAuthoringPort::restore_memory(
+        &pg,
+        &permit,
+        second.memory_id,
+        &proxiima_core::WriteSpaces::declined(),
+    )
+    .await
+    .expect("restore");
     let third = pg
-        .ingest_authorized_fact(&write_to(Some(series), "v3"), &[])
+        .ingest_authorized_fact(
+            &write_to(Some(series), "v3"),
+            &proxiima_core::WriteSpaces::declined(),
+        )
         .await
         .expect("write after restore");
     assert_eq!(third.handle, series);
@@ -3095,7 +3112,10 @@ async fn overlapping_series_writes_head_has_highest_sequence() {
         ))
     };
     let series = pg
-        .ingest_authorized_fact(&write_to(None, "v0"), &[])
+        .ingest_authorized_fact(
+            &write_to(None, "v0"),
+            &proxiima_core::WriteSpaces::declined(),
+        )
         .await
         .expect("series exists")
         .handle;
@@ -3104,16 +3124,22 @@ async fn overlapping_series_writes_head_has_highest_sequence() {
     let a = {
         let pg = pg.clone();
         tokio::spawn(async move {
-            pg.ingest_authorized_fact(&write_to(Some(series), "a"), &[])
-                .await
+            pg.ingest_authorized_fact(
+                &write_to(Some(series), "a"),
+                &proxiima_core::WriteSpaces::declined(),
+            )
+            .await
         })
     };
     gate.reached().await;
     let b = {
         let pg = pg.clone();
         tokio::spawn(async move {
-            pg.ingest_authorized_fact(&write_to(Some(series), "b"), &[])
-                .await
+            pg.ingest_authorized_fact(
+                &write_to(Some(series), "b"),
+                &proxiima_core::WriteSpaces::declined(),
+            )
+            .await
         })
     };
     // B either commits while A is parked, or queues behind a lock A holds.

@@ -114,6 +114,22 @@ Pagination uses an opaque cursor bound to the read's filters. Memory recency
 uses `(created_at, t)`; Goal pages use `(handle, t)`, so changing an Active Goal
 to Paused does not move its series across the page boundary. A page is not a
 long-lived database snapshot: concurrent writes can change later results.
+Lexical searches and hybrid searches that degrade completely to lexical emit
+stateless cursors bound to the lexical execution plan that continue on any
+replica without re-calling the embedding provider (even after restarts or
+provider recovery). Vector-scored searches
+(`semantic`, or `hybrid` with at least one vector lane) bind their cursor to a
+bounded, process-local continuation plan on the serving replica (300 s idle TTL,
+up to 1,024 entries / 16 MiB) so later pages reuse page one's exact query
+vectors without re-embedding; such cursors require affinity to the minting
+replica within that window and expire across restarts or eviction (repeat the
+search without the cursor). An Owner whose lane degraded to lexical on page one
+stays lexical on later pages, so its route gateway failing or recovering
+neither fails nor rejects the cursor; a vector lane's route moving rejects it,
+and that lane's gateway failing, or lagging the revision another replica's
+model move recorded for its Owner, is retryable with the same cursor. A purge
+of a lane Owner's vectors since page one expires the cursor, even when the
+Owner's route names the same space again: repeat the search without it.
 
 Goal state selection is a union. Fact reads can select references to any
 readable version of specified Goal series, intersected with other filters.
