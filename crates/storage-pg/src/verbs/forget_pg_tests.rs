@@ -329,12 +329,27 @@ async fn restore_moves_the_head_back_and_a_live_restore_changes_nothing() {
             "forget keeps the sketch: it is the memory's own text"
         );
 
-        pg.restore_memory(&permit, second.memory_id, &[]).await?;
+        pg.restore_memory(
+            &permit,
+            second.memory_id,
+            &proxiima_core::WriteSpaces::declined(),
+        )
+        .await?;
         assert_eq!(head().await?, second.memory_id.into_inner(), "head again");
         assert_eq!(state(second.memory_id.into_inner()).await?, (false, 1));
 
-        pg.restore_memory(&permit, second.memory_id, &[]).await?;
-        pg.restore_memory(&permit, first.memory_id, &[]).await?;
+        pg.restore_memory(
+            &permit,
+            second.memory_id,
+            &proxiima_core::WriteSpaces::declined(),
+        )
+        .await?;
+        pg.restore_memory(
+            &permit,
+            first.memory_id,
+            &proxiima_core::WriteSpaces::declined(),
+        )
+        .await?;
         assert_eq!(head().await?, second.memory_id.into_inner(), "no-op");
         assert_eq!(state(first.memory_id.into_inner()).await?, (false, 1));
 
@@ -344,12 +359,21 @@ async fn restore_moves_the_head_back_and_a_live_restore_changes_nothing() {
         );
         pg.forget_memory(&permit, second.memory_id).await?;
         assert!(matches!(
-            pg.restore_memory(&stranger, second.memory_id, &[]).await,
+            pg.restore_memory(
+                &stranger,
+                second.memory_id,
+                &proxiima_core::WriteSpaces::declined()
+            )
+            .await,
             Err(StorageError::NotFound)
         ));
         assert!(matches!(
-            pg.restore_memory(&permit, proxiima_core::MemoryId::new(Uuid::now_v7()), &[])
-                .await,
+            pg.restore_memory(
+                &permit,
+                proxiima_core::MemoryId::new(Uuid::now_v7()),
+                &proxiima_core::WriteSpaces::declined()
+            )
+            .await,
             Err(StorageError::NotFound)
         ));
         assert_eq!(state(second.memory_id.into_inner()).await?, (true, 1));
@@ -529,7 +553,11 @@ async fn a_physical_erase_waits_for_a_schema_evolutions_tables_before_it_takes_t
         .await??;
         evolution.commit().await?;
         let held = tokio::time::timeout(std::time::Duration::from_secs(10), erase).await???;
-        assert_eq!(held, 1, "then the erase holds the owner's fence");
+        // `Proxiima.SchemaEvolution.eraseFenceOrder`.
+        assert_eq!(
+            held, 2,
+            "then the erase holds the owner's route revision lock and fence"
+        );
         Ok(())
     }
     .await;
@@ -2083,7 +2111,7 @@ async fn forget_aborts_when_owner_transferred() {
                 EntityId::Memory(written.memory_id),
                 dest,
                 &transfer_surfaces(),
-                &[]
+                &proxiima_core::WriteSpaces::declined()
             )
             .await?
         );
@@ -2145,7 +2173,7 @@ async fn stale_source_erase_does_not_lock_transferred_series() {
                 EntityId::Memory(first.memory_id),
                 destination,
                 &transfer_surfaces(),
-                &[],
+                &proxiima_core::WriteSpaces::declined(),
             )
             .await?
         );

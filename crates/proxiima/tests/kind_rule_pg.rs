@@ -1063,6 +1063,7 @@ const TABLES: &[(&str, Rows)] = &[
     ("delegated_authority_grants", Rows::NoKind),
     ("embedding_heads", Rows::Memory("entity_id")),
     ("embedding_jobs", Rows::Memory("entity_id")),
+    ("embedding_route_revisions", Rows::NoKind),
     ("embeddings", Rows::Memory("entity_id")),
     ("erased_pin_target", Rows::NoKind),
     ("export_erase_fence", Rows::NoKind),

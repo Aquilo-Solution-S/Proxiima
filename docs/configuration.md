@@ -97,6 +97,7 @@ See [`Proxiima.Transport`](ledger.md#transport) for listener and MCP defaults.
 | PROXIIMA_TOOL_PROFILE | served-surface profile: `memory` (fail-closed) or `full` (adds owner transfer and membership changes); every profile serves the declared reads | deployment commands plus mandatory reads | choice | `memory` |
 | PROXIIMA_TOOL_ALLOW | canonical tool ids added to the profile | extend deployment commands | comma-separated list |  |
 | PROXIIMA_TOOL_DENY | canonical tool ids removed from the profile | narrow commands; mandatory reads cannot be denied | comma-separated list |  |
+| PROXIIMA_EMBED_ROUTER_URL | embedding gateway that names each Owner's model at `/embeddings/route` and embeds at `/embeddings`; replaces the single-model settings and reads `PROXIIMA_EMBED_API_KEY` as its bearer | a model per Owner | URL |  |
 | PROXIIMA_EMBED_BASE_URL | embedding endpoint; redirects are refused, so configure the provider's final endpoint directly | enable embeddings | URL |  |
 | PROXIIMA_EMBED_API_KEY | embedding bearer | hosted embedding endpoint | secret |  |
 | PROXIIMA_EMBED_MODEL | embedding model | enable embeddings | text |  |

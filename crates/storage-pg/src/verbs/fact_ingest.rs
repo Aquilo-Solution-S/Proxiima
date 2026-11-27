@@ -36,7 +36,7 @@ pub type FactIngestSidecarFuture<'t> =
 /// spaces to enqueue and how the write's citation resolves to a `blob_id`.
 #[derive(Debug, Clone, Copy)]
 struct IngestCoreOptions<'a> {
-    embedding_spaces: &'a [proxiima_core::EmbeddingSpace],
+    embedding_spaces: &'a proxiima_core::WriteSpaces,
     citation: &'a AuthorizedCitation,
 }
 
@@ -168,7 +168,7 @@ impl<'a> AuthorizedFactInput<'a> {
 pub(crate) async fn ingest_authorized_fact_atomic(
     pool: &PgPool,
     authorized: &AuthorizedFactWrite,
-    embedding_spaces: &[proxiima_core::EmbeddingSpace],
+    embedding_spaces: &proxiima_core::WriteSpaces,
     store_number: u16,
 ) -> Result<FactIngestOutcome, StorageError> {
     // Retry the whole transaction on transient deadlock/serialization.
@@ -199,7 +199,7 @@ pub(crate) async fn ingest_authorized_fact_atomic(
 pub(crate) async fn ingest_fact_command_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     authorized: &AuthorizedFactWrite,
-    embedding_spaces: &[proxiima_core::EmbeddingSpace],
+    embedding_spaces: &proxiima_core::WriteSpaces,
     store_number: u16,
 ) -> Result<FactIngestOutcome, StorageError> {
     // Sidecars, citations and publication require typed Fact persistence.
@@ -227,11 +227,18 @@ pub(crate) async fn ingest_fact_command_in_tx(
             },
         ));
     }
+    // The route revision lock comes before every other lock of the owner.
+    let route = crate::verbs::fact_embeddings::admit_route_revision_tx(
+        tx,
+        authorized.owner_write_permit().owner(),
+        embedding_spaces,
+    )
+    .await?;
     let options = IngestCoreOptions {
         embedding_spaces,
         citation: authorized.citation(),
     };
-    ingest_core(
+    let outcome = ingest_core(
         tx,
         AuthorizedFactInput::new(
             authorized.owner_write_permit(),
@@ -256,7 +263,9 @@ pub(crate) async fn ingest_fact_command_in_tx(
         },
         |_tx, _outcome| Box::pin(async { Ok(()) }),
     )
-    .await
+    .await?;
+    route.persist(tx).await?;
+    Ok(outcome)
 }
 
 fn reject_unstamped_memory_tables(
@@ -451,7 +460,7 @@ pub(crate) async fn ingest_authorized_fact_in_tx<F>(
     tx: &mut Transaction<'_, Postgres>,
     sidecars: &PgSidecarRegistryFrozen,
     authorized: &AuthorizedFactWrite,
-    embedding_spaces: &[proxiima_core::EmbeddingSpace],
+    embedding_spaces: &proxiima_core::WriteSpaces,
     input: FactAdmissionInput<'_>,
     sidecar: F,
 ) -> Result<FactIngestOutcome, StorageError>
@@ -462,6 +471,9 @@ where
     ) -> FactIngestSidecarFuture<'t>,
 {
     let owner = authorized.owner_write_permit().owner();
+    // The route revision lock comes before every other lock of the owner.
+    let route =
+        crate::verbs::fact_embeddings::admit_route_revision_tx(tx, owner, embedding_spaces).await?;
     let (content, upload) = match authorized.citation() {
         AuthorizedCitation::None => (
             ContentResolution {
@@ -518,6 +530,7 @@ where
         )
         .await?;
     }
+    route.persist(tx).await?;
     Ok(outcome)
 }
 
@@ -591,7 +604,7 @@ where
             tx,
             owner.into_inner(),
             outcome.memory_id.into_inner(),
-            options.embedding_spaces,
+            options.embedding_spaces.spaces(),
         )
         .await?;
     }

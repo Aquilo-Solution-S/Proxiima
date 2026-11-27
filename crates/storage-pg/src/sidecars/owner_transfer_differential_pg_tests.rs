@@ -302,11 +302,15 @@ fn embed_vector() -> pgvector::Vector {
 
 /// The destination routes the space `embed` writes, so the transfer keeps
 /// every fixture vector and the pinned baseline stays the one before routing.
-fn destination_route() -> [proxiima_core::EmbeddingSpace; 1] {
-    [proxiima_core::EmbeddingSpace::new(
-        "test-embed",
-        proxiima_core::EmbeddingDim::D1024,
-    )]
+fn destination_route(destination: OwnerId) -> proxiima_core::WriteSpaces {
+    proxiima_core::WriteSpaces::new(
+        destination,
+        vec![proxiima_core::EmbeddingSpace::new(
+            "test-embed",
+            proxiima_core::EmbeddingDim::D1024,
+        )],
+        None,
+    )
 }
 
 async fn embed(pool: &PgPool, t: Uuid, owner: OwnerId) -> Result<(), Box<dyn std::error::Error>> {
@@ -685,6 +689,7 @@ pub async fn dump_database(
                 | "export_erase_fence"
                 | "maintenance_lease"
                 | "vector_index_unsent_intents"
+                | "embedding_route_revisions"
                 | "vector_index_debt"
                 | "publication_backlog"
                 | "retention"
@@ -1008,7 +1013,7 @@ async fn run_transfers(
                 EntityId::Memory(memory),
                 corpus.destination,
                 &transfer_surfaces(),
-                &destination_route(),
+                &destination_route(corpus.destination),
             )
             .await?;
         out.push_str(&format!("## transfer {name} -> {moved}\n"));
@@ -1021,7 +1026,7 @@ async fn run_transfers(
             EntityId::Goal(proxiima_core::GoalId::new(corpus.goal)),
             corpus.destination,
             &transfer_surfaces(),
-            &destination_route(),
+            &destination_route(corpus.destination),
         )
         .await
         .expect_err("goals do not transfer");
@@ -1033,7 +1038,7 @@ async fn run_transfers(
             EntityId::Memory(corpus.in_place),
             corpus.destination,
             &transfer_surfaces(),
-            &destination_route(),
+            &destination_route(corpus.destination),
         )
         .await;
     out.push_str(&format!("## transfer already-there -> {same:?}\n"));

@@ -34,8 +34,14 @@ def diagnosticsMax : Nat := 256
 def reconcileDefaultLimit : Nat := 50000
 /-- Page cardinality and downstream probes per head relation in one reconcile or host-index sweep page. -/
 def reconcilePageSize : Nat := 2000
-/-- Number of owners routed per reconcile owner page. -/
+/-- Number of owners routed per reconcile owner page, and owners whose stale claims one reclaim transaction of a pass over every owner locks and resets. -/
 def reconcileOwnerPageSize : Nat := 1000
+/-- Wall-clock ceiling in seconds for the embedding worker's best-effort startup reconcile before entering the gated drain loop. -/
+def startupReconcileSeconds : Nat := 10
+/-- Maximum blocked owners whose routes one drain pass refreshes concurrently. -/
+def blockedRouteRefreshBatch : Nat := 16
+/-- Wall-clock ceiling in seconds for refreshing blocked owner routes in one drain pass. -/
+def blockedRouteRefreshSeconds : Nat := 2
 /-- Minimum client character cap for chunk rescue. -/
 def inputCapMin : Nat := 4095
 /-- Character cap for the canonical host when the input ceiling is unset. -/
@@ -138,7 +144,7 @@ def searchSpace : Route → Option RoutePosition
 
 /-- Entry points that resolve the data owner's embedding route. -/
 inductive RouteUse where
-  | write | drain | search | reconcile | purge
+  | write | drain | search | reconcile | reconcileOwner | purge
   deriving DecidableEq
 
 /-- What the engine does when the owner route lookup refuses. -/
@@ -146,9 +152,9 @@ inductive RouteFailure where
   | refuse | release | lexical | skip
   deriving DecidableEq
 
-/-- Route failures refuse writes and purge, yield lexical search, and release or skip maintenance work. -/
+/-- Route failures refuse writes, single-owner reconcile, and purge; yield lexical search; and release or skip sweep work. -/
 def routeFailure : RouteUse → RouteFailure
-  | .write | .purge => .refuse
+  | .write | .reconcileOwner | .purge => .refuse
   | .drain => .release
   | .search => .lexical
   | .reconcile => .skip
@@ -164,6 +170,34 @@ def providerConfig : (endpoint : Bool) → (model : Bool) → (overrideSet : Boo
   | false, false, false => .disabled
   | false, false, true | true, false, true | true, false, false
   | false, true, true | false, true, false => .refuse
+
+/-- Where the canonical host takes each Owner's embedding route from. -/
+inductive RouteSource where
+  /-- The single-model settings, as `providerConfig` reads them. -/
+  | settings
+  | router
+  | refuse
+  deriving DecidableEq
+
+/-- A router URL routes every Owner, and a single-model setting beside it refuses startup. -/
+def routeSource : (routerUrl : Bool) → (singleModelSetting : Bool) → RouteSource
+  | true, false => .router
+  | true, true => .refuse
+  | false, true | false, false => .settings
+
+/-- The owner route a router answer names by the targets it carries. -/
+def routeOfTargets : (current : Bool) → (next : Bool) → Route
+  | false, false => .absent
+  | true, false => .current
+  | false, true => .nextOnly
+  | true, true => .moving
+
+/-- Seconds a router client reuses an Owner's route before it asks the router again. -/
+def routeCacheSeconds : Nat := 10
+/-- Owners whose routes one router client keeps at once. -/
+def routeCacheOwners : Nat := 4096
+/-- Largest route answer in bytes a router client reads. -/
+def routeBodyBytes : Nat := 65536
 
 /-- The phases of admitting ordinary embedding work. -/
 inductive AdmissionPhase where

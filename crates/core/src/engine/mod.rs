@@ -16,10 +16,11 @@ mod query;
 mod read_verbs;
 mod retention;
 mod retired_fact;
+pub(crate) mod search_continuations;
 mod sidecar_heads;
 mod source_cursors;
 #[cfg(test)]
-mod storage_port_tests;
+pub(crate) mod storage_port_tests;
 pub(crate) mod unit_of_work;
 mod upload;
 
@@ -35,7 +36,9 @@ use crate::verbs::schema::SpiiceRegistryFrozen;
 
 pub use crate::storage_ports::{GoalWorkCommand, HostStateCommand, HostStateOutcome};
 pub use access_admin::GroupMemberPage;
-pub use embeddings::EmbeddingDrainOutcome;
+pub use embeddings::{
+    EmbeddingDrainOutcome, reconcile_routed_owners, reconcile_routed_owners_until,
+};
 pub use goal_write::{
     GoalCreatePayloadWriteRequest, GoalDecomposeRequest, GoalMarkAchievedRequest,
     GoalModifyRequest, GoalTransitionRequest,
@@ -44,6 +47,7 @@ pub use memory_authoring::{
     DerivationIdentity, DerivedMemory, DerivedMemoryOutcome, MemoryTarget, SeriesHandle,
 };
 pub use pipeline::WritePermit;
+pub(crate) use read_verbs::{AuthorizedSearchOwner, SearchReadError};
 pub use read_verbs::{
     FactCitationReadRequest, FactsCitingObjectReadRequest, GetGraphReadRequest,
     GetGraphReadResponse, GetMemoriesReadRequest, GetMemoriesReadResponse, GetMemoryReadRequest,
@@ -64,7 +68,12 @@ pub struct Engine {
     embedding_router: Option<Arc<dyn EmbeddingRouter>>,
     embedding_runtime_policy: crate::embedding::EmbeddingRuntimePolicy,
     /// Shared original-client pause/retry state and observed owner routes.
-    embedding_control: embeddings::EmbeddingControl,
+    embedding_control: Arc<embeddings::EmbeddingControl>,
+    /// Dropping this sender cancels any detached blocked-owner route refreshes
+    /// still running when the [`Engine`] shuts down.
+    refresh_shutdown: tokio::sync::watch::Sender<()>,
+    /// Bounded server-side store for frozen first-page search continuation plans.
+    search_continuations: search_continuations::SearchContinuationStore,
     /// Producer identity and capture bounds for listenable Fact schemas
     /// (docs/host-integration.md). Default-constructed means "no source bound", which is
     /// correct for the overwhelming majority of deployments: nothing is
@@ -128,6 +137,31 @@ impl Engine {
     /// Record the bound MCP URL the host serves.
     pub async fn set_mcp_url(&self, url: String) {
         *self.mcp_url.write().await = Some(url);
+    }
+
+    pub(crate) fn store_search_continuation(
+        &self,
+        plan: search_continuations::StoredSearchPlan,
+    ) -> uuid::Uuid {
+        self.search_continuations.insert(plan)
+    }
+
+    pub(crate) fn peek_search_continuation_by_base(
+        &self,
+        plan_id: uuid::Uuid,
+        expected_base_fingerprint: &str,
+    ) -> search_continuations::LookupContinuation {
+        self.search_continuations
+            .peek_by_base(plan_id, expected_base_fingerprint)
+    }
+
+    pub(crate) fn confirm_search_continuation(
+        &self,
+        plan_id: uuid::Uuid,
+        expected_fingerprint: &str,
+    ) -> Option<search_continuations::StoredSearchPlan> {
+        self.search_continuations
+            .confirm_and_touch(plan_id, expected_fingerprint)
     }
 }
 

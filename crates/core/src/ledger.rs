@@ -345,9 +345,21 @@ macro_rules! ledger {
     (Proxiima.Embeddings.reconcilePageSize) => {
         2000
     };
-    // Number of owners routed per reconcile owner page.
+    // Number of owners routed per reconcile owner page, and owners whose stale claims one reclaim transaction of a pass over every owner locks and resets.
     (Proxiima.Embeddings.reconcileOwnerPageSize) => {
         1000
+    };
+    // Wall-clock ceiling in seconds for the embedding worker's best-effort startup reconcile before entering the gated drain loop.
+    (Proxiima.Embeddings.startupReconcileSeconds) => {
+        10
+    };
+    // Maximum blocked owners whose routes one drain pass refreshes concurrently.
+    (Proxiima.Embeddings.blockedRouteRefreshBatch) => {
+        16
+    };
+    // Wall-clock ceiling in seconds for refreshing blocked owner routes in one drain pass.
+    (Proxiima.Embeddings.blockedRouteRefreshSeconds) => {
+        2
     };
     // Minimum client character cap for chunk rescue.
     (Proxiima.Embeddings.inputCapMin) => {
@@ -420,6 +432,18 @@ macro_rules! ledger {
     // The environment sequence expanded to a newline in the query template.
     (Proxiima.Embeddings.queryNewlineEscape) => {
         "\\n"
+    };
+    // Seconds a router client reuses an Owner's route before it asks the router again.
+    (Proxiima.Embeddings.routeCacheSeconds) => {
+        10
+    };
+    // Owners whose routes one router client keeps at once.
+    (Proxiima.Embeddings.routeCacheOwners) => {
+        4096
+    };
+    // Largest route answer in bytes a router client reads.
+    (Proxiima.Embeddings.routeBodyBytes) => {
+        65536
     };
     // Keys in one host-index call, so a call's body stays small however many heads one transaction changed.
     (Proxiima.Embeddings.hostIndexKeysPerCall) => {
@@ -1017,6 +1041,14 @@ macro_rules! ledger {
     (Proxiima.Repository.mcpDefaultDatabaseUrl) => {
         "postgres://postgres@localhost/proxiima_dev"
     };
+    // The maximum attempts of a migration transaction whose schema evolution found a source Owner's route revision lock held.
+    (Proxiima.SchemaEvolution.routeLockRetryAttempts) => {
+        5
+    };
+    // The per-attempt multiplier of the route revision lock retry delay, in milliseconds.
+    (Proxiima.SchemaEvolution.routeLockRetryDelayMillis) => {
+        100
+    };
     // The shared ceiling in characters for tool text and hydrated search bodies.
     (Proxiima.Search.textMaxChars) => {
         8000
@@ -1036,6 +1068,18 @@ macro_rules! ledger {
     // The maximum consumed depth of a relevance cursor.
     (Proxiima.Search.relevanceDepthMax) => {
         5000
+    };
+    // Lifetime in seconds of a server-side search continuation plan.
+    (Proxiima.Search.continuationPlanTtlSeconds) => {
+        300
+    };
+    // Maximum cached server-side search continuation plans per engine.
+    (Proxiima.Search.continuationPlanMaxEntries) => {
+        1024
+    };
+    // Maximum vector bytes retained across server-side search continuation plans.
+    (Proxiima.Search.continuationPlanMaxBytes) => {
+        16777216
     };
     // The lower endpoint of the search score interval.
     (Proxiima.Search.unitScoreFloor) => {

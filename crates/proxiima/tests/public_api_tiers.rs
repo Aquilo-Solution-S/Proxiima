@@ -384,6 +384,7 @@ fn host_api_can_build_a_search_read_request() {
             min_score: None,
             semantic_weight: Some(proxiima::DEFAULT_HYBRID_SEMANTIC_WEIGHT),
             after: None,
+            route_revisions: Vec::new(),
             semantic: None::<proxiima::embedding::SpaceVector>,
         },
         include_body: false,

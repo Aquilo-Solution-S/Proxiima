@@ -108,7 +108,7 @@ impl FactIngestPort for RejectingStorage {
     async fn ingest_authorized_fact_atomic(
         &self,
         _authorized: &AuthorizedFactWrite,
-        _embedding_spaces: &[crate::EmbeddingSpace],
+        _embedding_spaces: &crate::WriteSpaces,
     ) -> Result<FactIngestOutcome, StorageError> {
         Err(StorageError::Internal(
             "RejectingStorage rejects writes".into(),
@@ -118,7 +118,7 @@ impl FactIngestPort for RejectingStorage {
     async fn ingest_authorized_fact(
         &self,
         _authorized: &AuthorizedFactWrite,
-        _embedding_spaces: &[crate::EmbeddingSpace],
+        _embedding_spaces: &crate::WriteSpaces,
     ) -> Result<FactIngestOutcome, StorageError> {
         Err(StorageError::Internal(
             "RejectingStorage rejects writes".into(),
@@ -162,7 +162,7 @@ impl MemoryAuthoringPort for RejectingStorage {
         &self,
         _permit: &OwnerWritePermit,
         _memory_id: crate::MemoryId,
-        _embedding_spaces: &[crate::EmbeddingSpace],
+        _embedding_spaces: &crate::WriteSpaces,
     ) -> Result<(), StorageError> {
         Err(StorageError::Internal(
             "RejectingStorage rejects writes".into(),
@@ -231,6 +231,8 @@ impl MemoryReadPort for RejectingStorage {
             results: Vec::new(),
             has_more: false,
             candidate_bound: crate::storage_ports::CandidateBound::Complete,
+            recency_resume_before: None,
+            purge_epochs: Vec::new(),
         })
     }
 
@@ -470,6 +472,7 @@ impl EmbeddingJobPort for RejectingStorage {
     async fn fail_embedding_job_permanently(
         &self,
         _claim: &EmbeddingJobClaim,
+        _route_revision: Option<u64>,
         _error: &str,
     ) -> Result<(), StorageError> {
         Err(StorageError::Internal(
@@ -500,7 +503,7 @@ impl EmbeddingJobPort for RejectingStorage {
     async fn enqueue_missing_embedding_jobs(
         &self,
         _permit: &OwnerWritePermit,
-        _space: &crate::EmbeddingSpace,
+        _spaces: &crate::WriteSpaces,
         _limit: i64,
         _non_embeddable_schemas: &[String],
     ) -> Result<u64, StorageError> {
@@ -560,6 +563,18 @@ impl EmbeddingMaintenancePort for RejectingStorage {
         ))
     }
 
+    async fn reconcile_embeddings_until(
+        &self,
+        _options: super::embeddings::EmbeddingReconcileOptions<'_>,
+        _policy: crate::EmbeddingRuntimePolicy,
+        _stop: &super::embeddings::ReconcileStop,
+        _proof: OperatorMaintenanceProof,
+    ) -> Result<super::embeddings::ReconcileUntilOutcome, StorageError> {
+        Err(StorageError::Internal(
+            "RejectingStorage rejects embedding maintenance".into(),
+        ))
+    }
+
     async fn embedding_owner_page(
         &self,
         _after: Option<crate::OwnerId>,
@@ -571,11 +586,24 @@ impl EmbeddingMaintenancePort for RejectingStorage {
         ))
     }
 
+    async fn embedding_owner_page_until(
+        &self,
+        _after: Option<crate::OwnerId>,
+        _limit: i64,
+        _stop: &super::embeddings::ReconcileStop,
+        _proof: OperatorMaintenanceProof,
+    ) -> Result<super::embeddings::OwnerPageUntilOutcome, StorageError> {
+        Err(StorageError::Internal(
+            "RejectingStorage rejects embedding maintenance".into(),
+        ))
+    }
+
     async fn embedding_coverage(
         &self,
         _owner: &crate::OwnerId,
         _spaces: &[crate::EmbeddingSpace],
         _non_embeddable_schemas: &[String],
+        _route_revision: Option<u64>,
         _proof: OperatorMaintenanceProof,
     ) -> Result<
         Vec<(
@@ -594,10 +622,33 @@ impl EmbeddingMaintenancePort for RejectingStorage {
         _owner: &crate::OwnerId,
         _keep: &[crate::EmbeddingSpace],
         _limit: i64,
+        _route_revision: Option<u64>,
         _proof: OperatorMaintenanceProof,
     ) -> Result<super::embeddings::EmbeddingPurgeOutcome, StorageError> {
         Err(StorageError::Internal(
             "RejectingStorage rejects embedding maintenance".into(),
+        ))
+    }
+
+    async fn advance_embedding_route_revision(
+        &self,
+        _owner: &crate::OwnerId,
+        _min_revision: u64,
+        _routed: &[crate::EmbeddingSpace],
+        _proof: OperatorMaintenanceProof,
+    ) -> Result<u64, StorageError> {
+        Err(StorageError::Internal(
+            "RejectingStorage rejects embedding maintenance".into(),
+        ))
+    }
+
+    async fn embedding_route_min_revisions(
+        &self,
+        _owners: &[crate::OwnerId],
+        _proof: OperatorMaintenanceProof,
+    ) -> Result<std::collections::HashMap<crate::OwnerId, u64>, StorageError> {
+        Err(StorageError::Internal(
+            "RejectingStorage rejects operational embedding reads".into(),
         ))
     }
 }
@@ -807,7 +858,7 @@ impl OwnerTransferPort for RejectingStorage {
         _entity: EntityId,
         _to_owner: OwnerId,
         _surfaces: &crate::owner_inverse::OwnerSurfaces,
-        _embedding_spaces: &[crate::EmbeddingSpace],
+        _embedding_spaces: &crate::WriteSpaces,
     ) -> Result<bool, StorageError> {
         Err(StorageError::Internal(
             "RejectingStorage rejects writes".into(),
@@ -975,5 +1026,153 @@ impl RetentionPort for RejectingStorage {
         Err(StorageError::Internal(
             "RejectingStorage rejects retention reads".into(),
         ))
+    }
+}
+
+/// Test ports' embedding maintenance: the durable route revision floors held
+/// in memory, every other call refused as [`RejectingStorage`] refuses it.
+/// The engine reads and raises floors through it exactly as through a store.
+#[cfg(any(test, feature = "testkit"))]
+#[derive(Debug, Default)]
+pub(super) struct RouteFloorsForTests {
+    floors: std::sync::Mutex<std::collections::HashMap<OwnerId, u64>>,
+}
+
+#[cfg(any(test, feature = "testkit"))]
+impl RouteFloorsForTests {
+    fn floors(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<OwnerId, u64>> {
+        self.floors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+#[cfg(any(test, feature = "testkit"))]
+#[async_trait::async_trait]
+impl EmbeddingMaintenancePort for RouteFloorsForTests {
+    async fn embedding_ann_observability(
+        &self,
+        policy: crate::EmbeddingRuntimePolicy,
+        proof: OperatorMaintenanceProof,
+    ) -> Result<super::embeddings::EmbeddingAnnObservability, StorageError> {
+        RejectingStorage
+            .embedding_ann_observability(policy, proof)
+            .await
+    }
+
+    async fn sweep_orphan_embedding_rows(
+        &self,
+        proof: OperatorMaintenanceProof,
+    ) -> Result<super::embeddings::EmbeddingOrphanSweepOutcome, StorageError> {
+        RejectingStorage.sweep_orphan_embedding_rows(proof).await
+    }
+
+    async fn reconcile_embeddings(
+        &self,
+        options: super::embeddings::EmbeddingReconcileOptions<'_>,
+        policy: crate::EmbeddingRuntimePolicy,
+        proof: OperatorMaintenanceProof,
+    ) -> Result<super::embeddings::EmbeddingReconcileOutcome, StorageError> {
+        RejectingStorage
+            .reconcile_embeddings(options, policy, proof)
+            .await
+    }
+
+    async fn reconcile_embeddings_until(
+        &self,
+        options: super::embeddings::EmbeddingReconcileOptions<'_>,
+        policy: crate::EmbeddingRuntimePolicy,
+        stop: &super::embeddings::ReconcileStop,
+        proof: OperatorMaintenanceProof,
+    ) -> Result<super::embeddings::ReconcileUntilOutcome, StorageError> {
+        RejectingStorage
+            .reconcile_embeddings_until(options, policy, stop, proof)
+            .await
+    }
+
+    async fn embedding_owner_page(
+        &self,
+        after: Option<OwnerId>,
+        limit: i64,
+        proof: OperatorMaintenanceProof,
+    ) -> Result<Vec<OwnerId>, StorageError> {
+        RejectingStorage
+            .embedding_owner_page(after, limit, proof)
+            .await
+    }
+
+    async fn embedding_owner_page_until(
+        &self,
+        after: Option<OwnerId>,
+        limit: i64,
+        stop: &super::embeddings::ReconcileStop,
+        proof: OperatorMaintenanceProof,
+    ) -> Result<super::embeddings::OwnerPageUntilOutcome, StorageError> {
+        RejectingStorage
+            .embedding_owner_page_until(after, limit, stop, proof)
+            .await
+    }
+
+    async fn embedding_coverage(
+        &self,
+        owner: &OwnerId,
+        spaces: &[crate::EmbeddingSpace],
+        non_embeddable_schemas: &[String],
+        route_revision: Option<u64>,
+        proof: OperatorMaintenanceProof,
+    ) -> Result<
+        Vec<(
+            crate::EmbeddingSpace,
+            super::embeddings::EmbeddingSpaceCounts,
+        )>,
+        StorageError,
+    > {
+        RejectingStorage
+            .embedding_coverage(owner, spaces, non_embeddable_schemas, route_revision, proof)
+            .await
+    }
+
+    async fn purge_embedding_spaces(
+        &self,
+        owner: &OwnerId,
+        keep: &[crate::EmbeddingSpace],
+        limit: i64,
+        route_revision: Option<u64>,
+        proof: OperatorMaintenanceProof,
+    ) -> Result<super::embeddings::EmbeddingPurgeOutcome, StorageError> {
+        RejectingStorage
+            .purge_embedding_spaces(owner, keep, limit, route_revision, proof)
+            .await
+    }
+
+    async fn advance_embedding_route_revision(
+        &self,
+        owner: &OwnerId,
+        min_revision: u64,
+        _routed: &[crate::EmbeddingSpace],
+        _proof: OperatorMaintenanceProof,
+    ) -> Result<u64, StorageError> {
+        let mut floors = self.floors();
+        let floor = floors.entry(*owner).or_insert(min_revision);
+        if *floor > min_revision {
+            return Err(StorageError::RouteRevisionStale(format!(
+                "embedding route revision {min_revision} is below owner {owner}'s minimum route \
+                 revision {floor}"
+            )));
+        }
+        *floor = min_revision;
+        Ok(min_revision)
+    }
+
+    async fn embedding_route_min_revisions(
+        &self,
+        owners: &[OwnerId],
+        _proof: OperatorMaintenanceProof,
+    ) -> Result<std::collections::HashMap<OwnerId, u64>, StorageError> {
+        let floors = self.floors();
+        Ok(owners
+            .iter()
+            .filter_map(|owner| floors.get(owner).map(|floor| (*owner, *floor)))
+            .collect())
     }
 }

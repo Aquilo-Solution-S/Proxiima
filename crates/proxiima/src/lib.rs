@@ -138,6 +138,8 @@ mod boot;
 mod config;
 mod connected_storage;
 mod core_mcp;
+#[cfg(feature = "openai-compat-embed")]
+pub mod embedding_router_http;
 mod features;
 mod health;
 pub mod host;

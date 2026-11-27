@@ -1788,6 +1788,7 @@ stateDiagram-v2
 - drain
 - search
 - reconcile
+- reconcileOwner
 - purge
 
 **Route failure**: What the engine does when the owner route lookup refuses.
@@ -1801,6 +1802,12 @@ stateDiagram-v2
 
 - disabled
 - enabled
+- refuse
+
+**Route source**: Where the canonical host takes each Owner's embedding route from.
+
+- settings: The single-model settings, as `providerConfig` reads them.
+- router
 - refuse
 
 **Admission phase**: The phases of admitting ordinary embedding work.
@@ -2034,7 +2041,13 @@ stateDiagram-v2
 
 **reconcile page size** = 2000: Page cardinality and downstream probes per head relation in one reconcile or host-index sweep page.
 
-**reconcile owner page size** = 1000: Number of owners routed per reconcile owner page.
+**reconcile owner page size** = 1000: Number of owners routed per reconcile owner page, and owners whose stale claims one reclaim transaction of a pass over every owner locks and resets.
+
+**startup reconcile seconds** = 10: Wall-clock ceiling in seconds for the embedding worker's best-effort startup reconcile before entering the gated drain loop.
+
+**blocked route refresh batch** = 16: Maximum blocked owners whose routes one drain pass refreshes concurrently.
+
+**blocked route refresh seconds** = 2: Wall-clock ceiling in seconds for refreshing blocked owner routes in one drain pass.
 
 **input cap min** = 4095: Minimum client character cap for chunk rescue.
 
@@ -2071,6 +2084,12 @@ stateDiagram-v2
 **query placeholder** = "{query}": The placeholder required and substituted by a query instruction.
 
 **query newline escape** = "\\\\n": The environment sequence expanded to a newline in the query template.
+
+**route cache seconds** = 10: Seconds a router client reuses an Owner's route before it asks the router again.
+
+**route cache owners** = 4096: Owners whose routes one router client keeps at once.
+
+**route body bytes** = 65536: Largest route answer in bytes a router client reads.
 
 **admission order** = \[resolveRoute, enqueueWithWrite, commit, drain]: Admission queues routed work in its transaction, and provider work follows commit.
 
@@ -2141,9 +2160,10 @@ stateDiagram-v2
 | drain | release |
 | search | lexical |
 | reconcile | skip |
+| reconcileOwner | refuse |
 | purge | refuse |
 
-- route failure: Route failures refuse writes and purge, yield lexical search, and release or skip maintenance work.
+- route failure: Route failures refuse writes, single-owner reconcile, and purge; yield lexical search; and release or skip sweep work.
 
 | endpoint | model | override set | provider config |
 | --- | --- | --- | --- |
@@ -2157,6 +2177,24 @@ stateDiagram-v2
 | no | no | no | disabled |
 
 - provider config: Both endpoint and model enable embeddings, and a partial configuration refuses startup.
+
+| router url | single model setting | route source |
+| --- | --- | --- |
+| yes | yes | refuse |
+| yes | no | router |
+| no | yes | settings |
+| no | no | settings |
+
+- route source: A router URL routes every Owner, and a single-model setting beside it refuses startup.
+
+| current | next | route of targets |
+| --- | --- | --- |
+| yes | yes | moving |
+| yes | no | current |
+| no | yes | nextOnly |
+| no | no | absent |
+
+- route of targets: The owner route a router answer names by the targets it carries.
 
 | schema eligibility | schema embeddable |
 | --- | --- |
@@ -6710,10 +6748,12 @@ stateDiagram-v2
 
 - admissionTables
 - sortedSourceSchemaKeys
+- ownerRouteLocks
 
-**Erase fence**: The fences acquired by erase where it serializes with evolution.
+**Erase fence**: The fences acquired by erase where it serializes with evolution and with a purge batch.
 
 - evolutionTables
+- routeRevisionLock
 - ownerFence
 
 **Cutover stage**: The cutover order from anchored SQL through the remaining lane SQL.
@@ -6756,9 +6796,13 @@ stateDiagram-v2
 
 **collaboration checks** = \[sameAuthorityOnEveryMergeContributor, sameAuthorityOnEachSplitSuccessor, compatibleGeneration]: A cutover carries exact collaboration authority with its generation.
 
-**source fence order** = \[admissionTables, sortedSourceSchemaKeys]: Evolution locks the admission tables before the ordered source schema keys.
+**source fence order** = \[admissionTables, sortedSourceSchemaKeys, ownerRouteLocks]: Evolution locks the admission tables, then the ordered source schema keys, then tries each source Owner's route revision lock shared in ascending order without waiting, before it reads an Owner's rows. A purge holding the lock can wait on a transfer that waits on the admission tables, so a lock not taken rolls the whole migration transaction back to retry.
 
-**erase fence order** = \[evolutionTables, ownerFence]: Erase waits on the evolution tables before taking its owner fence.
+**route lock retry attempts** = 5: The maximum attempts of a migration transaction whose schema evolution found a source Owner's route revision lock held.
+
+**route lock retry delay millis** = 100: The per-attempt multiplier of the route revision lock retry delay, in milliseconds.
+
+**erase fence order** = \[evolutionTables, routeRevisionLock, ownerFence]: Erase waits on the evolution tables, then takes the Owner's route revision lock shared, before its owner fence.
 
 **cutover order** = \[runSqlThroughAnchor, transformOwnerInputs, checkpointStepConstraints, retireSourcesAndFinishClosure, runTrailingSql]: Trailing SQL follows closure and source retirement.
 
@@ -6846,6 +6890,13 @@ stateDiagram-v2
 
 - score
 - perLaneRank
+
+**Statement key**: What owner lanes agree on to share one search statement and its query embedding.
+
+- effectiveMode
+- embeddingSpace
+- queryWording: The instruction the query is rendered in before it is embedded.
+- queryVector: The returned query vector itself, so one owner's vector is never substituted for another's.
 
 **Relevance key**: Ordered keys carried by a relevance continuation.
 
@@ -6961,6 +7012,12 @@ stateDiagram-v2
 
 **relevance depth max** = 5000: The maximum consumed depth of a relevance cursor.
 
+**continuation plan ttl seconds** = 300: Lifetime in seconds of a server-side search continuation plan.
+
+**continuation plan max entries** = 1024: Maximum cached server-side search continuation plans per engine.
+
+**continuation plan max bytes** = 16777216: Maximum vector bytes retained across server-side search continuation plans.
+
 **unit score floor** = 0: The lower endpoint of the search score interval.
 
 **unit score ceiling** = 1: The upper endpoint of the search score interval.
@@ -7026,6 +7083,8 @@ stateDiagram-v2
 **uniform properties** = \[language, bands, rankWeights]: All projected schemas sharing the renderer agree on language, score windows and rank weights.
 
 **required bands** = \[exact, rescue, substring]: The shared renderer resolves exact, rescue and substring windows by name.
+
+**statement keys** = \[effectiveMode, embeddingSpace, queryWording, queryVector]: Owners share one statement when their lanes agree on the effective mode, the space, the query wording and the returned query vector; each statement is one lane of `relevanceOrder`.
 
 **relevance cursor keys** = \[scoreBits, admissionId, consumedDepth]: Preserve the last emitted score exactly with its admission ID and consumed depth.
 

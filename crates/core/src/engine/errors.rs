@@ -109,6 +109,7 @@ pub(crate) fn map_write_storage_error(
         // fault.
         StorageError::Retryable(message)
         | StorageError::Unavailable(message)
+        | StorageError::RouteRevisionStale(message)
         | StorageError::Internal(message) => ProtocolError::internal(message),
         StorageError::SchemaResetRequired { details }
         | StorageError::MigrationRequired { details } => ProtocolError::internal(details),

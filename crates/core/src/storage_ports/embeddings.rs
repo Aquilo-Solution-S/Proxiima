@@ -62,13 +62,19 @@ pub trait EmbeddingTextPort: Send + Sync {
     ) -> Result<Vec<crate::MemoryId>, StorageError>;
 }
 
-/// One embedding version to write: the entity's vectors in text order and the
-/// proof that authorizes the write.
+/// One embedding version to write: the entity's vectors in text order, the
+/// revision of the route whose client embedded them, and the proof that
+/// authorizes the write.
 #[derive(Debug, Clone, Copy)]
 pub struct EmbeddingWrite<'a> {
     pub owner: &'a OwnerId,
     pub entity: EmbeddableEntityRef,
     pub vectors: &'a [crate::SpaceVector],
+    /// Storage refuses the batch with [`StorageError::RouteRevisionStale`], writing
+    /// nothing, when `owner`'s durable minimum route revision does not admit
+    /// it ([`crate::revision_meets_floor`]): a model move purged the space
+    /// while the vectors were being computed.
+    pub route_revision: Option<u64>,
     pub proof: EmbeddingWriteProof,
 }
 
@@ -97,6 +103,7 @@ pub trait EmbeddingWritePort: Send + Sync {
         owner: &OwnerId,
         entity: EmbeddableEntityRef,
         vectors: &[crate::SpaceVector],
+        route_revision: Option<u64>,
         proof: EmbeddingWriteProof,
     ) -> Result<EmbeddingWriteOutcome, StorageError> {
         let outcomes = self
@@ -104,6 +111,7 @@ pub trait EmbeddingWritePort: Send + Sync {
                 owner,
                 entity,
                 vectors,
+                route_revision,
                 proof,
             }])
             .await?;
@@ -243,9 +251,16 @@ pub trait EmbeddingJobPort: Send + Sync {
     /// The job takes a distinct terminal status carrying `error`, and
     /// reconciliation must not resurrect it (the memory would just poison
     /// the queue again).
+    ///
+    /// `route_revision` is the revision of the route the claim was embedded
+    /// under. The store checks it against the Owner's durable minimum route
+    /// revision atomically with the update and refuses with
+    /// [`StorageError::RouteRevisionStale`], failing nothing, when the
+    /// minimum does not admit it ([`crate::revision_meets_floor`]).
     async fn fail_embedding_job_permanently(
         &self,
         claim: &EmbeddingJobClaim,
+        route_revision: Option<u64>,
         error: &str,
     ) -> Result<(), StorageError>;
 
@@ -275,7 +290,11 @@ pub trait EmbeddingJobPort: Send + Sync {
     ) -> Result<(), StorageError>;
 
     /// Owner-scoped backfill: enqueue jobs for embeddable memories that
-    /// have none.
+    /// have none, at most `limit` in each of `spaces`.
+    ///
+    /// `spaces` are admitted as a write's are ([`crate::WriteSpaces`]): only
+    /// for the permit's Owner, whose route named them, and only while that
+    /// Owner's minimum route revision admits theirs.
     ///
     /// `non_embeddable_schemas` are excluded. Gating only the inline
     /// write path would be a half-measure — this is the call that would
@@ -284,7 +303,7 @@ pub trait EmbeddingJobPort: Send + Sync {
     async fn enqueue_missing_embedding_jobs(
         &self,
         permit: &OwnerWritePermit,
-        space: &EmbeddingSpace,
+        spaces: &crate::WriteSpaces,
         limit: i64,
         non_embeddable_schemas: &[String],
     ) -> Result<u64, StorageError>;
@@ -487,6 +506,13 @@ pub struct EmbeddingReconcileOptions<'a> {
     /// selected candidates (`scanned` in the outcome), not the memories read
     /// to find them. See `Proxiima.Embeddings.reconcilePageSize`.
     pub limit: Option<i64>,
+    /// The revision of the route that named `space` for `owners`. With
+    /// `owners`, storage takes each Owner's route revision lock in the
+    /// stale-claim reclaim and in each enqueue transaction, before either
+    /// touches a job, and refuses the pass with
+    /// [`StorageError::RouteRevisionStale`] when an Owner's durable minimum
+    /// route revision does not admit it ([`crate::revision_meets_floor`]).
+    pub route_revision: Option<u64>,
     /// Schema ids that declined a vector
     /// ([`crate::spiice::EmbeddingRecipe::Never`]), excluded from the scan.
     ///
@@ -504,7 +530,75 @@ pub struct EmbeddingReconcileOutcome {
     pub skipped: u64,
 }
 
+/// Outcome of a bounded reconciliation pass ([`EmbeddingMaintenancePort::reconcile_embeddings_until`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReconcileUntilOutcome {
+    /// Every transaction completed normally and settled cleanly, so the caller
+    /// may continue with any remaining groups or pages.
+    Settled(EmbeddingReconcileOutcome),
+    /// The pass stopped early on the caller's stop signal or deadline
+    /// (including a deadline-derived PostgreSQL `transaction_timeout` armed
+    /// ahead of the wall-clock deadline to leave cleanup reserve), and every
+    /// started transaction settled cleanly with no database locks remaining.
+    /// Callers must end the bounded pass without opening further transactions.
+    Stopped(EmbeddingReconcileOutcome),
+    /// A started write transaction was disconnected before PostgreSQL confirmed
+    /// settlement (for example a client deadline firing mid-statement, an
+    /// unconfirmed `ROLLBACK`, or a deadline/transport error after `COMMIT` was
+    /// sent), so PostgreSQL may still hold that transaction's locks. Callers
+    /// must not acknowledge quiescence or start dependent drain loops as though
+    /// the pass had settled.
+    Unsettled(EmbeddingReconcileOutcome),
+}
+
+impl ReconcileUntilOutcome {
+    /// Confirmed counts from transactions that completed before stopping.
+    #[must_use]
+    pub const fn counts(self) -> EmbeddingReconcileOutcome {
+        match self {
+            Self::Settled(outcome) | Self::Stopped(outcome) | Self::Unsettled(outcome) => outcome,
+        }
+    }
+
+    /// True when the pass stopped early on stop or deadline after confirming
+    /// settlement, so the caller must not start further transactions in the
+    /// same bounded pass.
+    #[must_use]
+    pub const fn is_stopped(self) -> bool {
+        matches!(self, Self::Stopped(_))
+    }
+
+    /// True when a started write transaction ended without confirmed
+    /// settlement from PostgreSQL.
+    #[must_use]
+    pub const fn is_unsettled(self) -> bool {
+        matches!(self, Self::Unsettled(_))
+    }
+}
+
+/// Outcome of a bounded owner-page read
+/// ([`EmbeddingMaintenancePort::embedding_owner_page_until`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnerPageUntilOutcome {
+    /// The read transaction settled cleanly and produced the next page of
+    /// owners (`Vec::new()` means no further owners remain).
+    Settled(Vec<crate::OwnerId>),
+    /// Stop or deadline cut the page read short and PostgreSQL confirmed
+    /// rollback or backend exit (or no transaction started), so no database
+    /// locks remain held, but more owners may still remain unread.
+    Stopped,
+    /// The connection was discarded before PostgreSQL confirmed abort or
+    /// rollback of the owner-page transaction, so PostgreSQL may still hold
+    /// that transaction's locks. Callers must not acknowledge quiescence as
+    /// though the pass had settled.
+    Unsettled,
+}
+
 /// One Owner's embedding state in one space.
+///
+/// `embedded` and `failed_permanent_heads` are disjoint parts of the
+/// `embeddable` heads; every other count is over every row of the Owner in
+/// the space, superseded versions included.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EmbeddingSpaceCounts {
     /// The Owner's current memories under an embeddable schema — the
@@ -513,13 +607,66 @@ pub struct EmbeddingSpaceCounts {
     pub embeddable: u64,
     /// Of those, the memories with a vector in this space.
     pub embedded: u64,
+    /// Of those, the memories with no vector in this space whose job here
+    /// failed permanently: inputs the space's provider refuses.
+    pub failed_permanent_heads: u64,
+    /// Every embedding head the Owner has in this space, superseded
+    /// versions included: on a host index, the store's record of the
+    /// vectors the index holds.
+    pub heads: u64,
     /// Every vector row the Owner has in this space, superseded versions
     /// included. Zero for a store whose vectors live in a host index.
     pub vectors: u64,
+    /// The host index writes and deletes the store still owes for the
+    /// Owner in this space, staged publications included, and the owner
+    /// moves it owes for the Owner's heads here. Zero for a store whose
+    /// vectors live in its own database. Readiness waits for it: a head
+    /// whose move into the Owner the index has not been told about yet is
+    /// not found by the Owner's semantic search.
+    pub vector_index_debt: u64,
+    /// Every job of the Owner in this space, by status, superseded versions
+    /// included.
     pub pending: u64,
     pub processing: u64,
     pub failed: u64,
     pub failed_permanent: u64,
+}
+
+impl EmbeddingSpaceCounts {
+    /// Whether every embeddable memory has a vector in this space that the
+    /// Owner's search finds: no host index debt is left unpaid
+    /// (`vector_index_debt == 0`). A `Next` space for which this holds is
+    /// ready for a cutover that leaves no memory without semantic search.
+    #[must_use]
+    pub const fn every_head_embedded(&self) -> bool {
+        self.embedded == self.embeddable && self.vector_index_debt == 0
+    }
+
+    /// Whether every embeddable memory is embedded in this space or refused
+    /// by its provider, with no host index debt left unpaid
+    /// (`vector_index_debt == 0`). It holds while
+    /// `failed_permanent_heads > 0`, so a cutover on it drops semantic
+    /// search for the refused memories, which may have had a vector in the
+    /// old space: promote on it only when that loss is accepted, otherwise
+    /// on [`Self::every_head_embedded`].
+    #[must_use]
+    pub const fn covers_every_head(&self) -> bool {
+        self.embedded.saturating_add(self.failed_permanent_heads) == self.embeddable
+            && self.vector_index_debt == 0
+    }
+
+    /// Whether the Owner has nothing left in this space: no head, vector,
+    /// job or index debt. An `Unrouted` space is purged once this holds.
+    #[must_use]
+    pub const fn is_cleared(&self) -> bool {
+        self.heads == 0
+            && self.vectors == 0
+            && self.vector_index_debt == 0
+            && self.pending == 0
+            && self.processing == 0
+            && self.failed == 0
+            && self.failed_permanent == 0
+    }
 }
 
 /// What the route makes of a space an Owner has embedding state in.
@@ -557,6 +704,192 @@ impl std::ops::AddAssign for EmbeddingPurgeOutcome {
     }
 }
 
+/// Cooperative stop handle shared between owner-route streaming and per-page
+/// storage transactions.
+///
+/// Backed by a latched `watch` channel and an optional wall-clock deadline:
+/// [`Self::is_stopped`] is a pure read that never touches any waker,
+/// [`Self::wait`] clones its own receiver so concurrent waiters never strand
+/// one another, and [`Self::remaining`] / [`Self::deadline`] expose the
+/// attached deadline budget so storage can bound transaction-local
+/// `transaction_timeout` and unconfirmed commit waits. Drive an arbitrary stop
+/// future with [`Self::drive`] or [`Self::drive_with_deadline`] so one owner
+/// polls the trigger and flips the latch.
+#[derive(Debug, Clone)]
+pub struct ReconcileStop {
+    rx: Option<tokio::sync::watch::Receiver<bool>>,
+    deadline: Option<tokio::time::Instant>,
+}
+
+/// The trigger side of a [`ReconcileStop`].
+#[derive(Debug)]
+pub struct ReconcileStopSender {
+    tx: tokio::sync::watch::Sender<bool>,
+}
+
+impl ReconcileStopSender {
+    /// Latch the stop handle so every current and future [`ReconcileStop::wait`]
+    /// resolves and every [`ReconcileStop::is_stopped`] returns `true`.
+    pub fn stop(&self) {
+        let _ = self.tx.send(true);
+    }
+}
+
+impl ReconcileStop {
+    /// A stop handle that never triggers.
+    #[must_use]
+    pub const fn never() -> Self {
+        Self {
+            rx: None,
+            deadline: None,
+        }
+    }
+
+    /// Create a `(sender, stop)` pair backed by a latched cancellation channel.
+    #[must_use]
+    pub fn channel() -> (ReconcileStopSender, Self) {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        (
+            ReconcileStopSender { tx },
+            Self {
+                rx: Some(rx),
+                deadline: None,
+            },
+        )
+    }
+
+    /// Attach a wall-clock deadline to this stop handle.
+    #[must_use]
+    pub const fn with_deadline(mut self, deadline: tokio::time::Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
+    }
+
+    /// The attached wall-clock deadline, if any.
+    #[must_use]
+    pub const fn deadline(&self) -> Option<tokio::time::Instant> {
+        self.deadline
+    }
+
+    /// Remaining wall-clock budget before the attached deadline, or `None`
+    /// when no deadline is set.
+    #[must_use]
+    pub fn remaining(&self) -> Option<std::time::Duration> {
+        self.deadline
+            .map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()))
+    }
+
+    /// Whether an attached wall-clock deadline has expired. Always `false` when
+    /// no deadline is attached.
+    #[must_use]
+    pub fn deadline_expired(&self) -> bool {
+        self.deadline
+            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+    }
+
+    /// Drive `stop_fut` alongside `work(stop)` on the caller's task: when
+    /// `stop_fut` resolves, the handle latches so `work` interrupts pending
+    /// waits and opens no new transactions while letting any already-admitted
+    /// write settle; when `work` finishes first, `stop_fut` is dropped at once.
+    pub async fn drive<StopFut, WorkFut, T>(
+        stop_fut: StopFut,
+        work: impl FnOnce(Self) -> WorkFut,
+    ) -> T
+    where
+        StopFut: std::future::Future<Output = ()>,
+        WorkFut: std::future::Future<Output = T>,
+    {
+        Self::drive_with_deadline(stop_fut, None, work).await
+    }
+
+    /// [`Self::drive`] with an optional wall-clock `deadline` attached to the
+    /// handle and raced against `stop_fut` so both route waits and admitted
+    /// PostgreSQL transactions honor the remaining budget.
+    pub async fn drive_with_deadline<StopFut, WorkFut, T>(
+        stop_fut: StopFut,
+        deadline: Option<tokio::time::Instant>,
+        work: impl FnOnce(Self) -> WorkFut,
+    ) -> T
+    where
+        StopFut: std::future::Future<Output = ()>,
+        WorkFut: std::future::Future<Output = T>,
+    {
+        let (tx, stop) = Self::channel();
+        let stop = match deadline {
+            Some(deadline) => stop.with_deadline(deadline),
+            None => stop,
+        };
+        let mut driver = std::pin::pin!(async move {
+            match deadline {
+                Some(deadline) => {
+                    tokio::select! {
+                        biased;
+                        () = stop_fut => {}
+                        () = tokio::time::sleep_until(deadline) => {}
+                    }
+                }
+                None => stop_fut.await,
+            }
+            tx.stop();
+        });
+        let mut driver_done = false;
+        let mut work = std::pin::pin!(work(stop));
+        std::future::poll_fn(|cx| {
+            if !driver_done && driver.as_mut().poll(cx).is_ready() {
+                driver_done = true;
+            }
+            work.as_mut().poll(cx)
+        })
+        .await
+    }
+
+    /// Non-blocking check whether the stop signal has latched or its deadline
+    /// has expired. Never touches any waiter's waker.
+    #[must_use]
+    pub fn is_stopped(&self) -> bool {
+        self.rx.as_ref().is_some_and(|rx| *rx.borrow())
+            || self
+                .deadline
+                .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+    }
+
+    /// Await the stop latch or deadline on an independent receiver clone so
+    /// concurrent callers and [`Self::is_stopped`] checks can never strand one
+    /// another.
+    pub async fn wait(&self) {
+        if self.is_stopped() {
+            return;
+        }
+        let channel_wait = async {
+            let Some(rx) = &self.rx else {
+                return std::future::pending::<()>().await;
+            };
+            let mut rx = rx.clone();
+            loop {
+                if *rx.borrow_and_update() {
+                    return;
+                }
+                if rx.changed().await.is_err() {
+                    if *rx.borrow() {
+                        return;
+                    }
+                    return std::future::pending().await;
+                }
+            }
+        };
+        match self.deadline {
+            Some(deadline) => {
+                tokio::select! {
+                    biased;
+                    () = channel_wait => {}
+                    () = tokio::time::sleep_until(deadline) => {}
+                }
+            }
+            None => channel_wait.await,
+        }
+    }
+}
+
 #[async_trait::async_trait]
 pub trait EmbeddingMaintenancePort: Send + Sync {
     async fn embedding_ann_observability(
@@ -582,6 +915,19 @@ pub trait EmbeddingMaintenancePort: Send + Sync {
         proof: OperatorMaintenanceProof,
     ) -> Result<EmbeddingReconcileOutcome, StorageError>;
 
+    /// [`Self::reconcile_embeddings`] with a cooperative [`ReconcileStop`]
+    /// checked during connection acquisition, transaction setup, and before
+    /// admitting each write transaction, honoring any attached wall-clock
+    /// deadline so an adapter cannot silently outlive cancellation or start
+    /// writes after `stop` latches.
+    async fn reconcile_embeddings_until(
+        &self,
+        options: EmbeddingReconcileOptions<'_>,
+        policy: crate::EmbeddingRuntimePolicy,
+        stop: &ReconcileStop,
+        proof: OperatorMaintenanceProof,
+    ) -> Result<ReconcileUntilOutcome, StorageError>;
+
     /// Up to `limit` Owners after `after`, in a stable order: the engine
     /// pages every Owner to route it before reconciling.
     async fn embedding_owner_page(
@@ -591,24 +937,166 @@ pub trait EmbeddingMaintenancePort: Send + Sync {
         proof: OperatorMaintenanceProof,
     ) -> Result<Vec<crate::OwnerId>, StorageError>;
 
+    /// [`Self::embedding_owner_page`] with a cooperative [`ReconcileStop`]
+    /// honoring the stop signal and optional wall-clock deadline, reporting
+    /// [`OwnerPageUntilOutcome::Unsettled`] whenever the connection is
+    /// discarded before PostgreSQL confirms abort or rollback.
+    async fn embedding_owner_page_until(
+        &self,
+        after: Option<crate::OwnerId>,
+        limit: i64,
+        stop: &ReconcileStop,
+        proof: OperatorMaintenanceProof,
+    ) -> Result<OwnerPageUntilOutcome, StorageError>;
+
     /// `owner`'s state in every space it has vectors or jobs in, and in
     /// each of `spaces`, ordered by space.
+    ///
+    /// `route_revision` is the revision of the route that named `spaces`.
+    /// The counts are read in one transaction under `owner`'s route revision
+    /// lock held shared, after checking `route_revision` against `owner`'s
+    /// durable minimum: a purge that raised the minimum past it before the
+    /// read refuses the read as [`StorageError::RouteRevisionStale`], and one
+    /// that comes later waits until the read ends.
     async fn embedding_coverage(
         &self,
         owner: &crate::OwnerId,
         spaces: &[EmbeddingSpace],
         non_embeddable_schemas: &[String],
+        route_revision: Option<u64>,
         proof: OperatorMaintenanceProof,
     ) -> Result<Vec<(EmbeddingSpace, EmbeddingSpaceCounts)>, StorageError>;
 
     /// Delete up to `limit` rows per table of `owner`'s vectors, heads and
     /// jobs in spaces outside `keep`. A `processing` job stays: its drain
     /// completes it as stale, and deleting it would fail that drain.
+    ///
+    /// `route_revision` is the revision of the route that named `keep`. The
+    /// batch runs in one transaction, which commits whole or deletes nothing.
+    /// It first takes `owner`'s route revision lock exclusively, so it waits
+    /// for every write transaction admitted under an older revision, then
+    /// refuses with [`StorageError::RouteRevisionStale`], deleting nothing,
+    /// when `owner`'s durable minimum route revision does not admit
+    /// `route_revision` ([`crate::revision_meets_floor`]), and otherwise
+    /// raises that minimum to `route_revision` before it deletes.
     async fn purge_embedding_spaces(
         &self,
         owner: &crate::OwnerId,
         keep: &[EmbeddingSpace],
         limit: i64,
+        route_revision: Option<u64>,
         proof: OperatorMaintenanceProof,
     ) -> Result<EmbeddingPurgeOutcome, StorageError>;
+
+    /// Raise `owner`'s durable minimum route revision to `min_revision`, and
+    /// answer it. It never lowers, and every replica sharing the store reads
+    /// it. The raise takes `owner`'s route revision lock exclusively, so it
+    /// returns only after every write transaction that took the lock shared
+    /// before it has committed or rolled back, on any replica. `routed`, the
+    /// spaces of the route read at `min_revision`, are routed again: a space
+    /// a purge retired and `routed` names is no longer retired, so a schema
+    /// evolution queues successors in it.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::RouteRevisionStale`], raising nothing, when the
+    /// minimum read under that lock is already above `min_revision`: a fence
+    /// never answers a route older than the minimum.
+    async fn advance_embedding_route_revision(
+        &self,
+        owner: &OwnerId,
+        min_revision: u64,
+        routed: &[EmbeddingSpace],
+        proof: OperatorMaintenanceProof,
+    ) -> Result<u64, StorageError>;
+
+    /// The durable minimum route revision of each of `owners` that has one.
+    /// An Owner without an entry has no minimum.
+    async fn embedding_route_min_revisions(
+        &self,
+        owners: &[OwnerId],
+        proof: OperatorMaintenanceProof,
+    ) -> Result<std::collections::HashMap<OwnerId, u64>, StorageError>;
+}
+
+#[cfg(test)]
+mod reconcile_stop_tests {
+    use super::ReconcileStop;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn is_stopped_never_strands_concurrent_waiters() {
+        let (sender, stop) = ReconcileStop::channel();
+        let waiter_a = tokio::spawn({
+            let stop = stop.clone();
+            async move {
+                stop.wait().await;
+            }
+        });
+        let waiter_b = tokio::spawn({
+            let stop = stop.clone();
+            async move {
+                stop.wait().await;
+            }
+        });
+        tokio::task::yield_now().await;
+        // Polling `is_stopped` from another task must not overwrite or lose
+        // either concurrent waiter's waker.
+        for _ in 0..5 {
+            assert!(!stop.is_stopped());
+            tokio::task::yield_now().await;
+        }
+        assert!(!waiter_a.is_finished() && !waiter_b.is_finished());
+
+        sender.stop();
+        assert!(stop.is_stopped());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            waiter_a.await.expect("waiter A woke");
+            waiter_b.await.expect("waiter B woke");
+        })
+        .await
+        .expect("both concurrent waiters woke promptly");
+    }
+
+    #[tokio::test]
+    async fn drive_latches_stop_while_in_flight_work_settles() {
+        let trigger = tokio::sync::Notify::new();
+        let trigger_ref = &trigger;
+        let settled = ReconcileStop::drive(trigger.notified(), |stop| async move {
+            assert!(!stop.is_stopped());
+            trigger_ref.notify_one();
+            stop.wait().await;
+            assert!(stop.is_stopped());
+            42
+        })
+        .await;
+        assert_eq!(settled, 42);
+    }
+}
+
+#[cfg(test)]
+mod space_counts_tests {
+    use super::EmbeddingSpaceCounts;
+
+    /// A live head whose job failed permanently leaves the space without its
+    /// vector: it covers every head but does not embed every head.
+    #[test]
+    fn a_refused_head_covers_without_embedding() {
+        let refused = EmbeddingSpaceCounts {
+            embeddable: 1,
+            embedded: 0,
+            failed_permanent_heads: 1,
+            ..EmbeddingSpaceCounts::default()
+        };
+        assert!(refused.covers_every_head());
+        assert!(!refused.every_head_embedded());
+
+        let embedded = EmbeddingSpaceCounts {
+            embeddable: 1,
+            embedded: 1,
+            ..EmbeddingSpaceCounts::default()
+        };
+        assert!(embedded.covers_every_head());
+        assert!(embedded.every_head_embedded());
+    }
 }

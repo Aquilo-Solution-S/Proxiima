@@ -65,6 +65,34 @@ impl QueryInstruction {
         &self.0
     }
 
+    /// The exact character length that [`Self::render`] produces for a query of
+    /// `query_chars` Unicode scalar values, computed without allocating.
+    #[must_use]
+    pub fn rendered_len_chars(&self, query_chars: usize) -> usize {
+        let placeholders = self.0.matches(QUERY_PLACEHOLDER).count();
+        let placeholder_chars = QUERY_PLACEHOLDER.chars().count();
+        let static_chars = self
+            .0
+            .chars()
+            .count()
+            .saturating_sub(placeholders.saturating_mul(placeholder_chars));
+        static_chars.saturating_add(placeholders.saturating_mul(query_chars))
+    }
+
+    /// Render `query` only when the expanded string fits within `max_chars`
+    /// Unicode scalar values, refusing oversized expansions before allocating.
+    ///
+    /// # Errors
+    ///
+    /// Returns the expanded character count when it exceeds `max_chars`.
+    pub fn try_render(&self, query: &str, max_chars: usize) -> Result<String, usize> {
+        let actual = self.rendered_len_chars(query.chars().count());
+        if actual > max_chars {
+            return Err(actual);
+        }
+        Ok(self.render(query))
+    }
+
     /// The template with every placeholder replaced by `query`.
     #[must_use]
     pub fn render(&self, query: &str) -> String {
@@ -150,6 +178,30 @@ impl QueryInstructions {
             .map_or_else(|| query.to_owned(), |instruction| instruction.render(query))
     }
 
+    /// Like [`Self::render`], but checks the expanded character length against
+    /// `max_chars` before allocating.
+    ///
+    /// # Errors
+    ///
+    /// Returns the expanded character count when it exceeds `max_chars`.
+    pub fn try_render(
+        &self,
+        query: &str,
+        task: QueryTask,
+        max_chars: usize,
+    ) -> Result<String, usize> {
+        if let Some(instruction) = self.for_task(task) {
+            instruction.try_render(query, max_chars)
+        } else {
+            let actual = query.chars().count();
+            if actual > max_chars {
+                Err(actual)
+            } else {
+                Ok(query.to_owned())
+            }
+        }
+    }
+
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.default.is_none() && self.by_task.is_empty()
@@ -179,6 +231,18 @@ mod tests {
         assert_eq!(
             instruction("Q:{query}|{query}").render("parse args"),
             "Q:parse args|parse args"
+        );
+    }
+
+    #[test]
+    fn try_render_rejects_placeholder_amplification_without_allocating() {
+        let bomb = instruction(&"{query}".repeat(9_000));
+        let query = "🚀".repeat(512);
+        assert_eq!(bomb.rendered_len_chars(512), 4_608_000);
+        assert_eq!(bomb.try_render(&query, 65_536), Err(4_608_000));
+        assert_eq!(
+            instruction("Query: {query}").try_render("needle", 64),
+            Ok("Query: needle".to_owned())
         );
     }
 

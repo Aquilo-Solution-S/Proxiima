@@ -59,6 +59,20 @@ impl ConnectedStorage {
         self.0.sweep_orphan_embedding_rows().await
     }
 
+    /// [`Self::sweep_orphan_embedding_rows`] fenced by `lock` inside the
+    /// database orphan-sweep transaction and before each remote vector-index
+    /// sweep page.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::Unavailable`] if `lock` is lost, or storage
+    /// errors from the sweep.
+    pub async fn sweep_orphan_embedding_rows_with_lock(
+        &self,
+        lock: &EmbeddingMaintenanceLock,
+    ) -> Result<EmbeddingOrphanSweepOutcome, StorageError> {
+        self.0.sweep_orphan_embedding_rows_with_lock(lock).await
+    }
+
     /// Sweep up to `max_pages` pages of the host vector index starting strictly
     /// after `after`, returning a continuation cursor when more pages remain.
     /// Passing `max_pages == 0` performs no work and echoes `after` as `next`
@@ -83,6 +97,40 @@ impl ConnectedStorage {
         options: EmbeddingReconcileOptions<'_>,
     ) -> Result<EmbeddingReconcileOutcome, StorageError> {
         self.0.reconcile_embeddings(options).await
+    }
+
+    /// Enqueue missing embeddings under the supplied maintenance options while
+    /// fencing every reclaim and enqueue transaction on `lock`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::Unavailable`] if `lock` is lost, or storage
+    /// errors from reconciliation.
+    pub async fn reconcile_embeddings_with_lock(
+        &self,
+        options: EmbeddingReconcileOptions<'_>,
+        lock: &EmbeddingMaintenanceLock,
+    ) -> Result<EmbeddingReconcileOutcome, StorageError> {
+        self.0.reconcile_embeddings_with_lock(options, lock).await
+    }
+
+    /// Enqueue missing embeddings across every Owner's configured write spaces
+    /// (`current` then `next`) from `router`, verifying `lock` before each
+    /// owner page and inside every reclaim and enqueue transaction.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::Unavailable`] if `lock` is lost, or storage
+    /// errors from owner paging or reconciliation.
+    pub async fn reconcile_embeddings_with_router(
+        &self,
+        router: &dyn proxiima_core::embedding::EmbeddingRouter,
+        scope: proxiima_core::EmbeddingReconcileScope,
+        limit: Option<i64>,
+        non_embeddable_schemas: &[String],
+        lock: &EmbeddingMaintenanceLock,
+    ) -> Result<EmbeddingReconcileOutcome, StorageError> {
+        self.0
+            .reconcile_embeddings_with_router(router, scope, limit, non_embeddable_schemas, lock)
+            .await
     }
 
     /// Read embedding backlog, orphan counts and the recall canary.

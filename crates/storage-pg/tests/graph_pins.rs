@@ -123,7 +123,9 @@ async fn query_neighbors_edges_and_lineage_use_pins() {
             Vec::new(),
         )
         .with_sidecar_payloads_for_tests(vec![derived_payload]);
-        let derived = pg.ingest_authorized_fact(&authorized, &[]).await?;
+        let derived = pg
+            .ingest_authorized_fact(&authorized, &proxiima_core::WriteSpaces::declined())
+            .await?;
 
         let mut q = QueryRequest::readable();
         q.include_payloads = false;

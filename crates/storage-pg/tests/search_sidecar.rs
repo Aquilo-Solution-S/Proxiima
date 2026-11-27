@@ -91,6 +91,7 @@ fn search_req(owner: OwnerId, query: &str) -> MemorySearchRequest {
         min_score: None,
         semantic_weight: None,
         after: None,
+        route_revisions: Vec::new(),
         semantic: None,
     }
 }

@@ -64,8 +64,9 @@ fn default_limit() -> u32 {
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct RecallOutput {
     pub sketches: Vec<RecallSketch>,
-    /// The question leg ran lexical-only because the embedding client was
-    /// absent or its call failed.
+    /// The question leg ran lexical-only: the space's Owner had no route
+    /// meeting its minimum revision, the embedding call failed, or storage
+    /// refused the vector read.
     ///
     /// Declared rather than logged. A silent Hybrid→Lexical degrade reads to
     /// the caller as "nothing is remembered about X" during what is actually a
@@ -244,58 +245,82 @@ async fn collect_question(
 ) -> Result<bool, ToolError> {
     let query = crate::validate_search_query(query)?;
     let kind = kind.filter(|kind| *kind != EntityKind::Goal);
+    // Route and search the Owner the read gate resolves the space to: a
+    // host's owner resolver may answer another Owner than the key names.
+    let authorized = engine.authorize_search_owner(ctx.authz(), &owner).await?;
+    let owner = authorized.owner();
     // Recall always intends Hybrid, so every way of not getting it — no
-    // route for the owner, or a client whose call failed — is the same
+    // route for the owner, a route below its minimum revision, a client
+    // whose call failed, or storage refusing the vector read — is the same
     // fact to the caller: the semantic leg did not run. `degraded` carries it
     // to the wire instead of leaving it in a log line the caller cannot see.
-    let mut degraded = false;
-    let route = engine.search_route(&owner).await;
-    let (mode, semantic) = if let Some(embed) = route.current_client() {
-        match embed_query(embed, query).await {
-            Ok(semantic) => (SearchMode::Hybrid, Some(semantic)),
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    "recall hybrid embedding unavailable; degrading to lexical"
-                );
-                degraded = true;
-                (SearchMode::Lexical, None)
-            }
+    let semantic = match engine.embedding_route_at_floor(&owner).await {
+        Ok(route) => match route.current_client() {
+            Some(embed) => embed_query(embed, query)
+                .await
+                .map(|vector| (vector, route.revision()))
+                .ok(),
+            None => None,
+        },
+        Err(err) => {
+            tracing::warn!(error = %err, "recall embedding route refused; degrading to lexical");
+            None
         }
-    } else {
-        degraded = true;
-        (SearchMode::Lexical, None)
     };
-    let page = engine
-        .search(
-            ctx.authz(),
-            &SearchReadRequest {
-                search: MemorySearchRequest {
-                    // Keep question matches in the selected memory space.
-                    scope: crate::verbs::query::MemorySearchScope::Owner(owner),
-                    read_owners: vec![owner],
-                    query: Some(query.to_string()),
-                    mode,
-                    supersession: SupersessionStatus::HeadsOnly,
-                    limit,
-                    kind,
-                    schema_id: None,
-                    exclude_schema_ids: Vec::new(),
-                    tags: Vec::new(),
-                    tag_match: TagMatch::Any,
-                    since: None,
-                    until: None,
-                    order: SearchOrder::Relevance,
-                    min_score: None,
-                    semantic_weight: None,
-                    after: None,
-                    semantic,
-                },
-                include_body: false,
-                include_neighbor_edges: false,
+    let request = |semantic: Option<(crate::SpaceVector, Option<u64>)>| {
+        let (mode, route_revisions, semantic) = match semantic {
+            Some((vector, revision)) => (SearchMode::Hybrid, vec![(owner, revision)], Some(vector)),
+            None => (SearchMode::Lexical, Vec::new(), None),
+        };
+        SearchReadRequest {
+            search: MemorySearchRequest {
+                // Keep question matches in the selected memory space.
+                scope: crate::verbs::query::MemorySearchScope::Owners(vec![owner]),
+                read_owners: Vec::new(),
+                query: Some(query.to_string()),
+                mode,
+                supersession: SupersessionStatus::HeadsOnly,
+                limit,
+                kind,
+                schema_id: None,
+                exclude_schema_ids: Vec::new(),
+                tags: Vec::new(),
+                tag_match: TagMatch::Any,
+                since: None,
+                until: None,
+                order: SearchOrder::Relevance,
+                min_score: None,
+                semantic_weight: None,
+                after: None,
+                route_revisions,
+                semantic,
             },
-        )
-        .await?;
+            include_body: false,
+            include_neighbor_edges: false,
+        }
+    };
+    let hybrid = match semantic {
+        Some(semantic) => match engine
+            .search_authorized_owners(ctx.authz(), &[authorized], &request(Some(semantic)))
+            .await
+        {
+            Ok(page) => Some(page),
+            Err(crate::engine::SearchReadError::Unavailable(err)) => {
+                tracing::warn!(error = %err, "recall vector read refused; degrading to lexical");
+                None
+            }
+            Err(crate::engine::SearchReadError::Protocol(err)) => return Err(err.into()),
+        },
+        None => None,
+    };
+    let degraded = hybrid.is_none();
+    let page = match hybrid {
+        Some(page) => page,
+        None => engine
+            .search_authorized_owners(ctx.authz(), &[authorized], &request(None))
+            .await
+            .map_err(crate::ProtocolError::from)?,
+    };
     let ids: Vec<MemoryId> = page.memories.iter().map(|row| row.memory_id).collect();
     let sketches = engine.load_sketches(ctx.authz(), &ids).await?;
     for sketch in sketches {

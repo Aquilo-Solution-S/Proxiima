@@ -3,12 +3,24 @@ use proxiima_core::StorageError;
 mod jobs;
 mod ops;
 mod reconcile;
-pub(crate) use reconcile::{embedding_owner_page, reconcile_embeddings_with_platform};
+pub(crate) use reconcile::{
+    embedding_owner_page, embedding_owner_page_until, reconcile_embeddings_with_lease,
+    reconcile_embeddings_with_platform, reconcile_embeddings_with_platform_until,
+};
+mod route_revision;
+pub(crate) use route_revision::{
+    RouteAdmission, RouteWrite, admit_read_routes_tx, admit_route_revision_tx,
+    admit_write_routes_tx, advance_embedding_route_revision, embedding_route_min_revisions,
+    hold_route_revision_tx, route_min_revision_tx, route_write, settle_route_without_waiting_tx,
+    try_hold_route_revision_tx,
+};
 mod spaces;
 pub(crate) use spaces::{
     RouteSpaces, embedding_coverage, enqueue_series_head_in_tx, purge_embedding_spaces,
     purge_series_embedding_spaces_in_tx,
 };
+#[cfg(test)]
+mod purge_lock_pg_tests;
 #[cfg(test)]
 mod tests;
 mod text;
@@ -27,6 +39,7 @@ pub(crate) use jobs::{
 };
 pub(crate) use ops::{
     embedding_ann_observability, embedding_job_backlog, sweep_orphan_embedding_rows,
+    sweep_orphan_embedding_rows_with_lease,
 };
 #[cfg(test)]
 use reconcile::reconcile_embeddings;

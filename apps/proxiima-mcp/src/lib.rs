@@ -22,7 +22,8 @@ use proxiima::{
     StorageProxiima, StorageUploadSweeper, embedding_runtime_policy_from_lookup,
 };
 use proxiima_core::embedding::{
-    BoundEmbeddingClient, QueryInstruction, QueryInstructions, QueryTask, SingleClientRouter,
+    BoundEmbeddingClient, EmbeddingRouter, QueryInstruction, QueryInstructions, QueryTask,
+    SingleClientRouter,
 };
 use proxiima_core::protocol::profile as protocol_profile;
 use proxiima_core::{
@@ -38,7 +39,7 @@ use proxiima_storage_pg::{
 use settings::{
     PROXIIMA_EMBED_API_KEY, PROXIIMA_EMBED_BASE_URL, PROXIIMA_EMBED_DIM, PROXIIMA_EMBED_MATRYOSHKA,
     PROXIIMA_EMBED_MAX_INPUT_CHARS, PROXIIMA_EMBED_MODEL, PROXIIMA_EMBED_QUERY_INSTRUCTION,
-    PROXIIMA_TOOL_ALLOW, PROXIIMA_TOOL_DENY, PROXIIMA_TOOL_PROFILE,
+    PROXIIMA_EMBED_ROUTER_URL, PROXIIMA_TOOL_ALLOW, PROXIIMA_TOOL_DENY, PROXIIMA_TOOL_PROFILE,
 };
 
 const DEFAULT_EMBED_MAX_INPUT_CHARS: NonZeroU32 =
@@ -391,7 +392,8 @@ async fn run_maintain(
     config: MaintainConfig,
     lookup: impl EnvLookup + Send + Sync,
 ) -> Result<(), CliError> {
-    let space = maintenance_embedding_space(config.model, &lookup)?;
+    let policy = embedding_runtime_policy_from_lookup(&lookup)?;
+    let target = maintenance_embedding_target(config.model, &lookup, policy)?;
     let storage = maintenance_app(config.database_url, lookup)
         .connect_storage()
         .await?;
@@ -407,13 +409,17 @@ async fn run_maintain(
 
     let pass: Result<(), CliError> = async {
         let sweep = storage
-            .sweep_orphan_embedding_rows()
+            .sweep_orphan_embedding_rows_with_lock(&lock)
             .await
             .map_err(|err| ProxiimaError::Storage(err.into()))?;
         println!(
             "orphan-sweep: embeddings={} heads={} jobs={}",
             sweep.embeddings_deleted, sweep.heads_deleted, sweep.jobs_deleted
         );
+
+        lock.renew()
+            .await
+            .map_err(|err| ProxiimaError::Storage(err.into()))?;
 
         // The non-embeddable schemas are those this build declares: core's
         // own (`core/upload-v1`) and the spiices it links. A host that links
@@ -422,18 +428,36 @@ async fn run_maintain(
         // visible in its own output.
         let registry = build_frozen_registry()?;
         let non_embeddable = registry.non_embeddable_schema_ids();
-        let outcome = storage
-            .reconcile_embeddings(EmbeddingReconcileOptions {
-                space: &space,
-                owners: None,
-                scope: reconcile_scope(config.scope),
-                // Omitted `--limit` is the operator full pass. Process boot
-                // never takes this path; it uses EMBEDDING_RECONCILE_DEFAULT_LIMIT.
-                limit: Some(config.limit.unwrap_or(i64::MAX)),
-                non_embeddable_schemas: non_embeddable,
-            })
-            .await
-            .map_err(|err| ProxiimaError::Storage(err.into()))?;
+        // Omitted `--limit` is the operator full pass. Process boot
+        // never takes this path; it uses EMBEDDING_RECONCILE_DEFAULT_LIMIT.
+        let limit = Some(config.limit.unwrap_or(i64::MAX));
+        let scope = reconcile_scope(config.scope);
+        let outcome = match &target {
+            MaintenanceEmbeddingTarget::Space(space) => storage
+                .reconcile_embeddings_with_lock(
+                    EmbeddingReconcileOptions {
+                        space,
+                        owners: None,
+                        scope,
+                        limit,
+                        route_revision: None,
+                        non_embeddable_schemas: non_embeddable,
+                    },
+                    &lock,
+                )
+                .await
+                .map_err(|err| ProxiimaError::Storage(err.into()))?,
+            MaintenanceEmbeddingTarget::Router(router) => storage
+                .reconcile_embeddings_with_router(
+                    router.as_ref(),
+                    scope,
+                    limit,
+                    non_embeddable,
+                    &lock,
+                )
+                .await
+                .map_err(|err| ProxiimaError::Storage(err.into()))?,
+        };
         println!(
             "reconcile: scanned={} enqueued={} skipped={} not-embeddable=[{}]",
             outcome.scanned,
@@ -446,40 +470,7 @@ async fn run_maintain(
             .embedding_ann_observability()
             .await
             .map_err(|err| ProxiimaError::Storage(err.into()))?;
-        println!(
-            "backlog: pending={} processing={} failed={} stale-processing={}",
-            health.backlog.pending,
-            health.backlog.processing,
-            health.backlog.failed,
-            health.stale_processing_jobs
-        );
-        println!(
-            "orphans-remaining: embeddings={} heads={} jobs={}",
-            health.orphan_rows.embeddings, health.orphan_rows.heads, health.orphan_rows.jobs
-        );
-        match health.recall_canary {
-            Some(canary) => {
-                println!(
-                    "recall-canary: samples={}/{} recall@{}={:.3} minimum={:.3}",
-                    canary.sample_count,
-                    canary.available_strata,
-                    canary.k,
-                    canary.recall_at_k,
-                    canary.minimum_recall_at_k
-                );
-                for stratum in canary.strata {
-                    println!(
-                        "  model={} dim={} samples={} recall={:.3} minimum={:.3}",
-                        stratum.model_id,
-                        stratum.dim,
-                        stratum.sample_count,
-                        stratum.recall_at_k,
-                        stratum.minimum_recall_at_k
-                    );
-                }
-            }
-            None => println!("recall-canary: none (no embeddings yet)"),
-        }
+        print_embedding_health(&health);
         Ok(())
     }
     .await;
@@ -487,6 +478,43 @@ async fn run_maintain(
         tracing::debug!(error = %err, "embedding maintenance lease release failed; it expires instead");
     }
     pass
+}
+
+fn print_embedding_health(health: &proxiima_core::EmbeddingAnnObservability) {
+    println!(
+        "backlog: pending={} processing={} failed={} stale-processing={}",
+        health.backlog.pending,
+        health.backlog.processing,
+        health.backlog.failed,
+        health.stale_processing_jobs
+    );
+    println!(
+        "orphans-remaining: embeddings={} heads={} jobs={}",
+        health.orphan_rows.embeddings, health.orphan_rows.heads, health.orphan_rows.jobs
+    );
+    match &health.recall_canary {
+        Some(canary) => {
+            println!(
+                "recall-canary: samples={}/{} recall@{}={:.3} minimum={:.3}",
+                canary.sample_count,
+                canary.available_strata,
+                canary.k,
+                canary.recall_at_k,
+                canary.minimum_recall_at_k
+            );
+            for stratum in &canary.strata {
+                println!(
+                    "  model={} dim={} samples={} recall={:.3} minimum={:.3}",
+                    stratum.model_id,
+                    stratum.dim,
+                    stratum.sample_count,
+                    stratum.recall_at_k,
+                    stratum.minimum_recall_at_k
+                );
+            }
+        }
+        None => println!("recall-canary: none (no embeddings yet)"),
+    }
 }
 
 /// The runtime of `migrate` and the maintenance commands on `database_url`:
@@ -703,16 +731,70 @@ fn build_app<'env>(
     if let Some(bind) = config.bind {
         app = app.configure(|b| b.mcp_bind(bind));
     }
-    if let Some(client) = embedding_client_from_env(&lookup, embedding_policy)? {
-        let router = Arc::new(embedding_router_from_env(&lookup, client)?);
+    if let Some(router) = embedding_router_from_env(&lookup, embedding_policy)? {
         app = app.configure(|b| b.embedding_router(router));
     }
     Ok(app.from_lookup_source(lookup))
 }
 
+/// The settings that describe one model for every Owner, which a router URL
+/// replaces.
+const SINGLE_MODEL_SETTINGS: [&Setting; 6] = [
+    &PROXIIMA_EMBED_BASE_URL,
+    &PROXIIMA_EMBED_MODEL,
+    &PROXIIMA_EMBED_DIM,
+    &PROXIIMA_EMBED_MATRYOSHKA,
+    &PROXIIMA_EMBED_MAX_INPUT_CHARS,
+    &PROXIIMA_EMBED_QUERY_INSTRUCTION,
+];
+
+/// Each Owner's embedding route: from the gateway `PROXIIMA_EMBED_ROUTER_URL`
+/// names, else every Owner through the single-model settings, else none.
+/// `Proxiima.Embeddings.routeSource`.
+fn embedding_router_from_env(
+    lookup: &(impl EnvLookup + ?Sized),
+    policy: EmbeddingRuntimePolicy,
+) -> Result<Option<Arc<dyn EmbeddingRouter>>, CliError> {
+    let Some(router_url) = PROXIIMA_EMBED_ROUTER_URL.read_source(lookup) else {
+        return Ok(match embedding_client_from_env(lookup, policy)? {
+            Some(client) => Some(Arc::new(single_client_router(lookup, client)?)),
+            None => None,
+        });
+    };
+    Ok(Some(Arc::new(router_client_from_env(
+        router_url, lookup, policy,
+    )?)))
+}
+
+/// Build the HTTP embedding router client from `PROXIIMA_EMBED_ROUTER_URL`,
+/// refusing any single-model setting beside it (`Proxiima.Embeddings.routeSource`).
+fn router_client_from_env(
+    router_url: String,
+    lookup: &(impl EnvLookup + ?Sized),
+    policy: EmbeddingRuntimePolicy,
+) -> Result<proxiima::EmbeddingRouterClient, CliError> {
+    if let Some(setting) = SINGLE_MODEL_SETTINGS
+        .iter()
+        .find(|setting| setting.read_source(lookup).is_some())
+    {
+        return Err(CliError::Runtime(ProxiimaError::Config(format!(
+            "{PROXIIMA_EMBED_ROUTER_URL} routes every Owner through its gateway; unset {setting}"
+        ))));
+    }
+    let plaintext_hosts = proxiima_core::PlaintextHosts::from_lookup(lookup)
+        .map_err(|err| CliError::Runtime(ProxiimaError::Config(err.to_string())))?;
+    let config = proxiima::EmbeddingRouterConfig::new(
+        router_url,
+        PROXIIMA_EMBED_API_KEY.read_source(lookup),
+    )
+    .with_timeout(policy.request_timeout())
+    .with_plaintext_hosts(plaintext_hosts);
+    Ok(proxiima::EmbeddingRouterClient::new(config)?)
+}
+
 /// Every Owner embedded through `client`, its search queries worded by the
 /// configured query instruction.
-fn embedding_router_from_env(
+fn single_client_router(
     lookup: &(impl EnvLookup + ?Sized),
     client: OpenAiCompatEmbeddingClient,
 ) -> Result<SingleClientRouter, CliError> {
@@ -1061,7 +1143,35 @@ fn embedding_dim_from_env(
     })
 }
 
-/// The space a maintenance pass reconciles: `--model` or
+enum MaintenanceEmbeddingTarget {
+    Space(proxiima_core::EmbeddingSpace),
+    Router(Arc<dyn EmbeddingRouter>),
+}
+
+/// What a `maintain-embeddings` pass reconciles: each Owner's routed spaces
+/// when `PROXIIMA_EMBED_ROUTER_URL` is set, else a single space from `--model`
+/// or `PROXIIMA_EMBED_MODEL` at `PROXIIMA_EMBED_DIM`.
+fn maintenance_embedding_target(
+    explicit: Option<String>,
+    lookup: &(impl EnvLookup + ?Sized),
+    policy: EmbeddingRuntimePolicy,
+) -> Result<MaintenanceEmbeddingTarget, CliError> {
+    if let Some(router_url) = PROXIIMA_EMBED_ROUTER_URL.read_source(lookup) {
+        if explicit.is_some() {
+            return Err(CliError::Runtime(ProxiimaError::Config(format!(
+                "{PROXIIMA_EMBED_ROUTER_URL} routes every Owner through its gateway; omit --model"
+            ))));
+        }
+        return Ok(MaintenanceEmbeddingTarget::Router(Arc::new(
+            router_client_from_env(router_url, lookup, policy)?,
+        )));
+    }
+    Ok(MaintenanceEmbeddingTarget::Space(
+        maintenance_embedding_space(explicit, lookup)?,
+    ))
+}
+
+/// The space a single-model maintenance pass reconciles: `--model` or
 /// `PROXIIMA_EMBED_MODEL`, at `PROXIIMA_EMBED_DIM`.
 fn maintenance_embedding_space(
     explicit: Option<String>,
@@ -1072,7 +1182,7 @@ fn maintenance_embedding_space(
         .or_else(|| embedding_model_from_env(lookup))
         .ok_or_else(|| {
             CliError::Runtime(ProxiimaError::Config(
-                "maintain-embeddings requires --model or PROXIIMA_EMBED_MODEL".into(),
+                "maintain-embeddings requires --model, PROXIIMA_EMBED_MODEL, or PROXIIMA_EMBED_ROUTER_URL".into(),
             ))
         })?;
     Ok(proxiima_core::EmbeddingSpace::new(model, dim))

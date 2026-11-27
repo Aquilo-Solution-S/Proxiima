@@ -384,7 +384,7 @@ pub async fn seed(pg: &PgStorage) -> Result<Corpus, Box<dyn std::error::Error>> 
                     &[note("one")],
                 ),
             ),
-            &[],
+            &proxiima_core::WriteSpaces::declined(),
         )
         .await?;
     let handle = first.handle;
@@ -395,7 +395,7 @@ pub async fn seed(pg: &PgStorage) -> Result<Corpus, Box<dyn std::error::Error>> 
                 draft(Some(("src-a", "k2")), Some(handle), Some(blob)),
                 &[note("two")],
             ),
-            &[],
+            &proxiima_core::WriteSpaces::declined(),
         )
         .await?;
     let third = pg
@@ -405,7 +405,7 @@ pub async fn seed(pg: &PgStorage) -> Result<Corpus, Box<dyn std::error::Error>> 
                 draft(Some(("src-b", "k3")), None, None),
                 &[note("three")],
             ),
-            &[],
+            &proxiima_core::WriteSpaces::declined(),
         )
         .await?;
     let neighbour_memory = pg
@@ -419,7 +419,7 @@ pub async fn seed(pg: &PgStorage) -> Result<Corpus, Box<dyn std::error::Error>> 
                     &[note("neighbour")],
                 ),
             ),
-            &[],
+            &proxiima_core::WriteSpaces::declined(),
         )
         .await?;
 
@@ -670,6 +670,11 @@ pub const DROPPED_TABLES: &[&str] = &[
     "vector_index_debt",
     // Added by 0052: the publisher's backlog estimate, about no owner.
     "publication_backlog",
+    // Added after the baseline by 0075: each owner's minimum embedding
+    // route revision. `core_mcp_pg::embedding_routing` pins its writes; it
+    // is declared `EraseRule::Never`, so owner erase keeps it like `owners`
+    // and `owner_erase` pins that the minimum survives the erase.
+    "embedding_route_revisions",
     // Added after the baseline by 0062: an owner's retention per schema.
     // `tests/retention.rs` pins its export and erase.
     "retention",

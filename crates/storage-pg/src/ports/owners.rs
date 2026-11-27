@@ -329,7 +329,7 @@ impl OwnerTransferPort for PgStorage {
         entity: EntityId,
         to_owner: OwnerId,
         surfaces: &proxiima_core::owner_inverse::OwnerSurfaces,
-        embedding_spaces: &[proxiima_core::EmbeddingSpace],
+        embedding_spaces: &proxiima_core::WriteSpaces,
     ) -> Result<bool, StorageError> {
         if permit.owner_scope().is_some() && permit.transfer_destination() != Some(to_owner) {
             return Err(StorageError::ConstraintViolation(

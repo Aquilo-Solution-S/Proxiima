@@ -95,7 +95,8 @@ pub const MAINTAIN_USAGE: &str = "\
 Usage: proxiima-mcp maintain-embeddings [OPTIONS]
 
 One embedding self-healing pass, in order: sweep orphaned embedding rows,
-enqueue jobs for memories that need the target space (model at
+enqueue jobs for memories that need the target space (either each Owner's
+configured route from PROXIIMA_EMBED_ROUTER_URL, or the single model at
 PROXIIMA_EMBED_DIM, default 1024), then print a health report (backlog,
 orphans, recall canary). The serving process drains the queue.
 Passes are serialized by a maintenance lease in Postgres; when another pass
@@ -103,7 +104,7 @@ holds it, this run prints a skip notice and exits 0 — safe to fire from cron.
 
 Optional:
   --database-url <URL>     Postgres URL (defaults to DATABASE_URL or proxiima_dev)
-  --model <ID>             Embedding model id (defaults to PROXIIMA_EMBED_MODEL; one is required)
+  --model <ID>             Embedding model id (defaults to PROXIIMA_EMBED_MODEL; omit when PROXIIMA_EMBED_ROUTER_URL is set)
   --missing-only           Enqueue memories with no embedding at all (default)
   --include-stale          Also re-enqueue memories embedded only under another model
   --since <RFC3339>        Only scan memories created at/after the timestamp

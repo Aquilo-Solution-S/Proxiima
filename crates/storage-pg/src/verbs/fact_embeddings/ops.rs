@@ -482,7 +482,49 @@ pub(crate) async fn sweep_orphan_embedding_rows(
     pool: &PgPool,
     platform: &crate::PgPlatformScope,
 ) -> Result<EmbeddingOrphanSweepOutcome, StorageError> {
+    sweep_orphan_embedding_rows_with_lease(pool, platform, None).await
+}
+
+pub(crate) async fn sweep_orphan_embedding_rows_with_lease(
+    pool: &PgPool,
+    platform: &crate::PgPlatformScope,
+    lease: Option<&crate::maintenance_lease::MaintenanceLease>,
+) -> Result<EmbeddingOrphanSweepOutcome, StorageError> {
     let mut tx = crate::platform_scope::begin_platform_transaction(pool, platform).await?;
+    if let Some(lease) = lease {
+        lease.assert_held_in_tx(tx.as_mut()).await?;
+    }
+    // Each Owner with orphan rows has its route revision lock taken shared,
+    // in ascending order, before any of its rows: the deletes below lock
+    // jobs, heads and vectors in an order no statement fixes, which a purge
+    // batch holding the lock exclusively would otherwise meet. Rows of an
+    // Owner first orphaned after this read are the next sweep's.
+    let owners: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "WITH source_entities AS MATERIALIZED (
+             SELECT t AS entity_id FROM proxiima_core.goal
+             UNION ALL
+             SELECT t AS entity_id FROM proxiima_core.live_memory
+         ),
+         rows AS (
+             SELECT owner_id, entity_id FROM proxiima_core.embedding_jobs
+             UNION ALL
+             SELECT owner_id, entity_id FROM proxiima_core.embedding_heads
+             UNION ALL
+             SELECT owner_id, entity_id FROM proxiima_core.embeddings
+         )
+         SELECT DISTINCT r.owner_id
+           FROM rows r
+          WHERE NOT EXISTS (
+                SELECT 1 FROM source_entities src WHERE src.entity_id = r.entity_id
+          )
+          ORDER BY r.owner_id",
+    )
+    .fetch_all(tx.as_mut())
+    .await
+    .map_err(map_err)?;
+    for owner in &owners {
+        super::hold_route_revision_tx(tx.as_mut(), &proxiima_core::OwnerId::new(*owner)).await?;
+    }
 
     let row = sqlx::query_as::<_, EmbeddingOrphanSweepRow>(
         "WITH source_entities AS MATERIALIZED (
@@ -496,7 +538,8 @@ pub(crate) async fn sweep_orphan_embedding_rows(
          ),
          deleted_jobs AS (
              DELETE FROM proxiima_core.embedding_jobs job
-              WHERE NOT EXISTS (
+              WHERE job.owner_id = ANY($1::uuid[])
+                AND NOT EXISTS (
                     SELECT 1
                       FROM source_entities src
                      WHERE src.entity_id = job.entity_id
@@ -505,7 +548,8 @@ pub(crate) async fn sweep_orphan_embedding_rows(
          ),
          deleted_heads AS (
              DELETE FROM proxiima_core.embedding_heads head
-              WHERE NOT EXISTS (
+              WHERE head.owner_id = ANY($1::uuid[])
+                AND NOT EXISTS (
                     SELECT 1
                       FROM source_entities src
                      WHERE src.entity_id = head.entity_id
@@ -514,7 +558,8 @@ pub(crate) async fn sweep_orphan_embedding_rows(
          ),
          deleted_embeddings AS (
              DELETE FROM proxiima_core.embeddings emb
-              WHERE NOT EXISTS (
+              WHERE emb.owner_id = ANY($1::uuid[])
+                AND NOT EXISTS (
                     SELECT 1
                       FROM source_entities src
                      WHERE src.entity_id = emb.entity_id
@@ -526,10 +571,14 @@ pub(crate) async fn sweep_orphan_embedding_rows(
           (SELECT count(*)::bigint FROM deleted_heads) AS heads,
           (SELECT count(*)::bigint FROM deleted_jobs) AS jobs",
     )
+    .bind(&owners)
     .fetch_one(tx.as_mut())
     .await
     .map_err(map_err)?;
 
+    if let Some(lease) = lease {
+        lease.extend_locked_in_tx(tx.as_mut()).await?;
+    }
     tx.commit().await.map_err(map_err)?;
     Ok(EmbeddingOrphanSweepOutcome {
         embeddings_deleted: int_to_u64(row.embeddings, "deleted embeddings")?,

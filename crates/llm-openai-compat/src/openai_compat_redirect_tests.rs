@@ -210,14 +210,18 @@ fn client_for_hosts(
     client
 }
 
+/// Only a query names the search purpose; an owner-bound client names its
+/// Owner on indexing and query requests alike, and an unbound one never does.
 #[tokio::test]
-async fn only_explicit_query_operations_send_the_search_purpose_header() {
-    use proxiima_core::{EMBEDDING_PURPOSE_HEADER, EMBEDDING_SEARCH_PURPOSE};
+async fn query_requests_name_their_purpose_and_bound_clients_their_owner() {
+    use proxiima_core::{
+        EMBEDDING_OWNER_HEADER, EMBEDDING_PURPOSE_HEADER, EMBEDDING_SEARCH_PURPOSE,
+    };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (captured, mut requests) = tokio::sync::mpsc::unbounded_channel();
     let server = ResponseTask(tokio::spawn(async move {
-        for _ in 0..3 {
+        for _ in 0..6 {
             let (mut stream, _) = listener.accept().await.unwrap();
             captured.send(read_request(&mut stream).await).unwrap();
             let body = r#"{"data":[{"index":0,"embedding":[1.0,0.0]}]}"#;
@@ -233,31 +237,43 @@ async fn only_explicit_query_operations_send_the_search_purpose_header() {
                 .unwrap();
         }
     }));
-    let client = OpenAiCompatEmbeddingClient::new(
+    let unbound = OpenAiCompatEmbeddingClient::new(
         "test-embed",
         EmbedCaps::new(2, false),
         OpenAiCompatConfig::new(format!("http://{addr}/v1"), None),
     )
     .unwrap();
+    let owner: proxiima_core::OwnerId = "00000000-0000-7000-8000-000000000007".parse().unwrap();
+    let bound = unbound.clone().with_owner(owner);
     tokio::time::timeout(PATIENCE, async {
-        client.embed("text").await.unwrap();
-        client.embed_many(&["text".to_owned()]).await.unwrap();
-        client.embed_query("text").await.unwrap();
+        for client in [&unbound, &bound] {
+            client.embed("text").await.unwrap();
+            client.embed_many(&["text".to_owned()]).await.unwrap();
+            client.embed_query("text").await.unwrap();
+        }
     })
     .await
     .unwrap();
     server.complete().await;
-    for query in [false, false, true] {
-        let request = requests.try_recv().unwrap();
-        let (headers, body) = request.split_once("\r\n\r\n").unwrap();
-        let purpose = headers
+    let header = |headers: &str, wanted: &str| {
+        headers
             .lines()
             .filter_map(|line| line.split_once(':'))
-            .find(|(name, _)| name.eq_ignore_ascii_case(EMBEDDING_PURPOSE_HEADER))
-            .map(|(_, value)| value.trim());
-        assert_eq!(purpose, query.then_some(EMBEDDING_SEARCH_PURPOSE));
-        let body: serde_json::Value = serde_json::from_str(body).unwrap();
-        assert_eq!(body["input"], serde_json::json!(["text"]));
+            .find(|(name, _)| name.eq_ignore_ascii_case(wanted))
+            .map(|(_, value)| value.trim().to_owned())
+    };
+    for named in [None, Some(owner.into_inner().to_string())] {
+        for query in [false, false, true] {
+            let request = requests.try_recv().unwrap();
+            let (headers, body) = request.split_once("\r\n\r\n").unwrap();
+            assert_eq!(
+                header(headers, EMBEDDING_PURPOSE_HEADER).as_deref(),
+                query.then_some(EMBEDDING_SEARCH_PURPOSE)
+            );
+            assert_eq!(header(headers, EMBEDDING_OWNER_HEADER), named);
+            let body: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(body["input"], serde_json::json!(["text"]));
+        }
     }
 }
 

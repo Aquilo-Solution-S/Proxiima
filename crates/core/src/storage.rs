@@ -24,6 +24,14 @@ use crate::{EntityKind, MemoryId, MemoryKind, OwnerId, SchemaId, SchemaVersion};
 pub enum StorageError {
     #[error("storage backend unavailable: {0}")]
     Unavailable(String),
+    /// An embedding route revision is below its Owner's durable minimum
+    /// route revision, checked under the Owner's route revision lock in the
+    /// refusing transaction: a model move fenced or purged a space after the
+    /// caller routed. Nothing was written or read; the same work routed again
+    /// at the minimum may succeed. Retryable like [`Self::Unavailable`], and
+    /// never a store that is down.
+    #[error("embedding route revision stale: {0}")]
+    RouteRevisionStale(String),
     #[error("constraint violation: {0}")]
     ConstraintViolation(String),
     #[error("conflict: {0}")]
@@ -566,7 +574,7 @@ pub struct AuthorDerivedRequest<'a> {
     /// Every space selected by the schema and owner write route (current
     /// and next). Jobs are queued in the same transaction as the memory;
     /// an empty slice requests no embedding work.
-    pub queued_spaces: &'a [crate::EmbeddingSpace],
+    pub queued_spaces: &'a crate::WriteSpaces,
     /// What this memory was made from. Storage stores the entries in the
     /// row's own `origins` pin column, in the same transaction as the
     /// row — the [`crate::EdgeKind::Origin`] reading is a consequence of

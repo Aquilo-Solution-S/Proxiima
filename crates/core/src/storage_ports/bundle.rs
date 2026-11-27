@@ -166,7 +166,8 @@ impl StoragePorts {
     }
 
     /// Ports that refuse every call, for unit tests that exercise an engine
-    /// without a database.
+    /// without a database, except that embedding route revision floors are
+    /// held in memory, so writes and vector cursors read them as on a store.
     #[cfg(any(test, feature = "testkit"))]
     #[doc(hidden)]
     #[must_use]
@@ -180,7 +181,7 @@ impl StoragePorts {
             embedding_text: rejecting.clone(),
             embedding_write: rejecting.clone(),
             embedding_job: rejecting.clone(),
-            embedding_maintenance: rejecting.clone(),
+            embedding_maintenance: Arc::new(super::rejecting::RouteFloorsForTests::default()),
             goal_write: rejecting.clone(),
             goal_read: rejecting.clone(),
             goal_collaboration: rejecting.clone(),
@@ -233,6 +234,15 @@ impl StoragePorts {
         ports
     }
 
+    /// Rejecting everywhere except the memory-read port.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn rejecting_with_memory_read(memory_read: MemoryReadHandle) -> Self {
+        let mut ports = Self::rejecting_for_tests();
+        ports.memory_read = memory_read;
+        ports
+    }
+
     #[cfg(test)]
     #[must_use]
     pub(crate) fn rejecting_with_owner_access_read(
@@ -256,6 +266,49 @@ impl StoragePorts {
     pub(crate) fn rejecting_with_write_session(write_session: WriteSessionFactoryHandle) -> Self {
         let mut ports = Self::rejecting_for_tests();
         ports.write_session = write_session;
+        ports
+    }
+
+    #[cfg(any(test, feature = "testkit"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn rejecting_with_embedding_ports_for_tests(
+        embedding_job: EmbeddingJobHandle,
+        embedding_maintenance: EmbeddingMaintenanceHandle,
+    ) -> Self {
+        let mut ports = Self::rejecting_for_tests();
+        ports.embedding_job = embedding_job;
+        ports.embedding_maintenance = embedding_maintenance;
+        ports
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn rejecting_with_embedding_maintenance(
+        embedding_maintenance: EmbeddingMaintenanceHandle,
+    ) -> Self {
+        let mut ports = Self::rejecting_for_tests();
+        ports.embedding_maintenance = embedding_maintenance;
+        ports
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn rejecting_with_embedding_job(embedding_job: EmbeddingJobHandle) -> Self {
+        let mut ports = Self::rejecting_for_tests();
+        ports.embedding_job = embedding_job;
+        ports
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn rejecting_with_embedding_job_and_text(
+        embedding_job: EmbeddingJobHandle,
+        embedding_text: EmbeddingTextHandle,
+    ) -> Self {
+        let mut ports = Self::rejecting_for_tests();
+        ports.embedding_job = embedding_job;
+        ports.embedding_text = embedding_text;
         ports
     }
 }

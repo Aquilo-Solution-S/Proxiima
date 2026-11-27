@@ -20,9 +20,19 @@ pub(super) async fn rebuild(
         .map(|m| m.id().into_inner())
         .chain(input.goals.iter().map(|g| g.id().into_inner()))
         .collect();
+    // A source's spaces are those it has a head or job in, less the Owner's
+    // retired spaces: a `processing` claim a purge kept settles in its
+    // retired space, and its successor is queued in no such space.
     let spaces: Vec<(Uuid, String, i16)> = sqlx::query_as(
-        "SELECT entity_id,model_id,dim FROM proxiima_core.embedding_heads WHERE entity_id=ANY($1::uuid[]) AND owner_id=$2
-         UNION SELECT entity_id,model_id,dim FROM proxiima_core.embedding_jobs WHERE entity_id=ANY($1::uuid[]) AND owner_id=$2")
+        "WITH retired AS (
+             SELECT o.model_id, o.dim
+               FROM proxiima_core.embedding_route_revisions r
+              CROSS JOIN LATERAL unnest(r.retired_model_ids, r.retired_dims) AS o(model_id, dim)
+              WHERE r.owner_id = $2)
+         SELECT s.entity_id, s.model_id, s.dim
+           FROM (SELECT entity_id,model_id,dim FROM proxiima_core.embedding_heads WHERE entity_id=ANY($1::uuid[]) AND owner_id=$2
+                 UNION SELECT entity_id,model_id,dim FROM proxiima_core.embedding_jobs WHERE entity_id=ANY($1::uuid[]) AND owner_id=$2) s
+          WHERE NOT EXISTS (SELECT 1 FROM retired r WHERE r.model_id = s.model_id AND r.dim = s.dim)")
         .bind(&sources).bind(input.owner.into_inner()).fetch_all(&mut **tx).await.map_err(map_err)?;
     let mut target_spaces = HashMap::<Uuid, Vec<proxiima_core::embedding::EmbeddingSpace>>::new();
     for (source, model, dim) in spaces {

@@ -16,6 +16,12 @@ def spacesMax : Nat := 16
 
 /-- The maximum consumed depth of a relevance cursor. -/
 def relevanceDepthMax : Nat := 5000
+/-- Lifetime in seconds of a server-side search continuation plan. -/
+def continuationPlanTtlSeconds : Nat := 300
+/-- Maximum cached server-side search continuation plans per engine. -/
+def continuationPlanMaxEntries : Nat := 1024
+/-- Maximum vector bytes retained across server-side search continuation plans. -/
+def continuationPlanMaxBytes : Nat := 16777216
 
 /-- The lower endpoint of the search score interval. -/
 def unitScoreFloor : Nat := 0
@@ -279,6 +285,19 @@ inductive RelevanceOrder where
 def relevanceOrder : RelevanceLanes → RelevanceOrder
   | .single | .equalScale => .score
   | .unequalScale => .perLaneRank
+
+/-- What owner lanes agree on to share one search statement and its query embedding. -/
+inductive StatementKey where
+  | effectiveMode
+  | embeddingSpace
+  /-- The instruction the query is rendered in before it is embedded. -/
+  | queryWording
+  /-- The returned query vector itself, so one owner's vector is never substituted for another's. -/
+  | queryVector
+  deriving DecidableEq
+
+/-- Owners share one statement when their lanes agree on the effective mode, the space, the query wording and the returned query vector; each statement is one lane of `relevanceOrder`. -/
+def statementKeys : List StatementKey := [.effectiveMode, .embeddingSpace, .queryWording, .queryVector]
 
 /-- Ordered keys carried by a relevance continuation. -/
 inductive RelevanceKey where

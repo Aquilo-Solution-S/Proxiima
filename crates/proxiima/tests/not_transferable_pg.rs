@@ -143,7 +143,7 @@ async fn the_storage_transfer_refuses_a_sealed_stamp_without_the_engine() {
             EntityId::Memory(sealed.memory_id),
             sealed.destination,
             &OwnerSurfaces::for_registry(&registry),
-            &[],
+            &proxiima_core::WriteSpaces::declined(),
         )
         .await
         .expect_err("the backstop refuses a caller that skips the engine");

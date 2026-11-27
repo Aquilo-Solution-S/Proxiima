@@ -2060,7 +2060,8 @@ async fn try_lock_lifecycle_target(
 }
 
 /// Acquire every non-blocking lock a sweep repair needs for one suspect in
-/// canonical order: level 1 (`owner` shared), level 2 (series `handle`),
+/// canonical order: level 0 (`owner` route revision, shared), level 1
+/// (`owner` shared), level 2 (series `handle`),
 /// level 3 (lifecycle `t`), and level 5 (embedding key).
 async fn try_lock_repair_suspect(
     tx: &mut PgConnection,
@@ -2074,6 +2075,16 @@ async fn try_lock_repair_suspect(
     }
     if let Some(stored) = read {
         owners.push(stored.head.0);
+    }
+    owners.sort_unstable();
+    owners.dedup();
+    // Level 0, the route revision lock: a purge batch holds it exclusively
+    // while it retires spaces, so a repair that would delete a lost head and
+    // requeue its job in such a space skips the key instead.
+    for owner in &owners {
+        if !crate::verbs::fact_embeddings::try_hold_route_revision_tx(&mut *tx, owner).await? {
+            return Ok(false);
+        }
     }
     if !try_lock_owners_shared(&mut *tx, &owners).await? {
         return Ok(false);
@@ -2098,8 +2109,9 @@ async fn try_lock_repair_suspect(
     try_lock_embedding_key(&mut *tx, key.0, &key.1, key.2).await
 }
 
-/// Repair `suspects` under each key's non-blocking locks (`owner` -> series
-/// `handle` -> lifecycle `t` -> embedding key), acting only where the head row
+/// Repair `suspects` under each key's non-blocking locks (`owner` route
+/// revision -> `owner` -> series `handle` -> lifecycle `t` -> embedding key),
+/// acting only where the head row
 /// still has the exact metadata and `xmin` generation the page read and no
 /// queued debt already owns the key. Acquiring the series handle and lifecycle
 /// locks non-blockingly before the embedding key matches `forget`'s lock order
@@ -2489,6 +2501,21 @@ pub(crate) async fn sweep_index_bounded(
     after: Option<&VectorKey>,
     max_pages: Option<u32>,
 ) -> Result<VectorIndexSweepOutcome, StorageError> {
+    sweep_index_bounded_with_lease(pool, platform, index, after, max_pages, None).await
+}
+
+/// [`sweep_index_bounded`] optionally fenced by a maintenance lease: renews the
+/// lease before each page scan and verifies/extends the lease inside every
+/// repair transaction after `index.entries(...)` completes so a stalled page
+/// read after lease takeover can never issue remote deletes or mutate heads.
+pub(crate) async fn sweep_index_bounded_with_lease(
+    pool: &sqlx::PgPool,
+    platform: &crate::PgPlatformScope,
+    index: &dyn VectorIndex,
+    after: Option<&VectorKey>,
+    max_pages: Option<u32>,
+    lease: Option<&crate::maintenance_lease::MaintenanceLease>,
+) -> Result<VectorIndexSweepOutcome, StorageError> {
     let mut swept = VectorIndexSweepOutcome::default();
     if max_pages == Some(0) {
         swept.next = after.cloned();
@@ -2498,6 +2525,9 @@ pub(crate) async fn sweep_index_bounded(
     let page = usize::try_from(SWEEP_PAGE).unwrap_or(usize::MAX);
     let mut pages_done: u32 = 0;
     loop {
+        if let Some(lease) = lease {
+            lease.renew().await?;
+        }
         let mut tx = crate::platform_scope::begin_platform_transaction(pool, platform).await?;
         let heads = heads_after(tx.as_mut(), cursor.as_ref()).await?;
         tx.commit().await.map_err(map_err)?;
@@ -2534,7 +2564,16 @@ pub(crate) async fn sweep_index_bounded(
         let suspects: Vec<Suspect> = disagreements(&entries, &heads).into_iter().collect();
         for suspects in suspects.chunks(REPAIRS_PER_TRANSACTION) {
             let mut tx = crate::platform_scope::begin_platform_transaction(pool, platform).await?;
+            if let Some(lease) = lease {
+                lease.assert_held_in_tx(tx.as_mut()).await?;
+            }
             let requeued = repair(tx.as_mut(), index, suspects, &mut swept).await;
+            let requeued = match (requeued, lease) {
+                (Ok(count), Some(lease)) => {
+                    lease.extend_locked_in_tx(tx.as_mut()).await.map(|()| count)
+                }
+                (other, _) => other,
+            };
             crate::write_wake::finish_enqueuing(tx, requeued, |requeued| *requeued).await?;
         }
         pages_done = pages_done.saturating_add(1);

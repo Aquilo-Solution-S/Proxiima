@@ -1829,6 +1829,7 @@ async fn series_erase_with_in_flight_remote_put_returns_typed_retryable_and_fenc
                     memory_id: target,
                 },
                 vectors: &vecs,
+                route_revision: None,
                 proof: EmbeddingWriteProof::for_direct_write_for_tests(),
             }])
             .await

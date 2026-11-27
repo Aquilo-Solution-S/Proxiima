@@ -18,6 +18,116 @@ use super::{BoundEmbeddingClient, EmbeddingClient, EmbeddingSpace, UnsupportedEm
 pub struct EmbeddingRoute {
     current: Option<BoundEmbeddingClient>,
     next: Option<BoundEmbeddingClient>,
+    revision: Option<u64>,
+}
+
+/// The spaces a write queues embedding work for, the Owner whose route named
+/// them and that route's revision, or a write whose schema declines a vector.
+///
+/// A routed value comes only from [`EmbeddingRoute::write_spaces`], which
+/// binds the Owner the route was looked up for, and may name no space: a
+/// route of [`EmbeddingRoute::none`] still carries its revision. Storage
+/// admits a routed write only for that Owner, so spaces routed for one Owner
+/// (an alias the write's permit resolved to another) never queue work for
+/// another, and only while the Owner's durable minimum route revision admits
+/// the revision ([`revision_meets_floor`]), checked under the Owner's route
+/// revision lock in the write's own transaction, so a write admitted before
+/// a model move's fence or purge cannot commit work for a space the move
+/// retired, nor drop the vectors of a space the move enabled. A write admitted
+/// above the minimum raises it to its revision in the same transaction, so a
+/// purge routed below that revision refuses rather than delete what the
+/// write committed. A declined write consulted no route and skips that
+/// admission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteSpaces(WriteAdmission);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WriteAdmission {
+    Declined,
+    Routed {
+        owner: crate::OwnerId,
+        spaces: Vec<EmbeddingSpace>,
+        revision: Option<u64>,
+    },
+}
+
+impl WriteSpaces {
+    /// No embedding work and no route consulted: a schema that declines a
+    /// vector.
+    #[must_use]
+    pub const fn declined() -> Self {
+        Self(WriteAdmission::Declined)
+    }
+
+    /// `spaces` named by `owner`'s route read at `revision`, for storage
+    /// fixtures.
+    #[cfg(any(test, feature = "testkit"))]
+    #[must_use]
+    pub const fn new(
+        owner: crate::OwnerId,
+        spaces: Vec<EmbeddingSpace>,
+        revision: Option<u64>,
+    ) -> Self {
+        Self(WriteAdmission::Routed {
+            owner,
+            spaces,
+            revision,
+        })
+    }
+
+    /// The Owner whose route named the spaces; `None` for a declined write.
+    #[must_use]
+    pub const fn owner(&self) -> Option<&crate::OwnerId> {
+        match &self.0 {
+            WriteAdmission::Declined => None,
+            WriteAdmission::Routed { owner, .. } => Some(owner),
+        }
+    }
+
+    /// The spaces, `current` before `next`; none for a declined write.
+    #[must_use]
+    pub fn spaces(&self) -> &[EmbeddingSpace] {
+        match &self.0 {
+            WriteAdmission::Declined => &[],
+            WriteAdmission::Routed { spaces, .. } => spaces,
+        }
+    }
+
+    /// The revision of the route that named the spaces; `None` for a
+    /// declined write or an unversioned route.
+    #[must_use]
+    pub const fn revision(&self) -> Option<u64> {
+        match &self.0 {
+            WriteAdmission::Declined => None,
+            WriteAdmission::Routed { revision, .. } => *revision,
+        }
+    }
+
+    /// Whether the write consulted no route, so storage skips its route
+    /// revision admission.
+    #[must_use]
+    pub const fn is_declined(&self) -> bool {
+        matches!(self.0, WriteAdmission::Declined)
+    }
+
+    /// Whether the write queues no embedding work.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.spaces().is_empty()
+    }
+}
+
+/// Whether a route read at `revision` may still write embedding state for
+/// an Owner whose durable minimum route revision is `floor`: always without
+/// a floor, at or above it otherwise, and never without a revision once a
+/// floor exists.
+#[must_use]
+pub const fn revision_meets_floor(revision: Option<u64>, floor: Option<u64>) -> bool {
+    match (revision, floor) {
+        (_, None) => true,
+        (Some(revision), Some(floor)) => revision >= floor,
+        (None, Some(_)) => false,
+    }
 }
 
 impl EmbeddingRoute {
@@ -27,6 +137,7 @@ impl EmbeddingRoute {
         Self {
             current: None,
             next: None,
+            revision: None,
         }
     }
 
@@ -36,6 +147,7 @@ impl EmbeddingRoute {
         Self {
             current: Some(client),
             next: None,
+            revision: None,
         }
     }
 
@@ -63,7 +175,25 @@ impl EmbeddingRoute {
         Ok(Self {
             current,
             next: Some(next),
+            revision: None,
         })
+    }
+
+    /// Attach the monotonic route revision reported by an external route
+    /// gateway so destructive maintenance (such as
+    /// [`crate::Engine::purge_embedding_spaces_at_revision`]) can refuse to
+    /// act on a lagging gateway replica.
+    #[must_use]
+    pub const fn with_revision(mut self, revision: u64) -> Self {
+        self.revision = Some(revision);
+        self
+    }
+
+    /// The route revision supplied by the router, if the router versions its
+    /// answers.
+    #[must_use]
+    pub const fn revision(&self) -> Option<u64> {
+        self.revision
     }
 
     /// The current client used by durable work and search queries.
@@ -80,17 +210,27 @@ impl EmbeddingRoute {
     }
 
     /// Spaces a new memory of this Owner is queued for: `current`, then
-    /// `next`.
-    /// `Proxiima.Embeddings.writeSpaces`.
+    /// `next`. `Proxiima.Embeddings.writeSpaces`.
     #[must_use]
-    pub fn write_spaces(&self) -> Vec<EmbeddingSpace> {
+    pub fn spaces(&self) -> Vec<EmbeddingSpace> {
         self.clients()
             .map(|client| client.space().clone())
             .collect()
     }
 
+    /// [`Self::spaces`] for a write of `owner`, the Owner this route was
+    /// looked up for, with the revision the route was read at.
+    #[must_use]
+    pub fn write_spaces(&self, owner: crate::OwnerId) -> WriteSpaces {
+        WriteSpaces(WriteAdmission::Routed {
+            owner,
+            spaces: self.spaces(),
+            revision: self.revision,
+        })
+    }
+
     /// The client that embeds `space` for this owner, or `None` when the
-    /// route no longer names it: a job queued for such a space is stale.
+    /// route does not currently name it.
     #[must_use]
     pub fn client_for(&self, space: &EmbeddingSpace) -> Option<&BoundEmbeddingClient> {
         self.clients().find(|client| client.space() == space)
@@ -111,6 +251,7 @@ impl EmbeddingRoute {
         Self {
             current: self.current.map(|bound| bound.wrapped(&mut wrap)),
             next: self.next.map(|bound| bound.wrapped(wrap)),
+            revision: self.revision,
         }
     }
 }
@@ -126,6 +267,17 @@ impl EmbeddingRoute {
 #[error("{message}")]
 pub struct EmbeddingRouteError {
     message: String,
+    stale: Option<StaleRouteRevision>,
+}
+
+/// A route answer below the revision a router already saw for the Owner: a
+/// gateway replica lagging a move, which a later lookup outgrows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StaleRouteRevision {
+    /// The revision the gateway answered.
+    pub received: u64,
+    /// The revision the router saw for the Owner before.
+    pub required: u64,
 }
 
 impl EmbeddingRouteError {
@@ -133,15 +285,42 @@ impl EmbeddingRouteError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            stale: None,
         }
+    }
+
+    /// The router refused `owner`'s answer at revision `received` because
+    /// it already saw revision `required` for the Owner.
+    #[must_use]
+    pub fn stale_revision(owner: &crate::OwnerId, received: u64, required: u64) -> Self {
+        Self {
+            message: format!(
+                "embedding route for {owner}: the gateway answered revision {received} after \
+                 revision {required}"
+            ),
+            stale: Some(StaleRouteRevision { received, required }),
+        }
+    }
+
+    /// The revisions of a refused stale answer
+    /// ([`Self::stale_revision`]); `None` for any other refusal.
+    #[must_use]
+    pub const fn stale(&self) -> Option<StaleRouteRevision> {
+        self.stale
     }
 }
 
 /// Host-invoked maintenance reports a route it cannot resolve as an
-/// internal storage failure; nothing was read or written.
+/// internal storage failure; nothing was read or written. A stale answer is
+/// [`StorageError::RouteRevisionStale`](crate::storage::StorageError::RouteRevisionStale),
+/// the retryable refusal of a route a move left behind.
 impl From<EmbeddingRouteError> for crate::storage::StorageError {
     fn from(err: EmbeddingRouteError) -> Self {
-        Self::Internal(format!("embedding route: {err}"))
+        if err.stale.is_some() {
+            Self::RouteRevisionStale(format!("embedding route: {err}"))
+        } else {
+            Self::Internal(format!("embedding route: {err}"))
+        }
     }
 }
 
@@ -163,6 +342,54 @@ pub trait EmbeddingRouter: Send + Sync + std::fmt::Debug {
     ///
     /// [`EmbeddingRouteError`] when the host cannot say, for this Owner.
     async fn route(&self, owner: &crate::OwnerId) -> Result<EmbeddingRoute, EmbeddingRouteError>;
+
+    /// Authoritative route lookup for `owner`, bypassing any local positive
+    /// cache entry.
+    ///
+    /// Called before single-owner maintenance (`reconcile_embeddings_for_owner`,
+    /// `embedding_coverage`, `purge_embedding_spaces_at_revision`) and before
+    /// deferring a claimed embedding job whose space is absent from a cached
+    /// route, so a stale replica cache observes newly added spaces promptly.
+    /// Uncached routers inherit the default implementation delegating to
+    /// [`Self::route`].
+    ///
+    /// # Errors
+    ///
+    /// [`EmbeddingRouteError`] when the authoritative source cannot confirm
+    /// the Owner's route.
+    async fn route_fresh(
+        &self,
+        owner: &crate::OwnerId,
+    ) -> Result<EmbeddingRoute, EmbeddingRouteError> {
+        self.route(owner).await
+    }
+
+    /// The route for `owner` whose revision `floor`, the Owner's durable
+    /// minimum route revision, admits ([`revision_meets_floor`]): the
+    /// [`Self::route`] answer, else one [`Self::route_fresh`] lookup.
+    ///
+    /// # Errors
+    ///
+    /// The router's [`EmbeddingRouteError`], or one naming both revisions
+    /// when the fresh route still lags `floor`.
+    async fn route_at_floor(
+        &self,
+        owner: &crate::OwnerId,
+        floor: Option<u64>,
+    ) -> Result<EmbeddingRoute, EmbeddingRouteError> {
+        let route = self.route(owner).await?;
+        if revision_meets_floor(route.revision(), floor) {
+            return Ok(route);
+        }
+        let route = self.route_fresh(owner).await?;
+        if revision_meets_floor(route.revision(), floor) {
+            return Ok(route);
+        }
+        Err(EmbeddingRouteError::new(format!(
+            "embedding route revision {:?} lags owner {owner}'s minimum route revision {floor:?}",
+            route.revision()
+        )))
+    }
 }
 
 /// One client for every Owner: the single-endpoint host.
@@ -234,10 +461,7 @@ mod tests {
         let old = named("old", 768);
         let new = named("new", 1024);
         let route = super::EmbeddingRoute::moving(Some(old.clone()), new.clone()).expect("a move");
-        assert_eq!(
-            route.write_spaces(),
-            vec![old.space().clone(), new.space().clone()]
-        );
+        assert_eq!(route.spaces(), [old.space().clone(), new.space().clone()]);
         assert!(route.current_client().is_some_and(|c| c.same_client(&old)));
         assert!(route.next_client().is_some_and(|c| c.same_client(&new)));
         assert!(
@@ -253,7 +477,7 @@ mod tests {
 
         let first = super::EmbeddingRoute::moving(None, new.clone()).expect("a first route");
         assert!(first.current_client().is_none(), "nothing to search yet");
-        assert_eq!(first.write_spaces(), vec![new.space().clone()]);
+        assert_eq!(first.spaces(), [new.space().clone()]);
     }
 
     #[test]
@@ -288,7 +512,7 @@ mod tests {
                 .iter()
                 .map(|item| space_for(item.as_str().expect("space")).clone())
                 .collect();
-            assert_eq!(route.write_spaces(), expected);
+            assert_eq!(route.spaces(), expected);
         }
         for row in vectors["Proxiima.Embeddings.searchSpace"]
             .as_array()

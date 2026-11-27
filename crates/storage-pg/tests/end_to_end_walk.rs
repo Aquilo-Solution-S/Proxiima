@@ -173,7 +173,7 @@ async fn walk_query_history_and_transfer_over_one_corpus() {
                 EntityId::Memory(file.memory_id),
                 dest,
                 &transfer_surfaces(),
-                &[],
+                &proxiima_core::WriteSpaces::declined(),
             )
             .await?;
         assert!(

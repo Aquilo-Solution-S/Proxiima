@@ -928,7 +928,17 @@ async fn open_erase_bookkeeping(
     owner: OwnerId,
     scope: SelectionScope<'_>,
 ) -> Result<(), StorageError> {
-    // The owner fence below is the first lock of the erase. It protects
+    // The Owner's route revision lock, shared, comes before the owner fence,
+    // as in every other transaction that deletes the Owner's embedding jobs,
+    // heads or vectors: a purge batch takes it exclusively before the fence,
+    // its job rows and the embedding keys, so the erase waits for a running
+    // batch while it holds nothing the batch needs. Without it a source-scoped
+    // erase, whose owner fence is only shared, takes embedding keys and then
+    // waits on a job row the batch holds while the batch waits on those keys.
+    // `Proxiima.SchemaEvolution.eraseFenceOrder`.
+    crate::verbs::fact_embeddings::hold_route_revision_tx(tx.as_mut(), &owner).await?;
+    // The owner fence below is the first lock of the erase on the Owner's
+    // rows. It protects
     // original-publication provenance against checked host UoWs through
     // commit: a check holds the shared fence of the origin's original owner.
     // The scope fence keeps the core selection exact
@@ -2199,5 +2209,128 @@ mod tests {
 
         drop(pg);
         drop_db(&database).await.expect("drop task database");
+    }
+
+    /// A source-scoped erase on a host index waits for a purge batch at the
+    /// Owner's route revision lock instead of meeting it at the embedding
+    /// keys. The batch below holds the lock and waits on the retired space's
+    /// pending job; the erase arrives while it waits. Taking the shared owner
+    /// fence and the head's embedding key first, the erase would wait on that
+    /// job while the batch, once it has the job, waits on the key: a deadlock.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn a_source_erase_waits_for_a_purge_batch_at_the_route_lock() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use crate::test_fixtures::{
+            TestMemory, create_user, enqueue_embedding_job, fresh_pg_host_index,
+            wait_for_lock_waiters,
+        };
+        use proxiima_core::storage_ports::InMemoryVectorIndex;
+        use proxiima_core::{OwnerId, SourceId, UserId};
+
+        let index = Arc::new(InMemoryVectorIndex::default());
+        let (pg, _guard) = fresh_pg_host_index("source_erase_purge_route", index.clone()).await;
+        let pool = pg.pool_for_tests().clone();
+        let platform = pg.platform_scope_for_host();
+        let owner = OwnerId::from(UserId::new(uuid::Uuid::now_v7()));
+        create_user(&pool, owner.as_user()).await.unwrap();
+        let memory = TestMemory::fact()
+            .source("source-a", "key-a")
+            .create(&pg, owner)
+            .await
+            .unwrap()
+            .memory_id
+            .into_inner();
+        let generation: i64 =
+            sqlx::query_scalar("SELECT nextval('proxiima_core.vector_index_generation_seq')")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        // Raw INSERT on purpose: a head in a space the route retired, which
+        // only a host index publication writes.
+        sqlx::query(
+            "INSERT INTO proxiima_core.embedding_heads
+                 (entity_id, model_id, dim, embedding_version, owner_id, vector_generation)
+             VALUES ($1, 'retired', 1024, 1, $2, $3)",
+        )
+        .bind(memory)
+        .bind(owner.into_inner())
+        .bind(generation)
+        .execute(&pool)
+        .await
+        .unwrap();
+        enqueue_embedding_job(&pg, owner, memory, "retired")
+            .await
+            .unwrap();
+
+        // A publisher settling the job holds its row, so the batch waits on
+        // it under the route revision lock it took exclusively.
+        let mut publisher = pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM proxiima_core.embedding_jobs WHERE entity_id = $1 FOR UPDATE")
+            .bind(memory)
+            .execute(&mut *publisher)
+            .await
+            .unwrap();
+        let (purge_pool, purge_platform) = (pool.clone(), platform.clone());
+        let purge = tokio::spawn(async move {
+            crate::verbs::fact_embeddings::purge_embedding_spaces(
+                &purge_pool,
+                &purge_platform,
+                &owner,
+                &[],
+                100,
+                None,
+            )
+            .await
+        });
+        wait_for_lock_waiters(&pool, 1).await;
+
+        let (erase_pg, erase_platform) = (pg.clone(), platform.clone());
+        let erase = tokio::spawn(async move {
+            let source = SourceId::new("source-a");
+            let vectors = crate::vector_index::StoreVectors::Remote(index);
+            let mut tx = super::begin_bulk_erase_tx(erase_pg.pool_for_tests(), &erase_platform)
+                .await
+                .map_err(crate::vector_index::SettleDebtError::Storage)?;
+            super::erase_selected(
+                &mut tx,
+                owner,
+                super::SelectionScope::Source(&source),
+                erase_pg.surfaces(),
+                None,
+                &vectors,
+            )
+            .await?;
+            tx.commit().await.map_err(|err| {
+                crate::vector_index::SettleDebtError::Storage(crate::error::map_err(err))
+            })
+        });
+        // The batch waits on the job, the erase on the batch.
+        wait_for_lock_waiters(&pool, 2).await;
+        publisher.rollback().await.unwrap();
+
+        let purged = tokio::time::timeout(Duration::from_secs(10), purge)
+            .await
+            .expect("the batch finishes")
+            .unwrap()
+            .expect("the batch serializes with the erase");
+        assert_eq!((purged.heads, purged.jobs), (1, 1));
+        tokio::time::timeout(Duration::from_secs(10), erase)
+            .await
+            .expect("the erase finishes")
+            .unwrap()
+            .expect("the erase serializes with the batch");
+        let left: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM proxiima_core.embedding_heads WHERE entity_id = $1),
+                    (SELECT count(*) FROM proxiima_core.embedding_jobs WHERE entity_id = $1),
+                    (SELECT count(*) FROM proxiima_core.memory_including_forgotten WHERE t = $1)",
+        )
+        .bind(memory)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(left, (0, 0, 0));
     }
 }

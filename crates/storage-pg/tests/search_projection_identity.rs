@@ -465,6 +465,7 @@ fn request(read_owners: Vec<OwnerId>, query: &str, order: SearchOrder) -> Memory
         min_score: None,
         semantic_weight: None,
         after: None,
+        route_revisions: Vec::new(),
         semantic: None,
     }
 }

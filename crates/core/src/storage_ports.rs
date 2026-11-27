@@ -68,7 +68,8 @@ pub use embeddings::{
     EmbeddingRecallStratum, EmbeddingReconcileOptions, EmbeddingReconcileOutcome,
     EmbeddingReconcileScope, EmbeddingSpaceCounts, EmbeddingSpaceCoverage, EmbeddingSpaceRole,
     EmbeddingTextPort, EmbeddingWrite, EmbeddingWriteOutcome, EmbeddingWritePort,
-    EmbeddingWriteProof, MAX_EMBEDDING_DIAGNOSTIC_UNITS, check_diagnostic_unit_count,
+    EmbeddingWriteProof, MAX_EMBEDDING_DIAGNOSTIC_UNITS, OwnerPageUntilOutcome, ReconcileStop,
+    ReconcileStopSender, ReconcileUntilOutcome, check_diagnostic_unit_count,
 };
 pub use fact::FactIngestPort;
 pub use goals::{GoalReadPort, GoalWritePort};

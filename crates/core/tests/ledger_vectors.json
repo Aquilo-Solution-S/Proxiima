@@ -1589,11 +1589,22 @@
  [{"out": true, "in": ["unknown"]},
   {"out": false, "in": ["everyLayerDeclines"]},
   {"out": true, "in": ["aLayerEmbeds"]}],
+ "Proxiima.Embeddings.routeSource":
+ [{"out": "refuse", "in": [true, true]},
+  {"out": "router", "in": [true, false]},
+  {"out": "settings", "in": [false, true]},
+  {"out": "settings", "in": [false, false]}],
+ "Proxiima.Embeddings.routeOfTargets":
+ [{"out": "moving", "in": [true, true]},
+  {"out": "current", "in": [true, false]},
+  {"out": "nextOnly", "in": [false, true]},
+  {"out": "absent", "in": [false, false]}],
  "Proxiima.Embeddings.routeFailure":
  [{"out": "refuse", "in": ["write"]},
   {"out": "release", "in": ["drain"]},
   {"out": "lexical", "in": ["search"]},
   {"out": "skip", "in": ["reconcile"]},
+  {"out": "refuse", "in": ["reconcileOwner"]},
   {"out": "refuse", "in": ["purge"]}],
  "Proxiima.Embeddings.reconcileJob":
  [{"out": true, "in": ["absent"]},

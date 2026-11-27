@@ -360,7 +360,9 @@ async fn transfer_moves_same_memory_t_and_sidecar() {
             .owner_scope()
             .expect("sealed scope")
             .writer();
-        let written = pg.ingest_authorized_fact(&authorized, &[]).await?;
+        let written = pg
+            .ingest_authorized_fact(&authorized, &proxiima_core::WriteSpaces::declined())
+            .await?;
         let t = written.memory_id.into_inner();
         let witness_before: Option<String> = sqlx::query_scalar(
             "SELECT kind::text FROM proxiima_core.erased_pin_target WHERE t = $1",
@@ -381,7 +383,7 @@ async fn transfer_moves_same_memory_t_and_sidecar() {
                 EntityId::Memory(written.memory_id),
                 dest,
                 &contract_sidecar_tables(),
-                &[],
+                &proxiima_core::WriteSpaces::declined(),
             )
             .await?;
         assert!(first);
@@ -468,7 +470,7 @@ async fn transfer_moves_same_memory_t_and_sidecar() {
                 EntityId::Memory(written.memory_id),
                 dest,
                 &contract_sidecar_tables(),
-                &[],
+                &proxiima_core::WriteSpaces::declined(),
             )
             .await?;
         assert!(
@@ -516,10 +518,14 @@ async fn transfer_moves_all_routed_chunks_and_purges_unrouted_spaces() {
             );
         }
 
-        let route = [proxiima_core::EmbeddingSpace::new(
-            "kept-model",
-            proxiima_core::EmbeddingDim::D1024,
-        )];
+        let route = proxiima_core::WriteSpaces::new(
+            dest,
+            vec![proxiima_core::EmbeddingSpace::new(
+                "kept-model",
+                proxiima_core::EmbeddingDim::D1024,
+            )],
+            None,
+        );
         assert!(
             pg.transfer_to_owner(
                 &transfer_permit(&permit, dest),
@@ -615,7 +621,7 @@ async fn transfer_rehomes_forgotten_versions() {
                 EntityId::Memory(second.memory_id),
                 dest,
                 &contract_sidecar_tables(),
-                &[],
+                &proxiima_core::WriteSpaces::declined(),
             )
             .await?;
         assert!(transferred);
@@ -726,7 +732,7 @@ async fn transfer_accepts_a_forgotten_input_for_a_live_series() {
                 EntityId::Memory(first.memory_id),
                 dest,
                 &contract_sidecar_tables(),
-                &[],
+                &proxiima_core::WriteSpaces::declined(),
             )
             .await?
         );
@@ -785,16 +791,20 @@ async fn a_forgotten_memory_restores_under_the_owner_it_was_transferred_to() {
                 EntityId::Memory(first.memory_id),
                 dest,
                 &contract_sidecar_tables(),
-                &[],
+                &proxiima_core::WriteSpaces::declined(),
             )
             .await?
         );
 
         let dest_permit = OwnerWritePermit::new_for_tests(dest, MemoryKind::Fact);
-        let dest_spaces = [proxiima_core::EmbeddingSpace::new(
-            "transfer-restore-model",
-            proxiima_core::EmbeddingDim::D1024,
-        )];
+        let dest_spaces = proxiima_core::WriteSpaces::new(
+            dest,
+            vec![proxiima_core::EmbeddingSpace::new(
+                "transfer-restore-model",
+                proxiima_core::EmbeddingDim::D1024,
+            )],
+            None,
+        );
         pg.restore_memory(&dest_permit, first.memory_id, &dest_spaces)
             .await?;
         let owners: (Uuid, Uuid, bool) = sqlx::query_as(
@@ -872,7 +882,7 @@ async fn transfer_moves_a_fully_forgotten_series() {
                 EntityId::Memory(first.memory_id),
                 dest,
                 &contract_sidecar_tables(),
-                &[],
+                &proxiima_core::WriteSpaces::declined(),
             )
             .await?
         );
@@ -1099,7 +1109,7 @@ async fn transfer_serializes_same_handle_ingest_after_handle_lock() {
                     EntityId::Memory(transferred_id),
                     dest,
                     &contract_sidecar_tables(),
-                    &[],
+                    &proxiima_core::WriteSpaces::declined(),
                 )
                 .await
         });
@@ -1287,7 +1297,7 @@ async fn transfer_serializes_source_citation_before_moving_a_blob() {
                     EntityId::Memory(target.memory_id),
                     destination,
                     &contract_sidecar_tables(),
-                    &[],
+                    &proxiima_core::WriteSpaces::declined(),
                 )
                 .await
         });
@@ -1470,7 +1480,7 @@ async fn transfer_serializes_destination_citation_dedupe() {
                     EntityId::Memory(source_row.memory_id),
                     destination,
                     &contract_sidecar_tables(),
-                    &[],
+                    &proxiima_core::WriteSpaces::declined(),
                 )
                 .await
         });
@@ -1572,7 +1582,7 @@ async fn transfer_refuses_unpublished_upload_until_finish_publishes() {
                 EntityId::Memory(written.memory_id),
                 destination,
                 &contract_sidecar_tables(),
-                &[],
+                &proxiima_core::WriteSpaces::declined(),
             )
             .await
             .expect_err("transfer must wait for unresolved upload publication");
@@ -1608,7 +1618,7 @@ async fn transfer_refuses_unpublished_upload_until_finish_publishes() {
                 EntityId::Memory(written.memory_id),
                 destination,
                 &contract_sidecar_tables(),
-                &[]
+                &proxiima_core::WriteSpaces::declined()
             )
             .await?,
             "transfer proceeds once finish published the upload row"
@@ -1679,7 +1689,7 @@ async fn legacy_staged_upload_without_blake3_fences_transfer_until_retry() {
                 EntityId::Memory(written.memory_id),
                 destination,
                 &contract_sidecar_tables(),
-                &[],
+                &proxiima_core::WriteSpaces::declined(),
             )
             .await
             .expect_err("an identity-ambiguous legacy stage must fence transfer");
@@ -1714,7 +1724,7 @@ async fn legacy_staged_upload_without_blake3_fences_transfer_until_retry() {
                 EntityId::Memory(written.memory_id),
                 destination,
                 &contract_sidecar_tables(),
-                &[],
+                &proxiima_core::WriteSpaces::declined(),
             )
             .await?,
             "transfer proceeds after the retry publishes exact identity"
@@ -1789,7 +1799,7 @@ async fn transfer_ignores_unstaged_and_unrelated_pending_uploads() {
                 EntityId::Memory(moving.memory_id),
                 destination,
                 &contract_sidecar_tables(),
-                &[],
+                &proxiima_core::WriteSpaces::declined(),
             )
             .await?,
             "neither an abandoned prepare nor another series' staged upload may pin this series"
@@ -1861,7 +1871,7 @@ async fn transfer_allows_aborted_and_expired_upload_cleanup() {
                     EntityId::Memory(written.memory_id),
                     destination,
                     &contract_sidecar_tables(),
-                    &[],
+                    &proxiima_core::WriteSpaces::declined(),
                 )
                 .await?,
                 "transfer must proceed after {status} cleanup"
@@ -1920,7 +1930,7 @@ async fn transfer_waits_for_terminal_uploaded_blob_publication() {
                 EntityId::Memory(written.memory_id),
                 destination,
                 &contract_sidecar_tables(),
-                &[],
+                &proxiima_core::WriteSpaces::declined(),
             )
             .await
             .expect_err("a committed uploaded-blob Fact must finish before transfer");
@@ -1944,7 +1954,7 @@ async fn transfer_waits_for_terminal_uploaded_blob_publication() {
                 EntityId::Memory(written.memory_id),
                 destination,
                 &contract_sidecar_tables(),
-                &[],
+                &proxiima_core::WriteSpaces::declined(),
             )
             .await?,
             "transfer proceeds after terminal publication is resolved"
@@ -1994,7 +2004,7 @@ async fn terminal_same_hash_retry_does_not_pin_an_exactly_published_blob() {
                 EntityId::Memory(written.memory_id),
                 destination,
                 &contract_sidecar_tables(),
-                &[],
+                &proxiima_core::WriteSpaces::declined(),
             )
             .await?,
             "a superseded terminal attempt must not pin an exact publication"
@@ -2066,7 +2076,7 @@ async fn transfer_retries_when_series_membership_drifts_before_mutation() {
                     EntityId::Memory(first.memory_id),
                     dest,
                     &contract_sidecar_tables(),
-                    &[],
+                    &proxiima_core::WriteSpaces::declined(),
                 )
                 .await
         });
@@ -2193,7 +2203,7 @@ async fn crossed_transfers_do_not_deadlock_on_owner_fences() {
                     EntityId::Memory(left_row.memory_id),
                     right,
                     &contract_sidecar_tables(),
-                    &[],
+                    &proxiima_core::WriteSpaces::declined(),
                 )
                 .await
         });
@@ -2204,7 +2214,7 @@ async fn crossed_transfers_do_not_deadlock_on_owner_fences() {
                     EntityId::Memory(right_row.memory_id),
                     left,
                     &contract_sidecar_tables(),
-                    &[],
+                    &proxiima_core::WriteSpaces::declined(),
                 )
                 .await
         });
@@ -2288,7 +2298,7 @@ async fn transfer_does_not_move_a_handle_reused_after_complete_erase() {
                 EntityId::Memory(original.memory_id),
                 destination,
                 &contract_sidecar_tables(),
-                &[],
+                &proxiima_core::WriteSpaces::declined(),
             )
             .await?;
         assert!(
@@ -2357,7 +2367,7 @@ async fn transfer_is_unchanged_when_the_head_owner_is_already_lost() {
                 EntityId::Memory(first.memory_id),
                 dest,
                 &contract_sidecar_tables(),
-                &[],
+                &proxiima_core::WriteSpaces::declined(),
             )
             .await?;
         assert!(
@@ -2529,7 +2539,7 @@ async fn transfer_refuses_goal_entities() {
                 EntityId::Goal(GoalId::new(out.t)),
                 dest,
                 &contract_sidecar_tables(),
-                &[],
+                &proxiima_core::WriteSpaces::declined(),
             )
             .await
             .expect_err("goals do not transfer");
@@ -2609,7 +2619,7 @@ async fn transfer_moves_exclusive_blob_with_the_fact() {
                 EntityId::Memory(written.memory_id),
                 dest,
                 &contract_sidecar_tables(),
-                &[]
+                &proxiima_core::WriteSpaces::declined()
             )
             .await?
         );
@@ -2660,7 +2670,7 @@ async fn transfer_mints_the_destination_owner_row_in_the_same_transaction() {
                 EntityId::Memory(written.memory_id),
                 dest,
                 &contract_sidecar_tables(),
-                &[]
+                &proxiima_core::WriteSpaces::declined()
             )
             .await?
         );
@@ -2724,7 +2734,7 @@ async fn absent_destination_append_waits_before_owner_insert() {
                     EntityId::Memory(written.memory_id),
                     destination,
                     &contract_sidecar_tables(),
-                    &[],
+                    &proxiima_core::WriteSpaces::declined(),
                 )
                 .await
         });
@@ -2872,7 +2882,7 @@ async fn destination_owner_admission_waits_before_target_lifecycle_lock() {
                     EntityId::Memory(written.memory_id),
                     destination,
                     &contract_sidecar_tables(),
-                    &[],
+                    &proxiima_core::WriteSpaces::declined(),
                 )
                 .await
         });
@@ -2982,7 +2992,7 @@ async fn transfer_refuses_the_current_owner_as_destination() {
                 EntityId::Memory(written.memory_id),
                 owner,
                 &contract_sidecar_tables(),
-                &[],
+                &proxiima_core::WriteSpaces::declined(),
             )
             .await
             .expect_err("a self-transfer is refused");
@@ -3142,7 +3152,7 @@ async fn transfer_refuses_a_series_citing_another_owners_blob() {
                 EntityId::Memory(written.memory_id),
                 destination,
                 &contract_sidecar_tables(),
-                &[],
+                &proxiima_core::WriteSpaces::declined(),
             )
             .await
             .expect_err("a source series cannot move another owner's blob");
@@ -3195,7 +3205,7 @@ async fn transfer_refuses_an_uploaded_blob_with_a_noncanonical_source_locator() 
                 EntityId::Memory(moving.memory_id),
                 destination,
                 &contract_sidecar_tables(),
-                &[],
+                &proxiima_core::WriteSpaces::declined(),
             )
             .await
             .expect_err("a locator not minted by its upload lineage must not transfer");
@@ -3241,7 +3251,7 @@ async fn transfer_refuses_a_mixed_valid_and_malformed_source_publication_set() {
                 EntityId::Memory(moving.memory_id),
                 destination,
                 &contract_sidecar_tables(),
-                &[],
+                &proxiima_core::WriteSpaces::declined(),
             )
             .await
             .expect_err("one valid upload row must not mask a malformed completed row");
@@ -3299,7 +3309,7 @@ async fn transfer_refuses_an_unpublished_destination_dedupe_blob() {
                 EntityId::Memory(moving.memory_id),
                 destination,
                 &contract_sidecar_tables(),
-                &[],
+                &proxiima_core::WriteSpaces::declined(),
             )
             .await
             .expect_err("dedupe must not remap onto a blob without a readable publication");
@@ -3349,7 +3359,7 @@ async fn transfer_refuses_a_mixed_valid_and_malformed_destination_publication_se
                 EntityId::Memory(moving.memory_id),
                 destination,
                 &contract_sidecar_tables(),
-                &[],
+                &proxiima_core::WriteSpaces::declined(),
             )
             .await
             .expect_err("destination dedupe must reject a mixed publication set");
@@ -3417,7 +3427,7 @@ async fn a_blob_mount_copies_only_source_owned_upload_rows() {
                 EntityId::Memory(moving.memory_id),
                 destination,
                 &contract_sidecar_tables(),
-                &[],
+                &proxiima_core::WriteSpaces::declined(),
             )
             .await?
         );
@@ -3490,7 +3500,7 @@ async fn an_in_place_blob_move_refuses_a_foreign_upload_pointer() {
                 EntityId::Memory(moving.memory_id),
                 destination,
                 &contract_sidecar_tables(),
-                &[],
+                &proxiima_core::WriteSpaces::declined(),
             )
             .await
             .expect_err("a malformed foreign upload pointer must stop an in-place move");
@@ -3561,7 +3571,7 @@ async fn a_shared_blob_transfer_dedupes_instead_of_refusing() {
                 EntityId::Memory(mine.memory_id),
                 dest,
                 &contract_sidecar_tables(),
-                &[]
+                &proxiima_core::WriteSpaces::declined()
             )
             .await?,
             "a shared cited blob must not refuse the transfer"
@@ -3660,7 +3670,7 @@ async fn an_unshared_blob_still_moves_in_place_with_no_mount() {
                 EntityId::Memory(written.memory_id),
                 dest,
                 &contract_sidecar_tables(),
-                &[]
+                &proxiima_core::WriteSpaces::declined()
             )
             .await?
         );
@@ -3730,7 +3740,7 @@ async fn a_destination_that_already_holds_the_bytes_keeps_its_own_row() {
                 EntityId::Memory(written.memory_id),
                 dest,
                 &contract_sidecar_tables(),
-                &[]
+                &proxiima_core::WriteSpaces::declined()
             )
             .await?,
             "the destination already holding these bytes is not a conflict"
@@ -3801,7 +3811,7 @@ async fn a_mount_of_a_mount_still_names_the_object_that_was_uploaded() {
                 EntityId::Memory(mine.memory_id),
                 first,
                 &contract_sidecar_tables(),
-                &[]
+                &proxiima_core::WriteSpaces::declined()
             )
             .await?
         );
@@ -3821,7 +3831,7 @@ async fn a_mount_of_a_mount_still_names_the_object_that_was_uploaded() {
                 EntityId::Memory(mine.memory_id),
                 second,
                 &contract_sidecar_tables(),
-                &[]
+                &proxiima_core::WriteSpaces::declined()
             )
             .await?
         );
@@ -3889,7 +3899,7 @@ async fn erasing_one_owner_of_a_mounted_object_does_not_destroy_the_bytes() {
                 EntityId::Memory(mine.memory_id),
                 dest,
                 &contract_sidecar_tables(),
-                &[]
+                &proxiima_core::WriteSpaces::declined()
             )
             .await?
         );
@@ -3989,7 +3999,7 @@ async fn concurrent_erases_of_a_mounted_object_destroy_its_bytes_exactly_once() 
                 EntityId::Memory(mine.memory_id),
                 dest,
                 &contract_sidecar_tables(),
-                &[]
+                &proxiima_core::WriteSpaces::declined()
             )
             .await?
         );
@@ -4143,7 +4153,7 @@ async fn owner_with_unshared_uploads_and_one_mounted_object(
             EntityId::Memory(mine.memory_id),
             dest,
             &contract_sidecar_tables(),
-            &[]
+            &proxiima_core::WriteSpaces::declined()
         )
         .await?
     );
@@ -4250,7 +4260,7 @@ async fn erasing_one_source_scope_of_a_mounted_object_does_not_destroy_the_bytes
                 EntityId::Memory(handed_over.memory_id),
                 dest,
                 &contract_sidecar_tables(),
-                &[]
+                &proxiima_core::WriteSpaces::declined()
             )
             .await?
         );
@@ -4439,7 +4449,7 @@ async fn a_series_erase_does_not_owe_bytes_another_owner_mounted() {
                 EntityId::Memory(handed_over.memory_id),
                 dest,
                 &contract_sidecar_tables(),
-                &[]
+                &proxiima_core::WriteSpaces::declined()
             )
             .await?
         );

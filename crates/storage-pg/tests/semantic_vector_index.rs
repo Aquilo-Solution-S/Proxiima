@@ -182,6 +182,7 @@ fn request(owner: OwnerId) -> MemorySearchRequest {
         min_score: None,
         semantic_weight: None,
         after: None,
+        route_revisions: Vec::new(),
         semantic: Some(vector(1.0)),
     }
 }
@@ -205,6 +206,7 @@ fn readable_request(source_owner: OwnerId) -> MemorySearchRequest {
         min_score: None,
         semantic_weight: None,
         after: None,
+        route_revisions: Vec::new(),
         semantic: Some(vector(1.0)),
     }
 }
@@ -228,6 +230,7 @@ fn readable_perspective_request(source_owner: OwnerId) -> MemorySearchRequest {
         min_score: None,
         semantic_weight: None,
         after: None,
+        route_revisions: Vec::new(),
         semantic: Some(vector(1.0)),
     }
 }
@@ -332,6 +335,7 @@ async fn a_stale_second_claim_prevents_every_host_index_put() -> TestResult {
                     memory_id: claim.entity_id,
                 },
                 vectors: &vectors,
+                route_revision: None,
                 proof: EmbeddingWriteProof::for_claim_for_tests(claim),
             })
     };
@@ -419,6 +423,67 @@ async fn semantic_port_refuses_invalid_host_index_scores() -> TestResult {
             ),
             "score {invalid}"
         );
+    }
+    Ok(())
+}
+
+/// A vector read checks the route revision of every Owner it reads, on
+/// pgvector and on a host index alike: an Owner the request names no
+/// revision for reads as unrouted, which an Owner without a minimum admits
+/// and a fenced Owner refuses.
+#[tokio::test]
+async fn a_vector_read_admits_every_owner_it_reads() -> TestResult {
+    let (local, _local_database) =
+        proxiima_storage_pg::test_fixtures::fresh_pg("semantic_admits_every_owner").await;
+    let (remote, _remote_database) = fresh_pg_host_index(
+        "semantic_admits_every_owner_index",
+        Arc::new(RecordingIndex::default()),
+    )
+    .await;
+    let registry = proxiima_core::SpiiceRegistry::new().freeze_or_panic_for_tests();
+    for pg in [&local, &remote] {
+        let fenced = OwnerId::from(UserId::new(Uuid::now_v7()));
+        let unfenced = OwnerId::from(UserId::new(Uuid::now_v7()));
+        seed_note(pg, fenced, "wanted").await?;
+        seed_note(pg, unfenced, "wanted").await?;
+        sqlx::query(
+            "INSERT INTO proxiima_core.embedding_route_revisions (owner_id, min_revision)
+             VALUES ($1, 2)",
+        )
+        .bind(fenced.into_inner())
+        .execute(pg.pool_for_tests())
+        .await?;
+        let scope = owner_scope_for_tests(&[fenced, unfenced]);
+        let both = MemorySearchRequest {
+            scope: proxiima_core::verbs::query::MemorySearchScope::Owners(vec![fenced, unfenced]),
+            read_owners: vec![fenced, unfenced],
+            ..request(fenced)
+        };
+        for route_revisions in [Vec::new(), vec![(unfenced, None)]] {
+            let refused = pg
+                .search_memories(
+                    Some(&scope),
+                    &MemorySearchRequest {
+                        route_revisions,
+                        ..both.clone()
+                    },
+                    registry.search_projections(),
+                )
+                .await;
+            assert!(
+                matches!(refused, Err(StorageError::RouteRevisionStale(_))),
+                "the fenced Owner left out is refused: {refused:?}"
+            );
+        }
+        pg.search_memories(
+            Some(&scope),
+            &MemorySearchRequest {
+                route_revisions: vec![(fenced, Some(2))],
+                ..both.clone()
+            },
+            registry.search_projections(),
+        )
+        .await?;
     }
     Ok(())
 }
@@ -1414,6 +1479,7 @@ async fn insert_claimless_vector(
             memory_id,
         },
         vectors: &vectors,
+        route_revision: None,
         proof: EmbeddingWriteProof::for_direct_write_for_tests(),
     }])
     .await?;
@@ -1567,7 +1633,17 @@ async fn claimless_paused_put_batch_linearizes_against_owner_erase() -> TestResu
     tokio::task::yield_now().await;
     index.release.notify_one();
 
-    tokio::time::timeout(CONCURRENCY_PATIENCE, writer).await???;
+    // `erase_personal_owner` invalidates in-flight publish intents before its
+    // commit transaction. If that invalidation lands before `writer`'s tx2
+    // commits (while the memory still exists), tx2 rejects with `Retryable`
+    // rather than committing a head whose vectors are being erased; otherwise
+    // `writer` commits before erase or observes the erased memory as
+    // ineligible and returns `Ok`. Both linearizations leave zero index
+    // entries and zero debt once `eraser` commits.
+    match tokio::time::timeout(CONCURRENCY_PATIENCE, writer).await?? {
+        Ok(()) | Err(StorageError::Retryable(_)) => {}
+        Err(err) => return Err(err.into()),
+    }
     let outcome = tokio::time::timeout(CONCURRENCY_PATIENCE, eraser).await???;
     assert!(matches!(outcome, OwnerEraseOutcome::Completed { .. }));
     assert!(
@@ -1625,7 +1701,7 @@ async fn claimless_paused_put_batch_linearizes_against_governed_transfer() -> Te
                 proxiima_core::EntityId::Memory(v2.memory_id),
                 owner_b,
                 &surfaces,
-                &[space],
+                &proxiima_core::WriteSpaces::new(owner_b, vec![space], None),
             )
             .await
     });
@@ -1975,12 +2051,14 @@ async fn partial_put_batch_failure_leaves_debt_that_hard_erase_and_drain_settle(
                 owner: &owner,
                 entity: fact(first),
                 vectors: &vectors,
+                route_revision: None,
                 proof: EmbeddingWriteProof::for_direct_write_for_tests(),
             },
             EmbeddingWrite {
                 owner: &owner,
                 entity: fact(second),
                 vectors: &vectors,
+                route_revision: None,
                 proof: EmbeddingWriteProof::for_direct_write_for_tests(),
             },
         ])
@@ -2039,6 +2117,7 @@ async fn partial_overwrite_failure_deletes_uncommitted_v2_from_index_on_drain() 
         owner: &kept_owner,
         entity: fact(existing),
         vectors: &v1,
+        route_revision: None,
         proof: EmbeddingWriteProof::for_direct_write_for_tests(),
     }])
     .await?;
@@ -2065,12 +2144,14 @@ async fn partial_overwrite_failure_deletes_uncommitted_v2_from_index_on_drain() 
                 owner: &kept_owner,
                 entity: fact(existing),
                 vectors: &v2,
+                route_revision: None,
                 proof: EmbeddingWriteProof::for_direct_write_for_tests(),
             },
             EmbeddingWrite {
                 owner: &kept_owner,
                 entity: fact(fresh),
                 vectors: &v2,
+                route_revision: None,
                 proof: EmbeddingWriteProof::for_direct_write_for_tests(),
             },
         ])
@@ -2158,12 +2239,14 @@ async fn partial_put_then_transfer_then_hard_erase_settles_foreign_debt() -> Tes
                 owner: &owner_a,
                 entity: fact(first),
                 vectors: &vectors,
+                route_revision: None,
                 proof: EmbeddingWriteProof::for_direct_write_for_tests(),
             },
             EmbeddingWrite {
                 owner: &owner_a,
                 entity: fact(second),
                 vectors: &vectors,
+                route_revision: None,
                 proof: EmbeddingWriteProof::for_direct_write_for_tests(),
             },
         ])
@@ -2183,7 +2266,7 @@ async fn partial_put_then_transfer_then_hard_erase_settles_foreign_debt() -> Tes
             proxiima_core::EntityId::Memory(MemoryId::new(first)),
             owner_b,
             &surfaces,
-            &[space],
+            &proxiima_core::WriteSpaces::new(owner_b, vec![space], None),
         )
         .await?;
     assert!(moved);
@@ -2307,6 +2390,7 @@ async fn write_ahead_publish_intent_is_committed_before_put_batch_and_survives_r
                 owner: &owner,
                 entity: fact(note),
                 vectors: &vectors,
+                route_revision: None,
                 proof: EmbeddingWriteProof::for_direct_write_for_tests(),
             }])
             .await
@@ -2551,6 +2635,7 @@ async fn whole_owner_erase_remote_index_holds_constant_advisory_locks_across_sca
                 owner: &owner,
                 entity: fact(*id),
                 vectors: &vectors,
+                route_revision: None,
                 proof: EmbeddingWriteProof::for_direct_write_for_tests(),
             })
             .collect();
@@ -2665,6 +2750,7 @@ async fn search_rejects_uncommitted_overwrite_score_while_put_batch_is_paused() 
         owner: &owner,
         entity: fact(existing),
         vectors: &v1,
+        route_revision: None,
         proof: EmbeddingWriteProof::for_direct_write_for_tests(),
     }])
     .await?;
@@ -2686,6 +2772,7 @@ async fn search_rejects_uncommitted_overwrite_score_while_put_batch_is_paused() 
                 owner: &owner,
                 entity: fact(existing),
                 vectors: &v2,
+                route_revision: None,
                 proof: EmbeddingWriteProof::for_direct_write_for_tests(),
             }])
             .await
@@ -2749,6 +2836,7 @@ async fn delayed_in_flight_put_is_fenced_after_hard_erase() -> TestResult {
                 owner: &owner_a,
                 entity: fact(note_a),
                 vectors: &vectors,
+                route_revision: None,
                 proof: EmbeddingWriteProof::for_direct_write_for_tests(),
             }])
             .await
@@ -2798,6 +2886,7 @@ async fn delayed_in_flight_put_is_fenced_after_retry() -> TestResult {
                 owner: &owner_b,
                 entity: fact(note_b),
                 vectors: &stale,
+                route_revision: None,
                 proof: EmbeddingWriteProof::for_direct_write_for_tests(),
             }])
             .await
@@ -2810,6 +2899,7 @@ async fn delayed_in_flight_put_is_fenced_after_retry() -> TestResult {
         owner: &owner_b,
         entity: fact(note_b),
         vectors: &retry_vec,
+        route_revision: None,
         proof: EmbeddingWriteProof::for_direct_write_for_tests(),
     }])
     .await?;
@@ -2873,6 +2963,7 @@ async fn failed_overwrite_then_transfer_preserves_delete_intent_on_drain() -> Te
         owner: &owner_a,
         entity: fact(existing),
         vectors: &v1,
+        route_revision: None,
         proof: EmbeddingWriteProof::for_direct_write_for_tests(),
     }])
     .await?;
@@ -2884,12 +2975,14 @@ async fn failed_overwrite_then_transfer_preserves_delete_intent_on_drain() -> Te
                 owner: &owner_a,
                 entity: fact(existing),
                 vectors: &v2,
+                route_revision: None,
                 proof: EmbeddingWriteProof::for_direct_write_for_tests(),
             },
             EmbeddingWrite {
                 owner: &owner_a,
                 entity: fact(fresh),
                 vectors: &v2,
+                route_revision: None,
                 proof: EmbeddingWriteProof::for_direct_write_for_tests(),
             },
         ])
@@ -2909,7 +3002,7 @@ async fn failed_overwrite_then_transfer_preserves_delete_intent_on_drain() -> Te
             proxiima_core::EntityId::Memory(MemoryId::new(existing)),
             owner_b,
             &surfaces,
-            &[space],
+            &proxiima_core::WriteSpaces::new(owner_b, vec![space], None),
         )
         .await?;
     assert!(moved);
@@ -2986,6 +3079,7 @@ async fn remote_publish_succeeds_with_single_connection_pool_and_shared_two_conn
             owner: &owner1,
             entity: fact(note1),
             vectors: &vectors,
+            route_revision: None,
             proof: EmbeddingWriteProof::for_direct_write_for_tests(),
         }])
         .await?;
@@ -3027,12 +3121,14 @@ async fn remote_publish_succeeds_with_single_connection_pool_and_shared_two_conn
         owner: &owner2,
         entity: fact(note2),
         vectors: &vectors,
+        route_revision: None,
         proof: EmbeddingWriteProof::for_direct_write_for_tests(),
     }];
     let write_b = [EmbeddingWrite {
         owner: &owner3,
         entity: fact(note3),
         vectors: &vectors,
+        route_revision: None,
         proof: EmbeddingWriteProof::for_direct_write_for_tests(),
     }];
     let (res_a, res_b) = tokio::join!(
@@ -3152,6 +3248,7 @@ async fn failed_drain_after_provider_delete_invalidates_in_flight_publish_intent
                 owner: &owner,
                 entity: fact(target),
                 vectors: &vectors,
+                route_revision: None,
                 proof: EmbeddingWriteProof::for_claim_for_tests(&claim),
             }])
             .await
@@ -3211,6 +3308,7 @@ async fn failed_drain_after_provider_delete_invalidates_in_flight_publish_intent
 /// delete fence so B's concurrent publication can never commit a head whose
 /// generation was suppressed by A's delete fence.
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn whole_owner_erase_of_old_owner_serializes_with_destination_publish_of_transferred_key()
 -> TestResult {
     use proxiima_core::owner_inverse::{
@@ -3238,12 +3336,14 @@ async fn whole_owner_erase_of_old_owner_serializes_with_destination_publish_of_t
                 owner: &owner_a,
                 entity: fact(transferred),
                 vectors: &vectors,
+                route_revision: None,
                 proof: EmbeddingWriteProof::for_direct_write_for_tests(),
             },
             EmbeddingWrite {
                 owner: &owner_a,
                 entity: fact(filler),
                 vectors: &vectors,
+                route_revision: None,
                 proof: EmbeddingWriteProof::for_direct_write_for_tests(),
             },
         ])
@@ -3262,7 +3362,7 @@ async fn whole_owner_erase_of_old_owner_serializes_with_destination_publish_of_t
             proxiima_core::EntityId::Memory(MemoryId::new(transferred)),
             owner_b,
             &surfaces,
-            &[space],
+            &proxiima_core::WriteSpaces::new(owner_b, vec![space], None),
         )
         .await?
     );
@@ -3288,6 +3388,7 @@ async fn whole_owner_erase_of_old_owner_serializes_with_destination_publish_of_t
                     owner: &owner_b,
                     entity: fact(transferred),
                     vectors: &vecs,
+                    route_revision: None,
                     proof: EmbeddingWriteProof::for_direct_write_for_tests(),
                 }])
                 .await
@@ -3364,6 +3465,7 @@ async fn source_erase_preserves_retained_predecessors_in_flight_overwrite() -> T
                 owner: &owner,
                 entity: fact(v1_id),
                 vectors: &vecs,
+                route_revision: None,
                 proof: EmbeddingWriteProof::for_direct_write_for_tests(),
             }])
             .await
@@ -3565,6 +3667,7 @@ async fn drain_claimed_jobs_real(
             owner: &claim.owner,
             entity: fact(claim.entity_id.into_inner()),
             vectors: &vectors,
+            route_revision: None,
             proof: EmbeddingWriteProof::for_claim_for_tests(claim),
         };
         pg.insert_embeddings(&[write]).await?;
@@ -3588,6 +3691,7 @@ async fn hybrid_search_rejects_uncommitted_remote_score_while_preserving_lexical
         owner: &owner,
         entity: fact(existing),
         vectors: &v1,
+        route_revision: None,
         proof: EmbeddingWriteProof::for_direct_write_for_tests(),
     }])
     .await?;
@@ -3601,6 +3705,7 @@ async fn hybrid_search_rejects_uncommitted_remote_score_while_preserving_lexical
                 owner: &owner,
                 entity: fact(existing),
                 vectors: &v2,
+                route_revision: None,
                 proof: EmbeddingWriteProof::for_direct_write_for_tests(),
             }])
             .await
@@ -3702,6 +3807,7 @@ async fn fresh_namespace_cutover_rebuilds_heads_superseded_and_goal_versions_via
             space: &index_space,
             scope: EmbeddingReconcileScope::MissingOnly,
             owners: Some(&[owner]),
+            route_revision: None,
             non_embeddable_schemas: &[],
             limit: Some(100),
         })
@@ -3847,6 +3953,7 @@ async fn coordinated_backfill_and_retained_provider_restore_cutover() -> TestRes
             space: &index_space,
             scope: EmbeddingReconcileScope::MissingOnly,
             owners: Some(&[owner]),
+            route_revision: None,
             non_embeddable_schemas: &[],
             limit: Some(100),
         })
@@ -3889,6 +3996,7 @@ async fn ordinary_drain_honors_live_publish_lease_and_preserves_committed_v1() -
         owner: &owner,
         entity: fact(note),
         vectors: &v1,
+        route_revision: None,
         proof: EmbeddingWriteProof::for_direct_write_for_tests(),
     }])
     .await?;
@@ -3904,6 +4012,7 @@ async fn ordinary_drain_honors_live_publish_lease_and_preserves_committed_v1() -
                 owner: &owner,
                 entity: fact(note),
                 vectors: &v2,
+                route_revision: None,
                 proof: EmbeddingWriteProof::for_direct_write_for_tests(),
             }])
             .await
@@ -3948,6 +4057,7 @@ async fn publish_lease_starts_at_dispatch_and_renews_across_long_put_batch() -> 
         owner: &owner,
         entity: fact(note),
         vectors: &v1,
+        route_revision: None,
         proof: EmbeddingWriteProof::for_direct_write_for_tests(),
     }])
     .await?;
@@ -3970,6 +4080,7 @@ async fn publish_lease_starts_at_dispatch_and_renews_across_long_put_batch() -> 
                 owner: &owner,
                 entity: fact(note),
                 vectors: &v2,
+                route_revision: None,
                 proof: EmbeddingWriteProof::for_direct_write_for_tests(),
             }])
             .await
@@ -4094,24 +4205,28 @@ async fn failed_batch_preserves_unsent_committed_vectors_prior_debt_and_concurre
                     owner: &owner,
                     entity: fact(k1),
                     vectors: &v2,
+                    route_revision: None,
                     proof: EmbeddingWriteProof::for_direct_write_for_tests(),
                 },
                 EmbeddingWrite {
                     owner: &owner,
                     entity: fact(k2),
                     vectors: &v2,
+                    route_revision: None,
                     proof: EmbeddingWriteProof::for_direct_write_for_tests(),
                 },
                 EmbeddingWrite {
                     owner: &owner,
                     entity: fact(k3),
                     vectors: &v2,
+                    route_revision: None,
                     proof: EmbeddingWriteProof::for_direct_write_for_tests(),
                 },
                 EmbeddingWrite {
                     owner: &owner,
                     entity: fact(k4),
                     vectors: &v2,
+                    route_revision: None,
                     proof: EmbeddingWriteProof::for_direct_write_for_tests(),
                 },
             ])
@@ -4196,12 +4311,14 @@ async fn failed_batch_unsent_key_survives_overlapping_supersession_row_lock() ->
                     owner: &owner,
                     entity: fact(k1),
                     vectors: &v2,
+                    route_revision: None,
                     proof: EmbeddingWriteProof::for_direct_write_for_tests(),
                 },
                 EmbeddingWrite {
                     owner: &owner,
                     entity: fact(k2),
                     vectors: &v2,
+                    route_revision: None,
                     proof: EmbeddingWriteProof::for_direct_write_for_tests(),
                 },
             ])
@@ -4283,6 +4400,7 @@ async fn stale_supersession_transaction_preserves_live_publish_intent_lease() ->
                 owner: &owner,
                 entity: fact(note),
                 vectors: &v2,
+                route_revision: None,
                 proof: EmbeddingWriteProof::for_direct_write_for_tests(),
             }])
             .await
@@ -4424,6 +4542,7 @@ async fn retry_after_unsent_publish_does_not_recreate_delete_debt() -> TestResul
             owner: &owner,
             entity: fact(note),
             vectors: &v2,
+            route_revision: None,
             proof: EmbeddingWriteProof::for_direct_write_for_tests(),
         }])
         .await;
@@ -4539,6 +4658,7 @@ fn spawn_overwrite_attempt(
             owner: &owner,
             entity: fact(note),
             vectors: &v2,
+            route_revision: None,
             proof: EmbeddingWriteProof::for_direct_write_for_tests(),
         }])
         .await
@@ -4670,7 +4790,7 @@ async fn transfer_during_unsent_put_batch_downgrades_to_owner_sync_and_preserves
             proxiima_core::EntityId::Memory(MemoryId::new(note)),
             owner_b,
             &surfaces,
-            &[space],
+            &proxiima_core::WriteSpaces::new(owner_b, vec![space], None),
         )
         .await?
     );

@@ -403,6 +403,6 @@ pub use storage_ports::{
     HostStateWritePermit, InboundPinQuery, MAX_EMBEDDING_DIAGNOSTIC_UNITS, MemoryAuthoringPort,
     MemoryInspectPort, MemoryReadPort, OperatorMaintenanceProof, OwnerAccessReadPort,
     OwnerDropProofPort, OwnerEraseAuthorityPort, OwnerInversePort, OwnerMembershipAdminPort,
-    OwnerTransferPort, PinTargetKind, SourceCursorPort, StateSurfaceName, StoragePorts,
-    check_diagnostic_unit_count,
+    OwnerPageUntilOutcome, OwnerTransferPort, PinTargetKind, ReconcileUntilOutcome,
+    SourceCursorPort, StateSurfaceName, StoragePorts, check_diagnostic_unit_count,
 };

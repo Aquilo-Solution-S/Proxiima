@@ -19,12 +19,32 @@ use crate::sidecars::int_to_u64;
 /// registry.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RouteSpaces<'a> {
-    pub(crate) spaces: &'a [EmbeddingSpace],
+    pub(crate) spaces: &'a proxiima_core::WriteSpaces,
     pub(crate) non_embeddable_schemas: &'a [String],
 }
 
+/// `$5` is whether the store pays its vectors into a host index: only then
+/// is `vector_index_debt` a remote obligation, so only then does it name a
+/// space and count. A pgvector store's triggers write debt rows too, which
+/// owe nothing. A debt row counts for `$1` when it names `$1` or a head `$1`
+/// holds now: a delete still owed for a source Owner keeps that Owner on the
+/// row when the key later moves, and the index finds the moved head under
+/// `$1` only once that row is paid.
+///
+/// The Owner's minimum route revision is read in the same statement as the
+/// counts, so both come from one snapshot: under `READ COMMITTED` a check in
+/// an earlier statement could pass a minimum that a write committing between
+/// the two statements raised, with the counts showing that write's job in a
+/// space the checked route does not name. Every row carries the minimum, and
+/// one row with no space carries it when the Owner has no space at all.
 const EMBEDDING_COVERAGE_SQL: &str = "
-WITH heads AS MATERIALIZED (
+WITH floor AS (
+     SELECT current_setting('transaction_isolation') = 'read committed' AS read_committed,
+            (SELECT r.min_revision
+               FROM proxiima_core.embedding_route_revisions r
+              WHERE r.owner_id = $1) AS min_revision
+ ),
+ heads AS MATERIALIZED (
      SELECT m.t
        FROM proxiima_core.memory_head mh
        JOIN proxiima_core.live_memory m ON m.handle = mh.handle AND m.t = mh.t
@@ -44,23 +64,65 @@ WITH heads AS MATERIALIZED (
        FROM proxiima_core.embedding_jobs j
       WHERE j.owner_id = $1
      UNION
+     SELECT DISTINCT d.model_id, d.dim
+       FROM proxiima_core.vector_index_debt d
+      WHERE $5::boolean
+        AND (d.owner_id = $1 OR EXISTS (
+             SELECT 1 FROM proxiima_core.embedding_heads eh
+              WHERE eh.owner_id = $1
+                AND eh.entity_id = d.entity_id
+                AND eh.model_id = d.model_id
+                AND eh.dim = d.dim))
+     UNION
      SELECT r.model_id, r.dim
        FROM unnest($3::text[], $4::smallint[]) AS r(model_id, dim)
- )
+ ),
+ counts AS (
  SELECT s.model_id,
         s.dim,
         (SELECT count(*) FROM heads)::bigint AS embeddable,
         (SELECT count(*)
            FROM heads h
-           JOIN proxiima_core.embedding_heads eh
-             ON eh.entity_id = h.t
+          WHERE EXISTS (
+                SELECT 1 FROM proxiima_core.embedding_heads eh
+                 WHERE eh.entity_id = h.t
+                   AND eh.model_id = s.model_id
+                   AND eh.dim = s.dim))::bigint AS embedded,
+        (SELECT count(*)
+           FROM heads h
+          WHERE NOT EXISTS (
+                SELECT 1 FROM proxiima_core.embedding_heads eh
+                 WHERE eh.entity_id = h.t
+                   AND eh.model_id = s.model_id
+                   AND eh.dim = s.dim)
+            AND EXISTS (
+                SELECT 1 FROM proxiima_core.embedding_jobs fj
+                 WHERE fj.owner_id = $1
+                   AND fj.entity_id = h.t
+                   AND fj.model_id = s.model_id
+                   AND fj.dim = s.dim
+                   AND fj.status = 'failed_permanent'))::bigint AS failed_permanent_heads,
+        (SELECT count(*)
+           FROM proxiima_core.embedding_heads eh
+          WHERE eh.owner_id = $1
             AND eh.model_id = s.model_id
-            AND eh.dim = s.dim)::bigint AS embedded,
+            AND eh.dim = s.dim)::bigint AS heads,
         (SELECT count(*)
            FROM proxiima_core.embeddings e
           WHERE e.owner_id = $1
             AND e.model_id = s.model_id
             AND e.dim = s.dim)::bigint AS vectors,
+        (SELECT count(*)
+           FROM proxiima_core.vector_index_debt d
+          WHERE $5::boolean
+            AND d.model_id = s.model_id
+            AND d.dim = s.dim
+            AND (d.owner_id = $1 OR EXISTS (
+                 SELECT 1 FROM proxiima_core.embedding_heads eh
+                  WHERE eh.owner_id = $1
+                    AND eh.entity_id = d.entity_id
+                    AND eh.model_id = d.model_id
+                    AND eh.dim = d.dim)))::bigint AS vector_index_debt,
         j.pending,
         j.processing,
         j.failed,
@@ -76,60 +138,120 @@ WITH heads AS MATERIALIZED (
         AND model_id = s.model_id
         AND dim = s.dim
  ) j
-  ORDER BY s.model_id, s.dim";
+ )
+ SELECT f.read_committed, f.min_revision, c.*
+   FROM floor f
+   LEFT JOIN counts c ON true
+  ORDER BY c.model_id, c.dim";
 
+/// One row of [`EMBEDDING_COVERAGE_SQL`]: the Owner's minimum and, unless
+/// the Owner has no space, one space's counts.
 #[derive(sqlx::FromRow)]
 struct CoverageRow {
-    model_id: String,
-    dim: i16,
-    embeddable: i64,
-    embedded: i64,
-    vectors: i64,
-    pending: i64,
-    processing: i64,
-    failed: i64,
-    failed_permanent: i64,
+    read_committed: bool,
+    min_revision: Option<i64>,
+    model_id: Option<String>,
+    dim: Option<i16>,
+    #[sqlx(flatten)]
+    counts: CoverageCounts,
 }
 
-/// `owner`'s embedding state in every space it has vectors or jobs in, and
-/// in each of `spaces`.
+#[derive(sqlx::FromRow)]
+struct CoverageCounts {
+    embeddable: Option<i64>,
+    embedded: Option<i64>,
+    failed_permanent_heads: Option<i64>,
+    heads: Option<i64>,
+    vectors: Option<i64>,
+    vector_index_debt: Option<i64>,
+    pending: Option<i64>,
+    processing: Option<i64>,
+    failed: Option<i64>,
+    failed_permanent: Option<i64>,
+}
+
+impl CoverageCounts {
+    fn parse(self) -> Result<EmbeddingSpaceCounts, StorageError> {
+        let count = |value: Option<i64>, what: &str| int_to_u64(value.unwrap_or(0), what);
+        Ok(EmbeddingSpaceCounts {
+            embeddable: count(self.embeddable, "embeddable")?,
+            embedded: count(self.embedded, "embedded")?,
+            failed_permanent_heads: count(self.failed_permanent_heads, "failed permanent head")?,
+            heads: count(self.heads, "head")?,
+            vectors: count(self.vectors, "vector")?,
+            vector_index_debt: count(self.vector_index_debt, "vector index debt")?,
+            pending: count(self.pending, "pending job")?,
+            processing: count(self.processing, "processing job")?,
+            failed: count(self.failed, "failed job")?,
+            failed_permanent: count(self.failed_permanent, "failed permanent job")?,
+        })
+    }
+}
+
+/// `owner`'s embedding state in every space it has vectors, heads, jobs or
+/// (on a host index, `vectors`) index debt in, and in each of `spaces`, the
+/// spaces of a route read at `route_revision`: read under `owner`'s route
+/// revision lock held shared, so no purge runs while it reads, in one
+/// statement with the minimum it checks `route_revision` against, so no
+/// write that raised the minimum shows in counts checked below it.
 ///
 /// # Errors
 ///
-/// Maps SQL failures through the shared mapper; `Internal` for a stored
-/// width with no lane.
+/// [`StorageError::RouteRevisionStale`] when `owner`'s minimum does not admit
+/// `route_revision`; maps SQL failures through the shared mapper; `Internal`
+/// for a stored width with no lane.
 pub(crate) async fn embedding_coverage(
     pool: &sqlx::PgPool,
     platform: &crate::PgPlatformScope,
+    vectors: &crate::vector_index::StoreVectors,
     owner: &OwnerId,
     spaces: &[EmbeddingSpace],
     non_embeddable_schemas: &[String],
+    route_revision: Option<u64>,
 ) -> Result<Vec<(EmbeddingSpace, EmbeddingSpaceCounts)>, StorageError> {
+    let host_index = match vectors {
+        crate::vector_index::StoreVectors::Local => false,
+        crate::vector_index::StoreVectors::Remote(_) => true,
+    };
     let (models, dims) = space_columns(spaces);
     let mut tx = crate::platform_scope::begin_platform_transaction(pool, platform).await?;
-    let result = sqlx::query_as::<_, CoverageRow>(EMBEDDING_COVERAGE_SQL)
-        .bind(owner.into_inner())
-        .bind(non_embeddable_schemas)
-        .bind(&models)
-        .bind(&dims)
-        .fetch_all(tx.as_mut())
-        .await
-        .map_err(map_err);
+    let result = async {
+        super::route_revision::hold_route_revision_tx(tx.as_mut(), owner).await?;
+        let rows = sqlx::query_as::<_, CoverageRow>(EMBEDDING_COVERAGE_SQL)
+            .bind(owner.into_inner())
+            .bind(non_embeddable_schemas)
+            .bind(&models)
+            .bind(&dims)
+            .bind(host_index)
+            .fetch_all(tx.as_mut())
+            .await
+            .map_err(map_err)?;
+        let floor = rows.first().ok_or_else(|| {
+            StorageError::Internal("embedding coverage read no minimum route revision row".into())
+        })?;
+        if !floor.read_committed {
+            return Err(StorageError::Internal(
+                "embedding route revision floors are read only under READ COMMITTED".into(),
+            ));
+        }
+        let floor = floor
+            .min_revision
+            .map(|value| int_to_u64(value, "min_revision"))
+            .transpose()?;
+        super::route_revision::refuse_below_floor(owner, route_revision, floor)?;
+        Ok(rows)
+    }
+    .await;
     let rows = crate::owner_scope::finish_transaction(tx, result).await?;
     rows.into_iter()
-        .map(|row| {
-            let space = crate::pgvector::stored_space(row.model_id, row.dim)?;
+        .filter_map(|row| match (row.model_id, row.dim) {
+            (Some(model_id), Some(dim)) => Some((model_id, dim, row.counts)),
+            _ => None,
+        })
+        .map(|(model_id, dim, counts)| {
             Ok((
-                space,
-                EmbeddingSpaceCounts {
-                    embeddable: int_to_u64(row.embeddable, "embeddable")?,
-                    embedded: int_to_u64(row.embedded, "embedded")?,
-                    vectors: int_to_u64(row.vectors, "vector")?,
-                    pending: int_to_u64(row.pending, "pending job")?,
-                    processing: int_to_u64(row.processing, "processing job")?,
-                    failed: int_to_u64(row.failed, "failed job")?,
-                    failed_permanent: int_to_u64(row.failed_permanent, "failed permanent job")?,
-                },
+                crate::pgvector::stored_space(model_id, dim)?,
+                counts.parse()?,
             ))
         })
         .collect()
@@ -142,7 +264,11 @@ pub(crate) async fn embedding_coverage(
 /// `embedding_heads` keys already locked with `lock_embedding_keys_batch` so
 /// the `AFTER DELETE` trigger on `embedding_heads` cannot deadlock with a
 /// concurrent remote publication deleting `vector_index_debt` before upserting
-/// `embedding_heads`. Jobs go in [`PURGE_EMBEDDING_JOBS_SQL`].
+/// `embedding_heads`. The `vectors` and `heads` deletes are sibling CTEs, so
+/// `PostgreSQL` fixes no order between them; no other transaction deletes the
+/// Owner's heads or vectors beside a batch, since each takes the Owner's route
+/// revision lock shared, or its owner fence exclusively, first. Jobs go in
+/// [`PURGE_EMBEDDING_JOBS_SQL`].
 const PURGE_EMBEDDING_SPACES_SQL: &str = "
 WITH keep AS (
      SELECT k.model_id, k.dim
@@ -199,20 +325,22 @@ WITH keep AS (
         (SELECT count(*) FROM heads)::bigint AS heads";
 
 /// Up to `$5` of `owner`'s jobs outside the spaces `$2, $3` keep, narrowed to
-/// one series by `$4`, deleted under blocking row locks taken in canonical
-/// `(entity_id, model_id, dim)` order, the order a publication settles its
-/// claims in. A job another transaction holds is waited for, and its status
-/// is rechecked once that transaction commits: a requeue from `failed` to
-/// `pending` still goes, a claim settling as `processing` stays. A caller holds
-/// no embedding-key lock while this waits, since a publisher settling its claim
-/// locks the row before it waits on its key lock.
+/// one series by `$4` ([`JobsPurged`]), deleted under blocking row locks taken
+/// in canonical `(entity_id, model_id, dim)` order, the order a publication
+/// settles its claims in. A job another transaction holds is waited for, and
+/// its status is rechecked once that transaction commits: a requeue from
+/// `failed` to `pending` still goes, and a claim settling as `processing`
+/// stays in an Owner's purge and goes in a series'. A caller holds no
+/// embedding-key lock and no head or vector row while this waits, since a
+/// publisher settling its claim locks the row before it waits on its key lock,
+/// and a forget deletes a memory's jobs before its heads and vectors.
 const PURGE_EMBEDDING_JOBS_SQL: &str = "
 WITH doomed_jobs AS (
      SELECT j.job_id
        FROM proxiima_core.embedding_jobs j
       WHERE j.owner_id = $1
-        AND j.status <> 'processing'
         AND ($4::uuid[] IS NULL OR j.entity_id = ANY($4::uuid[]))
+        AND ($4::uuid[] IS NOT NULL OR j.status <> 'processing')
         AND NOT EXISTS (
             SELECT 1
               FROM unnest($2::text[], $3::smallint[]) AS k(model_id, dim)
@@ -231,11 +359,27 @@ WITH doomed_jobs AS (
  SELECT count(*)::bigint FROM jobs";
 
 /// Delete up to `limit` rows per table of `owner`'s embedding state in
-/// spaces outside `keep`.
+/// spaces outside `keep`, the spaces of a route read at `route_revision`, in
+/// one transaction: the batch commits whole or deletes nothing.
+///
+/// The transaction first takes `owner`'s route revision lock exclusively
+/// and its owner fence shared, then checks and raises the Owner's minimum
+/// revision ([`super::route_revision::admit_purge_tx`]), so a revision below
+/// the minimum deletes nothing and no write admitted under an older
+/// revision is still open while rows go. It deletes jobs before it takes the
+/// embedding-key locks of the heads it deletes with their vectors, the order
+/// a forget deletes in. After both it records as retired every space outside
+/// `keep` the Owner still has a job or a head in, whatever `limit`, so a
+/// `processing` claim the batch keeps and a head a later batch deletes are in
+/// a retired space, no space of `keep` stays retired, and the last batch
+/// leaves none retired. A batch that deletes vectors or heads counts up the
+/// Owner's purge epoch in the same transaction, so no vector search cursor
+/// minted before it resumes.
 ///
 /// # Errors
 ///
-/// `ConstraintViolation` for a negative limit; otherwise maps SQL failures
+/// `ConstraintViolation` for a negative limit; `RouteRevisionStale` when the
+/// minimum does not admit `route_revision`; otherwise maps SQL failures
 /// through the shared mapper.
 /// `Proxiima.Embeddings.purgeJob`.
 pub(crate) async fn purge_embedding_spaces(
@@ -244,36 +388,46 @@ pub(crate) async fn purge_embedding_spaces(
     owner: &OwnerId,
     keep: &[EmbeddingSpace],
     limit: i64,
+    route_revision: Option<u64>,
 ) -> Result<EmbeddingPurgeOutcome, StorageError> {
     let limit = ensure_nonnegative_limit(limit)?;
-    // Level 1 (shared owner fence) -> Level 5 (canonical embedding keys) ->
-    // Level 6 (row deletes + vector_index_debt trigger), matching remote
-    // publication and whole-owner erase so purge never deadlocks with them.
+    // Route revision lock (exclusive) -> shared owner fence -> job rows ->
+    // canonical embedding keys -> head and vector deletes + vector_index_debt
+    // trigger -> the Owner's route row (retired spaces, purge epoch). The
+    // exclusive lock keeps out every writer, reconcile, publisher, forget,
+    // source-scoped erase and schema evolution of the Owner, all of which
+    // take it shared (an evolution without waiting) before they touch its
+    // embedding rows, and every other writer of the route row, so none of
+    // them is between its deletes while a batch runs and the order of the
+    // batch's sibling deletes below meets no other deleter. A
+    // whole-owner erase takes the owner fence exclusively instead, which the
+    // batch waits for before any row. Jobs before keys means the purge holds
+    // no key, head or vector while it waits on a job row a publisher settling
+    // its claim holds.
     let mut tx = crate::platform_scope::begin_platform_transaction(pool, platform).await?;
     let result = async {
-        crate::access::fences::lock_owner_fence_shared_tx(&mut tx, owner).await?;
-        purge_vectors_and_heads_in_tx(&mut tx, owner.into_inner(), keep, None, limit).await
+        super::route_revision::admit_purge_tx(&mut tx, owner, route_revision).await?;
+        let jobs =
+            purge_jobs_in_tx(&mut tx, owner.into_inner(), keep, JobsPurged::Owner, limit).await?;
+        let (vectors, heads) =
+            purge_vectors_and_heads_in_tx(&mut tx, owner.into_inner(), keep, None, limit).await?;
+        super::route_revision::retire_spaces_tx(tx.as_mut(), owner, keep).await?;
+        if vectors > 0 || heads > 0 {
+            super::route_revision::advance_purge_epoch_tx(tx.as_mut(), owner).await?;
+        }
+        Ok(EmbeddingPurgeOutcome {
+            vectors,
+            heads,
+            jobs,
+        })
     }
     .await;
-    let (vectors, heads) = crate::owner_scope::finish_transaction(tx, result).await?;
-    // Jobs in a transaction of their own, holding no embedding-key lock while
-    // it waits on a job row.
-    let mut tx = crate::platform_scope::begin_platform_transaction(pool, platform).await?;
-    let result = async {
-        crate::access::fences::lock_owner_fence_shared_tx(&mut tx, owner).await?;
-        purge_jobs_in_tx(&mut tx, owner.into_inner(), keep, None, limit).await
-    }
-    .await;
-    let jobs = crate::owner_scope::finish_transaction(tx, result).await?;
-    Ok(EmbeddingPurgeOutcome {
-        vectors,
-        heads,
-        jobs,
-    })
+    crate::owner_scope::finish_transaction(tx, result).await
 }
 
 /// A destination with no route keeps none of the series' embedding state,
-/// so this statement names no space. Its job delete waits on locked rows: a
+/// so this statement names no space, and deletes a `processing` claim too
+/// ([`JobsPurged::Series`]). Its job delete waits on locked rows: a
 /// transfer holds both owners' fences exclusively, and a publisher takes its
 /// owner's fence shared before it locks a job row, so no publisher holds one
 /// of these rows while waiting on the transfer.
@@ -290,7 +444,7 @@ WITH vectors AS (
  ),
  jobs AS (
      DELETE FROM proxiima_core.embedding_jobs
-      WHERE owner_id = $1 AND entity_id = ANY($2::uuid[]) AND status <> 'processing'
+      WHERE owner_id = $1 AND entity_id = ANY($2::uuid[])
      RETURNING 1
  )
  SELECT (SELECT count(*) FROM vectors)::bigint AS vectors,
@@ -298,7 +452,8 @@ WITH vectors AS (
         (SELECT count(*) FROM jobs)::bigint AS jobs";
 
 /// A transfer's leg: after the series' rows moved to `owner_id`, drop its
-/// vectors, heads and jobs in spaces the destination's route does not name.
+/// vectors, heads and jobs in spaces the destination's route does not name,
+/// a `processing` claim among them ([`JobsPurged::Series`]).
 pub(crate) async fn purge_series_embedding_spaces_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     owner_id: uuid::Uuid,
@@ -308,7 +463,7 @@ pub(crate) async fn purge_series_embedding_spaces_in_tx(
     if !keep.is_empty() {
         let (vectors, heads) =
             purge_vectors_and_heads_in_tx(tx, owner_id, keep, Some(ts), i64::MAX).await?;
-        let jobs = purge_jobs_in_tx(tx, owner_id, keep, Some(ts), i64::MAX).await?;
+        let jobs = purge_jobs_in_tx(tx, owner_id, keep, JobsPurged::Series(ts), i64::MAX).await?;
         return Ok(EmbeddingPurgeOutcome {
             vectors,
             heads,
@@ -401,14 +556,34 @@ async fn purge_vectors_and_heads_in_tx(
 
 /// Up to `limit` jobs outside `keep`, as [`PURGE_EMBEDDING_JOBS_SQL`] locks
 /// them; returns their count.
+/// Which of an Owner's jobs outside a route a purge deletes.
+#[derive(Debug, Clone, Copy)]
+enum JobsPurged<'a> {
+    /// Every series of the Owner, a `processing` claim kept: the purge
+    /// records the claim's space as retired, so a schema evolution queues no
+    /// successor there, and a later batch deletes the claim once it settled.
+    Owner,
+    /// One transferred series' versions, a `processing` claim included: the
+    /// claim stays fenced by the Owner and token it was taken under, so its
+    /// publisher meets `Conflict` and drops its vector, and the destination,
+    /// whose retired spaces a transfer does not record, keeps no job in a
+    /// space its route does not name for an evolution to queue a successor
+    /// from.
+    Series(&'a [uuid::Uuid]),
+}
+
 async fn purge_jobs_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     owner_id: uuid::Uuid,
     keep: &[EmbeddingSpace],
-    ts: Option<&[uuid::Uuid]>,
+    purged: JobsPurged<'_>,
     limit: i64,
 ) -> Result<u64, StorageError> {
     let (models, dims) = space_columns(keep);
+    let ts = match purged {
+        JobsPurged::Owner => None,
+        JobsPurged::Series(ts) => Some(ts),
+    };
     let jobs: i64 = sqlx::query_scalar(PURGE_EMBEDDING_JOBS_SQL)
         .bind(owner_id)
         .bind(&models)
@@ -434,7 +609,7 @@ pub(crate) async fn enqueue_series_head_in_tx(
     if route.spaces.is_empty() {
         return Ok(());
     }
-    let (models, dims) = space_columns(route.spaces);
+    let (models, dims) = space_columns(route.spaces.spaces());
     sqlx::query(
         "INSERT INTO proxiima_core.embedding_jobs (entity_id, model_id, dim, owner_id)
          SELECT mh.t, r.model_id, r.dim, $2
@@ -463,7 +638,7 @@ pub(crate) async fn enqueue_series_head_in_tx(
     Ok(())
 }
 
-fn space_columns(spaces: &[EmbeddingSpace]) -> (Vec<String>, Vec<i16>) {
+pub(super) fn space_columns(spaces: &[EmbeddingSpace]) -> (Vec<String>, Vec<i16>) {
     spaces
         .iter()
         .map(|space| {

@@ -80,6 +80,35 @@ async fn reconcile_embeddings_with_client_reaches_maintenance_port() {
     assert!(err.to_string().contains("embedding maintenance"), "{err}");
 }
 
+/// No router reconciles nothing for an Owner; a routed Owner reaches the
+/// maintenance port for its route's space.
+#[tokio::test]
+async fn reconcile_for_one_owner_follows_its_route() {
+    let (principal, owner) = fresh_owner();
+    let unrouted = boot_engine(principal, owner)
+        .reconcile_embeddings_for_owner(
+            &owner,
+            proxiima_core::EmbeddingReconcileScope::MissingOnly,
+            None,
+        )
+        .await
+        .expect("no router is nothing to reconcile");
+    assert_eq!(
+        unrouted,
+        proxiima_core::EmbeddingReconcileOutcome::default()
+    );
+    let err = boot_engine(principal, owner)
+        .with_embedding_router(fixed_router())
+        .reconcile_embeddings_for_owner(
+            &owner,
+            proxiima_core::EmbeddingReconcileScope::MissingOnly,
+            Some(10),
+        )
+        .await
+        .expect_err("rejecting storage must reject the forwarded reconcile");
+    assert!(err.to_string().contains("embedding maintenance"), "{err}");
+}
+
 #[tokio::test]
 async fn query_verb_returns_empty_for_configured_owner() {
     let (principal, owner) = fresh_owner();

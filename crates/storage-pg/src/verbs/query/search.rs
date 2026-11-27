@@ -114,7 +114,7 @@ impl Hit {
 /// nothing" would LOSE rows — a query matching a note by lexeme and an
 /// utterance only by substring must still return the utterance. One extra
 /// column in the select list buys that.
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, Clone, sqlx::FromRow)]
 struct RankedRow {
     t: uuid::Uuid,
     schema_id: String,
@@ -129,6 +129,7 @@ struct SubstringRow {
 
 #[derive(Debug, sqlx::FromRow)]
 struct AdmitRow {
+    owner_id: uuid::Uuid,
     by: uuid::Uuid,
     via: Option<uuid::Uuid>,
     t: uuid::Uuid,
@@ -163,6 +164,8 @@ pub(crate) async fn search_memories_on_connection(
             } else {
                 CandidateBound::Bounded
             },
+            recency_resume_before: None,
+            purge_epochs: Vec::new(),
         });
     }
     if let Some(after) = req.after
@@ -182,9 +185,11 @@ pub(crate) async fn search_memories_on_connection(
     let mut hits = SearchHits {
         rows: BTreeMap::new(),
         bound: CandidateBound::Complete,
+        recency_resume_before: None,
     };
     // Every result of a page is admitted by one statement, so under
     // READ COMMITTED a page reads its memories at one snapshot.
+    let mut purge_epochs = Vec::new();
     let mut admitted = match req.mode {
         SearchMode::Lexical => {
             merge_hits(
@@ -204,6 +209,7 @@ pub(crate) async fn search_memories_on_connection(
             )
             .await?;
             merge_hits(&mut hits, semantic.batch);
+            purge_epochs = semantic.purge_epochs;
             semantic
                 .admitted
                 .into_values()
@@ -226,6 +232,7 @@ pub(crate) async fn search_memories_on_connection(
                 )
                 .await?;
                 merge_hits(&mut hits, semantic.batch);
+                purge_epochs = semantic.purge_epochs;
             }
             admit_hits_on_connection(connection.as_mut(), req, &mut hits.rows, vectors).await?
         }
@@ -236,7 +243,8 @@ pub(crate) async fn search_memories_on_connection(
             .combine(apply_hybrid_fusion(req, &mut admitted, &hits.rows));
     }
     // `Proxiima.Search.candidateStages`.
-    let mut page = page_hits(req, limit, admitted, hits.bound);
+    let mut page = page_hits(req, limit, admitted, hits.bound, hits.recency_resume_before);
+    page.purge_epochs = purge_epochs;
     hydrate_snippets_on_connection(connection.as_mut(), projections, &mut page.results).await?;
     Ok(page)
 }
@@ -495,7 +503,13 @@ async fn listing_on_connection(
         .map(|projection| projection.schema_id.as_str())
         .collect();
     if schema_ids.is_empty() {
-        return Ok(page_hits(req, limit, Vec::new(), CandidateBound::Complete));
+        return Ok(page_hits(
+            req,
+            limit,
+            Vec::new(),
+            CandidateBound::Complete,
+            None,
+        ));
     }
     let mut tag_specs = Vec::new();
     if !req.tags.is_empty() {
@@ -568,7 +582,13 @@ async fn listing_on_connection(
         &crate::vector_index::StoreVectors::Local,
     )
     .await?;
-    Ok(page_hits(req, limit, admitted, CandidateBound::Complete))
+    Ok(page_hits(
+        req,
+        limit,
+        admitted,
+        CandidateBound::Complete,
+        None,
+    ))
 }
 
 fn payload_kind_matches(requested: Option<EntityKind>, kind: PayloadKind) -> bool {
@@ -583,9 +603,26 @@ fn payload_kind_matches(requested: Option<EntityKind>, kind: PayloadKind) -> boo
     )
 }
 
+fn newest_recency_boundary(
+    left: Option<(time::OffsetDateTime, MemoryId)>,
+    right: Option<(time::OffsetDateTime, MemoryId)>,
+) -> Option<(time::OffsetDateTime, MemoryId)> {
+    match (left, right) {
+        (Some(a), Some(b)) => {
+            if (a.0, a.1.into_inner()) >= (b.0, b.1.into_inner()) {
+                Some(a)
+            } else {
+                Some(b)
+            }
+        }
+        (a, b) => a.or(b),
+    }
+}
+
 struct HitBatch {
     rows: Vec<Hit>,
     bound: CandidateBound,
+    recency_resume_before: Option<(time::OffsetDateTime, MemoryId)>,
 }
 
 impl HitBatch {
@@ -593,11 +630,14 @@ impl HitBatch {
         Self {
             rows: Vec::new(),
             bound: CandidateBound::Complete,
+            recency_resume_before: None,
         }
     }
 
     fn extend(&mut self, other: Self) {
         self.bound = self.bound.combine(other.bound);
+        self.recency_resume_before =
+            newest_recency_boundary(self.recency_resume_before, other.recency_resume_before);
         self.rows.extend(other.rows);
     }
 }
@@ -605,6 +645,7 @@ impl HitBatch {
 struct SearchHits {
     rows: BTreeMap<uuid::Uuid, Hit>,
     bound: CandidateBound,
+    recency_resume_before: Option<(time::OffsetDateTime, MemoryId)>,
 }
 
 /// The semantic leg's hits and the admission row of each, both from its last
@@ -614,6 +655,8 @@ struct SearchHits {
 struct SemanticHits {
     batch: HitBatch,
     admitted: BTreeMap<uuid::Uuid, AdmitRow>,
+    /// [`MemorySearchPage::purge_epochs`] of the vector read.
+    purge_epochs: Vec<(OwnerId, u64)>,
 }
 
 impl SemanticHits {
@@ -621,12 +664,15 @@ impl SemanticHits {
         Self {
             batch: HitBatch::empty(),
             admitted: BTreeMap::new(),
+            purge_epochs: Vec::new(),
         }
     }
 }
 
 fn merge_hits(into: &mut SearchHits, batch: HitBatch) {
     into.bound = into.bound.combine(batch.bound);
+    into.recency_resume_before =
+        newest_recency_boundary(into.recency_resume_before, batch.recency_resume_before);
     for hit in batch.rows {
         into.rows
             .entry(hit.t)
@@ -715,65 +761,63 @@ async fn scan_one_spiice_on_connection(
     let budget = candidate_overfetch(req, limit, spiice.head().overfetch_k);
     let overfetch = i64::from(budget);
     let tags = (!req.tags.is_empty()).then_some(req.tags.as_slice());
-    let sql = crate::search_candidates::call_sql(&spiice.head().projection_table, false)?;
-    let rows: Vec<RankedRow> = sqlx::query_as(sql)
-        .bind(&req.query)
-        .bind(overfetch)
-        .bind(tags)
-        .bind(req.since)
-        .bind(req.until)
-        .bind(recency_t)
-        .bind(&owner_ids)
-        .bind(&schema_ids)
-        .bind(rescue)
-        .bind(matches!(candidate_order(req), SearchOrder::Recency))
-        .bind(matches!(req.supersession, SupersessionStatus::HeadsOnly))
-        .bind(kind_literal(req.kind))
-        .bind(matches!(req.tag_match, TagMatch::All))
-        .fetch_all(&mut *connection)
-        .await
-        .map_err(map_err)?;
-    let mut bound = statement_bound(rows.len(), budget);
-    let present: BTreeSet<&str> = rows.iter().map(|row| row.schema_id.as_str()).collect();
+    let (rows, known_present, presence_incomplete, mut bound, recency_resume_before) =
+        scan_ranked_candidates_on_connection(
+            connection,
+            spiice,
+            req,
+            limit,
+            budget,
+            tags,
+            recency_t,
+            &owner_ids,
+            &schema_ids,
+            rescue,
+        )
+        .await?;
     let mut hits: Vec<Hit> = rows
         .iter()
         .map(|row| Hit::lexical(row.t, row.lexical_score))
         .collect();
-    // `Proxiima.Search.usesSubstring`.
-    let missing: Vec<&MemorySearchProjection> = spiice
-        .schemas
-        .iter()
-        .copied()
-        .filter(|projection| {
-            !present.contains(projection.schema_id.as_str())
-                && projection.substring != SubstringArm::Off
-        })
-        .collect();
-    if !missing.is_empty() {
-        let missing_ids: Vec<&str> = missing.iter().map(|p| p.schema_id.as_str()).collect();
+    let fallback_groups = substring_fallback_groups(
+        connection,
+        req,
+        tags,
+        recency_t,
+        rescue,
+        &owner_ids,
+        spiice,
+        &rows,
+        known_present,
+        presence_incomplete,
+    )
+    .await?;
+    if !fallback_groups.is_empty() {
         let sql = crate::search_candidates::call_sql(&spiice.head().projection_table, true)?;
-        let rows: Vec<SubstringRow> = sqlx::query_as(sql)
-            .bind(like_pattern(query_text))
-            .bind(overfetch)
-            .bind(tags)
-            .bind(req.since)
-            .bind(req.until)
-            .bind(recency_t)
-            .bind(&owner_ids)
-            .bind(&missing_ids)
-            .bind(rescue)
-            .bind(matches!(candidate_order(req), SearchOrder::Recency))
-            .bind(matches!(req.supersession, SupersessionStatus::HeadsOnly))
-            .bind(kind_literal(req.kind))
-            .bind(matches!(req.tag_match, TagMatch::All))
-            .fetch_all(&mut *connection)
-            .await
-            .map_err(map_err)?;
-        bound = bound.combine(statement_bound(rows.len(), budget));
-        hits.extend(
-            rows.into_iter()
-                .map(|row| Hit::lexical(row.t, row.lexical_score)),
-        );
+        for (missing_ids, group_owners) in fallback_groups {
+            let rows: Vec<SubstringRow> = sqlx::query_as(sql.clone())
+                .bind(like_pattern(query_text))
+                .bind(overfetch)
+                .bind(tags)
+                .bind(req.since)
+                .bind(req.until)
+                .bind(recency_t)
+                .bind(&group_owners)
+                .bind(&missing_ids)
+                .bind(rescue)
+                .bind(matches!(candidate_order(req), SearchOrder::Recency))
+                .bind(matches!(req.supersession, SupersessionStatus::HeadsOnly))
+                .bind(kind_literal(req.kind))
+                .bind(matches!(req.tag_match, TagMatch::All))
+                .fetch_all(&mut *connection)
+                .await
+                .map_err(map_err)?;
+            bound = bound.combine(statement_bound(rows.len(), budget));
+            hits.extend(
+                rows.into_iter()
+                    .map(|row| Hit::lexical(row.t, row.lexical_score)),
+            );
+        }
     }
     if uses_hybrid_fusion(req) {
         // Ranked and optional substring statements share the spiice's cap.
@@ -786,7 +830,428 @@ async fn scan_one_spiice_on_connection(
         bound = bound.combine(statement_bound(hits.len(), budget));
         hits.truncate(usize::try_from(budget).unwrap_or(usize::MAX));
     }
-    Ok(HitBatch { rows: hits, bound })
+    Ok(HitBatch {
+        rows: hits,
+        bound,
+        recency_resume_before,
+    })
+}
+
+/// The exact `f32` value SQL emits for a band score rendered to
+/// `Proxiima.Search.bandDecimalPlaces` decimal places (matching
+/// [`SqlText::push_f32_fixed`], e.g. `0.256` -> `0.26`).
+pub(super) fn rendered_band_score(score: f32) -> f32 {
+    let places: usize = proxiima_core::ledger!(Proxiima.Search.bandDecimalPlaces);
+    format!("{score:.places$}").parse::<f32>().unwrap_or(score)
+}
+
+/// The exact maximum `f32` score SQL can emit for `band`, computed from the
+/// same separately rounded floor (`push_band_floor`) and width
+/// (`push_band_width`) that SQL adds and casts to `::real`.
+pub(super) fn rendered_band_max(band: Band) -> f32 {
+    let places: usize = proxiima_core::ledger!(Proxiima.Search.bandDecimalPlaces);
+    let floor = format!("{:.places$}", band.floor)
+        .parse::<f64>()
+        .unwrap_or(f64::from(band.floor));
+    let width = format!("{:.places$}", band.ceiling - band.floor)
+        .parse::<f64>()
+        .unwrap_or(f64::from(band.ceiling - band.floor));
+    #[allow(clippy::cast_possible_truncation)]
+    let max = (floor + width) as f32;
+    max
+}
+
+/// Next batch size for a bounded recency `min_score` scan: starts at the
+/// request's initial `budget`, doubles each round up to `max_scan_cap` so the
+/// full shard-level `overfetch_k` cap is traversed in O(log cap) statements,
+/// and never exceeds `remaining = max_scan_cap - scanned`.
+pub(super) fn next_recency_scan_batch(
+    batch_budget: u32,
+    scanned: usize,
+    max_scan_cap: u32,
+) -> Option<u32> {
+    let max_scan = usize::try_from(max_scan_cap).unwrap_or(usize::MAX);
+    let remaining = max_scan.saturating_sub(scanned);
+    if remaining == 0 {
+        return None;
+    }
+    let remaining_u32 = u32::try_from(remaining).unwrap_or(u32::MAX);
+    Some(batch_budget.min(remaining_u32).min(max_scan_cap).max(1))
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct PerOwnerRankedRow {
+    owner_id: uuid::Uuid,
+    t: uuid::Uuid,
+    created_at: time::OffsetDateTime,
+    schema_id: String,
+    lexical_score: f32,
+}
+
+struct OwnerRecencyScan {
+    owner_id: uuid::Uuid,
+    before_id: Option<uuid::Uuid>,
+    last_seen: Option<(time::OffsetDateTime, uuid::Uuid)>,
+    scanned: usize,
+    batch_budget: u32,
+}
+
+/// Scan ranked lexical candidates for one spiice.
+///
+/// When recency order enforces `min_score`:
+/// - Prunes rescue-only matches in SQL whenever `min_score` exceeds the
+///   spiice's rendered rescue band ceiling.
+/// - Scans active owners via one set-based `LATERAL` query per round with each
+///   owner capped independently at `spiice.overfetch_k` (so one owner's
+///   below-floor rows can never starve another grouped owner), stopping each
+///   owner as soon as its cursor passes the `limit + 1`-th newest qualifying
+///   hit, its corpus exhausts, or its per-owner `overfetch_k` cap is reached.
+/// - When any owner hits its per-owner scan cap, returns the newest
+///   `(created_at, memory_id)` frontier across bounded owners so pagination
+///   emits `has_more = true` and a recency cursor resuming strictly before
+///   that frontier without silently terminating before older qualifying hits.
+/// - Retains at most `limit + 1` qualifying rows in memory.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn scan_ranked_candidates_on_connection(
+    connection: &mut PgConnection,
+    spiice: &SpiiceScan<'_>,
+    req: &MemorySearchRequest,
+    limit: u32,
+    budget: u32,
+    tags: Option<&[String]>,
+    recency_t: Option<uuid::Uuid>,
+    owner_ids: &[uuid::Uuid],
+    schema_ids: &[&str],
+    rescue: bool,
+) -> Result<
+    (
+        Vec<RankedRow>,
+        BTreeSet<(uuid::Uuid, String)>,
+        bool,
+        CandidateBound,
+        Option<(time::OffsetDateTime, MemoryId)>,
+    ),
+    StorageError,
+> {
+    let is_recency_floored = matches!(candidate_order(req), SearchOrder::Recency)
+        && !uses_hybrid_fusion(req)
+        && req.min_score.is_some();
+    if !is_recency_floored {
+        let ranked_sql =
+            crate::search_candidates::call_sql(&spiice.head().projection_table, false)?;
+        let batch = run_ranked_candidates(
+            connection,
+            &ranked_sql,
+            req,
+            i64::from(budget),
+            tags,
+            recency_t,
+            owner_ids,
+            schema_ids,
+            rescue,
+        )
+        .await?;
+        let bound = statement_bound(batch.len(), budget);
+        let presence_incomplete = bound == CandidateBound::Bounded;
+        return Ok((batch, BTreeSet::new(), presence_incomplete, bound, None));
+    }
+
+    let score_floor = req.min_score.unwrap_or(0.0);
+    // Rescue rows can never exceed the separately rendered floor + width SQL
+    // computes; skip them in SQL before LIMIT when `min_score` sits above it.
+    let effective_rescue = rescue && score_floor <= rendered_band_max(spiice.bands.rescue);
+    let target_hits = usize::try_from(limit)
+        .unwrap_or(usize::MAX)
+        .saturating_add(1);
+    let max_scan_cap = spiice.head().overfetch_k.max(budget);
+    let max_scan_usize = usize::try_from(max_scan_cap).unwrap_or(usize::MAX);
+    let per_owner_sql =
+        crate::search_candidates::per_owner_call_sql(&spiice.head().projection_table)?;
+
+    let mut active: Vec<OwnerRecencyScan> = owner_ids
+        .iter()
+        .copied()
+        .map(|owner_id| OwnerRecencyScan {
+            owner_id,
+            before_id: recency_t,
+            last_seen: None,
+            scanned: 0,
+            batch_budget: budget,
+        })
+        .collect();
+    let mut rows: Vec<RankedRow> = Vec::new();
+    let mut present: BTreeSet<(uuid::Uuid, String)> = BTreeSet::new();
+    // Track whether any `(owner, schema)` could still have an unseen ranked hit
+    // independently of page completeness (`any_bounded`): an early recency
+    // cutoff proves no unseen row can enter the page, NOT that other schemas
+    // lack older ranked hits that suppress substring fallback.
+    let mut presence_incomplete = !effective_rescue && rescue;
+    let mut any_bounded = false;
+    let mut bounded_resume: Option<(time::OffsetDateTime, MemoryId)> = None;
+
+    while !active.is_empty() {
+        let mut round_limit = u32::MAX;
+        let mut next_owners = Vec::with_capacity(active.len());
+        let mut next_cursors = Vec::with_capacity(active.len());
+        for scan in &active {
+            if let Some(b) = next_recency_scan_batch(scan.batch_budget, scan.scanned, max_scan_cap)
+            {
+                round_limit = round_limit.min(b);
+                next_owners.push(scan.owner_id);
+                next_cursors.push(scan.before_id);
+            }
+        }
+        if next_owners.is_empty() {
+            any_bounded = true;
+            presence_incomplete = true;
+            for scan in &active {
+                if let Some((created_at, id)) = scan.last_seen {
+                    bounded_resume = newest_recency_boundary(
+                        bounded_resume,
+                        Some((created_at, MemoryId::new(id))),
+                    );
+                }
+            }
+            break;
+        }
+        let batch: Vec<PerOwnerRankedRow> = sqlx::query_as(per_owner_sql.clone())
+            .bind(&req.query)
+            .bind(i64::from(round_limit))
+            .bind(tags)
+            .bind(req.since)
+            .bind(req.until)
+            .bind(&next_cursors)
+            .bind(&next_owners)
+            .bind(schema_ids)
+            .bind(effective_rescue)
+            .bind(true)
+            .bind(matches!(req.supersession, SupersessionStatus::HeadsOnly))
+            .bind(kind_literal(req.kind))
+            .bind(matches!(req.tag_match, TagMatch::All))
+            .fetch_all(&mut *connection)
+            .await
+            .map_err(map_err)?;
+
+        let mut per_owner_count: HashMap<uuid::Uuid, usize> =
+            HashMap::with_capacity(next_owners.len());
+        let mut per_owner_min: HashMap<uuid::Uuid, (time::OffsetDateTime, uuid::Uuid)> =
+            HashMap::with_capacity(next_owners.len());
+        for row in batch {
+            *per_owner_count.entry(row.owner_id).or_insert(0) += 1;
+            per_owner_min
+                .entry(row.owner_id)
+                .and_modify(|min_row| {
+                    if row.t < min_row.1 {
+                        *min_row = (row.created_at, row.t);
+                    }
+                })
+                .or_insert((row.created_at, row.t));
+            present.insert((row.owner_id, row.schema_id.clone()));
+            if row.lexical_score >= score_floor {
+                rows.push(RankedRow {
+                    t: row.t,
+                    schema_id: row.schema_id,
+                    lexical_score: row.lexical_score,
+                });
+            }
+        }
+
+        // Keep only the newest `target_hits` qualifying rows (recency order =
+        // `t DESC`, matching `ORDER BY p.memory_id DESC`) so memory is O(limit).
+        rows.sort_by_key(|row| std::cmp::Reverse(row.t));
+        rows.truncate(target_hits);
+        let cutoff_t = (rows.len() >= target_hits).then(|| rows[target_hits - 1].t);
+
+        let mut still_active = Vec::new();
+        for mut scan in active {
+            let fetched = per_owner_count.get(&scan.owner_id).copied().unwrap_or(0);
+            scan.scanned = scan.scanned.saturating_add(fetched);
+            let owner_saturated = statement_bound(fetched, round_limit) == CandidateBound::Bounded;
+            if !owner_saturated {
+                continue;
+            }
+            let Some((min_created_at, min_t)) = per_owner_min.get(&scan.owner_id).copied() else {
+                presence_incomplete = true;
+                continue;
+            };
+            scan.last_seen = Some((min_created_at, min_t));
+            // Once an owner's scan cursor is at or older than the `limit + 1`-th
+            // newest qualifying hit, no unseen row of this owner can enter the page,
+            // though older unseen rows in other schemas may still establish ranked
+            // presence and suppress substring fallback.
+            if cutoff_t.is_some_and(|cut| min_t <= cut) {
+                presence_incomplete = true;
+                continue;
+            }
+            if scan.scanned >= max_scan_usize {
+                any_bounded = true;
+                presence_incomplete = true;
+                bounded_resume = newest_recency_boundary(
+                    bounded_resume,
+                    Some((min_created_at, MemoryId::new(min_t))),
+                );
+                continue;
+            }
+            if scan.before_id.is_some_and(|prev| min_t >= prev) {
+                any_bounded = true;
+                presence_incomplete = true;
+                bounded_resume = newest_recency_boundary(
+                    bounded_resume,
+                    Some((min_created_at, MemoryId::new(min_t))),
+                );
+                continue;
+            }
+            scan.before_id = Some(min_t);
+            scan.batch_budget = scan.batch_budget.saturating_mul(2).min(max_scan_cap);
+            still_active.push(scan);
+        }
+        active = still_active;
+    }
+
+    let bound = if any_bounded {
+        CandidateBound::Bounded
+    } else {
+        CandidateBound::Complete
+    };
+    Ok((rows, present, presence_incomplete, bound, bounded_resume))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_ranked_candidates(
+    connection: &mut PgConnection,
+    sql: &SqlText,
+    req: &MemorySearchRequest,
+    limit: i64,
+    tags: Option<&[String]>,
+    recency_t: Option<uuid::Uuid>,
+    owner_ids: &[uuid::Uuid],
+    schema_ids: &[&str],
+    rescue: bool,
+) -> Result<Vec<RankedRow>, StorageError> {
+    sqlx::query_as(sql.clone())
+        .bind(&req.query)
+        .bind(limit)
+        .bind(tags)
+        .bind(req.since)
+        .bind(req.until)
+        .bind(recency_t)
+        .bind(owner_ids)
+        .bind(schema_ids)
+        .bind(rescue)
+        .bind(matches!(candidate_order(req), SearchOrder::Recency))
+        .bind(matches!(req.supersession, SupersessionStatus::HeadsOnly))
+        .bind(kind_literal(req.kind))
+        .bind(matches!(req.tag_match, TagMatch::All))
+        .fetch_all(&mut *connection)
+        .await
+        .map_err(map_err)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn substring_fallback_groups<'a>(
+    connection: &mut PgConnection,
+    req: &MemorySearchRequest,
+    tags: Option<&[String]>,
+    recency_t: Option<uuid::Uuid>,
+    rescue: bool,
+    owner_ids: &[uuid::Uuid],
+    spiice: &SpiiceScan<'a>,
+    ranked_rows: &[RankedRow],
+    mut present: BTreeSet<(uuid::Uuid, String)>,
+    ranked_saturated: bool,
+) -> Result<BTreeMap<Vec<&'a str>, Vec<uuid::Uuid>>, StorageError> {
+    // `Proxiima.Search.usesSubstring`: fallback eligibility is per `(owner, schema)`
+    // before the shared candidate limit. Every substring hit in this spiice
+    // renders `spiice.bands.substring.floor` at `bandDecimalPlaces`, so a
+    // higher `min_score` discards all of them without needing a substring scan.
+    if !uses_hybrid_fusion(req)
+        && req
+            .min_score
+            .is_some_and(|floor| floor > rendered_band_score(spiice.bands.substring.floor))
+    {
+        return Ok(BTreeMap::new());
+    }
+    let substring_schemas: Vec<&'a str> = spiice
+        .schemas
+        .iter()
+        .filter(|projection| projection.substring != SubstringArm::Off)
+        .map(|projection| projection.schema_id.as_str())
+        .collect();
+    if substring_schemas.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    if present.is_empty() && !ranked_rows.is_empty() {
+        if let [only_owner] = owner_ids {
+            for row in ranked_rows {
+                present.insert((*only_owner, row.schema_id.clone()));
+            }
+        } else {
+            let hit_ids: Vec<uuid::Uuid> = ranked_rows.iter().map(|row| row.t).collect();
+            let owners_by_id: BTreeMap<uuid::Uuid, uuid::Uuid> = sqlx::query_as(
+                "SELECT t, owner_id FROM proxiima_core.live_memory WHERE t = ANY($1::uuid[])",
+            )
+            .bind(&hit_ids)
+            .fetch_all(&mut *connection)
+            .await
+            .map_err(map_err)?
+            .into_iter()
+            .collect();
+            for row in ranked_rows {
+                if let Some(&owner_id) = owners_by_id.get(&row.t) {
+                    present.insert((owner_id, row.schema_id.clone()));
+                }
+            }
+        }
+    }
+    // When a ranked query saturated its shared LIMIT or ran past a recency
+    // cursor, resolve ranked presence for EVERY missing `(owner, schema)` pair
+    // in one set-based query before enabling substring fallback.
+    if recency_t.is_some() || ranked_saturated {
+        let mut probe_owners = Vec::new();
+        let mut probe_schemas = Vec::new();
+        for &owner_id in owner_ids {
+            for &schema_id in &substring_schemas {
+                if !present.contains(&(owner_id, schema_id.to_owned())) {
+                    probe_owners.push(owner_id);
+                    probe_schemas.push(schema_id);
+                }
+            }
+        }
+        if !probe_owners.is_empty() {
+            let presence_sql =
+                crate::search_candidates::ranked_presence_sql(&spiice.head().projection_table)?;
+            let found: Vec<(uuid::Uuid, String)> = sqlx::query_as(presence_sql)
+                .bind(&req.query)
+                .bind(tags)
+                .bind(req.since)
+                .bind(req.until)
+                .bind(&probe_owners)
+                .bind(&probe_schemas)
+                .bind(rescue)
+                .bind(matches!(req.supersession, SupersessionStatus::HeadsOnly))
+                .bind(kind_literal(req.kind))
+                .bind(matches!(req.tag_match, TagMatch::All))
+                .fetch_all(&mut *connection)
+                .await
+                .map_err(map_err)?;
+            present.extend(found);
+        }
+    }
+    let mut fallback_groups: BTreeMap<Vec<&'a str>, Vec<uuid::Uuid>> = BTreeMap::new();
+    for &owner_id in owner_ids {
+        let missing_ids: Vec<&'a str> = substring_schemas
+            .iter()
+            .copied()
+            .filter(|schema_id| !present.contains(&(owner_id, (*schema_id).to_owned())))
+            .collect();
+        if !missing_ids.is_empty() {
+            fallback_groups
+                .entry(missing_ids)
+                .or_default()
+                .push(owner_id);
+        }
+    }
+    Ok(fallback_groups)
 }
 
 /// One leg of the substring arm: a sidecar table and every schema stored in
@@ -1800,6 +2265,7 @@ fn search_admit_sql(heads_only: bool) -> SqlText {
         ""
     };
     let mut sql = SqlText::new("SELECT m.t,
+                m.owner_id,
                 m.kind,
                 m.schema_id,
                 proxiima_core.memory_created_at(m.t) AS created_at,
@@ -2148,14 +2614,20 @@ async fn scan_embeddings_on_connection(
         },
     };
     let mut window = overfetch;
+    let mut purge_epochs = None;
     // Every candidate a round found, at the score of the latest round that
     // found it. Each round admits all of them in one statement and the leg
     // returns the last round's: one snapshot, which keeps a candidate a later
     // window leaves out.
     let mut discovered = BTreeMap::<uuid::Uuid, (f32, i64)>::new();
     let (hits, admitted, bound) = loop {
+        // The route revisions are admitted before the first vector read
+        // in this store, and after the remote index answered, so a purge
+        // that committed before either fails the read, and one that comes
+        // later waits on the shared route revision lock until it ends.
         let candidates = match &candidates {
             SemanticCandidates::Local => {
+                admit_search_route(connection, req, &mut purge_epochs).await?;
                 crate::vector_index::local_nearest(
                     connection,
                     &req.read_owners,
@@ -2166,7 +2638,9 @@ async fn scan_embeddings_on_connection(
                 .await?
             }
             SemanticCandidates::Remote { index, filter } => {
-                remote_nearest(*index, filter, semantic, window).await?
+                let candidates = remote_nearest(*index, filter, semantic, window).await?;
+                admit_search_route(connection, req, &mut purge_epochs).await?;
+                candidates
             }
         };
         let bound = candidates.bound;
@@ -2205,8 +2679,45 @@ async fn scan_embeddings_on_connection(
     let batch = HitBatch {
         rows: hits.into_values().collect(),
         bound,
+        recency_resume_before: None,
     };
-    Ok(SemanticHits { batch, admitted })
+    Ok(SemanticHits {
+        batch,
+        admitted,
+        purge_epochs: purge_epochs.unwrap_or_default(),
+    })
+}
+
+/// Admit the route revision of every Owner the read covers, once per read
+/// ([`MemorySearchRequest::route_revisions`]), and keep each Owner's purge
+/// epoch read under the same lock. An Owner the request names no revision
+/// for is admitted as unrouted (`None`), which an Owner without a minimum
+/// admits and a fenced Owner refuses: a caller cannot skip the check by
+/// leaving an Owner out.
+async fn admit_search_route(
+    connection: &mut Transaction<'static, Postgres>,
+    req: &MemorySearchRequest,
+    purge_epochs: &mut Option<Vec<(OwnerId, u64)>>,
+) -> Result<(), StorageError> {
+    if purge_epochs.is_none() {
+        let revisions: Vec<(proxiima_core::OwnerId, Option<u64>)> = req
+            .read_owners
+            .iter()
+            .map(|owner| {
+                let revision = req
+                    .route_revisions
+                    .iter()
+                    .find(|(routed, _)| routed == owner)
+                    .and_then(|(_, revision)| *revision);
+                (*owner, revision)
+            })
+            .collect();
+        *purge_epochs = Some(
+            crate::verbs::fact_embeddings::admit_read_routes_tx(connection.as_mut(), &revisions)
+                .await?,
+        );
+    }
+    Ok(())
 }
 
 fn semantic_hits_for_admitted(
@@ -2277,6 +2788,7 @@ async fn admit_semantic_candidates_on_connection(
 fn hybrid_remote_admit_sql(heads_only: bool) -> SqlText {
     let mut sql = SqlText::new(
         "SELECT base.t,
+                base.owner_id,
                 base.kind,
                 base.schema_id,
                 base.created_at,
@@ -2398,6 +2910,7 @@ fn admit_row_to_result(
     };
     Some(MemorySearchResult {
         memory_id: MemoryId::new(row.t),
+        owner_id: OwnerId::new(row.owner_id),
         writer: proxiima_core::WriterAttribution {
             by: row.by,
             via: row.via,
@@ -2418,6 +2931,7 @@ fn page_hits(
     limit: u32,
     mut results: Vec<MemorySearchResult>,
     candidate_bound: CandidateBound,
+    recency_resume_before: Option<(time::OffsetDateTime, MemoryId)>,
 ) -> MemorySearchPage {
     if !uses_hybrid_fusion(req)
         && let Some(floor) = req.min_score
@@ -2440,12 +2954,30 @@ fn page_hits(
         }),
     }
     let page_len = usize::try_from(limit).unwrap_or(usize::MAX);
-    let has_more = results.len() > page_len;
+    let had_recency_resume =
+        recency_resume_before.is_some() && matches!(req.order, SearchOrder::Recency);
+    let recency_resume_before = if let Some(resume) = recency_resume_before
+        && matches!(req.order, SearchOrder::Recency)
+    {
+        results.retain(|result| {
+            (result.created_at, result.memory_id.into_inner()) >= (resume.0, resume.1.into_inner())
+        });
+        if page_len > 0 && results.len() >= page_len {
+            None
+        } else {
+            Some(resume)
+        }
+    } else {
+        None
+    };
+    let has_more = results.len() > page_len || had_recency_resume;
     results.truncate(page_len);
     MemorySearchPage {
         results,
         has_more,
         candidate_bound,
+        recency_resume_before,
+        purge_epochs: Vec::new(),
     }
 }
 

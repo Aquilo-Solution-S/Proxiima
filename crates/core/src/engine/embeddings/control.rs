@@ -252,6 +252,53 @@ struct Registry {
     clients: Vec<ClientEntry>,
     owners: HashMap<OwnerId, Vec<Binding>>,
     route_backoff: HashMap<OwnerId, Wait>,
+    unrouted_backoff: HashMap<(OwnerId, EmbeddingSpace), Wait>,
+    refresh_cursor: Option<OwnerId>,
+    refreshing: std::collections::HashSet<OwnerId>,
+}
+
+/// The writes admitted and not yet settled, per Owner, with one sequence
+/// across Owners. An Owner leaves the table when its last write settles, so
+/// the table holds only writes in flight. The revision a write must queue
+/// under is durable state (`Engine::write_route`), never this table.
+#[derive(Debug, Default)]
+struct InFlightWrites {
+    owners: HashMap<OwnerId, Vec<u64>>,
+    next_seq: u64,
+}
+
+/// Per-Owner write admission, so a model move can wait out the writes this
+/// process admitted under an older route
+/// (`Engine::fence_embedding_writes_at_revision`).
+#[derive(Debug, Default)]
+struct WriteAdmission {
+    table: Mutex<InFlightWrites>,
+    settled: tokio::sync::Notify,
+}
+
+/// A write admitted on one Owner's route. Hold it until the write commits
+/// or is abandoned: a fence raised meanwhile waits for it to drop.
+#[must_use = "a write route guard must live until its write commits"]
+#[derive(Debug)]
+pub(crate) struct WriteRouteGuard {
+    admission: Arc<WriteAdmission>,
+    owner: OwnerId,
+    seq: u64,
+}
+
+impl Drop for WriteRouteGuard {
+    fn drop(&mut self) {
+        {
+            let mut table = lock(&self.admission.table);
+            if let Some(in_flight) = table.owners.get_mut(&self.owner) {
+                in_flight.retain(|seq| *seq != self.seq);
+                if in_flight.is_empty() {
+                    table.owners.remove(&self.owner);
+                }
+            }
+        }
+        self.admission.settled.notify_waiters();
+    }
 }
 
 /// Shared by manual drains, workers, queries, maintenance and health.
@@ -260,9 +307,44 @@ pub(crate) struct EmbeddingControl {
     registry: Mutex<Registry>,
     /// When a drain last took the stale-claim reclaim.
     last_reclaim: Mutex<Option<Instant>>,
+    write_admission: Arc<WriteAdmission>,
 }
 
 impl EmbeddingControl {
+    /// Admit one write on `owner` before its route is resolved, so a fence
+    /// raised after this call either waits for the write or is seen by it.
+    pub(in crate::engine) fn admit_write(&self, owner: OwnerId) -> WriteRouteGuard {
+        let mut table = lock(&self.write_admission.table);
+        let seq = table.next_seq;
+        table.next_seq += 1;
+        table.owners.entry(owner).or_default().push(seq);
+        WriteRouteGuard {
+            admission: Arc::clone(&self.write_admission),
+            owner,
+            seq,
+        }
+    }
+
+    /// Wait until every write on `owner` admitted before this call has
+    /// settled. A write admitted after it never holds it up.
+    pub(super) async fn drain_admitted_writes(&self, owner: OwnerId) {
+        let barrier = lock(&self.write_admission.table).next_seq;
+        loop {
+            let notified = self.write_admission.settled.notified();
+            tokio::pin!(notified);
+            // Registered before the check, so a guard dropping in between still wakes us.
+            notified.as_mut().enable();
+            let drained = lock(&self.write_admission.table)
+                .owners
+                .get(&owner)
+                .is_none_or(|in_flight| in_flight.iter().all(|seq| *seq >= barrier));
+            if drained {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     /// Whether this drain runs the stale-claim reclaim: the first drain, then
     /// one in every `every`, however many batches are claimed in between.
     pub(super) fn reclaim_due(&self, now: Instant, every: Duration) -> bool {
@@ -274,13 +356,12 @@ impl EmbeddingControl {
         true
     }
 
-    pub(super) fn observe(
-        &self,
+    fn observe_locked(
+        registry: &mut Registry,
         owner: OwnerId,
         route: EmbeddingRoute,
         policy: EmbeddingRuntimePolicy,
     ) -> EmbeddingRoute {
-        let mut registry = lock(&self.registry);
         registry
             .clients
             .retain(|entry| entry.origin.strong_count() > 0);
@@ -303,6 +384,7 @@ impl EmbeddingControl {
                 control
             };
             let space = bound.space().clone();
+            registry.unrouted_backoff.remove(&(owner, space.clone()));
             bindings.push(Binding {
                 space: space.clone(),
                 control: Arc::clone(&control),
@@ -322,21 +404,111 @@ impl EmbeddingControl {
         route
     }
 
-    pub(super) fn owners_to_refresh(&self, now: Instant) -> Vec<OwnerId> {
-        lock(&self.registry)
+    pub(super) fn observe(
+        &self,
+        owner: OwnerId,
+        route: EmbeddingRoute,
+        policy: EmbeddingRuntimePolicy,
+    ) -> EmbeddingRoute {
+        let mut registry = lock(&self.registry);
+        Self::observe_locked(&mut registry, owner, route, policy)
+    }
+
+    /// Claim up to `limit` (minus any already in-flight background refreshes)
+    /// blocked Owners whose route backoff has elapsed, chosen round-robin so a
+    /// bounded refresh batch never starves later Owners, never duplicates an
+    /// in-flight lookup, and bounds total concurrent background refreshes.
+    pub(super) fn claim_owners_to_refresh(&self, now: Instant, limit: usize) -> Vec<OwnerId> {
+        let mut registry = lock(&self.registry);
+        let available = limit.saturating_sub(registry.refreshing.len());
+        if available == 0 {
+            return Vec::new();
+        }
+        let mut eligible: Vec<OwnerId> = registry
             .owners
             .iter()
             .filter_map(|(owner, bindings)| {
+                if registry.refreshing.contains(owner) {
+                    return None;
+                }
+                let in_route_backoff = registry
+                    .route_backoff
+                    .get(owner)
+                    .is_some_and(|wait| !wait.remaining(now).is_zero());
+                if in_route_backoff {
+                    return None;
+                }
                 bindings
                     .iter()
                     .any(|binding| lock(&binding.control.state).blocked(now))
                     .then_some(*owner)
             })
-            .collect()
+            .collect();
+        if eligible.is_empty() {
+            registry.refresh_cursor = None;
+            return Vec::new();
+        }
+        eligible.sort_unstable();
+        let start = registry.refresh_cursor.map_or(0, |cursor| {
+            eligible.partition_point(|owner| *owner <= cursor)
+        });
+        let mut selected = Vec::with_capacity(available.min(eligible.len()));
+        for index in 0..eligible.len().min(available) {
+            let owner = eligible[(start + index) % eligible.len()];
+            registry.refreshing.insert(owner);
+            selected.push(owner);
+        }
+        registry.refresh_cursor = selected.last().copied();
+        selected
+    }
+
+    /// Apply a completed background route refresh for `owner` and return `true`
+    /// only when the refresh unblocked or added a ready embedding space (so an
+    /// unchanged paused route does not emit a write wake that keeps an idle
+    /// worker polling PostgreSQL).
+    pub(super) fn complete_refresh_ok(
+        &self,
+        owner: OwnerId,
+        route: EmbeddingRoute,
+        policy: EmbeddingRuntimePolicy,
+        now: Instant,
+    ) -> bool {
+        let mut registry = lock(&self.registry);
+        let mut prev_blocked = std::collections::HashSet::new();
+        let mut prev_ready = std::collections::HashSet::new();
+        if let Some(bindings) = registry.owners.get(&owner) {
+            for binding in bindings {
+                if lock(&binding.control.state).blocked(now) {
+                    prev_blocked.insert(binding.space.clone());
+                } else {
+                    prev_ready.insert(binding.space.clone());
+                }
+            }
+        }
+        let _ = Self::observe_locked(&mut registry, owner, route, policy);
+        registry.refreshing.remove(&owner);
+        registry.owners.get(&owner).is_some_and(|bindings| {
+            bindings.iter().any(|binding| {
+                !lock(&binding.control.state).blocked(now)
+                    && (prev_blocked.contains(&binding.space)
+                        || !prev_ready.contains(&binding.space))
+            })
+        })
+    }
+
+    pub(super) fn complete_refresh_err(&self, owner: OwnerId, base: Duration, now: Instant) {
+        let mut registry = lock(&self.registry);
+        Self::route_failed_locked(&mut registry, owner, base, now);
+        registry.refreshing.remove(&owner);
+    }
+
+    pub(super) fn cancel_refresh(&self, owner: OwnerId) {
+        lock(&self.registry).refreshing.remove(&owner);
     }
 
     pub(super) fn blocked_pairs(&self, now: Instant) -> Vec<(OwnerId, EmbeddingSpace)> {
-        lock(&self.registry)
+        let registry = lock(&self.registry);
+        let mut pairs: Vec<(OwnerId, EmbeddingSpace)> = registry
             .owners
             .iter()
             .flat_map(|(owner, bindings)| {
@@ -345,7 +517,45 @@ impl EmbeddingControl {
                     .filter(|binding| lock(&binding.control.state).blocked(now))
                     .map(move |binding| (*owner, binding.space.clone()))
             })
-            .collect()
+            .collect();
+        for ((owner, space), wait) in &registry.unrouted_backoff {
+            if !wait.remaining(now).is_zero() {
+                pairs.push((*owner, space.clone()));
+            }
+        }
+        pairs
+    }
+
+    pub(super) fn space_unrouted(
+        &self,
+        owner: OwnerId,
+        space: EmbeddingSpace,
+        base: Duration,
+        now: Instant,
+    ) -> Duration {
+        let mut registry = lock(&self.registry);
+        let key = (owner, space);
+        let previous = registry.unrouted_backoff.get(&key).copied();
+        registry
+            .unrouted_backoff
+            .retain(|k, wait| k == &key || !wait.remaining(now).is_zero());
+        if let Some(wait) = previous {
+            let remaining = wait.remaining(now);
+            if !remaining.is_zero() {
+                return remaining;
+            }
+        }
+        let backoff = next_backoff(previous.map(|wait| wait.backoff), base);
+        registry.unrouted_backoff.insert(
+            key,
+            Wait {
+                since: now,
+                delay: backoff,
+                backoff,
+                status: None,
+            },
+        );
+        backoff
     }
 
     pub(super) fn blocked_owners(&self, now: Instant) -> Vec<OwnerId> {
@@ -356,8 +566,12 @@ impl EmbeddingControl {
             .collect()
     }
 
-    pub(super) fn route_failed(&self, owner: OwnerId, base: Duration, now: Instant) -> Duration {
-        let mut registry = lock(&self.registry);
+    fn route_failed_locked(
+        registry: &mut Registry,
+        owner: OwnerId,
+        base: Duration,
+        now: Instant,
+    ) -> Duration {
         if let Some(wait) = registry.route_backoff.get(&owner) {
             let remaining = wait.remaining(now);
             if !remaining.is_zero() {
@@ -378,6 +592,11 @@ impl EmbeddingControl {
             },
         );
         backoff
+    }
+
+    pub(super) fn route_failed(&self, owner: OwnerId, base: Duration, now: Instant) -> Duration {
+        let mut registry = lock(&self.registry);
+        Self::route_failed_locked(&mut registry, owner, base, now)
     }
 
     pub(super) fn configuration_faults(&self) -> Vec<EmbeddingConfigurationFault> {

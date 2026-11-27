@@ -78,19 +78,28 @@ def collaborationChecks : List CollaborationCheck :=
 inductive SourceFence where
   | admissionTables
   | sortedSourceSchemaKeys
+  | ownerRouteLocks
   deriving DecidableEq
 
-/-- Evolution locks the admission tables before the ordered source schema keys. -/
-def sourceFenceOrder : List SourceFence := [.admissionTables, .sortedSourceSchemaKeys]
+/-- Evolution locks the admission tables, then the ordered source schema keys, then tries each source Owner's route revision lock shared in ascending order without waiting, before it reads an Owner's rows. A purge holding the lock can wait on a transfer that waits on the admission tables, so a lock not taken rolls the whole migration transaction back to retry. -/
+def sourceFenceOrder : List SourceFence :=
+  [.admissionTables, .sortedSourceSchemaKeys, .ownerRouteLocks]
 
-/-- The fences acquired by erase where it serializes with evolution. -/
+/-- The maximum attempts of a migration transaction whose schema evolution found a source Owner's route revision lock held. -/
+def routeLockRetryAttempts : Nat := 5
+
+/-- The per-attempt multiplier of the route revision lock retry delay, in milliseconds. -/
+def routeLockRetryDelayMillis : Nat := 100
+
+/-- The fences acquired by erase where it serializes with evolution and with a purge batch. -/
 inductive EraseFence where
   | evolutionTables
+  | routeRevisionLock
   | ownerFence
   deriving DecidableEq
 
-/-- Erase waits on the evolution tables before taking its owner fence. -/
-def eraseFenceOrder : List EraseFence := [.evolutionTables, .ownerFence]
+/-- Erase waits on the evolution tables, then takes the Owner's route revision lock shared, before its owner fence. -/
+def eraseFenceOrder : List EraseFence := [.evolutionTables, .routeRevisionLock, .ownerFence]
 
 /-- The cutover order from anchored SQL through the remaining lane SQL. -/
 inductive CutoverStage where

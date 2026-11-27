@@ -15,6 +15,10 @@ proxiima::settings! {
         purpose: "canonical tool ids removed from the profile",
         when_needed: "narrow commands; mandatory reads cannot be denied",
     }
+    PROXIIMA_EMBED_ROUTER_URL: Url {
+        purpose: "embedding gateway that names each Owner's model at `/embeddings/route` and embeds at `/embeddings`; replaces the single-model settings and reads `PROXIIMA_EMBED_API_KEY` as its bearer",
+        when_needed: "a model per Owner",
+    }
     PROXIIMA_EMBED_BASE_URL: Url {
         purpose: "embedding endpoint; redirects are refused, so configure the provider's final endpoint directly",
         when_needed: "enable embeddings",

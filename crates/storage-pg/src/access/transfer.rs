@@ -83,6 +83,13 @@ pub(crate) async fn transfer_to_owner(
         let mut tx =
             crate::platform_scope::begin_owner_lifecycle_transaction(pool, platform, permit)
                 .await?;
+        // The destination's route revision lock comes before its fence.
+        let route = crate::verbs::fact_embeddings::admit_route_revision_tx(
+            tx.as_mut(),
+            &to_owner,
+            embeddings.spaces,
+        )
+        .await?;
         // `Proxiima.OwnerAuthority.capturedTransfer`.
         // Transfers participate in the owner fence before probing, locking,
         // or re-homing any series row.  Both endpoints are acquired in the
@@ -107,6 +114,7 @@ pub(crate) async fn transfer_to_owner(
             tx.rollback().await.map_err(map_err)?;
             return Ok(false);
         }
+        route.persist(tx.as_mut()).await?;
         crate::write_wake::commit(tx).await?;
         Ok(transferred)
     })
@@ -365,7 +373,7 @@ async fn transfer_memory_handle(
     // `Proxiima.Embeddings.transferCoverage`. The vectors moved with the series, but they are the destination's
     // only in spaces its route names: the rest go, and the head is queued
     // for each route space it has no vector in.
-    purge_series_embedding_spaces_in_tx(tx, to_id, embeddings.spaces, &ts).await?;
+    purge_series_embedding_spaces_in_tx(tx, to_id, embeddings.spaces.spaces(), &ts).await?;
     enqueue_series_head_in_tx(tx, to_id, handle, embeddings).await?;
     Ok(true)
 }

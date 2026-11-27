@@ -887,3 +887,51 @@ async fn a_provider_call_past_the_request_deadline_backs_the_client_off() {
     };
     assert_eq!(wait.delay, policy.worker_interval());
 }
+
+#[tokio::test]
+async fn complete_refresh_ok_reports_unblocked_only_when_work_becomes_eligible() {
+    let control = EmbeddingControl::default();
+    let policy = EmbeddingRuntimePolicy::default();
+    let owner = OwnerId::new(uuid::Uuid::now_v7());
+    let paused_client = RecordingClient::new("same-space", Reply::WrongWidth);
+    let healthy_client = RecordingClient::new("same-space", Reply::Accept);
+
+    let route = control.observe(
+        owner,
+        EmbeddingRoute::current(bound(&paused_client)),
+        policy,
+    );
+    let _ = route
+        .current_client()
+        .expect("current")
+        .embed("trigger pause")
+        .await;
+    assert_eq!(control.configuration_faults().len(), 1);
+
+    // Refreshing and receiving the same paused client must return false so the
+    // idle worker does not emit a self-waking loop.
+    let now = Instant::now();
+    assert_eq!(control.claim_owners_to_refresh(now, 16), vec![owner]);
+    assert!(
+        !control.complete_refresh_ok(
+            owner,
+            EmbeddingRoute::current(bound(&paused_client)),
+            policy,
+            now
+        ),
+        "unchanged paused route must not emit a write wake"
+    );
+
+    // Receiving a fresh healthy client unblocks the owner and returns true.
+    assert_eq!(control.claim_owners_to_refresh(now, 16), vec![owner]);
+    assert!(
+        control.complete_refresh_ok(
+            owner,
+            EmbeddingRoute::current(bound(&healthy_client)),
+            policy,
+            now
+        ),
+        "newly ready route must wake the idle worker"
+    );
+    assert!(control.configuration_faults().is_empty());
+}

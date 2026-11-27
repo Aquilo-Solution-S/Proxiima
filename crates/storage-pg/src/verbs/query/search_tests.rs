@@ -504,6 +504,7 @@ pub(super) fn request_with_tags() -> MemorySearchRequest {
         min_score: None,
         semantic_weight: None,
         after: None,
+        route_revisions: Vec::new(),
         semantic: None,
     }
 }
@@ -595,6 +596,7 @@ async fn insert_test_vector(
             memory_id: MemoryId::new(entity),
         },
         vectors: &vecs,
+        route_revision: None,
         proof: EmbeddingWriteProof::for_direct_write_for_tests(),
     }])
     .await
@@ -716,4 +718,48 @@ async fn hybrid_admission_drops_superseded_remote_generation_and_preserves_lexic
         current.score.to_bits(),
         (0.5_f32 / 61.0_f32 + 0.5_f32 / 62.0_f32).to_bits(),
     );
+}
+
+#[test]
+fn recency_min_score_scan_budget_bounds_batches_and_total_rows() {
+    let max_scan_cap = 1_000_u32;
+    let mut batch_budget = 20_u32;
+    let mut scanned = 0_usize;
+    let mut batches = Vec::new();
+    while let Some(next) = super::next_recency_scan_batch(batch_budget, scanned, max_scan_cap) {
+        batches.push(next);
+        scanned += usize::try_from(next).unwrap();
+        batch_budget = batch_budget.saturating_mul(2).min(max_scan_cap);
+    }
+    assert_eq!(batches, vec![20, 40, 80, 160, 320, 380]);
+    assert_eq!(scanned, 1_000);
+    assert_eq!(
+        super::next_recency_scan_batch(batch_budget, scanned, max_scan_cap),
+        None
+    );
+}
+
+#[test]
+fn rendered_band_score_matches_sql_rounding_for_substring_pruning() {
+    let rendered = super::rendered_band_score(0.256);
+    assert_eq!(rendered.to_bits(), 0.26_f32.to_bits());
+    assert!(
+        0.26_f32 <= rendered,
+        "min_score=0.26 must not prune a substring band that renders as 0.26::real"
+    );
+    assert!(0.27_f32 > rendered);
+
+    let band = proxiima_core::spiice::Band {
+        name: "rescue",
+        floor: 0.256,
+        ceiling: 0.472,
+        normalization: proxiima_core::spiice::TS_RANK_NORMALIZATION_NONE,
+    };
+    let rendered_max = super::rendered_band_max(band);
+    assert_eq!(rendered_max.to_bits(), 0.48_f32.to_bits());
+    assert!(
+        0.475_f32 <= rendered_max,
+        "min_score=0.475 must not prune a rescue band whose floor+width renders as 0.48::real"
+    );
+    assert!(0.49_f32 > rendered_max);
 }

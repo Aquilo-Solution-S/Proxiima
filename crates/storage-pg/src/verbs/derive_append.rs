@@ -44,8 +44,8 @@ pub(crate) struct DerivedDraft<'a> {
     /// (see `PgSidecarWriter::insert_memory_sidecar`).
     pub lexical_language: Option<&'a str>,
     /// Spaces selected by the schema and write route. Jobs are queued in
-    /// this memory transaction; an empty slice requests no work.
-    pub queued_spaces: &'a [proxiima_core::EmbeddingSpace],
+    /// this memory transaction; no spaces request no work.
+    pub queued_spaces: &'a proxiima_core::WriteSpaces,
     pub guided_by: &'a [proxiima_core::GoalId],
     /// Tool `idempotency_key` ledger entry, when the caller supplied one.
     pub request: Option<proxiima_core::verbs::idempotency::RequestKey>,
@@ -92,6 +92,86 @@ impl From<FactIngestOutcome> for DerivedOutcome {
             forgotten: outcome.forgotten,
         }
     }
+}
+
+/// This transaction holds the derived draft's Owner's route revision lock
+/// shared, with the Owner's minimum route revision checked: only
+/// [`admit_derived_route_tx`] makes one. Every lock a derived write takes on
+/// the Owner's rows needs it, so none comes before that lock, which a purge
+/// takes first (`crate::verbs::fact_embeddings`). A revision that held its
+/// prior row while it waited for the lock would close a cycle with a purge
+/// that holds the lock and waits for an owner erase's fence, and the erase,
+/// which waits for the row.
+///
+/// It carries what the write owes the Owner's route row
+/// (`crate::verbs::fact_embeddings::RouteAdmission`), which [`Self::persist`]
+/// writes once the derived write succeeded, so a write refused after its
+/// admission, such as one whose prior was forgotten, raises no minimum and
+/// routes no retired space again in a unit of work that commits.
+#[must_use = "a derived write's route admission writes its floor raise only through `persist`, \
+              once the write succeeded"]
+#[derive(Debug)]
+pub(crate) struct DerivedRouteAdmitted(crate::verbs::fact_embeddings::RouteAdmission);
+
+impl DerivedRouteAdmitted {
+    /// Write what the derived write owes the Owner's route row, after it
+    /// succeeded.
+    ///
+    /// # Errors
+    ///
+    /// Storage errors from the writes.
+    pub(crate) async fn persist(
+        self,
+        tx: &mut Transaction<'_, Postgres>,
+    ) -> Result<(), StorageError> {
+        self.0.persist(tx.as_mut()).await
+    }
+}
+
+/// Admit `draft`'s write before any other lock its transaction takes
+/// ([`DerivedRouteAdmitted`]), and outside any savepoint, whose rollback
+/// would release the lock.
+///
+/// # Errors
+///
+/// As `crate::verbs::fact_embeddings::admit_route_revision_tx`.
+pub(crate) async fn admit_derived_route_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    draft: &DerivedDraft<'_>,
+) -> Result<DerivedRouteAdmitted, StorageError> {
+    Ok(DerivedRouteAdmitted(
+        crate::verbs::fact_embeddings::admit_route_revision_tx(
+            tx.as_mut(),
+            &draft.owner,
+            draft.queued_spaces,
+        )
+        .await?,
+    ))
+}
+
+/// Admit an owner-written derived `draft` of `req` ([`admit_derived_route_tx`]),
+/// then check its retained pins against the prior row and its new pins as
+/// ordinary source reads, all in this transaction: the standalone port's and
+/// the write session's path. Goal work admits first too, but checks its pins
+/// only after the owner fences of its Goal and sources.
+///
+/// # Errors
+///
+/// As [`admit_derived_route_tx`], [`validate_retained_pins_in_tx`],
+/// [`validate_derived_origins_in_tx`] and
+/// [`validate_derived_reference_kinds_in_tx`].
+pub(crate) async fn admit_owner_derived_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    draft: &DerivedDraft<'_>,
+    req: &proxiima_core::AuthorDerivedRequest<'_>,
+) -> Result<DerivedRouteAdmitted, StorageError> {
+    let admitted = admit_derived_route_tx(tx, draft).await?;
+    validate_retained_pins_in_tx(tx, &admitted, draft, req.retained_pins).await?;
+    let origins = new_origins(req.origins, req.retained_pins);
+    let references = new_references(req.references, req.retained_pins);
+    validate_derived_origins_in_tx(tx, draft, &origins, &references).await?;
+    validate_derived_reference_kinds_in_tx(tx, draft, &origins, &references).await?;
+    Ok(admitted)
 }
 
 /// Content resolution is shared with the Fact routes and lives with the
@@ -144,6 +224,7 @@ pub(crate) fn new_references(
 
 pub(crate) async fn validate_retained_pins_in_tx(
     tx: &mut Transaction<'_, Postgres>,
+    _admitted: &DerivedRouteAdmitted,
     draft: &DerivedDraft<'_>,
     retained: Option<&proxiima_core::RetainedPins>,
 ) -> Result<(), StorageError> {
@@ -214,6 +295,7 @@ pub(crate) async fn validate_retained_pins_in_tx(
 
 async fn append_derived_timeseries(
     tx: &mut Transaction<'_, Postgres>,
+    _admitted: &DerivedRouteAdmitted,
     draft: &DerivedDraft<'_>,
     writer: proxiima_core::WriterAttribution,
     reads: &proxiima_core::BoundReadSet,
@@ -512,7 +594,7 @@ async fn enqueue_derived_embedding_jobs(
         tx,
         draft.owner.into_inner(),
         memory_id.into_inner(),
-        draft.queued_spaces,
+        draft.queued_spaces.spaces(),
     )
     .await
 }
@@ -563,6 +645,7 @@ async fn resolve_derived_content_id(
 /// Returns storage constraint/internal errors from Postgres.
 pub(crate) async fn append_derived_with_content_payloads_in_tx(
     tx: &mut Transaction<'_, Postgres>,
+    admitted: &DerivedRouteAdmitted,
     permit: &OwnerWritePermit,
     draft: &DerivedDraft<'_>,
     input: DerivedAdmissionInput<'_>,
@@ -573,7 +656,7 @@ pub(crate) async fn append_derived_with_content_payloads_in_tx(
 ) -> Result<DerivedOutcome, StorageError> {
     validate_permit_owner(permit, &draft.owner)?;
     let writer = crate::owner_scope::require_owner_scope(permit.owner_scope())?.writer();
-    append_derived_timeseries(tx, draft, writer, permit.reads(), input, sidecar).await
+    append_derived_timeseries(tx, admitted, draft, writer, permit.reads(), input, sidecar).await
 }
 
 /// Goal-work admission uses the same typed pipeline after the Goal permit has
@@ -581,6 +664,7 @@ pub(crate) async fn append_derived_with_content_payloads_in_tx(
 /// does not manufacture an `OwnerWritePermit`.
 pub(crate) async fn append_goal_work_with_content_payloads_in_tx(
     tx: &mut Transaction<'_, Postgres>,
+    admitted: &DerivedRouteAdmitted,
     permit: &proxiima_core::GoalWorkPermit,
     draft: &DerivedDraft<'_>,
     input: DerivedAdmissionInput<'_>,
@@ -595,7 +679,7 @@ pub(crate) async fn append_goal_work_with_content_payloads_in_tx(
         ));
     }
     let writer = permit.command().scope().writer();
-    append_derived_timeseries(tx, draft, writer, permit.reads(), input, sidecar).await
+    append_derived_timeseries(tx, admitted, draft, writer, permit.reads(), input, sidecar).await
 }
 
 /// Count declared pins; on replay, re-read stored `origins`/`refs` and

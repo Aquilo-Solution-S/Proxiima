@@ -20,7 +20,10 @@ pub async fn begin_owner_transaction(
     pool: &PgPool,
     scope: &OwnerScope,
 ) -> Result<Transaction<'static, Postgres>, StorageError> {
-    let mut transaction = pool.begin().await.map_err(map_err)?;
+    let mut transaction = pool
+        .begin_with(crate::platform_scope::BEGIN_READ_COMMITTED)
+        .await
+        .map_err(map_err)?;
     bind_owner_scope(&mut transaction, scope).await?;
     Ok(transaction)
 }

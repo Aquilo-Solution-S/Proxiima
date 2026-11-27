@@ -84,7 +84,7 @@ pub trait MemoryAuthoringPort: Send + Sync {
         &self,
         _permit: &OwnerWritePermit,
         _memory_id: MemoryId,
-        _embedding_spaces: &[crate::EmbeddingSpace],
+        _embedding_spaces: &crate::WriteSpaces,
     ) -> Result<(), StorageError> {
         Err(StorageError::Internal(
             "storage backend does not implement memory restore".into(),

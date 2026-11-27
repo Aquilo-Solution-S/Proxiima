@@ -35,6 +35,8 @@ fn fact_draft() -> FactWriteCommand {
     }
 }
 
+static NO_SPACES: proxiima_core::WriteSpaces = proxiima_core::WriteSpaces::declined();
+
 fn derived_draft(owner: OwnerId, handle: Uuid) -> DerivedDraft<'static> {
     DerivedDraft {
         store_number: 1,
@@ -46,7 +48,7 @@ fn derived_draft(owner: OwnerId, handle: Uuid) -> DerivedDraft<'static> {
         text: "derived".into(),
         supersedes: None,
         lexical_language: None,
-        queued_spaces: &[],
+        queued_spaces: &NO_SPACES,
         guided_by: &[],
         request: None,
     }
@@ -101,10 +103,12 @@ async fn append_with_edges(
         .begin()
         .await
         .map_err(|err| StorageError::Internal(err.to_string()))?;
+    let admitted = super::admit_derived_route_tx(&mut tx, draft).await?;
     super::validate_derived_origins_in_tx(&mut tx, draft, origins, references).await?;
     super::validate_derived_reference_kinds_in_tx(&mut tx, draft, origins, references).await?;
     let outcome = super::append_derived_with_content_payloads_in_tx(
         &mut tx,
+        &admitted,
         permit,
         draft,
         super::DerivedAdmissionInput {
@@ -121,6 +125,7 @@ async fn append_with_edges(
     )
     .await?;
     super::assert_derived_index_rows(&mut tx, draft, &outcome, origins, references).await?;
+    admitted.persist(&mut tx).await?;
     tx.commit()
         .await
         .map_err(|err| StorageError::Internal(err.to_string()))?;

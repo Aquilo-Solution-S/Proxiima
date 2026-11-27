@@ -8,6 +8,7 @@ mod example_engine;
 use example_engine::ExampleEngine;
 use proxiima::spiice::{SidecarAtom, SidecarHeadsScope, sidecar_heads_by_key};
 use proxiima_core::engine::{GetMemoriesReadRequest, GetMemoryReadRequest, SearchReadRequest};
+use proxiima_core::storage_ports::MemoryReadPort;
 use proxiima_core::test_fixtures::authenticated_context;
 use proxiima_core::verbs::goal_write::{
     GoalAuthorship, GoalCreateRequest, GoalTopologyWrite, IdempotencyKey,
@@ -17,9 +18,10 @@ use proxiima_core::verbs::query::{
     SupersessionStatus, TagMatch,
 };
 use proxiima_core::{
-    AuthPath, AuthzContext, DerivedMemory, FactPayload, FactWrite, GoalAudienceGrantInput,
-    GoalHandle, GoalPublicationInput, InterpretationV1, MemoryId, MemoryKind, MemoryTarget,
-    PublicationUse, Role, SeriesHandle, SimpleTextGoalV1, UserId,
+    AuthPath, AuthzContext, DerivedMemory, EmbeddingDim, EmbeddingSpace, FactPayload, FactWrite,
+    GoalAudienceGrantInput, GoalHandle, GoalPublicationInput, InterpretationV1, MemoryId,
+    MemoryKind, MemoryTarget, PublicationUse, Role, SeriesHandle, SimpleTextGoalV1, SpaceVector,
+    StorageError, UserId,
 };
 use proxiima_example::NoteV1;
 use proxiima_example::StampV1;
@@ -222,6 +224,7 @@ async fn goal_route_counts_latest_visible_series_once() {
             min_score: None,
             semantic_weight: None,
             after: None,
+            route_revisions: Vec::new(),
             semantic: None,
         },
         include_body: false,
@@ -328,6 +331,7 @@ async fn goal_route_counts_latest_visible_series_once() {
                     min_score: None,
                     semantic_weight: None,
                     after: None,
+                    route_revisions: Vec::new(),
                     semantic: None,
                 },
                 include_body: false,
@@ -502,4 +506,134 @@ async fn goal_route_counts_latest_visible_series_once() {
             .any(|head| head.memory_id == hidden_note)
     );
     host.pool.close().await;
+}
+
+/// A guest who reads an Owner only through an exact Goal publication
+/// searches that Owner's vectors at the Owner's minimum route revision: the
+/// minimum is the store's, and a search admits it under the guest's scope,
+/// which holds no role on the Owner.
+#[tokio::test(flavor = "multi_thread")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the Goal publication setup and both revisions' searches read as one scenario"
+)]
+async fn a_goal_reader_searches_a_fenced_owner_at_its_minimum_revision_only() {
+    let host = ExampleEngine::new("proxiima_goal_read_route_floor", |_| {}).await;
+    let owner = UserId::new(Uuid::now_v7());
+    let guest = UserId::new(Uuid::now_v7());
+    let owner_id = owner.into();
+    let owner_auth = auth(owner);
+    let guest_auth = auth(guest);
+    let mut unit = host.engine.unit_of_work(&owner_auth).await.expect("unit");
+    let stamp = unit
+        .ingest_fact(FactWrite::new(
+            owner_id,
+            StampV1::SCHEMA_ID,
+            &StampV1 {
+                mark: "published stamp".into(),
+            },
+        ))
+        .await
+        .expect("stamp")
+        .memory_id;
+    let goal = unit
+        .create_goal(GoalCreateRequest {
+            owner: owner_id,
+            topology: GoalTopologyWrite::new(Vec::new(), Vec::new(), Vec::new()).expect("topology"),
+            title: "Audience".into(),
+            text: "Audience of one stamp".into(),
+            payload: SimpleTextGoalV1 {},
+            request_id: IdempotencyKey::new("goal-read-route-floor").expect("key"),
+            authorship: GoalAuthorship::User,
+            author_self_perspective_id: None,
+        })
+        .await
+        .expect("goal");
+    unit.commit().await.expect("commit");
+    let handle: Uuid = sqlx::query_scalar("SELECT handle FROM proxiima_core.goal WHERE t=$1")
+        .bind(goal.goal_id.into_inner())
+        .fetch_one(&host.pool)
+        .await
+        .expect("goal handle");
+    let goal = GoalHandle::new(handle);
+    host.engine
+        .publish_to_goal(
+            &owner_auth,
+            &GoalPublicationInput {
+                goal,
+                memory: stamp,
+                permitted_use: PublicationUse::Read,
+            },
+        )
+        .await
+        .expect("publish stamp");
+    host.engine
+        .grant_goal_access(
+            &owner_auth,
+            &GoalAudienceGrantInput {
+                goal,
+                subject: guest.into(),
+                role: Role::viewer().with_goals(proxiima_core::GoalAccess::Reads),
+                expires_at: None,
+            },
+        )
+        .await
+        .expect("grant");
+    sqlx::query(
+        "INSERT INTO proxiima_core.embedding_route_revisions (owner_id, min_revision)
+         VALUES ($1, 2)",
+    )
+    .bind(owner.into_inner())
+    .execute(&host.pool)
+    .await
+    .expect("fence the Owner at revision 2");
+
+    let store = example_engine::storage_over(
+        host.db.runtime_url(),
+        host.db.platform_url(),
+        host.engine.registry(),
+    )
+    .await;
+    let scope = guest_auth.owner_scope().expect("guest scope");
+    let mut values = vec![0.0; EmbeddingDim::D384.width()];
+    values[0] = 1.0;
+    let search = |revision| MemorySearchRequest {
+        scope: MemorySearchScope::Readable,
+        read_owners: vec![owner_id],
+        query: Some("published stamp".into()),
+        mode: SearchMode::Semantic,
+        supersession: SupersessionStatus::HeadsOnly,
+        limit: 1,
+        kind: Some(EntityKind::Fact),
+        schema_id: None,
+        exclude_schema_ids: Vec::new(),
+        tags: Vec::new(),
+        tag_match: TagMatch::default(),
+        since: None,
+        until: None,
+        order: SearchOrder::Relevance,
+        min_score: None,
+        semantic_weight: None,
+        after: None,
+        route_revisions: vec![(owner_id, Some(revision))],
+        semantic: Some(
+            SpaceVector::new(
+                EmbeddingSpace::new("route-floor", EmbeddingDim::D384),
+                values.clone(),
+            )
+            .expect("query vector"),
+        ),
+    };
+    let projections = host.engine.registry().search_projections();
+    let stale = store
+        .search_memories(Some(scope), &search(1), projections)
+        .await;
+    assert!(
+        matches!(stale, Err(StorageError::RouteRevisionStale(_))),
+        "a revision below the Owner's minimum is refused: {stale:?}"
+    );
+    store
+        .search_memories(Some(scope), &search(2), projections)
+        .await
+        .expect("the Owner's minimum revision searches");
 }

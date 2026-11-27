@@ -40,7 +40,7 @@ async fn a_nul_in_stored_text_is_refused_and_writes_nothing()
         Vec::new(),
     );
     let refused = pg
-        .ingest_authorized_fact_atomic(&authorized, &[])
+        .ingest_authorized_fact_atomic(&authorized, &proxiima_core::WriteSpaces::declined())
         .await
         .expect_err("text holding U+0000 cannot be stored");
     assert!(

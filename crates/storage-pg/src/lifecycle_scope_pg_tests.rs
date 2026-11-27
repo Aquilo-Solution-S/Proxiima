@@ -342,7 +342,7 @@ async fn a_transfer_moves_a_forgotten_memory_and_keeps_the_flag() {
             proxiima_core::EntityId::Memory(proxiima_core::MemoryId::new(t)),
             dest,
             &surfaces(),
-            &[],
+            &proxiima_core::WriteSpaces::declined(),
         )
         .await
         .expect("transfer"),
@@ -521,7 +521,7 @@ async fn a_failed_restore_leaves_the_scope() {
         Uuid::now_v7(),
         &crate::verbs::forget::Reach::of(&permit),
         crate::verbs::fact_embeddings::RouteSpaces {
-            spaces: &[],
+            spaces: &proxiima_core::WriteSpaces::declined(),
             non_embeddable_schemas: &[],
         },
     )

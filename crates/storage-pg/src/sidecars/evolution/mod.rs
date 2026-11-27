@@ -216,7 +216,16 @@ impl PgSidecarRegistryFrozen {
     ///
     /// # Errors
     ///
-    /// Returns a storage error when the typed migration cannot be applied.
+    /// [`StorageError::Refused`] with
+    /// [`proxiima_core::StorageRule::ReadCommittedRequired`] when the
+    /// transaction is not `READ COMMITTED`, as
+    /// [`crate::begin_migration_transaction`] begins it.
+    ///
+    /// [`StorageError::Retryable`] when an embedding purge holds a source
+    /// Owner's route revision lock: the caller rolls the whole transaction
+    /// back, which releases the table locks the step took, before it runs
+    /// the migration again. Another storage error when the typed migration
+    /// cannot be applied.
     pub async fn run_schema_evolution(
         &self,
         transaction: &mut Transaction<'_, Postgres>,

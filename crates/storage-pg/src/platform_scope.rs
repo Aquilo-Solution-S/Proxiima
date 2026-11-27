@@ -157,6 +157,16 @@ impl PgPlatformScope {
         Ok((schemas, store_number))
     }
 
+    /// Acquire one idle connection from the validated platform pool without
+    /// opening a transaction yet, so callers with strict cancellation budgets
+    /// can interrupt acquisition cleanly and detach the connection if any
+    /// subsequent transaction step becomes uncertain.
+    pub(crate) async fn acquire_connection(
+        &self,
+    ) -> Result<sqlx::pool::PoolConnection<Postgres>, StorageError> {
+        self.pool.acquire().await.map_err(map_err)
+    }
+
     /// Begin host SQL under the platform role and its explicit policy.
     ///
     /// This transaction is for the host's own adapters, including tables owned
@@ -168,7 +178,11 @@ impl PgPlatformScope {
     /// Refuses a pooled connection whose database or effective role changed
     /// since construction, or whose role acquired superuser/BYPASSRLS.
     pub async fn begin(&self) -> Result<Transaction<'static, Postgres>, StorageError> {
-        let mut transaction = self.pool.begin().await.map_err(map_err)?;
+        let mut transaction = self
+            .pool
+            .begin_with(BEGIN_READ_COMMITTED)
+            .await
+            .map_err(map_err)?;
         self.bind_transaction(&mut transaction).await?;
         Ok(transaction)
     }
@@ -336,6 +350,13 @@ fn fence_lock_timeout_phrase(timeout: Duration) -> String {
     }
 }
 
+/// How owner, platform and migration transactions begin, whatever the
+/// session's `default_transaction_isolation`: a statement that waits on a lock
+/// (a route revision lock, an owner fence) then reads what committed before it
+/// got the lock, not a snapshot the scope binding took before it waited. The
+/// owner export alone sets its own `REPEATABLE READ` snapshot.
+pub(crate) const BEGIN_READ_COMMITTED: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
+
 /// Begin a transaction under the boot-bound platform authority.
 pub(crate) async fn begin_platform_transaction(
     _runtime_pool: &PgPool,
@@ -354,7 +375,10 @@ pub async fn begin_migration_transaction(
     connection: &mut sqlx::PgConnection,
 ) -> Result<Transaction<'_, Postgres>, StorageError> {
     use sqlx::Connection;
-    let mut tx = connection.begin().await.map_err(map_err)?;
+    let mut tx = connection
+        .begin_with(BEGIN_READ_COMMITTED)
+        .await
+        .map_err(map_err)?;
     let (enforcing, safe, ownership_mismatch): (bool, bool, Option<String>) = sqlx::query_as(
         "SELECT EXISTS (
             SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace

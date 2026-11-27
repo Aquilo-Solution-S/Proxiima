@@ -103,6 +103,7 @@ mod tests {
             MemorySearchResult {
                 writer: crate::test_fixtures::writer(),
                 memory_id: MemoryId::new(t),
+                owner_id: proxiima_core::OwnerId::new(uuid::Uuid::from_u128(1)),
                 kind: EntityKind::Fact,
                 schema_id: SchemaId::new("core/agent-note-v1".into()),
                 created_at: time::OffsetDateTime::UNIX_EPOCH,
@@ -260,7 +261,7 @@ mod tests {
                 assert_eq!(super::super::candidate_order(&req), SearchOrder::Relevance);
                 let mut fused = results.clone();
                 let bound = apply_hybrid_fusion(&req, &mut fused, &hits);
-                let page = super::super::page_hits(&req, limit, fused, bound);
+                let page = super::super::page_hits(&req, limit, fused, bound, None);
                 seen.extend(page.results.iter().map(|row| row.memory_id));
                 if !page.has_more {
                     break;

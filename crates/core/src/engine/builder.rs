@@ -30,7 +30,9 @@ impl Engine {
             storage: EngineStoragePorts::from(storage),
             embedding_router: None,
             embedding_runtime_policy: crate::embedding::EmbeddingRuntimePolicy::default(),
-            embedding_control: super::embeddings::EmbeddingControl::default(),
+            embedding_control: Arc::new(super::embeddings::EmbeddingControl::default()),
+            refresh_shutdown: tokio::sync::watch::channel(()).0,
+            search_continuations: super::search_continuations::SearchContinuationStore::default(),
             publication,
             mcp_url: Arc::new(RwLock::new(None)),
         })

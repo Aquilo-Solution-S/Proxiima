@@ -795,6 +795,31 @@ const KERNEL_SURFACES: &[Surface] = &[
         completeness: None,
     },
     Surface {
+        table: "proxiima_core.embedding_route_revisions",
+        key: KeyShape::OwnerId,
+        owner_column: Some("owner_id"),
+        // The floor is the Owner's route, not a memory's: a moved series
+        // queues under its destination's own floor.
+        transfer: TransferRule::StaysOnKey,
+        erase: EraseRule::Never {
+            why: "monotonic routing-epoch fence bookkeeping, not owner content: the floor \
+                  never drops across an erase (matching proxiima_core.owners, which outlives \
+                  erase) so a lagging route cannot regress an owner's minimum revision or \
+                  recreate a row an erase claimed to delete",
+        },
+        export: ExportRule::Excluded {
+            why: "routing-epoch fence bookkeeping, not owner content",
+        },
+        forget: ForgetRule::Keep {
+            why: "the floor belongs to the Owner's route, not to any one memory",
+        },
+        lexical_language_column: None,
+        counter: CounterRule::Uncounted {
+            why: "one routing row per Owner, not an owned entity a receipt reports",
+        },
+        completeness: None,
+    },
+    Surface {
         table: "proxiima_core.ingest_keys",
         key: KeyShape::MemoryT { column: "t" },
         owner_column: Some("owner_id"),

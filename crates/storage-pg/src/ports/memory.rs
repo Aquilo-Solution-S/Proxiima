@@ -33,26 +33,9 @@ impl MemoryAuthoringPort for PgStorage {
             )
             .await?;
             let draft = verbs::derive_append::DerivedDraft::from_request(req, self.store_number);
-            verbs::derive_append::validate_retained_pins_in_tx(&mut tx, &draft, req.retained_pins)
-                .await?;
-            let new_origins = verbs::derive_append::new_origins(req.origins, req.retained_pins);
-            let new_references =
-                verbs::derive_append::new_references(req.references, req.retained_pins);
-            // Share origin validation with the write-session authoring path.
-            verbs::derive_append::validate_derived_origins_in_tx(
-                &mut tx,
-                &draft,
-                &new_origins,
-                &new_references,
-            )
-            .await?;
-            verbs::derive_append::validate_derived_reference_kinds_in_tx(
-                &mut tx,
-                &draft,
-                &new_origins,
-                &new_references,
-            )
-            .await?;
+            // Shared with the write-session authoring path.
+            let admitted =
+                verbs::derive_append::admit_owner_derived_in_tx(&mut tx, &draft, req).await?;
             let sidecars = self.sidecars.writing_derived(&draft);
             let sidecar_payload = req.sidecar_payload.clone();
             let content_payload = sidecar_payload.clone();
@@ -67,6 +50,7 @@ impl MemoryAuthoringPort for PgStorage {
                 .targets_for_payloads(std::slice::from_ref(&sidecar_payload))?;
             let outcome = verbs::derive_append::append_derived_with_content_payloads_in_tx(
                 &mut tx,
+                &admitted,
                 permit,
                 &draft,
                 verbs::derive_append::DerivedAdmissionInput {
@@ -119,6 +103,7 @@ impl MemoryAuthoringPort for PgStorage {
                 )
                 .await?,
             );
+            admitted.persist(&mut tx).await?;
             crate::write_wake::commit(tx).await?;
             Ok(AuthorDerivedOutcome {
                 memory_id: outcome.memory_id,
@@ -208,7 +193,7 @@ impl MemoryAuthoringPort for PgStorage {
         &self,
         permit: &OwnerWritePermit,
         memory_id: MemoryId,
-        embedding_spaces: &[proxiima_core::EmbeddingSpace],
+        embedding_spaces: &proxiima_core::WriteSpaces,
     ) -> Result<(), StorageError> {
         let t = memory_id.into_inner();
         let storage = self.clone();
@@ -454,6 +439,7 @@ impl MemoryReadPort for PgStorage {
         if matches!(
             req.scope,
             proxiima_core::verbs::query::MemorySearchScope::Owner(_)
+                | proxiima_core::verbs::query::MemorySearchScope::Owners(_)
         ) {
             sqlx::query("SELECT set_config('app.goal_subject', '', true)")
                 .execute(tx.as_mut())
