@@ -192,7 +192,7 @@ fn an_unsplicable_scope_declaration_refuses_the_freeze() {
 /// by `registering_a_scoped_payload_records_the_kind_it_names` and
 /// `a_scope_kind_no_contract_declares_refuses_the_freeze` instead. The
 /// shipped pair is the example spiice's notebook scope, exercised end to
-/// end in `crates/proxiima/tests/scope_fence_pg.rs`.
+/// end in `crates/proxiima/tests/integration/scope_fence_pg.rs`.
 #[test]
 fn a_declared_scope_freezes_and_is_reachable_on_the_frozen_registry() {
     let mut registry = SpiiceRegistry::new();

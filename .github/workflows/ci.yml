@@ -392,6 +392,7 @@ jobs:
           tool: nextest
       - name: test through pgbouncer, each binary through the pooler
         # Check that each selected test binary logs in through PgBouncer.
+        # `--test` builds only that binary, not the crate's other suites.
         run: |
           log="$RUNNER_TEMP/pgbouncer/pgbouncer.log"
           logins() { grep -c 'login attempt:' "$log" || true; }
@@ -399,7 +400,7 @@ jobs:
             proxiima-storage-pg:host_state_lifecycle proxiima-storage-pg:purge_backoff \
             proxiima-storage-pg:owner_export proxiima-storage-pg:owner_erase proxiima:pooler_boot_pg; do
             before="$(logins)"
-            cargo nextest run -p "${target%%:*}" --all-features --locked -E "binary(${target#*:})"
+            cargo nextest run -p "${target%%:*}" --all-features --locked --test "${target#*:}"
             after="$(logins)"
             echo "${target#*:}: $((after - before)) pooled logins"
             test "$after" -gt "$before"

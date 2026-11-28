@@ -1,0 +1,50 @@
+//! Integration tests sharing one binary, so they link once.
+//! A suite that owns its process, or that CI or the docs select by
+//! binary name, stays its own file beside this directory.
+
+pub mod access_probes;
+pub mod authorized_fact_refs;
+pub mod citation_of_fact;
+pub mod coarse_pin_lock;
+pub mod declared_scope_fence;
+pub mod display_body_fallback;
+pub mod end_to_end_walk;
+pub mod engine_access_admin;
+pub mod engine_entry_read;
+pub mod engine_fact_refs;
+pub mod engine_goal_write;
+pub mod external_origin_reach;
+pub mod facade_reads_pg;
+pub mod goal_evidence;
+pub mod goal_read_filters;
+pub mod goal_replay;
+pub mod goal_text;
+pub mod goal_timeseries;
+pub mod goal_tree;
+pub mod graph_pins;
+pub mod group_memberships;
+pub mod hot_path_plans;
+pub mod membership_relation_change;
+pub mod memory_counts;
+pub mod memory_version_view_pg;
+pub mod migration_reset;
+pub mod migrations;
+pub mod nested_groups;
+pub mod nested_groups_engine;
+pub mod nested_groups_erase;
+pub mod no_session_sql;
+pub mod owner_access_per_owner;
+pub mod owner_erase_differential;
+pub mod owner_reads_pg;
+pub mod owner_transfer;
+pub mod query_tags;
+pub mod retention;
+pub mod rls_guard_pg;
+pub mod schema_drop_guard_pg;
+pub mod search_projection_identity;
+pub mod search_sidecar;
+pub mod semantic_vector_index;
+pub mod spiice_contract_acceptance;
+pub mod store_number;
+pub mod store_wide_tables;
+pub mod unstorable_character;

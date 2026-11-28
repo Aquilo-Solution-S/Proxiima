@@ -41,20 +41,21 @@ pipelining = true
 #   - Use `cargo trim` to remove unused .rlib files: https://github.com/holochain/cargo-trim
 
 [profile.dev]
-# Optimize debug builds slightly for faster compilation
-# opt-level=1 gives ~10-20% faster compiles with minimal runtime impact
-opt-level = 1
-
-# Disable full debug info for dependencies in dev mode (huge size reduction)
+# The workspace's own crates, and the test profile that inherits this one,
+# compile unoptimized: they change on every edit and every CI run, and LLVM's
+# optimization passes cost most of their compile time.
+opt-level = 0
+# No debug info, packed apart from the binaries: smaller artifacts and links.
 split-debuginfo = "packed"
 debug = 0
 
-# Disable debug info for ALL dependencies (massive size reduction)
+# Dependencies compile once into the cache, so they keep a light optimization
+# that makes the test suites run faster.
 [profile.dev.package."*"]
-debug = 0
+opt-level = 1
 
-# NOTE: `release` and `bench` profiles are defined in the workspace Cargo.toml
-# (the canonical source of truth). They are intentionally NOT redefined here —
+# NOTE: the `release` profile is defined in the workspace Cargo.toml
+# (the canonical source of truth). It is intentionally NOT redefined here —
 # a `.cargo/config.toml` profile silently overrides Cargo.toml, which had
 # downgraded the release `codegen-units` from 1 to 16. Build-script release
 # optimization lives in Cargo.toml `[profile.release.build-override]`.
