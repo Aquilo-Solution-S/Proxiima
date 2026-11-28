@@ -5,13 +5,20 @@
 //! ends where the ledger's rules end, and the raw points show what a writer
 //! left behind.
 
-#[path = "../tests/common/mod.rs"]
+#[path = "../../tests/common/mod.rs"]
 mod common;
 
 use common::{Chunk, Scratch, at, fact, id};
 use proxiima_core::UserId;
+use proxiima_core::storage_ports::{VectorCandidate, VectorEntry};
+use proxiima_core::verbs::query::SupersessionStatus;
 
+use super::search::{PageFill, Pause, Search, candidate_filter, next_band, rank};
+use super::write::{PreparedPut, Seam, skeleton};
 use super::*;
+use crate::cosine::normalize_for_cosine;
+use crate::layout::{CHUNK_KIND, CHUNK_VECTOR, DELETE_FENCE, chunk_point_id};
+use crate::replies::{Eligible, Shortlisted};
 
 /// Every seam of a put, in order.
 const SEAMS: [Seam; 7] = [
@@ -1673,15 +1680,27 @@ async fn a_store_never_reads_or_writes_through_an_alias_under_its_name() {
     scratch.client.delete_alias(&alias).await.unwrap();
 }
 
+/// Drop the point `id` behind the index, as a chunk lost outside it is.
+async fn drop_point(scratch: &Scratch, id: Uuid) {
+    scratch
+        .client
+        .delete_points(
+            qdrant_client::qdrant::DeletePointsBuilder::new(scratch.only_collection().await)
+                .points(Filter::must([Condition::has_id([point(id)])]))
+                .wait(true),
+        )
+        .await
+        .unwrap();
+}
+
 /// A committed publication read short of its chunks never ranks by the
 /// chunks read: with its best chunk gone behind the index, as a
 /// replacement drops it between two pages of the search's scan, the search
 /// reads the key's state again and, finding the same publication, fails
 /// rather than rank the memory by its weaker chunk. `entries` withdraws
-/// that publication rather than list it, keeping the key's fence and claim
-/// sequence, so the store's sweep finds its head without an entry, a put of
-/// the same generation lands again, dropping the chunk the withdrawn
-/// attempt left, and the search ranks it once more.
+/// that publication rather than list it, fencing the key at its generation
+/// and keeping its claim sequence, so the store's sweep finds its head
+/// without an entry.
 #[tokio::test]
 #[ignore = "needs the Qdrant lane: set PROXIIMA_TEST_QDRANT_URL"]
 async fn a_publication_read_short_of_its_chunks_never_ranks_by_the_rest() {
@@ -1701,16 +1720,11 @@ async fn a_publication_read_short_of_its_chunks_never_ranks_by_the_rest() {
         .await
         .unwrap();
     let committed = state(&index, entity).await.unwrap().publication().unwrap();
-    let best = chunk_point_id(entity, stamp(1), committed.attempt, 0);
-    scratch
-        .client
-        .delete_points(
-            qdrant_client::qdrant::DeletePointsBuilder::new(scratch.only_collection().await)
-                .points(Filter::must([Condition::has_id([point(best)])]))
-                .wait(true),
-        )
-        .await
-        .unwrap();
+    drop_point(
+        &scratch,
+        chunk_point_id(entity, stamp(1), committed.attempt, 0),
+    )
+    .await;
     let read = candidate_at(
         &index,
         alice,
@@ -1732,34 +1746,137 @@ async fn a_publication_read_short_of_its_chunks_never_ranks_by_the_rest() {
     assert!(!withdrawn.cleared(), "{withdrawn:?}");
     assert_eq!(
         (withdrawn.fence, withdrawn.claim_seq, withdrawn.active),
-        (before.fence, before.claim_seq, before.active)
+        (1, before.claim_seq, before.active)
     );
     assert_eq!(
         candidate(&index, alice, entity, SupersessionStatus::IncludeSuperseded).await,
         None
     );
+}
 
-    index
-        .put(
-            fact(entity),
-            alice,
-            1,
-            1,
-            true,
-            &[at(&space(), 0.0), at(&space(), 1.0)],
+/// A publication `entries` withdraws for a lost chunk keeps its key's floor
+/// at its generation (`Proxiima.Search.putLands`): a put of that generation
+/// or an older one lands nothing, one that read the key before the
+/// publication landed and claims it only after the withdrawal included, and
+/// drops what it reserved; a put of a newer generation lands and ranks, and
+/// drops the chunk the withdrawn publication left.
+#[tokio::test]
+#[ignore = "needs the Qdrant lane: set PROXIIMA_TEST_QDRANT_URL"]
+async fn a_withdrawn_publication_keeps_its_keys_floor() {
+    let scratch = Scratch::new();
+    let (a, b) = (scratch.index(0), scratch.index(0));
+    let alice = owner(10);
+    let entity = id(1);
+    let chunks = [at(&space(), 0.0), at(&space(), 1.0)];
+    // A put of 4 read the key and waits to claim it while 5 lands, loses
+    // a chunk and is withdrawn.
+    let delayed = prepared(entity, alice, 4, &chunks);
+    put_at(&a, &delayed, Seam::Claim, None, || async {
+        b.put(fact(entity), alice, 1, 5, true, &chunks)
+            .await
+            .unwrap();
+        let committed = state(&b, entity).await.unwrap().publication().unwrap();
+        drop_point(
+            &scratch,
+            chunk_point_id(entity, stamp(5), committed.attempt, 1),
         )
-        .await
-        .unwrap();
-    let ranked = candidate(&index, alice, entity, SupersessionStatus::IncludeSuperseded)
-        .await
-        .unwrap();
-    assert_eq!(ranked.generation, 1);
+        .await;
+        assert_eq!(entry(&b, entity).await, None);
+    })
+    .await
+    .unwrap();
+    let withdrawn = state(&a, entity).await.unwrap();
     assert_eq!(
-        entry(&index, entity).await.map(|entry| entry.generation),
-        Some(1)
+        (withdrawn.fence, withdrawn.generation, withdrawn.landed),
+        (5, 0, None)
     );
-    // The put dropped the chunk the withdrawn attempt left.
-    assert_eq!(scratch.chunk_points(entity).await, 2);
+    assert_eq!(entry(&a, entity).await, None);
+    assert!(
+        scratch
+            .chunks(entity)
+            .await
+            .iter()
+            .all(|chunk| chunk.generation == 5),
+        "the delayed put left a chunk"
+    );
+
+    for generation in [4, 5] {
+        a.put(fact(entity), alice, 1, generation, true, &chunks)
+            .await
+            .unwrap();
+        assert_eq!(entry(&a, entity).await, None, "{generation}");
+        assert_eq!(
+            candidate(&a, alice, entity, SupersessionStatus::IncludeSuperseded).await,
+            None,
+            "{generation}"
+        );
+        assert_eq!(state(&a, entity).await.unwrap().fence, 5, "{generation}");
+    }
+
+    a.put(fact(entity), alice, 1, 6, true, &chunks)
+        .await
+        .unwrap();
+    assert_eq!(
+        entry(&a, entity).await.map(|entry| entry.generation),
+        Some(6)
+    );
+    let ranked = candidate(&a, alice, entity, SupersessionStatus::IncludeSuperseded)
+        .await
+        .unwrap();
+    assert_eq!(ranked.generation, 6);
+    assert!((ranked.similarity_score - 1.0).abs() < 1e-5, "{ranked:?}");
+    let left = scratch.chunks(entity).await;
+    assert!(
+        left.len() == 2 && left.iter().all(|chunk| chunk.generation == 6),
+        "{left:?}"
+    );
+}
+
+/// A zero query reads each memory whole as a query along any direction
+/// does: a committed publication short of a chunk fails it rather than
+/// rank at zero, and every whole one ranks at zero.
+#[tokio::test]
+#[ignore = "needs the Qdrant lane: set PROXIIMA_TEST_QDRANT_URL"]
+async fn a_zero_query_never_ranks_a_publication_short_of_a_chunk() {
+    let scratch = Scratch::new();
+    let index = scratch.index(0);
+    let alice = owner(10);
+    let (whole, short) = (id(1), id(2));
+    let chunks = [at(&space(), 0.0), at(&space(), 1.0)];
+    for entity in [whole, short] {
+        index
+            .put(fact(entity), alice, 1, 1, true, &chunks)
+            .await
+            .unwrap();
+    }
+    let zero = SpaceVector::new(space(), vec![0.0; space().dim().width()]).unwrap();
+    let filter = VectorCandidateFilter {
+        owners: vec![alice],
+        supersession: SupersessionStatus::IncludeSuperseded,
+        ..VectorCandidateFilter::default()
+    };
+    let page = index.nearest(&filter, &zero, 1000).await.unwrap();
+    assert_eq!(
+        page.candidates
+            .iter()
+            .map(|candidate| (candidate.memory_id.into_inner(), candidate.similarity_score))
+            .collect::<Vec<_>>(),
+        [(short, 0.0), (whole, 0.0)]
+    );
+
+    let committed = state(&index, short).await.unwrap().publication().unwrap();
+    drop_point(
+        &scratch,
+        chunk_point_id(short, stamp(1), committed.attempt, 1),
+    )
+    .await;
+    for query in [&zero, &at(&space(), 0.0)] {
+        let failed = index.nearest(&filter, query, 1000).await;
+        assert!(
+            matches!(&failed, Err(StorageError::Unavailable(text)) if text.contains("missing its chunks")),
+            "{query:?}: {failed:?}"
+        );
+    }
 }
 
 /// A listing that read a key's publication before a newer one replaced it,

@@ -899,9 +899,11 @@ which the store's `vector_index_debt` drain sends for the failed put.
 `entries` lists a key only while every chunk of its committed publication
 is there, each looked up by id without its payload or vectors. One short of
 a chunk, which no search ranks, is withdrawn from its key's state where that
-state still holds it, its fence and claim kept: the store's sweep finds the
-head without an entry and has it embedded again, and the put of it drops
-the chunks the withdrawn publication left. A
+state still holds it, and the key is fenced at that generation, its claim
+kept: no put of that generation or an older one lands, the store's sweep
+finds the head without an entry and has it embedded again at a newer
+generation, and the put of it drops the chunks the withdrawn publication
+left. A
 model id is at most 1024 bytes; a put of a
 longer one is refused before the store stages its debt. A search finds
 candidates through the quantized graph, reading its shortlist on past every
