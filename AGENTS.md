@@ -29,6 +29,7 @@ concepts and integration; avoid a second invariant or configuration ledger.
 | `crates/storage-pg`, `crates/blob-s3` | PostgreSQL and object backends |
 | `crates/proxiima-server`, `crates/auth-oidc` | Transports and bearer authentication |
 | `crates/llm-openai-compat` | Host-injected embedding adapter |
+| `crates/vector-qdrant` | Qdrant `VectorIndex`, the facade's `vector-qdrant` feature |
 | `crates/pg-testkit` | Owned-server test databases/templates |
 | `spiices/example` | Test and tutorial spiice (`publish = false`) |
 | `tools/dev-idp`, `tools/dev-migrate` | Local issuer and database bootstrap |

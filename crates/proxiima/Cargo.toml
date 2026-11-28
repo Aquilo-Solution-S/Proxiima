@@ -23,6 +23,8 @@ proxiima-storage-pg = { path = "../storage-pg", features = ["backend-api"] }
 # The Spiice SDK, re-exported as `proxiima::spiice`.
 proxiima-spiice = { path = "../proxiima-spiice" }
 proxiima-blob-s3 = { path = "../blob-s3" }
+# The Qdrant `VectorIndex` (`proxiima::vector_qdrant`), behind `vector-qdrant`.
+proxiima-vector-qdrant = { path = "../vector-qdrant", optional = true }
 proxiima-llm-openai-compat = { path = "../llm-openai-compat", optional = true }
 proxiima-server = { path = "../proxiima-server" }
 proxiima-pg-testkit = { path = "../pg-testkit", optional = true }
@@ -57,6 +59,8 @@ uuid = { workspace = true }
 default = ["openai-compat-embed", "auth-oidc"]
 auth-oidc = ["dep:proxiima-auth-oidc"]
 openai-compat-embed = ["dep:proxiima-llm-openai-compat"]
+# Re-export the Qdrant vector index as `proxiima::vector_qdrant`.
+vector-qdrant = ["dep:proxiima-vector-qdrant"]
 # Compile the `/v1` REST rendering of the tool manifest (docs/protocol.md,
 # REST projection). Compiling it is not enabling it: the surface still needs
 # `PROXIIMA_REST_ENABLED`.

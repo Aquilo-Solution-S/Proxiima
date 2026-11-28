@@ -290,6 +290,57 @@ fn storage_resolves_without_the_serving_settings_that_refuse_a_full_resolve() {
     );
 }
 
+/// The store's database and its vector index open as one store: the index
+/// is built for the store number the builder resolves, whichever layer
+/// sets it and in whatever order.
+#[test]
+fn the_vector_index_is_built_for_the_store_number_the_database_opens_as() {
+    use proxiima_core::storage_ports::{InMemoryVectorIndex, VectorIndex};
+
+    let built = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let record = Arc::clone(&built);
+    let (storage, parts) = RuntimeBuilder::default()
+        .database_url("postgres://runtime@db/proxiima")
+        .platform_database_url("postgres://platform@db/proxiima")
+        .vector_index_for_store(move |store_number| {
+            record.lock().unwrap().push(store_number);
+            Ok(Arc::new(InMemoryVectorIndex::default()) as Arc<dyn VectorIndex>)
+        })
+        .apply_storage_lookup(lookup(&[("PROXIIMA_STORE_NUMBER", "8")]))
+        .unwrap()
+        .resolve_storage()
+        .expect("storage resolves");
+    assert_eq!(storage.store_number, 8);
+    assert_eq!(*built.lock().unwrap(), [8]);
+    assert!(parts.vector_index.is_some());
+}
+
+#[cfg(feature = "vector-qdrant")]
+#[test]
+fn a_qdrant_index_is_built_only_for_the_resolved_store_number() {
+    let config = crate::vector_qdrant::QdrantVectorIndexConfig::new(
+        "http://127.0.0.1:9",
+        &proxiima_core::PlaintextHosts::none(),
+    )
+    .unwrap();
+    let builder = RuntimeBuilder::default()
+        .database_url("postgres://runtime@db/proxiima")
+        .platform_database_url("postgres://platform@db/proxiima")
+        .qdrant_vector_index(config);
+    let error = builder
+        .clone()
+        .resolve_storage()
+        .expect_err("no store number");
+    assert!(
+        error
+            .to_string()
+            .contains("PROXIIMA_STORE_NUMBER is required")
+    );
+    let (storage, parts) = builder.store_number(8).resolve_storage().unwrap();
+    assert_eq!(storage.store_number, 8);
+    assert!(parts.vector_index.is_some());
+}
+
 #[test]
 fn storage_resolution_refuses_bad_storage_input() {
     let complete = || {
