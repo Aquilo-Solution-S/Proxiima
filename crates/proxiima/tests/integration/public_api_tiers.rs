@@ -55,6 +55,9 @@ fn host_api_imports_from_root() {
     assert_send_sync::<proxiima::OwnerEraseRefusal>();
     assert_send_sync::<proxiima::OwnerEraseRequest>();
     assert_send_sync::<proxiima::OwnerEraseTarget>();
+    assert_send_sync::<proxiima::GroupMoveCounts>();
+    assert_send_sync::<proxiima::GroupMovePermit>();
+    let _: &proxiima::MemoryTransferVeto<'_> = &|_| Ok(());
     assert_send_sync::<proxiima::CancellationToken>();
     assert_send_sync::<proxiima::FeatureControl>();
     assert_send_sync::<proxiima::FeatureStatus>();
@@ -1314,6 +1317,7 @@ impl proxiima::spiice::AuthorizationHook for TierAuthzHook {
                 ..
             }
             | proxiima::spiice::AuthzOperation::EntityTransfer { .. }
+            | proxiima::spiice::AuthzOperation::GroupMoveToPersonal
             | proxiima::spiice::AuthzOperation::GoalCollaboration { .. } => Ok(()),
             proxiima::spiice::AuthzOperation::Membership {
                 change: proxiima::spiice::MembershipChange::Remove,

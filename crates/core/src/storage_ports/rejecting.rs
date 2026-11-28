@@ -864,6 +864,18 @@ impl OwnerTransferPort for RejectingStorage {
             "RejectingStorage rejects writes".into(),
         ))
     }
+
+    async fn move_group_to_personal(
+        &self,
+        _permit: &super::GroupMovePermit,
+        _surfaces: &crate::owner_inverse::OwnerSurfaces,
+        _embedding_spaces: &crate::WriteSpaces,
+        _veto: &super::MemoryTransferVeto<'_>,
+    ) -> Result<super::access::GroupMoveCounts, StorageError> {
+        Err(StorageError::Internal(
+            "RejectingStorage rejects writes".into(),
+        ))
+    }
 }
 
 #[async_trait::async_trait]

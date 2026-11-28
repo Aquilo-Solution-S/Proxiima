@@ -9,7 +9,8 @@ use proxiima_core::owner_inverse::{
 };
 use proxiima_core::storage_ports::FactIngestPort;
 use proxiima_core::storage_ports::{
-    MemoryAuthoringPort, MemoryReadPort, OwnerInversePort, OwnerTransferPort, OwnerWritePermit,
+    GroupMovePermit, MemoryAuthoringPort, MemoryReadPort, OwnerInversePort, OwnerTransferPort,
+    OwnerWritePermit,
 };
 use proxiima_core::test_fixtures::{authenticated_context, owner_scope_for_tests};
 use proxiima_core::verbs::fact_ingest::{
@@ -24,8 +25,8 @@ use proxiima_core::{
 use proxiima_core::{FactPayload, SqlText};
 use proxiima_pg_testkit::{db_url, drop_db, split_role_urls};
 use proxiima_storage_pg::test_fixtures::{
-    add_member, create_content, create_core_db, create_embedding, create_group, create_user,
-    enqueue_embedding_job, repoint_content,
+    TestDerived, TestGoal, TestNote, add_member, create_content, create_core_db, create_embedding,
+    create_group, create_user, enqueue_embedding_job, repoint_content,
 };
 use proxiima_storage_pg::verbs::forget::{MemoryColdStore, erase_memory_series};
 use proxiima_storage_pg::verbs::goal_timeseries::{GoalWriteCommand, write_goal};
@@ -4600,4 +4601,320 @@ async fn a_cited_blob_is_held_against_a_concurrent_citation() {
     .await;
     let _ = drop_db(&db_name).await;
     result.expect("a_cited_blob_is_held_against_a_concurrent_citation failed");
+}
+
+/// The writer and the edges of each version, in `t` order.
+type VersionStamp = (Uuid, Uuid, Option<Uuid>, Vec<Uuid>, Vec<Uuid>);
+
+async fn version_stamps(
+    pool: &sqlx::PgPool,
+    ts: &[Uuid],
+) -> Result<Vec<VersionStamp>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT t, \"by\", via, origins, refs FROM proxiima_core.memory_including_forgotten
+          WHERE t = ANY($1) ORDER BY t",
+    )
+    .bind(ts)
+    .fetch_all(pool)
+    .await
+}
+
+async fn owners_of(
+    pool: &sqlx::PgPool,
+    sql: &'static str,
+    ids: &[Uuid],
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(sql).bind(ids).fetch_all(pool).await
+}
+
+/// `Proxiima.OwnerAuthority.groupMoveOrder`: one call takes every series a
+/// transfer admits into the caller's personal space, every version with its
+/// writer, its edges, its cited object and its vectors, and counts what
+/// stays: a Perspective a Goal is motivated by, and the Goal. The upload two
+/// moving Facts cite moves with them, its own rows, so the group keeps none
+/// it could still read. A second call moves nothing and counts the same. The
+/// group then erases, and nothing that moved goes with it, the bytes of the
+/// object it shared included.
+#[tokio::test]
+async fn a_group_move_takes_every_transferable_series_into_its_callers_space() {
+    let (db_name, pg, cold) = fresh_pg_with_counting_cold().await;
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let pool = pg.pool_for_tests();
+        let caller = UserId::new(Uuid::now_v7());
+        let personal = OwnerId::from(caller);
+        let group_id = GroupId::new(Uuid::now_v7());
+        let group = OwnerId::from(group_id);
+        create_group(pool, group_id).await?;
+        let group_permit = OwnerWritePermit::new_for_tests(group, MemoryKind::Fact);
+
+        let first = TestNote::new("note", "first").create(&pg, group).await?;
+        let second = TestNote::new("note", "second")
+            .handle(first.handle)
+            .create(&pg, group)
+            .await?;
+        let summary = TestDerived::abstraction(second.memory_id)
+            .create(&pg, group)
+            .await?;
+        let (blob_id, upload_id) = seed_cited_blob(pool, group, &[21_u8; 32]).await?;
+        let object_key = format!("objects/{upload_id}");
+        cold.put(&object_key, b"the group's bytes");
+        let cited = cite(&pg, &group_permit, "cited-one", blob_id).await?;
+        let also_cited = cite(&pg, &group_permit, "cited-two", blob_id).await?;
+        create_embedding(&pg, group, second.memory_id, "kept-model", 2).await?;
+        let stance = TestDerived::perspective(summary.memory_id)
+            .create(&pg, group)
+            .await?;
+        TestGoal::new("group-goal")
+            .motivated_by(stance.memory_id)
+            .create(&pg, group)
+            .await?;
+        let moved: Vec<Uuid> = [&first, &second, &summary, &cited, &also_cited]
+            .map(|written| written.memory_id.into_inner())
+            .to_vec();
+        let handles = [
+            first.handle,
+            summary.handle,
+            cited.handle,
+            also_cited.handle,
+        ];
+        let stamps = version_stamps(pool, &moved).await?;
+        assert!(
+            stamps.iter().any(|(t, _, _, origins, refs)| {
+                *t == summary.memory_id.into_inner()
+                    && [origins, refs]
+                        .iter()
+                        .any(|edges| edges.contains(&second.memory_id.into_inner()))
+            }),
+            "the Abstraction's edge to the note is among what must keep: {stamps:?}"
+        );
+
+        let permit = GroupMovePermit::for_tests(group_id, caller);
+        let route = proxiima_core::WriteSpaces::new(
+            personal,
+            vec![proxiima_core::EmbeddingSpace::new(
+                "kept-model",
+                proxiima_core::EmbeddingDim::D1024,
+            )],
+            None,
+        );
+        let stays = proxiima_core::GroupMoveCounts {
+            moved: 0,
+            not_transferable: 0,
+            linked_to_goal: 1,
+            goals: 1,
+        };
+        let counts = pg
+            .move_group_to_personal(&permit, &contract_sidecar_tables(), &route, &|_| Ok(()))
+            .await?;
+        assert_eq!(
+            counts,
+            proxiima_core::GroupMoveCounts { moved: 4, ..stays },
+            "four series move; the Goal and the Perspective it is motivated by stay"
+        );
+
+        assert_eq!(
+            version_stamps(pool, &moved).await?,
+            stamps,
+            "every version keeps its writer and its edges"
+        );
+        for (sql, ids, what) in [
+            (
+                "SELECT owner_id FROM proxiima_core.memory_including_forgotten WHERE t = ANY($1)",
+                &moved[..],
+                "every version",
+            ),
+            (
+                "SELECT owner_id FROM proxiima_core.memory_head WHERE handle = ANY($1)",
+                &handles[..],
+                "every head",
+            ),
+            (
+                "SELECT b.owner_id FROM proxiima_core.memory m
+                   JOIN proxiima_core.blob b ON b.blob_id = m.blob_id
+                  WHERE m.t = ANY($1)",
+                &[
+                    cited.memory_id.into_inner(),
+                    also_cited.memory_id.into_inner(),
+                ][..],
+                "every cited object",
+            ),
+            (
+                "SELECT owner_id FROM proxiima_core.embeddings WHERE entity_id = ANY($1)
+                 UNION ALL
+                 SELECT owner_id FROM proxiima_core.embedding_heads WHERE entity_id = ANY($1)",
+                &[second.memory_id.into_inner()][..],
+                "every chunk and the head",
+            ),
+        ] {
+            let owners = owners_of(pool, sql, ids).await?;
+            assert!(!owners.is_empty(), "{what} is still there");
+            assert!(
+                owners.iter().all(|owner| *owner == personal.into_inner()),
+                "{what} is the caller's: {owners:?}"
+            );
+        }
+        let upload: Vec<(Uuid, Uuid)> = sqlx::query_as(
+            "SELECT b.owner_id, u.owner_id FROM proxiima_core.blob b
+               JOIN proxiima_core.blob_uploads u ON u.blob_id = b.blob_id
+              WHERE b.blob_id = $1 AND u.upload_id = $2",
+        )
+        .bind(blob_id)
+        .bind(upload_id)
+        .fetch_all(pool)
+        .await?;
+        assert_eq!(
+            upload,
+            [(personal.into_inner(), personal.into_inner())],
+            "the upload only moving Facts cite is the caller's, its own rows"
+        );
+        let group_uploads: i64 = sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM proxiima_core.blob WHERE owner_id = $1)
+                  + (SELECT count(*) FROM proxiima_core.blob_uploads WHERE owner_id = $1)",
+        )
+        .bind(group.into_inner())
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(group_uploads, 0, "the group keeps no upload to read");
+        let left: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT t FROM proxiima_core.memory_including_forgotten WHERE owner_id = $1",
+        )
+        .bind(group.into_inner())
+        .fetch_all(pool)
+        .await?;
+        assert_eq!(
+            left,
+            [stance.memory_id.into_inner()],
+            "the group holds only what stayed"
+        );
+
+        let again = pg
+            .move_group_to_personal(&permit, &contract_sidecar_tables(), &route, &|_| Ok(()))
+            .await?;
+        assert_eq!(
+            again, stays,
+            "a second move moves nothing and counts the rest"
+        );
+
+        let auth = EraseAuthorization::new_for_tests(OwnerEraseTarget::GroupOwner { group_id });
+        let erased = pg
+            .erase_group_owner(&auth, group_id, &contract_sidecar_tables())
+            .await?;
+        assert!(
+            matches!(erased, OwnerEraseOutcome::Completed { .. }),
+            "the emptied group erases: {erased:?}"
+        );
+        assert_eq!(
+            version_stamps(pool, &moved).await?,
+            stamps,
+            "nothing that moved goes with the group"
+        );
+        assert_eq!(
+            cold.get(&object_key)?,
+            b"the group's bytes".to_vec(),
+            "the moved Facts still name the object, so the group's erase keeps its bytes"
+        );
+        let scope = owner_scope_for_tests(&[personal]);
+        let sketches = MemoryReadPort::load_sketches(
+            &pg,
+            Some(&scope),
+            &[personal],
+            &[second.memory_id, cited.memory_id, also_cited.memory_id],
+        )
+        .await?;
+        assert_eq!(sketches.len(), 3, "the caller reads what moved");
+        Ok(())
+    }
+    .await;
+    let _ = drop_db(&db_name).await;
+    result.expect("group move failed");
+}
+
+/// A group move fences both owners and only the object keys a third
+/// owner's upload also names, as an owner erase does: any number of uploads
+/// only the group's moving Facts cite adds no lock.
+#[tokio::test]
+async fn a_group_move_locks_only_the_object_keys_a_third_owner_names() {
+    /// The advisory locks a parked group move holds, given how many uploads
+    /// only the group's moving Facts cite.
+    async fn locks_held_with(unshared: u8) -> Result<(i64, i64, i64), Box<dyn std::error::Error>> {
+        let (db_name, pg, _cold) = fresh_pg_with_counting_cold().await;
+        let result: Result<(i64, i64, i64), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests();
+            let caller = UserId::new(Uuid::now_v7());
+            let group_id = GroupId::new(Uuid::now_v7());
+            let group = OwnerId::from(group_id);
+            create_group(pool, group_id).await?;
+            let permit = OwnerWritePermit::new_for_tests(group, MemoryKind::Fact);
+            for n in 0..unshared {
+                let (blob_id, _) = seed_cited_blob(pool, group, &[100 + n; 32]).await?;
+                cite(&pg, &permit, &format!("unshared-{n}"), blob_id).await?;
+            }
+            let (blob_id, upload_id) = seed_cited_blob(pool, group, &[99_u8; 32]).await?;
+            let shared_key = format!("objects/{upload_id}");
+            let mounted = cite(&pg, &permit, "mounted-elsewhere", blob_id).await?;
+            cite(&pg, &permit, "mounted-moves", blob_id).await?;
+            let third = registered_destination(pool).await?;
+            assert!(
+                pg.transfer_to_owner(
+                    &transfer_permit(&permit, third),
+                    EntityId::Memory(mounted.memory_id),
+                    third,
+                    &contract_sidecar_tables(),
+                    &proxiima_core::WriteSpaces::declined()
+                )
+                .await?,
+                "a third owner mounts the group's object"
+            );
+
+            // The move parks on the first cited blob's row, after it locked
+            // every key it locks.
+            let mut gate = pool.begin().await?;
+            sqlx::query("SELECT blob_id FROM proxiima_core.blob WHERE owner_id = $1 FOR UPDATE")
+                .bind(group.into_inner())
+                .fetch_all(&mut *gate)
+                .await?;
+            let mover = tokio::spawn({
+                let pg = pg.clone();
+                async move {
+                    pg.move_group_to_personal(
+                        &GroupMovePermit::for_tests(group_id, caller),
+                        &contract_sidecar_tables(),
+                        &proxiima_core::WriteSpaces::declined(),
+                        &|_| Ok(()),
+                    )
+                    .await
+                }
+            });
+            let held = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    let held = parked_backend_advisory_locks(pool, group, &shared_key).await?;
+                    if held != (0, 0, 0) {
+                        return Ok::<_, sqlx::Error>(held);
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await??;
+            gate.rollback().await?;
+            let counts = mover.await??;
+            assert_eq!(counts.moved, u64::from(unshared) + 1);
+            Ok(held)
+        }
+        .await;
+        let _ = drop_db(&db_name).await;
+        result
+    }
+
+    let none = locks_held_with(0)
+        .await
+        .expect("move with no upload only the group cites");
+    let many = locks_held_with(6)
+        .await
+        .expect("move with six uploads only the group cites");
+    assert_eq!(many, none, "uploads only the group cites add no lock");
+    assert_eq!(
+        (many.0, many.1),
+        (1, 1),
+        "the move holds the group's fence and the one shared key"
+    );
 }

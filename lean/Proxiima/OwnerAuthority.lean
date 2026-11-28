@@ -364,4 +364,24 @@ inductive TransferFence where
 def capturedTransfer : List TransferFence :=
   [.lockBothOwners, .lockSeriesVersions, .requireSelectedVersion, .compareHeadOwner]
 
+/-- The admission checks of moving a group's memories into its caller's own personal space. No argument names the destination, so the call is the receiving side's consent. -/
+inductive GroupMoveStep where
+  /-- Administration and management on the source group, which a personal space never has. -/
+  | authorizeSource
+  | applyVetoes
+  | resolveDestinationEmbeddings
+  /-- Under both fences, the host's veto on each version's transfer, as a transfer of that memory asks it, for every series `transferAdmitted` admits; one refusal moves nothing. -/
+  | vetoEachTransfer
+  /-- In the same transaction, move every series `transferAdmitted` admits, and count the rest and the group's Goals, which stay. -/
+  | moveAdmittedSeries
+  deriving DecidableEq
+
+/-- Group move admission steps, in order. -/
+def groupMoveOrder : List GroupMoveStep :=
+  [.authorizeSource, .applyVetoes, .resolveDestinationEmbeddings, .vetoEachTransfer,
+    .moveAdmittedSeries]
+
+/-- Both owner fences, held exclusively, keep every writer off both owners' rows, so a group move takes no series lock and each head still moves by compare-and-set. -/
+def groupMoveFences : List TransferFence := [.lockBothOwners, .compareHeadOwner]
+
 end Proxiima.OwnerAuthority

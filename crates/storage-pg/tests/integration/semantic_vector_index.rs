@@ -1155,6 +1155,89 @@ async fn an_owner_erase_takes_its_entries_out_of_the_index() -> TestResult {
     Ok(())
 }
 
+/// A group's move hands its memories' index entries to the caller once the
+/// drain pays the moves, and the group's erase afterwards takes none of them:
+/// the caller's semantic search still finds what moved.
+/// `Proxiima.OwnerAuthority.groupMoveOrder`.
+#[tokio::test]
+async fn a_group_move_keeps_its_vectors_searchable_in_the_callers_space() -> TestResult {
+    use proxiima_core::owner_inverse::{EraseAuthorization, OwnerEraseOutcome, OwnerEraseTarget};
+    use proxiima_core::storage_ports::{GroupMovePermit, OwnerInversePort, OwnerTransferPort};
+
+    let index = Arc::new(InMemoryVectorIndex::default());
+    let (pg, _database) = fresh_pg_host_index("vector_index_group_move", index.clone()).await;
+    let pool = pg.pool_for_tests().clone();
+    let caller = UserId::new(Uuid::now_v7());
+    let personal = OwnerId::from(caller);
+    let group_id = proxiima_core::GroupId::new(Uuid::now_v7());
+    let group = OwnerId::from(group_id);
+    proxiima_storage_pg::test_fixtures::create_group(&pool, group_id).await?;
+    let moved = seed_note(&pg, group, "wanted").await?;
+    embed(&pg, group, moved, 2).await?;
+    let surfaces = proxiima_core::owner_inverse::OwnerSurfaces::for_registry(
+        &proxiima_core::SpiiceRegistry::new().freeze_or_panic_for_tests(),
+    );
+    let route = proxiima_core::WriteSpaces::new(
+        personal,
+        vec![EmbeddingSpace::new("memory-index", EmbeddingDim::D384)],
+        None,
+    );
+
+    let counts = pg
+        .move_group_to_personal(
+            &GroupMovePermit::for_tests(group_id, caller),
+            &surfaces,
+            &route,
+            &|_| Ok(()),
+        )
+        .await?;
+    assert_eq!(counts.moved, 1);
+    assert!(debt_rows(&pool).await? > 0, "the move owes the index");
+    pg.drain_vector_index_debt(100).await?;
+    assert_eq!(debt_rows(&pool).await?, 0);
+    let owners = |entries: VectorEntryPage| -> Vec<(VectorKey, OwnerId)> {
+        entries
+            .entries
+            .into_iter()
+            .map(|entry| (entry.key, entry.owner))
+            .collect()
+    };
+    assert_eq!(
+        owners(index.entries(None, 10).await?),
+        [(key(moved), personal)],
+        "the entry follows its memory"
+    );
+
+    let auth = EraseAuthorization::new_for_tests(OwnerEraseTarget::GroupOwner { group_id });
+    let erased = pg.erase_group_owner(&auth, group_id, &surfaces).await?;
+    assert!(
+        matches!(erased, OwnerEraseOutcome::Completed { .. }),
+        "{erased:?}"
+    );
+    assert_eq!(
+        owners(index.entries(None, 10).await?),
+        [(key(moved), personal)],
+        "the group's erase takes no entry that moved"
+    );
+    let registry = proxiima_core::SpiiceRegistry::new().freeze_or_panic_for_tests();
+    let page = pg
+        .search_memories(
+            Some(&owner_scope_for_tests(&[personal])),
+            &request(personal),
+            registry.search_projections(),
+        )
+        .await?;
+    assert_eq!(
+        page.results
+            .iter()
+            .map(|hit| hit.memory_id.into_inner())
+            .collect::<Vec<_>>(),
+        [moved],
+        "the caller's semantic search finds what moved"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn short_remote_bound_survives_local_tag_admission() -> TestResult {
     for reported in [CandidateBound::Bounded, CandidateBound::Unknown] {

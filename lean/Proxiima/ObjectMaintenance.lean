@@ -265,7 +265,7 @@ inductive CitedObjectTransfer where
   | mountSource
   deriving DecidableEq
 
-/-- Reuse identical destination metadata first, move unshared rows in place, or mount shared bytes with independent metadata. -/
+/-- Reuse identical destination metadata first, move unshared rows in place, or mount shared bytes with independent metadata. An object is shared while a memory that does not move with it, outside the destination, cites it; a group move asks once for every series it moves. -/
 def citedObjectTransfer : (destinationHasBytes : Bool) → (shared : Bool) → CitedObjectTransfer
   | true, false | true, true => .reuseDestination
   | false, false => .moveRows

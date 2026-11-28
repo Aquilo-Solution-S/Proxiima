@@ -1,21 +1,28 @@
 //! Moving a memory series to another owner.
 
 use super::cited_blobs::{
-    BlobMountSource, CitedBlobUploads, find_destination_blob, load_cited_blob_source,
-    mount_blob_for_destination, move_blob_rows_in_place,
+    BlobMountSource, CitedBlobUploads, find_destination_blob, mount_blob_for_destination,
+    move_blob_rows_in_place, read_cited_blob_source,
 };
 use super::fences::{lock_object_keys_tx, lock_owner_fences_exclusive_tx};
 use super::owner_registry::ensure_owner_row;
 use super::upload_completion::ensure_series_uploads_published;
-use super::upload_keys::blob_upload_object_keys;
+use super::upload_keys::{
+    CANONICAL_PREFIX, TRANSFER_PREFIX, other_upload_implies_key_sql, upload_implied_keys_sql,
+};
 use crate::error::{map_err, with_bounded_retry};
 use crate::verbs::fact_embeddings::{
     RouteSpaces, enqueue_series_head_in_tx, purge_series_embedding_spaces_in_tx,
 };
+use proxiima_core::authz::AuthzVeto;
 use proxiima_core::owner_inverse::OwnerSurfaces;
 use proxiima_core::spiice::{TransferLeg, TransferRule};
-use proxiima_core::{EntityId, EntityKind, OwnerId, PgIdent, SqlText, StorageError};
+use proxiima_core::storage_ports::{GroupMovePermit, MemoryTransferVeto};
+use proxiima_core::{
+    EntityId, EntityKind, GroupMoveCounts, MemoryId, OwnerId, PgIdent, SqlText, StorageError,
+};
 use sqlx::{PgPool, Postgres, Transaction};
+use std::collections::BTreeSet;
 
 pub(super) fn entity_kind(stored: &str) -> Result<EntityKind, StorageError> {
     match stored {
@@ -119,6 +126,133 @@ pub(crate) async fn transfer_to_owner(
         Ok(transferred)
     })
     .await
+}
+
+/// Move every series of the permit's group into its caller's personal
+/// space, each the way [`transfer_to_owner`] moves one, under
+/// `Proxiima.OwnerAuthority.groupMoveOrder`. A series
+/// `Proxiima.OwnerAuthority.transferAdmitted` refuses stays, and so do the
+/// group's Goals; the answer counts them beside the moved. `veto` is asked
+/// for every version that would move before any row moves.
+///
+/// `Proxiima.OwnerAuthority.groupMoveFences`: both owner fences, held
+/// exclusively, keep every writer off both owners' rows, so the move takes
+/// no handle or version lock, and the cited objects are decided once for
+/// the whole move ([`move_cited_objects`]).
+///
+/// # Errors
+///
+/// `Forbidden` with the veto's reason when `veto` refuses a version, and
+/// otherwise as [`transfer_to_owner`] for any one series; either leaves
+/// every series where it was.
+pub(crate) async fn move_group_to_personal(
+    pool: &PgPool,
+    platform: &crate::PgPlatformScope,
+    permit: &GroupMovePermit,
+    surfaces: &OwnerSurfaces,
+    embeddings: RouteSpaces<'_>,
+    veto: &MemoryTransferVeto<'_>,
+) -> Result<GroupMoveCounts, StorageError> {
+    let (from_owner, to_owner) = (*permit.group(), permit.destination());
+    if let TransferLeg::Refused { .. } = surfaces.transfer_leg(MEMORY_SPINE) {
+        return Err(refuse_untransferable_entity(surfaces, MEMORY_SPINE));
+    }
+    let (from_id, to_id) = (from_owner.into_inner(), to_owner.into_inner());
+    with_bounded_retry(move || async move {
+        let mut tx = crate::platform_scope::begin_owner_lifecycle_transaction(
+            pool,
+            platform,
+            permit.group_permit(),
+        )
+        .await?;
+        // As for a transfer: the destination's route revision lock, then
+        // both fences, then the destination's owner row.
+        let route = crate::verbs::fact_embeddings::admit_route_revision_tx(
+            tx.as_mut(),
+            &to_owner,
+            embeddings.spaces,
+        )
+        .await?;
+        lock_owner_fences_exclusive_tx(&mut tx, &[from_owner, to_owner]).await?;
+        ensure_owner_row(tx.as_mut(), &to_owner).await?;
+        let (moving, mut counts) = group_series(&mut tx, surfaces, from_id).await?;
+        for t in moving.iter().flat_map(|series| &series.ts) {
+            veto(MemoryId::new(*t)).map_err(|AuthzVeto(reason)| StorageError::Forbidden(reason))?;
+        }
+        let handles: Vec<uuid::Uuid> = moving.iter().map(|series| series.handle).collect();
+        move_cited_objects(&mut tx, surfaces, &handles, from_id, to_id).await?;
+        for series in &moving {
+            let locked = LockedSeries {
+                handle: series.handle,
+                ts: &series.ts,
+                head_t: series.head_t,
+            };
+            if !move_series_rows(&mut tx, surfaces, locked, from_id, to_id, embeddings).await? {
+                return Err(StorageError::Retryable(
+                    "a series left the group while the move held its owner fence".into(),
+                ));
+            }
+            counts.moved += 1;
+        }
+        let goals: i64 = sqlx::query_scalar(
+            "SELECT count(*)::bigint FROM proxiima_core.goal_head WHERE owner_id = $1",
+        )
+        .bind(from_id)
+        .fetch_one(tx.as_mut())
+        .await
+        .map_err(map_err)?;
+        counts.goals = crate::sidecars::int_to_u64(goals, "group goal count")?;
+        route.persist(tx.as_mut()).await?;
+        crate::write_wake::commit(tx).await?;
+        Ok(counts)
+    })
+    .await
+}
+
+/// One series of a group, as the census read it under the group's fence.
+#[derive(Debug)]
+struct GroupSeries {
+    handle: uuid::Uuid,
+    head_t: uuid::Uuid,
+    ts: Vec<uuid::Uuid>,
+}
+
+/// Every series of `from_id` in handle order, split by
+/// `Proxiima.OwnerAuthority.TransferClass`: the ones that move, and the
+/// counts of the ones that stay. A series' schema is its head's
+/// (`memory_head` holds every version to it).
+async fn group_series(
+    tx: &mut Transaction<'_, Postgres>,
+    surfaces: &OwnerSurfaces,
+    from_id: uuid::Uuid,
+) -> Result<(Vec<GroupSeries>, GroupMoveCounts), StorageError> {
+    let rows: Vec<(uuid::Uuid, uuid::Uuid, String, Vec<uuid::Uuid>)> = sqlx::query_as(
+        "SELECT h.handle, h.t, h.schema_id, array_agg(m.t ORDER BY m.t)
+           FROM proxiima_core.memory_head h
+           JOIN proxiima_core.memory_including_forgotten m
+             ON m.handle = h.handle AND m.owner_id = h.owner_id
+          WHERE h.owner_id = $1
+          GROUP BY h.handle, h.t, h.schema_id
+          ORDER BY h.handle",
+    )
+    .bind(from_id)
+    .fetch_all(tx.as_mut())
+    .await
+    .map_err(map_err)?;
+    let handles: Vec<uuid::Uuid> = rows.iter().map(|(handle, ..)| *handle).collect();
+    let linked = goal_linked_series(tx, from_id, &handles).await?;
+    let mut counts = GroupMoveCounts::default();
+    let mut moving = Vec::with_capacity(rows.len());
+    for (handle, head_t, schema_id, ts) in rows {
+        if surfaces.untransferable_schema(&schema_id).is_some() {
+            counts.not_transferable += 1;
+        } else if linked.contains(&handle) {
+            counts.linked_to_goal += 1;
+        } else {
+            moving.push(GroupSeries { handle, head_t, ts });
+        }
+    }
+    Ok((moving, counts))
 }
 
 /// The kernel spine tables the two [`EntityId`] arms name. A transfer asks
@@ -266,30 +400,9 @@ async fn transfer_memory_handle(
     if ts.is_empty() {
         return Ok(false);
     }
-    // Causal Goal/Perspective links are same-owner references. A Perspective
-    // series cannot move while any version points at a Goal, and a Goal cannot
-    // retain a motivation pointing at a Perspective series that would move
-    // away from it. Check all versions, including forgotten and superseded
-    // rows, while the series handle and version locks are held.
-    let has_guidance: bool = sqlx::query_scalar(
-        "SELECT EXISTS (
-             SELECT 1
-               FROM proxiima_core.memory_including_forgotten m
-               JOIN proxiima_core.goal g ON g.t = ANY(m.guided_by)
-              WHERE m.t = ANY($1::uuid[])
-         ) OR EXISTS (
-             SELECT 1
-               FROM proxiima_core.goal g
-               JOIN proxiima_core.memory_including_forgotten m ON m.t = ANY(g.motivated_by)
-              WHERE m.t = ANY($1::uuid[])
-         )",
-    )
-    .bind(&ts)
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(map_err)?;
+    // Checked while the series handle and version locks are held.
     // `Proxiima.OwnerAuthority.transferAdmitted`.
-    if has_guidance {
+    if !goal_linked_series(tx, from_id, &[handle]).await?.is_empty() {
         return Err(StorageError::ConstraintViolation(
             "a memory series with Goal/Perspective causal relations cannot transfer owners".into(),
         ));
@@ -312,28 +425,59 @@ async fn transfer_memory_handle(
     .fetch_optional(&mut **tx)
     .await
     .map_err(map_err)?;
-    let expected_head_t = if let Some((head_t, head_owner)) = head {
-        if head_owner != from_id {
-            // Preserve the existing live-head denial: a stale owner must not
-            // move the series' other rows once its head has left.
-            return Ok(false);
-        }
-        if !ts.contains(&head_t) {
-            return Err(StorageError::Retryable(
-                "series head advanced after transfer locked its version set".into(),
-            ));
-        }
-        Some(head_t)
-    } else {
+    let Some((expected_head_t, head_owner)) = head else {
         // `ts` is non-empty, so the series has rows and must have a head.
         return Err(StorageError::Retryable(
             "memory head disappeared while the series still had rows".into(),
         ));
     };
-    ensure_series_uploads_published(tx, handle, from_id).await?;
+    if head_owner != from_id {
+        // Preserve the existing live-head denial: a stale owner must not
+        // move the series' other rows once its head has left.
+        return Ok(false);
+    }
+    if !ts.contains(&expected_head_t) {
+        return Err(StorageError::Retryable(
+            "series head advanced after transfer locked its version set".into(),
+        ));
+    }
+    move_cited_objects(tx, surfaces, std::slice::from_ref(&handle), from_id, to_id).await?;
+    let series = LockedSeries {
+        handle,
+        ts: &ts,
+        head_t: expected_head_t,
+    };
+    move_series_rows(tx, surfaces, series, from_id, to_id, embeddings).await
+}
+
+/// One series whose versions `ts` and head `head_t` its caller holds still:
+/// a transfer by its handle and version locks, a group move by both
+/// owners' exclusive fences.
+#[derive(Debug, Clone, Copy)]
+struct LockedSeries<'a> {
+    handle: uuid::Uuid,
+    ts: &'a [uuid::Uuid],
+    head_t: uuid::Uuid,
+}
+
+/// Move one series' rows from `from_id` to `to_id`, after its cited objects
+/// moved ([`move_cited_objects`]): its content, every generated leg, the
+/// head, its publication position and its embeddings. Returns `false` when
+/// the head compare-and-set finds the series gone from `from_id`, after legs
+/// that already wrote: the caller rolls back.
+async fn move_series_rows(
+    tx: &mut Transaction<'_, Postgres>,
+    surfaces: &OwnerSurfaces,
+    series: LockedSeries<'_>,
+    from_id: uuid::Uuid,
+    to_id: uuid::Uuid,
+    embeddings: RouteSpaces<'_>,
+) -> Result<bool, StorageError> {
+    let LockedSeries { handle, ts, head_t } = series;
     // Order, and all of it load-bearing.
     //
-    // The two dedupe surfaces run FIRST because both read the series' rows,
+    // The two dedupe surfaces run FIRST, the cited objects before this
+    // function and the content here, because both read the series' rows,
     // live and forgotten, under the SOURCE owner to find what the series
     // cites, and the generated re-home is what stops those reads from
     // matching.
@@ -348,13 +492,11 @@ async fn transfer_memory_handle(
     //
     // Doing real writes before the decision is already this transaction's
     // shape: a false persist rolls the whole thing back, which is why
-    // `transfer_to_owner` rolls back rather than committing a `false`.
-    transfer_cited_blobs(tx, surfaces, handle, from_id, to_id).await?;
+    // `transfer_to_owner` and `move_group_to_personal` roll back rather than
+    // commit on a `false`.
     transfer_content_for_handle(tx, surfaces, handle, from_id, to_id).await?;
-    run_generated_transfer_legs(tx, surfaces, from_id, to_id, &ts).await?;
-    if let Some(expected_head_t) = expected_head_t
-        && !persist_series_head_transfer(tx, handle, from_id, to_id, expected_head_t).await?
-    {
+    run_generated_transfer_legs(tx, surfaces, from_id, to_id, ts).await?;
+    if !persist_series_head_transfer(tx, handle, from_id, to_id, head_t).await? {
         return Ok(false);
     }
     // The series' publication position follows it, so the destination's
@@ -373,7 +515,7 @@ async fn transfer_memory_handle(
     // `Proxiima.Embeddings.transferCoverage`. The vectors moved with the series, but they are the destination's
     // only in spaces its route names: the rest go, and the head is queued
     // for each route space it has no vector in.
-    purge_series_embedding_spaces_in_tx(tx, to_id, embeddings.spaces.spaces(), &ts).await?;
+    purge_series_embedding_spaces_in_tx(tx, to_id, embeddings.spaces.spaces(), ts).await?;
     enqueue_series_head_in_tx(tx, to_id, handle, embeddings).await?;
     Ok(true)
 }
@@ -522,40 +664,155 @@ fn series_leg_sql(table: &str, leg: TransferLeg) -> Result<SqlText, StorageError
 /// 2. If no other live series needs the bytes, move the blob and upload rows in place.
 /// 3. If another owner's live series shares the bytes, mount the source object with destination rows and remap.
 ///
+/// Each blob is decided once, against every series of `handles`, before any
+/// of them is re-homed: a blob that only memories moving with it cite moves
+/// in place, so the source keeps no upload that nothing of its own cites.
+///
 /// The source's rows are never deleted here.
 /// Nothing in S3 is read, written or copied.
 /// The erase path owns refcounted byte deletion, so a shared object survives one owner's erase.
-async fn transfer_cited_blobs(
+async fn move_cited_objects(
     tx: &mut Transaction<'_, Postgres>,
     surfaces: &OwnerSurfaces,
-    handle: uuid::Uuid,
+    handles: &[uuid::Uuid],
     from_id: uuid::Uuid,
     to_id: uuid::Uuid,
 ) -> Result<(), StorageError> {
+    ensure_series_uploads_published(tx, handles, from_id).await?;
     let leg = dedupe_leg(surfaces, BLOB_SURFACE)?;
+    let blob_ids = lock_cited_object_keys(tx, handles, from_id, to_id).await?;
+    if blob_ids.is_empty() {
+        return Ok(());
+    }
+    let shared_blobs = shared_cited_blobs(tx, &blob_ids, handles, to_id).await?;
+    for blob_id in blob_ids {
+        transfer_one_cited_blob(
+            tx,
+            leg,
+            handles,
+            from_id,
+            to_id,
+            blob_id,
+            shared_blobs.contains(&blob_id),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Which of `blob_ids` still have a citing memory outside `handles` and not
+/// already owned by `to_id`, computed once for the whole moving set.
+async fn shared_cited_blobs(
+    tx: &mut Transaction<'_, Postgres>,
+    blob_ids: &[uuid::Uuid],
+    handles: &[uuid::Uuid],
+    to_id: uuid::Uuid,
+) -> Result<BTreeSet<uuid::Uuid>, StorageError> {
+    let shared: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT blob_id
+           FROM proxiima_core.memory_including_forgotten
+          WHERE blob_id = ANY($1::uuid[])
+            AND handle <> ALL($2::uuid[])
+            AND owner_id <> $3",
+    )
+    .bind(blob_ids)
+    .bind(handles)
+    .bind(to_id)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(map_err)?;
+    Ok(shared.into_iter().collect())
+}
+
+/// Lock the object keys of the blobs the series of `handles` under `from_id`
+/// cite that an upload of a third owner also implies, and return the blobs
+/// in id order.
+///
+/// Both re-homing legs of [`transfer_one_cited_blob`] put a `blob_uploads`
+/// row over an object key that another owner's erase may be deciding about
+/// right now: the in-place move hands the row to the destination, and the
+/// mount inserts a second row naming the SAME object. A key only the source's
+/// and the destination's rows imply needs no lock, as in an owner erase:
+/// every other taker of it holds one of their fences, which the caller holds
+/// exclusively. So the locks grow with the objects shared beyond the two
+/// owners, not with the uploads moved. The sorted set is taken once, before
+/// any of it: a lock per leg, or per series of a group move, would grow the
+/// set item by item, which is precisely the shape the lock-order rule forbids.
+async fn lock_cited_object_keys(
+    tx: &mut Transaction<'_, Postgres>,
+    handles: &[uuid::Uuid],
+    from_id: uuid::Uuid,
+    to_id: uuid::Uuid,
+) -> Result<Vec<uuid::Uuid>, StorageError> {
     let blob_ids: Vec<uuid::Uuid> = sqlx::query_scalar(
         "SELECT DISTINCT blob_id
            FROM proxiima_core.memory_including_forgotten
-          WHERE handle = $1 AND owner_id = $2 AND blob_id IS NOT NULL
+          WHERE handle = ANY($1::uuid[]) AND owner_id = $2 AND blob_id IS NOT NULL
           ORDER BY blob_id",
     )
-    .bind(handle)
+    .bind(handles)
     .bind(from_id)
     .fetch_all(&mut **tx)
     .await
     .map_err(map_err)?;
-    // Both re-homing legs below put a `blob_uploads` row over an object key
-    // that another owner's erase may be deciding about right now: the in-place
-    // move hands the row to the destination, and the mount inserts a second
-    // row naming the SAME object. Take the whole sorted key set once, here,
-    // before any of it — a per-leg lock would grow the set item by item, which
-    // is precisely the shape the lock-order rule forbids.
-    let object_keys = blob_upload_object_keys(tx, &blob_ids).await?;
-    lock_object_keys_tx(tx, &object_keys).await?;
-    for blob_id in blob_ids {
-        transfer_one_cited_blob(tx, leg, handle, from_id, to_id, blob_id).await?;
+    if blob_ids.is_empty() {
+        return Ok(blob_ids);
     }
-    Ok(())
+    let shared_keys: Vec<String> = sqlx::query_scalar(concat!(
+        "SELECT DISTINCT k.object_key
+           FROM proxiima_core.blob_uploads u ",
+        upload_implied_keys_sql!(3, 4),
+        "
+          WHERE u.blob_id = ANY($1::uuid[])
+            AND k.object_key IS NOT NULL
+            AND EXISTS (
+                    SELECT 1
+                      FROM proxiima_core.blob_uploads other
+                     WHERE other.owner_id <> ALL($2::uuid[])
+                       AND ",
+        other_upload_implies_key_sql!(),
+        "
+                )
+          ORDER BY k.object_key",
+    ))
+    .bind(&blob_ids)
+    .bind(&[from_id, to_id][..])
+    .bind(CANONICAL_PREFIX)
+    .bind(TRANSFER_PREFIX)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(map_err)?;
+    lock_object_keys_tx(tx, &shared_keys).await?;
+    Ok(blob_ids)
+}
+
+/// The handles among `handles` under `from_id` with a Goal causal relation:
+/// a version a Goal guides, or one a Goal's motivation names, forgotten and
+/// superseded versions included. Causal Goal/Perspective links are same-owner
+/// references, so such a series cannot move away from its Goal.
+/// `Proxiima.OwnerAuthority.transferAdmitted`.
+async fn goal_linked_series(
+    tx: &mut Transaction<'_, Postgres>,
+    from_id: uuid::Uuid,
+    handles: &[uuid::Uuid],
+) -> Result<BTreeSet<uuid::Uuid>, StorageError> {
+    let linked: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT m.handle
+           FROM proxiima_core.memory_including_forgotten m
+          WHERE m.handle = ANY($1::uuid[])
+            AND m.owner_id = $2
+            AND (EXISTS (
+                     SELECT 1 FROM proxiima_core.goal g WHERE g.t = ANY(m.guided_by)
+                 ) OR EXISTS (
+                     SELECT 1 FROM proxiima_core.goal g WHERE g.motivated_by @> ARRAY[m.t]
+                 ))",
+    )
+    .bind(handles)
+    .bind(from_id)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(map_err)?;
+    Ok(linked.into_iter().collect())
 }
 
 /// The tables whose transfer is `FollowOrDedupe`, named where the
@@ -649,25 +906,26 @@ fn remap_sql(entry: &str) -> Result<SqlText, StorageError> {
     sql.push_ident(&table)
         .push(" SET ")
         .push_ident(&column)
-        .push(" = $3 WHERE handle = $1 AND ")
+        .push(" = $3 WHERE handle = ANY($1::uuid[]) AND ")
         .push_ident(&column)
         .push(" = $2");
     Ok(sql)
 }
 
-/// One cited blob, one of the three cases in [`transfer_cited_blobs`].
-/// `Proxiima.ObjectMaintenance.citedObjectTransfer`.
+/// One cited blob of the series of `handles`, one of the three cases in
+/// [`move_cited_objects`]. `Proxiima.ObjectMaintenance.citedObjectTransfer`.
 async fn transfer_one_cited_blob(
     tx: &mut Transaction<'_, Postgres>,
     leg: DedupeLeg,
-    handle: uuid::Uuid,
+    handles: &[uuid::Uuid],
     from_id: uuid::Uuid,
     to_id: uuid::Uuid,
     blob_id: uuid::Uuid,
+    shared: bool,
 ) -> Result<(), StorageError> {
     let DedupeLeg { dedupe_key, remaps } = leg;
     let (schema_id, content_hash, _) =
-        load_cited_blob_source(tx, blob_id, from_id, CitedBlobUploads::Owner).await?;
+        read_cited_blob_source(tx, blob_id, from_id, CitedBlobUploads::Owner).await?;
 
     // Case 1: the destination already owns an identical row. The three
     // columns compared are `blob`'s declared `dedupe_key`, read off the
@@ -675,27 +933,11 @@ async fn transfer_one_cited_blob(
     let existing = find_destination_blob(tx, dedupe_key, to_id, &schema_id, &content_hash).await?;
     if let Some(dest_blob_id) = existing {
         if dest_blob_id != blob_id {
-            remap_handle_refs(tx, remaps, handle, blob_id, dest_blob_id).await?;
+            remap_handle_refs(tx, remaps, handles, blob_id, dest_blob_id).await?;
         }
         return Ok(());
     }
 
-    // Another handle under the source owner also keeps a claim on the object.
-    let shared: bool = sqlx::query_scalar(
-        "SELECT EXISTS (
-             SELECT 1
-               FROM proxiima_core.memory_including_forgotten
-              WHERE blob_id = $1
-                AND handle <> $2
-                AND owner_id <> $3
-         )",
-    )
-    .bind(blob_id)
-    .bind(handle)
-    .bind(to_id)
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(map_err)?;
     if !shared {
         return move_blob_rows_in_place(tx, blob_id, from_id, to_id, &schema_id, &content_hash)
             .await;
@@ -713,10 +955,11 @@ async fn transfer_one_cited_blob(
         },
     )
     .await?;
-    remap_handle_refs(tx, remaps, handle, blob_id, dest_blob_id).await
+    remap_handle_refs(tx, remaps, handles, blob_id, dest_blob_id).await
 }
 
-/// Repoint this series' referring columns from one row to another.
+/// Repoint the referring columns of the series of `handles` from one row to
+/// another.
 ///
 /// `remaps` IS the loop. The declaration lists the referring columns
 /// this crate can see; a column that points at the row by convention rather
@@ -727,13 +970,13 @@ async fn transfer_one_cited_blob(
 async fn remap_handle_refs(
     tx: &mut Transaction<'_, Postgres>,
     remaps: &'static [&'static str],
-    handle: uuid::Uuid,
+    handles: &[uuid::Uuid],
     from_id: uuid::Uuid,
     to_id: uuid::Uuid,
 ) -> Result<(), StorageError> {
     for entry in remaps {
         sqlx::query(remap_sql(entry)?)
-            .bind(handle)
+            .bind(handles)
             .bind(from_id)
             .bind(to_id)
             .execute(&mut **tx)
@@ -786,7 +1029,7 @@ async fn transfer_content_for_handle(
             // own declared `remaps`. No owner filter is needed: this runs
             // BEFORE the generated re-home, so every row of the handle is
             // still the source's.
-            remap_handle_refs(tx, remaps, handle, old_id, new_id).await?;
+            remap_handle_refs(tx, remaps, std::slice::from_ref(&handle), old_id, new_id).await?;
             crate::verbs::content::gc_unreferenced_content(tx, old_id).await?;
         }
     }
@@ -965,7 +1208,7 @@ mod tests {
                 .expect("a remap generates")
                 .as_str(),
             "UPDATE proxiima_core.memory SET blob_id = $3 \
-             WHERE handle = $1 AND blob_id = $2"
+             WHERE handle = ANY($1::uuid[]) AND blob_id = $2"
         );
         assert!(
             remap_sql("blob_id").is_err(),

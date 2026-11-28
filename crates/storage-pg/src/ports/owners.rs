@@ -350,6 +350,27 @@ impl OwnerTransferPort for PgStorage {
         )
         .await
     }
+
+    async fn move_group_to_personal(
+        &self,
+        permit: &proxiima_core::storage_ports::GroupMovePermit,
+        surfaces: &proxiima_core::owner_inverse::OwnerSurfaces,
+        embedding_spaces: &proxiima_core::WriteSpaces,
+        veto: &proxiima_core::storage_ports::MemoryTransferVeto<'_>,
+    ) -> Result<proxiima_core::GroupMoveCounts, StorageError> {
+        access::transfer::move_group_to_personal(
+            &self.pool,
+            &self.platform_scope,
+            permit,
+            surfaces,
+            verbs::fact_embeddings::RouteSpaces {
+                spaces: embedding_spaces,
+                non_embeddable_schemas: &self.non_embeddable_schemas,
+            },
+            veto,
+        )
+        .await
+    }
 }
 
 #[async_trait::async_trait]

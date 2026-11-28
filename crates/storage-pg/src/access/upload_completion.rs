@@ -154,11 +154,11 @@ pub async fn complete_upload_in_tx(
     Ok(bucket)
 }
 
-/// Refuse a transfer while upload publication can still attach one of this
-/// series' cited blobs to its source-owned locator.
+/// Refuse a transfer while upload publication can still attach one of the
+/// cited blobs of the series of `handles` to its source-owned locator.
 pub(super) async fn ensure_series_uploads_published(
     tx: &mut Transaction<'_, Postgres>,
-    handle: uuid::Uuid,
+    handles: &[uuid::Uuid],
     from_id: uuid::Uuid,
 ) -> Result<(), StorageError> {
     // Staged rows can still await publication by a direct blob-port caller
@@ -185,7 +185,7 @@ pub(super) async fn ensure_series_uploads_published(
                 AND b.blob_id IN (
                     SELECT m.blob_id
                       FROM proxiima_core.memory_including_forgotten m
-                     WHERE m.handle = $2
+                     WHERE m.handle = ANY($2::uuid[])
                        AND m.owner_id = $1
                        AND m.blob_id IS NOT NULL
                 )
@@ -231,7 +231,7 @@ pub(super) async fn ensure_series_uploads_published(
          )",
     )
     .bind(from_id)
-    .bind(handle)
+    .bind(handles)
     .bind(super::upload_keys::CANONICAL_PREFIX)
     .fetch_one(&mut **tx)
     .await

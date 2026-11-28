@@ -399,7 +399,7 @@ pub use storage_ports::{
     EmbeddingReconcileOptions, EmbeddingReconcileOutcome, EmbeddingReconcileScope,
     EmbeddingSpaceCounts, EmbeddingSpaceCoverage, EmbeddingSpaceRole, EmbeddingTextPort,
     EmbeddingWriteOutcome, EmbeddingWritePort, FactIngestPort, GoalReadPort, GoalWritePort,
-    HostStateParticipantDescriptor, HostStateParticipantId, HostStateWriteOrigin,
+    GroupMoveCounts, HostStateParticipantDescriptor, HostStateParticipantId, HostStateWriteOrigin,
     HostStateWritePermit, InboundPinQuery, MAX_EMBEDDING_DIAGNOSTIC_UNITS, MemoryAuthoringPort,
     MemoryInspectPort, MemoryReadPort, OperatorMaintenanceProof, OwnerAccessReadPort,
     OwnerDropProofPort, OwnerEraseAuthorityPort, OwnerInversePort, OwnerMembershipAdminPort,

@@ -1,16 +1,17 @@
 use crate::MemoryKind;
 use crate::access::{EntityId, Relation};
 use crate::authz::{
-    AuthPath, AuthzContext, AuthzInput, AuthzOperation, AuthzOutcome, MembershipChange,
+    AuthPath, AuthzContext, AuthzInput, AuthzOperation, AuthzOutcome, AuthzVeto, MembershipChange,
 };
 use crate::error::ProtocolError;
 use crate::owner_inverse::OwnerEraseTarget;
 use crate::spiice::TransferRule;
 use crate::storage::StorageError;
 use crate::storage_ports::{
-    MembershipEndpointAuthority, MembershipMemberAuthority, MembershipWritePermit,
+    GroupMoveCounts, GroupMovePermit, MembershipEndpointAuthority, MembershipMemberAuthority,
+    MembershipWritePermit,
 };
-use crate::{GroupId, OwnerId, UserId};
+use crate::{GroupId, MemoryId, OwnerId, UserId};
 
 use super::Engine;
 
@@ -494,6 +495,67 @@ impl Engine {
             ));
         }
         Ok(())
+    }
+
+    /// Move every memory of `group` into the caller's own personal space, in
+    /// one transaction, each with its versions, edges, citations and
+    /// embeddings, and each still naming who wrote it. The destination is
+    /// the caller's: no argument names it, so the call is the receiving
+    /// side's consent. What [`Self::transfer_to_owner`] would refuse stays
+    /// in the group, and so do its Goals: the answer counts them beside the
+    /// moved, and an erase of the group afterwards takes only what stayed.
+    /// A host hook decides the move as a whole and, under the move's fences,
+    /// the transfer of every version it would take, as a transfer of that
+    /// memory asks it.
+    ///
+    /// See `Proxiima.OwnerAuthority.groupMoveOrder`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Forbidden` when the caller lacks administration and
+    /// management on the group (a personal space never manages) or a veto
+    /// denies the move or one memory's transfer, which moves nothing, and
+    /// `Internal` for storage failures and when the host cannot route the
+    /// caller's embeddings.
+    pub async fn move_group_to_personal(
+        &self,
+        authz: &AuthzContext,
+        group: GroupId,
+    ) -> Result<GroupMoveCounts, ProtocolError> {
+        let group_owner = OwnerId::from(group);
+        let admin = self.authorize_owner_admin(authz, &group_owner).await?;
+        require_group_manage(authz, admin.owner())?;
+        self.veto_and_observe_access_admin(
+            authz,
+            &group_owner,
+            admin.owner(),
+            AuthzOperation::GroupMoveToPersonal,
+        )?;
+        let permit = GroupMovePermit::new(admin.into_owner_write(), authz.subject())
+            .ok_or_else(|| ProtocolError::forbidden("requires manage on this owner"))?;
+        let to_owner = permit.destination();
+        let (embedding_spaces, _write_guard) = self.write_route(&to_owner).await?;
+        let veto = |memory: MemoryId| {
+            self.veto_and_observe_access_admin(
+                authz,
+                permit.group(),
+                permit.group(),
+                AuthzOperation::EntityTransfer {
+                    entity: EntityId::Memory(memory),
+                    to_owner,
+                },
+            )
+            .map_err(|refused| AuthzVeto(refused.message))
+        };
+        self.storage()
+            .access_admin
+            .owner_transfer
+            .move_group_to_personal(&permit, &self.owner_surfaces(), &embedding_spaces, &veto)
+            .await
+            .map_err(|err| match err {
+                StorageError::Forbidden(reason) => ProtocolError::forbidden(reason),
+                other => storage_error("move_group_to_personal", &other),
+            })
     }
 
     /// Receiving-side role precedence follows `Proxiima.OwnerAuthority.destinationRoute`.
