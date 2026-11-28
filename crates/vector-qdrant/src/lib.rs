@@ -74,8 +74,10 @@
 //! `entries` drops the chunks of put attempts another put displaced or a
 //! fence reached, a bounded number per call. It lists a key only while
 //! every chunk of its committed publication is there, and withdraws one
-//! short of a chunk from the key's state, its fence and claim kept, so the
-//! store's sweep has the key embedded again. The chunks of an attempt that
+//! short of a chunk from the key's state, fencing the key at that
+//! generation and keeping its claim: no put of that generation or an older
+//! one lands, and the store's sweep has the key embedded again at a newer
+//! one. The chunks of an attempt that
 //! still holds its key's claim stay, as it may yet commit: a writer that
 //! stopped for good while holding it leaves them until another put of the
 //! key takes the claim or a delete fences it, which a store sends as it

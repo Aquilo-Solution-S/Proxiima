@@ -1,7 +1,12 @@
-use proxiima_core::{GoalId, MemoryKind, UserId};
+use proxiima_core::storage_ports::{CandidateBound, VectorEntry};
+use proxiima_core::{EmbeddableEntityRef, GoalId, MemoryId, MemoryKind, UserId};
 
+use super::entries::{abandoned, merge_into, merged_page};
+use super::search::{PageFill, ZeroBand, candidate_page, next_band, rank};
+use super::write::{PreparedPut, slices, unsent};
 use super::*;
-use crate::replies::Landed;
+use crate::layout::CHUNK_KIND;
+use crate::replies::{Hit, Landed, Publication, Shortlisted};
 
 fn space(width: EmbeddingDim) -> EmbeddingSpace {
     EmbeddingSpace::new("m", width)
@@ -414,7 +419,7 @@ fn the_zero_band_follows_the_positive_band_and_both_fill_the_window() {
 #[test]
 fn the_bound_follows_the_ledger() {
     let vectors: serde_json::Value =
-        serde_json::from_str(include_str!("../../core/tests/ledger_vectors.json")).unwrap();
+        serde_json::from_str(include_str!("../../../core/tests/ledger_vectors.json")).unwrap();
     let rows = vectors["Proxiima.Search.chunkCandidateBound"]
         .as_array()
         .unwrap();
@@ -718,8 +723,14 @@ fn the_index_debug_output_names_no_secret() {
             .with_api_key("key-material")
             .unwrap();
     let debug = format!("{:?}", QdrantVectorIndex::new(&config, 4).unwrap());
-    assert!(!debug.contains("key-material"), "{debug}");
-    assert!(debug.contains("store_number: 4"), "{debug}");
+    assert!(
+        !debug.contains("key-material"),
+        "api key leaked into Debug output"
+    );
+    assert!(
+        debug.contains("store_number: 4"),
+        "expected the store number in Debug output"
+    );
 }
 
 /// A gRPC server that answers every request `Unavailable`, as a Qdrant

@@ -404,6 +404,19 @@ semantic leg; lexical search keeps working. Pending debt in `proxiima_core.vecto
 paid on the next drain pass after the index is reachable again, and a
 maintenance pass repairs whatever the index lost.
 
+### Qdrant search caps
+
+The [Qdrant index](host-integration.md#vector-index) bounds the work one
+semantic search does with three caps of 32,768 each, counted apart. A search
+past any of them fails with `StorageError::Unavailable` rather than answer a
+page it cannot rank exactly; lexical search keeps working.
+
+| Cap | What it counts | Action |
+|---|---|---|
+| `MAX_TIE_GROUPS` | Groups the graph shortlists while the search widens to settle its window's cutoff, memories tied at the cutoff included | Narrow the search's owners or window; many memories with one vector tie |
+| Unsynced states (the same bound) | Keys whose owner or head update reached their state and not yet their chunks, which the search scores apart | Keep the index reachable: the debt drain retries each owner or head update that failed between its steps, and the retry clears its mark |
+| `MAX_ZERO_BAND_SCANNED` | State points the search reads to list memories at score zero when fewer than its window score above it; `PROXIIMA_QDRANT_TIMEOUT_SECONDS` bounds that band as a whole too | Narrow the search's owners or window |
+
 ### Scale run
 
 `crates/storage-pg/tests/scale_run.rs` measures vector search under owner scope

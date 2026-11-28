@@ -487,7 +487,10 @@ mod tests {
         .unwrap()
         .unwrap();
         let debug = format!("{config:?}");
-        assert!(!debug.contains(MARKER), "{debug}");
-        assert!(debug.contains("[REDACTED]"), "{debug}");
+        assert!(!debug.contains(MARKER), "api key leaked into Debug output");
+        assert!(
+            debug.contains("[REDACTED]"),
+            "expected redacted marker in Debug output"
+        );
     }
 }
