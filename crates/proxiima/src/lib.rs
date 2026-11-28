@@ -168,6 +168,9 @@ pub use proxiima_core::authz::SystemAuthority;
 /// Declares a host's own settings ([`SpiiceApp::settings`]).
 pub use proxiima_core::settings;
 pub use proxiima_spiice as spiice;
+/// A store's chunk vectors in Qdrant, for [`RuntimeBuilder::qdrant_vector_index`].
+#[cfg(feature = "vector-qdrant")]
+pub use proxiima_vector_qdrant as vector_qdrant;
 
 /// One Owner per embedded host: a Group principal.
 ///

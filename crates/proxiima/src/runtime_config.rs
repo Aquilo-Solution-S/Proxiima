@@ -52,6 +52,14 @@ impl std::fmt::Debug for PlatformAuthContext {
 pub type PlatformAuthenticatorFactory =
     Arc<dyn Fn(PlatformAuthContext) -> Result<Arc<dyn Authenticator>, ProxiimaError> + Send + Sync>;
 
+/// Builds the store's vector index for the store number the builder
+/// resolves, the one its database opens as.
+type VectorIndexForStore = Arc<
+    dyn Fn(u16) -> Result<Arc<dyn proxiima_core::storage_ports::VectorIndex>, ProxiimaError>
+        + Send
+        + Sync,
+>;
+
 pub(crate) const DUPLICATE_HOST_STATE_PARTICIPANT: &str = "a host-state participant is already registered and a unit of work dispatches to exactly one; register one participant that serves every command type (docs/host-integration.md)";
 
 /// Runtime configuration builder for host applications.
@@ -78,7 +86,7 @@ pub struct RuntimeBuilder {
     platform_authenticator: Option<PlatformAuthenticatorFactory>,
     host_tools: Option<Arc<dyn HostTools>>,
     host_resources: Option<Arc<dyn HostResources>>,
-    vector_index: Option<Arc<dyn proxiima_core::storage_ports::VectorIndex>>,
+    vector_index: Option<VectorIndexForStore>,
     resource_metadata: Option<ResourceServerMetadata>,
     embed_client: Option<Arc<dyn EmbeddingClient>>,
     embedding_router: Option<Arc<dyn EmbeddingRouter>>,
@@ -725,11 +733,40 @@ impl RuntimeBuilder {
     /// needs no `vector` extension. The kind is chosen when the store is
     /// installed.
     #[must_use]
-    pub fn vector_index(
-        mut self,
-        index: Arc<dyn proxiima_core::storage_ports::VectorIndex>,
+    pub fn vector_index(self, index: Arc<dyn proxiima_core::storage_ports::VectorIndex>) -> Self {
+        self.vector_index_for_store(move |_| Ok(Arc::clone(&index)))
+    }
+
+    /// Keep the store's chunk vectors in Qdrant, as
+    /// [`Self::vector_index`] keeps them in an index: the index is built
+    /// from `config` for the store number this builder resolves, the one
+    /// its database opens as, so the two cannot name different stores. A
+    /// `config` the Qdrant client cannot be built from fails the resolve
+    /// with `ProxiimaError::Config`.
+    #[cfg(feature = "vector-qdrant")]
+    #[must_use]
+    pub fn qdrant_vector_index(
+        self,
+        config: proxiima_vector_qdrant::QdrantVectorIndexConfig,
     ) -> Self {
-        self.vector_index = Some(index);
+        self.vector_index_for_store(move |store_number| {
+            let index = proxiima_vector_qdrant::QdrantVectorIndex::new(&config, store_number)
+                .map_err(|error| ProxiimaError::Config(error.to_string()))?;
+            Ok(Arc::new(index))
+        })
+    }
+
+    /// The store's vector index, built by `build` once the store number
+    /// resolves.
+    #[must_use]
+    pub(crate) fn vector_index_for_store(
+        mut self,
+        build: impl Fn(u16) -> Result<Arc<dyn proxiima_core::storage_ports::VectorIndex>, ProxiimaError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.vector_index = Some(Arc::new(build));
         self
     }
 
@@ -1130,8 +1167,9 @@ impl RuntimeBuilder {
     }
 
     /// The storage half of both resolves: the host-state participant, the
-    /// database URLs, the store number and the defaults of the remaining
-    /// storage settings. Not yet validated ([`StorageConfig::validate`]).
+    /// database URLs, the store number, the vector index built for it and
+    /// the defaults of the remaining storage settings. Not yet validated
+    /// ([`StorageConfig::validate`]).
     fn take_storage(&mut self) -> Result<(StorageConfig, StorageParts), ProxiimaError> {
         // `Proxiima.HostState.mergeRegistration`.
         if self.duplicate_host_state_participant {
@@ -1163,7 +1201,11 @@ impl RuntimeBuilder {
             embedding_runtime_policy: self.embedding_runtime_policy.unwrap_or_default(),
         };
         let parts = StorageParts {
-            vector_index: self.vector_index.take(),
+            vector_index: self
+                .vector_index
+                .take()
+                .map(|build| build(store_number))
+                .transpose()?,
             host_state_participant: self.host_state_participant.take(),
         };
         Ok((config, parts))
@@ -1174,9 +1216,10 @@ impl RuntimeBuilder {
     /// # Errors
     ///
     /// Returns `ProxiimaError::Config` for a missing database URL, platform
-    /// URL or store number, a second host-state participant, an invalid pool
-    /// configuration, or a migration URL that does not name the platform
-    /// URL's role and database.
+    /// URL or store number, a second host-state participant, a vector index
+    /// that cannot be built for the store, an invalid pool configuration,
+    /// or a migration URL that does not name the platform URL's role and
+    /// database.
     pub fn resolve_storage(mut self) -> Result<(StorageConfig, StorageParts), ProxiimaError> {
         let (config, parts) = self.take_storage()?;
         config.validate()?;

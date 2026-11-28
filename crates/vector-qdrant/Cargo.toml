@@ -1,0 +1,43 @@
+[package]
+name = "proxiima-vector-qdrant"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+blake3 = { workspace = true }
+# The encoded size of a request, to keep each inside its budget; already
+# linked by the client.
+prost = { version = "0.14.3", default-features = false }
+proxiima-core = { path = "../core" }
+# gRPC only: no snapshot download (reqwest) and no serde payload helpers.
+# The client's own TLS (tonic with ring and native roots) is not optional;
+# every TLS client in this workspace names its provider explicitly, so the
+# extra rustls backend selects nothing by default.
+qdrant-client = { version = "1.20.0", default-features = false }
+# The status code of a Qdrant response error, and the channel that sends a
+# point update once; linked by the client with these features already.
+tonic = { version = "0.14.6", default-features = false, features = ["channel", "tls-native-roots"] }
+thiserror = { workspace = true }
+# A search's zero band runs under one deadline.
+tokio = { workspace = true, features = ["time"] }
+url = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+proxiima-core = { path = "../core", features = ["testkit"] }
+proxiima-storage-pg = { path = "../storage-pg", features = ["testkit"] }
+serde_json = { workspace = true }
+sqlx = { workspace = true }
+# A stand-in gRPC server that counts what the client sends, and answers a
+# point reply past the budget; the codec is the client's own.
+tonic = { version = "0.14.6", default-features = false, features = ["server"] }
+tonic-prost = { version = "0.14.6", default-features = false }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "time"] }

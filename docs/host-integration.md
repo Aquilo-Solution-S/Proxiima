@@ -854,6 +854,111 @@ as a bearer token, and the router refuses any call without it. Its rustdoc
 lists the wire. The client speaks plaintext only to loopback or a named
 plaintext host.
 
+The facade's `vector-qdrant` feature adds `proxiima::vector_qdrant`, a
+`VectorIndex` over Qdrant's gRPC API. A host reads its configuration with
+`QdrantVectorIndexConfig::from_env` (the `PROXIIMA_QDRANT_*` settings in its
+rustdoc; the facade's settings table does not list them) and hands it to
+`RuntimeBuilder::qdrant_vector_index`, which builds the index for the store
+number the runtime resolves, the one its database opens as:
+
+```rust
+use proxiima::vector_qdrant::QdrantVectorIndexConfig;
+
+let config = QdrantVectorIndexConfig::from_env()?;
+let builder = RuntimeBuilder::default().qdrant_vector_index(config);
+```
+
+`PROXIIMA_QDRANT_URL` is a root URL, `scheme://host[:port]`: gRPC sends every
+call to the root, so a URL with a path is refused.
+
+It needs Qdrant 1.20.2 or later, and refuses an older server before its first
+write. It keeps one collection per embedding space, which a standalone
+deployment makes on the first write to it (below),
+holding each chunk's vector twice in full `f32` on disk, scaled to unit length
+and found through int8 quantization, and as it was put, without a graph or
+quantization, beside one vectorless state point per key
+with its committed generation and put attempt, the claim of the attempt under
+way, the delete fence and metadata, and checks the collection's shape once per
+operation on a space, before its first request (a put batch, a delete, an
+owner or head update, a search, and `entries` for each collection it
+lists), refusing one made or replaced another way. A put whose claim a
+writer in another process took before it committed fails with
+`StorageError::Retryable`. Every point request goes through a channel of
+the index's own. Each point update is sent once: the Qdrant client's own
+calls send a failed request again, and a copy Qdrant applies late would run
+out of turn, so a failed update is `StorageError::Unavailable` and the
+store's retry is a new attempt. Every point reply is decoded up to 8 MiB,
+twice what the index sizes a page to, and refused past it as
+`StorageError::Unavailable`, so a collection holding larger points than the
+index writes cannot fill the host's memory. Each
+`entries` call drops a bounded number of chunks that put attempts left once
+another put displaced them or a delete fenced them; the chunks of an attempt
+that still holds its key's claim stay, so a writer that crashed while
+holding it leaves them until another put of that key or a fenced delete,
+which the store's `vector_index_debt` drain sends for the failed put.
+`entries` lists a key only while every chunk of its committed publication
+is there, each looked up by id without its payload or vectors. One short of
+a chunk, which no search ranks, is withdrawn from its key's state where that
+state still holds it, its fence and claim kept: the store's sweep finds the
+head without an entry and has it embedded again, and the put of it drops
+the chunks the withdrawn publication left. A
+model id is at most 1024 bytes; a put of a
+longer one is refused before the store stages its debt. A search finds
+candidates through the quantized graph, reading its shortlist on past every
+short answer and past memories Qdrant ties at a full answer's weakest score,
+then scores each memory it admits exactly, against every
+chunk of its committed publication as it was put, all of them read, summing
+each cosine in `f64` as the reference index does:
+which memories it reads is as approximate as the graph's shortlist, and
+their scores, order and the window's cutoff among them are exact. A search
+that would read more than 32,768 memories to settle its cutoff fails with
+`StorageError::Unavailable` instead. Where
+fewer than the window score above zero among them, it scores every memory
+the filter admits exactly, so that page is exact over all of them. A
+search that lists memories scoring zero to fill its window reads at most
+32,768 of their states, all of it within the configured timeout
+(`PROXIIMA_QDRANT_TIMEOUT_SECONDS`, 1 to 3600 seconds), and fails with
+`StorageError::Unavailable` past either. A delete that stopped partway
+leaves its key absent to every reader until a retry or a newer put
+finishes it. Generations,
+fences and revisions are at most 2^53. The crate's rustdoc describes the
+layout.
+
+Each collection keeps a single replica, with strict mode off. The index makes
+its collections with automatic sharding, `replication_factor` and
+`write_consistency_factor` 1 and strict mode disabled, writes with strong
+ordering, and before it writes anything into a collection, a payload index
+or `entries`' sweep of abandoned chunks included, and before it searches
+one, reads where its shards are: it refuses one with more replicas
+configured, custom sharding, strict mode on, a shard on another peer, a
+shard held twice or not active, a shard transfer or a resharding under way.
+Its writes stay safe against each other only where one replica applies
+every update in one order, and strict mode refuses requests it sends. Every
+shard of these collections must be local to the Qdrant peer the index
+talks to, and `QdrantVectorIndexConfig::with_deployment_mode` says how they
+come to be. `DeploymentMode::Standalone`, the default, is for a standalone
+Qdrant: the index makes each collection itself. On a cluster of several
+peers Qdrant spreads the shards of a collection it makes across them, and
+the index refuses such a collection, so a cluster takes
+`DeploymentMode::PreProvisioned`: the operator makes each space's collection
+under its name, shaped as the index makes it, with every shard on the peer
+the index talks to as its only replica; the index makes none, and a write to
+a space without its collection fails with `StorageError::Unavailable`. Do not raise
+a collection's replication factor, add a replica, place a shard on another
+peer, move or reshard its shards while the store's writers run, or enable
+strict mode on it. The placement check is a preflight, run once per
+operation on a space before its first request, not before each request a
+put sends: it is a defence, not a lock, so stop the store's writers before
+changing where a collection's shards are.
+
+The collections named `{prefix}_s{store}_…` belong to that store's index
+alone. Each must be a collection of its own: Qdrant resolves an alias in
+every request but its listing of collections, so the index refuses to read
+or write through a name that is an alias. Do not create aliases under these
+names. The shape check is the same preflight, a defence, not a lock: to drop
+a collection and make it again under the same name, stop every writer of the
+store first.
+
 `nearest` returns a `VectorCandidatePage` with an explicit `CandidateBound` and
 respects `VectorCandidateFilter::supersession` (`HeadsOnly` filters to entries
 whose `is_head` is true, so superseded series versions do not consume the
