@@ -17,7 +17,7 @@ use proxiima_core::{
     AuthPath, AuthzContext, EntityId, GroupId, MemoryId, MemoryKind, OwnerId, Role, StorageError,
     UserId,
 };
-use proxiima_example::{ExampleSpiice, SealedStampV1};
+use proxiima_example::{ExampleSpiice, SealedStampV1, StampV1};
 use uuid::Uuid;
 
 const MEMORY_OWNER_SQL: &str = "SELECT owner_id FROM proxiima_core.memory WHERE t = $1";
@@ -65,26 +65,29 @@ async fn remember_sealed(harness: &ExampleEngine) -> Sealed {
     }
 }
 
-/// Every row a transfer would re-home still carries `source`: the memory, its
-/// head and the shared stamp sidecar row.
+/// The owner of every row a transfer would re-home: the memory, its head and
+/// the shared stamp sidecar row.
+async fn rehomed_row_owners(harness: &ExampleEngine, memory_id: MemoryId) -> [Uuid; 3] {
+    let t = memory_id.into_inner();
+    let mut owners = [Uuid::nil(); 3];
+    for (owner, sql) in owners
+        .iter_mut()
+        .zip([MEMORY_OWNER_SQL, HEAD_OWNER_SQL, STAMP_OWNER_SQL])
+    {
+        *owner = sqlx::query_scalar(sql)
+            .bind(t)
+            .fetch_one(&harness.pool)
+            .await
+            .unwrap_or_else(|err| panic!("{sql}: {err}"));
+    }
+    owners
+}
+
 async fn assert_stays_with_source(harness: &ExampleEngine, sealed: &Sealed) {
-    let t = sealed.memory_id.into_inner();
-    let memory: Uuid = sqlx::query_scalar(MEMORY_OWNER_SQL)
-        .bind(t)
-        .fetch_one(&harness.pool)
-        .await
-        .expect("the memory row");
-    let head: Uuid = sqlx::query_scalar(HEAD_OWNER_SQL)
-        .bind(t)
-        .fetch_one(&harness.pool)
-        .await
-        .expect("the head row");
-    let stamp: Uuid = sqlx::query_scalar(STAMP_OWNER_SQL)
-        .bind(t)
-        .fetch_one(&harness.pool)
-        .await
-        .expect("the shared stamp sidecar row");
-    assert_eq!([memory, head, stamp], [sealed.source.into_inner(); 3]);
+    assert_eq!(
+        rehomed_row_owners(harness, sealed.memory_id).await,
+        [sealed.source.into_inner(); 3]
+    );
 }
 
 #[tokio::test]
@@ -213,5 +216,60 @@ async fn a_caller_who_may_not_manage_the_source_is_not_told_the_schema() {
         !err.message.contains("sealed-stamp"),
         "the refusal names no schema: {}",
         err.message
+    );
+}
+
+/// A group move leaves a sealed stamp in its group and counts it, beside the
+/// plain stamp it moves with the sidecar row the two share.
+/// `Proxiima.OwnerAuthority.transferAdmitted`.
+#[tokio::test]
+async fn a_group_move_leaves_a_sealed_stamp_in_the_group_and_counts_it() {
+    let harness = ExampleEngine::new("proxiima_not_transferable_group_move", |_| {}).await;
+    let caller = UserId::new(Uuid::now_v7());
+    let group = GroupId::new(Uuid::now_v7());
+    let group_owner = OwnerId::from(group);
+    let manager = authenticated_context(AuthzContext::for_subject_with_role(
+        caller,
+        [(group_owner, Role::admin())],
+        AuthPath::HostBearer,
+    ));
+    let sealed = remember_sealed_as(&harness, &manager, group_owner).await;
+    let plain = StampV1 {
+        mark: "plain-mark".to_owned(),
+    };
+    let plain = harness
+        .engine
+        .ingest_fact(
+            &manager,
+            FactWrite::new(group_owner, StampV1::SCHEMA_ID, &plain),
+        )
+        .await
+        .expect("the plain stamp is remembered")
+        .memory_id;
+
+    let counts = harness
+        .engine
+        .move_group_to_personal(&manager, group)
+        .await
+        .expect("the group's manager moves its memories");
+
+    assert_eq!(
+        counts,
+        proxiima::GroupMoveCounts {
+            moved: 1,
+            not_transferable: 1,
+            linked_to_goal: 0,
+            goals: 0,
+        }
+    );
+    assert_eq!(
+        rehomed_row_owners(&harness, plain).await,
+        [caller.into_inner(); 3],
+        "the plain stamp is the caller's, its sidecar row with it"
+    );
+    assert_eq!(
+        rehomed_row_owners(&harness, sealed).await,
+        [group.into_inner(); 3],
+        "the sealed stamp stays in the group"
     );
 }

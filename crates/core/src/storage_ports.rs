@@ -30,7 +30,8 @@ mod write_session;
 
 pub use crate::goal_collaboration::GoalCollaborationPort;
 pub use access::{
-    EntryReadRoute, OwnerAccessReadPort, OwnerMembershipAdminPort, OwnerTransferPort, VisibleEntry,
+    EntryReadRoute, GroupMoveCounts, MemoryTransferVeto, OwnerAccessReadPort,
+    OwnerMembershipAdminPort, OwnerTransferPort, VisibleEntry,
 };
 pub(crate) use bundle::{
     EngineStoragePorts, GoalCommandStoragePorts, QueryStoragePorts, ReadVerbStoragePorts,
@@ -96,7 +97,7 @@ pub use memory::{
 };
 pub use owner_inverse::{OwnerDropProofPort, OwnerEraseAuthorityPort, OwnerInversePort};
 pub use proof::{
-    HostStateWriteOrigin, HostStateWritePermit, MembershipEndpointAuthority,
+    GroupMovePermit, HostStateWriteOrigin, HostStateWritePermit, MembershipEndpointAuthority,
     MembershipMemberAuthority, MembershipWritePermit, OperatorMaintenanceProof, OwnerWritePermit,
     WriteAuthority,
 };

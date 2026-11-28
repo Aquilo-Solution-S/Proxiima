@@ -4344,7 +4344,7 @@ stateDiagram-v2
 | no | yes | mountSource |
 | no | no | moveRows |
 
-- cited object transfer: Reuse identical destination metadata first, move unshared rows in place, or mount shared bytes with independent metadata.
+- cited object transfer: Reuse identical destination metadata first, move unshared rows in place, or mount shared bytes with independent metadata. An object is shared while a memory that does not move with it, outside the destination, cites it; a group move asks once for every series it moves.
 
 | changed | nonzero | warn stuck |
 | --- | --- | --- |
@@ -4960,6 +4960,14 @@ stateDiagram-v2
 - requireSelectedVersion
 - compareHeadOwner
 
+**Group move step**: The admission checks of moving a group's memories into its caller's own personal space. No argument names the destination, so the call is the receiving side's consent.
+
+- authorizeSource: Administration and management on the source group, which a personal space never has.
+- applyVetoes
+- resolveDestinationEmbeddings
+- vetoEachTransfer: Under both fences, the host's veto on each version's transfer, as a transfer of that memory asks it, for every series `transferAdmitted` admits; one refusal moves nothing.
+- moveAdmittedSeries: In the same transaction, move every series `transferAdmitted` admits, and count the rest and the group's Goals, which stay.
+
 **current space key** = "current": The key selecting the session's current memory space.
 
 **space write order** = \[resolve, narrow, authorizeVerb]: The admission order of a write into a selected space.
@@ -4979,6 +4987,10 @@ stateDiagram-v2
 **transfer order** = \[checkEntityKind, refuseOwnPersonalDestination, findVisibleSource, authorizeSource, authorizeDestination, checkSchema, refuseSameOwner, applyVetoes, resolveDestinationEmbeddings, moveSeries]: Owner transfer admission steps, in order.
 
 **captured transfer** = \[lockBothOwners, lockSeriesVersions, requireSelectedVersion, compareHeadOwner]: A stale capture cannot transfer a replacement series at the same handle.
+
+**group move order** = \[authorizeSource, applyVetoes, resolveDestinationEmbeddings, vetoEachTransfer, moveAdmittedSeries]: Group move admission steps, in order.
+
+**group move fences** = \[lockBothOwners, compareHeadOwner]: Both owner fences, held exclusively, keep every writer off both owners' rows, so a group move takes no series lock and each head still moves by compare-and-set.
 
 | access ceiling | rank |
 | --- | --- |

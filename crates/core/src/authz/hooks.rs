@@ -78,6 +78,11 @@ pub enum AuthzOperation {
     /// There is no share: an owner transfer is the only cross-owner move,
     /// and the series leaves the source owner's view entirely.
     EntityTransfer { entity: EntityId, to_owner: OwnerId },
+    /// Every memory of the resolved owner, a group, moving into the
+    /// subject's own personal space. The move then asks [`Self::EntityTransfer`]
+    /// for every version it would take, so a hook that vetoes one memory's
+    /// transfer keeps the whole group where it is.
+    GroupMoveToPersonal,
     /// A separate Goal authority route. The resolved owner is the captured
     /// Goal controller; storage rechecks both it and the operation's grant.
     GoalCollaboration {

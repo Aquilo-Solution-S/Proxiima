@@ -60,6 +60,19 @@ pub(super) async fn load_cited_blob_source(
     lock_owner_fence_shared_tx(tx, &proxiima_core::OwnerId::from(owner_id)).await?;
     let object_keys = blob_upload_object_keys(tx, &[blob_id]).await?;
     lock_object_keys_tx(tx, &object_keys).await?;
+    read_cited_blob_source(tx, blob_id, owner_id, uploads).await
+}
+
+/// [`load_cited_blob_source`] under the locks a transfer already holds: the
+/// source owner's fence exclusively, and every key of the blob that an
+/// upload of a third owner also implies. Locking each blob's keys again
+/// would hold a lock per upload for the transaction.
+pub(super) async fn read_cited_blob_source(
+    tx: &mut Transaction<'_, Postgres>,
+    blob_id: uuid::Uuid,
+    owner_id: uuid::Uuid,
+    uploads: CitedBlobUploads,
+) -> Result<(String, Vec<u8>, Option<uuid::Uuid>), StorageError> {
     let Some((schema_id, content_hash)) = sqlx::query_as::<_, (String, Vec<u8>)>(
         "SELECT schema_id, content_hash FROM proxiima_core.blob
           WHERE blob_id = $1 AND owner_id = $2 FOR UPDATE",

@@ -483,6 +483,87 @@ impl OwnerWritePermit {
     }
 }
 
+/// Sealed carrier of an admitted group move: administration and management
+/// of the group, the host's veto on the move, and the personal space of the
+/// caller it moves into. Only the engine's group-move gate mints one
+/// (`Proxiima.OwnerAuthority.groupMoveOrder`), so a storage backend never
+/// moves a group on an ordinary write permit, and the destination is always
+/// the caller's own, never a group's.
+///
+/// ```compile_fail
+/// use proxiima_core::storage_ports::GroupMovePermit;
+/// let _ = GroupMovePermit::new(todo!(), todo!());
+/// ```
+#[derive(Debug)]
+pub struct GroupMovePermit {
+    group: OwnerWritePermit,
+    destination: OwnerId,
+    _private: (),
+}
+
+impl GroupMovePermit {
+    /// `group` is the engine's administration permit on the group. `None`
+    /// when the group is `caller`'s own personal space, which a move could
+    /// only leave where it is.
+    pub(crate) fn new(group: OwnerWritePermit, caller: crate::UserId) -> Option<Self> {
+        let destination = OwnerId::from(caller);
+        (*group.owner() != destination).then_some(Self {
+            group,
+            destination,
+            _private: (),
+        })
+    }
+
+    /// `caller`'s administration of `group`, as the engine admits a group
+    /// move. Production permits are minted only by the engine's gate.
+    ///
+    /// # Panics
+    ///
+    /// When `group` is `caller`'s own personal space.
+    #[cfg(any(test, feature = "testkit"))]
+    #[must_use]
+    pub fn for_tests(group: crate::GroupId, caller: crate::UserId) -> Self {
+        let owner = OwnerId::from(group);
+        let roles = crate::OwnerRoles::scoped_to(caller, owner, crate::Role::admin());
+        let admin = OwnerWritePermit {
+            owner,
+            authority: WriteAuthority::Administration,
+            owner_scope: Some(OwnerScope::from_verified_roles(
+                roles,
+                None,
+                crate::WriterAttribution {
+                    by: caller.into_inner(),
+                    via: None,
+                },
+            )),
+            transfer_destination: None,
+            delegated: None,
+            reads: crate::authz::BoundReadSet::default(),
+            _private: (),
+        };
+        Self::new(admin, caller).expect("a group move leaves the caller's personal space")
+    }
+
+    /// The group whose memories move.
+    #[must_use]
+    pub const fn group(&self) -> &OwnerId {
+        self.group.owner()
+    }
+
+    /// The caller's personal space, where the memories move.
+    #[must_use]
+    pub const fn destination(&self) -> OwnerId {
+        self.destination
+    }
+
+    /// The administration of the group this move was admitted on, for the
+    /// backend's own owner-lifecycle checks.
+    #[must_use]
+    pub const fn group_permit(&self) -> &OwnerWritePermit {
+        &self.group
+    }
+}
+
 /// Unforgeable witness that engine admission already authorized the
 /// agent-authored derived-memory write — owner write permit, supersedes
 /// ownership/kind checks, and read authority on every declared origin and
@@ -559,5 +640,22 @@ impl OperatorMaintenanceProof {
     #[must_use]
     pub(crate) const fn new() -> Self {
         Self { _private: () }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_group_move_moves_out_of_a_group_and_never_out_of_its_callers_own_space() {
+        let caller = crate::UserId::new(uuid::Uuid::now_v7());
+        let group = crate::GroupId::new(uuid::Uuid::now_v7());
+        let admitted = GroupMovePermit::for_tests(group, caller);
+        assert_eq!(*admitted.group(), OwnerId::from(group));
+        assert_eq!(admitted.destination(), OwnerId::from(caller));
+
+        let personal = OwnerWritePermit::admin_for_tests(OwnerId::from(caller));
+        assert!(GroupMovePermit::new(personal, caller).is_none());
     }
 }

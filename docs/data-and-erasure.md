@@ -18,6 +18,7 @@ selects a source object within one owner, never a global content hash.
 |---|---|
 | Supersede | Append a new version on a series and retain prior versions ([`Proxiima.Memory.versionAction`](ledger.md#memory)) |
 | Forget | Mark an admission forgotten; keep its rows, identity and declared pins |
+| Group move | Transfer every memory of a group into its caller's personal space in one transaction, and count what stays ([`Proxiima.OwnerAuthority.groupMoveOrder`](ledger.md#owner-authority)) |
 | Owner erase | Destroy the selected owner's declared storage |
 | Source-scope erase | Destroy rows attributable to the selected source within one owner |
 | Spiice-scoped erase | Destroy whole series of the spiice's own schemas in one owner |

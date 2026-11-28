@@ -391,3 +391,171 @@ async fn access_admin_transfer_refuses_a_delegated_context_before_the_membership
     assert_eq!(w.owner_of(entity).await?, source);
     Ok(())
 }
+
+/// Refuses every group move, and records what it was asked.
+#[derive(Debug, Default)]
+struct VetoGroupMoves(Mutex<Vec<AuthzOutcome>>);
+
+impl AuthorizationHook for VetoGroupMoves {
+    fn veto(&self, input: &AuthzInput<'_>) -> Result<(), proxiima_core::authz::AuthzVeto> {
+        if input.operation == AuthzOperation::GroupMoveToPersonal {
+            return Err(proxiima_core::authz::AuthzVeto(
+                "this host keeps group memories".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn observe(&self, input: &AuthzInput<'_>, outcome: AuthzOutcome) {
+        if input.operation == AuthzOperation::GroupMoveToPersonal {
+            self.0.lock().expect("outcomes lock").push(outcome);
+        }
+    }
+}
+
+/// `Proxiima.OwnerAuthority.groupMoveOrder`: only management of the group
+/// moves its memories, and only into the caller's own personal space. No
+/// role, a member's role without manage, the caller's own personal space as
+/// the source and a raw delegated context are each refused with nothing
+/// moved; an Admin moves the group's memory to the caller.
+#[tokio::test]
+async fn a_group_move_needs_management_of_the_group() -> TestResult {
+    let w = World::new("engine_group_move_manage").await;
+    let caller = user();
+    let group = w.group().await?;
+    let group_owner = OwnerId::from(group);
+    let memory = w.memory_of(group_owner).await?;
+    let own_space = GroupId::new(caller.into_inner());
+    let own_memory = w.memory_of(OwnerId::from(caller)).await?;
+    let manager = |path| {
+        authenticated_context(AuthzContext::for_subject_with_role(
+            caller,
+            [(group_owner, Role::admin())],
+            path,
+        ))
+    };
+
+    for (authz, source, why) in [
+        (holding(caller, []), group, "no role"),
+        (
+            holding(caller, [(group_owner, Role::viewer())]),
+            group,
+            "a viewer",
+        ),
+        (
+            holding(caller, [(group_owner, Role::editor())]),
+            group,
+            "an editor",
+        ),
+        (
+            holding(caller, [(group_owner, write_only())]),
+            group,
+            "admin without manage",
+        ),
+        (
+            manager(AuthPath::HostBearer),
+            own_space,
+            "the caller's own space",
+        ),
+        (
+            manager(AuthPath::Delegated),
+            group,
+            "a raw delegated context",
+        ),
+    ] {
+        let denied = w
+            .engine
+            .move_group_to_personal(&authz, source)
+            .await
+            .expect_err(why);
+        assert_eq!(
+            denied.code,
+            ErrorCode::Forbidden,
+            "{why}: {}",
+            denied.message
+        );
+    }
+    assert_eq!(w.owner_of(memory).await?, group_owner, "nothing moved");
+    assert_eq!(w.owner_of(own_memory).await?, OwnerId::from(caller));
+
+    let counts = w
+        .engine
+        .move_group_to_personal(&manager(AuthPath::HostBearer), group)
+        .await?;
+    assert_eq!(counts.moved, 1);
+    assert_eq!(w.owner_of(memory).await?, OwnerId::from(caller));
+    Ok(())
+}
+
+/// A host hook that vetoes transfers out of a group meets the group move as
+/// its own operation, and its veto leaves every memory where it was.
+#[tokio::test]
+async fn a_host_hook_vetoes_a_group_move() -> TestResult {
+    let hook = Arc::new(VetoGroupMoves::default());
+    let w = World::with_hooks("engine_group_move_veto", vec![hook.clone()]).await;
+    let caller = user();
+    let group = w.group().await?;
+    let memory = w.memory_of(group.into()).await?;
+
+    let denied = w
+        .engine
+        .move_group_to_personal(&holding(caller, [(group.into(), Role::admin())]), group)
+        .await
+        .expect_err("the host vetoes group moves");
+    assert_eq!(denied.code, ErrorCode::Forbidden);
+    assert_eq!(w.owner_of(memory).await?, group.into());
+    assert_eq!(
+        *hook.0.lock().expect("outcomes lock"),
+        [AuthzOutcome::DeniedVeto]
+    );
+    Ok(())
+}
+
+/// Refuses the transfer of one memory, and allows every other operation.
+#[derive(Debug, Default)]
+struct KeepsOneMemory(std::sync::OnceLock<MemoryId>);
+
+impl AuthorizationHook for KeepsOneMemory {
+    fn veto(&self, input: &AuthzInput<'_>) -> Result<(), proxiima_core::authz::AuthzVeto> {
+        match input.operation {
+            AuthzOperation::EntityTransfer {
+                entity: EntityId::Memory(memory),
+                ..
+            } if self.0.get() == Some(&memory) => Err(proxiima_core::authz::AuthzVeto(
+                "this memory stays with its group".into(),
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// A hook that refuses one memory's transfer, and nothing else, meets the
+/// group move in that memory's transfer, which the move asks under its
+/// fences: the refusal keeps every memory of the group where it was.
+#[tokio::test]
+async fn a_veto_on_one_memorys_transfer_keeps_the_whole_group() -> TestResult {
+    let hook = Arc::new(KeepsOneMemory::default());
+    let w = World::with_hooks("engine_group_move_memory_veto", vec![hook.clone()]).await;
+    let caller = user();
+    let group = w.group().await?;
+    let group_owner = OwnerId::from(group);
+    let free = w.memory_of(group_owner).await?;
+    let kept = w.memory_of(group_owner).await?;
+    hook.0.set(kept).expect("the hook names one memory");
+
+    let denied = w
+        .engine
+        .move_group_to_personal(&holding(caller, [(group_owner, Role::admin())]), group)
+        .await
+        .expect_err("the host keeps one memory");
+    assert_eq!(denied.code, ErrorCode::Forbidden, "{}", denied.message);
+    assert!(
+        denied.message.contains("stays with its group"),
+        "the refusal carries the hook's reason: {}",
+        denied.message
+    );
+    for memory in [free, kept] {
+        assert_eq!(w.owner_of(memory).await?, group_owner, "nothing moved");
+    }
+    Ok(())
+}

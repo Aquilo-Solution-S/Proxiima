@@ -1,5 +1,5 @@
 use crate::storage::StorageError;
-use crate::storage_ports::{MembershipWritePermit, OwnerWritePermit};
+use crate::storage_ports::{GroupMovePermit, MembershipWritePermit, OwnerWritePermit};
 use crate::{EntityId, GroupId, MembershipRow, OwnerId, Relation, UserId};
 
 /// The independently checked route through which storage exposed an entry.
@@ -87,6 +87,28 @@ pub trait OwnerAccessReadPort: Send + Sync {
     ) -> Result<Option<OwnerId>, StorageError>;
 }
 
+/// What a group move moved into its caller's personal space, and what it
+/// left in the group by reason (`Proxiima.OwnerAuthority.transferAdmitted`).
+/// Each count is of series: a memory and every version of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GroupMoveCounts {
+    pub moved: u64,
+    /// Left because their schema declares `NotTransferable`.
+    pub not_transferable: u64,
+    /// Left because a Goal guides one of their versions or is motivated by one.
+    pub linked_to_goal: u64,
+    /// The group's Goals, which never transfer.
+    pub goals: u64,
+}
+
+/// The host's veto on moving one memory: the
+/// [`crate::authz::AuthzOperation::EntityTransfer`] a transfer of that
+/// memory would ask. A group move asks it for every version of every series
+/// it would take, under its fences and before any row moves; one refusal
+/// leaves the whole group where it was.
+pub type MemoryTransferVeto<'a> =
+    dyn Fn(crate::MemoryId) -> Result<(), crate::authz::AuthzVeto> + Sync + 'a;
+
 #[async_trait::async_trait]
 pub trait OwnerTransferPort: Send + Sync {
     /// Transfer one memory **series** from the permit's owner to `to_owner`.
@@ -125,6 +147,29 @@ pub trait OwnerTransferPort: Send + Sync {
         surfaces: &crate::owner_inverse::OwnerSurfaces,
         embedding_spaces: &crate::WriteSpaces,
     ) -> Result<bool, StorageError>;
+
+    /// Move every series of the permit's group into its caller's personal
+    /// space, in one transaction, each the way [`Self::transfer_to_owner`]
+    /// moves one. A series `Proxiima.OwnerAuthority.transferAdmitted`
+    /// refuses stays, and so do the group's Goals: the answer counts them
+    /// beside the moved. `veto` is asked for every version of every series
+    /// that would move, before any row moves. Each cited object is decided
+    /// once, against every series that moves: one no memory staying behind
+    /// still cites goes with them. `embedding_spaces` are the destination's
+    /// route, as for a transfer.
+    ///
+    /// # Errors
+    ///
+    /// `Forbidden` with the veto's reason when `veto` refuses a version, and
+    /// otherwise as [`Self::transfer_to_owner`] for any one series; either
+    /// leaves the whole group unmoved.
+    async fn move_group_to_personal(
+        &self,
+        permit: &GroupMovePermit,
+        surfaces: &crate::owner_inverse::OwnerSurfaces,
+        embedding_spaces: &crate::WriteSpaces,
+        veto: &MemoryTransferVeto<'_>,
+    ) -> Result<GroupMoveCounts, StorageError>;
 }
 
 #[async_trait::async_trait]

@@ -484,10 +484,10 @@ pub use proxiima_core::{
     fact_ingest::AuthorizedInlineCitedObject, fact_ingest::AuthorizedNodeLinks,
     owner_inverse::EraseAuthorization, owner_inverse::ExportAuthorization,
     owner_inverse::OwnerEraseContext, owner_inverse::OwnerExportContext,
-    storage_ports::EmbeddingWriteProof, storage_ports::MembershipEndpointAuthority,
-    storage_ports::MembershipMemberAuthority, storage_ports::MembershipWritePermit,
-    storage_ports::OperatorWriteProof, storage_ports::OwnerWritePermit,
-    storage_ports::WriteAuthority,
+    storage_ports::EmbeddingWriteProof, storage_ports::GroupMovePermit,
+    storage_ports::MembershipEndpointAuthority, storage_ports::MembershipMemberAuthority,
+    storage_ports::MembershipWritePermit, storage_ports::OperatorWriteProof,
+    storage_ports::OwnerWritePermit, storage_ports::WriteAuthority,
 };
 /// The memories a session read before it writes
 /// ([`AuthzContext::with_read_set`], #677): the set, one named memory, and
@@ -516,12 +516,13 @@ pub use proxiima_core::{
     storage_ports::EmbeddingWriteHandle, storage_ports::FactIngestHandle,
     storage_ports::GoalReadHandle, storage_ports::GoalWriteHandle,
     storage_ports::MemoryAuthoringHandle, storage_ports::MemoryInspectHandle,
-    storage_ports::MemoryReadHandle, storage_ports::OwnerAccessReadHandle,
-    storage_ports::OwnerDropProofHandle, storage_ports::OwnerEraseAuthorityHandle,
-    storage_ports::OwnerInverseHandle, storage_ports::OwnerMembershipAdminHandle,
-    storage_ports::OwnerTransferHandle, storage_ports::SourceCursorHandle,
-    storage_ports::StoragePortsBuildError, storage_ports::WriteSession,
-    storage_ports::WriteSessionFactory, storage_ports::WriteSessionFactoryHandle,
+    storage_ports::MemoryReadHandle, storage_ports::MemoryTransferVeto,
+    storage_ports::OwnerAccessReadHandle, storage_ports::OwnerDropProofHandle,
+    storage_ports::OwnerEraseAuthorityHandle, storage_ports::OwnerInverseHandle,
+    storage_ports::OwnerMembershipAdminHandle, storage_ports::OwnerTransferHandle,
+    storage_ports::SourceCursorHandle, storage_ports::StoragePortsBuildError,
+    storage_ports::WriteSession, storage_ports::WriteSessionFactory,
+    storage_ports::WriteSessionFactoryHandle,
 };
 /// Rows, cursors and edges the read responses carry ([`QueryRequest`],
 /// [`QueryResponse`], [`MemoryLineageRequest`],
@@ -533,7 +534,7 @@ pub use proxiima_core::{
 };
 /// Request, response and outcome types of the [`Engine`] verbs a host calls:
 /// `get_graph`, `read_fact_citation`, `facts_citing_object`,
-/// `list_members`, `drain_embedding_jobs`, `reconcile_embeddings`,
+/// `list_members`, `move_group_to_personal`, `drain_embedding_jobs`, `reconcile_embeddings`,
 /// `embedding_coverage`, `purge_embedding_spaces`, `complete_upload_as_fact`,
 /// `inbound_pin_nodes`, `load_sketches`, `memory_counts`,
 /// `try_compose`. Without them a host can call each verb and cannot
@@ -543,9 +544,9 @@ pub use proxiima_core::{
     EmbeddingReconcileOptions, EmbeddingReconcileOutcome, EmbeddingReconcileScope,
     EmbeddingSpaceCounts, EmbeddingSpaceCoverage, EmbeddingSpaceRole, FactCitationReadRequest,
     FactsCitingObjectReadRequest, GetGraphReadRequest, GetGraphReadResponse, GroupMemberPage,
-    InboundPinQuery, MAX_EMBEDDING_DIAGNOSTIC_UNITS, MemoryCounts, MemoryGraphPayloadRow,
-    MemorySketch, PinNode, StoragePorts, UploadCompleted, UploadCompletionExpectation,
-    query::FactCitationPage, storage_ports::StoragePortsBuilder,
+    GroupMoveCounts, InboundPinQuery, MAX_EMBEDDING_DIAGNOSTIC_UNITS, MemoryCounts,
+    MemoryGraphPayloadRow, MemorySketch, PinNode, StoragePorts, UploadCompleted,
+    UploadCompletionExpectation, query::FactCitationPage, storage_ports::StoragePortsBuilder,
 };
 /// What [`AuthzContext`] reports about its caller: the invoking tool
 /// [`AuthzContext::invoking_tool`] returns, and the refusal

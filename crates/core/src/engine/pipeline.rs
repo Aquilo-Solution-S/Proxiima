@@ -537,6 +537,7 @@ fn allows(authz: &AuthzContext, owner: &OwnerId, operation: &AuthzOperation) -> 
         AuthzOperation::OwnerAdmin => authz.may_administer(owner),
         AuthzOperation::Membership { .. }
         | AuthzOperation::EntityTransfer { .. }
+        | AuthzOperation::GroupMoveToPersonal
         | AuthzOperation::GoalCollaboration { .. } => false,
     }
 }
@@ -550,6 +551,7 @@ fn denied(operation: &AuthzOperation) -> ProtocolError {
         AuthzOperation::OwnerAdmin
         | AuthzOperation::Membership { .. }
         | AuthzOperation::EntityTransfer { .. }
+        | AuthzOperation::GroupMoveToPersonal
         | AuthzOperation::GoalCollaboration { .. } => "requires admin on this owner".to_owned(),
     })
 }

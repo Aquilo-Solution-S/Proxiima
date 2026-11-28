@@ -1251,6 +1251,13 @@ impl TestGoal {
         self
     }
 
+    /// A Perspective of the goal's owner that motivates it.
+    #[must_use]
+    pub fn motivated_by(mut self, perspective: MemoryId) -> Self {
+        self.command.motivated_by.push(perspective.into_inner());
+        self
+    }
+
     /// Write the goal under `owner`.
     ///
     /// # Errors
