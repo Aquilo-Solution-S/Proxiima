@@ -37,13 +37,16 @@ pub struct EmbeddingRoute {
 /// above the minimum raises it to its revision in the same transaction, so a
 /// purge routed below that revision refuses rather than delete what the
 /// write committed. A declined write consulted no route and skips that
-/// admission.
+/// admission; an unrouted one takes the lock but no minimum, raise or job.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WriteSpaces(WriteAdmission);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum WriteAdmission {
     Declined,
+    Unrouted {
+        owner: crate::OwnerId,
+    },
     Routed {
         owner: crate::OwnerId,
         spaces: Vec<EmbeddingSpace>,
@@ -52,11 +55,21 @@ enum WriteAdmission {
 }
 
 impl WriteSpaces {
-    /// No embedding work and no route consulted: a schema that declines a
+    /// No embedding work and no route admission: a schema that declines a
     /// vector.
     #[must_use]
     pub const fn declined() -> Self {
         Self(WriteAdmission::Declined)
+    }
+
+    /// No embedding work for `owner`, whose route
+    /// [names nothing](EmbeddingRoute::names_nothing) below its minimum
+    /// (`Proxiima.Embeddings.storedWithoutRoute`): the write still takes the
+    /// Owner's route revision lock shared, in the order a routed write takes
+    /// it, but checks no minimum and raises none. The catch-up embeds it.
+    #[must_use]
+    pub const fn unrouted(owner: crate::OwnerId) -> Self {
+        Self(WriteAdmission::Unrouted { owner })
     }
 
     /// `spaces` named by `owner`'s route read at `revision`, for storage
@@ -80,7 +93,9 @@ impl WriteSpaces {
     pub const fn owner(&self) -> Option<&crate::OwnerId> {
         match &self.0 {
             WriteAdmission::Declined => None,
-            WriteAdmission::Routed { owner, .. } => Some(owner),
+            WriteAdmission::Unrouted { owner } | WriteAdmission::Routed { owner, .. } => {
+                Some(owner)
+            }
         }
     }
 
@@ -88,7 +103,7 @@ impl WriteSpaces {
     #[must_use]
     pub fn spaces(&self) -> &[EmbeddingSpace] {
         match &self.0 {
-            WriteAdmission::Declined => &[],
+            WriteAdmission::Declined | WriteAdmission::Unrouted { .. } => &[],
             WriteAdmission::Routed { spaces, .. } => spaces,
         }
     }
@@ -98,7 +113,7 @@ impl WriteSpaces {
     #[must_use]
     pub const fn revision(&self) -> Option<u64> {
         match &self.0 {
-            WriteAdmission::Declined => None,
+            WriteAdmission::Declined | WriteAdmission::Unrouted { .. } => None,
             WriteAdmission::Routed { revision, .. } => *revision,
         }
     }
@@ -108,6 +123,14 @@ impl WriteSpaces {
     #[must_use]
     pub const fn is_declined(&self) -> bool {
         matches!(self.0, WriteAdmission::Declined)
+    }
+
+    /// Whether the write's route named nothing below the Owner's minimum
+    /// ([`Self::unrouted`]), so storage takes the route revision lock but
+    /// admits no route.
+    #[must_use]
+    pub const fn is_unrouted(&self) -> bool {
+        matches!(self.0, WriteAdmission::Unrouted { .. })
     }
 
     /// Whether the write queues no embedding work.
@@ -187,6 +210,15 @@ impl EmbeddingRoute {
     pub const fn with_revision(mut self, revision: u64) -> Self {
         self.revision = Some(revision);
         self
+    }
+
+    /// Whether the route names no client and carries no revision, as a
+    /// revisioned router answers while its provider is off: a memory ingested
+    /// through it is stored with no embedding work
+    /// (`Proxiima.Embeddings.storedWithoutRoute`).
+    #[must_use]
+    pub const fn names_nothing(&self) -> bool {
+        self.current.is_none() && self.next.is_none() && self.revision.is_none()
     }
 
     /// The route revision supplied by the router, if the router versions its

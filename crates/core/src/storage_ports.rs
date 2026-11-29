@@ -63,10 +63,10 @@ pub use delegated_authority::{
     DelegationRevocation, DelegationStorePort,
 };
 pub use embeddings::{
-    EMBEDDING_RECONCILE_DEFAULT_LIMIT, EmbeddingAnnObservability, EmbeddingJobBacklog,
+    AtRevision, EMBEDDING_RECONCILE_DEFAULT_LIMIT, EmbeddingAnnObservability, EmbeddingJobBacklog,
     EmbeddingJobDiagnostic, EmbeddingJobPort, EmbeddingJobState, EmbeddingJobStateParseError,
     EmbeddingJobStatusCounts, EmbeddingMaintenancePort, EmbeddingOrphanCounts,
-    EmbeddingOrphanSweepOutcome, EmbeddingPurgeOutcome, EmbeddingRecallCanary,
+    EmbeddingOrphanSweepOutcome, EmbeddingPurgeBatch, EmbeddingPurgeOutcome, EmbeddingRecallCanary,
     EmbeddingRecallStratum, EmbeddingReconcileOptions, EmbeddingReconcileOutcome,
     EmbeddingReconcileScope, EmbeddingSpaceCounts, EmbeddingSpaceCoverage, EmbeddingSpaceRole,
     EmbeddingTextPort, EmbeddingWrite, EmbeddingWriteOutcome, EmbeddingWritePort,

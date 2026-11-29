@@ -200,7 +200,9 @@ pub(crate) async fn route_min_revision_tx(
 }
 
 /// The route write `spaces` make for `owner`: none for a declined write,
-/// which consulted no route and takes no route lock. A routed write that
+/// which consulted no route and takes no route lock, and none for an
+/// unrouted one, which takes that lock shared but settles no minimum
+/// ([`admit_route_revision_tx`]). A routed write that
 /// names no space and carries no revision is one all the same, since it may
 /// drop the Owner's vectors. The write's admission
 /// ([`admit_route_revision_tx`]) and a write session's floor-write lock taken
@@ -222,13 +224,16 @@ pub(crate) fn route_write<'a>(
             "embedding spaces routed for owner {routed} cannot be written for owner {owner}"
         )));
     }
+    if spaces.is_unrouted() {
+        return Ok(None);
+    }
     Ok(Some((*owner, spaces.revision(), spaces.spaces())))
 }
 
 /// Admit a write that queues `spaces` for `owner` ([`route_write`]): take
 /// `owner`'s route revision lock shared, then refuse when its minimum
-/// revision does not admit the spaces' revision. Only a declined write takes
-/// no lock.
+/// revision does not admit the spaces' revision. An unrouted write takes the
+/// lock and checks nothing; only a declined write takes no lock.
 ///
 /// # Errors
 ///
@@ -243,6 +248,10 @@ pub(crate) async fn admit_route_revision_tx(
 ) -> Result<RouteAdmission, StorageError> {
     match route_write(owner, spaces)? {
         Some(write) => admit_write_routes_tx(conn, &[write]).await,
+        None if spaces.is_unrouted() => {
+            hold_route_revision_tx(conn, owner).await?;
+            Ok(RouteAdmission::default())
+        }
         None => Ok(RouteAdmission::default()),
     }
 }

@@ -1972,6 +1972,30 @@ stateDiagram-v2
 - next
 - unrouted
 
+**At revision**: What a model-move call (fence, reconcile, coverage, purge) at a named route revision does.
+
+- acts
+- routeMoved: Nothing is written: the route moved past the named revision.
+- stale: Refused: the router answered below the named revision, a lagging replica.
+
+**Answered**: The revision the router answers, against the one a call names.
+
+- below
+- at
+- above
+
+**Write route**: The route a write is read through, against the Owner's durable minimum revision.
+
+- namesNothing: No space and no revision, such as a router's answer while its provider is off.
+- meetsMinimum
+- lagsMinimum
+
+**Routed write**: What a write stores.
+
+- storedWithJobs
+- storedWithoutJobs: The memory is stored and searchable by words; the catch-up embeds it once a route names a space.
+- refused
+
 **Transfer step**: Transfer drops non-destination coverage before queueing for the destination live head.
 
 - dropOutsideDestination
@@ -2348,6 +2372,25 @@ stateDiagram-v2
 
 - purge job: Purge removes only unrouted residue and leaves processing jobs to settle.
 
+| answered | minimum above | exact revision |
+| --- | --- | --- |
+| below | yes | stale |
+| below | no | stale |
+| at | yes | routeMoved |
+| at | no | acts |
+| above | yes | routeMoved |
+| above | no | routeMoved |
+
+- exact revision: Each transaction of a call commits only while the router answers its revision and the durable minimum, read under the route revision lock in that transaction, is not above it; a fence records no minimum above the revision it was asked for.
+
+| write route | stored without route |
+| --- | --- |
+| namesNothing | storedWithoutJobs |
+| meetsMinimum | storedWithJobs |
+| lagsMinimum | refused |
+
+- stored without route: An ingest through a route that names nothing never refuses the memory.
+
 | provider call | failure status | provider failure |
 | --- | --- | --- |
 | indexing | http400 | probe |
@@ -2381,6 +2424,8 @@ stateDiagram-v2
 ✓ **an invalidated intent keeps its settled debt**: A failed put never restores or records an intent a purge or a drain already settled.
 
 ✓ **an owner move survives an unsent restore**: An owner move during a failed put is never restored as no debt or as a head update.
+
+✓ **acts only at its revision**: A call acts at no revision but its own.
 
 ## Erasure and export
 

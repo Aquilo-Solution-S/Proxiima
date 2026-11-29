@@ -688,7 +688,7 @@ pub struct EmbeddingSpaceCoverage {
     pub counts: EmbeddingSpaceCounts,
 }
 
-/// Rows [`crate::Engine::purge_embedding_spaces`] deleted.
+/// Rows a purge deleted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EmbeddingPurgeOutcome {
     pub vectors: u64,
@@ -701,6 +701,41 @@ impl std::ops::AddAssign for EmbeddingPurgeOutcome {
         self.vectors += other.vectors;
         self.heads += other.heads;
         self.jobs += other.jobs;
+    }
+}
+
+/// One batch of [`crate::Engine::purge_embedding_spaces`]: what it deleted,
+/// and whether another call may delete more. A `processing` job the batch
+/// kept is not counted as more: it is purged once its drain settles it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EmbeddingPurgeBatch {
+    pub deleted: EmbeddingPurgeOutcome,
+    /// A count reached the batch size, so rows may be left.
+    pub more: bool,
+}
+
+/// What a model-move call at an exact route revision did
+/// (`Proxiima.Embeddings.exactRevision`): its answer at that revision, or
+/// nothing, because the Owner's route has moved past it.
+#[must_use]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AtRevision<T> {
+    /// The route was at the revision, and the call acted at it.
+    Done(T),
+    /// The router answers a later revision, or a fence, purge or write
+    /// recorded one as the Owner's minimum: the transaction that found it
+    /// wrote nothing. A reconcile's earlier transactions keep the jobs they
+    /// queued, which the drain embeds only while their revision is admitted.
+    RouteMoved,
+}
+
+impl<T> AtRevision<T> {
+    /// The answer at the revision, or `None` once the route moved past it.
+    pub fn done(self) -> Option<T> {
+        match self {
+            Self::Done(value) => Some(value),
+            Self::RouteMoved => None,
+        }
     }
 }
 

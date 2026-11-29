@@ -469,6 +469,23 @@ pub use proxiima_core::{
     own_erase::SeriesEraseOutcome, own_erase::SeriesEraseReport, own_erase::SeriesEraseRequest,
     own_erase::SeriesEraseSelection,
 };
+/// Request, response and outcome types of the [`Engine`] verbs a host calls:
+/// `get_graph`, `read_fact_citation`, `facts_citing_object`,
+/// `list_members`, `move_group_to_personal`, `drain_embedding_jobs`, `reconcile_embeddings`,
+/// `embedding_coverage`, `purge_embedding_spaces`, `complete_upload_as_fact`,
+/// `inbound_pin_nodes`, `load_sketches`, `memory_counts`,
+/// `try_compose`. Without them a host can call each verb and cannot
+/// write its argument or result in a signature.
+pub use proxiima_core::{
+    AtRevision, EmbeddingDrainOutcome, EmbeddingJobDiagnostic, EmbeddingJobState,
+    EmbeddingPurgeBatch, EmbeddingPurgeOutcome, EmbeddingReconcileOptions,
+    EmbeddingReconcileOutcome, EmbeddingReconcileScope, EmbeddingSpaceCounts,
+    EmbeddingSpaceCoverage, EmbeddingSpaceRole, FactCitationReadRequest,
+    FactsCitingObjectReadRequest, GetGraphReadRequest, GetGraphReadResponse, GroupMemberPage,
+    GroupMoveCounts, InboundPinQuery, MAX_EMBEDDING_DIAGNOSTIC_UNITS, MemoryCounts,
+    MemoryGraphPayloadRow, MemorySketch, PinNode, StoragePorts, UploadCompleted,
+    UploadCompletionExpectation, query::FactCitationPage, storage_ports::StoragePortsBuilder,
+};
 /// Host authentication: the argument and error types of
 /// [`Authenticator::authenticate`], and [`authenticate`], the one mint of the
 /// [`OwnerScope`] witness [`AuthzContext::owner_scope`] returns.
@@ -531,22 +548,6 @@ pub use proxiima_core::{
 pub use proxiima_core::{
     Edge, EdgeEndpoint, EdgeKind, EdgeTargetProjection, EntityRef, query::FactCitationCursor,
     query::GoalRow, query::MemoryLineageCursor, query::QueryCursor, query::QueryPage,
-};
-/// Request, response and outcome types of the [`Engine`] verbs a host calls:
-/// `get_graph`, `read_fact_citation`, `facts_citing_object`,
-/// `list_members`, `move_group_to_personal`, `drain_embedding_jobs`, `reconcile_embeddings`,
-/// `embedding_coverage`, `purge_embedding_spaces`, `complete_upload_as_fact`,
-/// `inbound_pin_nodes`, `load_sketches`, `memory_counts`,
-/// `try_compose`. Without them a host can call each verb and cannot
-/// write its argument or result in a signature.
-pub use proxiima_core::{
-    EmbeddingDrainOutcome, EmbeddingJobDiagnostic, EmbeddingJobState, EmbeddingPurgeOutcome,
-    EmbeddingReconcileOptions, EmbeddingReconcileOutcome, EmbeddingReconcileScope,
-    EmbeddingSpaceCounts, EmbeddingSpaceCoverage, EmbeddingSpaceRole, FactCitationReadRequest,
-    FactsCitingObjectReadRequest, GetGraphReadRequest, GetGraphReadResponse, GroupMemberPage,
-    GroupMoveCounts, InboundPinQuery, MAX_EMBEDDING_DIAGNOSTIC_UNITS, MemoryCounts,
-    MemoryGraphPayloadRow, MemorySketch, PinNode, StoragePorts, UploadCompleted,
-    UploadCompletionExpectation, query::FactCitationPage, storage_ports::StoragePortsBuilder,
 };
 /// What [`AuthzContext`] reports about its caller: the invoking tool
 /// [`AuthzContext::invoking_tool`] returns, and the refusal

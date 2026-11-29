@@ -1343,9 +1343,12 @@ async fn write_fence_drains_earlier_writes_and_refuses_a_lagging_route() {
     assert!(futures::FutureExt::now_or_never(fence.as_mut()).is_none());
 
     drop(earlier);
-    let fenced = fence
+    let crate::AtRevision::Done(fenced) = fence
         .await
-        .expect("fence settles once the earlier write drops");
+        .expect("fence settles once the earlier write drops")
+    else {
+        panic!("the route is at the fenced revision");
+    };
     assert_eq!(fenced.revision(), Some(2));
     drop(later);
 
@@ -1375,11 +1378,13 @@ async fn write_fence_drains_earlier_writes_and_refuses_a_lagging_route() {
     assert_eq!(refused.code, crate::ErrorCode::Internal);
 }
 
-/// A fence through a gateway lagging the Owner's stored minimum is refused:
-/// the gateway's revision meets the revision the fence names, but the store
-/// already holds a higher minimum, so no route older than it is answered.
+/// A fence acts only at its own revision
+/// (`Proxiima.Embeddings.exactRevision`): one named below the route the
+/// gateway answers, or below the Owner's stored minimum, answers that the
+/// route moved and records no minimum, so a fence never raises the minimum
+/// above the revision it was asked for.
 #[tokio::test]
-async fn a_fence_below_the_stored_minimum_is_refused() {
+async fn a_fence_records_no_minimum_but_the_revision_it_names() {
     use std::sync::Arc;
 
     use crate::embedding::{BoundEmbeddingClient, EmbeddingRoute};
@@ -1399,21 +1404,35 @@ async fn a_fence_below_the_stored_minimum_is_refused() {
     )
     .with_embedding_router(router.clone());
     let owner = crate::OwnerId::from(crate::UserId::new(uuid::Uuid::now_v7()));
-    engine
+    let minimum = || async {
+        engine
+            .embedding_route_min_revisions(std::slice::from_ref(&owner))
+            .await
+            .expect("minimum")
+            .get(&owner)
+            .copied()
+    };
+    let moved = engine
+        .fence_embedding_writes_at_revision(&owner, 7)
+        .await
+        .expect("a fence below the route");
+    assert!(matches!(moved, crate::AtRevision::RouteMoved), "{moved:?}");
+    assert_eq!(minimum().await, None, "a fence at 7 records nothing of 8");
+
+    let fenced = engine
         .fence_embedding_writes_at_revision(&owner, 8)
         .await
         .expect("the minimum rises to 8");
+    assert!(matches!(fenced, crate::AtRevision::Done(_)), "{fenced:?}");
+    assert_eq!(minimum().await, Some(8));
 
     *router.fresh.lock().expect("router lock") = rev7;
-    let refused = engine
+    let moved = engine
         .fence_embedding_writes_at_revision(&owner, 7)
         .await
-        .map(|route| route.revision())
-        .expect_err("a route below the stored minimum");
-    assert!(
-        matches!(refused, crate::StorageError::RouteRevisionStale(_)),
-        "{refused:?}"
-    );
+        .expect("a route below the stored minimum");
+    assert!(matches!(moved, crate::AtRevision::RouteMoved), "{moved:?}");
+    assert_eq!(minimum().await, Some(8));
 }
 
 /// A drain whose cached route lacks a claimed job's space looks the route up
@@ -1483,10 +1502,13 @@ async fn a_drain_refresh_below_the_floor_never_embeds_in_the_retired_space() {
         ),
     )
     .with_embedding_router(router.clone());
-    engine
-        .fence_embedding_writes_at_revision(&owner, 2)
-        .await
-        .expect("fence at revision 2");
+    assert!(matches!(
+        engine
+            .fence_embedding_writes_at_revision(&owner, 2)
+            .await
+            .expect("fence at revision 2"),
+        crate::AtRevision::Done(_)
+    ));
 
     // The gateway lags: past the cache it still answers revision 1.
     *router.fresh.lock().expect("router lock") = rev1;
@@ -1595,10 +1617,13 @@ impl AliasMove {
     async fn engine(self, ports: crate::StoragePorts) -> (crate::Engine, Self) {
         let engine = crate::Engine::new_or_panic_for_tests(self.registry.clone(), ports)
             .with_embedding_router(self.router.clone());
-        engine
-            .fence_embedding_writes_at_revision(&self.canonical, 10)
-            .await
-            .expect("fence B at revision 10");
+        assert!(matches!(
+            engine
+                .fence_embedding_writes_at_revision(&self.canonical, 10)
+                .await
+                .expect("fence B at revision 10"),
+            crate::AtRevision::Done(_)
+        ));
         (engine, self)
     }
 
@@ -1842,10 +1867,13 @@ async fn a_move_during_an_earlier_owners_embed_keeps_a_later_owner_off_its_retir
             router.0.lock().expect("routes lock").insert(second, route);
         };
         set(EmbeddingRoute::current(replacement).with_revision(2));
-        engine
-            .fence_embedding_writes_at_revision(&second, 2)
-            .await
-            .expect("fence the second owner at revision 2");
+        assert!(matches!(
+            engine
+                .fence_embedding_writes_at_revision(&second, 2)
+                .await
+                .expect("fence the second owner at revision 2"),
+            crate::AtRevision::Done(_)
+        ));
         set(lagging);
         release.notify_one();
     };
@@ -1955,20 +1983,26 @@ async fn refused_batch_after_a_move(claims: u128) {
         ),
     )
     .with_embedding_router(router.clone());
-    engine
-        .fence_embedding_writes_at_revision(&owner, 7)
-        .await
-        .expect("fence at revision 7");
+    assert!(matches!(
+        engine
+            .fence_embedding_writes_at_revision(&owner, 7)
+            .await
+            .expect("fence at revision 7"),
+        crate::AtRevision::Done(_)
+    ));
 
     let move_owner = async {
         started.notified().await;
         let rev8 = EmbeddingRoute::current(replacement).with_revision(8);
         *router.cached.lock().expect("router lock") = rev8.clone();
         *router.fresh.lock().expect("router lock") = rev8;
-        engine
-            .fence_embedding_writes_at_revision(&owner, 8)
-            .await
-            .expect("fence at revision 8");
+        assert!(matches!(
+            engine
+                .fence_embedding_writes_at_revision(&owner, 8)
+                .await
+                .expect("fence at revision 8"),
+            crate::AtRevision::Done(_)
+        ));
         release.notify_one();
     };
     let (drained, ()) = tokio::join!(engine.drain_embedding_jobs(32), move_owner);
@@ -2111,10 +2145,13 @@ async fn an_inline_embedding_rechecks_the_floor_after_its_text_loads() {
     }
     // The move lands while the text loads: revision 2 retires model-a.
     *router.fresh.lock().expect("router lock") = rev2;
-    engine
-        .fence_embedding_writes_at_revision(&owner, 2)
-        .await
-        .expect("fence at revision 2");
+    assert!(matches!(
+        engine
+            .fence_embedding_writes_at_revision(&owner, 2)
+            .await
+            .expect("fence at revision 2"),
+        crate::AtRevision::Done(_)
+    ));
     text.release.notify_one();
     let refused = ensure.await;
 
@@ -2169,7 +2206,10 @@ async fn a_named_reconcile_refuses_a_negative_limit() {
         crate::EmbeddingReconcileOutcome::default()
     );
 
-    let revisioned = engine_with(EmbeddingRoute::current(client).with_revision(1));
+    // At a revision, a pass with no budget or no space reaches no reconcile
+    // but still answers whether the minimum moved past it.
+    let store = std::sync::Arc::new(MoveStore::default());
+    let revisioned = move_engine(&store, EmbeddingRoute::current(client).with_revision(1));
     let refused = revisioned
         .reconcile_embeddings_for_owner_at_revision(&owner, scope, Some(-1), 1)
         .await;
@@ -2177,11 +2217,346 @@ async fn a_named_reconcile_refuses_a_negative_limit() {
         matches!(refused, Err(crate::StorageError::ConstraintViolation(_))),
         "{refused:?}"
     );
-    assert_eq!(
-        revisioned
+    for (floor, expected) in [
+        (
+            None,
+            crate::AtRevision::Done(crate::EmbeddingReconcileOutcome::default()),
+        ),
+        (Some(2), crate::AtRevision::RouteMoved),
+    ] {
+        *store.floor.lock().expect("floor lock") = floor;
+        let zero = revisioned
             .reconcile_embeddings_for_owner_at_revision(&owner, scope, Some(0), 1)
             .await
-            .expect("a zero limit reconciles nothing"),
-        crate::EmbeddingReconcileOutcome::default()
+            .expect("a zero limit reconciles nothing");
+        assert_eq!(zero, expected, "minimum {floor:?}");
+    }
+    let store = std::sync::Arc::new(MoveStore::default());
+    *store.floor.lock().expect("floor lock") = Some(2);
+    let empty = move_engine(&store, EmbeddingRoute::none().with_revision(1));
+    assert_eq!(
+        empty
+            .reconcile_embeddings_for_owner_at_revision(&owner, scope, None, 1)
+            .await
+            .expect("a route with no space reconciles nothing"),
+        crate::AtRevision::RouteMoved
     );
+}
+
+/// A store for the model-move calls: one Owner's durable minimum, which
+/// refuses a route revision below it as storage does, and a count of the
+/// calls that reached it.
+#[derive(Debug, Default)]
+struct MoveStore {
+    floor: std::sync::Mutex<Option<u64>>,
+    calls: std::sync::atomic::AtomicUsize,
+    purged: crate::EmbeddingPurgeOutcome,
+}
+
+impl MoveStore {
+    fn reach(&self, route_revision: Option<u64>) -> Result<(), crate::StorageError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let floor = *self.floor.lock().expect("floor lock");
+        if crate::revision_meets_floor(route_revision, floor) {
+            return Ok(());
+        }
+        Err(crate::StorageError::RouteRevisionStale(format!(
+            "{route_revision:?} is below the minimum {floor:?}"
+        )))
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::storage_ports::EmbeddingMaintenancePort for MoveStore {
+    async fn embedding_ann_observability(
+        &self,
+        _policy: crate::EmbeddingRuntimePolicy,
+        _proof: crate::storage_ports::OperatorMaintenanceProof,
+    ) -> Result<crate::storage_ports::EmbeddingAnnObservability, crate::StorageError> {
+        Err(crate::StorageError::Internal("unused".into()))
+    }
+    async fn sweep_orphan_embedding_rows(
+        &self,
+        _proof: crate::storage_ports::OperatorMaintenanceProof,
+    ) -> Result<crate::storage_ports::EmbeddingOrphanSweepOutcome, crate::StorageError> {
+        Err(crate::StorageError::Internal("unused".into()))
+    }
+    async fn reconcile_embeddings(
+        &self,
+        options: crate::EmbeddingReconcileOptions<'_>,
+        _policy: crate::EmbeddingRuntimePolicy,
+        _proof: crate::storage_ports::OperatorMaintenanceProof,
+    ) -> Result<crate::EmbeddingReconcileOutcome, crate::StorageError> {
+        self.reach(options.route_revision)?;
+        Ok(crate::EmbeddingReconcileOutcome::default())
+    }
+    async fn reconcile_embeddings_until(
+        &self,
+        _options: crate::EmbeddingReconcileOptions<'_>,
+        _policy: crate::EmbeddingRuntimePolicy,
+        _stop: &crate::storage_ports::ReconcileStop,
+        _proof: crate::storage_ports::OperatorMaintenanceProof,
+    ) -> Result<crate::storage_ports::ReconcileUntilOutcome, crate::StorageError> {
+        Err(crate::StorageError::Internal("unused".into()))
+    }
+    async fn embedding_owner_page(
+        &self,
+        _after: Option<crate::OwnerId>,
+        _limit: i64,
+        _proof: crate::storage_ports::OperatorMaintenanceProof,
+    ) -> Result<Vec<crate::OwnerId>, crate::StorageError> {
+        Ok(Vec::new())
+    }
+    async fn embedding_owner_page_until(
+        &self,
+        _after: Option<crate::OwnerId>,
+        _limit: i64,
+        _stop: &crate::storage_ports::ReconcileStop,
+        _proof: crate::storage_ports::OperatorMaintenanceProof,
+    ) -> Result<crate::OwnerPageUntilOutcome, crate::StorageError> {
+        Ok(crate::OwnerPageUntilOutcome::Settled(Vec::new()))
+    }
+    async fn embedding_coverage(
+        &self,
+        _owner: &crate::OwnerId,
+        _spaces: &[crate::EmbeddingSpace],
+        _non_embeddable_schemas: &[String],
+        route_revision: Option<u64>,
+        _proof: crate::storage_ports::OperatorMaintenanceProof,
+    ) -> Result<Vec<(crate::EmbeddingSpace, crate::EmbeddingSpaceCounts)>, crate::StorageError>
+    {
+        self.reach(route_revision)?;
+        Ok(Vec::new())
+    }
+    async fn purge_embedding_spaces(
+        &self,
+        _owner: &crate::OwnerId,
+        _keep: &[crate::EmbeddingSpace],
+        _limit: i64,
+        route_revision: Option<u64>,
+        _proof: crate::storage_ports::OperatorMaintenanceProof,
+    ) -> Result<crate::EmbeddingPurgeOutcome, crate::StorageError> {
+        self.reach(route_revision)?;
+        Ok(self.purged)
+    }
+    async fn advance_embedding_route_revision(
+        &self,
+        _owner: &crate::OwnerId,
+        min_revision: u64,
+        _routed: &[crate::EmbeddingSpace],
+        _proof: crate::storage_ports::OperatorMaintenanceProof,
+    ) -> Result<u64, crate::StorageError> {
+        self.reach(Some(min_revision))?;
+        *self.floor.lock().expect("floor lock") = Some(min_revision);
+        Ok(min_revision)
+    }
+    async fn embedding_route_min_revisions(
+        &self,
+        owners: &[crate::OwnerId],
+        _proof: crate::storage_ports::OperatorMaintenanceProof,
+    ) -> Result<std::collections::HashMap<crate::OwnerId, u64>, crate::StorageError> {
+        let floor = *self.floor.lock().expect("floor lock");
+        Ok(owners
+            .iter()
+            .filter_map(|owner| floor.map(|floor| (*owner, floor)))
+            .collect())
+    }
+}
+
+/// An engine over `store` whose router answers `route` for every Owner.
+fn move_engine(
+    store: &std::sync::Arc<MoveStore>,
+    route: crate::embedding::EmbeddingRoute,
+) -> crate::Engine {
+    crate::Engine::new_or_panic_for_tests(
+        crate::SpiiceRegistry::new().try_freeze().expect("freeze"),
+        crate::StoragePorts::rejecting_with_embedding_maintenance(store.clone()),
+    )
+    .with_embedding_router(std::sync::Arc::new(LaggingRouter {
+        cached: std::sync::Mutex::new(route.clone()),
+        fresh: std::sync::Mutex::new(route),
+    }))
+}
+
+/// `call` at route revision 2: whether it acted there.
+async fn move_call_at_two(
+    engine: &crate::Engine,
+    owner: &crate::OwnerId,
+    call: &str,
+) -> Result<bool, crate::StorageError> {
+    let scope = crate::EmbeddingReconcileScope::MissingOnly;
+    Ok(match call {
+        "fence" => engine
+            .fence_embedding_writes_at_revision(owner, 2)
+            .await?
+            .done()
+            .is_some(),
+        "reconcile" => engine
+            .reconcile_embeddings_for_owner_at_revision(owner, scope, None, 2)
+            .await?
+            .done()
+            .is_some(),
+        "coverage" => engine
+            .embedding_coverage_at_revision(owner, 2)
+            .await?
+            .done()
+            .is_some(),
+        "purge" => engine
+            .purge_embedding_spaces_at_revision(owner, 2)
+            .await?
+            .done()
+            .is_some(),
+        unknown => panic!("unknown model-move call: {unknown}"),
+    })
+}
+
+/// Replays `Proxiima.Embeddings.exactRevision` through each model-move call
+/// at revision 2: it acts only while the gateway answers 2 and the minimum
+/// is not above it, and otherwise reaches no store, raises no minimum and
+/// deletes nothing.
+#[tokio::test]
+async fn a_model_move_call_acts_only_at_its_own_revision() {
+    use std::sync::Arc;
+
+    use crate::embedding::{BoundEmbeddingClient, EmbeddingRoute};
+    use crate::test_fixtures::ConstantEmbedding;
+
+    let client =
+        BoundEmbeddingClient::bind(Arc::new(ConstantEmbedding::zero("model-x"))).expect("bind");
+    let owner = crate::OwnerId::from(crate::UserId::new(uuid::Uuid::now_v7()));
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("../../../tests/ledger_vectors.json"))
+            .expect("parse ledger vectors");
+    for row in vectors["Proxiima.Embeddings.exactRevision"]
+        .as_array()
+        .expect("exactRevision vectors")
+    {
+        let answered = match row["in"][0].as_str().expect("answered") {
+            "below" => 1,
+            "at" => 2,
+            "above" => 3,
+            unknown => panic!("unknown Answered vector: {unknown}"),
+        };
+        let floor = row["in"][1].as_bool().expect("minimumAbove").then_some(3);
+        for call in ["fence", "reconcile", "coverage", "purge"] {
+            let store = Arc::new(MoveStore::default());
+            *store.floor.lock().expect("floor lock") = floor;
+            let engine = move_engine(
+                &store,
+                EmbeddingRoute::current(client.clone()).with_revision(answered),
+            );
+            let actual = match move_call_at_two(&engine, &owner, call).await {
+                Ok(true) => "acts",
+                Ok(false) => "routeMoved",
+                Err(crate::StorageError::RouteRevisionStale(_)) => "stale",
+                Err(err) => panic!("{call}: {err:?}"),
+            };
+            assert_eq!(row["out"], actual, "{call}: {row}");
+            if actual != "acts" {
+                assert_eq!(
+                    *store.floor.lock().expect("floor lock"),
+                    floor,
+                    "{call} records no minimum: {row}"
+                );
+            }
+            if answered != 2 {
+                assert_eq!(store.calls(), 0, "{call} reaches no store: {row}");
+            }
+        }
+    }
+}
+
+/// Replays `Proxiima.Embeddings.storedWithoutRoute`: a route that names no
+/// space and carries no revision, as a gateway answers while its provider is
+/// off, admits an ingest without embedding work whatever the Owner's minimum,
+/// while a revisioned route below the minimum still refuses it.
+#[tokio::test]
+async fn a_write_through_a_route_that_names_nothing_is_stored_without_jobs() {
+    use std::sync::Arc;
+
+    use crate::embedding::{BoundEmbeddingClient, EmbeddingRoute};
+    use crate::test_fixtures::ConstantEmbedding;
+
+    let client =
+        BoundEmbeddingClient::bind(Arc::new(ConstantEmbedding::zero("model-x"))).expect("bind");
+    let owner = crate::OwnerId::from(crate::UserId::new(uuid::Uuid::now_v7()));
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("../../../tests/ledger_vectors.json"))
+            .expect("parse ledger vectors");
+    for row in vectors["Proxiima.Embeddings.storedWithoutRoute"]
+        .as_array()
+        .expect("storedWithoutRoute vectors")
+    {
+        let route = match row["in"][0].as_str().expect("write route") {
+            "namesNothing" => EmbeddingRoute::none(),
+            "meetsMinimum" => EmbeddingRoute::current(client.clone()).with_revision(5),
+            "lagsMinimum" => EmbeddingRoute::current(client.clone()).with_revision(4),
+            unknown => panic!("unknown WriteRoute vector: {unknown}"),
+        };
+        let store = Arc::new(MoveStore::default());
+        *store.floor.lock().expect("floor lock") = Some(5);
+        let engine = move_engine(&store, route);
+        let actual = match engine.ingest_route_in(&owner, None).await {
+            Ok((spaces, _guard)) if spaces.is_unrouted() => "storedWithoutJobs",
+            Ok((spaces, _guard)) if !spaces.is_empty() => "storedWithJobs",
+            Ok((spaces, _guard)) => panic!("a routed write with no space: {spaces:?}"),
+            Err(_) => "refused",
+        };
+        assert_eq!(row["out"], actual, "{row}");
+    }
+
+    // A cached route below the minimum is looked up past the cache; an
+    // authoritative answer that names nothing stores the memory too.
+    let store = Arc::new(MoveStore::default());
+    *store.floor.lock().expect("floor lock") = Some(5);
+    let engine = crate::Engine::new_or_panic_for_tests(
+        crate::SpiiceRegistry::new().try_freeze().expect("freeze"),
+        crate::StoragePorts::rejecting_with_embedding_maintenance(store.clone()),
+    )
+    .with_embedding_router(Arc::new(LaggingRouter {
+        cached: std::sync::Mutex::new(EmbeddingRoute::current(client.clone()).with_revision(4)),
+        fresh: std::sync::Mutex::new(EmbeddingRoute::none()),
+    }));
+    let (spaces, _guard) = engine
+        .ingest_route_in(&owner, None)
+        .await
+        .expect("an authoritative route that names nothing stores the memory");
+    assert_eq!(spaces, crate::WriteSpaces::unrouted(owner));
+    // Any other write through that route still refuses: it may drop vectors.
+    assert!(engine.write_route(&owner).await.is_err());
+}
+
+/// One purge call deletes one batch and says whether another may delete
+/// more, so cleanup never holds a host's other work for an Owner.
+#[tokio::test]
+async fn a_purge_deletes_one_batch_and_says_whether_more_is_left() {
+    use std::sync::Arc;
+
+    use crate::embedding::EmbeddingRoute;
+
+    let owner = crate::OwnerId::from(crate::UserId::new(uuid::Uuid::now_v7()));
+    for (vectors, more) in [(1_000, true), (999, false)] {
+        let store = Arc::new(MoveStore {
+            purged: crate::EmbeddingPurgeOutcome {
+                vectors,
+                heads: 1,
+                jobs: 0,
+            },
+            ..MoveStore::default()
+        });
+        let engine = move_engine(&store, EmbeddingRoute::none().with_revision(2));
+        let batch = engine
+            .purge_embedding_spaces_at_revision(&owner, 2)
+            .await
+            .expect("purge")
+            .done()
+            .expect("the route is at 2");
+        assert_eq!(batch.deleted.vectors, vectors);
+        assert_eq!(batch.more, more, "{batch:?}");
+        assert_eq!(store.calls(), 1, "one call, one batch");
+    }
 }
