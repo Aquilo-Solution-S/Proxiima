@@ -637,6 +637,31 @@ fn a_scored_chunk_holds_its_vector_whole_or_is_refused() {
     }
 }
 
+/// A search reads a chunk by [`CHUNK_FIELDS`] alone, and parses it as the
+/// whole published chunk.
+#[test]
+fn a_chunk_read_by_its_fields_alone_parses_as_the_whole_one() {
+    let mut whole = chunk_with(vec![0.6, 0.8, 0.0]);
+    whole.payload.extend([
+        (
+            OWNER_ID.to_owned(),
+            Value::from(Uuid::from_u128(3).to_string()),
+        ),
+        (OWNER_REVISION.to_owned(), Value::from(0_i64)),
+        (IS_HEAD.to_owned(), Value::from(true)),
+        (HEAD_REVISION.to_owned(), Value::from(0_i64)),
+        (IS_MEMORY.to_owned(), Value::from(true)),
+    ]);
+    let mut selected = whole.clone();
+    selected
+        .payload
+        .retain(|field, _| CHUNK_FIELDS.contains(&field.as_str()));
+    assert_eq!(
+        chunk_vector(&selected, 3).unwrap(),
+        chunk_vector(&whole, 3).unwrap()
+    );
+}
+
 fn at(id: u128) -> RetrievedPoint {
     RetrievedPoint {
         id: Some(PointId::from(Uuid::from_u128(id).to_string())),
