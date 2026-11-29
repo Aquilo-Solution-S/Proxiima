@@ -7,8 +7,8 @@ use super::handles::{
     EmbeddingWriteHandle, FactIngestHandle, GoalCollaborationHandle, GoalReadHandle,
     GoalWriteHandle, MemoryAuthoringHandle, MemoryInspectHandle, MemoryReadHandle,
     OwnerAccessReadHandle, OwnerDropProofHandle, OwnerEraseAuthorityHandle, OwnerInverseHandle,
-    OwnerMembershipAdminHandle, OwnerTransferHandle, RetentionHandle, SourceCursorHandle,
-    WriteSessionFactoryHandle,
+    OwnerMembershipAdminHandle, OwnerTransferHandle, RetentionHandle, SearchContinuationHandle,
+    SourceCursorHandle, WriteSessionFactoryHandle,
 };
 #[cfg(any(test, feature = "testkit"))]
 use super::rejecting::RejectingStorage;
@@ -33,6 +33,7 @@ pub struct StoragePorts {
     owner_transfer: OwnerTransferHandle,
     source_cursor: SourceCursorHandle,
     retention: RetentionHandle,
+    search_continuation: SearchContinuationHandle,
     owner_erase: OwnerInverseHandle,
     erase_authority: Option<OwnerEraseAuthorityHandle>,
     owner_drop_proof: Option<OwnerDropProofHandle>,
@@ -118,6 +119,7 @@ pub(crate) struct EngineStoragePorts {
     pub pipeline: PipelineStoragePorts,
     pub query: QueryStoragePorts,
     pub read_verb: ReadVerbStoragePorts,
+    pub search_continuation: SearchContinuationHandle,
     pub write_session: WriteSessionFactoryHandle,
 }
 
@@ -140,6 +142,7 @@ pub struct StoragePortsBuilder {
     owner_transfer: Option<OwnerTransferHandle>,
     source_cursor: Option<SourceCursorHandle>,
     retention: Option<RetentionHandle>,
+    search_continuation: Option<SearchContinuationHandle>,
     owner_erase: Option<OwnerInverseHandle>,
     erase_authority: Option<OwnerEraseAuthorityHandle>,
     owner_drop_proof: Option<OwnerDropProofHandle>,
@@ -166,8 +169,9 @@ impl StoragePorts {
     }
 
     /// Ports that refuse every call, for unit tests that exercise an engine
-    /// without a database, except that embedding route revision floors are
-    /// held in memory, so writes and vector cursors read them as on a store.
+    /// without a database, except that embedding route revision floors and
+    /// search continuation plans are held in memory, so writes and vector
+    /// cursors read them as on a store.
     #[cfg(any(test, feature = "testkit"))]
     #[doc(hidden)]
     #[must_use]
@@ -191,6 +195,7 @@ impl StoragePorts {
             owner_transfer: rejecting.clone(),
             source_cursor: rejecting.clone(),
             retention: rejecting.clone(),
+            search_continuation: Arc::new(super::rejecting::SearchContinuationsForTests::default()),
             owner_erase: rejecting.clone(),
             erase_authority: None,
             owner_drop_proof: None,
@@ -361,6 +366,7 @@ impl From<StoragePorts> for EngineStoragePorts {
                 citation: ports.citation.clone(),
                 goal_read: ports.goal_read.clone(),
             },
+            search_continuation: ports.search_continuation,
             write_session: ports.write_session,
         }
     }
@@ -470,6 +476,12 @@ impl StoragePortsBuilder {
     }
 
     #[must_use]
+    pub fn search_continuation(mut self, handle: SearchContinuationHandle) -> Self {
+        self.search_continuation = Some(handle);
+        self
+    }
+
+    #[must_use]
     pub fn owner_erase(mut self, handle: OwnerInverseHandle) -> Self {
         self.owner_erase = Some(handle);
         self
@@ -542,6 +554,7 @@ impl StoragePortsBuilder {
             owner_transfer,
             source_cursor,
             retention,
+            search_continuation,
             owner_erase,
             write_session,
         ))

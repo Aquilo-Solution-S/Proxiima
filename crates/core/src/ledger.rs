@@ -1069,15 +1069,15 @@ macro_rules! ledger {
     (Proxiima.Search.relevanceDepthMax) => {
         5000
     };
-    // Lifetime in seconds of a server-side search continuation plan.
+    // Seconds a store keeps a search continuation plan after it was stored or last continued.
     (Proxiima.Search.continuationPlanTtlSeconds) => {
         300
     };
-    // Maximum cached server-side search continuation plans per engine.
+    // Maximum search continuation plans a store keeps.
     (Proxiima.Search.continuationPlanMaxEntries) => {
         1024
     };
-    // Maximum vector bytes retained across server-side search continuation plans.
+    // Maximum bytes of search continuation plans a store keeps.
     (Proxiima.Search.continuationPlanMaxBytes) => {
         16777216
     };

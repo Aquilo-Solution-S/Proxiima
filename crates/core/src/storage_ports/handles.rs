@@ -10,6 +10,7 @@ use super::goals::{GoalReadPort, GoalWritePort};
 use super::memory::{CitationPort, MemoryAuthoringPort, MemoryInspectPort, MemoryReadPort};
 use super::owner_inverse::{OwnerDropProofPort, OwnerEraseAuthorityPort, OwnerInversePort};
 use super::retention::RetentionPort;
+use super::search_continuations::SearchContinuationPort;
 use super::write_session::WriteSessionFactory;
 use crate::goal_collaboration::GoalCollaborationPort;
 
@@ -30,6 +31,7 @@ pub type OwnerMembershipAdminHandle = Arc<dyn OwnerMembershipAdminPort>;
 pub type OwnerTransferHandle = Arc<dyn OwnerTransferPort>;
 pub type SourceCursorHandle = Arc<dyn SourceCursorPort>;
 pub type RetentionHandle = Arc<dyn RetentionPort>;
+pub type SearchContinuationHandle = Arc<dyn SearchContinuationPort>;
 pub type OwnerInverseHandle = Arc<dyn OwnerInversePort>;
 pub type OwnerEraseAuthorityHandle = Arc<dyn OwnerEraseAuthorityPort>;
 pub type OwnerDropProofHandle = Arc<dyn OwnerDropProofPort>;

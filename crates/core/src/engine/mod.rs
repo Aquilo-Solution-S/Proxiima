@@ -16,7 +16,6 @@ mod query;
 mod read_verbs;
 mod retention;
 mod retired_fact;
-pub(crate) mod search_continuations;
 mod sidecar_heads;
 mod source_cursors;
 #[cfg(test)]
@@ -72,8 +71,6 @@ pub struct Engine {
     /// Dropping this sender cancels any detached blocked-owner route refreshes
     /// still running when the [`Engine`] shuts down.
     refresh_shutdown: tokio::sync::watch::Sender<()>,
-    /// Bounded server-side store for frozen first-page search continuation plans.
-    search_continuations: search_continuations::SearchContinuationStore,
     /// Producer identity and capture bounds for listenable Fact schemas
     /// (docs/host-integration.md). Default-constructed means "no source bound", which is
     /// correct for the overwhelming majority of deployments: nothing is
@@ -139,29 +136,9 @@ impl Engine {
         *self.mcp_url.write().await = Some(url);
     }
 
-    pub(crate) fn store_search_continuation(
-        &self,
-        plan: search_continuations::StoredSearchPlan,
-    ) -> uuid::Uuid {
-        self.search_continuations.insert(plan)
-    }
-
-    pub(crate) fn peek_search_continuation_by_base(
-        &self,
-        plan_id: uuid::Uuid,
-        expected_base_fingerprint: &str,
-    ) -> search_continuations::LookupContinuation {
-        self.search_continuations
-            .peek_by_base(plan_id, expected_base_fingerprint)
-    }
-
-    pub(crate) fn confirm_search_continuation(
-        &self,
-        plan_id: uuid::Uuid,
-        expected_fingerprint: &str,
-    ) -> Option<search_continuations::StoredSearchPlan> {
-        self.search_continuations
-            .confirm_and_touch(plan_id, expected_fingerprint)
+    /// The store every replica shares for vector search continuation plans.
+    pub(crate) fn search_continuations(&self) -> &dyn crate::SearchContinuationPort {
+        self.storage.search_continuation.as_ref()
     }
 }
 

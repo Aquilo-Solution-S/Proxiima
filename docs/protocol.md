@@ -119,11 +119,13 @@ stateless cursors bound to the lexical execution plan that continue on any
 replica without re-calling the embedding provider (even after restarts or
 provider recovery). Vector-scored searches
 (`semantic`, or `hybrid` with at least one vector lane) bind their cursor to a
-bounded, process-local continuation plan on the serving replica (300 s idle TTL,
-up to 1,024 entries / 16 MiB) so later pages reuse page one's exact query
-vectors without re-embedding; such cursors require affinity to the minting
-replica within that window and expire across restarts or eviction (repeat the
-search without the cursor). An Owner whose lane degraded to lexical on page one
+continuation plan the store keeps for every replica, so later pages continue
+on any replica and reuse page one's exact query vectors without re-embedding.
+The store keeps a plan for a while after page one or the last page that
+continued it, and a bounded number and size of plans, dropping the least
+recently continued first ([`Proxiima.Search`](ledger.md#search)); a cursor
+whose plan is gone answers that it expired (repeat the search without the
+cursor). An Owner whose lane degraded to lexical on page one
 stays lexical on later pages, so its route gateway failing or recovering
 neither fails nor rejects the cursor; a vector lane's route moving rejects it,
 and that lane's gateway failing, or lagging the revision another replica's

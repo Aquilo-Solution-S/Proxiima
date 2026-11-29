@@ -1086,6 +1086,7 @@ const TABLES: &[(&str, Rows)] = &[
     ("lexical_languages", Rows::NoKind),
     ("maintenance_lease", Rows::NoKind),
     ("vector_index_unsent_intents", Rows::NoKind),
+    ("search_continuation_plans", Rows::NoKind),
     ("memory", Rows::Kind),
     ("memory_external_origin", Rows::Memory("t")),
     ("memory_head", Rows::Kind),

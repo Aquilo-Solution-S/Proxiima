@@ -7024,11 +7024,11 @@ stateDiagram-v2
 
 **relevance depth max** = 5000: The maximum consumed depth of a relevance cursor.
 
-**continuation plan ttl seconds** = 300: Lifetime in seconds of a server-side search continuation plan.
+**continuation plan ttl seconds** = 300: Seconds a store keeps a search continuation plan after it was stored or last continued.
 
-**continuation plan max entries** = 1024: Maximum cached server-side search continuation plans per engine.
+**continuation plan max entries** = 1024: Maximum search continuation plans a store keeps.
 
-**continuation plan max bytes** = 16777216: Maximum vector bytes retained across server-side search continuation plans.
+**continuation plan max bytes** = 16777216: Maximum bytes of search continuation plans a store keeps.
 
 **unit score floor** = 0: The lower endpoint of the search score interval.
 

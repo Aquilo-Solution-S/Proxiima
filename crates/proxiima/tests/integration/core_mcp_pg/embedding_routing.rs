@@ -5182,6 +5182,11 @@ async fn wait_for_route_revision_waiter(
 struct RouteGateway {
     route: Arc<std::sync::Mutex<(u64, &'static str, Option<&'static str>)>>,
     embed_hold: Arc<EmbedHold>,
+    /// Embedding calls the gateway answered.
+    embeds: Arc<std::sync::atomic::AtomicUsize>,
+    /// A second axis every vector also carries once set, so the gateway's
+    /// vectors differ from another gateway's.
+    tilt: Arc<std::sync::atomic::AtomicUsize>,
     base_url: String,
     server: tokio::task::JoinHandle<()>,
 }
@@ -5200,6 +5205,10 @@ impl RouteGateway {
         let route_state = Arc::clone(&route);
         let embed_hold = Arc::new(EmbedHold::default());
         let hold_state = Arc::clone(&embed_hold);
+        let embeds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let embeds_state = Arc::clone(&embeds);
+        let tilt = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tilt_state = Arc::clone(&tilt);
         let app = axum::Router::new()
             .route(
                 "/embeddings/route",
@@ -5225,6 +5234,8 @@ impl RouteGateway {
                 "/embeddings",
                 axum::routing::post(move |raw: String| {
                     let hold_state = Arc::clone(&hold_state);
+                    embeds_state.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let tilt = tilt_state.load(std::sync::atomic::Ordering::SeqCst);
                     async move {
                         if hold_state
                             .armed
@@ -5242,6 +5253,9 @@ impl RouteGateway {
                         };
                         let mut vec = vec![0.0_f32; 768];
                         vec[0] = 1.0;
+                        if tilt > 0 {
+                            vec[tilt] = 1.0;
+                        }
                         let data: Vec<serde_json::Value> = (0..count)
                             .map(|index| serde_json::json!({ "index": index, "embedding": vec }))
                             .collect();
@@ -5263,6 +5277,8 @@ impl RouteGateway {
         Self {
             route,
             embed_hold,
+            embeds,
+            tilt,
             base_url: format!("http://{addr}"),
             server,
         }
@@ -5282,6 +5298,15 @@ impl RouteGateway {
 
     fn release_embed(&self) {
         self.embed_hold.release.notify_one();
+    }
+
+    fn embeds(&self) -> usize {
+        self.embeds.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// From now on every vector also carries `axis` (1 or above).
+    fn tilt(&self, axis: usize) {
+        self.tilt.store(axis, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn publish(&self, revision: u64, current: &'static str, next: Option<&'static str>) {
@@ -6693,13 +6718,22 @@ impl Replicas {
     /// One `semantic` page of replica A's search for "route floor", one hit
     /// per page.
     async fn page_on_a(&self, cursor: Option<&str>) -> Result<serde_json::Value, CoreMcpError> {
+        self.page_on(&self.built_a, cursor).await
+    }
+
+    /// [`Self::page_on_a`] on `replica`.
+    async fn page_on(
+        &self,
+        replica: &proxiima::BuiltProxiima,
+        cursor: Option<&str>,
+    ) -> Result<serde_json::Value, CoreMcpError> {
         let mut args =
             serde_json::json!({ "query": "route floor", "mode": "semantic", "limit": 1 });
         if let Some(cursor) = cursor {
             args["cursor"] = serde_json::Value::from(cursor);
         }
         call_test_model_tool(
-            &self.built_a.host().core_mcp_tools(),
+            &replica.host().core_mcp_tools(),
             self.authz.clone(),
             self.owner,
             "core_search_memories",
@@ -6731,6 +6765,102 @@ impl Replicas {
             .purge_embedding_spaces_at_revision(&self.owner, revision)
             .await?)
     }
+}
+
+/// A vector search pages across replicas: page one runs on replica A, and
+/// replica B, over the same store, continues it from the plan A stored,
+/// with page one's exact query vectors and no query embedding of its own,
+/// and A continues B's cursor in turn. A plan the store no longer keeps,
+/// expired or evicted, answers that the cursor expired on either replica.
+#[tokio::test]
+async fn a_vector_search_continues_on_another_replica() {
+    let result: Result<(), Box<dyn std::error::Error>> = Box::pin(async {
+        let replicas = Replicas::boot("proxiima_core_cursor_replicas", 1, "model-a", None).await?;
+        for body in ["replica page one", "replica page two", "replica page three"] {
+            replicas.remember_on_a(body).await?;
+        }
+        let drained = replicas.a().drain_embedding_jobs(10).await?;
+        assert_eq!((drained.processed, drained.failed), (3, 0));
+        // Each hit with its score's bits: a page scored with another query
+        // vector differs from the unpaged search.
+        let hit = |page: &serde_json::Value| -> Vec<(String, u64)> {
+            page["memories"]
+                .as_array()
+                .expect("memories")
+                .iter()
+                .map(|memory| {
+                    let score = memory["score"].as_f64().expect("score");
+                    (
+                        memory["memory"].as_str().expect("handle").to_owned(),
+                        score.to_bits(),
+                    )
+                })
+                .collect()
+        };
+        let cursor = |page: &serde_json::Value| -> Result<String, Box<dyn std::error::Error>> {
+            Ok(page["next_cursor"]
+                .as_str()
+                .ok_or("the page leaves hits for a cursor")?
+                .to_owned())
+        };
+
+        let whole = hit(&replicas.search_on_a("semantic").await?);
+        assert_eq!(whole.len(), 3, "{whole:?}");
+        let page_one = replicas.page_on_a(None).await?;
+        // A query embedded on replica B would point elsewhere and score the
+        // same memories lower than page one's vector does.
+        replicas.gateway_b.tilt(1);
+        let embeds_on_b = replicas.gateway_b.embeds();
+        let page_two = replicas
+            .page_on(&replicas.built_b, Some(&cursor(&page_one)?))
+            .await?;
+        assert_eq!(
+            replicas.gateway_b.embeds(),
+            embeds_on_b,
+            "replica B reads page one's query vector from the plan, embedding nothing"
+        );
+        let page_three = replicas.page_on_a(Some(&cursor(&page_two)?)).await?;
+        let visited: Vec<(String, u64)> = [&page_one, &page_two, &page_three]
+            .into_iter()
+            .flat_map(hit)
+            .collect();
+        assert_eq!(
+            visited, whole,
+            "the unpaged order and scores, across replicas"
+        );
+        assert!(page_three["next_cursor"].is_null(), "{page_three}");
+
+        let refused_on_b = async |gone: String| {
+            let refused = replicas
+                .page_on(&replicas.built_b, Some(&gone))
+                .await
+                .expect_err("a plan the store no longer keeps does not resume");
+            assert_eq!(refused.kind(), CoreMcpErrorKind::InvalidInput, "{refused}");
+            assert!(
+                refused.to_string().contains("cursor expired or unknown"),
+                "{refused}"
+            );
+        };
+        // A plan past its deadline, still in the table when B looks it up.
+        let expired = cursor(&replicas.page_on_a(None).await?)?;
+        sqlx::query(
+            "UPDATE proxiima_core.search_continuation_plans
+                SET expires_at = now() - interval '1 second'",
+        )
+        .execute(&replicas.admin)
+        .await?;
+        refused_on_b(expired).await;
+        // A plan the store no longer holds, as after an eviction.
+        let evicted = cursor(&replicas.page_on_a(None).await?)?;
+        sqlx::query("DELETE FROM proxiima_core.search_continuation_plans")
+            .execute(&replicas.admin)
+            .await?;
+        refused_on_b(evicted).await;
+        replicas.finish().await;
+        Ok(())
+    })
+    .await;
+    result.expect("vector search across replicas test failed");
 }
 
 /// A cursor minted on `model-a` never resumes after the Owner moved to

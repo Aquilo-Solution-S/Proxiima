@@ -27,6 +27,13 @@ pub const STORE_WIDE_TABLES: &[(&str, &str)] = &[
          contention on vector_index_debt (0074, #519). Platform coordination state about no owner.",
     ),
     (
+        "proxiima_core.search_continuation_plans",
+        "Vector search continuation plans (0076): a search's frozen statements and query \
+         vectors for its next pages, kept minutes and shared by every replica. A plan is about \
+         a search over many Owners, not an Owner's content, and a continuation authorizes \
+         every Owner again.",
+    ),
+    (
         "proxiima_core.store_identity",
         "The deployment's immutable numeric routing identity. This singleton is platform \
          configuration shared by every owner, with no owner data to export, transfer or erase.",

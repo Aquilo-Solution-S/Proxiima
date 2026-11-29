@@ -1563,6 +1563,7 @@ impl PgStorage {
             .owner_transfer(self.clone())
             .source_cursor(self.clone())
             .retention(self.clone())
+            .search_continuation(self.clone())
             .owner_erase(self.clone())
             .write_session(self)
     }

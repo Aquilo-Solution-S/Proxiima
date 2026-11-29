@@ -689,6 +689,7 @@ pub async fn dump_database(
                 | "export_erase_fence"
                 | "maintenance_lease"
                 | "vector_index_unsent_intents"
+                | "search_continuation_plans"
                 | "embedding_route_revisions"
                 | "vector_index_debt"
                 | "publication_backlog"

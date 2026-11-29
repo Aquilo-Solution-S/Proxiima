@@ -1188,3 +1188,58 @@ impl EmbeddingMaintenancePort for RouteFloorsForTests {
             .collect())
     }
 }
+
+/// Test ports' search continuation plans, held in memory and kept for the
+/// whole test: the store's time to live and bounds are the store's own.
+#[cfg(any(test, feature = "testkit"))]
+#[derive(Debug, Default)]
+pub(super) struct SearchContinuationsForTests {
+    plans: std::sync::Mutex<
+        std::collections::HashMap<uuid::Uuid, super::search_continuations::SearchContinuationPlan>,
+    >,
+}
+
+#[cfg(any(test, feature = "testkit"))]
+impl SearchContinuationsForTests {
+    fn plans(
+        &self,
+    ) -> std::sync::MutexGuard<
+        '_,
+        std::collections::HashMap<uuid::Uuid, super::search_continuations::SearchContinuationPlan>,
+    > {
+        self.plans
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+#[cfg(any(test, feature = "testkit"))]
+#[async_trait::async_trait]
+impl super::search_continuations::SearchContinuationPort for SearchContinuationsForTests {
+    async fn store_search_continuation(
+        &self,
+        plan_id: uuid::Uuid,
+        plan: &super::search_continuations::SearchContinuationPlan,
+    ) -> Result<(), StorageError> {
+        self.plans().insert(plan_id, plan.clone());
+        Ok(())
+    }
+
+    async fn peek_search_continuation(
+        &self,
+        plan_id: uuid::Uuid,
+    ) -> Result<Option<super::search_continuations::SearchContinuationPlan>, StorageError> {
+        Ok(self.plans().get(&plan_id).cloned())
+    }
+
+    async fn continue_search_continuation(
+        &self,
+        plan_id: uuid::Uuid,
+        fingerprint: &str,
+    ) -> Result<bool, StorageError> {
+        Ok(self
+            .plans()
+            .get(&plan_id)
+            .is_some_and(|plan| plan.fingerprint == fingerprint))
+    }
+}

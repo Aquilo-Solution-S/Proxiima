@@ -692,7 +692,8 @@ async fn search_local(
         resumed.map(|resumed| resumed.plan),
         &ranked.purge_epochs,
         &statements,
-    );
+    )
+    .await?;
     let all_neighbor_edges = if args.include_neighbor_edges && !memories.is_empty() {
         hydrate_neighbor_edges(ctx, &authorized, &memories).await?
     } else {
@@ -970,6 +971,39 @@ type RouteRevisions = std::collections::HashMap<crate::OwnerId, Option<u64>>;
 const VECTOR_READ_UNAVAILABLE: &str =
     "embedding route moved while searching; retry the search, with the same cursor when resuming";
 
+/// A continuation whose plan the store no longer keeps, or never kept.
+fn cursor_expired() -> ToolError {
+    ToolError::InvalidInput(
+        "cursor expired or unknown: repeat the search without the cursor".into(),
+    )
+}
+
+/// The live plan under `plan`, frozen for this query and Owner set, without
+/// extending its life: the continuation has not proven its routes yet.
+async fn peek_frozen_plan(
+    ctx: &ToolCtx,
+    plan: uuid::Uuid,
+    base_fp: &str,
+) -> Result<plan::FrozenPlan, ToolError> {
+    let Some(stored) = ctx
+        .engine()
+        .search_continuations()
+        .peek_search_continuation(plan)
+        .await?
+    else {
+        return Err(cursor_expired());
+    };
+    if stored.base_fingerprint != base_fp {
+        return Err(
+            crate::catalog::cursor::cursor_query_mismatch(SEARCH_CURSOR.rebind_hint).into(),
+        );
+    }
+    plan::FrozenPlan::decode(&stored.body).map_err(|err| {
+        tracing::warn!(error = %err, "search continuation plan body unreadable");
+        cursor_expired()
+    })
+}
+
 /// Resume a vector-scored search from the plan page one froze. Only Owners
 /// whose page-one lane read vectors are routed again; a lane that degraded to
 /// lexical stays lexical for the whole search, whatever its route does
@@ -997,26 +1031,12 @@ async fn resume_routed_plan(
     ),
     ToolError,
 > {
-    use crate::engine::search_continuations::{LookupContinuation, StoredStatementArm};
-    let expired = || {
-        ToolError::InvalidInput(
-            "cursor expired or unknown: repeat the search without the cursor".into(),
-        )
-    };
     let engine = ctx.engine();
-    let stored = match engine.peek_search_continuation_by_base(plan, base_fp) {
-        LookupContinuation::Found(stored) => stored,
-        LookupContinuation::BaseMismatch => {
-            return Err(
-                crate::catalog::cursor::cursor_query_mismatch(SEARCH_CURSOR.rebind_hint).into(),
-            );
-        }
-        LookupContinuation::NotFoundOrExpired => return Err(expired()),
-    };
-    let vector_owners: Vec<crate::OwnerId> = stored
+    let frozen = peek_frozen_plan(ctx, plan, base_fp).await?;
+    let vector_owners: Vec<crate::OwnerId> = frozen
         .statements
         .iter()
-        .filter(|statement| !matches!(statement.arm, StoredStatementArm::Degraded))
+        .filter(|statement| !matches!(statement.arm, plan::FrozenArm::Degraded))
         .flat_map(|statement| statement.owners.iter().copied())
         .collect();
     // Authoritative routes and the store's minimum revisions: another
@@ -1088,16 +1108,22 @@ async fn resume_routed_plan(
         .collect();
     let fingerprint = fingerprint_for_entries(Some(query), args, since, until, mode, &entries);
     let after = decode_cursor(raw, &fingerprint)?;
-    let stored = engine
-        .confirm_search_continuation(plan, &fingerprint)
-        .ok_or_else(expired)?;
-    let purge_epochs = stored.purge_epochs.clone();
-    let statements = reconstruct_statements_from_stored(&spaces, stored)?;
+    if !engine
+        .search_continuations()
+        .continue_search_continuation(plan, &fingerprint)
+        .await?
+    {
+        return Err(cursor_expired());
+    }
+    let purge_epochs = frozen.purge_epochs.clone();
+    let statements = reconstruct_statements_from_stored(&spaces, frozen)?;
     Ok((after, fingerprint, statements, purge_epochs, revisions))
 }
 
+/// Page the merged lists. A vector-scored page with a next page stores its
+/// plan before it answers, so the next page continues on any replica.
 #[allow(clippy::too_many_arguments)]
-fn paginate_search_results(
+async fn paginate_search_results(
     ctx: &ToolCtx,
     order: SearchOrder,
     merge: MergeKind,
@@ -1113,7 +1139,7 @@ fn paginate_search_results(
     existing_plan_id: Option<uuid::Uuid>,
     purge_epochs: &[(crate::OwnerId, u64)],
     statements: &[Statement],
-) -> (Vec<SearchMemoryOutput>, bool, Option<String>) {
+) -> Result<(Vec<SearchMemoryOutput>, bool, Option<String>), ToolError> {
     let has_vector_plan = routed_query
         && statements
             .iter()
@@ -1123,19 +1149,9 @@ fn paginate_search_results(
     } else {
         fingerprint
     };
-    let mint_plan_id = || {
-        has_vector_plan.then(|| {
-            existing_plan_id.unwrap_or_else(|| {
-                ctx.engine().store_search_continuation(to_stored_plan(
-                    base_fp,
-                    fingerprint,
-                    statements,
-                    purge_epochs,
-                ))
-            })
-        })
-    };
-    match merge {
+    let plan_id = has_vector_plan.then(|| existing_plan_id.unwrap_or_else(uuid::Uuid::new_v4));
+    let mint_plan_id = || plan_id;
+    let page = match merge {
         MergeKind::Keyset => paginate_merged_outputs_with_plan(
             lists.into_iter().flat_map(|list| list.rows).collect(),
             order,
@@ -1153,7 +1169,22 @@ fn paginate_search_results(
             cursor_fingerprint,
             mint_plan_id,
         ),
+    };
+    if let Some(plan_id) = plan_id
+        && existing_plan_id.is_none()
+        && page.2.is_some()
+    {
+        let plan = crate::SearchContinuationPlan {
+            base_fingerprint: base_fp.to_owned(),
+            fingerprint: fingerprint.to_owned(),
+            body: freeze_plan(statements, purge_epochs).encode(),
+        };
+        ctx.engine()
+            .search_continuations()
+            .store_search_continuation(plan_id, &plan)
+            .await?;
     }
+    Ok(page)
 }
 
 /// Hydrate one-hop neighbor edges once from the final surviving page, strictly
@@ -1530,32 +1561,26 @@ async fn plan_owner_lanes(
     embed_owner_routes(requested, query, plans).await
 }
 
-/// Freeze page one's statements into the server-side continuation store shape.
-fn to_stored_plan(
-    base_fingerprint: &str,
-    fingerprint: &str,
+/// Freeze page one's statements into a continuation plan's body.
+fn freeze_plan(
     statements: &[Statement],
     purge_epochs: &[(crate::OwnerId, u64)],
-) -> crate::engine::search_continuations::StoredSearchPlan {
-    use crate::engine::search_continuations::{
-        StoredSearchPlan, StoredStatement, StoredStatementArm,
-    };
-    StoredSearchPlan {
-        base_fingerprint: base_fingerprint.to_owned(),
-        fingerprint: fingerprint.to_owned(),
+) -> plan::FrozenPlan {
+    use plan::{FrozenArm, FrozenStatement};
+    plan::FrozenPlan {
         statements: statements
             .iter()
             .map(|statement| {
                 let arm = match &statement.arm {
-                    LaneArm::Lexical | LaneArm::Degraded => StoredStatementArm::Degraded,
-                    LaneArm::Semantic { query, .. } => StoredStatementArm::Semantic {
+                    LaneArm::Lexical | LaneArm::Degraded => FrozenArm::Degraded,
+                    LaneArm::Semantic { query, .. } => FrozenArm::Semantic {
                         query: query.clone(),
                     },
-                    LaneArm::Hybrid { query, .. } => StoredStatementArm::Hybrid {
+                    LaneArm::Hybrid { query, .. } => FrozenArm::Hybrid {
                         query: query.clone(),
                     },
                 };
-                StoredStatement {
+                FrozenStatement {
                     owners: statement.owners(),
                     arm,
                 }
@@ -1565,13 +1590,13 @@ fn to_stored_plan(
     }
 }
 
-/// Reconstruct page one's exact statements from the server-side continuation
-/// store, rebinding each Owner to its current resolved space metadata.
+/// Reconstruct page one's exact statements from its continuation plan,
+/// rebinding each Owner to its current resolved space metadata.
 fn reconstruct_statements_from_stored(
     spaces: &[ResolvedMemorySpace],
-    stored: crate::engine::search_continuations::StoredSearchPlan,
+    stored: plan::FrozenPlan,
 ) -> Result<Vec<Statement>, ToolError> {
-    use crate::engine::search_continuations::StoredStatementArm;
+    use plan::FrozenArm;
     let space_by_owner: std::collections::HashMap<crate::OwnerId, &ResolvedMemorySpace> =
         spaces.iter().map(|space| (space.owner, space)).collect();
     let mut reconstructed = Vec::with_capacity(stored.statements.len());
@@ -1589,12 +1614,12 @@ fn reconstruct_statements_from_stored(
         // Query wording is already bound by the route fingerprint; reconstructed
         // continuation statements execute directly against the frozen vectors.
         let arm = match statement.arm {
-            StoredStatementArm::Degraded => LaneArm::Degraded,
-            StoredStatementArm::Semantic { query } => LaneArm::Semantic {
+            FrozenArm::Degraded => LaneArm::Degraded,
+            FrozenArm::Semantic { query } => LaneArm::Semantic {
                 query,
                 wording: String::new(),
             },
-            StoredStatementArm::Hybrid { query } => LaneArm::Hybrid {
+            FrozenArm::Hybrid { query } => LaneArm::Hybrid {
                 query,
                 wording: String::new(),
             },
@@ -2233,8 +2258,9 @@ enum ResumePointRef<'a> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct RoutedCursor {
     resume: ResumePoint,
-    /// Random 128-bit server-side handle referencing page one's frozen query
-    /// vectors and statement layout in `Engine::search_continuations`. Keeps
+    /// Random 128-bit handle of page one's frozen query vectors and statement
+    /// layout in the store every replica shares
+    /// ([`crate::SearchContinuationPort`]). Keeps
     /// tokens small regardless of embedding width and prevents callers from
     /// injecting or altering ranking inputs.
     plan: uuid::Uuid,
@@ -2741,5 +2767,6 @@ fn parse_rfc3339(
     .transpose()
 }
 
+mod plan;
 #[cfg(test)]
 mod tests;

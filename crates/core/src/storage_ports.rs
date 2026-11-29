@@ -25,6 +25,7 @@ pub mod publication;
 #[cfg(any(test, feature = "testkit"))]
 mod rejecting;
 mod retention;
+mod search_continuations;
 mod vector_index;
 mod write_session;
 
@@ -79,7 +80,8 @@ pub use handles::{
     EmbeddingWriteHandle, FactIngestHandle, GoalCollaborationHandle, GoalReadHandle,
     GoalWriteHandle, MemoryAuthoringHandle, MemoryInspectHandle, MemoryReadHandle,
     OwnerAccessReadHandle, OwnerDropProofHandle, OwnerEraseAuthorityHandle, OwnerInverseHandle,
-    OwnerMembershipAdminHandle, OwnerTransferHandle, SourceCursorHandle, WriteSessionFactoryHandle,
+    OwnerMembershipAdminHandle, OwnerTransferHandle, SearchContinuationHandle, SourceCursorHandle,
+    WriteSessionFactoryHandle,
 };
 pub use host_state::{
     GoalWorkCommand, HostStateCommand, HostStateOutcome, HostStateParticipantDescriptor,
@@ -106,6 +108,7 @@ pub use publication::{
     PublisherIdError, ReleaseOutcome,
 };
 pub use retention::RetentionPort;
+pub use search_continuations::{SearchContinuationPlan, SearchContinuationPort};
 pub use vector_index::{
     CandidateBound, InMemoryVectorIndex, VectorCandidate, VectorCandidateFilter,
     VectorCandidatePage, VectorEntry, VectorEntryPage, VectorIndex, VectorIndexSweepOutcome,

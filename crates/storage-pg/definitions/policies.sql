@@ -617,6 +617,11 @@ SELECT proxiima_core.owner_rls_apply_class(
 SELECT proxiima_core.owner_rls_apply_class(
     'policies.sql', 'class ownerless', 'proxiima_core', 'vector_index_unsent_intents', 'ownerless', NULL);
 
+-- search_continuation_plans: a search's frozen plan, about no one owner. Only
+-- the platform scope reaches it.
+SELECT proxiima_core.owner_rls_apply_class(
+    'policies.sql', 'class ownerless', 'proxiima_core', 'search_continuation_plans', 'ownerless', NULL);
+
 -- vector_index_debt: read and written at its entity's kind, as its head is;
 -- the platform scope drains it.
 SELECT proxiima_core.owner_rls_apply_class('policies.sql', 'class owner_id', 'proxiima_core', 'vector_index_debt', 'owner_id', 'owner_id');

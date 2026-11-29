@@ -16,11 +16,11 @@ def spacesMax : Nat := 16
 
 /-- The maximum consumed depth of a relevance cursor. -/
 def relevanceDepthMax : Nat := 5000
-/-- Lifetime in seconds of a server-side search continuation plan. -/
+/-- Seconds a store keeps a search continuation plan after it was stored or last continued. -/
 def continuationPlanTtlSeconds : Nat := 300
-/-- Maximum cached server-side search continuation plans per engine. -/
+/-- Maximum search continuation plans a store keeps. -/
 def continuationPlanMaxEntries : Nat := 1024
-/-- Maximum vector bytes retained across server-side search continuation plans. -/
+/-- Maximum bytes of search continuation plans a store keeps. -/
 def continuationPlanMaxBytes : Nat := 16777216
 
 /-- The lower endpoint of the search score interval. -/

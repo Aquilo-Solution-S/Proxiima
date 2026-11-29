@@ -675,6 +675,10 @@ pub const DROPPED_TABLES: &[&str] = &[
     // is declared `EraseRule::Never`, so owner erase keeps it like `owners`
     // and `owner_erase` pins that the minimum survives the erase.
     "embedding_route_revisions",
+    // Added after the baseline by 0076: search continuation plans, about a
+    // search rather than an owner. `core_mcp_pg::embedding_routing` and the
+    // store's own tests pin them.
+    "search_continuation_plans",
     // Added after the baseline by 0062: an owner's retention per schema.
     // `tests/integration/retention.rs` pins its export and erase.
     "retention",
