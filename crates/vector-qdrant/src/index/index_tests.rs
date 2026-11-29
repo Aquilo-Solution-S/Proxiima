@@ -879,3 +879,125 @@ async fn a_point_reply_past_the_budget_is_refused_as_it_is_decoded() {
     );
     server.abort();
 }
+
+/// A Qdrant that describes collection `c` but lists only another name, as
+/// it does where `c` is an alias, and never says where `c`'s shards are.
+#[derive(Clone, Copy)]
+struct AliasWithoutPlacement;
+
+impl tonic::server::NamedService for AliasWithoutPlacement {
+    const NAME: &'static str = "qdrant.Collections";
+}
+
+impl tonic::server::UnaryService<qdrant_client::qdrant::GetCollectionInfoRequest>
+    for AliasWithoutPlacement
+{
+    type Response = qdrant_client::qdrant::GetCollectionInfoResponse;
+    type Future = std::future::Ready<Result<tonic::Response<Self::Response>, tonic::Status>>;
+
+    fn call(
+        &mut self,
+        _: tonic::Request<qdrant_client::qdrant::GetCollectionInfoRequest>,
+    ) -> Self::Future {
+        std::future::ready(Ok(tonic::Response::new(Self::Response {
+            result: Some(CollectionInfo::default()),
+            ..Default::default()
+        })))
+    }
+}
+
+impl tonic::server::UnaryService<qdrant_client::qdrant::ListCollectionsRequest>
+    for AliasWithoutPlacement
+{
+    type Response = qdrant_client::qdrant::ListCollectionsResponse;
+    type Future = std::future::Ready<Result<tonic::Response<Self::Response>, tonic::Status>>;
+
+    fn call(
+        &mut self,
+        _: tonic::Request<qdrant_client::qdrant::ListCollectionsRequest>,
+    ) -> Self::Future {
+        std::future::ready(Ok(tonic::Response::new(Self::Response {
+            collections: vec![qdrant_client::qdrant::CollectionDescription {
+                name: "d".to_owned(),
+            }],
+            ..Default::default()
+        })))
+    }
+}
+
+impl tonic::codegen::Service<tonic::codegen::http::Request<tonic::body::Body>>
+    for AliasWithoutPlacement
+{
+    type Response = tonic::codegen::http::Response<tonic::body::Body>;
+    type Error = std::convert::Infallible;
+    type Future = tonic::codegen::BoxFuture<Self::Response, Self::Error>;
+
+    fn poll_ready(
+        &mut self,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: tonic::codegen::http::Request<tonic::body::Body>) -> Self::Future {
+        use qdrant_client::qdrant::{
+            GetCollectionInfoRequest, GetCollectionInfoResponse, ListCollectionsRequest,
+            ListCollectionsResponse,
+        };
+        Box::pin(async move {
+            Ok(match request.uri().path() {
+                "/qdrant.Collections/Get" => {
+                    tonic::server::Grpc::new(tonic_prost::ProstCodec::<
+                        GetCollectionInfoResponse,
+                        GetCollectionInfoRequest,
+                    >::default())
+                    .unary(AliasWithoutPlacement, request)
+                    .await
+                }
+                "/qdrant.Collections/List" => {
+                    tonic::server::Grpc::new(tonic_prost::ProstCodec::<
+                        ListCollectionsResponse,
+                        ListCollectionsRequest,
+                    >::default())
+                    .unary(AliasWithoutPlacement, request)
+                    .await
+                }
+                // Where the shards are is never answered.
+                _ => std::future::pending().await,
+            })
+        })
+    }
+}
+
+/// A refusal of the collection answers at once and does not wait for where
+/// its shards are: here its name is an alias, and the placement never comes.
+#[tokio::test]
+async fn an_alias_is_refused_without_waiting_for_its_placement() {
+    const PATIENCE: Duration = Duration::from_secs(30);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(AliasWithoutPlacement)
+            .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener)),
+    );
+    let config = QdrantVectorIndexConfig::new(
+        &format!("http://{address}"),
+        &proxiima_core::PlaintextHosts::none(),
+    )
+    .unwrap()
+    .with_timeout(Duration::from_secs(3600))
+    .unwrap();
+    let index = QdrantVectorIndex::new(&config, 0).unwrap();
+    // The stand-in serves collections alone; the version check is not
+    // what this test reads.
+    index.server_checked.store(true, Ordering::Release);
+    let inspected = tokio::time::timeout(PATIENCE, index.inspect("c", EmbeddingDim::D384))
+        .await
+        .expect("the refusal does not wait for the placement");
+    assert!(
+        matches!(&inspected, Err(StorageError::Unavailable(text)) if text == "qdrant collection name is an alias of another collection"),
+        "{inspected:?}"
+    );
+    server.abort();
+}

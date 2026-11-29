@@ -13,16 +13,15 @@ use proxiima_core::verbs::query::SupersessionStatus;
 use proxiima_core::{EmbeddingSpace, MemoryId, SpaceVector, StorageError};
 use qdrant_client::qdrant::with_vectors_selector::SelectorOptions;
 use qdrant_client::qdrant::{
-    Condition, Filter, GetPointsBuilder, QuantizationSearchParamsBuilder, QueryPointGroupsBuilder,
-    SearchParamsBuilder, VectorsSelector,
+    Condition, Filter, GetPointsBuilder, PayloadIncludeSelector, QuantizationSearchParamsBuilder,
+    QueryPointGroupsBuilder, SearchParamsBuilder, VectorsSelector,
 };
 use uuid::Uuid;
 
 use super::{
-    CHUNK_OVERHEAD_BYTES, MAX_FILTER_BYTES, MAX_IDS_PER_FILTER, MAX_IDS_PER_GET,
-    MAX_NEAREST_WINDOW, MAX_REPLY_BYTES, MAX_RESCORES, MAX_TIE_GROUPS, MAX_UPSERT_COMPONENTS,
-    MAX_ZERO_BAND_SCANNED, OVERSAMPLING, QdrantVectorIndex, SCROLL_PAGE, entity_in, is_kind, point,
-    within_budget,
+    CHUNK_OVERHEAD_BYTES, MAX_FILTER_BYTES, MAX_IDS_PER_FILTER, MAX_NEAREST_WINDOW,
+    MAX_REPLY_BYTES, MAX_RESCORES, MAX_TIE_GROUPS, MAX_UPSERT_COMPONENTS, MAX_ZERO_BAND_SCANNED,
+    OVERSAMPLING, QdrantVectorIndex, SCROLL_PAGE, entity_in, is_kind, point, within_budget,
 };
 use crate::cosine::{cosine, normalize_for_cosine};
 use crate::error::{is_not_found, unavailable};
@@ -92,10 +91,11 @@ impl QdrantVectorIndex {
     /// they were put, summed in `f64` as the reference sums them; a key is
     /// scored only once every chunk of that publication was read, and left
     /// out where some or all were not. `None` when the space has no
-    /// collection. The chunks are read with those components, as many per
-    /// page as fit [`MAX_REPLY_BYTES`]: a page may come after another
-    /// writer dropped the chunks a key had left, so a key that was read
-    /// short is never scored by the chunks read.
+    /// collection. The chunks are read with those components and the
+    /// payload fields a chunk is parsed by, as many per page as fit
+    /// [`MAX_REPLY_BYTES`]: a page may come after another writer dropped the
+    /// chunks a key had left, so a key that was read short is never scored
+    /// by the chunks read.
     async fn committed_scores(
         &self,
         search: &Search<'_>,
@@ -103,8 +103,7 @@ impl QdrantVectorIndex {
     ) -> Result<Option<HashMap<Uuid, f32>>, StorageError> {
         let width = search.space.dim().width();
         let max_chunks = MAX_UPSERT_COMPONENTS / width;
-        let page = (MAX_REPLY_BYTES / (width * size_of::<f32>() + CHUNK_OVERHEAD_BYTES))
-            .clamp(1, MAX_IDS_PER_GET);
+        let page = (MAX_REPLY_BYTES / (width * size_of::<f32>() + CHUNK_OVERHEAD_BYTES)).max(1);
         let publications = keys
             .iter()
             .map(|&(entity, committed)| {
@@ -146,7 +145,9 @@ impl QdrantVectorIndex {
                 &search.collection,
                 batch.keys().copied().map(point).collect::<Vec<_>>(),
             )
-            .with_payload(true)
+            .with_payload(PayloadIncludeSelector::new(
+                replies::CHUNK_FIELDS.map(String::from),
+            ))
             .with_vectors(SelectorOptions::Include(VectorsSelector {
                 names: vec![RAW_VECTOR.to_owned()],
             }))

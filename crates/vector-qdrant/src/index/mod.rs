@@ -172,7 +172,8 @@ const MAX_FILTER_BYTES: usize = MAX_REQUEST_BYTES / 2;
 const MAX_SLICE_ENTRIES: usize = 256;
 /// Operations one batch update carries at most.
 const MAX_OPS_PER_BATCH: usize = 256;
-/// Ids one point lookup asks for at most.
+/// Ids one point lookup asks for at most; a search's read of chunk vectors
+/// is paged by [`MAX_REPLY_BYTES`] alone.
 const MAX_IDS_PER_GET: usize = 512;
 /// Ids one filter condition names at most.
 const MAX_IDS_PER_FILTER: usize = 512;
@@ -374,18 +375,39 @@ impl QdrantVectorIndex {
     /// quantization, strict mode, every payload index there
     /// ([`schema::check_existing`]) and where its shards are
     /// ([`schema::check_placement`]) are checked, and anything else is
-    /// refused.
+    /// refused. Once the collection was read, its placement is read while it
+    /// is looked up in the listing: a refusal of the collection answers at
+    /// once and drops the placement read, whose own error waits for the
+    /// collection's checks.
     async fn inspect(
         &self,
         collection: &str,
         dim: EmbeddingDim,
     ) -> Result<Option<CollectionInfo>, StorageError> {
         self.check_server().await?;
-        let Some(info) = self.own_collection(collection).await? else {
+        let Some(info) = self.collection_info(collection).await? else {
             return Ok(None);
         };
-        schema::check_existing(&info, dim)?;
-        let Some(cluster) = self.cluster_info(collection).await? else {
+        let cluster = {
+            let checked = async {
+                self.check_listed(collection).await?;
+                schema::check_existing(&info, dim)
+            };
+            let placement = self.cluster_info(collection);
+            tokio::pin!(checked, placement);
+            tokio::select! {
+                biased;
+                checked = &mut checked => {
+                    checked?;
+                    placement.await?
+                }
+                cluster = &mut placement => {
+                    checked.await?;
+                    cluster?
+                }
+            }
+        };
+        let Some(cluster) = cluster else {
             return Ok(None);
         };
         schema::check_placement(&cluster)?;
@@ -400,12 +422,7 @@ impl QdrantVectorIndex {
     }
 
     /// `collection`'s description where the name is a collection of its
-    /// own; `None` when nothing is there. Qdrant resolves an alias in every
-    /// request but the listing of collections, so a name that is an alias
-    /// would read and write the collection it points to, another store's
-    /// among them: it is refused. The collection is read before it is
-    /// looked up in the listing, so one another writer makes meanwhile
-    /// counts as there.
+    /// own ([`Self::check_listed`]); `None` when nothing is there.
     async fn own_collection(
         &self,
         collection: &str,
@@ -413,6 +430,16 @@ impl QdrantVectorIndex {
         let Some(info) = self.collection_info(collection).await? else {
             return Ok(None);
         };
+        self.check_listed(collection).await?;
+        Ok(Some(info))
+    }
+
+    /// Refuse `collection` unless the listing of collections names it.
+    /// Qdrant resolves an alias in every request but that listing, so a name
+    /// that is an alias would read and write the collection it points to,
+    /// another store's among them. It is looked up after the collection was
+    /// read, so one another writer makes meanwhile counts as there.
+    async fn check_listed(&self, collection: &str) -> Result<(), StorageError> {
         let listed = self
             .client
             .list_collections()
@@ -423,7 +450,7 @@ impl QdrantVectorIndex {
             .iter()
             .any(|listed| listed.name == collection)
         {
-            Ok(Some(info))
+            Ok(())
         } else {
             Err(StorageError::Unavailable(
                 "qdrant collection name is an alias of another collection".into(),

@@ -236,6 +236,12 @@ pub(crate) fn key_states(
     Ok(states)
 }
 
+/// The payload fields [`chunk`] reads: a read that only parses chunks asks
+/// for these alone, and one that left a field out fails closed there.
+pub(crate) const CHUNK_FIELDS: [&str; 6] = [
+    KIND, ENTITY_ID, GENERATION, ATTEMPT_ID, PUBLISHED, HAS_VECTOR,
+];
+
 /// A chunk, reserved, holding its vector or published: its point id, its
 /// key and the publication its attempt writes. Anything else fails closed.
 pub(crate) fn chunk(point: &RetrievedPoint) -> Result<(Uuid, Uuid, Publication), StorageError> {
