@@ -21,12 +21,13 @@ use qdrant_client::qdrant::payload_index_params::IndexParams;
 use qdrant_client::qdrant::quantization_config::Quantization;
 use qdrant_client::qdrant::vectors_config::Config;
 use qdrant_client::qdrant::{
-    CollectionClusterInfoResponse, CollectionInfo, CreateCollection, CreateCollectionBuilder,
-    CreateFieldIndexCollection, CreateFieldIndexCollectionBuilder, Datatype, Distance, FieldType,
-    HnswConfigDiff, HnswConfigDiffBuilder, KeywordIndexParamsBuilder, Memory,
-    OptimizersConfigDiffBuilder, PayloadSchemaInfo, PayloadSchemaType, QuantizationType,
-    ReplicaState, ScalarQuantizationBuilder, ShardingMethod, StrictModeConfig, VectorParams,
-    VectorParamsBuilder, VectorsConfigBuilder, WriteOrdering, WriteOrderingType,
+    BoolIndexParamsBuilder, CollectionClusterInfoResponse, CollectionInfo, CreateCollection,
+    CreateCollectionBuilder, CreateFieldIndexCollection, CreateFieldIndexCollectionBuilder,
+    Datatype, Distance, FieldType, HnswConfigDiff, HnswConfigDiffBuilder,
+    IntegerIndexParamsBuilder, KeywordIndexParamsBuilder, Memory, OptimizersConfigDiffBuilder,
+    PayloadSchemaInfo, PayloadSchemaType, QuantizationType, ReplicaState,
+    ScalarQuantizationBuilder, ShardingMethod, StrictModeConfig, VectorParams, VectorParamsBuilder,
+    VectorsConfigBuilder, WriteOrdering, WriteOrderingType,
 };
 
 use crate::layout::{
@@ -81,41 +82,74 @@ pub(crate) fn check_server(version: &str) -> Result<(), StorageError> {
     }
 }
 
-/// The payload indexes a space collection needs, with the type Qdrant
-/// reports each under: every field a request of this index filters on.
-pub(crate) const PAYLOAD_INDEXES: [(&str, FieldType, PayloadSchemaType); 16] = [
-    (KIND, FieldType::Keyword, PayloadSchemaType::Keyword),
-    (PUBLISHED, FieldType::Bool, PayloadSchemaType::Bool),
-    (PRESENT, FieldType::Bool, PayloadSchemaType::Bool),
-    (HAS_VECTOR, FieldType::Bool, PayloadSchemaType::Bool),
-    (
-        METADATA_SYNC_PENDING,
-        FieldType::Bool,
-        PayloadSchemaType::Bool,
-    ),
-    (ENTITY_ID, FieldType::Keyword, PayloadSchemaType::Keyword),
-    (OWNER_ID, FieldType::Keyword, PayloadSchemaType::Keyword),
-    (IS_HEAD, FieldType::Bool, PayloadSchemaType::Bool),
-    (IS_MEMORY, FieldType::Bool, PayloadSchemaType::Bool),
-    (GENERATION, FieldType::Integer, PayloadSchemaType::Integer),
-    (ATTEMPT_ID, FieldType::Keyword, PayloadSchemaType::Keyword),
-    (
-        ACTIVE_ATTEMPT,
-        FieldType::Keyword,
-        PayloadSchemaType::Keyword,
-    ),
-    (DELETE_FENCE, FieldType::Integer, PayloadSchemaType::Integer),
-    (CLAIM_SEQ, FieldType::Integer, PayloadSchemaType::Integer),
-    (
-        OWNER_REVISION,
-        FieldType::Integer,
-        PayloadSchemaType::Integer,
-    ),
-    (
-        HEAD_REVISION,
-        FieldType::Integer,
-        PayloadSchemaType::Integer,
-    ),
+/// A payload index this index makes: the type Qdrant holds it as, where it
+/// keeps it, and whether it has graph links of its own.
+///
+/// Only the owner index has graph links: every search filters on it, and it
+/// groups each owner's points on disk and in the graph. With the global
+/// graph off and `payload_m` set, Qdrant 1.20.2 builds extra links for every
+/// payload index that does not turn them off, over each value enough points
+/// share, so a value every point holds, such as one `kind` or `is_head`,
+/// would get a second graph over the whole collection. Every other index is
+/// made with `enable_hnsw` off.
+///
+/// Of the keyword and integer indexes only the owner's is kept in memory.
+/// The others are kept on disk in each segment Qdrant has optimized, and
+/// read through the page cache; a segment that still takes writes holds its
+/// indexes in memory whatever they say. Qdrant 1.20.2 keeps a bool index in
+/// memory whatever its placement says, so it is made without one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PayloadIndex {
+    /// The owner's keyword index: a tenant one, in memory, with graph links.
+    Owner,
+    /// A keyword index on disk, without graph links.
+    Keyword,
+    /// An integer index on disk, for lookups and ranges, without graph
+    /// links.
+    Integer,
+    /// A bool index without graph links.
+    Bool,
+}
+
+impl PayloadIndex {
+    /// The type the index is made as.
+    fn field_type(self) -> FieldType {
+        match self {
+            Self::Owner | Self::Keyword => FieldType::Keyword,
+            Self::Integer => FieldType::Integer,
+            Self::Bool => FieldType::Bool,
+        }
+    }
+
+    /// The type Qdrant reports the index under.
+    fn schema_type(self) -> PayloadSchemaType {
+        match self {
+            Self::Owner | Self::Keyword => PayloadSchemaType::Keyword,
+            Self::Integer => PayloadSchemaType::Integer,
+            Self::Bool => PayloadSchemaType::Bool,
+        }
+    }
+}
+
+/// The payload indexes a space collection needs: every field a request of
+/// this index filters on.
+pub(crate) const PAYLOAD_INDEXES: [(&str, PayloadIndex); 16] = [
+    (KIND, PayloadIndex::Keyword),
+    (PUBLISHED, PayloadIndex::Bool),
+    (PRESENT, PayloadIndex::Bool),
+    (HAS_VECTOR, PayloadIndex::Bool),
+    (METADATA_SYNC_PENDING, PayloadIndex::Bool),
+    (ENTITY_ID, PayloadIndex::Keyword),
+    (OWNER_ID, PayloadIndex::Owner),
+    (IS_HEAD, PayloadIndex::Bool),
+    (IS_MEMORY, PayloadIndex::Bool),
+    (GENERATION, PayloadIndex::Integer),
+    (ATTEMPT_ID, PayloadIndex::Keyword),
+    (ACTIVE_ATTEMPT, PayloadIndex::Keyword),
+    (DELETE_FENCE, PayloadIndex::Integer),
+    (CLAIM_SEQ, PayloadIndex::Integer),
+    (OWNER_REVISION, PayloadIndex::Integer),
+    (HEAD_REVISION, PayloadIndex::Integer),
 ];
 
 /// The collection `name` of a space of width `dim`: the named chunk vector
@@ -181,30 +215,42 @@ pub(crate) fn strong() -> WriteOrdering {
     }
 }
 
-/// The request that makes the payload index of `field` on `name`.
+/// The request that makes `index` of `field` on `name`.
 pub(crate) fn index_request(
     name: &str,
     field: &str,
-    kind: FieldType,
+    index: PayloadIndex,
 ) -> CreateFieldIndexCollection {
-    let request = CreateFieldIndexCollectionBuilder::new(name, field, kind)
+    let request = CreateFieldIndexCollectionBuilder::new(name, field, index.field_type())
         .wait(true)
         .ordering(strong());
-    if field == OWNER_ID {
+    match index {
         // Points are grouped per owner on disk and in the graph.
-        request.field_index_params(KeywordIndexParamsBuilder::default().is_tenant(true))
-    } else {
-        request
+        PayloadIndex::Owner => {
+            request.field_index_params(KeywordIndexParamsBuilder::default().is_tenant(true))
+        }
+        PayloadIndex::Keyword => request.field_index_params(
+            KeywordIndexParamsBuilder::default()
+                .on_disk(true)
+                .enable_hnsw(false),
+        ),
+        PayloadIndex::Integer => request.field_index_params(
+            IntegerIndexParamsBuilder::default()
+                .on_disk(true)
+                .enable_hnsw(false),
+        ),
+        PayloadIndex::Bool => {
+            request.field_index_params(BoolIndexParamsBuilder::default().enable_hnsw(false))
+        }
     }
     .build()
 }
 
 /// The payload indexes `info` lacks.
-pub(crate) fn missing_indexes(info: &CollectionInfo) -> Vec<(&'static str, FieldType)> {
+pub(crate) fn missing_indexes(info: &CollectionInfo) -> Vec<(&'static str, PayloadIndex)> {
     PAYLOAD_INDEXES
-        .iter()
-        .filter(|(field, _, _)| !info.payload_schema.contains_key(*field))
-        .map(|&(field, kind, _)| (field, kind))
+        .into_iter()
+        .filter(|(field, _)| !info.payload_schema.contains_key(*field))
         .collect()
 }
 
@@ -214,8 +260,8 @@ pub(crate) fn missing_indexes(info: &CollectionInfo) -> Vec<(&'static str, Field
 /// quantization it takes effect as (a per-vector setting over the
 /// collection's), no sparse vector, strict mode off, payloads on disk, and
 /// every payload index already there of the type and parameters this index
-/// makes. Checked before anything, an index included, is written into the
-/// collection.
+/// makes, kept where it keeps it ([`PayloadIndex`]). Checked before
+/// anything, an index included, is written into the collection.
 // Qdrant still reports the placement flags the client marks deprecated in
 // favour of `memory`; `placed_on_disk` reads either.
 #[allow(deprecated)]
@@ -323,9 +369,9 @@ pub(crate) fn check_existing(info: &CollectionInfo, dim: EmbeddingDim) -> Result
     if payload_on_disk != Some(true) {
         return Err(mismatch("payload storage"));
     }
-    for (field, _, schema) in PAYLOAD_INDEXES {
-        if let Some(index) = info.payload_schema.get(field) {
-            check_index(field, schema, index)?;
+    for (field, index) in PAYLOAD_INDEXES {
+        if let Some(info) = info.payload_schema.get(field) {
+            check_index(index, info)?;
         }
     }
     Ok(())
@@ -406,22 +452,44 @@ fn placed_on_disk(memory: Option<i32>, flag: Option<bool>) -> Option<bool> {
     }
 }
 
-fn check_index(
-    field: &str,
-    schema: PayloadSchemaType,
-    index: &PayloadSchemaInfo,
-) -> Result<(), StorageError> {
-    if index.data_type != schema as i32 {
+/// Where Qdrant keeps a payload index, as [`placed_on_disk`] reads it: one
+/// reported without a placement is in memory, its default.
+fn index_on_disk(memory: Option<i32>, flag: Option<bool>) -> Option<bool> {
+    placed_on_disk(memory, Some(flag.unwrap_or(false)))
+}
+
+/// Whether `info` is `index` as this index makes it: kept where it keeps
+/// it, with graph links only on the owner index, and an integer index that
+/// still serves lookups and ranges (each on unless turned off).
+#[allow(deprecated)] // Qdrant still reports the older placement flag.
+fn check_index(index: PayloadIndex, info: &PayloadSchemaInfo) -> Result<(), StorageError> {
+    if info.data_type != index.schema_type() as i32 {
         return Err(mismatch("payload index"));
     }
-    // The owner index groups each owner's points and builds their graph.
-    let tenant = matches!(
-        index.params.as_ref().and_then(|params| params.index_params.as_ref()),
-        Some(IndexParams::KeywordIndexParams(params))
-            if params.is_tenant == Some(true) && params.enable_hnsw != Some(false)
-    );
-    if field == OWNER_ID && !tenant {
-        return Err(mismatch("owner index"));
+    let params = info
+        .params
+        .as_ref()
+        .and_then(|params| params.index_params.as_ref());
+    match (index, params) {
+        // The owner index groups each owner's points and builds their graph.
+        (PayloadIndex::Owner, Some(IndexParams::KeywordIndexParams(params)))
+            if params.is_tenant == Some(true)
+                && params.enable_hnsw != Some(false)
+                && index_on_disk(params.memory, params.on_disk) == Some(false) => {}
+        (PayloadIndex::Owner, _) => return Err(mismatch("owner index")),
+        (PayloadIndex::Keyword, Some(IndexParams::KeywordIndexParams(params)))
+            if params.enable_hnsw == Some(false)
+                && index_on_disk(params.memory, params.on_disk) == Some(true) => {}
+        (PayloadIndex::Integer, Some(IndexParams::IntegerIndexParams(params)))
+            if params.enable_hnsw == Some(false)
+                && params.lookup != Some(false)
+                && params.range != Some(false)
+                && index_on_disk(params.memory, params.on_disk) == Some(true) => {}
+        (PayloadIndex::Bool, Some(IndexParams::BoolIndexParams(params)))
+            if params.enable_hnsw == Some(false) => {}
+        (PayloadIndex::Keyword | PayloadIndex::Integer | PayloadIndex::Bool, _) => {
+            return Err(mismatch("payload index setting"));
+        }
     }
     Ok(())
 }
@@ -436,10 +504,10 @@ fn mismatch(what: &str) -> StorageError {
 #[allow(deprecated)] // Collections described as Qdrant reports them.
 mod tests {
     use qdrant_client::qdrant::{
-        BinaryQuantization, CollectionConfig, CollectionParams, KeywordIndexParams, LocalShardInfo,
-        PayloadIndexParams, QuantizationConfig, RemoteShardInfo, ReshardingInfo,
-        ScalarQuantization, ShardTransferInfo, SparseVectorConfig, SparseVectorParams,
-        VectorParams, VectorParamsMap, VectorsConfig,
+        BinaryQuantization, CollectionConfig, CollectionParams, IntegerIndexParams,
+        KeywordIndexParams, LocalShardInfo, PayloadIndexParams, QuantizationConfig,
+        RemoteShardInfo, ReshardingInfo, ScalarQuantization, ShardTransferInfo, SparseVectorConfig,
+        SparseVectorParams, VectorParams, VectorParamsMap, VectorsConfig,
     };
 
     use super::*;
@@ -478,21 +546,16 @@ mod tests {
     }
 
     /// What Qdrant reports for a collection [`create_request`] made, with
-    /// every payload index.
+    /// every payload index [`index_request`] made: each with the parameters
+    /// it was made with.
     fn made(dim: EmbeddingDim) -> CollectionInfo {
         let request = create_request("c", dim);
         let payload_schema = PAYLOAD_INDEXES
-            .iter()
-            .map(|&(field, _, schema)| {
-                let params = (field == OWNER_ID).then(|| PayloadIndexParams {
-                    index_params: Some(IndexParams::KeywordIndexParams(KeywordIndexParams {
-                        is_tenant: Some(true),
-                        ..KeywordIndexParams::default()
-                    })),
-                });
+            .into_iter()
+            .map(|(field, index)| {
                 let info = PayloadSchemaInfo {
-                    data_type: schema as i32,
-                    params,
+                    data_type: index.schema_type() as i32,
+                    params: index_request("c", field, index).field_index_params,
                     points: None,
                 };
                 (field.to_owned(), info)
@@ -986,5 +1049,159 @@ mod tests {
         info.payload_schema.get_mut(HAS_VECTOR).unwrap().data_type =
             PayloadSchemaType::Keyword as i32;
         assert!(check_existing(&info, EmbeddingDim::D384).is_err());
+    }
+
+    /// The `memory` placement, the older placement flag and the graph switch
+    /// of the keyword, integer or bool index of `field`.
+    fn settings<'a>(
+        info: &'a mut CollectionInfo,
+        field: &str,
+    ) -> (
+        &'a mut Option<i32>,
+        &'a mut Option<bool>,
+        &'a mut Option<bool>,
+    ) {
+        match index_params(info, field) {
+            IndexParams::KeywordIndexParams(params) => (
+                &mut params.memory,
+                &mut params.on_disk,
+                &mut params.enable_hnsw,
+            ),
+            IndexParams::IntegerIndexParams(params) => (
+                &mut params.memory,
+                &mut params.on_disk,
+                &mut params.enable_hnsw,
+            ),
+            IndexParams::BoolIndexParams(params) => (
+                &mut params.memory,
+                &mut params.on_disk,
+                &mut params.enable_hnsw,
+            ),
+            _ => unreachable!(),
+        }
+    }
+
+    fn index_params<'a>(info: &'a mut CollectionInfo, field: &str) -> &'a mut IndexParams {
+        info.payload_schema
+            .get_mut(field)
+            .and_then(|index| index.params.as_mut())
+            .and_then(|params| params.index_params.as_mut())
+            .unwrap()
+    }
+
+    /// Whether `change` gets the collection refused with `what` in the
+    /// reason, before any payload index is added.
+    fn refused_as(what: &str, change: &dyn Fn(&mut CollectionInfo)) -> bool {
+        let mut info = made(EmbeddingDim::D384);
+        change(&mut info);
+        matches!(
+            check_existing(&info, EmbeddingDim::D384),
+            Err(StorageError::Unavailable(text)) if text.contains(what)
+        )
+    }
+
+    #[test]
+    fn a_payload_index_made_another_way_is_refused() {
+        let setting =
+            |change: &dyn Fn(&mut CollectionInfo)| refused_as("payload index setting", change);
+        for (field, index) in PAYLOAD_INDEXES {
+            if index == PayloadIndex::Owner {
+                continue;
+            }
+            // As an older release of this index made it: no parameters, so
+            // in memory and with graph links of its own.
+            assert!(
+                setting(&|info| info.payload_schema.get_mut(field).unwrap().params = None),
+                "{field}"
+            );
+            // Graph links of its own, asked for or left to Qdrant's default.
+            for graph in [None, Some(true)] {
+                assert!(
+                    setting(&|info| *settings(info, field).2 = graph),
+                    "{field} {graph:?}"
+                );
+            }
+            if index == PayloadIndex::Bool {
+                continue;
+            }
+            assert!(
+                setting(&|info| *settings(info, field).1 = Some(false)),
+                "{field}"
+            );
+            for memory in [Memory::Pinned, Memory::Unknown] {
+                assert!(
+                    setting(&|info| *settings(info, field).0 = Some(memory as i32)),
+                    "{field} {memory:?}"
+                );
+            }
+            // The same placement said the newer way passes.
+            for memory in [Memory::Cold, Memory::Cached] {
+                let mut info = made(EmbeddingDim::D384);
+                let (placed, flag, _) = settings(&mut info, field);
+                *placed = Some(memory as i32);
+                *flag = None;
+                assert!(
+                    check_collection(&info, EmbeddingDim::D384).is_ok(),
+                    "{field} {memory:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_integer_index_without_lookups_or_ranges_is_refused() {
+        fn integer<'a>(info: &'a mut CollectionInfo, field: &str) -> &'a mut IntegerIndexParams {
+            let IndexParams::IntegerIndexParams(params) = index_params(info, field) else {
+                unreachable!()
+            };
+            params
+        }
+        let integers = PAYLOAD_INDEXES
+            .into_iter()
+            .filter(|(_, index)| *index == PayloadIndex::Integer);
+        for (field, _) in integers {
+            // Each turned off with the other left to its default, on.
+            let turned_off: [fn(&mut IntegerIndexParams); 2] = [
+                |params| params.lookup = Some(false),
+                |params| params.range = Some(false),
+            ];
+            for turn_off in turned_off {
+                assert!(
+                    refused_as("payload index setting", &|info| turn_off(integer(
+                        info, field
+                    ))),
+                    "{field}"
+                );
+            }
+            let mut info = made(EmbeddingDim::D384);
+            integer(&mut info, field).lookup = Some(true);
+            integer(&mut info, field).range = Some(true);
+            assert!(
+                check_collection(&info, EmbeddingDim::D384).is_ok(),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_owner_index_stays_in_memory_however_its_placement_is_said() {
+        let owner_moved = |change: &dyn Fn(&mut CollectionInfo)| refused_as("owner index", change);
+        assert!(owner_moved(&|info| *settings(info, OWNER_ID).1 = Some(true)));
+        for memory in [Memory::Cold, Memory::Cached, Memory::Unknown] {
+            assert!(
+                owner_moved(&|info| *settings(info, OWNER_ID).0 = Some(memory as i32)),
+                "{memory:?}"
+            );
+        }
+        let mut info = made(EmbeddingDim::D384);
+        let (placed, flag, graph) = settings(&mut info, OWNER_ID);
+        *placed = Some(Memory::Pinned as i32);
+        *flag = Some(true);
+        *graph = Some(true);
+        assert!(check_collection(&info, EmbeddingDim::D384).is_ok());
+        let (placed, flag, _) = settings(&mut info, OWNER_ID);
+        *placed = None;
+        *flag = Some(false);
+        assert!(check_collection(&info, EmbeddingDim::D384).is_ok());
     }
 }

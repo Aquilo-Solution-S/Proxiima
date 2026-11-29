@@ -17,8 +17,9 @@ use proxiima_core::{
     StorageError, UserId,
 };
 use qdrant_client::qdrant::{
-    CollectionStatus, CreateCollectionBuilder, CreateFieldIndexCollectionBuilder, Distance,
-    FieldType, HnswConfigDiffBuilder, KeywordIndexParamsBuilder, OptimizersConfigDiffBuilder,
+    BoolIndexParamsBuilder, CollectionStatus, CreateCollectionBuilder,
+    CreateFieldIndexCollectionBuilder, Distance, FieldType, HnswConfigDiffBuilder,
+    IntegerIndexParamsBuilder, KeywordIndexParamsBuilder, OptimizersConfigDiffBuilder,
     QuantizationType, ScalarQuantizationBuilder, SparseVectorParamsBuilder,
     SparseVectorsConfigBuilder, StrictModeConfigBuilder, UpdateCollectionBuilder,
     VectorParamsBuilder, VectorsConfigBuilder,
@@ -1044,8 +1045,42 @@ enum Indexed {
     Shared,
     /// [`ALMOST_EVERY_INDEX`], the owner index a tenant one without a graph.
     Graphless,
+    /// [`ALMOST_EVERY_INDEX`], every index but the owner's in memory and with
+    /// graph links of its own, as an older release of the index made them.
+    InMemory,
     /// One index on a field this index never filters on.
     Unrelated,
+}
+
+/// The payload index of `field` on `collection` as the index makes it, but
+/// the one `indexed` names.
+fn indexed_as(
+    collection: &str,
+    field: &str,
+    kind: FieldType,
+    indexed: Indexed,
+) -> CreateFieldIndexCollectionBuilder {
+    let index = CreateFieldIndexCollectionBuilder::new(collection, field, kind);
+    match (field, kind) {
+        ("owner_id", _) if indexed == Indexed::Shared => index,
+        ("owner_id", _) => index.field_index_params(
+            KeywordIndexParamsBuilder::default()
+                .is_tenant(true)
+                .enable_hnsw(indexed != Indexed::Graphless),
+        ),
+        _ if indexed == Indexed::InMemory => index,
+        (_, FieldType::Keyword) => index.field_index_params(
+            KeywordIndexParamsBuilder::default()
+                .on_disk(true)
+                .enable_hnsw(false),
+        ),
+        (_, FieldType::Integer) => index.field_index_params(
+            IntegerIndexParamsBuilder::default()
+                .on_disk(true)
+                .enable_hnsw(false),
+        ),
+        _ => index.field_index_params(BoolIndexParamsBuilder::default().enable_hnsw(false)),
+    }
 }
 
 /// Collections named `collection` that this index would not make, each
@@ -1169,6 +1204,11 @@ fn other_shapes(collection: &str) -> Vec<(&'static str, CreateCollectionBuilder,
             "an owner index without its graph",
             shaped(collection, chunk(), raw(), None, 0.99),
             Indexed::Graphless,
+        ),
+        (
+            "payload indexes in memory",
+            shaped(collection, chunk(), raw(), None, 0.99),
+            Indexed::InMemory,
         ),
     ]
 }
@@ -1331,16 +1371,7 @@ async fn a_collection_of_another_shape_is_never_written() -> TestResult {
                 .await?;
         } else if indexed != Indexed::None {
             for (field, kind) in ALMOST_EVERY_INDEX {
-                let index = CreateFieldIndexCollectionBuilder::new(&collection, field, kind);
-                let index = if field == "owner_id" && indexed == Indexed::Graphless {
-                    index.field_index_params(
-                        KeywordIndexParamsBuilder::default()
-                            .is_tenant(true)
-                            .enable_hnsw(false),
-                    )
-                } else {
-                    index
-                };
+                let index = indexed_as(&collection, field, kind, indexed);
                 scratch.client.create_field_index(index.wait(true)).await?;
             }
         }
@@ -1372,7 +1403,7 @@ async fn a_collection_of_another_shape_is_never_written() -> TestResult {
         let expected = match indexed {
             Indexed::None => 0,
             Indexed::Unrelated => 1,
-            Indexed::Shared | Indexed::Graphless => ALMOST_EVERY_INDEX.len(),
+            Indexed::Shared | Indexed::Graphless | Indexed::InMemory => ALMOST_EVERY_INDEX.len(),
         };
         assert_eq!(
             info.payload_schema.len(),

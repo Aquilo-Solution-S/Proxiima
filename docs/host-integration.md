@@ -881,7 +881,12 @@ with its committed generation and put attempt, the claim of the attempt under
 way, the delete fence and metadata, and checks the collection's shape once per
 operation on a space, before its first request (a put batch, a delete, an
 owner or head update, a search, and `entries` for each collection it
-lists), refusing one made or replaced another way. A put whose claim a
+lists), refusing one made or replaced another way. Of its payload indexes
+only the owner's, which every search filters on, has graph links of its own
+and stays in memory, with the bool indexes; the other keyword and integer
+indexes are kept on disk in each segment Qdrant has optimized (a segment
+that still takes writes holds its indexes in memory), and a collection whose
+payload indexes are made another way is refused. A put whose claim a
 writer in another process took before it committed fails with
 `StorageError::Retryable`. Every point request goes through a channel of
 the index's own. Each point update is sent once: the Qdrant client's own

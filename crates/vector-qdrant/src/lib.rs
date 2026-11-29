@@ -57,7 +57,11 @@
 //! run out of turn, so a failed one is unavailable and the store retries it
 //! as a new attempt. Each chunk is stored twice in full `f32` on disk:
 //! scaled to unit length, found through int8 quantization kept in memory,
-//! and as it was put, without a graph or quantization. A search admits
+//! and as it was put, without a graph or quantization. Of its payload
+//! indexes only the owner's, which every search filters on, has graph links
+//! of its own and stays in memory, with the bool ones; the other keyword and
+//! integer indexes are on disk in each segment Qdrant has optimized (one
+//! that still takes writes holds its indexes in memory). A search admits
 //! each memory by its key's committed state and scores it exactly against
 //! every chunk of that publication as it was put, all of them read, each
 //! cosine summed in `f64` as the reference index sums it.
