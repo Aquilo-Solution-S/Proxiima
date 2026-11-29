@@ -7,7 +7,7 @@ capability, so each CLI's own plugin enable/disable is the opt-in.
 
 | Plugin | What it adds |
 |---|---|
-| [`proxiima`](proxiima/) | The [`consolidate`](proxiima/skills/consolidate/SKILL.md) skill: decide what the session established, remember the observations no Fact holds yet, then derive an Abstraction per conclusion |
+| [`proxiima`](proxiima/) | The [`consolidate`](proxiima/skills/consolidate/SKILL.md) skill: decide what the session established, remember the observations no Fact holds yet, then derive an Abstraction per conclusion. The [`forget`](proxiima/skills/forget/SKILL.md) skill: follow the server's how-to to forget every version of a subject's memories and what was made from them, then derive replacements from what remains |
 | [`proxiima-compaction`](proxiima-compaction/) | After the agent's context is compacted, its next tool call carries a reminder to run `consolidate`. Needs `proxiima` and `python3` |
 
 The compaction reminder arrives with a tool result because that is the one
