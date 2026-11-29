@@ -95,9 +95,13 @@ GRANT USAGE ON SCHEMA public TO proxiima_goal_reader;
 Keep the runtime role outside both memberships. On PostgreSQL 16 and later, an
 administrator that is not a superuser keeps an ADMIN-only membership in each
 role it creates (with `createrole_self_grant` empty, the default); boot accepts
-it while neither the pool's database login nor its active role is a member of
-that administrator through any chain of grants. A superuser login is a member
-of every role, so boot refuses the row for it. Migrations temporarily give
+it while neither the pool's login nor its active role, nor any role they can
+switch to, is or inherits that administrator. Boot also refuses a pool whose connections authenticate or run their
+session as another role than the login its connection URL (or `PGUSER`) names,
+as behind a pooler that logs in to PostgreSQL as another user, and a runtime
+pool whose active role is not that login. Boot reads its own connection's row
+in `pg_stat_activity` for this, so keep that view's default `SELECT` for
+`PUBLIC`. Migrations temporarily give
 these roles schema creation rights while replacing their functions, then revoke those rights. Preserve this function ownership when
 reassigning restored objects. Candidate functions have no public execution
 grant; the runtime grant phase grants execution on their catalog signatures

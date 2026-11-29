@@ -1272,7 +1272,8 @@ impl PgStorage {
         let (schemas, persisted) = platform_scope.boot_catalog().await?;
         let schema_refs: Vec<_> = schemas.iter().map(String::as_str).collect();
         // `Proxiima.DatabaseAuthority.servingAdmissionOrder`
-        rls_guard::assert_runtime_rls_on(&mut conn, &schema_refs).await?;
+        rls_guard::assert_runtime_rls_on(&mut conn, &rls_guard::PoolLogin::of(&pool), &schema_refs)
+            .await?;
         if matches!(vectors, vector_index::StoreVectors::Local) {
             ensure_pgvector_runtime_compatible_on(&mut conn, &tuning).await?;
         }

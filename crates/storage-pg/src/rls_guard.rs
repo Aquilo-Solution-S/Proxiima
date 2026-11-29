@@ -111,9 +111,10 @@ async fn assert_candidate_role(
 ///
 /// An administering member is accepted in the shape PostgreSQL 16 and later
 /// keep for a role's non-superuser creator: ADMIN alone, without INHERIT or
-/// SET, held by a role that neither `session_user` nor `current_user` is a
-/// member of through any chain of grants. A role is a member of itself, so
-/// either login as the holder is refused.
+/// SET, held by a role whose rights the session cannot use: no role that
+/// `session_user` or `current_user` can SET to has USAGE on the holder. Every
+/// role can SET to itself and has USAGE on itself, so either identity as the
+/// holder, or one that can SET to it, is refused.
 async fn assert_read_only_role(
     conn: &mut PgConnection,
     schemas: &[String],
@@ -130,8 +131,11 @@ async fn assert_read_only_role(
                                 AND NOT (membership.admin_option
                                          AND NOT membership.inherit_option
                                          AND NOT membership.set_option
-                                         AND NOT pg_has_role(session_user, membership.member, 'MEMBER')
-                                         AND NOT pg_has_role(current_user, membership.member, 'MEMBER'))))
+                                         AND NOT EXISTS (
+                                             SELECT 1 FROM pg_roles AS assumable
+                                              WHERE (pg_has_role(session_user, assumable.oid, 'SET')
+                                                     OR pg_has_role(current_user, assumable.oid, 'SET'))
+                                                AND pg_has_role(assumable.oid, membership.member, 'USAGE')))))
                     AS unsafe_memberships,
                 (EXISTS (SELECT 1 FROM pg_namespace n
                           WHERE n.nspname = ANY($1::text[]) AND n.nspowner = r.oid)
@@ -177,6 +181,62 @@ async fn assert_read_only_role(
 
 fn refused(reason: impl std::fmt::Display) -> StorageError {
     StorageError::Internal(format!("RLS catalog guard refused pool: {reason}"))
+}
+
+/// The login a pool authenticates as: the user its connect options resolve
+/// to, from the URL or `PGUSER`. The guard's identity checks start from it, so
+/// it comes only from the pool. A pooler that logs in to PostgreSQL as another
+/// user runs its sessions as that user, and the guard refuses them.
+pub(crate) struct PoolLogin(String);
+
+impl PoolLogin {
+    pub(crate) fn of(pool: &PgPool) -> Self {
+        Self(pool.connect_options().get_username().to_owned())
+    }
+}
+
+/// Refuses a connection that was not authenticated as the pool's login, as
+/// behind a pooler that logs in as another user, or whose `session_user` is
+/// not that login, as after `SET SESSION AUTHORIZATION`: the guard judges the
+/// session's identities, so they must be the ones the pool names.
+pub(crate) async fn assert_session_is_login(
+    conn: &mut PgConnection,
+    login: &PoolLogin,
+) -> Result<(), StorageError> {
+    // `pg_stat_activity` keeps the user the backend authenticated, which no
+    // later change of session authorization rewrites.
+    let (authenticated, session): (Option<String>, String) = sqlx::query_as(
+        "SELECT a.usename::text, session_user::text
+           FROM pg_catalog.pg_stat_activity AS a WHERE a.pid = pg_catalog.pg_backend_pid()",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|error| refused(format!("read session identity: {error}")))?;
+    session_identity(login, authenticated.as_deref(), &session).map_err(refused)
+}
+
+/// The reason a connection's identities are not the pool's login.
+/// `authenticated` is `None` once the role the backend authenticated as has
+/// been dropped.
+fn session_identity(
+    login: &PoolLogin,
+    authenticated: Option<&str>,
+    session: &str,
+) -> Result<(), String> {
+    if authenticated != Some(login.0.as_str()) {
+        return Err(format!(
+            "connection authenticated as {}, not as the pool's login {}",
+            authenticated.unwrap_or("a dropped role"),
+            login.0
+        ));
+    }
+    if session != login.0 {
+        return Err(format!(
+            "session runs as {session}, not as the pool's login {}",
+            login.0
+        ));
+    }
+    Ok(())
 }
 
 fn predicate_is_nontrivial(predicate: Option<&str>) -> bool {
@@ -374,7 +434,8 @@ async fn relations(
                     SELECT 1 FROM pg_roles AS target
                      WHERE target.oid <> (SELECT oid FROM pg_roles WHERE rolname = current_user)
                        AND (target.rolsuper OR target.rolbypassrls)
-                       AND pg_has_role(current_user, target.oid, 'SET')
+                       AND (pg_has_role(current_user, target.oid, 'SET')
+                            OR pg_has_role(session_user, target.oid, 'SET'))
                 ) AS dangerous_set_role,
                 ((n.nspname = 'proxiima_core' AND c.relname IN (
                     'embeddings', 'embedding_heads',
@@ -822,8 +883,9 @@ pub(crate) async fn assert_platform_catalog(
 ///
 /// # Errors
 ///
-/// Returns [`StorageError::Internal`] when the runtime role or any discovered
-/// relation or definer violates the RLS safety contract, or inspection fails.
+/// Returns [`StorageError::Internal`] when the session or its active role is
+/// not the pool's login, when the runtime role or any discovered relation or
+/// definer violates the RLS safety contract, or when inspection fails.
 pub async fn assert_runtime_rls(pool: &PgPool, schemas: &[&str]) -> Result<(), StorageError> {
     // An empty inventory is refused before a connection is acquired, as it
     // was before the checks moved onto one held connection.
@@ -832,7 +894,7 @@ pub async fn assert_runtime_rls(pool: &PgPool, schemas: &[&str]) -> Result<(), S
         .acquire()
         .await
         .map_err(|error| refused(format!("acquire runtime connection: {error}")))?;
-    assert_runtime_rls_on(&mut conn, schemas).await
+    assert_runtime_rls_on(&mut conn, &PoolLogin::of(pool), schemas).await
 }
 
 /// The schema inventory as owned names; an empty inventory, or one naming an
@@ -850,9 +912,11 @@ fn schema_inventory(schemas: &[&str]) -> Result<Vec<String>, StorageError> {
 // Serving uses owner RLS and leaves relation ownership to the platform role.
 pub(crate) async fn assert_runtime_rls_on(
     conn: &mut PgConnection,
+    login: &PoolLogin,
     schemas: &[&str],
 ) -> Result<(), StorageError> {
     let schema_names = schema_inventory(schemas)?;
+    assert_session_is_login(&mut *conn, login).await?;
 
     let (role_name, is_superuser, bypass_rls): (String, bool, bool) = sqlx::query_as(
         "SELECT current_user::text, r.rolsuper, r.rolbypassrls
@@ -863,6 +927,14 @@ pub(crate) async fn assert_runtime_rls_on(
     .await
     .map_err(|error| refused(format!("read runtime role: {error}")))?;
 
+    // The session can always return to its login, so the runtime's checks
+    // judge the login only when it is the active role.
+    if role_name != login.0 {
+        return Err(refused(format!(
+            "runtime role {role_name} is not the pool's login {}",
+            login.0
+        )));
+    }
     if is_superuser {
         return Err(refused(format!("runtime role {role_name} is a superuser")));
     }
@@ -908,7 +980,29 @@ pub(crate) async fn assert_runtime_rls_on(
 
 #[cfg(test)]
 mod tests {
-    use super::{path_is_pinned, search_path};
+    use super::{PoolLogin, path_is_pinned, search_path, session_identity};
+
+    #[test]
+    fn a_connection_runs_only_as_the_pools_login() {
+        let login = PoolLogin("serving".to_owned());
+        assert_eq!(session_identity(&login, Some("serving"), "serving"), Ok(()));
+        // A pooler that logs in as a superuser and switches to the login.
+        assert_eq!(
+            session_identity(&login, Some("postgres"), "serving"),
+            Err("connection authenticated as postgres, not as the pool's login serving".to_owned())
+        );
+        assert_eq!(
+            session_identity(&login, None, "serving"),
+            Err(
+                "connection authenticated as a dropped role, not as the pool's login serving"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            session_identity(&login, Some("serving"), "other"),
+            Err("session runs as other, not as the pool's login serving".to_owned())
+        );
+    }
 
     #[test]
     fn search_path_preserves_quoted_identifiers_and_commas() {
@@ -968,5 +1062,5 @@ mod tests {
 }
 
 #[cfg(test)]
-#[path = "rls_guard_creator_membership_pg_tests.rs"]
-mod creator_membership_pg_tests;
+#[path = "rls_guard_pool_login_pg_tests.rs"]
+mod pool_login_pg_tests;

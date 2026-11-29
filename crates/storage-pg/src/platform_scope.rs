@@ -65,7 +65,8 @@ impl PgPlatformScope {
     ///
     /// # Errors
     ///
-    /// Refuses superuser/BYPASSRLS credentials, empty or missing schemas, and
+    /// Refuses a session that does not run as the pool's login, one that can
+    /// SET to a superuser or BYPASSRLS role, empty or missing schemas, and
     /// roles that do not own every table and view in the platform scope, and
     /// unsafe views, definers, materialized views or foreign tables.
     pub async fn new(pool: PgPool, schemas: &[&str]) -> Result<Self, StorageError> {
@@ -75,15 +76,26 @@ impl PgPlatformScope {
         // One held connection for every check: acquiring per statement
         // grows the pool during validation (see `assert_runtime_rls_on`).
         let mut conn = pool.acquire().await.map_err(map_err)?;
-        let (database_oid, role_oid, superuser, bypass): (i64, i64, bool, bool) = sqlx::query_as(
-            "SELECT d.oid::bigint, r.oid::bigint, r.rolsuper, r.rolbypassrls
+        crate::rls_guard::assert_session_is_login(
+            &mut conn,
+            &crate::rls_guard::PoolLogin::of(&pool),
+        )
+        .await?;
+        // The session can SET to its login, its active role and every role
+        // they reach by SET, so none of them may be privileged.
+        let (database_oid, role_oid, privileged): (i64, i64, bool) = sqlx::query_as(
+            "SELECT d.oid::bigint, r.oid::bigint,
+                    EXISTS (SELECT 1 FROM pg_catalog.pg_roles AS target
+                             WHERE (target.rolsuper OR target.rolbypassrls)
+                               AND (pg_catalog.pg_has_role(session_user, target.oid, 'SET')
+                                    OR pg_catalog.pg_has_role(current_user, target.oid, 'SET')))
                    FROM pg_catalog.pg_database d CROSS JOIN pg_catalog.pg_roles r
                   WHERE d.datname = current_database() AND r.rolname = current_user",
         )
         .fetch_one(&mut *conn)
         .await
         .map_err(map_err)?;
-        if superuser || bypass {
+        if privileged {
             return Err(refused(
                 "platform data role must obey FORCE ROW LEVEL SECURITY",
             ));
