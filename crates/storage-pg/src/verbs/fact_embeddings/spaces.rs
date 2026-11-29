@@ -258,8 +258,8 @@ pub(crate) async fn embedding_coverage(
 }
 
 /// One statement per call, so a purge and a concurrent write see one
-/// snapshot. Each table is cut to `$5` rows; the engine loops until a
-/// call deletes fewer than that from every table. `$4` narrows the purge to one series' versions
+/// snapshot. Each table is cut to `$5` rows; a call that deletes that many
+/// from a table tells its caller more may be left. `$4` narrows the purge to one series' versions
 /// (a transfer); `NULL` is every memory of the Owner. `$6..$8` pin the exact
 /// `embedding_heads` keys already locked with `lock_embedding_keys_batch` so
 /// the `AFTER DELETE` trigger on `embedding_heads` cannot deadlock with a

@@ -191,8 +191,8 @@ impl PgWriteSession {
     /// another transaction may hold it while it waits on a lock this one
     /// holds (`verbs::fact_embeddings::settle_route_without_waiting_tx`), and
     /// rolls back the same way when it cannot. Every routed write does, one
-    /// that names no space and no revision included; only a declined write,
-    /// whose admission takes no lock, skips it
+    /// that names no space and no revision included; only a declined or an
+    /// unrouted write, whose admission settles no minimum, skips it
     /// (`verbs::fact_embeddings::route_write`).
     async fn hold_route_revision(
         &mut self,

@@ -1183,11 +1183,22 @@ immediate rollback needs the headroom for `N + 1`, and a staged one for
   queues no successor in it.
 
 The revision-guarded entry points below bypass the positive cache and refuse a
-gateway replica serving a revision below the one they are given, or below the
-Owner's stored minimum, with `StorageError::RouteRevisionStale`, the same
-refusal storage answers; so does an `EmbeddingRouterClient` that already saw a
-higher revision for the Owner and meets a replica serving a lower one
-(`EmbeddingRouteError::stale`). Retry once the replica serves the revision. The unguarded
+gateway replica serving a revision below the one they are given with
+`StorageError::RouteRevisionStale`; so does an `EmbeddingRouterClient` that
+already saw a higher revision for the Owner and meets a replica serving a
+lower one (`EmbeddingRouteError::stale`). Retry once the replica serves the
+revision. Each acts at exactly the revision it is given
+([`exactRevision`](ledger.md#embeddings)): each transaction it commits checks
+the Owner's stored minimum under the route revision lock, and a gateway
+serving a later revision, or a minimum already above the revision, answers
+`AtRevision::RouteMoved` and that transaction writes nothing. So a purge
+deletes only outside the route it was given, and a fence never records a
+minimum above its revision. Read the route again and continue at its
+revision. A reconcile scans in several transactions: those before the move
+stay committed, each at the revision it was given. Route publication stays
+the host's: a revision published while a guarded call at an older one
+commits is not seen by that call, so serialize enabling a space against a
+purge, as below. The unguarded
 `reconcile_embeddings_for_owner`, `embedding_coverage`, and
 `purge_embedding_spaces` refuse revisioned routes fail-closed.
 
@@ -1215,15 +1226,15 @@ it (zero-gap promotion, after step 7).
    gateway replica.
 2. On every serving writer replica, call
    `engine.fence_embedding_writes_at_revision(&owner, N)`. It verifies the
-   gateway serves at least `N` and records the gateway's revision as the
-   Owner's minimum route revision in PostgreSQL; a gateway revision below the
-   minimum already stored is refused with `StorageError::RouteRevisionStale`. The minimum only rises, is
+   gateway serves `N` and records `N` as the Owner's minimum route revision
+   in PostgreSQL; a minimum already stored above `N` answers
+   `AtRevision::RouteMoved`. The minimum only rises, is
    never evicted, and holds across restarts and for every replica sharing the
    store. Like the Owner's `proxiima_core.owners` row, its
    `proxiima_core.embedding_route_revisions` row is `EraseRule::Never` and
    `ExportRule::Excluded`: routing bookkeeping, not owner content, it
    outlives a whole-owner erase, so the minimum never drops. Every write routed for the Owner, one whose route names no space
-   included, every vector write, every vector-scored search read and every
+   but carries a revision included, every vector write, every vector-scored search read and every
    reconcile that reaches the Owner takes the Owner's route revision lock
    shared in its own `READ COMMITTED` transaction and checks the minimum under
    it; raising the minimum for a fence or purge takes the lock exclusively. A
@@ -1241,7 +1252,14 @@ it (zero-gap promotion, after step 7).
    on another transaction's raise of a minimum, rolls back instead: a
    `WriteSession` answers `StorageError::Retryable`, and an `Engine`
    `UnitOfWork` surfaces the rolled-back unit as `ProtocolError::Internal`.
-   Retry with a fresh unit of work.
+   Retry with a fresh unit of work. An ingest whose route names no space and
+   carries no revision, as a gateway answers while its provider is off, is
+   not refused for lagging the minimum: it takes the Owner's route revision
+   lock shared like any write, so a fence or purge in flight delays it, and
+   stores the memory, searchable by words, with no embedding work. Any other
+   write through such a route below the minimum still refuses. The catch-up
+   (`engine.reconcile_embeddings`) queues it once a route names a space
+   ([`storedWithoutRoute`](ledger.md#embeddings)).
 3. Run `engine.reconcile_embeddings_for_owner_at_revision(&owner,
    EmbeddingReconcileScope::MissingOnly, limit, N)` until it enqueues
    nothing, drain the jobs, and wait until
@@ -1273,10 +1291,12 @@ it (zero-gap promotion, after step 7).
    has committed or rolled back before step 6 purges. The fence drains those
    writes only: a schema evolution can still queue a successor in the old
    space until a batch of step 6 records the space as retired.
-6. Call `engine.purge_embedding_spaces_at_revision(&owner, cutover_rev)`.
-   Each batch is one transaction: it takes the Owner's route revision lock
-   exclusively and then its owner fence shared, refuses and deletes nothing
-   when the gateway's revision is below the stored minimum, and otherwise
+6. Call `engine.purge_embedding_spaces_at_revision(&owner, cutover_rev)`
+   while its `EmbeddingPurgeBatch` says `more`: each call deletes one batch,
+   so cleanup never holds the host's other work. Each batch is one
+   transaction: it takes the Owner's route revision lock exclusively and then
+   its owner fence shared, answers `AtRevision::RouteMoved` and deletes
+   nothing when the stored minimum is above `cutover_rev`, and otherwise
    raises the minimum to it before deleting, so a batch that fails deletes
    nothing and earlier batches stay committed. A write, a reconcile, a drain
    publication, a forget, an erase and the orphan embedding sweep that reach

@@ -155,7 +155,10 @@ pub(crate) enum FloorRouteError {
     /// The durable minimum could not be read.
     Floor(StorageError),
     /// Past the cache, the route still lags the durable minimum.
-    Lags { required: u64, actual: Option<u64> },
+    Lags {
+        required: u64,
+        route: Box<EmbeddingRoute>,
+    },
 }
 
 impl std::fmt::Display for FloorRouteError {
@@ -163,9 +166,10 @@ impl std::fmt::Display for FloorRouteError {
         match self {
             Self::Route(err) => write!(f, "embedding route: {err}"),
             Self::Floor(err) => write!(f, "embedding route minimum revision unreadable: {err}"),
-            Self::Lags { required, actual } => write!(
+            Self::Lags { required, route } => write!(
                 f,
-                "embedding route revision {actual:?} lags the owner's minimum revision {required}"
+                "embedding route revision {:?} lags the owner's minimum revision {required}",
+                route.revision()
             ),
         }
     }
@@ -927,12 +931,21 @@ impl Engine {
         &self,
         owner: &OwnerId,
     ) -> Result<(crate::WriteSpaces, WriteRouteGuard), ProtocolError> {
-        self.write_route_in(owner, None).await
+        let guard = self.embedding_control.admit_write(*owner);
+        let route = refused_write(owner, self.embedding_route_at_floor(owner).await)?;
+        Ok((route.write_spaces(*owner), guard))
     }
 
-    /// [`Self::write_route`], reading the minimum in `session` when a unit of
-    /// work holds one open: its connection may be the pool's last.
-    pub(in crate::engine) async fn write_route_in(
+    /// [`Self::write_route`] for a memory a write ingests, reading the
+    /// minimum in `session` when a unit of work holds one open: its
+    /// connection may be the pool's last. Where an authoritative route that
+    /// [names nothing](EmbeddingRoute::names_nothing) lags `owner`'s durable
+    /// minimum, the write declines its embedding work instead of being
+    /// refused: the memory is stored, searchable by words, and
+    /// [`Self::reconcile_embeddings`] queues it once a route names a space.
+    /// Every other route admits the write as [`Self::write_route`] does.
+    /// `Proxiima.Embeddings.storedWithoutRoute`.
+    pub(in crate::engine) async fn ingest_route_in(
         &self,
         owner: &OwnerId,
         session: Option<&mut dyn crate::storage_ports::WriteSession>,
@@ -942,21 +955,13 @@ impl Engine {
             None => self.embedding_route_at_floor(owner).await,
             Some(session) => self.embedding_route_at_session_floor(owner, session).await,
         };
-        let route = route.map_err(|err| {
-            tracing::warn!(
-                owner = %owner.to_string(),
-                error = %err,
-                "embedding route refused for a write"
-            );
-            ProtocolError::internal(match err {
-                FloorRouteError::Route(_) => "no embedding route for this owner",
-                FloorRouteError::Floor(_) => "embedding route minimum revision unavailable",
-                FloorRouteError::Lags { .. } => {
-                    "embedding route lags this owner's minimum revision"
-                }
-            })
-        })?;
-        Ok((route.write_spaces(*owner), guard))
+        let spaces = match route {
+            Err(FloorRouteError::Lags { route, .. }) if route.names_nothing() => {
+                crate::WriteSpaces::unrouted(*owner)
+            }
+            route => refused_write(owner, route)?.write_spaces(*owner),
+        };
+        Ok((spaces, guard))
     }
 
     /// `owner`'s route at or above its durable minimum revision
@@ -1021,20 +1026,22 @@ impl Engine {
             Some(required) if !crate::revision_meets_floor(route.revision(), floor) => {
                 Err(FloorRouteError::Lags {
                     required,
-                    actual: route.revision(),
+                    route: Box::new(route),
                 })
             }
             _ => Ok(route),
         }
     }
 
-    /// Host-invoked during a model move: record `owner`'s minimum route
-    /// revision durably, and wait until every write this process admitted
-    /// before the call has committed or failed.
+    /// Host-invoked during a model move: record `revision` as `owner`'s
+    /// minimum route revision durably, and wait until every write this
+    /// process admitted before the call has committed or failed. It acts at
+    /// exactly `revision` (`Proxiima.Embeddings.exactRevision`), so it never
+    /// records a minimum above the revision it was asked for.
     ///
     /// The minimum lives in the store and only rises, so after this returns
     /// every write on `owner`, on any replica and after any restart, queues
-    /// for the spaces of revision `min_revision` or later. Raising it takes
+    /// for the spaces of revision `revision` or later. Raising it takes
     /// `owner`'s route revision lock exclusively in `PostgreSQL`, which every
     /// write transaction that queues embedding work holds shared, so it also
     /// waits for each such transaction already in `PostgreSQL`, on any
@@ -1044,46 +1051,44 @@ impl Engine {
     /// [`Self::reconcile_embeddings_for_owner_at_revision`] sees every row a
     /// lagging route wrote. The procedure is in `docs/host-integration.md`.
     ///
+    /// Answers the route it fenced, or [`crate::AtRevision::RouteMoved`],
+    /// recording nothing, when the authoritative route (`route_fresh`) is
+    /// past `revision` or the stored minimum, read under the exclusive lock,
+    /// already is.
+    ///
     /// # Errors
     ///
     /// [`StorageError::Unavailable`] when no embedding router is installed,
-    /// or when an authoritative lookup (`route_fresh`) of `owner`'s route
-    /// fails or omits a revision; [`StorageError::RouteRevisionStale`] when
-    /// the route lags `min_revision` or `owner`'s durable minimum, which
-    /// storage reads under the exclusive route revision lock, or when the
-    /// router refuses the answer as older than one it saw
+    /// or when the lookup fails or omits a revision;
+    /// [`StorageError::RouteRevisionStale`] when the route lags `revision`,
+    /// or when the router refuses the answer as older than one it saw
     /// ([`EmbeddingRouteError::stale`]). The minimum is then not raised. A
     /// storage error from recording the minimum.
     pub async fn fence_embedding_writes_at_revision(
         &self,
         owner: &OwnerId,
-        min_revision: u64,
-    ) -> Result<EmbeddingRoute, StorageError> {
-        if self.embedding_router.is_none() {
-            return Err(StorageError::Unavailable(format!(
-                "no embedding router is installed; cannot fence writes at revision {min_revision}"
-            )));
+        revision: u64,
+    ) -> Result<crate::AtRevision<EmbeddingRoute>, StorageError> {
+        let route = match self.route_at(owner, revision, "fence writes").await {
+            Ok(Some(route)) => route,
+            Ok(None) => return Ok(crate::AtRevision::RouteMoved),
+            Err(err @ (StorageError::RouteRevisionStale(_) | StorageError::Unavailable(_))) => {
+                return Err(err);
+            }
+            Err(err) => {
+                return Err(StorageError::Unavailable(format!(
+                    "embedding route lookup: {err}"
+                )));
+            }
+        };
+        let raised = self
+            .advance_embedding_route_revision(owner, revision, &route.spaces())
+            .await;
+        if let crate::AtRevision::RouteMoved = moved_past(raised)? {
+            return Ok(crate::AtRevision::RouteMoved);
         }
-        let route = self
-            .embedding_route_fresh(owner)
-            .await
-            .map_err(|err| match err.stale() {
-                Some(_) => StorageError::from(err),
-                None => StorageError::Unavailable(format!("embedding route lookup: {err}")),
-            })?;
-        let actual = check_route_revision(
-            "fence_embedding_writes",
-            "fence_embedding_writes_at_revision",
-            Some(min_revision),
-            route.revision(),
-        )?
-        .unwrap_or(min_revision);
-        // Storage refuses `actual` below the durable minimum instead of
-        // keeping the higher one, so no route older than the minimum leaves.
-        self.advance_embedding_route_revision(owner, actual, &route.spaces())
-            .await?;
         self.embedding_control.drain_admitted_writes(*owner).await;
-        Ok(route)
+        Ok(crate::AtRevision::Done(route))
     }
 
     /// `owner`'s route for a search: a route the host refuses reads as
@@ -2200,63 +2205,74 @@ impl Engine {
         scope: crate::EmbeddingReconcileScope,
         limit: Option<i64>,
     ) -> Result<crate::EmbeddingReconcileOutcome, StorageError> {
-        self.reconcile_embeddings_for_owner_with_guard(owner, scope, limit, None)
+        refuse_negative_limit(limit)?;
+        if self.embedding_router.is_none() {
+            return Ok(crate::EmbeddingReconcileOutcome::default());
+        }
+        let route = self.embedding_route_fresh(owner).await?;
+        refuse_revisioned(
+            "reconcile_embeddings_for_owner",
+            "reconcile_embeddings_for_owner_at_revision",
+            route.revision(),
+        )?;
+        self.reconcile_owner_route(owner, &route, scope, limit)
             .await
     }
 
-    /// Revision-guarded variant of [`Self::reconcile_embeddings_for_owner`]
-    /// for revisioned route gateways: resolves an authoritative route
-    /// (`route_fresh`) and refuses to reconcile unless the router reports
-    /// `route.revision() >= Some(min_revision)` (the revision published for
-    /// the route change).
+    /// [`Self::reconcile_embeddings_for_owner`] for revisioned route gateways,
+    /// at exactly `revision`, the revision published for the route change
+    /// (`Proxiima.Embeddings.exactRevision`): it resolves an authoritative
+    /// route (`route_fresh`) and queues only while that route and `owner`'s
+    /// durable minimum, read under its route revision lock in each of its
+    /// transactions, are at `revision`. It scans in several transactions, one
+    /// or more per routed space; each commits only at `revision`, and the
+    /// first that finds the minimum above it writes nothing and answers
+    /// [`crate::AtRevision::RouteMoved`].
     ///
     /// # Errors
     ///
-    /// Returns [`StorageError::RouteRevisionStale`] without scanning or
-    /// enqueuing if the gateway serves a lagging revision below
-    /// `min_revision` or `owner`'s stored minimum revision, or one the router
-    /// refuses as older than an answer it saw ([`EmbeddingRouteError::stale`]), and
-    /// [`StorageError::Unavailable`] if it omits a revision; otherwise
-    /// returns the same errors as [`Self::reconcile_embeddings_for_owner`].
+    /// [`StorageError::RouteRevisionStale`] without scanning or enqueuing if
+    /// the gateway serves a revision below `revision`, or one the router
+    /// refuses as older than an answer it saw ([`EmbeddingRouteError::stale`]);
+    /// [`StorageError::Unavailable`] if no router is installed or it omits a
+    /// revision; otherwise the same errors as
+    /// [`Self::reconcile_embeddings_for_owner`].
     pub async fn reconcile_embeddings_for_owner_at_revision(
         &self,
         owner: &OwnerId,
         scope: crate::EmbeddingReconcileScope,
         limit: Option<i64>,
-        min_revision: u64,
-    ) -> Result<crate::EmbeddingReconcileOutcome, StorageError> {
-        self.reconcile_embeddings_for_owner_with_guard(owner, scope, limit, Some(min_revision))
-            .await
+        revision: u64,
+    ) -> Result<crate::AtRevision<crate::EmbeddingReconcileOutcome>, StorageError> {
+        refuse_negative_limit(limit)?;
+        let Some(route) = self.route_at(owner, revision, "reconcile").await? else {
+            return Ok(crate::AtRevision::RouteMoved);
+        };
+        // A pass with no space or no budget reaches no reconcile transaction;
+        // the coverage read checks the minimum under the route lock instead.
+        if route.spaces().is_empty() || limit == Some(0) {
+            return Ok(moved_past(self.coverage_of_route(owner, &route).await)?
+                .done()
+                .map_or(crate::AtRevision::RouteMoved, |_| {
+                    crate::AtRevision::Done(crate::EmbeddingReconcileOutcome::default())
+                }));
+        }
+        moved_past(
+            self.reconcile_owner_route(owner, &route, scope, limit)
+                .await,
+        )
     }
 
-    async fn reconcile_embeddings_for_owner_with_guard(
+    /// Queue `owner`'s missing jobs in the spaces `route` names, current then
+    /// next, `limit` bounding the candidates across both.
+    async fn reconcile_owner_route(
         &self,
         owner: &OwnerId,
+        route: &EmbeddingRoute,
         scope: crate::EmbeddingReconcileScope,
         limit: Option<i64>,
-        min_revision: Option<u64>,
     ) -> Result<crate::EmbeddingReconcileOutcome, StorageError> {
-        if limit.is_some_and(|limit| limit < 0) {
-            return Err(StorageError::ConstraintViolation(
-                "embedding reconcile limit must not be negative".into(),
-            ));
-        }
         let mut total = crate::EmbeddingReconcileOutcome::default();
-        if self.embedding_router.is_none() {
-            if let Some(required) = min_revision {
-                return Err(StorageError::Unavailable(format!(
-                    "no embedding router is installed; cannot verify minimum revision {required} for reconcile"
-                )));
-            }
-            return Ok(total);
-        }
-        let route = self.embedding_route_fresh(owner).await?;
-        check_route_revision(
-            "reconcile_embeddings_for_owner",
-            "reconcile_embeddings_for_owner_at_revision",
-            self.at_least_floor(owner, min_revision).await?,
-            route.revision(),
-        )?;
         let maintenance = &self.storage.owner_inverse.embedding_maintenance;
         let owners = [*owner];
         let spaces = route.spaces();
@@ -2324,43 +2340,44 @@ impl Engine {
         &self,
         owner: &OwnerId,
     ) -> Result<Vec<crate::EmbeddingSpaceCoverage>, StorageError> {
-        self.embedding_coverage_with_guard(owner, None).await
+        let route = self.embedding_route_fresh(owner).await?;
+        refuse_revisioned(
+            "embedding_coverage",
+            "embedding_coverage_at_revision",
+            route.revision(),
+        )?;
+        self.coverage_of_route(owner, &route).await
     }
 
-    /// Revision-guarded variant of [`Self::embedding_coverage`] for revisioned
-    /// route gateways: resolves an authoritative route (`route_fresh`) and
-    /// refuses unless `route.revision() >= Some(min_revision)`.
+    /// [`Self::embedding_coverage`] for revisioned route gateways, at exactly
+    /// `revision` (`Proxiima.Embeddings.exactRevision`): the counts of the
+    /// route an authoritative lookup (`route_fresh`) answers at `revision`,
+    /// read by storage in one statement with `owner`'s durable minimum under
+    /// its route revision lock, while that minimum is at most `revision`.
     ///
     /// # Errors
     ///
-    /// Returns [`StorageError::RouteRevisionStale`] if the gateway serves a
-    /// lagging revision below `min_revision` or `owner`'s stored minimum
-    /// revision, or one the router refuses as older than an answer it saw
-    /// ([`EmbeddingRouteError::stale`]), or if a fence, purge or write raised
-    /// the minimum past the route before the counts, which storage reads in
-    /// one statement with the minimum under `owner`'s route revision lock; [`StorageError::Unavailable`] if it omits a revision;
-    /// otherwise returns the same errors as [`Self::embedding_coverage`].
+    /// [`StorageError::RouteRevisionStale`] if the gateway serves a revision
+    /// below `revision`, or one the router refuses as older than an answer it
+    /// saw ([`EmbeddingRouteError::stale`]); [`StorageError::Unavailable`] if
+    /// no router is installed or it omits a revision; otherwise the same
+    /// errors as [`Self::embedding_coverage`].
     pub async fn embedding_coverage_at_revision(
         &self,
         owner: &OwnerId,
-        min_revision: u64,
-    ) -> Result<Vec<crate::EmbeddingSpaceCoverage>, StorageError> {
-        self.embedding_coverage_with_guard(owner, Some(min_revision))
-            .await
+        revision: u64,
+    ) -> Result<crate::AtRevision<Vec<crate::EmbeddingSpaceCoverage>>, StorageError> {
+        let Some(route) = self.route_at(owner, revision, "coverage").await? else {
+            return Ok(crate::AtRevision::RouteMoved);
+        };
+        moved_past(self.coverage_of_route(owner, &route).await)
     }
 
-    async fn embedding_coverage_with_guard(
+    async fn coverage_of_route(
         &self,
         owner: &OwnerId,
-        min_revision: Option<u64>,
+        route: &EmbeddingRoute,
     ) -> Result<Vec<crate::EmbeddingSpaceCoverage>, StorageError> {
-        let route = self.embedding_route_fresh(owner).await?;
-        check_route_revision(
-            "embedding_coverage",
-            "embedding_coverage_at_revision",
-            self.at_least_floor(owner, min_revision).await?,
-            route.revision(),
-        )?;
         let rows = self
             .storage
             .owner_inverse
@@ -2395,9 +2412,11 @@ impl Engine {
             .collect())
     }
 
-    /// Host-invoked: delete `owner`'s vectors, heads and jobs in every space
-    /// its unrevisioned route no longer names — the last step of a model move,
-    /// and the offboarding step when an Owner's route becomes `none()`.
+    /// Host-invoked: delete one batch of `owner`'s vectors, heads and jobs in
+    /// every space its unrevisioned route no longer names — the last step of
+    /// a model move, and the offboarding step when an Owner's route becomes
+    /// `none()`. Call it again while the batch says [more](crate::EmbeddingPurgeBatch::more)
+    /// may be left, so cleanup never holds a caller's other work.
     ///
     /// For revisioned routers (such as the HTTP route gateway, whose
     /// [`EmbeddingRoute::revision`] is `Some`), use
@@ -2406,15 +2425,14 @@ impl Engine {
     /// fail-closed so a lagging gateway replica cannot cause purge to delete
     /// the active embedding space.
     ///
-    /// Runs in batches until nothing is left, re-resolving an authoritative
-    /// route (`route_fresh`) before every batch. Because external route state
-    /// lives outside the database transaction, hosts must serialize enabling a
-    /// new space on `owner`'s route against running purge for that same Owner.
-    /// A `processing` job stays: its drain defers it back to `pending`, and a
-    /// subsequent purge removes it. A drain batch that resolved the route
-    /// before the host flipped it can still land a vector in the old space
-    /// after this returns; [`Self::embedding_coverage`] shows it and a second
-    /// purge removes it.
+    /// It resolves an authoritative route (`route_fresh`) first. Because
+    /// external route state lives outside the database transaction, hosts
+    /// must serialize enabling a new space on `owner`'s route against running
+    /// purge for that same Owner. A `processing` job stays: its drain defers
+    /// it back to `pending`, and a later purge removes it. A drain batch that
+    /// resolved the route before the host flipped it can still land a vector
+    /// in the old space after this returns; [`Self::embedding_coverage`]
+    /// shows it and a later purge removes it.
     ///
     /// # Errors
     ///
@@ -2422,133 +2440,170 @@ impl Engine {
     /// read that as "no spaces" and delete everything — or when the host
     /// cannot route `owner`; `ConstraintViolation` when the router returns a
     /// revisioned route (call [`Self::purge_embedding_spaces_at_revision`]);
-    /// neither deletes anything. Storage errors from the purge leave earlier
-    /// batches committed. `Proxiima.Embeddings.routeFailure`.
+    /// neither deletes anything. A storage error deletes nothing of the
+    /// batch. `Proxiima.Embeddings.routeFailure`.
     pub async fn purge_embedding_spaces(
         &self,
         owner: &OwnerId,
-    ) -> Result<crate::EmbeddingPurgeOutcome, StorageError> {
-        self.purge_embedding_spaces_with_guard(owner, None).await
+    ) -> Result<crate::EmbeddingPurgeBatch, StorageError> {
+        refuse_purge_without_router(self.embedding_router.is_some())?;
+        let route = self.embedding_route_fresh(owner).await?;
+        refuse_revisioned(
+            "purge_embedding_spaces",
+            "purge_embedding_spaces_at_revision",
+            route.revision(),
+        )?;
+        self.purge_route_batch(owner, &route).await
     }
 
-    /// Revision-guarded variant of [`Self::purge_embedding_spaces`] for
-    /// revisioned route gateways: resolves an authoritative route
-    /// (`route_fresh`) before every batch and refuses to delete unless the
-    /// router reports `route.revision() >= Some(min_revision)` (the revision
-    /// committed by the completed cutover). Each batch transaction takes
-    /// `owner`'s route revision lock exclusively, refuses when the route's
-    /// revision is below `owner`'s durable minimum, and otherwise raises the
-    /// minimum to it before deleting, so no writer and no vector search on
-    /// any replica uses a purged space again.
+    /// [`Self::purge_embedding_spaces`] for revisioned route gateways, at
+    /// exactly `revision`, the revision committed by the completed cutover
+    /// (`Proxiima.Embeddings.exactRevision`): the batch deletes in the spaces
+    /// outside the route an authoritative lookup (`route_fresh`) answers at
+    /// `revision`. Its transaction takes `owner`'s route revision lock
+    /// exclusively and deletes only while the durable minimum is at most
+    /// `revision`, raising it to `revision` before deleting, so no writer and
+    /// no vector search on any replica uses a purged space again.
     ///
     /// # Errors
     ///
-    /// Returns [`StorageError::RouteRevisionStale`] if the gateway serves a
-    /// lagging revision below `min_revision` or the stored minimum, or one the
-    /// router refuses as older than an answer it saw
-    /// ([`EmbeddingRouteError::stale`]), and
-    /// [`StorageError::Unavailable`] if it omits a revision; otherwise
-    /// returns the same errors as [`Self::purge_embedding_spaces`]. Each batch
-    /// validates the route and runs in one transaction of its own: an error on
-    /// the first batch deletes nothing, while an error on a later batch leaves
-    /// the earlier batches committed and deletes nothing of its own.
+    /// [`StorageError::RouteRevisionStale`] if the gateway serves a revision
+    /// below `revision`, or one the router refuses as older than an answer it
+    /// saw ([`EmbeddingRouteError::stale`]); [`StorageError::Unavailable`] if
+    /// it omits a revision; otherwise the same errors as
+    /// [`Self::purge_embedding_spaces`]. None of them deletes anything.
     pub async fn purge_embedding_spaces_at_revision(
         &self,
         owner: &OwnerId,
-        min_revision: u64,
-    ) -> Result<crate::EmbeddingPurgeOutcome, StorageError> {
-        self.purge_embedding_spaces_with_guard(owner, Some(min_revision))
-            .await
-    }
-
-    async fn purge_embedding_spaces_with_guard(
-        &self,
-        owner: &OwnerId,
-        min_revision: Option<u64>,
-    ) -> Result<crate::EmbeddingPurgeOutcome, StorageError> {
-        const BATCH: i64 = 1_000;
-        if self.embedding_router.is_none() {
-            return Err(StorageError::Internal(
-                "no embedding router is installed; refusing to purge every space".into(),
-            ));
-        }
-        let maintenance = &self.storage.owner_inverse.embedding_maintenance;
-        let mut total = crate::EmbeddingPurgeOutcome::default();
-        let mut required_revision = min_revision;
-        loop {
-            let route = self.embedding_route_fresh(owner).await?;
-            required_revision = check_route_revision(
-                "purge_embedding_spaces",
-                "purge_embedding_spaces_at_revision",
-                required_revision,
-                route.revision(),
-            )?;
-            // Storage raises the durable minimum to this revision in each
-            // batch's own transaction, after waiting for every write admitted
-            // under an older one, and refuses a revision below the minimum.
-            let batch = maintenance
-                .purge_embedding_spaces(
-                    owner,
-                    &route.spaces(),
-                    BATCH,
-                    route.revision(),
-                    crate::storage_ports::OperatorMaintenanceProof::new(),
-                )
-                .await?;
-            total += batch;
-            let cut = u64::try_from(BATCH).unwrap_or(u64::MAX);
-            if batch.vectors < cut && batch.heads < cut && batch.jobs < cut {
-                return Ok(total);
-            }
-        }
-    }
-}
-
-impl Engine {
-    /// `min_revision` raised to `owner`'s durable minimum revision, so a
-    /// revision-guarded maintenance call never acts on a route older than
-    /// one a fence or purge already recorded. An unguarded call (`None`)
-    /// stays unguarded.
-    async fn at_least_floor(
-        &self,
-        owner: &OwnerId,
-        min_revision: Option<u64>,
-    ) -> Result<Option<u64>, StorageError> {
-        let Some(min_revision) = min_revision else {
-            return Ok(None);
+        revision: u64,
+    ) -> Result<crate::AtRevision<crate::EmbeddingPurgeBatch>, StorageError> {
+        refuse_purge_without_router(self.embedding_router.is_some())?;
+        let Some(route) = self.route_at(owner, revision, "purge").await? else {
+            return Ok(crate::AtRevision::RouteMoved);
         };
-        let floor = self
-            .embedding_route_min_revisions(std::slice::from_ref(owner))
-            .await?
-            .get(owner)
-            .copied();
-        Ok(Some(
-            floor.map_or(min_revision, |floor| floor.max(min_revision)),
-        ))
+        moved_past(self.purge_route_batch(owner, &route).await)
+    }
+
+    /// One purge batch in the spaces outside `route`, in one transaction.
+    /// Storage raises the durable minimum to the route's revision in it,
+    /// after waiting for every write admitted under an older one, and
+    /// refuses a revision below the minimum.
+    async fn purge_route_batch(
+        &self,
+        owner: &OwnerId,
+        route: &EmbeddingRoute,
+    ) -> Result<crate::EmbeddingPurgeBatch, StorageError> {
+        const BATCH: i64 = 1_000;
+        let deleted = self
+            .storage
+            .owner_inverse
+            .embedding_maintenance
+            .purge_embedding_spaces(
+                owner,
+                &route.spaces(),
+                BATCH,
+                route.revision(),
+                crate::storage_ports::OperatorMaintenanceProof::new(),
+            )
+            .await?;
+        let cut = u64::try_from(BATCH).unwrap_or(u64::MAX);
+        Ok(crate::EmbeddingPurgeBatch {
+            deleted,
+            more: deleted.vectors >= cut || deleted.heads >= cut || deleted.jobs >= cut,
+        })
+    }
+
+    /// `owner`'s authoritative route if it is at `revision`; `None` once it
+    /// moved past it. `op` names the call in the refusals. With the storage
+    /// refusal [`moved_past`] reads, a call acts at no revision but its own
+    /// (`Proxiima.Embeddings.acts_only_at_its_revision`).
+    async fn route_at(
+        &self,
+        owner: &OwnerId,
+        revision: u64,
+        op: &str,
+    ) -> Result<Option<EmbeddingRoute>, StorageError> {
+        if self.embedding_router.is_none() {
+            return Err(StorageError::Unavailable(format!(
+                "no embedding router is installed; cannot {op} at route revision {revision}"
+            )));
+        }
+        let route = self.embedding_route_fresh(owner).await?;
+        match route.revision() {
+            None => Err(StorageError::Unavailable(format!(
+                "embedding router returned no revision; cannot {op} at route revision {revision}"
+            ))),
+            Some(actual) if actual < revision => Err(StorageError::RouteRevisionStale(format!(
+                "embedding route gateway returned stale revision {actual} below revision \
+                 {revision}; refusing {op}"
+            ))),
+            Some(actual) => Ok((actual == revision).then_some(route)),
+        }
     }
 }
 
-fn check_route_revision(
+/// The route a write is admitted through, or the refusal it answers. The
+/// host's message can name its own configuration, so it stays in the log.
+fn refused_write(
+    owner: &OwnerId,
+    route: Result<EmbeddingRoute, FloorRouteError>,
+) -> Result<EmbeddingRoute, ProtocolError> {
+    route.map_err(|err| {
+        tracing::warn!(
+            owner = %owner.to_string(),
+            error = %err,
+            "embedding route refused for a write"
+        );
+        ProtocolError::internal(match err {
+            FloorRouteError::Route(_) => "no embedding route for this owner",
+            FloorRouteError::Floor(_) => "embedding route minimum revision unavailable",
+            FloorRouteError::Lags { .. } => "embedding route lags this owner's minimum revision",
+        })
+    })
+}
+
+fn refuse_negative_limit(limit: Option<i64>) -> Result<(), StorageError> {
+    if limit.is_some_and(|limit| limit < 0) {
+        return Err(StorageError::ConstraintViolation(
+            "embedding reconcile limit must not be negative".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn refuse_purge_without_router(installed: bool) -> Result<(), StorageError> {
+    if installed {
+        return Ok(());
+    }
+    Err(StorageError::Internal(
+        "no embedding router is installed; refusing to purge every space".into(),
+    ))
+}
+
+/// An unguarded call refuses a revisioned route: its caller is a revisioned
+/// host that must name the revision.
+fn refuse_revisioned(
     unguarded_op: &str,
     guarded_op: &str,
-    min_revision: Option<u64>,
-    actual: Option<u64>,
-) -> Result<Option<u64>, StorageError> {
-    match (min_revision, actual) {
-        (None, Some(rev)) => Err(StorageError::ConstraintViolation(format!(
+    revision: Option<u64>,
+) -> Result<(), StorageError> {
+    match revision {
+        None => Ok(()),
+        Some(rev) => Err(StorageError::ConstraintViolation(format!(
             "{unguarded_op} refuses revisioned route (revision {rev}): \
-             use {guarded_op} with the expected minimum revision"
+             use {guarded_op} with the route's revision"
         ))),
-        (Some(required), None) => Err(StorageError::Unavailable(format!(
-            "embedding router returned no revision; cannot verify minimum revision {required} for {guarded_op}"
-        ))),
-        (Some(required), Some(actual)) if actual < required => {
-            Err(StorageError::RouteRevisionStale(format!(
-                "embedding route gateway returned stale revision {actual} below required \
-                 minimum revision {required}; refusing {guarded_op}"
-            )))
-        }
-        (Some(required), Some(actual)) => Ok(Some(required.max(actual))),
-        (None, None) => Ok(None),
+    }
+}
+
+/// Storage's refusal of a route revision below `owner`'s durable minimum,
+/// read under the route revision lock in the call's own transaction: a
+/// fence, purge or write recorded a later revision, so the route moved past
+/// the one the call acts at.
+fn moved_past<T>(result: Result<T, StorageError>) -> Result<crate::AtRevision<T>, StorageError> {
+    match result {
+        Ok(value) => Ok(crate::AtRevision::Done(value)),
+        Err(StorageError::RouteRevisionStale(_)) => Ok(crate::AtRevision::RouteMoved),
+        Err(err) => Err(err),
     }
 }

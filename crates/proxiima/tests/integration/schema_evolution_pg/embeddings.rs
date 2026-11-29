@@ -337,7 +337,7 @@ async fn never_target_is_not_requeued_after_source_invalidation() {
 }
 
 type PurgeTask = tokio::task::JoinHandle<
-    Result<proxiima_core::EmbeddingPurgeOutcome, proxiima_core::StorageError>,
+    Result<proxiima_core::EmbeddingPurgeBatch, proxiima_core::StorageError>,
 >;
 
 /// A transfer from the seeded Owner, between its owner fences and its write
@@ -638,7 +638,9 @@ async fn route_after_purge(
             engine
                 .fence_embedding_writes_at_revision(&owner, 1)
                 .await
-                .unwrap();
+                .unwrap()
+                .done()
+                .expect("the route is at the revision the test names");
         }
         PurgeRoute::MovedBackUnfenced => {
             router.set_route(
@@ -655,7 +657,9 @@ async fn route_after_purge(
                     3,
                 )
                 .await
-                .unwrap();
+                .unwrap()
+                .done()
+                .expect("the route is at the revision the test names");
         }
         PurgeRoute::RoutedAgainUnrevisioned => {
             router.set_default(client());
@@ -715,7 +719,9 @@ async fn successor_spaces_after_purge(route: PurgeRoute) -> Vec<String> {
             engine
                 .purge_embedding_spaces_at_revision(&seeded.owner, 2)
                 .await
-                .unwrap();
+                .unwrap()
+                .done()
+                .expect("the route is at the revision the test names");
         }
         PurgeRoute::Retired | PurgeRoute::RolledBack | PurgeRoute::RoutedAgainUnrevisioned => {
             engine.purge_embedding_spaces(&seeded.owner).await.unwrap();

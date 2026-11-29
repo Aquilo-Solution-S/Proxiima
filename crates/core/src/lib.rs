@@ -390,12 +390,12 @@ pub use goal_collaboration::{
     MemoryDestination, PublicationUse, RetainedPins, RevisionCopyPermit, RevisionPinSnapshot,
 };
 pub use storage_ports::{
-    CitationPort, DelegatedAuthorityError, DelegatedAuthorityService, DelegatedCommand,
+    AtRevision, CitationPort, DelegatedAuthorityError, DelegatedAuthorityService, DelegatedCommand,
     DelegationId, DelegationIssued, DelegationRevocation, EMBEDDING_RECONCILE_DEFAULT_LIMIT,
     EmbeddingAnnObservability, EmbeddingJobBacklog, EmbeddingJobDiagnostic, EmbeddingJobPort,
     EmbeddingJobState, EmbeddingJobStateParseError, EmbeddingJobStatusCounts,
     EmbeddingMaintenancePort, EmbeddingOrphanCounts, EmbeddingOrphanSweepOutcome,
-    EmbeddingPurgeOutcome, EmbeddingRecallCanary, EmbeddingRecallStratum,
+    EmbeddingPurgeBatch, EmbeddingPurgeOutcome, EmbeddingRecallCanary, EmbeddingRecallStratum,
     EmbeddingReconcileOptions, EmbeddingReconcileOutcome, EmbeddingReconcileScope,
     EmbeddingSpaceCounts, EmbeddingSpaceCoverage, EmbeddingSpaceRole, EmbeddingTextPort,
     EmbeddingWriteOutcome, EmbeddingWritePort, FactIngestPort, GoalReadPort, GoalWritePort,

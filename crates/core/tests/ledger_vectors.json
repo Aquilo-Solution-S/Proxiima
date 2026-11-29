@@ -1572,6 +1572,10 @@
   {"out": {"owe": ["delete"]}, "in": [false, false, {"settled": ["delete"]}]},
   {"out": {"owe": ["owner"]}, "in": [false, false, {"settled": ["owner"]}]},
   {"out": {"owe": ["head"]}, "in": [false, false, {"settled": ["head"]}]}],
+ "Proxiima.Embeddings.storedWithoutRoute":
+ [{"out": "storedWithoutJobs", "in": ["namesNothing"]},
+  {"out": "storedWithJobs", "in": ["meetsMinimum"]},
+  {"out": "refused", "in": ["lagsMinimum"]}],
  "Proxiima.Embeddings.settleClaim":
  [{"out": "processing", "in": ["renew"]},
   {"out": null, "in": ["finish"]},
@@ -1668,6 +1672,13 @@
   {"out": "restorePrior", "in": ["unsent", "unlocked"]},
   {"out": "recordUnsent", "in": ["unsent", "heldOrSuperseded"]},
   {"out": "keepSettled", "in": ["unsent", "invalidated"]}],
+ "Proxiima.Embeddings.exactRevision":
+ [{"out": "stale", "in": ["below", true]},
+  {"out": "stale", "in": ["below", false]},
+  {"out": "routeMoved", "in": ["at", true]},
+  {"out": "acts", "in": ["at", false]},
+  {"out": "routeMoved", "in": ["above", true]},
+  {"out": "routeMoved", "in": ["above", false]}],
  "Proxiima.Embeddings.drainAction":
  [{"out": "publish", "in": ["success"]},
   {"out": "rescue", "in": ["inputRefused"]},

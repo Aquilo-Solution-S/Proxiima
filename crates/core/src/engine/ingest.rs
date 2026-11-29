@@ -522,7 +522,7 @@ impl Engine {
     /// `Internal` when the host cannot route `owner`: the write fails
     /// rather than landing without the job that would make it searchable.
     /// [`Self::embedding_spaces_for_write`] for the owner and schema an authorized Fact write names.
-    /// A unit of work passes its open `session` ([`Self::write_route_in`]).
+    /// A unit of work passes its open `session` ([`Self::ingest_route_in`]).
     pub(in crate::engine) async fn embedding_spaces_for_fact(
         &self,
         permit: &OwnerWritePermit,
@@ -557,7 +557,7 @@ impl Engine {
                 self.embedding_control.admit_write(*owner),
             ));
         }
-        self.write_route_in(owner, session).await
+        self.ingest_route_in(owner, session).await
     }
 
     /// Persist an already-authorized Fact with its typed sidecars and the

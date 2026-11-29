@@ -894,7 +894,10 @@ async fn erase_personal_owner_keeps_the_minimum_route_revision() {
             Arc::new(pg.clone()).storage_ports(),
         )
         .with_embedding_router(router.clone());
-        engine.fence_embedding_writes_at_revision(&owner, 5).await?;
+        assert!(matches!(
+            engine.fence_embedding_writes_at_revision(&owner, 5).await?,
+            proxiima_core::AtRevision::Done(_)
+        ));
 
         router.set_route(owner, route_at(7));
         let auth = EraseAuthorization::new_for_tests(OwnerEraseTarget::PersonalOwner {
@@ -914,8 +917,8 @@ async fn erase_personal_owner_keeps_the_minimum_route_revision() {
         let OwnerEraseOutcome::Completed { .. } = erased? else {
             panic!("expected a completed erase");
         };
-        fenced?;
-        purged?;
+        assert!(matches!(fenced?, proxiima_core::AtRevision::Done(_)));
+        assert!(matches!(purged?, proxiima_core::AtRevision::Done(_)));
 
         let left: (i64, i64, i64, i64) = sqlx::query_as(
             "SELECT (SELECT count(*) FROM proxiima_core.memory WHERE owner_id = $1),
@@ -945,8 +948,8 @@ async fn erase_personal_owner_keeps_the_minimum_route_revision() {
         router.set_route(owner, route_at(6));
         let lagging = engine.purge_embedding_spaces_at_revision(&owner, 6).await;
         assert!(
-            matches!(lagging, Err(StorageError::RouteRevisionStale(_))),
-            "a gateway below the kept minimum is refused: {lagging:?}"
+            matches!(lagging, Ok(proxiima_core::AtRevision::RouteMoved)),
+            "a purge below the kept minimum deletes nothing: {lagging:?}"
         );
         assert_eq!(floor().await?, Some(7), "the minimum never drops");
         Ok(())

@@ -888,7 +888,7 @@ impl Engine {
     /// preparation. The guard admits the item's queued spaces: hold it until
     /// the write commits ([`Self::write_route`]). A unit of work passes its
     /// open `session`, which may hold the pool's last connection: the route's
-    /// minimum is read in it ([`Self::write_route_in`]).
+    /// minimum is read in it ([`Self::ingest_route_in`]).
     pub(super) async fn prepare_derived_memory<A>(
         &self,
         authority: &A,

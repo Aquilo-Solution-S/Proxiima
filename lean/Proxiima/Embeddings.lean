@@ -497,6 +497,53 @@ def purgeJob : SpaceRole → JobState → Bool
   | .current, .pending | .current, .processing | .current, .failed | .current, .failedPermanent
   | .next, .pending | .next, .processing | .next, .failed | .next, .failedPermanent => false
 
+/-- What a model-move call (fence, reconcile, coverage, purge) at a named route revision does. -/
+inductive AtRevision where
+  | acts
+  /-- Nothing is written: the route moved past the named revision. -/
+  | routeMoved
+  /-- Refused: the router answered below the named revision, a lagging replica. -/
+  | stale
+  deriving DecidableEq
+
+/-- The revision the router answers, against the one a call names. -/
+inductive Answered where
+  | below | at | above
+  deriving DecidableEq
+
+/-- Each transaction of a call commits only while the router answers its revision and the durable minimum, read under the route revision lock in that transaction, is not above it; a fence records no minimum above the revision it was asked for. -/
+def exactRevision : (answered : Answered) → (minimumAbove : Bool) → AtRevision
+  | .below, true | .below, false => .stale
+  | .above, true | .above, false | .at, true => .routeMoved
+  | .at, false => .acts
+
+/-- A call acts at no revision but its own. -/
+theorem acts_only_at_its_revision (answered : Answered) (minimumAbove : Bool) :
+    exactRevision answered minimumAbove = .acts → answered = .at ∧ minimumAbove = false := by
+  cases answered <;> cases minimumAbove <;> decide
+
+/-- The route a write is read through, against the Owner's durable minimum revision. -/
+inductive WriteRoute where
+  /-- No space and no revision, such as a router's answer while its provider is off. -/
+  | namesNothing
+  | meetsMinimum
+  | lagsMinimum
+  deriving DecidableEq
+
+/-- What a write stores. -/
+inductive RoutedWrite where
+  | storedWithJobs
+  /-- The memory is stored and searchable by words; the catch-up embeds it once a route names a space. -/
+  | storedWithoutJobs
+  | refused
+  deriving DecidableEq
+
+/-- An ingest through a route that names nothing never refuses the memory. -/
+def storedWithoutRoute : WriteRoute → RoutedWrite
+  | .namesNothing => .storedWithoutJobs
+  | .meetsMinimum => .storedWithJobs
+  | .lagsMinimum => .refused
+
 /-- Transfer drops non-destination coverage before queueing for the destination live head. -/
 inductive TransferStep where
   | dropOutsideDestination

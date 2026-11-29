@@ -1068,7 +1068,7 @@ async fn an_owner_moves_to_a_new_model_without_a_search_gap() {
         assert_eq!(unrouted.space.model_id(), "route-old");
         assert!(unrouted.counts.vectors >= 3, "{unrouted:?}");
 
-        let purged = engine.purge_embedding_spaces(&owner).await?;
+        let purged = engine.purge_embedding_spaces(&owner).await?.deleted;
         assert_eq!(purged.vectors, unrouted.counts.vectors);
         assert_eq!(purged.heads, unrouted.counts.embedded);
         let coverage = engine.embedding_coverage(&owner).await?;
@@ -1578,6 +1578,104 @@ async fn an_unrevisioned_write_with_no_space_does_not_wait_on_a_raise_behind_its
     result.expect("empty unrevisioned route test failed");
 }
 
+/// `Proxiima.Embeddings.storedWithoutRoute` end to end: an Owner fenced at
+/// revision 1 whose router then answers no route, as a gateway does while its
+/// provider is off, still remembers. The memory is searchable by words at
+/// once and queues no job, and the catch-up embeds it once a route names a
+/// space again.
+#[tokio::test]
+async fn a_memory_remembered_while_the_route_names_nothing_is_embedded_once_one_returns() {
+    use proxiima_core::embedding::{EmbeddingDim, EmbeddingRoute};
+    let split_db = clone_split_core_db("proxiima_core_stored_without_route")
+        .await
+        .expect("PG required for tests");
+    let db_name = split_db.name().to_owned();
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let fixture = TwoOwnerFixture::boot(&db_name).await?;
+        let engine = Arc::clone(fixture.built.host().engine());
+        let client = RecordingRouteEmbedding::new("route-a", EmbeddingDim::D768);
+        let owner = fixture.personal;
+        fixture.router.set_route(
+            owner,
+            EmbeddingRoute::current(client.bound()).with_revision(1),
+        );
+        assert!(matches!(
+            engine.fence_embedding_writes_at_revision(&owner, 1).await?,
+            proxiima_core::AtRevision::Done(_)
+        ));
+
+        fixture.router.set_route(owner, EmbeddingRoute::none());
+        // Another write holds the Owner's route revision lock shared: the
+        // ingest takes it shared too and does not wait.
+        let mut writer = fixture.admin_pool.begin().await?;
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock_shared(hashtextextended('proxiima-embedding-route-rev:' || $1::text, 0))",
+        )
+        .bind(owner.into_inner())
+        .execute(&mut *writer)
+        .await?;
+        tokio::time::timeout(
+            RETRY_RECOVERY_PATIENCE,
+            fixture.remember("current", "a note remembered beside another write"),
+        )
+        .await
+        .map_err(|_| "the ingest waited on a shared route revision lock")??;
+        writer.rollback().await?;
+        // A purge stand-in holds it exclusively: the ingest waits for it.
+        let mut purge = fixture.admin_pool.begin().await?;
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtextextended('proxiima-embedding-route-rev:' || $1::text, 0))",
+        )
+        .bind(owner.into_inner())
+        .execute(&mut *purge)
+        .await?;
+        let handle = {
+            let remembered =
+                fixture.remember("current", "a needle remembered while the provider is off");
+            tokio::pin!(remembered);
+            tokio::select! {
+                stored = &mut remembered => {
+                    return Err(format!("stored without the route revision lock: {stored:?}").into());
+                }
+                waited = wait_for_advisory_waiters(&fixture.admin_pool, 1) => waited?,
+            }
+            purge.rollback().await?;
+            remembered.await?
+        };
+        assert!(
+            fixture.job_statuses(&handle).await?.is_empty(),
+            "no route, no job"
+        );
+        let found = fixture.search("lexical", 10, None).await?;
+        assert!(
+            found["memories"]
+                .as_array()
+                .expect("memories")
+                .iter()
+                .any(|memory| memory["memory"] == handle.as_str()),
+            "a search by words finds it: {found}"
+        );
+
+        fixture.router.set_route(
+            owner,
+            EmbeddingRoute::current(client.bound()).with_revision(2),
+        );
+        let reconciled = engine
+            .reconcile_embeddings(proxiima_core::EmbeddingReconcileScope::MissingOnly, None)
+            .await?;
+        assert_eq!(reconciled.enqueued, 2, "{reconciled:?}");
+        engine.drain_embedding_jobs(10).await?;
+        assert_eq!(
+            fixture.stored_space(&handle).await?,
+            Some(("route-a".to_owned(), 768))
+        );
+        fixture.shutdown().await;
+        Ok(())
+    }
+    .await;
+    result.expect("a memory stored without a route was not embedded once one returned");
+}
+
 /// The minimum route revision and retired spaces of `owner`.
 async fn route_row(
     admin: &sqlx::PgPool,
@@ -1633,7 +1731,11 @@ async fn a_refused_derive_in_a_committed_unit_moves_no_route_row() {
             owner,
             EmbeddingRoute::current(route_b.bound()).with_revision(2),
         );
-        engine.purge_embedding_spaces_at_revision(&owner, 2).await?;
+        engine
+            .purge_embedding_spaces_at_revision(&owner, 2)
+            .await?
+            .done()
+            .expect("the route is at the revision the test names");
         assert_eq!(
             route_row(&fixture.admin_pool, owner).await?,
             (Some(2), vec!["route-a".to_owned()])
@@ -4044,7 +4146,9 @@ async fn stale_replica_route_cache_refreshes_authoritatively_before_retiring_bac
                 Some(10),
                 2,
             )
-            .await?;
+            .await?
+            .done()
+            .expect("the route is at the revision the test names");
         assert_eq!(rec_y.enqueued, 1, "replica A queued model-y backfill job");
 
         // Replica B (still inside its 60s cache TTL for rev 1) claims and drains
@@ -4078,7 +4182,9 @@ async fn stale_replica_route_cache_refreshes_authoritatively_before_retiring_bac
                 Some(10),
                 3,
             )
-            .await?;
+            .await?
+            .done()
+            .expect("the route is at the revision the test names");
         assert_eq!(rec_z.enqueued, 1);
 
         state.lock().expect("gateway state").route = None;
@@ -4121,7 +4227,10 @@ async fn stale_replica_route_cache_refreshes_authoritatively_before_retiring_bac
             .host()
             .engine()
             .purge_embedding_spaces_at_revision(&owner, 4)
-            .await?;
+            .await?
+            .done()
+            .expect("the route is at the revision the test names")
+            .deleted;
         assert_eq!(purged.jobs, 1);
         let remaining_jobs: i64 =
             sqlx::query_scalar("SELECT count(*)::bigint FROM proxiima_core.embedding_jobs")
@@ -4378,7 +4487,9 @@ async fn concurrent_route_enable_and_reconcile_between_fresh_lookup_and_settleme
                 Some(10),
                 2,
             )
-            .await?;
+            .await?
+            .done()
+            .expect("the route is at the revision the test names");
         assert_eq!(
             rec.enqueued, 0,
             "reconcile skips the in-flight processing job"
@@ -4703,13 +4814,13 @@ async fn purge_uses_authoritative_route_and_preserves_new_space_reconciled_by_ot
                 Some(10),
                 8,
             )
-            .await?;
+            .await?.done().expect("the route is at the revision the test names");
         assert_eq!(rec_b.enqueued, 2);
         let cov_b = built_b
             .host()
             .engine()
             .embedding_coverage_at_revision(&owner, 8)
-            .await?;
+            .await?.done().expect("the route is at the revision the test names");
         assert!(cov_b.iter().any(|entry| {
             entry.space.model_id() == "model-new"
                 && entry.role == proxiima_core::EmbeddingSpaceRole::Current
@@ -4797,7 +4908,7 @@ async fn purge_uses_authoritative_route_and_preserves_new_space_reconciled_by_ot
             .host()
             .engine()
             .purge_embedding_spaces_at_revision(&owner, 8)
-            .await?;
+            .await?.done().expect("the route is at the revision the test names").deleted;
         assert_eq!(purged.heads, 2, "retired model-old heads should be purged");
         assert!(purged.vectors >= 2, "retired model-old vectors should be purged");
         assert_eq!(purged.jobs, 0, "no model-new jobs should be purged");
@@ -5038,7 +5149,13 @@ async fn write_fence_closes_the_model_move_gap_on_a_replica_with_a_stale_route_c
                 let fenced = engine_b.fence_embedding_writes_at_revision(&owner, 2).await;
                 let after_release = releasing.load(std::sync::atomic::Ordering::SeqCst);
                 let committed = facts().await? - facts_before;
-                Ok::<_, Box<dyn std::error::Error>>((fenced?, after_release, committed))
+                Ok::<_, Box<dyn std::error::Error>>((
+                    fenced?
+                        .done()
+                        .expect("the route is at the revision the test names"),
+                    after_release,
+                    committed,
+                ))
             };
             // The fence raises right after its authoritative lookup lands in
             // B's cache; release the earlier write only after that.
@@ -5092,14 +5209,20 @@ async fn write_fence_closes_the_model_move_gap_on_a_replica_with_a_stale_route_c
                 Some(10),
                 2,
             )
-            .await?;
+            .await?
+            .done()
+            .expect("the route is at the revision the test names");
         assert_eq!(
             reconciled.enqueued, 1,
             "the final reconcile queues model-y for the settled revision-1 write"
         );
         let drained = engine_a.drain_embedding_jobs(20).await?;
         assert_eq!(drained.failed, 0);
-        let coverage = engine_a.embedding_coverage_at_revision(&owner, 2).await?;
+        let coverage = engine_a
+            .embedding_coverage_at_revision(&owner, 2)
+            .await?
+            .done()
+            .expect("the route is at the revision the test names");
         for row in &coverage {
             assert_eq!(row.counts.embedded, row.counts.embeddable, "{row:?}");
             assert_eq!(row.counts.pending + row.counts.processing, 0, "{row:?}");
@@ -5110,7 +5233,10 @@ async fn write_fence_closes_the_model_move_gap_on_a_replica_with_a_stale_route_c
         router_a.invalidate_owner(&owner);
         let purged = engine_a
             .purge_embedding_spaces_at_revision(&owner, 3)
-            .await?;
+            .await?
+            .done()
+            .expect("the route is at the revision the test names")
+            .deleted;
         assert!(purged.vectors >= 2, "{purged:?}");
         let missing: i64 = sqlx::query_scalar(
             "SELECT count(*)::bigint FROM proxiima_core.memory m
@@ -5504,7 +5630,7 @@ async fn an_interrupted_derived_write_holds_the_fence_and_never_commits() {
         let fenced = tokio::time::timeout(std::time::Duration::from_secs(10), fence)
             .await
             .map_err(|_| "the fence never returned after the write's transaction ended")??;
-        assert_eq!(fenced.revision(), Some(2));
+        assert_eq!(fenced.done().expect("the route is at the revision the test names").revision(), Some(2));
         assert_eq!(floor().await?, Some(2));
         assert_eq!(
             abstractions().await?,
@@ -5612,13 +5738,18 @@ async fn a_vector_cursor_never_resumes_into_a_space_another_replica_purged() {
                 Some(10),
                 8,
             )
-            .await?;
+            .await?
+            .done()
+            .expect("the route is at the revision the test names");
         assert_eq!(reconciled.enqueued, 3);
         let drained = engine_b.drain_embedding_jobs(10).await?;
         assert_eq!((drained.processed, drained.failed), (3, 0));
         let purged = engine_b
             .purge_embedding_spaces_at_revision(&owner, 8)
-            .await?;
+            .await?
+            .done()
+            .expect("the route is at the revision the test names")
+            .deleted;
         assert_eq!(purged.vectors, 3, "{purged:?}");
 
         let lagging = search(Some(&cursor))
@@ -5796,13 +5927,18 @@ impl Replicas {
                 Some(10),
                 revision,
             )
-            .await?;
+            .await?
+            .done()
+            .expect("the route is at the revision the test names");
         let drained = self.b().drain_embedding_jobs(20).await?;
         assert_eq!(drained.failed, 0, "{drained:?}");
         Ok(self
             .b()
             .purge_embedding_spaces_at_revision(&self.owner, revision)
-            .await?)
+            .await?
+            .done()
+            .expect("the route is at the revision the test names")
+            .deleted)
     }
 
     async fn finish(self) {
@@ -5845,14 +5981,14 @@ async fn a_purge_below_the_stored_minimum_revision_deletes_nothing() {
         assert_eq!(replicas.floor().await?, Some(3));
 
         replicas.gateway_a.publish(2, "model-b", None);
-        let refused = replicas
+        let moved = replicas
             .a()
             .purge_embedding_spaces_at_revision(&replicas.owner, 2)
             .await
-            .expect_err("a purge at revision 2 runs below the stored minimum 3");
+            .expect("a purge at revision 2 below the stored minimum 3");
         assert!(
-            matches!(refused, proxiima_core::StorageError::RouteRevisionStale(_)),
-            "{refused:?}"
+            matches!(moved, proxiima_core::AtRevision::RouteMoved),
+            "{moved:?}"
         );
         assert_eq!(replicas.rows("model-c").await?, before, "model-c is intact");
         assert_eq!(replicas.floor().await?, Some(3));
@@ -5888,7 +6024,9 @@ async fn a_bounded_stale_reconcile_fills_next_first_and_a_lagging_gateway_is_sta
                 Some(1),
                 2,
             )
-            .await?;
+            .await?
+            .done()
+            .expect("the route is at the revision the test names");
         assert_eq!((reconciled.scanned, reconciled.enqueued), (1, 1));
         assert_eq!(
             replicas.rows("model-a").await?,
@@ -5901,7 +6039,9 @@ async fn a_bounded_stale_reconcile_fills_next_first_and_a_lagging_gateway_is_sta
         let coverage = replicas
             .b()
             .embedding_coverage_at_revision(&owner, 2)
-            .await?;
+            .await?
+            .done()
+            .expect("the route is at the revision the test names");
         let next = coverage
             .iter()
             .find(|entry| entry.role == proxiima_core::EmbeddingSpaceRole::Next)
@@ -5915,7 +6055,9 @@ async fn a_bounded_stale_reconcile_fills_next_first_and_a_lagging_gateway_is_sta
                 Some(1),
                 2,
             )
-            .await?;
+            .await?
+            .done()
+            .expect("the route is at the revision the test names");
         assert_eq!(settled.enqueued, 0);
         assert_eq!(replicas.floor().await?, Some(2));
 
@@ -5923,9 +6065,9 @@ async fn a_bounded_stale_reconcile_fills_next_first_and_a_lagging_gateway_is_sta
             .a()
             .embedding_coverage_at_revision(&owner, 1)
             .await
-            .expect_err("gateway A serves revision 1 below the stored minimum 2");
+            .expect("gateway A serves revision 1 below the stored minimum 2");
         assert!(
-            matches!(coverage, proxiima_core::StorageError::RouteRevisionStale(_)),
+            matches!(coverage, proxiima_core::AtRevision::RouteMoved),
             "{coverage:?}"
         );
         let reconcile = replicas
@@ -5937,12 +6079,9 @@ async fn a_bounded_stale_reconcile_fills_next_first_and_a_lagging_gateway_is_sta
                 1,
             )
             .await
-            .expect_err("gateway A serves revision 1 below the stored minimum 2");
+            .expect("gateway A serves revision 1 below the stored minimum 2");
         assert!(
-            matches!(
-                reconcile,
-                proxiima_core::StorageError::RouteRevisionStale(_)
-            ),
+            matches!(reconcile, proxiima_core::AtRevision::RouteMoved),
             "{reconcile:?}"
         );
         replicas.finish().await;
@@ -6066,7 +6205,13 @@ async fn a_fence_waits_for_a_commit_its_caller_abandoned() {
         let fenced = tokio::time::timeout(std::time::Duration::from_secs(10), fence)
             .await
             .map_err(|_| "the fence never returned after the COMMIT settled")??;
-        assert_eq!(fenced.revision(), Some(2));
+        assert_eq!(
+            fenced
+                .done()
+                .expect("the route is at the revision the test names")
+                .revision(),
+            Some(2)
+        );
         assert_eq!(replicas.floor().await?, Some(2));
         let reconciled = replicas
             .a()
@@ -6076,7 +6221,9 @@ async fn a_fence_waits_for_a_commit_its_caller_abandoned() {
                 Some(10),
                 2,
             )
-            .await?;
+            .await?
+            .done()
+            .expect("the route is at the revision the test names");
         assert_eq!(
             reconciled.enqueued, 1,
             "the final reconcile queues model-y for the abandoned commit's Fact {fact:?}"
@@ -6154,8 +6301,8 @@ async fn an_open_unit_holds_the_cutover_until_it_commits() {
         )
         .await
         .map_err(|_| "the cutover never ran after the unit committed")?;
-        assert_eq!(fenced?.revision(), Some(3));
-        let purged = purged?;
+        assert_eq!(fenced?.done().expect("the route is at the revision the test names").revision(), Some(3));
+        let purged = purged?.done().expect("the route is at the revision the test names").deleted;
         assert_eq!(purged.jobs, 1, "{purged:?}");
         assert_eq!(replicas.floor().await?, Some(3));
         assert_eq!(
@@ -6299,14 +6446,18 @@ async fn a_slow_embedding_never_lands_in_a_purged_space() {
         replicas
             .a()
             .fence_embedding_writes_at_revision(&owner, 8)
-            .await?;
+            .await?
+            .done()
+            .expect("the route is at the revision the test names");
         let (ensured, raised) = tokio::join!(
             replicas
                 .a()
                 .ensure_fact_embedding(&owner, MemoryId::new(fact)),
             raise
         );
-        raised?;
+        raised?
+            .done()
+            .expect("the route is at the revision the test names");
         let ensured = ensured.expect_err("an embedding computed at revision 8 lands below 9");
         assert!(
             matches!(ensured, proxiima_core::StorageError::RouteRevisionStale(_)),
@@ -6641,7 +6792,11 @@ async fn recall_routes_the_resolved_owner_at_its_route_revision() {
         let drained = engine.drain_embedding_jobs(10).await?;
         assert_eq!((drained.processed, drained.failed), (2, 0));
         gateway.publish(7, "model-old", None);
-        engine.fence_embedding_writes_at_revision(&owner, 7).await?;
+        engine
+            .fence_embedding_writes_at_revision(&owner, 7)
+            .await?
+            .done()
+            .expect("the route is at the revision the test names");
 
         let recall = |space: Option<OwnerId>| {
             let mut args = serde_json::json!({ "question": "recall floor" });
@@ -6757,13 +6912,18 @@ impl Replicas {
                 Some(10),
                 revision,
             )
-            .await?;
+            .await?
+            .done()
+            .expect("the route is at the revision the test names");
         let drained = self.a().drain_embedding_jobs(20).await?;
         assert_eq!(drained.failed, 0, "{drained:?}");
         Ok(self
             .a()
             .purge_embedding_spaces_at_revision(&self.owner, revision)
-            .await?)
+            .await?
+            .done()
+            .expect("the route is at the revision the test names")
+            .deleted)
     }
 }
 
