@@ -55,6 +55,82 @@ async fn each_scan_arm_calls_its_migrated_candidate_function() {
     }
 }
 
+/// One poll, so a combinator that waits on a future that never ends shows
+/// as pending instead of hanging the test.
+fn poll_once<F: Future>(future: F) -> std::task::Poll<F::Output> {
+    std::pin::pin!(future).poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+}
+
+/// A lexical error answers at once and drops what is already running beside
+/// it, here a host index future that has been polled once and stays pending.
+#[test]
+fn a_lexical_error_drops_what_runs_beside_the_lexical_leg() {
+    struct DropFlag<'a>(&'a std::cell::Cell<bool>);
+    impl Drop for DropFlag<'_> {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+
+    let started = std::cell::Cell::new(false);
+    let dropped = std::cell::Cell::new(false);
+    let (beside_started, lexical_may_fail) = tokio::sync::oneshot::channel();
+    let mut combined = std::pin::pin!(super::beside_lexical(
+        async {
+            lexical_may_fail.await.ok();
+            Err(proxiima_core::StorageError::Unavailable("lexical".into()))
+        },
+        async {
+            let _guard = DropFlag(&dropped);
+            started.set(true);
+            beside_started.send(()).ok();
+            std::future::pending::<Result<(), proxiima_core::StorageError>>().await
+        },
+    ));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(matches!(
+        combined.as_mut().poll(&mut cx),
+        std::task::Poll::Pending
+    ));
+    assert!(
+        started.get(),
+        "the remote read started before lexical failed"
+    );
+    assert!(!dropped.get(), "the remote read is still pending");
+    let found = combined.as_mut().poll(&mut cx);
+    assert!(matches!(
+        found,
+        std::task::Poll::Ready(Err(proxiima_core::StorageError::Unavailable(fault)))
+            if fault == "lexical"
+    ));
+    assert!(
+        dropped.get(),
+        "beside_lexical dropped the pending remote read on lexical error"
+    );
+}
+
+/// An error beside the lexical leg waits for the lexical statements to end,
+/// and their error comes first.
+#[test]
+fn an_error_beside_the_lexical_leg_waits_for_its_statements() {
+    let (beside_ended, lexical_may_end) = tokio::sync::oneshot::channel();
+    let found = poll_once(super::beside_lexical(
+        async {
+            lexical_may_end.await.ok();
+            Err(proxiima_core::StorageError::Unavailable("lexical".into()))
+        },
+        async {
+            beside_ended.send(()).ok();
+            Err::<(), _>(proxiima_core::StorageError::Internal("beside".into()))
+        },
+    ));
+    assert!(matches!(
+        found,
+        std::task::Poll::Ready(Err(proxiima_core::StorageError::Unavailable(fault)))
+            if fault == "lexical"
+    ));
+}
+
 /// The core contract's own projected sidecars stay declared alongside
 /// the other spiices an unscoped request can reach.
 #[test]

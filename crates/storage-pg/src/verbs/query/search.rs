@@ -217,20 +217,11 @@ pub(crate) async fn search_memories_on_connection(
                 .collect()
         }
         SearchMode::Hybrid => {
-            merge_hits(
-                &mut hits,
-                scan_spiices_on_connection(connection.as_mut(), req, &spiices, limit, true).await?,
-            );
-            if req.semantic.is_some() {
-                let semantic = scan_embeddings_on_connection(
-                    connection,
-                    req,
-                    &spiices,
-                    tuning,
-                    candidate_overfetch(req, limit, SEMANTIC_SCAN_CAP),
-                    vectors,
-                )
-                .await?;
+            let (lexical, semantic) =
+                scan_hybrid_legs_on_connection(connection, req, &spiices, tuning, limit, vectors)
+                    .await?;
+            merge_hits(&mut hits, lexical);
+            if let Some(semantic) = semantic {
                 merge_hits(&mut hits, semantic.batch);
                 purge_epochs = semantic.purge_epochs;
             }
@@ -1887,8 +1878,11 @@ fn candidate_statement(
     rows: RankedRows,
 ) -> Result<RankedCandidates, StorageError> {
     let admit = candidate_authorization("p.memory_id", &SqlText::new(""));
+    // The scope's owners as one value per statement: the function's own
+    // `search_path` keeps the planner from inlining it, so a bare call runs
+    // once for every row the tsquery matches.
     let mut tags = SqlText::new(
-        " AND (p.owner_id = ANY(proxiima_core.search_owner_ids())
+        " AND (p.owner_id = ANY((SELECT proxiima_core.search_owner_ids())::uuid[])
                    OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                        AND p.memory_id IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_ids() WHERE owner_id=ANY($7::uuid[]))))",
     );
@@ -2471,17 +2465,23 @@ enum SemanticCandidates<'a> {
     },
 }
 
+/// The requested owners the scope reads, and the memories a Goal shows the
+/// caller, in one statement.
 async fn remote_candidate_filter(
-    connection: &mut Transaction<'static, Postgres>,
+    connection: &mut PgConnection,
     req: &MemorySearchRequest,
 ) -> Result<proxiima_core::storage_ports::VectorCandidateFilter, StorageError> {
     let selectors: Vec<_> = req.read_owners.iter().map(|id| id.into_inner()).collect();
-    let owners: Vec<uuid::Uuid> = sqlx::query_scalar(
-        "SELECT owner_id FROM unnest(proxiima_core.search_owner_ids()) owner_id WHERE owner_id=ANY($1::uuid[])",
-    ).bind(&selectors).fetch_all(connection.as_mut()).await.map_err(map_err)?;
-    let memories: Vec<uuid::Uuid> = sqlx::query_scalar(goal_visible_memories_sql(req.supersession))
+    let mut sql = SqlText::new(
+        "SELECT ARRAY(SELECT owner_id FROM unnest(proxiima_core.search_owner_ids()) owner_id
+                       WHERE owner_id=ANY($1::uuid[])),
+                ARRAY(",
+    );
+    sql.push(goal_visible_memories_sql(req.supersession))
+        .push(")");
+    let (owners, memories): (Vec<uuid::Uuid>, Vec<uuid::Uuid>) = sqlx::query_as(sql)
         .bind(&selectors)
-        .fetch_all(connection.as_mut())
+        .fetch_one(connection)
         .await
         .map_err(map_err)?;
     Ok(proxiima_core::storage_ports::VectorCandidateFilter {
@@ -2573,6 +2573,113 @@ async fn remote_nearest(
     ))
 }
 
+/// A hybrid search's lexical leg and, given an embedding, its semantic leg.
+/// The lexical error comes first, as when the legs ran in turn.
+async fn scan_hybrid_legs_on_connection(
+    connection: &mut Transaction<'static, Postgres>,
+    req: &MemorySearchRequest,
+    spiices: &[SpiiceScan<'_>],
+    tuning: &PgTuning,
+    limit: u32,
+    vectors: &crate::vector_index::StoreVectors,
+) -> Result<(HitBatch, Option<SemanticHits>), StorageError> {
+    let overfetch = candidate_overfetch(req, limit, SEMANTIC_SCAN_CAP);
+    let (query, index) = match (&req.semantic, vectors) {
+        (Some(query), crate::vector_index::StoreVectors::Remote(index)) if !spiices.is_empty() => {
+            (query, index.as_ref())
+        }
+        // The store's own index reads every round on the transaction, so
+        // the legs run in turn.
+        _ => {
+            let lexical =
+                scan_spiices_on_connection(connection.as_mut(), req, spiices, limit, true).await?;
+            let semantic = match req.semantic {
+                Some(_) => Some(
+                    scan_embeddings_on_connection(
+                        connection, req, spiices, tuning, overfetch, vectors,
+                    )
+                    .await?,
+                ),
+                None => None,
+            };
+            return Ok((lexical, semantic));
+        }
+    };
+    // A host index reads no store transaction, so it answers the first
+    // round while the lexical statements run, on the one connection the
+    // search holds. What that round needs from the store is read first; its
+    // error, like the round's, waits for the lexical statements.
+    let setup = host_round_setup(connection.as_mut(), req, spiices).await;
+    let (lexical, (admission, filter, first_round)) = beside_lexical(
+        scan_spiices_on_connection(connection.as_mut(), req, spiices, limit, true),
+        async {
+            let (admission, filter) = setup?;
+            let first_round = remote_nearest(index, &filter, query, overfetch).await?;
+            Ok((admission, filter, first_round))
+        },
+    )
+    .await?;
+    let leg = SemanticLeg::new(
+        req,
+        spiices,
+        query,
+        SemanticCandidates::Remote { index, filter },
+        admission,
+        overfetch,
+        Some(first_round),
+    );
+    Ok((lexical, Some(leg.scan(connection, req).await?)))
+}
+
+/// The statement that admits a host index's candidates, and the filter its
+/// rounds read with. The filter is read in a savepoint of its own, so that
+/// its failure leaves the transaction clean for the lexical statements after
+/// it without leaving a savepoint behind.
+async fn host_round_setup(
+    connection: &mut PgConnection,
+    req: &MemorySearchRequest,
+    spiices: &[SpiiceScan<'_>],
+) -> Result<(SqlText, proxiima_core::storage_ports::VectorCandidateFilter), StorageError> {
+    let admission = semantic_candidate_admission_sql_mode(spiices, req, true)?;
+    sqlx::raw_sql("SAVEPOINT proxiima_remote_filter")
+        .execute(&mut *connection)
+        .await
+        .map_err(map_err)?;
+    let filter = remote_candidate_filter(&mut *connection, req).await;
+    let cleanup = if filter.is_ok() {
+        "RELEASE SAVEPOINT proxiima_remote_filter"
+    } else {
+        "ROLLBACK TO SAVEPOINT proxiima_remote_filter; RELEASE SAVEPOINT proxiima_remote_filter"
+    };
+    sqlx::raw_sql(cleanup)
+        .execute(&mut *connection)
+        .await
+        .map_err(map_err)?;
+    Ok((admission, filter?))
+}
+
+/// The lexical leg's hits and what runs `beside` it meanwhile. The lexical
+/// error comes first: it drops `beside` at once, while an error of `beside`
+/// waits for the lexical statements to end, so none is left halfway on the
+/// connection.
+async fn beside_lexical<T>(
+    lexical: impl Future<Output = Result<HitBatch, StorageError>>,
+    beside: impl Future<Output = Result<T, StorageError>>,
+) -> Result<(HitBatch, T), StorageError> {
+    tokio::pin!(lexical, beside);
+    tokio::select! {
+        biased;
+        hits = &mut lexical => {
+            let hits = hits?;
+            Ok((hits, beside.await?))
+        }
+        answer = &mut beside => {
+            let hits = lexical.await?;
+            Ok((hits, answer?))
+        }
+    }
+}
+
 async fn scan_embeddings_on_connection(
     connection: &mut Transaction<'static, Postgres>,
     req: &MemorySearchRequest,
@@ -2581,111 +2688,183 @@ async fn scan_embeddings_on_connection(
     overfetch: u32,
     vectors: &crate::vector_index::StoreVectors,
 ) -> Result<SemanticHits, StorageError> {
-    let Some(semantic) = req.semantic.as_ref() else {
-        return Err(StorageError::ConstraintViolation(
-            "semantic search requires a query embedding".into(),
-        ));
-    };
-    if spiices.is_empty() {
-        return Ok(SemanticHits::empty());
+    match SemanticLeg::open(connection, req, spiices, tuning, overfetch, vectors).await? {
+        Some(leg) => leg.scan(connection, req).await,
+        None => Ok(SemanticHits::empty()),
     }
-    let owner_ids: Vec<uuid::Uuid> = req
-        .read_owners
-        .iter()
-        .copied()
-        .map(OwnerId::into_inner)
-        .collect();
-    let schema_sets: Vec<Vec<&str>> = spiices
-        .iter()
-        .map(|f| f.schemas.iter().map(|p| p.schema_id.as_str()).collect())
-        .collect();
-    let require_committed_generation =
-        matches!(vectors, crate::vector_index::StoreVectors::Remote(_));
-    let sql = semantic_candidate_admission_sql_mode(spiices, req, require_committed_generation)?;
-    sqlx::raw_sql(set_hnsw_search_sql(tuning))
-        .execute(connection.as_mut())
-        .await
-        .map_err(map_err)?;
-    let candidates = match vectors {
-        crate::vector_index::StoreVectors::Local => SemanticCandidates::Local,
-        crate::vector_index::StoreVectors::Remote(index) => SemanticCandidates::Remote {
-            index: index.as_ref(),
-            filter: remote_candidate_filter(connection, req).await?,
-        },
-    };
-    let mut window = overfetch;
-    let mut purge_epochs = None;
-    // Every candidate a round found, at the score of the latest round that
-    // found it. Each round admits all of them in one statement and the leg
-    // returns the last round's: one snapshot, which keeps a candidate a later
-    // window leaves out.
-    let mut discovered = BTreeMap::<uuid::Uuid, (f32, i64)>::new();
-    let (hits, admitted, bound) = loop {
-        // The route revisions are admitted before the first vector read
-        // in this store, and after the remote index answered, so a purge
-        // that committed before either fails the read, and one that comes
-        // later waits on the shared route revision lock until it ends.
-        let candidates = match &candidates {
-            SemanticCandidates::Local => {
-                admit_search_route(connection, req, &mut purge_epochs).await?;
-                crate::vector_index::local_nearest(
-                    connection,
-                    &req.read_owners,
-                    semantic,
-                    window,
-                    req.supersession,
-                )
-                .await?
-            }
-            SemanticCandidates::Remote { index, filter } => {
-                let candidates = remote_nearest(*index, filter, semantic, window).await?;
-                admit_search_route(connection, req, &mut purge_epochs).await?;
-                candidates
-            }
+}
+
+/// The semantic leg of one search, opened on its transaction: where its
+/// rounds read candidates, and the one statement each round admits them with.
+struct SemanticLeg<'a> {
+    query: &'a proxiima_core::SpaceVector,
+    candidates: SemanticCandidates<'a>,
+    admission: SqlText,
+    owner_ids: Vec<uuid::Uuid>,
+    schema_sets: Vec<Vec<&'a str>>,
+    overfetch: u32,
+    /// A host index's answer to the first round, read while the lexical leg
+    /// ran.
+    host_round: Option<VectorCandidatePage>,
+}
+
+impl<'a> SemanticLeg<'a> {
+    /// `None` when no spiice participates.
+    async fn open(
+        connection: &mut Transaction<'static, Postgres>,
+        req: &'a MemorySearchRequest,
+        spiices: &[SpiiceScan<'a>],
+        tuning: &PgTuning,
+        overfetch: u32,
+        vectors: &'a crate::vector_index::StoreVectors,
+    ) -> Result<Option<Self>, StorageError> {
+        let Some(query) = req.semantic.as_ref() else {
+            return Err(StorageError::ConstraintViolation(
+                "semantic search requires a query embedding".into(),
+            ));
         };
-        let bound = candidates.bound;
-        let candidates = candidates.candidates;
-        let fetched = candidates.len();
-        discovered.extend(candidates.into_iter().map(|candidate| {
-            (
-                candidate.memory_id.into_inner(),
-                (candidate.similarity_score, candidate.generation),
-            )
-        }));
-        let candidate_ids: Vec<uuid::Uuid> = discovered.keys().copied().collect();
-        let candidate_generations: Vec<i64> = discovered
-            .values()
-            .map(|&(_, generation)| generation)
-            .collect();
-        let remote_generations =
-            require_committed_generation.then_some((candidate_generations.as_slice(), semantic));
-        let admitted = admit_semantic_candidates_on_connection(
-            connection.as_mut(),
-            &sql,
+        if spiices.is_empty() {
+            return Ok(None);
+        }
+        let admission = semantic_candidate_admission_sql_mode(
+            spiices,
             req,
-            &owner_ids,
-            &schema_sets,
-            &candidate_ids,
-            remote_generations,
-        )
-        .await?;
-        // The statement reads discovered `t`s only, so each row has its hit.
-        let hits = semantic_hits_for_admitted(&discovered, &admitted, require_committed_generation);
-        let Some(next) = next_candidate_window(window, fetched, hits.len(), overfetch) else {
-            break (hits, admitted, bound);
+            matches!(vectors, crate::vector_index::StoreVectors::Remote(_)),
+        )?;
+        let candidates = match vectors {
+            crate::vector_index::StoreVectors::Local => {
+                // Only the store's own index walks HNSW in this transaction.
+                sqlx::raw_sql(set_hnsw_search_sql(tuning))
+                    .execute(connection.as_mut())
+                    .await
+                    .map_err(map_err)?;
+                SemanticCandidates::Local
+            }
+            crate::vector_index::StoreVectors::Remote(index) => SemanticCandidates::Remote {
+                index: index.as_ref(),
+                filter: remote_candidate_filter(connection.as_mut(), req).await?,
+            },
         };
-        window = next;
-    };
-    let batch = HitBatch {
-        rows: hits.into_values().collect(),
-        bound,
-        recency_resume_before: None,
-    };
-    Ok(SemanticHits {
-        batch,
-        admitted,
-        purge_epochs: purge_epochs.unwrap_or_default(),
-    })
+        Ok(Some(Self::new(
+            req, spiices, query, candidates, admission, overfetch, None,
+        )))
+    }
+
+    fn new(
+        req: &'a MemorySearchRequest,
+        spiices: &[SpiiceScan<'a>],
+        query: &'a proxiima_core::SpaceVector,
+        candidates: SemanticCandidates<'a>,
+        admission: SqlText,
+        overfetch: u32,
+        host_round: Option<VectorCandidatePage>,
+    ) -> Self {
+        Self {
+            query,
+            candidates,
+            admission,
+            owner_ids: req
+                .read_owners
+                .iter()
+                .copied()
+                .map(OwnerId::into_inner)
+                .collect(),
+            schema_sets: spiices
+                .iter()
+                .map(|f| f.schemas.iter().map(|p| p.schema_id.as_str()).collect())
+                .collect(),
+            overfetch,
+            host_round,
+        }
+    }
+
+    async fn scan(
+        mut self,
+        connection: &mut Transaction<'static, Postgres>,
+        req: &MemorySearchRequest,
+    ) -> Result<SemanticHits, StorageError> {
+        let require_committed_generation =
+            matches!(self.candidates, SemanticCandidates::Remote { .. });
+        let mut window = self.overfetch;
+        let mut purge_epochs = None;
+        // Every candidate a round found, at the score of the latest round that
+        // found it. Each round admits all of them in one statement and the leg
+        // returns the last round's: one snapshot, which keeps a candidate a later
+        // window leaves out.
+        let mut discovered = BTreeMap::<uuid::Uuid, (f32, i64)>::new();
+        let (hits, admitted, bound) = loop {
+            // The route revisions are admitted before the first vector read
+            // in this store, and after the remote index answered, so a purge
+            // that committed before either fails the read, and one that comes
+            // later waits on the shared route revision lock until it ends.
+            let candidates = match &self.candidates {
+                SemanticCandidates::Local => {
+                    admit_search_route(connection, req, &mut purge_epochs).await?;
+                    crate::vector_index::local_nearest(
+                        connection,
+                        &req.read_owners,
+                        self.query,
+                        window,
+                        req.supersession,
+                    )
+                    .await?
+                }
+                SemanticCandidates::Remote { index, filter } => {
+                    // The read-ahead answered round one, at `self.overfetch`.
+                    let candidates = match self.host_round.take() {
+                        Some(page) => page,
+                        None => remote_nearest(*index, filter, self.query, window).await?,
+                    };
+                    admit_search_route(connection, req, &mut purge_epochs).await?;
+                    candidates
+                }
+            };
+            let bound = candidates.bound;
+            let candidates = candidates.candidates;
+            let fetched = candidates.len();
+            discovered.extend(candidates.into_iter().map(|candidate| {
+                (
+                    candidate.memory_id.into_inner(),
+                    (candidate.similarity_score, candidate.generation),
+                )
+            }));
+            let candidate_ids: Vec<uuid::Uuid> = discovered.keys().copied().collect();
+            let candidate_generations: Vec<i64> = discovered
+                .values()
+                .map(|&(_, generation)| generation)
+                .collect();
+            let remote_generations = require_committed_generation
+                .then_some((candidate_generations.as_slice(), self.query));
+            let admitted = admit_semantic_candidates_on_connection(
+                connection.as_mut(),
+                &self.admission,
+                req,
+                &self.owner_ids,
+                &self.schema_sets,
+                &candidate_ids,
+                remote_generations,
+            )
+            .await?;
+            // The statement reads discovered `t`s only, so each row has its hit.
+            let hits =
+                semantic_hits_for_admitted(&discovered, &admitted, require_committed_generation);
+            let Some(next) = next_candidate_window(window, fetched, hits.len(), self.overfetch)
+            else {
+                break (hits, admitted, bound);
+            };
+            window = next;
+        };
+        let batch = HitBatch {
+            rows: hits.into_values().collect(),
+            bound,
+            recency_resume_before: None,
+        };
+        Ok(SemanticHits {
+            batch,
+            admitted,
+            purge_epochs: purge_epochs.unwrap_or_default(),
+        })
+    }
 }
 
 /// Admit the route revision of every Owner the read covers, once per read

@@ -6983,7 +6983,7 @@ stateDiagram-v2
 - strictOrder
 - relaxedOrder
 
-**Hnsw setting**: The GUCs that a semantic search sets locally for its transaction.
+**Hnsw setting**: The GUCs that a semantic search over the store's own pgvector index sets locally for its transaction.
 
 - searchBreadth
 - iterativeScan
