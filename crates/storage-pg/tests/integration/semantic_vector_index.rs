@@ -60,6 +60,12 @@ enum Change {
         owner: OwnerId,
         vector: SpaceVector,
     },
+    /// A store statement waits on the core projection lock `blocker` holds;
+    /// the index releases it.
+    ReleaseWaitingStatement {
+        admin: PgPool,
+        blocker: sqlx::Transaction<'static, sqlx::Postgres>,
+    },
 }
 
 #[async_trait::async_trait]
@@ -128,6 +134,13 @@ impl VectorIndex for RecordingIndex {
                 .execute(pg.pool_for_tests())
                 .await
                 .map_err(|err| StorageError::Internal(err.to_string()))?;
+            }
+            Some(Change::ReleaseWaitingStatement { admin, blocker }) => {
+                a_statement_waits_on_projection(&admin).await?;
+                blocker
+                    .commit()
+                    .await
+                    .map_err(|err| StorageError::Internal(err.to_string()))?;
             }
             None => {}
         }
@@ -3757,6 +3770,124 @@ async fn drain_claimed_jobs_real(
         published.push(claim.entity_id.into_inner());
     }
     Ok(published)
+}
+
+/// Returns once a statement of this database waits on a lock of the core
+/// projection table.
+async fn a_statement_waits_on_projection(admin: &PgPool) -> Result<(), StorageError> {
+    let probe = async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                     SELECT 1 FROM pg_locks
+                      WHERE database = (SELECT oid FROM pg_database
+                                         WHERE datname = current_database())
+                        AND relation = 'proxiima_core.projection'::regclass
+                        AND NOT granted)",
+            )
+            .fetch_one(admin)
+            .await?;
+            if waiting {
+                return Ok::<(), sqlx::Error>(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(CONCURRENCY_PATIENCE, probe)
+        .await
+        .map_err(|_| StorageError::Internal("no store statement waited on the projection".into()))?
+        .map_err(|err| StorageError::Internal(err.to_string()))
+}
+
+/// A hybrid search's lexical statements run while the host index answers the
+/// semantic leg's first round. The index answers once the lexical statement
+/// waits on a projection lock, then releases it: a search that read the legs
+/// in turn, in either order, never ends.
+#[tokio::test]
+async fn hybrid_lexical_statements_run_while_the_host_index_answers() -> TestResult {
+    let index = Arc::new(RecordingIndex::default());
+    let (pg, _database) = fresh_pg_host_index("hybrid_legs_overlap", index.clone()).await;
+    let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+    let note = seed_note(&pg, owner, "wanted").await?;
+    put_committed_vector(&pg, index.as_ref(), fact(note), owner, 1, &[vector(1.0)]).await?;
+    let admin = pg.pool_for_tests().clone();
+    let mut blocker = admin.begin().await?;
+    sqlx::query("LOCK TABLE proxiima_core.projection IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *blocker)
+        .await?;
+    *index.before_window.lock().unwrap() = Some(BeforeWindow {
+        window: 200,
+        change: Change::ReleaseWaitingStatement { admin, blocker },
+    });
+    let registry = proxiima_core::SpiiceRegistry::new().freeze_or_panic_for_tests();
+    let mut hybrid = request(owner);
+    hybrid.mode = SearchMode::Hybrid;
+    hybrid.query = Some("Index result".into());
+
+    let page = tokio::time::timeout(
+        CONCURRENCY_PATIENCE,
+        pg.search_memories(
+            Some(&owner_scope_for_tests(&[owner])),
+            &hybrid,
+            registry.search_projections(),
+        ),
+    )
+    .await??;
+    assert!(
+        index.before_window.lock().unwrap().is_none(),
+        "the index answered the first round while the lexical statement waited"
+    );
+    assert_eq!(*index.windows.lock().unwrap(), vec![200]);
+    let [result] = page.results.as_slice() else {
+        panic!("one hybrid result, got {:?}", page.results);
+    };
+    assert_eq!(result.memory_id.into_inner(), note);
+    assert!(
+        result.lexical_score > 0.0,
+        "the lexical leg scored the note"
+    );
+    assert!(
+        result.similarity_score > 0.0,
+        "the semantic leg scored the note"
+    );
+    Ok(())
+}
+
+/// A hybrid search whose host index filter and lexical statement both fail
+/// answers the lexical error, as when its legs ran in turn: the filter's
+/// failure leaves the transaction to the lexical statement, and the index is
+/// never asked.
+#[tokio::test]
+async fn a_hybrid_search_answers_its_lexical_error_before_its_host_filter_error() -> TestResult {
+    let index = Arc::new(RecordingIndex::default());
+    let (pg, _database) = fresh_pg_host_index("hybrid_lexical_error_first", index.clone()).await;
+    let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+    // The filter names a function that is gone (42883), the lexical
+    // statement a table that is (42P01).
+    sqlx::raw_sql(
+        "ALTER FUNCTION proxiima_core.goal_visible_memory_heads()
+             RENAME TO goal_visible_memory_heads_gone;
+         ALTER TABLE proxiima_core.projection RENAME TO projection_gone",
+    )
+    .execute(pg.pool_for_tests())
+    .await?;
+    let registry = proxiima_core::SpiiceRegistry::new().freeze_or_panic_for_tests();
+    let mut hybrid = request(owner);
+    hybrid.mode = SearchMode::Hybrid;
+
+    let found = pg
+        .search_memories(
+            Some(&owner_scope_for_tests(&[owner])),
+            &hybrid,
+            registry.search_projections(),
+        )
+        .await;
+    assert!(
+        matches!(&found, Err(StorageError::Internal(fault)) if fault.contains("42P01")),
+        "the lexical statement's error: {found:?}"
+    );
+    assert!(index.windows.lock().unwrap().is_empty());
+    Ok(())
 }
 
 /// Hybrid search rejects an uncommitted remote overwrite score while the write

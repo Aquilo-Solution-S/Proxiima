@@ -1147,6 +1147,76 @@ async fn exact_matches_that_fill_the_window_end_the_lexical_search() {
     result.expect("staged lexical buffers failed");
 }
 
+/// The lexical candidate function reads the scope's owners once per
+/// statement, not once for each row its tsquery matches: a rescue that ranks
+/// thousands of rows asks for them as often as one that ranks a few.
+#[tokio::test]
+async fn the_lexical_candidates_read_the_scope_once_per_statement() {
+    let db_name = format!("proxiima_test_{}", Uuid::now_v7().simple());
+    if let Err(e) = create_core_db(&db_name).await {
+        panic!("PG required for tests but admin connect failed: {e}");
+    }
+    let url = db_url(&db_name);
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let pg = PgStorage::connect_for_tests(url.clone()).await?;
+        let pool = pg.pool_for_tests();
+        let reader = OwnerId::from(UserId::new(Uuid::now_v7()));
+        seed_projection_corpus(pool, reader, "alpha", RESCUE_ONLY_NOTES).await?;
+        seed_projection_corpus(pool, reader, "gamma", 4).await?;
+        let owners = vec![reader.into_inner()];
+        let schemas = vec!["core/agent-note-v1"];
+        let mut tx = pool.begin().await?;
+        sqlx::query("SET LOCAL track_functions = 'all'")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SET LOCAL ROLE proxiima_search")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "SELECT set_config('app.proxiima_scope', 'owner', true),
+                    set_config('app.owner', $1, true)",
+        )
+        .bind(format!("{{{}}}", reader.into_inner()))
+        .execute(&mut *tx)
+        .await?;
+        let calls = "SELECT COALESCE(sum(calls), 0)::bigint FROM pg_stat_xact_user_functions
+                      WHERE schemaname = 'proxiima_core' AND funcname = 'search_owner_ids'";
+        let mut asked = Vec::new();
+        // No note holds `omega`: both queries rank by their rescue arm alone.
+        for query in ["gamma omega", "alpha omega"] {
+            let before: i64 = sqlx::query_scalar(calls).fetch_one(&mut *tx).await?;
+            let rows: Vec<(Uuid, f32)> = sqlx::query_as(
+                "SELECT t, lexical_score FROM proxiima_core.search_lexical_candidates($1, $2,
+                     NULL, NULL, NULL, NULL, $3, $4, true, false, true, 'fact', false)",
+            )
+            .bind(query)
+            .bind(LEXICAL_WINDOW)
+            .bind(&owners)
+            .bind(&schemas)
+            .fetch_all(&mut *tx)
+            .await?;
+            assert!(!rows.is_empty(), "{query} ranks rescue rows");
+            let after: i64 = sqlx::query_scalar(calls).fetch_one(&mut *tx).await?;
+            asked.push(after - before);
+        }
+        tx.rollback().await?;
+        let [few, many] = asked[..] else {
+            unreachable!("two queries")
+        };
+        // The scope assertion reads it once, and each of the function's three
+        // candidate statements at most once.
+        assert!(
+            0 < few && few == many && many <= 4,
+            "the scope is read per statement: {few} calls for 4 rescue rows, \
+             {many} for {RESCUE_ONLY_NOTES}"
+        );
+        Ok(())
+    }
+    .await;
+    let _ = drop_db(&db_name).await;
+    result.expect("scope reads per statement failed");
+}
+
 /// The tables the Goal collaboration helpers read.
 const GOAL_TABLES: [&str; 5] = [
     "goal_memory_publication",

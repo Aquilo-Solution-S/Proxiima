@@ -445,7 +445,7 @@ inductive IterativeScan where
   | relaxedOrder
   deriving DecidableEq
 
-/-- The GUCs that a semantic search sets locally for its transaction. -/
+/-- The GUCs that a semantic search over the store's own pgvector index sets locally for its transaction. -/
 inductive HnswSetting where
   | searchBreadth
   | iterativeScan
