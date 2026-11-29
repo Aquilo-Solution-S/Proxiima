@@ -18,8 +18,8 @@ use std::fmt::Write as _;
 
 use proxiima_core::Tool;
 use proxiima_core::catalog::core_tools::{
-    CoreGoalTool, DeriveTool, InterpretTool, MemorySpacesTool, RecallTool, RecordUtteranceTool,
-    RememberTool, SearchMemoriesTool, ThinkTool,
+    CoreGoalTool, DeriveTool, ForgetTool, InterpretTool, MemorySpacesTool, RecallTool,
+    RecordUtteranceTool, RememberTool, SearchMemoriesTool, ThinkTool,
 };
 use proxiima_core::protocol::resource as protocol_resource;
 
@@ -55,7 +55,9 @@ struct Surface {
     think: bool,
     search: bool,
     memory_spaces: bool,
+    forget: bool,
     get_memory: bool,
+    get_memories: bool,
     lineage: bool,
     goals: bool,
 }
@@ -77,7 +79,9 @@ impl Surface {
             think: has_tool(ThinkTool::NAME),
             search: has_tool(SearchMemoriesTool::NAME),
             memory_spaces: has_tool(MemorySpacesTool::NAME),
+            forget: has_tool(ForgetTool::NAME),
             get_memory: has_resource(protocol_resource::MEMORY),
+            get_memories: has_resource(protocol_resource::MEMORIES),
             lineage: has_resource(protocol_resource::MEMORY_LINEAGE),
             goals: has_tool(CoreGoalTool::NAME),
         }
@@ -85,8 +89,8 @@ impl Surface {
 }
 
 /// The memory-spaces guidance about where a `space` key goes. It names only
-/// the write and search tools the caller sees, so a tool a behavior hides is
-/// never recommended; with none left, only the hydrate step remains.
+/// the write, search and memory-read surfaces the caller sees, so nothing a
+/// behavior hides is recommended.
 fn space_key_guidance(s: Surface) -> String {
     let accepting: Vec<&str> = [
         (s.remember, RememberTool::NAME),
@@ -98,14 +102,46 @@ fn space_key_guidance(s: Surface) -> String {
     .into_iter()
     .filter_map(|(advertised, name)| advertised.then_some(name))
     .collect();
-    let hydrate = "hydrate a memory by reading `proxiima://memory/{id}`";
-    if accepting.is_empty() {
-        return "Hydrate a memory by reading `proxiima://memory/{id}`.".to_owned();
+    let hydrate = if s.get_memory {
+        Some("hydrate a memory by reading `proxiima://memory/{id}`")
+    } else if s.get_memories {
+        Some("hydrate memories by reading `proxiima://memories?ids=…`")
+    } else {
+        None
+    };
+    match (accepting.is_empty(), hydrate) {
+        (true, None) => String::new(),
+        (true, Some(clause)) => {
+            let mut chars = clause.chars();
+            let first = chars.next().map(|ch| ch.to_ascii_uppercase());
+            format!(
+                "{}{}.",
+                first.into_iter().collect::<String>(),
+                chars.as_str()
+            )
+        }
+        (false, None) => format!(
+            "Use a returned `space` key in {}.",
+            backticked_and_list(&accepting)
+        ),
+        (false, Some(clause)) => format!(
+            "Use a returned `space` key in {}; {clause}.",
+            backticked_and_list(&accepting)
+        ),
     }
-    format!(
-        "Use a returned `space` key in {}; {hydrate}.",
-        backticked_and_list(&accepting)
-    )
+}
+
+/// The read that returns memories found by id whole: the batch read where it
+/// is advertised, else the read of one; `None` where neither is, so no
+/// sentence asks for a read the caller cannot make.
+fn hydrate_read(s: Surface) -> Option<&'static str> {
+    if s.get_memories {
+        Some("`proxiima://memories?ids=…`")
+    } else if s.get_memory {
+        Some("`proxiima://memory/{id}`")
+    } else {
+        None
+    }
 }
 
 /// `` `a` ``, `` `a` and `b` ``, or `` `a`, `b`, and `c` ``.
@@ -174,8 +210,12 @@ pub fn build_instructions(
             out.push_str(
                 "In multi-space hosts, call `core_memory_spaces` before durable memory writes. ",
             );
-            out.push_str(&space_key_guidance(s));
-            out.push_str(" Omitted `space` preserves the current bound owner. A cross-space derivation or interpretation may ground in readable handles outside the selected write space. ");
+            let guidance = space_key_guidance(s);
+            if !guidance.is_empty() {
+                out.push_str(&guidance);
+                out.push(' ');
+            }
+            out.push_str("Omitted `space` preserves the current bound owner. A cross-space derivation or interpretation may ground in readable handles outside the selected write space. ");
         }
         if s.remember {
             out.push_str("`core_remember` appends a Fact (an observation). ");
@@ -204,7 +244,7 @@ pub fn build_instructions(
              different one is refused. ",
         );
     }
-
+    push_forget_instructions(&mut out, s);
     push_retrieval_instructions(&mut out, s);
 
     out.push_str("Recall before you act, and consolidate at natural breaks.");
@@ -250,6 +290,32 @@ pub(crate) fn compose_instructions(generated: &str, host: Option<&str>) -> Optio
     }
 }
 
+fn push_forget_instructions(out: &mut String, s: Surface) {
+    if !s.forget {
+        return;
+    }
+    out.push_str(
+        "`core_forget` hides one memory version, not its other versions or what was made from it",
+    );
+    if s.search && s.lineage {
+        out.push_str(
+            ": to forget a subject, find every version that holds it and walk their descendants \
+             first, then forget each matching memory in the requested spaces",
+        );
+        match (s.derive, s.interpret) {
+            (true, true) => {
+                out.push_str(" and derive or interpret replacements from what remains");
+            }
+            (true, false) => out.push_str(" and derive replacements from what remains"),
+            (false, true) => {
+                out.push_str(" and interpret replacements over surviving subjects");
+            }
+            (false, false) => {}
+        }
+    }
+    out.push_str(". ");
+}
+
 fn push_retrieval_instructions(out: &mut String, s: Surface) {
     if s.recall {
         out.push_str(
@@ -274,10 +340,18 @@ fn push_retrieval_instructions(out: &mut String, s: Surface) {
         );
     }
     out.push_str(". ");
-    if s.lineage {
-        out.push_str(
-            "Walk lineage via `proxiima://memory/{id}/lineage?direction=ancestors`; use it \
-             only when provenance is the question. ",
+    out.push_str(
+        "Search each `kind` in its own call, so Abstractions never crowd dated Facts out of a \
+         small `limit`; read Facts in time order when time matters, the current Abstractions \
+         and Perspectives as their synthesis. ",
+    );
+    if let (true, Some(read)) = (s.lineage, hydrate_read(s)) {
+        let _ = write!(
+            out,
+            "For a multi-step or detail-sensitive question, hydrate the Facts a retrieved \
+             Abstraction was made from that the search missed: the Fact targets of its `origin` \
+             edges, not `read`, in `proxiima://memory/{{id}}/lineage?direction=ancestors&depth=1`, \
+             through {read}, about ten at most from the top two or three Abstractions. "
         );
     }
     out.push_str("Discover reads with `resources/list` and `resources/templates/list`. ");
@@ -318,14 +392,21 @@ pub fn how_to_markdown(
     push_law(&mut out, s);
     if s.memory_spaces {
         out.push_str("## Memory spaces\n\nIn multi-space hosts, call `core_memory_spaces` before durable memory writes. ");
-        out.push_str(&space_key_guidance(s));
-        out.push_str(" Omitted `space` preserves the current bound owner. Space keys are selectors only; every write/read is re-authorized by the server. A cross-space derivation or interpretation may ground in readable handles outside the selected write space.\n\n");
+        let guidance = space_key_guidance(s);
+        if !guidance.is_empty() {
+            out.push_str(&guidance);
+            out.push(' ');
+        }
+        out.push_str("Omitted `space` preserves the current bound owner. Space keys are selectors only; every write/read is re-authorized by the server. A cross-space derivation or interpretation may ground in readable handles outside the selected write space.\n\n");
     }
     push_capture_table(&mut out, s);
     push_edges(&mut out, s);
     push_idempotency(&mut out, s);
     push_worked_example(&mut out, s);
+    push_consolidating(&mut out, s);
     push_reading(&mut out, s);
+    push_tiered_recall(&mut out, s);
+    push_forgetting(&mut out, s);
 
     out.push_str("## Recall before acting\n\n");
     out.push_str(
@@ -567,8 +648,9 @@ fn push_reading(out: &mut String, s: Surface) {
         }
         let _ = writeln!(
             out,
-            "{n}. `proxiima://memory/{{id}}/lineage?direction=ancestors` — walk provenance/deep \
-             lineage only when you specifically need it."
+            "{n}. `proxiima://memory/{{id}}/lineage` — with `direction=ancestors&depth=1` its \
+             `origin` edges name the memories a summary was made from; \
+             `direction=descendants` reaches what was made from or after a memory."
         );
     }
     out.push_str(
@@ -576,6 +658,178 @@ fn push_reading(out: &mut String, s: Surface) {
          Semantic ranking needs embeddings; a space with no embedding client degrades to \
          lexical search. When the searched spaces score on different scales the result says \
          `ranking: \"rank\"`: compare `score` only within one `space`.\n\n",
+    );
+}
+
+fn push_consolidating(out: &mut String, s: Surface) {
+    if !s.derive {
+        return;
+    }
+    out.push_str("## Consolidating\n\n");
+    out.push_str(
+        "**Supersede only a real change.** Pass `supersedes` when the earlier Abstraction or \
+         Perspective no longer holds: a state or policy that changed, said outright or implied \
+         by a new state that cannot stand beside the old one. Name the earlier state in the \
+         replacement's body, so a question framed around it still finds the replacement: \
+         \"deploys now go out on Thursdays; until March they went out on Fridays\". Evidence \
+         that only adds to a conclusion gets an Abstraction of its own beside it, or nothing.\n\n",
+    );
+    out.push_str(
+        "**Many categories, one Abstraction each.** When a session captures many distinct \
+         categories, rules or entities, derive one Abstraction per category, grounded in the \
+         Facts that define or exemplify it, then one compact Perspective over those \
+         Abstractions as the overview. A search finds each category on its own, and the \
+         overview leads to all of them; one Abstraction listing every category would be found \
+         for any of them and ground none.\n\n",
+    );
+}
+
+fn push_tiered_recall(out: &mut String, s: Surface) {
+    if !s.search {
+        return;
+    }
+    out.push_str("## Recall in tiers\n\n");
+    out.push_str(
+        "**Facts and derived memories in separate lanes.** Abstractions and Perspectives match \
+         a question's words more broadly than the dated Facts under them, so in one small \
+         `limit` they push those Facts out. Search each `kind` on its own — one \
+         `core_search_memories` call with `kind: \"Fact\"`, one with `kind: \"Abstraction\"`, \
+         and one with `kind: \"Perspective\"` when a stance matters — each with its own \
+         bounded `limit`. When time matters, read the Facts in the order they occurred \
+         (`occurred_at`; an imported Fact's `created_at` is only when it was written): a \
+         later Fact may change what an earlier one said. The current Abstractions and \
+         Perspectives, which a search returns by default, are the reconciled synthesis over \
+         them.\n\n",
+    );
+    if let (true, Some(read)) = (s.lineage, hydrate_read(s)) {
+        let _ = write!(
+            out,
+            "**Ground a summary in its Facts.** An Abstraction keeps a conclusion and often \
+             drops the exact names, numbers and dates of the Facts it was made from, and a \
+             similarity search often misses those Facts. When a retrieved Abstraction bears on \
+             a multi-step or detail-sensitive question, read \
+             `proxiima://memory/{{id}}/lineage?direction=ancestors&depth=1` and take the targets \
+             of the `origin` edges whose source is that Abstraction: the memories it was made \
+             from. The walk lists `read` pins too, the memories its writer had read, which \
+             ground nothing. Hydrate the readable Fact targets (no `status`) the search did not \
+             return, through {read}. Keep it bounded: the top two or three Abstractions, \
+             about five to ten extra Facts. Example: \"the team moved deploys to Thursdays\" \
+             says when; its Facts say which release moved and who decided.\n\n"
+        );
+    }
+}
+
+fn push_forgetting(out: &mut String, s: Surface) {
+    if !(s.forget && s.search && s.lineage) {
+        return;
+    }
+    out.push_str("## Forgetting a subject\n\n");
+    out.push_str(
+        "`core_forget` hides one memory version from search, recall, walks and other stores \
+         until it is restored; it erases nothing. It reaches neither the memory's other \
+         versions, as forgetting a head makes the newest version left the head again, nor what \
+         was made from it: an Abstraction over a forgotten Fact stays readable, its body may \
+         still say what the Fact said, and its lineage shows the Fact as `forgotten`. A walk \
+         stops at a forgotten memory, so find everything before you forget anything:\n\n",
+    );
+    out.push_str(
+        "1. **Find every version that holds the subject.** Search each `kind` (`Fact`, \
+         `Abstraction`, `Perspective`) with the subject's words, `supersession: \"all\"` and \
+         `include_body: true`, in the space you forget in (`spaces`) and, where the search \
+         offers `stores`, in this store alone: a search of every store can push this store's \
+         hits off a page. Follow `next_cursor` until `has_more` is `false`; a page without a \
+         match is not the end. Where a query may miss a wording, list the space instead: the \
+         same calls without `query`, with `order: \"recency\"`. Keep the later replies that \
+         repeated the subject in other words",
+    );
+    if let Some(read) = hydrate_read(s) {
+        let _ = write!(
+            out,
+            ", and read each candidate whole, title and tags included, through {read}"
+        );
+    }
+    out.push_str(".\n");
+    out.push_str(
+        "2. **Walk what grew from them.** For each memory from step 1 read \
+         `proxiima://memory/{id}/lineage?direction=descendants` and follow `next_cursor` until \
+         it is absent. The walk goes three hops unless `depth` asks for more, at most eight, so \
+         walk again from each memory at the last depth reached, skipping memories already \
+         seen. It reaches what was made from a memory (`origin`) and what was written after \
+         reading it (`read`), across every readable space: keep only memories in the requested \
+         spaces whose content carries the subject, and note any match outside those spaces to \
+         report apart. It does not follow `reference` pins, so an interpretation whose text \
+         omits the subject is not on it: ",
+    );
+    if s.get_memory {
+        out.push_str(
+            "`proxiima://memory/{id}?expand_neighbors=true` lists a memory's inbound `reference` \
+             edges, but only as a newest-first sample; for complete coverage enumerate every \
+             Perspective version in the requested spaces (`kind: \"Perspective\"`, \
+             `supersession: \"all\"`, `order: \"recency\"`) and read each one with \
+             `?expand_neighbors=true`, as its own `reference` edges name every subject it has",
+        );
+    } else {
+        out.push_str(
+            "for complete coverage enumerate every Perspective version in the requested spaces \
+             (`kind: \"Perspective\"`, `supersession: \"all\"`, `order: \"recency\"`) and read \
+             each one's `proxiima://memory/{id}/lineage?direction=ancestors&depth=1` across \
+             every `next_cursor` page for `reference` edges pointing to a target",
+        );
+    }
+    out.push_str(".\n");
+    out.push_str(
+        "3. **Record what each rests on.** Before forgetting, note for every Abstraction and \
+         Perspective you will forget its `space` and its grounds: every target of its `origin` \
+         edges (`proxiima://memory/{id}/lineage?direction=ancestors&depth=1`, following \
+         `next_cursor` through every page), or an interpretation's subjects (`reference` edges \
+         from the same paged walk",
+    );
+    if s.get_memory {
+        out.push_str(" or `?expand_neighbors=true`");
+    }
+    out.push_str(").\n");
+    out.push_str(
+        "4. **Forget them.** `core_forget` each selected memory that lives in the requested \
+         writable spaces, one per call, with the `space` it lives in. A match in another store, \
+         outside the requested spaces, or in a space you cannot write is not yours to forget: \
+         report it apart from what you forgot.\n",
+    );
+    push_forget_replacement(out, s);
+    out.push('\n');
+}
+
+fn push_forget_replacement(out: &mut String, s: Surface) {
+    if !(s.derive || s.interpret) {
+        return;
+    }
+    match (s.derive, s.interpret) {
+        (true, true) => out.push_str(
+            "5. **Replace what still holds.** For each forgotten Abstraction or Perspective in \
+             the requested spaces whose recorded grounds still support it without the subject, \
+             write a fresh one in the same `space` over the surviving grounds only, Abstractions \
+             before the Perspectives that may rest on them: `core_derive` for an Abstraction, or \
+             for a Perspective over Abstractions; `core_interpret` over the surviving subjects \
+             for an interpretation.",
+        ),
+        (true, false) => out.push_str(
+            "5. **Replace what still holds.** For each forgotten Abstraction or derived \
+             Perspective in the requested spaces whose recorded origins still support it without \
+             the subject, write a fresh one in the same `space` over the surviving origins only, \
+             Abstractions before the Perspectives that may rest on them: `core_derive` for an \
+             Abstraction, or for a derived Perspective over Abstractions.",
+        ),
+        (false, true) => out.push_str(
+            "5. **Replace what still holds.** For each forgotten interpretation in the requested \
+             spaces whose recorded subjects still support it without the subject, write a fresh \
+             one in the same `space` with `core_interpret` over the surviving subjects only.",
+        ),
+        (false, false) => unreachable!(),
+    }
+    out.push_str(
+        " Keep the subject out of its title, body and tags, and never send a forgotten memory's \
+         content again: under its old key it replays and stays forgotten, under a new key it is \
+         a live copy. Use no `supersedes`, which takes only a live memory. What no surviving \
+         ground supports stays forgotten.\n",
     );
 }
 
@@ -600,6 +854,7 @@ mod tests {
     fn full_resource_set() -> BTreeSet<&'static str> {
         [
             protocol_resource::MEMORY,
+            protocol_resource::MEMORIES,
             protocol_resource::MEMORY_LINEAGE,
             protocol_resource::HOW_TO,
         ]
@@ -636,7 +891,7 @@ mod tests {
     }
 
     /// Every tool id the generated texts can name.
-    const NAMEABLE_TOOLS: [&str; 9] = [
+    const NAMEABLE_TOOLS: [&str; 10] = [
         "core_remember",
         "core_record_utterance",
         "core_derive",
@@ -646,6 +901,7 @@ mod tests {
         "core_think",
         "core_goal",
         "core_memory_spaces",
+        "core_forget",
     ];
 
     /// The whole surface, every nameable tool advertised.
@@ -671,6 +927,104 @@ mod tests {
                     "{what} names {hidden} without it being advertised"
                 );
             }
+        }
+    }
+
+    /// An action needs the surface that takes it: replacement steps follow
+    /// `core_derive` and `core_interpret` independently, and memory-read URIs
+    /// follow the advertised single/batch read resources in both texts.
+    #[test]
+    fn a_step_is_asked_for_only_where_its_surface_is_advertised() {
+        let hydrate_steps = [
+            "hydrate the Facts a retrieved Abstraction",
+            "Ground a summary in its Facts",
+            "read each candidate whole",
+        ];
+        let texts = |tools: &BTreeSet<&str>, resources: &BTreeSet<&str>| {
+            build_instructions(tools, resources) + &how_to_markdown(tools, resources)
+        };
+        let whole = texts(&whole_surface(), &full_resource_set());
+        assert!(whole.contains("derive or interpret replacements"));
+        assert!(whole.contains("Replace what still holds"));
+        for step in hydrate_steps {
+            assert!(whole.contains(step), "{step}");
+        }
+
+        // Interpret-only: `core_derive` hidden, `core_interpret` still advertised.
+        let mut interpret_only_tools = whole_surface();
+        interpret_only_tools.remove(DeriveTool::NAME);
+        let interpret_only = texts(&interpret_only_tools, &full_resource_set());
+        assert!(interpret_only.contains("`core_forget`"));
+        assert!(interpret_only.contains("interpret replacements over surviving subjects"));
+        assert!(interpret_only.contains("Replace what still holds"));
+        assert!(interpret_only.contains("`core_interpret`"));
+        assert!(!interpret_only.contains("derive replacements"));
+        assert!(!interpret_only.contains("derive or interpret"));
+        assert!(!interpret_only.contains("`core_derive`"));
+
+        // Derive-only: `core_interpret` hidden, `core_derive` still advertised.
+        let mut derive_only_tools = whole_surface();
+        derive_only_tools.remove(InterpretTool::NAME);
+        let derive_only = texts(&derive_only_tools, &full_resource_set());
+        assert!(derive_only.contains("derive replacements from what remains"));
+        assert!(derive_only.contains("Replace what still holds"));
+        assert!(derive_only.contains("Abstraction or derived Perspective"));
+        assert!(!derive_only.contains("`core_interpret`"));
+
+        // Neither derive nor interpret: replacement step disappears completely.
+        let mut neither_tools = whole_surface();
+        neither_tools.remove(DeriveTool::NAME);
+        neither_tools.remove(InterpretTool::NAME);
+        let neither = texts(&neither_tools, &full_resource_set());
+        assert!(neither.contains("`core_forget`"));
+        assert!(!neither.contains("Replace what still holds"));
+        assert!(!neither.contains("replacements"));
+
+        // Single-read hidden, batch-read advertised: never names single-memory URI,
+        // uses batch URI in both space guidance and grounding, and uses ancestor walk
+        // for interpretation discovery.
+        let mut batch_only = full_resource_set();
+        batch_only.remove(protocol_resource::MEMORY);
+        let with_batch_only = texts(&whole_surface(), &batch_only);
+        assert!(
+            space_key_guidance(Surface::from_advertised(&whole_surface(), &batch_only))
+                .contains("hydrate memories by reading `proxiima://memories?ids=…`")
+        );
+        assert!(with_batch_only.contains("`proxiima://memories?ids=…`"));
+        assert!(with_batch_only.contains("enumerate every Perspective version"));
+        assert!(!with_batch_only.contains("`proxiima://memory/{id}`"));
+        assert!(!with_batch_only.contains("?expand_neighbors=true"));
+
+        // Batch-read hidden, single-read advertised: never names batch URI, uses single URI
+        // in space guidance directly.
+        let mut single_only = full_resource_set();
+        single_only.remove(protocol_resource::MEMORIES);
+        let with_single_only = texts(&whole_surface(), &single_only);
+        assert!(
+            space_key_guidance(Surface::from_advertised(&whole_surface(), &single_only))
+                .contains("hydrate a memory by reading `proxiima://memory/{id}`")
+        );
+        assert!(with_single_only.contains("hydrate a memory by reading `proxiima://memory/{id}`"));
+        assert!(!with_single_only.contains("`proxiima://memories?ids=…`"));
+
+        // Neither read advertised: neither read URI appears anywhere, including space guidance.
+        let mut no_reads = full_resource_set();
+        no_reads.remove(protocol_resource::MEMORY);
+        no_reads.remove(protocol_resource::MEMORIES);
+        let without_reads = texts(&whole_surface(), &no_reads);
+        assert!(
+            !space_key_guidance(Surface::from_advertised(&whole_surface(), &no_reads))
+                .contains("hydrate")
+        );
+        assert!(without_reads.contains("## Forgetting a subject"));
+        assert!(without_reads.contains("enumerate every Perspective version"));
+        assert!(!without_reads.contains("`proxiima://memory/{id}`"));
+        assert!(!without_reads.contains("`proxiima://memories?ids=…`"));
+        assert!(!without_reads.contains("?expand_neighbors=true"));
+        assert!(!without_reads.contains("hydrate a memory by reading"));
+        assert!(!without_reads.contains("hydrate memories by reading"));
+        for step in hydrate_steps {
+            assert!(!without_reads.contains(step), "{step}");
         }
     }
 

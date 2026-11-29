@@ -35,13 +35,16 @@ named here. This skill only puts them in order.
    `stores: [<current store>]`) for an earlier head on the same subject,
    reading `proxiima://memory/{id}` if a body is truncated. Then take one of
    three actions: if an existing Abstraction already states the same
-   conclusion, skip it; if new evidence contradicts, replaces, or implicitly
-   invalidates it — even without explicitly saying "we stopped doing X" —
-   revise it with `core_derive` (`kind: "Abstraction"`, same destination
+   conclusion, skip it; if the conclusion it states no longer holds — a state
+   or policy changed, said outright or implied by a new state that cannot
+   stand beside the old one, even without anyone saying "we stopped doing X"
+   — revise it with `core_derive` (`kind: "Abstraction"`, same destination
    `space`), passing its `memory` UUID as `supersedes` with a new
    `idempotency_key` and stating both the current valid conclusion and the
-   earlier state or premise it replaces; otherwise, derive a new Abstraction
-   in the same destination `space`. In either write, pass the Facts and Abstractions the conclusion rests on as `source_handles`: those
+   earlier state or premise it replaces; otherwise, evidence that only adds
+   to an existing conclusion included, derive a new Abstraction in the same
+   destination `space`. Judgment: supersede only a real change, since the
+   superseded head drops out of default search. In either write, pass the Facts and Abstractions the conclusion rests on as `source_handles`: those
    from step 2, and those from step 1 that the session read or wrote earlier.
    Judgment: one conclusion per Abstraction, so a later session can cite or
    supersede each on its own. Why: raw Facts are immutable and still match
@@ -54,3 +57,13 @@ named here. This skill only puts them in order.
    The server accepts only Facts and Abstractions as origins and refuses an
    Abstraction without any, so a conclusion with nothing under it goes back to
    step 2.
+4. **Give many categories one Abstraction each and one Perspective over
+   them.** When the session established many distinct categories, rules or
+   entities, step 3 derives one Abstraction per category from the Facts that
+   define or exemplify it; then derive one compact Perspective
+   (`core_derive`, `kind: "Perspective"`) over those Abstractions as their
+   overview. Why: a search finds each category on its own, and the overview
+   leads to all of them; one Abstraction listing every category is found for
+   any of them and grounds none. Example: five review rules the user set
+   become five Abstractions and one Perspective on how this team reviews, not
+   one Abstraction listing the five.

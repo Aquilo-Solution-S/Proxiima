@@ -73,15 +73,37 @@ An `idempotency_key` names one request: the same key with the same content repla
 3. **Take a stance.** When your view genuinely shifts: `core_derive(kind="Perspective", source_handles=["abstraction-d"], …)` → `perspective-e`.
 4. **Wire intent.** `core_goal` action=set to record what to pursue; action=decompose to break it down. Close children before their parent, then mark the parent achieved when its work is done.
 
+## Consolidating
+
+**Supersede only a real change.** Pass `supersedes` when the earlier Abstraction or Perspective no longer holds: a state or policy that changed, said outright or implied by a new state that cannot stand beside the old one. Name the earlier state in the replacement's body, so a question framed around it still finds the replacement: "deploys now go out on Thursdays; until March they went out on Fridays". Evidence that only adds to a conclusion gets an Abstraction of its own beside it, or nothing.
+
+**Many categories, one Abstraction each.** When a session captures many distinct categories, rules or entities, derive one Abstraction per category, grounded in the Facts that define or exemplify it, then one compact Perspective over those Abstractions as the overview. A search finds each category on its own, and the overview leads to all of them; one Abstraction listing every category would be found for any of them and ground none.
+
 ## Reading: which surface first
 
 1. `core_recall` — cue packet (question ∪ subjects). This is how Self is retrieved.
 2. `core_search_memories` — precision search (tags/schema/words); neighbors default off.
 3. `proxiima://memory/{id}` — fetch one entity after search locates it; add `?expand_neighbors=true` for immediate edges.
 4. `core_think` — paged pin walk (ancestors/descendants/episode_siblings).
-5. `proxiima://memory/{id}/lineage?direction=ancestors` — walk provenance/deep lineage only when you specifically need it.
+5. `proxiima://memory/{id}/lineage` — with `direction=ancestors&depth=1` its `origin` edges name the memories a summary was made from; `direction=descendants` reaches what was made from or after a memory.
 
 Discover available reads with `resources/list` and `resources/templates/list`. Semantic ranking needs embeddings; a space with no embedding client degrades to lexical search. When the searched spaces score on different scales the result says `ranking: "rank"`: compare `score` only within one `space`.
+
+## Recall in tiers
+
+**Facts and derived memories in separate lanes.** Abstractions and Perspectives match a question's words more broadly than the dated Facts under them, so in one small `limit` they push those Facts out. Search each `kind` on its own — one `core_search_memories` call with `kind: "Fact"`, one with `kind: "Abstraction"`, and one with `kind: "Perspective"` when a stance matters — each with its own bounded `limit`. When time matters, read the Facts in the order they occurred (`occurred_at`; an imported Fact's `created_at` is only when it was written): a later Fact may change what an earlier one said. The current Abstractions and Perspectives, which a search returns by default, are the reconciled synthesis over them.
+
+**Ground a summary in its Facts.** An Abstraction keeps a conclusion and often drops the exact names, numbers and dates of the Facts it was made from, and a similarity search often misses those Facts. When a retrieved Abstraction bears on a multi-step or detail-sensitive question, read `proxiima://memory/{id}/lineage?direction=ancestors&depth=1` and take the targets of the `origin` edges whose source is that Abstraction: the memories it was made from. The walk lists `read` pins too, the memories its writer had read, which ground nothing. Hydrate the readable Fact targets (no `status`) the search did not return, through `proxiima://memories?ids=…`. Keep it bounded: the top two or three Abstractions, about five to ten extra Facts. Example: "the team moved deploys to Thursdays" says when; its Facts say which release moved and who decided.
+
+## Forgetting a subject
+
+`core_forget` hides one memory version from search, recall, walks and other stores until it is restored; it erases nothing. It reaches neither the memory's other versions, as forgetting a head makes the newest version left the head again, nor what was made from it: an Abstraction over a forgotten Fact stays readable, its body may still say what the Fact said, and its lineage shows the Fact as `forgotten`. A walk stops at a forgotten memory, so find everything before you forget anything:
+
+1. **Find every version that holds the subject.** Search each `kind` (`Fact`, `Abstraction`, `Perspective`) with the subject's words, `supersession: "all"` and `include_body: true`, in the space you forget in (`spaces`) and, where the search offers `stores`, in this store alone: a search of every store can push this store's hits off a page. Follow `next_cursor` until `has_more` is `false`; a page without a match is not the end. Where a query may miss a wording, list the space instead: the same calls without `query`, with `order: "recency"`. Keep the later replies that repeated the subject in other words, and read each candidate whole, title and tags included, through `proxiima://memories?ids=…`.
+2. **Walk what grew from them.** For each memory from step 1 read `proxiima://memory/{id}/lineage?direction=descendants` and follow `next_cursor` until it is absent. The walk goes three hops unless `depth` asks for more, at most eight, so walk again from each memory at the last depth reached, skipping memories already seen. It reaches what was made from a memory (`origin`) and what was written after reading it (`read`), across every readable space: keep only memories in the requested spaces whose content carries the subject, and note any match outside those spaces to report apart. It does not follow `reference` pins, so an interpretation whose text omits the subject is not on it: `proxiima://memory/{id}?expand_neighbors=true` lists a memory's inbound `reference` edges, but only as a newest-first sample; for complete coverage enumerate every Perspective version in the requested spaces (`kind: "Perspective"`, `supersession: "all"`, `order: "recency"`) and read each one with `?expand_neighbors=true`, as its own `reference` edges name every subject it has.
+3. **Record what each rests on.** Before forgetting, note for every Abstraction and Perspective you will forget its `space` and its grounds: every target of its `origin` edges (`proxiima://memory/{id}/lineage?direction=ancestors&depth=1`, following `next_cursor` through every page), or an interpretation's subjects (`reference` edges from the same paged walk or `?expand_neighbors=true`).
+4. **Forget them.** `core_forget` each selected memory that lives in the requested writable spaces, one per call, with the `space` it lives in. A match in another store, outside the requested spaces, or in a space you cannot write is not yours to forget: report it apart from what you forgot.
+5. **Replace what still holds.** For each forgotten Abstraction or Perspective in the requested spaces whose recorded grounds still support it without the subject, write a fresh one in the same `space` over the surviving grounds only, Abstractions before the Perspectives that may rest on them: `core_derive` for an Abstraction, or for a Perspective over Abstractions; `core_interpret` over the surviving subjects for an interpretation. Keep the subject out of its title, body and tags, and never send a forgotten memory's content again: under its old key it replays and stays forgotten, under a new key it is a live copy. Use no `supersedes`, which takes only a live memory. What no surviving ground supports stays forgotten.
 
 ## Recall before acting
 
