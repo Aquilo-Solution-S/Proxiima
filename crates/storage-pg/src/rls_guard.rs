@@ -106,6 +106,13 @@ async fn assert_candidate_role(
     assert_read_only_role(conn, schemas, platform, "proxiima_search").await
 }
 
+/// Refuses a read-only role that is a member of any role, or that has a
+/// member who inherits it or administers it.
+///
+/// An administering member is accepted in the shape PostgreSQL 16 and later
+/// keep for a role's non-superuser creator: ADMIN alone, without INHERIT or
+/// SET, held by a role the pool's login can neither inherit nor assume. A login holds USAGE on itself, so this also
+/// refuses the pool's own login as that member.
 async fn assert_read_only_role(
     conn: &mut PgConnection,
     schemas: &[String],
@@ -118,7 +125,12 @@ async fn assert_read_only_role(
                 EXISTS (SELECT 1 FROM pg_auth_members membership
                          WHERE membership.member = r.oid
                             OR (membership.roleid = r.oid
-                                AND (membership.inherit_option OR membership.admin_option)))
+                                AND (membership.inherit_option OR membership.admin_option)
+                                AND NOT (membership.admin_option
+                                         AND NOT membership.inherit_option
+                                         AND NOT membership.set_option
+                                         AND NOT pg_has_role(current_user, membership.member, 'USAGE')
+                                         AND NOT pg_has_role(current_user, membership.member, 'SET'))))
                     AS unsafe_memberships,
                 (EXISTS (SELECT 1 FROM pg_namespace n
                           WHERE n.nspname = ANY($1::text[]) AND n.nspowner = r.oid)
@@ -953,3 +965,7 @@ mod tests {
         assert!(!path_is_pinned(&[]));
     }
 }
+
+#[cfg(test)]
+#[path = "rls_guard_creator_membership_pg_tests.rs"]
+mod creator_membership_pg_tests;

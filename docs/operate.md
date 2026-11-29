@@ -92,7 +92,10 @@ GRANT proxiima_goal_reader TO platform_role WITH ADMIN FALSE, INHERIT FALSE, SET
 GRANT USAGE ON SCHEMA public TO proxiima_goal_reader;
 ```
 
-Keep the runtime role outside both memberships. Migrations temporarily give
+Keep the runtime role outside both memberships. On PostgreSQL 16 and later, an
+administrator that is not a superuser keeps an ADMIN-only membership in each
+role it creates (with `createrole_self_grant` empty, the default); boot accepts
+it while neither pool login can inherit or switch to that administrator. Migrations temporarily give
 these roles schema creation rights while replacing their functions, then revoke those rights. Preserve this function ownership when
 reassigning restored objects. Candidate functions have no public execution
 grant; the runtime grant phase grants execution on their catalog signatures
