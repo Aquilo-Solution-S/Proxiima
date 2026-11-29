@@ -30,7 +30,7 @@ def unitScoreFloor : Nat := 0
 def unitScoreCeiling : Nat := 1
 
 /-- The denominator offset for hybrid and federated reciprocal ranks. -/
-def rankOffset : Nat := 60
+def rankOffset : Nat := 20
 
 /-- The default semantic weight on a ten-point scale. -/
 def hybridSemanticWeightTenths : Nat := 5

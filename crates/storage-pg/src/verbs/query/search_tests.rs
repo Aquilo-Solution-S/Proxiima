@@ -785,14 +785,14 @@ async fn hybrid_admission_drops_superseded_remote_generation_and_preserves_lexic
         .expect("independently admitted lexical hit must be preserved");
     assert_eq!(preserved.similarity_score.to_bits(), 0.0_f32.to_bits());
     assert_eq!(preserved.lexical_score.to_bits(), 0.8_f32.to_bits());
-    assert_eq!(preserved.score.to_bits(), (0.5_f32 / 61.0_f32).to_bits());
+    assert_eq!(preserved.score.to_bits(), (0.5_f32 / 21.0_f32).to_bits());
     let current = by_id
         .get(&both_current)
         .expect("current generation hit stays admitted");
     assert_eq!(current.similarity_score.to_bits(), 0.75_f32.to_bits());
     assert_eq!(
         current.score.to_bits(),
-        (0.5_f32 / 61.0_f32 + 0.5_f32 / 62.0_f32).to_bits(),
+        (0.5_f32 / 21.0_f32 + 0.5_f32 / 22.0_f32).to_bits(),
     );
 }
 

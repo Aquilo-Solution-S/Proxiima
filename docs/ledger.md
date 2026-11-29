@@ -7034,7 +7034,7 @@ stateDiagram-v2
 
 **unit score ceiling** = 1: The upper endpoint of the search score interval.
 
-**rank offset** = 60: The denominator offset for hybrid and federated reciprocal ranks.
+**rank offset** = 20: The denominator offset for hybrid and federated reciprocal ranks.
 
 **hybrid semantic weight tenths** = 5: The default semantic weight on a ten-point scale.
 

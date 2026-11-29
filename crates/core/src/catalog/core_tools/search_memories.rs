@@ -261,8 +261,9 @@ pub struct SearchMemoryOutput {
     #[schemars(with = "Option<String>")]
     pub occurred_at: Option<time::OffsetDateTime>,
     pub snippet: String,
-    /// Mode score. Hybrid uses weighted reciprocal ranks (k=60), comparable
-    /// within this result list; lexical and semantic retain their raw scores.
+    /// Mode score. Local lexical and semantic searches retain their raw scores;
+    /// hybrid and federated relevance searches use reciprocal ranks
+    /// (`Proxiima.Search.rankOffset`, k=20), comparable within this result list.
     pub score: f32,
     /// Raw lexical score before hybrid rank fusion.
     pub lexical_score: f32,
@@ -291,7 +292,7 @@ impl Tool for SearchMemoriesTool {
     const NAME: &'static str = protocol_tool::CORE_SEARCH_MEMORIES;
     const OPEN_WORLD: bool = true;
     const TITLE: &'static str = "Search memories";
-    const DESCRIPTION: &'static str = "Search memories by text, or omit query with order=recency to list; filter by kind/schema/tag/time/space. Latest versions only unless supersession=all; pages of at most 50. Hybrid score uses weighted RRF (k=60) over fixed candidate windows, comparable within its result list.";
+    const DESCRIPTION: &'static str = "Search memories by text, or omit query with order=recency to list; filter by kind/schema/tag/time/space. Latest versions only unless supersession=all; pages of at most 50. Hybrid score uses weighted RRF (k=20) over fixed candidate windows, comparable within its result list.";
     const EFFECT: Option<ToolEffect> = Some(ToolEffect::ReadOnly);
     // `stores` is rendered per caller (see `caller_input_schema`).
     const CALLER_RENDERED_FIELDS: &'static [&'static str] = &["stores"];
@@ -467,7 +468,7 @@ fn with_stores_property(
 }
 
 /// Fuse this store's page with every other store's hits by reciprocal
-/// rank (k=60), or newest first for recency, before keeping `limit`. Other
+/// rank (`Proxiima.Search.rankOffset`, k=20), or newest first for recency, before keeping `limit`. Other
 /// stores answer on the first page only. The local page keeps its own cursor,
 /// so a local hit the merge pushes past `limit` is not repeated on the next
 /// page; a caller that needs every local hit pages with an explicit local number.
@@ -2486,6 +2487,7 @@ fn fingerprint_from_routes(
                 query_fingerprint_from_entries(query, args, since, until, entries),
                 has_hybrid_route,
                 crate::ledger!(Proxiima.Search.hybridWindow),
+                crate::ledger!(Proxiima.Search.rankOffset),
             ),
             mode,
             entries,
@@ -2561,23 +2563,34 @@ fn query_fingerprint_from_entries(
 }
 
 #[cfg(test)]
-fn bind_hybrid_window(fingerprint: String, statements: &[Statement], window: u32) -> String {
+fn bind_hybrid_window(
+    fingerprint: String,
+    statements: &[Statement],
+    window: u32,
+    rank_offset: u8,
+) -> String {
     let has_hybrid = statements
         .iter()
         .any(|statement| matches!(statement.arm, LaneArm::Hybrid { .. }));
-    bind_hybrid_window_flag(fingerprint, has_hybrid, window)
+    bind_hybrid_window_flag(fingerprint, has_hybrid, window, rank_offset)
 }
 
-/// A lane that fuses ranks reads at most `window` hits per leg, so its
-/// ranking depends on the window: a cursor minted at another horizon would
-/// resume a different ranking and could skip or repeat rows. Without a
-/// fusing lane, the fingerprint is the one every earlier release minted.
-fn bind_hybrid_window_flag(fingerprint: String, has_hybrid: bool, window: u32) -> String {
+/// A lane that fuses ranks reads at most `window` hits per leg and divides by
+/// `rank_offset + rank`, so its ranking and score boundary depend on both: a
+/// cursor minted at another horizon or rank offset would resume a different
+/// ranking and could skip or repeat rows. Without a fusing lane, the
+/// fingerprint is the one every earlier release minted.
+fn bind_hybrid_window_flag(
+    fingerprint: String,
+    has_hybrid: bool,
+    window: u32,
+    rank_offset: u8,
+) -> String {
     if !has_hybrid {
         return fingerprint;
     }
-    let canon =
-        serde_json::to_string(&(fingerprint, window)).expect("fingerprint canon serializes");
+    let canon = serde_json::to_string(&(fingerprint, window, rank_offset))
+        .expect("fingerprint canon serializes");
     crate::catalog::cursor::fingerprint(&canon)
 }
 
