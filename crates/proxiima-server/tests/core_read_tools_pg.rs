@@ -450,8 +450,18 @@ async fn goal_resources_carry_text_set_at_and_changed_at() -> Result<(), Box<dyn
             Some(auth.clone()),
         )
         .await?;
-    assert_eq!(single, series, "the single read and the listing agree");
-    assert_version_id_reads_series_head(&server, &auth, set, &series).await;
+    // The single read also names the goal's children and bound work.
+    let mut listed_fields = single.clone();
+    let links = listed_fields
+        .as_object_mut()
+        .expect("goal read is an object");
+    assert_eq!(links.remove("children"), Some(serde_json::json!([])));
+    assert_eq!(links.remove("work"), Some(serde_json::json!([])));
+    assert_eq!(
+        listed_fields, series,
+        "the single read and the listing agree"
+    );
+    assert_version_id_reads_series_head(&server, &auth, set, &single).await;
     let single_unknown = server
         .read_resource(
             &format!("proxiima://goal/{unknown_handle}"),

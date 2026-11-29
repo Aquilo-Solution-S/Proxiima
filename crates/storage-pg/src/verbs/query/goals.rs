@@ -15,7 +15,8 @@ pub(super) async fn query_goals_on_connection(
     req: &QueryRequest,
     owner_ids: &[uuid::Uuid],
 ) -> Result<(Vec<GoalRow>, Option<QueryCursor>), StorageError> {
-    let id_hydration = !req.memory_ids.is_empty() || !req.goal_ids.is_empty();
+    let id_hydration =
+        !req.memory_ids.is_empty() || !req.memory_handles.is_empty() || !req.goal_ids.is_empty();
     if id_hydration && req.goal_ids.is_empty() {
         return Ok((Vec::new(), None));
     }

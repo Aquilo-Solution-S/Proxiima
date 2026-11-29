@@ -12,6 +12,7 @@ use crate::verbs::query::{QueryRequest, SurroundingPin};
 use crate::{EntityKind, EntityRef, ToolCtx, ToolError};
 
 use super::ancestry::{self, Unread};
+use super::goal_reads::GoalStructure;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -63,6 +64,10 @@ pub struct UnansweredSurroundings {
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct GoalSurroundingsOutput {
     pub goal: Uuid,
+    /// The Goal's children and bound work series. They are not pins, so they
+    /// are whole on every page and in no `nodes` or `edges` entry.
+    #[serde(flatten)]
+    pub structure: GoalStructure,
     pub nodes: Vec<SurroundingsNode>,
     pub edges: Vec<SurroundingsEdge>,
     /// Distinct unreadable leaves on this page. Their ids, owners and kinds
@@ -264,8 +269,8 @@ async fn surroundings(
         u32::try_from(crate::storage_ports::other_stores::MAX_LINEAGE_REMOTE_ORIGINS)
             .expect("the remote origin budget fits a page limit");
     let limit = super::resolve_page_limit(Some(args.limit))?.min(remote_limit);
-    let goal = super::goal_reads::get_goal(ctx.clone(), &args.goal).await?;
-    let root = EntityRef::Goal(ctx.resolve_goal(&goal.goal)?);
+    let read = super::goal_reads::get_goal(ctx.clone(), &args.goal).await?;
+    let root = EntityRef::Goal(ctx.resolve_goal(&read.goal.goal)?);
     let root_id = endpoint_id(root);
     let fingerprint = wire_cursor::fingerprint(&format!("{root_id}:{}", args.depth));
     let skip = args
@@ -283,12 +288,13 @@ async fn surroundings(
     } else {
         None
     };
-    project(ctx, root, page, next_cursor).await
+    project(ctx, root, read.structure, page, next_cursor).await
 }
 
 async fn project(
     ctx: &ToolCtx,
     root: EntityRef,
+    structure: GoalStructure,
     mut page: WalkPage,
     next_cursor: Option<String>,
 ) -> Result<GoalSurroundingsOutput, ToolError> {
@@ -369,6 +375,7 @@ async fn project(
     unanswered.sort_by_key(|item| item.store);
     Ok(GoalSurroundingsOutput {
         goal: endpoint_id(root),
+        structure,
         nodes,
         edges,
         unreadable,

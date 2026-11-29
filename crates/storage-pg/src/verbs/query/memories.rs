@@ -114,7 +114,9 @@ async fn fetch_memory_page_on_connection(
             // The kind is a literal in the SQL (see `MemoryFilter::predicate`).
             MemoryFilter::Kind(_) | MemoryFilter::NoMatches => q,
             MemoryFilter::Ids(ids) => q.bind(ids),
-            MemoryFilter::ReferencedGoalHandles(handles) => q.bind(handles),
+            MemoryFilter::Handles(handles) | MemoryFilter::ReferencedGoalHandles(handles) => {
+                q.bind(handles)
+            }
             MemoryFilter::Cursor(t) => q.bind(t),
             MemoryFilter::Tags { specs, tags, .. } => {
                 let mut q = q;
@@ -141,6 +143,7 @@ enum MemoryFilter {
     Schema(String),
     Kind(PgMemoryKind),
     Ids(Vec<Uuid>),
+    Handles(Vec<Uuid>),
     ReferencedGoalHandles(Vec<Uuid>),
     Cursor(Uuid),
     Tags {
@@ -192,6 +195,13 @@ impl MemoryFilter {
                     .push_u64(at)
                     .push("::uuid[])");
             }
+            Self::Handles(_) => {
+                sql.push(" AND ")
+                    .push(alias)
+                    .push(".handle = ANY($")
+                    .push_u64(at)
+                    .push("::uuid[])");
+            }
             // A Fact matches a reference to any readable revision of a selected series,
             // before the page limit.
             Self::ReferencedGoalHandles(_) => {
@@ -230,7 +240,11 @@ impl MemoryFilter {
         match self {
             Self::Kind(_) | Self::NoMatches => 0,
             Self::Tags { specs, .. } => specs.len() + 1,
-            Self::Schema(_) | Self::Ids(_) | Self::ReferencedGoalHandles(_) | Self::Cursor(_) => 1,
+            Self::Schema(_)
+            | Self::Ids(_)
+            | Self::Handles(_)
+            | Self::ReferencedGoalHandles(_)
+            | Self::Cursor(_) => 1,
         }
     }
 }
@@ -306,6 +320,9 @@ fn memory_filters(
         filters.push(MemoryFilter::Ids(
             req.memory_ids.iter().map(|id| id.into_inner()).collect(),
         ));
+    }
+    if !req.memory_handles.is_empty() {
+        filters.push(MemoryFilter::Handles(req.memory_handles.clone()));
     }
     if let Some(QueryCursor::Memory { memory_id, .. }) = &req.page.after {
         filters.push(MemoryFilter::Cursor(memory_id.into_inner()));

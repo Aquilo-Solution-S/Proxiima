@@ -348,6 +348,20 @@ impl MemoryReadPort for PgStorage {
         crate::owner_scope::finish_transaction(tx, result).await
     }
 
+    async fn goal_link_rows(
+        &self,
+        owner_scope: Option<&proxiima_core::OwnerScope>,
+        goal: uuid::Uuid,
+    ) -> Result<proxiima_core::verbs::query::GoalLinkRows, StorageError> {
+        let mut tx = crate::owner_scope::begin_owner_transaction(
+            &self.pool,
+            crate::owner_scope::require_owner_scope(owner_scope)?,
+        )
+        .await?;
+        let result = verbs::query::goal_link_rows_on_connection(&mut tx, goal).await;
+        crate::owner_scope::finish_transaction(tx, result).await
+    }
+
     async fn load_visible_goal_ids(
         &self,
         owner_scope: Option<&proxiima_core::OwnerScope>,

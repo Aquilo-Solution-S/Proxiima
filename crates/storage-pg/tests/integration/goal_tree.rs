@@ -6,7 +6,10 @@ use std::sync::Arc;
 use proxiima_core::publication::{
     PublicationExtensions, PublicationLimits, PublicationSource, PublicationStamp,
 };
-use proxiima_core::storage_ports::{FactIngestPort, GoalWritePort, OwnerWritePermit};
+use proxiima_core::storage_ports::{
+    FactIngestPort, GoalWritePort, MemoryReadPort, OwnerWritePermit,
+};
+use proxiima_core::test_fixtures::owner_scope_for_tests;
 use proxiima_core::verbs::fact_ingest::FactWriteCommand;
 use proxiima_core::verbs::goal_write::{
     AchieveGoalAtomicRequest, ChildGoalDraft, CreateGoalAtomicRequest, DecomposeGoalAtomicRequest,
@@ -594,6 +597,54 @@ async fn decompose_sets_the_parent_edge_and_versions_carry_it() {
     }
     .await;
     tree.finish(result, "F8").await;
+}
+
+/// A goal's link rows name the series decomposed from it by `parent_handle`,
+/// once per series however many versions it has. A goal that only depends on
+/// it is not its child. A session that shows the goal's owner nothing sees no
+/// rows.
+#[tokio::test]
+async fn goal_link_rows_name_decomposed_children_not_dependents() {
+    let tree = Tree::new().await.expect("fixture");
+    let result = async {
+        let parent = tree.create("links-p", &[]).await?;
+        let parent_handle = tree.handle_of(parent).await?;
+        let children = tree.decompose(parent, &["links-a", "links-b"]).await?;
+        tree.modify(children[0], "links-a-modified").await?;
+        let dependent = tree.create("links-dependent", &[parent]).await?;
+        let dependent_handle = tree.handle_of(dependent).await?;
+        let scope = owner_scope_for_tests(&[tree.owner]);
+        let rows = tree.pg.goal_link_rows(Some(&scope), parent_handle).await?;
+        let mut expected = vec![
+            tree.handle_of(children[0]).await?,
+            tree.handle_of(children[1]).await?,
+        ];
+        expected.sort_unstable();
+        assert_eq!(rows.children, expected, "the decomposed series, once each");
+        assert!(
+            !rows.children.contains(&dependent_handle),
+            "a goal that only depends on the parent is not its child"
+        );
+        assert!(rows.work.is_empty(), "nothing is bound");
+        let none = tree
+            .pg
+            .goal_link_rows(Some(&scope), dependent_handle)
+            .await?;
+        assert!(none.children.is_empty(), "the dependent decomposed nothing");
+
+        let stranger = owner_scope_for_tests(&[OwnerId::from(UserId::new(Uuid::now_v7()))]);
+        let hidden = tree
+            .pg
+            .goal_link_rows(Some(&stranger), parent_handle)
+            .await?;
+        assert!(
+            hidden.children.is_empty(),
+            "another owner's session sees no children"
+        );
+        Ok(())
+    }
+    .await;
+    tree.finish(result, "goal link rows").await;
 }
 
 /// G1-G3: no children, all Achieved, Achieved plus Abandoned: Ok.

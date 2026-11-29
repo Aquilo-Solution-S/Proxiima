@@ -196,6 +196,10 @@ fields. Generic memory-source edge traversal includes Perspective guidance;
 Goal-owned motivation is read through the Goal resource. Owner export keeps
 the stored declarations, including historical assignments.
 
+`proxiima://goal/{id}` and `proxiima://goal/{id}/surroundings` also name the
+Goal's children and bound work; their fields are in the answer schemas
+(`proxiima://schemas`).
+
 `proxiima://goal/{id}/surroundings` reads the declarations around a Goal in both
 directions, including dependencies, evidence, motivation, guidance and memory
 pins. It reports distances from the Goal and pages the declarations without a

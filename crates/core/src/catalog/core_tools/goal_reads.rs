@@ -78,6 +78,39 @@ pub struct GoalItem {
     pub motivated_by: Vec<String>,
 }
 
+/// What a goal's own row does not hold: the series it was decomposed into
+/// (`parent_handle`, not `dependencies`) and the series bound to it with
+/// `core_goal bind_work`. A goal that only depends on another is not its child.
+/// Each list holds what the caller's ordinary Goal and memory reads return.
+#[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
+pub struct GoalStructure {
+    /// Child goal series handles (`<uuid>`), as `decompose` made them, that
+    /// the caller can read.
+    pub children: Vec<String>,
+    /// Work series handles (`<uuid>`) bound to the goal with `bind_work`, that
+    /// have a live version the caller can read.
+    pub work: Vec<String>,
+}
+
+impl From<crate::verbs::query::GoalLinks> for GoalStructure {
+    fn from(links: crate::verbs::query::GoalLinks) -> Self {
+        let handles = |ids: Vec<uuid::Uuid>| ids.into_iter().map(|id| id.to_string()).collect();
+        Self {
+            children: handles(links.children),
+            work: handles(links.work),
+        }
+    }
+}
+
+/// The single-goal read: the goal's row and its structure.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct GoalRead {
+    #[serde(flatten)]
+    pub goal: GoalItem,
+    #[serde(flatten)]
+    pub structure: GoalStructure,
+}
+
 /// Keyset resume point carried inside the opaque goal cursor.
 #[derive(Debug, Serialize, Deserialize)]
 struct GoalCursorPos {
@@ -136,12 +169,14 @@ pub async fn list_goals(ctx: ToolCtx, args: ListGoalsArgs) -> Result<ListGoalsOu
 /// readable versions. Both Goal resources return the series as `handle`.
 /// Goal write results return it as `goal_handle` and the version as `handle`.
 /// Listed `dependencies` and Fact Goal references carry version ids.
+/// `children` and `work` name the series linked by `parent_handle` and by
+/// `bind_work`.
 ///
 /// # Errors
 ///
 /// Returns malformed/unknown goal references, authorization, or storage
 /// failures.
-pub async fn get_goal(ctx: ToolCtx, raw: &str) -> Result<GoalItem, ToolError> {
+pub async fn get_goal(ctx: ToolCtx, raw: &str) -> Result<GoalRead, ToolError> {
     let id = ctx.resolve_goal(raw)?.into_inner();
     let engine = ctx.engine();
     let handle = series_handle(&ctx, engine, id).await?;
@@ -151,10 +186,16 @@ pub async fn get_goal(ctx: ToolCtx, raw: &str) -> Result<GoalItem, ToolError> {
     req.limit = 1;
     req.include_payloads = false;
     let response = engine.query(ctx.authz(), &req).await?;
-    project_goals(response.goals)
+    let row = response
+        .goals
         .into_iter()
         .next()
-        .ok_or_else(|| ToolError::NotFound(format!("goal {raw} not found")))
+        .ok_or_else(|| ToolError::NotFound(format!("goal {raw} not found")))?;
+    let links = engine.goal_links(ctx.authz(), row.handle).await?;
+    Ok(GoalRead {
+        goal: project_goal(row),
+        structure: links.into(),
+    })
 }
 
 /// The series a `<uuid>` names. A readable version resolves to its series;
@@ -175,38 +216,40 @@ async fn series_handle(
 }
 
 fn project_goals(rows: Vec<crate::verbs::query::GoalRow>) -> Vec<GoalItem> {
-    rows.into_iter()
-        .map(|row| GoalItem {
-            goal: row.id.into_inner().to_string(),
-            handle: row.handle.to_string(),
-            by: row.writer.by,
-            via: row.writer.via,
-            title: row.title,
-            text: row.text,
-            state: row.state.list_label().to_string(),
-            schema_id: row.schema_id.as_str().to_string(),
-            set_at: row.set_at,
-            changed_at: row.changed_at,
-            dependencies: row
-                .dependency_goal_ids
-                .into_iter()
-                .map(|id| id.into_inner().to_string())
-                .collect(),
-            evidence: row
-                .evidence
-                .into_iter()
-                .map(|id| id.into_inner().to_string())
-                .collect(),
-            motivated_by: row
-                .motivated_by
-                .into_iter()
-                .map(|id| id.into_inner().to_string())
-                .collect(),
-            historical_assignment: row
-                .historical_assignment
-                .map(|id| id.into_inner().to_string()),
-        })
-        .collect()
+    rows.into_iter().map(project_goal).collect()
+}
+
+fn project_goal(row: crate::verbs::query::GoalRow) -> GoalItem {
+    GoalItem {
+        goal: row.id.into_inner().to_string(),
+        handle: row.handle.to_string(),
+        by: row.writer.by,
+        via: row.writer.via,
+        title: row.title,
+        text: row.text,
+        state: row.state.list_label().to_string(),
+        schema_id: row.schema_id.as_str().to_string(),
+        set_at: row.set_at,
+        changed_at: row.changed_at,
+        dependencies: row
+            .dependency_goal_ids
+            .into_iter()
+            .map(|id| id.into_inner().to_string())
+            .collect(),
+        evidence: row
+            .evidence
+            .into_iter()
+            .map(|id| id.into_inner().to_string())
+            .collect(),
+        motivated_by: row
+            .motivated_by
+            .into_iter()
+            .map(|id| id.into_inner().to_string())
+            .collect(),
+        historical_assignment: row
+            .historical_assignment
+            .map(|id| id.into_inner().to_string()),
+    }
 }
 
 // `Proxiima.Goals.stateFilter`.
@@ -303,6 +346,41 @@ mod tests {
             assert_eq!(read["by"], serde_json::json!(writer.by));
             assert_eq!(read.get("via"), Some(&serde_json::json!(writer.via)));
         }
+    }
+
+    #[test]
+    fn a_goal_read_carries_its_structure_beside_its_row() {
+        let (child, work) = (uuid::Uuid::from_u128(5), uuid::Uuid::from_u128(6));
+        let read = super::GoalRead {
+            goal: super::project_goal(crate::verbs::query::GoalRow {
+                handle: crate::new_memory_uuid(0),
+                id: crate::GoalId::new(crate::new_memory_uuid(0)),
+                schema_id: crate::SchemaId::new("core/goal-v1".into()),
+                owner: crate::OwnerId::new(uuid::Uuid::from_u128(4)),
+                writer: crate::WriterAttribution {
+                    by: uuid::Uuid::from_u128(1),
+                    via: None,
+                },
+                title: "stored goal".into(),
+                text: None,
+                state: super::GoalState::Active,
+                dependency_goal_ids: Vec::new(),
+                historical_assignment: None,
+                motivated_by: Vec::new(),
+                evidence: Vec::new(),
+                set_at: time::OffsetDateTime::UNIX_EPOCH,
+                changed_at: time::OffsetDateTime::UNIX_EPOCH,
+            }),
+            structure: crate::verbs::query::GoalLinks {
+                children: vec![child],
+                work: vec![work],
+            }
+            .into(),
+        };
+        let wire = serde_json::to_value(&read).expect("goal read output");
+        assert_eq!(wire["title"], "stored goal");
+        assert_eq!(wire["children"], serde_json::json!([child.to_string()]));
+        assert_eq!(wire["work"], serde_json::json!([work.to_string()]));
     }
 
     #[test]

@@ -697,6 +697,68 @@ async fn a_hard_erase_deletes_the_memorys_other_store_origins() {
     result.expect("hard erase of other-store origins failed");
 }
 
+/// Erasing a bound series takes its binding with it: the Goal's link rows no
+/// longer name it.
+#[tokio::test]
+async fn erasing_a_bound_series_unbinds_it_from_its_goal() {
+    let db_name = format!("proxiima_test_{}", Uuid::now_v7().simple());
+    if let Err(e) = create_core_db(&db_name).await {
+        panic!("PG required for tests but admin connect failed: {e}");
+    }
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let pg = PgStorage::connect_for_tests(db_url(&db_name)).await?;
+        let pool = pg.pool_for_tests();
+        let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+        let permit = OwnerWritePermit::new_for_tests(owner, MemoryKind::Fact);
+        let fact = pg.ingest_fact_atomic(&permit, &draft(None), None).await?;
+        let goal = crate::test_fixtures::TestGoal::new("bound-goal")
+            .create(&pg, owner)
+            .await?;
+        // A binding as `bind_work` writes it: the goal and series of one owner.
+        sqlx::query(
+            "INSERT INTO proxiima_core.goal_work_binding \
+             (goal_handle, memory_handle, source_owner, source_generation, \
+              controller_generation, bound_by) VALUES ($1, $2, $3, 0, 0, $3)",
+        )
+        .bind(goal.handle)
+        .bind(fact.handle)
+        .bind(owner.into_inner())
+        .execute(pool)
+        .await?;
+        let scope = proxiima_core::test_fixtures::owner_scope_for_tests(&[owner]);
+        let bound = proxiima_core::storage_ports::MemoryReadPort::goal_link_rows(
+            &pg,
+            Some(&scope),
+            goal.handle,
+        )
+        .await?;
+        assert_eq!(bound.work, vec![fact.handle], "the series is bound");
+
+        let mut tx = pool.begin().await?;
+        let (erased, _) = erase_memory_series(
+            &mut tx,
+            &core_pg_sidecars(),
+            &erase_context(surfaces()),
+            &owner,
+            &[fact.memory_id.into_inner()],
+        )
+        .await?;
+        assert_eq!(erased, 1);
+        tx.commit().await?;
+        let after = proxiima_core::storage_ports::MemoryReadPort::goal_link_rows(
+            &pg,
+            Some(&scope),
+            goal.handle,
+        )
+        .await?;
+        assert!(after.work.is_empty(), "the erased series is unbound");
+        Ok(())
+    }
+    .await;
+    let _ = drop_db(&db_name).await;
+    result.expect("erasing a bound series failed");
+}
+
 #[tokio::test]
 async fn series_erase_linearizes_with_fully_forgotten_series() {
     let db_name = format!("proxiima_test_{}", Uuid::now_v7().simple());

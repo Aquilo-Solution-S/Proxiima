@@ -110,6 +110,15 @@ pub trait MemoryReadPort: Send + Sync {
         limit: u32,
     ) -> Result<Vec<crate::verbs::query::SurroundingPin>, StorageError>;
 
+    /// The child series of one Goal series and the head of each series bound
+    /// to it, as the session's row policy shows them. The caller admits them
+    /// through the ordinary reads before any leaves the engine.
+    async fn goal_link_rows(
+        &self,
+        owner_scope: Option<&OwnerScope>,
+        goal: uuid::Uuid,
+    ) -> Result<crate::verbs::query::GoalLinkRows, StorageError>;
+
     async fn load_fact_text(
         &self,
         owner_scope: Option<&OwnerScope>,

@@ -19,7 +19,7 @@ use crate::SearchProjectionColumnKind as ColumnKind;
 use crate::catalog::core_tools::get_graph::GetGraphOutput;
 use crate::catalog::core_tools::get_memories::GetMemoriesOutput;
 use crate::catalog::core_tools::get_memory::GetMemoryOutput;
-use crate::catalog::core_tools::goal_reads::{GoalItem, ListGoalsOutput};
+use crate::catalog::core_tools::goal_reads::{GoalRead, ListGoalsOutput};
 use crate::catalog::core_tools::goal_surroundings::GoalSurroundingsOutput;
 use crate::catalog::core_tools::list_schemas::{GetSchemaOutput, ListSchemasOutput};
 use crate::catalog::core_tools::list_substrate_tools::ListSubstrateToolsOutput;
@@ -1481,29 +1481,31 @@ const RESOURCES: &[ResourceContract] = &[
         path: "goal",
         name: "proxiima-goal",
         title: "Proxiima Goal",
-        description: "Single-goal read by series handle or any version UUID; returns the series' current head.",
+        description: "Single-goal read by series handle or any version UUID; returns the series' current head, the series decomposed from it (children) and the work series bound to it.",
         scope_key: scope::GOAL,
         is_template: true,
         read_only: true,
         reads: &[
             "proxiima_core.goal",
             "proxiima_core.goal_head",
+            "proxiima_core.goal_work_binding",
             "proxiima_core.owners",
         ],
-        answer: ResourceAnswer::of::<GoalItem>(),
+        answer: ResourceAnswer::of::<GoalRead>(),
     },
     ResourceContract {
         uri_template: "proxiima://goal/{id}/surroundings{?depth,limit,cursor}",
         path: "goal",
         name: "proxiima-goal-surroundings",
         title: "Proxiima Goal Surroundings",
-        description: "Declared Goal and memory links in both directions to a bounded depth, page by page. Other stores' memories are caller-authorized leaves; unreadable leaves are counted without identities.",
+        description: "Declared Goal and memory links in both directions to a bounded depth, page by page, and the Goal's children and bound work series. Other stores' memories are caller-authorized leaves; unreadable leaves are counted without identities.",
         scope_key: scope::GOAL_SURROUNDINGS,
         is_template: true,
         read_only: true,
         reads: &[
             "proxiima_core.goal",
             "proxiima_core.goal_head",
+            "proxiima_core.goal_work_binding",
             "proxiima_core.memory",
             "proxiima_core.memory_head",
             "proxiima_core.memory_external_origin",

@@ -575,6 +575,14 @@ pub struct QueryRequest {
     pub memory_ids: Vec<MemoryId>,
     #[serde(default)]
     pub goal_ids: Vec<GoalId>,
+    /// Memory series filter: selects the versions of the listed series by
+    /// handle. A heads-only page returns each selected series' readable head
+    /// as it is when that page runs; an include-superseded page returns the
+    /// readable versions. It combines with the other filters, and selectors
+    /// confer no access. Refused with `entity_kind` Goal; without an
+    /// `entity_kind`, no Goal row is returned.
+    #[serde(default)]
+    pub memory_handles: Vec<Uuid>,
 }
 
 impl QueryRequest {
@@ -598,6 +606,7 @@ impl QueryRequest {
             include_payloads: true,
             memory_ids: Vec::new(),
             goal_ids: Vec::new(),
+            memory_handles: Vec::new(),
         }
     }
 }
@@ -922,6 +931,28 @@ pub struct EdgeReadResponse {
     /// Present when more edges match beyond this page; pass back via
     /// [`EdgeReadRequest::cursor`] to resume.
     pub next_cursor: Option<EdgeReadCursor>,
+}
+
+/// The series a Goal is linked to by structure rather than by a pin on its
+/// own row: its children (`parent_handle`, set by `decompose`) and the work
+/// bound to it by `core_goal bind_work`. Both are series handles, and only
+/// ones the caller's ordinary read returns.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GoalLinks {
+    pub children: Vec<uuid::Uuid>,
+    pub work: Vec<uuid::Uuid>,
+}
+
+/// What storage holds for [`GoalLinks`], before the ordinary read admits it:
+/// the child series and the bound series, by handle. A series handle does not
+/// change when a version is written, so the engine's reads of them cannot
+/// miss a series that was updated meanwhile. The engine keeps only those the
+/// caller's memory and Goal reads return, so a forgotten or unreadable series
+/// never reaches an answer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GoalLinkRows {
+    pub children: Vec<uuid::Uuid>,
+    pub work: Vec<uuid::Uuid>,
 }
 
 /// A declared pin incident on an entity. The source is readable; the target

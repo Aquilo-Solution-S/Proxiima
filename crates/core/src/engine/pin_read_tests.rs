@@ -144,6 +144,14 @@ impl MemoryReadPort for FakePins {
         Ok(Vec::new())
     }
 
+    async fn goal_link_rows(
+        &self,
+        _scope: Option<&crate::OwnerScope>,
+        _goal: uuid::Uuid,
+    ) -> Result<crate::verbs::query::GoalLinkRows, StorageError> {
+        Ok(crate::verbs::query::GoalLinkRows::default())
+    }
+
     fn store_number(&self) -> u16 {
         0
     }

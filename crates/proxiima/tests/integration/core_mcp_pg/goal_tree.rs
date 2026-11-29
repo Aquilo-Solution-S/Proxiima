@@ -212,3 +212,206 @@ async fn transition_abandon_on_a_paused_parent_waits_for_its_children() {
     env.shutdown().await;
     result.expect("transition abandon on a Paused parent waits for children");
 }
+
+type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+/// A goal with one decomposed child and a work memory not yet bound to it.
+struct Structure {
+    /// The goal's series handle.
+    goal: String,
+    /// The child goal's series handle and its version id.
+    child: String,
+    child_version: String,
+    /// The work memory's version id and series handle.
+    work: String,
+    series: String,
+}
+
+async fn structure(env: &Env) -> TestResult<Structure> {
+    let fact = env.remember("structure fact").await?;
+    let target = env.interpret("structure target", &fact).await?;
+    let parent = env.set_goal(&[&fact], &target, "structure-parent").await?;
+    let decomposed = env
+        .decompose_goal(
+            handle_of(&parent)?.as_str(),
+            &[&[&fact]],
+            &target,
+            "structure-child",
+        )
+        .await?;
+    let work = env.remember("structure work").await?;
+    Ok(Structure {
+        goal: parent["goal_handle"]
+            .as_str()
+            .ok_or("goal_handle")?
+            .to_owned(),
+        child: decomposed["children"][0]["goal_handle"]
+            .as_str()
+            .ok_or("child goal_handle")?
+            .to_owned(),
+        child_version: handle_of(&decomposed["children"][0])?,
+        series: series_of(env, &work).await?,
+        work,
+    })
+}
+
+/// The series handle of a memory version.
+async fn series_of(env: &Env, version: &str) -> TestResult<String> {
+    let admin = env.admin().await?;
+    let handle: uuid::Uuid =
+        sqlx::query_scalar("SELECT handle FROM proxiima_core.memory WHERE t = $1")
+            .bind(uuid::Uuid::parse_str(version)?)
+            .fetch_one(&admin)
+            .await?;
+    admin.close().await;
+    Ok(handle.to_string())
+}
+
+async fn bind_work(env: &Env, goal: &str, series: &str) -> TestResult<()> {
+    env.call(
+        "core_goal",
+        serde_json::json!({"action": "bind_work", "goal_handle": goal, "series": series}),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn read(env: &Env, uri: String) -> TestResult<serde_json::Value> {
+    Ok(env.read_as(env.owner, &uri).await?)
+}
+
+fn assert_links(read: &serde_json::Value, children: &[&str], work: &[&str]) {
+    assert_eq!(read["children"], serde_json::json!(children), "{read}");
+    assert_eq!(read["work"], serde_json::json!(work), "{read}");
+}
+
+/// `proxiima://goal/{id}` and its surroundings name the series decomposed from
+/// the goal and the series bound to it with `core_goal bind_work`, on every
+/// page of the surroundings.
+#[tokio::test]
+async fn a_goal_read_names_its_children_and_bound_work() {
+    let env = Env::new("proxiima_goal_read_structure_mcp")
+        .await
+        .expect("PG required for tests");
+    let result: TestResult<()> = async {
+        let s = structure(&env).await?;
+        let goal_uri = format!("proxiima://goal/{}", s.goal);
+        assert_links(&read(&env, goal_uri.clone()).await?, &[&s.child], &[]);
+        bind_work(&env, &s.goal, &s.series).await?;
+        let goal = read(&env, goal_uri.clone()).await?;
+        assert_links(&goal, &[&s.child], &[&s.series]);
+
+        let first = read(&env, format!("{goal_uri}/surroundings?limit=1")).await?;
+        assert_eq!(first["has_more"], true, "more than one pin: {first}");
+        let cursor = first["next_cursor"].as_str().ok_or("next_cursor")?;
+        let next = read(
+            &env,
+            format!("{goal_uri}/surroundings?limit=1&cursor={cursor}"),
+        )
+        .await?;
+        for page in [&first, &next] {
+            assert_links(page, &[&s.child], &[&s.series]);
+        }
+
+        let child = read(&env, format!("proxiima://goal/{}", s.child_version)).await?;
+        assert_links(&child, &[], &[]);
+        Ok(())
+    }
+    .await;
+    env.shutdown().await;
+    result.expect("a goal read names its children and bound work");
+}
+
+/// A series another owner holds is not the reader's, even when a binding row
+/// names it. Goal rows are append-only, so another owner's child cannot be
+/// forged here; the storage test covers children.
+#[tokio::test]
+async fn a_goal_read_leaves_out_a_series_another_owner_holds() {
+    let env = Env::new("proxiima_goal_read_foreign_work_mcp")
+        .await
+        .expect("PG required for tests");
+    let result: TestResult<()> = async {
+        let s = structure(&env).await?;
+        bind_work(&env, &s.goal, &s.series).await?;
+        let stranger =
+            proxiima_core::OwnerId::from(proxiima_core::UserId::new(uuid::Uuid::now_v7()));
+        let foreign = handle_of(
+            &env.call_as_with_role(
+                stranger,
+                proxiima_core::Role::admin(),
+                "core_remember",
+                serde_json::json!({"title": "foreign", "body": "foreign"}),
+            )
+            .await?,
+        )?;
+        let admin = env.admin().await?;
+        sqlx::query(
+            "INSERT INTO proxiima_core.goal_work_binding \
+             (goal_handle, memory_handle, source_owner, source_generation, \
+              controller_generation, bound_by) VALUES ($1, $2, $3, 0, 0, $3)",
+        )
+        .bind(uuid::Uuid::parse_str(&s.goal)?)
+        .bind(uuid::Uuid::parse_str(&series_of(&env, &foreign).await?)?)
+        .bind(stranger.into_inner())
+        .execute(&admin)
+        .await?;
+        admin.close().await;
+        let goal = read(&env, format!("proxiima://goal/{}", s.goal)).await?;
+        assert_links(&goal, &[&s.child], &[&s.series]);
+        Ok(())
+    }
+    .await;
+    env.shutdown().await;
+    result.expect("a foreign series stays out of the goal read");
+}
+
+/// A bound series whose last live version was forgotten is gone from the read.
+#[tokio::test]
+async fn a_goal_read_drops_a_bound_series_once_it_is_forgotten() {
+    let env = Env::new("proxiima_goal_read_forgotten_work_mcp")
+        .await
+        .expect("PG required for tests");
+    let result: TestResult<()> = async {
+        let s = structure(&env).await?;
+        bind_work(&env, &s.goal, &s.series).await?;
+        env.call("core_forget", serde_json::json!({"memory": s.work}))
+            .await?;
+        let goal = read(&env, format!("proxiima://goal/{}", s.goal)).await?;
+        assert_links(&goal, &[&s.child], &[]);
+        Ok(())
+    }
+    .await;
+    env.shutdown().await;
+    result.expect("a forgotten series leaves the goal read");
+}
+
+/// A collaborator who holds a Goal grant and no owner role reads the goal's
+/// bound work through that grant, and the children it was not granted stay out.
+#[tokio::test]
+async fn a_goal_read_names_bound_work_a_goal_grant_reads() {
+    let env = Env::new("proxiima_goal_read_granted_work_mcp")
+        .await
+        .expect("PG required for tests");
+    let result: TestResult<()> = async {
+        let s = structure(&env).await?;
+        bind_work(&env, &s.goal, &s.series).await?;
+        let guest = proxiima_core::OwnerId::from(proxiima_core::UserId::new(uuid::Uuid::now_v7()));
+        env.call(
+            "core_goal",
+            serde_json::json!({
+                "action": "grant_access", "goal_handle": s.goal,
+                "subject": guest.into_inner(), "read_ceiling": "Perspective",
+                "write_ceiling": "None", "manage": false,
+            }),
+        )
+        .await?;
+        let uri = format!("proxiima://goal/{}", s.goal);
+        assert_links(&env.read_as(guest, &uri).await?, &[], &[&s.series]);
+        let surroundings = env.read_as(guest, &format!("{uri}/surroundings")).await?;
+        assert_links(&surroundings, &[], &[&s.series]);
+        Ok(())
+    }
+    .await;
+    env.shutdown().await;
+    result.expect("a Goal grant reads the goal's bound work");
+}

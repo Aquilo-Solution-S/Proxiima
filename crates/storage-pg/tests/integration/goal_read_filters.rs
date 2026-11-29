@@ -39,12 +39,11 @@ fn schemas() -> Vec<MemorySchemaSpec> {
         .into()
 }
 
-async fn fact(pg: &PgStorage, owner: OwnerId, schema: &str, targets: &[Uuid]) -> MemoryId {
-    let permit = OwnerWritePermit::new_for_tests(owner, MemoryKind::Fact);
-    let draft = FactWriteCommand {
+fn fact_draft(schema: &str, handle: Option<Uuid>) -> FactWriteCommand {
+    FactWriteCommand {
         schema_id: SchemaId::new(schema.into()),
         schema_version: SchemaVersion::new(1),
-        handle: None,
+        handle,
         source_id: None,
         ingest_key: None,
         payload: Vec::new(),
@@ -58,7 +57,12 @@ async fn fact(pg: &PgStorage, owner: OwnerId, schema: &str, targets: &[Uuid]) ->
         blob_id: None,
         kind: proxiima_core::MemoryKind::Fact,
         request: None,
-    };
+    }
+}
+
+async fn fact(pg: &PgStorage, owner: OwnerId, schema: &str, targets: &[Uuid]) -> MemoryId {
+    let permit = OwnerWritePermit::new_for_tests(owner, MemoryKind::Fact);
+    let draft = fact_draft(schema, None);
     let links = AuthorizedNodeLinks::new_for_tests(
         Vec::new(),
         targets
@@ -458,5 +462,53 @@ async fn goal_pages_merge_the_heads_of_every_readable_owner() -> Result<(), Test
         req.page.after = Some(cursor);
     }
     assert_eq!(seen, written);
+    Ok(())
+}
+
+/// `memory_handles` selects series, and the page finds each series' readable
+/// head when it runs: a version written to a selected series changes the head
+/// the page returns, never whether the series is returned.
+#[tokio::test]
+async fn memory_handles_find_each_selected_series_head() -> Result<(), TestError> {
+    let (pg, _db) = fresh_pg("proxiima_memory_handle_reads").await;
+    let reader = owner();
+    let scope = owner_scope_for_tests(&[reader]);
+    let first = fact(&pg, reader, FACT_SCHEMA, &[]).await;
+    let unselected = fact(&pg, reader, FACT_SCHEMA, &[]).await;
+    let foreign = fact(&pg, owner(), FACT_SCHEMA, &[]).await;
+    let handle_of = |t: MemoryId| {
+        let pool = pg.pool_for_tests().clone();
+        async move {
+            sqlx::query_scalar::<_, Uuid>("SELECT handle FROM proxiima_core.memory WHERE t = $1")
+                .bind(t.into_inner())
+                .fetch_one(&pool)
+                .await
+        }
+    };
+    let (series, foreign_series) = (handle_of(first).await?, handle_of(foreign).await?);
+    let mut req = QueryRequest::readable();
+    req.memory_handles = vec![series, foreign_series];
+    let heads = |page: proxiima_core::verbs::query::QueryResponse| {
+        page.memories.iter().map(|m| m.id).collect::<Vec<_>>()
+    };
+    let page = pg
+        .query_memories(Some(&scope), &[reader], &req, &schemas())
+        .await?;
+    assert_eq!(
+        heads(page),
+        vec![first],
+        "the readable selected series only"
+    );
+
+    let permit = OwnerWritePermit::new_for_tests(reader, MemoryKind::Fact);
+    let second = pg
+        .ingest_fact_atomic(&permit, &fact_draft(FACT_SCHEMA, Some(series)), None)
+        .await?
+        .memory_id;
+    let page = pg
+        .query_memories(Some(&scope), &[reader], &req, &schemas())
+        .await?;
+    assert_eq!(heads(page), vec![second], "the new head of the same series");
+    assert_ne!(unselected, second);
     Ok(())
 }

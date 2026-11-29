@@ -37,6 +37,59 @@ impl Engine {
             .map_err(|error| super::errors::internal_storage_error("surrounding_pins", &error))
     }
 
+    /// Read the children and bound work of one Goal series. Storage names the
+    /// candidate series; each is kept only if the caller's ordinary Goal or memory
+    /// read returns it, so a forgotten, erased or unreadable series is absent.
+    /// The caller has already read the Goal itself.
+    ///
+    /// # Errors
+    /// Returns authorization or storage failures.
+    pub(crate) async fn goal_links(
+        &self,
+        authz: &AuthzContext,
+        goal: uuid::Uuid,
+    ) -> Result<crate::verbs::query::GoalLinks, ProtocolError> {
+        let rows = self
+            .storage
+            .query
+            .memory_read
+            .goal_link_rows(authz.owner_scope(), goal)
+            .await
+            .map_err(|error| super::errors::internal_storage_error("goal_link_rows", &error))?;
+        let mut links = crate::verbs::query::GoalLinks::default();
+        if !rows.children.is_empty() {
+            let mut req = QueryRequest::readable();
+            req.entity_kind = Some(crate::EntityKind::Goal);
+            req.goal_handles = rows.children;
+            req.limit = u32::try_from(req.goal_handles.len()).unwrap_or(u32::MAX);
+            req.include_payloads = false;
+            links.children = self
+                .query(authz, &req)
+                .await?
+                .goals
+                .into_iter()
+                .map(|row| row.handle)
+                .collect();
+        }
+        if !rows.work.is_empty() {
+            let mut req = QueryRequest::readable();
+            req.limit = u32::try_from(rows.work.len()).unwrap_or(u32::MAX);
+            req.memory_handles = rows.work;
+            req.include_payloads = false;
+            links.work = self
+                .query(authz, &req)
+                .await?
+                .memories
+                .into_iter()
+                .map(|row| row.handle)
+                .collect();
+        }
+        links.children.sort_unstable();
+        links.work.sort_unstable();
+        links.work.dedup();
+        Ok(links)
+    }
+
     /// docs/protocol.md
     /// default. Owner is not consulted.
     #[must_use]
@@ -344,6 +397,12 @@ fn validate_goal_selectors(req: &QueryRequest) -> Result<(), ProtocolError> {
         return Err(ProtocolError::invalid_argument(
             "goal_handles",
             "requires entity_kind Goal",
+        ));
+    }
+    if !req.memory_handles.is_empty() && req.entity_kind == Some(crate::EntityKind::Goal) {
+        return Err(ProtocolError::invalid_argument(
+            "memory_handles",
+            "refused with entity_kind Goal",
         ));
     }
     if !req.referenced_goal_handles.is_empty() && req.entity_kind != Some(crate::EntityKind::Fact) {
