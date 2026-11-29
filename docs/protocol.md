@@ -197,7 +197,8 @@ Goal-owned motivation is read through the Goal resource. Owner export keeps
 the stored declarations, including historical assignments.
 
 `proxiima://goal/{id}` and `proxiima://goal/{id}/surroundings` also name the
-Goal's children and bound work; their fields are in the answer schemas
+Goal's children and bound work, each as its series `handle` and the readable
+`head` version to read it by; their fields are in the answer schemas
 (`proxiima://schemas`).
 
 `proxiima://goal/{id}/surroundings` reads the declarations around a Goal in both
