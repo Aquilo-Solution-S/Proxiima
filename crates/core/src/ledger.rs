@@ -1091,7 +1091,7 @@ macro_rules! ledger {
     };
     // The denominator offset for hybrid and federated reciprocal ranks.
     (Proxiima.Search.rankOffset) => {
-        60
+        20
     };
     // The default semantic weight on a ten-point scale.
     (Proxiima.Search.hybridSemanticWeightTenths) => {

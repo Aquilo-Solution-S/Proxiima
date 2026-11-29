@@ -96,7 +96,7 @@ async fn last_chunk_matches_semantic_and_hybrid_with_full_precision_score() -> T
             let expected_score = if mode == SearchMode::Semantic {
                 0.8
             } else {
-                0.75 / 61.0
+                0.75 / 21.0
             };
             assert!((hit.score - expected_score).abs() < 0.000_001, "{hit:?}");
             assert!(!page.has_more);

@@ -64,13 +64,13 @@ async fn hybrid_uses_rescue_and_ranks_real_single_leg_membership() -> TestResult
     );
     assert!(hits[&rescue].lexical_score > 0.25 && hits[&rescue].lexical_score <= 0.45);
     assert_score(hits[&rescue].similarity_score, 0.0);
-    assert_score(hits[&rescue].score, 0.5 / 62.0);
+    assert_score(hits[&rescue].score, 0.5 / 22.0);
     assert_score(hits[&semantic].lexical_score, 0.0);
-    assert_score(hits[&semantic].score, 0.5 / 61.0);
-    assert_score(hits[&both].score, 0.5 / 62.0 + 0.5 / 61.0);
+    assert_score(hits[&semantic].score, 0.5 / 21.0);
+    assert_score(hits[&both].score, 0.5 / 22.0 + 0.5 / 21.0);
     assert_eq!(hybrid.results[0].memory_id.into_inner(), both);
     assert_score(hits[&zero].similarity_score, 0.0);
-    assert_score(hits[&zero].score, 0.5 / 63.0);
+    assert_score(hits[&zero].score, 0.5 / 23.0);
     assert!(!hybrid.has_more);
     for mode in [SearchMode::Lexical, SearchMode::Semantic] {
         req.mode = mode;
@@ -223,9 +223,9 @@ async fn each_leg_admits_the_rows_a_listing_admits() -> TestResult {
         assert_score(fused[&semantic].lexical_score, 0.0);
         assert!(fused[&both].lexical_score > 0.0 && fused[&both].similarity_score > 0.0);
         if supersession == SupersessionStatus::HeadsOnly {
-            assert_score(fused[&both].score, 0.5 / 62.0 + 0.5 / 61.0);
-            assert_score(fused[&semantic].score, 0.5 / 61.0);
-            assert_score(fused[&lexical].score, 0.5 / 62.0);
+            assert_score(fused[&both].score, 0.5 / 22.0 + 0.5 / 21.0);
+            assert_score(fused[&semantic].score, 0.5 / 21.0);
+            assert_score(fused[&lexical].score, 0.5 / 22.0);
         }
     }
     Ok(())
@@ -256,7 +256,7 @@ async fn hybrid_min_score_keeps_either_raw_leg_and_drops_both_below_floor() -> T
     assert!(!hits.contains_key(&both_low));
     assert!(hits[&lexical].lexical_score >= 0.5);
     assert!(hits[&semantic].similarity_score >= 0.5);
-    assert_score(hits[&semantic].score, 0.5 / 61.0);
+    assert_score(hits[&semantic].score, 0.5 / 21.0);
     assert!(hits[&lexical_high].similarity_score < 0.5);
     assert!(
         hits[&lexical_high].similarity_score > 0.0,
@@ -268,8 +268,8 @@ async fn hybrid_min_score_keeps_either_raw_leg_and_drops_both_below_floor() -> T
             .total_cmp(&a.lexical_score)
             .then_with(|| b.memory_id.cmp(&a.memory_id))
     });
-    assert_score(lexical_hits[0].score, 0.5 / 61.0);
-    assert_score(lexical_hits[1].score, 0.5 / 62.0);
+    assert_score(lexical_hits[0].score, 0.5 / 21.0);
+    assert_score(lexical_hits[1].score, 0.5 / 22.0);
     assert!(
         page.results.iter().all(|hit| hit.score < 0.5),
         "the floor does not apply to RRF values"
@@ -354,7 +354,7 @@ async fn hybrid_cursor_pages_end_at_fixed_window_in_both_orders() -> TestResult 
                 assert!(seen.insert(t), "cursor pages must be disjoint");
                 let rank = ids.iter().position(|id| *id == t).expect("seeded result") + 1;
                 let rank = u16::try_from(rank).expect("fixed window rank");
-                assert_score(hit.score, 0.5 / (60.0 + f32::from(rank)));
+                assert_score(hit.score, 0.5 / (20.0 + f32::from(rank)));
             }
             let last = page.results.last().expect("nonempty page");
             let count = u32::try_from(seen.len()).expect("fixed window count");

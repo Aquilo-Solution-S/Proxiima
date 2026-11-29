@@ -488,9 +488,9 @@ fn lane(owner: u128, space: Option<&str>) -> OwnerLane {
 }
 
 #[test]
-fn only_a_fusing_lane_binds_the_hybrid_window() {
-    let bind = |lanes: Vec<OwnerLane>, window| {
-        super::bind_hybrid_window("fp".into(), &statements(lanes), window)
+fn only_a_fusing_lane_binds_the_hybrid_window_and_rank_offset() {
+    let bind = |lanes: Vec<OwnerLane>, window, rank_offset| {
+        super::bind_hybrid_window("fp".into(), &statements(lanes), window, rank_offset)
     };
     let fusing = || {
         let mut fusing = lane(2, Some("m"));
@@ -500,8 +500,15 @@ fn only_a_fusing_lane_binds_the_hybrid_window() {
         fusing.arm = LaneArm::Hybrid { query, wording };
         vec![lane(1, None), fusing]
     };
-    assert_ne!(bind(fusing(), 200), bind(fusing(), 1_000));
-    assert_ne!(bind(fusing(), 200), "fp");
+    let current = bind(fusing(), 200, 20);
+    assert_ne!(current, bind(fusing(), 1_000, 20));
+    assert_ne!(current, bind(fusing(), 200, 60));
+    assert_ne!(current, "fp");
+    // A legacy cursor minted before `rankOffset` was bound hashed only `(fp, window)`.
+    let legacy = crate::catalog::cursor::fingerprint(
+        &serde_json::to_string(&("fp", 200_u32)).expect("legacy canon"),
+    );
+    assert_ne!(current, legacy);
     let unfused = || {
         let degraded = OwnerLane {
             arm: LaneArm::Degraded,
@@ -515,8 +522,53 @@ fn only_a_fusing_lane_binds_the_hybrid_window() {
         ]
     };
     for (short, long) in unfused().into_iter().zip(unfused()) {
-        assert_eq!(bind(short, 200), "fp");
-        assert_eq!(bind(long, 1_000), "fp");
+        assert_eq!(bind(short, 200, 20), "fp");
+        assert_eq!(bind(long, 1_000, 60), "fp");
+    }
+}
+
+#[test]
+fn hybrid_cursor_rejects_legacy_rank_offset_fingerprint() {
+    let owner = OwnerId::new(uuid::Uuid::from_u128(7));
+    let entries = [super::RouteFingerprintEntry {
+        owner: owner.to_string(),
+        space: Some("m".into()),
+        wording: Some("needle"),
+    }];
+    let req = args(SearchMemoriesMode::Hybrid);
+    let current_fp = super::fingerprint_from_routes(
+        Some("needle"),
+        &req,
+        None,
+        None,
+        SearchMode::Hybrid,
+        &entries,
+        true,
+    );
+    let base_fp = super::query_fingerprint_from_entries(Some("needle"), &req, None, None, &entries);
+    let legacy_2tuple = crate::catalog::cursor::fingerprint(
+        &serde_json::to_string(&(&base_fp, 200_u32)).expect("legacy canon"),
+    );
+    let old_k60 = super::bind_hybrid_window_flag(base_fp, true, 200, 60);
+    for old_hybrid_fp in [legacy_2tuple, old_k60] {
+        let old_fp = super::bind_stores(
+            super::bind_routes(old_hybrid_fp, SearchMode::Hybrid, &entries),
+            None,
+        );
+        let old_cursor = encode_cursor(
+            &PageCursor::Keyset(SearchCursor::Relevance {
+                score_bits: (0.5_f32 / 61.0_f32).to_bits(),
+                memory_id: MemoryId::new(uuid::Uuid::from_u128(1)),
+                seen: 1,
+            }),
+            &old_fp,
+        );
+        match decode_cursor(&old_cursor, &current_fp) {
+            Err(ToolError::InvalidInput(message)) => {
+                assert!(message.contains("does not match this query"), "{message}");
+            }
+            other => panic!("expected fingerprint mismatch, got {other:?}"),
+        }
     }
 }
 

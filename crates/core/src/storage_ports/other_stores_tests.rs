@@ -358,7 +358,7 @@ fn rrf_interleaves_lists_by_rank() {
     let merged = rrf_merge(vec![vec!["l1", "l2", "l3"], vec!["r1"], vec!["s1", "s2"]]);
     let order: Vec<_> = merged.iter().map(|(item, _)| *item).collect();
     assert_eq!(order, ["l1", "r1", "s1", "l2", "s2", "l3"]);
-    assert!((merged[0].1 - 1.0 / 61.0).abs() < f32::EPSILON);
+    assert!((merged[0].1 - 1.0 / 21.0).abs() < f32::EPSILON);
     assert!(merged.windows(2).all(|w| w[0].1 >= w[1].1));
 }
 struct SlowOrigins {

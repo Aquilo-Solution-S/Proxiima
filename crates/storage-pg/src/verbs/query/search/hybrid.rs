@@ -150,9 +150,9 @@ mod tests {
             None,
             None,
         );
-        assert_score(results[0].score, 0.5 / 61.0 + 0.5 / 62.0);
-        assert_score(results[1].score, 0.5 / 61.0);
-        assert_score(results[2].score, 0.5 / 62.0);
+        assert_score(results[0].score, 0.5 / 21.0 + 0.5 / 22.0);
+        assert_score(results[1].score, 0.5 / 21.0);
+        assert_score(results[2].score, 0.5 / 22.0);
         assert_score(results[0].lexical_score, 0.01);
         assert_score(results[0].similarity_score, 0.9);
     }
@@ -170,9 +170,9 @@ mod tests {
         );
         assert_eq!(results.len(), 2);
         assert_eq!(results[0].memory_id.into_inner(), uuid::Uuid::from_u128(2));
-        assert_score(results[0].score, 0.25 / 61.0);
+        assert_score(results[0].score, 0.25 / 21.0);
         assert_score(results[0].similarity_score, 0.4);
-        assert_score(results[1].score, 0.75 / 61.0);
+        assert_score(results[1].score, 0.75 / 21.0);
         assert_score(results[1].lexical_score, 0.4);
     }
 
@@ -184,8 +184,8 @@ mod tests {
             Some(0.0),
         );
         assert_eq!(results.len(), 2);
-        assert_score(results[0].score, 0.5 / 61.0);
-        assert_score(results[1].score, 0.5 / 61.0);
+        assert_score(results[0].score, 0.5 / 21.0);
+        assert_score(results[1].score, 0.5 / 21.0);
         let results = fuse(
             &[(1, Some(0.1), None), (2, None, Some(0.2))],
             Some(1.0),
@@ -193,7 +193,7 @@ mod tests {
         );
         assert_eq!(results.len(), 2, "membership survives a zero fusion weight");
         assert_score(results[0].score, 0.0);
-        assert_score(results[1].score, 1.0 / 61.0);
+        assert_score(results[1].score, 1.0 / 21.0);
     }
 
     #[test]
@@ -227,7 +227,7 @@ mod tests {
         results.retain(|row| row.memory_id.into_inner() == uuid::Uuid::from_u128(1));
         apply_hybrid_fusion(&request_with_tags(), &mut results, &hits);
         assert_eq!(results.len(), 1);
-        assert_score(results[0].score, 0.5 / 61.0);
+        assert_score(results[0].score, 0.5 / 21.0);
     }
 
     #[test]

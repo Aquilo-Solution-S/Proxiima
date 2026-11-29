@@ -269,8 +269,9 @@ pub struct MemorySearchResult {
     pub occurred_at: Option<time::OffsetDateTime>,
     pub snippet: String,
     /// Pure modes retain their raw score. Hybrid uses weighted reciprocal
-    /// rank fusion with one-based ranks and k = 60; values are comparable
-    /// only within this result list, not to raw lexical or cosine scores.
+    /// rank fusion with one-based ranks (`Proxiima.Search.rankOffset`, k = 20);
+    /// values are comparable only within this result list, not to raw lexical
+    /// or cosine scores.
     pub score: f32,
     /// Raw lexical score; zero when the memory is absent from that leg.
     pub lexical_score: f32,
