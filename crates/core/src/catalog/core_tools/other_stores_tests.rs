@@ -220,6 +220,7 @@ async fn valid_inventories_route_each_selected_remote_once_in_request_order() {
         assert_eq!(routed.route, expected);
         let args = RemoteSearch {
             query: Some("needle".into()),
+            spaces: Vec::new(),
             limit: 8,
             kind: None,
             schema_id: schema_id.map(str::to_owned),

@@ -11,6 +11,7 @@ use proxiima::host::{
     RemoteAncestorsPage, RemoteBody, RemoteEdge, RemoteGraphRead, RemoteHit, RemoteMemory,
     RemoteRead, RemoteSearch, RemoteSearchResult, StoreCaller, StoreInfo,
 };
+use proxiima::spiice::ResolvedMemorySpace;
 use proxiima::{Proxiima, SpiiceServices};
 use proxiima_core::verbs::query::{
     EntityKind, SearchMode, SearchOrder, SupersessionStatus, TagMatch,
@@ -1064,6 +1065,11 @@ async fn assert_remote_search_intent(
     assert_eq!(found["degraded_to_lexical"], true);
     let expected = RemoteSearch {
         query: Some("zebra".into()),
+        spaces: vec![ResolvedMemorySpace {
+            key: "current".into(),
+            label: "Current owner".into(),
+            owner,
+        }],
         limit: 1,
         kind: Some(EntityKind::Fact),
         schema_id: Some("remote/note".into()),

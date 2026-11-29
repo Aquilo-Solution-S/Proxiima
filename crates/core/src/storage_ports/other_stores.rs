@@ -14,6 +14,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use uuid::Uuid;
 
+use crate::catalog::core_tools::memory_spaces::ResolvedMemorySpace;
 use crate::verbs::query::{EntityKind, SearchMode, SearchOrder, SupersessionStatus, TagMatch};
 use crate::{AuthzContext, EdgeKind, OwnerId, SchemaVersion, WriterAttribution};
 
@@ -118,6 +119,9 @@ impl StoreInventory {
 pub struct RemoteSearch {
     /// Optional query; `None` requests a recency listing.
     pub query: Option<String>,
+    /// The spaces the search asked, as the caller's read gate resolved them:
+    /// one entry per distinct Owner, `current` when none were named.
+    pub spaces: Vec<ResolvedMemorySpace>,
     pub limit: u32,
     pub kind: Option<EntityKind>,
     pub schema_id: Option<String>,

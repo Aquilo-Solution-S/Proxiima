@@ -70,7 +70,7 @@ pub fn list_memory_spaces(ctx: &ToolCtx) -> Vec<MemorySpaceOutput> {
         .collect()
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedMemorySpace {
     pub key: String,
     pub label: String,

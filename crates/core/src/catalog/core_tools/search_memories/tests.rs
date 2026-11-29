@@ -1719,13 +1719,14 @@ mod other_stores {
         SearchMemoriesTool, SearchMemoryOutput, SearchRanking, UnansweredStore,
         caller_input_schema, merge_store_hits,
     };
-    use crate::Tool;
+    use crate::catalog::core_tools::memory_spaces::ResolvedMemorySpace;
     use crate::storage_ports::other_stores::{
         OtherStores, OtherStoresError, OtherStoresService, RemoteBody, RemoteEdge,
         RemoteEdgeTarget, RemoteHit, RemoteRead, RemoteSearch, RemoteSearchResult, StoreCaller,
         StoreInfo,
     };
     use crate::verbs::query::{EntityKind, SearchMode, SearchOrder, SupersessionStatus, TagMatch};
+    use crate::{Tool, ToolError};
 
     fn local_hit() -> SearchMemoryOutput {
         let memory_id = crate::new_memory_uuid(0);
@@ -1773,6 +1774,7 @@ mod other_stores {
     fn remote_request(limit: u32, order: SearchOrder) -> RemoteSearch {
         RemoteSearch {
             query: Some("needle".into()),
+            spaces: Vec::new(),
             limit,
             kind: None,
             schema_id: None,
@@ -2101,13 +2103,18 @@ mod other_stores {
             request.include_neighbor_edges = request.include_body;
             request.body_max_chars = request.include_body.then_some(3);
             let semantic_weight = request.semantic_weight;
-            SearchMemoriesTool::call(remote_ctx(&port), request)
-                .await
-                .unwrap();
+            let ctx = remote_ctx(&port);
+            let owner = ctx.owner();
+            SearchMemoriesTool::call(ctx, request).await.unwrap();
             assert_eq!(
                 *port.requests.lock().unwrap(),
                 vec![RemoteSearch {
                     query: Some("needle".into()),
+                    spaces: vec![ResolvedMemorySpace {
+                        key: "current".into(),
+                        label: "Current owner".into(),
+                        owner,
+                    }],
                     limit: 50,
                     kind: Some(EntityKind::Fact),
                     schema_id: Some("remote/note".into()),
@@ -2131,6 +2138,122 @@ mod other_stores {
                 }]
             );
         }
+    }
+
+    #[tokio::test]
+    async fn remote_search_carries_each_asked_space_once() {
+        let subject = crate::UserId::new(uuid::Uuid::now_v7());
+        let group = crate::OwnerId::from(crate::GroupId::new(uuid::Uuid::now_v7()));
+        let group_key = super::super::super::memory_spaces::MemorySpaceKey::owner(group).to_wire();
+        let port = Arc::new(CapturingStore::new(Ok(RemoteSearchResult {
+            hits: Vec::new(),
+            degraded_to_lexical: false,
+            neighbor_edges: Vec::new(),
+        })));
+        let mut ctx = super::super::super::memory_spaces::test_ctx::ctx_for(
+            subject,
+            vec![(group, crate::access::Role::viewer())],
+        );
+        ctx.try_insert_service(OtherStoresService::new(port.clone()))
+            .expect("the fixture context holds no service");
+        let own = ctx.owner();
+        let mut request = remote_args(SearchMemoriesMode::Lexical);
+        // The caller's own key and bare owner id name one space.
+        request.spaces = vec![group_key.clone(), "current".into(), own.to_string()];
+        SearchMemoriesTool::call(ctx, request).await.unwrap();
+        let requests = port.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let asked: Vec<_> = requests[0]
+            .spaces
+            .iter()
+            .map(|space| (space.key.as_str(), space.owner))
+            .collect();
+        assert_eq!(asked, [(group_key.as_str(), group), ("current", own)]);
+    }
+
+    /// A host that resolves a space's Owner to another Owner changes what a
+    /// remote store is asked about too: the request carries the resolved
+    /// Owner under the key the caller used.
+    #[tokio::test]
+    async fn remote_search_carries_the_owner_the_read_gate_resolved() {
+        let requested = crate::OwnerId::from(crate::UserId::new(uuid::Uuid::from_u128(1)));
+        let resolved = crate::OwnerId::from(crate::GroupId::new(uuid::Uuid::from_u128(2)));
+        let mut registry = crate::SpiiceRegistry::new();
+        registry.set_owner_resolver_or_panic_for_tests(Arc::new(super::MovingResolver {
+            from: requested,
+            to: resolved,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        }));
+        let engine = super::search_engine(
+            registry,
+            crate::StoragePorts::rejecting_for_tests(),
+            crate::test_fixtures::TestEmbeddingRouter::default(),
+        );
+        let authz = crate::AuthzContext::for_subject_with_role(
+            requested.as_user(),
+            [(resolved, crate::access::Role::admin())],
+            crate::AuthPath::HostBearer,
+        );
+        let mut ctx = crate::test_fixtures::tool_ctx_on(
+            requested,
+            authz,
+            engine,
+            crate::SpiiceServices::default(),
+            crate::ToolCaller::new("test", "test", "0"),
+        );
+        let port = Arc::new(CapturingStore::new(Ok(RemoteSearchResult {
+            hits: Vec::new(),
+            degraded_to_lexical: false,
+            neighbor_edges: Vec::new(),
+        })));
+        ctx.try_insert_service(OtherStoresService::new(port.clone()))
+            .expect("the fixture context holds no service");
+        let mut request = remote_args(SearchMemoriesMode::Lexical);
+        request.spaces = vec!["current".into()];
+        SearchMemoriesTool::call(ctx, request).await.unwrap();
+        let requests = port.requests.lock().unwrap();
+        assert_eq!(
+            requests[0].spaces,
+            [ResolvedMemorySpace {
+                key: "current".into(),
+                label: "Current owner".into(),
+                owner: resolved,
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cursor_on_a_remote_only_search_is_refused_before_its_spaces_resolve() {
+        let port = Arc::new(CapturingStore::new(Ok(RemoteSearchResult {
+            hits: Vec::new(),
+            degraded_to_lexical: false,
+            neighbor_edges: Vec::new(),
+        })));
+        let mut request = remote_args(SearchMemoriesMode::Lexical);
+        request.cursor = Some("anything".into());
+        request.spaces = vec![uuid::Uuid::now_v7().to_string()];
+        let refused = SearchMemoriesTool::call(remote_ctx(&port), request).await;
+        assert!(
+            matches!(&refused, Err(ToolError::InvalidInput(message)) if message.starts_with("cursor:")),
+            "{refused:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_search_refuses_a_space_the_caller_cannot_use() {
+        let port = Arc::new(CapturingStore::new(Ok(RemoteSearchResult {
+            hits: Vec::new(),
+            degraded_to_lexical: false,
+            neighbor_edges: Vec::new(),
+        })));
+        let mut request = remote_args(SearchMemoriesMode::Lexical);
+        request.spaces = vec![uuid::Uuid::now_v7().to_string()];
+        let refused = SearchMemoriesTool::call(remote_ctx(&port), request).await;
+        assert!(
+            matches!(refused, Err(ToolError::InvalidInput(_))),
+            "{refused:?}"
+        );
+        assert!(port.requests.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -327,42 +327,36 @@ impl Tool for SearchMemoriesTool {
                 args.schema_id.as_deref(),
             )
             .await?;
-            let mut output = if stores.route.local {
-                search_local(&ctx, &args, query, since, until).await?
-            } else if args.cursor.is_some() {
+            if !stores.route.local && args.cursor.is_some() {
                 return Err(ToolError::InvalidInput(
                     "cursor: a search of other stores only has no next page".into(),
                 ));
+            }
+            // `Proxiima.Query.asksRemoteStores`.
+            let remote_service = stores
+                .service
+                .as_deref()
+                .filter(|_| !stores.route.remotes.is_empty() && args.cursor.is_none());
+            let (mut spaces, authorized) = resolve_search_spaces(&ctx, &args.spaces).await?;
+            let mut output = if stores.route.local {
+                // The local search consumes its spaces; a remote ask keeps a copy.
+                let local_spaces = if remote_service.is_some() {
+                    spaces.clone()
+                } else {
+                    std::mem::take(&mut spaces)
+                };
+                search_local(&ctx, &args, query, since, until, local_spaces, authorized).await?
             } else {
-                SearchMemoriesOutput {
-                    mode: query
-                        .as_ref()
-                        .map(|_| args.mode.unwrap_or_else(default_mode).into()),
-                    degraded_to_lexical: false,
-                    ranking: if query.is_none() {
-                        SearchRanking::Score
-                    } else {
-                        SearchRanking::Rank
-                    },
-                    memories: Vec::new(),
-                    neighbor_edges: Vec::new(),
-                    next_cursor: None,
-                    has_more: false,
-                    unanswered: None,
-                    inventory_unanswered: None,
-                }
+                remote_only_output(&args, query.is_some())
             };
             if stores.inventory_unanswered {
                 output.inventory_unanswered = Some(true);
                 output.unanswered = Some(Vec::new());
             }
-            // `Proxiima.Query.asksRemoteStores`.
-            if let Some(service) = stores.service.as_deref()
-                && !stores.route.remotes.is_empty()
-                && args.cursor.is_none()
-            {
+            if let Some(service) = remote_service {
                 let remote = crate::storage_ports::other_stores::RemoteSearch {
                     query: query.map(str::to_owned),
+                    spaces,
                     limit: args.limit.min(50),
                     kind: args.kind.map(EntityKind::from),
                     schema_id: args.schema_id.clone(),
@@ -584,6 +578,26 @@ fn remote_hit_output(
     }
 }
 
+/// The page of a search that asks only other stores: nothing local to list,
+/// so the remote hits are merged into an empty one.
+fn remote_only_output(args: &SearchMemoriesArgs, has_query: bool) -> SearchMemoriesOutput {
+    SearchMemoriesOutput {
+        mode: has_query.then(|| args.mode.unwrap_or_else(default_mode).into()),
+        degraded_to_lexical: false,
+        ranking: if has_query {
+            SearchRanking::Rank
+        } else {
+            SearchRanking::Score
+        },
+        memories: Vec::new(),
+        neighbor_edges: Vec::new(),
+        next_cursor: None,
+        has_more: false,
+        unanswered: None,
+        inventory_unanswered: None,
+    }
+}
+
 /// This store's page of one search: every Owner lane, merged.
 async fn search_local(
     ctx: &ToolCtx,
@@ -591,6 +605,8 @@ async fn search_local(
     query: Option<&str>,
     since: Option<time::OffsetDateTime>,
     until: Option<time::OffsetDateTime>,
+    spaces: Vec<ResolvedMemorySpace>,
+    authorized: std::collections::HashMap<crate::OwnerId, crate::engine::AuthorizedSearchOwner>,
 ) -> Result<SearchMemoriesOutput, ToolError> {
     use tracing::Instrument as _;
     let span = tracing::debug_span!(target: "proxiima::stage_timing", "memory_search",
@@ -598,7 +614,6 @@ async fn search_local(
     let mode = query.map_or(SearchMode::Lexical, |_| {
         args.mode.unwrap_or_else(default_mode).into()
     });
-    let (spaces, authorized) = resolve_search_spaces(ctx, &args.spaces).await?;
     let routed_query = query.is_some() && !matches!(mode, SearchMode::Lexical);
     let degraded_fp = (routed_query && matches!(mode, SearchMode::Hybrid))
         .then(|| degraded_hybrid_fingerprint(query, args, since, until, &spaces));
