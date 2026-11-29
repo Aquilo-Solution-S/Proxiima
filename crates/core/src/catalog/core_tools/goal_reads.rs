@@ -84,20 +84,36 @@ pub struct GoalItem {
 /// Each list holds what the caller's ordinary Goal and memory reads return.
 #[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
 pub struct GoalStructure {
-    /// Child goal series handles (`<uuid>`), as `decompose` made them, that
+    /// Child goals, as `decompose` made them, that the caller can read.
+    pub children: Vec<GoalLinkItem>,
+    /// Work series bound to the goal with `bind_work` that have a live version
     /// the caller can read.
-    pub children: Vec<String>,
-    /// Work series handles (`<uuid>`) bound to the goal with `bind_work`, that
-    /// have a live version the caller can read.
-    pub work: Vec<String>,
+    pub work: Vec<GoalLinkItem>,
+}
+
+/// One linked series: its handle (`<uuid>`) and its head (`<uuid>`), the
+/// newest version of the series the caller can read. Read the head with
+/// `proxiima://memory/{id}` for work and `proxiima://goal/{id}` for a child.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct GoalLinkItem {
+    pub handle: String,
+    pub head: String,
 }
 
 impl From<crate::verbs::query::GoalLinks> for GoalStructure {
     fn from(links: crate::verbs::query::GoalLinks) -> Self {
-        let handles = |ids: Vec<uuid::Uuid>| ids.into_iter().map(|id| id.to_string()).collect();
+        let items = |links: Vec<crate::verbs::query::GoalLink>| {
+            links
+                .into_iter()
+                .map(|link| GoalLinkItem {
+                    handle: link.handle.to_string(),
+                    head: link.head.to_string(),
+                })
+                .collect()
+        };
         Self {
-            children: handles(links.children),
-            work: handles(links.work),
+            children: items(links.children),
+            work: items(links.work),
         }
     }
 }
@@ -170,7 +186,7 @@ pub async fn list_goals(ctx: ToolCtx, args: ListGoalsArgs) -> Result<ListGoalsOu
 /// Goal write results return it as `goal_handle` and the version as `handle`.
 /// Listed `dependencies` and Fact Goal references carry version ids.
 /// `children` and `work` name the series linked by `parent_handle` and by
-/// `bind_work`.
+/// `bind_work`, each with its readable head.
 ///
 /// # Errors
 ///
@@ -350,7 +366,10 @@ mod tests {
 
     #[test]
     fn a_goal_read_carries_its_structure_beside_its_row() {
-        let (child, work) = (uuid::Uuid::from_u128(5), uuid::Uuid::from_u128(6));
+        let link = |handle, head| crate::verbs::query::GoalLink {
+            handle: uuid::Uuid::from_u128(handle),
+            head: uuid::Uuid::from_u128(head),
+        };
         let read = super::GoalRead {
             goal: super::project_goal(crate::verbs::query::GoalRow {
                 handle: crate::new_memory_uuid(0),
@@ -372,15 +391,21 @@ mod tests {
                 changed_at: time::OffsetDateTime::UNIX_EPOCH,
             }),
             structure: crate::verbs::query::GoalLinks {
-                children: vec![child],
-                work: vec![work],
+                children: vec![link(5, 7)],
+                work: vec![link(6, 8)],
             }
             .into(),
         };
         let wire = serde_json::to_value(&read).expect("goal read output");
         assert_eq!(wire["title"], "stored goal");
-        assert_eq!(wire["children"], serde_json::json!([child.to_string()]));
-        assert_eq!(wire["work"], serde_json::json!([work.to_string()]));
+        let entry = |handle, head| {
+            serde_json::json!([{
+                "handle": uuid::Uuid::from_u128(handle).to_string(),
+                "head": uuid::Uuid::from_u128(head).to_string(),
+            }])
+        };
+        assert_eq!(wire["children"], entry(5, 7));
+        assert_eq!(wire["work"], entry(6, 8));
     }
 
     #[test]

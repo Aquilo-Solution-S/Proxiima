@@ -935,12 +935,20 @@ pub struct EdgeReadResponse {
 
 /// The series a Goal is linked to by structure rather than by a pin on its
 /// own row: its children (`parent_handle`, set by `decompose`) and the work
-/// bound to it by `core_goal bind_work`. Both are series handles, and only
-/// ones the caller's ordinary read returns.
+/// bound to it by `core_goal bind_work`. Each is a series the caller's
+/// ordinary read returns, with the head that read returned.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GoalLinks {
-    pub children: Vec<uuid::Uuid>,
-    pub work: Vec<uuid::Uuid>,
+    pub children: Vec<GoalLink>,
+    pub work: Vec<GoalLink>,
+}
+
+/// One linked series: its handle and the head version the caller's read
+/// returned for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct GoalLink {
+    pub handle: uuid::Uuid,
+    pub head: uuid::Uuid,
 }
 
 /// What storage holds for [`GoalLinks`], before the ordinary read admits it:

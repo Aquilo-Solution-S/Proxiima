@@ -39,7 +39,8 @@ impl Engine {
 
     /// Read the children and bound work of one Goal series. Storage names the
     /// candidate series; each is kept only if the caller's ordinary Goal or memory
-    /// read returns it, so a forgotten, erased or unreadable series is absent.
+    /// read returns it, with the head that read returned, so a forgotten, erased
+    /// or unreadable series is absent.
     /// The caller has already read the Goal itself.
     ///
     /// # Errors
@@ -68,7 +69,10 @@ impl Engine {
                 .await?
                 .goals
                 .into_iter()
-                .map(|row| row.handle)
+                .map(|row| crate::verbs::query::GoalLink {
+                    handle: row.handle,
+                    head: row.id.into_inner(),
+                })
                 .collect();
         }
         if !rows.work.is_empty() {
@@ -81,7 +85,10 @@ impl Engine {
                 .await?
                 .memories
                 .into_iter()
-                .map(|row| row.handle)
+                .map(|row| crate::verbs::query::GoalLink {
+                    handle: row.handle,
+                    head: row.id.into_inner(),
+                })
                 .collect();
         }
         links.children.sort_unstable();

@@ -222,9 +222,20 @@ struct Structure {
     /// The child goal's series handle and its version id.
     child: String,
     child_version: String,
-    /// The work memory's version id and series handle.
+    /// The work memory's version id, its series handle and the series' head.
     work: String,
     series: String,
+    work_head: String,
+}
+
+impl Structure {
+    fn child_link(&self) -> Link<'_> {
+        (&self.child, &self.child_version)
+    }
+
+    fn work_link(&self) -> Link<'_> {
+        (&self.series, &self.work_head)
+    }
 }
 
 async fn structure(env: &Env) -> TestResult<Structure> {
@@ -251,6 +262,7 @@ async fn structure(env: &Env) -> TestResult<Structure> {
             .to_owned(),
         child_version: handle_of(&decomposed["children"][0])?,
         series: series_of(env, &work).await?,
+        work_head: work.clone(),
         work,
     })
 }
@@ -280,10 +292,23 @@ async fn read(env: &Env, uri: String) -> TestResult<serde_json::Value> {
     Ok(env.read_as(env.owner, &uri).await?)
 }
 
-fn assert_links(read: &serde_json::Value, children: &[&str], work: &[&str]) {
-    assert_eq!(read["children"], serde_json::json!(children), "{read}");
-    assert_eq!(read["work"], serde_json::json!(work), "{read}");
+/// Each link is a series handle with the head version its read returned.
+fn assert_links(read: &serde_json::Value, children: &[Link], work: &[Link]) {
+    let entries = |links: &[Link]| {
+        links
+            .iter()
+            .map(|(handle, head)| serde_json::json!({"handle": handle, "head": head}))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        read["children"],
+        serde_json::json!(entries(children)),
+        "{read}"
+    );
+    assert_eq!(read["work"], serde_json::json!(entries(work)), "{read}");
 }
+
+type Link<'a> = (&'a str, &'a str);
 
 /// `proxiima://goal/{id}` and its surroundings name the series decomposed from
 /// the goal and the series bound to it with `core_goal bind_work`, on every
@@ -296,10 +321,10 @@ async fn a_goal_read_names_its_children_and_bound_work() {
     let result: TestResult<()> = async {
         let s = structure(&env).await?;
         let goal_uri = format!("proxiima://goal/{}", s.goal);
-        assert_links(&read(&env, goal_uri.clone()).await?, &[&s.child], &[]);
+        assert_links(&read(&env, goal_uri.clone()).await?, &[s.child_link()], &[]);
         bind_work(&env, &s.goal, &s.series).await?;
         let goal = read(&env, goal_uri.clone()).await?;
-        assert_links(&goal, &[&s.child], &[&s.series]);
+        assert_links(&goal, &[s.child_link()], &[s.work_link()]);
 
         let first = read(&env, format!("{goal_uri}/surroundings?limit=1")).await?;
         assert_eq!(first["has_more"], true, "more than one pin: {first}");
@@ -310,7 +335,7 @@ async fn a_goal_read_names_its_children_and_bound_work() {
         )
         .await?;
         for page in [&first, &next] {
-            assert_links(page, &[&s.child], &[&s.series]);
+            assert_links(page, &[s.child_link()], &[s.work_link()]);
         }
 
         let child = read(&env, format!("proxiima://goal/{}", s.child_version)).await?;
@@ -357,7 +382,7 @@ async fn a_goal_read_leaves_out_a_series_another_owner_holds() {
         .await?;
         admin.close().await;
         let goal = read(&env, format!("proxiima://goal/{}", s.goal)).await?;
-        assert_links(&goal, &[&s.child], &[&s.series]);
+        assert_links(&goal, &[s.child_link()], &[s.work_link()]);
         Ok(())
     }
     .await;
@@ -377,7 +402,7 @@ async fn a_goal_read_drops_a_bound_series_once_it_is_forgotten() {
         env.call("core_forget", serde_json::json!({"memory": s.work}))
             .await?;
         let goal = read(&env, format!("proxiima://goal/{}", s.goal)).await?;
-        assert_links(&goal, &[&s.child], &[]);
+        assert_links(&goal, &[s.child_link()], &[]);
         Ok(())
     }
     .await;
@@ -406,12 +431,45 @@ async fn a_goal_read_names_bound_work_a_goal_grant_reads() {
         )
         .await?;
         let uri = format!("proxiima://goal/{}", s.goal);
-        assert_links(&env.read_as(guest, &uri).await?, &[], &[&s.series]);
+        assert_links(&env.read_as(guest, &uri).await?, &[], &[s.work_link()]);
         let surroundings = env.read_as(guest, &format!("{uri}/surroundings")).await?;
-        assert_links(&surroundings, &[], &[&s.series]);
+        assert_links(&surroundings, &[], &[s.work_link()]);
         Ok(())
     }
     .await;
     env.shutdown().await;
     result.expect("a Goal grant reads the goal's bound work");
+}
+
+/// A bound series is named with its head, so the head moves when the series
+/// gets a newer version, and the head is the version the read returns.
+#[tokio::test]
+async fn a_goal_read_names_the_head_of_each_bound_series() {
+    let env = Env::new("proxiima_goal_read_work_head_mcp")
+        .await
+        .expect("PG required for tests");
+    let result: TestResult<()> = async {
+        let mut s = structure(&env).await?;
+        bind_work(&env, &s.goal, &s.series).await?;
+        let newer = env
+            .call(
+                "core_remember",
+                serde_json::json!({
+                    "title": "structure work", "body": "a newer version", "tags": [],
+                    "supersedes": s.work, "idempotency_key": "work-head",
+                }),
+            )
+            .await?;
+        s.work_head = handle_of(&newer)?;
+        assert_ne!(s.work_head, s.work);
+        let goal = read(&env, format!("proxiima://goal/{}", s.goal)).await?;
+        assert_links(&goal, &[s.child_link()], &[s.work_link()]);
+        let head = read(&env, format!("proxiima://memory/{}", s.work_head)).await?;
+        assert_eq!(head["handle"], serde_json::json!(s.work_head), "{head}");
+        assert_eq!(head["series"], serde_json::json!(s.series), "{head}");
+        Ok(())
+    }
+    .await;
+    env.shutdown().await;
+    result.expect("a goal read names the head of its bound series");
 }
