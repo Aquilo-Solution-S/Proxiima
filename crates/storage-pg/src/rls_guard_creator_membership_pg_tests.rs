@@ -1,18 +1,20 @@
 //! On PostgreSQL 16 and later, a role created by a non-superuser keeps an
 //! ADMIN-only membership for its creator. The read-only role guard accepts
-//! that membership only while the pool's login can neither be, inherit nor
-//! assume the creator.
+//! that membership only while neither the session's login nor its active role
+//! is a member of the creator, through any chain of grants.
 
 use super::assert_read_only_role;
 use proxiima_core::{PgIdent, SqlText, StorageError};
 use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
-/// A read-only role made by a non-superuser `creator`, and a separate `pool`
-/// login, unique to one test and rolled back with its transaction.
+/// A read-only role made by a non-superuser `creator`, a separate `pool`
+/// login and an unattached role `mid`, unique to one test and rolled back
+/// with its transaction.
 struct CreatorRoles {
     creator: PgIdent,
     pool: PgIdent,
+    mid: PgIdent,
     reader: PgIdent,
 }
 
@@ -25,6 +27,7 @@ impl CreatorRoles {
         let roles = Self {
             creator: ident("rls_creator"),
             pool: ident("rls_pool"),
+            mid: ident("rls_mid"),
             reader: ident("rls_reader"),
         };
         let mut setup = SqlText::new("CREATE ROLE ");
@@ -32,7 +35,11 @@ impl CreatorRoles {
             .push_ident(&roles.creator)
             .push(" LOGIN NOSUPERUSER NOBYPASSRLS CREATEROLE; CREATE ROLE ")
             .push_ident(&roles.pool)
-            .push(" LOGIN NOSUPERUSER NOBYPASSRLS; SET LOCAL createrole_self_grant = ''; SET ROLE ")
+            .push(" LOGIN NOSUPERUSER NOBYPASSRLS; CREATE ROLE ")
+            .push_ident(&roles.mid)
+            .push(
+                " NOLOGIN NOSUPERUSER NOBYPASSRLS; SET LOCAL createrole_self_grant = ''; SET ROLE ",
+            )
             .push_ident(&roles.creator)
             .push("; CREATE ROLE ")
             .push_ident(&roles.reader)
@@ -56,16 +63,20 @@ impl CreatorRoles {
         .await
     }
 
-    /// Runs the guard on `reader` with `login` as `current_user` until the
-    /// transaction ends.
+    /// Runs the guard on `reader` with `session` as `session_user` and
+    /// `active` as `current_user` until the transaction ends.
     async fn guard_as(
         &self,
         conn: &mut PgConnection,
-        login: &PgIdent,
+        session: &PgIdent,
+        active: &PgIdent,
     ) -> Result<Result<(), StorageError>, sqlx::Error> {
-        let mut set_role = SqlText::new("SET LOCAL ROLE ");
-        set_role.push_ident(login);
-        sqlx::raw_sql(set_role).execute(&mut *conn).await?;
+        let mut switch = SqlText::new("SET LOCAL SESSION AUTHORIZATION ");
+        switch
+            .push_ident(session)
+            .push("; SET LOCAL ROLE ")
+            .push_ident(active);
+        sqlx::raw_sql(switch).execute(&mut *conn).await?;
         Ok(assert_read_only_role(conn, &[], false, self.reader.as_str()).await)
     }
 }
@@ -79,26 +90,58 @@ enum Change {
     PoolIsCreator,
     PoolSetsCreator,
     PoolInheritsCreator,
+    SessionIsCreator,
+    PoolSetsRoleInheritingCreator,
 }
 
 impl Change {
-    fn grant(self, roles: &CreatorRoles) -> Option<SqlText> {
-        let (role, member, option) = match self {
-            Self::None | Self::PoolIsCreator => return None,
-            Self::CreatorInherits => (&roles.reader, &roles.creator, " WITH INHERIT TRUE"),
-            Self::CreatorSets => (&roles.reader, &roles.creator, " WITH SET TRUE"),
-            Self::PoolSetsCreator => (&roles.creator, &roles.pool, " WITH INHERIT FALSE, SET TRUE"),
-            Self::PoolInheritsCreator => {
-                (&roles.creator, &roles.pool, " WITH INHERIT TRUE, SET FALSE")
+    const ALL: [Self; 8] = [
+        Self::None,
+        Self::CreatorInherits,
+        Self::CreatorSets,
+        Self::PoolIsCreator,
+        Self::PoolSetsCreator,
+        Self::PoolInheritsCreator,
+        Self::SessionIsCreator,
+        Self::PoolSetsRoleInheritingCreator,
+    ];
+
+    /// The grants of the case, each as (role, member, options).
+    fn grants(self, roles: &CreatorRoles) -> Vec<(&PgIdent, &PgIdent, &'static str)> {
+        match self {
+            Self::None | Self::PoolIsCreator => Vec::new(),
+            Self::CreatorInherits => vec![(&roles.reader, &roles.creator, " WITH INHERIT TRUE")],
+            Self::CreatorSets => vec![(&roles.reader, &roles.creator, " WITH SET TRUE")],
+            Self::PoolSetsCreator => {
+                vec![(&roles.creator, &roles.pool, " WITH INHERIT FALSE, SET TRUE")]
             }
-        };
-        let mut grant = SqlText::new("GRANT ");
-        grant
-            .push_ident(role)
-            .push(" TO ")
-            .push_ident(member)
-            .push(option);
-        Some(grant)
+            Self::PoolInheritsCreator => {
+                vec![(&roles.creator, &roles.pool, " WITH INHERIT TRUE, SET FALSE")]
+            }
+            // The creator logs in and switches to the pool login.
+            Self::SessionIsCreator => {
+                vec![(&roles.pool, &roles.creator, " WITH INHERIT FALSE, SET TRUE")]
+            }
+            // The pool can SET to `mid`, which inherits the creator.
+            Self::PoolSetsRoleInheritingCreator => vec![
+                (&roles.creator, &roles.mid, " WITH INHERIT TRUE, SET FALSE"),
+                (&roles.mid, &roles.pool, " WITH INHERIT FALSE, SET TRUE"),
+            ],
+        }
+    }
+
+    /// The case's `session_user` and `current_user`.
+    fn logins(self, roles: &CreatorRoles) -> (&PgIdent, &PgIdent) {
+        match self {
+            Self::PoolIsCreator => (&roles.creator, &roles.creator),
+            Self::SessionIsCreator => (&roles.creator, &roles.pool),
+            Self::None
+            | Self::CreatorInherits
+            | Self::CreatorSets
+            | Self::PoolSetsCreator
+            | Self::PoolInheritsCreator
+            | Self::PoolSetsRoleInheritingCreator => (&roles.pool, &roles.pool),
+        }
     }
 
     /// The creator's membership in the reader after the change.
@@ -109,7 +152,9 @@ impl Change {
             Self::None
             | Self::PoolIsCreator
             | Self::PoolSetsCreator
-            | Self::PoolInheritsCreator => (true, true, false, false),
+            | Self::PoolInheritsCreator
+            | Self::SessionIsCreator
+            | Self::PoolSetsRoleInheritingCreator => (true, true, false, false),
         }
     }
 
@@ -120,7 +165,9 @@ impl Change {
             | Self::CreatorSets
             | Self::PoolIsCreator
             | Self::PoolSetsCreator
-            | Self::PoolInheritsCreator => false,
+            | Self::PoolInheritsCreator
+            | Self::SessionIsCreator
+            | Self::PoolSetsRoleInheritingCreator => false,
         }
     }
 }
@@ -130,15 +177,18 @@ async fn run(conn: &mut PgConnection, change: Change) -> Result<(), sqlx::Error>
     // a dropped connection included.
     let mut tx = conn.begin().await?;
     let roles = CreatorRoles::create(&mut tx).await?;
-    if let Some(grant) = change.grant(&roles) {
+    for (role, member, options) in change.grants(&roles) {
+        let mut grant = SqlText::new("GRANT ");
+        grant
+            .push_ident(role)
+            .push(" TO ")
+            .push_ident(member)
+            .push(options);
         sqlx::raw_sql(grant).execute(&mut *tx).await?;
     }
     let members = roles.reader_members(&mut tx).await?;
-    let login = match change {
-        Change::PoolIsCreator => &roles.creator,
-        _ => &roles.pool,
-    };
-    let verdict = roles.guard_as(&mut tx, login).await?;
+    let (session, active) = change.logins(&roles);
+    let verdict = roles.guard_as(&mut tx, session, active).await?;
     tx.rollback().await?;
     assert_eq!(members, [change.creator_membership()], "{change:?}");
     if change.accepted() {
@@ -155,18 +205,11 @@ async fn run(conn: &mut PgConnection, change: Change) -> Result<(), sqlx::Error>
 }
 
 #[tokio::test]
-async fn read_only_role_accepts_only_an_unreachable_admin_only_creator_membership() {
+async fn read_only_role_accepts_only_an_admin_only_creator_membership_no_pool_login_holds() {
     let mut conn = PgConnection::connect(&proxiima_pg_testkit::admin_url())
         .await
         .expect("PG required for tests");
-    for change in [
-        Change::None,
-        Change::CreatorInherits,
-        Change::CreatorSets,
-        Change::PoolIsCreator,
-        Change::PoolSetsCreator,
-        Change::PoolInheritsCreator,
-    ] {
+    for change in Change::ALL {
         run(&mut conn, change)
             .await
             .expect("creator membership case");

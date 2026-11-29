@@ -111,8 +111,9 @@ async fn assert_candidate_role(
 ///
 /// An administering member is accepted in the shape PostgreSQL 16 and later
 /// keep for a role's non-superuser creator: ADMIN alone, without INHERIT or
-/// SET, held by a role the pool's login can neither inherit nor assume. A login holds USAGE on itself, so this also
-/// refuses the pool's own login as that member.
+/// SET, held by a role that neither `session_user` nor `current_user` is a
+/// member of through any chain of grants. A role is a member of itself, so
+/// either login as the holder is refused.
 async fn assert_read_only_role(
     conn: &mut PgConnection,
     schemas: &[String],
@@ -129,8 +130,8 @@ async fn assert_read_only_role(
                                 AND NOT (membership.admin_option
                                          AND NOT membership.inherit_option
                                          AND NOT membership.set_option
-                                         AND NOT pg_has_role(current_user, membership.member, 'USAGE')
-                                         AND NOT pg_has_role(current_user, membership.member, 'SET'))))
+                                         AND NOT pg_has_role(session_user, membership.member, 'MEMBER')
+                                         AND NOT pg_has_role(current_user, membership.member, 'MEMBER'))))
                     AS unsafe_memberships,
                 (EXISTS (SELECT 1 FROM pg_namespace n
                           WHERE n.nspname = ANY($1::text[]) AND n.nspowner = r.oid)
