@@ -15,8 +15,8 @@ use crate::sidecars::int_to_u64;
 /// job waits at its `job_id` until a deferral gives it a `retry_position`
 /// behind the jobs queued before it. The UPDATE returns rows in plan order,
 /// so the answer is ordered by an outer `SELECT`: a drain that groups the
-/// claims works through the Owners in queue order whatever plan the UPDATE
-/// ran under.
+/// claims starts the Owners in queue order whatever plan the UPDATE ran
+/// under.
 ///
 /// One arm: `status = 'pending'`, minus failed-route Owners and exact
 /// Owner/space pairs whose clients are blocked. Rides

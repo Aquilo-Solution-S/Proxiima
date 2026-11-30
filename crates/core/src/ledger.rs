@@ -301,11 +301,11 @@ macro_rules! ledger {
     (Proxiima.Embeddings.batchSizeMax) => {
         1024
     };
-    // Concurrent provider batches when the host leaves it unset.
+    // Batches a drain pass sends at once, each its Owners' claims at once, when the host leaves it unset.
     (Proxiima.Embeddings.drainConcurrency) => {
         1
     };
-    // Maximum concurrent provider batches in one drain.
+    // Maximum batches a drain pass sends at once.
     (Proxiima.Embeddings.drainConcurrencyMax) => {
         64
     };

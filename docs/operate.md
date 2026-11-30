@@ -338,7 +338,7 @@ does not reset the pause. Drains observe changed routes and clear faults once
 their old bindings are no longer active. Healthy clients continue draining.
 The engine does not queue provider calls: the provider queues or refuses what
 exceeds its capacity, and a 429 or 503 backs the client off. A drain pass sends
-up to `PROXIIMA_EMBED_DRAIN_CONCURRENCY` batches at once (default 1). A search
+up to `PROXIIMA_EMBED_DRAIN_CONCURRENCY` batches at once (default 1), and each batch sends its Owners' calls at once. A search
 embeds its query through the explicit query operation as soon as it is asked;
 the HTTP adapter marks it with `x-proxiima-embedding-purpose: search`, and
 ordinary single and batch operations send no purpose header. A search passes a

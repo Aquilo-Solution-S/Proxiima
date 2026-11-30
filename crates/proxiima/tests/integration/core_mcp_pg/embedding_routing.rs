@@ -2311,11 +2311,7 @@ impl RetryRouteEmbedding {
     fn assert_failed_attempt(&self) {
         use proxiima_core::embedding::CHUNKED_EMBED_MIN_BYTES;
         let calls = self.calls();
-        assert_eq!(
-            calls.batches.len(),
-            1,
-            "one actual batch, including shared owners: {calls:?}"
-        );
+        assert_eq!(calls.batches.len(), 1, "one actual batch: {calls:?}");
         match self.stage {
             RetryStage::Batch => {
                 assert_eq!(calls.batches[0].len(), 2);
@@ -2421,9 +2417,6 @@ async fn remember_retry_case(
                 .await?,
             fixture
                 .remember("current", &format!("{marker} second"))
-                .await?,
-            fixture
-                .remember(&fixture.shared_space, &format!("{marker} shared"))
                 .await?,
         ]),
         RetryStage::LaterChunk => {
@@ -2735,6 +2728,8 @@ async fn retryable_jobs_complete_after_the_same_clients_window_passes() {
 #[derive(Debug)]
 struct ConcurrentBatchesEmbedding {
     together: tokio::sync::Barrier,
+    /// The size of every batch the provider answered.
+    batch_sizes: std::sync::Mutex<Vec<usize>>,
 }
 
 #[async_trait::async_trait]
@@ -2751,6 +2746,10 @@ impl proxiima_core::embedding::EmbeddingClient for ConcurrentBatchesEmbedding {
         texts: &[String],
     ) -> Result<Vec<Vec<f32>>, proxiima_core::embedding::LlmError> {
         self.together.wait().await;
+        self.batch_sizes
+            .lock()
+            .expect("batch sizes lock")
+            .push(texts.len());
         Ok(texts
             .iter()
             .map(|_| vec![1.0; proxiima_core::embedding::EmbeddingDim::D1024.width()])
@@ -2793,6 +2792,7 @@ async fn a_drain_pass_sends_its_concurrent_batches_at_once() {
     let result: Result<(), Box<dyn std::error::Error>> = async {
         let client = Arc::new(ConcurrentBatchesEmbedding {
             together: tokio::sync::Barrier::new(2),
+            batch_sizes: std::sync::Mutex::default(),
         });
         fixture.router.set_owner(
             fixture.personal,
@@ -2826,6 +2826,64 @@ async fn a_drain_pass_sends_its_concurrent_batches_at_once() {
     .await;
     fixture.shutdown().await;
     result.expect("concurrent drain pass");
+}
+
+/// One batch claimed from interleaved Owners sends its Owners' calls at once:
+/// the provider answers neither until both arrived, so a drain that sent them
+/// one after another, a call per Owner, would never finish.
+#[tokio::test]
+async fn a_batch_from_interleaved_owners_sends_its_owners_at_once() {
+    use proxiima_core::embedding::EmbeddingRuntimePolicy;
+    let split_db = clone_split_core_db("proxiima_core_drain_owner_groups")
+        .await
+        .expect("PG required for tests");
+    let fixture =
+        TwoOwnerFixture::boot_with_policy(split_db.name(), EmbeddingRuntimePolicy::default())
+            .await
+            .expect("routing fixture");
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let provider = Arc::new(ConcurrentBatchesEmbedding {
+            together: tokio::sync::Barrier::new(2),
+            batch_sizes: std::sync::Mutex::default(),
+        });
+        let client = proxiima_core::embedding::BoundEmbeddingClient::bind(provider.clone())
+            .expect("lane width");
+        for owner in [fixture.personal, fixture.shared] {
+            fixture.router.set_owner(owner, Some(client.clone()));
+        }
+        // Queue order alternates the two Owners, so the one batch holds a
+        // group of two per Owner.
+        let mut handles = Vec::new();
+        for round in 0..2 {
+            for space in ["current", fixture.shared_space.as_str()] {
+                handles.push(
+                    fixture
+                        .remember(space, &format!("needle interleaved {round}"))
+                        .await?,
+                );
+            }
+        }
+        let engine = fixture.built.host().engine();
+        let drained = tokio::time::timeout(
+            RETRY_RECOVERY_PATIENCE,
+            engine.drain_embedding_jobs(EmbeddingRuntimePolicy::default().drain_pass_size()),
+        )
+        .await
+        .expect("both owners were at the provider together")?;
+        assert_eq!((drained.processed, drained.failed), (4, 0));
+        assert_eq!(
+            *provider.batch_sizes.lock().expect("batch sizes lock"),
+            [2, 2],
+            "one call per Owner, each carrying that Owner's two texts"
+        );
+        for handle in handles {
+            assert!(fixture.jobs(&handle).await?.is_empty());
+        }
+        Ok(())
+    }
+    .await;
+    fixture.shutdown().await;
+    result.expect("owner groups drain");
 }
 
 /// A store whose vectors live in a host index reached over the network form:

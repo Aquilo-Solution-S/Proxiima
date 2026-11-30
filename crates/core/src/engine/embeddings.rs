@@ -1282,10 +1282,10 @@ impl Engine {
     }
 
     /// [`Self::drain_embedding_jobs`], yielding to `stop` during pre-claim
-    /// blocked-owner route refreshes, before claiming new batches, and before
-    /// starting each remaining Owner's route lookup or embedding work inside a
-    /// claimed batch (releasing unstarted claims through the fenced release
-    /// path) so a stalled route gateway cannot delay quiesce or shutdown.
+    /// blocked-owner route refreshes, before claiming new batches, and during
+    /// each Owner's route lookup or before its next space inside a claimed
+    /// batch (releasing unstarted claims through the fenced release path) so a
+    /// stalled route gateway cannot delay quiesce or shutdown.
     ///
     /// # Errors
     ///
@@ -1489,11 +1489,16 @@ impl Engine {
         }
     }
 
-    /// Settle one claimed batch: pair it with its texts, then embed it Owner
-    /// by Owner, stopping before any remaining Owner once `stop` fires and
-    /// releasing unstarted claims through the fenced release path. The one
-    /// place a storage error leaves claims behind; the caller releases
-    /// whatever this left `processing`.
+    /// Settle one claimed batch: pair it with its texts, then embed its Owners
+    /// side by side. Claims come in queue order, so a batch from interleaved
+    /// Owners holds one small group per Owner; embedding the groups one after
+    /// another would make each a provider call awaited after the last. A batch
+    /// holds at most `batch_size` groups, so a drain pass has at most
+    /// `drain_pass_size` calls in flight. Every group runs to its end, then the
+    /// first error returns. Once `stop` fires, a group not yet started releases its
+    /// claims through the fenced release path. The one place a storage
+    /// error leaves claims behind; the caller releases whatever this left
+    /// `processing`.
     async fn drain_claimed<F: std::future::Future<Output = ()>>(
         &self,
         claims: Vec<EmbeddingJobClaim>,
@@ -1507,22 +1512,31 @@ impl Engine {
             return Ok(());
         }
         let batch = self.texted_claims(claims, outcome).await?;
-        let mut owner_groups = group_claims(batch, |(claim, _)| claim.owner).into_iter();
-        while let Some((owner, owner_batch)) = owner_groups.next() {
-            if stop.is_stopped() {
-                let mut unstarted: Vec<EmbeddingJobClaim> =
-                    owner_batch.into_iter().map(|(claim, _)| claim).collect();
-                for (_, rest) in owner_groups {
-                    unstarted.extend(rest.into_iter().map(|(claim, _)| claim));
+        let groups = group_claims(batch, |(claim, _)| claim.owner)
+            .into_iter()
+            .map(|(owner, owner_batch)| async move {
+                let mut settled = EmbeddingDrainOutcome::default();
+                if stop.is_stopped() {
+                    let unstarted: Vec<EmbeddingJobClaim> =
+                        owner_batch.into_iter().map(|(claim, _)| claim).collect();
+                    self.release_claims_fenced(&unstarted, "embedding drain stopped")
+                        .await;
+                    return (settled, Ok(()));
                 }
-                self.release_claims_fenced(&unstarted, "embedding drain stopped")
+                let result = self
+                    .drain_owner_batch(owner, owner_batch, policy, stop, &mut settled)
                     .await;
-                return Ok(());
+                (settled, result)
+            });
+        let mut failure = None;
+        for (settled, result) in futures::future::join_all(groups).await {
+            outcome.processed += settled.processed;
+            outcome.failed += settled.failed;
+            if let Err(err) = result {
+                failure.get_or_insert(err);
             }
-            self.drain_owner_batch(owner, owner_batch, policy, stop, outcome)
-                .await?;
         }
-        Ok(())
+        failure.map_or(Ok(()), Err)
     }
 
     /// `Proxiima.Embeddings.claimRecovery`.

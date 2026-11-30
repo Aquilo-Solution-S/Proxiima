@@ -12,9 +12,9 @@ def requestSecondsMax : Nat := 3600
 def batchSize : Nat := 32
 /-- Maximum texts per provider batch. -/
 def batchSizeMax : Nat := 1024
-/-- Concurrent provider batches when the host leaves it unset. -/
+/-- Batches a drain pass sends at once, each its Owners' claims at once, when the host leaves it unset. -/
 def drainConcurrency : Nat := 1
-/-- Maximum concurrent provider batches in one drain. -/
+/-- Maximum batches a drain pass sends at once. -/
 def drainConcurrencyMax : Nat := 64
 /-- First idle poll interval in seconds when the host leaves it unset. -/
 def idleSeconds : Nat := 5

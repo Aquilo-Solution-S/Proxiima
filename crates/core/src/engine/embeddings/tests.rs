@@ -559,29 +559,23 @@ async fn route_failure_matches_ledger_vectors() {
 /// unstarted claim through the fenced `release_embedding_jobs` path.
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn drain_embedding_jobs_until_stops_between_owners_and_releases_unstarted_claims() {
+async fn drain_embedding_jobs_until_stops_every_stalled_owner_and_releases_their_claims() {
     use std::sync::{Arc, Mutex};
 
     use crate::embedding::{EmbeddingDim, EmbeddingRoute, EmbeddingRouteError, EmbeddingRouter};
     use crate::{EmbeddingJobClaim, EmbeddingSpace, MemoryId, MemoryKind, OwnerId};
 
     #[derive(Debug)]
-    struct StallFirstOwnerRouter {
-        first_owner: OwnerId,
-        routed: Mutex<Vec<OwnerId>>,
-        first_entered: Arc<tokio::sync::Notify>,
+    struct StallEveryOwnerRouter {
+        entered: Arc<tokio::sync::Notify>,
     }
 
     #[async_trait::async_trait]
-    impl EmbeddingRouter for StallFirstOwnerRouter {
-        async fn route(&self, owner: &OwnerId) -> Result<EmbeddingRoute, EmbeddingRouteError> {
-            self.routed.lock().unwrap().push(*owner);
-            if *owner == self.first_owner {
-                self.first_entered.notify_one();
-                std::future::pending::<()>().await;
-                unreachable!()
-            }
-            Ok(EmbeddingRoute::none())
+    impl EmbeddingRouter for StallEveryOwnerRouter {
+        async fn route(&self, _owner: &OwnerId) -> Result<EmbeddingRoute, EmbeddingRouteError> {
+            self.entered.notify_one();
+            std::future::pending::<()>().await;
+            unreachable!()
         }
     }
 
@@ -618,11 +612,9 @@ async fn drain_embedding_jobs_until_stops_between_owners_and_releases_unstarted_
         Arc::new(StaticTextPort),
     );
 
-    let first_entered = Arc::new(tokio::sync::Notify::new());
-    let router = Arc::new(StallFirstOwnerRouter {
-        first_owner: owner_a,
-        routed: Mutex::new(Vec::new()),
-        first_entered: Arc::clone(&first_entered),
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let router = Arc::new(StallEveryOwnerRouter {
+        entered: Arc::clone(&entered),
     });
     let engine = crate::Engine::new_or_panic_for_tests(
         crate::SpiiceRegistry::new().try_freeze().expect("freeze"),
@@ -639,9 +631,11 @@ async fn drain_embedding_jobs_until_stops_between_owners_and_releases_unstarted_
             .await
     });
 
-    tokio::time::timeout(std::time::Duration::from_secs(5), first_entered.notified())
-        .await
-        .expect("owner_a entered stalled route lookup");
+    for _ in 0..2 {
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+            .await
+            .expect("each owner entered its stalled route lookup");
+    }
     let _ = stop_tx.send(());
 
     let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), drain)
@@ -650,18 +644,13 @@ async fn drain_embedding_jobs_until_stops_between_owners_and_releases_unstarted_
         .expect("join")
         .expect("drain returns Ok");
     assert_eq!(outcome.processed, 0);
-    assert_eq!(
-        *router.routed.lock().unwrap(),
-        vec![owner_a],
-        "must not start HTTP route lookups for remaining owners after stop"
-    );
     let mut released = job_port.released.lock().unwrap().clone();
     released.sort();
     let mut expected = vec![job_a, job_b];
     expected.sort();
     assert_eq!(
         released, expected,
-        "every unstarted claim in the batch must be released through the fenced release path"
+        "every stalled owner's claims must be released through the fenced release path"
     );
 }
 
@@ -1758,15 +1747,15 @@ async fn a_backfill_through_an_alias_routes_the_resolved_owner() {
     case.assert_routed_for_canonical(&enqueued[0]);
 }
 
-/// One claimed batch holds Owner 1's and Owner 2's claims. While Owner 1's
-/// provider call is in flight, a model move fences Owner 2 at revision 2,
-/// and Owner 2's gateway then still serves revision 1, which names the
-/// retired model. Owner 2's minimum is read when its turn in the batch
-/// comes, so the retired model never sees its text and its claim goes back
-/// to the queue.
+/// One claimed batch holds an Owner's claims in two spaces, the current model
+/// and the next. While the provider call for the first space is in flight, a
+/// model move fences the Owner at revision 2, and its gateway then still
+/// serves revision 1, which names the retired model for the second space. The
+/// Owner's minimum is read again before the second space, so the retired
+/// model never sees its text and its claim goes back to the queue.
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn a_move_during_an_earlier_owners_embed_keeps_a_later_owner_off_its_retired_model() {
+async fn a_move_during_an_owners_embed_keeps_its_next_space_off_the_retired_model() {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -1847,19 +1836,12 @@ async fn a_move_during_an_earlier_owners_embed_keeps_a_later_owner_off_its_retir
     let replacement =
         BoundEmbeddingClient::bind(Arc::new(ConstantEmbedding::zero("model-b"))).expect("bind");
 
-    let first = OwnerId::new(uuid::Uuid::from_u128(6001));
-    let second = OwnerId::new(uuid::Uuid::from_u128(6002));
-    let lagging = EmbeddingRoute::current(retired.clone()).with_revision(1);
+    let owner = OwnerId::new(uuid::Uuid::from_u128(6001));
+    let lagging = EmbeddingRoute::moving(Some(held.clone()), retired.clone())
+        .expect("a move to a new space")
+        .with_revision(1);
     let router = Arc::new(Routes(Mutex::new(
-        [
-            (
-                first,
-                EmbeddingRoute::current(held.clone()).with_revision(1),
-            ),
-            (second, lagging.clone()),
-        ]
-        .into_iter()
-        .collect(),
+        [(owner, lagging.clone())].into_iter().collect(),
     )));
     let claim = |n: u128, owner: OwnerId, space: &crate::EmbeddingSpace| EmbeddingJobClaim {
         job_id: uuid::Uuid::from_u128(n),
@@ -1870,11 +1852,11 @@ async fn a_move_during_an_earlier_owners_embed_keeps_a_later_owner_off_its_retir
         deferred: false,
         claim_token: uuid::Uuid::from_u128(n + 200),
     };
-    let second_job = uuid::Uuid::from_u128(6012);
+    let next_space_job = uuid::Uuid::from_u128(6012);
     let job_port = Arc::new(RecordingJobPort {
         pending: Mutex::new(vec![
-            claim(6011, first, held.space()),
-            claim(6012, second, retired.space()),
+            claim(6011, owner, held.space()),
+            claim(6012, owner, retired.space()),
         ]),
         ..RecordingJobPort::default()
     });
@@ -1890,14 +1872,14 @@ async fn a_move_during_an_earlier_owners_embed_keeps_a_later_owner_off_its_retir
     let move_second = async {
         started.notified().await;
         let set = |route: EmbeddingRoute| {
-            router.0.lock().expect("routes lock").insert(second, route);
+            router.0.lock().expect("routes lock").insert(owner, route);
         };
         set(EmbeddingRoute::current(replacement).with_revision(2));
         assert!(matches!(
             engine
-                .fence_embedding_writes_at_revision(&second, 2)
+                .fence_embedding_writes_at_revision(&owner, 2)
                 .await
-                .expect("fence the second owner at revision 2"),
+                .expect("fence the owner at revision 2"),
             crate::AtRevision::Done(_)
         ));
         set(lagging);
@@ -1909,12 +1891,12 @@ async fn a_move_during_an_earlier_owners_embed_keeps_a_later_owner_off_its_retir
     assert_eq!(
         retired_calls.load(Ordering::SeqCst),
         0,
-        "the retired model never sees the second owner's text"
+        "the retired model never sees the owner's text"
     );
     assert_eq!(
         *job_port.released.lock().expect("released lock"),
-        vec![second_job],
-        "the second owner backs off and its claim goes back to the queue"
+        vec![next_space_job],
+        "the owner backs off and its next-space claim goes back to the queue"
     );
 }
 

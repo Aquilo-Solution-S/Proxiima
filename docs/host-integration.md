@@ -246,7 +246,7 @@ and [the transactional DROP guard](contributing.md#migrations).
 
 The engine does not queue embedding calls; the provider queues or refuses what
 exceeds its capacity. `EmbeddingRuntimePolicy::with_drain_concurrency` sets how
-many batches a drain pass sends at once. Every search query goes through the
+many batches a drain pass sends at once; a batch sends the claims of each of its Owners at once. Every search query goes through the
 client's `EmbeddingClient::embed_query` operation; its default uses the
 ordinary embedding algorithm, and an HTTP adapter can carry the query purpose
 to a host's admission boundary ([operate](operate.md#probes-and-shutdown)).

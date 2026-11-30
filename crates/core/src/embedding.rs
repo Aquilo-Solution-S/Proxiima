@@ -139,7 +139,8 @@ pub const MAX_EMBED_STALE_CLAIM_TIMEOUT: Duration =
 /// The engine and maintenance boundaries apply one request deadline to each
 /// provider call. The shipped OpenAI-compatible adapter also applies its
 /// timeout at the HTTP layer. Calls are not queued in the engine: a drain pass
-/// sends up to `drain_concurrency` batches at once, a search query goes out
+/// sends up to `drain_concurrency` batches at once and each batch its Owners'
+/// claims at once, a search query goes out
 /// when it is asked, and the provider queues or refuses what exceeds its capacity.
 /// Claims are renewed on a separate task every third of
 /// `stale_claim_timeout`, so poison isolation and chunk rescue may make

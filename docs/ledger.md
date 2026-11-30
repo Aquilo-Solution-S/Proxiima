@@ -2050,9 +2050,9 @@ stateDiagram-v2
 
 **batch size max** = 1024: Maximum texts per provider batch.
 
-**drain concurrency** = 1: Concurrent provider batches when the host leaves it unset.
+**drain concurrency** = 1: Batches a drain pass sends at once, each its Owners' claims at once, when the host leaves it unset.
 
-**drain concurrency max** = 64: Maximum concurrent provider batches in one drain.
+**drain concurrency max** = 64: Maximum batches a drain pass sends at once.
 
 **idle seconds** = 5: First idle poll interval in seconds when the host leaves it unset.
 
