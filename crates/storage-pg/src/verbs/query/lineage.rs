@@ -134,7 +134,6 @@ pub(crate) async fn walk_memory_lineage_on_connection(
             edges: Vec::new(),
             truncated: false,
             next_cursor: None,
-            external_edges: Vec::new(),
         });
     }
     let owner_ids: Vec<Uuid> = read_owners
@@ -216,7 +215,6 @@ async fn assemble_lineage_page_on_connection(
             edges: Vec::new(),
             truncated: false,
             next_cursor: None,
-            external_edges: Vec::new(),
         }));
     }
     let live: HashMap<MemoryId, MemoryKind> = rows
@@ -257,14 +255,6 @@ async fn assemble_lineage_page_on_connection(
             distance: node_distance(direction, start, &hops, id),
         })
         .collect();
-    let live: HashMap<MemoryId, MemoryKind> = live
-        .into_iter()
-        .filter(|(id, _)| on_page.contains(&id.into_inner()))
-        .collect();
-    // Other-store edges (origin or reference) of the page's visible nodes.
-    let visible_ids: Vec<Uuid> = live.keys().map(|id| id.into_inner()).collect();
-    let external_edges =
-        external_edges_on_connection(&mut *connection, &visible_ids, owner_ids).await?;
     let next_cursor = truncated.then(|| {
         let last = hops.last().expect("truncated page is non-empty");
         MemoryLineageCursor {
@@ -278,7 +268,6 @@ async fn assemble_lineage_page_on_connection(
         edges,
         truncated,
         next_cursor,
-        external_edges,
     }))
 }
 
@@ -408,8 +397,8 @@ pub(crate) async fn unread_targets_on_connection(
 }
 
 /// Other-store edges `(memory, other-store memory, kind)` recorded for
-/// `memory_ids`, in `(memory, other-store memory)` order. The one statement
-/// both a lineage page and the shared ancestor walk read (#480). Rows are
+/// `memory_ids`, in `(memory, other-store memory)` order, for the shared
+/// ancestor walk (#480). Rows are
 /// bound by the memory's owner RLS; the owner filter repeats it for the
 /// fixture lane without policies.
 pub(crate) async fn external_edges_on_connection(

@@ -25,6 +25,8 @@ use super::{AgentMemoryApp, call_test_model_tool, read_test_model_resource, spac
 #[derive(Clone)]
 enum Entry {
     Readable(Box<RemoteMemory>),
+    /// Readable by this one person only; `NotFound` to everyone else.
+    ReadableBy(UserId, Box<RemoteMemory>),
     Denied,
     Erased,
     /// The store fails the read instead of answering it.
@@ -246,6 +248,13 @@ impl OtherStores for FakeStores {
             if matches!(entry, Some(Entry::Unavailable)) {
                 return Err(OtherStoresError::Unavailable("store is down".into()));
             }
+            let entry = match entry {
+                Some(Entry::ReadableBy(person, memory)) if person == caller.authz.subject() => {
+                    Some(Entry::Readable(memory))
+                }
+                Some(Entry::ReadableBy(..)) => Some(Entry::Denied),
+                entry => entry,
+            };
             Ok(match entry {
                 Some(Entry::Readable(memory)) => RemoteRead::Found(match at {
                     ReadAt::Version => memory,
@@ -264,7 +273,9 @@ impl OtherStores for FakeStores {
                         .unwrap_or(memory),
                 }),
                 Some(Entry::Erased) => RemoteRead::Erased,
-                Some(Entry::Denied | Entry::Unavailable) | None => RemoteRead::NotFound,
+                Some(Entry::Denied | Entry::ReadableBy(..) | Entry::Unavailable) | None => {
+                    RemoteRead::NotFound
+                }
             })
         })
     }
@@ -1738,6 +1749,131 @@ async fn lineage_nodes_carry_their_hop_distance() {
     }
     .await;
     result.expect("lineage distance test failed");
+}
+
+/// A walk names another store's memory only to a reader that store admits:
+/// a Fact-only reader walking a readable Fact gets the origin its store
+/// refuses that reader as a redacted target, with its id on no page and in
+/// no cursor; a reader the store admits gets the id.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one Fact walked by two readers, page by page
+async fn a_walk_redacts_a_remote_leaf_its_store_refuses_the_reader() {
+    let split_db = clone_split_core_db("proxiima_other_stores_redacted_leaf")
+        .await
+        .expect("PG required for tests");
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let author = OwnerId::from(UserId::new(Uuid::now_v7()));
+        let reader = OwnerId::from(UserId::new(Uuid::now_v7()));
+        let shared = OwnerId::from(proxiima_core::GroupId::new(Uuid::now_v7()));
+        // Newest target first: the refused origin leads the walk's order, so
+        // a one-edge page would end on it.
+        let mut leaves = [
+            remote_id(1, "leaf-a"),
+            remote_id(1, "leaf-b"),
+            remote_id(1, "leaf-c"),
+        ];
+        leaves.sort_unstable_by(|a, b| b.cmp(a));
+        let [refused, first, second] = leaves;
+        let fake = Arc::new(
+            FakeStores::default()
+                .with(
+                    1,
+                    refused,
+                    Entry::ReadableBy(author.as_user(), fact(refused, "the author's basis")),
+                )
+                .with(1, first, Entry::Readable(fact(first, "first basis")))
+                .with(1, second, Entry::Readable(fact(second, "second basis"))),
+        );
+        let built = Proxiima::<AgentMemoryApp>::app()
+            .configure(|b| {
+                b.database_url(split_db.runtime_url())
+                    .platform_database_url(split_db.platform_url())
+                    .store_number(0)
+                    .owner(author)
+                    .served_surface(proxiima_core::ServedSurface::All)
+                    .other_stores(fake.clone())
+            })
+            .build()
+            .await?;
+        let tools = built.host().core_mcp_tools();
+        let author_authz = space_authz(author, vec![author, shared], Role::admin());
+        let reader_authz = space_authz(reader, vec![reader, shared], Role::ingest());
+        let made = call_test_model_tool(
+            &tools,
+            author_authz.clone(),
+            author,
+            "core_remember",
+            serde_json::json!({
+                "space": shared.to_string(), "title": "shared fact", "body": "shared fact",
+            }),
+        )
+        .await?;
+        let fact_handle = made["handle"].as_str().ok_or("handle")?.to_owned();
+        let admin = sqlx::PgPool::connect(&split_db.admin_url()).await?;
+        for leaf in leaves {
+            proxiima_storage_pg::test_fixtures::create_external_origin(
+                &admin,
+                proxiima_core::MemoryId::new(fact_handle.parse()?),
+                leaf,
+            )
+            .await?;
+        }
+        admin.close().await;
+        let base = format!("proxiima://memory/{fact_handle}/lineage?direction=ancestors");
+
+        // The Fact-only reader, one edge per page.
+        let refused_id = refused.to_string();
+        let mut targets = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut pages = 0;
+        loop {
+            pages += 1;
+            let uri = match &cursor {
+                Some(cursor) => format!("{base}&limit=1&cursor={cursor}"),
+                None => format!("{base}&limit=1"),
+            };
+            let page = read_test_model_resource(&tools, reader_authz.clone(), reader, &uri).await?;
+            assert!(!page.to_string().contains(&refused_id), "{page}");
+            for edge in page["edges"].as_array().ok_or("edges")? {
+                assert_eq!(edge["source"], fact_handle.as_str(), "{page}");
+                targets.push(edge["target"].as_str().ok_or("target")?.to_owned());
+            }
+            let Some(next) = page["next_cursor"].as_str() else {
+                break;
+            };
+            let wrapped: serde_json::Value =
+                proxiima_core::catalog::cursor::decode_token(next).ok_or("cursor")?;
+            assert!(!wrapped.to_string().contains(&refused_id), "{wrapped}");
+            cursor = Some(next.to_owned());
+        }
+        // The first page runs past the refused edge and ends on a named one.
+        assert_eq!(pages, 2, "{targets:?}");
+        assert_eq!(
+            targets,
+            [
+                "redacted target".to_owned(),
+                first.to_string(),
+                second.to_string()
+            ],
+            "every edge once, the refused one redacted"
+        );
+
+        // The author, whom the store admits, gets the id.
+        let page = read_test_model_resource(&tools, author_authz, author, &base).await?;
+        assert_eq!(
+            edge_kind(&page, &fact_handle, refused).as_deref(),
+            Some("origin"),
+            "{page}"
+        );
+        let leaf = node(&page, &refused_id).ok_or("the admitted leaf is a node")?;
+        assert_eq!(leaf["store"], 1, "{leaf}");
+        assert!(leaf.get("status").is_none(), "{leaf}");
+
+        built.shutdown().await;
+        Ok(())
+    }
+    .await;
+    result.expect("redacted remote leaf test failed");
 }
 
 /// Other stores whose list never answers.

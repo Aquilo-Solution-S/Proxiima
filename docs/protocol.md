@@ -336,8 +336,10 @@ derive sources, interpret subjects) fails with JSON-RPC `-32000` and `error.data
 `store-unavailable`); retry it. The batch read `proxiima://memories` lists such
 ids in `unanswered`, beside `missing` (an answered not-found, erased, or
 unknown store). Lineage keeps such an origin as a node with status
-`unavailable` and an `unavailable_reason`: `not readable`, `store
-unavailable`, `deadline exceeded`, or `origin limit exceeded`. The edge to another
+`unavailable` and an `unavailable_reason`: `store unavailable`, `deadline
+exceeded`, or `origin limit exceeded`. Lineage names an origin its store
+refuses the caller, or that no store knows, nowhere: its edge has the target
+`redacted target` and it has no node. The edge to another
 store's memory carries its recorded kind: `origin` for a derivation's source,
 `reference` for an interpretation's subject, `read` for a memory the host says
 the session read (descendant walks from that memory cannot see it). Lineage ancestors and
@@ -349,8 +351,7 @@ target the reader may know, so its cursor names no redacted target: it hands
 trailing redacted edges on, and runs past `limit` only when its first `limit`
 edges all have a redacted target, through the next one that does not. In
 `core_think` such a memory is a leaf visit with `store`, its
-`edge` kind, and the same `status`/`unavailable_reason` when it could not be
-read.
+`edge` kind, and a `status`/`unavailable_reason` when it could not be read.
 
 Goal evidence (`core_goal` set, modify, decompose children, `mark_achieved`)
 may name a memory on another store. The write reads it there as the caller

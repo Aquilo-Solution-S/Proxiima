@@ -677,7 +677,19 @@ impl OtherStoresService {
         caller: StoreCaller<'_>,
         handles: &[Uuid],
     ) -> Vec<Result<RemoteOriginRead, OtherStoresError>> {
-        self.read_many_bounded(caller, handles)
+        let deadline = tokio::time::Instant::now() + DEFAULT_REMOTE_BATCH_DEADLINE;
+        self.read_origins_until(caller, handles, deadline).await
+    }
+
+    /// [`Self::read_origins_bounded`] under a deadline the caller holds
+    /// across several batches of one call.
+    pub(crate) async fn read_origins_until(
+        &self,
+        caller: StoreCaller<'_>,
+        handles: &[Uuid],
+        deadline: tokio::time::Instant,
+    ) -> Vec<Result<RemoteOriginRead, OtherStoresError>> {
+        self.read_many_until(caller, handles, deadline)
             .await
             .into_iter()
             .zip(handles)
@@ -711,6 +723,16 @@ impl OtherStoresService {
         caller: StoreCaller<'_>,
         handles: &[Uuid],
     ) -> Vec<Result<RemoteRead, OtherStoresError>> {
+        let deadline = tokio::time::Instant::now() + DEFAULT_REMOTE_BATCH_DEADLINE;
+        self.read_many_until(caller, handles, deadline).await
+    }
+
+    async fn read_many_until(
+        &self,
+        caller: StoreCaller<'_>,
+        handles: &[Uuid],
+        deadline: tokio::time::Instant,
+    ) -> Vec<Result<RemoteRead, OtherStoresError>> {
         let mut by_store: std::collections::BTreeMap<u16, Vec<(usize, Uuid)>> =
             std::collections::BTreeMap::new();
         for (index, handle) in handles.iter().copied().enumerate() {
@@ -720,7 +742,6 @@ impl OtherStoresService {
                 .push((index, handle));
         }
 
-        let deadline = tokio::time::Instant::now() + DEFAULT_REMOTE_BATCH_DEADLINE;
         let groups = by_store.into_values().map(|entries| async move {
             stream::iter(entries)
                 .map(|(index, handle)| async move {

@@ -245,12 +245,12 @@ impl proxiima::host::OtherStores for ForwardTo {
 /// Acceptance item 2 of #488, end to end and without an object store:
 /// after `core_forget`, lexical and semantic search, recall by question and
 /// by subject, a walk, a by-id read and a batch read return nothing for the
-/// memory, and another store reading it through its port sees it as
-/// unavailable. Each leg is asserted before the forget too, so an empty
+/// memory, and another store reading it through its port sees it as a
+/// redacted target. Each leg is asserted before the forget too, so an empty
 /// answer is about the forget and not the fixture.
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // one story: control, forget, every read path, both stores
-async fn a_forgotten_memory_reads_as_absent_everywhere_and_unavailable_from_another_store() {
+async fn a_forgotten_memory_reads_as_absent_everywhere_and_redacted_from_another_store() {
     // Store 1 is migrated by its own migrate step: a template clone holds
     // store number 0.
     let second_db = proxiima_pg_testkit::SplitRoleDb::create("proxiima_forgotten_reads_b", &[])
@@ -414,11 +414,18 @@ async fn a_forgotten_memory_reads_as_absent_everywhere_and_unavailable_from_anot
         let listed = handles(&found, "memories", "memory");
         assert_eq!(listed, vec![kept.clone()], "{found}");
 
-        // Store 0 through the port: unavailable, not readable, no hit.
+        // Store 0 through the port: a redacted target, not named, no hit.
         let lineage = first_read(remote_walk).await?;
-        let node = remote_node(&lineage).ok_or("remote node stays named")?;
-        assert_eq!(node["status"], "unavailable", "{lineage}");
-        assert_eq!(node["unavailable_reason"], "not readable", "{lineage}");
+        assert!(remote_node(&lineage).is_none(), "{lineage}");
+        assert!(!has(&lineage), "{lineage}");
+        assert!(
+            lineage["edges"]
+                .as_array()
+                .ok_or("edges")?
+                .iter()
+                .any(|edge| edge["source"] == derived.as_str() && edge["target"] == "redacted target"),
+            "{lineage}"
+        );
         let found = first_read(remote_batch).await?;
         assert!(handles(&found, "memories", "memory").is_empty(), "{found}");
         let found = first_call("core_search_memories", remote_search).await?;

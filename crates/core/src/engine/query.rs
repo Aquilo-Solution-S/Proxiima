@@ -210,9 +210,9 @@ impl Engine {
     /// Its ancestors follow local `origin` pins only. It does NOT apply the
     /// shared ancestor-edge rule (declared payload subjects as `reference`,
     /// other-store memories as leaves) that the `walk_memory_lineage` tool
-    /// and `core_think` follow (`catalog::core_tools::ancestry`, #480); the
-    /// other-store rows of the page's nodes come back unexpanded in
-    /// `external_edges`. Descendants follow `origin` pins, as the tool does.
+    /// and `core_think` follow (`catalog::core_tools::ancestry`, #480), and
+    /// names no other-store memory. Descendants follow `origin` pins, as the
+    /// tool does.
     /// Every node carries its real hop distance (the start is 0, a memory
     /// first reached n hops away is n), in both directions and on every
     /// page.
@@ -231,14 +231,16 @@ impl Engine {
             .await
     }
 
-    /// Other-store edges recorded for `memory_ids` (#480): the rows a
-    /// lineage page reports, read under the same auth shape as `Query`.
+    /// Other-store edges recorded for `memory_ids` (#480), read under the
+    /// same auth shape as `Query`. A row names a memory its store may refuse
+    /// the caller: the ancestor walk renders each only as that store answers
+    /// the caller.
     ///
     /// # Errors
     ///
     /// Returns `Forbidden` when the context authorizes no reads, or
     /// `Internal` when storage fails. An all-vetoed read set reads nothing.
-    pub async fn external_edges(
+    pub(crate) async fn external_edges(
         &self,
         authz: &AuthzContext,
         memory_ids: &[crate::MemoryId],
@@ -483,7 +485,6 @@ pub(in crate::engine) async fn walk_memory_lineage_authorized(
             edges: Vec::new(),
             truncated: false,
             next_cursor: None,
-            external_edges: Vec::new(),
         });
     }
     ports

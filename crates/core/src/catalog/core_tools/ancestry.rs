@@ -1,12 +1,13 @@
 //! Shared ancestor traversal for Think and memory lineage.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use uuid::Uuid;
 
 use crate::spiice::Provenance;
 use crate::storage_ports::other_stores::{
-    MAX_LINEAGE_REMOTE_ORIGINS, NodeStatus, OtherStoresError, RemoteOriginRead, UnavailableReason,
+    DEFAULT_REMOTE_BATCH_DEADLINE, MAX_LINEAGE_REMOTE_ORIGINS, NodeStatus, OtherStoresError,
+    RemoteEdgeTarget, RemoteOriginRead, UnavailableReason,
 };
 use crate::{EdgeKind, GetMemoriesReadRequest, MemoryId};
 use crate::{ToolCtx, ToolError};
@@ -182,6 +183,18 @@ pub(crate) struct RemoteProjection {
     pub(crate) unread: Option<Unread>,
 }
 
+impl RemoteProjection {
+    /// The walk's target for the memory `id` this projects: redacted when
+    /// its store refused the caller it, or no store knows it, so the page
+    /// names it nowhere, as a local target the caller cannot read.
+    pub(crate) fn target(&self, id: Uuid) -> RemoteEdgeTarget {
+        match self.unread {
+            Some(Unread::Unavailable(UnavailableReason::NotReadable)) => RemoteEdgeTarget::Redacted,
+            None | Some(Unread::Erased | Unread::Unavailable(_)) => RemoteEdgeTarget::Visible(id),
+        }
+    }
+}
+
 /// Read `handles` (distinct, in walk order) through the port as the caller,
 /// at most [`MAX_LINEAGE_REMOTE_ORIGINS`] of them under one call-wide
 /// deadline; the rest render as `origin limit exceeded`.
@@ -189,38 +202,85 @@ pub(crate) async fn read_remote_targets(
     ctx: &ToolCtx,
     handles: &[Uuid],
 ) -> HashMap<Uuid, RemoteProjection> {
-    let service = super::other_stores::service(ctx);
-    let has_service = service.is_some();
-    let readable = handles.len().min(MAX_LINEAGE_REMOTE_ORIGINS);
-    let reads = match service {
-        Some(service) if readable > 0 => Some(
-            service
-                .read_origins_bounded(super::other_stores::caller(ctx), &handles[..readable])
-                .await,
-        ),
-        _ => None,
-    };
-    // No port wired: every target is on a store this deployment does not know.
-    let reads = reads.unwrap_or_else(|| {
-        handles[..readable]
+    let mut leaves = RemoteLeaves::new();
+    leaves.read(ctx, handles).await;
+    leaves.read
+}
+
+/// One call's reads of other-store memories: each read once, at most
+/// [`MAX_LINEAGE_REMOTE_ORIGINS`] of them, all under one deadline from the
+/// first read, however often the call asks.
+pub(crate) struct RemoteLeaves {
+    read: HashMap<Uuid, RemoteProjection>,
+    /// Port reads this call may still make.
+    budget: usize,
+    deadline: Option<tokio::time::Instant>,
+}
+
+impl RemoteLeaves {
+    pub(crate) fn new() -> Self {
+        Self {
+            read: HashMap::new(),
+            budget: MAX_LINEAGE_REMOTE_ORIGINS,
+            deadline: None,
+        }
+    }
+
+    /// How the store answered for `id`; `None` before it was asked.
+    pub(crate) fn get(&self, id: Uuid) -> Option<&RemoteProjection> {
+        self.read.get(&id)
+    }
+
+    /// Read the `handles` (in walk order) not yet read, as far as the budget
+    /// reaches; the rest render as `origin limit exceeded`.
+    pub(crate) async fn read(&mut self, ctx: &ToolCtx, handles: &[Uuid]) {
+        let mut asked = HashSet::new();
+        let fresh: Vec<Uuid> = handles
             .iter()
-            .map(|handle| {
-                Err(OtherStoresError::UnknownStore(crate::memory_store_number(
-                    *handle,
-                )))
-            })
-            .collect()
-    });
-    let mut read_by_handle: HashMap<Uuid, _> =
-        handles.iter().take(readable).copied().zip(reads).collect();
-    handles
-        .iter()
-        .map(|handle| {
+            .copied()
+            .filter(|handle| !self.read.contains_key(handle) && asked.insert(*handle))
+            .collect();
+        let service = super::other_stores::service(ctx);
+        let has_service = service.is_some();
+        let readable = fresh.len().min(self.budget);
+        self.budget -= readable;
+        let reads = match service {
+            Some(service) if readable > 0 => {
+                let deadline = *self.deadline.get_or_insert_with(|| {
+                    tokio::time::Instant::now() + DEFAULT_REMOTE_BATCH_DEADLINE
+                });
+                Some(
+                    service
+                        .read_origins_until(
+                            super::other_stores::caller(ctx),
+                            &fresh[..readable],
+                            deadline,
+                        )
+                        .await,
+                )
+            }
+            _ => None,
+        };
+        // No port wired: every target is on a store this deployment does not know.
+        let reads = reads.unwrap_or_else(|| {
+            fresh[..readable]
+                .iter()
+                .map(|handle| {
+                    Err(OtherStoresError::UnknownStore(crate::memory_store_number(
+                        *handle,
+                    )))
+                })
+                .collect()
+        });
+        let mut read_by_handle: HashMap<Uuid, _> =
+            fresh.iter().take(readable).copied().zip(reads).collect();
+        for handle in &fresh {
             let read = read_by_handle.remove(handle);
-            let capped = has_service && read.is_none() && handles.len() > readable;
-            (*handle, project_remote_read(read.as_ref(), capped))
-        })
-        .collect()
+            let capped = has_service && read.is_none();
+            self.read
+                .insert(*handle, project_remote_read(read.as_ref(), capped));
+        }
+    }
 }
 
 pub(crate) fn project_remote_read(

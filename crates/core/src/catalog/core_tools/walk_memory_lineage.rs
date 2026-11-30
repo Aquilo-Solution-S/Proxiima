@@ -5,9 +5,9 @@ use std::collections::{HashMap, HashSet};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::ancestry::{AncestorEdge, AncestorTarget, Unread};
+use super::ancestry::{AncestorEdge, AncestorTarget, RemoteLeaves, Unread};
 use crate::catalog::cursor as wire_cursor;
-use crate::storage_ports::other_stores::{NodeStatus, UnavailableReason};
+use crate::storage_ports::other_stores::{NodeStatus, RemoteEdgeTarget, UnavailableReason};
 use crate::verbs::query::{MemoryLineageCursor, MemoryLineageDirection, MemoryLineageRequest};
 use crate::{MemoryId, MemoryKind};
 use crate::{ToolCtx, ToolError};
@@ -18,7 +18,7 @@ const DEFAULT_DEPTH: u32 = crate::ledger!(Proxiima.Edges.defaultWalkDepth);
 fn lineage_direction_description() -> String {
     use crate::EdgeKind::{Origin, Read, Reference};
     format!(
-        "ancestors (default): follow {origin} pins, declared subjects as {reference} pins, and {read} pins. Other-store targets are leaves. descendants: follow local {origin} and {read} pins inbound.",
+        "ancestors (default): follow {origin} pins, declared subjects as {reference} pins, and {read} pins. Other-store targets are leaves; one its store does not show the caller is a redacted target. descendants: follow local {origin} and {read} pins inbound.",
         origin = Origin.as_str(),
         reference = Reference.as_str(),
         read = Read.as_str(),
@@ -112,10 +112,11 @@ pub struct LineageNodeOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub store: Option<u16>,
     /// Set on an other-store node that could not be read: `erased` (the
-    /// store erased it) or `unavailable` (no port, the store did not answer,
-    /// or the caller may no longer read it); and on a local node the caller
-    /// could read but which is forgotten: `forgotten` (no snippet; the walk
-    /// stops there). The walk never fails on such a node.
+    /// store erased it) or `unavailable` (the store did not answer, or the
+    /// page's cap on other-store reads was reached); and on
+    /// a local node the caller could read but which is forgotten: `forgotten`
+    /// (no snippet; the walk stops there). The walk never fails on such a
+    /// node.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<NodeStatus>,
     /// Why an `unavailable` origin was not read.
@@ -413,12 +414,15 @@ async fn walk_ancestors(
     // The edges past the page that tell whether it continues; more only
     // when they are all redacted, so that the page can end on a named one.
     let mut bound = page_len;
+    // Each other-store leaf is read once per page, however often it widens.
+    let mut leaves = RemoteLeaves::new();
     loop {
         let walk = collect_ancestor_hops(ctx, engine, start, depth, resume, bound).await?;
-        let seen = AncestorSeen::read(ctx, engine, &local_ids(start, &walk.hops)).await?;
+        let seen = AncestorSeen::read(ctx, engine, start, &walk.hops, leaves).await?;
         let end = crate::page_end(walk.hops.len(), page_len, |at| seen.names(&walk.hops[at]));
         if end == walk.hops.len() && !walk.exhausted {
             bound = bound.saturating_mul(2).max(page_len.saturating_add(1));
+            leaves = seen.remote;
             continue;
         }
         let AncestorWalk {
@@ -526,21 +530,26 @@ fn local_ids(start: MemoryId, hops: &[AncestorHop]) -> Vec<MemoryId> {
     ids
 }
 
-/// What the reader may see of a walk's local memories: the ones it reads
-/// live, and what it may know of the rest.
+/// What the reader may see of a walk's memories: the local ones it reads
+/// live, what it may know of the rest, and how each other store answers
+/// for its memories the readable ones name.
 struct AncestorSeen {
     readable: Vec<crate::verbs::query::MemoryLineageNode>,
     live: HashMap<MemoryId, MemoryKind>,
     unread: crate::verbs::query::UnreadTargets,
+    remote: RemoteLeaves,
 }
 
 impl AncestorSeen {
     async fn read(
         ctx: &ToolCtx,
         engine: &crate::Engine,
-        ids: &[MemoryId],
+        start: MemoryId,
+        hops: &[AncestorHop],
+        mut remote: RemoteLeaves,
     ) -> Result<Self, ToolError> {
-        let readable = engine.lineage_nodes(ctx.authz(), ids).await?;
+        let ids = local_ids(start, hops);
+        let readable = engine.lineage_nodes(ctx.authz(), &ids).await?;
         let live: HashMap<MemoryId, MemoryKind> = readable
             .iter()
             .map(|node| (node.memory_id, node.kind))
@@ -555,10 +564,23 @@ impl AncestorSeen {
         } else {
             engine.unread_targets(ctx.authz(), &unseen).await?
         };
+        // Distinct, in walk order, of readable sources only.
+        let mut remote_ids = Vec::new();
+        let mut unique = HashSet::new();
+        for hop in hops {
+            if let AncestorTarget::Remote(id) = hop.edge.target
+                && live.contains_key(&hop.edge.source)
+                && unique.insert(id)
+            {
+                remote_ids.push(id);
+            }
+        }
+        remote.read(ctx, &remote_ids).await;
         Ok(Self {
             readable,
             live,
             unread,
+            remote,
         })
     }
 
@@ -570,7 +592,10 @@ impl AncestorSeen {
                     crate::project_memory_target(id, &self.live, &self.unread)
                         != crate::EdgeTargetProjection::Redacted
                 }
-                AncestorTarget::Remote(_) => true,
+                AncestorTarget::Remote(id) => self
+                    .remote
+                    .get(id)
+                    .is_some_and(|leaf| leaf.target(id) != RemoteEdgeTarget::Redacted),
             }
     }
 }
@@ -578,9 +603,9 @@ impl AncestorSeen {
 /// Nodes and edges of an ancestors page. Local nodes carry the hop
 /// distance at which the walk first reached them (`reached`; the start is
 /// 0), as edges and other-store nodes do; a local target the reader cannot
-/// read live is projected by [`crate::project_memory_target`]. Other-store
-/// targets are read in one
-/// bounded batch and placed at their edge's distance.
+/// read live is projected by [`crate::project_memory_target`], an
+/// other-store one by its store's answer in `seen`, placed at its edge's
+/// distance.
 async fn render_ancestor_page(
     ctx: &ToolCtx,
     engine: &crate::Engine,
@@ -594,6 +619,7 @@ async fn render_ancestor_page(
         readable,
         live,
         mut unread,
+        remote,
     } = seen;
     let readable: Vec<_> = readable
         .into_iter()
@@ -655,48 +681,47 @@ async fn render_ancestor_page(
             }
         }
     }
-    append_external_edges(ctx, &mut nodes, &mut edges, external).await;
+    append_external_edges(&mut nodes, &mut edges, external, &remote);
     Ok((nodes, edges))
 }
 
-/// Other-store edges of the page's nodes, each target read through the
-/// port as the caller. A node of another store is a leaf at its edge's
+/// Other-store edges of the page's nodes, each target as its store answered
+/// the caller (`remote`). A node of another store is a leaf at its edge's
 /// distance, over an edge of the recorded kind (`origin`, or `reference`
-/// for an interpretation's subject); erased or unreadable targets render
-/// with a `status` instead of failing the walk.
-async fn append_external_edges(
-    ctx: &ToolCtx,
+/// for an interpretation's subject); erased or unanswered targets render
+/// with a `status` instead of failing the walk. A target its store refused
+/// the caller, or that no store knows, is a redacted target with no node.
+fn append_external_edges(
     nodes: &mut Vec<LineageNodeOutput>,
     edges: &mut Vec<LineageEdgeOutput>,
     external: Vec<(MemoryId, uuid::Uuid, crate::EdgeKind, u8)>,
+    remote: &RemoteLeaves,
 ) {
-    let mut unique = Vec::new();
-    let mut seen = HashSet::new();
-    for (_, origin, _, _) in &external {
-        if seen.insert(*origin) {
-            unique.push(*origin);
-        }
-    }
-    let mut projections = super::ancestry::read_remote_targets(ctx, &unique).await;
+    let mut placed = HashSet::new();
     for (memory_id, origin, edge_kind, distance) in external {
-        let source = memory_id.into_inner().to_string();
-        let handle = origin.to_string();
-        if let Some(remote) = projections.remove(&origin) {
+        // Every leaf of the page was read with it; one that was not is
+        // named nowhere.
+        let target = remote
+            .get(origin)
+            .map_or(RemoteEdgeTarget::Redacted, |leaf| leaf.target(origin));
+        if let (RemoteEdgeTarget::Visible(_), Some(leaf)) = (target, remote.get(origin))
+            && placed.insert(origin)
+        {
             nodes.push(LineageNodeOutput {
-                memory: handle.clone(),
-                space: remote.space,
-                kind: remote.kind,
-                schema_id: remote.schema_id,
-                snippet: remote.snippet,
+                memory: origin.to_string(),
+                space: leaf.space.clone(),
+                kind: leaf.kind.clone(),
+                schema_id: leaf.schema_id.clone(),
+                snippet: leaf.snippet.clone(),
                 distance,
                 store: Some(crate::memory_store_number(origin)),
-                status: remote.unread.map(Unread::status),
-                unavailable_reason: remote.unread.and_then(Unread::reason),
+                status: leaf.unread.map(Unread::status),
+                unavailable_reason: leaf.unread.and_then(Unread::reason),
             });
         }
         edges.push(LineageEdgeOutput {
-            source,
-            target: handle,
+            source: memory_id.into_inner().to_string(),
+            target: super::wire_ref::format_remote_target(target),
             kind: edge_kind,
             distance,
         });
@@ -711,7 +736,7 @@ mod tests {
     };
 
     use super::{LINEAGE_CURSOR, LineageNodeOutput, append_external_edges, lineage_fingerprint};
-    use crate::catalog::core_tools::ancestry::{Unread, project_remote_read};
+    use crate::catalog::core_tools::ancestry::{RemoteLeaves, Unread, project_remote_read};
     use crate::catalog::core_tools::memory_spaces::test_ctx::ctx_for;
     use crate::storage_ports::other_stores::{NodeStatus, RemoteOriginRead, UnavailableReason};
     use crate::storage_ports::other_stores::{
@@ -943,12 +968,14 @@ mod tests {
         let mut edges = Vec::new();
         let started = tokio::time::Instant::now();
         let deadline = crate::storage_ports::other_stores::DEFAULT_REMOTE_BATCH_DEADLINE;
+        let mut remote = RemoteLeaves::new();
         tokio::time::timeout(
             deadline + std::time::Duration::from_millis(1),
-            append_external_edges(&ctx, &mut nodes, &mut edges, origins),
+            remote.read(&ctx, &remote_ids),
         )
         .await
         .expect("lineage page must finish within the call deadline");
+        append_external_edges(&mut nodes, &mut edges, origins, &remote);
         assert!(started.elapsed() <= deadline);
         assert_eq!(reads.load(Ordering::SeqCst), 48);
         assert_eq!(nodes.len(), 200 + 255);
@@ -994,5 +1021,27 @@ mod tests {
                 .iter()
                 .any(|node| node.unavailable_reason == Some(UnavailableReason::DeadlineExceeded))
         );
+    }
+
+    /// A call that asks again for a leaf it already read keeps the first
+    /// answer: it reads each other-store memory once.
+    #[tokio::test(start_paused = true)]
+    async fn a_call_reads_each_remote_leaf_once() {
+        let mut ctx = ctx_for(UserId::new(uuid::Uuid::now_v7()), Vec::new());
+        let reads = Arc::new(AtomicUsize::new(0));
+        ctx.try_insert_service(crate::storage_ports::other_stores::OtherStoresService::new(
+            Arc::new(SlowLineageStore {
+                reads: Arc::clone(&reads),
+            }),
+        ))
+        .expect("the fixture context holds no service");
+        let ids = (0..3)
+            .map(|_| crate::new_memory_uuid(1))
+            .collect::<Vec<_>>();
+        let mut leaves = RemoteLeaves::new();
+        leaves.read(&ctx, &ids[..2]).await;
+        leaves.read(&ctx, &ids).await;
+        assert_eq!(reads.load(Ordering::SeqCst), 3);
+        assert!(ids.iter().all(|id| leaves.get(*id).is_some()));
     }
 }
