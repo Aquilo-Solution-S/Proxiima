@@ -225,15 +225,22 @@ def forwardedReadLimit :
   | .abstraction => ⟨.abstraction, .abstraction, .works, true, true, rfl⟩
   | .perspective => ⟨.perspective, .perspective, .works, true, true, rfl⟩
 
-/-- A forwarded request keeps its subject, verifies owner agreement and resolves only the claim's registered personal or group owner at the configured capped role, read no higher than its claimed ceiling. -/
+/-- The limit a forwarded credential's required Goal claim sets: the role whose Goal access is `goals` and that limits nothing else. The edge meets the configured capped role with it beside the read limit, so a forwarded request names no Goal the party it acts for does not read. -/
+def forwardedGoalLimit :
+    Proxiima.OwnerAuthority.GoalAccess → Proxiima.OwnerAuthority.RolePreset
+  | .none => ⟨.perspective, .perspective, .none, true, true, rfl⟩
+  | .reads => ⟨.perspective, .perspective, .reads, true, true, rfl⟩
+  | .works => ⟨.perspective, .perspective, .works, true, true, rfl⟩
+
+/-- A forwarded request keeps its subject, verifies owner agreement and resolves only the claim's registered personal or group owner at the configured capped role, read no higher than its claimed ceiling and its claimed Goal access. -/
 inductive ForwardingCheck where
   | verifiedIdentityAndWriter | exactOwner | liveCredential | configuredCeiling | claimedReadCeiling
-  | registeredOwner
+  | claimedGoalAccess | registeredOwner
 
-/-- The identity, owner, time, role, read and registry checks for a forwarded request. -/
+/-- The identity, owner, time, role, read, Goal and registry checks for a forwarded request. -/
 def forwardingChecks : List ForwardingCheck :=
   [.verifiedIdentityAndWriter, .exactOwner, .liveCredential, .configuredCeiling,
-    .claimedReadCeiling, .registeredOwner]
+    .claimedReadCeiling, .claimedGoalAccess, .registeredOwner]
 
 /-- The sources that may seal owner authority. -/
 inductive ScopeSource where

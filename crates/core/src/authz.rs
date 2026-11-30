@@ -23,7 +23,7 @@ use tokio::time::{Instant, Sleep};
 
 use crate::MemoryKind;
 use crate::OwnerScope;
-use crate::access::{AccessCeiling, OwnerAccessPort, OwnerRoles, Role};
+use crate::access::{ForwardedReach, OwnerAccessPort, OwnerRoles, Role};
 use crate::auth::{AuthError, Credentials};
 use crate::error::ProtocolError;
 use crate::owner_scope::ScopeGrant;
@@ -464,11 +464,11 @@ impl BoundReadSet {
 }
 
 /// What a verified forwarding credential states: the owner the request acts
-/// for, and the highest memory kind it reads there.
+/// for, and what the party it acts for reaches there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ForwardedClaim {
     owner: OwnerId,
-    read: AccessCeiling,
+    reach: ForwardedReach,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -477,7 +477,7 @@ pub struct AuthzContext {
     capabilities: CapabilitySet,
     auth_path: AuthPath,
     owner_scope: OwnerScopeState,
-    /// Mandatory owner and read ceiling from a verified forwarding
+    /// Mandatory owner and reach from a verified forwarding
     /// credential. It selects no ordinary membership and survives request
     /// narrowing.
     forwarded: Option<ForwardedClaim>,
@@ -1061,17 +1061,17 @@ impl AuthzContext {
     /// Carry a verified forwarding credential without granting owner access.
     ///
     /// For trusted authenticators only: `subject` is the authenticated
-    /// forwarder, and `owner` and `read` come from its verified credential,
-    /// never a request header or tool argument. `read` is the highest memory
-    /// kind the request reads at `owner`: the forwarder states the reach of
-    /// the party it acts for. `writer` is attested by the same credential.
+    /// forwarder, and `owner` and `reach` come from its verified credential,
+    /// never a request header or tool argument. `reach` is what the party the
+    /// forwarder acts for reads at `owner`: its highest memory kind and its
+    /// Goal access. `writer` is attested by the same credential.
     /// The edge must check selection agreement and resolve the registered
     /// owner before any role is granted.
     #[must_use]
     pub fn from_verified_forwarded_owner(
         subject: UserId,
         owner: OwnerId,
-        read: AccessCeiling,
+        reach: ForwardedReach,
         writer: WriterAttribution,
     ) -> Self {
         let mut context = Self::server_resolved_with_writer(
@@ -1079,7 +1079,7 @@ impl AuthzContext {
             AuthPath::HostBearer,
             writer,
         );
-        context.forwarded = Some(ForwardedClaim { owner, read });
+        context.forwarded = Some(ForwardedClaim { owner, reach });
         context
     }
 
@@ -1091,18 +1091,18 @@ impl AuthzContext {
         }
     }
 
-    /// The read ceiling of the verified forwarding credential.
+    /// The reach the verified forwarding credential states.
     #[must_use]
-    pub const fn verified_forwarded_read(&self) -> Option<AccessCeiling> {
+    pub const fn verified_forwarded_reach(&self) -> Option<ForwardedReach> {
         match self.forwarded {
-            Some(claim) => Some(claim.read),
+            Some(claim) => Some(claim.reach),
             None => None,
         }
     }
 
     /// Resolve a verified forwarding claim after owner selection. The result
     /// is sealed to that one owner with the non-managing policy ceiling, met
-    /// with the claim's read ceiling. A missing/expired credential,
+    /// with the claim's reach. A missing/expired credential,
     /// mismatched selection, unknown owner or failed policy/registry lookup
     /// returns no authority.
     pub async fn with_authenticated_forwarded_owner(
@@ -1134,12 +1134,11 @@ impl AuthzContext {
             })
             .ok()??;
         // Forwarded authority uses only the selected owner's capped role,
-        // read no higher than the claim (`Proxiima.Authentication.forwardedReadLimit`).
-        let roles = OwnerRoles::scoped_to(
-            subject,
-            owner,
-            role.role().meet(Role::reading_at_most(claim.read)),
-        );
+        // reaching no further than the claim
+        // (`Proxiima.Authentication.forwardedReadLimit`,
+        // `Proxiima.Authentication.forwardedGoalLimit`).
+        let roles =
+            OwnerRoles::scoped_to(subject, owner, role.role().meet(Role::within(claim.reach)));
         let mut next = self.clone();
         next.owner_scope = OwnerScopeState::Sealed(OwnerScope::from_verified_roles(
             roles,

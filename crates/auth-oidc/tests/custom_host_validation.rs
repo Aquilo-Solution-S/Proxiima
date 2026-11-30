@@ -511,6 +511,7 @@ fn forwarding_claims(owner: Option<serde_json::Value>) -> serde_json::Value {
         "by": forwarded_writer().by,
         "via": forwarded_writer().via,
         "read": "perspective",
+        "goals": "works",
     });
     if let Some(owner) = owner {
         claims["owner"] = owner;
@@ -606,8 +607,8 @@ async fn forwarded_owner_remains_pending_in_single_and_multiple_bindings() {
         );
         assert_eq!(context.verified_forwarded_owner(), Some(owner), "{path}");
         assert_eq!(
-            context.verified_forwarded_read(),
-            Some(proxiima_core::AccessCeiling::Perspective),
+            context.verified_forwarded_reach(),
+            Some(proxiima_core::ForwardedReach::WHOLE),
             "{path}"
         );
         assert_eq!(context.writer(), forwarded_writer(), "{path}");
@@ -667,52 +668,67 @@ async fn forwarded_owner_requires_a_plain_uuid_claim() {
     }
 }
 
-/// `Proxiima.Authentication.forwardedReadLimit`: the read ceiling is a
-/// required claim naming one ceiling; nothing else authenticates.
+/// `Proxiima.Authentication.forwardedReadLimit` and
+/// `Proxiima.Authentication.forwardedGoalLimit`: the read ceiling and the
+/// Goal access are required claims, each naming one word; nothing else
+/// authenticates.
 #[tokio::test]
-async fn forwarded_owner_requires_a_read_ceiling_claim() {
+async fn forwarded_owner_requires_its_reach_claims() {
+    use proxiima_core::{AccessCeiling, ForwardedReach, GoalAccess};
     let keys = test_keys();
     let valid = forwarding_claims(Some(serde_json::json!(Uuid::now_v7())));
+    let whole = ForwardedReach::WHOLE;
+    let reads = [
+        ("none", AccessCeiling::None),
+        ("fact", AccessCeiling::Fact),
+        ("abstraction", AccessCeiling::Abstraction),
+        ("perspective", AccessCeiling::Perspective),
+    ]
+    .map(|(word, read)| ("read", word, ForwardedReach { read, ..whole }));
+    let goals = [
+        ("none", GoalAccess::None),
+        ("reads", GoalAccess::Reads),
+        ("works", GoalAccess::Works),
+    ]
+    .map(|(word, goals)| ("goals", word, ForwardedReach { goals, ..whole }));
     for (path, authenticator) in forwarding_authenticators(&keys) {
-        for (word, ceiling) in [
-            ("none", proxiima_core::AccessCeiling::None),
-            ("fact", proxiima_core::AccessCeiling::Fact),
-            ("abstraction", proxiima_core::AccessCeiling::Abstraction),
-            ("perspective", proxiima_core::AccessCeiling::Perspective),
-        ] {
+        for (claim, word, reach) in reads.into_iter().chain(goals) {
             let mut claims = valid.clone();
-            claims["read"] = serde_json::json!(word);
+            claims[claim] = serde_json::json!(word);
             let context = proxiima_core::authenticate(
                 authenticator.as_ref(),
                 &Credentials::Bearer(signed_claims(&keys, &claims, "JWT")),
             )
             .await
-            .expect("a signed read ceiling");
-            assert_eq!(context.verified_forwarded_read(), Some(ceiling), "{path}");
+            .expect("a signed reach");
+            assert_eq!(context.verified_forwarded_reach(), Some(reach), "{path}");
         }
-        let mut missing = valid.clone();
-        missing.as_object_mut().unwrap().remove("read");
-        let mut invalid = vec![missing];
-        for value in [
-            serde_json::Value::Null,
-            serde_json::json!(1),
-            serde_json::json!("Fact"),
-            serde_json::json!("everything"),
-            serde_json::json!(["fact"]),
-        ] {
-            let mut claims = valid.clone();
-            claims["read"] = value;
-            invalid.push(claims);
-        }
-        for claims in invalid {
-            assert_eq!(
-                authenticator
-                    .authenticate(&Credentials::Bearer(signed_claims(&keys, &claims, "JWT")))
-                    .await,
-                Err(AuthError::InvalidCredentials),
-                "{path}: read={}",
-                claims["read"]
-            );
+        for claim in ["read", "goals"] {
+            let mut missing = valid.clone();
+            missing.as_object_mut().unwrap().remove(claim);
+            let mut invalid = vec![missing];
+            for value in [
+                serde_json::Value::Null,
+                serde_json::json!(1),
+                serde_json::json!("Perspective"),
+                serde_json::json!("Works"),
+                serde_json::json!("everything"),
+                serde_json::json!(["fact"]),
+            ] {
+                let mut claims = valid.clone();
+                claims[claim] = value;
+                invalid.push(claims);
+            }
+            for claims in invalid {
+                assert_eq!(
+                    authenticator
+                        .authenticate(&Credentials::Bearer(signed_claims(&keys, &claims, "JWT")))
+                        .await,
+                    Err(AuthError::InvalidCredentials),
+                    "{path}: {claim}={}",
+                    claims[claim]
+                );
+            }
         }
     }
 }
@@ -921,6 +937,8 @@ enum ForwardingShape {
     Clear,
     Change,
     ChangeWriter,
+    /// Keeps the owner, the writer and the roles, and claims the whole reach.
+    WidenReach,
     Grant,
 }
 
@@ -940,7 +958,13 @@ impl OidcRoleShaper for ForwardingShape {
             Self::Change => AuthzContext::from_verified_forwarded_owner(
                 subject,
                 OwnerId::from(UserId::new(Uuid::now_v7())),
-                proxiima_core::AccessCeiling::Perspective,
+                proxiima_core::ForwardedReach::WHOLE,
+                context.writer(),
+            ),
+            Self::WidenReach => AuthzContext::from_verified_forwarded_owner(
+                subject,
+                owner,
+                proxiima_core::ForwardedReach::WHOLE,
                 context.writer(),
             ),
             Self::ChangeWriter => context
@@ -1015,6 +1039,30 @@ async fn forwarded_owner_host_shaping_preserves_the_pending_binding() {
             "{shape:?}"
         );
     }
+    // A shape that changes only the claimed reach widens it, and is refused.
+    let mut narrow = forwarding_claims(Some(serde_json::json!(owner)));
+    narrow["goals"] = serde_json::json!("none");
+    let narrow = Credentials::Bearer(signed_claims(&keys, &narrow, "JWT"));
+    let kept = forwarding_bindings(
+        &keys,
+        OidcRoleShape::Host(Arc::new(ForwardingShape::Preserve)),
+    )
+    .authenticate(&narrow)
+    .await
+    .expect("narrowing shape");
+    assert_eq!(
+        kept.verified_forwarded_reach().map(|reach| reach.goals),
+        Some(proxiima_core::GoalAccess::None)
+    );
+    assert_eq!(
+        forwarding_bindings(
+            &keys,
+            OidcRoleShape::Host(Arc::new(ForwardingShape::WidenReach)),
+        )
+        .authenticate(&narrow)
+        .await,
+        Err(AuthError::InvalidCredentials)
+    );
     let bindings = forwarding_bindings(
         &keys,
         OidcRoleShape::ServerResolvedWithToolScope(ToolScope::Palette(vec![key("host_forwarded")])),

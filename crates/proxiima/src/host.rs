@@ -308,11 +308,11 @@ pub use proxiima_core::{
     DelegatedAuthorityError, DelegatedAuthorityService, DelegatedCommand, DelegatedPhase,
     DelegationId, DelegationIssued, DelegationRevocation, EmbeddingAnnObservability,
     EmbeddingJobBacklog, EmbeddingOrphanCounts, EmbeddingOrphanSweepOutcome, EmbeddingRecallCanary,
-    EmbeddingRuntimePolicy, Engine, EngineAuthority, ForwarderRole, GoalAccess, GroupId, MemoryId,
-    MemoryKind, OwnerAccessPort, OwnerId, OwnerIdParseError, OwnerRoles, Relation, ResourceKey,
-    Role, SchemaId, ScopeKey, ScopeKeyError, ServedSurface, Setting, SettingKind, SourceId,
-    SpiiceRegistryFrozen, SpiiceServiceError, SpiiceServices, StorageError, ToolName, ToolScope,
-    UserId, provider_safe_tool_name,
+    EmbeddingRuntimePolicy, Engine, EngineAuthority, ForwardedReach, ForwarderRole, GoalAccess,
+    GroupId, MemoryId, MemoryKind, OwnerAccessPort, OwnerId, OwnerIdParseError, OwnerRoles,
+    Relation, ResourceKey, Role, SchemaId, ScopeKey, ScopeKeyError, ServedSurface, Setting,
+    SettingKind, SourceId, SpiiceRegistryFrozen, SpiiceServiceError, SpiiceServices, StorageError,
+    ToolName, ToolScope, UserId, provider_safe_tool_name,
 };
 #[cfg(feature = "openai-compat-embed")]
 pub use proxiima_llm_openai_compat::{OpenAiCompatConfig, OpenAiCompatEmbeddingClient};

@@ -60,7 +60,7 @@ fn host_shaping_matches_ledger_vectors() {
             "requiredOwner" => AuthzContext::from_verified_forwarded_owner(
                 subject,
                 owner,
-                proxiima_core::AccessCeiling::Perspective,
+                proxiima_core::ForwardedReach::WHOLE,
                 writer,
             ),
             "roles" => context(Role::ingest()),

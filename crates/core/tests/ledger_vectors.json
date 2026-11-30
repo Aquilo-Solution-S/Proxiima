@@ -2119,6 +2119,28 @@
     "goals": "works",
     "administers": true},
    "in": ["perspective"]}],
+ "Proxiima.Authentication.forwardedGoalLimit":
+ [{"out":
+   {"write": "perspective",
+    "read": "perspective",
+    "manages": true,
+    "goals": "none",
+    "administers": true},
+   "in": ["none"]},
+  {"out":
+   {"write": "perspective",
+    "read": "perspective",
+    "manages": true,
+    "goals": "reads",
+    "administers": true},
+   "in": ["reads"]},
+  {"out":
+   {"write": "perspective",
+    "read": "perspective",
+    "manages": true,
+    "goals": "works",
+    "administers": true},
+   "in": ["works"]}],
  "Proxiima.Authentication.delegateBlobOperation":
  [{"out": true, "in": ["delivery"]},
   {"out": true, "in": ["verifiedCollection"]},

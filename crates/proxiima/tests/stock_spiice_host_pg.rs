@@ -338,6 +338,9 @@ impl Idp {
             if claims.get("read").is_none() {
                 claims["read"] = json!("perspective");
             }
+            if claims.get("goals").is_none() {
+                claims["goals"] = json!("works");
+            }
         }
         let signing_input = format!(
             "{}.{}",

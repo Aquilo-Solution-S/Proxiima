@@ -55,7 +55,7 @@ async fn a_forwarded_context_cannot_borrow_the_destination_membership() {
         AuthzContext::from_verified_forwarded_owner(
             forwarder,
             source,
-            proxiima_core::AccessCeiling::Perspective,
+            proxiima_core::ForwardedReach::WHOLE,
             WriterAttribution {
                 by: Uuid::now_v7(),
                 via: None,

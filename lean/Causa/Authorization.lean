@@ -45,22 +45,23 @@ def ForwardingRole.preset : ForwardingRole → Role
   | .ingest => Role.ingest
   | .editor => Role.editor
 
-/-- The effective role of a verified forwarder whose credential claims `read`. -/
-def ForwardingRole.toRole (f : ForwardingRole) (read : Proxiima.OwnerAuthority.AccessCeiling) :
-    Role :=
-  (f.preset.meet (.ofPreset (Proxiima.Authentication.forwardedReadLimit read))).meet
-    Role.forwardingCap
+/-- The effective role of a verified forwarder whose credential claims `read` and `goals`. -/
+def ForwardingRole.toRole (f : ForwardingRole) (read : Proxiima.OwnerAuthority.AccessCeiling)
+    (goals : Proxiima.OwnerAuthority.GoalAccess) : Role :=
+  ((f.preset.meet (.ofPreset (Proxiima.Authentication.forwardedReadLimit read))).meet
+    (.ofPreset (Proxiima.Authentication.forwardedGoalLimit goals))).meet Role.forwardingCap
 
 /-- Trusted policy and registry inputs for request forwarding. -/
 structure ForwardingPolicy where
   roleFor : User → Option ForwardingRole
   registered : OwnerRef → Prop
 
-/-- The authenticated subject's verified owner and read claims. -/
+/-- The authenticated subject's verified owner, read and Goal claims. -/
 structure VerifiedForwardedOwner where
   subject : User
   owner : OwnerRef
   read : Proxiima.OwnerAuthority.AccessCeiling
+  goals : Proxiima.OwnerAuthority.GoalAccess
 
 /-- The source of a request's authority. -/
 inductive RequestAuthority where
@@ -74,7 +75,7 @@ def request_has_role (s : OwnerState) (p : ForwardingPolicy)
   | .membership => s.resolve owner requester = some role
   | .forwarded claim =>
       claim.subject = requester ∧ claim.owner = owner ∧ p.registered owner ∧
-      (p.roleFor requester).map (·.toRole claim.read) = some role
+      (p.roleFor requester).map (·.toRole claim.read claim.goals) = some role
 
 def request_may_read (s : OwnerState) (p : ForwardingPolicy) (r : User)
     (a : RequestAuthority) (o : OwnerRef) (k : AccessKind) : Prop :=
@@ -90,8 +91,9 @@ theorem forwarding_role_capped (s : OwnerState) (p : ForwardingPolicy)
   | none => simp [hp] at hrole
   | some policyRole =>
       rw [hp] at hrole
-      exact ⟨policyRole.preset.meet
-          (.ofPreset (Proxiima.Authentication.forwardedReadLimit c.read)),
+      exact ⟨(policyRole.preset.meet
+          (.ofPreset (Proxiima.Authentication.forwardedReadLimit c.read))).meet
+          (.ofPreset (Proxiima.Authentication.forwardedGoalLimit c.goals)),
         (Option.some.inj hrole).symm⟩
 
 /-- A forwarded request reads no memory kind above the read ceiling its credential claims. -/
@@ -107,10 +109,33 @@ theorem forwarding_role_reads_within_claim (s : OwnerState) (p : ForwardingPolic
       have hrole := (Option.some.inj hrole).symm
       subst hrole
       simp only [Role.mayRead, ForwardingRole.toRole, Role.meet, Role.ofPreset] at hr
-      cases hc : c.read <;> cases k <;> rw [hc] at hr <;>
-        simp [Proxiima.Authentication.forwardedReadLimit, Proxiima.OwnerAuthority.covers,
+      cases hc : c.read <;> cases hg : c.goals <;> cases k <;> rw [hc, hg] at hr <;>
+        simp [Proxiima.Authentication.forwardedReadLimit,
+          Proxiima.Authentication.forwardedGoalLimit, Proxiima.OwnerAuthority.covers,
           Proxiima.OwnerAuthority.coveringCeiling, Proxiima.OwnerAuthority.AccessCeiling.rank]
           at hr ⊢ <;> omega
+
+/-- A forwarded request reads no Goal its credential's Goal claim does not read. -/
+theorem forwarding_role_reads_goals_within_claim (s : OwnerState) (p : ForwardingPolicy)
+    (r : User) (c : VerifiedForwardedOwner) (o : OwnerRef) (role : Role)
+    (h : request_has_role s p r (.forwarded c) o role) (hg : role.readsGoals) :
+    c.goals.canRead = true := by
+  have hrole := h.2.2.2
+  cases hp : p.roleFor r with
+  | none => simp [hp] at hrole
+  | some policyRole =>
+      rw [hp] at hrole
+      have hrole := (Option.some.inj hrole).symm
+      subst hrole
+      cases hc : c.goals
+      · exfalso
+        revert hg
+        simp only [Role.readsGoals, ForwardingRole.toRole, Role.meet, Role.ofPreset, hc,
+          Proxiima.Authentication.forwardedGoalLimit]
+        generalize (policyRole.preset.goals.meet
+          (Proxiima.Authentication.forwardedReadLimit c.read).goals) = a
+        cases a <;> decide
+      all_goals rfl
 
 theorem forwarding_role_no_management (s : OwnerState) (p : ForwardingPolicy)
     (r : User) (c : VerifiedForwardedOwner) (o : OwnerRef) (role : Role)

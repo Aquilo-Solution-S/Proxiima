@@ -696,7 +696,7 @@ async fn forwarded_owner_cannot_delegate_even_with_ordinary_membership() {
     let pending = AuthzContext::from_verified_forwarded_owner(
         subject,
         owner,
-        crate::AccessCeiling::Perspective,
+        crate::ForwardedReach::WHOLE,
         WriterAttribution {
             by: owner.into_inner(),
             via: Some(Uuid::now_v7()),

@@ -311,7 +311,7 @@ async fn forwarded_owner_scope_is_exact_and_keeps_the_forwarding_identity() {
             let pending = AuthzContext::from_verified_forwarded_owner(
                 subject,
                 owner,
-                crate::AccessCeiling::Perspective,
+                crate::ForwardedReach::WHOLE,
                 forwarded_writer(),
             )
             .with_expires_at(Some(expires))
@@ -392,10 +392,11 @@ async fn forwarded_owner_scope_is_exact_and_keeps_the_forwarding_identity() {
     }
 }
 
-/// `Proxiima.Authentication.forwardedReadLimit`: the claim's read ceiling
-/// lowers the policy role's memory reach and nothing else.
+/// `Proxiima.Authentication.forwardedReadLimit` and
+/// `Proxiima.Authentication.forwardedGoalLimit`: the claimed reach lowers the
+/// policy role's memory reach and its Goal access, and nothing else.
 #[tokio::test]
-async fn forwarded_owner_reads_no_higher_than_its_claimed_ceiling() {
+async fn forwarded_owner_reads_no_further_than_its_claimed_reach() {
     let subject = UserId::new(uuid::Uuid::now_v7());
     let owner = OwnerId::from(GroupId::new(uuid::Uuid::now_v7()));
     for forwarding_role in [
@@ -404,12 +405,22 @@ async fn forwarded_owner_reads_no_higher_than_its_claimed_ceiling() {
         crate::ForwarderRole::Editor,
     ] {
         let policy = forwarding_role.role();
-        for read in [
+        for (read, goals) in [
             crate::AccessCeiling::None,
             crate::AccessCeiling::Fact,
             crate::AccessCeiling::Abstraction,
             crate::AccessCeiling::Perspective,
-        ] {
+        ]
+        .into_iter()
+        .flat_map(|read| {
+            [
+                crate::GoalAccess::None,
+                crate::GoalAccess::Reads,
+                crate::GoalAccess::Works,
+            ]
+            .map(|goals| (read, goals))
+        }) {
+            let reach = crate::ForwardedReach { read, goals };
             let port = ForwardedOwnerAccess {
                 subject,
                 owner,
@@ -422,7 +433,7 @@ async fn forwarded_owner_reads_no_higher_than_its_claimed_ceiling() {
                     context: AuthzContext::from_verified_forwarded_owner(
                         subject,
                         owner,
-                        read,
+                        reach,
                         forwarded_writer(),
                     ),
                 },
@@ -439,18 +450,22 @@ async fn forwarded_owner_reads_no_higher_than_its_claimed_ceiling() {
                         .as_ref()
                         .is_some_and(|bound| bound.may_read(&owner, kind)),
                     policy.may_read(kind) && read.allows(kind),
-                    "{forwarding_role:?} at {read:?} reading {kind:?}"
+                    "{forwarding_role:?} at {reach:?} reading {kind:?}"
                 );
                 assert!(
                     !bound
                         .as_ref()
                         .is_some_and(|bound| bound.may_write(&owner, kind) && !read.allows(kind)),
-                    "{forwarding_role:?} at {read:?} writing {kind:?}"
+                    "{forwarding_role:?} at {reach:?} writing {kind:?}"
                 );
             }
             if let Some(bound) = bound {
-                assert_eq!(bound.may_read_goals(&owner), policy.reads_goals());
-                assert_eq!(bound.verified_forwarded_read(), Some(read));
+                assert_eq!(
+                    bound.may_read_goals(&owner),
+                    policy.reads_goals() && goals != crate::GoalAccess::None,
+                    "{forwarding_role:?} at {reach:?} reading Goals"
+                );
+                assert_eq!(bound.verified_forwarded_reach(), Some(reach));
             }
         }
     }
@@ -470,7 +485,7 @@ async fn forwarded_owner_refuses_expiry_unknown_owners_and_unconfigured_subjects
     let expired = AuthzContext::from_verified_forwarded_owner(
         subject,
         owner,
-        crate::AccessCeiling::Perspective,
+        crate::ForwardedReach::WHOLE,
         forwarded_writer(),
     )
     .with_expires_at(Some(SystemTime::UNIX_EPOCH))
@@ -484,7 +499,7 @@ async fn forwarded_owner_refuses_expiry_unknown_owners_and_unconfigured_subjects
     let unconfigured = AuthzContext::from_verified_forwarded_owner(
         UserId::new(uuid::Uuid::now_v7()),
         owner,
-        crate::AccessCeiling::Perspective,
+        crate::ForwardedReach::WHOLE,
         forwarded_writer(),
     )
     .seal_verified_scope();
@@ -498,7 +513,7 @@ async fn forwarded_owner_refuses_expiry_unknown_owners_and_unconfigured_subjects
     let unknown = AuthzContext::from_verified_forwarded_owner(
         subject,
         owner,
-        crate::AccessCeiling::Perspective,
+        crate::ForwardedReach::WHOLE,
         forwarded_writer(),
     )
     .seal_verified_scope();
@@ -526,7 +541,7 @@ async fn forwarded_owner_binding_cannot_extend_the_sealed_expiry() {
     let pending = AuthzContext::from_verified_forwarded_owner(
         subject,
         owner,
-        crate::AccessCeiling::Perspective,
+        crate::ForwardedReach::WHOLE,
         forwarded_writer(),
     )
     .with_expires_at(Some(sealed_expiry))

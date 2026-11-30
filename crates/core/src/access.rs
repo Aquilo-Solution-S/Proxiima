@@ -148,11 +148,39 @@ impl GoalAccess {
         }
     }
 
+    /// The access [`Self::as_str`] names `label`, or `None` for any other word.
+    #[must_use]
+    pub fn from_label(label: &str) -> Option<Self> {
+        [Self::None, Self::Reads, Self::Works]
+            .into_iter()
+            .find(|access| access.as_str() == label)
+    }
+
     #[must_use]
     pub const fn rank(self) -> u8 {
         // `Proxiima.OwnerAuthority.GoalAccess.rank`.
         self as u8
     }
+}
+
+/// What a forwarding credential states the party it acts for reaches at its
+/// owner: the highest memory kind it reads, and its Goal access. The edge
+/// meets the forwarder's policy role with it, so a forwarded request reads
+/// no more than that party (`Proxiima.Authentication.forwardedReadLimit`,
+/// `Proxiima.Authentication.forwardedGoalLimit`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ForwardedReach {
+    pub read: AccessCeiling,
+    pub goals: GoalAccess,
+}
+
+impl ForwardedReach {
+    /// The reach of a party that reads every memory kind and works Goals:
+    /// the policy role alone limits it.
+    pub const WHOLE: Self = Self {
+        read: AccessCeiling::Perspective,
+        goals: GoalAccess::Works,
+    };
 }
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -284,14 +312,16 @@ impl Role {
         }
     }
 
-    /// The role whose one limit is `ceiling` on the memory it reads and
-    /// writes: meeting another role with it lowers only that role's memory
-    /// reach (`Proxiima.Authentication.forwardedReadLimit`).
-    pub(crate) const fn reading_at_most(ceiling: AccessCeiling) -> Self {
+    /// The role whose only limits are `reach`: memory read and written no
+    /// higher than its ceiling, and Goals no further than its Goal access.
+    /// Meeting another role with it lowers only those
+    /// (`Proxiima.Authentication.forwardedReadLimit`,
+    /// `Proxiima.Authentication.forwardedGoalLimit`).
+    pub(crate) const fn within(reach: ForwardedReach) -> Self {
         Self {
-            read: ceiling,
-            write: ceiling,
-            goals: GoalAccess::Works,
+            read: reach.read,
+            write: reach.read,
+            goals: reach.goals,
             administers: true,
             manage: true,
         }

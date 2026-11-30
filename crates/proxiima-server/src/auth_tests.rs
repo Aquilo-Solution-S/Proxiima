@@ -153,7 +153,7 @@ async fn forwarded_owner_resolves_exact_policy_role_and_preserves_authenticated_
         let authz = AuthzContext::from_verified_forwarded_owner(
             subject,
             owner,
-            proxiima_core::AccessCeiling::Perspective,
+            proxiima_core::ForwardedReach::WHOLE,
             proxiima_core::WriterAttribution {
                 by: uuid::Uuid::now_v7(),
                 via: None,
@@ -199,7 +199,7 @@ async fn forwarded_owner_selection_mismatch_refuses_before_target_probe() {
             result: Ok(AuthzContext::from_verified_forwarded_owner(
                 subject,
                 claimed,
-                proxiima_core::AccessCeiling::Perspective,
+                proxiima_core::ForwardedReach::WHOLE,
                 proxiima_core::WriterAttribution {
                     by: uuid::Uuid::now_v7(),
                     via: None,
@@ -222,7 +222,7 @@ async fn forwarded_owner_requires_registered_owner_and_configured_port_subject()
     let authz = AuthzContext::from_verified_forwarded_owner(
         subject,
         owner,
-        proxiima_core::AccessCeiling::Perspective,
+        proxiima_core::ForwardedReach::WHOLE,
         proxiima_core::WriterAttribution {
             by: uuid::Uuid::now_v7(),
             via: None,

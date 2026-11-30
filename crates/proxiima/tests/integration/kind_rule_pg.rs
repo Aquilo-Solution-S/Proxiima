@@ -1027,9 +1027,9 @@ impl proxiima_core::OwnerAccessPort for EditorForwarder {
     }
 }
 
-/// An editor forwarder's verified credential for `group` that claims `read`,
-/// bound at the edge.
-async fn forwarded(group: OwnerId, read: AccessCeiling) -> Option<AuthzContext> {
+/// An editor forwarder's verified credential for `group` that claims `read`
+/// and `goals`, bound at the edge.
+async fn forwarded(group: OwnerId, read: AccessCeiling, goals: GoalAccess) -> Option<AuthzContext> {
     let forwarder = UserId::new(Uuid::now_v7());
     let port = EditorForwarder {
         forwarder,
@@ -1039,7 +1039,7 @@ async fn forwarded(group: OwnerId, read: AccessCeiling) -> Option<AuthzContext> 
         AuthzContext::from_verified_forwarded_owner(
             forwarder,
             group,
-            read,
+            proxiima_core::ForwardedReach { read, goals },
             proxiima_core::WriterAttribution {
                 by: Uuid::now_v7(),
                 via: None,
@@ -1072,25 +1072,30 @@ async fn a_forwarded_read_ceiling_reads_exactly_up_to_its_limit() -> TestResult 
         ConstantEmbedding::prefixed("test-embed", &[1.0, 0.0, 0.0]),
     ))?);
 
-    for read in [
+    for (read, goals) in [
         AccessCeiling::Fact,
         AccessCeiling::Abstraction,
         AccessCeiling::Perspective,
-    ] {
-        let name = format!("editor forwarder at {read:?}");
-        let authz = forwarded(group, read).await.ok_or("the claim binds")?;
-        let role = Role::new(read, read)?.with_goals(GoalAccess::Reads);
+    ]
+    .into_iter()
+    .flat_map(|read| [GoalAccess::None, GoalAccess::Reads].map(|goals| (read, goals)))
+    {
+        let name = format!("editor forwarder at {read:?}, Goals {goals:?}");
+        let authz = forwarded(group, read, goals)
+            .await
+            .ok_or("the claim binds")?;
+        let role = Role::new(read, read)?.with_goals(goals);
         assert_eq!(authz.role_for_owner(&group), Some(role), "{name}");
         assert_reads_as(&built, &tools, group, &name, role, &authz, &seeded).await?;
     }
     assert!(
-        forwarded(group, AccessCeiling::None)
+        forwarded(group, AccessCeiling::None, GoalAccess::Reads)
             .await
             .is_none_or(|authz| !authz.may_read(&group, MemoryKind::Fact)),
         "a ceiling of none reads nothing"
     );
 
-    let facts = forwarded(group, AccessCeiling::Fact)
+    let facts = forwarded(group, AccessCeiling::Fact, GoalAccess::Reads)
         .await
         .ok_or("the claim binds")?;
     let engine = built.host().engine();
@@ -1182,7 +1187,7 @@ async fn a_forwarded_read_ceiling_pages_no_hidden_target_into_a_cursor() -> Test
         }))?)?;
     let reader = handle_id(&remember(&tools, &reading, group, "kindrule reader").await?)?;
     let names_hidden = |seen: &str| names_any(seen, &hidden);
-    let facts = forwarded(group, AccessCeiling::Fact)
+    let facts = forwarded(group, AccessCeiling::Fact, GoalAccess::Reads)
         .await
         .ok_or("the claim binds")?;
     let engine = built.host().engine();
@@ -1233,6 +1238,101 @@ async fn a_forwarded_read_ceiling_pages_no_hidden_target_into_a_cursor() -> Test
     Ok(())
 }
 
+/// `Proxiima.Authentication.forwardedGoalLimit`: a forwarder whose claim
+/// reads every memory kind and no Goals reads a Perspective guided by a Goal
+/// and learns nothing of the Goal, by the memory read, its neighbor edges or
+/// a search; with Goal reads it names the Goal.
+#[tokio::test]
+async fn a_forwarded_goal_access_names_no_goal_beyond_it() -> TestResult {
+    let split_db = clone_split_core_db("proxiima_kind_rule_forwarded_goals").await?;
+    let database = split_db.name().to_owned();
+    let group = OwnerId::from(GroupId::new(Uuid::now_v7()));
+    let built = boot(
+        &database,
+        group,
+        Arc::new(TestEmbeddingRouter::default()),
+        None,
+    )
+    .await?;
+    let tools = built.host().core_mcp_tools();
+    let admin_pool = PgPool::connect(&db_url(&database)).await?;
+    test_fixtures::create_group(&admin_pool, group.as_group()).await?;
+    let admin = context(group, Role::admin());
+    let fact = remember(&tools, &admin, group, "kindrule guided fact").await?;
+    let goal = set_goal(&tools, &admin, group, None).await?;
+    let goal = goal["handle"].as_str().ok_or("a Goal handle")?.to_owned();
+    let guided = call(
+        &tools,
+        &admin,
+        group,
+        "core_interpret",
+        json!({"claim": "kindrule guided", "confidence": 50,
+               "subjects": [fact["handle"]], "guided_by": [goal]}),
+    )
+    .await?;
+    let guided = guided["handle"].as_str().ok_or("a handle")?.to_owned();
+
+    for goals in [GoalAccess::None, GoalAccess::Reads] {
+        let authz = forwarded(group, AccessCeiling::Perspective, goals)
+            .await
+            .ok_or("the claim binds")?;
+        let read = tools
+            .read_core_resource(
+                authz.clone(),
+                group,
+                Some("test-model".to_string()),
+                &format!("proxiima://memory/{guided}?expand_neighbors=true"),
+            )
+            .await?;
+        let search = call(
+            &tools,
+            &authz,
+            group,
+            "core_search_memories",
+            json!({"limit": 10, "order": "recency", "include_neighbor_edges": true}),
+        )
+        .await?;
+        let reads_goals = goals != GoalAccess::None;
+        // The guidance names the Goal only to a reader of Goals.
+        let guidance = if reads_goals {
+            json!([goal])
+        } else {
+            json!([])
+        };
+        assert_eq!(read["guided_by"], guidance, "{goals:?}: {read}");
+        // The guided memory's edge to its Goal is listed by the read and by the search, its
+        // target named to a reader of Goals and redacted to any other.
+        for edges in [&read["neighbor_edges"], &search["neighbor_edges"]] {
+            let targets: Vec<&str> = edges
+                .as_array()
+                .ok_or("neighbor edges")?
+                .iter()
+                .filter(|edge| edge["source"].as_str().is_some_and(|s| s.contains(&guided)))
+                .filter_map(|edge| edge["target"].as_str())
+                .collect();
+            assert_eq!(
+                targets.iter().any(|target| target.contains(&goal)),
+                reads_goals,
+                "{goals:?}: {edges}"
+            );
+            assert_eq!(
+                targets.contains(&"redacted target"),
+                !reads_goals,
+                "{goals:?}: {edges}"
+            );
+        }
+        assert_eq!(
+            search.to_string().contains(&goal),
+            reads_goals,
+            "{goals:?}: {search}"
+        );
+    }
+
+    admin_pool.close().await;
+    built.shutdown().await;
+    Ok(())
+}
+
 /// Whether `seen` names any of `hidden`.
 fn names_any(seen: &str, hidden: &[Uuid]) -> bool {
     hidden.iter().any(|id| seen.contains(&id.to_string()))
@@ -1258,10 +1358,10 @@ async fn assert_citations_are_facts_read(
             )
             .await
     };
-    let facts = forwarded(group, AccessCeiling::Fact)
+    let facts = forwarded(group, AccessCeiling::Fact, GoalAccess::Reads)
         .await
         .ok_or("the claim binds")?;
-    let whole = forwarded(group, AccessCeiling::Perspective)
+    let whole = forwarded(group, AccessCeiling::Perspective, GoalAccess::Reads)
         .await
         .ok_or("the claim binds")?;
     citation(facts.clone(), fact).await?;
