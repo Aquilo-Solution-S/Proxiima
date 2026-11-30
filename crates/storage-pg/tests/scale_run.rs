@@ -589,24 +589,41 @@ async fn filtered_vector_search_recall_and_latency_by_owner_share() -> TestResul
 
 // ---- test B: whole-owner erase ---------------------------------------------
 
-/// Advisory locks held in this database by the backends that wait on a row
-/// lock. The test database has no other session, so that backend is the erase
-/// parked at its first Memory delete: every lock it takes before any row is
-/// deleted is held, and none of the row deletes has run.
-async fn advisory_locks_of_waiting_backends(pool: &PgPool) -> sqlx::Result<i64> {
-    sqlx::query_scalar(
-        "SELECT count(*)
-           FROM pg_locks l
-          WHERE l.locktype = 'advisory'
-            AND l.granted
-            AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
-            AND l.pid IN (SELECT pid FROM pg_stat_activity
-                           WHERE datname = current_database()
-                             AND wait_event_type = 'Lock'
-                             AND wait_event = 'transactionid')",
+/// The backend blocked by the backend `gate`, with the start of its
+/// transaction, when there is one.
+async fn parked_behind(pool: &PgPool, gate: i32) -> sqlx::Result<Option<(i32, String)>> {
+    sqlx::query_as(
+        "SELECT pid, xact_start::text FROM pg_stat_activity
+          WHERE $1 = ANY(pg_blocking_pids(pid)) LIMIT 1",
     )
-    .fetch_one(pool)
+    .bind(gate)
+    .fetch_optional(pool)
     .await
+}
+
+/// Advisory locks held by the backend parked behind `gate`: the erase at its
+/// first Memory delete, holding every lock it takes before any row is
+/// deleted. It waits until a backend is blocked by the gate's backend, reads
+/// that backend's locks, and keeps the count only if the same transaction is
+/// still parked there, as it takes and drops none while parked. `pg_locks`
+/// and `pg_stat_activity` read in one statement are separate snapshots and
+/// can catch it on its way; an attempt whose lock wait times out retries.
+async fn advisory_locks_parked_behind(pool: &PgPool, gate: i32) -> sqlx::Result<i64> {
+    loop {
+        let Some(parked) = parked_behind(pool, gate).await? else {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            continue;
+        };
+        let held = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted AND pid = $1",
+        )
+        .bind(parked.0)
+        .fetch_one(pool)
+        .await?;
+        if parked_behind(pool, gate).await?.as_ref() == Some(&parked) {
+            return Ok(held);
+        }
+    }
 }
 
 /// `count` completed uploads of `owner`, each over its own blob and object.
@@ -667,6 +684,9 @@ async fn erase_owner_of(memories: usize) -> Result<(i64, u128), Box<dyn std::err
         .bind(owner.into_inner())
         .fetch_one(&mut *gate)
         .await?;
+    let gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *gate)
+        .await?;
 
     let surfaces = OwnerSurfaces::for_registry(
         &proxiima_core::SpiiceRegistry::new().freeze_or_panic_for_tests(),
@@ -680,15 +700,10 @@ async fn erase_owner_of(memories: usize) -> Result<(i64, u128), Box<dyn std::err
         let pg = pg.clone();
         async move { pg.erase_personal_owner(&auth, user, &surfaces).await }
     });
-    let advisory = tokio::time::timeout(Duration::from_mins(2), async {
-        loop {
-            let held = advisory_locks_of_waiting_backends(&admin).await?;
-            if held > 0 {
-                return Ok::<i64, sqlx::Error>(held);
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
+    let advisory = tokio::time::timeout(
+        Duration::from_mins(2),
+        advisory_locks_parked_behind(&admin, gate_pid),
+    )
     .await??;
     gate.rollback().await?;
     let outcome = erase.await?;

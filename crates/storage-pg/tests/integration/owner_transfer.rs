@@ -4096,11 +4096,52 @@ async fn concurrent_erases_of_a_mounted_object_destroy_its_bytes_exactly_once() 
     result.expect("concurrent refcounted object purge failed");
 }
 
-/// Advisory locks held by the backends parked on a row lock, as
-/// `(owner fences, object keys, other)`; the test database has no other
-/// session that waits on a row.
-async fn parked_backend_advisory_locks(
+/// The backend blocked by the backend `gate`, with the start of its
+/// transaction, when there is one.
+async fn parked_behind(
     pool: &sqlx::PgPool,
+    gate: i32,
+) -> Result<Option<(i32, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT pid, xact_start::text FROM pg_stat_activity
+          WHERE $1 = ANY(pg_blocking_pids(pid)) LIMIT 1",
+    )
+    .bind(gate)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Advisory locks held by the backend parked behind `gate`, as
+/// `(owner fences, object keys, other)`. It waits until a backend is blocked
+/// by the gate's backend, reads that backend's locks, and keeps the count
+/// only if the same transaction is still parked there: while parked it takes
+/// and drops none. `pg_locks` and `pg_stat_activity` are separate snapshots,
+/// so one statement over both can catch a backend on its way to the gate
+/// with only some of its locks; and an attempt whose own lock wait times
+/// out drops its locks and retries.
+async fn parked_advisory_locks(
+    pool: &sqlx::PgPool,
+    gate: i32,
+    owner: OwnerId,
+    shared_key: &str,
+) -> Result<(i64, i64, i64), sqlx::Error> {
+    loop {
+        let Some(parked) = parked_behind(pool, gate).await? else {
+            tokio::task::yield_now().await;
+            continue;
+        };
+        let held = advisory_locks_of(pool, parked.0, owner, shared_key).await?;
+        if parked_behind(pool, gate).await?.as_ref() == Some(&parked) {
+            return Ok(held);
+        }
+    }
+}
+
+/// Advisory locks the backend `pid` holds, as `(owner fences, object keys,
+/// other)`.
+async fn advisory_locks_of(
+    pool: &sqlx::PgPool,
+    pid: i32,
     owner: OwnerId,
     shared_key: &str,
 ) -> Result<(i64, i64, i64), sqlx::Error> {
@@ -4116,14 +4157,11 @@ async fn parked_backend_advisory_locks(
                            FROM hashtextextended('proxiima-object-key:' || $2, 0) h) k
           WHERE l.locktype = 'advisory'
             AND l.granted
-            AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
-            AND l.pid IN (SELECT pid FROM pg_stat_activity
-                           WHERE datname = current_database()
-                             AND wait_event_type = 'Lock'
-                             AND wait_event = 'transactionid')",
+            AND l.pid = $3",
     )
     .bind(owner.into_inner())
     .bind(shared_key)
+    .bind(pid)
     .fetch_one(pool)
     .await
 }
@@ -4178,6 +4216,9 @@ async fn an_owner_erase_locks_only_the_object_keys_another_owner_names() {
                 .bind(kept)
                 .fetch_one(&mut *gate)
                 .await?;
+            let gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *gate)
+                .await?;
             let user_id = owner.as_user();
             let erase = tokio::spawn({
                 let pg = pg.clone();
@@ -4190,15 +4231,10 @@ async fn an_owner_erase_locks_only_the_object_keys_another_owner_names() {
                         .await
                 }
             });
-            let held = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                loop {
-                    let held = parked_backend_advisory_locks(pool, owner, &shared_key).await?;
-                    if held != (0, 0, 0) {
-                        return Ok::<_, sqlx::Error>(held);
-                    }
-                    tokio::task::yield_now().await;
-                }
-            })
+            let held = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                parked_advisory_locks(pool, gate_pid, owner, &shared_key),
+            )
             .await??;
             gate.rollback().await?;
             let outcome = erase.await??;
@@ -4873,6 +4909,9 @@ async fn a_group_move_locks_only_the_object_keys_a_third_owner_names() {
                 .bind(group.into_inner())
                 .fetch_all(&mut *gate)
                 .await?;
+            let gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *gate)
+                .await?;
             let mover = tokio::spawn({
                 let pg = pg.clone();
                 async move {
@@ -4885,15 +4924,10 @@ async fn a_group_move_locks_only_the_object_keys_a_third_owner_names() {
                     .await
                 }
             });
-            let held = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                loop {
-                    let held = parked_backend_advisory_locks(pool, group, &shared_key).await?;
-                    if held != (0, 0, 0) {
-                        return Ok::<_, sqlx::Error>(held);
-                    }
-                    tokio::task::yield_now().await;
-                }
-            })
+            let held = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                parked_advisory_locks(pool, gate_pid, group, &shared_key),
+            )
             .await??;
             gate.rollback().await?;
             let counts = mover.await??;
