@@ -92,6 +92,33 @@ impl From<SearchMemoriesSupersession> for SupersessionStatus {
     }
 }
 
+// `Proxiima.Search.searchKind`.
+// `Proxiima.Search.searchKind_eq_memoryKind`.
+#[derive(Debug)]
+struct GoalIsNotASearchKind;
+
+impl std::fmt::Display for GoalIsNotASearchKind {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Goal is not a search kind")
+    }
+}
+
+fn search_kind<'de, D>(deserializer: D) -> Result<Option<MemoryKind>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // `Proxiima.Search.goal_is_not_a_search_kind`.
+    let Some(value) = Option::<serde_json::Value>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    if value.as_str() == Some(EntityKind::Goal.as_str()) {
+        return Err(serde::de::Error::custom(GoalIsNotASearchKind));
+    }
+    serde_json::from_value(value)
+        .map(Some)
+        .map_err(serde::de::Error::custom)
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SearchMemoriesArgs {
     #[schemars(
@@ -115,7 +142,7 @@ pub struct SearchMemoriesArgs {
         description = "heads_only (default): latest version of each memory only. all: include older versions."
     )]
     pub supersession: SearchMemoriesSupersession,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "search_kind")]
     #[schemars(description = "Omit for all kinds.")]
     pub kind: Option<MemoryKind>,
     #[serde(default)]

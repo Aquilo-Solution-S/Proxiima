@@ -7342,6 +7342,15 @@ a search takes, never what it answers.
 
 **authorized candidate max** = 2000: Unique candidate IDs a spiice passes to the Query authority path in one request.
 
+| entity kind | search kind |
+| --- | --- |
+| Fact | Fact |
+| Abstraction | Abstraction |
+| Perspective | Perspective |
+| Goal | — |
+
+- search kind: A search kind is a Memory layer. A Goal is not a search kind: the search statement reads Memory, and a Goal is its own spine.
+
 | candidate bound | candidate bound | combine bounds |
 | --- | --- | --- |
 | complete | complete | complete |
@@ -7582,6 +7591,10 @@ a search takes, never what it answers.
 | no | no | yes |
 
 - retire configuration: The retirement routine may remove a non-default configuration without references.
+
+✓ **goal is not a search kind**: A Goal is not a search kind.
+
+✓ **search kind eq memory kind**: Search kinds are the Memory layers.
 
 ✓ **metadata needs the exact generation**: An owner or head update aimed at another generation never lands, whatever its revision.
 

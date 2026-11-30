@@ -1691,8 +1691,49 @@ fn kind_filter_accepts_only_the_wire_spelling() {
         let args = parse(kind.entity_kind().as_str()).expect("the wire spelling parses");
         assert_eq!(args.kind, Some(kind));
     }
-    for bad in ["fact", "FACT", "abstraction", "Goal", "Note"] {
-        assert!(parse(bad).is_err(), "{bad} must be refused");
+    let omitted = serde_json::from_value::<SearchMemoriesArgs>(serde_json::json!({}))
+        .expect("an omitted kind lists every search kind");
+    assert_eq!(omitted.kind, None);
+    let null_kind = serde_json::from_value::<SearchMemoriesArgs>(serde_json::json!({"kind": null}))
+        .expect("a null kind lists every search kind");
+    assert_eq!(null_kind.kind, None);
+    // `Proxiima.Search.goal_is_not_a_search_kind`.
+    let goal = parse("Goal").expect_err("a Goal is not a search kind");
+    let message = goal.to_string();
+    assert!(message.contains("Goal is not a search kind"), "{message}");
+    assert!(!message.contains("unknown variant"), "{message}");
+    for bad in ["fact", "FACT", "abstraction", "Note"] {
+        let refused = parse(bad).expect_err("a word outside the search kinds is refused");
+        assert!(
+            refused.to_string().contains("unknown variant"),
+            "{bad}: {refused}"
+        );
+    }
+}
+
+#[test]
+fn search_kind_matches_ledger_vectors() {
+    #[derive(serde::Deserialize)]
+    struct Vector {
+        #[serde(rename = "in")]
+        kinds: [crate::EntityKind; 1],
+        out: Option<MemoryKind>,
+    }
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../tests/ledger_vectors.json")).unwrap();
+    let rows: Vec<Vector> =
+        serde_json::from_value(vectors["Proxiima.Search.searchKind"].clone()).unwrap();
+    assert_eq!(rows.len(), MemoryKind::ALL.len() + 1);
+    for row in rows {
+        let parsed = serde_json::from_value::<SearchMemoriesArgs>(
+            serde_json::json!({ "kind": row.kinds[0].as_str() }),
+        );
+        if let Some(kind) = row.out {
+            assert_eq!(parsed.expect("search kind").kind, Some(kind));
+        } else {
+            let message = parsed.expect_err("Goal").to_string();
+            assert!(message.contains("Goal is not a search kind"), "{message}");
+        }
     }
 }
 

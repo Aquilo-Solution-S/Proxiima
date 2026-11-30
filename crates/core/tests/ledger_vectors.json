@@ -160,6 +160,11 @@
   {"out": "gt", "in": ["gt", "gt", "lt"]},
   {"out": "gt", "in": ["gt", "gt", "eq"]},
   {"out": "gt", "in": ["gt", "gt", "gt"]}],
+ "Proxiima.Search.searchKind":
+ [{"out": "Fact", "in": ["Fact"]},
+  {"out": "Abstraction", "in": ["Abstraction"]},
+  {"out": "Perspective", "in": ["Perspective"]},
+  {"out": null, "in": ["Goal"]}],
  "Proxiima.Search.retireConfiguration":
  [{"out": false, "in": [true, true]},
   {"out": false, "in": [true, false]},

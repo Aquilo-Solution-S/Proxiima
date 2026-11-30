@@ -1,6 +1,25 @@
+import Proxiima.Memory
+
 /-! # Search -/
 
 namespace Proxiima.Search
+
+/-- A search kind is a Memory layer. A Goal is not a search kind: the search statement reads Memory, and a Goal is its own spine. -/
+def searchKind : Proxiima.Memory.EntityKind → Option Proxiima.Memory.Kind
+  | .Fact => some .Fact
+  | .Abstraction => some .Abstraction
+  | .Perspective => some .Perspective
+  | .Goal => none
+
+/-- A Goal is not a search kind. -/
+theorem goal_is_not_a_search_kind :
+    searchKind Proxiima.Memory.EntityKind.Goal = none := by
+  rfl
+
+/-- Search kinds are the Memory layers. -/
+theorem searchKind_eq_memoryKind (kind : Proxiima.Memory.EntityKind) :
+    searchKind kind = Proxiima.Memory.memoryKind kind := by
+  cases kind <;> rfl
 
 /-- The shared ceiling in characters for tool text and hydrated search bodies. -/
 def textMaxChars : Nat := 8000
