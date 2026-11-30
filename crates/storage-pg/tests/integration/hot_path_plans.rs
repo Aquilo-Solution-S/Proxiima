@@ -1056,6 +1056,14 @@ async fn exact_matches_that_fill_the_window_end_the_lexical_search() {
         let owners = vec![reader.into_inner()];
         let schemas = vec!["core/agent-note-v1"];
         let mut tx = pool.begin().await?;
+        // Keep autoanalyze from invalidating the warmed plans between samples.
+        sqlx::query(
+            "LOCK TABLE proxiima_core.memory_head, proxiima_core.memory,
+                 proxiima_core.projection, proxiima_core.agent_note_v1
+                 IN SHARE UPDATE EXCLUSIVE MODE",
+        )
+        .execute(&mut *tx)
+        .await?;
         sqlx::query("SET LOCAL ROLE proxiima_search")
             .execute(&mut *tx)
             .await?;
