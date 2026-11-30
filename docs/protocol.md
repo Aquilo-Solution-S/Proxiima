@@ -352,6 +352,9 @@ trailing redacted edges on, and runs past `limit` only when its first `limit`
 edges all have a redacted target, through the next one that does not. In
 `core_think` such a memory is a leaf visit with `store`, its
 `edge` kind, and a `status`/`unavailable_reason` when it could not be read.
+One its store refuses the caller, or that no store knows, is a visit whose
+`handle` is `redacted target`, with no `store` or `status`, and a
+`core_think` page that continues never ends on it, as a lineage page does not.
 
 Goal evidence (`core_goal` set, modify, decompose children, `mark_achieved`)
 may name a memory on another store. The write reads it there as the caller

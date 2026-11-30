@@ -231,6 +231,15 @@ impl RemoteLeaves {
         self.read.get(&id)
     }
 
+    /// How `id` renders, when the caller may know it; `None` when its store
+    /// refused the caller it, no store knows it, or this call has not asked
+    /// for it. A leaf past the call's read cap is asked for but not read: it
+    /// renders `origin limit exceeded`.
+    pub(crate) fn visible(&self, id: Uuid) -> Option<&RemoteProjection> {
+        self.get(id)
+            .filter(|leaf| leaf.target(id) != RemoteEdgeTarget::Redacted)
+    }
+
     /// Read the `handles` (in walk order) not yet read, as far as the budget
     /// reaches; the rest render as `origin limit exceeded`.
     pub(crate) async fn read(&mut self, ctx: &ToolCtx, handles: &[Uuid]) {

@@ -7,7 +7,7 @@ use futures::future::BoxFuture;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::ancestry::{AncestorTarget, Unread};
+use super::ancestry::{AncestorTarget, RemoteLeaves, Unread};
 use crate::catalog::cursor as wire_cursor;
 use crate::protocol::tool as protocol_tool;
 use crate::storage_ports::other_stores::{NodeStatus, UnavailableReason};
@@ -98,6 +98,9 @@ pub struct ThinkOutput {
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ThinkVisit {
+    /// The memory's UUID, or `redacted target` for another store's memory
+    /// that store does not show the caller; such a visit has a `null`
+    /// `space`, an empty `kind` and `sketch`, and no `store` or `status`.
     pub handle: String,
     /// The memory's owning space, as a `proxiima://memory/{id}` read reports it: `current`
     /// for the session's own owner, otherwise the owner's key from
@@ -240,6 +243,78 @@ async fn pin_bfs(
             walk.raw_seeds[0]
         )));
     }
+    let limit = walk.limit as usize;
+    // The visits past the cursor whose leaves the page may be cut on: the
+    // page; more only when they are all redacted, so that the page can end
+    // on a named one. The walk collects one visit past them.
+    let mut bound = limit;
+    // Each other-store leaf is read once per call, however often it widens.
+    let mut leaves = RemoteLeaves::new();
+    loop {
+        let ordered = collect_visits(ctx, engine, &walk, &seed_pins, after.as_ref(), bound).await?;
+        let start = walk_start(&ordered, after.as_ref())?;
+        let rest = &ordered[start.min(ordered.len())..];
+        let window = rest.len().min(bound);
+        let head = window.min(limit);
+        leaves.read(ctx, &remote_handles(&rest[..head])).await;
+        // The leaves past the page matter only when it names nothing.
+        if !rest[..head].iter().any(|visit| named(visit, &leaves)) {
+            leaves.read(ctx, &remote_handles(&rest[head..window])).await;
+        }
+        let end = crate::page_end(rest.len(), limit, |at| {
+            at < window && named(&rest[at], &leaves)
+        });
+        if end == rest.len() && window < rest.len() {
+            bound = bound.saturating_mul(2);
+            continue;
+        }
+        let page = &rest[..end];
+        let has_more = end < rest.len();
+        // The page ends on a named visit whenever it continues.
+        let next_cursor = has_more.then(|| {
+            let last = page.last().expect("has_more implies a last visit");
+            THINK_CURSOR.encode(
+                &fingerprint,
+                &ThinkPageCursor {
+                    depth: last.depth,
+                    t: last.id,
+                },
+            )
+        });
+        let visits = hydrate_visits(engine, ctx, page, &leaves).await?;
+        return Ok(ThinkOutput {
+            direction: walk.direction,
+            visits,
+            has_more,
+            next_cursor,
+        });
+    }
+}
+
+/// Whether the reader may know the visit's memory: a local one it reads,
+/// or another store's that store showed it.
+fn named(visit: &Visit, leaves: &RemoteLeaves) -> bool {
+    !visit.is_remote() || leaves.visible(visit.id.into_inner()).is_some()
+}
+
+fn remote_handles(visits: &[Visit]) -> Vec<uuid::Uuid> {
+    visits
+        .iter()
+        .filter(|visit| visit.is_remote())
+        .map(|visit| visit.id.into_inner())
+        .collect()
+}
+
+/// The walk's visits in page order, until more than `bound` of them follow
+/// the cursor or the walk ends.
+async fn collect_visits(
+    ctx: &ToolCtx,
+    engine: &crate::Engine,
+    walk: &WalkInput<'_>,
+    seed_pins: &[crate::PinNode],
+    after: Option<&ThinkPageCursor>,
+    bound: usize,
+) -> Result<Vec<Visit>, ToolError> {
     let mut ordered: Vec<Visit> = seed_pins
         .iter()
         .map(|node| Visit {
@@ -256,7 +331,7 @@ async fn pin_bfs(
         if frontier.is_empty() {
             break;
         }
-        if should_stop_walk(&ordered, after.as_ref(), walk.limit) {
+        if should_stop_walk(&ordered, after, bound) {
             break;
         }
         // First edge (in deterministic edge order) to reach a target wins.
@@ -297,48 +372,24 @@ async fn pin_bfs(
         }
         frontier = local;
     }
-    let start = walk_start(&ordered, after.as_ref())?;
-    let rest = &ordered[start.min(ordered.len())..];
-    let has_more = rest.len() > walk.limit as usize;
-    let page = &rest[..rest.len().min(walk.limit as usize)];
-    let next_cursor = has_more.then(|| {
-        let last = page.last().expect("has_more implies a last visit");
-        THINK_CURSOR.encode(
-            &fingerprint,
-            &ThinkPageCursor {
-                depth: last.depth,
-                t: last.id,
-            },
-        )
-    });
-    let visits = hydrate_visits(engine, ctx, page).await?;
-    Ok(ThinkOutput {
-        direction: walk.direction,
-        visits,
-        has_more,
-        next_cursor,
-    })
+    Ok(ordered)
 }
 
-/// Render a page: local visits with their sketches, other-store visits
-/// read through the port in one bounded batch.
+/// Render a page: local visits with their sketches, other-store visits as
+/// their stores answered the caller (`leaves`); one its store refused the
+/// caller, or that no store knows, is redacted.
 async fn hydrate_visits(
     engine: &crate::Engine,
     ctx: &ToolCtx,
     page: &[Visit],
+    leaves: &RemoteLeaves,
 ) -> Result<Vec<ThinkVisit>, ToolError> {
     let local_ids: Vec<MemoryId> = page
         .iter()
         .filter(|row| !row.is_remote())
         .map(|row| row.id)
         .collect();
-    let remote_ids: Vec<uuid::Uuid> = page
-        .iter()
-        .filter(|row| row.is_remote())
-        .map(|row| row.id.into_inner())
-        .collect();
     let sketches = hydrate_sketches(engine, ctx, &local_ids).await?;
-    let mut remote = super::ancestry::read_remote_targets(ctx, &remote_ids).await;
     Ok(page
         .iter()
         .map(|visit| {
@@ -359,20 +410,29 @@ async fn hydrate_visits(
                     status: None,
                     unavailable_reason: None,
                 }
-            } else {
-                let read = remote
-                    .remove(&handle)
-                    .unwrap_or_else(|| super::ancestry::project_remote_read(None, false));
+            } else if let Some(read) = leaves.visible(handle) {
                 ThinkVisit {
                     handle: handle.to_string(),
-                    space: read.space,
-                    kind: read.kind,
-                    sketch: read.snippet,
+                    space: read.space.clone(),
+                    kind: read.kind.clone(),
+                    sketch: read.snippet.clone(),
                     depth: visit.depth,
                     edge,
                     store: Some(crate::memory_store_number(handle)),
                     status: read.unread.map(Unread::status),
                     unavailable_reason: read.unread.and_then(Unread::reason),
+                }
+            } else {
+                ThinkVisit {
+                    handle: super::wire_ref::REDACTED_TARGET.to_owned(),
+                    space: None,
+                    kind: String::new(),
+                    sketch: String::new(),
+                    depth: visit.depth,
+                    edge,
+                    store: None,
+                    status: None,
+                    unavailable_reason: None,
                 }
             }
         })
@@ -398,17 +458,12 @@ fn walk_start(ordered: &[Visit], after: Option<&ThinkPageCursor>) -> Result<usiz
     }
 }
 
-fn should_stop_walk(ordered: &[Visit], after: Option<&ThinkPageCursor>, limit: u32) -> bool {
+fn should_stop_walk(ordered: &[Visit], after: Option<&ThinkPageCursor>, bound: usize) -> bool {
     match after {
-        None => page_complete(ordered.len(), 0, limit),
+        None => ordered.len() > bound,
         Some(cursor) => cursor_index(ordered, cursor)
-            .is_some_and(|idx| page_complete(ordered.len(), idx + 1, limit)),
+            .is_some_and(|idx| ordered.len() > (idx + 1).saturating_add(bound)),
     }
-}
-
-/// True when `ordered` already has the page plus one extra visit for `has_more`.
-fn page_complete(ordered_len: usize, start: usize, limit: u32) -> bool {
-    ordered_len > start.saturating_add(usize::try_from(limit).unwrap_or(usize::MAX))
 }
 
 /// One hop of the walk: `(target, is another store's memory, edge kind)`.

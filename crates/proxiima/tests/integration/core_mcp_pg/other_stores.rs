@@ -1752,9 +1752,10 @@ async fn lineage_nodes_carry_their_hop_distance() {
 }
 
 /// A walk names another store's memory only to a reader that store admits:
-/// a Fact-only reader walking a readable Fact gets the origin its store
-/// refuses that reader as a redacted target, with its id on no page and in
-/// no cursor; a reader the store admits gets the id.
+/// a Fact-only reader walking a readable Fact, through its lineage or
+/// `core_think`, gets the origin its store refuses that reader as a
+/// redacted target, with its id on no page and in no cursor; a reader the
+/// store admits gets the id.
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // one Fact walked by two readers, page by page
 async fn a_walk_redacts_a_remote_leaf_its_store_refuses_the_reader() {
@@ -1765,21 +1766,27 @@ async fn a_walk_redacts_a_remote_leaf_its_store_refuses_the_reader() {
         let author = OwnerId::from(UserId::new(Uuid::now_v7()));
         let reader = OwnerId::from(UserId::new(Uuid::now_v7()));
         let shared = OwnerId::from(proxiima_core::GroupId::new(Uuid::now_v7()));
-        // Newest target first: the refused origin leads the walk's order, so
-        // a one-edge page would end on it.
+        // Newest target first: the two refused origins lead the walk's
+        // order, so a one-edge page would end on them.
         let mut leaves = [
             remote_id(1, "leaf-a"),
             remote_id(1, "leaf-b"),
             remote_id(1, "leaf-c"),
+            remote_id(1, "leaf-d"),
         ];
         leaves.sort_unstable_by(|a, b| b.cmp(a));
-        let [refused, first, second] = leaves;
+        let [refused, refused_too, first, second] = leaves;
         let fake = Arc::new(
             FakeStores::default()
                 .with(
                     1,
                     refused,
                     Entry::ReadableBy(author.as_user(), fact(refused, "the author's basis")),
+                )
+                .with(
+                    1,
+                    refused_too,
+                    Entry::ReadableBy(author.as_user(), fact(refused_too, "more of it")),
                 )
                 .with(1, first, Entry::Readable(fact(first, "first basis")))
                 .with(1, second, Entry::Readable(fact(second, "second basis"))),
@@ -1823,6 +1830,7 @@ async fn a_walk_redacts_a_remote_leaf_its_store_refuses_the_reader() {
 
         // The Fact-only reader, one edge per page.
         let refused_id = refused.to_string();
+        let refused_too_id = refused_too.to_string();
         let mut targets = Vec::new();
         let mut cursor: Option<String> = None;
         let mut pages = 0;
@@ -1834,6 +1842,7 @@ async fn a_walk_redacts_a_remote_leaf_its_store_refuses_the_reader() {
             };
             let page = read_test_model_resource(&tools, reader_authz.clone(), reader, &uri).await?;
             assert!(!page.to_string().contains(&refused_id), "{page}");
+            assert!(!page.to_string().contains(&refused_too_id), "{page}");
             for edge in page["edges"].as_array().ok_or("edges")? {
                 assert_eq!(edge["source"], fact_handle.as_str(), "{page}");
                 targets.push(edge["target"].as_str().ok_or("target")?.to_owned());
@@ -1844,22 +1853,24 @@ async fn a_walk_redacts_a_remote_leaf_its_store_refuses_the_reader() {
             let wrapped: serde_json::Value =
                 proxiima_core::catalog::cursor::decode_token(next).ok_or("cursor")?;
             assert!(!wrapped.to_string().contains(&refused_id), "{wrapped}");
+            assert!(!wrapped.to_string().contains(&refused_too_id), "{wrapped}");
             cursor = Some(next.to_owned());
         }
-        // The first page runs past the refused edge and ends on a named one.
+        // The first page runs past the refused edges and ends on a named one.
         assert_eq!(pages, 2, "{targets:?}");
         assert_eq!(
             targets,
             [
                 "redacted target".to_owned(),
+                "redacted target".to_owned(),
                 first.to_string(),
                 second.to_string()
             ],
-            "every edge once, the refused one redacted"
+            "every edge once, the refused ones redacted"
         );
 
         // The author, whom the store admits, gets the id.
-        let page = read_test_model_resource(&tools, author_authz, author, &base).await?;
+        let page = read_test_model_resource(&tools, author_authz.clone(), author, &base).await?;
         assert_eq!(
             edge_kind(&page, &fact_handle, refused).as_deref(),
             Some("origin"),
@@ -1868,6 +1879,62 @@ async fn a_walk_redacts_a_remote_leaf_its_store_refuses_the_reader() {
         let leaf = node(&page, &refused_id).ok_or("the admitted leaf is a node")?;
         assert_eq!(leaf["store"], 1, "{leaf}");
         assert!(leaf.get("status").is_none(), "{leaf}");
+
+        // The same reader thinks from the Fact, one visit per page.
+        let think = |authz, owner, limit: u32, cursor: Option<String>| {
+            let mut args = serde_json::json!({
+                "seeds": [fact_handle.as_str()], "direction": "ancestors", "limit": limit,
+            });
+            if let Some(cursor) = cursor {
+                args["cursor"] = cursor.into();
+            }
+            call_test_model_tool(&tools, authz, owner, "core_think", args)
+        };
+        let mut handles = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut pages = 0;
+        loop {
+            pages += 1;
+            let page = think(reader_authz.clone(), reader, 1, cursor.take()).await?;
+            assert!(!page.to_string().contains(&refused_id), "{page}");
+            assert!(!page.to_string().contains(&refused_too_id), "{page}");
+            for visit in page["visits"].as_array().ok_or("visits")? {
+                handles.push(visit["handle"].as_str().ok_or("handle")?.to_owned());
+            }
+            let Some(next) = page["next_cursor"].as_str() else {
+                break;
+            };
+            let wrapped: serde_json::Value =
+                proxiima_core::catalog::cursor::decode_token(next).ok_or("cursor")?;
+            assert!(!wrapped.to_string().contains(&refused_id), "{wrapped}");
+            assert!(!wrapped.to_string().contains(&refused_too_id), "{wrapped}");
+            cursor = Some(next.to_owned());
+        }
+        // The second page runs past the refused leaves and ends on a named one.
+        assert_eq!(pages, 3, "{handles:?}");
+        assert_eq!(
+            handles,
+            [
+                fact_handle.clone(),
+                "redacted target".to_owned(),
+                "redacted target".to_owned(),
+                first.to_string(),
+                second.to_string()
+            ],
+            "every visit once, the refused ones redacted"
+        );
+
+        // The author, whom the store admits, gets the id.
+        let page = think(author_authz, author, 10, None).await?;
+        let leaf = page["visits"]
+            .as_array()
+            .ok_or("visits")?
+            .iter()
+            .find(|visit| visit["handle"] == refused_id.as_str())
+            .ok_or("the admitted leaf is a visit")?;
+        assert_eq!(leaf["store"], 1, "{page}");
+        assert_eq!(leaf["edge"], "origin", "{page}");
+        assert!(leaf.get("status").is_none(), "{page}");
 
         built.shutdown().await;
         Ok(())
