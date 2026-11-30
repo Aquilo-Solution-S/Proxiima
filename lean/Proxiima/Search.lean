@@ -11,8 +11,27 @@ def defaultPageSize : Nat := 8
 /-- The maximum number of hits in a Memory search page. -/
 def pageSizeMax : Nat := 50
 
+/-!
+## Why `spacesMax` bounds a list and not a reader
+
+An explicit `spaces` list is a client's own enumeration, so it is bounded: the
+bound caps one request's work and the list a cursor must repeat. It is not a
+bound on what a reader may search. A reader can belong to any number of groups,
+so no list bound holds for "every space". That selector, `all_spaces`, resolves
+inside the engine from the reader's read owners, the set the reads by id use,
+and the engine bounds its own per-space work with `laneConcurrency`.
+
+Each lookup or query holds a store connection or a gateway request for its whole
+duration, so without the bound a search over every space would claim as many as
+the reader has spaces. The results keep their order: the bound changes how long
+a search takes, never what it answers.
+-/
+
 /-- The maximum number of search space selectors before deduplication. -/
 def spacesMax : Nat := 16
+
+/-- The most per-space route lookups, query embeddings and vector statements one search runs at once. -/
+def laneConcurrency : Nat := 8
 
 /-- The maximum consumed depth of a relevance cursor. -/
 def relevanceDepthMax : Nat := 5000

@@ -37,6 +37,7 @@ fn args(mode: SearchMemoriesMode) -> SearchMemoriesArgs {
         include_body: false,
         body_max_chars: None,
         spaces: Vec::new(),
+        all_spaces: false,
         cursor: None,
         stores: None,
     }
@@ -1730,7 +1731,8 @@ async fn spaces_dedup_by_resolved_owner_not_raw_key() {
     // `current` and the caller's own bare uuid are two spellings of the
     // same space; a page must not search it twice and return every
     // hit doubled.
-    let both_spellings = vec!["current".to_string(), subject.into_inner().to_string()];
+    let mut both_spellings = args(SearchMemoriesMode::Lexical);
+    both_spellings.spaces = vec!["current".to_string(), subject.into_inner().to_string()];
     let (deduped, _) = super::resolve_search_spaces(&ctx, &both_spellings)
         .await
         .expect("valid spaces");
@@ -1740,7 +1742,9 @@ async fn spaces_dedup_by_resolved_owner_not_raw_key() {
     // Both spellings must also continue each other's cursors: the
     // fingerprint is computed over resolved owners, so after dedup
     // it matches the single-spelling query exactly.
-    let (single, _) = super::resolve_search_spaces(&ctx, &["current".to_string()])
+    let mut current = args(SearchMemoriesMode::Lexical);
+    current.spaces = vec!["current".to_string()];
+    let (single, _) = super::resolve_search_spaces(&ctx, &current)
         .await
         .expect("valid space");
     let lexical = |spaces: Vec<super::ResolvedMemorySpace>| {
@@ -1759,6 +1763,242 @@ async fn spaces_dedup_by_resolved_owner_not_raw_key() {
         super::query_fingerprint(Some("needle"), &query_args, None, None, &lexical(deduped)),
         super::query_fingerprint(Some("needle"), &query_args, None, None, &lexical(single)),
     );
+}
+
+/// A reader of 20 spaces (their own and 19 groups), each holding one memory,
+/// and an engine whose store answers those rows.
+fn twenty_readable_spaces(registry: crate::SpiiceRegistry) -> (crate::ToolCtx, Vec<OwnerId>) {
+    use crate::embedding::BoundEmbeddingClient;
+    let subject = crate::UserId::new(uuid::Uuid::now_v7());
+    let own = OwnerId::from(subject);
+    let groups: Vec<OwnerId> = (1..20)
+        .map(|n| OwnerId::from(crate::GroupId::new(uuid::Uuid::from_u128(n))))
+        .collect();
+    let owners: Vec<OwnerId> = std::iter::once(own).chain(groups.iter().copied()).collect();
+    let search_rows = owners
+        .iter()
+        .enumerate()
+        .map(|(n, owner)| crate::verbs::query::MemorySearchResult {
+            memory_id: MemoryId::new(uuid::Uuid::from_u128(1000 + n as u128)),
+            owner_id: *owner,
+            writer: crate::WriterAttribution {
+                by: uuid::Uuid::from_u128(1),
+                via: None,
+            },
+            kind: crate::verbs::query::EntityKind::Abstraction,
+            schema_id: crate::SchemaId::new("core/agent-note-v1".into()),
+            created_at: time::OffsetDateTime::UNIX_EPOCH,
+            occurred_at: None,
+            snippet: String::new(),
+            score: 0.5,
+            lexical_score: 0.0,
+            similarity_score: 0.5,
+        })
+        .collect();
+    let read = Arc::new(crate::engine::storage_port_tests::ReadOnlyFake {
+        search_rows,
+        ..Default::default()
+    });
+    let router = crate::test_fixtures::TestEmbeddingRouter::default();
+    router.set_default(
+        BoundEmbeddingClient::bind(Arc::new(RecordingEmbedding::default())).expect("384 is a lane"),
+    );
+    let engine = search_engine(
+        registry,
+        crate::StoragePorts::rejecting_with_memory_read(read),
+        router,
+    );
+    let authz = crate::AuthzContext::for_subject_with_role(
+        subject,
+        groups
+            .iter()
+            .map(|group| (*group, crate::access::Role::viewer())),
+        crate::AuthPath::HostBearer,
+    );
+    let ctx = crate::test_fixtures::tool_ctx_on(
+        own,
+        authz,
+        engine,
+        SpiiceServices::default(),
+        ToolCaller::new("test", "test", "0"),
+    );
+    (ctx, owners)
+}
+
+/// "Every space" is the engine's set: a recency listing and a lexical and a
+/// hybrid search over a reader of 20 spaces answer from all 20, though an
+/// explicit `spaces` list stops at 16.
+#[tokio::test]
+async fn every_space_answers_from_all_twenty_readable_spaces() {
+    let (ctx, owners) = twenty_readable_spaces(crate::SpiiceRegistry::new());
+    let every = |mut search: SearchMemoriesArgs| {
+        search.all_spaces = true;
+        search.limit = 50;
+        search
+    };
+    let mut listing = args(SearchMemoriesMode::Lexical);
+    listing.query = None;
+    listing.mode = None;
+    listing.order = SearchOrder::Recency;
+    for (what, search) in [
+        ("recency listing", listing),
+        ("lexical search", args(SearchMemoriesMode::Lexical)),
+        ("hybrid search", args(SearchMemoriesMode::Hybrid)),
+    ] {
+        let page = <super::SearchMemoriesTool as Tool>::call(ctx.clone(), every(search))
+            .await
+            .unwrap_or_else(|err| panic!("{what}: {err:?}"));
+        let mut answered: Vec<_> = page.memories.iter().map(|hit| hit.owner).collect();
+        answered.sort_unstable();
+        let mut expected: Vec<_> = owners.iter().map(|owner| owner.into_inner()).collect();
+        expected.sort_unstable();
+        assert_eq!(answered, expected, "{what} answers from every space");
+    }
+}
+
+/// "Every space" is the reader's read owners as the reads by id see them: a
+/// host's veto on one owner drops that space and the search answers from the
+/// rest.
+#[tokio::test]
+async fn every_space_omits_an_owner_a_host_vetoes() {
+    #[derive(Debug)]
+    struct VetoOwner(OwnerId);
+    impl crate::authz::AuthorizationHook for VetoOwner {
+        fn veto(
+            &self,
+            input: &crate::authz::AuthzInput<'_>,
+        ) -> Result<(), crate::authz::AuthzVeto> {
+            if *input.resolved == self.0 {
+                return Err(crate::authz::AuthzVeto("owner vetoed".into()));
+            }
+            Ok(())
+        }
+    }
+    let vetoed = OwnerId::from(crate::GroupId::new(uuid::Uuid::from_u128(7)));
+    let mut registry = crate::SpiiceRegistry::new();
+    registry.add_authorization_hook(Arc::new(VetoOwner(vetoed)));
+    let (ctx, owners) = twenty_readable_spaces(registry);
+    let mut search = args(SearchMemoriesMode::Lexical);
+    search.all_spaces = true;
+    search.limit = 50;
+    let page = <super::SearchMemoriesTool as Tool>::call(ctx, search)
+        .await
+        .expect("a veto narrows the spaces, it does not refuse the search");
+    let mut answered: Vec<_> = page.memories.iter().map(|hit| hit.owner).collect();
+    answered.sort_unstable();
+    let mut expected: Vec<_> = owners
+        .iter()
+        .filter(|owner| **owner != vetoed)
+        .map(|owner| owner.into_inner())
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(answered, expected);
+}
+
+/// The route lookups of a search over 20 spaces overlap, and no more than
+/// `LANE_CONCURRENCY` run at once. `Proxiima.Search.laneConcurrency`.
+#[tokio::test]
+async fn route_lookups_over_twenty_spaces_run_at_most_lane_concurrency_at_once() {
+    #[derive(Debug, Default)]
+    struct CountingRouter {
+        running: AtomicUsize,
+        most: AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl crate::embedding::EmbeddingRouter for CountingRouter {
+        async fn route(
+            &self,
+            _owner: &OwnerId,
+        ) -> Result<crate::embedding::EmbeddingRoute, crate::embedding::EmbeddingRouteError>
+        {
+            let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most.fetch_max(now, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            self.running.fetch_sub(1, Ordering::SeqCst);
+            Ok(crate::embedding::EmbeddingRoute::none())
+        }
+    }
+    let router = Arc::new(CountingRouter::default());
+    let subject = crate::UserId::new(uuid::Uuid::now_v7());
+    let own = OwnerId::from(subject);
+    let groups: Vec<OwnerId> = (1..20)
+        .map(|n| OwnerId::from(crate::GroupId::new(uuid::Uuid::from_u128(n))))
+        .collect();
+    let engine = Arc::new(
+        crate::Engine::new_or_panic_for_tests(
+            crate::SpiiceRegistry::new().try_freeze().expect("freeze"),
+            crate::StoragePorts::rejecting_for_tests(),
+        )
+        .with_embedding_router(router.clone()),
+    );
+    let ctx = crate::test_fixtures::tool_ctx_on(
+        own,
+        crate::AuthzContext::for_subject_with_role(
+            subject,
+            groups
+                .iter()
+                .map(|group| (*group, crate::access::Role::viewer())),
+            crate::AuthPath::HostBearer,
+        ),
+        engine,
+        SpiiceServices::default(),
+        ToolCaller::new("test", "test", "0"),
+    );
+    let spaces = std::iter::once(own)
+        .chain(groups)
+        .map(|owner| super::ResolvedMemorySpace {
+            key: owner.to_string(),
+            label: String::new(),
+            owner,
+        })
+        .collect();
+    let lanes = super::plan_owner_lanes(&ctx, SearchMode::Hybrid, Some("needle"), spaces)
+        .await
+        .expect("hybrid degrades cleanly when routes are absent");
+    assert_eq!(lanes.len(), 20);
+    assert_eq!(
+        router.most.load(Ordering::SeqCst),
+        super::LANE_CONCURRENCY,
+        "route lookups overlap, up to the bound"
+    );
+}
+
+/// A `spaces` list names spaces and `all_spaces` names none: both at once is
+/// a contradiction, refused before any space is read.
+#[test]
+fn all_spaces_with_a_spaces_list_is_refused() {
+    let mut both = args(SearchMemoriesMode::Lexical);
+    both.all_spaces = true;
+    both.spaces = vec!["current".into()];
+    assert!(matches!(
+        validate_list_caps(&both),
+        Err(ToolError::InvalidInput(message)) if message.contains("all_spaces")
+    ));
+}
+
+/// Per-space work runs `LANE_CONCURRENCY` at a time and answers in order.
+/// `Proxiima.Search.laneConcurrency`.
+#[tokio::test]
+async fn per_space_work_is_bounded_and_keeps_its_order() {
+    let running = Arc::new(AtomicUsize::new(0));
+    let most = Arc::new(AtomicUsize::new(0));
+    let answered = super::per_space(
+        (0..20_usize)
+            .map(|n| {
+                let (running, most) = (running.clone(), most.clone());
+                async move {
+                    let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                    most.fetch_max(now, Ordering::SeqCst);
+                    tokio::task::yield_now().await;
+                    running.fetch_sub(1, Ordering::SeqCst);
+                    n
+                }
+            })
+            .collect::<Vec<_>>(),
+    )
+    .await;
+    assert_eq!(answered, (0..20).collect::<Vec<_>>());
+    assert_eq!(most.load(Ordering::SeqCst), super::LANE_CONCURRENCY);
 }
 
 mod other_stores {

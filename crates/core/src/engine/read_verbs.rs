@@ -156,6 +156,26 @@ impl Engine {
         Ok(AuthorizedSearchOwner(owner))
     }
 
+    /// Every Owner the context reads, as the reads by id see them (a host's
+    /// veto drops an Owner), each already authorized for a search: the owner
+    /// resolver, which names an Owner a caller asks for by key, is not asked
+    /// about an Owner the read set itself names.
+    ///
+    /// # Errors
+    ///
+    /// `Forbidden` when the context reads no Owner.
+    pub(crate) async fn authorize_every_search_owner(
+        &self,
+        authz: &AuthzContext,
+    ) -> Result<Vec<AuthorizedSearchOwner>, ProtocolError> {
+        Ok(self
+            .authorize_read(authz)
+            .await?
+            .into_iter()
+            .map(AuthorizedSearchOwner)
+            .collect())
+    }
+
     /// Execute a search over Owners already authorized by
     /// [`Self::authorize_search_owner`], without invoking the owner resolver
     /// a second time.

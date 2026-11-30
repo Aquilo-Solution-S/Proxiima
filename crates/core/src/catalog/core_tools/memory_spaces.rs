@@ -200,6 +200,17 @@ pub(super) async fn local_space_keys(
         .collect())
 }
 
+/// The spaces of `owners` (the owners the reader's reads admit), in the order
+/// `core_memory_spaces` lists them: the set of "all spaces", named by the
+/// engine and not by a caller.
+pub(super) fn readable_spaces(ctx: &ToolCtx, owners: &[OwnerId]) -> Vec<ResolvedMemorySpace> {
+    sorted_accessible_principals(ctx)
+        .into_iter()
+        .filter(|owner| owners.contains(owner))
+        .map(|owner| space_for(ctx, owner))
+        .collect()
+}
+
 fn sorted_accessible_principals(ctx: &ToolCtx) -> Vec<OwnerId> {
     let mut owners = ctx.authz().accessible_owners().collect::<Vec<_>>();
     let own = ctx.authz().principal();

@@ -29,8 +29,11 @@ const EMBEDDING_PROVIDER_UNAVAILABLE: &str =
 const DEFAULT_BODY_MAX_CHARS: usize = crate::MAX_TEXT_CAP_CHARS;
 /// Each distinct space can cost one full storage search (Owners that share a
 /// statement share one), so the space list is this tool's only per-request
-/// work multiplier; cap it like every other list argument.
+/// work multiplier; cap it like every other list argument. `all_spaces` is no
+/// list: the engine resolves it and bounds its own work by [`LANE_CONCURRENCY`].
 const MAX_SEARCH_SPACES: usize = crate::ledger!(Proxiima.Search.spacesMax);
+/// The most per-space lookups and queries one search runs at once.
+const LANE_CONCURRENCY: usize = crate::ledger!(Proxiima.Search.laneConcurrency);
 /// Maximum schema exclusions accepted by one search request.
 pub const MAX_EXCLUDED_SCHEMA_IDS: usize = 64;
 
@@ -171,6 +174,9 @@ pub struct SearchMemoriesArgs {
         description = "Memory space keys from core_memory_spaces. Empty/omitted searches current owner."
     )]
     pub spaces: Vec<String>,
+    #[serde(default)]
+    #[schemars(description = "true: every space you may read; leave spaces empty.")]
+    pub all_spaces: bool,
     #[serde(default)]
     #[schemars(
         description = "Opaque pagination cursor from a previous response's next_cursor. Returns the page after it. Query, mode, filters, order, spaces, and score knobs must stay unchanged; limit, include_body, and include_neighbor_edges may vary."
@@ -338,7 +344,7 @@ impl Tool for SearchMemoriesTool {
                 .service
                 .as_deref()
                 .filter(|_| !stores.route.remotes.is_empty() && args.cursor.is_none());
-            let (mut spaces, authorized) = resolve_search_spaces(&ctx, &args.spaces).await?;
+            let (mut spaces, authorized) = resolve_search_spaces(&ctx, &args).await?;
             let mut output = if stores.route.local {
                 // The local search consumes its spaces; a remote ask keeps a copy.
                 let local_spaces = if remote_service.is_some() {
@@ -648,8 +654,8 @@ async fn search_local(
         limit: args.limit.min(50),
     };
     // The statements read independent lanes, each in its own store
-    // transaction: they run together and the search takes the slowest
-    // statement, not the sum. The results keep statement order, so the
+    // transaction: they run together, `LANE_CONCURRENCY` at a time, and the
+    // search takes the slowest statements, not the sum. The results keep statement order, so the
     // first failing statement is the error.
     let shared = StatementShared {
         ctx,
@@ -658,11 +664,12 @@ async fn search_local(
         authorized: &authorized,
         revisions: &revisions,
     };
-    let mut results = futures::future::join_all(
+    let mut results = per_space(
         statements
             .iter()
             .zip(&positions)
-            .map(|(statement, position)| search_statement(&shared, statement, position.after)),
+            .map(|(statement, position)| search_statement(&shared, statement, position.after))
+            .collect::<Vec<_>>(),
     )
     .instrument(span)
     .await;
@@ -1044,10 +1051,11 @@ async fn resume_routed_plan(
     // replica may have moved and purged a lane's space since page one, and
     // this replica's cache would search the purged space as empty.
     let (routes, floors) = futures::future::join(
-        futures::future::join_all(
+        per_space(
             vector_owners
                 .iter()
-                .map(|owner| engine.embedding_route_fresh(owner)),
+                .map(|owner| engine.embedding_route_fresh(owner))
+                .collect::<Vec<_>>(),
         ),
         engine.embedding_route_min_revisions(&vector_owners),
     )
@@ -1346,6 +1354,26 @@ struct OwnerRoutePlan {
     route: Option<PlannedRoute>,
 }
 
+/// One searched Owner's route, at or above the Owner's durable minimum
+/// revision, or the reason it could not be had.
+async fn owner_route(
+    engine: &crate::Engine,
+    owner: &crate::OwnerId,
+    floors: Option<&std::collections::HashMap<crate::OwnerId, u64>>,
+) -> Result<crate::embedding::EmbeddingRoute, String> {
+    let Some(floors) = floors else {
+        return Err("embedding route minimum revision unreadable".to_string());
+    };
+    let route = engine
+        .embedding_route(owner)
+        .await
+        .map_err(|err| err.to_string())?;
+    engine
+        .embedding_route_meeting(owner, route, floors.get(owner).copied())
+        .await
+        .map_err(|err| err.to_string())
+}
+
 /// Resolve each searched Owner's current embedding route and rendered query
 /// wording without calling any embedding provider yet, so continuations can
 /// validate route identity and reuse page one's query vectors directly.
@@ -1392,24 +1420,14 @@ async fn resolve_owner_routes(
         }
     };
     // Resolve every searched Owner's route concurrently (bounded by
-    // MAX_SEARCH_SPACES) so a stalled HTTP route gateway delays lexical
-    // fallback by one request timeout instead of N serial timeouts.
-    let routes = futures::future::join_all(spaces.iter().map(|space| {
-        let floors = floors.as_ref();
-        async move {
-            let Some(floors) = floors else {
-                return Err("embedding route minimum revision unreadable".to_string());
-            };
-            let route = engine
-                .embedding_route(&space.owner)
-                .await
-                .map_err(|err| err.to_string())?;
-            engine
-                .embedding_route_meeting(&space.owner, route, floors.get(&space.owner).copied())
-                .await
-                .map_err(|err| err.to_string())
-        }
-    }))
+    // LANE_CONCURRENCY) so a stalled HTTP route gateway delays lexical
+    // fallback by a few request timeouts instead of N serial timeouts.
+    let routes = per_space(
+        spaces
+            .iter()
+            .map(|space| owner_route(engine, &space.owner, floors.as_ref()))
+            .collect::<Vec<_>>(),
+    )
     .await;
     let mut plans = Vec::with_capacity(spaces.len());
     for (space, route_result) in spaces.into_iter().zip(routes) {
@@ -1510,10 +1528,11 @@ async fn embed_owner_routes(
                 })
         }));
     }
-    let embedded = futures::future::join_all(
+    let embedded = per_space(
         clients
             .iter()
-            .map(|(client, _)| embed_query_for_search(client, query)),
+            .map(|(client, _)| embed_query_for_search(client, query))
+            .collect::<Vec<_>>(),
     )
     .await;
     // Keep each Owner's own returned query vector; `statements` groups Owners
@@ -1805,7 +1824,7 @@ fn validate_listing_args(args: &SearchMemoriesArgs, has_query: bool) -> Result<(
 /// follow that resolved Owner; the row keeps the caller's key as `space`.
 async fn resolve_search_spaces(
     ctx: &ToolCtx,
-    raw_spaces: &[String],
+    args: &SearchMemoriesArgs,
 ) -> Result<
     (
         Vec<super::memory_spaces::ResolvedMemorySpace>,
@@ -1813,14 +1832,32 @@ async fn resolve_search_spaces(
     ),
     ToolError,
 > {
-    let selected = if raw_spaces.is_empty() {
+    // `all_spaces` is the reader's read owners, the set the reads by id use
+    // (a host's veto narrows it, it does not refuse the search): the engine
+    // names them, already authorized, and no caller key is resolved.
+    if args.all_spaces {
+        let proofs = ctx
+            .engine()
+            .authorize_every_search_owner(ctx.authz())
+            .await?;
+        let owners: Vec<_> = proofs.iter().map(|proof| proof.owner()).collect();
+        let spaces = super::memory_spaces::readable_spaces(ctx, &owners);
+        return Ok((
+            spaces,
+            proofs
+                .into_iter()
+                .map(|proof| (proof.owner(), proof))
+                .collect(),
+        ));
+    }
+    let selected = if args.spaces.is_empty() {
         vec![super::memory_spaces::resolve_space_owner(
             ctx,
             None,
             super::memory_spaces::SpaceDefault::Current,
         )?]
     } else {
-        raw_spaces
+        args.spaces
             .iter()
             .map(|key| {
                 super::memory_spaces::resolve_space_owner(
@@ -1853,6 +1890,28 @@ async fn resolve_search_spaces(
         }
     }
     Ok((out, authorized))
+}
+
+/// Runs one future per searched space, at most [`LANE_CONCURRENCY`] at once,
+/// and answers in the order given: a search over every space of a reader in
+/// many groups holds no more store connections and gateway requests than one
+/// over a few (`Proxiima.Search.laneConcurrency`).
+async fn per_space<F: std::future::Future>(work: Vec<F>) -> Vec<F::Output> {
+    use futures::StreamExt as _;
+    let total = work.len();
+    let mut work = work.into_iter().enumerate();
+    let mut running = futures::stream::FuturesUnordered::new();
+    let tagged = |(at, future): (usize, F)| async move { (at, future.await) };
+    running.extend(work.by_ref().take(LANE_CONCURRENCY).map(tagged));
+    let mut answered = Vec::with_capacity(total);
+    // A slot frees when any future answers, so a slow one holds one slot and
+    // no more than `LANE_CONCURRENCY` are ever running.
+    while let Some(answer) = running.next().await {
+        answered.push(answer);
+        running.extend(work.next().map(tagged));
+    }
+    answered.sort_unstable_by_key(|(at, _)| *at);
+    answered.into_iter().map(|(_, answer)| answer).collect()
 }
 
 fn build_statement_request(
@@ -2669,6 +2728,11 @@ fn fold_tag_filter(tags: &mut Vec<String>) {
 }
 
 fn validate_list_caps(args: &SearchMemoriesArgs) -> Result<(), ToolError> {
+    if args.all_spaces && !args.spaces.is_empty() {
+        return Err(ToolError::InvalidInput(
+            "all_spaces searches every readable space: leave spaces empty".into(),
+        ));
+    }
     if args.exclude_schema_ids.len() > MAX_EXCLUDED_SCHEMA_IDS {
         return Err(ToolError::InvalidInput(format!(
             "exclude_schema_ids accepts at most {MAX_EXCLUDED_SCHEMA_IDS} entries"

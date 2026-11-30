@@ -1065,6 +1065,10 @@ macro_rules! ledger {
     (Proxiima.Search.spacesMax) => {
         16
     };
+    // The most per-space route lookups, query embeddings and vector statements one search runs at once.
+    (Proxiima.Search.laneConcurrency) => {
+        8
+    };
     // The maximum consumed depth of a relevance cursor.
     (Proxiima.Search.relevanceDepthMax) => {
         5000
