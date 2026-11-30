@@ -53,6 +53,9 @@ mod mixed_origins;
 #[path = "core_mcp_pg/goal_tree.rs"]
 mod goal_tree;
 
+#[path = "core_mcp_pg/goal_parent.rs"]
+mod goal_parent;
+
 #[path = "core_mcp_pg/goal_authorship.rs"]
 mod goal_authorship;
 

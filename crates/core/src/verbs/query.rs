@@ -671,6 +671,11 @@ pub struct GoalRow {
     /// Evidence pins (`goal.evidence_t`).
     #[serde(default)]
     pub evidence: Vec<MemoryId>,
+    /// The series this version was split from by decompose. None when it was not.
+    /// A dependency is not this series.
+    // `Proxiima.Goals.parentRevision`.
+    #[serde(default)]
+    pub parent_handle: Option<uuid::Uuid>,
     /// When the series was set: the time of its first version (the least `t`
     /// of its `handle`), the same on every version of the series.
     #[serde(with = "time::serde::rfc3339")]
@@ -1058,6 +1063,7 @@ mod tests {
                 historical_assignment: None,
                 motivated_by: Vec::new(),
                 evidence: Vec::new(),
+                parent_handle: None,
                 set_at: time::OffsetDateTime::UNIX_EPOCH,
                 changed_at: time::OffsetDateTime::UNIX_EPOCH,
             };

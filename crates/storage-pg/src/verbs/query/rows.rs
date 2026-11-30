@@ -50,6 +50,7 @@ pub(super) fn goal_row_from_db(r: GoalRowDb) -> Result<GoalRow, StorageError> {
         historical_assignment: r.assignment.map(MemoryId::new),
         motivated_by: r.motivated_by.into_iter().map(MemoryId::new).collect(),
         evidence: r.evidence.into_iter().map(MemoryId::new).collect(),
+        parent_handle: r.parent_handle,
         set_at: r.set_at,
         changed_at: r.created_at,
     })
@@ -80,6 +81,7 @@ pub(super) struct GoalRowDb {
     assignment: Option<uuid::Uuid>,
     motivated_by: Vec<uuid::Uuid>,
     evidence: Vec<uuid::Uuid>,
+    parent_handle: Option<uuid::Uuid>,
 }
 
 #[derive(Debug, sqlx::FromRow)]

@@ -247,6 +247,18 @@ impl Env {
         Ok(rows)
     }
 
+    pub(super) fn engine(&self) -> &proxiima_core::Engine {
+        self.built.host().engine()
+    }
+
+    pub(super) fn authz(&self) -> &ResolvedAuthz {
+        &self.authz
+    }
+
+    pub(super) async fn read(&self, uri: &str) -> Result<serde_json::Value, CoreMcpError> {
+        super::read_test_model_resource(&self.tools, self.authz.clone(), self.owner, uri).await
+    }
+
     pub(super) async fn shutdown(self) {
         self.built.shutdown().await;
     }

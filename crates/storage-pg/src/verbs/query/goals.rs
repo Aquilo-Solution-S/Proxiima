@@ -157,7 +157,8 @@ fn goal_columns() -> SqlText {
          g.dependency_t AS dependency_goal_ids, \
          g.assignment_t AS assignment, \
          g.motivated_by, \
-         g.evidence_t AS evidence",
+         g.evidence_t AS evidence, \
+         g.parent_handle",
         );
     sql
 }

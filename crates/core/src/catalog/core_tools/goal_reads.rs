@@ -68,6 +68,10 @@ pub struct GoalItem {
     pub changed_at: time::OffsetDateTime,
     /// Goals this one depends on (`<uuid>`), as declared on its own row.
     pub dependencies: Vec<String>,
+    /// The series this goal was split from by decompose, or null. A
+    /// prerequisite in `dependencies` is not this series.
+    // `Proxiima.Goals.parentRevision`.
+    pub parent_handle: Option<String>,
     /// Memories this goal names as evidence (`<uuid>`), as declared on its own
     /// row; one may be held by another store. Read each with
     /// `proxiima://memory/{id}` (`?version=head` for the newest version the
@@ -252,6 +256,7 @@ fn project_goal(row: crate::verbs::query::GoalRow) -> GoalItem {
             .into_iter()
             .map(|id| id.into_inner().to_string())
             .collect(),
+        parent_handle: row.parent_handle.map(|id| id.to_string()),
         evidence: row
             .evidence
             .into_iter()
@@ -343,6 +348,7 @@ mod tests {
                 historical_assignment: None,
                 motivated_by: Vec::new(),
                 evidence: Vec::new(),
+                parent_handle: None,
                 set_at: time::OffsetDateTime::UNIX_EPOCH,
                 changed_at: time::OffsetDateTime::UNIX_EPOCH,
             })
@@ -387,6 +393,7 @@ mod tests {
                 historical_assignment: None,
                 motivated_by: Vec::new(),
                 evidence: Vec::new(),
+                parent_handle: None,
                 set_at: time::OffsetDateTime::UNIX_EPOCH,
                 changed_at: time::OffsetDateTime::UNIX_EPOCH,
             }),
