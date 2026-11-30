@@ -365,10 +365,10 @@ async fn typed_goal_pending_foreign_perspective_rejects_cross_owner_assignment()
     result.expect("cross-owner pending typed Goal regression failed");
 }
 
-/// A host's owner cap refuses a unit at its commit, and the refusal reaches
+/// A host's holder cap refuses a unit at its commit, and the refusal reaches
 /// the caller as the cap's own code, not `Internal`.
 #[tokio::test]
-async fn a_unit_over_the_owner_cap_commits_as_the_cap_refusal() {
+async fn a_unit_over_the_holder_cap_commits_as_the_cap_refusal() {
     let split_db = clone_split_core_db("proxiima_uow_cap")
         .await
         .expect("PG required");
@@ -397,10 +397,10 @@ async fn a_unit_over_the_owner_cap_commits_as_the_cap_refusal() {
                 proxiima::FactWrite::new(owner, "cap-first", &note("first")),
             )
             .await?;
-        proxiima_storage_pg::test_fixtures::set_owner_cap_for_url(
+        proxiima_storage_pg::test_fixtures::set_holder_cap_for_url(
             &platform_url,
             owner,
-            proxiima::OwnerCap {
+            proxiima::HolderCap {
                 memories: Some(1),
                 cited_bytes: None,
             },
@@ -415,16 +415,16 @@ async fn a_unit_over_the_owner_cap_commits_as_the_cap_refusal() {
         ))
         .await?;
         let refused = unit.commit().await.expect_err("the unit is over the cap");
-        assert_eq!(refused.code, ErrorCode::OwnerCapMemories, "{refused}");
+        assert_eq!(refused.code, ErrorCode::HolderCapMemories, "{refused}");
 
         // The refusal rolled the unit back: the owner still holds one.
         let held =
-            proxiima_storage_pg::test_fixtures::owner_holdings_for_url(&platform_url, &[owner])
+            proxiima_storage_pg::test_fixtures::holder_holdings_for_url(&platform_url, &[owner])
                 .await?;
         assert_eq!(held[0].1.memories, 1);
         Ok(())
     }
     .await;
     drop(split_db);
-    result.expect("owner cap unit test failed");
+    result.expect("holder cap unit test failed");
 }

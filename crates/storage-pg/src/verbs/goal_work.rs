@@ -443,7 +443,7 @@ async fn author_work_memory_once(
     {
         return Err(StorageError::NotFound);
     }
-    crate::owner_cap::commit_with_owner_caps(tx).await?;
+    crate::holder_cap::commit_with_holder_caps(tx).await?;
     Ok(AuthorDerivedOutcome {
         memory_id: outcome.memory_id,
         idempotent_replay: outcome.idempotent_replay,

@@ -671,87 +671,144 @@ Inside an authenticated Proxiima write callback, use
 memberships instead. That session derives its subject from the sealed write
 permit; it does not accept the platform gateway's caller-selected footprint.
 
-## Owner caps
+## Holder caps
 
-A host may cap, per owner, how many live memories the owner holds and how
+A host may cap, per person, how many live memories that person holds and how
 many bytes the files those memories cite hold. A live memory is one series
-whose current version is not forgotten; a new version adds nothing. Cited bytes are the distinct blobs the live memories
-cite, each counted once however many memories cite it.
+whose current version is not forgotten; a new version adds nothing.
+[`Proxiima.HolderCaps`](ledger.md#holder-caps) holds the rules.
 
+A live memory counts against its holder (`proxiima_core.holder_of(space, writer)`):
+
+- in a person's own space, that person, whoever wrote it;
+- in a group, the writer of the series' current version while the writer is a
+  registered person with a role in the group (a member of a group below counts
+  as a member above);
+- otherwise the group's account: a departed member, a writer that is a group,
+  one that is no registered owner and an id with a role that is no registered
+  person alike. A group that names no account counts such a memory against
+  nobody.
+
+A revision by another member moves the series to the reviser; a transfer,
+forget or restore keeps its writer. A departure moves the departed writer's
+memories to the account and a rejoin moves them back, with no memory row
+changed.
+
+The host names a group's account on its own transaction:
+
+```rust
+use proxiima::set_group_account;
+
+// On the host's platform-scoped READ COMMITTED transaction.
+set_group_account(&mut *tx, group, Some(person)).await?;
+```
+
+The account must hold a direct `admin` row in the group, and while it is named
+the engine refuses ending or lowering that row; both refusals are
+`StorageRule::GroupAccountAdmin`. A second admin changes no holder. To hand a
+group over, add the new account's `admin` row, name it, then remove the old
+row, in one transaction; `None` clears the account. A person's whole-owner
+erase deletes their admin rows, so it is refused the same way while they are named. Naming an
+account holds the group's tree as a membership write does.
+
+Cited bytes are counted per space and writer: the distinct blobs a pair's live
+memories cite, so a file cited by two writers in one space counts for each.
 A blob is sized when a citation of it is counted: the largest
 `expected_byte_len` of any upload of that blob, whatever the upload's status.
 An upload counts when it names the blob by `blob_id`, or when it belongs to the
 blob's owner, carries the blob's content hash, and the blob's schema is
-`core/uploaded-blob-v1`. A
-staged upload counts before it completes, and its completion changes nothing.
-A blob is charged when its first counted citation arrives and refunded when
-its last leaves; a change to its upload record in between (the record's
-removal, the order of writes in one transaction, including a `set_owner_cap`
-for any owner between them, or a schema evolution that merges blobs and moves
-an upload record onto a cited blob) is not re-charged,
-and `owner_holdings` recounts from the rows, so the two may differ. A blob with no upload counts no bytes.
+`core/uploaded-blob-v1`. A staged upload counts before it completes, and its
+completion changes nothing. A blob is charged when its first counted citation
+arrives and refunded when its last leaves; the removal of its upload record in
+between is not re-charged, and `holder_holdings` recounts from the rows, so
+the two may differ. A schema evolution that moves an upload record onto
+another blob sizes the counted citations of both blobs again. A blob with no
+upload counts no bytes.
 
 ```rust
-use proxiima::{OwnerCap, owner_holdings, set_owner_cap};
+use proxiima::{HolderCap, holder_holdings, set_holder_cap};
 
 // `scope` is the host's `PgPlatformScope`; `None` is no cap.
-set_owner_cap(&scope, owner, OwnerCap { memories: Some(10_000), cited_bytes: None }).await?;
-let held = owner_holdings(&scope, &[owner]).await?;
+set_holder_cap(&scope, person, HolderCap { memories: Some(10_000), cited_bytes: None }).await?;
+let held = holder_holdings(&scope, &[person]).await?;
 ```
 
-`set_owner_cap` and `owner_holdings` take the host's `PgPlatformScope` and
-nothing else: each begins a platform-scope transaction of its own, so neither
-touches a caller's transaction, a cap set through the Rust API commits on its
-own, and a refused call leaves no cap change. Like any committing write, a call
-that is dropped or times out may or may not have committed; each call replaces
-the cap, and the last one to commit stands.
-`set_owner_cap` replaces the owner's cap (an all-`None` cap lifts it and drops
-the accounting kept for the owner, so the owner is uncapped again) and needs a
-registered owner, lifting included. The first setting for an owner counts what
-it holds already, and refuses nothing: it waits for the writes of that owner
-that are committing, and seeds from a recount. `owner_holdings` counts from the
-rows, for each owner in one statement, zeros for an owner that holds nothing.
-`set_owner_cap` can lose a lock cycle with a writer: it answers
-`StorageError::Retryable` and the host runs it again.
+`set_holder_cap` and `holder_holdings` take the host's `PgPlatformScope` and
+nothing else: each begins a platform-scope transaction of its own, a cap set
+through the Rust API commits on its own, and a refused call leaves no cap
+change. Like any committing write, a call that is dropped or times out may or
+may not have committed; each call replaces the cap, and the last one to commit
+stands. `set_holder_cap` needs a registered person (`StorageError::Conflict`
+otherwise); an all-`None` cap lifts it. `holder_holdings` recounts from the
+rows for each holder in one statement, with no counter, so it answers on a
+store with no cap; zeros for a holder that holds nothing.
+
+A store with no cap writes no counter. The store's first cap counts the whole
+store, and lifting its last cap drops every counter. Every cap change holds
+the cap regime exclusively, so it waits for every write that is committing, a
+census never runs beside a write that saw an uncapped store, and no cap
+changes between a write's counting and its check. Between them, a write costs
+two counter updates, one for its space and writer and one for its space's
+total, however much its holder holds. A cap refuses nothing the holder already
+holds. A cap change made in a transaction that also writes can lose a lock
+cycle with another writer: it answers `StorageError::Retryable` and the host
+runs it again.
 
 A host that must set a cap among its own writes calls the SQL function
-`proxiima_core.set_owner_cap(owner, memories, cited_bytes)` in its own
-transaction, as any raw-SQL host does. The SQL functions
-(`set_owner_cap`, `owner_holdings`) guard that use the way the cap tables'
-policy does: the role must be the one that owns the tables and the scope
-setting must be `platform`; under any other role or scope, unset included,
-they answer `StorageRule::PlatformScopeRequired` and write nothing, for setting
-and lifting alike. `set_owner_cap` also refuses a transaction that is not READ
-COMMITTED, first counts the writes the transaction has made so far, and sets
-the cap-counting triggers back to deferred even when the caller had made them
-immediate.
+`proxiima_core.set_holder_cap(person, memories, cited_bytes)` in its own
+transaction, as any raw-SQL host does. The SQL functions (`set_holder_cap`,
+`set_group_account`, `holder_of`, `holder_holdings`) guard that use the way
+the holder tables' policy does: the role must be the one that owns the tables
+and the scope setting must be `platform`; under any other role or scope, unset
+included, they answer `StorageRule::PlatformScopeRequired` and write nothing.
+`set_holder_cap` and `set_group_account` also refuse a transaction that is not
+READ COMMITTED.
 
 The engine counts a write where it commits, in the deferred constraint
-triggers it installs, and checks the cap once, in the commit it runs for every
-write (`commit_with_owner_caps`, which a host that writes memories on its own
-transaction commits through as well, and which checks what was written up to
-the handle that commits: a nested handle only releases its savepoint); a write committed another way is counted
-but not refused. For an owner with a cap row, triggers keep two counters equal to its holdings under the cap row's lock: every write
-that can change a count (a new series, a new version that may cite another
-blob, a memory repointed at another blob, a forget, a restore, an erase, a
-series moved to or from the owner, a series given a new handle, a head
-repointed at another version) updates them
-at commit, so a write costs one row update however much the owner holds, and
-an owner without a cap row costs one lookup. Two writers of one owner commit
-one after the other, the second counting after the first.
+triggers it installs, and checks the caps once, in the commit it runs for
+every write (`commit_with_holder_caps`, which a host that writes memories on
+its own transaction commits through as well, and which checks what was written
+up to the handle that commits: a nested handle only releases its savepoint); a
+write committed another way is counted but not refused. Every write that can
+change a count (a new series, a new version that may cite another blob or have
+another writer, a memory repointed at another blob, a forget, a restore, an
+erase, a series moved to or from a space, a series given a new handle, a head
+repointed at another version) takes, at commit, the cap regime shared, the
+series' head row, the group tree of each space the series leaves or enters
+shared, and its space and writer's counters, in that order. The check then
+holds every capped holder the transaction raised, exclusively and in id
+order, before it reads any of them. Membership writes and `set_group_account`
+hold the tree exclusively, so who holds the transaction's own series cannot
+change between its check and its commit, and they hold the holders they move
+counts between, so what the check reads of a holder cannot change either: a
+departure or an account change and a write commit one after the other in
+either order, wherever the write lands, and no order admits a write that both
+serial orders would refuse. Two writers of one holder commit one after the
+other, the second counting after the first. Counters are taken series by
+series, so two units that write the same two spaces in crossed order can lose
+a lock cycle, as any two transactions that update rows in crossed order can,
+and answer `ErrorCode::CapacityExhausted`.
 
-After the last change of the transaction has been counted, each owner it
-changed is checked. A counter is refused when the transaction added something (a new
-version, a restore or a repointed blob), its final value is above its cap, and
-it is above what the owner held before the transaction. A transaction that
-only forgets or erases is never refused, even when a forget promotes an older
-version citing a larger blob, and nor is a schema evolution; an owner over a
-lowered cap can still shrink. The refusal reaches a tool caller, and a `RequestBehavior` that
-inspects the `ToolError` from `next.run(call)`, as `ErrorCode::OwnerCapMemories`
-or `ErrorCode::OwnerCapCitedBytes` (REST `409`, MCP `-32600` with `data.code`
-`owner_cap_memories` or `owner_cap_cited_bytes`; see [protocol](protocol.md));
-it is never `Internal`, including from a unit of work's commit, a transfer and
-a group move.
+What a holder holds is read in three index ranges: the total of their own
+space, their counters as a writer in groups where they have a role, and for
+each group they are the account of, its total minus the counters of its
+current members. None grows with memories or with departed writers.
+
+After the last change of the transaction has been counted, the holder of each
+space and writer it changed is resolved, after its last change of a role or an
+account, and each capped holder it raised is checked. A holder is refused when the transaction added something
+that counts against them (a new version, a restore, a transfer in or a
+repointed blob), the transaction's own changes raised their count, and they end
+above the cap. A transaction that only forgets or erases is never refused,
+even when a forget promotes an older version citing a larger blob, and nor is a
+schema evolution; a holder over a lowered cap, or put over it by a departure,
+can still shrink. The refusal reaches a tool caller, and a `RequestBehavior`
+that inspects the `ToolError` from `next.run(call)`, as
+`ErrorCode::HolderCapMemories` or `ErrorCode::HolderCapCitedBytes` (REST `409`,
+MCP `-32600` with `data.code` `holder_cap_memories` or
+`holder_cap_cited_bytes`; see [protocol](protocol.md)); it is never
+`Internal`, including from a unit of work's commit, a transfer and a group
+move.
 
 A head repointed by itself, on a connection a host controls, is counted but
 never refused: a forget that falls back to an older version must not be, so a
@@ -767,14 +824,14 @@ under another isolation level the commit fails with
 `StorageRule::ReadCommittedRequired`. The engine's own write paths already use
 READ COMMITTED.
 
-An erase takes the owner's cap lock and, when the owner has a cap, its cap row
-(read in platform scope by the database, under whatever scope the erase runs in)
-before it starts, so a cap being set or a writer of another source of the owner
-makes the erase wait or fail before it pays anything outside the database.
-The first cap set in a transaction that also writes for the owner takes the
-holdings it counted as the owner's starting point for the check, and lifting a
-cap forgets that starting point. An erase of a whole owner takes the owner's
-fence before the cap row, as a writer does.
+An erase takes, before it starts, what its commit-time counting will: the cap
+regime shared and, while some holder has a cap, the space's group tree shared
+(taken by the database, under whatever scope the erase runs in), so a cap
+being set or a change of roles makes the erase wait or fail before it pays
+anything outside the database. An erase only removes, so its check holds no
+holder, and a forget or a write of another source does not wait for it there.
+An erase of a whole owner takes the owner's fence before them, as a writer
+does.
 
 ## Other stores and HTTP
 
@@ -856,7 +913,7 @@ in `proxiima_core` is internal. What code outside core may name:
 | Memory rows in a view or trigger function | The view `proxiima_core.memory_version`: `t`, `handle`, `kind`, `owner_id`, `schema_id`, `origins`, `refs`, `forgotten_at`, `head` |
 | Lexical text in a spiice's own query | The pure functions `lexical_scrub`, `lexical_tsv`, `lexical_config`, `lexical_join`, `lexical_text_array` and `memory_entity_kind` |
 | The owner of a sidecar row's memory, in a hand-written insert | `proxiima::spiice::insert_memory_sidecar_row::<P>(tx, memory_id, permit, table, columns, bind)`: the insert `pg_sidecar!` runs. It takes the key column and the owner stamp from `P`'s `MEMORY_KEY_COLUMN` and `OWNER`, writes the memory's owner into `owner_id` when `OWNER` stamps one, and refuses a row whose memory is absent; table, column and cast names are checked identifiers, and `bind` adds the values from `$2` |
-| An owner's caps and holdings | `proxiima::set_owner_cap(&scope, owner, OwnerCap)` writes `proxiima_core.owner_cap`; `proxiima::owner_holdings(&scope, &[owner])` reads what each owner holds. Platform scope; see [owner caps](#owner-caps) |
+| A person's caps and holdings, a group's account | `proxiima::set_holder_cap(&scope, person, HolderCap)` writes `proxiima_core.holder_cap`; `proxiima::holder_holdings(&scope, &[person])` reads what each holder holds; `proxiima::set_group_account(tx, group, Some(person))` names whom a group's memories count against when their writer has no role in it. Platform scope; see [holder caps](#holder-caps) |
 | A read on a transaction the caller holds | The functions below, in `proxiima::spiice` |
 
 ### Owner policy

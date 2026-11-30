@@ -655,7 +655,7 @@ fn actor_uuid(authz: &AuthzContext) -> uuid::Uuid {
 }
 
 fn storage_error(context: &str, err: &StorageError) -> ProtocolError {
-    super::errors::owner_cap_refusal(err)
+    super::errors::holder_cap_refusal(err)
         .unwrap_or_else(|| super::errors::internal_storage_error(context, err))
 }
 
@@ -690,16 +690,16 @@ mod tests {
     use crate::{ErrorCode, GroupId, OwnerId, SpiiceRegistry, UserId};
     use uuid::Uuid;
 
-    /// Transfer and group move answer a host's owner cap as its own code, and
+    /// Transfer and group move answer a host's holder cap as its own code, and
     /// any other storage fault as before.
     #[test]
-    fn transfer_and_group_move_keep_the_owner_cap_refusals() {
+    fn transfer_and_group_move_keep_the_holder_cap_refusals() {
         use crate::{StorageError, StorageRule};
         for (rule, code) in [
-            (StorageRule::OwnerCapMemories, ErrorCode::OwnerCapMemories),
+            (StorageRule::HolderCapMemories, ErrorCode::HolderCapMemories),
             (
-                StorageRule::OwnerCapCitedBytes,
-                ErrorCode::OwnerCapCitedBytes,
+                StorageRule::HolderCapCitedBytes,
+                ErrorCode::HolderCapCitedBytes,
             ),
         ] {
             let err = StorageError::Refused {

@@ -45,10 +45,10 @@ mod baseline;
 pub mod definitions;
 mod delegated_authority;
 mod error;
+mod holder_cap;
 mod ledger_name;
 mod lifecycle_scope;
 mod maintenance_lease;
-mod owner_cap;
 mod owner_scope;
 mod owner_transaction;
 #[cfg(test)]
@@ -104,12 +104,14 @@ pub use access::{
     owner_registry::register_group,
 };
 pub use delegated_authority::PgDelegationStore;
-pub use ledger_name::{is_core_ledger, parse_ledger_name, parse_name_parts};
-/// A host's caps on what one owner holds, and the holdings they bound
-/// (docs/host-integration.md, SQL contract).
-pub use owner_cap::{
-    OwnerCap, OwnerHoldings, commit_with_owner_caps, owner_holdings, set_owner_cap,
+/// A host's caps on what one person holds, the holdings they bound and the
+/// account a group's memories count against (docs/host-integration.md, SQL
+/// contract).
+pub use holder_cap::{
+    HolderCap, HolderHoldings, commit_with_holder_caps, holder_holdings, holder_of,
+    set_group_account, set_holder_cap,
 };
+pub use ledger_name::{is_core_ledger, parse_ledger_name, parse_name_parts};
 pub use owner_scope::begin_owner_transaction;
 pub use owner_transaction::{
     HostOwnerTransactions, OwnerStatement, OwnerTransaction, owner_transaction,
@@ -889,7 +891,7 @@ impl PgHostStateEraseContext {
         crate::access::fences::lock_evolution_tables_for_erase_tx(tx).await?;
         crate::verbs::fact_embeddings::hold_route_revision_tx(tx.as_mut(), owner).await?;
         crate::access::fences::lock_owner_fence_exclusive_tx(tx, owner).await?;
-        crate::owner_cap::hold_owner_cap_shared(tx.as_mut(), owner).await
+        crate::holder_cap::hold_for_erase(tx.as_mut(), owner).await
     }
 
     /// Explicit fixture constructor for registries without lifecycle-owned

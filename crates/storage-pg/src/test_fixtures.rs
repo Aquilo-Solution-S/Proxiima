@@ -158,8 +158,10 @@ pub async fn stage_previous_head(
     sqlx::query(
         "DROP TABLE proxiima_core.vector_index_unsent_intents,
                     proxiima_core.embedding_route_revisions, proxiima_core.search_continuation_plans,
-                    proxiima_core.embedding_catch_ups, proxiima_core.owner_cap_blob,
-                    proxiima_core.owner_cap_series, proxiima_core.owner_cap",
+                    proxiima_core.embedding_catch_ups, proxiima_core.holder_cap,
+                    proxiima_core.group_account, proxiima_core.holder_count,
+                    proxiima_core.holder_space_count, proxiima_core.holder_series,
+                    proxiima_core.holder_blob",
     )
     .execute(&mut *transaction)
     .await?;
@@ -167,11 +169,11 @@ pub async fn stage_previous_head(
         "WITH installed AS (
              DELETE FROM proxiima_core.owner_rls_installed
               WHERE schema_name = 'proxiima_core'
-                AND table_name IN ('vector_index_unsent_intents', 'embedding_route_revisions', 'search_continuation_plans', 'embedding_catch_ups', 'owner_cap', 'owner_cap_series', 'owner_cap_blob')
+                AND table_name IN ('vector_index_unsent_intents', 'embedding_route_revisions', 'search_continuation_plans', 'embedding_catch_ups', 'holder_cap', 'group_account', 'holder_count', 'holder_space_count', 'holder_series', 'holder_blob')
          )
          DELETE FROM proxiima_core.owner_rls_table
           WHERE schema_name = 'proxiima_core'
-            AND table_name IN ('vector_index_unsent_intents', 'embedding_route_revisions', 'search_continuation_plans', 'embedding_catch_ups', 'owner_cap', 'owner_cap_series', 'owner_cap_blob')",
+            AND table_name IN ('vector_index_unsent_intents', 'embedding_route_revisions', 'search_continuation_plans', 'embedding_catch_ups', 'holder_cap', 'group_account', 'holder_count', 'holder_space_count', 'holder_series', 'holder_blob')",
     )
     .execute(&mut *transaction)
     .await?;
@@ -352,40 +354,40 @@ async fn serving_platform_pool(platform_url: &str) -> Result<sqlx::PgPool, Stora
         .map_err(|error| StorageError::Unavailable(error.to_string()))
 }
 
-/// `set_owner_cap` on a platform scope built from `platform_url`: the way
+/// `set_holder_cap` on a platform scope built from `platform_url`: the way
 /// the platform's own code sets a cap.
 ///
 /// # Errors
 ///
 /// The refusal of the cap, or a failed connection or commit.
-pub async fn set_owner_cap_for_url(
+pub async fn set_holder_cap_for_url(
     platform_url: &str,
-    owner: OwnerId,
-    cap: crate::OwnerCap,
+    holder: OwnerId,
+    cap: crate::HolderCap,
 ) -> Result<(), StorageError> {
     let scope = PgPlatformScope::new(
         serving_platform_pool(platform_url).await?,
         &["proxiima_core"],
     )
     .await?;
-    crate::set_owner_cap(&scope, owner, cap).await
+    crate::set_holder_cap(&scope, holder, cap).await
 }
 
-/// `owner_holdings` on a platform scope built from `platform_url`.
+/// `holder_holdings` on a platform scope built from `platform_url`.
 ///
 /// # Errors
 ///
 /// The refusal of the read, or a failed connection.
-pub async fn owner_holdings_for_url(
+pub async fn holder_holdings_for_url(
     platform_url: &str,
-    owners: &[OwnerId],
-) -> Result<Vec<(OwnerId, crate::OwnerHoldings)>, StorageError> {
+    holders: &[OwnerId],
+) -> Result<Vec<(OwnerId, crate::HolderHoldings)>, StorageError> {
     let scope = PgPlatformScope::new(
         serving_platform_pool(platform_url).await?,
         &["proxiima_core"],
     )
     .await?;
-    crate::owner_holdings(&scope, owners).await
+    crate::holder_holdings(&scope, holders).await
 }
 
 /// Clone a typed Abstraction admission with a citation present at INSERT.

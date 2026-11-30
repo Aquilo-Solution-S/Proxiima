@@ -679,12 +679,15 @@ pub const DROPPED_TABLES: &[&str] = &[
     // owes. `core_mcp_pg::embedding_routing` pins their writes and clearing,
     // and the surface declaration erases them with the Owner.
     "embedding_catch_ups",
-    // Added after the baseline by 0078: the host's caps on an owner, declared
-    // `EraseRule::Never` like `owners`.
-    "owner_cap",
-    // Its series follow the heads through the owner_cap triggers.
-    "owner_cap_series",
-    "owner_cap_blob",
+    // Added after the baseline by 0079: the host's caps on a person and the
+    // accounts of groups, declared `EraseRule::Never` like `owners`.
+    "holder_cap",
+    "group_account",
+    // The counters follow the heads through the holder triggers.
+    "holder_count",
+    "holder_space_count",
+    "holder_series",
+    "holder_blob",
     // Added after the baseline by 0076: search continuation plans, about a
     // search rather than an owner. `core_mcp_pg::embedding_routing` and the
     // store's own tests pin them.

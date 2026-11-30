@@ -171,12 +171,17 @@ pub enum StorageRule {
     SearchScopeNotAuthorized,
     /// The operation runs in platform scope only.
     PlatformScopeRequired,
-    /// The write would leave its owner holding more live memories than the
-    /// host's cap for that owner allows.
-    OwnerCapMemories,
-    /// The write would leave its owner's live memories citing more bytes
-    /// than the host's cap for that owner allows.
-    OwnerCapCitedBytes,
+    /// The write would leave a holder of the memories it counts holding more
+    /// live memories than the host's cap for that person allows
+    /// (`Proxiima.HolderCaps.holderCapRefuses`).
+    HolderCapMemories,
+    /// The write would leave a holder's live memories citing more bytes than
+    /// the host's cap for that person allows.
+    HolderCapCitedBytes,
+    /// A group's account is one of its direct admins: naming another person,
+    /// or ending or lowering the account's admin row while it is named
+    /// (`Proxiima.HolderCaps.adminRowWriteAdmitted`).
+    GroupAccountAdmin,
     /// A rule name this release does not know, kept as raised.
     Unknown(String),
 }
@@ -196,7 +201,7 @@ pub enum RuleClass {
 
 impl StorageRule {
     /// Every known rule; [`StorageRule::Unknown`] is not among them.
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 22] = [
         Self::SchemaEvolutionCompleted,
         Self::SidecarNotDeclared,
         Self::MigrationLaneRequired,
@@ -216,8 +221,9 @@ impl StorageRule {
         Self::ClosedHandle,
         Self::SearchScopeNotAuthorized,
         Self::PlatformScopeRequired,
-        Self::OwnerCapMemories,
-        Self::OwnerCapCitedBytes,
+        Self::HolderCapMemories,
+        Self::HolderCapCitedBytes,
+        Self::GroupAccountAdmin,
     ];
 
     /// The CONSTRAINT name SQL raises; for `Unknown`, the name as raised.
@@ -243,8 +249,9 @@ impl StorageRule {
             Self::ClosedHandle => "closed_handle",
             Self::SearchScopeNotAuthorized => "search_scope_not_authorized",
             Self::PlatformScopeRequired => "platform_scope_required",
-            Self::OwnerCapMemories => "owner_cap_memories",
-            Self::OwnerCapCitedBytes => "owner_cap_cited_bytes",
+            Self::HolderCapMemories => "holder_cap_memories",
+            Self::HolderCapCitedBytes => "holder_cap_cited_bytes",
+            Self::GroupAccountAdmin => "group_account_admin",
             Self::Unknown(name) => name,
         }
     }
@@ -274,8 +281,9 @@ impl StorageRule {
             | Self::GoalReferencePinMissing
             | Self::GuidedByPinMissing
             | Self::ClosedHandle
-            | Self::OwnerCapMemories
-            | Self::OwnerCapCitedBytes => RuleClass::Conflict,
+            | Self::HolderCapMemories
+            | Self::HolderCapCitedBytes
+            | Self::GroupAccountAdmin => RuleClass::Conflict,
             Self::MigrationLaneRequired
             | Self::AuthoritySubjectNotPerson
             | Self::SearchScopeNotAuthorized

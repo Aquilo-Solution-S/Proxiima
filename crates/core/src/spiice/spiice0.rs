@@ -841,26 +841,48 @@ const KERNEL_SURFACES: &[Surface] = &[
         completeness: None,
     },
     Surface {
-        table: "proxiima_core.owner_cap",
-        key: KeyShape::OwnerId,
-        owner_column: Some("owner_id"),
-        // The cap is the host's limit on the Owner, not on a series: a moved
-        // series counts against its destination's own cap.
+        table: "proxiima_core.holder_cap",
+        key: KeyShape::Custom(&["holder_id"]),
+        owner_column: Some("holder_id"),
+        // The cap is the host's limit on a person, not on a series: a moved
+        // series counts against whoever holds it at its destination.
         transfer: TransferRule::StaysOnKey,
         erase: EraseRule::Never {
-            why: "the host's limit on the Owner, not owner content: it outlives an erase \
-                  (matching proxiima_core.owners) so an erased Owner that writes again \
+            why: "the host's limit on a person, not owner content: it outlives an erase \
+                  (matching proxiima_core.owners) so an erased person who writes again \
                   meets the same cap",
         },
         export: ExportRule::Excluded {
-            why: "the host's own configuration of the Owner, not owner content",
+            why: "the host's own configuration of the person, not owner content",
         },
         forget: ForgetRule::Keep {
-            why: "the cap belongs to the Owner, not to any one memory",
+            why: "the cap belongs to the person, not to any one memory",
         },
         lexical_language_column: None,
         counter: CounterRule::Uncounted {
-            why: "one limit row per Owner, not an owned entity a receipt reports",
+            why: "one limit row per person, not an owned entity a receipt reports",
+        },
+        completeness: None,
+    },
+    Surface {
+        table: "proxiima_core.group_account",
+        key: KeyShape::Custom(&["group_id"]),
+        owner_column: Some("group_id"),
+        // The account is the host's choice for the group, not for a series.
+        transfer: TransferRule::StaysOnKey,
+        erase: EraseRule::Never {
+            why: "the host's choice of whom the group's memories count against, not owner \
+                  content: it outlives an erase like the group's memberships",
+        },
+        export: ExportRule::Excluded {
+            why: "the host's own configuration of the group, not owner content",
+        },
+        forget: ForgetRule::Keep {
+            why: "the account belongs to the group, not to any one memory",
+        },
+        lexical_language_column: None,
+        counter: CounterRule::Uncounted {
+            why: "one row per group, not an owned entity a receipt reports",
         },
         completeness: None,
     },

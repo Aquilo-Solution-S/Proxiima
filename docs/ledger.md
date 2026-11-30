@@ -3438,6 +3438,126 @@ stateDiagram-v2
 
 ✗ **achieve needs an achieved child**, rejected: An abandoned child leaves the parent free to close.
 
+## Holder caps
+
+**Space kind**: The kind of owner whose space holds a memory.
+
+- personal
+- group
+
+**Writer role**: Whether the writer of a series' current version is a registered person with a role in the group, read from the flat role projection, so a member of a group below counts as a member above; a role held by an id that is no registered person is no role here.
+
+- member
+- notMember
+
+**Group account**: Whether the host named an account for the group.
+
+- named
+- unnamed
+
+**Holder**: Whom a live memory counts against.
+
+- spaceOwner: The person whose own space holds it.
+- writer: The writer of the series' current version.
+- account: The person the host named as the group's account.
+- nobody: No one: the group names no account.
+
+**Admin row write**: A write to the direct membership row of a person in a group.
+
+- endOrLowerAdmin: Deleting the person's direct `admin` row, or replacing it with a lower relation.
+- other: Any other row write.
+
+**Cap change**: A change of one holder's cap.
+
+- firstCap: The store's first cap.
+- furtherCap: A cap set while another holder has one.
+- lastLift: Lifting the store's last cap.
+- furtherLift: Lifting a cap while another holder keeps one.
+
+**Counter work**: What a cap change does to the counters.
+
+- census: Count the whole store, with every write excluded.
+- none
+- dropCounters: Delete every counter.
+
+**Write lock**: The locks a memory write takes at commit, in order.
+
+- capRegime: The cap regime, shared.
+- series: The series' head row, so two reconciles of one series run one after the other.
+- spaceTree: The group tree of each space the series is in or leaves, shared: membership writers and the naming of an account hold it exclusively, so who holds the transaction's own series cannot change between its check and its commit.
+- counters: The counters: the total of each space the series leaves or enters, in id order, before its pairs and blobs, so two changes in one space wait on its total and never on each other; then a note of the change for the check.
+- holders: At the check, once for the transaction: each capped holder it raised, resolved then, exclusively and in id order. A change of roles and the naming of an account hold the holders they move counts between, so what the check reads of a holder cannot change before the commit.
+- check: The commit-time check of each holder the transaction raised.
+
+**Holding range**: The index ranges a holder's holdings are read from; none grows with memories or with departed writers.
+
+- ownSpace: The total of the holder's own space.
+- asMember: The counters of the holder as a writer, in groups where they have a role.
+- asAccount: Each group the holder is the account of: its total minus the counters of its current members.
+
+**Byte charge**: What a file's bytes are charged to.
+
+- perSpaceAndWriter: Each space and writer whose live memories cite it, once per pair.
+- perHolder: Once per holder.
+
+**Holder event**: How a transaction's events reached one holder.
+
+- adds: A new version, a restore, a transfer in or a repointed file.
+- settles: A forget, an erase, a handle move, a repointed head, or anything a schema evolution writes.
+
+**write lock order** = \[capRegime, series, spaceTree, counters, holders, check]: Every memory write takes its locks in this order.
+
+**holding ranges** = \[ownSpace, asMember, asAccount]: A holder's holdings are the sum of the three ranges.
+
+**byte charge** = perSpaceAndWriter: A file cited by two writers in one space is charged to each pair, so a departure moves bytes as it moves memories and a space's total is the sum of its pairs.
+
+| space kind | writer role | group account | holder of |
+| --- | --- | --- | --- |
+| personal | member | named | spaceOwner |
+| personal | member | unnamed | spaceOwner |
+| personal | notMember | named | spaceOwner |
+| personal | notMember | unnamed | spaceOwner |
+| group | member | named | writer |
+| group | member | unnamed | writer |
+| group | notMember | named | account |
+| group | notMember | unnamed | nobody |
+
+- holder of: A person's own space counts against that person whoever wrote. In a group a series counts against the writer of its current version while the writer has a role there, and otherwise against the group's account: a departed member, a writer that is a group and one that is no registered owner alike. A revision moves the series to the reviser (`Proxiima.Identity.versionWriter`).
+
+**admin row write admitted**: An account holds a direct `admin` row in its group: the host names one only among them, and while a person is the account, ending or lowering that row is refused, both by the name `group_account_admin`, so no edit of a role moves a count. Naming another account first, or clearing it, lets the row write through.
+
+```mermaid
+stateDiagram-v2
+  state "yes" as s0
+  state "no" as s1
+  s0 --> s1 : endOrLowerAdmin
+  s0 --> s0 : other
+  s1 --> s0 : endOrLowerAdmin
+  s1 --> s0 : other
+```
+
+| cap change | counter work |
+| --- | --- |
+| firstCap | census |
+| furtherCap | none |
+| lastLift | dropCounters |
+| furtherLift | none |
+
+- counter work: A store with no cap writes no counter; a capped store keeps counters per space and writer and a total per space, so a write costs two counter updates whatever its holder holds. The store's first cap counts the store and its last lift drops the counters, with the transaction's own notes of them. Every cap change holds the cap regime exclusively, so a census never runs beside a write that saw an uncapped store and no cap changes between a write's reconcile and its check.
+
+| holder event | raised | over cap | holder cap refuses |
+| --- | --- | --- | --- |
+| adds | yes | yes | yes |
+| adds | yes | no | no |
+| adds | no | yes | no |
+| adds | no | no | no |
+| settles | yes | yes | no |
+| settles | yes | no | no |
+| settles | no | yes | no |
+| settles | no | no | no |
+
+- holder cap refuses: The commit-time check refuses a holder only when the transaction added for it, its own changes raised the holder's count, and the holder ends over the cap; a holder over a lowered cap can still shrink, and a departure that puts an account over its cap refuses its next adding write and no forget.
+
 ## Host state
 
 **Registration**: Participant registration accumulated across runtime configuration layers.

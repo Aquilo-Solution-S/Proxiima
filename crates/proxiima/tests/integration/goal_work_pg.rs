@@ -315,15 +315,15 @@ async fn a_goal_controller_at_its_cap_refuses_a_fresh_work_series() {
 
     // The controller holds what it holds and may hold no more.
     let held =
-        proxiima_storage_pg::test_fixtures::owner_holdings_for_url(h.db.platform_url(), &[owner])
+        proxiima_storage_pg::test_fixtures::holder_holdings_for_url(h.db.platform_url(), &[owner])
             .await
             .expect("holdings")[0]
             .1
             .memories;
-    proxiima_storage_pg::test_fixtures::set_owner_cap_for_url(
+    proxiima_storage_pg::test_fixtures::set_holder_cap_for_url(
         h.db.platform_url(),
         owner,
-        proxiima::OwnerCap {
+        proxiima::HolderCap {
             memories: Some(held),
             cited_bytes: None,
         },
@@ -344,7 +344,7 @@ async fn a_goal_controller_at_its_cap_refuses_a_fresh_work_series() {
         )
         .await
         .expect_err("a fresh series is over the controller's cap");
-    assert_eq!(refused.code, proxiima_core::ErrorCode::OwnerCapMemories);
+    assert_eq!(refused.code, proxiima_core::ErrorCode::HolderCapMemories);
 }
 
 async fn identity_goal(

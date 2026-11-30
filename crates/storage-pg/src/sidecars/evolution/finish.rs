@@ -235,8 +235,11 @@ async fn incoming_pins(
     Ok(())
 }
 
+/// Move each upload of a migrated blob onto its target, then size again the
+/// counted citations of both blobs, as `holder_holdings` sizes a blob by its
+/// uploads (`proxiima_core.holder_recharge_blobs`).
 async fn remap_uploads(tx: &mut Transaction<'_, Postgres>) -> Result<(), StorageError> {
-    sqlx::query(
+    let moved: Vec<(Uuid, Uuid)> = sqlx::query_as(
         "UPDATE proxiima_core.blob_uploads upload SET blob_id=mapping.target_id
         FROM proxiima_core.schema_evolution_terminal_mappings(NULL, ARRAY(
             SELECT source_id FROM proxiima_core.schema_evolution_authority
@@ -247,11 +250,21 @@ async fn remap_uploads(tx: &mut Transaction<'_, Postgres>) -> Result<(), Storage
          AND target.owner_id=mapping.record_owner
         WHERE mapping.record_kind='blob' AND mapping.primary_target
           AND upload.blob_id=mapping.source_id AND upload.owner_id=mapping.record_owner
-          AND upload.content_hash=target.content_hash",
+          AND upload.content_hash=target.content_hash
+        RETURNING mapping.source_id, mapping.target_id",
     )
-    .execute(&mut **tx)
+    .fetch_all(&mut **tx)
     .await
     .map_err(map_err)?;
+    let blobs: Vec<Uuid> = moved
+        .into_iter()
+        .flat_map(|(source, target)| [source, target])
+        .collect();
+    sqlx::query("SELECT proxiima_core.holder_recharge_blobs($1::uuid[])")
+        .bind(&blobs)
+        .execute(&mut **tx)
+        .await
+        .map_err(map_err)?;
     Ok(())
 }
 

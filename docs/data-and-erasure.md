@@ -61,7 +61,11 @@ without source attribution are outside a source selection.
 
 Personal-owner erase removes the person's Goal audience grants as well as
 their Group memberships. It preserves another owner's sharing consent and
-issuer provenance, just as it preserves that owner's memory authorship.
+issuer provenance, just as it preserves that owner's memory authorship. A
+person the host named as a group's account keeps that admin row until the host
+names another account or clears it, so their whole-owner erase is refused with
+`StorageRule::GroupAccountAdmin` until then
+([holder caps](host-integration.md#holder-caps)).
 
 Register host-state lifecycle participants at boot when host tables must follow
 these operations. The registered participant/table descriptor bounds callbacks;

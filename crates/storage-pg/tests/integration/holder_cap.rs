@@ -1,4 +1,6 @@
-//! A host's caps on what one owner holds, enforced where the write commits.
+//! A host's caps on what one holder holds, enforced where the write commits.
+//! These tests write in people's own spaces, where every memory counts against
+//! that person; `holder_attribution` covers groups.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,7 +9,6 @@ use proxiima_core::owner_inverse::{EraseAuthorization, OwnerEraseTarget, OwnerSu
 use proxiima_core::storage_ports::{
     MemoryAuthoringPort, OwnerInversePort, OwnerTransferPort, OwnerWritePermit,
 };
-use proxiima_core::test_fixtures::owner_scope_for_tests;
 use proxiima_core::{
     EntityId, MemoryKind, OwnerId, SpiiceRegistry, StorageError, StorageRule, UserId, WriteSpaces,
 };
@@ -16,8 +17,8 @@ use proxiima_storage_pg::access::owner_registry::ensure_owner_row;
 use proxiima_storage_pg::test_fixtures::{TestMemory, fresh_pg};
 use proxiima_storage_pg::verbs::forget::{MemoryColdStore, erase_memory, erase_memory_series};
 use proxiima_storage_pg::{
-    OwnerCap, OwnerHoldings, PgHostStateEraseContext, PgStorage, begin_owner_transaction,
-    commit_with_owner_caps, core_pg_sidecars, map_err, owner_holdings, set_owner_cap,
+    HolderCap, HolderHoldings, PgHostStateEraseContext, PgStorage, commit_with_holder_caps,
+    core_pg_sidecars, holder_holdings, map_err, set_holder_cap,
 };
 use sqlx::{PgConnection, Postgres, Transaction};
 use uuid::Uuid;
@@ -25,14 +26,16 @@ use uuid::Uuid;
 type StorageResult = Result<(), StorageError>;
 /// A transaction under the platform scope, as the platform's own code begins
 /// one.
-async fn platform_tx(pg: &PgStorage) -> Result<Transaction<'static, Postgres>, StorageError> {
+pub(crate) async fn platform_tx(
+    pg: &PgStorage,
+) -> Result<Transaction<'static, Postgres>, StorageError> {
     pg.platform_scope_for_host().begin().await
 }
 
-/// `set_owner_cap`, as the platform's own code calls it: a transaction of its
+/// `set_holder_cap`, as the platform's own code calls it: a transaction of its
 /// own.
-async fn set_cap(pg: &PgStorage, owner: OwnerId, cap: OwnerCap) -> Result<(), StorageError> {
-    set_owner_cap(&pg.platform_scope_for_host(), owner, cap).await
+async fn set_cap(pg: &PgStorage, owner: OwnerId, cap: HolderCap) -> Result<(), StorageError> {
+    set_holder_cap(&pg.platform_scope_for_host(), owner, cap).await
 }
 
 /// The SQL function inside the caller's platform transaction, as a host that
@@ -40,9 +43,9 @@ async fn set_cap(pg: &PgStorage, owner: OwnerId, cap: OwnerCap) -> Result<(), St
 async fn set_cap_in(
     tx: &mut Transaction<'_, Postgres>,
     owner: OwnerId,
-    cap: OwnerCap,
+    cap: HolderCap,
 ) -> Result<(), StorageError> {
-    sqlx::query("SELECT proxiima_core.set_owner_cap($1, $2, $3)")
+    sqlx::query("SELECT proxiima_core.set_holder_cap($1, $2, $3)")
         .bind(owner.into_inner())
         .bind(cap.memories.map(u64::cast_signed))
         .bind(cap.cited_bytes.map(u64::cast_signed))
@@ -52,14 +55,14 @@ async fn set_cap_in(
     Ok(())
 }
 
-type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+pub(crate) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 async fn fixture() -> (PgStorage, DbGuard) {
-    let (pg, guard) = fresh_pg("owner_cap").await;
+    let (pg, guard) = fresh_pg("holder_cap").await;
     (pg.with_cold(Arc::new(MemoryColdStore)), guard)
 }
 
-async fn owner_with_cap(pg: &PgStorage, cap: OwnerCap) -> TestResult<OwnerId> {
+async fn owner_with_cap(pg: &PgStorage, cap: HolderCap) -> TestResult<OwnerId> {
     let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
     let mut conn = pg.pool_for_tests().acquire().await?;
     ensure_owner_row(&mut conn, &owner).await?;
@@ -67,8 +70,8 @@ async fn owner_with_cap(pg: &PgStorage, cap: OwnerCap) -> TestResult<OwnerId> {
     Ok(owner)
 }
 
-async fn held(pg: &PgStorage, owner: OwnerId) -> TestResult<OwnerHoldings> {
-    let rows = owner_holdings(&pg.platform_scope_for_host(), &[owner]).await?;
+pub(crate) async fn held(pg: &PgStorage, owner: OwnerId) -> TestResult<HolderHoldings> {
+    let rows = holder_holdings(&pg.platform_scope_for_host(), &[owner]).await?;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].0, owner);
     Ok(rows[0].1)
@@ -111,7 +114,11 @@ async fn insert_open_fact(conn: &mut PgConnection, owner: OwnerId) -> sqlx::Resu
 }
 
 /// A completed upload of `bytes` for `owner`, and the blob it completed.
-async fn completed_upload(pg: &PgStorage, owner: OwnerId, bytes: i64) -> sqlx::Result<Uuid> {
+pub(crate) async fn completed_upload(
+    pg: &PgStorage,
+    owner: OwnerId,
+    bytes: i64,
+) -> sqlx::Result<Uuid> {
     // Raw INSERT: no write path for blob_uploads reachable here (no object store).
     let pool = pg.pool_for_tests();
     ensure_owner_row(&mut *pool.acquire().await?, &owner)
@@ -156,7 +163,7 @@ async fn two_writers_at_one_below_the_cap_leave_the_owner_at_it() -> TestResult 
     let (pg, _guard) = fixture().await;
     let owner = owner_with_cap(
         &pg,
-        OwnerCap {
+        HolderCap {
             memories: Some(3),
             cited_bytes: None,
         },
@@ -175,7 +182,7 @@ async fn two_writers_at_one_below_the_cap_leave_the_owner_at_it() -> TestResult 
         .await?;
     let mut b = pg.pool_for_tests().begin().await?;
     insert_open_fact(&mut b, owner).await?;
-    let b_commit = tokio::spawn(commit_with_owner_caps(b));
+    let b_commit = tokio::spawn(commit_with_holder_caps(b));
 
     // Wait for the event: B's backend parked on A's row lock.
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
@@ -193,11 +200,11 @@ async fn two_writers_at_one_below_the_cap_leave_the_owner_at_it() -> TestResult 
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    commit_with_owner_caps(a).await?;
+    commit_with_holder_caps(a).await?;
     let error = b_commit
         .await?
         .expect_err("the second writer is over the cap once the first committed");
-    assert_eq!(refused_rule(&error), &StorageRule::OwnerCapMemories);
+    assert_eq!(refused_rule(&error), &StorageRule::HolderCapMemories);
     assert_eq!(held(&pg, owner).await?.memories, 3);
     Ok(())
 }
@@ -207,7 +214,7 @@ async fn a_forget_makes_room_and_a_new_version_adds_nothing() -> TestResult {
     let (pg, _guard) = fixture().await;
     let owner = owner_with_cap(
         &pg,
-        OwnerCap {
+        HolderCap {
             memories: Some(2),
             cited_bytes: None,
         },
@@ -220,7 +227,7 @@ async fn a_forget_makes_room_and_a_new_version_adds_nothing() -> TestResult {
         .create(&pg, owner)
         .await
         .expect_err("a third series is over the cap");
-    assert_eq!(refused_rule(&refused), &StorageRule::OwnerCapMemories);
+    assert_eq!(refused_rule(&refused), &StorageRule::HolderCapMemories);
 
     TestMemory::fact()
         .handle(first.handle)
@@ -245,7 +252,7 @@ async fn a_memory_citing_bytes_past_the_cap_is_refused() -> TestResult {
     let (pg, _guard) = fixture().await;
     let owner = owner_with_cap(
         &pg,
-        OwnerCap {
+        HolderCap {
             memories: None,
             cited_bytes: Some(100),
         },
@@ -253,9 +260,13 @@ async fn a_memory_citing_bytes_past_the_cap_is_refused() -> TestResult {
     .await?;
     let small = completed_upload(&pg, owner, 60).await?;
     let large = completed_upload(&pg, owner, 60).await?;
-    TestMemory::fact().blob(small).create(&pg, owner).await?;
-    // The same blob cited again is one blob's bytes.
-    TestMemory::fact().blob(small).create(&pg, owner).await?;
+    // The same blob cited again by the same writer is one blob's bytes.
+    for _ in 0..2 {
+        let mut tx = pg.pool_for_tests().begin().await?;
+        let handle = insert_open_fact(&mut tx, owner).await?;
+        append_version(&mut tx, owner, handle, Some(small)).await?;
+        commit_with_holder_caps(tx).await?;
+    }
     assert_eq!(held(&pg, owner).await?.cited_bytes, 60);
 
     let refused = TestMemory::fact()
@@ -263,7 +274,7 @@ async fn a_memory_citing_bytes_past_the_cap_is_refused() -> TestResult {
         .create(&pg, owner)
         .await
         .expect_err("120 cited bytes are over a cap of 100");
-    assert_eq!(refused_rule(&refused), &StorageRule::OwnerCapCitedBytes);
+    assert_eq!(refused_rule(&refused), &StorageRule::HolderCapCitedBytes);
     assert_eq!(held(&pg, owner).await?.cited_bytes, 60);
 
     // A new version of a series cannot swap in a larger citation past the cap.
@@ -274,7 +285,7 @@ async fn a_memory_citing_bytes_past_the_cap_is_refused() -> TestResult {
         .create(&pg, owner)
         .await
         .expect_err("the version's blob is over the cap");
-    assert_eq!(refused_rule(&version), &StorageRule::OwnerCapCitedBytes);
+    assert_eq!(refused_rule(&version), &StorageRule::HolderCapCitedBytes);
     Ok(())
 }
 
@@ -290,7 +301,7 @@ async fn no_cap_refuses_nothing_and_a_lifted_cap_stops_refusing() -> TestResult 
     set_cap(
         &pg,
         owner,
-        OwnerCap {
+        HolderCap {
             memories: Some(3),
             cited_bytes: None,
         },
@@ -300,14 +311,14 @@ async fn no_cap_refuses_nothing_and_a_lifted_cap_stops_refusing() -> TestResult 
         .create(&pg, owner)
         .await
         .expect_err("the cap is reached");
-    set_cap(&pg, owner, OwnerCap::default()).await?;
+    set_cap(&pg, owner, HolderCap::default()).await?;
     TestMemory::fact().create(&pg, owner).await?;
     assert_eq!(held(&pg, owner).await?.memories, 4);
     Ok(())
 }
 
 #[tokio::test]
-async fn holdings_answer_both_counts_for_each_owner() -> TestResult {
+async fn holdings_answer_both_counts_charging_a_blob_to_each_writer() -> TestResult {
     let (pg, _guard) = fixture().await;
     let busy = OwnerId::from(UserId::new(Uuid::now_v7()));
     let idle = OwnerId::from(UserId::new(Uuid::now_v7()));
@@ -316,19 +327,19 @@ async fn holdings_answer_both_counts_for_each_owner() -> TestResult {
     TestMemory::fact().blob(upload).create(&pg, busy).await?;
     TestMemory::fact().create(&pg, busy).await?;
 
-    let mut rows = owner_holdings(&pg.platform_scope_for_host(), &[busy, idle]).await?;
+    let mut rows = holder_holdings(&pg.platform_scope_for_host(), &[busy, idle]).await?;
     rows.sort_by_key(|(owner, _)| owner.into_inner());
     let mut expected = vec![
         (
             busy,
-            OwnerHoldings {
+            HolderHoldings {
                 memories: 3,
-                cited_bytes: 40,
+                cited_bytes: 80,
             },
         ),
         (
             idle,
-            OwnerHoldings {
+            HolderHoldings {
                 memories: 0,
                 cited_bytes: 0,
             },
@@ -339,22 +350,21 @@ async fn holdings_answer_both_counts_for_each_owner() -> TestResult {
     Ok(())
 }
 
-/// The counters `owner_cap` maintains for `owner`.
-async fn counters(pg: &PgStorage, owner: OwnerId) -> TestResult<OwnerHoldings> {
-    let (memories, cited_bytes): (i64, String) = sqlx::query_as(
-        "SELECT memories_held, cited_bytes_held::text FROM proxiima_core.owner_cap WHERE owner_id = $1",
-    )
-    .bind(owner.into_inner())
-    .fetch_one(pg.pool_for_tests())
-    .await?;
-    Ok(OwnerHoldings {
+/// The counters `holder_held` reads for `owner`.
+pub(crate) async fn counters(pg: &PgStorage, owner: OwnerId) -> TestResult<HolderHoldings> {
+    let (memories, cited_bytes): (i64, String) =
+        sqlx::query_as("SELECT memories, cited_bytes::text FROM proxiima_core.holder_held($1)")
+            .bind(owner.into_inner())
+            .fetch_one(pg.pool_for_tests())
+            .await?;
+    Ok(HolderHoldings {
         memories: u64::try_from(memories)?,
         cited_bytes: cited_bytes.parse()?,
     })
 }
 
 /// The maintained counters are what a full recount says.
-async fn assert_counters_equal_recount(
+pub(crate) async fn assert_counters_equal_recount(
     pg: &PgStorage,
     owners: &[OwnerId],
     after: &str,
@@ -374,7 +384,7 @@ async fn the_counters_follow_every_path_that_changes_what_an_owner_holds() -> Te
     let (pg, _guard) = fixture().await;
     let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
     let other = OwnerId::from(UserId::new(Uuid::now_v7()));
-    let big = OwnerCap {
+    let big = HolderCap {
         memories: Some(1000),
         cited_bytes: Some(1 << 30),
     };
@@ -392,9 +402,9 @@ async fn the_counters_follow_every_path_that_changes_what_an_owner_holds() -> Te
     set_cap(&pg, other, big).await?;
     assert_eq!(
         counters(&pg, owner).await?,
-        OwnerHoldings {
+        HolderHoldings {
             memories: 4,
-            cited_bytes: 130
+            cited_bytes: 190
         }
     );
     assert_counters_equal_recount(&pg, &[owner, other], "the first setting").await?;
@@ -436,7 +446,7 @@ async fn the_counters_follow_every_path_that_changes_what_an_owner_holds() -> Te
     assert_counters_equal_recount(&pg, &[owner, other], "a transfer").await?;
     assert_eq!(
         counters(&pg, other).await?,
-        OwnerHoldings {
+        HolderHoldings {
             memories: 1,
             cited_bytes: 25
         }
@@ -456,7 +466,7 @@ async fn an_owner_over_a_lowered_cap_can_forget_but_not_add() -> TestResult {
     set_cap(
         &pg,
         owner,
-        OwnerCap {
+        HolderCap {
             memories: Some(1),
             cited_bytes: None,
         },
@@ -467,7 +477,7 @@ async fn an_owner_over_a_lowered_cap_can_forget_but_not_add() -> TestResult {
         .create(&pg, owner)
         .await
         .expect_err("a write that raises the holdings past the cap");
-    assert_eq!(refused_rule(&refused), &StorageRule::OwnerCapMemories);
+    assert_eq!(refused_rule(&refused), &StorageRule::HolderCapMemories);
     let permit = OwnerWritePermit::new_for_tests(owner, MemoryKind::Fact);
     MemoryAuthoringPort::forget_memory(&pg, &permit, first.memory_id).await?;
     assert_eq!(held(&pg, owner).await?.memories, 2);
@@ -484,7 +494,7 @@ async fn erases_that_delete_uploads_refund_what_was_charged() -> TestResult {
     set_cap(
         &pg,
         owner,
-        OwnerCap {
+        HolderCap {
             memories: Some(100),
             cited_bytes: Some(1 << 30),
         },
@@ -497,9 +507,9 @@ async fn erases_that_delete_uploads_refund_what_was_charged() -> TestResult {
     TestMemory::fact().blob(single).create(&pg, owner).await?;
     assert_eq!(
         counters(&pg, owner).await?,
-        OwnerHoldings {
+        HolderHoldings {
             memories: 3,
-            cited_bytes: 100
+            cited_bytes: 160
         }
     );
 
@@ -513,7 +523,7 @@ async fn erases_that_delete_uploads_refund_what_was_charged() -> TestResult {
         &[first.memory_id.into_inner(), second.memory_id.into_inner()],
     )
     .await?;
-    commit_with_owner_caps(tx).await?;
+    commit_with_holder_caps(tx).await?;
     let uploads: i64 =
         sqlx::query_scalar("SELECT count(*) FROM proxiima_core.blob_uploads WHERE blob_id = $1")
             .bind(shared)
@@ -522,7 +532,7 @@ async fn erases_that_delete_uploads_refund_what_was_charged() -> TestResult {
     assert_eq!(uploads, 0, "the erase deleted the upload");
     assert_eq!(
         counters(&pg, owner).await?,
-        OwnerHoldings {
+        HolderHoldings {
             memories: 1,
             cited_bytes: 40
         },
@@ -541,14 +551,14 @@ async fn erases_that_delete_uploads_refund_what_was_charged() -> TestResult {
     .await?;
     assert_eq!(
         counters(&pg, owner).await?,
-        OwnerHoldings {
+        HolderHoldings {
             memories: 0,
             cited_bytes: 0
         }
     );
     let left: i64 = sqlx::query_scalar(
-        "SELECT (SELECT count(*) FROM proxiima_core.owner_cap_series)
-              + (SELECT count(*) FROM proxiima_core.owner_cap_blob)",
+        "SELECT (SELECT count(*) FROM proxiima_core.holder_series)
+              + (SELECT count(*) FROM proxiima_core.holder_blob)",
     )
     .fetch_one(pg.pool_for_tests())
     .await?;
@@ -596,7 +606,7 @@ async fn a_blob_is_sized_when_cited_and_a_later_completion_changes_nothing() -> 
     let (pg, _guard) = fixture().await;
     let owner = owner_with_cap(
         &pg,
-        OwnerCap {
+        HolderCap {
             memories: None,
             cited_bytes: Some(100),
         },
@@ -628,16 +638,17 @@ async fn a_blob_is_sized_when_cited_and_a_later_completion_changes_nothing() -> 
         .create(&pg, owner)
         .await
         .expect_err("80 and 30 bytes are over a cap of 100");
-    assert_eq!(refused_rule(&refused), &StorageRule::OwnerCapCitedBytes);
+    assert_eq!(refused_rule(&refused), &StorageRule::HolderCapCitedBytes);
     Ok(())
 }
 
 #[tokio::test]
-async fn writers_citing_one_blob_leave_both_counters_at_a_recount() -> TestResult {
+async fn writers_citing_one_blob_are_each_charged_and_leave_both_counters_at_a_recount()
+-> TestResult {
     let (pg, _guard) = fixture().await;
     let owner = owner_with_cap(
         &pg,
-        OwnerCap {
+        HolderCap {
             memories: Some(100),
             cited_bytes: Some(1 << 30),
         },
@@ -652,11 +663,11 @@ async fn writers_citing_one_blob_leave_both_counters_at_a_recount() -> TestResul
     b?;
     assert_eq!(
         counters(&pg, owner).await?,
-        OwnerHoldings {
+        HolderHoldings {
             memories: 2,
-            cited_bytes: 70
+            cited_bytes: 140
         },
-        "the blob counts once"
+        "each writer is charged the blob"
     );
     assert_counters_equal_recount(&pg, &[owner], "two writers citing one blob").await?;
     Ok(())
@@ -684,7 +695,7 @@ async fn a_first_cap_waits_for_a_write_in_flight_and_counts_it() -> TestResult {
         set_cap_in(
             &mut tx,
             owner,
-            OwnerCap {
+            HolderCap {
                 memories: Some(10),
                 cited_bytes: None,
             },
@@ -707,7 +718,7 @@ async fn a_first_cap_waits_for_a_write_in_flight_and_counts_it() -> TestResult {
         assert!(std::time::Instant::now() < deadline, "the cap never waited");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    commit_with_owner_caps(writer).await?;
+    commit_with_holder_caps(writer).await?;
     setter.await??;
     assert_eq!(counters(&pg, owner).await?.memories, 2);
     assert_counters_equal_recount(&pg, &[owner], "a first cap beside a write").await?;
@@ -727,7 +738,7 @@ async fn a_unit_that_shrinks_the_holdings_passes_above_a_lowered_cap() -> TestRe
     set_cap(
         &pg,
         owner,
-        OwnerCap {
+        HolderCap {
             memories: Some(1),
             cited_bytes: None,
         },
@@ -744,16 +755,16 @@ async fn a_unit_that_shrinks_the_holdings_passes_above_a_lowered_cap() -> TestRe
             .execute(&mut *unit)
             .await?;
     }
-    commit_with_owner_caps(unit).await?;
+    commit_with_holder_caps(unit).await?;
     assert_eq!(counters(&pg, owner).await?.memories, 3);
 
     // The same unit with nothing forgotten raises the holdings and is refused.
     let mut growing = pg.pool_for_tests().begin().await?;
     insert_open_fact(&mut growing, owner).await?;
-    let refused = commit_with_owner_caps(growing)
+    let refused = commit_with_holder_caps(growing)
         .await
         .expect_err("over the lowered cap");
-    assert_eq!(refused_rule(&refused), &StorageRule::OwnerCapMemories);
+    assert_eq!(refused_rule(&refused), &StorageRule::HolderCapMemories);
     Ok(())
 }
 
@@ -785,7 +796,7 @@ async fn a_forget_or_an_erase_is_never_refused_by_a_cap() -> TestResult {
     set_cap(
         &pg,
         owner,
-        OwnerCap {
+        HolderCap {
             memories: None,
             cited_bytes: Some(5),
         },
@@ -809,7 +820,7 @@ async fn a_forget_or_an_erase_is_never_refused_by_a_cap() -> TestResult {
         erased_head.into_inner(),
     )
     .await?;
-    commit_with_owner_caps(tx).await?;
+    commit_with_holder_caps(tx).await?;
     assert_eq!(counters(&pg, owner).await?.cited_bytes, 20);
     assert_counters_equal_recount(&pg, &[owner], "an erase promoting a citation").await?;
     Ok(())
@@ -863,7 +874,7 @@ async fn a_repointed_citation_reconciles_and_is_checked() -> TestResult {
     let (pg, _guard) = fixture().await;
     let owner = owner_with_cap(
         &pg,
-        OwnerCap {
+        HolderCap {
             memories: None,
             cited_bytes: Some(50),
         },
@@ -883,12 +894,12 @@ async fn a_repointed_citation_reconciles_and_is_checked() -> TestResult {
             .execute(&mut *tx)
             .await
             .map_err(map_err)?;
-        commit_with_owner_caps(tx).await
+        commit_with_holder_caps(tx).await
     };
     let refused = repoint(large)
         .await
         .expect_err("90 bytes are over a cap of 50");
-    assert_eq!(refused_rule(&refused), &StorageRule::OwnerCapCitedBytes);
+    assert_eq!(refused_rule(&refused), &StorageRule::HolderCapCitedBytes);
     assert_eq!(counters(&pg, owner).await?.cited_bytes, 10);
 
     repoint(small).await?;
@@ -902,7 +913,7 @@ async fn a_blob_of_another_schema_is_not_sized_by_an_uploads_hash() -> TestResul
     let (pg, _guard) = fixture().await;
     let owner = owner_with_cap(
         &pg,
-        OwnerCap {
+        HolderCap {
             memories: None,
             cited_bytes: Some(1000),
         },
@@ -981,7 +992,7 @@ async fn move_citation(
     for (handle, cites) in moves {
         append_version(&mut tx, owner, handle, cites).await?;
     }
-    commit_with_owner_caps(tx).await?;
+    commit_with_holder_caps(tx).await?;
     Ok(())
 }
 
@@ -990,7 +1001,7 @@ async fn moving_a_blobs_last_citation_keeps_its_charge_in_either_order() -> Test
     let (pg, _guard) = fixture().await;
     let owner = owner_with_cap(
         &pg,
-        OwnerCap {
+        HolderCap {
             memories: None,
             cited_bytes: Some(1 << 30),
         },
@@ -999,23 +1010,25 @@ async fn moving_a_blobs_last_citation_keeps_its_charge_in_either_order() -> Test
     for from_first in [true, false] {
         let blob = completed_upload(&pg, owner, 60).await?;
         let before = counters(&pg, owner).await?;
-        let from = TestMemory::fact()
-            .blob(blob)
-            .create(&pg, owner)
-            .await?
-            .handle;
-        let to = TestMemory::fact().create(&pg, owner).await?.handle;
+        let (from, to) = {
+            let mut tx = pg.pool_for_tests().begin().await?;
+            let from = insert_open_fact(&mut tx, owner).await?;
+            append_version(&mut tx, owner, from, Some(blob)).await?;
+            let to = insert_open_fact(&mut tx, owner).await?;
+            commit_with_holder_caps(tx).await?;
+            (from, to)
+        };
         move_citation(&pg, owner, blob, from, to, from_first).await?;
         assert_eq!(
             counters(&pg, owner).await?,
-            OwnerHoldings {
+            HolderHoldings {
                 memories: before.memories + 2,
                 cited_bytes: before.cited_bytes + 60
             },
             "from first: {from_first}"
         );
         let charged: i64 = sqlx::query_scalar(
-            "SELECT bytes_charged::bigint FROM proxiima_core.owner_cap_blob WHERE blob_id = $1",
+            "SELECT bytes_charged::bigint FROM proxiima_core.holder_blob WHERE blob_id = $1",
         )
         .bind(blob)
         .fetch_one(pg.pool_for_tests())
@@ -1031,7 +1044,7 @@ async fn a_memory_write_needs_read_committed_with_or_without_a_cap() -> TestResu
     let uncapped = OwnerId::from(UserId::new(Uuid::now_v7()));
     let capped = owner_with_cap(
         &pg,
-        OwnerCap {
+        HolderCap {
             memories: Some(10),
             cited_bytes: None,
         },
@@ -1046,7 +1059,7 @@ async fn a_memory_write_needs_read_committed_with_or_without_a_cap() -> TestResu
             .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ")
             .await?;
         insert_open_fact(&mut tx, owner).await?;
-        let refused = commit_with_owner_caps(tx)
+        let refused = commit_with_holder_caps(tx)
             .await
             .expect_err("a repeatable-read writer");
         assert_eq!(refused_rule(&refused), &StorageRule::ReadCommittedRequired);
@@ -1064,7 +1077,7 @@ async fn a_forget_in_a_unit_that_also_adds_is_checked_against_the_final_holdings
     set_cap(
         &pg,
         owner,
-        OwnerCap {
+        HolderCap {
             memories: None,
             cited_bytes: Some(15),
         },
@@ -1131,12 +1144,12 @@ async fn a_forget_in_a_unit_that_also_adds_is_checked_against_the_final_holdings
             add(&mut tx).await?;
             forget(&mut tx).await?;
         }
-        let refused = commit_with_owner_caps(tx)
+        let refused = commit_with_holder_caps(tx)
             .await
             .expect_err("20 bytes are over a cap of 15");
         assert_eq!(
             refused_rule(&refused),
-            &StorageRule::OwnerCapCitedBytes,
+            &StorageRule::HolderCapCitedBytes,
             "forget first: {forget_first}"
         );
         assert_eq!(counters(&pg, owner).await?.cited_bytes, 0);
@@ -1155,7 +1168,7 @@ async fn a_reconcile_that_waited_reads_what_committed_meanwhile() -> TestResult 
     set_cap(
         &pg,
         owner,
-        OwnerCap {
+        HolderCap {
             memories: None,
             cited_bytes: Some(100),
         },
@@ -1163,7 +1176,7 @@ async fn a_reconcile_that_waited_reads_what_committed_meanwhile() -> TestResult 
     .await?;
     drop(conn);
 
-    // A repoints the head's citation at the 90-byte blob and holds the cap row.
+    // A repoints the head's citation at the 90-byte blob and holds the series.
     let mut a = pg.pool_for_tests().begin().await?;
     sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
         .execute(&mut *a)
@@ -1173,10 +1186,16 @@ async fn a_reconcile_that_waited_reads_what_committed_meanwhile() -> TestResult 
         .bind(large)
         .execute(&mut *a)
         .await?;
-    // B appends a version that cites nothing, and waits for A at its commit.
-    let mut b = pg.pool_for_tests().begin().await?;
-    append_version(&mut b, owner, series.handle, None).await?;
-    let b_commit = tokio::spawn(commit_with_owner_caps(b));
+    // B appends a version that cites nothing, and waits for A on the series.
+    let pool = pg.pool_for_tests().clone();
+    let handle = series.handle;
+    let b_commit = tokio::spawn(async move {
+        let mut b = pool.begin().await.map_err(map_err)?;
+        append_version(&mut b, owner, handle, None)
+            .await
+            .map_err(map_err)?;
+        commit_with_holder_caps(b).await
+    });
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     loop {
         let waiting: i64 = sqlx::query_scalar(
@@ -1191,7 +1210,7 @@ async fn a_reconcile_that_waited_reads_what_committed_meanwhile() -> TestResult 
         assert!(std::time::Instant::now() < deadline, "B never waited on A");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    commit_with_owner_caps(a).await?;
+    commit_with_holder_caps(a).await?;
     b_commit.await??;
     assert_eq!(counters(&pg, owner).await?.cited_bytes, 0);
     assert_counters_equal_recount(&pg, &[owner], "a reconcile that waited").await?;
@@ -1203,7 +1222,7 @@ async fn an_erase_fails_on_a_cap_being_set_before_it_does_anything() -> TestResu
     let (pg, _guard) = fixture().await;
     let owner = owner_with_cap(
         &pg,
-        OwnerCap {
+        HolderCap {
             memories: Some(10),
             cited_bytes: None,
         },
@@ -1215,7 +1234,7 @@ async fn an_erase_fails_on_a_cap_being_set_before_it_does_anything() -> TestResu
     set_cap_in(
         &mut setter,
         owner,
-        OwnerCap {
+        HolderCap {
             memories: Some(5),
             cited_bytes: None,
         },
@@ -1246,89 +1265,6 @@ async fn an_erase_fails_on_a_cap_being_set_before_it_does_anything() -> TestResu
 }
 
 #[tokio::test]
-async fn an_erase_under_an_owner_scope_waits_for_a_writers_hold_of_the_cap_row() -> TestResult {
-    let (pg, _guard) = fixture().await;
-    let owner = owner_with_cap(
-        &pg,
-        OwnerCap {
-            memories: Some(10),
-            cited_bytes: None,
-        },
-    )
-    .await?;
-
-    // A writer passes its check and stays open, holding the cap row.
-    let mut writer = pg.pool_for_tests().begin().await?;
-    insert_open_fact(&mut writer, owner).await?;
-    sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
-        .execute(&mut *writer)
-        .await?;
-
-    // The erase's own transaction runs under the owner's scope, which cannot
-    // see the cap table: the hold still waits for the writer, as the
-    // database reads the row in platform scope.
-    let runtime = pg.clone_pool_for_backend();
-    let erase = tokio::spawn(async move {
-        let mut tx = begin_owner_transaction(&runtime, &owner_scope_for_tests(&[owner])).await?;
-        sqlx::query("SELECT proxiima_core.owner_cap_hold($1)")
-            .bind(owner.into_inner())
-            .execute(&mut *tx)
-            .await
-            .map_err(map_err)?;
-        tx.commit().await.map_err(map_err)
-    });
-    wait_for_lock_waiters(&pg, 1).await?;
-    assert!(!erase.is_finished(), "the hold waits for the writer");
-    commit_with_owner_caps(writer).await?;
-    erase.await??;
-    Ok(())
-}
-
-#[tokio::test]
-async fn an_erase_fails_on_a_writers_hold_of_the_cap_row_before_it_does_anything() -> TestResult {
-    let (pg, _guard) = fixture().await;
-    let owner = owner_with_cap(
-        &pg,
-        OwnerCap {
-            memories: Some(10),
-            cited_bytes: None,
-        },
-    )
-    .await?;
-    let member = TestMemory::fact().create(&pg, owner).await?;
-
-    // A writer of another series passes its check and stays open, holding the
-    // cap row.
-    let mut writer = pg.pool_for_tests().begin().await?;
-    insert_open_fact(&mut writer, owner).await?;
-    sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
-        .execute(&mut *writer)
-        .await?;
-
-    let mut tx = pg.pool_for_tests().begin().await?;
-    sqlx::query("SET LOCAL lock_timeout = '300ms'")
-        .execute(&mut *tx)
-        .await?;
-    let refused = erase_memory_series(
-        &mut tx,
-        &core_pg_sidecars(),
-        &PgHostStateEraseContext::for_surfaces_for_tests(surfaces())?,
-        &owner,
-        &[member.memory_id.into_inner()],
-    )
-    .await
-    .expect_err("the erase waits for the writer's hold of the cap row");
-    assert!(
-        matches!(refused, StorageError::Retryable(_)),
-        "a lock timeout is retryable: {refused:?}"
-    );
-    drop(tx);
-    commit_with_owner_caps(writer).await?;
-    assert_eq!(counters(&pg, owner).await?.memories, 2);
-    Ok(())
-}
-
-#[tokio::test]
 async fn a_first_cap_beside_the_transactions_own_writes_starts_from_what_it_counted() -> TestResult
 {
     let (pg, _guard) = fixture().await;
@@ -1346,13 +1282,13 @@ async fn a_first_cap_beside_the_transactions_own_writes_starts_from_what_it_coun
     set_cap_in(
         &mut tx,
         owner,
-        OwnerCap {
+        HolderCap {
             memories: Some(1),
             cited_bytes: None,
         },
     )
     .await?;
-    commit_with_owner_caps(tx).await?;
+    commit_with_holder_caps(tx).await?;
     assert_eq!(counters(&pg, owner).await?.memories, 2);
     Ok(())
 }
@@ -1366,7 +1302,7 @@ async fn a_repointed_head_reconciles_its_series() -> TestResult {
     set_cap(
         &pg,
         owner,
-        OwnerCap {
+        HolderCap {
             memories: None,
             cited_bytes: Some(100),
         },
@@ -1392,7 +1328,7 @@ async fn lifting_both_caps_drops_the_owners_accounting() -> TestResult {
     let (pg, _guard) = fixture().await;
     let owner = owner_with_cap(
         &pg,
-        OwnerCap {
+        HolderCap {
             memories: Some(5),
             cited_bytes: Some(100),
         },
@@ -1401,12 +1337,12 @@ async fn lifting_both_caps_drops_the_owners_accounting() -> TestResult {
     let blob = completed_upload(&pg, owner, 10).await?;
     TestMemory::fact().blob(blob).create(&pg, owner).await?;
     let conn = pg.pool_for_tests().acquire().await?;
-    set_cap(&pg, owner, OwnerCap::default()).await?;
+    set_cap(&pg, owner, HolderCap::default()).await?;
     drop(conn);
     let rows: i64 = sqlx::query_scalar(
-        "SELECT (SELECT count(*) FROM proxiima_core.owner_cap WHERE owner_id = $1)
-              + (SELECT count(*) FROM proxiima_core.owner_cap_series WHERE owner_id = $1)
-              + (SELECT count(*) FROM proxiima_core.owner_cap_blob WHERE owner_id = $1)",
+        "SELECT (SELECT count(*) FROM proxiima_core.holder_cap WHERE holder_id = $1)
+              + (SELECT count(*) FROM proxiima_core.holder_series WHERE space_id = $1)
+              + (SELECT count(*) FROM proxiima_core.holder_blob WHERE space_id = $1)",
     )
     .bind(owner.into_inner())
     .fetch_one(pg.pool_for_tests())
@@ -1436,7 +1372,7 @@ async fn a_first_cap_is_checked_after_every_change_of_the_transaction() -> TestR
     set_cap_in(
         &mut tx,
         owner,
-        OwnerCap {
+        HolderCap {
             memories: Some(1),
             cited_bytes: None,
         },
@@ -1448,10 +1384,10 @@ async fn a_first_cap_is_checked_after_every_change_of_the_transaction() -> TestR
         .await?;
     insert_open_fact(&mut tx, owner).await?;
     insert_open_fact(&mut tx, owner).await?;
-    let refused = commit_with_owner_caps(tx)
+    let refused = commit_with_holder_caps(tx)
         .await
         .expect_err("two live series are over a cap of one");
-    assert_eq!(refused_rule(&refused), &StorageRule::OwnerCapMemories);
+    assert_eq!(refused_rule(&refused), &StorageRule::HolderCapMemories);
     Ok(())
 }
 
@@ -1461,7 +1397,7 @@ async fn a_first_cap_after_a_series_moved_to_its_owner_settles_the_old_owners_ac
     let (pg, _guard) = fixture().await;
     let from = owner_with_cap(
         &pg,
-        OwnerCap {
+        HolderCap {
             memories: Some(10),
             cited_bytes: None,
         },
@@ -1489,13 +1425,13 @@ async fn a_first_cap_after_a_series_moved_to_its_owner_settles_the_old_owners_ac
     set_cap_in(
         &mut tx,
         to,
-        OwnerCap {
+        HolderCap {
             memories: Some(10),
             cited_bytes: None,
         },
     )
     .await?;
-    commit_with_owner_caps(tx).await?;
+    commit_with_holder_caps(tx).await?;
     assert_eq!(counters(&pg, from).await?.memories, 0);
     assert_eq!(counters(&pg, to).await?.memories, 1);
     assert_counters_equal_recount(&pg, &[from, to], "a first cap after a move").await?;
@@ -1503,7 +1439,7 @@ async fn a_first_cap_after_a_series_moved_to_its_owner_settles_the_old_owners_ac
 }
 
 /// Wait for the event that `count` backends of this database wait on a lock.
-async fn wait_for_lock_waiters(pg: &PgStorage, count: i64) -> TestResult {
+pub(crate) async fn wait_for_lock_waiters(pg: &PgStorage, count: i64) -> TestResult {
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     loop {
         let waiting: i64 = sqlx::query_scalar(
@@ -1546,8 +1482,8 @@ async fn registered_owner(pg: &PgStorage) -> TestResult<OwnerId> {
     Ok(owner)
 }
 
-fn bytes_cap(bytes: u64) -> OwnerCap {
-    OwnerCap {
+fn bytes_cap(bytes: u64) -> HolderCap {
+    HolderCap {
         memories: None,
         cited_bytes: Some(bytes),
     }
@@ -1571,7 +1507,7 @@ async fn a_first_cap_does_not_refuse_a_unit_whose_final_holdings_fit() -> TestRe
         .bind(y.handle)
         .execute(&mut *tx)
         .await?;
-    commit_with_owner_caps(tx).await?;
+    commit_with_holder_caps(tx).await?;
     assert_eq!(counters(&pg, owner).await?.cited_bytes, 70);
     Ok(())
 }
@@ -1598,10 +1534,10 @@ async fn an_addition_after_a_move_and_a_first_cap_still_counts_against_the_sourc
     move_series(&mut tx, other.handle, target).await?;
     set_cap_in(&mut tx, target, bytes_cap(1000)).await?;
     append_version(&mut tx, source, x.handle, Some(large)).await?;
-    let refused = commit_with_owner_caps(tx)
+    let refused = commit_with_holder_caps(tx)
         .await
         .expect_err("100 bytes are over a cap of 50");
-    assert_eq!(refused_rule(&refused), &StorageRule::OwnerCapCitedBytes);
+    assert_eq!(refused_rule(&refused), &StorageRule::HolderCapCitedBytes);
     Ok(())
 }
 
@@ -1621,7 +1557,7 @@ async fn a_charge_ends_with_the_last_citation_across_a_move_and_a_first_cap() ->
         .bind(y.handle)
         .execute(&mut *tx)
         .await?;
-    commit_with_owner_caps(tx).await?;
+    commit_with_holder_caps(tx).await?;
     assert_eq!(counters(&pg, source).await?.cited_bytes, 0);
     assert_eq!(counters(&pg, target).await?.cited_bytes, 40);
     assert_counters_equal_recount(&pg, &[source, target], "a move and a first cap").await?;
@@ -1632,7 +1568,7 @@ async fn a_charge_ends_with_the_last_citation_across_a_move_and_a_first_cap() ->
 async fn a_cap_set_again_starts_a_new_baseline() -> TestResult {
     let (pg, _guard) = fixture().await;
     let owner = registered_owner(&pg).await?;
-    let one = OwnerCap {
+    let one = HolderCap {
         memories: Some(1),
         cited_bytes: None,
     };
@@ -1646,23 +1582,23 @@ async fn a_cap_set_again_starts_a_new_baseline() -> TestResult {
             .execute(&mut *tx)
             .await?;
     }
-    set_cap_in(&mut tx, owner, OwnerCap::default()).await?;
+    set_cap_in(&mut tx, owner, HolderCap::default()).await?;
     set_cap_in(&mut tx, owner, one).await?;
     insert_open_fact(&mut tx, owner).await?;
     insert_open_fact(&mut tx, owner).await?;
-    let refused = commit_with_owner_caps(tx)
+    let refused = commit_with_holder_caps(tx)
         .await
         .expect_err("two live series are over a cap of one");
-    assert_eq!(refused_rule(&refused), &StorageRule::OwnerCapMemories);
+    assert_eq!(refused_rule(&refused), &StorageRule::HolderCapMemories);
     Ok(())
 }
 
 #[tokio::test]
-async fn a_first_cap_waits_for_a_writer_before_it_locks_the_owner() -> TestResult {
+async fn a_cap_waits_for_a_writer_that_has_reconciled() -> TestResult {
     let (pg, _guard) = fixture().await;
     let source = owner_with_cap(
         &pg,
-        OwnerCap {
+        HolderCap {
             memories: Some(100),
             cited_bytes: None,
         },
@@ -1672,7 +1608,7 @@ async fn a_first_cap_waits_for_a_writer_before_it_locks_the_owner() -> TestResul
     let first = TestMemory::fact().create(&pg, source).await?;
     let second = TestMemory::fact().create(&pg, source).await?;
 
-    // The writer holds the source's cap row.
+    // The writer has reconciled, so it holds the cap regime shared.
     let mut writer = pg.pool_for_tests().begin().await?;
     sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
         .execute(&mut *writer)
@@ -1680,7 +1616,7 @@ async fn a_first_cap_waits_for_a_writer_before_it_locks_the_owner() -> TestResul
     insert_open_fact(&mut writer, source).await?;
 
     // The setter moved a series to the target and sets its first cap: it
-    // waits for the source's row while it holds nothing the writer needs.
+    // waits for the regime while it holds nothing the writer needs.
     let setter_pg = pg.clone();
     let moved = first.handle;
     let setter = tokio::spawn(async move {
@@ -1698,7 +1634,7 @@ async fn a_first_cap_waits_for_a_writer_before_it_locks_the_owner() -> TestResul
     // The writer now moves a series to the target, which takes the target's
     // shared lock: no deadlock, and it commits.
     move_series(&mut writer, second.handle, target).await?;
-    commit_with_owner_caps(writer).await?;
+    commit_with_holder_caps(writer).await?;
     setter.await??;
     assert_eq!(counters(&pg, target).await?.memories, 2);
     assert_counters_equal_recount(&pg, &[source, target], "a first cap beside a writer").await?;
@@ -1706,82 +1642,28 @@ async fn a_first_cap_waits_for_a_writer_before_it_locks_the_owner() -> TestResul
 }
 
 #[tokio::test]
-async fn a_bulk_erase_takes_the_owner_fence_before_the_cap_row() -> TestResult {
-    let (pg, _guard) = fixture().await;
-    let user = UserId::new(Uuid::now_v7());
-    let owner = OwnerId::from(user);
-    let mut conn = pg.pool_for_tests().acquire().await?;
-    ensure_owner_row(&mut conn, &owner).await?;
-    set_cap(
-        &pg,
-        owner,
-        OwnerCap {
-            memories: Some(10),
-            cited_bytes: None,
-        },
-    )
-    .await?;
-    drop(conn);
-    TestMemory::fact().create(&pg, owner).await?;
-
-    // A writer holds the owner's fence shared, as a unit of the owner does.
-    let mut writer = pg.pool_for_tests().begin().await?;
-    proxiima_storage_pg::access::fences::lock_owner_fence_shared_tx(&mut writer, &owner).await?;
-
-    let erase_pg = pg.clone();
-    let erase = tokio::spawn(async move {
-        erase_pg
-            .erase_personal_owner(
-                &EraseAuthorization::new_for_tests(OwnerEraseTarget::PersonalOwner {
-                    user_id: user,
-                    drop_event_id: "owner-cap-erase-order".into(),
-                }),
-                user,
-                &surfaces(),
-            )
-            .await
-    });
-    wait_for_lock_waiters(&pg, 1).await?;
-
-    // While the erase waits for the fence it holds no cap row: another
-    // transaction takes the row at once.
-    let mut probe = pg.pool_for_tests().begin().await?;
-    sqlx::query("SELECT 1 FROM proxiima_core.owner_cap WHERE owner_id = $1 FOR UPDATE NOWAIT")
-        .bind(owner.into_inner())
-        .execute(&mut *probe)
-        .await?;
-    probe.rollback().await?;
-    writer.rollback().await?;
-    erase.await??;
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_first_cap_that_loses_a_lock_cycle_answers_retryable() -> TestResult {
+async fn a_cap_change_that_loses_a_lock_cycle_answers_retryable() -> TestResult {
     let (pg, _guard) = fixture().await;
     let source = owner_with_cap(
         &pg,
-        OwnerCap {
+        HolderCap {
             memories: Some(100),
             cited_bytes: None,
         },
     )
     .await?;
     let target = registered_owner(&pg).await?;
-    let bystander = registered_owner(&pg).await?;
     let moving = TestMemory::fact().create(&pg, source).await?;
-    let held = TestMemory::fact().create(&pg, bystander).await?;
 
-    // The writer holds the target's lock shared, by a move that touches no
-    // cap row.
+    // The writer has reconciled a write, so it holds the cap regime shared.
     let mut writer = pg.pool_for_tests().begin().await?;
     sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
         .execute(&mut *writer)
         .await?;
-    move_series(&mut writer, held.handle, target).await?;
+    insert_open_fact(&mut writer, source).await?;
 
-    // The setter takes the source's cap row while it counts, then waits for
-    // the target's lock exclusively, which the writer holds.
+    // The setter moves a series, holding its rows, then waits for the regime
+    // exclusively, which the writer holds.
     let setter_pg = pg.clone();
     let handle = moving.handle;
     let setter = tokio::spawn(async move {
@@ -1794,16 +1676,15 @@ async fn a_first_cap_that_loses_a_lock_cycle_answers_retryable() -> TestResult {
     });
     wait_for_lock_waiters(&pg, 1).await?;
 
-    // The writer now needs the source's cap row: a cycle, and PostgreSQL
-    // ends one of the two with a deadlock.
-    let writer_result = insert_open_fact(&mut writer, source)
+    // The writer now needs the series the setter holds: a cycle, and
+    // PostgreSQL ends one of the two with a deadlock.
+    let writer_result = move_series(&mut writer, moving.handle, target)
         .await
-        .map(|_| ())
         .map_err(map_err);
     if writer_result.is_err() {
         drop(writer);
     } else {
-        commit_with_owner_caps(writer).await?;
+        commit_with_holder_caps(writer).await?;
     }
     let setter_result = setter.await?;
     let losers: Vec<&StorageError> = [writer_result.as_ref().err(), setter_result.as_ref().err()]
@@ -1822,7 +1703,7 @@ async fn an_intermediate_byte_total_past_the_bigint_limit_does_not_abort_a_unit(
     let (pg, _guard) = fixture().await;
     let owner = owner_with_cap(
         &pg,
-        OwnerCap {
+        HolderCap {
             memories: Some(10),
             cited_bytes: None,
         },
@@ -1841,7 +1722,7 @@ async fn an_intermediate_byte_total_past_the_bigint_limit_does_not_abort_a_unit(
         .bind(original.handle)
         .execute(&mut *tx)
         .await?;
-    commit_with_owner_caps(tx).await?;
+    commit_with_holder_caps(tx).await?;
     assert_eq!(counters(&pg, owner).await?.cited_bytes, 1);
     assert_counters_equal_recount(&pg, &[owner], "a total past the bigint limit").await?;
     Ok(())
@@ -1852,7 +1733,7 @@ async fn lifting_a_cap_under_an_owners_scope_is_refused_and_the_cap_holds() -> T
     let (pg, _guard) = fixture().await;
     let owner = owner_with_cap(
         &pg,
-        OwnerCap {
+        HolderCap {
             memories: Some(1),
             cited_bytes: None,
         },
@@ -1862,7 +1743,7 @@ async fn lifting_a_cap_under_an_owners_scope_is_refused_and_the_cap_holds() -> T
 
     // An owner's scope, no scope at all and an empty one: none is the platform's.
     for scope in [Some("owner"), None, Some("")] {
-        for cap in [OwnerCap::default(), bytes_cap(10)] {
+        for cap in [HolderCap::default(), bytes_cap(10)] {
             let mut tx = pg.pool_for_tests().begin().await?;
             if let Some(scope) = scope {
                 sqlx::query("SELECT set_config('app.proxiima_scope', $1, true)")
@@ -1870,7 +1751,7 @@ async fn lifting_a_cap_under_an_owners_scope_is_refused_and_the_cap_holds() -> T
                     .execute(&mut *tx)
                     .await?;
             }
-            let refused = sqlx::query("SELECT proxiima_core.set_owner_cap($1, $2, $3)")
+            let refused = sqlx::query("SELECT proxiima_core.set_holder_cap($1, $2, $3)")
                 .bind(owner.into_inner())
                 .bind(cap.memories.map(u64::cast_signed))
                 .bind(cap.cited_bytes.map(u64::cast_signed))
@@ -1889,7 +1770,7 @@ async fn lifting_a_cap_under_an_owners_scope_is_refused_and_the_cap_holds() -> T
         .create(&pg, owner)
         .await
         .expect_err("the cap still holds");
-    assert_eq!(refused_rule(&still_capped), &StorageRule::OwnerCapMemories);
+    assert_eq!(refused_rule(&still_capped), &StorageRule::HolderCapMemories);
     Ok(())
 }
 
@@ -1898,7 +1779,7 @@ async fn a_runtime_connection_that_binds_the_platform_scope_gets_no_cap_access()
     let (pg, _guard) = fixture().await;
     let owner = owner_with_cap(
         &pg,
-        OwnerCap {
+        HolderCap {
             memories: Some(1),
             cited_bytes: None,
         },
@@ -1909,8 +1790,8 @@ async fn a_runtime_connection_that_binds_the_platform_scope_gets_no_cap_access()
     // The setting alone is not the platform scope: the role must own the
     // tables the policy guards, or the reads see nothing and answer wrong.
     for call in [
-        "SELECT proxiima_core.set_owner_cap($1, NULL, NULL)",
-        "SELECT * FROM proxiima_core.owner_holdings(ARRAY[$1])",
+        "SELECT proxiima_core.set_holder_cap($1, NULL, NULL)",
+        "SELECT * FROM proxiima_core.holder_holdings(ARRAY[$1])",
     ] {
         let runtime = pg.clone_pool_for_backend();
         let mut tx = runtime.begin().await?;
@@ -1933,12 +1814,12 @@ async fn a_runtime_connection_that_binds_the_platform_scope_gets_no_cap_access()
         .create(&pg, owner)
         .await
         .expect_err("the cap still holds");
-    assert_eq!(refused_rule(&still_capped), &StorageRule::OwnerCapMemories);
+    assert_eq!(refused_rule(&still_capped), &StorageRule::HolderCapMemories);
     Ok(())
 }
 
-/// Hold the cap lock exclusively in a platform transaction of its own, as a
-/// cap being set does.
+/// Hold the cap regime in a platform transaction of its own, as setting
+/// `owner`'s cap does.
 async fn hold_cap_lock(
     pg: &PgStorage,
     owner: OwnerId,
@@ -1955,7 +1836,7 @@ async fn a_cap_call_cancelled_while_it_waits_for_the_lock_changes_no_cap() -> Te
     let mut caller = platform_tx(&pg).await?;
     insert_open_fact(&mut caller, owner).await?;
 
-    // Another transaction holds the cap lock; the call waits for it, and the
+    // Another transaction holds the cap regime; the call waits for it, and the
     // caller gives up (a timeout drops the future).
     let holder = hold_cap_lock(&pg, owner).await?;
     let waiting = tokio::time::timeout(
@@ -1969,52 +1850,39 @@ async fn a_cap_call_cancelled_while_it_waits_for_the_lock_changes_no_cap() -> Te
     // The cancelled call left nothing behind: the cap is the one set before,
     // and the caller's own transaction is untouched and commits.
     let cap: (Option<i64>, Option<i64>) = sqlx::query_as(
-        "SELECT memories, cited_bytes FROM proxiima_core.owner_cap WHERE owner_id = $1",
+        "SELECT memories, cited_bytes FROM proxiima_core.holder_cap WHERE holder_id = $1",
     )
     .bind(owner.into_inner())
     .fetch_one(pg.pool_for_tests())
     .await?;
     assert_eq!(cap, (None, Some(1000)));
-    commit_with_owner_caps(caller).await?;
+    commit_with_holder_caps(caller).await?;
     assert_eq!(counters(&pg, owner).await?.memories, 1);
     Ok(())
 }
 
 #[tokio::test]
-async fn lifting_the_cap_of_an_unregistered_owner_is_the_conflict_a_set_is() -> TestResult {
+async fn an_upload_an_evolution_moves_onto_a_cited_blob_is_charged_again() -> TestResult {
     let (pg, _guard) = fixture().await;
-    let unregistered = OwnerId::from(UserId::new(Uuid::now_v7()));
-    for cap in [OwnerCap::default(), bytes_cap(1)] {
-        let refused = set_cap(&pg, unregistered, cap)
-            .await
-            .expect_err("no such owner");
-        assert!(matches!(refused, StorageError::Conflict(_)), "{refused:?}");
-    }
-    Ok(())
-}
+    let owner = owner_with_cap(&pg, bytes_cap(1000)).await?;
+    let target = completed_upload(&pg, owner, 10).await?;
+    TestMemory::fact().blob(target).create(&pg, owner).await?;
+    let larger = blob_like(&pg, target, 90).await?;
+    assert_eq!(counters(&pg, owner).await?.cited_bytes, 10);
 
-#[tokio::test]
-async fn a_cap_lift_waits_for_a_removal_of_the_owner_and_then_conflicts() -> TestResult {
-    let (pg, _guard) = fixture().await;
-    let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
-    let mut conn = pg.pool_for_tests().acquire().await?;
-    ensure_owner_row(&mut conn, &owner).await?;
-    drop(conn);
-
-    // A removal of the owner is in flight, holding its row.
-    let mut removal = pg.pool_for_tests().begin().await?;
-    sqlx::query("DELETE FROM proxiima_core.owners WHERE owner_id = $1")
-        .bind(owner.into_inner())
-        .execute(&mut *removal)
+    // As a schema evolution's finish moves an upload onto its target blob.
+    let mut tx = pg.pool_for_tests().begin().await?;
+    sqlx::query("UPDATE proxiima_core.blob_uploads SET blob_id = $2 WHERE blob_id = $1")
+        .bind(larger)
+        .bind(target)
+        .execute(&mut *tx)
         .await?;
-
-    let setter_pg = pg.clone();
-    let lift = tokio::spawn(async move { set_cap(&setter_pg, owner, OwnerCap::default()).await });
-    wait_for_lock_waiters(&pg, 1).await?;
-    assert!(!lift.is_finished(), "the lift waits for the removal");
-    removal.commit().await?;
-
-    let refused = lift.await?.expect_err("the owner is gone");
-    assert!(matches!(refused, StorageError::Conflict(_)), "{refused:?}");
+    sqlx::query("SELECT proxiima_core.holder_recharge_blobs($1::uuid[])")
+        .bind(vec![larger, target])
+        .execute(&mut *tx)
+        .await?;
+    commit_with_holder_caps(tx).await?;
+    assert_eq!(counters(&pg, owner).await?.cited_bytes, 90);
+    assert_counters_equal_recount(&pg, &[owner], "an upload moved onto a cited blob").await?;
     Ok(())
 }

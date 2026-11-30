@@ -1558,14 +1558,14 @@ impl<'a> UnitOfWork<'a> {
 }
 
 /// A unit commits once and cannot replay its writes, so the caller re-runs
-/// the whole unit. Commit-time owner caps keep their own codes; a conflict the
-/// database detected (a deadlock between two units that lock the same owners'
-/// cap rows in opposite orders, a serialization failure) is declared
+/// the whole unit. Commit-time holder caps keep their own codes; a conflict the
+/// database detected (a deadlock between two units that lock the same
+/// holders' cap rows in opposite orders, a serialization failure) is declared
 /// backpressure, which a caller retries, not an internal fault. A cap row is
 /// locked when each series reconciles at commit, in queue order, so the locks
-/// cannot be taken in owner order beforehand.
+/// cannot be taken in holder order beforehand.
 fn commit_storage_error(err: crate::storage::StorageError) -> ProtocolError {
-    if let Some(refusal) = super::errors::owner_cap_refusal(&err) {
+    if let Some(refusal) = super::errors::holder_cap_refusal(&err) {
         return refusal;
     }
     match err {
@@ -2099,12 +2099,12 @@ mod commit_error_tests {
     #[test]
     fn a_commit_keeps_the_cap_and_types_the_retryable_conflict() {
         let cap = StorageError::Refused {
-            rule: StorageRule::OwnerCapCitedBytes,
+            rule: StorageRule::HolderCapCitedBytes,
             detail: "over".into(),
         };
         assert_eq!(
             commit_storage_error(cap).code,
-            ErrorCode::OwnerCapCitedBytes
+            ErrorCode::HolderCapCitedBytes
         );
         let deadlock = StorageError::Retryable("deadlock detected".into());
         assert_eq!(

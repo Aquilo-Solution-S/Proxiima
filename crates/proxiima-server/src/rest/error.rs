@@ -136,15 +136,15 @@ const fn protocol_status(code: ErrorCode) -> (Status, &'static str, &'static str
             "capacity-exhausted",
             "Capacity exhausted",
         ),
-        ErrorCode::OwnerCapMemories => (
+        ErrorCode::HolderCapMemories => (
             Status::CONFLICT,
-            "owner-cap-memories",
-            "Owner memory cap reached",
+            "holder-cap-memories",
+            "Holder memory cap reached",
         ),
-        ErrorCode::OwnerCapCitedBytes => (
+        ErrorCode::HolderCapCitedBytes => (
             Status::CONFLICT,
-            "owner-cap-cited-bytes",
-            "Owner cited-bytes cap reached",
+            "holder-cap-cited-bytes",
+            "Holder cited-bytes cap reached",
         ),
         ErrorCode::Internal => (Status::INTERNAL_SERVER_ERROR, "internal", "Internal error"),
     }
@@ -158,13 +158,13 @@ fn storage_status(err: &StorageError) -> (Status, &'static str, &'static str) {
         // A host's cap keeps its own problem type, the one its protocol code
         // answers.
         StorageError::Refused {
-            rule: StorageRule::OwnerCapMemories,
+            rule: StorageRule::HolderCapMemories,
             ..
-        } => protocol_status(ErrorCode::OwnerCapMemories),
+        } => protocol_status(ErrorCode::HolderCapMemories),
         StorageError::Refused {
-            rule: StorageRule::OwnerCapCitedBytes,
+            rule: StorageRule::HolderCapCitedBytes,
             ..
-        } => protocol_status(ErrorCode::OwnerCapCitedBytes),
+        } => protocol_status(ErrorCode::HolderCapCitedBytes),
         StorageError::Refused { rule, .. } => match rule.class() {
             RuleClass::Invalid => (Status::BAD_REQUEST, "invalid-input", "Invalid input"),
             RuleClass::Conflict => (Status::CONFLICT, "conflict", "Conflict"),
@@ -275,8 +275,8 @@ mod tests {
                 ErrorCode::CapacityExhausted,
                 StatusCode::SERVICE_UNAVAILABLE,
             ),
-            (ErrorCode::OwnerCapMemories, StatusCode::CONFLICT),
-            (ErrorCode::OwnerCapCitedBytes, StatusCode::CONFLICT),
+            (ErrorCode::HolderCapMemories, StatusCode::CONFLICT),
+            (ErrorCode::HolderCapCitedBytes, StatusCode::CONFLICT),
             (ErrorCode::Internal, StatusCode::INTERNAL_SERVER_ERROR),
         ] {
             assert_eq!(status_of(&protocol(code)), expected, "protocol {code:?}");
@@ -284,10 +284,10 @@ mod tests {
     }
 
     #[test]
-    fn a_raw_owner_cap_refusal_keeps_its_problem_type() {
+    fn a_raw_holder_cap_refusal_keeps_its_problem_type() {
         for (rule, slug) in [
-            (StorageRule::OwnerCapMemories, "owner-cap-memories"),
-            (StorageRule::OwnerCapCitedBytes, "owner-cap-cited-bytes"),
+            (StorageRule::HolderCapMemories, "holder-cap-memories"),
+            (StorageRule::HolderCapCitedBytes, "holder-cap-cited-bytes"),
         ] {
             let problem = problem_for(
                 &ToolInvocationError::Tool(ToolError::Storage(refused(rule))),

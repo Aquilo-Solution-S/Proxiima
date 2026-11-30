@@ -733,7 +733,7 @@ pub fn mcp_tool_error_to_error_data(err: &ToolError) -> ErrorData {
             ErrorData::invalid_params(err.client_message(), None)
         }
         ToolErrorKind::InvalidRequest => {
-            if let Some(data) = idempotency_conflict_data(err).or_else(|| owner_cap_data(err)) {
+            if let Some(data) = idempotency_conflict_data(err).or_else(|| holder_cap_data(err)) {
                 ErrorData::invalid_request(err.client_message(), Some(data))
             } else {
                 ErrorData::invalid_request(err.client_message(), None)
@@ -759,22 +759,22 @@ pub fn mcp_tool_error_to_error_data(err: &ToolError) -> ErrorData {
     }
 }
 
-/// `error.data.code` of a host's owner cap, `owner_cap_memories` or
-/// `owner_cap_cited_bytes`, so a client tells the two caps apart.
-fn owner_cap_data(err: &ToolError) -> Option<serde_json::Value> {
+/// `error.data.code` of a host's holder cap, `holder_cap_memories` or
+/// `holder_cap_cited_bytes`, so a client tells the two caps apart.
+fn holder_cap_data(err: &ToolError) -> Option<serde_json::Value> {
     use proxiima_core::StorageRule;
     use proxiima_core::error::ErrorCode;
     let code = match err {
         ToolError::Protocol(inner)
             if matches!(
                 inner.code,
-                ErrorCode::OwnerCapMemories | ErrorCode::OwnerCapCitedBytes
+                ErrorCode::HolderCapMemories | ErrorCode::HolderCapCitedBytes
             ) =>
         {
             inner.code.as_str()
         }
         ToolError::Storage(proxiima_core::StorageError::Refused {
-            rule: rule @ (StorageRule::OwnerCapMemories | StorageRule::OwnerCapCitedBytes),
+            rule: rule @ (StorageRule::HolderCapMemories | StorageRule::HolderCapCitedBytes),
             ..
         }) => rule.name(),
         _ => return None,

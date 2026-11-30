@@ -252,48 +252,49 @@ CREATE OR REPLACE TRIGGER memory_align_head BEFORE INSERT ON proxiima_core.memor
 -- `Proxiima.Memory.versionAction` and `Proxiima.Identity.versionWriter`.
 -- `Causa.restore_forget`.
 CREATE OR REPLACE TRIGGER memory_append_only BEFORE UPDATE ON proxiima_core.memory FOR EACH ROW EXECUTE FUNCTION proxiima_core.memory_owner_or_append_only();
--- Owner caps (owner_cap): what a memory row does to its series' counts,
--- reconciled at commit (see owner_cap_reconcile). A new version, a restore or
--- a repointed blob can raise an owner's holdings ('adds'); a forget, an erase,
--- a handle move and everything a schema evolution writes can only settle them
--- ('settles') and is never refused. A new series is its first memory row.
-DROP TRIGGER IF EXISTS memory_owner_cap_insert ON proxiima_core.memory;
-CREATE CONSTRAINT TRIGGER memory_owner_cap_insert
+-- Holder counters (`Proxiima.HolderCaps`): what a memory row does to its
+-- series' counts, reconciled at commit (see holder_reconcile). A new version,
+-- a restore or a repointed blob can raise a holder's holdings ('adds'); a
+-- forget, an erase, a handle move and everything a schema evolution writes
+-- can only settle them ('settles') and is never refused. A new series is its
+-- first memory row.
+DROP TRIGGER IF EXISTS memory_holder_insert ON proxiima_core.memory;
+CREATE CONSTRAINT TRIGGER memory_holder_insert
     AFTER INSERT ON proxiima_core.memory
     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
     WHEN (NOT proxiima_core.schema_evolution_lane_open())
-    EXECUTE FUNCTION proxiima_core.owner_cap_reconcile('adds');
-DROP TRIGGER IF EXISTS memory_owner_cap_change ON proxiima_core.memory;
-CREATE CONSTRAINT TRIGGER memory_owner_cap_change
+    EXECUTE FUNCTION proxiima_core.holder_reconcile('adds');
+DROP TRIGGER IF EXISTS memory_holder_change ON proxiima_core.memory;
+CREATE CONSTRAINT TRIGGER memory_holder_change
     AFTER UPDATE OF forgotten_at, blob_id ON proxiima_core.memory
     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
     WHEN (NEW.forgotten_at IS NULL
           AND (OLD.forgotten_at IS NOT NULL OR NEW.blob_id IS DISTINCT FROM OLD.blob_id)
           AND NOT proxiima_core.schema_evolution_lane_open())
-    EXECUTE FUNCTION proxiima_core.owner_cap_reconcile('adds');
-DROP TRIGGER IF EXISTS memory_owner_cap_settle ON proxiima_core.memory;
-CREATE CONSTRAINT TRIGGER memory_owner_cap_settle
+    EXECUTE FUNCTION proxiima_core.holder_reconcile('adds');
+DROP TRIGGER IF EXISTS memory_holder_settle ON proxiima_core.memory;
+CREATE CONSTRAINT TRIGGER memory_holder_settle
     AFTER UPDATE OF forgotten_at, blob_id ON proxiima_core.memory
     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
     WHEN (NEW.forgotten_at IS NOT NULL OR proxiima_core.schema_evolution_lane_open())
-    EXECUTE FUNCTION proxiima_core.owner_cap_reconcile('settles');
-DROP TRIGGER IF EXISTS memory_owner_cap_evolution ON proxiima_core.memory;
-CREATE CONSTRAINT TRIGGER memory_owner_cap_evolution
+    EXECUTE FUNCTION proxiima_core.holder_reconcile('settles');
+DROP TRIGGER IF EXISTS memory_holder_evolution ON proxiima_core.memory;
+CREATE CONSTRAINT TRIGGER memory_holder_evolution
     AFTER INSERT ON proxiima_core.memory
     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
     WHEN (proxiima_core.schema_evolution_lane_open())
-    EXECUTE FUNCTION proxiima_core.owner_cap_reconcile('settles');
-DROP TRIGGER IF EXISTS memory_owner_cap_handle ON proxiima_core.memory;
-CREATE CONSTRAINT TRIGGER memory_owner_cap_handle
+    EXECUTE FUNCTION proxiima_core.holder_reconcile('settles');
+DROP TRIGGER IF EXISTS memory_holder_handle ON proxiima_core.memory;
+CREATE CONSTRAINT TRIGGER memory_holder_handle
     AFTER UPDATE OF handle ON proxiima_core.memory
     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
     WHEN (NEW.handle IS DISTINCT FROM OLD.handle)
-    EXECUTE FUNCTION proxiima_core.owner_cap_reconcile('settles');
-DROP TRIGGER IF EXISTS memory_owner_cap_erase ON proxiima_core.memory;
-CREATE CONSTRAINT TRIGGER memory_owner_cap_erase
+    EXECUTE FUNCTION proxiima_core.holder_reconcile('settles');
+DROP TRIGGER IF EXISTS memory_holder_erase ON proxiima_core.memory;
+CREATE CONSTRAINT TRIGGER memory_holder_erase
     AFTER DELETE ON proxiima_core.memory
     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
-    EXECUTE FUNCTION proxiima_core.owner_cap_reconcile('settles');
+    EXECUTE FUNCTION proxiima_core.holder_reconcile('settles');
 
 -- Cognitive writes leave existing cited-object data intact. See `Proxiima.SchemaEvolution` for captured remaps.
 CREATE OR REPLACE TRIGGER blob_schema_evolution_guard
@@ -305,35 +306,33 @@ CREATE OR REPLACE TRIGGER memory_pin_checks BEFORE INSERT ON proxiima_core.memor
 CREATE OR REPLACE TRIGGER memory_sidecar_stamp_declared BEFORE INSERT OR UPDATE OF sidecar_tables ON proxiima_core.memory FOR EACH ROW WHEN ((new.sidecar_tables <> '{}'::text[])) EXECUTE FUNCTION proxiima_core.assert_sidecar_stamp_declared();
 
 
--- owner_cap
--- The commit-time check of every owner a transaction changed; see
--- owner_cap_commit_check, which fires it once the reconciles have run.
-DROP TRIGGER IF EXISTS owner_cap_commit_check ON proxiima_core.owner_cap;
-CREATE TRIGGER owner_cap_commit_check
-    AFTER UPDATE ON proxiima_core.owner_cap
+-- holder_cap
+-- The commit-time check of every holder a transaction raised; see
+-- holder_cap_commit_check, which fires it once the reconciles have run.
+CREATE OR REPLACE TRIGGER holder_cap_commit_check
+    AFTER UPDATE ON proxiima_core.holder_cap
     FOR EACH STATEMENT
-    WHEN (current_setting('app.proxiima_cap_commit', true) = 'on')
-    EXECUTE FUNCTION proxiima_core.owner_cap_check();
-DROP TRIGGER IF EXISTS owner_cap_hold_row ON proxiima_core.owner_cap;
-CREATE TRIGGER owner_cap_hold_row
-    AFTER UPDATE ON proxiima_core.owner_cap
+    WHEN (current_setting('app.proxiima_holder_commit', true) = 'on')
+    EXECUTE FUNCTION proxiima_core.holder_cap_check();
+CREATE OR REPLACE TRIGGER holder_cap_hold
+    AFTER UPDATE ON proxiima_core.holder_cap
     FOR EACH STATEMENT
-    WHEN (NULLIF(current_setting('app.proxiima_cap_hold', true), '') IS NOT NULL)
-    EXECUTE FUNCTION proxiima_core.owner_cap_hold_row();
+    WHEN (NULLIF(current_setting('app.proxiima_holder_hold', true), '') IS NOT NULL)
+    EXECUTE FUNCTION proxiima_core.holder_hold_locks();
 
 -- memory_head
 -- A series keeps its handle; each admission appends an immutable, time-ordered ID.
 CREATE OR REPLACE TRIGGER memory_head_t_only BEFORE UPDATE ON proxiima_core.memory_head FOR EACH ROW EXECUTE FUNCTION proxiima_core.memory_head_t_only();
--- Owner caps (owner_cap): a series moved to another owner is reconciled at
--- commit like a memory row (see the triggers on memory); a schema evolution's
--- move is never refused.
-DROP TRIGGER IF EXISTS memory_head_owner_cap ON proxiima_core.memory_head;
-CREATE CONSTRAINT TRIGGER memory_head_owner_cap
+-- Holder counters: a series moved to another owner is reconciled at commit
+-- like a memory row (see the triggers on memory); a schema evolution's move
+-- is never refused.
+DROP TRIGGER IF EXISTS memory_head_holder ON proxiima_core.memory_head;
+CREATE CONSTRAINT TRIGGER memory_head_holder
     AFTER UPDATE OF owner_id ON proxiima_core.memory_head
     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
     WHEN (NEW.owner_id IS DISTINCT FROM OLD.owner_id
           AND NOT proxiima_core.schema_evolution_lane_open())
-    EXECUTE FUNCTION proxiima_core.owner_cap_reconcile('adds');
+    EXECUTE FUNCTION proxiima_core.holder_reconcile('adds');
 -- A schema evolution moves series by writing heads beside memory rows, and may
 -- settle its constraint events before its last head is written, so its head
 -- inserts and deletes reconcile as well.
@@ -341,25 +340,25 @@ CREATE CONSTRAINT TRIGGER memory_head_owner_cap
 -- and never refused ('settles'): a forget that falls back to an older version
 -- must not be, so a host that repoints a head itself can hold more than its
 -- cap until its next adding write.
-DROP TRIGGER IF EXISTS memory_head_owner_cap_t ON proxiima_core.memory_head;
-CREATE CONSTRAINT TRIGGER memory_head_owner_cap_t
+DROP TRIGGER IF EXISTS memory_head_holder_t ON proxiima_core.memory_head;
+CREATE CONSTRAINT TRIGGER memory_head_holder_t
     AFTER UPDATE OF t ON proxiima_core.memory_head
     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
     WHEN (NEW.t IS DISTINCT FROM OLD.t)
-    EXECUTE FUNCTION proxiima_core.owner_cap_reconcile('settles');
-DROP TRIGGER IF EXISTS memory_head_owner_cap_lane ON proxiima_core.memory_head;
-CREATE CONSTRAINT TRIGGER memory_head_owner_cap_lane
+    EXECUTE FUNCTION proxiima_core.holder_reconcile('settles');
+DROP TRIGGER IF EXISTS memory_head_holder_lane ON proxiima_core.memory_head;
+CREATE CONSTRAINT TRIGGER memory_head_holder_lane
     AFTER INSERT OR DELETE ON proxiima_core.memory_head
     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
     WHEN (proxiima_core.schema_evolution_lane_open())
-    EXECUTE FUNCTION proxiima_core.owner_cap_reconcile('settles');
-DROP TRIGGER IF EXISTS memory_head_owner_cap_evolution ON proxiima_core.memory_head;
-CREATE CONSTRAINT TRIGGER memory_head_owner_cap_evolution
+    EXECUTE FUNCTION proxiima_core.holder_reconcile('settles');
+DROP TRIGGER IF EXISTS memory_head_holder_evolution ON proxiima_core.memory_head;
+CREATE CONSTRAINT TRIGGER memory_head_holder_evolution
     AFTER UPDATE OF owner_id ON proxiima_core.memory_head
     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
     WHEN (NEW.owner_id IS DISTINCT FROM OLD.owner_id
           AND proxiima_core.schema_evolution_lane_open())
-    EXECUTE FUNCTION proxiima_core.owner_cap_reconcile('settles');
+    EXECUTE FUNCTION proxiima_core.holder_reconcile('settles');
 CREATE OR REPLACE TRIGGER memory_head_changed_index_debt
     AFTER UPDATE OF t ON proxiima_core.memory_head
     FOR EACH ROW WHEN (OLD.t IS DISTINCT FROM NEW.t)

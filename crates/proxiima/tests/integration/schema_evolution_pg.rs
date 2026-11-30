@@ -1091,13 +1091,13 @@ async fn fact_schema_evolution_merges_two_sources_into_one_new_target() {
 }
 
 #[tokio::test]
-async fn fact_schema_evolution_that_moves_a_retained_admission_keeps_owner_counters() {
+async fn fact_schema_evolution_that_moves_a_retained_admission_keeps_holder_counters() {
     let seeded = seed_two_v1_facts().await;
     let admin = sqlx::PgPool::connect(&seeded.db.admin_url()).await.unwrap();
-    proxiima_storage_pg::test_fixtures::set_owner_cap_for_url(
+    proxiima_storage_pg::test_fixtures::set_holder_cap_for_url(
         seeded.db.platform_url(),
         seeded.owner,
-        proxiima::OwnerCap {
+        proxiima::HolderCap {
             memories: Some(100),
             cited_bytes: None,
         },
@@ -1119,13 +1119,14 @@ async fn fact_schema_evolution_that_moves_a_retained_admission_keeps_owner_count
         .await
         .unwrap();
 
-    let held: i64 =
-        sqlx::query_scalar("SELECT memories_held FROM proxiima_core.owner_cap WHERE owner_id = $1")
-            .bind(seeded.owner.into_inner())
-            .fetch_one(&admin)
-            .await
-            .unwrap();
-    let recount = proxiima_storage_pg::test_fixtures::owner_holdings_for_url(
+    let held: i64 = sqlx::query_scalar(
+        "SELECT memories FROM proxiima_core.holder_space_count WHERE space_id = $1",
+    )
+    .bind(seeded.owner.into_inner())
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+    let recount = proxiima_storage_pg::test_fixtures::holder_holdings_for_url(
         seeded.db.platform_url(),
         &[seeded.owner],
     )

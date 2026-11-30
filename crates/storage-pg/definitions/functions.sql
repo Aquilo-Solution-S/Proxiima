@@ -1436,6 +1436,14 @@ DECLARE
 BEGIN
     PERFORM set_config('app.proxiima_scope', 'platform', true);
     PERFORM proxiima_core.lock_group_tree(COALESCE(NEW.group_id, OLD.group_id));
+    -- `Proxiima.HolderCaps.adminRowWriteAdmitted`.
+    IF TG_OP <> 'INSERT' AND OLD.relation = 'admin'
+       AND (TG_OP = 'DELETE' OR NEW.relation <> 'admin')
+       AND EXISTS (SELECT 1 FROM proxiima_core.group_account
+                    WHERE group_id = OLD.group_id AND account_id = OLD.member_user_id) THEN
+        RAISE EXCEPTION 'the account of a group keeps its admin row until another account is named'
+            USING ERRCODE = 'PX001', CONSTRAINT = 'group_account_admin';
+    END IF;
     IF TG_OP = 'DELETE' THEN
         PERFORM pg_advisory_xact_lock(
             hashtextextended('proxiima-owner-kind:' || OLD.member_user_id::text, 0));
@@ -1545,11 +1553,18 @@ AS $function$
 DECLARE
     user_row record;
     user_id uuid;
+    accounts uuid[];
     previous_scope text := current_setting('app.proxiima_scope', true);
     previous_maintenance text := current_setting('proxiima.projection_maintenance', true);
 BEGIN
     PERFORM set_config('app.proxiima_scope', 'platform', true);
     PERFORM set_config('proxiima.projection_maintenance', 'on', true);
+    -- A change of roles moves holdings between each user and the accounts of
+    -- the groups they gain or lose a role in (`Proxiima.HolderCaps.holderOf`).
+    SELECT COALESCE(array_agg(a.account_id), '{}') INTO accounts
+      FROM proxiima_core.group_role_projection p
+      JOIN proxiima_core.group_account a ON a.group_id = p.group_id
+     WHERE p.member_user_id = ANY (p_users);
     FOR user_row IN
         SELECT DISTINCT u AS user_id
           FROM unnest(COALESCE(p_users, '{}')) AS u
@@ -1582,6 +1597,14 @@ BEGIN
            max(goal_access), bool_or(administers), bool_or(manage)
       FROM paths GROUP BY member_user_id, group_id;
     END LOOP;
+    -- Both sides, held as the commit-time check holds them
+    -- (`Proxiima.HolderCaps.writeLockOrder`), so a check never reads a
+    -- holder's holdings half moved.
+    PERFORM proxiima_core.holder_lock(p_users || accounts || ARRAY(
+        SELECT a.account_id
+          FROM proxiima_core.group_role_projection p
+          JOIN proxiima_core.group_account a ON a.group_id = p.group_id
+         WHERE p.member_user_id = ANY (p_users)));
     PERFORM set_config('proxiima.projection_maintenance', COALESCE(previous_maintenance, ''), true);
     PERFORM set_config('app.proxiima_scope', COALESCE(previous_scope, ''), true);
 END
@@ -2794,13 +2817,14 @@ END;
 $function$;
 REVOKE ALL ON FUNCTION proxiima_core.memory_erase_witness() FROM PUBLIC;
 
--- Owner caps (proxiima_core.owner_cap). The bytes a blob counts when an owner's
--- memory first cites it: the largest size any upload of it declared, whatever
--- the upload's status. An upload is of a blob when it names it, or when the
--- blob is an uploaded object (`core/uploaded-blob-v1`) with the upload's owner
--- and content hash, as a staged upload is before it completes. A completion
--- that comes later changes nothing.
-CREATE OR REPLACE FUNCTION proxiima_core.owner_cap_blob_bytes(cap_blob uuid)
+-- Holder caps (`Proxiima.HolderCaps`). Bytes are charged per space and writer
+-- (`Proxiima.HolderCaps.byteCharge`). The bytes a blob counts when a space
+-- and writer first cite it: the largest size any upload of it declared,
+-- whatever the upload's status. An upload is of a blob when it names it, or
+-- when the blob is an uploaded object (`core/uploaded-blob-v1`) with the
+-- upload's owner and content hash, as a staged upload is before it completes.
+-- A completion that comes later changes nothing.
+CREATE OR REPLACE FUNCTION proxiima_core.holder_blob_bytes(cap_blob uuid)
  RETURNS bigint
  LANGUAGE sql
  STABLE
@@ -2820,11 +2844,11 @@ AS $function$
       ) sized
 $function$;
 
--- The cap tables' policy admits the table owner's role under the platform
+-- The holder tables' policy admits the table owner's role under the platform
 -- scope and nothing else; any other caller sees fewer rows and would get a
--- wrong answer instead of an error. Every cap function that reads or writes
--- them as its caller checks the same two things first.
-CREATE OR REPLACE FUNCTION proxiima_core.owner_cap_require_platform()
+-- wrong answer instead of an error. Every holder function a host calls checks
+-- the same two things first.
+CREATE OR REPLACE FUNCTION proxiima_core.holder_cap_require_platform()
  RETURNS void
  LANGUAGE plpgsql
  STABLE
@@ -2834,40 +2858,133 @@ BEGIN
     IF current_setting('app.proxiima_scope', true) IS DISTINCT FROM 'platform'
        OR NOT pg_has_role(current_user,
               (SELECT relowner FROM pg_catalog.pg_class
-                WHERE oid = 'proxiima_core.owner_cap'::regclass), 'USAGE') THEN
-        RAISE EXCEPTION 'owner caps: runs in platform scope under the platform role only'
+                WHERE oid = 'proxiima_core.holder_cap'::regclass), 'USAGE') THEN
+        RAISE EXCEPTION 'holder caps: runs in platform scope under the platform role only'
             USING ERRCODE = 'PX001', CONSTRAINT = 'platform_scope_required';
     END IF;
 END;
 $function$;
 
--- What each owner holds, counted from the rows: the live memories (one per
--- series head whose current version is not forgotten) and the bytes of the
--- distinct blobs they cite. The maintained counters charge a blob when its
--- first counted citation arrives and refund it when its last leaves, so a
--- change of its upload record in between shows here only. Reads across owners
--- need platform scope.
-CREATE OR REPLACE FUNCTION proxiima_core.owner_holdings(owners uuid[])
- RETURNS TABLE(owner_id uuid, memories bigint, cited_bytes numeric)
+-- Whom a live memory of `space` written by `writer` counts against
+-- (`Proxiima.HolderCaps.holderOf`): a person's own space counts against that
+-- person; in a group, the writer while the writer is a registered person with
+-- a role there (the flat role projection), otherwise the group's account, and
+-- NULL when the group names none. Reads across owners need platform scope.
+CREATE OR REPLACE FUNCTION proxiima_core.holder_of(space uuid, writer uuid)
+ RETURNS uuid
  LANGUAGE plpgsql
  STABLE
  SET search_path TO 'pg_catalog', 'proxiima_core', 'pg_temp'
 AS $function$
 BEGIN
-    PERFORM proxiima_core.owner_cap_require_platform();
+    PERFORM proxiima_core.holder_cap_require_platform();
+    IF NOT EXISTS (SELECT 1 FROM proxiima_core.owners WHERE owner_id = space AND kind = 'group') THEN
+        RETURN space;
+    END IF;
+    IF EXISTS (SELECT 1 FROM proxiima_core.group_role_projection p
+                 JOIN proxiima_core.owners o ON o.owner_id = p.member_user_id AND o.kind = 'personal'
+                WHERE p.member_user_id = writer AND p.group_id = space) THEN
+        RETURN writer;
+    END IF;
+    RETURN (SELECT account_id FROM proxiima_core.group_account WHERE group_id = space);
+END;
+$function$;
+
+-- What a holder holds, from the counters, in the three index ranges of
+-- `Proxiima.HolderCaps.holdingRanges`: the total of their own space, their
+-- counters as a writer in groups where they have a role, and for each group
+-- they are the account of, its total minus the counters of its current
+-- members. None of the ranges reads a departed writer's counter. Called by
+-- the commit-time check under the platform scope. A table function with no
+-- SET clause, so a caller's plan inlines it and shows the three ranges.
+CREATE OR REPLACE FUNCTION proxiima_core.holder_held(holder uuid)
+ RETURNS TABLE(memories bigint, cited_bytes numeric)
+ LANGUAGE sql
+ STABLE
+AS $function$
+    SELECT COALESCE(sum(r.memories), 0)::bigint, COALESCE(sum(r.cited_bytes), 0)
+      FROM (
+          SELECT s.memories, s.cited_bytes
+            FROM proxiima_core.holder_space_count s
+           WHERE s.space_id = holder
+             AND NOT EXISTS (SELECT 1 FROM proxiima_core.owners o
+                              WHERE o.owner_id = holder AND o.kind = 'group')
+          UNION ALL
+          SELECT c.memories, c.cited_bytes
+            FROM proxiima_core.holder_count c
+            JOIN proxiima_core.group_role_projection p
+              ON p.member_user_id = c.writer_id AND p.group_id = c.space_id
+           WHERE c.writer_id = holder
+          UNION ALL
+          SELECT s.memories - COALESCE(m.memories, 0), s.cited_bytes - COALESCE(m.cited_bytes, 0)
+            FROM proxiima_core.group_account a
+            JOIN proxiima_core.holder_space_count s ON s.space_id = a.group_id
+            LEFT JOIN LATERAL (
+                SELECT sum(c.memories) AS memories, sum(c.cited_bytes) AS cited_bytes
+                  FROM proxiima_core.group_role_projection p
+                  JOIN proxiima_core.owners o
+                    ON o.owner_id = p.member_user_id AND o.kind = 'personal'
+                  JOIN proxiima_core.holder_count c
+                    ON c.space_id = p.group_id AND c.writer_id = p.member_user_id
+                 WHERE p.group_id = a.group_id
+            ) m ON true
+           WHERE a.account_id = holder
+      ) r
+$function$;
+
+-- What each holder holds, counted from the rows with no counter, so it
+-- answers on a store with no cap: the live memories (one per series head
+-- whose current version is not forgotten) that count against the holder, and
+-- per space and writer the bytes of the distinct blobs they cite. The
+-- maintained counters charge a blob when its first counted citation arrives
+-- and refund it when its last leaves, so a change of its upload record in
+-- between shows here only.
+CREATE OR REPLACE FUNCTION proxiima_core.holder_holdings(holders uuid[])
+ RETURNS TABLE(holder_id uuid, memories bigint, cited_bytes numeric)
+ LANGUAGE plpgsql
+ STABLE
+ SET search_path TO 'pg_catalog', 'proxiima_core', 'pg_temp'
+AS $function$
+BEGIN
+    PERFORM proxiima_core.holder_cap_require_platform();
     RETURN QUERY
-    SELECT o.owner_id,
-           (SELECT count(*)
-              FROM proxiima_core.memory_head h
-              JOIN proxiima_core.memory_including_forgotten m ON m.t = h.t
-             WHERE h.owner_id = o.owner_id AND m.forgotten_at IS NULL),
-           (SELECT COALESCE(sum(proxiima_core.owner_cap_blob_bytes(b.blob_id)::numeric), 0)
-              FROM (SELECT DISTINCT m.blob_id
-                      FROM proxiima_core.memory_head h
-                      JOIN proxiima_core.memory_including_forgotten m ON m.t = h.t
-                     WHERE h.owner_id = o.owner_id AND m.forgotten_at IS NULL
-                       AND m.blob_id IS NOT NULL) b)
-      FROM unnest(owners) AS o(owner_id);
+    WITH asked AS (
+        SELECT DISTINCT a.holder FROM unnest(holders) AS a(holder)
+    ), live AS (
+        SELECT a.holder, h.owner_id AS space_id, m.by AS writer_id, m.blob_id
+          FROM asked a
+          JOIN proxiima_core.memory_head h ON h.owner_id = a.holder
+          JOIN proxiima_core.memory_including_forgotten m ON m.t = h.t
+         WHERE m.forgotten_at IS NULL
+           AND NOT EXISTS (SELECT 1 FROM proxiima_core.owners o
+                            WHERE o.owner_id = a.holder AND o.kind = 'group')
+        UNION ALL
+        SELECT a.holder, h.owner_id, m.by, m.blob_id
+          FROM asked a
+          JOIN proxiima_core.group_role_projection p ON p.member_user_id = a.holder
+          JOIN proxiima_core.owners o ON o.owner_id = a.holder AND o.kind = 'personal'
+          JOIN proxiima_core.memory_head h ON h.owner_id = p.group_id
+          JOIN proxiima_core.memory_including_forgotten m ON m.t = h.t
+         WHERE m.forgotten_at IS NULL AND m.by = a.holder
+        UNION ALL
+        SELECT a.holder, h.owner_id, m.by, m.blob_id
+          FROM asked a
+          JOIN proxiima_core.group_account g ON g.account_id = a.holder
+          JOIN proxiima_core.memory_head h ON h.owner_id = g.group_id
+          JOIN proxiima_core.memory_including_forgotten m ON m.t = h.t
+         WHERE m.forgotten_at IS NULL
+           AND NOT EXISTS (SELECT 1 FROM proxiima_core.group_role_projection p
+                             JOIN proxiima_core.owners o
+                               ON o.owner_id = p.member_user_id AND o.kind = 'personal'
+                            WHERE p.group_id = g.group_id AND p.member_user_id = m.by)
+    )
+    SELECT a.holder,
+           (SELECT count(*) FROM live l WHERE l.holder = a.holder),
+           (SELECT COALESCE(sum(proxiima_core.holder_blob_bytes(b.blob_id)::numeric), 0)
+              FROM (SELECT DISTINCT l.space_id, l.writer_id, l.blob_id
+                      FROM live l
+                     WHERE l.holder = a.holder AND l.blob_id IS NOT NULL) b)
+      FROM asked a;
 END;
 $function$;
 
@@ -2884,269 +3001,444 @@ AS $function$
          WHERE xact = pg_current_xact_id())
 $function$;
 
--- The advisory lock that orders a cap's creation against the writes that
--- count for its owner: every write takes it shared at commit, before it reads
--- anything, and set_owner_cap takes it exclusive while it counts a new cap's
--- holdings.
-CREATE OR REPLACE FUNCTION proxiima_core.owner_cap_lock_key(cap_owner uuid)
+-- The cap regime (`Proxiima.HolderCaps.writeLockOrder`, its first lock):
+-- every memory write takes it shared at commit before it reads anything, and
+-- setting or lifting a cap takes it exclusively, so a census never runs
+-- beside a write that saw an uncapped store and no cap changes between a
+-- write's reconcile and its check.
+CREATE OR REPLACE FUNCTION proxiima_core.holder_regime_lock_key()
  RETURNS bigint
  LANGUAGE sql
  IMMUTABLE
  SET search_path TO 'pg_catalog'
 AS $function$
-    SELECT hashtextextended('proxiima_core.owner_cap:' || cap_owner::text, 0)
+    SELECT hashtextextended('proxiima_core.holder_cap_regime', 0)
 $function$;
 
--- Remember what an owner held when this transaction first changed it, so the
--- check can tell a write that raises the holdings from one that only leaves
--- them above a lowered cap, and list the owner among those the check visits.
--- Called under the cap row's lock.
-CREATE OR REPLACE FUNCTION proxiima_core.owner_cap_note_start(cap_owner uuid)
+-- The group trees of `spaces`, shared, in root order: a membership writer
+-- and set_group_account hold a tree exclusively, so who holds a series cannot
+-- change between a write's check and its commit. A personal space has no tree.
+CREATE OR REPLACE FUNCTION proxiima_core.holder_lock_trees(spaces uuid[])
  RETURNS void
  LANGUAGE plpgsql
  SET search_path TO 'pg_catalog', 'proxiima_core', 'pg_temp'
 AS $function$
 DECLARE
-    setting text := proxiima_core.owner_cap_flag('start', cap_owner);
+    roots uuid[];
+    root uuid;
+    locked uuid[] := '{}';
 BEGIN
-    IF COALESCE(current_setting(setting, true), '') = '' THEN
-        PERFORM set_config(setting, (
-            SELECT memories_held::text || ',' || cited_bytes_held::text
-              FROM proxiima_core.owner_cap WHERE owner_id = cap_owner), true);
-        PERFORM set_config('app.proxiima_cap_owners',
-            COALESCE(NULLIF(current_setting('app.proxiima_cap_owners', true), '') || ',', '')
-                || cap_owner::text, true);
-    END IF;
+    LOOP
+        roots := ARRAY(
+            SELECT DISTINCT COALESCE(proxiima_core.group_tree_root(s), s)
+              FROM unnest(spaces) AS s
+             WHERE EXISTS (SELECT 1 FROM proxiima_core.owners
+                            WHERE owner_id = s AND kind = 'group')
+             ORDER BY 1);
+        EXIT WHEN roots <@ locked;
+        FOREACH root IN ARRAY roots LOOP
+            IF NOT root = ANY (locked) THEN
+                PERFORM pg_advisory_xact_lock_shared(
+                    hashtextextended('proxiima-group-tree:' || root::text, 0));
+                locked := locked || root;
+            END IF;
+        END LOOP;
+    END LOOP;
 END;
 $function$;
+REVOKE ALL ON FUNCTION proxiima_core.holder_lock_trees(uuid[]) FROM PUBLIC;
 
--- Set an owner's caps. A new cap counts what the owner holds already, with
--- nothing refused: a cap below the holdings refuses only what raises them.
--- Platform scope, READ COMMITTED.
-CREATE OR REPLACE FUNCTION proxiima_core.set_owner_cap(cap_owner uuid, cap_memories bigint, cap_cited_bytes bigint)
+-- Count the whole store into empty counters: the store's first cap, under the
+-- regime held exclusively.
+CREATE OR REPLACE FUNCTION proxiima_core.holder_census()
  RETURNS void
  LANGUAGE plpgsql
  SET search_path TO 'pg_catalog', 'proxiima_core', 'pg_temp'
 AS $function$
-DECLARE
-    created boolean;
-    flush text;
 BEGIN
-    PERFORM proxiima_core.owner_cap_require_platform();
+    INSERT INTO proxiima_core.holder_series (handle, space_id, writer_id, blob_id)
+    SELECT h.handle, h.owner_id, m.by, m.blob_id
+      FROM proxiima_core.memory_head h
+      JOIN proxiima_core.memory_including_forgotten m ON m.t = h.t
+     WHERE m.forgotten_at IS NULL;
+    INSERT INTO proxiima_core.holder_blob (space_id, writer_id, blob_id, bytes_charged, citations)
+    SELECT space_id, writer_id, blob_id, proxiima_core.holder_blob_bytes(blob_id), count(*)
+      FROM proxiima_core.holder_series
+     WHERE blob_id IS NOT NULL
+     GROUP BY space_id, writer_id, blob_id;
+    INSERT INTO proxiima_core.holder_count (space_id, writer_id, memories, cited_bytes)
+    SELECT s.space_id, s.writer_id, count(*),
+           COALESCE((SELECT sum(b.bytes_charged) FROM proxiima_core.holder_blob b
+                      WHERE b.space_id = s.space_id AND b.writer_id = s.writer_id), 0)
+      FROM proxiima_core.holder_series s
+     GROUP BY s.space_id, s.writer_id;
+    INSERT INTO proxiima_core.holder_space_count (space_id, memories, cited_bytes)
+    SELECT space_id, sum(memories), sum(cited_bytes)
+      FROM proxiima_core.holder_count
+     GROUP BY space_id;
+END;
+$function$;
+REVOKE ALL ON FUNCTION proxiima_core.holder_census() FROM PUBLIC;
+
+-- Set a holder's caps; all-NULL lifts them. The store's first cap counts the
+-- store, and lifting its last cap drops the counters
+-- (`Proxiima.HolderCaps.counterWork`). Either holds the cap regime
+-- exclusively, so it waits for every write that is committing and the caps
+-- cannot change between a write's reconcile and its check. A cap below the
+-- holdings refuses only what raises them. Platform scope, READ COMMITTED.
+CREATE OR REPLACE FUNCTION proxiima_core.set_holder_cap(cap_holder uuid, cap_memories bigint, cap_cited_bytes bigint)
+ RETURNS void
+ LANGUAGE plpgsql
+ SET search_path TO 'pg_catalog', 'proxiima_core', 'pg_temp'
+AS $function$
+BEGIN
+    PERFORM proxiima_core.holder_cap_require_platform();
     IF current_setting('transaction_isolation') <> 'read committed' THEN
-        RAISE EXCEPTION 'setting an owner cap requires a READ COMMITTED transaction'
+        RAISE EXCEPTION 'setting a holder cap requires a READ COMMITTED transaction'
             USING ERRCODE = 'PX001', CONSTRAINT = 'read_committed_required';
     END IF;
-    -- Count what the transaction has written so far, in the order a writer
-    -- takes its locks, before this takes the owner's lock exclusively.
-    SELECT string_agg(DISTINCT quote_ident(tgname), ', ') INTO flush
-      FROM pg_catalog.pg_trigger
-     WHERE tgfoid = 'proxiima_core.owner_cap_reconcile'::regproc AND tgconstraint <> 0;
-    EXECUTE 'SET CONSTRAINTS ' || flush || ' IMMEDIATE';
-    EXECUTE 'SET CONSTRAINTS ' || flush || ' DEFERRED';
-    PERFORM pg_advisory_xact_lock(proxiima_core.owner_cap_lock_key(cap_owner));
-    -- Lifting names a registered owner as setting does: the same refusal. The
-    -- row stays locked, so a removal of the owner waits for this transaction.
-    PERFORM 1 FROM proxiima_core.owners WHERE owner_id = cap_owner FOR KEY SHARE;
-    IF NOT FOUND THEN
-        RAISE EXCEPTION 'owner % is not registered', cap_owner
-            USING ERRCODE = '23503';
-    END IF;
     IF cap_memories IS NULL AND cap_cited_bytes IS NULL THEN
-        -- No cap left: the owner stops paying for accounting, and a cap set
-        -- again starts a new baseline.
-        DELETE FROM proxiima_core.owner_cap_blob WHERE owner_id = cap_owner;
-        DELETE FROM proxiima_core.owner_cap_series WHERE owner_id = cap_owner;
-        DELETE FROM proxiima_core.owner_cap WHERE owner_id = cap_owner;
-        PERFORM set_config(proxiima_core.owner_cap_flag('start', cap_owner), '', true);
+        IF NOT EXISTS (SELECT 1 FROM proxiima_core.holder_cap WHERE holder_id = cap_holder) THEN
+            RETURN;
+        END IF;
+        PERFORM pg_advisory_xact_lock(proxiima_core.holder_regime_lock_key());
+        DELETE FROM proxiima_core.holder_cap WHERE holder_id = cap_holder;
+        IF NOT EXISTS (SELECT 1 FROM proxiima_core.holder_cap) THEN
+            DELETE FROM proxiima_core.holder_blob;
+            DELETE FROM proxiima_core.holder_series;
+            DELETE FROM proxiima_core.holder_count;
+            DELETE FROM proxiima_core.holder_space_count;
+            PERFORM proxiima_core.holder_notes_clear();
+        END IF;
         RETURN;
     END IF;
-    created := NOT EXISTS (SELECT 1 FROM proxiima_core.owner_cap WHERE owner_id = cap_owner);
-    INSERT INTO proxiima_core.owner_cap (owner_id, memories, cited_bytes)
-    VALUES (cap_owner, cap_memories, cap_cited_bytes)
-    ON CONFLICT (owner_id) DO UPDATE
-        SET memories = EXCLUDED.memories, cited_bytes = EXCLUDED.cited_bytes;
-    IF created THEN
-        INSERT INTO proxiima_core.owner_cap_series (handle, owner_id, blob_id)
-        SELECT h.handle, h.owner_id, m.blob_id
-          FROM proxiima_core.memory_head h
-          JOIN proxiima_core.memory_including_forgotten m ON m.t = h.t
-         WHERE h.owner_id = cap_owner AND m.forgotten_at IS NULL;
-        INSERT INTO proxiima_core.owner_cap_blob (owner_id, blob_id, bytes_charged, citations)
-        SELECT cap_owner, blob_id, proxiima_core.owner_cap_blob_bytes(blob_id), count(*)
-          FROM proxiima_core.owner_cap_series
-         WHERE owner_id = cap_owner AND blob_id IS NOT NULL
-         GROUP BY blob_id;
-        UPDATE proxiima_core.owner_cap
-           SET memories_held = (SELECT count(*) FROM proxiima_core.owner_cap_series
-                                 WHERE owner_id = cap_owner),
-               cited_bytes_held = (SELECT COALESCE(sum(bytes_charged), 0)
-                                     FROM proxiima_core.owner_cap_blob
-                                    WHERE owner_id = cap_owner)
-         WHERE owner_id = cap_owner;
-        -- What the transaction started from, for the commit-time check.
-        PERFORM proxiima_core.owner_cap_note_start(cap_owner);
+    PERFORM pg_advisory_xact_lock(proxiima_core.holder_regime_lock_key());
+    IF NOT EXISTS (SELECT 1 FROM proxiima_core.holder_cap) THEN
+        PERFORM proxiima_core.holder_census();
     END IF;
+    INSERT INTO proxiima_core.holder_cap (holder_id, memories, cited_bytes)
+    VALUES (cap_holder, cap_memories, cap_cited_bytes)
+    ON CONFLICT (holder_id) DO UPDATE
+        SET memories = EXCLUDED.memories, cited_bytes = EXCLUDED.cited_bytes;
 END;
 $function$;
 
--- The name of a transaction-local setting that holds `flag` for one owner:
--- `start` (the holdings when the transaction first changed them) and `added`
--- (the transaction added a version, a restore or a repointed blob).
-CREATE OR REPLACE FUNCTION proxiima_core.owner_cap_flag(flag text, cap_owner uuid)
+-- Name the person `account_group`'s memories count against when their writer
+-- has no role in it, or clear it with NULL. The account must hold a direct
+-- admin row in the group, and that row cannot end while it is named
+-- (`Proxiima.HolderCaps.adminRowWriteAdmitted`). Holds the group's tree
+-- exclusively, as a membership write does, so no memory write of the tree
+-- commits beside it, and the old and the new account as holders, so no check
+-- of either reads its holdings half moved. Platform scope, READ COMMITTED.
+CREATE OR REPLACE FUNCTION proxiima_core.set_group_account(account_group uuid, account_person uuid)
+ RETURNS void
+ LANGUAGE plpgsql
+ SET search_path TO 'pg_catalog', 'proxiima_core', 'pg_temp'
+AS $function$
+BEGIN
+    PERFORM proxiima_core.holder_cap_require_platform();
+    PERFORM proxiima_core.lock_group_tree(account_group);
+    PERFORM proxiima_core.holder_lock(ARRAY[
+        (SELECT account_id FROM proxiima_core.group_account WHERE group_id = account_group),
+        account_person]);
+    IF account_person IS NULL THEN
+        DELETE FROM proxiima_core.group_account WHERE group_id = account_group;
+        RETURN;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM proxiima_core.group_memberships
+                    WHERE group_id = account_group AND member_user_id = account_person
+                      AND relation = 'admin') THEN
+        RAISE EXCEPTION 'the account of a group is one of its direct admins'
+            USING ERRCODE = 'PX001', CONSTRAINT = 'group_account_admin';
+    END IF;
+    INSERT INTO proxiima_core.group_account (group_id, account_id)
+    VALUES (account_group, account_person)
+    ON CONFLICT (group_id) DO UPDATE SET account_id = EXCLUDED.account_id;
+END;
+$function$;
+
+-- The name of a transaction-local setting about one space and writer whose
+-- counter this transaction changed: `delta` (what its own changes did to the
+-- counter, as memories and bytes) and `added` (it added a version, a restore,
+-- a transfer in or a repointed blob there). The commit-time check sums them
+-- per holder, resolved then, after the transaction's last change of a role
+-- or an account.
+CREATE OR REPLACE FUNCTION proxiima_core.holder_pair_flag(flag text, space uuid, writer uuid)
  RETURNS text
  LANGUAGE sql
  IMMUTABLE
  SET search_path TO 'pg_catalog'
 AS $function$
-    SELECT 'app.proxiima_cap_' || flag || '.o' || replace(cap_owner::text, '-', '_')
+    SELECT 'app.proxiima_holder_' || flag || '.p' || replace(space::text, '-', '_')
+        || '_' || replace(writer::text, '-', '_')
 $function$;
 
--- Keep owner_cap_series, owner_cap_blob and the counters of owner_cap equal
--- to the rows, for one series. It reads the series' final state at commit and
--- changes nothing when the series already counts as it should, so any number
--- of events for one series is one change. It takes the shared lock of each
--- owner the event names and leaves when none has a cap row; then the cap rows
--- of the owners it may change, before it reads the head, so what it reads is
--- what committed while it waited. `adds` marks an event that can raise
--- holdings: a new version, a restore or a repointed blob.
-CREATE OR REPLACE FUNCTION proxiima_core.owner_cap_reconcile_series(series uuid, event_old uuid, event_new uuid, adds boolean)
+-- The setting that lists the writers this transaction noted in one space;
+-- `app.proxiima_holder_spaces` lists the spaces.
+CREATE OR REPLACE FUNCTION proxiima_core.holder_writers_flag(space uuid)
+ RETURNS text
+ LANGUAGE sql
+ IMMUTABLE
+ SET search_path TO 'pg_catalog'
+AS $function$
+    SELECT 'app.proxiima_holder_writers.s' || replace(space::text, '-', '_')
+$function$;
+
+-- Add one change to a space and writer's delta, and mark it added.
+CREATE OR REPLACE FUNCTION proxiima_core.holder_note(space uuid, writer uuid, memories bigint, cited_bytes numeric, adds boolean)
  RETURNS void
  LANGUAGE plpgsql
  SET search_path TO 'pg_catalog', 'proxiima_core', 'pg_temp'
 AS $function$
 DECLARE
-    head_owner uuid;
+    setting text := proxiima_core.holder_pair_flag('delta', space, writer);
+    noted text := COALESCE(current_setting(setting, true), '');
+    writers text;
+BEGIN
+    IF noted = '' THEN
+        noted := '0,0';
+        writers := COALESCE(current_setting(proxiima_core.holder_writers_flag(space), true), '');
+        IF writers = '' THEN
+            PERFORM set_config('app.proxiima_holder_spaces',
+                COALESCE(NULLIF(current_setting('app.proxiima_holder_spaces', true), '') || ',', '')
+                    || space::text, true);
+        END IF;
+        PERFORM set_config(proxiima_core.holder_writers_flag(space),
+            COALESCE(NULLIF(writers, '') || ',', '') || writer::text, true);
+    END IF;
+    PERFORM set_config(setting,
+        (split_part(noted, ',', 1)::bigint + memories)::text || ','
+            || (split_part(noted, ',', 2)::numeric + cited_bytes)::text, true);
+    IF adds THEN
+        PERFORM set_config(proxiima_core.holder_pair_flag('added', space, writer), 'on', true);
+    END IF;
+END;
+$function$;
+
+-- Every space and writer this transaction noted, with its delta and whether
+-- it added.
+CREATE OR REPLACE FUNCTION proxiima_core.holder_notes()
+ RETURNS TABLE(space_id uuid, writer_id uuid, memories bigint, cited_bytes numeric, added boolean)
+ LANGUAGE sql
+ STABLE
+ SET search_path TO 'pg_catalog', 'proxiima_core', 'pg_temp'
+AS $function$
+    SELECT s.space::uuid, w.writer::uuid,
+           split_part(d.delta, ',', 1)::bigint, split_part(d.delta, ',', 2)::numeric,
+           COALESCE(current_setting(
+               proxiima_core.holder_pair_flag('added', s.space::uuid, w.writer::uuid), true), '') = 'on'
+      FROM unnest(string_to_array(
+               NULLIF(current_setting('app.proxiima_holder_spaces', true), ''), ',')) AS s(space)
+     CROSS JOIN LATERAL unnest(string_to_array(
+               current_setting(proxiima_core.holder_writers_flag(s.space::uuid), true), ',')) AS w(writer)
+     CROSS JOIN LATERAL (SELECT current_setting(
+               proxiima_core.holder_pair_flag('delta', s.space::uuid, w.writer::uuid), true) AS delta) d
+$function$;
+
+-- Forget this transaction's notes: lifting the store's last cap drops the
+-- counters they were changes of.
+CREATE OR REPLACE FUNCTION proxiima_core.holder_notes_clear()
+ RETURNS void
+ LANGUAGE plpgsql
+ SET search_path TO 'pg_catalog', 'proxiima_core', 'pg_temp'
+AS $function$
+DECLARE
+    noted record;
+BEGIN
+    FOR noted IN SELECT space_id, writer_id FROM proxiima_core.holder_notes() LOOP
+        PERFORM set_config(proxiima_core.holder_pair_flag('delta', noted.space_id, noted.writer_id), '', true);
+        PERFORM set_config(proxiima_core.holder_pair_flag('added', noted.space_id, noted.writer_id), '', true);
+        PERFORM set_config(proxiima_core.holder_writers_flag(noted.space_id), '', true);
+    END LOOP;
+    PERFORM set_config('app.proxiima_holder_spaces', '', true);
+END;
+$function$;
+
+-- The capped holders this transaction raised: its notes summed per holder,
+-- resolved now. A holder it raised that it also added for is checked.
+CREATE OR REPLACE FUNCTION proxiima_core.holder_raised()
+ RETURNS TABLE(holder uuid, memories bigint, cited_bytes numeric, added boolean)
+ LANGUAGE sql
+ STABLE
+ SET search_path TO 'pg_catalog', 'proxiima_core', 'pg_temp'
+AS $function$
+    SELECT q.holder, q.memories, q.cited_bytes, q.added
+      FROM (SELECT proxiima_core.holder_of(n.space_id, n.writer_id) AS holder,
+                   sum(n.memories)::bigint AS memories, sum(n.cited_bytes) AS cited_bytes,
+                   bool_or(n.added) AS added
+              FROM proxiima_core.holder_notes() n
+             GROUP BY 1) q
+     WHERE (q.memories > 0 OR q.cited_bytes > 0)
+       AND EXISTS (SELECT 1 FROM proxiima_core.holder_cap c WHERE c.holder_id = q.holder)
+$function$;
+
+-- Hold `holders`, exclusively and in id order, until the transaction ends
+-- (`Proxiima.HolderCaps.writeLockOrder`, its holders). The commit-time check
+-- holds every capped holder the transaction raised, and whatever moves
+-- holdings between holders (a change of roles, set_group_account) holds both
+-- sides, so what the check reads of a holder cannot change before it commits.
+CREATE OR REPLACE FUNCTION proxiima_core.holder_lock(holders uuid[])
+ RETURNS void
+ LANGUAGE plpgsql
+ SET search_path TO 'pg_catalog', 'proxiima_core', 'pg_temp'
+AS $function$
+DECLARE
+    locked uuid;
+BEGIN
+    FOR locked IN SELECT DISTINCT h FROM unnest(holders) AS h WHERE h IS NOT NULL ORDER BY 1 LOOP
+        PERFORM pg_advisory_xact_lock(hashtextextended('proxiima-holder:' || locked::text, 0));
+    END LOOP;
+END;
+$function$;
+REVOKE ALL ON FUNCTION proxiima_core.holder_lock(uuid[]) FROM PUBLIC;
+
+-- Add `memories` and `cited_bytes` to a space's total and to one space and
+-- writer's counter, the total first, as every counter change takes them. An
+-- existing row is updated in place: an insert's CHECK would see a negative
+-- change before its conflict.
+CREATE OR REPLACE FUNCTION proxiima_core.holder_count_add(space uuid, writer uuid, memories bigint, cited_bytes numeric)
+ RETURNS void
+ LANGUAGE plpgsql
+ SET search_path TO 'pg_catalog', 'proxiima_core', 'pg_temp'
+AS $function$
+BEGIN
+    UPDATE proxiima_core.holder_space_count AS s
+       SET memories = s.memories + holder_count_add.memories,
+           cited_bytes = s.cited_bytes + holder_count_add.cited_bytes
+     WHERE s.space_id = space;
+    IF NOT FOUND THEN
+        INSERT INTO proxiima_core.holder_space_count AS s (space_id, memories, cited_bytes)
+        VALUES (space, memories, cited_bytes)
+        ON CONFLICT (space_id) DO UPDATE
+            SET memories = s.memories + EXCLUDED.memories,
+                cited_bytes = s.cited_bytes + EXCLUDED.cited_bytes;
+    END IF;
+    UPDATE proxiima_core.holder_count AS c
+       SET memories = c.memories + holder_count_add.memories,
+           cited_bytes = c.cited_bytes + holder_count_add.cited_bytes
+     WHERE c.space_id = space AND c.writer_id = writer;
+    IF NOT FOUND THEN
+        INSERT INTO proxiima_core.holder_count AS c (space_id, writer_id, memories, cited_bytes)
+        VALUES (space, writer, memories, cited_bytes)
+        ON CONFLICT (space_id, writer_id) DO UPDATE
+            SET memories = c.memories + EXCLUDED.memories,
+                cited_bytes = c.cited_bytes + EXCLUDED.cited_bytes;
+    END IF;
+END;
+$function$;
+
+-- Keep holder_series, holder_blob and the counters equal to the rows, for one
+-- series, in the order of `Proxiima.HolderCaps.writeLockOrder`: the cap regime
+-- shared (and nothing more on a store with no cap,
+-- `Proxiima.HolderCaps.counterWork`), the series' head row, the group trees of
+-- the space the series leaves and the space it is in, then the counters (each
+-- space's total before its pairs and blobs), and
+-- a note of each space and writer it changed for the commit-time check. It
+-- reads the series' final state at commit and changes nothing when the series
+-- already counts as it should, so any number of events for one series is one
+-- change. `adds` marks an event that can raise holdings: a new version, a
+-- restore, a transfer in or a repointed blob.
+CREATE OR REPLACE FUNCTION proxiima_core.holder_reconcile_series(series uuid, adds boolean)
+ RETURNS void
+ LANGUAGE plpgsql
+ SET search_path TO 'pg_catalog', 'proxiima_core', 'pg_temp'
+AS $function$
+DECLARE
+    head_space uuid;
+    head_writer uuid;
     head_blob uuid;
     head_live boolean;
-    stored_owner uuid;
+    stored_space uuid;
+    stored_writer uuid;
     stored_blob uuid;
     stored_found boolean;
-    want_owner uuid;
+    want_space uuid;
+    want_writer uuid;
     want_blob uuid;
-    locked uuid[];
-    needed uuid[];
-    lock_owner uuid;
     left_cites bigint;
     charged numeric;
     fresh boolean;
-    old_dm bigint := 0;
     old_db numeric := 0;
-    new_dm bigint := 0;
     new_db numeric := 0;
 BEGIN
-    locked := ARRAY(SELECT DISTINCT o FROM unnest(ARRAY[event_old, event_new]) AS o
-                     WHERE o IS NOT NULL ORDER BY o);
-    FOREACH lock_owner IN ARRAY locked LOOP
-        PERFORM pg_advisory_xact_lock_shared(proxiima_core.owner_cap_lock_key(lock_owner));
-    END LOOP;
-    IF NOT EXISTS (SELECT 1 FROM proxiima_core.owner_cap WHERE owner_id = ANY (locked)) THEN
+    PERFORM pg_advisory_xact_lock_shared(proxiima_core.holder_regime_lock_key());
+    IF NOT EXISTS (SELECT 1 FROM proxiima_core.holder_cap) THEN
         RETURN;
     END IF;
-    PERFORM 1 FROM proxiima_core.owner_cap WHERE owner_id = ANY (locked) ORDER BY owner_id FOR UPDATE;
-    LOOP
-        SELECT h.owner_id, m.blob_id, m.forgotten_at IS NULL
-          INTO head_owner, head_blob, head_live
-          FROM proxiima_core.memory_head h
-          JOIN proxiima_core.memory_including_forgotten m ON m.t = h.t
-         WHERE h.handle = series;
-        SELECT owner_id, blob_id INTO stored_owner, stored_blob
-          FROM proxiima_core.owner_cap_series WHERE handle = series;
-        stored_found := FOUND;
-        needed := ARRAY(SELECT DISTINCT o FROM unnest(ARRAY[head_owner, stored_owner]) AS o
-                         WHERE o IS NOT NULL AND o <> ALL (locked) ORDER BY o);
-        EXIT WHEN cardinality(needed) = 0;
-        FOREACH lock_owner IN ARRAY needed LOOP
-            PERFORM pg_advisory_xact_lock_shared(proxiima_core.owner_cap_lock_key(lock_owner));
-            PERFORM 1 FROM proxiima_core.owner_cap WHERE owner_id = lock_owner FOR UPDATE;
-        END LOOP;
-        locked := locked || needed;
-    END LOOP;
-    IF COALESCE(head_live, false)
-       AND EXISTS (SELECT 1 FROM proxiima_core.owner_cap WHERE owner_id = head_owner) THEN
-        want_owner := head_owner;
+    -- Two reconciles of one series run one after the other, on its head row:
+    -- the second reads what the first committed.
+    PERFORM 1 FROM proxiima_core.memory_head WHERE handle = series FOR NO KEY UPDATE;
+    SELECT space_id, writer_id, blob_id INTO stored_space, stored_writer, stored_blob
+      FROM proxiima_core.holder_series WHERE handle = series;
+    stored_found := FOUND;
+    SELECT h.owner_id, m.by, m.blob_id, m.forgotten_at IS NULL
+      INTO head_space, head_writer, head_blob, head_live
+      FROM proxiima_core.memory_head h
+      JOIN proxiima_core.memory_including_forgotten m ON m.t = h.t
+     WHERE h.handle = series;
+    IF COALESCE(head_live, false) THEN
+        want_space := head_space;
+        want_writer := head_writer;
         want_blob := head_blob;
     END IF;
-    IF adds THEN
-        IF event_new IS NOT NULL THEN
-            PERFORM set_config(proxiima_core.owner_cap_flag('added', event_new), 'on', true);
-        END IF;
-        IF want_owner IS NOT NULL THEN
-            PERFORM set_config(proxiima_core.owner_cap_flag('added', want_owner), 'on', true);
-        END IF;
+    PERFORM proxiima_core.holder_lock_trees(ARRAY[stored_space, want_space]);
+    IF adds AND want_space IS NOT NULL THEN
+        PERFORM proxiima_core.holder_note(want_space, want_writer, 0, 0, true);
     END IF;
-    IF stored_found AND stored_owner IS NOT DISTINCT FROM want_owner
-       AND stored_blob IS NOT DISTINCT FROM want_blob THEN
+    IF stored_found AND (stored_space, stored_writer, stored_blob)
+                        IS NOT DISTINCT FROM (want_space, want_writer, want_blob) THEN
         RETURN;
-    ELSIF NOT stored_found AND want_owner IS NULL THEN
+    ELSIF NOT stored_found AND want_space IS NULL THEN
         RETURN;
     END IF;
+    -- A change takes the totals of both spaces before any other counter row,
+    -- in id order, so two changes in one space wait on its total and never on
+    -- each other's pairs or blobs.
+    PERFORM 1 FROM proxiima_core.holder_space_count
+     WHERE space_id IN (stored_space, want_space) ORDER BY space_id FOR UPDATE;
     IF stored_found THEN
-        PERFORM proxiima_core.owner_cap_note_start(stored_owner);
-    END IF;
-    IF want_owner IS NOT NULL THEN
-        PERFORM proxiima_core.owner_cap_note_start(want_owner);
-    END IF;
-    IF stored_found THEN
-        DELETE FROM proxiima_core.owner_cap_series WHERE handle = series;
-        old_dm := -1;
+        DELETE FROM proxiima_core.holder_series WHERE handle = series;
         IF stored_blob IS NOT NULL THEN
-            UPDATE proxiima_core.owner_cap_blob SET citations = citations - 1
-             WHERE owner_id = stored_owner AND blob_id = stored_blob
+            UPDATE proxiima_core.holder_blob SET citations = citations - 1
+             WHERE space_id = stored_space AND writer_id = stored_writer AND blob_id = stored_blob
             RETURNING citations, bytes_charged INTO left_cites, charged;
             -- The charge stays while the final state still has a live
-            -- citation whose series reconciles later in this transaction,
-            -- so moving a blob's last citation between series refunds and
-            -- charges nothing, in either order.
+            -- citation of the pair whose series reconciles later in this
+            -- transaction, so moving a blob's last citation between series
+            -- refunds and charges nothing, in either order.
             IF left_cites = 0 AND NOT EXISTS (
                 SELECT 1
-                  FROM proxiima_core.memory_head h
-                  JOIN proxiima_core.memory_including_forgotten m ON m.t = h.t
-                 WHERE h.owner_id = stored_owner AND m.blob_id = stored_blob
-                   AND m.forgotten_at IS NULL) THEN
-                DELETE FROM proxiima_core.owner_cap_blob
-                 WHERE owner_id = stored_owner AND blob_id = stored_blob;
-                old_db := -charged;
+                  FROM proxiima_core.memory_including_forgotten m
+                  JOIN proxiima_core.memory_head h ON h.t = m.t
+                 WHERE m.blob_id = stored_blob AND h.owner_id = stored_space
+                   AND m.by = stored_writer AND m.forgotten_at IS NULL) THEN
+                DELETE FROM proxiima_core.holder_blob
+                 WHERE space_id = stored_space AND writer_id = stored_writer AND blob_id = stored_blob;
+                old_db := charged;
             END IF;
         END IF;
+        PERFORM proxiima_core.holder_count_add(stored_space, stored_writer, -1, -old_db);
+        PERFORM proxiima_core.holder_note(stored_space, stored_writer, -1, -old_db, false);
     END IF;
-    IF want_owner IS NOT NULL THEN
-        new_dm := 1;
-        INSERT INTO proxiima_core.owner_cap_series (handle, owner_id, blob_id)
-        VALUES (series, want_owner, want_blob);
+    IF want_space IS NOT NULL THEN
+        INSERT INTO proxiima_core.holder_series (handle, space_id, writer_id, blob_id)
+        VALUES (series, want_space, want_writer, want_blob);
         IF want_blob IS NOT NULL THEN
-            INSERT INTO proxiima_core.owner_cap_blob (owner_id, blob_id, bytes_charged, citations)
-            VALUES (want_owner, want_blob, proxiima_core.owner_cap_blob_bytes(want_blob), 1)
-            ON CONFLICT (owner_id, blob_id) DO UPDATE
-                SET citations = proxiima_core.owner_cap_blob.citations + 1
+            INSERT INTO proxiima_core.holder_blob AS b (space_id, writer_id, blob_id, bytes_charged, citations)
+            VALUES (want_space, want_writer, want_blob, proxiima_core.holder_blob_bytes(want_blob), 1)
+            ON CONFLICT (space_id, writer_id, blob_id) DO UPDATE
+                SET citations = b.citations + 1
             RETURNING xmax = 0, bytes_charged INTO fresh, charged;
             IF fresh THEN
                 new_db := charged;
             END IF;
         END IF;
-    END IF;
-    IF stored_found AND want_owner IS NOT DISTINCT FROM stored_owner THEN
-        UPDATE proxiima_core.owner_cap
-           SET memories_held = memories_held + old_dm + new_dm,
-               cited_bytes_held = cited_bytes_held + old_db + new_db
-         WHERE owner_id = stored_owner;
-    ELSE
-        IF stored_found THEN
-            UPDATE proxiima_core.owner_cap
-               SET memories_held = memories_held + old_dm,
-                   cited_bytes_held = cited_bytes_held + old_db
-             WHERE owner_id = stored_owner;
-            END IF;
-        IF want_owner IS NOT NULL THEN
-            UPDATE proxiima_core.owner_cap
-               SET memories_held = memories_held + new_dm,
-                   cited_bytes_held = cited_bytes_held + new_db
-             WHERE owner_id = want_owner;
-            END IF;
+        PERFORM proxiima_core.holder_count_add(want_space, want_writer, 1, new_db);
+        PERFORM proxiima_core.holder_note(want_space, want_writer, 1, new_db, false);
     END IF;
 END;
 $function$;
-REVOKE ALL ON FUNCTION proxiima_core.owner_cap_reconcile_series(uuid, uuid, uuid, boolean) FROM PUBLIC;
+REVOKE ALL ON FUNCTION proxiima_core.holder_reconcile_series(uuid, boolean) FROM PUBLIC;
 
 -- The trigger of every write that can change what a series counts as. It
 -- fires deferred, at commit, so every reconcile sees the transaction's final
@@ -3154,8 +3446,8 @@ REVOKE ALL ON FUNCTION proxiima_core.owner_cap_reconcile_series(uuid, uuid, uuid
 -- 'settles' for one that cannot, as a forget, an erase or a schema
 -- evolution's write; only the first can be refused. An update of the handle
 -- reconciles both series. Memory writes need READ COMMITTED: a reconcile
--- must see the caps and counters that committed while it waited.
-CREATE OR REPLACE FUNCTION proxiima_core.owner_cap_reconcile()
+-- must see the caps, counters and memberships that committed while it waited.
+CREATE OR REPLACE FUNCTION proxiima_core.holder_reconcile()
  RETURNS trigger
  LANGUAGE plpgsql
  SECURITY DEFINER
@@ -3163,8 +3455,6 @@ CREATE OR REPLACE FUNCTION proxiima_core.owner_cap_reconcile()
 AS $function$
 DECLARE
     previous_scope text := current_setting('app.proxiima_scope', true);
-    event_old uuid;
-    event_new uuid;
     adds boolean := TG_ARGV[0] = 'adds';
 BEGIN
     IF current_setting('transaction_isolation') <> 'read committed' THEN
@@ -3172,29 +3462,28 @@ BEGIN
             USING ERRCODE = 'PX001', CONSTRAINT = 'read_committed_required';
     END IF;
     PERFORM set_config('app.proxiima_scope', 'platform', true);
-    IF TG_OP <> 'INSERT' THEN event_old := OLD.owner_id; END IF;
-    IF TG_OP <> 'DELETE' THEN event_new := NEW.owner_id; END IF;
-    PERFORM proxiima_core.owner_cap_reconcile_series(
-        CASE TG_OP WHEN 'DELETE' THEN OLD.handle ELSE NEW.handle END,
-        event_old, event_new, adds);
+    PERFORM proxiima_core.holder_reconcile_series(
+        CASE TG_OP WHEN 'DELETE' THEN OLD.handle ELSE NEW.handle END, adds);
     IF TG_OP = 'UPDATE' AND OLD.handle IS DISTINCT FROM NEW.handle THEN
-        PERFORM proxiima_core.owner_cap_reconcile_series(OLD.handle, event_old, event_new, adds);
+        PERFORM proxiima_core.holder_reconcile_series(OLD.handle, adds);
     END IF;
     PERFORM set_config('app.proxiima_scope', COALESCE(previous_scope, ''), true);
     RETURN NULL;
 END;
 $function$;
-REVOKE ALL ON FUNCTION proxiima_core.owner_cap_reconcile() FROM PUBLIC;
+REVOKE ALL ON FUNCTION proxiima_core.holder_reconcile() FROM PUBLIC;
 
 -- The check, run once at commit by every write that commits through the
 -- engine, after every reconcile of the transaction (the caller has run
--- SET CONSTRAINTS ALL IMMEDIATE): commit_check fires this trigger, which
--- refuses an owner when the transaction added something (a new version, a restore or a repointed blob), the owner's final
--- counter is above its cap, and it is above what the owner held when the
--- transaction first changed it. A transaction that only forgets or erases, or
--- a schema evolution, is never refused, and an owner over a lowered cap can
--- still shrink.
-CREATE OR REPLACE FUNCTION proxiima_core.owner_cap_commit_check()
+-- SET CONSTRAINTS ALL IMMEDIATE): holder_cap_commit_check fires this
+-- trigger. It resolves the holder of each space and writer the transaction
+-- noted, holds every capped holder it raised in id order, and refuses one
+-- when the transaction added something that counts against it, its own
+-- changes raised the holder's count, and the holder ends over its cap
+-- (`Proxiima.HolderCaps.holderCapRefuses`). A transaction that only forgets
+-- or erases, or a schema evolution, is never refused, and a holder over a
+-- lowered cap or put over it by a departure can still shrink.
+CREATE OR REPLACE FUNCTION proxiima_core.holder_cap_commit_check()
  RETURNS void
  LANGUAGE plpgsql
  SET search_path TO 'pg_catalog', 'proxiima_core', 'pg_temp'
@@ -3202,30 +3491,13 @@ AS $function$
 BEGIN
     -- No row matches: the statement is what fires the check, as a trigger the
     -- runtime role needs no grant for.
-    PERFORM set_config('app.proxiima_cap_commit', 'on', true);
-    UPDATE proxiima_core.owner_cap SET memories_held = memories_held WHERE false;
-    PERFORM set_config('app.proxiima_cap_commit', '', true);
+    PERFORM set_config('app.proxiima_holder_commit', 'on', true);
+    UPDATE proxiima_core.holder_cap SET memories = memories WHERE false;
+    PERFORM set_config('app.proxiima_holder_commit', '', true);
 END;
 $function$;
 
--- An erase's hold on an owner's cap: the cap lock shared and, when the owner
--- has a cap, its cap row, from the first statement of the erase. The row is
--- read by a definer trigger fired as `owner_cap_commit_check` fires its own,
--- because the erase's caller may not see it through the policies.
-CREATE OR REPLACE FUNCTION proxiima_core.owner_cap_hold(cap_owner uuid)
- RETURNS void
- LANGUAGE plpgsql
- SET search_path TO 'pg_catalog', 'proxiima_core', 'pg_temp'
-AS $function$
-BEGIN
-    PERFORM pg_advisory_xact_lock_shared(proxiima_core.owner_cap_lock_key(cap_owner));
-    PERFORM set_config('app.proxiima_cap_hold', cap_owner::text, true);
-    UPDATE proxiima_core.owner_cap SET memories_held = memories_held WHERE false;
-    PERFORM set_config('app.proxiima_cap_hold', '', true);
-END;
-$function$;
-
-CREATE OR REPLACE FUNCTION proxiima_core.owner_cap_hold_row()
+CREATE OR REPLACE FUNCTION proxiima_core.holder_cap_check()
  RETURNS trigger
  LANGUAGE plpgsql
  SECURITY DEFINER
@@ -3233,61 +3505,117 @@ CREATE OR REPLACE FUNCTION proxiima_core.owner_cap_hold_row()
 AS $function$
 DECLARE
     previous_scope text := current_setting('app.proxiima_scope', true);
+    raised record;
+    cap proxiima_core.holder_cap;
+    held_memories bigint;
+    held_bytes numeric;
 BEGIN
-    PERFORM set_config('app.proxiima_scope', 'platform', true);
-    PERFORM 1 FROM proxiima_core.owner_cap
-     WHERE owner_id = current_setting('app.proxiima_cap_hold', true)::uuid
-       FOR UPDATE;
-    PERFORM set_config('app.proxiima_scope', COALESCE(previous_scope, ''), true);
-    RETURN NULL;
-END;
-$function$;
-REVOKE ALL ON FUNCTION proxiima_core.owner_cap_hold_row() FROM PUBLIC;
-
-CREATE OR REPLACE FUNCTION proxiima_core.owner_cap_check()
- RETURNS trigger
- LANGUAGE plpgsql
- SECURITY DEFINER
- SET search_path TO 'pg_catalog', 'proxiima_core', 'pg_temp'
-AS $function$
-DECLARE
-    previous_scope text := current_setting('app.proxiima_scope', true);
-    touched text := COALESCE(current_setting('app.proxiima_cap_owners', true), '');
-    touched_owner text;
-    cap proxiima_core.owner_cap;
-    started text;
-    start_memories bigint;
-    start_bytes numeric;
-BEGIN
-    IF touched = '' THEN
+    IF COALESCE(current_setting('app.proxiima_holder_spaces', true), '') = '' THEN
         RETURN NULL;
     END IF;
     PERFORM set_config('app.proxiima_scope', 'platform', true);
-    FOREACH touched_owner IN ARRAY string_to_array(touched, ',') LOOP
-        IF COALESCE(current_setting(proxiima_core.owner_cap_flag('added', touched_owner::uuid), true), '') <> 'on' THEN
-            CONTINUE;
+    PERFORM proxiima_core.holder_lock(ARRAY(SELECT r.holder FROM proxiima_core.holder_raised() r));
+    FOR raised IN SELECT * FROM proxiima_core.holder_raised() r WHERE r.added ORDER BY r.holder LOOP
+        SELECT * INTO cap FROM proxiima_core.holder_cap WHERE holder_id = raised.holder;
+        SELECT h.memories, h.cited_bytes INTO held_memories, held_bytes
+          FROM proxiima_core.holder_held(raised.holder) h;
+        IF raised.memories > 0 AND held_memories > cap.memories THEN
+            RAISE EXCEPTION 'holder holds % live memories, over its cap of %', held_memories, cap.memories
+                USING ERRCODE = 'PX001', CONSTRAINT = 'holder_cap_memories';
         END IF;
-        SELECT * INTO cap FROM proxiima_core.owner_cap WHERE owner_id = touched_owner::uuid;
-        IF NOT FOUND THEN
-            CONTINUE;
-        END IF;
-        started := COALESCE(current_setting(proxiima_core.owner_cap_flag('start', cap.owner_id), true), '');
-        start_memories := COALESCE(NULLIF(split_part(started, ',', 1), '')::bigint, 0);
-        start_bytes := COALESCE(NULLIF(split_part(started, ',', 2), '')::numeric, 0);
-        IF cap.memories_held > cap.memories AND cap.memories_held > start_memories THEN
-            RAISE EXCEPTION 'owner holds % live memories, over its cap of %', cap.memories_held, cap.memories
-                USING ERRCODE = 'PX001', CONSTRAINT = 'owner_cap_memories';
-        END IF;
-        IF cap.cited_bytes_held > cap.cited_bytes AND cap.cited_bytes_held > start_bytes THEN
-            RAISE EXCEPTION 'owner''s memories cite % bytes, over its cap of %', cap.cited_bytes_held, cap.cited_bytes
-                USING ERRCODE = 'PX001', CONSTRAINT = 'owner_cap_cited_bytes';
+        IF raised.cited_bytes > 0 AND held_bytes > cap.cited_bytes THEN
+            RAISE EXCEPTION 'holder''s memories cite % bytes, over its cap of %', held_bytes, cap.cited_bytes
+                USING ERRCODE = 'PX001', CONSTRAINT = 'holder_cap_cited_bytes';
         END IF;
     END LOOP;
     PERFORM set_config('app.proxiima_scope', COALESCE(previous_scope, ''), true);
     RETURN NULL;
 END;
 $function$;
-REVOKE ALL ON FUNCTION proxiima_core.owner_cap_check() FROM PUBLIC;
+REVOKE ALL ON FUNCTION proxiima_core.holder_cap_check() FROM PUBLIC;
+
+-- An erase's hold, from the first statement of the erase: the cap regime
+-- shared and the space's group tree shared, as the erase's commit-time
+-- reconciles will take them, so a cap being set or a change of roles waits
+-- for the erase, or fails it, before it does anything outside the database.
+-- An erase only settles, so its check holds no holder. The locks are taken by
+-- a definer trigger fired as `holder_cap_commit_check` fires its own, because
+-- the erase's caller may not read the cap table through the policies.
+CREATE OR REPLACE FUNCTION proxiima_core.holder_hold(space uuid)
+ RETURNS void
+ LANGUAGE plpgsql
+ SET search_path TO 'pg_catalog', 'proxiima_core', 'pg_temp'
+AS $function$
+BEGIN
+    PERFORM set_config('app.proxiima_holder_hold', space::text, true);
+    UPDATE proxiima_core.holder_cap SET memories = memories WHERE false;
+    PERFORM set_config('app.proxiima_holder_hold', '', true);
+END;
+$function$;
+
+CREATE OR REPLACE FUNCTION proxiima_core.holder_hold_locks()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'pg_catalog', 'proxiima_core', 'pg_temp'
+AS $function$
+DECLARE
+    previous_scope text := current_setting('app.proxiima_scope', true);
+    space uuid := current_setting('app.proxiima_holder_hold', true)::uuid;
+BEGIN
+    PERFORM pg_advisory_xact_lock_shared(proxiima_core.holder_regime_lock_key());
+    PERFORM set_config('app.proxiima_scope', 'platform', true);
+    IF EXISTS (SELECT 1 FROM proxiima_core.holder_cap) THEN
+        PERFORM proxiima_core.holder_lock_trees(ARRAY[space]);
+    END IF;
+    PERFORM set_config('app.proxiima_scope', COALESCE(previous_scope, ''), true);
+    RETURN NULL;
+END;
+$function$;
+REVOKE ALL ON FUNCTION proxiima_core.holder_hold_locks() FROM PUBLIC;
+
+-- Size again each counted citation of `blobs`, whose uploads a schema
+-- evolution moved, and carry the difference to the counters and the notes, so
+-- the counters agree with a recount, which sizes a blob by its uploads now.
+-- The evolution calls it in its own transaction, as the table owner.
+CREATE OR REPLACE FUNCTION proxiima_core.holder_recharge_blobs(blobs uuid[])
+ RETURNS void
+ LANGUAGE plpgsql
+ SET search_path TO 'pg_catalog', 'proxiima_core', 'pg_temp'
+AS $function$
+DECLARE
+    previous_scope text := current_setting('app.proxiima_scope', true);
+    cited record;
+    sized numeric;
+BEGIN
+    PERFORM pg_advisory_xact_lock_shared(proxiima_core.holder_regime_lock_key());
+    PERFORM set_config('app.proxiima_scope', 'platform', true);
+    IF EXISTS (SELECT 1 FROM proxiima_core.holder_cap) THEN
+        PERFORM proxiima_core.holder_lock_trees(ARRAY(
+            SELECT DISTINCT b.space_id FROM proxiima_core.holder_blob b WHERE b.blob_id = ANY (blobs)));
+        PERFORM 1 FROM proxiima_core.holder_space_count
+         WHERE space_id IN (SELECT b.space_id FROM proxiima_core.holder_blob b WHERE b.blob_id = ANY (blobs))
+         ORDER BY space_id FOR UPDATE;
+        FOR cited IN
+            SELECT b.space_id, b.writer_id, b.blob_id, b.bytes_charged
+              FROM proxiima_core.holder_blob b
+             WHERE b.blob_id = ANY (blobs)
+             ORDER BY b.space_id, b.writer_id, b.blob_id
+               FOR UPDATE
+        LOOP
+            sized := proxiima_core.holder_blob_bytes(cited.blob_id);
+            IF sized <> cited.bytes_charged THEN
+                UPDATE proxiima_core.holder_blob SET bytes_charged = sized
+                 WHERE space_id = cited.space_id AND writer_id = cited.writer_id AND blob_id = cited.blob_id;
+                PERFORM proxiima_core.holder_count_add(cited.space_id, cited.writer_id, 0, sized - cited.bytes_charged);
+                PERFORM proxiima_core.holder_note(cited.space_id, cited.writer_id, 0, sized - cited.bytes_charged, false);
+            END IF;
+        END LOOP;
+    END IF;
+    PERFORM set_config('app.proxiima_scope', COALESCE(previous_scope, ''), true);
+END;
+$function$;
+REVOKE ALL ON FUNCTION proxiima_core.holder_recharge_blobs(uuid[]) FROM PUBLIC;
 
 CREATE OR REPLACE FUNCTION proxiima_core.memory_head_t_only()
  RETURNS trigger

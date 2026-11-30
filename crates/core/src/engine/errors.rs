@@ -69,19 +69,19 @@ pub(in crate::engine) fn map_fact_ingest_error(err: StorageError) -> ProtocolErr
     map_write_storage_error(err, "fact", "fact ingest referenced row not found")
 }
 
-/// The typed refusal of a host's owner cap, when `err` is one. Every path that
+/// The typed refusal of a host's holder cap, when `err` is one. Every path that
 /// commits a write answers it through here, so no commit path flattens a cap
 /// into `Internal`.
-pub(crate) fn owner_cap_refusal(err: &StorageError) -> Option<ProtocolError> {
+pub(crate) fn holder_cap_refusal(err: &StorageError) -> Option<ProtocolError> {
     let StorageError::Refused { rule, detail } = err else {
         return None;
     };
     let code = match rule {
-        StorageRule::OwnerCapMemories => ErrorCode::OwnerCapMemories,
-        StorageRule::OwnerCapCitedBytes => ErrorCode::OwnerCapCitedBytes,
+        StorageRule::HolderCapMemories => ErrorCode::HolderCapMemories,
+        StorageRule::HolderCapCitedBytes => ErrorCode::HolderCapCitedBytes,
         _ => return None,
     };
-    Some(ProtocolError::owner_cap(code, detail.clone()))
+    Some(ProtocolError::holder_cap(code, detail.clone()))
 }
 
 pub(crate) fn map_write_storage_error(
@@ -104,9 +104,9 @@ pub(crate) fn map_write_storage_error(
             ProtocolError::invalid_argument(field, err.to_string())
         }
         StorageError::Refused {
-            rule: StorageRule::OwnerCapMemories | StorageRule::OwnerCapCitedBytes,
+            rule: StorageRule::HolderCapMemories | StorageRule::HolderCapCitedBytes,
             ..
-        } => owner_cap_refusal(&err).expect("an owner cap rule maps to its code"),
+        } => holder_cap_refusal(&err).expect("a holder cap rule maps to its code"),
         StorageError::Refused { rule, detail } => match rule.class() {
             RuleClass::Invalid | RuleClass::Conflict => {
                 let field = if rule == StorageRule::ReadCommittedRequired {
@@ -204,16 +204,16 @@ mod tests {
     /// A host's `RequestBehavior` tells the two caps apart from the
     /// `ToolError` a write returns, and neither is an `Internal` fault.
     #[test]
-    fn each_owner_cap_reaches_the_tool_caller_as_its_own_code() {
+    fn each_holder_cap_reaches_the_tool_caller_as_its_own_code() {
         use crate::{ToolError, ToolErrorKind};
         for (rule, code) in [
-            (StorageRule::OwnerCapMemories, ErrorCode::OwnerCapMemories),
+            (StorageRule::HolderCapMemories, ErrorCode::HolderCapMemories),
             (
-                StorageRule::OwnerCapCitedBytes,
-                ErrorCode::OwnerCapCitedBytes,
+                StorageRule::HolderCapCitedBytes,
+                ErrorCode::HolderCapCitedBytes,
             ),
         ] {
-            let detail = "owner holds 3 live memories, over its cap of 2";
+            let detail = "holder holds 3 live memories, over its cap of 2";
             let error = map_write_storage_error(
                 StorageError::Refused {
                     rule,
