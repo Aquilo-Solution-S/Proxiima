@@ -5,6 +5,7 @@ use proxiima_core::{EdgeEndpoint, EntityKind, GoalWorkPermit, MemoryTarget};
 use sqlx::Row;
 use std::collections::BTreeSet;
 
+use crate::error::with_bounded_retry;
 use crate::{PgStorage, verbs};
 
 struct GoalWorkAuthority {
@@ -333,6 +334,17 @@ pub(crate) async fn author_work_memory(
     permit: &GoalWorkPermit,
     _proof: OperatorWriteProof,
 ) -> Result<AuthorDerivedOutcome, StorageError> {
+    // Retry the whole begin->body->commit on a transient deadlock or lock
+    // timeout, as every other write does: a retryable error rolls the
+    // transaction back and the work row replays on its idempotency key.
+    with_bounded_retry(|| author_work_memory_once(storage, req, permit)).await
+}
+
+async fn author_work_memory_once(
+    storage: &PgStorage,
+    req: &AuthorDerivedRequest<'_>,
+    permit: &GoalWorkPermit,
+) -> Result<AuthorDerivedOutcome, StorageError> {
     if req.owner != permit.owner() || proxiima_core::MemoryKind::of(req.kind) != Some(permit.kind())
     {
         return Err(StorageError::ConstraintViolation(
@@ -431,7 +443,7 @@ pub(crate) async fn author_work_memory(
     {
         return Err(StorageError::NotFound);
     }
-    tx.commit().await.map_err(crate::error::map_err)?;
+    crate::owner_cap::commit_with_owner_caps(tx).await?;
     Ok(AuthorDerivedOutcome {
         memory_id: outcome.memory_id,
         idempotent_replay: outcome.idempotent_replay,

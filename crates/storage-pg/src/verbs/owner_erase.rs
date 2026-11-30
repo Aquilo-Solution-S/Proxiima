@@ -959,6 +959,8 @@ async fn open_erase_bookkeeping(
             lock_source_fence_exclusive_tx(tx, &owner, source_id.as_str()).await?;
         }
     }
+    // After the fence, as a writer takes them, and before anything remote.
+    crate::owner_cap::hold_owner_cap_shared(tx.as_mut(), &owner).await?;
     create_selected_sets(tx, owner, scope).await?;
     match scope {
         // The exclusive owner fence excludes every holder of a handle, version

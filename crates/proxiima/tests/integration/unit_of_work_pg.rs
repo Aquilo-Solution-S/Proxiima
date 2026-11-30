@@ -364,3 +364,67 @@ async fn typed_goal_pending_foreign_perspective_rejects_cross_owner_assignment()
     .await;
     result.expect("cross-owner pending typed Goal regression failed");
 }
+
+/// A host's owner cap refuses a unit at its commit, and the refusal reaches
+/// the caller as the cap's own code, not `Internal`.
+#[tokio::test]
+async fn a_unit_over_the_owner_cap_commits_as_the_cap_refusal() {
+    let split_db = clone_split_core_db("proxiima_uow_cap")
+        .await
+        .expect("PG required");
+    let (runtime_url, platform_url) = (
+        split_db.runtime_url().to_owned(),
+        split_db.platform_url().to_owned(),
+    );
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let owner = company_owner(Uuid::now_v7());
+        let built = Proxiima::<EmptyApp>::app()
+            .configure(|b| {
+                b.database_url(runtime_url.clone())
+                    .store_number(0)
+                    .platform_database_url(platform_url.clone())
+                    .owner(owner)
+                    .allow_insecure_single_owner()
+                    .served_surface(ServedSurface::All)
+            })
+            .build()
+            .await?;
+        let authz = built.single_owner_authz().expect("single owner");
+        let engine = built.host().engine();
+        engine
+            .ingest_fact(
+                &authz,
+                proxiima::FactWrite::new(owner, "cap-first", &note("first")),
+            )
+            .await?;
+        proxiima_storage_pg::test_fixtures::set_owner_cap_for_url(
+            &platform_url,
+            owner,
+            proxiima::OwnerCap {
+                memories: Some(1),
+                cited_bytes: None,
+            },
+        )
+        .await?;
+
+        let mut unit = engine.unit_of_work(&authz).await?;
+        unit.ingest_fact(proxiima::FactWrite::new(
+            owner,
+            "cap-second",
+            &note("second"),
+        ))
+        .await?;
+        let refused = unit.commit().await.expect_err("the unit is over the cap");
+        assert_eq!(refused.code, ErrorCode::OwnerCapMemories, "{refused}");
+
+        // The refusal rolled the unit back: the owner still holds one.
+        let held =
+            proxiima_storage_pg::test_fixtures::owner_holdings_for_url(&platform_url, &[owner])
+                .await?;
+        assert_eq!(held[0].1.memories, 1);
+        Ok(())
+    }
+    .await;
+    drop(split_db);
+    result.expect("owner cap unit test failed");
+}

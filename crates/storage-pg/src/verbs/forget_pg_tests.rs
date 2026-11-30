@@ -555,8 +555,8 @@ async fn a_physical_erase_waits_for_a_schema_evolutions_tables_before_it_takes_t
         let held = tokio::time::timeout(std::time::Duration::from_secs(10), erase).await???;
         // `Proxiima.SchemaEvolution.eraseFenceOrder`.
         assert_eq!(
-            held, 2,
-            "then the erase holds the owner's route revision lock and fence"
+            held, 3,
+            "then the erase holds the owner's route revision lock, fence and cap lock"
         );
         Ok(())
     }

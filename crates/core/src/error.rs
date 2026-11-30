@@ -37,6 +37,10 @@ pub enum ErrorCode {
     DuplicateTriggerInRequest,
     Suppressed,
     CapacityExhausted,
+    /// The host's cap on the owner's live memories refused the write.
+    OwnerCapMemories,
+    /// The host's cap on the bytes the owner's live memories cite refused the write.
+    OwnerCapCitedBytes,
     Internal,
 }
 
@@ -56,6 +60,8 @@ impl ErrorCode {
             Self::DuplicateTriggerInRequest => "duplicate_trigger_in_request",
             Self::Suppressed => "suppressed",
             Self::CapacityExhausted => "capacity_exhausted",
+            Self::OwnerCapMemories => "owner_cap_memories",
+            Self::OwnerCapCitedBytes => "owner_cap_cited_bytes",
             Self::Internal => "internal",
         }
     }
@@ -145,6 +151,23 @@ impl ProtocolError {
     pub fn capacity_exhausted(message: impl Into<String>) -> Self {
         Self {
             code: ErrorCode::CapacityExhausted,
+            message: message.into(),
+            request_id: None,
+            existing: None,
+        }
+    }
+
+    /// A host's cap on the owner refused the write: `code` says which cap.
+    /// The request is legal and the owner's holdings forbid it, so the owner
+    /// or the host must act before the same write can succeed.
+    #[must_use]
+    pub fn owner_cap(code: ErrorCode, message: impl Into<String>) -> Self {
+        debug_assert!(matches!(
+            code,
+            ErrorCode::OwnerCapMemories | ErrorCode::OwnerCapCitedBytes
+        ));
+        Self {
+            code,
             message: message.into(),
             request_id: None,
             existing: None,

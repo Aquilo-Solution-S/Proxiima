@@ -48,6 +48,7 @@ mod error;
 mod ledger_name;
 mod lifecycle_scope;
 mod maintenance_lease;
+mod owner_cap;
 mod owner_scope;
 mod owner_transaction;
 #[cfg(test)]
@@ -104,6 +105,11 @@ pub use access::{
 };
 pub use delegated_authority::PgDelegationStore;
 pub use ledger_name::{is_core_ledger, parse_ledger_name, parse_name_parts};
+/// A host's caps on what one owner holds, and the holdings they bound
+/// (docs/host-integration.md, SQL contract).
+pub use owner_cap::{
+    OwnerCap, OwnerHoldings, commit_with_owner_caps, owner_holdings, set_owner_cap,
+};
 pub use owner_scope::begin_owner_transaction;
 pub use owner_transaction::{
     HostOwnerTransactions, OwnerStatement, OwnerTransaction, owner_transaction,
@@ -882,7 +888,8 @@ impl PgHostStateEraseContext {
     ) -> Result<(), StorageError> {
         crate::access::fences::lock_evolution_tables_for_erase_tx(tx).await?;
         crate::verbs::fact_embeddings::hold_route_revision_tx(tx.as_mut(), owner).await?;
-        crate::access::fences::lock_owner_fence_exclusive_tx(tx, owner).await
+        crate::access::fences::lock_owner_fence_exclusive_tx(tx, owner).await?;
+        crate::owner_cap::hold_owner_cap_shared(tx.as_mut(), owner).await
     }
 
     /// Explicit fixture constructor for registries without lifecycle-owned

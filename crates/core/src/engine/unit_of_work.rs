@@ -1553,10 +1553,26 @@ impl<'a> UnitOfWork<'a> {
         let Some(session) = self.session.take() else {
             return Ok(());
         };
-        session
-            .commit()
-            .await
-            .map_err(|err| ProtocolError::internal(err.to_string()))
+        session.commit().await.map_err(commit_storage_error)
+    }
+}
+
+/// A unit commits once and cannot replay its writes, so the caller re-runs
+/// the whole unit. Commit-time owner caps keep their own codes; a conflict the
+/// database detected (a deadlock between two units that lock the same owners'
+/// cap rows in opposite orders, a serialization failure) is declared
+/// backpressure, which a caller retries, not an internal fault. A cap row is
+/// locked when each series reconciles at commit, in queue order, so the locks
+/// cannot be taken in owner order beforehand.
+fn commit_storage_error(err: crate::storage::StorageError) -> ProtocolError {
+    if let Some(refusal) = super::errors::owner_cap_refusal(&err) {
+        return refusal;
+    }
+    match err {
+        crate::storage::StorageError::Retryable(message) => ProtocolError::capacity_exhausted(
+            format!("the commit conflicted with another writer; run the unit again: {message}"),
+        ),
+        other => ProtocolError::internal(other.to_string()),
     }
 }
 
@@ -2071,5 +2087,31 @@ pub(crate) mod tests {
 
         assert!(err.to_string().contains("no state surfaces"));
         assert_eq!(begin_calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[cfg(test)]
+mod commit_error_tests {
+    use super::commit_storage_error;
+    use crate::error::ErrorCode;
+    use crate::storage::{StorageError, StorageRule};
+
+    #[test]
+    fn a_commit_keeps_the_cap_and_types_the_retryable_conflict() {
+        let cap = StorageError::Refused {
+            rule: StorageRule::OwnerCapCitedBytes,
+            detail: "over".into(),
+        };
+        assert_eq!(
+            commit_storage_error(cap).code,
+            ErrorCode::OwnerCapCitedBytes
+        );
+        let deadlock = StorageError::Retryable("deadlock detected".into());
+        assert_eq!(
+            commit_storage_error(deadlock).code,
+            ErrorCode::CapacityExhausted
+        );
+        let other = StorageError::Internal("boom".into());
+        assert_eq!(commit_storage_error(other).code, ErrorCode::Internal);
     }
 }

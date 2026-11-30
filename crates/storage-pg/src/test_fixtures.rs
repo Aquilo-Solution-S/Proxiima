@@ -111,6 +111,10 @@ pub async fn ensure_core_template(vectors: VectorStorage) -> Result<String, sqlx
 /// # Errors
 ///
 /// The database refusal of a statement.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one transaction undoing each post-baseline change in turn"
+)]
 pub async fn stage_previous_head(
     pool: &sqlx::PgPool,
     vectors: VectorStorage,
@@ -152,8 +156,10 @@ pub async fn stage_previous_head(
     .execute(&mut *transaction)
     .await?;
     sqlx::query(
-        "DROP TABLE proxiima_core.vector_index_unsent_intents, proxiima_core.embedding_route_revisions,
-                    proxiima_core.search_continuation_plans, proxiima_core.embedding_catch_ups",
+        "DROP TABLE proxiima_core.vector_index_unsent_intents,
+                    proxiima_core.embedding_route_revisions, proxiima_core.search_continuation_plans,
+                    proxiima_core.embedding_catch_ups, proxiima_core.owner_cap_blob,
+                    proxiima_core.owner_cap_series, proxiima_core.owner_cap",
     )
     .execute(&mut *transaction)
     .await?;
@@ -161,11 +167,11 @@ pub async fn stage_previous_head(
         "WITH installed AS (
              DELETE FROM proxiima_core.owner_rls_installed
               WHERE schema_name = 'proxiima_core'
-                AND table_name IN ('vector_index_unsent_intents', 'embedding_route_revisions', 'search_continuation_plans', 'embedding_catch_ups')
+                AND table_name IN ('vector_index_unsent_intents', 'embedding_route_revisions', 'search_continuation_plans', 'embedding_catch_ups', 'owner_cap', 'owner_cap_series', 'owner_cap_blob')
          )
          DELETE FROM proxiima_core.owner_rls_table
           WHERE schema_name = 'proxiima_core'
-            AND table_name IN ('vector_index_unsent_intents', 'embedding_route_revisions', 'search_continuation_plans', 'embedding_catch_ups')",
+            AND table_name IN ('vector_index_unsent_intents', 'embedding_route_revisions', 'search_continuation_plans', 'embedding_catch_ups', 'owner_cap', 'owner_cap_series', 'owner_cap_blob')",
     )
     .execute(&mut *transaction)
     .await?;
@@ -344,6 +350,42 @@ async fn serving_platform_pool(platform_url: &str) -> Result<sqlx::PgPool, Stora
     sqlx::PgPool::connect(platform_url)
         .await
         .map_err(|error| StorageError::Unavailable(error.to_string()))
+}
+
+/// `set_owner_cap` on a platform scope built from `platform_url`: the way
+/// the platform's own code sets a cap.
+///
+/// # Errors
+///
+/// The refusal of the cap, or a failed connection or commit.
+pub async fn set_owner_cap_for_url(
+    platform_url: &str,
+    owner: OwnerId,
+    cap: crate::OwnerCap,
+) -> Result<(), StorageError> {
+    let scope = PgPlatformScope::new(
+        serving_platform_pool(platform_url).await?,
+        &["proxiima_core"],
+    )
+    .await?;
+    crate::set_owner_cap(&scope, owner, cap).await
+}
+
+/// `owner_holdings` on a platform scope built from `platform_url`.
+///
+/// # Errors
+///
+/// The refusal of the read, or a failed connection.
+pub async fn owner_holdings_for_url(
+    platform_url: &str,
+    owners: &[OwnerId],
+) -> Result<Vec<(OwnerId, crate::OwnerHoldings)>, StorageError> {
+    let scope = PgPlatformScope::new(
+        serving_platform_pool(platform_url).await?,
+        &["proxiima_core"],
+    )
+    .await?;
+    crate::owner_holdings(&scope, owners).await
 }
 
 /// Clone a typed Abstraction admission with a citation present at INSERT.
@@ -660,6 +702,13 @@ impl TestMemory {
     #[must_use]
     pub fn handle(mut self, handle: Uuid) -> Self {
         self.command.handle = Some(handle);
+        self
+    }
+
+    /// Cite the blob `blob_id`, a row the test wrote itself.
+    #[must_use]
+    pub fn blob(mut self, blob_id: Uuid) -> Self {
+        self.command.blob_id = Some(blob_id);
         self
     }
 

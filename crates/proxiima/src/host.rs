@@ -348,6 +348,12 @@ pub use proxiima_storage_pg::{
     MembershipAddOutcome, add_group_member, bootstrap_group_admin, register_group,
     remove_group_member, remove_group_member_relation, replace_group_member_relation,
 };
+/// A host's per-owner caps on live memories and on the bytes they cite, set
+/// and read through its [`PgPlatformScope`], and the holdings they bound. A refused write answers [`ErrorCode::OwnerCapMemories`] or
+/// [`ErrorCode::OwnerCapCitedBytes`].
+pub use proxiima_storage_pg::{
+    OwnerCap, OwnerHoldings, commit_with_owner_caps, owner_holdings, set_owner_cap,
+};
 /// Membership and role probes on a host's own transaction (see
 /// [`proxiima_storage_pg::roles_for_subject`]): the answers
 /// [`PgOwnerAccessResolver`] gives, with no transaction of their own.

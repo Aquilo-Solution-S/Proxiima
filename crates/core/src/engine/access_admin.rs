@@ -655,7 +655,8 @@ fn actor_uuid(authz: &AuthzContext) -> uuid::Uuid {
 }
 
 fn storage_error(context: &str, err: &StorageError) -> ProtocolError {
-    super::errors::internal_storage_error(context, err)
+    super::errors::owner_cap_refusal(err)
+        .unwrap_or_else(|| super::errors::internal_storage_error(context, err))
 }
 
 fn membership_storage_error(context: &str, err: StorageError) -> ProtocolError {
@@ -688,6 +689,31 @@ mod tests {
     use crate::authz::{AuthPath, AuthzContext};
     use crate::{ErrorCode, GroupId, OwnerId, SpiiceRegistry, UserId};
     use uuid::Uuid;
+
+    /// Transfer and group move answer a host's owner cap as its own code, and
+    /// any other storage fault as before.
+    #[test]
+    fn transfer_and_group_move_keep_the_owner_cap_refusals() {
+        use crate::{StorageError, StorageRule};
+        for (rule, code) in [
+            (StorageRule::OwnerCapMemories, ErrorCode::OwnerCapMemories),
+            (
+                StorageRule::OwnerCapCitedBytes,
+                ErrorCode::OwnerCapCitedBytes,
+            ),
+        ] {
+            let err = StorageError::Refused {
+                rule,
+                detail: "over the cap".into(),
+            };
+            assert_eq!(super::storage_error("transfer_to_owner", &err).code, code);
+        }
+        let other = StorageError::Internal("boom".into());
+        assert_eq!(
+            super::storage_error("transfer_to_owner", &other).code,
+            ErrorCode::Internal
+        );
+    }
 
     #[test]
     fn access_admin_bootstrap_group_admin_is_not_mcp_exposed() {

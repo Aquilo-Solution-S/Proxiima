@@ -639,6 +639,16 @@ SELECT proxiima_core.owner_rls_apply_class(
 SELECT proxiima_core.owner_rls_apply_class(
     'policies.sql', 'class ownerless', 'proxiima_core', 'search_continuation_plans', 'ownerless', NULL);
 
+-- owner_cap and owner_cap_series: the host's caps on an owner and the series
+-- they count, written in platform scope. The owner never reads or writes them;
+-- the triggers that maintain and check them run as definer.
+SELECT proxiima_core.owner_rls_apply_class(
+    'policies.sql', 'class ownerless', 'proxiima_core', 'owner_cap', 'ownerless', NULL);
+SELECT proxiima_core.owner_rls_apply_class(
+    'policies.sql', 'class ownerless', 'proxiima_core', 'owner_cap_series', 'ownerless', NULL);
+SELECT proxiima_core.owner_rls_apply_class(
+    'policies.sql', 'class ownerless', 'proxiima_core', 'owner_cap_blob', 'ownerless', NULL);
+
 -- vector_index_debt: read and written at its entity's kind, as its head is;
 -- the platform scope drains it.
 SELECT proxiima_core.owner_rls_apply_class('policies.sql', 'class owner_id', 'proxiima_core', 'vector_index_debt', 'owner_id', 'owner_id');

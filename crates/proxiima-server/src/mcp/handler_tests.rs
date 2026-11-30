@@ -1264,3 +1264,39 @@ fn the_deepest_reachable_argument_tree_is_walked() {
         "the parser, not this function, is what bounds depth"
     );
 }
+
+/// A host's owner cap is a well-formed request refused by the owner's
+/// holdings: -32600 with `data.code` naming which cap, from either the
+/// protocol error or the raw storage rule.
+#[test]
+fn an_owner_cap_refusal_names_its_cap_in_the_error_data() {
+    use proxiima_core::StorageRule;
+    use proxiima_core::error::{ErrorCode, ProtocolError};
+    for (protocol, rule, code) in [
+        (
+            ErrorCode::OwnerCapMemories,
+            StorageRule::OwnerCapMemories,
+            "owner_cap_memories",
+        ),
+        (
+            ErrorCode::OwnerCapCitedBytes,
+            StorageRule::OwnerCapCitedBytes,
+            "owner_cap_cited_bytes",
+        ),
+    ] {
+        let from_protocol = mcp_tool_error_to_error_data(&ToolError::Protocol(
+            ProtocolError::owner_cap(protocol, "over the cap"),
+        ));
+        let from_storage = mcp_tool_error_to_error_data(&ToolError::Storage(
+            proxiima_core::StorageError::Refused {
+                rule,
+                detail: "over the cap".into(),
+            },
+        ));
+        for err in [from_protocol, from_storage] {
+            assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_REQUEST);
+            assert!(err.message.contains("over the cap"), "{}", err.message);
+            assert_eq!(err.data, Some(serde_json::json!({ "code": code })));
+        }
+    }
+}

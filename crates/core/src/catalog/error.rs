@@ -47,6 +47,8 @@ impl ToolError {
                 | crate::error::ErrorCode::ToolNotRegistered
                 | crate::error::ErrorCode::TriggerConflict
                 | crate::error::ErrorCode::DuplicateTriggerInRequest
+                | crate::error::ErrorCode::OwnerCapMemories
+                | crate::error::ErrorCode::OwnerCapCitedBytes
                 | crate::error::ErrorCode::Suppressed => ToolErrorKind::InvalidRequest,
             },
             Self::Storage(storage) => match storage {

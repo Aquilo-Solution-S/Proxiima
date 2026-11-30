@@ -34,6 +34,18 @@ pub const STORE_WIDE_TABLES: &[(&str, &str)] = &[
          every Owner again.",
     ),
     (
+        "proxiima_core.owner_cap_series",
+        "The live series each owner_cap row counts (0078): an index of memory_head kept by \
+         the owner_cap triggers in the transaction that changes a head, so an erase, a forget \
+         or a transfer reaches it through memory_head and no verb sweeps it.",
+    ),
+    (
+        "proxiima_core.owner_cap_blob",
+        "The distinct blobs each owner_cap row counts, with the bytes charged at the first \
+         citation (0078): kept by the owner_cap triggers beside owner_cap_series, so no verb \
+         sweeps it.",
+    ),
+    (
         "proxiima_core.store_identity",
         "The deployment's immutable numeric routing identity. This singleton is platform \
          configuration shared by every owner, with no owner data to export, transfer or erase.",

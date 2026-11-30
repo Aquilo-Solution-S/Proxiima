@@ -354,17 +354,19 @@ fn using_value<'a>(statement: &'a str, key: &str) -> Option<&'a str> {
 }
 
 /// Core SQL refuses with two SQLSTATEs and nothing else: `PX001` names a
-/// storage rule through its CONSTRAINT, `PX002` is a backstop. Two raises are
-/// control flow of their own function and keep their code.
+/// storage rule through its CONSTRAINT, `PX002` is a backstop. Three raises are
+/// control flow of their own function and keep their code (the last one is the
+/// foreign-key refusal an unregistered owner gets, set or lifted alike).
 #[tokio::test]
 async fn every_core_raise_carries_a_refusal_code() {
     use proxiima_core::StorageRule;
 
     const BACKSTOP: &str = proxiima_core::ledger!(Proxiima.DatabaseAuthority.backstopSqlstate);
     const RULE: &str = proxiima_core::ledger!(Proxiima.DatabaseAuthority.ruleSqlstate);
-    const CONTROL_FLOW: [(&str, &str); 2] = [
+    const CONTROL_FLOW: [(&str, &str); 3] = [
         ("cooled_forget_grounding", "40001"),
         ("live_memory_owners_as", "P7677"),
+        ("set_owner_cap", "23503"),
     ];
     let db_name = format!("proxiima_test_{}", Uuid::now_v7().simple());
     if let Err(e) = create_db(&db_name).await {
@@ -1127,6 +1129,11 @@ async fn conflicting_witness_rejects_delete_and_goal_t_reuse() {
         .bind(owner)
         .execute(&mut *tx)
         .await?;
+        // The insert queued the owner-cap check, and a table with queued
+        // trigger events cannot be altered: run it now.
+        sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("ALTER TABLE proxiima_core.memory ENABLE TRIGGER memory_pin_checks")
             .execute(&mut *tx)
             .await?;

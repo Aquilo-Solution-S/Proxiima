@@ -18,7 +18,7 @@
 
 use proxiima_core::ToolError;
 use proxiima_core::error::ErrorCode;
-use proxiima_core::{RuleClass, StorageError};
+use proxiima_core::{RuleClass, StorageError, StorageRule};
 
 use crate::problem::{Problem, ProblemStatus as Status};
 use crate::server::ToolInvocationError;
@@ -136,6 +136,16 @@ const fn protocol_status(code: ErrorCode) -> (Status, &'static str, &'static str
             "capacity-exhausted",
             "Capacity exhausted",
         ),
+        ErrorCode::OwnerCapMemories => (
+            Status::CONFLICT,
+            "owner-cap-memories",
+            "Owner memory cap reached",
+        ),
+        ErrorCode::OwnerCapCitedBytes => (
+            Status::CONFLICT,
+            "owner-cap-cited-bytes",
+            "Owner cited-bytes cap reached",
+        ),
         ErrorCode::Internal => (Status::INTERNAL_SERVER_ERROR, "internal", "Internal error"),
     }
 }
@@ -145,6 +155,16 @@ fn storage_status(err: &StorageError) -> (Status, &'static str, &'static str) {
         StorageError::ConstraintViolation(_) | StorageError::GoalChildrenOpen { .. } => {
             (Status::BAD_REQUEST, "invalid-input", "Invalid input")
         }
+        // A host's cap keeps its own problem type, the one its protocol code
+        // answers.
+        StorageError::Refused {
+            rule: StorageRule::OwnerCapMemories,
+            ..
+        } => protocol_status(ErrorCode::OwnerCapMemories),
+        StorageError::Refused {
+            rule: StorageRule::OwnerCapCitedBytes,
+            ..
+        } => protocol_status(ErrorCode::OwnerCapCitedBytes),
         StorageError::Refused { rule, .. } => match rule.class() {
             RuleClass::Invalid => (Status::BAD_REQUEST, "invalid-input", "Invalid input"),
             RuleClass::Conflict => (Status::CONFLICT, "conflict", "Conflict"),
@@ -215,7 +235,6 @@ mod tests {
     use super::*;
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
-    use proxiima_core::StorageRule;
     use proxiima_core::error::ProtocolError;
 
     fn status_of(err: &ToolInvocationError) -> StatusCode {
@@ -256,9 +275,28 @@ mod tests {
                 ErrorCode::CapacityExhausted,
                 StatusCode::SERVICE_UNAVAILABLE,
             ),
+            (ErrorCode::OwnerCapMemories, StatusCode::CONFLICT),
+            (ErrorCode::OwnerCapCitedBytes, StatusCode::CONFLICT),
             (ErrorCode::Internal, StatusCode::INTERNAL_SERVER_ERROR),
         ] {
             assert_eq!(status_of(&protocol(code)), expected, "protocol {code:?}");
+        }
+    }
+
+    #[test]
+    fn a_raw_owner_cap_refusal_keeps_its_problem_type() {
+        for (rule, slug) in [
+            (StorageRule::OwnerCapMemories, "owner-cap-memories"),
+            (StorageRule::OwnerCapCitedBytes, "owner-cap-cited-bytes"),
+        ] {
+            let problem = problem_for(
+                &ToolInvocationError::Tool(ToolError::Storage(refused(rule))),
+                "/v1/tools/x",
+            );
+            assert!(
+                format!("{problem:?}").contains(&format!("slug: \"{slug}\"")),
+                "{problem:?}"
+            );
         }
     }
 

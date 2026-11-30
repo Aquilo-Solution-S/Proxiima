@@ -391,6 +391,18 @@ impl SpiiceBundle for AppV2Merge {
         vec![NamedMigrator::new(SPIICE, migrator(evolve_merge))]
     }
 }
+struct AppV2Rehome;
+impl SpiiceBundle for AppV2Rehome {
+    fn register(r: &mut SpiiceRegistry) -> Result<(), SpiiceRegistryError> {
+        register_v2(r)
+    }
+    fn register_pg_sidecars(r: &mut PgSidecarRegistry) {
+        r.add_fact::<FactV2>();
+    }
+    fn migrators() -> Vec<NamedMigrator> {
+        vec![NamedMigrator::new(SPIICE, migrator(evolve_rehome))]
+    }
+}
 struct AppV2Incomplete;
 impl SpiiceBundle for AppV2Incomplete {
     fn register(r: &mut SpiiceRegistry) -> Result<(), SpiiceRegistryError> {
@@ -624,6 +636,33 @@ fn evolve_merge(
     )?;
     for (source, _) in &sources {
         plan.map_memory(source, target, &[])?;
+    }
+    Ok(())
+}
+
+/// Each source keeps its admission and moves to a new series, so the memory
+/// row's handle changes.
+fn evolve_rehome(
+    input: &proxiima::spiice::MigrationInput,
+    plan: &mut proxiima::spiice::MigrationPlan,
+) -> Result<(), proxiima_core::StorageError> {
+    for source in input.memories() {
+        if let Some(old) = source.payload::<FactV1>() {
+            let target = plan.fact(
+                source,
+                FactV2 {
+                    task_id: old.task_id,
+                    ended_at: old.ended_at,
+                    text: old.text.clone(),
+                },
+                MigrationPlacement {
+                    admission: proxiima::spiice::MigrationAdmission::Retain,
+                    series: proxiima::spiice::MigrationSeries::New,
+                },
+                source.pins(),
+            )?;
+            plan.map_memory(source, target, &[])?;
+        }
     }
     Ok(())
 }
@@ -1049,6 +1088,52 @@ async fn fact_schema_evolution_merges_two_sources_into_one_new_target() {
 
     let admin = sqlx::PgPool::connect(&seeded.db.admin_url()).await.unwrap();
     assert_fact_merge(&seeded, goal, admin).await;
+}
+
+#[tokio::test]
+async fn fact_schema_evolution_that_moves_a_retained_admission_keeps_owner_counters() {
+    let seeded = seed_two_v1_facts().await;
+    let admin = sqlx::PgPool::connect(&seeded.db.admin_url()).await.unwrap();
+    proxiima_storage_pg::test_fixtures::set_owner_cap_for_url(
+        seeded.db.platform_url(),
+        seeded.owner,
+        proxiima::OwnerCap {
+            memories: Some(100),
+            cited_bytes: None,
+        },
+    )
+    .await
+    .unwrap();
+    let pg = PgMigrationStorage::connect_with_config(
+        seeded.db.platform_url(),
+        PgPoolConfig::default(),
+        PgTuning::default(),
+    )
+    .await
+    .unwrap();
+    let mut r2 = SpiiceRegistry::new();
+    register_v2(&mut r2).unwrap();
+    let r2 = r2.try_freeze().unwrap();
+    let f2 = sidecars_v2_with(evolve_rehome).freeze_against(&r2).unwrap();
+    proxiima::run_core_and_spiice_migrations(&pg, AppV2Rehome::migrators(), &f2)
+        .await
+        .unwrap();
+
+    let held: i64 =
+        sqlx::query_scalar("SELECT memories_held FROM proxiima_core.owner_cap WHERE owner_id = $1")
+            .bind(seeded.owner.into_inner())
+            .fetch_one(&admin)
+            .await
+            .unwrap();
+    let recount = proxiima_storage_pg::test_fixtures::owner_holdings_for_url(
+        seeded.db.platform_url(),
+        &[seeded.owner],
+    )
+    .await
+    .unwrap()[0]
+        .1
+        .memories;
+    assert_eq!((held, recount), (2, 2));
 }
 
 async fn assert_fact_merge(seeded: &SeededFacts, goal: GoalHandle, admin: sqlx::PgPool) {

@@ -250,6 +250,103 @@ async fn external_goal_editor_can_create_and_revise_bound_perspective() {
     h.pool.close().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_goal_controller_at_its_cap_refuses_a_fresh_work_series() {
+    let h = ExampleEngine::new("proxiima_goal_work_cap", |_| {}).await;
+    let owner_user = UserId::new(Uuid::now_v7());
+    let writer_user = UserId::new(Uuid::now_v7());
+    let owner = OwnerId::from(owner_user);
+    let owner_auth = auth(owner_user);
+    let writer_auth = auth(writer_user);
+    let notebook = h.notebook(&owner).await;
+    let mut unit = h.engine.unit_of_work(&owner_auth).await.expect("unit");
+    let fact = unit
+        .ingest_fact(FactWrite::new(
+            owner,
+            "goal-work-cap",
+            &NoteV1 {
+                notebook_id: notebook,
+                key: "brief".into(),
+                body: "source".into(),
+                written_at: time::OffsetDateTime::now_utc(),
+            },
+        ))
+        .await
+        .expect("fact")
+        .memory_id;
+    let goal = unit
+        .create_goal(GoalCreateRequest {
+            owner,
+            topology: GoalTopologyWrite::new(Vec::new(), Vec::new(), Vec::new()).expect("topology"),
+            title: "Customer A".into(),
+            text: "work".into(),
+            payload: SimpleTextGoalV1 {},
+            request_id: IdempotencyKey::new("goal-work-cap").expect("key"),
+            authorship: GoalAuthorship::User,
+            author_self_perspective_id: None,
+        })
+        .await
+        .expect("Goal")
+        .goal_handle;
+    unit.commit().await.expect("commit");
+    h.engine
+        .publish_to_goal(
+            &owner_auth,
+            &GoalPublicationInput {
+                goal,
+                memory: fact,
+                permitted_use: PublicationUse::Read,
+            },
+        )
+        .await
+        .expect("publish");
+    h.engine
+        .grant_goal_access(
+            &owner_auth,
+            &GoalAudienceGrantInput {
+                goal,
+                subject: writer_user.into(),
+                role: Role::editor(),
+                expires_at: None,
+            },
+        )
+        .await
+        .expect("grant");
+
+    // The controller holds what it holds and may hold no more.
+    let held =
+        proxiima_storage_pg::test_fixtures::owner_holdings_for_url(h.db.platform_url(), &[owner])
+            .await
+            .expect("holdings")[0]
+            .1
+            .memories;
+    proxiima_storage_pg::test_fixtures::set_owner_cap_for_url(
+        h.db.platform_url(),
+        owner,
+        proxiima::OwnerCap {
+            memories: Some(held),
+            cited_bytes: None,
+        },
+    )
+    .await
+    .expect("cap");
+
+    let refused = h
+        .engine
+        .derive_memory(
+            &writer_auth,
+            DerivedMemory::interpretation(
+                MemoryTarget::Series(SeriesHandle::new(Uuid::now_v7())),
+                MemoryDestination::WorkingGoal(goal),
+                "work",
+                interpretation(fact, "over the cap"),
+            ),
+        )
+        .await
+        .expect_err("a fresh series is over the controller's cap");
+    assert_eq!(refused.code, proxiima_core::ErrorCode::OwnerCapMemories);
+}
+
 async fn identity_goal(
     h: &ExampleEngine,
     owner_auth: &AuthzContext,

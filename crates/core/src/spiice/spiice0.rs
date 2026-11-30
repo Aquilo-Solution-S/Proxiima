@@ -841,6 +841,30 @@ const KERNEL_SURFACES: &[Surface] = &[
         completeness: None,
     },
     Surface {
+        table: "proxiima_core.owner_cap",
+        key: KeyShape::OwnerId,
+        owner_column: Some("owner_id"),
+        // The cap is the host's limit on the Owner, not on a series: a moved
+        // series counts against its destination's own cap.
+        transfer: TransferRule::StaysOnKey,
+        erase: EraseRule::Never {
+            why: "the host's limit on the Owner, not owner content: it outlives an erase \
+                  (matching proxiima_core.owners) so an erased Owner that writes again \
+                  meets the same cap",
+        },
+        export: ExportRule::Excluded {
+            why: "the host's own configuration of the Owner, not owner content",
+        },
+        forget: ForgetRule::Keep {
+            why: "the cap belongs to the Owner, not to any one memory",
+        },
+        lexical_language_column: None,
+        counter: CounterRule::Uncounted {
+            why: "one limit row per Owner, not an owned entity a receipt reports",
+        },
+        completeness: None,
+    },
+    Surface {
         table: "proxiima_core.ingest_keys",
         key: KeyShape::MemoryT { column: "t" },
         owner_column: Some("owner_id"),

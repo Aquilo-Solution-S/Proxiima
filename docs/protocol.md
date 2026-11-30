@@ -313,7 +313,7 @@ own fallback.
 | Missing or invisible entity / route; unknown or expired MCP session | 404 |
 | Invalid input or unknown schema; malformed Host or CORS preflight | 400 |
 | Tool input requires unchanged admission (`input-not-admitted`) | 400 |
-| Idempotency, storage, or suppression conflict | 409 |
+| Idempotency, storage, or suppression conflict; a host's owner cap refused the write (`owner-cap-memories`, `owner-cap-cited-bytes`) | 409 |
 | Request body over the listener's limit | 413 |
 | Layering violation | 422 |
 | Tool failure (`tool-failure`, the tool's text) | 422 |
@@ -321,6 +321,10 @@ own fallback.
 | Another store did not answer (`store-unavailable`, retryable) | 503 |
 | MCP session limit reached (`session-limit-reached`, retryable) | 503 |
 | Internal/deployment failure | 500 |
+
+A write a host's owner cap refuses fails over MCP with JSON-RPC `-32600` and
+`error.data` `{"code": "owner_cap_memories"}` or `{"code": "owner_cap_cited_bytes"}`
+(REST `409`, type `owner-cap-memories` or `owner-cap-cited-bytes`).
 
 A memory on another store that the store did not answer for (it failed, timed
 out, or answered for a different memory) is never reported as missing: nothing
