@@ -62,8 +62,8 @@ impl WriteSpaces {
         Self(WriteAdmission::Declined)
     }
 
-    /// No embedding work for `owner`, whose route
-    /// [names nothing](EmbeddingRoute::names_nothing) below its minimum
+    /// No embedding work for `owner`, ingested through a route that
+    /// [names nothing](EmbeddingRoute::names_nothing), whatever its minimum
     /// (`Proxiima.Embeddings.storedWithoutRoute`): the write still takes the
     /// Owner's route revision lock shared, in the order a routed write takes
     /// it, but checks no minimum and raises none. The catch-up embeds it.
@@ -125,9 +125,8 @@ impl WriteSpaces {
         matches!(self.0, WriteAdmission::Declined)
     }
 
-    /// Whether the write's route named nothing below the Owner's minimum
-    /// ([`Self::unrouted`]), so storage takes the route revision lock but
-    /// admits no route.
+    /// Whether the write's route named nothing ([`Self::unrouted`]), so
+    /// storage takes the route revision lock but admits no route.
     #[must_use]
     pub const fn is_unrouted(&self) -> bool {
         matches!(self.0, WriteAdmission::Unrouted { .. })

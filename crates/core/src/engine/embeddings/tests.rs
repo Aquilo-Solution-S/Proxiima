@@ -2509,6 +2509,16 @@ async fn a_write_through_a_route_that_names_nothing_is_stored_without_jobs() {
         assert_eq!(row["out"], actual, "{row}");
     }
 
+    // With no minimum read, as when a fence commits after the read and
+    // before the write's transaction, such a route is unrouted all the same.
+    let store = Arc::new(MoveStore::default());
+    let engine = move_engine(&store, EmbeddingRoute::none());
+    let (spaces, _guard) = engine
+        .ingest_route_in(&owner, None)
+        .await
+        .expect("a route that names nothing stores the memory");
+    assert_eq!(spaces, crate::WriteSpaces::unrouted(owner));
+
     // A cached route below the minimum is looked up past the cache; an
     // authoritative answer that names nothing stores the memory too.
     let store = Arc::new(MoveStore::default());

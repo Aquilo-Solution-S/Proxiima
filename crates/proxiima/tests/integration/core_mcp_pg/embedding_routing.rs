@@ -1495,9 +1495,10 @@ async fn a_unit_does_not_wait_on_a_same_owner_raise_behind_its_fence() {
 /// series lock, and stays open; a writer appending to that series through
 /// the Owner's first revisioned route takes the floor-write lock exclusively
 /// to raise the minimum and waits on the series. The unit's next write, an
-/// ingest through the unrevisioned route that names no space, is retryable
-/// at once instead of waiting on the floor-write lock, which would close the
-/// cycle, and once the unit is dropped the writer raises the minimum.
+/// ingest through the unrevisioned route that names no space, is unrouted
+/// (`Proxiima.Embeddings.storedWithoutRoute`): it takes no floor-write lock,
+/// so it is stored at once instead of waiting on the raise, which would
+/// close the cycle, and once the unit commits the writer raises the minimum.
 #[tokio::test]
 async fn an_unrevisioned_write_with_no_space_does_not_wait_on_a_raise_behind_its_forget() {
     use proxiima_core::embedding::{EmbeddingDim, EmbeddingRoute};
@@ -1542,7 +1543,7 @@ async fn an_unrevisioned_write_with_no_space_does_not_wait_on_a_raise_behind_its
         wait_for_advisory_waiters(&fixture.admin_pool, 1).await?;
         fixture.router.set_route(owner, EmbeddingRoute::none());
 
-        let refused = tokio::time::timeout(
+        let stored = tokio::time::timeout(
             RETRY_RECOVERY_PATIENCE,
             unit.ingest_fact(proxiima_core::FactWrite::new(
                 owner,
@@ -1551,15 +1552,13 @@ async fn an_unrevisioned_write_with_no_space_does_not_wait_on_a_raise_behind_its
             )),
         )
         .await
-        .map_err(|_| "the unit waited on the appender's floor raise")?
-        .expect_err("the appender holds the floor-write lock exclusively");
+        .map_err(|_| "the unit waited on the appender's floor raise")??;
+        unit.commit().await?;
+        let handle = stored.memory_id.into_inner().to_string();
         assert!(
-            refused
-                .to_string()
-                .contains("concurrent embedding route floor raise"),
-            "{refused}"
+            fixture.job_statuses(&handle).await?.is_empty(),
+            "an unrouted ingest queues no job"
         );
-        drop(unit);
         tokio::time::timeout(RETRY_RECOVERY_PATIENCE, append)
             .await
             .map_err(|_| "the appender never finished")??

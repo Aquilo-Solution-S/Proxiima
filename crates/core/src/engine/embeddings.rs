@@ -938,10 +938,10 @@ impl Engine {
 
     /// [`Self::write_route`] for a memory a write ingests, reading the
     /// minimum in `session` when a unit of work holds one open: its
-    /// connection may be the pool's last. Where an authoritative route that
-    /// [names nothing](EmbeddingRoute::names_nothing) lags `owner`'s durable
-    /// minimum, the write declines its embedding work instead of being
-    /// refused: the memory is stored, searchable by words, and
+    /// connection may be the pool's last. Through a route that
+    /// [names nothing](EmbeddingRoute::names_nothing), at or below `owner`'s
+    /// durable minimum, the write is unrouted instead of being refused: the
+    /// memory is stored, searchable by words, and
     /// [`Self::reconcile_embeddings`] queues it once a route names a space.
     /// Every other route admits the write as [`Self::write_route`] does.
     /// `Proxiima.Embeddings.storedWithoutRoute`.
@@ -955,7 +955,11 @@ impl Engine {
             None => self.embedding_route_at_floor(owner).await,
             Some(session) => self.embedding_route_at_session_floor(owner, session).await,
         };
+        // Whatever minimum was read before the write's transaction: a fence
+        // that commits in between raises it, and storage would then refuse a
+        // routed write that names nothing.
         let spaces = match route {
+            Ok(route) if route.names_nothing() => crate::WriteSpaces::unrouted(*owner),
             Err(FloorRouteError::Lags { route, .. }) if route.names_nothing() => {
                 crate::WriteSpaces::unrouted(*owner)
             }
