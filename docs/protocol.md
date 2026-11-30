@@ -335,11 +335,14 @@ derive sources, interpret subjects) fails with JSON-RPC `-32000` and `error.data
 `{"code": "store_unavailable", "store": N}` (REST `503`, type
 `store-unavailable`); retry it. The batch read `proxiima://memories` lists such
 ids in `unanswered`, beside `missing` (an answered not-found, erased, or
-unknown store). Lineage keeps such an origin as a node with status
-`unavailable` and an `unavailable_reason`: `store unavailable`, `deadline
-exceeded`, or `origin limit exceeded`. Lineage names an origin its store
-refuses the caller, or that no store knows, nowhere: its edge has the target
-`redacted target` and it has no node. The edge to another
+unknown store). A walk names another store's memory only to a caller that
+store admitted to it. Lineage keeps an origin it could not read as a node
+with no `store`: an erased one has the `memory` and edge target `erased
+target` and status `erased`; an unanswered one has `redacted target`,
+status `unavailable` and an `unavailable_reason`: `store unavailable`,
+`deadline exceeded`, or `origin limit exceeded`. An origin its store
+refuses the caller, or that no store knows, has only an edge, with the
+target `redacted target`. The edge to another
 store's memory carries its recorded kind: `origin` for a derivation's source,
 `reference` for an interpretation's subject, `read` for a memory the host says
 the session read (descendant walks from that memory cannot see it). Lineage ancestors and
@@ -347,14 +350,17 @@ the session read (descendant walks from that memory cannot see it). Lineage ance
 payload subjects such as an interpretation's (`reference`), and other stores'
 memories as leaves. A lineage page holds at most `limit` edges, other-store
 ones included. A page that leaves edges for the next ends on an edge whose
-target the reader may know, so its cursor names no redacted target: it hands
-trailing redacted edges on, and runs past `limit` only when its first `limit`
-edges all have a redacted target, through the next one that does not. In
-`core_think` such a memory is a leaf visit with `store`, its
-`edge` kind, and a `status`/`unavailable_reason` when it could not be read.
-One its store refuses the caller, or that no store knows, is a visit whose
-`handle` is `redacted target`, with no `store` or `status`, and a
-`core_think` page that continues never ends on it, as a lineage page does not.
+target it names, so its cursor names no other target: it hands trailing
+unnamed edges on, and runs past `limit` only when none of its first
+`limit` edges has a target it names, through the next one that does. A
+page that names an item before the first memory the call's cap on
+other-store reads left unread ends before that memory, so that the next
+page reads it. In
+`core_think` such a memory is a leaf visit with `store` and its `edge`
+kind. One it could not read has the `handle` `erased target` or `redacted
+target`, no `store`, and the `status`/`unavailable_reason` a lineage node
+gets, none when its store refused the caller; a `core_think` page that
+continues never ends on it, as a lineage page does not.
 
 Goal evidence (`core_goal` set, modify, decompose children, `mark_achieved`)
 may name a memory on another store. The write reads it there as the caller

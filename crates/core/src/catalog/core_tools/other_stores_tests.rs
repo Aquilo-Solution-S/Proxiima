@@ -3,8 +3,8 @@ use crate::UserId;
 use crate::catalog::core_tools::memory::derive::MAX_SOURCE_HANDLES;
 use crate::catalog::core_tools::memory_spaces::test_ctx::ctx_for;
 use crate::storage_ports::other_stores::{
-    OtherStores, RemoteEdge, RemoteEdgeTarget, RemoteHit, RemoteLineageEdge, RemoteLineageNode,
-    RemoteRead, StoreInfo,
+    NodeStatus, OtherStores, RemoteEdge, RemoteEdgeTarget, RemoteHit, RemoteLineageEdge,
+    RemoteLineageNode, RemoteRead, StoreInfo, UnavailableReason,
 };
 use futures::future::BoxFuture;
 
@@ -506,12 +506,14 @@ enum GraphAnswer {
 }
 
 /// Store 1 holds `memory`, a Fact `citing` that refers to it, and the
-/// `ancestor` it was made from.
+/// `ancestor` it was made from; `ancestor` was made from `unread`, of a
+/// further store, which store 1 could not read for the caller.
 struct GraphStore {
     answer: GraphAnswer,
     memory: uuid::Uuid,
     citing: uuid::Uuid,
     ancestor: uuid::Uuid,
+    unread: uuid::Uuid,
     cursors: std::sync::Mutex<Vec<Option<String>>>,
     reads: std::sync::atomic::AtomicUsize,
 }
@@ -523,6 +525,7 @@ impl GraphStore {
             memory: crate::new_memory_uuid(1),
             citing: crate::new_memory_uuid(1),
             ancestor: crate::new_memory_uuid(1),
+            unread: crate::new_memory_uuid(2),
             cursors: std::sync::Mutex::new(Vec::new()),
             reads: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -538,7 +541,7 @@ impl GraphStore {
 
     fn node(handle: uuid::Uuid, distance: u8) -> RemoteLineageNode {
         RemoteLineageNode {
-            handle,
+            memory: RemoteEdgeTarget::Visible(handle),
             owner: Some(crate::OwnerId::new(uuid::Uuid::from_u128(2))),
             kind: "fact".into(),
             schema_id: "test/fact-v1".into(),
@@ -606,14 +609,34 @@ impl OtherStores for GraphStore {
             .lock()
             .expect("cursor log")
             .push(page.cursor.clone());
+        // Store 1 names the leaf it could not read, as a store must not.
+        let unread = RemoteLineageNode {
+            owner: None,
+            snippet: String::new(),
+            status: Some(NodeStatus::Unavailable),
+            unavailable_reason: Some(UnavailableReason::OriginLimitExceeded),
+            ..Self::node(self.unread, 2)
+        };
         let ancestors = RemoteAncestors {
-            nodes: vec![Self::node(self.memory, 0), Self::node(self.ancestor, 1)],
-            edges: vec![RemoteLineageEdge {
-                source: self.memory,
-                target: RemoteEdgeTarget::Visible(self.ancestor),
-                kind: crate::EdgeKind::Origin,
-                distance: 1,
-            }],
+            nodes: vec![
+                Self::node(self.memory, 0),
+                Self::node(self.ancestor, 1),
+                unread,
+            ],
+            edges: vec![
+                RemoteLineageEdge {
+                    source: self.memory,
+                    target: RemoteEdgeTarget::Visible(self.ancestor),
+                    kind: crate::EdgeKind::Origin,
+                    distance: 1,
+                },
+                RemoteLineageEdge {
+                    source: self.ancestor,
+                    target: RemoteEdgeTarget::Visible(self.unread),
+                    kind: crate::EdgeKind::Origin,
+                    distance: 2,
+                },
+            ],
             next_cursor: Some("owning store cursor".into()),
         };
         Box::pin(async move { self.admit(id, ancestors) })
@@ -719,10 +742,23 @@ async fn a_remote_memory_serves_its_neighbor_edges_and_ancestors_through_its_sto
     assert_eq!(ancestor.distance, 1);
     assert_eq!(ancestor.store, Some(1));
     assert_eq!(ancestor.space, Some(uuid::Uuid::from_u128(2).to_string()));
-    assert_eq!(walk.edges.len(), 1);
+    assert_eq!(walk.edges.len(), 2);
     assert_eq!(walk.edges[0].source, store.memory.to_string());
     assert_eq!(walk.edges[0].target, store.ancestor.to_string());
     assert_eq!(walk.edges[0].kind, crate::EdgeKind::Origin);
+    // The leaf no store admitted the caller to keeps its reason and names
+    // no memory, on its node and on its edge.
+    let unread = walk
+        .nodes
+        .iter()
+        .find(|node| node.unavailable_reason == Some(UnavailableReason::OriginLimitExceeded))
+        .expect("unread node");
+    assert_eq!(unread.memory, "redacted target");
+    assert_eq!(unread.store, None);
+    assert_eq!(walk.edges[1].target, "redacted target");
+    let id = store.unread.to_string();
+    assert!(walk.nodes.iter().all(|node| node.memory != id));
+    assert!(walk.edges.iter().all(|edge| edge.target != id));
     assert!(walk.has_more);
     let next = walk.next_cursor.expect("next page");
     read_graph(&ctx, store.memory, Some(next))

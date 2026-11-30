@@ -210,7 +210,7 @@ impl OtherStores for WrongMemoryStore {
         Box::pin(async {
             Ok(RemoteGraphRead::Found(RemoteAncestors {
                 nodes: vec![RemoteLineageNode {
-                    handle: Uuid::from_u128(2),
+                    memory: RemoteEdgeTarget::Visible(Uuid::from_u128(2)),
                     owner: None,
                     kind: "fact".into(),
                     schema_id: "test/fact-v1".into(),

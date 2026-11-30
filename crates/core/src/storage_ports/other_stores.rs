@@ -387,7 +387,9 @@ pub enum UnavailableReason {
 /// One node of a remote ancestors page.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RemoteLineageNode {
-    pub handle: Uuid,
+    /// The memory, as the store names it to the caller: an erased or unread
+    /// memory of a further store crosses as its sentinel.
+    pub memory: RemoteEdgeTarget,
     /// The memory's owner; `None` on a node the store could not read.
     pub owner: Option<OwnerId>,
     pub kind: String,
@@ -634,10 +636,19 @@ impl OtherStoresService {
             .unwrap_or_else(|_| Err(OtherStoresError::Unavailable("timed out".into())))?;
         if let RemoteGraphRead::Found(ancestors) = &read {
             let start = ancestors.nodes.iter().find(|node| node.distance == 0);
-            if start.is_none_or(|start| start.handle != id) {
+            if start.is_none_or(|start| start.memory != RemoteEdgeTarget::Visible(id)) {
+                let returned = match start.map(|start| start.memory) {
+                    Some(RemoteEdgeTarget::Visible(returned)) => returned,
+                    Some(
+                        RemoteEdgeTarget::Redacted
+                        | RemoteEdgeTarget::Forgotten
+                        | RemoteEdgeTarget::Erased,
+                    )
+                    | None => Uuid::nil(),
+                };
                 return Err(OtherStoresError::MismatchedMemory {
                     requested: id,
-                    returned: start.map_or(Uuid::nil(), |start| start.handle),
+                    returned,
                 });
             }
         }

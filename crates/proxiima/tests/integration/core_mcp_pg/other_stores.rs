@@ -838,13 +838,20 @@ async fn derive_from_a_local_and_a_remote_fact_names_both_and_survives_remote_er
             );
         }
 
-        // The store erases its Fact: the walk renders it erased and the
-        // Abstraction still reads.
+        // The store erases its Fact: the walk renders an erased target that
+        // names no memory, and the Abstraction still reads.
         fake.erase(1, remote_id(1, "fact-1"));
         let lineage = read_test_model_resource(&tools, authz.clone(), owner, &lineage_uri).await?;
-        let erased = node(&lineage, remote_id(1, "fact-1").to_string()).expect("remote node");
+        let erased = node(&lineage, "erased target").expect("erased node");
         assert_eq!(erased["status"], "erased");
         assert_eq!(erased["space"], serde_json::Value::Null, "{erased}");
+        assert!(erased.get("store").is_none(), "{erased}");
+        assert!(
+            !lineage
+                .to_string()
+                .contains(&remote_id(1, "fact-1").to_string()),
+            "{lineage}"
+        );
         let read = read_test_model_resource(
             &tools,
             authz.clone(),
@@ -1386,7 +1393,7 @@ async fn interpret_about_a_remote_memory_reads_it_first_and_walks_it_through_the
         fake.erase(1, remote_id(1, "page-1"));
         let lineage = read_test_model_resource(&tools, authz.clone(), owner, &lineage_uri).await?;
         assert_eq!(
-            node(&lineage, remote_id(1, "page-1").to_string()).expect("remote node")["status"],
+            node(&lineage, "erased target").expect("erased node")["status"],
             "erased"
         );
         let think = call_test_model_tool(
@@ -1401,11 +1408,18 @@ async fn interpret_about_a_remote_memory_reads_it_first_and_walks_it_through_the
             .as_array()
             .expect("visits")
             .iter()
-            .find(|visit| visit["handle"] == remote_id(1, "page-1").to_string())
+            .find(|visit| visit["handle"] == "erased target")
             .cloned()
             .expect("erased remote still visited");
         assert_eq!(erased["status"], "erased", "{think}");
         assert_eq!(erased["kind"], "", "{think}");
+        assert!(erased.get("store").is_none(), "{think}");
+        assert!(
+            !think
+                .to_string()
+                .contains(&remote_id(1, "page-1").to_string()),
+            "{think}"
+        );
         read_test_model_resource(
             &tools,
             authz,

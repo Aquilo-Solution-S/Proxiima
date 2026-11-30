@@ -184,15 +184,41 @@ pub(crate) struct RemoteProjection {
 }
 
 impl RemoteProjection {
-    /// The walk's target for the memory `id` this projects: redacted when
-    /// its store refused the caller it, or no store knows it, so the page
-    /// names it nowhere, as a local target the caller cannot read.
+    /// The walk's target for the memory `id` this projects. It names `id`
+    /// only when its store admitted the caller to it and answered with it;
+    /// an erased memory is an erased target, and any other unread one is a
+    /// redacted target, as a local target the caller cannot read.
     pub(crate) fn target(&self, id: Uuid) -> RemoteEdgeTarget {
         match self.unread {
-            Some(Unread::Unavailable(UnavailableReason::NotReadable)) => RemoteEdgeTarget::Redacted,
-            None | Some(Unread::Erased | Unread::Unavailable(_)) => RemoteEdgeTarget::Visible(id),
+            None => RemoteEdgeTarget::Visible(id),
+            Some(Unread::Erased) => RemoteEdgeTarget::Erased,
+            Some(Unread::Unavailable(_)) => RemoteEdgeTarget::Redacted,
         }
     }
+
+    /// What a walk shows of a leaf it could not read: why, unless its store
+    /// refused the caller it, which shows nothing.
+    pub(crate) fn status(&self) -> Option<Unread> {
+        self.unread
+            .filter(|unread| *unread != Unread::Unavailable(UnavailableReason::NotReadable))
+    }
+}
+
+/// [`crate::page_end`] for a walk whose item `capped`, when there is one, is
+/// the first leaf the call's read cap left unread: the page ends before it,
+/// on the last item it names, so that the next page reads that leaf. A page
+/// that names nothing before it ends as `page_end` says.
+pub(crate) fn page_end_before_cap(
+    len: usize,
+    limit: usize,
+    capped: Option<usize>,
+    names: impl Fn(usize) -> bool,
+) -> usize {
+    let end = crate::page_end(len, limit, &names);
+    capped
+        .filter(|capped| *capped < end)
+        .and_then(|capped| (0..capped).rev().find(|&at| names(at)))
+        .map_or(end, |last| last + 1)
 }
 
 /// Read `handles` (distinct, in walk order) through the port as the caller,
@@ -231,13 +257,19 @@ impl RemoteLeaves {
         self.read.get(&id)
     }
 
-    /// How `id` renders, when the caller may know it; `None` when its store
-    /// refused the caller it, no store knows it, or this call has not asked
-    /// for it. A leaf past the call's read cap is asked for but not read: it
-    /// renders `origin limit exceeded`.
+    /// Whether the call's read cap left `id` unread.
+    pub(crate) fn capped(&self, id: Uuid) -> bool {
+        self.get(id).is_some_and(|leaf| {
+            leaf.unread == Some(Unread::Unavailable(UnavailableReason::OriginLimitExceeded))
+        })
+    }
+
+    /// How `id` renders, when the caller may know it: its store admitted
+    /// the caller to it. `None` for every other leaf, one past the call's
+    /// read cap included, and for one this call has not asked for.
     pub(crate) fn visible(&self, id: Uuid) -> Option<&RemoteProjection> {
         self.get(id)
-            .filter(|leaf| leaf.target(id) != RemoteEdgeTarget::Redacted)
+            .filter(|leaf| leaf.target(id) == RemoteEdgeTarget::Visible(id))
     }
 
     /// Read the `handles` (in walk order) not yet read, as far as the budget

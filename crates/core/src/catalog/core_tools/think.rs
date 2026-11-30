@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use super::ancestry::{AncestorTarget, RemoteLeaves, Unread};
 use crate::catalog::cursor as wire_cursor;
 use crate::protocol::tool as protocol_tool;
-use crate::storage_ports::other_stores::{NodeStatus, UnavailableReason};
+use crate::storage_ports::other_stores::{NodeStatus, RemoteEdgeTarget, UnavailableReason};
 use crate::{EdgeKind, InboundPinQuery, MemoryId};
 use crate::{Tool, ToolCtx, ToolError};
 
@@ -98,9 +98,11 @@ pub struct ThinkOutput {
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ThinkVisit {
-    /// The memory's UUID, or `redacted target` for another store's memory
-    /// that store does not show the caller; such a visit has a `null`
-    /// `space`, an empty `kind` and `sketch`, and no `store` or `status`.
+    /// The memory's UUID; for another store's memory that store did not
+    /// admit the caller to, `erased target` or `redacted target`. Such a
+    /// visit has a `null` `space`, an empty `kind` and `sketch`, no `store`,
+    /// and the `status` of why it was not read, none when its store refused
+    /// the caller.
     pub handle: String,
     /// The memory's owning space, as a `proxiima://memory/{id}` read reports it: `current`
     /// for the session's own owner, otherwise the owner's key from
@@ -118,8 +120,9 @@ pub struct ThinkVisit {
     /// on seeds and episode siblings.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edge: Option<EdgeKind>,
-    /// Set only on a memory of another store: its store number. Such a
-    /// visit is a leaf; the walk does not continue past it.
+    /// Set only on a memory of another store that admitted the caller to it:
+    /// its store number. Another store's visit is a leaf; the walk does not
+    /// continue past it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub store: Option<u16>,
     /// Set only on an other-store visit that could not be read: `erased`
@@ -261,7 +264,10 @@ async fn pin_bfs(
         if !rest[..head].iter().any(|visit| named(visit, &leaves)) {
             leaves.read(ctx, &remote_handles(&rest[head..window])).await;
         }
-        let end = crate::page_end(rest.len(), limit, |at| {
+        let capped = rest[..window]
+            .iter()
+            .position(|visit| visit.is_remote() && leaves.capped(visit.id.into_inner()));
+        let end = super::ancestry::page_end_before_cap(rest.len(), limit, capped, |at| {
             at < window && named(&rest[at], &leaves)
         });
         if end == rest.len() && window < rest.len() {
@@ -419,20 +425,23 @@ async fn hydrate_visits(
                     depth: visit.depth,
                     edge,
                     store: Some(crate::memory_store_number(handle)),
-                    status: read.unread.map(Unread::status),
-                    unavailable_reason: read.unread.and_then(Unread::reason),
+                    status: None,
+                    unavailable_reason: None,
                 }
             } else {
+                let leaf = leaves.get(handle);
+                let target = leaf.map_or(RemoteEdgeTarget::Redacted, |leaf| leaf.target(handle));
+                let unread = leaf.and_then(super::ancestry::RemoteProjection::status);
                 ThinkVisit {
-                    handle: super::wire_ref::REDACTED_TARGET.to_owned(),
+                    handle: super::wire_ref::format_remote_target(target),
                     space: None,
                     kind: String::new(),
                     sketch: String::new(),
                     depth: visit.depth,
                     edge,
                     store: None,
-                    status: None,
-                    unavailable_reason: None,
+                    status: unread.map(Unread::status),
+                    unavailable_reason: unread.and_then(Unread::reason),
                 }
             }
         })

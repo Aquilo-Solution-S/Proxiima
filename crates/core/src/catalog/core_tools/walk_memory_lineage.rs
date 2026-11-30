@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::ancestry::{AncestorEdge, AncestorTarget, RemoteLeaves, Unread};
+use super::ancestry::{AncestorEdge, AncestorTarget, RemoteLeaves};
 use crate::catalog::cursor as wire_cursor;
 use crate::storage_ports::other_stores::{NodeStatus, RemoteEdgeTarget, UnavailableReason};
 use crate::verbs::query::{MemoryLineageCursor, MemoryLineageDirection, MemoryLineageRequest};
@@ -92,6 +92,8 @@ pub struct WalkMemoryLineageOutput {
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct LineageNodeOutput {
+    /// The memory's UUID; for another store's memory that store did not
+    /// admit the caller to, `erased target` or `redacted target`.
     pub memory: String,
     /// The memory's owning space, as a `proxiima://memory/{id}` read reports it: `current`
     /// for the session's own owner, otherwise the owner's key from
@@ -108,12 +110,13 @@ pub struct LineageNodeOutput {
     /// reached this memory, in either direction and on every page, as on
     /// its edges.
     pub distance: u8,
-    /// Set only on a node of another store: its store number.
+    /// Set only on a node of another store that admitted the caller to it:
+    /// its store number.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub store: Option<u16>,
-    /// Set on an other-store node that could not be read: `erased` (the
-    /// store erased it) or `unavailable` (the store did not answer, or the
-    /// page's cap on other-store reads was reached); and on
+    /// Set on an other-store node that could not be read, which names no
+    /// memory: `erased` (the store erased it) or `unavailable` (the store
+    /// did not answer, or the call's cap on other-store reads was reached); and on
     /// a local node the caller could read but which is forgotten: `forgotten`
     /// (no snippet; the walk stops there). The walk never fails on such a
     /// node.
@@ -316,20 +319,38 @@ async fn remote_ancestors(
     };
     let ancestors = super::other_stores::read_ancestors(ctx, start.into_inner(), &page).await?;
     let local = engine.store_number();
+    // A memory the walk could not read names none, as on a local walk,
+    // however the store named it; its edges name it no more than its node.
+    let mut unread = HashMap::new();
     let nodes = ancestors
         .nodes
         .into_iter()
         .map(|node| {
-            let store = crate::memory_store_number(node.handle);
+            let memory = match node.status {
+                Some(NodeStatus::Erased) => RemoteEdgeTarget::Erased,
+                Some(NodeStatus::Unavailable) => RemoteEdgeTarget::Redacted,
+                None | Some(NodeStatus::Forgotten) => node.memory,
+            };
+            if let RemoteEdgeTarget::Visible(id) = node.memory
+                && memory != node.memory
+            {
+                unread.insert(id, memory);
+            }
+            let store = match memory {
+                RemoteEdgeTarget::Visible(id) => Some(crate::memory_store_number(id)),
+                RemoteEdgeTarget::Redacted
+                | RemoteEdgeTarget::Forgotten
+                | RemoteEdgeTarget::Erased => None,
+            };
             LineageNodeOutput {
-                memory: node.handle.to_string(),
+                memory: super::wire_ref::format_remote_target(memory),
                 // `Proxiima.Query.spaceLabel`.
                 space: node.owner.map(|owner| owner.to_string()),
                 kind: node.kind,
                 schema_id: node.schema_id,
                 snippet: node.snippet,
                 distance: node.distance,
-                store: (store != local).then_some(store),
+                store: store.filter(|store| *store != local),
                 status: node.status,
                 unavailable_reason: node.unavailable_reason,
             }
@@ -338,11 +359,19 @@ async fn remote_ancestors(
     let edges = ancestors
         .edges
         .into_iter()
-        .map(|edge| LineageEdgeOutput {
-            source: edge.source.to_string(),
-            target: super::wire_ref::format_remote_target(edge.target),
-            kind: edge.kind,
-            distance: edge.distance,
+        .map(|edge| {
+            let target = match edge.target {
+                RemoteEdgeTarget::Visible(id) => unread.get(&id).copied().unwrap_or(edge.target),
+                target @ (RemoteEdgeTarget::Redacted
+                | RemoteEdgeTarget::Forgotten
+                | RemoteEdgeTarget::Erased) => target,
+            };
+            LineageEdgeOutput {
+                source: edge.source.to_string(),
+                target: super::wire_ref::format_remote_target(target),
+                kind: edge.kind,
+                distance: edge.distance,
+            }
         })
         .collect();
     let next_cursor = ancestors
@@ -419,7 +448,12 @@ async fn walk_ancestors(
     loop {
         let walk = collect_ancestor_hops(ctx, engine, start, depth, resume, bound).await?;
         let seen = AncestorSeen::read(ctx, engine, start, &walk.hops, leaves).await?;
-        let end = crate::page_end(walk.hops.len(), page_len, |at| seen.names(&walk.hops[at]));
+        let capped = walk.hops.iter().position(
+            |hop| matches!(hop.edge.target, AncestorTarget::Remote(id) if seen.remote.capped(id)),
+        );
+        let end = super::ancestry::page_end_before_cap(walk.hops.len(), page_len, capped, |at| {
+            seen.names(&walk.hops[at])
+        });
         if end == walk.hops.len() && !walk.exhausted {
             bound = bound.saturating_mul(2).max(page_len.saturating_add(1));
             leaves = seen.remote;
@@ -592,10 +626,7 @@ impl AncestorSeen {
                     crate::project_memory_target(id, &self.live, &self.unread)
                         != crate::EdgeTargetProjection::Redacted
                 }
-                AncestorTarget::Remote(id) => self
-                    .remote
-                    .get(id)
-                    .is_some_and(|leaf| leaf.target(id) != RemoteEdgeTarget::Redacted),
+                AncestorTarget::Remote(id) => self.remote.visible(id).is_some(),
             }
     }
 }
@@ -688,9 +719,11 @@ async fn render_ancestor_page(
 /// Other-store edges of the page's nodes, each target as its store answered
 /// the caller (`remote`). A node of another store is a leaf at its edge's
 /// distance, over an edge of the recorded kind (`origin`, or `reference`
-/// for an interpretation's subject); erased or unanswered targets render
-/// with a `status` instead of failing the walk. A target its store refused
-/// the caller, or that no store knows, is a redacted target with no node.
+/// for an interpretation's subject). Only a memory its store admitted the
+/// caller to is named. An erased or unanswered one is an `erased target`
+/// or `redacted target` node with a `status` and no `store`, instead of
+/// failing the walk; one its store refused the caller, or that no store
+/// knows, is a redacted target with no node.
 fn append_external_edges(
     nodes: &mut Vec<LineageNodeOutput>,
     edges: &mut Vec<LineageEdgeOutput>,
@@ -701,23 +734,38 @@ fn append_external_edges(
     for (memory_id, origin, edge_kind, distance) in external {
         // Every leaf of the page was read with it; one that was not is
         // named nowhere.
-        let target = remote
-            .get(origin)
-            .map_or(RemoteEdgeTarget::Redacted, |leaf| leaf.target(origin));
-        if let (RemoteEdgeTarget::Visible(_), Some(leaf)) = (target, remote.get(origin))
+        let leaf = remote.get(origin);
+        let target = leaf.map_or(RemoteEdgeTarget::Redacted, |leaf| leaf.target(origin));
+        if let Some(leaf) = leaf
             && placed.insert(origin)
         {
-            nodes.push(LineageNodeOutput {
-                memory: origin.to_string(),
-                space: leaf.space.clone(),
-                kind: leaf.kind.clone(),
-                schema_id: leaf.schema_id.clone(),
-                snippet: leaf.snippet.clone(),
-                distance,
-                store: Some(crate::memory_store_number(origin)),
-                status: leaf.unread.map(Unread::status),
-                unavailable_reason: leaf.unread.and_then(Unread::reason),
-            });
+            let node = match target {
+                RemoteEdgeTarget::Visible(_) => Some(LineageNodeOutput {
+                    memory: origin.to_string(),
+                    space: leaf.space.clone(),
+                    kind: leaf.kind.clone(),
+                    schema_id: leaf.schema_id.clone(),
+                    snippet: leaf.snippet.clone(),
+                    distance,
+                    store: Some(crate::memory_store_number(origin)),
+                    status: None,
+                    unavailable_reason: None,
+                }),
+                RemoteEdgeTarget::Redacted
+                | RemoteEdgeTarget::Erased
+                | RemoteEdgeTarget::Forgotten => leaf.status().map(|unread| LineageNodeOutput {
+                    memory: super::wire_ref::format_remote_target(target),
+                    space: None,
+                    kind: String::new(),
+                    schema_id: String::new(),
+                    snippet: String::new(),
+                    distance,
+                    store: None,
+                    status: Some(unread.status()),
+                    unavailable_reason: unread.reason(),
+                }),
+            };
+            nodes.extend(node);
         }
         edges.push(LineageEdgeOutput {
             source: memory_id.into_inner().to_string(),
@@ -730,6 +778,7 @@ fn append_external_edges(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -928,6 +977,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    #[allow(clippy::too_many_lines)] // one page at the cap and the deadline, read and rendered
     async fn lineage_page_deduplicates_caps_and_deadline_marks_origins() {
         let mut ctx = ctx_for(UserId::new(uuid::Uuid::now_v7()), Vec::new());
         let reads = Arc::new(AtomicUsize::new(0));
@@ -979,20 +1029,39 @@ mod tests {
         assert!(started.elapsed() <= deadline);
         assert_eq!(reads.load(Ordering::SeqCst), 48);
         assert_eq!(nodes.len(), 200 + 255);
-        let remote = nodes
+        // The 40 leaves read in time are named; the 24 the deadline cut and
+        // the 191 past the cap keep their reason and name no memory.
+        let named = nodes
             .iter()
             .filter(|node| node.store.is_some())
             .collect::<Vec<_>>();
+        assert_eq!(named.len(), 40);
+        assert!(named.iter().all(|node| node.status.is_none()));
+        let remote = nodes
+            .iter()
+            .filter(|node| node.status.is_some())
+            .collect::<Vec<_>>();
+        assert_eq!(remote.len(), 215);
+        assert!(remote.iter().all(|node| {
+            node.status == Some(NodeStatus::Unavailable)
+                && node.memory == super::super::wire_ref::REDACTED_TARGET
+                && node.store.is_none()
+        }));
+        let named_ids: HashSet<&str> = named.iter().map(|node| node.memory.as_str()).collect();
+        let unread_ids = remote_ids
+            .iter()
+            .map(ToString::to_string)
+            .filter(|id| !named_ids.contains(id.as_str()))
+            .collect::<HashSet<_>>();
+        assert_eq!(unread_ids.len(), 215);
+        assert!(nodes.iter().all(|node| !unread_ids.contains(&node.memory)));
+        assert!(edges.iter().all(|edge| !unread_ids.contains(&edge.target)));
         assert_eq!(
-            remote.iter().filter(|node| node.status.is_none()).count(),
-            40
-        );
-        assert_eq!(
-            remote
+            edges
                 .iter()
-                .filter(|node| node.status == Some(NodeStatus::Unavailable))
+                .filter(|edge| edge.target == super::super::wire_ref::REDACTED_TARGET)
                 .count(),
-            215
+            200 * 215
         );
         assert_eq!(
             remote
@@ -1021,6 +1090,52 @@ mod tests {
                 .iter()
                 .any(|node| node.unavailable_reason == Some(UnavailableReason::DeadlineExceeded))
         );
+    }
+
+    /// A page ends before the first leaf the read cap left unread, on the
+    /// last item it names, even when everything fits within `limit`, so the
+    /// next page reads that leaf; a page that names nothing before it ends
+    /// as `page_end` says.
+    #[test]
+    fn a_page_hands_a_leaf_the_cap_left_unread_to_the_next() {
+        use crate::catalog::core_tools::ancestry::page_end_before_cap;
+        let named = |at: usize| at != 2;
+        assert_eq!(page_end_before_cap(65, 100, Some(64), |_| true), 64);
+        assert_eq!(page_end_before_cap(65, 100, None, |_| true), 65);
+        assert_eq!(page_end_before_cap(6, 10, Some(3), named), 2);
+        assert_eq!(page_end_before_cap(6, 2, Some(4), named), 2);
+        assert_eq!(page_end_before_cap(3, 10, Some(0), |_| true), 3);
+    }
+
+    /// A leaf names its memory only to a reader its store admitted to it:
+    /// erased, refused, unanswered, cut by the deadline or past the cap, it
+    /// names none.
+    #[test]
+    fn a_leaf_names_its_memory_only_to_a_reader_its_store_admitted() {
+        use crate::storage_ports::other_stores::{ReadOrigin, RemoteEdgeTarget};
+        let id = crate::new_memory_uuid(1);
+        let target = |read: Option<&Result<RemoteOriginRead, OtherStoresError>>, capped| {
+            project_remote_read(read, capped).target(id)
+        };
+        let found = Ok(RemoteOriginRead::Found(
+            ReadOrigin::for_tests(id, crate::EntityKind::Fact),
+            Box::new(RemoteMemory::fixture(id)),
+        ));
+        assert_eq!(target(Some(&found), false), RemoteEdgeTarget::Visible(id));
+        assert_eq!(
+            target(Some(&Ok(RemoteOriginRead::Erased)), false),
+            RemoteEdgeTarget::Erased
+        );
+        for unread in [
+            Ok(RemoteOriginRead::NotFound),
+            Err(OtherStoresError::UnknownStore(1)),
+            Err(OtherStoresError::Unavailable("down".into())),
+            Err(OtherStoresError::DeadlineExceeded),
+        ] {
+            assert_eq!(target(Some(&unread), false), RemoteEdgeTarget::Redacted);
+        }
+        assert_eq!(target(None, true), RemoteEdgeTarget::Redacted);
+        assert_eq!(target(None, false), RemoteEdgeTarget::Redacted);
     }
 
     /// A call that asks again for a leaf it already read keeps the first
