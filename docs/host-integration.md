@@ -1373,14 +1373,19 @@ it (zero-gap promotion, after step 7).
    stores the memory, searchable by words, with no embedding work. Any other
    write through such a route below the minimum still refuses. The catch-up
    (`engine.reconcile_embeddings`) queues it once a route names a space
-   ([`storedWithoutRoute`](ledger.md#embeddings)). Every write whose route
-   names no space records a catch-up for its Owner in its own transaction, and
+   ([`storedWithoutRoute`](ledger.md#embeddings)). With an embedding router,
+   every write whose route names no space records a catch-up for its Owner in
+   its own transaction, and
    every embedding drain reconciles the Owners that owe one and clears the
    catch-ups it read once their route names no space at or above the
    Owner's minimum or nothing is left to queue; one recorded after that read
    stays, and so does an Owner whose open writes hold its route revision
    lock
-   ([`catchUpOwed`](ledger.md#embeddings)). So a memory whose write commits
+   ([`catchUpOwed`](ledger.md#embeddings)). Each drain pass reads one page
+   of a traversal bounded by the newest catch-up stored when it began, so an
+   Owner still owed is reached again within the next traversal however many
+   catch-ups arrive meanwhile. An engine without an embedding router records
+   none: a host that adds a router later re-embeds through its own switch. So a memory whose write commits
    after the host's catch-up finished is still embedded, with no further
    catch-up.
 3. Run `engine.reconcile_embeddings_for_owner_at_revision(&owner,

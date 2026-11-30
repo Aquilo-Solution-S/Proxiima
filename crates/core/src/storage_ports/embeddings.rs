@@ -561,6 +561,25 @@ pub struct EmbeddingCatchUp {
     pub writes: Vec<uuid::Uuid>,
 }
 
+/// Where a traversal of the catch-ups continues: after an Owner, and only
+/// through the newest catch-up stored when the traversal began. The
+/// traversal moves through Owners in increasing id order and ends on a short
+/// page, so it ends however many catch-ups are recorded meanwhile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CatchUpCursor {
+    pub after: crate::OwnerId,
+    pub until: uuid::Uuid,
+}
+
+/// One page of a catch-up traversal.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EmbeddingCatchUps {
+    pub owed: Vec<EmbeddingCatchUp>,
+    /// The newest catch-up the traversal covers: the cursor's, or the newest
+    /// stored when it began; `None` when none was stored.
+    pub until: Option<uuid::Uuid>,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EmbeddingReconcileOutcome {
     pub scanned: u64,
@@ -1077,16 +1096,18 @@ pub trait EmbeddingMaintenancePort: Send + Sync {
         proof: OperatorMaintenanceProof,
     ) -> Result<EmbeddingPurgeOutcome, StorageError>;
 
-    /// The committed catch-ups of the Owners after `after`, in id order, up
-    /// to `limit` writes (`Proxiima.Embeddings.catchUpOwed`). Each write
-    /// that stored a memory through a route naming no space recorded one in
-    /// its own transaction.
+    /// The committed catch-ups of the Owners after the cursor's, through its
+    /// `until`, in id order, up to `limit` writes; without a cursor, from the
+    /// first Owner through the newest stored now
+    /// (`Proxiima.Embeddings.catchUpOwed`). Each write that stored a memory
+    /// through a route naming no space recorded one in its own transaction,
+    /// when its engine has a router ([`crate::WriteSpaces::owes_catch_up`]).
     async fn embedding_catch_ups(
         &self,
-        after: Option<crate::OwnerId>,
+        cursor: Option<CatchUpCursor>,
         limit: i64,
         proof: OperatorMaintenanceProof,
-    ) -> Result<Vec<EmbeddingCatchUp>, StorageError>;
+    ) -> Result<EmbeddingCatchUps, StorageError>;
 
     /// Clear the catch-up writes `catch_up` read, once the reconcile after
     /// that read covered their memories. A write recorded since stays owed.

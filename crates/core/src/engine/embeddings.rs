@@ -933,7 +933,17 @@ impl Engine {
     ) -> Result<(crate::WriteSpaces, WriteRouteGuard), ProtocolError> {
         let guard = self.embedding_control.admit_write(*owner);
         let route = refused_write(owner, self.embedding_route_at_floor(owner).await)?;
-        Ok((route.write_spaces(*owner), guard))
+        Ok((self.routed(route.write_spaces(*owner)), guard))
+    }
+
+    /// `spaces` as this engine routes them: without a router, a write owes
+    /// no catch-up, since no drain runs to settle it.
+    fn routed(&self, spaces: crate::WriteSpaces) -> crate::WriteSpaces {
+        if self.embedding_router.is_some() {
+            spaces
+        } else {
+            spaces.without_router()
+        }
     }
 
     /// [`Self::write_route`] for a memory a write ingests, reading the
@@ -965,7 +975,7 @@ impl Engine {
             }
             route => refused_write(owner, route)?.write_spaces(*owner),
         };
-        Ok((spaces, guard))
+        Ok((self.routed(spaces), guard))
     }
 
     /// `owner`'s route at or above its durable minimum revision
@@ -1409,9 +1419,13 @@ impl Engine {
     /// reconcile queued every memory its route's spaces lack; a write
     /// recorded since stays owed. An Owner whose route fails, lags its
     /// durable minimum, moves under the reconcile or has more left stays
-    /// owed, and the next pass continues after the last Owner this one read,
-    /// so no Owner holds the others back. A stop ends the pass before the
-    /// next Owner, and drops one in flight, which then clears nothing.
+    /// owed. Each pass reads one page of a traversal bounded by the newest
+    /// catch-up stored when it began, and the next pass continues after
+    /// the last Owner this one reached; a short page ends the traversal and
+    /// the next pass begins another. So no Owner holds the others back, and
+    /// one still owed is reached again within the next traversal however
+    /// many catch-ups are recorded meanwhile. A stop ends the pass before
+    /// the next Owner, and drops one in flight, which then clears nothing.
     async fn catch_up_owed_owners<F: std::future::Future<Output = ()>>(
         &self,
         stop: &DrainStop<'_, F>,
@@ -1419,20 +1433,29 @@ impl Engine {
         const WRITES: i64 = 256;
         let maintenance = &self.storage.owner_inverse.embedding_maintenance;
         let proof = crate::storage_ports::OperatorMaintenanceProof::new;
-        let after = self.embedding_control.catch_up_after();
-        let owed = maintenance
-            .embedding_catch_ups(after, WRITES, proof())
+        let mut position = self.embedding_control.catch_up();
+        let page = maintenance
+            .embedding_catch_ups(position.cursor, WRITES, proof())
             .await?;
-        let read: usize = owed.iter().map(|catch_up| catch_up.writes.len()).sum();
+        let read: usize = page.owed.iter().map(|catch_up| catch_up.writes.len()).sum();
         let full = i64::try_from(read).unwrap_or(i64::MAX) >= WRITES;
-        for catch_up in owed {
+        let Some(until) = page.until else {
+            self.embedding_control.advance_catch_up(&mut position, None);
+            return Ok(());
+        };
+        for catch_up in page.owed {
             let caught_up = tokio::select! {
                 biased;
                 () = stop.wait() => return Ok(()),
                 caught_up = self.catch_up_owner(&catch_up.owner) => caught_up,
             };
-            self.embedding_control
-                .set_catch_up_after(Some(catch_up.owner));
+            self.embedding_control.advance_catch_up(
+                &mut position,
+                Some(crate::CatchUpCursor {
+                    after: catch_up.owner,
+                    until,
+                }),
+            );
             match caught_up {
                 Ok(true) => {
                     if let Err(error) = maintenance
@@ -1449,7 +1472,7 @@ impl Engine {
             }
         }
         if !full {
-            self.embedding_control.set_catch_up_after(None);
+            self.embedding_control.advance_catch_up(&mut position, None);
         }
         Ok(())
     }

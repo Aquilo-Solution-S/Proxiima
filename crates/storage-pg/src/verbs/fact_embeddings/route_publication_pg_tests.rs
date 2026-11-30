@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use proxiima_core::embedding::EmbeddingDim;
 use proxiima_core::{
-    EmbeddingReconcileScope, EmbeddingSpace, MemoryId, OpenWrites, OwnerId, OwnerReconcileOptions,
-    StorageError, UserId, WriteSpaces,
+    CatchUpCursor, EmbeddingCatchUps, EmbeddingReconcileScope, EmbeddingSpace, MemoryId,
+    OpenWrites, OwnerId, OwnerReconcileOptions, StorageError, UserId, WriteSpaces,
 };
 use uuid::Uuid;
 
@@ -191,8 +191,11 @@ async fn a_reconcile_across_two_spaces_writes_nothing_once_a_newer_revision_is_p
 }
 
 /// Every write through a route naming no space records a catch-up, unrouted
-/// or at a revision; a settle clears the ones it read, and one recorded after
-/// that read stays (`Proxiima.Embeddings.a_write_recorded_since_keeps_the_catch_up`).
+/// or at a revision, unless the engine has no router; a settle clears the
+/// ones it read, and one recorded after that read stays
+/// (`Proxiima.Embeddings.a_write_recorded_since_keeps_the_catch_up`). A
+/// traversal is bounded by the newest catch-up stored when it began, so one
+/// recorded after it, past the bound, waits for the next.
 #[tokio::test]
 async fn a_settle_clears_only_the_catch_ups_it_read() {
     let (pg, _guard) = fresh_pg("catch_ups").await;
@@ -213,29 +216,57 @@ async fn a_settle_clears_only_the_catch_ups_it_read() {
             tx.commit().await.unwrap();
         }
     };
+    let read = |cursor| {
+        let (pool, platform) = (pool.clone(), platform.clone());
+        async move {
+            super::embedding_catch_ups(&pool, &platform, cursor, 10)
+                .await
+                .unwrap()
+        }
+    };
 
+    record(WriteSpaces::unrouted(owner).without_router()).await;
+    record(WriteSpaces::new(owner, Vec::new(), None).without_router()).await;
+    assert_eq!(
+        read(None).await,
+        EmbeddingCatchUps::default(),
+        "no router, no catch-up"
+    );
     record(WriteSpaces::unrouted(owner)).await;
     record(WriteSpaces::new(owner, Vec::new(), Some(3))).await;
-    let read = super::embedding_catch_ups(&pool, &platform, None, 10)
-        .await
-        .unwrap();
-    assert_eq!(read.len(), 1, "{read:?}");
-    assert_eq!(read[0].owner, owner);
-    assert_eq!(read[0].writes.len(), 2, "both writes owe a catch-up");
+    let first = read(None).await;
+    assert_eq!(first.owed.len(), 1, "{first:?}");
+    assert_eq!(first.owed[0].owner, owner);
+    assert_eq!(first.owed[0].writes.len(), 2, "both writes owe a catch-up");
+    let until = first.until.expect("the traversal's bound");
     record(WriteSpaces::unrouted(owner)).await;
-    super::settle_embedding_catch_up(&pool, &platform, &read[0])
+    let before = OwnerId::from(UserId::new(Uuid::nil()));
+    let again = read(Some(CatchUpCursor {
+        after: before,
+        until,
+    }))
+    .await;
+    assert_eq!(
+        again.owed, first.owed,
+        "a catch-up recorded since waits for the next traversal"
+    );
+    super::settle_embedding_catch_up(&pool, &platform, &first.owed[0])
         .await
         .unwrap();
-    let left = super::embedding_catch_ups(&pool, &platform, None, 10)
-        .await
-        .unwrap();
-    assert_eq!(left.len(), 1, "{left:?}");
-    assert_eq!(left[0].writes.len(), 1, "the write recorded since stays");
+    let left = read(None).await;
+    assert_eq!(left.owed.len(), 1, "{left:?}");
+    assert_eq!(
+        left.owed[0].writes.len(),
+        1,
+        "the write recorded since stays"
+    );
+    let past = read(Some(CatchUpCursor {
+        after: owner,
+        until: left.until.expect("bound"),
+    }))
+    .await;
     assert!(
-        super::embedding_catch_ups(&pool, &platform, Some(owner), 10)
-            .await
-            .unwrap()
-            .is_empty(),
+        past.owed.is_empty(),
         "a read after the last Owner finds none"
     );
 }

@@ -1324,13 +1324,12 @@ mod embedding_tests {
 
             async fn embedding_catch_ups(
                 &self,
-                after: Option<proxiima_core::OwnerId>,
+                cursor: Option<proxiima_core::CatchUpCursor>,
                 limit: i64,
                 proof: proxiima_core::OperatorMaintenanceProof,
-            ) -> Result<Vec<proxiima_core::EmbeddingCatchUp>, proxiima_core::StorageError>
-            {
-                let _ = (after, limit, proof);
-                Ok(Vec::new())
+            ) -> Result<proxiima_core::EmbeddingCatchUps, proxiima_core::StorageError> {
+                let _ = (cursor, limit, proof);
+                Ok(proxiima_core::EmbeddingCatchUps::default())
             }
 
             async fn settle_embedding_catch_up(
@@ -1626,13 +1625,12 @@ mod embedding_tests {
 
             async fn embedding_catch_ups(
                 &self,
-                after: Option<proxiima_core::OwnerId>,
+                cursor: Option<proxiima_core::CatchUpCursor>,
                 limit: i64,
                 proof: proxiima_core::OperatorMaintenanceProof,
-            ) -> Result<Vec<proxiima_core::EmbeddingCatchUp>, proxiima_core::StorageError>
-            {
-                let _ = (after, limit, proof);
-                Ok(Vec::new())
+            ) -> Result<proxiima_core::EmbeddingCatchUps, proxiima_core::StorageError> {
+                let _ = (cursor, limit, proof);
+                Ok(proxiima_core::EmbeddingCatchUps::default())
             }
 
             async fn settle_embedding_catch_up(

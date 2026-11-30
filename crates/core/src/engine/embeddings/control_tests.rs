@@ -935,3 +935,30 @@ async fn complete_refresh_ok_reports_unblocked_only_when_work_becomes_eligible()
     );
     assert!(control.configuration_faults().is_empty());
 }
+
+/// A drain that read the catch-up position before another drain moved it
+/// moves nothing afterwards, even when the other drain's moves bring the
+/// cursor back to the value it read.
+#[test]
+fn a_stale_catch_up_position_never_moves_the_cursor() {
+    let control = EmbeddingControl::default();
+    let at = crate::CatchUpCursor {
+        after: crate::OwnerId::from(crate::UserId::new(uuid::Uuid::from_u128(1))),
+        until: uuid::Uuid::from_u128(9),
+    };
+    let mut stale = control.catch_up();
+    let mut current = control.catch_up();
+    assert!(control.advance_catch_up(&mut current, Some(at)));
+    assert!(control.advance_catch_up(&mut current, None));
+    assert_eq!(
+        control.catch_up().cursor,
+        stale.cursor,
+        "back at the value the stale drain read"
+    );
+    assert!(!control.advance_catch_up(&mut stale, Some(at)));
+    assert!(
+        control.advance_catch_up(&mut current, Some(at)),
+        "the current drain moves on"
+    );
+    assert_eq!(control.catch_up(), current);
+}

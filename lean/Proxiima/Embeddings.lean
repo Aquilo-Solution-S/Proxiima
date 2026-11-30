@@ -561,7 +561,7 @@ inductive CatchUpPass where
   | routeMoved
   deriving DecidableEq
 
-/-- Whether an Owner still owes a catch-up after a drain's pass. A write that stores a memory and queues no embedding job records a catch-up in its own transaction; the drain clears the records it read only once nothing is left for them, and a record written after its read stays. -/
+/-- Whether an Owner still owes a catch-up after a drain's pass. A write whose route names no space records a catch-up in its own transaction when its engine has a router, which no host without one ever drains; the drain clears the records it read only once nothing is left for them, and a record written after its read stays. -/
 def catchUpOwed : CatchUpPass → (recordedSince : Bool) → Bool
   | .namesNothing, false | .queuedAll, false => false
   | .namesNothing, true | .queuedAll, true

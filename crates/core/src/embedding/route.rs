@@ -39,7 +39,16 @@ pub struct EmbeddingRoute {
 /// write committed. A declined write consulted no route and skips that
 /// admission; an unrouted one takes the lock but no minimum, raise or job.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WriteSpaces(WriteAdmission);
+pub struct WriteSpaces(WriteAdmission, CatchUp);
+
+/// Whether a write whose route names no space owes its Owner a catch-up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CatchUp {
+    Owed,
+    /// The engine has no router, so no drain runs and no route ever names a
+    /// space: a host that adds one re-embeds through its own switch.
+    NoRouter,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum WriteAdmission {
@@ -59,17 +68,18 @@ impl WriteSpaces {
     /// vector.
     #[must_use]
     pub const fn declined() -> Self {
-        Self(WriteAdmission::Declined)
+        Self(WriteAdmission::Declined, CatchUp::Owed)
     }
 
     /// No embedding work for `owner`, ingested through a route that
     /// [names nothing](EmbeddingRoute::names_nothing), whatever its minimum
     /// (`Proxiima.Embeddings.storedWithoutRoute`): the write still takes the
     /// Owner's route revision lock shared, in the order a routed write takes
-    /// it, but checks no minimum and raises none. The catch-up embeds it.
+    /// it, but checks no minimum and raises none. With a router, the drain's
+    /// catch-up embeds it ([`Self::owes_catch_up`]).
     #[must_use]
     pub const fn unrouted(owner: crate::OwnerId) -> Self {
-        Self(WriteAdmission::Unrouted { owner })
+        Self(WriteAdmission::Unrouted { owner }, CatchUp::Owed)
     }
 
     /// `spaces` named by `owner`'s route read at `revision`, for storage
@@ -81,11 +91,14 @@ impl WriteSpaces {
         spaces: Vec<EmbeddingSpace>,
         revision: Option<u64>,
     ) -> Self {
-        Self(WriteAdmission::Routed {
-            owner,
-            spaces,
-            revision,
-        })
+        Self(
+            WriteAdmission::Routed {
+                owner,
+                spaces,
+                revision,
+            },
+            CatchUp::Owed,
+        )
     }
 
     /// The Owner whose route named the spaces; `None` for a declined write.
@@ -136,6 +149,21 @@ impl WriteSpaces {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.spaces().is_empty()
+    }
+
+    /// The same admission for an engine without a router: storage records
+    /// no catch-up for it.
+    #[must_use]
+    pub fn without_router(self) -> Self {
+        Self(self.0, CatchUp::NoRouter)
+    }
+
+    /// Whether storage records a catch-up for the write's Owner in the
+    /// write's transaction (`Proxiima.Embeddings.catchUpOwed`): its route
+    /// named no space and the engine has a router to name one later.
+    #[must_use]
+    pub fn owes_catch_up(&self) -> bool {
+        self.1 == CatchUp::Owed && self.owner().is_some() && self.is_empty()
     }
 }
 
@@ -253,11 +281,14 @@ impl EmbeddingRoute {
     /// looked up for, with the revision the route was read at.
     #[must_use]
     pub fn write_spaces(&self, owner: crate::OwnerId) -> WriteSpaces {
-        WriteSpaces(WriteAdmission::Routed {
-            owner,
-            spaces: self.spaces(),
-            revision: self.revision,
-        })
+        WriteSpaces(
+            WriteAdmission::Routed {
+                owner,
+                spaces: self.spaces(),
+                revision: self.revision,
+            },
+            CatchUp::Owed,
+        )
     }
 
     /// The client that embeds `space` for this owner, or `None` when the

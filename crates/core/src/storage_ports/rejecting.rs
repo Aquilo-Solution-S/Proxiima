@@ -652,11 +652,11 @@ impl EmbeddingMaintenancePort for RejectingStorage {
 
     async fn embedding_catch_ups(
         &self,
-        after: Option<crate::OwnerId>,
+        cursor: Option<crate::CatchUpCursor>,
         limit: i64,
         proof: crate::OperatorMaintenanceProof,
-    ) -> Result<Vec<crate::EmbeddingCatchUp>, crate::StorageError> {
-        let _ = (after, limit, proof);
+    ) -> Result<crate::EmbeddingCatchUps, crate::StorageError> {
+        let _ = (cursor, limit, proof);
         Err(crate::StorageError::Internal(
             "RejectingStorage rejects operational embedding reads".into(),
         ))
@@ -1214,11 +1214,11 @@ impl EmbeddingMaintenancePort for RouteFloorsForTests {
 
     async fn embedding_catch_ups(
         &self,
-        after: Option<crate::OwnerId>,
+        cursor: Option<crate::CatchUpCursor>,
         limit: i64,
         proof: crate::OperatorMaintenanceProof,
-    ) -> Result<Vec<crate::EmbeddingCatchUp>, crate::StorageError> {
-        let _ = (after, limit, proof);
+    ) -> Result<crate::EmbeddingCatchUps, crate::StorageError> {
+        let _ = (cursor, limit, proof);
         Err(crate::StorageError::Internal(
             "RejectingStorage rejects operational embedding reads".into(),
         ))

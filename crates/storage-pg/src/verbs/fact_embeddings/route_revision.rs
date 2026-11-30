@@ -241,7 +241,8 @@ pub(crate) fn route_write<'a>(
 /// lock and checks nothing; only a declined write takes no lock. A write
 /// whose route names no space, unrouted or not, owes its Owner a catch-up
 /// that `persist` records in the write's own transaction
-/// (`Proxiima.Embeddings.catchUpOwed`).
+/// (`Proxiima.Embeddings.catchUpOwed`), unless the engine has no router
+/// ([`WriteSpaces::owes_catch_up`]).
 ///
 /// # Errors
 ///
@@ -254,17 +255,18 @@ pub(crate) async fn admit_route_revision_tx(
     owner: &OwnerId,
     spaces: &WriteSpaces,
 ) -> Result<RouteAdmission, StorageError> {
-    match route_write(owner, spaces)? {
-        Some(write) => admit_write_routes_tx(conn, &[write]).await,
+    let mut admission = match route_write(owner, spaces)? {
+        Some(write) => admit_write_routes_tx(conn, &[write]).await?,
         None if spaces.is_unrouted() => {
             hold_route_revision_tx(conn, owner).await?;
-            Ok(RouteAdmission {
-                catch_ups: vec![*owner],
-                ..RouteAdmission::default()
-            })
+            RouteAdmission::default()
         }
-        None => Ok(RouteAdmission::default()),
+        None => return Ok(RouteAdmission::default()),
+    };
+    if spaces.owes_catch_up() {
+        admission.catch_ups.push(*owner);
     }
+    Ok(admission)
 }
 
 /// An Owner's embedding state written through a route read at a revision,
@@ -315,17 +317,11 @@ pub(crate) async fn admit_write_routes_raw_tx(
         refuse_below_floor(owner, *revision, floor_of(&rows, owner))
             .map_err(AdmissionError::Refused)?;
     }
-    let mut admission = settle_admitted_routes(conn, writes, &mut rows).await?;
+    let admission = settle_admitted_routes(conn, writes, &mut rows).await?;
     for (owner, revision, _) in writes {
         refuse_below_floor(owner, *revision, floor_of(&rows, owner))
             .map_err(AdmissionError::Refused)?;
     }
-    admission.catch_ups.extend(
-        writes
-            .iter()
-            .filter(|(_, _, spaces)| spaces.is_empty())
-            .map(|(owner, ..)| *owner),
-    );
     Ok(admission)
 }
 
@@ -542,8 +538,14 @@ async fn record_catch_up_raw(
     Ok(())
 }
 
-/// The committed catch-ups of the Owners after `after`, in id order, up to
-/// `limit` of them (`Proxiima.Embeddings.catchUpOwed`).
+/// The committed catch-ups of the Owners after the cursor's, through its
+/// `until`, in id order, up to `limit` of them; without a cursor, from the
+/// first Owner through the newest stored now
+/// (`Proxiima.Embeddings.catchUpOwed`). Catch-up ids are time-ordered
+/// `UUIDv7`s, so a write recorded after the traversal began mostly lands past
+/// its `until`; one that lands below it, such as a write in flight when the
+/// traversal began, is read if its Owner is still ahead of the cursor. The
+/// traversal ends either way: it moves through Owners in increasing id order.
 ///
 /// # Errors
 ///
@@ -551,30 +553,42 @@ async fn record_catch_up_raw(
 pub(crate) async fn embedding_catch_ups(
     pool: &sqlx::PgPool,
     platform: &crate::PgPlatformScope,
-    after: Option<OwnerId>,
+    cursor: Option<proxiima_core::CatchUpCursor>,
     limit: i64,
-) -> Result<Vec<proxiima_core::EmbeddingCatchUp>, StorageError> {
+) -> Result<proxiima_core::EmbeddingCatchUps, StorageError> {
     if limit < 1 {
         return Err(StorageError::ConstraintViolation(
             "embedding catch-up limit must be positive".into(),
         ));
     }
     let mut tx = crate::platform_scope::begin_platform_transaction(pool, platform).await?;
-    let result = sqlx::query_as::<_, (uuid::Uuid, uuid::Uuid)>(
-        "SELECT owner_id, catch_up_id
-           FROM proxiima_core.embedding_catch_ups
-          WHERE $1::uuid IS NULL OR owner_id > $1
-          ORDER BY owner_id, catch_up_id
-          LIMIT $2",
+    let result = sqlx::query_as::<_, (Option<uuid::Uuid>, uuid::Uuid, uuid::Uuid)>(
+        "WITH bound AS (
+             SELECT COALESCE($2::uuid,
+                             (SELECT catch_up_id FROM proxiima_core.embedding_catch_ups
+                               ORDER BY catch_up_id DESC LIMIT 1))
+                        AS until
+         )
+         SELECT b.until, c.owner_id, c.catch_up_id
+           FROM bound b
+           JOIN proxiima_core.embedding_catch_ups c ON c.catch_up_id <= b.until
+          WHERE $1::uuid IS NULL OR c.owner_id > $1
+          ORDER BY c.owner_id, c.catch_up_id
+          LIMIT $3",
     )
-    .bind(after.map(OwnerId::into_inner))
+    .bind(cursor.map(|cursor| cursor.after.into_inner()))
+    .bind(cursor.map(|cursor| cursor.until))
     .bind(limit)
     .fetch_all(tx.as_mut())
     .await
     .map_err(map_err);
     let rows = crate::owner_scope::finish_transaction(tx, result).await?;
+    let until = rows
+        .first()
+        .and_then(|(until, ..)| *until)
+        .or(cursor.map(|cursor| cursor.until));
     let mut catch_ups: Vec<proxiima_core::EmbeddingCatchUp> = Vec::new();
-    for (owner, write) in rows {
+    for (_, owner, write) in rows {
         let owner = OwnerId::new(owner);
         match catch_ups.last_mut() {
             Some(last) if last.owner == owner => last.writes.push(write),
@@ -584,7 +598,10 @@ pub(crate) async fn embedding_catch_ups(
             }),
         }
     }
-    Ok(catch_ups)
+    Ok(proxiima_core::EmbeddingCatchUps {
+        owed: catch_ups,
+        until,
+    })
 }
 
 /// Clear the catch-ups `catch_up` read, and no other: a write recorded

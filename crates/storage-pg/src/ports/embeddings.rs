@@ -661,11 +661,11 @@ impl EmbeddingMaintenancePort for PgStorage {
 
     async fn embedding_catch_ups(
         &self,
-        after: Option<OwnerId>,
+        cursor: Option<proxiima_core::CatchUpCursor>,
         limit: i64,
         _proof: OperatorMaintenanceProof,
-    ) -> Result<Vec<proxiima_core::EmbeddingCatchUp>, StorageError> {
-        verbs::fact_embeddings::embedding_catch_ups(&self.pool, &self.platform_scope, after, limit)
+    ) -> Result<proxiima_core::EmbeddingCatchUps, StorageError> {
+        verbs::fact_embeddings::embedding_catch_ups(&self.pool, &self.platform_scope, cursor, limit)
             .await
     }
 

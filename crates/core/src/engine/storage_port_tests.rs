@@ -666,12 +666,12 @@ mod storage_port_tests_support {
 
         async fn embedding_catch_ups(
             &self,
-            after: Option<crate::OwnerId>,
+            cursor: Option<crate::CatchUpCursor>,
             limit: i64,
             proof: crate::OperatorMaintenanceProof,
-        ) -> Result<Vec<crate::EmbeddingCatchUp>, crate::StorageError> {
-            let _ = (after, limit, proof);
-            Ok(Vec::new())
+        ) -> Result<crate::EmbeddingCatchUps, crate::StorageError> {
+            let _ = (cursor, limit, proof);
+            Ok(crate::EmbeddingCatchUps::default())
         }
 
         async fn settle_embedding_catch_up(

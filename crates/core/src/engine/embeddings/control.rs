@@ -308,20 +308,42 @@ pub(crate) struct EmbeddingControl {
     /// When a drain last took the stale-claim reclaim.
     last_reclaim: Mutex<Option<Instant>>,
     write_admission: Arc<WriteAdmission>,
-    /// The Owner a drain's catch-up continues after; `None` starts over.
-    catch_up_after: Mutex<Option<OwnerId>>,
+    /// Where a drain's catch-up traversal continues.
+    catch_up: Mutex<CatchUpPosition>,
+}
+
+/// A drain's catch-up cursor and how often it moved.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::engine) struct CatchUpPosition {
+    moves: u64,
+    pub(in crate::engine) cursor: Option<crate::CatchUpCursor>,
 }
 
 impl EmbeddingControl {
-    /// The Owner the next catch-up continues after.
-    pub(in crate::engine) fn catch_up_after(&self) -> Option<OwnerId> {
-        *lock(&self.catch_up_after)
+    /// Where the next catch-up continues.
+    pub(in crate::engine) fn catch_up(&self) -> CatchUpPosition {
+        *lock(&self.catch_up)
     }
 
-    /// Where the next catch-up continues: after `owner`, or from the first
-    /// Owner once a read reached the last.
-    pub(in crate::engine) fn set_catch_up_after(&self, owner: Option<OwnerId>) {
-        *lock(&self.catch_up_after) = owner;
+    /// Move the catch-up to `to`: after an Owner of the traversal, or, once
+    /// a read reached its last Owner, `None` for the next traversal. Only
+    /// while the position is still `from`, the one this drain read and last
+    /// moved: every move counts, so a drain that overlapped another never
+    /// moves a later position back, even to an equal cursor. Whether it
+    /// moved; `from` then holds the new position.
+    pub(in crate::engine) fn advance_catch_up(
+        &self,
+        from: &mut CatchUpPosition,
+        to: Option<crate::CatchUpCursor>,
+    ) -> bool {
+        let mut position = lock(&self.catch_up);
+        if *position != *from {
+            return false;
+        }
+        position.moves = position.moves.wrapping_add(1);
+        position.cursor = to;
+        *from = *position;
+        true
     }
 
     /// Admit one write on `owner` before its route is resolved, so a fence
