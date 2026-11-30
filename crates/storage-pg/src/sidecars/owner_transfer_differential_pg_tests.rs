@@ -691,6 +691,7 @@ pub async fn dump_database(
                 | "vector_index_unsent_intents"
                 | "search_continuation_plans"
                 | "embedding_route_revisions"
+                | "embedding_catch_ups"
                 | "vector_index_debt"
                 | "publication_backlog"
                 | "retention"

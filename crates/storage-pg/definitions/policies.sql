@@ -307,6 +307,23 @@ ALTER POLICY proxiima_owner_write ON proxiima_core.embedding_route_revisions USI
     OR owner_id = ANY ((SELECT COALESCE((NULLIF(current_setting('app.work_goal'::text, true), ''::text))::uuid[], '{}'::uuid[]))::uuid[])
 );
 
+-- embedding_catch_ups: a write that stores a memory through a route naming
+-- no space records one in its own transaction, whatever kind it writes; the
+-- platform scope reads and deletes them. A row names no memory.
+SELECT proxiima_core.owner_rls_apply_class('policies.sql', 'class owner_id', 'proxiima_core', 'embedding_catch_ups', 'owner_id', 'owner_id');
+
+ALTER POLICY proxiima_owner_write ON proxiima_core.embedding_catch_ups USING (
+    owner_id = ANY ((SELECT COALESCE((NULLIF(current_setting('app.write_owner'::text, true), ''::text))::uuid[], '{}'::uuid[]))::uuid[])
+    OR owner_id = ANY ((SELECT COALESCE((NULLIF(current_setting('app.write_abstraction'::text, true), ''::text))::uuid[], '{}'::uuid[]))::uuid[])
+    OR owner_id = ANY ((SELECT COALESCE((NULLIF(current_setting('app.write_perspective'::text, true), ''::text))::uuid[], '{}'::uuid[]))::uuid[])
+    OR owner_id = ANY ((SELECT COALESCE((NULLIF(current_setting('app.work_goal'::text, true), ''::text))::uuid[], '{}'::uuid[]))::uuid[])
+) WITH CHECK (
+    owner_id = ANY ((SELECT COALESCE((NULLIF(current_setting('app.write_owner'::text, true), ''::text))::uuid[], '{}'::uuid[]))::uuid[])
+    OR owner_id = ANY ((SELECT COALESCE((NULLIF(current_setting('app.write_abstraction'::text, true), ''::text))::uuid[], '{}'::uuid[]))::uuid[])
+    OR owner_id = ANY ((SELECT COALESCE((NULLIF(current_setting('app.write_perspective'::text, true), ''::text))::uuid[], '{}'::uuid[]))::uuid[])
+    OR owner_id = ANY ((SELECT COALESCE((NULLIF(current_setting('app.work_goal'::text, true), ''::text))::uuid[], '{}'::uuid[]))::uuid[])
+);
+
 -- embeddings
 SELECT proxiima_core.owner_rls_apply_class('policies.sql', 'class owner_id', 'proxiima_core', 'embeddings', 'owner_id', 'owner_id');
 

@@ -198,6 +198,11 @@ pub use proxiima_core::{ToolDescriptor, ToolOrigin};
 /// The migration sources [`SpiiceBundle::migrators`] returns and the
 /// migration functions take.
 pub use proxiima_spiice::{NamedMigrator, is_spiice_ledger_id, spiice_ledger_table};
+/// The publication of newer embedding route revisions, by a host whose
+/// routes live in the store's database, in the transaction that writes them:
+/// a model-move call at an older revision writes nothing once it commits
+/// (`Proxiima.Embeddings.nothing_written_after_a_publication`).
+pub use proxiima_storage_pg::publish_embedding_route_revisions;
 /// Typed dispatch for the host's one [`PgHostStateParticipant`]:
 /// [`PgCommandDispatcher`] routes each command type to its
 /// [`HostStateHandler`], which only receives an [`AgreedCommand`] (owners

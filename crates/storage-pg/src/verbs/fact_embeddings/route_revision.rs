@@ -84,6 +84,11 @@ SELECT pg_advisory_xact_lock(
            hashtextextended('proxiima-embedding-route-rev:' || $1::text, 0)
        )";
 
+const TRY_LOCK_EXCLUSIVE_SQL: &str = "\
+SELECT pg_try_advisory_xact_lock(
+           hashtextextended('proxiima-embedding-route-rev:' || $1::text, 0)
+       )";
+
 const FLOOR_WRITE_LOCK_SQL: &str = "\
 SELECT pg_advisory_xact_lock(
            hashtextextended('proxiima-embedding-route-floor:' || $1::text, 0)
@@ -233,7 +238,10 @@ pub(crate) fn route_write<'a>(
 /// Admit a write that queues `spaces` for `owner` ([`route_write`]): take
 /// `owner`'s route revision lock shared, then refuse when its minimum
 /// revision does not admit the spaces' revision. An unrouted write takes the
-/// lock and checks nothing; only a declined write takes no lock.
+/// lock and checks nothing; only a declined write takes no lock. A write
+/// whose route names no space, unrouted or not, owes its Owner a catch-up
+/// that `persist` records in the write's own transaction
+/// (`Proxiima.Embeddings.catchUpOwed`).
 ///
 /// # Errors
 ///
@@ -250,7 +258,10 @@ pub(crate) async fn admit_route_revision_tx(
         Some(write) => admit_write_routes_tx(conn, &[write]).await,
         None if spaces.is_unrouted() => {
             hold_route_revision_tx(conn, owner).await?;
-            Ok(RouteAdmission::default())
+            Ok(RouteAdmission {
+                catch_ups: vec![*owner],
+                ..RouteAdmission::default()
+            })
         }
         None => Ok(RouteAdmission::default()),
     }
@@ -304,11 +315,17 @@ pub(crate) async fn admit_write_routes_raw_tx(
         refuse_below_floor(owner, *revision, floor_of(&rows, owner))
             .map_err(AdmissionError::Refused)?;
     }
-    let admission = settle_admitted_routes(conn, writes, &mut rows).await?;
+    let mut admission = settle_admitted_routes(conn, writes, &mut rows).await?;
     for (owner, revision, _) in writes {
         refuse_below_floor(owner, *revision, floor_of(&rows, owner))
             .map_err(AdmissionError::Refused)?;
     }
+    admission.catch_ups.extend(
+        writes
+            .iter()
+            .filter(|(_, _, spaces)| spaces.is_empty())
+            .map(|(owner, ..)| *owner),
+    );
     Ok(admission)
 }
 
@@ -440,6 +457,8 @@ async fn settle_admitted_routes(
 #[derive(Debug, Default)]
 pub(crate) struct RouteAdmission {
     owners: Vec<OwnerFloor>,
+    /// Owners a write through a route naming no space queued no job for.
+    catch_ups: Vec<OwnerId>,
 }
 
 /// One Owner's part of a [`RouteAdmission`].
@@ -499,7 +518,199 @@ impl RouteAdmission {
                 route_spaces_raw(conn, &floor.owner, &floor.routed).await?;
             }
         }
+        for owner in self.catch_ups {
+            record_catch_up_raw(conn, &owner).await?;
+        }
         Ok(())
+    }
+}
+
+/// Record one catch-up `owner` owes, in the write's own transaction: a row
+/// of its own, so no two writes wait on each other for it. The drain
+/// reconciles the Owner and clears the rows it read
+/// ([`settle_embedding_catch_up`]), so a memory whose write commits after a
+/// host's catch-up sweep finished is still queued.
+async fn record_catch_up_raw(
+    conn: &mut PgConnection,
+    owner: &OwnerId,
+) -> Result<(), AdmissionError> {
+    sqlx::query("INSERT INTO proxiima_core.embedding_catch_ups (owner_id) VALUES ($1)")
+        .bind(owner.into_inner())
+        .execute(&mut *conn)
+        .await
+        .map_err(AdmissionError::Sqlx)?;
+    Ok(())
+}
+
+/// The committed catch-ups of the Owners after `after`, in id order, up to
+/// `limit` of them (`Proxiima.Embeddings.catchUpOwed`).
+///
+/// # Errors
+///
+/// `ConstraintViolation` for a limit below one; storage errors from the read.
+pub(crate) async fn embedding_catch_ups(
+    pool: &sqlx::PgPool,
+    platform: &crate::PgPlatformScope,
+    after: Option<OwnerId>,
+    limit: i64,
+) -> Result<Vec<proxiima_core::EmbeddingCatchUp>, StorageError> {
+    if limit < 1 {
+        return Err(StorageError::ConstraintViolation(
+            "embedding catch-up limit must be positive".into(),
+        ));
+    }
+    let mut tx = crate::platform_scope::begin_platform_transaction(pool, platform).await?;
+    let result = sqlx::query_as::<_, (uuid::Uuid, uuid::Uuid)>(
+        "SELECT owner_id, catch_up_id
+           FROM proxiima_core.embedding_catch_ups
+          WHERE $1::uuid IS NULL OR owner_id > $1
+          ORDER BY owner_id, catch_up_id
+          LIMIT $2",
+    )
+    .bind(after.map(OwnerId::into_inner))
+    .bind(limit)
+    .fetch_all(tx.as_mut())
+    .await
+    .map_err(map_err);
+    let rows = crate::owner_scope::finish_transaction(tx, result).await?;
+    let mut catch_ups: Vec<proxiima_core::EmbeddingCatchUp> = Vec::new();
+    for (owner, write) in rows {
+        let owner = OwnerId::new(owner);
+        match catch_ups.last_mut() {
+            Some(last) if last.owner == owner => last.writes.push(write),
+            _ => catch_ups.push(proxiima_core::EmbeddingCatchUp {
+                owner,
+                writes: vec![write],
+            }),
+        }
+    }
+    Ok(catch_ups)
+}
+
+/// Clear the catch-ups `catch_up` read, and no other: a write recorded
+/// since stays owed.
+///
+/// # Errors
+///
+/// Storage errors from the delete.
+pub(crate) async fn settle_embedding_catch_up(
+    pool: &sqlx::PgPool,
+    platform: &crate::PgPlatformScope,
+    catch_up: &proxiima_core::EmbeddingCatchUp,
+) -> Result<(), StorageError> {
+    let mut tx = crate::platform_scope::begin_platform_transaction(pool, platform).await?;
+    let result = sqlx::query(
+        "DELETE FROM proxiima_core.embedding_catch_ups
+          WHERE owner_id = $1 AND catch_up_id = ANY($2)",
+    )
+    .bind(catch_up.owner.into_inner())
+    .bind(&catch_up.writes)
+    .execute(tx.as_mut())
+    .await
+    .map(|_| ())
+    .map_err(map_err);
+    crate::owner_scope::finish_transaction(tx, result).await
+}
+
+/// Publish a newer route revision for each of `routes`' Owners in the
+/// transaction on `conn`, which also writes them, or in one of its own on a
+/// connection outside a transaction: take each Owner's route
+/// revision lock exclusively, in ascending id order, and raise its durable
+/// minimum to the revision (`Proxiima.Embeddings.nothing_written_after_a_publication`). A
+/// host whose route state lives in this database calls it after its own
+/// locks and before it commits. A purge or reconcile at an older revision
+/// reads the minimum under the same lock in its one transaction, so the
+/// publication either commits first, and that call writes nothing, or waits
+/// until the call's transaction ended. A minimum already at or above a
+/// revision stays.
+///
+/// # Errors
+///
+/// `ConstraintViolation`, before any lock, when a revision exceeds the
+/// stored range; storage errors from the locks and the raise.
+pub async fn publish_embedding_route_revisions(
+    conn: &mut PgConnection,
+    routes: &[(OwnerId, u64)],
+) -> Result<(), StorageError> {
+    let stored = routes
+        .iter()
+        .map(|(owner, revision)| Ok((*owner, StoredRevision::parse(*revision)?)))
+        .collect::<Result<Vec<_>, StorageError>>()?;
+    let mut highest = std::collections::BTreeMap::<uuid::Uuid, i64>::new();
+    for (owner, revision) in stored {
+        let entry = highest.entry(owner.into_inner()).or_insert(revision.0);
+        *entry = (*entry).max(revision.0);
+    }
+    if highest.is_empty() {
+        return Ok(());
+    }
+    // One message of statements, so a publication dropped once it was sent
+    // still runs whole: it takes the Owners' locks in order, raises their
+    // minimums in the platform scope, the minimum being platform routing
+    // state, and gives the host's transaction its own scope back. Outside a
+    // transaction, the message is one transaction of its own.
+    let mut sql = proxiima_core::SqlText::new("");
+    for owner in highest.keys() {
+        sql.push(
+            "SELECT pg_advisory_xact_lock(\
+             hashtextextended('proxiima-embedding-route-rev:' || '",
+        )
+        .push_uuid(*owner)
+        .push("', 0));\n");
+    }
+    sql.push(
+        "SELECT set_config('proxiima.publication_scope', \
+         COALESCE(current_setting('app.proxiima_scope', true), ''), true), \
+         set_config('app.proxiima_scope', 'platform', true);\n\
+         INSERT INTO proxiima_core.embedding_route_revisions (owner_id, min_revision) VALUES ",
+    );
+    for (n, (owner, revision)) in highest.iter().enumerate() {
+        sql.push(if n == 0 { "('" } else { ", ('" })
+            .push_uuid(*owner)
+            .push("'::uuid, ")
+            .push_i64(*revision)
+            .push(")");
+    }
+    sql.push(
+        " ON CONFLICT (owner_id) DO UPDATE SET min_revision = EXCLUDED.min_revision \
+         WHERE embedding_route_revisions.min_revision IS NULL \
+            OR embedding_route_revisions.min_revision < EXCLUDED.min_revision;\n\
+         SELECT set_config('app.proxiima_scope', \
+         current_setting('proxiima.publication_scope'), true);",
+    );
+    sqlx::raw_sql(sql).execute(conn).await.map_err(map_err)?;
+    Ok(())
+}
+
+/// Hold `owner`'s route revision lock exclusively until the transaction
+/// ends: an Owner's reconcile in one transaction takes it before any row, so
+/// no other reconcile, writer or purge of the Owner locks a row while it
+/// runs, whatever order its spaces lock memories in.
+///
+/// # Errors
+///
+/// Storage errors from the lock.
+pub(crate) async fn hold_route_revision_exclusively_tx(
+    conn: &mut PgConnection,
+    owner: &OwnerId,
+    open_writes: proxiima_core::OpenWrites,
+) -> Result<(), StorageError> {
+    match open_writes {
+        proxiima_core::OpenWrites::Wait => Ok(lock(conn, std::slice::from_ref(owner), true).await?),
+        proxiima_core::OpenWrites::Skip => {
+            let taken = sqlx::query_scalar::<_, bool>(TRY_LOCK_EXCLUSIVE_SQL)
+                .bind(owner.into_inner())
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(map_err)?;
+            if taken {
+                Ok(())
+            } else {
+                Err(StorageError::Retryable(format!(
+                    "writes of owner {owner} hold its route revision lock"
+                )))
+            }
+        }
     }
 }
 

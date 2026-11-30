@@ -308,9 +308,22 @@ pub(crate) struct EmbeddingControl {
     /// When a drain last took the stale-claim reclaim.
     last_reclaim: Mutex<Option<Instant>>,
     write_admission: Arc<WriteAdmission>,
+    /// The Owner a drain's catch-up continues after; `None` starts over.
+    catch_up_after: Mutex<Option<OwnerId>>,
 }
 
 impl EmbeddingControl {
+    /// The Owner the next catch-up continues after.
+    pub(in crate::engine) fn catch_up_after(&self) -> Option<OwnerId> {
+        *lock(&self.catch_up_after)
+    }
+
+    /// Where the next catch-up continues: after `owner`, or from the first
+    /// Owner once a read reached the last.
+    pub(in crate::engine) fn set_catch_up_after(&self, owner: Option<OwnerId>) {
+        *lock(&self.catch_up_after) = owner;
+    }
+
     /// Admit one write on `owner` before its route is resolved, so a fence
     /// raised after this call either waits for the write or is seen by it.
     pub(in crate::engine) fn admit_write(&self, owner: OwnerId) -> WriteRouteGuard {

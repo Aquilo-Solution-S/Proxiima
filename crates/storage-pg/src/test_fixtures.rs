@@ -152,8 +152,8 @@ pub async fn stage_previous_head(
     .execute(&mut *transaction)
     .await?;
     sqlx::query(
-        "DROP TABLE proxiima_core.vector_index_unsent_intents,
-                    proxiima_core.embedding_route_revisions, proxiima_core.search_continuation_plans",
+        "DROP TABLE proxiima_core.vector_index_unsent_intents, proxiima_core.embedding_route_revisions,
+                    proxiima_core.search_continuation_plans, proxiima_core.embedding_catch_ups",
     )
     .execute(&mut *transaction)
     .await?;
@@ -161,11 +161,11 @@ pub async fn stage_previous_head(
         "WITH installed AS (
              DELETE FROM proxiima_core.owner_rls_installed
               WHERE schema_name = 'proxiima_core'
-                AND table_name IN ('vector_index_unsent_intents', 'embedding_route_revisions', 'search_continuation_plans')
+                AND table_name IN ('vector_index_unsent_intents', 'embedding_route_revisions', 'search_continuation_plans', 'embedding_catch_ups')
          )
          DELETE FROM proxiima_core.owner_rls_table
           WHERE schema_name = 'proxiima_core'
-            AND table_name IN ('vector_index_unsent_intents', 'embedding_route_revisions', 'search_continuation_plans')",
+            AND table_name IN ('vector_index_unsent_intents', 'embedding_route_revisions', 'search_continuation_plans', 'embedding_catch_ups')",
     )
     .execute(&mut *transaction)
     .await?;

@@ -1675,6 +1675,73 @@ async fn a_memory_remembered_while_the_route_names_nothing_is_embedded_once_one_
     result.expect("a memory stored without a route was not embedded once one returned");
 }
 
+/// `Proxiima.Embeddings.catchUpOwed` end to end: an ingest reads a route
+/// that names nothing, as a gateway answers while its provider is off, and
+/// stays open in a unit. The provider returns and the host's catch-up sweep
+/// finishes, finding nothing to queue, before the unit commits. The write
+/// recorded the Owner's catch-up in its own transaction, so the next drain
+/// queues and embeds the memory with no further sweep, and clears it.
+#[tokio::test]
+async fn a_memory_committed_after_the_catch_up_sweep_is_embedded_by_the_drain() {
+    use proxiima_core::embedding::{EmbeddingDim, EmbeddingRoute};
+    let split_db = clone_split_core_db("proxiima_core_catch_up_owed")
+        .await
+        .expect("PG required for tests");
+    let db_name = split_db.name().to_owned();
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let fixture = TwoOwnerFixture::boot(&db_name).await?;
+        let engine = Arc::clone(fixture.built.host().engine());
+        let client = RecordingRouteEmbedding::new("route-a", EmbeddingDim::D768);
+        let owner = fixture.personal;
+        fixture.router.set_route(owner, EmbeddingRoute::none());
+        let note = unit_note("remembered while the provider is off");
+        let mut unit = engine.unit_of_work(&fixture.authz).await?;
+        let stored = unit
+            .ingest_fact(proxiima_core::FactWrite::new(owner, "catch-up-owed", &note))
+            .await?;
+
+        fixture.router.set_route(
+            owner,
+            EmbeddingRoute::current(client.bound()).with_revision(1),
+        );
+        let swept = engine
+            .reconcile_embeddings(proxiima_core::EmbeddingReconcileScope::MissingOnly, None)
+            .await?;
+        assert_eq!(swept.enqueued, 0, "the sweep sees no uncommitted memory");
+        unit.commit().await?;
+        let handle = stored.memory_id.into_inner().to_string();
+        assert!(
+            fixture.job_statuses(&handle).await?.is_empty(),
+            "an unrouted ingest queues no job"
+        );
+        let owed: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM proxiima_core.embedding_catch_ups WHERE owner_id = $1",
+        )
+        .bind(owner.into_inner())
+        .fetch_one(&fixture.admin_pool)
+        .await?;
+        assert_eq!(owed, 1, "the write recorded the Owner's catch-up");
+
+        engine.drain_embedding_jobs(10).await?;
+        assert_eq!(
+            fixture.stored_space(&handle).await?,
+            Some(("route-a".to_owned(), 768)),
+            "the drain queued and embedded the memory"
+        );
+        let owed: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM proxiima_core.embedding_catch_ups WHERE owner_id = $1",
+        )
+        .bind(owner.into_inner())
+        .fetch_one(&fixture.admin_pool)
+        .await?;
+        assert_eq!(owed, 0, "the catch-up is cleared");
+        fixture.shutdown().await;
+        Ok(())
+    }
+    .await;
+    result.expect("a memory committed after the catch-up sweep was not embedded");
+}
+
 /// The minimum route revision and retired spaces of `owner`.
 async fn route_row(
     admin: &sqlx::PgPool,

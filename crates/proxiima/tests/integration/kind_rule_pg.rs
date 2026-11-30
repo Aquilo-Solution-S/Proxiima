@@ -1060,6 +1060,7 @@ const TABLES: &[(&str, Rows)] = &[
     ("cold_purge_pending", Rows::NoKind),
     ("content", Rows::Content),
     ("delegated_authority_grants", Rows::NoKind),
+    ("embedding_catch_ups", Rows::NoKind),
     ("embedding_heads", Rows::Memory("entity_id")),
     ("embedding_jobs", Rows::Memory("entity_id")),
     ("embedding_route_revisions", Rows::NoKind),

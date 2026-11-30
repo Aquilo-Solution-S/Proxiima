@@ -523,6 +523,44 @@ pub struct EmbeddingReconcileOptions<'a> {
     pub non_embeddable_schemas: &'a [String],
 }
 
+/// One Owner's reconcile in the spaces its route names, in one transaction
+/// ([`EmbeddingMaintenancePort::reconcile_owner_embeddings`]).
+#[derive(Debug, Clone, Copy)]
+pub struct OwnerReconcileOptions<'a> {
+    pub owner: &'a crate::OwnerId,
+    /// The route's spaces, `current` before `next`.
+    pub spaces: &'a [EmbeddingSpace],
+    pub scope: EmbeddingReconcileScope,
+    /// Bounds the candidates across every space, as
+    /// [`EmbeddingReconcileOptions::limit`] does in one. Required at the
+    /// storage boundary.
+    pub limit: Option<i64>,
+    /// The revision of the route that named `spaces`.
+    pub route_revision: Option<u64>,
+    pub non_embeddable_schemas: &'a [String],
+    pub open_writes: OpenWrites,
+}
+
+/// What an Owner's reconcile does while writes of the Owner hold its route
+/// revision lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenWrites {
+    /// Wait until they end.
+    Wait,
+    /// Queue nothing and answer [`crate::StorageError::Retryable`]: a drain's
+    /// catch-up holds no other Owner's jobs back behind an open write.
+    Skip,
+}
+
+/// The writes an Owner owes a catch-up for: each stored a memory through a
+/// route that named no space (`Proxiima.Embeddings.catchUpOwed`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbeddingCatchUp {
+    pub owner: crate::OwnerId,
+    /// The committed writes read, which a settle clears and no other.
+    pub writes: Vec<uuid::Uuid>,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EmbeddingReconcileOutcome {
     pub scanned: u64,
@@ -1002,6 +1040,22 @@ pub trait EmbeddingMaintenancePort: Send + Sync {
         proof: OperatorMaintenanceProof,
     ) -> Result<Vec<(EmbeddingSpace, EmbeddingSpaceCounts)>, StorageError>;
 
+    /// `owner`'s reconcile in every space of `options`, in one transaction
+    /// that commits whole or enqueues nothing. It takes `owner`'s route
+    /// revision lock exclusively, before any row, and refuses with
+    /// [`StorageError::RouteRevisionStale`], writing nothing, when the
+    /// durable minimum does not admit `route_revision`: a host's publication
+    /// of a newer revision raised it (`Proxiima.Embeddings.nothing_written_after_a_publication`).
+    /// Then, while the limit lasts, it reclaims `owner`'s stale claims in each
+    /// space it reaches and enqueues its missing jobs there, the spaces in
+    /// order sharing the limit. With no limit or no space it only checks.
+    async fn reconcile_owner_embeddings(
+        &self,
+        options: OwnerReconcileOptions<'_>,
+        policy: crate::EmbeddingRuntimePolicy,
+        proof: OperatorMaintenanceProof,
+    ) -> Result<EmbeddingReconcileOutcome, StorageError>;
+
     /// Delete up to `limit` rows per table of `owner`'s vectors, heads and
     /// jobs in spaces outside `keep`. A `processing` job stays: its drain
     /// completes it as stale, and deleting it would fail that drain.
@@ -1022,6 +1076,25 @@ pub trait EmbeddingMaintenancePort: Send + Sync {
         route_revision: Option<u64>,
         proof: OperatorMaintenanceProof,
     ) -> Result<EmbeddingPurgeOutcome, StorageError>;
+
+    /// The committed catch-ups of the Owners after `after`, in id order, up
+    /// to `limit` writes (`Proxiima.Embeddings.catchUpOwed`). Each write
+    /// that stored a memory through a route naming no space recorded one in
+    /// its own transaction.
+    async fn embedding_catch_ups(
+        &self,
+        after: Option<crate::OwnerId>,
+        limit: i64,
+        proof: OperatorMaintenanceProof,
+    ) -> Result<Vec<EmbeddingCatchUp>, StorageError>;
+
+    /// Clear the catch-up writes `catch_up` read, once the reconcile after
+    /// that read covered their memories. A write recorded since stays owed.
+    async fn settle_embedding_catch_up(
+        &self,
+        catch_up: &EmbeddingCatchUp,
+        proof: OperatorMaintenanceProof,
+    ) -> Result<(), StorageError>;
 
     /// Raise `owner`'s durable minimum route revision to `min_revision`, and
     /// answer it. It never lowers, and every replica sharing the store reads

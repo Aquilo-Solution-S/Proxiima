@@ -1194,11 +1194,18 @@ serving a later revision, or a minimum already above the revision, answers
 `AtRevision::RouteMoved` and that transaction writes nothing. So a purge
 deletes only outside the route it was given, and a fence never records a
 minimum above its revision. Read the route again and continue at its
-revision. A reconcile scans in several transactions: those before the move
-stay committed, each at the revision it was given. Route publication stays
-the host's: a revision published while a guarded call at an older one
-commits is not seen by that call, so serialize enabling a space against a
-purge, as below. The unguarded
+revision. A purge batch and a reconcile each run in one transaction that
+holds the Owner's route revision lock exclusively and reads the minimum under
+it, and a reconcile covers every space of its route in that transaction. A
+host publishes each new revision with
+`publish_embedding_route_revisions(&mut conn, &[(owner, revision)])`, which
+raises the Owner's minimum to the revision under the same lock; a host whose
+route state lives in the store's database calls it in the transaction that
+writes the new revision. A purge or reconcile then commits wholly before the
+publication or finds the minimum above its revision and writes nothing
+([`exactRevision`](ledger.md#embeddings)), so no call deletes or queues
+for a route published after its lookup. A host that publishes no revision
+serializes enabling a space against a purge, as below. The unguarded
 `reconcile_embeddings_for_owner`, `embedding_coverage`, and
 `purge_embedding_spaces` refuse revisioned routes fail-closed.
 
@@ -1235,9 +1242,10 @@ it (zero-gap promotion, after step 7).
    `ExportRule::Excluded`: routing bookkeeping, not owner content, it
    outlives a whole-owner erase, so the minimum never drops. Every write routed for the Owner, one whose route names no space
    but carries a revision included, every vector write, every vector-scored search read and every
-   reconcile that reaches the Owner takes the Owner's route revision lock
+   reconcile over many Owners that reaches the Owner takes the Owner's route revision lock
    shared in its own `READ COMMITTED` transaction and checks the minimum under
-   it; raising the minimum for a fence or purge takes the lock exclusively. A
+   it; raising the minimum for a fence, purge or publication, and one Owner's
+   reconcile at a revision, take the lock exclusively. A
    write admitted at a revision above the minimum raises the minimum to it in
    its own transaction, so a purge routed at an older revision that reaches
    the lock after the write committed refuses instead of deleting what the
@@ -1259,7 +1267,16 @@ it (zero-gap promotion, after step 7).
    stores the memory, searchable by words, with no embedding work. Any other
    write through such a route below the minimum still refuses. The catch-up
    (`engine.reconcile_embeddings`) queues it once a route names a space
-   ([`storedWithoutRoute`](ledger.md#embeddings)).
+   ([`storedWithoutRoute`](ledger.md#embeddings)). Every write whose route
+   names no space records a catch-up for its Owner in its own transaction, and
+   every embedding drain reconciles the Owners that owe one and clears the
+   catch-ups it read once their route names no space at or above the
+   Owner's minimum or nothing is left to queue; one recorded after that read
+   stays, and so does an Owner whose open writes hold its route revision
+   lock
+   ([`catchUpOwed`](ledger.md#embeddings)). So a memory whose write commits
+   after the host's catch-up finished is still embedded, with no further
+   catch-up.
 3. Run `engine.reconcile_embeddings_for_owner_at_revision(&owner,
    EmbeddingReconcileScope::MissingOnly, limit, N)` until it enqueues
    nothing, drain the jobs, and wait until

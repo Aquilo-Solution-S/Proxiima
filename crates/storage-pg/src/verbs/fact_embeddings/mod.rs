@@ -6,13 +6,15 @@ mod reconcile;
 pub(crate) use reconcile::{
     embedding_owner_page, embedding_owner_page_until, reconcile_embeddings_with_lease,
     reconcile_embeddings_with_platform, reconcile_embeddings_with_platform_until,
+    reconcile_owner_embeddings,
 };
 mod route_revision;
+pub use route_revision::publish_embedding_route_revisions;
 pub(crate) use route_revision::{
     RouteAdmission, RouteWrite, admit_read_routes_tx, admit_route_revision_tx,
-    admit_write_routes_tx, advance_embedding_route_revision, embedding_route_min_revisions,
-    hold_route_revision_tx, route_min_revision_tx, route_write, settle_route_without_waiting_tx,
-    try_hold_route_revision_tx,
+    admit_write_routes_tx, advance_embedding_route_revision, embedding_catch_ups,
+    embedding_route_min_revisions, hold_route_revision_tx, route_min_revision_tx, route_write,
+    settle_embedding_catch_up, settle_route_without_waiting_tx, try_hold_route_revision_tx,
 };
 mod spaces;
 pub(crate) use spaces::{
@@ -21,6 +23,8 @@ pub(crate) use spaces::{
 };
 #[cfg(test)]
 mod purge_lock_pg_tests;
+#[cfg(test)]
+mod route_publication_pg_tests;
 #[cfg(test)]
 mod tests;
 mod text;

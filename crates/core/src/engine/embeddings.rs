@@ -1344,6 +1344,11 @@ impl Engine {
                 ..EmbeddingDrainOutcome::default()
             });
         }
+        // A catch-up that cannot run keeps every Owner it did not clear owed
+        // for the next pass, and holds no job back.
+        if let Err(error) = self.catch_up_owed_owners(stop).await {
+            tracing::warn!(error = %error, "embedding catch-up not run this pass");
+        }
         let mut outcome = EmbeddingDrainOutcome::default();
         let mut remaining = limit;
         while remaining > 0 {
@@ -1392,6 +1397,96 @@ impl Engine {
         }
         outcome.configuration_faults = self.embedding_configuration_faults();
         Ok(outcome)
+    }
+
+    /// Queue the memories of the Owners that writes through a route naming no
+    /// space left owing a catch-up, before the drain claims
+    /// (`Proxiima.Embeddings.catchUpOwed`). Each such write recorded its
+    /// catch-up in its own transaction, so a memory that commits after a
+    /// host's catch-up sweep finished is still found here. The catch-ups an
+    /// Owner's read named are cleared once its route names no space, whose
+    /// catch-up the host runs when a route names one again, or once its
+    /// reconcile queued every memory its route's spaces lack; a write
+    /// recorded since stays owed. An Owner whose route fails, lags its
+    /// durable minimum, moves under the reconcile or has more left stays
+    /// owed, and the next pass continues after the last Owner this one read,
+    /// so no Owner holds the others back. A stop ends the pass before the
+    /// next Owner, and drops one in flight, which then clears nothing.
+    async fn catch_up_owed_owners<F: std::future::Future<Output = ()>>(
+        &self,
+        stop: &DrainStop<'_, F>,
+    ) -> Result<(), StorageError> {
+        const WRITES: i64 = 256;
+        let maintenance = &self.storage.owner_inverse.embedding_maintenance;
+        let proof = crate::storage_ports::OperatorMaintenanceProof::new;
+        let after = self.embedding_control.catch_up_after();
+        let owed = maintenance
+            .embedding_catch_ups(after, WRITES, proof())
+            .await?;
+        let read: usize = owed.iter().map(|catch_up| catch_up.writes.len()).sum();
+        let full = i64::try_from(read).unwrap_or(i64::MAX) >= WRITES;
+        for catch_up in owed {
+            let caught_up = tokio::select! {
+                biased;
+                () = stop.wait() => return Ok(()),
+                caught_up = self.catch_up_owner(&catch_up.owner) => caught_up,
+            };
+            self.embedding_control
+                .set_catch_up_after(Some(catch_up.owner));
+            match caught_up {
+                Ok(true) => {
+                    if let Err(error) = maintenance
+                        .settle_embedding_catch_up(&catch_up, proof())
+                        .await
+                    {
+                        tracing::warn!(owner = %catch_up.owner, error = %error, "embedding catch-up not cleared");
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(owner = %catch_up.owner, error = %error, "embedding catch-up stays owed");
+                }
+            }
+        }
+        if !full {
+            self.embedding_control.set_catch_up_after(None);
+        }
+        Ok(())
+    }
+
+    /// Reconcile `owner` in every space its authoritative route names:
+    /// whether nothing is left to queue (`Proxiima.Embeddings.catchUpOwed`).
+    /// A route that names no space leaves nothing to queue only at or above
+    /// the durable minimum: one below it is a lagging answer, and the
+    /// revision published above it may name a space.
+    async fn catch_up_owner(&self, owner: &OwnerId) -> Result<bool, StorageError> {
+        let route = self.embedding_route_fresh(owner).await?;
+        if route.spaces().is_empty() {
+            let floor = self
+                .embedding_route_min_revisions(std::slice::from_ref(owner))
+                .await?
+                .get(owner)
+                .copied();
+            return Ok(crate::embedding::revision_meets_floor(
+                route.revision(),
+                floor,
+            ));
+        }
+        let limit = crate::EMBEDDING_RECONCILE_DEFAULT_LIMIT;
+        match self
+            .reconcile_owner_route(
+                owner,
+                &route,
+                crate::EmbeddingReconcileScope::MissingOnly,
+                Some(limit),
+                crate::OpenWrites::Skip,
+            )
+            .await
+        {
+            Ok(outcome) => Ok(outcome.scanned < limit.unsigned_abs()),
+            Err(StorageError::RouteRevisionStale(_) | StorageError::Retryable(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// Settle one claimed batch: pair it with its texts, then embed it Owner
@@ -2219,18 +2314,22 @@ impl Engine {
             "reconcile_embeddings_for_owner_at_revision",
             route.revision(),
         )?;
-        self.reconcile_owner_route(owner, &route, scope, limit)
+        if route.spaces().is_empty() || limit == Some(0) {
+            return Ok(crate::EmbeddingReconcileOutcome::default());
+        }
+        self.reconcile_owner_route(owner, &route, scope, limit, crate::OpenWrites::Wait)
             .await
     }
 
     /// [`Self::reconcile_embeddings_for_owner`] for revisioned route gateways,
     /// at exactly `revision`, the revision published for the route change
     /// (`Proxiima.Embeddings.exactRevision`): it resolves an authoritative
-    /// route (`route_fresh`) and queues only while that route and `owner`'s
-    /// durable minimum, read under its route revision lock in each of its
-    /// transactions, are at `revision`. It scans in several transactions, one
-    /// or more per routed space; each commits only at `revision`, and the
-    /// first that finds the minimum above it writes nothing and answers
+    /// route (`route_fresh`) and queues, in one transaction across the route's
+    /// spaces, only while `owner`'s durable minimum, read under its route
+    /// revision lock in that transaction, is at most `revision`. A host's
+    /// publication of a newer revision raises that minimum under the same
+    /// lock (`Proxiima.Embeddings.nothing_written_after_a_publication`), so a reconcile that
+    /// meets a moved route writes nothing and answers
     /// [`crate::AtRevision::RouteMoved`].
     ///
     /// # Errors
@@ -2252,70 +2351,40 @@ impl Engine {
         let Some(route) = self.route_at(owner, revision, "reconcile").await? else {
             return Ok(crate::AtRevision::RouteMoved);
         };
-        // A pass with no space or no budget reaches no reconcile transaction;
-        // the coverage read checks the minimum under the route lock instead.
-        if route.spaces().is_empty() || limit == Some(0) {
-            return Ok(moved_past(self.coverage_of_route(owner, &route).await)?
-                .done()
-                .map_or(crate::AtRevision::RouteMoved, |_| {
-                    crate::AtRevision::Done(crate::EmbeddingReconcileOutcome::default())
-                }));
-        }
         moved_past(
-            self.reconcile_owner_route(owner, &route, scope, limit)
+            self.reconcile_owner_route(owner, &route, scope, limit, crate::OpenWrites::Wait)
                 .await,
         )
     }
 
     /// Queue `owner`'s missing jobs in the spaces `route` names, current then
-    /// next, `limit` bounding the candidates across both.
+    /// next, `limit` bounding the candidates across both, in one transaction.
     async fn reconcile_owner_route(
         &self,
         owner: &OwnerId,
         route: &EmbeddingRoute,
         scope: crate::EmbeddingReconcileScope,
         limit: Option<i64>,
+        open_writes: crate::OpenWrites,
     ) -> Result<crate::EmbeddingReconcileOutcome, StorageError> {
-        let mut total = crate::EmbeddingReconcileOutcome::default();
-        let maintenance = &self.storage.owner_inverse.embedding_maintenance;
-        let owners = [*owner];
         let spaces = route.spaces();
-        let mut budget = limit.unwrap_or(crate::EMBEDDING_RECONCILE_DEFAULT_LIMIT);
-        // Missing heads in every routed space take the budget before a
-        // refresh of covered ones, so `next` never starves behind `current`.
-        let passes = match scope {
-            crate::EmbeddingReconcileScope::IncludeStale => vec![
-                crate::EmbeddingReconcileScope::MissingOnly,
-                crate::EmbeddingReconcileScope::IncludeStale,
-            ],
-            scope => vec![scope],
-        };
-        for pass in passes {
-            for space in &spaces {
-                if budget <= 0 {
-                    return Ok(total);
-                }
-                let outcome = maintenance
-                    .reconcile_embeddings(
-                        crate::EmbeddingReconcileOptions {
-                            space,
-                            owners: Some(&owners),
-                            scope: pass,
-                            limit: Some(budget),
-                            route_revision: route.revision(),
-                            non_embeddable_schemas: self.registry().non_embeddable_schema_ids(),
-                        },
-                        self.embedding_runtime_policy(),
-                        crate::storage_ports::OperatorMaintenanceProof::new(),
-                    )
-                    .await?;
-                budget = budget.saturating_sub(i64::try_from(outcome.scanned).unwrap_or(i64::MAX));
-                total.scanned += outcome.scanned;
-                total.enqueued += outcome.enqueued;
-                total.skipped += outcome.skipped;
-            }
-        }
-        Ok(total)
+        self.storage
+            .owner_inverse
+            .embedding_maintenance
+            .reconcile_owner_embeddings(
+                crate::OwnerReconcileOptions {
+                    owner,
+                    spaces: &spaces,
+                    scope,
+                    limit: Some(limit.unwrap_or(crate::EMBEDDING_RECONCILE_DEFAULT_LIMIT)),
+                    route_revision: route.revision(),
+                    non_embeddable_schemas: self.registry().non_embeddable_schema_ids(),
+                    open_writes,
+                },
+                self.embedding_runtime_policy(),
+                crate::storage_ports::OperatorMaintenanceProof::new(),
+            )
+            .await
     }
 
     /// Host-invoked: `owner`'s embedding state in every space its unrevisioned

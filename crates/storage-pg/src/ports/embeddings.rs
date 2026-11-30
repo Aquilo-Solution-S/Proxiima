@@ -625,6 +625,21 @@ impl EmbeddingMaintenancePort for PgStorage {
         .await
     }
 
+    async fn reconcile_owner_embeddings(
+        &self,
+        options: proxiima_core::OwnerReconcileOptions<'_>,
+        policy: proxiima_core::EmbeddingRuntimePolicy,
+        _proof: OperatorMaintenanceProof,
+    ) -> Result<proxiima_core::EmbeddingReconcileOutcome, StorageError> {
+        verbs::fact_embeddings::reconcile_owner_embeddings(
+            &self.pool,
+            &self.platform_scope,
+            options,
+            policy.stale_claim_timeout_seconds(),
+        )
+        .await
+    }
+
     async fn purge_embedding_spaces(
         &self,
         owner: &OwnerId,
@@ -640,6 +655,29 @@ impl EmbeddingMaintenancePort for PgStorage {
             keep,
             limit,
             route_revision,
+        )
+        .await
+    }
+
+    async fn embedding_catch_ups(
+        &self,
+        after: Option<OwnerId>,
+        limit: i64,
+        _proof: OperatorMaintenanceProof,
+    ) -> Result<Vec<proxiima_core::EmbeddingCatchUp>, StorageError> {
+        verbs::fact_embeddings::embedding_catch_ups(&self.pool, &self.platform_scope, after, limit)
+            .await
+    }
+
+    async fn settle_embedding_catch_up(
+        &self,
+        catch_up: &proxiima_core::EmbeddingCatchUp,
+        _proof: OperatorMaintenanceProof,
+    ) -> Result<(), StorageError> {
+        verbs::fact_embeddings::settle_embedding_catch_up(
+            &self.pool,
+            &self.platform_scope,
+            catch_up,
         )
         .await
     }

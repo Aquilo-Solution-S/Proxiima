@@ -654,6 +654,35 @@ mod storage_port_tests_support {
             Ok(crate::EmbeddingPurgeOutcome::default())
         }
 
+        async fn reconcile_owner_embeddings(
+            &self,
+            options: crate::OwnerReconcileOptions<'_>,
+            policy: crate::EmbeddingRuntimePolicy,
+            proof: crate::OperatorMaintenanceProof,
+        ) -> Result<crate::EmbeddingReconcileOutcome, crate::StorageError> {
+            let _ = (options, policy, proof);
+            Ok(crate::EmbeddingReconcileOutcome::default())
+        }
+
+        async fn embedding_catch_ups(
+            &self,
+            after: Option<crate::OwnerId>,
+            limit: i64,
+            proof: crate::OperatorMaintenanceProof,
+        ) -> Result<Vec<crate::EmbeddingCatchUp>, crate::StorageError> {
+            let _ = (after, limit, proof);
+            Ok(Vec::new())
+        }
+
+        async fn settle_embedding_catch_up(
+            &self,
+            catch_up: &crate::EmbeddingCatchUp,
+            proof: crate::OperatorMaintenanceProof,
+        ) -> Result<(), crate::StorageError> {
+            let _ = (catch_up, proof);
+            Ok(())
+        }
+
         async fn advance_embedding_route_revision(
             &self,
             _owner: &crate::OwnerId,

@@ -28,6 +28,7 @@ use sqlx::{PgConnection, PgPool};
 use std::sync::Arc;
 pub use verbs::fact_embeddings::{
     EmbeddingReconcileOptions, EmbeddingReconcileOutcome, EmbeddingReconcileScope,
+    publish_embedding_route_revisions,
 };
 pub use verbs::maintenance::{
     ColdPurgeRetryOptions, ColdPurgeRetryOutcome, MAX_FOREIGN_PURGE_STORES, MAX_STUCK_PURGE_DEBTS,

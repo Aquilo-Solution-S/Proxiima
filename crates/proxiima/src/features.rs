@@ -1311,6 +1311,37 @@ mod embedding_tests {
                 Ok(EmbeddingPurgeOutcome::default())
             }
 
+            async fn reconcile_owner_embeddings(
+                &self,
+                options: proxiima_core::OwnerReconcileOptions<'_>,
+                policy: proxiima_core::EmbeddingRuntimePolicy,
+                proof: proxiima_core::OperatorMaintenanceProof,
+            ) -> Result<proxiima_core::EmbeddingReconcileOutcome, proxiima_core::StorageError>
+            {
+                let _ = (options, policy, proof);
+                Ok(proxiima_core::EmbeddingReconcileOutcome::default())
+            }
+
+            async fn embedding_catch_ups(
+                &self,
+                after: Option<proxiima_core::OwnerId>,
+                limit: i64,
+                proof: proxiima_core::OperatorMaintenanceProof,
+            ) -> Result<Vec<proxiima_core::EmbeddingCatchUp>, proxiima_core::StorageError>
+            {
+                let _ = (after, limit, proof);
+                Ok(Vec::new())
+            }
+
+            async fn settle_embedding_catch_up(
+                &self,
+                catch_up: &proxiima_core::EmbeddingCatchUp,
+                proof: proxiima_core::OperatorMaintenanceProof,
+            ) -> Result<(), proxiima_core::StorageError> {
+                let _ = (catch_up, proof);
+                Ok(())
+            }
+
             async fn advance_embedding_route_revision(
                 &self,
                 _owner: &OwnerId,
@@ -1580,6 +1611,37 @@ mod embedding_tests {
                 _proof: OperatorMaintenanceProof,
             ) -> Result<EmbeddingPurgeOutcome, StorageError> {
                 Ok(EmbeddingPurgeOutcome::default())
+            }
+
+            async fn reconcile_owner_embeddings(
+                &self,
+                options: proxiima_core::OwnerReconcileOptions<'_>,
+                policy: proxiima_core::EmbeddingRuntimePolicy,
+                proof: proxiima_core::OperatorMaintenanceProof,
+            ) -> Result<proxiima_core::EmbeddingReconcileOutcome, proxiima_core::StorageError>
+            {
+                let _ = (options, policy, proof);
+                Ok(proxiima_core::EmbeddingReconcileOutcome::default())
+            }
+
+            async fn embedding_catch_ups(
+                &self,
+                after: Option<proxiima_core::OwnerId>,
+                limit: i64,
+                proof: proxiima_core::OperatorMaintenanceProof,
+            ) -> Result<Vec<proxiima_core::EmbeddingCatchUp>, proxiima_core::StorageError>
+            {
+                let _ = (after, limit, proof);
+                Ok(Vec::new())
+            }
+
+            async fn settle_embedding_catch_up(
+                &self,
+                catch_up: &proxiima_core::EmbeddingCatchUp,
+                proof: proxiima_core::OperatorMaintenanceProof,
+            ) -> Result<(), proxiima_core::StorageError> {
+                let _ = (catch_up, proof);
+                Ok(())
             }
 
             async fn advance_embedding_route_revision(

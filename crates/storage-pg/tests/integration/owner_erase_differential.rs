@@ -675,6 +675,10 @@ pub const DROPPED_TABLES: &[&str] = &[
     // is declared `EraseRule::Never`, so owner erase keeps it like `owners`
     // and `owner_erase` pins that the minimum survives the erase.
     "embedding_route_revisions",
+    // Added after the baseline by 0077: the embedding catch-ups each Owner
+    // owes. `core_mcp_pg::embedding_routing` pins their writes and clearing,
+    // and the surface declaration erases them with the Owner.
+    "embedding_catch_ups",
     // Added after the baseline by 0076: search continuation plans, about a
     // search rather than an owner. `core_mcp_pg::embedding_routing` and the
     // store's own tests pin them.

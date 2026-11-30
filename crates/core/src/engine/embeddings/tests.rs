@@ -445,6 +445,32 @@ async fn route_failure_matches_ledger_vectors() {
             Ok(EmbeddingPurgeOutcome::default())
         }
 
+        async fn reconcile_owner_embeddings(
+            &self,
+            _options: crate::OwnerReconcileOptions<'_>,
+            _policy: crate::EmbeddingRuntimePolicy,
+            _proof: crate::OperatorMaintenanceProof,
+        ) -> Result<crate::EmbeddingReconcileOutcome, crate::StorageError> {
+            Ok(crate::EmbeddingReconcileOutcome::default())
+        }
+
+        async fn embedding_catch_ups(
+            &self,
+            _after: Option<crate::OwnerId>,
+            _limit: i64,
+            _proof: crate::OperatorMaintenanceProof,
+        ) -> Result<Vec<crate::EmbeddingCatchUp>, crate::StorageError> {
+            Ok(Vec::new())
+        }
+
+        async fn settle_embedding_catch_up(
+            &self,
+            _catch_up: &crate::EmbeddingCatchUp,
+            _proof: crate::OperatorMaintenanceProof,
+        ) -> Result<(), crate::StorageError> {
+            Ok(())
+        }
+
         async fn advance_embedding_route_revision(
             &self,
             _owner: &OwnerId,
@@ -2206,8 +2232,8 @@ async fn a_named_reconcile_refuses_a_negative_limit() {
         crate::EmbeddingReconcileOutcome::default()
     );
 
-    // At a revision, a pass with no budget or no space reaches no reconcile
-    // but still answers whether the minimum moved past it.
+    // At a revision, a pass with no budget or no space enqueues nothing but
+    // still answers whether the minimum moved past it.
     let store = std::sync::Arc::new(MoveStore::default());
     let revisioned = move_engine(&store, EmbeddingRoute::current(client).with_revision(1));
     let refused = revisioned
@@ -2251,6 +2277,12 @@ struct MoveStore {
     floor: std::sync::Mutex<Option<u64>>,
     calls: std::sync::atomic::AtomicUsize,
     purged: crate::EmbeddingPurgeOutcome,
+    /// What an Owner reconcile scans.
+    scanned: u64,
+    /// The Owner owing catch-ups, and the writes recorded for it.
+    owed: Option<(crate::OwnerId, std::sync::Mutex<Vec<uuid::Uuid>>)>,
+    /// A write records one more catch-up right after a read.
+    recorded_since: bool,
 }
 
 impl MoveStore {
@@ -2342,6 +2374,50 @@ impl crate::storage_ports::EmbeddingMaintenancePort for MoveStore {
     ) -> Result<crate::EmbeddingPurgeOutcome, crate::StorageError> {
         self.reach(route_revision)?;
         Ok(self.purged)
+    }
+    async fn reconcile_owner_embeddings(
+        &self,
+        options: crate::OwnerReconcileOptions<'_>,
+        _policy: crate::EmbeddingRuntimePolicy,
+        _proof: crate::storage_ports::OperatorMaintenanceProof,
+    ) -> Result<crate::EmbeddingReconcileOutcome, crate::StorageError> {
+        self.reach(options.route_revision)?;
+        Ok(crate::EmbeddingReconcileOutcome {
+            scanned: self.scanned,
+            ..crate::EmbeddingReconcileOutcome::default()
+        })
+    }
+    async fn embedding_catch_ups(
+        &self,
+        _after: Option<crate::OwnerId>,
+        _limit: i64,
+        _proof: crate::storage_ports::OperatorMaintenanceProof,
+    ) -> Result<Vec<crate::EmbeddingCatchUp>, crate::StorageError> {
+        let Some((owner, writes)) = &self.owed else {
+            return Ok(Vec::new());
+        };
+        let mut writes = writes.lock().expect("catch-up lock");
+        let read = writes.clone();
+        if self.recorded_since {
+            writes.push(uuid::Uuid::now_v7());
+        }
+        Ok(vec![crate::EmbeddingCatchUp {
+            owner: *owner,
+            writes: read,
+        }])
+    }
+    async fn settle_embedding_catch_up(
+        &self,
+        catch_up: &crate::EmbeddingCatchUp,
+        _proof: crate::storage_ports::OperatorMaintenanceProof,
+    ) -> Result<(), crate::StorageError> {
+        if let Some((_, writes)) = &self.owed {
+            writes
+                .lock()
+                .expect("catch-up lock")
+                .retain(|write| !catch_up.writes.contains(write));
+        }
+        Ok(())
     }
     async fn advance_embedding_route_revision(
         &self,
@@ -2467,6 +2543,56 @@ async fn a_model_move_call_acts_only_at_its_own_revision() {
                 assert_eq!(store.calls(), 0, "{call} reaches no store: {row}");
             }
         }
+    }
+}
+
+/// Replays `Proxiima.Embeddings.catchUpOwed` through the drain's catch-up of
+/// one Owner that owes one: the writes it read are cleared only once the
+/// route names no space or the reconcile queued everything, and a write
+/// recorded since keeps the Owner owed
+/// (`Proxiima.Embeddings.a_write_recorded_since_keeps_the_catch_up`).
+#[tokio::test]
+async fn the_catch_up_clears_only_what_it_covered() {
+    use std::sync::Arc;
+
+    use crate::embedding::{BoundEmbeddingClient, EmbeddingRoute};
+    use crate::test_fixtures::ConstantEmbedding;
+
+    let client =
+        BoundEmbeddingClient::bind(Arc::new(ConstantEmbedding::zero("model-x"))).expect("bind");
+    let at = |revision| EmbeddingRoute::current(client.clone()).with_revision(revision);
+    let owner = crate::OwnerId::from(crate::UserId::new(uuid::Uuid::now_v7()));
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("../../../tests/ledger_vectors.json"))
+            .expect("parse ledger vectors");
+    for row in vectors["Proxiima.Embeddings.catchUpOwed"]
+        .as_array()
+        .expect("catchUpOwed vectors")
+    {
+        let limit = crate::EMBEDDING_RECONCILE_DEFAULT_LIMIT.unsigned_abs();
+        let (route, scanned, floor) = match row["in"][0].as_str().expect("catch-up pass") {
+            "namesNothing" => (EmbeddingRoute::none(), 0, None),
+            "queuedAll" => (at(2), limit - 1, None),
+            "moreLeft" => (at(2), limit, None),
+            "routeMoved" => (at(2), 0, Some(3)),
+            unknown => panic!("unknown CatchUpPass vector: {unknown}"),
+        };
+        let store = Arc::new(MoveStore {
+            floor: std::sync::Mutex::new(floor),
+            scanned,
+            owed: Some((owner, std::sync::Mutex::new(vec![uuid::Uuid::now_v7()]))),
+            recorded_since: row["in"][1].as_bool().expect("recordedSince"),
+            ..MoveStore::default()
+        });
+        let engine = move_engine(&store, route);
+        let mut running = std::pin::pin!(std::future::pending::<()>());
+        let stop = super::DrainStop::new(running.as_mut());
+        engine.catch_up_owed_owners(&stop).await.expect("catch up");
+        let owed = store
+            .owed
+            .as_ref()
+            .is_some_and(|(_, writes)| !writes.lock().expect("catch-up lock").is_empty());
+        assert_eq!(row["out"], owed, "{row}");
     }
 }
 

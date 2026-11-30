@@ -1158,6 +1158,121 @@ async fn reconcile_embeddings_paged(
     }
 }
 
+/// `owner`'s reconcile in every space of `options`, in one transaction that
+/// commits whole or enqueues nothing.
+///
+/// It takes the Owner's route revision lock exclusively before any row, or
+/// under [`proxiima_core::OpenWrites::Skip`] answers `Retryable` while a
+/// write holds it, so
+/// no other reconcile, writer or purge of the Owner locks a row while it
+/// runs, and refuses with [`StorageError::RouteRevisionStale`], writing
+/// nothing, when the durable minimum does not admit the route's revision: a
+/// host's publication of a newer revision raised it under the same lock
+/// (`Proxiima.Embeddings.nothing_written_after_a_publication`). With no limit or no space it
+/// only checks. Otherwise it admits the route as a write does, then, while
+/// the limit lasts, reclaims the Owner's stale claims in each space it
+/// reaches and enqueues its candidates there, page after page, the spaces in
+/// order sharing the limit. Under [`EmbeddingReconcileScope::IncludeStale`]
+/// the heads missing from any space take the limit first, so a bounded pass
+/// never refreshes covered `current` heads while `next` lacks one.
+///
+/// # Errors
+///
+/// `ConstraintViolation` for a missing or negative limit; the refusal
+/// above; otherwise maps SQL failures through the shared mapper.
+pub(crate) async fn reconcile_owner_embeddings(
+    pool: &PgPool,
+    platform: &crate::PgPlatformScope,
+    options: proxiima_core::OwnerReconcileOptions<'_>,
+    stale_claim_timeout_seconds: i64,
+) -> Result<EmbeddingReconcileOutcome, StorageError> {
+    let mut budget = resolve_reconcile_limit(options.limit)?;
+    let owner = options.owner;
+    let owners = std::slice::from_ref(owner);
+    let mut tx = crate::platform_scope::begin_platform_transaction(pool, platform).await?;
+    let result = async {
+        super::route_revision::hold_route_revision_exclusively_tx(
+            tx.as_mut(),
+            owner,
+            options.open_writes,
+        )
+        .await?;
+        let mut total = EmbeddingReconcileOutcome::default();
+        if budget == 0 || options.spaces.is_empty() {
+            let floor = super::route_revision::route_min_revision_tx(tx.as_mut(), owner).await?;
+            super::route_revision::refuse_below_floor(owner, options.route_revision, floor)?;
+            return Ok(total);
+        }
+        let admission = super::route_revision::admit_write_routes_tx(
+            tx.as_mut(),
+            &[(*owner, options.route_revision, options.spaces)],
+        )
+        .await?;
+        let space_options = |space, scope, limit| EmbeddingReconcileOptions {
+            space,
+            owners: Some(owners),
+            scope,
+            limit: Some(limit),
+            route_revision: options.route_revision,
+            non_embeddable_schemas: options.non_embeddable_schemas,
+        };
+        let passes = match options.scope {
+            EmbeddingReconcileScope::IncludeStale => vec![
+                EmbeddingReconcileScope::MissingOnly,
+                EmbeddingReconcileScope::IncludeStale,
+            ],
+            scope => vec![scope],
+        };
+        let mut reclaimed = Vec::new();
+        for pass in passes {
+            for space in options.spaces {
+                if budget > 0 && !reclaimed.contains(&space) {
+                    reclaim_stale_claims(
+                        tx.as_mut(),
+                        space_options(space, pass, budget),
+                        stale_claim_timeout_seconds,
+                        None,
+                        RECLAIM_OWNER_PAGE,
+                    )
+                    .await
+                    .map_err(step_storage_error)?;
+                    reclaimed.push(space);
+                }
+                let mut after = None;
+                while budget > 0 {
+                    let page = reconcile_page(
+                        tx.as_mut(),
+                        space_options(space, pass, budget),
+                        budget,
+                        after,
+                    )
+                    .await
+                    .map_err(step_storage_error)?;
+                    total.scanned += page.scanned;
+                    total.enqueued += page.enqueued;
+                    total.skipped += page.scanned.saturating_sub(page.enqueued);
+                    budget = budget.saturating_sub(i64::try_from(page.scanned).unwrap_or(i64::MAX));
+                    match page.next {
+                        Some(next) => after = Some(next),
+                        None => break,
+                    }
+                }
+            }
+        }
+        admission.persist(tx.as_mut()).await?;
+        Ok(total)
+    }
+    .await;
+    crate::write_wake::finish_enqueuing(tx, result, |total| total.enqueued > 0).await
+}
+
+fn step_storage_error(err: ReconcileStepError) -> StorageError {
+    match err {
+        ReconcileStepError::Sqlx(err) => map_err(err),
+        ReconcileStepError::Storage(err) => err,
+    }
+}
+
 /// How the stale-claim reclaim that opens a reconcile pass ended.
 enum ReclaimPhase {
     Done,

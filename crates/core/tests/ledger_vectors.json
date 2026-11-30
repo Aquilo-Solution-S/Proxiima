@@ -1711,6 +1711,15 @@
   {"out": false, "in": ["failedPermanent", "locked"]},
   {"out": false, "in": ["failedPermanent", "ownerExcluded"]},
   {"out": false, "in": ["failedPermanent", "spaceBlocked"]}],
+ "Proxiima.Embeddings.catchUpOwed":
+ [{"out": true, "in": ["namesNothing", true]},
+  {"out": false, "in": ["namesNothing", false]},
+  {"out": true, "in": ["queuedAll", true]},
+  {"out": false, "in": ["queuedAll", false]},
+  {"out": true, "in": ["moreLeft", true]},
+  {"out": true, "in": ["moreLeft", false]},
+  {"out": true, "in": ["routeMoved", true]},
+  {"out": true, "in": ["routeMoved", false]}],
  "Proxiima.Embeddings.badRequestProbe":
  [{"out": "inputRefused", "in": ["vector"]},
   {"out": "configuration", "in": ["http400"]},

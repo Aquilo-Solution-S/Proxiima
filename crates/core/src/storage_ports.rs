@@ -63,15 +63,16 @@ pub use delegated_authority::{
     DelegationRevocation, DelegationStorePort,
 };
 pub use embeddings::{
-    AtRevision, EMBEDDING_RECONCILE_DEFAULT_LIMIT, EmbeddingAnnObservability, EmbeddingJobBacklog,
-    EmbeddingJobDiagnostic, EmbeddingJobPort, EmbeddingJobState, EmbeddingJobStateParseError,
-    EmbeddingJobStatusCounts, EmbeddingMaintenancePort, EmbeddingOrphanCounts,
-    EmbeddingOrphanSweepOutcome, EmbeddingPurgeBatch, EmbeddingPurgeOutcome, EmbeddingRecallCanary,
-    EmbeddingRecallStratum, EmbeddingReconcileOptions, EmbeddingReconcileOutcome,
-    EmbeddingReconcileScope, EmbeddingSpaceCounts, EmbeddingSpaceCoverage, EmbeddingSpaceRole,
-    EmbeddingTextPort, EmbeddingWrite, EmbeddingWriteOutcome, EmbeddingWritePort,
-    EmbeddingWriteProof, MAX_EMBEDDING_DIAGNOSTIC_UNITS, OwnerPageUntilOutcome, ReconcileStop,
-    ReconcileStopSender, ReconcileUntilOutcome, check_diagnostic_unit_count,
+    AtRevision, EMBEDDING_RECONCILE_DEFAULT_LIMIT, EmbeddingAnnObservability, EmbeddingCatchUp,
+    EmbeddingJobBacklog, EmbeddingJobDiagnostic, EmbeddingJobPort, EmbeddingJobState,
+    EmbeddingJobStateParseError, EmbeddingJobStatusCounts, EmbeddingMaintenancePort,
+    EmbeddingOrphanCounts, EmbeddingOrphanSweepOutcome, EmbeddingPurgeBatch, EmbeddingPurgeOutcome,
+    EmbeddingRecallCanary, EmbeddingRecallStratum, EmbeddingReconcileOptions,
+    EmbeddingReconcileOutcome, EmbeddingReconcileScope, EmbeddingSpaceCounts,
+    EmbeddingSpaceCoverage, EmbeddingSpaceRole, EmbeddingTextPort, EmbeddingWrite,
+    EmbeddingWriteOutcome, EmbeddingWritePort, EmbeddingWriteProof, MAX_EMBEDDING_DIAGNOSTIC_UNITS,
+    OpenWrites, OwnerPageUntilOutcome, OwnerReconcileOptions, ReconcileStop, ReconcileStopSender,
+    ReconcileUntilOutcome, check_diagnostic_unit_count,
 };
 pub use fact::FactIngestPort;
 pub use goals::{GoalReadPort, GoalWritePort};

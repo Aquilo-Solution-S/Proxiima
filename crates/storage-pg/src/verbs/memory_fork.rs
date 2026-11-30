@@ -447,7 +447,7 @@ async fn fork_once(
         check_fork_consent(&mut tx, permit, &roles, consent, access_kind).await?;
     }
     route.persist(tx.as_mut()).await?;
-    tx.commit().await.map_err(map_err)?;
+    crate::write_wake::commit(tx).await?;
     Ok(ForkMemoryOutcome {
         memory_id: outcome.memory_id,
         handle: proxiima_core::SeriesHandle::new(outcome.handle),

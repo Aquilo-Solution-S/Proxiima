@@ -820,6 +820,27 @@ const KERNEL_SURFACES: &[Surface] = &[
         completeness: None,
     },
     Surface {
+        table: "proxiima_core.embedding_catch_ups",
+        key: KeyShape::OwnerId,
+        owner_column: Some("owner_id"),
+        // A catch-up is the Owner's route debt: a moved series queues under
+        // its destination's own route.
+        transfer: TransferRule::StaysOnKey,
+        erase: EraseRule::ByOwner,
+        export: ExportRule::DerivedFrom {
+            source: "proxiima_core.memory",
+            why: "embedding catch-up bookkeeping for memories the memory text rebuilds, not owner data",
+        },
+        forget: ForgetRule::Keep {
+            why: "a catch-up belongs to the Owner's route, not to any one memory",
+        },
+        lexical_language_column: None,
+        counter: CounterRule::Uncounted {
+            why: "embedding catch-up bookkeeping, not an owned entity a receipt reports",
+        },
+        completeness: None,
+    },
+    Surface {
         table: "proxiima_core.ingest_keys",
         key: KeyShape::MemoryT { column: "t" },
         owner_column: Some("owner_id"),

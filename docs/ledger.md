@@ -1996,6 +1996,13 @@ stateDiagram-v2
 - storedWithoutJobs: The memory is stored and searchable by words; the catch-up embeds it once a route names a space.
 - refused
 
+**Catch up pass**: What an Owner's route and reconcile leave the drain's catch-up of it.
+
+- namesNothing: The route names no space: the host's catch-up queues the memory once a route names one again.
+- queuedAll: The reconcile queued every memory the route's spaces lack.
+- moreLeft: The reconcile reached its limit with more left.
+- routeMoved: The route moved under the reconcile, which wrote nothing, or names no space below the durable minimum, a lagging answer.
+
 **Transfer step**: Transfer drops non-destination coverage before queueing for the destination live head.
 
 - dropOutsideDestination
@@ -2391,6 +2398,19 @@ stateDiagram-v2
 
 - stored without route: An ingest through a route that names nothing never refuses the memory.
 
+| catch up pass | recorded since | catch up owed |
+| --- | --- | --- |
+| namesNothing | yes | yes |
+| namesNothing | no | no |
+| queuedAll | yes | yes |
+| queuedAll | no | no |
+| moreLeft | yes | yes |
+| moreLeft | no | yes |
+| routeMoved | yes | yes |
+| routeMoved | no | yes |
+
+- catch up owed: Whether an Owner still owes a catch-up after a drain's pass. A write that stores a memory and queues no embedding job records a catch-up in its own transaction; the drain clears the records it read only once nothing is left for them, and a record written after its read stays.
+
 | provider call | failure status | provider failure |
 | --- | --- | --- |
 | indexing | http400 | probe |
@@ -2426,6 +2446,10 @@ stateDiagram-v2
 ✓ **an owner move survives an unsent restore**: An owner move during a failed put is never restored as no debt or as a head update.
 
 ✓ **acts only at its revision**: A call acts at no revision but its own.
+
+✓ **nothing written after a publication**: A host publishes each newer route revision by raising the Owner's durable minimum to it under the route revision lock, in the transaction that writes it, and a purge or reconcile reads that minimum under the same lock in its one transaction: a publication that came first is above the call's revision, so the call writes nothing, and one that comes second waits until the call's transaction ended.
+
+✓ **a write recorded since keeps the catch up**: A write recorded after the drain's read keeps the Owner owed.
 
 ## Erasure and export
 

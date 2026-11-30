@@ -522,6 +522,11 @@ theorem acts_only_at_its_revision (answered : Answered) (minimumAbove : Bool) :
     exactRevision answered minimumAbove = .acts → answered = .at ∧ minimumAbove = false := by
   cases answered <;> cases minimumAbove <;> decide
 
+/-- A host publishes each newer route revision by raising the Owner's durable minimum to it under the route revision lock, in the transaction that writes it, and a purge or reconcile reads that minimum under the same lock in its one transaction: a publication that came first is above the call's revision, so the call writes nothing, and one that comes second waits until the call's transaction ended. -/
+theorem nothing_written_after_a_publication :
+    exactRevision .at true = .routeMoved := by
+  decide
+
 /-- The route a write is read through, against the Owner's durable minimum revision. -/
 inductive WriteRoute where
   /-- No space and no revision, such as a router's answer while its provider is off. -/
@@ -543,6 +548,29 @@ def storedWithoutRoute : WriteRoute → RoutedWrite
   | .namesNothing => .storedWithoutJobs
   | .meetsMinimum => .storedWithJobs
   | .lagsMinimum => .refused
+
+/-- What an Owner's route and reconcile leave the drain's catch-up of it. -/
+inductive CatchUpPass where
+  /-- The route names no space: the host's catch-up queues the memory once a route names one again. -/
+  | namesNothing
+  /-- The reconcile queued every memory the route's spaces lack. -/
+  | queuedAll
+  /-- The reconcile reached its limit with more left. -/
+  | moreLeft
+  /-- The route moved under the reconcile, which wrote nothing, or names no space below the durable minimum, a lagging answer. -/
+  | routeMoved
+  deriving DecidableEq
+
+/-- Whether an Owner still owes a catch-up after a drain's pass. A write that stores a memory and queues no embedding job records a catch-up in its own transaction; the drain clears the records it read only once nothing is left for them, and a record written after its read stays. -/
+def catchUpOwed : CatchUpPass → (recordedSince : Bool) → Bool
+  | .namesNothing, false | .queuedAll, false => false
+  | .namesNothing, true | .queuedAll, true
+  | .moreLeft, false | .moreLeft, true | .routeMoved, false | .routeMoved, true => true
+
+/-- A write recorded after the drain's read keeps the Owner owed. -/
+theorem a_write_recorded_since_keeps_the_catch_up (pass : CatchUpPass) :
+    catchUpOwed pass true = true := by
+  cases pass <;> decide
 
 /-- Transfer drops non-destination coverage before queueing for the destination live head. -/
 inductive TransferStep where

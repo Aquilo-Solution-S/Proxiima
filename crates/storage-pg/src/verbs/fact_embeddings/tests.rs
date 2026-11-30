@@ -3104,7 +3104,11 @@ mod pg_tests {
                 router.set_route(owner, moving);
                 provider.open_for_drain();
                 let drained = engine.drain_embedding_jobs(16).await?;
-                assert_eq!((drained.processed, drained.failed), (4, 0));
+                // The derived memory and the fact in both spaces, and the
+                // drain's catch-up of the Owner the route-less write left
+                // owed queues the origin and that write in both
+                // (`Proxiima.Embeddings.catchUpOwed`).
+                assert_eq!((drained.processed, drained.failed), (8, 0));
                 Ok(())
             }
             .await;

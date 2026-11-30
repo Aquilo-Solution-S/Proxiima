@@ -638,6 +638,41 @@ impl EmbeddingMaintenancePort for RejectingStorage {
         ))
     }
 
+    async fn reconcile_owner_embeddings(
+        &self,
+        options: crate::OwnerReconcileOptions<'_>,
+        policy: crate::EmbeddingRuntimePolicy,
+        proof: crate::OperatorMaintenanceProof,
+    ) -> Result<crate::EmbeddingReconcileOutcome, crate::StorageError> {
+        let _ = (options, policy, proof);
+        Err(crate::StorageError::Internal(
+            "RejectingStorage rejects embedding maintenance".into(),
+        ))
+    }
+
+    async fn embedding_catch_ups(
+        &self,
+        after: Option<crate::OwnerId>,
+        limit: i64,
+        proof: crate::OperatorMaintenanceProof,
+    ) -> Result<Vec<crate::EmbeddingCatchUp>, crate::StorageError> {
+        let _ = (after, limit, proof);
+        Err(crate::StorageError::Internal(
+            "RejectingStorage rejects operational embedding reads".into(),
+        ))
+    }
+
+    async fn settle_embedding_catch_up(
+        &self,
+        catch_up: &crate::EmbeddingCatchUp,
+        proof: crate::OperatorMaintenanceProof,
+    ) -> Result<(), crate::StorageError> {
+        let _ = (catch_up, proof);
+        Err(crate::StorageError::Internal(
+            "RejectingStorage rejects embedding maintenance".into(),
+        ))
+    }
+
     async fn advance_embedding_route_revision(
         &self,
         _owner: &crate::OwnerId,
@@ -1163,6 +1198,41 @@ impl EmbeddingMaintenancePort for RouteFloorsForTests {
         RejectingStorage
             .purge_embedding_spaces(owner, keep, limit, route_revision, proof)
             .await
+    }
+
+    async fn reconcile_owner_embeddings(
+        &self,
+        options: crate::OwnerReconcileOptions<'_>,
+        policy: crate::EmbeddingRuntimePolicy,
+        proof: crate::OperatorMaintenanceProof,
+    ) -> Result<crate::EmbeddingReconcileOutcome, crate::StorageError> {
+        let _ = (options, policy, proof);
+        Err(crate::StorageError::Internal(
+            "RejectingStorage rejects embedding maintenance".into(),
+        ))
+    }
+
+    async fn embedding_catch_ups(
+        &self,
+        after: Option<crate::OwnerId>,
+        limit: i64,
+        proof: crate::OperatorMaintenanceProof,
+    ) -> Result<Vec<crate::EmbeddingCatchUp>, crate::StorageError> {
+        let _ = (after, limit, proof);
+        Err(crate::StorageError::Internal(
+            "RejectingStorage rejects operational embedding reads".into(),
+        ))
+    }
+
+    async fn settle_embedding_catch_up(
+        &self,
+        catch_up: &crate::EmbeddingCatchUp,
+        proof: crate::OperatorMaintenanceProof,
+    ) -> Result<(), crate::StorageError> {
+        let _ = (catch_up, proof);
+        Err(crate::StorageError::Internal(
+            "RejectingStorage rejects embedding maintenance".into(),
+        ))
     }
 
     async fn advance_embedding_route_revision(
