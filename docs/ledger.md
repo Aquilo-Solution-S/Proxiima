@@ -474,12 +474,13 @@
 - ingest
 - editor
 
-**Forwarding check**: A forwarded request keeps its subject, verifies owner agreement and resolves only the claim's registered personal or group owner at the configured capped role.
+**Forwarding check**: A forwarded request keeps its subject, verifies owner agreement and resolves only the claim's registered personal or group owner at the configured capped role, read no higher than its claimed ceiling.
 
 - verifiedIdentityAndWriter
 - exactOwner
 - liveCredential
 - configuredCeiling
+- claimedReadCeiling
 - registeredOwner
 
 **Scope source**: The sources that may seal owner authority.
@@ -621,7 +622,7 @@
 
 **forwarding cap** = read: perspective, write: perspective, goals: reads, administers: no, manages: no: Forwarded roles may read Goals and have neither Goal work, owner administration nor group management.
 
-**forwarding checks** = \[verifiedIdentityAndWriter, exactOwner, liveCredential, configuredCeiling, registeredOwner]: The identity, owner, time, role and registry checks for a forwarded request.
+**forwarding checks** = \[verifiedIdentityAndWriter, exactOwner, liveCredential, configuredCeiling, claimedReadCeiling, registeredOwner]: The identity, owner, time, role, read and registry checks for a forwarded request.
 
 **scope sources** = \[verifiedCredential, singleOwnerBoot]: The verified-credential and personal-owner boot paths that seal owner authority.
 
@@ -771,6 +772,15 @@ stateDiagram-v2
 | both | conflict |
 
 - authenticator slot: How the selected layer supplies authentication.
+
+| access ceiling | forwarded read limit |
+| --- | --- |
+| none | read: none, write: none, goals: works, administers: yes, manages: yes |
+| fact | read: fact, write: fact, goals: works, administers: yes, manages: yes |
+| abstraction | read: abstraction, write: abstraction, goals: works, administers: yes, manages: yes |
+| perspective | read: perspective, write: perspective, goals: works, administers: yes, manages: yes |
+
+- forwarded read limit: The limit a forwarded credential's required read claim sets: the role that reads and writes memory no higher than `read` and limits nothing else. The edge meets the configured capped role with it, so the forwarder states the reach of the party it acts for.
 
 | attested | model claim | model label source |
 | --- | --- | --- |
@@ -8060,13 +8070,15 @@ Causa — Authorization
 
 - Definition **preset**: `Causa.ForwardingRole → Causa.Role`
 
-- Definition **to role**: The effective role of a verified forwarder.
+- Definition **to role**: The effective role of a verified forwarder whose credential claims `read`.
 
 - Definition **request has role**: Role resolution for a request at one owner.
 
 - Definition **request may read**: `Causa.OwnerState → Causa.ForwardingPolicy → Causa.User → Causa.RequestAuthority → Causa.OwnerRef → Causa.AccessKind → Prop`
 
 ✓ **forwarding role capped** (axioms: `propext`, `Quot.sound`): A forwarded role is bounded by `Causa.Role.forwardingCap`.
+
+✓ **forwarding role reads within claim** (axioms: `propext`, `Quot.sound`): A forwarded request reads no memory kind above the read ceiling its credential claims.
 
 ✓ **forwarding role no management** (axioms: `propext`, `Quot.sound`)
 

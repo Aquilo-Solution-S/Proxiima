@@ -26,11 +26,73 @@ fn page_hops_redacts_targets_absent_from_visible() {
         None,
         10,
         &super::Seen::default(),
+        None,
     );
     assert!(matches!(
         page.edges[0].target,
         EdgeTargetProjection::Redacted
     ));
+}
+
+/// A page's cursor names its last edge, so no page ends on a redacted one
+/// while edges follow it; every edge is still listed once.
+#[test]
+fn page_hops_never_end_a_continued_page_on_a_redacted_target() {
+    let source = MemoryId::new(uuid::Uuid::now_v7());
+    let older = MemoryId::new(uuid::Uuid::now_v7());
+    let hidden = MemoryId::new(uuid::Uuid::now_v7());
+    let newer = MemoryId::new(uuid::Uuid::now_v7());
+    let seen = super::Seen {
+        live: HashMap::from([(older, MemoryKind::Fact), (newer, MemoryKind::Fact)]),
+        unread: crate::verbs::query::UnreadTargets::default(),
+    };
+    let hops =
+        || Vec::from([older, hidden, newer].map(|target| hop(source, target, EdgeKind::Reference)));
+    for limit in 1..=3 {
+        let mut cursor = None;
+        let mut listed = 0;
+        loop {
+            let page = page_hops(hops(), cursor, limit, &seen, None);
+            listed += page.edges.len();
+            let Some(next) = page.next_cursor else { break };
+            assert_ne!(next.target, EntityRef::Memory(hidden), "limit {limit}");
+            cursor = Some(next);
+        }
+        assert_eq!(listed, 3, "limit {limit}");
+    }
+}
+
+/// A listing of the edges to one target the reader named pages one edge at
+/// a time even when that target is redacted: the cursor names only it.
+#[test]
+fn page_hops_page_edges_to_the_target_the_request_named() {
+    let hidden = MemoryId::new(uuid::Uuid::now_v7());
+    let sources: Vec<MemoryId> = (0..3)
+        .map(|_| MemoryId::new(uuid::Uuid::now_v7()))
+        .collect();
+    let hops = || {
+        sources
+            .iter()
+            .map(|source| hop(*source, hidden, EdgeKind::Read))
+            .collect::<Vec<_>>()
+    };
+    let mut cursor = None;
+    let mut pages = 0;
+    loop {
+        let page = page_hops(
+            hops(),
+            cursor,
+            1,
+            &super::Seen::default(),
+            Some(EntityRef::Memory(hidden)),
+        );
+        assert_eq!(page.edges.len(), 1);
+        pages += 1;
+        let Some(next) = page.next_cursor else { break };
+        assert_eq!(next.target, EntityRef::Memory(hidden));
+        cursor = Some(next);
+    }
+    assert_eq!(pages, 3);
 }
 
 /// The page projects each target through what the probe said of it.
@@ -60,6 +122,7 @@ fn page_hops_lists_forgotten_and_erased_targets_as_the_probe_says() {
         None,
         10,
         &seen,
+        None,
     );
     let targets: Vec<_> = page.edges.iter().map(|edge| edge.target).collect();
     assert!(

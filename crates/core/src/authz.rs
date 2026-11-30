@@ -23,7 +23,7 @@ use tokio::time::{Instant, Sleep};
 
 use crate::MemoryKind;
 use crate::OwnerScope;
-use crate::access::{OwnerAccessPort, OwnerRoles, Role};
+use crate::access::{AccessCeiling, OwnerAccessPort, OwnerRoles, Role};
 use crate::auth::{AuthError, Credentials};
 use crate::error::ProtocolError;
 use crate::owner_scope::ScopeGrant;
@@ -463,15 +463,24 @@ impl BoundReadSet {
     }
 }
 
+/// What a verified forwarding credential states: the owner the request acts
+/// for, and the highest memory kind it reads there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ForwardedClaim {
+    owner: OwnerId,
+    read: AccessCeiling,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AuthzContext {
     identity: Identity,
     capabilities: CapabilitySet,
     auth_path: AuthPath,
     owner_scope: OwnerScopeState,
-    /// Mandatory owner from a verified forwarding credential. It selects no
-    /// ordinary membership and survives request narrowing.
-    forwarded_owner: Option<OwnerId>,
+    /// Mandatory owner and read ceiling from a verified forwarding
+    /// credential. It selects no ordinary membership and survives request
+    /// narrowing.
+    forwarded: Option<ForwardedClaim>,
     /// `CloudEvents` extension attributes the HOST bound to this context.
     ///
     /// Deliberately NOT part of [`Identity`]: it is deployment-shaped
@@ -741,7 +750,7 @@ impl AuthzContext {
         // `Proxiima.Authentication.scopeSources`.
         self.owner_scope = self.owner_scope.sealed_by(writer);
         if self.auth_path == AuthPath::HostBearer
-            && self.forwarded_owner.is_none()
+            && self.forwarded.is_none()
             && let OwnerScopeState::Sealed(scope) = self.owner_scope
         {
             let subject = scope.subject();
@@ -1039,7 +1048,7 @@ impl AuthzContext {
             capabilities: CapabilitySet::all(),
             auth_path,
             owner_scope: OwnerScopeState::Unsealed(ScopeGrant::new(owner_roles, None)),
-            forwarded_owner: None,
+            forwarded: None,
             publication_extensions: PublicationExtensions::new(),
             read_set: BoundReadSet::default(),
             verified_claims: None,
@@ -1052,14 +1061,17 @@ impl AuthzContext {
     /// Carry a verified forwarding credential without granting owner access.
     ///
     /// For trusted authenticators only: `subject` is the authenticated
-    /// forwarder and `owner` comes from its verified credential, never a
-    /// request header or tool argument. `writer` is attested by the same
-    /// credential. The edge must check selection agreement and resolve the
-    /// registered owner before any role is granted.
+    /// forwarder, and `owner` and `read` come from its verified credential,
+    /// never a request header or tool argument. `read` is the highest memory
+    /// kind the request reads at `owner`: the forwarder states the reach of
+    /// the party it acts for. `writer` is attested by the same credential.
+    /// The edge must check selection agreement and resolve the registered
+    /// owner before any role is granted.
     #[must_use]
     pub fn from_verified_forwarded_owner(
         subject: UserId,
         owner: OwnerId,
+        read: AccessCeiling,
         writer: WriterAttribution,
     ) -> Self {
         let mut context = Self::server_resolved_with_writer(
@@ -1067,19 +1079,32 @@ impl AuthzContext {
             AuthPath::HostBearer,
             writer,
         );
-        context.forwarded_owner = Some(owner);
+        context.forwarded = Some(ForwardedClaim { owner, read });
         context
     }
 
     #[must_use]
     pub const fn verified_forwarded_owner(&self) -> Option<OwnerId> {
-        self.forwarded_owner
+        match self.forwarded {
+            Some(claim) => Some(claim.owner),
+            None => None,
+        }
+    }
+
+    /// The read ceiling of the verified forwarding credential.
+    #[must_use]
+    pub const fn verified_forwarded_read(&self) -> Option<AccessCeiling> {
+        match self.forwarded {
+            Some(claim) => Some(claim.read),
+            None => None,
+        }
     }
 
     /// Resolve a verified forwarding claim after owner selection. The result
-    /// is sealed to that one owner with the non-managing policy ceiling.
-    /// A missing/expired credential, mismatched selection, unknown owner or
-    /// failed policy/registry lookup returns no authority.
+    /// is sealed to that one owner with the non-managing policy ceiling, met
+    /// with the claim's read ceiling. A missing/expired credential,
+    /// mismatched selection, unknown owner or failed policy/registry lookup
+    /// returns no authority.
     pub async fn with_authenticated_forwarded_owner(
         &self,
         port: &dyn OwnerAccessPort,
@@ -1087,7 +1112,8 @@ impl AuthzContext {
     ) -> Option<Self> {
         let scope = self.owner_scope()?;
         // `Proxiima.Authentication.forwardingChecks`.
-        if self.forwarded_owner != Some(owner) || scope.is_expired() {
+        let claim = self.forwarded.filter(|claim| claim.owner == owner)?;
+        if scope.is_expired() {
             return None;
         }
         let subject = self.subject();
@@ -1107,8 +1133,13 @@ impl AuthzContext {
                 tracing::warn!(%error, "forwarded owner: registry resolution failed");
             })
             .ok()??;
-        // Forwarded authority uses only the selected owner's capped role.
-        let roles = OwnerRoles::scoped_to(subject, owner, role.role());
+        // Forwarded authority uses only the selected owner's capped role,
+        // read no higher than the claim (`Proxiima.Authentication.forwardedReadLimit`).
+        let roles = OwnerRoles::scoped_to(
+            subject,
+            owner,
+            role.role().meet(Role::reading_at_most(claim.read)),
+        );
         let mut next = self.clone();
         next.owner_scope = OwnerScopeState::Sealed(OwnerScope::from_verified_roles(
             roles,
@@ -1315,7 +1346,7 @@ impl AuthzContext {
         let OwnerScopeState::Unsealed(grant) = self.owner_scope else {
             return None;
         };
-        if grant.confined_to().is_some() || self.forwarded_owner.is_some() {
+        if grant.confined_to().is_some() || self.forwarded.is_some() {
             return None;
         }
         self.owner_scope = OwnerScopeState::Unsealed(grant.with_group_role(group, role));
@@ -1329,7 +1360,7 @@ impl AuthzContext {
         port: &dyn OwnerAccessPort,
         group: GroupId,
     ) -> Option<Self> {
-        if self.forwarded_owner.is_some() {
+        if self.forwarded.is_some() {
             return None;
         }
         let scope = self.owner_scope()?;

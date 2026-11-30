@@ -7,7 +7,8 @@ use proxiima_core::verbs::query::{
 };
 use proxiima_core::verbs::schema::MemorySearchProjection;
 use proxiima_core::{
-    Edge, EdgeEndpoint, EdgeKind, EntityRef, MemoryId, MemoryKind, OwnerId, SchemaId, StorageError,
+    Edge, EdgeEndpoint, EdgeKind, EdgeTargetProjection, EntityRef, MemoryId, MemoryKind, OwnerId,
+    SchemaId, StorageError,
 };
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -146,58 +147,108 @@ pub(crate) async fn walk_memory_lineage_on_connection(
         .depth
         .clamp(1, proxiima_core::ledger!(Proxiima.Edges.maxWalkDepth));
     let page_len = usize::try_from(req.limit.min(200)).unwrap_or(usize::MAX);
-    let mut hops = walk_lineage_hops_on_connection(
-        connection,
-        req.direction,
-        start,
-        &owner_ids,
-        depth,
-        page_len.saturating_add(1),
-        req.after,
-    )
-    .await?;
-    let truncated = hops.len() > page_len;
-    hops.truncate(page_len);
-    assemble_lineage_page_on_connection(
-        connection,
-        &owner_ids,
-        req.direction,
-        start,
-        hops,
-        truncated,
-        projections,
-    )
-    .await
+    // The hops past the page that tell whether it continues; more only when
+    // they are all redacted, so that the page can end on a named one.
+    let mut fetch = page_len.saturating_add(1);
+    loop {
+        let hops = walk_lineage_hops_on_connection(
+            connection,
+            req.direction,
+            start,
+            &owner_ids,
+            depth,
+            fetch,
+            req.after,
+        )
+        .await?;
+        let exhausted = hops.len() < fetch;
+        if let Some(page) = assemble_lineage_page_on_connection(
+            connection,
+            &owner_ids,
+            req.direction,
+            start,
+            Walked {
+                hops,
+                page_len,
+                exhausted,
+            },
+            projections,
+        )
+        .await?
+        {
+            return Ok(page);
+        }
+        fetch = fetch.saturating_mul(2);
+    }
 }
 
+/// The hops a walk read from its resume point, and the page they are cut to.
+struct Walked {
+    hops: Vec<WalkHop>,
+    page_len: usize,
+    /// No hop follows `hops`.
+    exhausted: bool,
+}
+
+/// The page of `walked`, cut by [`proxiima_core::page_end`] so that its
+/// cursor names no redacted target, or `None` when that cut needs hops past
+/// the ones read.
 async fn assemble_lineage_page_on_connection(
     connection: &mut PgConnection,
     owner_ids: &[Uuid],
     direction: MemoryLineageDirection,
     start: Uuid,
-    hops: Vec<WalkHop>,
-    truncated: bool,
+    walked: Walked,
     projections: &[MemorySearchProjection],
-) -> Result<MemoryLineageResponse, StorageError> {
+) -> Result<Option<MemoryLineageResponse>, StorageError> {
+    let Walked {
+        mut hops,
+        page_len,
+        exhausted,
+    } = walked;
     let mut node_ids = vec![start];
     node_ids.extend(hops.iter().flat_map(|h| [h.src, h.tgt]));
     let (rows, mut snippets) =
         lineage_node_rows_on_connection(connection, &node_ids, owner_ids, projections).await?;
     if !rows.iter().any(|(id, _, _)| *id == start) {
-        return Ok(MemoryLineageResponse {
+        return Ok(Some(MemoryLineageResponse {
             nodes: Vec::new(),
             edges: Vec::new(),
             truncated: false,
             next_cursor: None,
             external_edges: Vec::new(),
-        });
+        }));
     }
     let live: HashMap<MemoryId, MemoryKind> = rows
         .iter()
         .map(|(id, kind, _)| (MemoryId::new(*id), *kind))
         .collect();
+    let unseen: Vec<Uuid> = hops
+        .iter()
+        .map(|h| h.tgt)
+        .filter(|t| !live.contains_key(&MemoryId::new(*t)))
+        .collect();
+    let unread = unread_targets_on_connection(&mut *connection, &unseen, owner_ids).await?;
+    let mut edges: Vec<MemoryLineageEdge> = hops
+        .iter()
+        .map(|h| project_lineage_edge(h, &live, &unread))
+        .collect();
+    let end = proxiima_core::page_end(edges.len(), page_len, |at| {
+        live.contains_key(&MemoryId::new(hops[at].src))
+            && edges[at].edge.target != EdgeTargetProjection::Redacted
+    });
+    if end == hops.len() && !exhausted {
+        return Ok(None);
+    }
+    let truncated = end < hops.len();
+    hops.truncate(end);
+    edges.truncate(end);
+    let on_page: HashSet<Uuid> = std::iter::once(start)
+        .chain(hops.iter().flat_map(|h| [h.src, h.tgt]))
+        .collect();
     let nodes = rows
         .into_iter()
+        .filter(|(id, _, _)| on_page.contains(id))
         .map(|(id, kind, schema)| MemoryLineageNode {
             memory_id: MemoryId::new(id),
             kind,
@@ -206,15 +257,9 @@ async fn assemble_lineage_page_on_connection(
             distance: node_distance(direction, start, &hops, id),
         })
         .collect();
-    let unseen: Vec<Uuid> = hops
-        .iter()
-        .map(|h| h.tgt)
-        .filter(|t| !live.contains_key(&MemoryId::new(*t)))
-        .collect();
-    let unread = unread_targets_on_connection(&mut *connection, &unseen, owner_ids).await?;
-    let edges = hops
-        .iter()
-        .map(|h| project_lineage_edge(h, &live, &unread))
+    let live: HashMap<MemoryId, MemoryKind> = live
+        .into_iter()
+        .filter(|(id, _)| on_page.contains(&id.into_inner()))
         .collect();
     // Other-store edges (origin or reference) of the page's visible nodes.
     let visible_ids: Vec<Uuid> = live.keys().map(|id| id.into_inner()).collect();
@@ -228,13 +273,13 @@ async fn assemble_lineage_page_on_connection(
             target: EntityRef::Memory(MemoryId::new(last.tgt)),
         }
     });
-    Ok(MemoryLineageResponse {
+    Ok(Some(MemoryLineageResponse {
         nodes,
         edges,
         truncated,
         next_cursor,
         external_edges,
-    })
+    }))
 }
 
 /// The readable rows `(t, kind, schema_id)` of `node_ids` and their

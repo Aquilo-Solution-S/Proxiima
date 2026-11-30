@@ -1,5 +1,5 @@
 use super::{
-    EdgeEndpoint, EdgeKind, EdgeTargetProjection, MemoryPinField, PinNode, PinTargetKind,
+    EdgeEndpoint, EdgeKind, EdgeTargetProjection, MemoryPinField, PinNode, PinTargetKind, page_end,
     project_listed_edge, project_memory_target, project_window_edges, validate_not_self_loop,
 };
 use crate::{EntityKind, GoalId, MemoryId, MemoryKind};
@@ -405,4 +405,19 @@ fn projected_target_precedence_matches_ledger_vectors() {
             );
         }
     }
+}
+
+#[test]
+fn a_page_that_leaves_edges_ends_on_one_its_reader_may_name() {
+    // `n` names a target; `r` is redacted.
+    let cut = |edges: &str, limit| page_end(edges.len(), limit, |at| &edges[at..=at] == "n");
+    // Whole: nothing is left, so the page may end anywhere.
+    assert_eq!(cut("nr", 2), 2);
+    assert_eq!(cut("rr", 5), 2);
+    // Trailing redacted edges go to the next page.
+    assert_eq!(cut("nrrn", 3), 1);
+    assert_eq!(cut("nnn", 2), 2);
+    // A page of only redacted edges runs on through the first named one.
+    assert_eq!(cut("rrnr", 1), 3);
+    assert_eq!(cut("rrr", 1), 3);
 }

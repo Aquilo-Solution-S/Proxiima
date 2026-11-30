@@ -150,23 +150,32 @@ struct Seen {
     unread: UnreadTargets,
 }
 
+/// A page of `hops` after `cursor`. Besides what `visible` shows, the
+/// reader knows the target its request `named`, so a page may end on an
+/// edge to it.
 fn page_hops(
     mut hops: Vec<PinHop>,
     cursor: Option<EdgeReadCursor>,
     limit: u32,
     visible: &Seen,
+    named: Option<EntityRef>,
 ) -> EdgeReadResponse {
     hops.sort_unstable_by(|left, right| hop_key(right).cmp(&hop_key(left)));
     if let Some(cursor) = cursor_key(cursor) {
         hops.retain(|hop| hop_key(hop) < cursor);
     }
     let page_len = usize::try_from(limit).unwrap_or(usize::MAX);
-    let truncated = hops.len() > page_len;
-    hops.truncate(page_len);
-    let edges: Vec<Edge> = hops
+    let mut edges: Vec<Edge> = hops
         .iter()
         .map(|hop| project_hop_edge(hop, visible))
         .collect();
+    let end = crate::page_end(edges.len(), page_len, |at| {
+        edges[at].target != EdgeTargetProjection::Redacted
+            || named == Some(hops[at].target.entity())
+    });
+    let truncated = end < hops.len();
+    hops.truncate(end);
+    edges.truncate(end);
     let next_cursor = truncated.then(|| {
         let last = hops.last().expect("truncated page is non-empty");
         EdgeReadCursor {
@@ -286,7 +295,13 @@ pub(in crate::engine) async fn read_edges_from_nodes(
     want.sort_unstable();
     want.dedup();
     let visible = load_visible(memory_read, owner_scope, read_owners, &want).await?;
-    Ok(page_hops(hops, req.cursor, req.limit, &visible))
+    Ok(page_hops(
+        hops,
+        req.cursor,
+        req.limit,
+        &visible,
+        req.filter.target,
+    ))
 }
 
 pub(in crate::engine) async fn edge_exists_from_nodes(

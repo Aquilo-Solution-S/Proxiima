@@ -10,8 +10,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use proxiima_core::{
-    AuthError, AuthPath, Authenticator, AuthzContext, Credentials, OwnerAccessPort, OwnerId,
-    ToolScope, UserId, WriterAttribution,
+    AccessCeiling, AuthError, AuthPath, Authenticator, AuthzContext, Credentials, OwnerAccessPort,
+    OwnerId, ToolScope, UserId, WriterAttribution,
 };
 
 use crate::{
@@ -96,7 +96,7 @@ impl OidcRoleShape {
 
 /// Accept a host shaper's context only when it narrows the one it was given:
 /// the same `HostBearer` subject, attested writer, trusted model id and
-/// mandatory forwarded owner, with roles narrowed across memory kinds, Goal
+/// mandatory forwarded owner and read ceiling, with roles narrowed across memory kinds, Goal
 /// access, owner administration and group management. The tool scope is
 /// intersected with the given one and the expiry clamped to the token's.
 fn narrowed_by_host(
@@ -110,6 +110,7 @@ fn narrowed_by_host(
         || shaped.writer() != resolved.writer()
         || shaped.trusted_model_id() != resolved.trusted_model_id()
         || shaped.verified_forwarded_owner() != resolved.verified_forwarded_owner()
+        || shaped.verified_forwarded_read() != resolved.verified_forwarded_read()
         || !resolved.owner_roles_include(&shaped)
     {
         tracing::warn!("oidc binding set: host role shape widened the resolved context; refused");
@@ -163,7 +164,7 @@ async fn context_for_verified_token(
         tracing::warn!(error = %err, "oidc auth: forwarding policy resolution failed");
         AuthError::InvalidCredentials
     })?;
-    // Ordinary requests use membership. Forwarders carry verified owner and writer claims to the edge.
+    // Ordinary requests use membership. Forwarders carry verified owner, read and writer claims to the edge.
     let context = if is_forwarder {
         let owner = OwnerId::new(signed_uuid_claim(
             token
@@ -185,7 +186,19 @@ async fn context_for_verified_token(
             serde_json::Value::Null => None,
             value => Some(signed_uuid_claim(value)?),
         };
-        AuthzContext::from_verified_forwarded_owner(subject, owner, WriterAttribution { by, via })
+        // `Proxiima.Authentication.forwardedReadLimit`: the claim is required.
+        let read = token
+            .custom
+            .get("read")
+            .and_then(serde_json::Value::as_str)
+            .and_then(AccessCeiling::from_label)
+            .ok_or(AuthError::InvalidCredentials)?;
+        AuthzContext::from_verified_forwarded_owner(
+            subject,
+            owner,
+            read,
+            WriterAttribution { by, via },
+        )
     } else {
         let roles = owner_access
             .resolve_roles_for_subject(subject)

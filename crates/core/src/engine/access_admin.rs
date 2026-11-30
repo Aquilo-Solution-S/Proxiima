@@ -864,6 +864,7 @@ mod tests {
         let forwarded = AuthzContext::from_verified_forwarded_owner(
             caller,
             OwnerId::from(caller),
+            crate::AccessCeiling::Perspective,
             crate::WriterAttribution {
                 by: Uuid::now_v7(),
                 via: None,

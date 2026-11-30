@@ -45,19 +45,22 @@ def ForwardingRole.preset : ForwardingRole → Role
   | .ingest => Role.ingest
   | .editor => Role.editor
 
-/-- The effective role of a verified forwarder. -/
-def ForwardingRole.toRole (f : ForwardingRole) : Role :=
-  f.preset.meet Role.forwardingCap
+/-- The effective role of a verified forwarder whose credential claims `read`. -/
+def ForwardingRole.toRole (f : ForwardingRole) (read : Proxiima.OwnerAuthority.AccessCeiling) :
+    Role :=
+  (f.preset.meet (.ofPreset (Proxiima.Authentication.forwardedReadLimit read))).meet
+    Role.forwardingCap
 
 /-- Trusted policy and registry inputs for request forwarding. -/
 structure ForwardingPolicy where
   roleFor : User → Option ForwardingRole
   registered : OwnerRef → Prop
 
-/-- The authenticated subject's verified owner claim. -/
+/-- The authenticated subject's verified owner and read claims. -/
 structure VerifiedForwardedOwner where
   subject : User
   owner : OwnerRef
+  read : Proxiima.OwnerAuthority.AccessCeiling
 
 /-- The source of a request's authority. -/
 inductive RequestAuthority where
@@ -71,7 +74,7 @@ def request_has_role (s : OwnerState) (p : ForwardingPolicy)
   | .membership => s.resolve owner requester = some role
   | .forwarded claim =>
       claim.subject = requester ∧ claim.owner = owner ∧ p.registered owner ∧
-      (p.roleFor requester).map ForwardingRole.toRole = some role
+      (p.roleFor requester).map (·.toRole claim.read) = some role
 
 def request_may_read (s : OwnerState) (p : ForwardingPolicy) (r : User)
     (a : RequestAuthority) (o : OwnerRef) (k : AccessKind) : Prop :=
@@ -87,7 +90,27 @@ theorem forwarding_role_capped (s : OwnerState) (p : ForwardingPolicy)
   | none => simp [hp] at hrole
   | some policyRole =>
       rw [hp] at hrole
-      exact ⟨policyRole.preset, (Option.some.inj hrole).symm⟩
+      exact ⟨policyRole.preset.meet
+          (.ofPreset (Proxiima.Authentication.forwardedReadLimit c.read)),
+        (Option.some.inj hrole).symm⟩
+
+/-- A forwarded request reads no memory kind above the read ceiling its credential claims. -/
+theorem forwarding_role_reads_within_claim (s : OwnerState) (p : ForwardingPolicy)
+    (r : User) (c : VerifiedForwardedOwner) (o : OwnerRef) (role : Role)
+    (h : request_has_role s p r (.forwarded c) o role) (k : AccessKind)
+    (hr : role.mayRead k) : Proxiima.OwnerAuthority.covers c.read k = true := by
+  have hrole := h.2.2.2
+  cases hp : p.roleFor r with
+  | none => simp [hp] at hrole
+  | some policyRole =>
+      rw [hp] at hrole
+      have hrole := (Option.some.inj hrole).symm
+      subst hrole
+      simp only [Role.mayRead, ForwardingRole.toRole, Role.meet, Role.ofPreset] at hr
+      cases hc : c.read <;> cases k <;> rw [hc] at hr <;>
+        simp [Proxiima.Authentication.forwardedReadLimit, Proxiima.OwnerAuthority.covers,
+          Proxiima.OwnerAuthority.coveringCeiling, Proxiima.OwnerAuthority.AccessCeiling.rank]
+          at hr ⊢ <;> omega
 
 theorem forwarding_role_no_management (s : OwnerState) (p : ForwardingPolicy)
     (r : User) (c : VerifiedForwardedOwner) (o : OwnerRef) (role : Role)

@@ -501,8 +501,8 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// Returns `Forbidden` when the context cannot access `req.fact_memory_id`,
-    /// and `Internal` when storage reads fail.
+    /// Returns `Forbidden` when `req.fact_memory_id` is no Fact the context
+    /// reads, and `Internal` when storage reads fail.
     pub async fn read_fact_citation(
         &self,
         authz: &AuthzContext,
@@ -524,7 +524,12 @@ impl Engine {
             )
             .await
             .map_err(|err| storage_error("load_memories_by_ids", &err))?;
-        if found.is_empty() {
+        // Only a Fact the context reads has a citation to read: any other memory
+        // answers as a missing one does.
+        if !found.iter().any(|memory| {
+            memory.kind == crate::EntityKind::Fact
+                && authz.may_read_entry(&memory.owner, memory.kind)
+        }) {
             return Err(ProtocolError::forbidden(ENTRY_NOT_FOUND_MESSAGE));
         }
         read_fact_citation_authorized(

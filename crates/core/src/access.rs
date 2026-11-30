@@ -68,6 +68,14 @@ impl AccessCeiling {
         }
     }
 
+    /// The ceiling [`Self::as_str`] names `label`, or `None` for any other word.
+    #[must_use]
+    pub fn from_label(label: &str) -> Option<Self> {
+        [Self::None, Self::Fact, Self::Abstraction, Self::Perspective]
+            .into_iter()
+            .find(|ceiling| ceiling.as_str() == label)
+    }
+
     #[must_use]
     pub const fn rank(self) -> u8 {
         // `Proxiima.OwnerAuthority.AccessCeiling.rank`.
@@ -270,6 +278,19 @@ impl Role {
         Self {
             read: AccessCeiling::Perspective,
             write: AccessCeiling::Perspective,
+            goals: GoalAccess::Works,
+            administers: true,
+            manage: true,
+        }
+    }
+
+    /// The role whose one limit is `ceiling` on the memory it reads and
+    /// writes: meeting another role with it lowers only that role's memory
+    /// reach (`Proxiima.Authentication.forwardedReadLimit`).
+    pub(crate) const fn reading_at_most(ceiling: AccessCeiling) -> Self {
+        Self {
+            read: ceiling,
+            write: ceiling,
             goals: GoalAccess::Works,
             administers: true,
             manage: true,

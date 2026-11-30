@@ -317,7 +317,6 @@ fn hidden(error: &ProtocolError) -> bool {
 
 /// Every read surface for one role: what it returns is exactly the readable
 /// kinds, and a row of an unreadable kind is `NotFound`.
-#[expect(clippy::too_many_lines, reason = "one role, every read surface")]
 async fn assert_reads(
     built: &BuiltProxiima,
     tools: &CoreMcpTools,
@@ -327,6 +326,21 @@ async fn assert_reads(
     seeded: &Seeded,
 ) -> TestResult {
     let authz = context(group, role);
+    assert_reads_as(built, tools, group, name, role, &authz, seeded).await
+}
+
+/// [`assert_reads`] for `authz`, a context that reads `group` at `role`.
+#[expect(clippy::too_many_lines, reason = "one role, every read surface")]
+async fn assert_reads_as(
+    built: &BuiltProxiima,
+    tools: &CoreMcpTools,
+    group: OwnerId,
+    name: &str,
+    role: Role,
+    authz: &AuthzContext,
+    seeded: &Seeded,
+) -> TestResult {
+    let authz = authz.clone();
     let engine = built.host().engine();
     let readable = |kind: EntityKind| role.may_read_entry(kind);
     let ids = seeded.ids()?;
@@ -980,6 +994,369 @@ async fn every_role_acts_exactly_up_to_its_limit(
     }
     .await;
     result
+}
+
+/// A forwarder's policy: `forwarder` acts for `owner` as an editor.
+struct EditorForwarder {
+    forwarder: UserId,
+    owner: OwnerId,
+}
+
+#[async_trait::async_trait]
+impl proxiima_core::OwnerAccessPort for EditorForwarder {
+    async fn resolve_roles_for_subject(
+        &self,
+        _subject: UserId,
+    ) -> Result<OwnerRoles, proxiima_core::AccessError> {
+        Err(proxiima_core::AccessError::Resolution(
+            "a forwarder enumerates no memberships".into(),
+        ))
+    }
+
+    fn is_forwarder(&self, subject: UserId) -> Result<bool, proxiima_core::AccessError> {
+        Ok(subject == self.forwarder)
+    }
+
+    async fn resolve_forwarded_owner_role(
+        &self,
+        subject: UserId,
+        owner: OwnerId,
+    ) -> Result<Option<proxiima_core::ForwarderRole>, proxiima_core::AccessError> {
+        Ok((subject == self.forwarder && owner == self.owner)
+            .then_some(proxiima_core::ForwarderRole::Editor))
+    }
+}
+
+/// An editor forwarder's verified credential for `group` that claims `read`,
+/// bound at the edge.
+async fn forwarded(group: OwnerId, read: AccessCeiling) -> Option<AuthzContext> {
+    let forwarder = UserId::new(Uuid::now_v7());
+    let port = EditorForwarder {
+        forwarder,
+        owner: group,
+    };
+    proxiima_core::test_fixtures::authenticated_context(
+        AuthzContext::from_verified_forwarded_owner(
+            forwarder,
+            group,
+            read,
+            proxiima_core::WriterAttribution {
+                by: Uuid::now_v7(),
+                via: None,
+            },
+        )
+        .with_tool_scope(ToolScope::All),
+    )
+    .with_authenticated_forwarded_owner(&port, group)
+    .await
+}
+
+/// `Proxiima.Authentication.forwardedReadLimit`: an editor forwarder whose
+/// credential claims a read ceiling reads every surface exactly as a member
+/// at that limit does. Under a Fact ceiling, the search limit cuts only
+/// Facts, a lineage page and its cursor name no other memory, and the
+/// citation read of a Perspective answers as for a missing memory.
+#[tokio::test]
+async fn a_forwarded_read_ceiling_reads_exactly_up_to_its_limit() -> TestResult {
+    let split_db = clone_split_core_db("proxiima_kind_rule_forwarded").await?;
+    let database = split_db.name().to_owned();
+    let group = OwnerId::from(GroupId::new(Uuid::now_v7()));
+    let router = Arc::new(TestEmbeddingRouter::default());
+    let built = boot(&database, group, router.clone(), None).await?;
+    let tools = built.host().core_mcp_tools();
+    let admin = PgPool::connect(&db_url(&database)).await?;
+    test_fixtures::create_group(&admin, group.as_group()).await?;
+    let seeded = seed(&tools, group).await?;
+    embed(&admin, &seeded, group).await?;
+    router.set_default(BoundEmbeddingClient::bind(Arc::new(
+        ConstantEmbedding::prefixed("test-embed", &[1.0, 0.0, 0.0]),
+    ))?);
+
+    for read in [
+        AccessCeiling::Fact,
+        AccessCeiling::Abstraction,
+        AccessCeiling::Perspective,
+    ] {
+        let name = format!("editor forwarder at {read:?}");
+        let authz = forwarded(group, read).await.ok_or("the claim binds")?;
+        let role = Role::new(read, read)?.with_goals(GoalAccess::Reads);
+        assert_eq!(authz.role_for_owner(&group), Some(role), "{name}");
+        assert_reads_as(&built, &tools, group, &name, role, &authz, &seeded).await?;
+    }
+    assert!(
+        forwarded(group, AccessCeiling::None)
+            .await
+            .is_none_or(|authz| !authz.may_read(&group, MemoryKind::Fact)),
+        "a ceiling of none reads nothing"
+    );
+
+    let facts = forwarded(group, AccessCeiling::Fact)
+        .await
+        .ok_or("the claim binds")?;
+    let engine = built.host().engine();
+    let ids = seeded.ids()?;
+    let fact = ids[0].1;
+    let hidden = [ids[1].1, ids[2].1, handle_id(&seeded.unpinned)?].map(|id| id.to_string());
+    let names_hidden = |seen: &str| hidden.iter().any(|id| seen.contains(id.as_str()));
+
+    // The newest memories are not Facts; the one-memory listing still finds the Fact.
+    let newest = call(
+        &tools,
+        &facts,
+        group,
+        "core_search_memories",
+        json!({"limit": 1, "order": "recency", "include_neighbor_edges": true}),
+    )
+    .await?;
+    assert_eq!(newest["memories"][0]["memory_id"], json!(fact.to_string()));
+    assert!(!names_hidden(&newest.to_string()), "{newest}");
+
+    // One edge per page from the Fact: no page and no cursor names another memory.
+    let mut after = None;
+    for _ in 0..16 {
+        let page = engine
+            .walk_memory_lineage(
+                &facts,
+                &MemoryLineageRequest {
+                    owner: group,
+                    start_memory_id: MemoryId::new(fact),
+                    direction: MemoryLineageDirection::Descendants,
+                    depth: 4,
+                    limit: 1,
+                    after,
+                },
+            )
+            .await?;
+        let seen = format!("{:?} {:?} {:?}", page.nodes, page.edges, page.next_cursor);
+        assert!(!names_hidden(&seen), "{seen}");
+        after = page.next_cursor;
+        if after.is_none() {
+            break;
+        }
+    }
+    assert!(after.is_none(), "the walk ends");
+
+    assert_citations_are_facts_read(&built, group, fact, ids[2].1).await?;
+
+    admin.close().await;
+    built.shutdown().await;
+    Ok(())
+}
+
+/// A page that leaves edges for the next ends on one whose target its reader
+/// may know, so no cursor names a memory above the forwarded read ceiling:
+/// a Fact read-pinned to two Perspectives, walked and listed one edge a page.
+#[tokio::test]
+async fn a_forwarded_read_ceiling_pages_no_hidden_target_into_a_cursor() -> TestResult {
+    let split_db = clone_split_core_db("proxiima_kind_rule_forwarded_pages").await?;
+    let database = split_db.name().to_owned();
+    let group = OwnerId::from(GroupId::new(Uuid::now_v7()));
+    let built = boot(
+        &database,
+        group,
+        Arc::new(TestEmbeddingRouter::default()),
+        None,
+    )
+    .await?;
+    let tools = built.host().core_mcp_tools();
+    let admin_pool = PgPool::connect(&db_url(&database)).await?;
+    test_fixtures::create_group(&admin_pool, group.as_group()).await?;
+    let seeded = seed(&tools, group).await?;
+    let admin = context(group, Role::admin());
+    let second = derive(
+        &tools,
+        &admin,
+        group,
+        (EntityKind::Perspective, "second perspective"),
+        &seeded.abstraction,
+    )
+    .await?;
+    let hidden = [handle_id(&seeded.perspective)?, handle_id(&second)?];
+    let reading = admin
+        .clone()
+        .with_read_set(proxiima::host::ReadSet::new(hidden.map(|memory| {
+            proxiima::host::ReadPin::Local {
+                memory: MemoryId::new(memory),
+                space: group,
+            }
+        }))?)?;
+    let reader = handle_id(&remember(&tools, &reading, group, "kindrule reader").await?)?;
+    let names_hidden = |seen: &str| names_any(seen, &hidden);
+    let facts = forwarded(group, AccessCeiling::Fact)
+        .await
+        .ok_or("the claim binds")?;
+    let engine = built.host().engine();
+
+    // The served walk lists both read pins, redacted.
+    assert!(served_walk_redacted(&tools, &facts, group, reader, &hidden).await? >= 2);
+
+    // The engine walk and the edge listing page the same pins.
+    let mut after = None;
+    for _ in 0..8 {
+        let page = engine
+            .walk_memory_lineage(
+                &facts,
+                &MemoryLineageRequest {
+                    owner: group,
+                    start_memory_id: MemoryId::new(reader),
+                    direction: MemoryLineageDirection::Ancestors,
+                    depth: 4,
+                    limit: 1,
+                    after,
+                },
+            )
+            .await?;
+        let seen = format!("{:?} {:?} {:?}", page.nodes, page.edges, page.next_cursor);
+        assert!(!names_hidden(&seen), "{seen}");
+        assert!(
+            page.edges
+                .iter()
+                .rev()
+                .skip(1)
+                .all(|edge| edge.edge.target == EdgeTargetProjection::Redacted),
+            "{seen}"
+        );
+        after = page.next_cursor;
+        if after.is_none() {
+            break;
+        }
+    }
+    assert!(after.is_none(), "the engine walk ends");
+    assert_eq!(
+        edges_listed_from(&built, &facts, reader, &hidden).await?,
+        2,
+        "both read pins are listed, redacted"
+    );
+
+    admin_pool.close().await;
+    built.shutdown().await;
+    Ok(())
+}
+
+/// Whether `seen` names any of `hidden`.
+fn names_any(seen: &str, hidden: &[Uuid]) -> bool {
+    hidden.iter().any(|id| seen.contains(&id.to_string()))
+}
+
+/// The citation read answers only for a Fact its reader reads: under a Fact
+/// ceiling a Perspective's answers as a missing memory's, and so it does
+/// for a forwarder that reads the Perspective, since a citation is a Fact's.
+async fn assert_citations_are_facts_read(
+    built: &BuiltProxiima,
+    group: OwnerId,
+    fact: Uuid,
+    perspective: Uuid,
+) -> TestResult {
+    let engine = built.host().engine();
+    let citation = |authz: AuthzContext, id: Uuid| async move {
+        engine
+            .read_fact_citation(
+                &authz,
+                &proxiima::host::FactCitationReadRequest {
+                    fact_memory_id: MemoryId::new(id),
+                },
+            )
+            .await
+    };
+    let facts = forwarded(group, AccessCeiling::Fact)
+        .await
+        .ok_or("the claim binds")?;
+    let whole = forwarded(group, AccessCeiling::Perspective)
+        .await
+        .ok_or("the claim binds")?;
+    citation(facts.clone(), fact).await?;
+    let missing = citation(facts.clone(), proxiima_core::new_memory_uuid(0))
+        .await
+        .expect_err("a missing memory");
+    for authz in [facts, whole] {
+        let answer = citation(authz, perspective)
+            .await
+            .expect_err("a Perspective is no Fact");
+        assert_eq!(
+            (answer.code, answer.message),
+            (missing.code, missing.message.clone())
+        );
+    }
+    Ok(())
+}
+
+/// The redacted edges of the served ancestors walk from `start`, one edge a
+/// page, asserting that no page or cursor names a `hidden` memory and that a
+/// page runs past its limit only over redacted edges. The cursor is a token,
+/// read here as the JSON it wraps.
+async fn served_walk_redacted(
+    tools: &CoreMcpTools,
+    authz: &AuthzContext,
+    group: OwnerId,
+    start: Uuid,
+    hidden: &[Uuid],
+) -> TestResult<usize> {
+    let mut cursor: Option<String> = None;
+    let mut redacted = 0;
+    for _ in 0..8 {
+        let query = cursor
+            .as_ref()
+            .map_or_else(String::new, |token| format!("&cursor={token}"));
+        let page = tools
+            .read_core_resource(
+                authz.clone(),
+                group,
+                Some("test-model".to_string()),
+                &format!("proxiima://memory/{start}/lineage?limit=1{query}"),
+            )
+            .await?;
+        let edges = page["edges"].as_array().ok_or("a page lists edges")?;
+        let is_redacted = |edge: &Value| edge["target"] == "redacted target";
+        assert!(edges.iter().rev().skip(1).all(is_redacted), "{page}");
+        redacted += edges.iter().filter(|edge| is_redacted(edge)).count();
+        assert!(!names_any(&page.to_string(), hidden), "{page}");
+        cursor = page["next_cursor"].as_str().map(str::to_owned);
+        let Some(token) = &cursor else {
+            return Ok(redacted);
+        };
+        let wrapped: Value = proxiima_core::catalog::cursor::decode_token(token)
+            .ok_or("a lineage cursor is a token")?;
+        assert!(!names_any(&wrapped.to_string(), hidden), "{wrapped}");
+    }
+    Err("the served walk ends".into())
+}
+
+/// How many edges the edge listing from `source` holds, one edge a page,
+/// asserting that no page or cursor names a `hidden` memory.
+async fn edges_listed_from(
+    built: &BuiltProxiima,
+    authz: &AuthzContext,
+    source: Uuid,
+    hidden: &[Uuid],
+) -> TestResult<usize> {
+    let mut cursor = None;
+    let mut listed = 0;
+    for _ in 0..8 {
+        let page = built
+            .host()
+            .engine()
+            .read_edges(
+                authz,
+                &proxiima::host::EdgeReadRequest {
+                    filter: proxiima::host::EdgeFilter {
+                        kind: None,
+                        source: Some(EntityRef::Memory(MemoryId::new(source))),
+                        target: None,
+                    },
+                    limit: 1,
+                    cursor,
+                },
+            )
+            .await?;
+        listed += page.edges.len();
+        let seen = format!("{:?} {:?}", page.edges, page.next_cursor);
+        assert!(!names_any(&seen, hidden), "{seen}");
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            return Ok(listed);
+        }
+    }
+    Err("the edge listing ends".into())
 }
 
 /// A context `for_system` built drives a write verb; a System context built

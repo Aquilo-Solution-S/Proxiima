@@ -69,12 +69,13 @@ that reaches the deadline. It ends the response at the limit, when a poll
 would need to wait for a frame, or when the source ends.
 
 A configured forwarder carries its selected owner in the verified token's
-`owner` UUID claim and writer claims `by` (principal UUID) and `via`
-(session UUID or explicit `null`). Missing or invalid claims refuse
-authentication. The
+`owner` UUID claim, its `read` ceiling (`none`, `fact`, `abstraction` or
+`perspective`) and writer claims `by` (principal UUID) and `via` (session UUID
+or explicit `null`). Missing or invalid claims refuse authentication. The
 owner header may agree or be absent; it cannot replace the claim. Every
 session request must also agree with the current token's claim. The policy
-role reaches that one registered personal or group owner, while the
+role, read no higher than the claimed ceiling, reaches that one registered
+personal or group owner, while the
 authenticated subject and session principal remain the forwarder. Ordinary
 subjects gain no selection or authority from this claim.
 
@@ -342,7 +343,11 @@ the session read (descendant walks from that memory cannot see it). Lineage ance
 `core_think` ancestors follow one rule: declared origins (`origin`), declared
 payload subjects such as an interpretation's (`reference`), and other stores'
 memories as leaves. A lineage page holds at most `limit` edges, other-store
-ones included; in `core_think` such a memory is a leaf visit with `store`, its
+ones included. A page that leaves edges for the next ends on an edge whose
+target the reader may know, so its cursor names no redacted target: it hands
+trailing redacted edges on, and runs past `limit` only when its first `limit`
+edges all have a redacted target, through the next one that does not. In
+`core_think` such a memory is a leaf visit with `store`, its
 `edge` kind, and the same `status`/`unavailable_reason` when it could not be
 read.
 

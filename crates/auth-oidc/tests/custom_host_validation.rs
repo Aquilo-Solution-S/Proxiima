@@ -510,6 +510,7 @@ fn forwarding_claims(owner: Option<serde_json::Value>) -> serde_json::Value {
         "exp": future_exp(),
         "by": forwarded_writer().by,
         "via": forwarded_writer().via,
+        "read": "perspective",
     });
     if let Some(owner) = owner {
         claims["owner"] = owner;
@@ -604,6 +605,11 @@ async fn forwarded_owner_remains_pending_in_single_and_multiple_bindings() {
             "{path}"
         );
         assert_eq!(context.verified_forwarded_owner(), Some(owner), "{path}");
+        assert_eq!(
+            context.verified_forwarded_read(),
+            Some(proxiima_core::AccessCeiling::Perspective),
+            "{path}"
+        );
         assert_eq!(context.writer(), forwarded_writer(), "{path}");
         assert_eq!(
             context.owner_scope().unwrap().writer(),
@@ -656,6 +662,56 @@ async fn forwarded_owner_requires_a_plain_uuid_claim() {
                 authenticator.authenticate(&bearer).await,
                 Err(AuthError::InvalidCredentials),
                 "{path}: {owner:?}"
+            );
+        }
+    }
+}
+
+/// `Proxiima.Authentication.forwardedReadLimit`: the read ceiling is a
+/// required claim naming one ceiling; nothing else authenticates.
+#[tokio::test]
+async fn forwarded_owner_requires_a_read_ceiling_claim() {
+    let keys = test_keys();
+    let valid = forwarding_claims(Some(serde_json::json!(Uuid::now_v7())));
+    for (path, authenticator) in forwarding_authenticators(&keys) {
+        for (word, ceiling) in [
+            ("none", proxiima_core::AccessCeiling::None),
+            ("fact", proxiima_core::AccessCeiling::Fact),
+            ("abstraction", proxiima_core::AccessCeiling::Abstraction),
+            ("perspective", proxiima_core::AccessCeiling::Perspective),
+        ] {
+            let mut claims = valid.clone();
+            claims["read"] = serde_json::json!(word);
+            let context = proxiima_core::authenticate(
+                authenticator.as_ref(),
+                &Credentials::Bearer(signed_claims(&keys, &claims, "JWT")),
+            )
+            .await
+            .expect("a signed read ceiling");
+            assert_eq!(context.verified_forwarded_read(), Some(ceiling), "{path}");
+        }
+        let mut missing = valid.clone();
+        missing.as_object_mut().unwrap().remove("read");
+        let mut invalid = vec![missing];
+        for value in [
+            serde_json::Value::Null,
+            serde_json::json!(1),
+            serde_json::json!("Fact"),
+            serde_json::json!("everything"),
+            serde_json::json!(["fact"]),
+        ] {
+            let mut claims = valid.clone();
+            claims["read"] = value;
+            invalid.push(claims);
+        }
+        for claims in invalid {
+            assert_eq!(
+                authenticator
+                    .authenticate(&Credentials::Bearer(signed_claims(&keys, &claims, "JWT")))
+                    .await,
+                Err(AuthError::InvalidCredentials),
+                "{path}: read={}",
+                claims["read"]
             );
         }
     }
@@ -884,6 +940,7 @@ impl OidcRoleShaper for ForwardingShape {
             Self::Change => AuthzContext::from_verified_forwarded_owner(
                 subject,
                 OwnerId::from(UserId::new(Uuid::now_v7())),
+                proxiima_core::AccessCeiling::Perspective,
                 context.writer(),
             ),
             Self::ChangeWriter => context

@@ -2090,6 +2090,35 @@
   {"out": "narrow", "in": ["roles"]},
   {"out": "narrow", "in": ["tools"]},
   {"out": "narrow", "in": ["expiry"]}],
+ "Proxiima.Authentication.forwardedReadLimit":
+ [{"out":
+   {"write": "none",
+    "read": "none",
+    "manages": true,
+    "goals": "works",
+    "administers": true},
+   "in": ["none"]},
+  {"out":
+   {"write": "fact",
+    "read": "fact",
+    "manages": true,
+    "goals": "works",
+    "administers": true},
+   "in": ["fact"]},
+  {"out":
+   {"write": "abstraction",
+    "read": "abstraction",
+    "manages": true,
+    "goals": "works",
+    "administers": true},
+   "in": ["abstraction"]},
+  {"out":
+   {"write": "perspective",
+    "read": "perspective",
+    "manages": true,
+    "goals": "works",
+    "administers": true},
+   "in": ["perspective"]}],
  "Proxiima.Authentication.delegateBlobOperation":
  [{"out": true, "in": ["delivery"]},
   {"out": true, "in": ["verifiedCollection"]},

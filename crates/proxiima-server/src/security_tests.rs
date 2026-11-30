@@ -228,6 +228,7 @@ impl Authenticator for VerifiedForwarderAuth {
         Ok(AuthzContext::from_verified_forwarded_owner(
             self.subject,
             *owner,
+            proxiima_core::AccessCeiling::Perspective,
             proxiima_core::WriterAttribution {
                 by: uuid::Uuid::from_u128(509),
                 via: None,

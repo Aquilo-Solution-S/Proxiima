@@ -619,6 +619,23 @@ pub fn project_window_edges(nodes: &[PinNode], cap: usize) -> Vec<Edge> {
     edges
 }
 
+/// How many of `len` ordered edges a page of at most `limit` holds, given
+/// which of them `names` a target its reader may know. A page that leaves
+/// edges for the next ends on such an edge, so its cursor, which names the
+/// page's last edge, names nothing redacted: it hands its trailing redacted
+/// edges to the next page, or, when its first `limit` edges are all
+/// redacted, runs on through the first edge that is not.
+#[must_use]
+pub fn page_end(len: usize, limit: usize, names: impl Fn(usize) -> bool) -> usize {
+    if len <= limit {
+        return len;
+    }
+    if let Some(last) = (0..limit).rev().find(|&at| names(at)) {
+        return last + 1;
+    }
+    (limit..len).find(|&at| names(at)).map_or(len, |at| at + 1)
+}
+
 /// Project an exact target using the admitted read results.
 #[must_use]
 pub fn project_memory_target<S: std::hash::BuildHasher>(

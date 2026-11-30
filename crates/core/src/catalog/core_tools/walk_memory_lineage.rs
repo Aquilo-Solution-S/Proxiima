@@ -36,7 +36,8 @@ pub struct WalkMemoryLineageArgs {
     #[serde(default = "default_depth")]
     pub depth: u32,
     /// Max lineage edges per page; values above 200 are clamped, 0 is
-    /// rejected, default 50.
+    /// rejected, default 50. A page whose first `limit` edges all have a
+    /// redacted target runs on through the next edge whose target is not.
     #[serde(default = "default_limit")]
     pub limit: u32,
     /// Opaque pagination cursor from a previous response's `next_cursor`.
@@ -388,7 +389,8 @@ fn resume_point(after: Option<MemoryLineageCursor>) -> (u8, Option<(uuid::Uuid, 
 ///
 /// Every edge of a level is listed, newest `(source, target)` first; only
 /// unseen local targets are expanded. A page holds at most `limit` edges,
-/// other-store ones included, and resumes on the same keyset
+/// other-store ones included, cut by [`crate::page_end`] so that its cursor
+/// names no redacted target, and resumes on the same keyset
 /// `(distance, source, target)` the storage walk used, so its cursor shape
 /// is unchanged.
 async fn walk_ancestors(
@@ -407,13 +409,65 @@ async fn walk_ancestors(
     {
         return Ok(None);
     }
-    let (start_distance, keyset) = resume_point(after);
+    let resume = resume_point(after);
+    // The edges past the page that tell whether it continues; more only
+    // when they are all redacted, so that the page can end on a named one.
+    let mut bound = page_len;
+    loop {
+        let walk = collect_ancestor_hops(ctx, engine, start, depth, resume, bound).await?;
+        let seen = AncestorSeen::read(ctx, engine, &local_ids(start, &walk.hops)).await?;
+        let end = crate::page_end(walk.hops.len(), page_len, |at| seen.names(&walk.hops[at]));
+        if end == walk.hops.len() && !walk.exhausted {
+            bound = bound.saturating_mul(2).max(page_len.saturating_add(1));
+            continue;
+        }
+        let AncestorWalk {
+            mut hops, reached, ..
+        } = walk;
+        let truncated = end < hops.len();
+        hops.truncate(end);
+        let next_cursor = truncated.then(|| {
+            let last = hops.last().expect("a continued page is non-empty");
+            MemoryLineageCursor {
+                distance: last.distance,
+                source: crate::EntityRef::Memory(last.edge.source),
+                target: crate::EntityRef::Memory(MemoryId::new(last.edge.target.uuid())),
+            }
+        });
+        let (nodes, edges) =
+            render_ancestor_page(ctx, engine, start, &hops, &reached, seen).await?;
+        return Ok(Some(AncestorPage {
+            nodes,
+            edges,
+            next_cursor,
+        }));
+    }
+}
+
+/// The edges of an ancestor walk from a resume point, and the distance at
+/// which each local memory was first reached (the start is 0).
+struct AncestorWalk {
+    hops: Vec<AncestorHop>,
+    reached: HashMap<MemoryId, u8>,
+    /// No edge follows `hops`.
+    exhausted: bool,
+}
+
+/// The walk's edges from `resume`, stopping once it holds more than
+/// `bound`.
+async fn collect_ancestor_hops(
+    ctx: &ToolCtx,
+    engine: &crate::Engine,
+    start: MemoryId,
+    depth: u8,
+    (start_distance, keyset): (u8, Option<(uuid::Uuid, uuid::Uuid)>),
+    bound: usize,
+) -> Result<AncestorWalk, ToolError> {
     let mut hops: Vec<AncestorHop> = Vec::new();
-    // Hop distance at which each local memory is first reached; the start
-    // is 0. A memory is expanded once, from its first level.
+    // A memory is expanded once, from its first level.
     let mut reached: HashMap<MemoryId, u8> = HashMap::from([(start, 0)]);
     let mut frontier = vec![start];
-    'walk: for distance in 1..=depth {
+    for distance in 1..=depth {
         if frontier.is_empty() {
             break;
         }
@@ -439,30 +493,86 @@ async fn walk_ancestors(
                     edge: *edge,
                     distance,
                 });
-                if hops.len() > page_len {
-                    break 'walk;
+                if hops.len() > bound {
+                    return Ok(AncestorWalk {
+                        hops,
+                        reached,
+                        exhausted: false,
+                    });
                 }
             }
         }
         next.sort_by_key(|id| std::cmp::Reverse(*id));
         frontier = next;
     }
-    let truncated = hops.len() > page_len;
-    hops.truncate(page_len);
-    let next_cursor = truncated.then(|| {
-        let last = hops.last().expect("truncated page is non-empty");
-        MemoryLineageCursor {
-            distance: last.distance,
-            source: crate::EntityRef::Memory(last.edge.source),
-            target: crate::EntityRef::Memory(MemoryId::new(last.edge.target.uuid())),
+    Ok(AncestorWalk {
+        hops,
+        reached,
+        exhausted: true,
+    })
+}
+
+/// The start and the local memories `hops` touch, each once.
+fn local_ids(start: MemoryId, hops: &[AncestorHop]) -> Vec<MemoryId> {
+    let mut ids = vec![start];
+    for hop in hops {
+        ids.push(hop.edge.source);
+        if let AncestorTarget::Local(id) = hop.edge.target {
+            ids.push(id);
         }
-    });
-    let (nodes, edges) = render_ancestor_page(ctx, engine, start, &hops, &reached).await?;
-    Ok(Some(AncestorPage {
-        nodes,
-        edges,
-        next_cursor,
-    }))
+    }
+    let mut unique = HashSet::new();
+    ids.retain(|id| unique.insert(*id));
+    ids
+}
+
+/// What the reader may see of a walk's local memories: the ones it reads
+/// live, and what it may know of the rest.
+struct AncestorSeen {
+    readable: Vec<crate::verbs::query::MemoryLineageNode>,
+    live: HashMap<MemoryId, MemoryKind>,
+    unread: crate::verbs::query::UnreadTargets,
+}
+
+impl AncestorSeen {
+    async fn read(
+        ctx: &ToolCtx,
+        engine: &crate::Engine,
+        ids: &[MemoryId],
+    ) -> Result<Self, ToolError> {
+        let readable = engine.lineage_nodes(ctx.authz(), ids).await?;
+        let live: HashMap<MemoryId, MemoryKind> = readable
+            .iter()
+            .map(|node| (node.memory_id, node.kind))
+            .collect();
+        let unseen: Vec<MemoryId> = ids
+            .iter()
+            .copied()
+            .filter(|id| !live.contains_key(id))
+            .collect();
+        let unread = if unseen.is_empty() {
+            crate::verbs::query::UnreadTargets::default()
+        } else {
+            engine.unread_targets(ctx.authz(), &unseen).await?
+        };
+        Ok(Self {
+            readable,
+            live,
+            unread,
+        })
+    }
+
+    /// Whether the reader may know both ends of `hop`: a page may end on it.
+    fn names(&self, hop: &AncestorHop) -> bool {
+        self.live.contains_key(&hop.edge.source)
+            && match hop.edge.target {
+                AncestorTarget::Local(id) => {
+                    crate::project_memory_target(id, &self.live, &self.unread)
+                        != crate::EdgeTargetProjection::Redacted
+                }
+                AncestorTarget::Remote(_) => true,
+            }
+    }
 }
 
 /// Nodes and edges of an ancestors page. Local nodes carry the hop
@@ -477,21 +587,21 @@ async fn render_ancestor_page(
     start: MemoryId,
     hops: &[AncestorHop],
     reached: &HashMap<MemoryId, u8>,
+    seen: AncestorSeen,
 ) -> Result<(Vec<LineageNodeOutput>, Vec<LineageEdgeOutput>), ToolError> {
-    let mut local_ids = vec![start];
-    for hop in hops {
-        local_ids.push(hop.edge.source);
-        if let AncestorTarget::Local(id) = hop.edge.target {
-            local_ids.push(id);
-        }
-    }
-    let mut unique = HashSet::new();
-    local_ids.retain(|id| unique.insert(*id));
-    let readable = engine.lineage_nodes(ctx.authz(), &local_ids).await?;
-    let live: HashMap<MemoryId, MemoryKind> = readable
-        .iter()
-        .map(|node| (node.memory_id, node.kind))
+    let on_page: HashSet<MemoryId> = local_ids(start, hops).into_iter().collect();
+    let AncestorSeen {
+        readable,
+        live,
+        mut unread,
+    } = seen;
+    let readable: Vec<_> = readable
+        .into_iter()
+        .filter(|node| on_page.contains(&node.memory_id))
         .collect();
+    unread
+        .forgotten
+        .retain(|node| on_page.contains(&node.memory_id));
     let readable_ids: Vec<MemoryId> = readable.iter().map(|node| node.memory_id).collect();
     let mut spaces = super::memory_spaces::local_space_keys(ctx, engine, &readable_ids).await?;
     let mut nodes: Vec<LineageNodeOutput> = readable
@@ -508,16 +618,6 @@ async fn render_ancestor_page(
             unavailable_reason: None,
         })
         .collect();
-    let unseen: Vec<MemoryId> = local_ids
-        .iter()
-        .copied()
-        .filter(|id| !live.contains_key(id))
-        .collect();
-    let unread = if unseen.is_empty() {
-        crate::verbs::query::UnreadTargets::default()
-    } else {
-        engine.unread_targets(ctx.authz(), &unseen).await?
-    };
     // Targets the caller could read but which are forgotten: a node with
     // status `forgotten`, and the walk goes no further (#488 D4).
     nodes.extend(unread.forgotten.iter().map(|node| LineageNodeOutput {

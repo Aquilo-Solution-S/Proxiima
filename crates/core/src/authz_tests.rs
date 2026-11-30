@@ -308,12 +308,16 @@ async fn forwarded_owner_scope_is_exact_and_keeps_the_forwarding_identity() {
                 registered: true,
                 probes: std::sync::atomic::AtomicUsize::new(0),
             };
-            let pending =
-                AuthzContext::from_verified_forwarded_owner(subject, owner, forwarded_writer())
-                    .with_expires_at(Some(expires))
-                    .with_tool_scope(ToolScope::Palette(Vec::new()))
-                    .with_trusted_model_id("trusted-forwarder-model")
-                    .unwrap();
+            let pending = AuthzContext::from_verified_forwarded_owner(
+                subject,
+                owner,
+                crate::AccessCeiling::Perspective,
+                forwarded_writer(),
+            )
+            .with_expires_at(Some(expires))
+            .with_tool_scope(ToolScope::Palette(Vec::new()))
+            .with_trusted_model_id("trusted-forwarder-model")
+            .unwrap();
             assert!(pending.readable_owners(MemoryKind::Fact).is_empty());
             assert!(!pending.can_access_owner(&OwnerId::from(subject)));
             assert!(
@@ -388,6 +392,70 @@ async fn forwarded_owner_scope_is_exact_and_keeps_the_forwarding_identity() {
     }
 }
 
+/// `Proxiima.Authentication.forwardedReadLimit`: the claim's read ceiling
+/// lowers the policy role's memory reach and nothing else.
+#[tokio::test]
+async fn forwarded_owner_reads_no_higher_than_its_claimed_ceiling() {
+    let subject = UserId::new(uuid::Uuid::now_v7());
+    let owner = OwnerId::from(GroupId::new(uuid::Uuid::now_v7()));
+    for forwarding_role in [
+        crate::ForwarderRole::Viewer,
+        crate::ForwarderRole::Ingest,
+        crate::ForwarderRole::Editor,
+    ] {
+        let policy = forwarding_role.role();
+        for read in [
+            crate::AccessCeiling::None,
+            crate::AccessCeiling::Fact,
+            crate::AccessCeiling::Abstraction,
+            crate::AccessCeiling::Perspective,
+        ] {
+            let port = ForwardedOwnerAccess {
+                subject,
+                owner,
+                role: forwarding_role,
+                registered: true,
+                probes: std::sync::atomic::AtomicUsize::new(0),
+            };
+            let sealed = authenticate(
+                &VerifiedAuthenticator {
+                    context: AuthzContext::from_verified_forwarded_owner(
+                        subject,
+                        owner,
+                        read,
+                        forwarded_writer(),
+                    ),
+                },
+                &Credentials::Bearer("verified".into()),
+            )
+            .await
+            .unwrap();
+            let bound = sealed
+                .with_authenticated_forwarded_owner(&port, owner)
+                .await;
+            for kind in MemoryKind::ALL {
+                assert_eq!(
+                    bound
+                        .as_ref()
+                        .is_some_and(|bound| bound.may_read(&owner, kind)),
+                    policy.may_read(kind) && read.allows(kind),
+                    "{forwarding_role:?} at {read:?} reading {kind:?}"
+                );
+                assert!(
+                    !bound
+                        .as_ref()
+                        .is_some_and(|bound| bound.may_write(&owner, kind) && !read.allows(kind)),
+                    "{forwarding_role:?} at {read:?} writing {kind:?}"
+                );
+            }
+            if let Some(bound) = bound {
+                assert_eq!(bound.may_read_goals(&owner), policy.reads_goals());
+                assert_eq!(bound.verified_forwarded_read(), Some(read));
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn forwarded_owner_refuses_expiry_unknown_owners_and_unconfigured_subjects() {
     let subject = UserId::new(uuid::Uuid::now_v7());
@@ -399,9 +467,14 @@ async fn forwarded_owner_refuses_expiry_unknown_owners_and_unconfigured_subjects
         registered: false,
         probes: std::sync::atomic::AtomicUsize::new(0),
     };
-    let expired = AuthzContext::from_verified_forwarded_owner(subject, owner, forwarded_writer())
-        .with_expires_at(Some(SystemTime::UNIX_EPOCH))
-        .seal_verified_scope();
+    let expired = AuthzContext::from_verified_forwarded_owner(
+        subject,
+        owner,
+        crate::AccessCeiling::Perspective,
+        forwarded_writer(),
+    )
+    .with_expires_at(Some(SystemTime::UNIX_EPOCH))
+    .seal_verified_scope();
     assert!(
         expired
             .with_authenticated_forwarded_owner(&port, owner)
@@ -411,6 +484,7 @@ async fn forwarded_owner_refuses_expiry_unknown_owners_and_unconfigured_subjects
     let unconfigured = AuthzContext::from_verified_forwarded_owner(
         UserId::new(uuid::Uuid::now_v7()),
         owner,
+        crate::AccessCeiling::Perspective,
         forwarded_writer(),
     )
     .seal_verified_scope();
@@ -421,8 +495,13 @@ async fn forwarded_owner_refuses_expiry_unknown_owners_and_unconfigured_subjects
             .is_none()
     );
     assert_eq!(port.probes.load(Ordering::SeqCst), 0);
-    let unknown = AuthzContext::from_verified_forwarded_owner(subject, owner, forwarded_writer())
-        .seal_verified_scope();
+    let unknown = AuthzContext::from_verified_forwarded_owner(
+        subject,
+        owner,
+        crate::AccessCeiling::Perspective,
+        forwarded_writer(),
+    )
+    .seal_verified_scope();
     assert!(
         unknown
             .with_authenticated_forwarded_owner(&port, owner)
@@ -444,9 +523,14 @@ async fn forwarded_owner_binding_cannot_extend_the_sealed_expiry() {
         probes: std::sync::atomic::AtomicUsize::new(0),
     };
     let sealed_expiry = SystemTime::now() + Duration::from_mins(2);
-    let pending = AuthzContext::from_verified_forwarded_owner(subject, owner, forwarded_writer())
-        .with_expires_at(Some(sealed_expiry))
-        .seal_verified_scope();
+    let pending = AuthzContext::from_verified_forwarded_owner(
+        subject,
+        owner,
+        crate::AccessCeiling::Perspective,
+        forwarded_writer(),
+    )
+    .with_expires_at(Some(sealed_expiry))
+    .seal_verified_scope();
     let earlier = sealed_expiry - Duration::from_mins(1);
     for (changed, expected) in [
         (None, sealed_expiry),

@@ -543,13 +543,20 @@ authorization and command ports. Do not recreate owner predicates in a spiice
 or add a caller-controlled ACL/share set.
 
 For subjects in `PROXIIMA_FORWARDER_SUBJECTS`, the signed token must carry an
-`owner` UUID claim, a `by` principal UUID and an explicitly present `via`
-claim containing a session UUID or `null` for a direct principal call.
-Missing or malformed writer claims refuse authentication. The forwarder
-remains the authenticated subject; its
-`PROXIIMA_FORWARDER_ROLE` applies only to that registered personal or group
-owner. An absent owner header uses the claim. A present `X-Proxiima-Owner`
-header and any live session must agree with it before the target is resolved.
+`owner` UUID claim, a `read` claim, a `by` principal UUID and an explicitly
+present `via` claim containing a session UUID or `null` for a direct principal
+call. `read` names the highest memory kind the request reads at that owner:
+`none`, `fact`, `abstraction` or `perspective`. The forwarder states there the
+reach of the party it acts for. Missing or malformed owner, read or writer
+claims refuse authentication. The forwarder remains the authenticated subject;
+its `PROXIIMA_FORWARDER_ROLE`, met with the `read` ceiling
+([`forwardedReadLimit`](ledger.md#authentication)), applies only to that
+registered personal or group owner. Search, reads, neighbor edges, lineage and
+their cursors, and citations then hold to that role exactly as to a member's:
+an edge to a memory above it is redacted, and no page ends on one, so no
+cursor names it. An absent owner header uses the claim. A present
+`X-Proxiima-Owner` header and any live session must agree with it before the
+target is resolved.
 An unknown owner grants no role. Ordinary subjects ignore the claim.
 
 With the PostgreSQL registry, a personal owner is registered by its first
@@ -564,7 +571,7 @@ management, or permits delegation. `ForwarderRole` is the closed choice
 `AuthzContext::from_verified_forwarded_owner` only after verifying the
 credential. That pending context grants no roles until the edge resolves its
 claim through the configured policy and registry. Host role shaping must
-preserve the owner and writer bindings. Replace implementations of the retired `GroupRegistry`
+preserve the owner, read and writer bindings. Replace implementations of the retired `GroupRegistry`
 with `OwnerRegistry::is_registered_owner` when upgrading.
 
 ### Delegated work
@@ -588,7 +595,7 @@ operation; an expired phase cannot run
 
 Management is never delegable. System contexts and verified forwarder
 credentials are separate authority paths and cannot issue delegated grants.
-Forwarding carries a verified owner claim and policy role, with the writer
+Forwarding carries a verified owner claim, read ceiling and policy role, with the writer
 pair attested separately in the credential. Revocation prevents the next
 redemption; it does not cancel a phase already redeemed, although that phase
 still stops at its finite expiry.
@@ -600,7 +607,7 @@ Each memory or Goal revision records the writer captured in its sealed
 or grounding sources. A custom authenticator binds `WriterAttribution` with
 `AuthzContext::with_attested_writer` before `proxiima::authenticate` seals the
 context. For a forwarder it supplies the verified pair to
-`AuthzContext::from_verified_forwarded_owner(subject, owner, writer)`.
+`AuthzContext::from_verified_forwarded_owner(subject, owner, read, writer)`.
 Ordinary OIDC calls record their mapped principal with `via: null`.
 There are no author headers or caller-supplied author arguments. A host role
 shaper must preserve the attested pair, and a sealed context cannot replace it.

@@ -217,13 +217,23 @@ inductive ForwardingRole where
 def forwardingCap : Proxiima.OwnerAuthority.RolePreset :=
   ⟨.perspective, .perspective, .reads, false, false, rfl⟩
 
-/-- A forwarded request keeps its subject, verifies owner agreement and resolves only the claim's registered personal or group owner at the configured capped role. -/
-inductive ForwardingCheck where
-  | verifiedIdentityAndWriter | exactOwner | liveCredential | configuredCeiling | registeredOwner
+/-- The limit a forwarded credential's required read claim sets: the role that reads and writes memory no higher than `read` and limits nothing else. The edge meets the configured capped role with it, so the forwarder states the reach of the party it acts for. -/
+def forwardedReadLimit :
+    Proxiima.OwnerAuthority.AccessCeiling → Proxiima.OwnerAuthority.RolePreset
+  | .none => ⟨.none, .none, .works, true, true, rfl⟩
+  | .fact => ⟨.fact, .fact, .works, true, true, rfl⟩
+  | .abstraction => ⟨.abstraction, .abstraction, .works, true, true, rfl⟩
+  | .perspective => ⟨.perspective, .perspective, .works, true, true, rfl⟩
 
-/-- The identity, owner, time, role and registry checks for a forwarded request. -/
+/-- A forwarded request keeps its subject, verifies owner agreement and resolves only the claim's registered personal or group owner at the configured capped role, read no higher than its claimed ceiling. -/
+inductive ForwardingCheck where
+  | verifiedIdentityAndWriter | exactOwner | liveCredential | configuredCeiling | claimedReadCeiling
+  | registeredOwner
+
+/-- The identity, owner, time, role, read and registry checks for a forwarded request. -/
 def forwardingChecks : List ForwardingCheck :=
-  [.verifiedIdentityAndWriter, .exactOwner, .liveCredential, .configuredCeiling, .registeredOwner]
+  [.verifiedIdentityAndWriter, .exactOwner, .liveCredential, .configuredCeiling,
+    .claimedReadCeiling, .registeredOwner]
 
 /-- The sources that may seal owner authority. -/
 inductive ScopeSource where

@@ -57,7 +57,12 @@ fn host_shaping_matches_ledger_vectors() {
                 .expect("unsealed context"),
             "path" => AuthzContext::for_subject(subject, AuthPath::Delegated),
             "runner" => resolved.clone().with_trusted_model_id("runner").unwrap(),
-            "requiredOwner" => AuthzContext::from_verified_forwarded_owner(subject, owner, writer),
+            "requiredOwner" => AuthzContext::from_verified_forwarded_owner(
+                subject,
+                owner,
+                proxiima_core::AccessCeiling::Perspective,
+                writer,
+            ),
             "roles" => context(Role::ingest()),
             "tools" => resolved.clone().with_tool_scope(tool_scope.clone()),
             "expiry" => resolved.clone().with_expires_at(Some(narrower_expiry)),
