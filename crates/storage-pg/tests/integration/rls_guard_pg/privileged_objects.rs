@@ -784,6 +784,204 @@ async fn definer_search_path_refuses_set_only_access_to_a_trusted_schema_owner()
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "definer catalog-authority matrix shares one isolated database"
+)]
+async fn definer_search_path_checks_catalog_create_authority_for_other_logins() {
+    let (database, admin, runtime, owner, runtime_role, schema, password) = setup().await;
+    let platform = runtime_pool(&database, &owner, &password).await;
+    let suffix = Uuid::now_v7().simple().to_string();
+    let schema_owner = format!("rls_cat_owner_{suffix}");
+    let external_schema = format!("rls_cat_ext_{suffix}");
+    let foreign_login = format!("rls_cat_foreign_{suffix}");
+    let managed_group = format!("rls_cat_mgmt_{suffix}");
+    let acl_holder = format!("rls_cat_acl_{suffix}");
+    let function = ddl!("", id(&schema), ".path_catalog_probe()");
+
+    for sql in [
+        ddl!(
+            "CREATE ROLE ",
+            id(&schema_owner),
+            " NOSUPERUSER NOBYPASSRLS"
+        ),
+        ddl!(
+            "GRANT ",
+            id(&schema_owner),
+            " TO ",
+            id(&owner),
+            " WITH INHERIT TRUE, SET TRUE"
+        ),
+        ddl!(
+            "CREATE SCHEMA ",
+            id(&external_schema),
+            " AUTHORIZATION ",
+            id(&schema_owner)
+        ),
+        ddl!(
+            "CREATE FUNCTION ",
+            text(&function),
+            " RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, ",
+            id(&external_schema),
+            ", pg_temp AS $$ BEGIN RETURN NEW; END $$"
+        ),
+        ddl!("ALTER FUNCTION ", text(&function), " OWNER TO ", id(&owner)),
+        ddl!(
+            "REVOKE ALL ON FUNCTION ",
+            text(&function),
+            " FROM PUBLIC, ",
+            id(&runtime_role)
+        ),
+        ddl!(
+            "CREATE ROLE ",
+            id(&managed_group),
+            " NOLOGIN NOSUPERUSER NOBYPASSRLS CREATEROLE CREATEDB"
+        ),
+        ddl!(
+            "CREATE ROLE ",
+            id(&foreign_login),
+            " LOGIN NOSUPERUSER NOBYPASSRLS"
+        ),
+        ddl!(
+            "GRANT ",
+            id(&managed_group),
+            " TO ",
+            id(&foreign_login),
+            " WITH INHERIT TRUE, SET TRUE"
+        ),
+        ddl!(
+            "CREATE ROLE ",
+            id(&acl_holder),
+            " NOLOGIN NOSUPERUSER NOBYPASSRLS"
+        ),
+    ] {
+        execute(&admin, sql).await;
+    }
+
+    // An unrelated non-superuser login in a cluster management group with no
+    // schema ownership or CREATE ACL is accepted.
+    assert_guards_accept(&runtime, &platform, &schema).await;
+
+    // SET-only access to the schema owner is refused even when the owner has
+    // revoked its own CREATE privilege, because ownership lets it grant CREATE
+    // back at any time.
+    execute(
+        &admin,
+        ddl!(
+            "REVOKE CREATE ON SCHEMA ",
+            id(&external_schema),
+            " FROM ",
+            id(&schema_owner)
+        ),
+    )
+    .await;
+    execute(
+        &admin,
+        ddl!(
+            "GRANT ",
+            id(&schema_owner),
+            " TO ",
+            id(&foreign_login),
+            " WITH INHERIT FALSE, SET TRUE"
+        ),
+    )
+    .await;
+    let owner_has_create: bool =
+        sqlx::query_scalar("SELECT has_schema_privilege($1, $2, 'CREATE')")
+            .bind(&schema_owner)
+            .bind(&external_schema)
+            .fetch_one(&admin)
+            .await
+            .unwrap();
+    assert!(
+        !owner_has_create,
+        "owner CREATE was explicitly revoked for this probe"
+    );
+    assert_guards_refuse_named(
+        &runtime,
+        &platform,
+        &schema,
+        "path_catalog_probe",
+        "runtime-writable search_path",
+    )
+    .await;
+    execute(
+        &admin,
+        ddl!("REVOKE ", id(&schema_owner), " FROM ", id(&foreign_login)),
+    )
+    .await;
+    execute(
+        &admin,
+        ddl!(
+            "GRANT CREATE ON SCHEMA ",
+            id(&external_schema),
+            " TO ",
+            id(&schema_owner)
+        ),
+    )
+    .await;
+    assert_guards_accept(&runtime, &platform, &schema).await;
+
+    // Explicit CREATE granted to a role a foreign login can SET to is refused.
+    execute(
+        &admin,
+        ddl!(
+            "GRANT CREATE ON SCHEMA ",
+            id(&external_schema),
+            " TO ",
+            id(&acl_holder)
+        ),
+    )
+    .await;
+    execute(
+        &admin,
+        ddl!(
+            "GRANT ",
+            id(&acl_holder),
+            " TO ",
+            id(&foreign_login),
+            " WITH INHERIT FALSE, SET TRUE"
+        ),
+    )
+    .await;
+    assert_guards_refuse_named(
+        &runtime,
+        &platform,
+        &schema,
+        "path_catalog_probe",
+        "runtime-writable search_path",
+    )
+    .await;
+    execute(
+        &admin,
+        ddl!("REVOKE ", id(&acl_holder), " FROM ", id(&foreign_login)),
+    )
+    .await;
+    execute(
+        &admin,
+        ddl!(
+            "REVOKE CREATE ON SCHEMA ",
+            id(&external_schema),
+            " FROM ",
+            id(&acl_holder)
+        ),
+    )
+    .await;
+    assert_guards_accept(&runtime, &platform, &schema).await;
+
+    runtime.close().await;
+    platform.close().await;
+    cleanup(&database, admin, &owner, &runtime_role).await;
+    let control = PgPool::connect(&proxiima_pg_testkit::admin_url())
+        .await
+        .unwrap();
+    for role in [&acl_holder, &foreign_login, &managed_group, &schema_owner] {
+        execute(&control, ddl!("DROP ROLE ", id(role))).await;
+    }
+    control.close().await;
+}
+
+#[tokio::test]
 async fn runtime_guard_refuses_a_writable_core_view_until_the_grants_are_restricted() {
     let (database, admin, runtime, platform, platform_role, runtime_role, _password) =
         super::setup_full_schema().await;

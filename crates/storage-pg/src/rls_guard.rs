@@ -698,6 +698,15 @@ async fn definers(
     .map_err(|error| refused(format!("enumerate SECURITY DEFINER functions: {error}")))
 }
 
+/// Inspect every namespace for search-path `CREATE` authority.
+///
+/// The runtime check asks `has_schema_privilege` directly so even an
+/// engine-patched pseudo-superuser role granted to the runtime login is
+/// refused. The cluster-wide `non_platform_create` check inspects catalog
+/// schema ownership, explicit `CREATE` ACLs, temporary schemas, and
+/// `rolsuper` (mirroring stock PostgreSQL's `pg_namespace_aclmask_ext` without
+/// treating managed-PostgreSQL pseudo-superuser roles that implicitly satisfy
+/// `has_schema_privilege` as untrusted application logins).
 async fn definer_namespaces(
     conn: &mut PgConnection,
     functions: &[DefinerRow],
@@ -719,14 +728,17 @@ async fn definer_namespaces(
                      WHERE pg_has_role(current_user, target.oid, 'SET')
                        AND has_schema_privilege(target.oid, n.oid, 'CREATE')
                 )) AS runtime_create,
-                (EXISTS (SELECT 1 FROM aclexplode(COALESCE(n.nspacl, acldefault('n', n.nspowner))) acl
-                         LEFT JOIN pg_roles grantee ON grantee.oid = acl.grantee
-                         WHERE acl.privilege_type = 'CREATE'
-                           AND (acl.grantee = 0 OR (
-                               NOT grantee.rolsuper
-                               AND NOT pg_has_role(grantee.oid, n.nspowner, 'USAGE')
-                               AND NOT pg_has_role(grantee.oid, n.nspowner, 'SET')
-                           ))) OR EXISTS (
+                (n.oid = pg_my_temp_schema()
+                 OR pg_is_other_temp_schema(n.oid)
+                 OR EXISTS (SELECT 1 FROM aclexplode(COALESCE(n.nspacl, acldefault('n', n.nspowner))) acl
+                             LEFT JOIN pg_roles grantee ON grantee.oid = acl.grantee
+                             WHERE acl.privilege_type = 'CREATE'
+                               AND (acl.grantee = 0 OR (
+                                   NOT grantee.rolsuper
+                                   AND NOT pg_has_role(grantee.oid, n.nspowner, 'USAGE')
+                                   AND NOT pg_has_role(grantee.oid, n.nspowner, 'SET')
+                               )))
+                 OR EXISTS (
                     SELECT 1 FROM pg_roles caller
                      WHERE caller.rolcanlogin AND NOT caller.rolsuper
                        AND NOT EXISTS (
@@ -738,7 +750,15 @@ async fn definer_namespaces(
                        AND EXISTS (
                            SELECT 1 FROM pg_roles target
                             WHERE pg_has_role(caller.oid, target.oid, 'SET')
-                              AND has_schema_privilege(target.oid, n.oid, 'CREATE')
+                              AND (target.rolsuper
+                                   OR pg_has_role(target.oid, n.nspowner, 'USAGE')
+                                   OR EXISTS (
+                                       SELECT 1
+                                         FROM aclexplode(COALESCE(n.nspacl, acldefault('n', n.nspowner))) acl
+                                        WHERE acl.privilege_type = 'CREATE'
+                                          AND (acl.grantee = 0
+                                               OR pg_has_role(target.oid, acl.grantee, 'USAGE'))
+                                   ))
                        )
                 )) AS non_platform_create
            FROM pg_namespace n",

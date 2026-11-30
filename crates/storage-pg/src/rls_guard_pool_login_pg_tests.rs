@@ -3,7 +3,7 @@
 //! for its creator; a read-only role accepts it only while no role the
 //! session's login or active role can SET to has USAGE on the creator.
 
-use super::{assert_read_only_role, assert_runtime_rls};
+use super::{assert_read_only_role, assert_runtime_rls, definer_namespaces};
 use proxiima_core::{PgIdent, SqlText, StorageError};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{Connection, PgConnection};
@@ -391,4 +391,244 @@ async fn a_pool_runs_its_session_and_its_runtime_role_as_its_own_login() {
         platform.contains("must obey FORCE ROW LEVEL SECURITY"),
         "{platform}"
     );
+}
+
+#[tokio::test]
+async fn definer_namespaces_refuses_temp_schemas_and_set_to_superuser_in_one_tx() {
+    let mut admin = PgConnection::connect_with(&admin_options())
+        .await
+        .expect("PG required for tests");
+    let suffix = Uuid::now_v7().simple().to_string();
+    let owner = unique_role("rls_ns_owner", &suffix);
+    let schema = unique_role("rls_ns_schema", &suffix);
+    let foreign = unique_role("rls_ns_foreign", &suffix);
+    let su_target = unique_role("rls_ns_su", &suffix);
+
+    // Every DDL below stays inside one rolled-back transaction so cluster-wide
+    // pg_roles / pg_auth_members mutations never leak to parallel tests.
+    let mut tx = admin.begin().await.expect("begin tx");
+    let mut setup = SqlText::new("CREATE ROLE ");
+    setup
+        .push_ident(&owner)
+        .push(" NOLOGIN NOSUPERUSER NOBYPASSRLS; CREATE SCHEMA ")
+        .push_ident(&schema)
+        .push(" AUTHORIZATION ")
+        .push_ident(&owner)
+        .push("; CREATE TEMP TABLE pg_temp.rls_ns_temp_probe (x int) ON COMMIT DROP");
+    sqlx::raw_sql(setup).execute(&mut *tx).await.expect("setup");
+
+    let temp_schema: String = sqlx::query_scalar(
+        "SELECT nspname::text FROM pg_namespace WHERE oid = pg_my_temp_schema()",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .expect("temp schema name");
+
+    let namespaces = definer_namespaces(&mut tx, &[])
+        .await
+        .expect("inspect namespaces before superuser grant");
+    let temp_row = namespaces
+        .iter()
+        .find(|ns| ns.name == temp_schema)
+        .expect("session temp schema must be listed");
+    assert!(
+        temp_row.non_platform_create,
+        "temporary schema {temp_schema} must be refused as non_platform_create"
+    );
+    let schema_row = namespaces
+        .iter()
+        .find(|ns| ns.name == schema.as_str())
+        .expect("test schema must be listed");
+    assert!(
+        !schema_row.non_platform_create,
+        "clean owner-only schema must not trip non_platform_create"
+    );
+
+    let mut grant_su = SqlText::new("CREATE ROLE ");
+    grant_su
+        .push_ident(&su_target)
+        .push(" NOLOGIN SUPERUSER; CREATE ROLE ")
+        .push_ident(&foreign)
+        .push(" LOGIN NOSUPERUSER NOBYPASSRLS; GRANT ")
+        .push_ident(&su_target)
+        .push(" TO ")
+        .push_ident(&foreign)
+        .push(" WITH INHERIT FALSE, SET TRUE");
+    sqlx::raw_sql(grant_su)
+        .execute(&mut *tx)
+        .await
+        .expect("grant superuser SET");
+
+    let namespaces = definer_namespaces(&mut tx, &[])
+        .await
+        .expect("inspect namespaces after superuser SET grant");
+    for name in ["pg_catalog", schema.as_str()] {
+        let row = namespaces
+            .iter()
+            .find(|ns| ns.name == name)
+            .unwrap_or_else(|| panic!("schema {name} must be listed"));
+        assert!(
+            row.non_platform_create,
+            "foreign login with SET-only access to a superuser must flag {name}"
+        );
+    }
+
+    tx.rollback().await.expect("rollback tx");
+    admin.close().await.expect("close admin connection");
+}
+
+/// Install `has_schema_privilege` overloads in `shadow_schema` ahead of
+/// `pg_catalog` on `search_path`, simulating a managed PostgreSQL engine patch
+/// where `managed_group` implicitly satisfies `CREATE` on user schemas with no
+/// ownership or ACL entry. PostgreSQL skips `pg_temp` for unqualified function
+/// lookup, so the shadow lives in a rolled-back schema.
+async fn install_managed_privilege_shadow(
+    tx: &mut PgConnection,
+    shadow_schema: &PgIdent,
+    managed_group: &PgIdent,
+) {
+    let mut shadow = SqlText::new("CREATE FUNCTION ");
+    shadow
+        .push_ident(shadow_schema)
+        .push(
+            ".has_schema_privilege(role_name name, schema_oid oid, priv text) \
+             RETURNS boolean LANGUAGE sql AS $$ \
+             SELECT (priv = 'CREATE' AND pg_catalog.pg_has_role(role_name, ",
+        )
+        .push_literal(managed_group.as_str())
+        .expect("role literal")
+        .push(
+            ", 'USAGE')) OR pg_catalog.has_schema_privilege(role_name, schema_oid, priv) $$; \
+             CREATE FUNCTION ",
+        )
+        .push_ident(shadow_schema)
+        .push(
+            ".has_schema_privilege(role_oid oid, schema_oid oid, priv text) \
+             RETURNS boolean LANGUAGE sql AS $$ \
+             SELECT (priv = 'CREATE' AND pg_catalog.pg_has_role(role_oid, ",
+        )
+        .push_literal(managed_group.as_str())
+        .expect("role literal")
+        .push(
+            ", 'USAGE')) OR pg_catalog.has_schema_privilege(role_oid, schema_oid, priv) $$; \
+             SET LOCAL search_path = ",
+        )
+        .push_ident(shadow_schema)
+        .push(", pg_catalog");
+    sqlx::raw_sql(shadow)
+        .execute(tx)
+        .await
+        .expect("install simulated managed has_schema_privilege");
+}
+
+#[tokio::test]
+async fn definer_namespaces_admits_managed_pseudo_superuser_for_other_logins_but_refuses_runtime() {
+    let mut admin = PgConnection::connect_with(&admin_options())
+        .await
+        .expect("PG required for tests");
+    let suffix = Uuid::now_v7().simple().to_string();
+    let owner = unique_role("rls_rds_owner", &suffix);
+    let schema = unique_role("rls_rds_schema", &suffix);
+    let shadow_schema = unique_role("rls_rds_shadow", &suffix);
+    let managed_group = unique_role("rls_rds_super", &suffix);
+    let managed_login = unique_role("rls_rds_master", &suffix);
+    let runtime_login = unique_role("rls_rds_runtime", &suffix);
+
+    let mut tx = admin.begin().await.expect("begin tx");
+    let mut setup = SqlText::new("CREATE ROLE ");
+    setup
+        .push_ident(&owner)
+        .push(" NOLOGIN NOSUPERUSER NOBYPASSRLS; CREATE SCHEMA ")
+        .push_ident(&schema)
+        .push(" AUTHORIZATION ")
+        .push_ident(&owner)
+        .push("; CREATE SCHEMA ")
+        .push_ident(&shadow_schema)
+        .push("; CREATE ROLE ")
+        .push_ident(&managed_group)
+        .push(" NOLOGIN NOSUPERUSER NOBYPASSRLS CREATEROLE CREATEDB; CREATE ROLE ")
+        .push_ident(&managed_login)
+        .push(" LOGIN NOSUPERUSER NOBYPASSRLS; GRANT ")
+        .push_ident(&managed_group)
+        .push(" TO ")
+        .push_ident(&managed_login)
+        .push(" WITH INHERIT TRUE, SET TRUE; CREATE ROLE ")
+        .push_ident(&runtime_login)
+        .push(" LOGIN NOSUPERUSER NOBYPASSRLS; GRANT USAGE ON SCHEMA ")
+        .push_ident(&shadow_schema)
+        .push(" TO ")
+        .push_ident(&runtime_login);
+    sqlx::raw_sql(setup).execute(&mut *tx).await.expect("setup");
+    install_managed_privilege_shadow(&mut tx, &shadow_schema, &managed_group).await;
+
+    let (group_priv, login_priv): (bool, bool) = sqlx::query_as(
+        "SELECT has_schema_privilege($1::regrole::oid, $3::regnamespace::oid, 'CREATE'), \
+                has_schema_privilege($2::regrole::oid, $3::regnamespace::oid, 'CREATE')",
+    )
+    .bind(managed_group.as_str())
+    .bind(managed_login.as_str())
+    .bind(schema.as_str())
+    .fetch_one(&mut *tx)
+    .await
+    .expect("check simulated privilege");
+    assert!(
+        group_priv && login_priv,
+        "simulated managed role and login must satisfy has_schema_privilege CREATE"
+    );
+
+    let mut as_runtime = SqlText::new("SET LOCAL ROLE ");
+    as_runtime.push_ident(&runtime_login);
+    sqlx::raw_sql(as_runtime)
+        .execute(&mut *tx)
+        .await
+        .expect("switch to runtime login");
+
+    // Foreign managed admin login satisfies has_schema_privilege without
+    // catalog ownership or CREATE ACL: admitted for non_platform_create and
+    // runtime_create alike.
+    let namespaces = definer_namespaces(&mut tx, &[])
+        .await
+        .expect("inspect namespaces with foreign managed admin");
+    let row = namespaces
+        .iter()
+        .find(|ns| ns.name == schema.as_str())
+        .expect("test schema must be listed");
+    assert!(
+        !row.non_platform_create && !row.runtime_create,
+        "clean schema with unrelated managed pseudo-superuser login must pass: {row:?}"
+    );
+
+    // Granting the same managed role to the runtime login (even SET-only)
+    // still trips runtime_create because runtime_create calls
+    // has_schema_privilege directly.
+    let mut grant_runtime = SqlText::new("RESET ROLE; GRANT ");
+    grant_runtime
+        .push_ident(&managed_group)
+        .push(" TO ")
+        .push_ident(&runtime_login)
+        .push(" WITH INHERIT FALSE, SET TRUE; SET LOCAL ROLE ")
+        .push_ident(&runtime_login);
+    sqlx::raw_sql(grant_runtime)
+        .execute(&mut *tx)
+        .await
+        .expect("grant managed group to runtime login");
+
+    let namespaces = definer_namespaces(&mut tx, &[])
+        .await
+        .expect("inspect namespaces after granting managed group to runtime");
+    let row = namespaces
+        .iter()
+        .find(|ns| ns.name == schema.as_str())
+        .expect("test schema must be listed");
+    assert!(
+        row.runtime_create,
+        "runtime login able to SET a managed pseudo-superuser role must trip runtime_create: {row:?}"
+    );
+    assert!(
+        !row.non_platform_create,
+        "non_platform_create stays catalog-grounded while runtime_create catches runtime: {row:?}"
+    );
+
+    tx.rollback().await.expect("rollback tx");
+    admin.close().await.expect("close admin connection");
 }

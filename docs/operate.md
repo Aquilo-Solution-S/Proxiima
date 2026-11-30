@@ -96,7 +96,13 @@ Keep the runtime role outside both memberships. On PostgreSQL 16 and later, an
 administrator that is not a superuser keeps an ADMIN-only membership in each
 role it creates (with `createrole_self_grant` empty, the default); boot accepts
 it while neither the pool's login nor its active role, nor any role they can
-switch to, is or inherits that administrator. Boot also refuses a pool whose connections authenticate or run their
+switch to, is or inherits that administrator. On managed PostgreSQL services
+whose administrator login inherits a non-superuser management role that
+implicitly passes `has_schema_privilege` on user schemas, boot checks other
+logins' `search_path` `CREATE` reach through catalog schema ownership, explicit
+`CREATE` ACLs, temporary schemas and `rolsuper`, while the runtime guard still
+checks `has_schema_privilege` directly so a runtime login granted that
+management role is refused. Boot also refuses a pool whose connections authenticate or run their
 session as another role than the login its connection URL (or `PGUSER`) names,
 as behind a pooler that logs in to PostgreSQL as another user, and a runtime
 pool whose active role is not that login. Boot reads its own connection's row
