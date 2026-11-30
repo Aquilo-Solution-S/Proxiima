@@ -351,7 +351,7 @@ async fn hs256_is_refused_against_a_shared_secret_key() {
     let secret = b"a-shared-secret-of-sufficient-length";
     let resolver = Arc::new(StaticJwksResolver::new(HashMap::from([(
         "hmac".to_owned(),
-        Arc::new(DecodingKey::from_secret(secret)),
+        Arc::new(DecodingKey::from_secret(secret).expect("a nonempty HMAC secret")),
     )])));
     let validator = validator(resolver);
     let header = json!({ "alg": "HS256", "kid": "hmac", "typ": "JWT" });
