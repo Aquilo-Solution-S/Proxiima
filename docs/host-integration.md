@@ -222,17 +222,21 @@ The lookup rules are in [`Proxiima.Configuration`](ledger.md#configuration).
 The host normally implements `SpiiceBundle` and links one or more spiices;
 the tuple `SpiiceApp` implementation folds configuration, services, and HTTP
 mounts left to right. `build()` gives a booted runtime for embedding; `run()`
-also binds configured listeners. Both start configured background workers. Authenticated MCP
+also binds configured listeners. Both start configured background workers.
+`boot_engine()` boots the engine alone, with no runtime feature and no host
+services, for host work that must finish before any of them runs. Authenticated MCP
 requests carry a server-resolved `AuthzContext`; callers never supply a
 resolved owner or role.
 
-Both entry points drain every frozen `RetiredFactContract` after the host-state
+`build()` and `run()` drain every frozen `RetiredFactContract` after the host-state
 participant, system authority, and host services are composed, before engine
 startup, listeners, background workers, or returned services can operate. The
 pass inventories owners in bounded pages and commits each owner's bounded
 series pages through `Engine::retired_fact_erase`, including forgotten versions,
 embeddings, and the registered exact-Fact host inverse. Serving uses the
 validated runtime and platform pools, not a migration-role callback.
+`boot_engine()` drains them the same way before it returns the engine, with
+no host services composed.
 
 Any inventory, scope, inverse, lock, or storage failure aborts startup through
 `ProxiimaError::Engine`, preserving the concrete error source. Committed pages

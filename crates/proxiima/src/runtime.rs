@@ -190,6 +190,26 @@ impl<'env, A: SpiiceApp + 'static> Proxiima<'env, A> {
         })
     }
 
+    /// Resolve, validate and boot the engine, and drain retired Facts, without
+    /// starting the runtime: no runtime feature starts, so no spiice worker,
+    /// sampler, publisher, drain or listener runs while the host holds the
+    /// engine. Host services are not composed. For host work that must finish
+    /// before any of that runs; the host drops the engine, then builds or runs
+    /// the app.
+    ///
+    /// # Errors
+    ///
+    /// Returns config, security, storage, or engine errors.
+    pub async fn boot_engine(&self) -> Result<BootedEngine, ProxiimaError> {
+        let (config, parts) = self.resolve()?;
+        let booted = boot_app::<A>(&config, &parts).await?;
+        Box::pin(drain_retired_facts(&booted)).await?;
+        Ok(BootedEngine {
+            engine: booted.engine,
+            system_authority: booted.system_authority,
+        })
+    }
+
     /// Resolve, validate, boot, start every configured feature, and listen
     /// when a bind address is configured.
     ///
@@ -756,6 +776,31 @@ macro_rules! runtime_handle_methods {
             self.runtime.outbox_consumers.clone()
         }
     };
+}
+
+/// An engine booted with no runtime ([`Proxiima::boot_engine`]): nothing of
+/// the app runs beside it.
+pub struct BootedEngine {
+    engine: Arc<crate::Engine>,
+    system_authority: Arc<SystemAuthority>,
+}
+
+impl std::fmt::Debug for BootedEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BootedEngine").finish_non_exhaustive()
+    }
+}
+
+impl BootedEngine {
+    #[must_use]
+    pub const fn engine(&self) -> &Arc<crate::Engine> {
+        &self.engine
+    }
+
+    #[must_use]
+    pub fn system_authority(&self) -> &SystemAuthority {
+        &self.system_authority
+    }
 }
 
 /// A booted app whose features run, without a bound listener.

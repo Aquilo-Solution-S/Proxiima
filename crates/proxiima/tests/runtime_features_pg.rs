@@ -95,6 +95,36 @@ impl SpiiceApp for WorkerApp {
     }
 }
 
+static HOOK_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts each call of its worker hook and contributes no worker.
+struct HookApp;
+
+impl SpiiceBundle for HookApp {
+    fn register(_registry: &mut SpiiceRegistry) -> Result<(), SpiiceRegistryError> {
+        Ok(())
+    }
+
+    fn migrators() -> Vec<NamedMigrator> {
+        Vec::new()
+    }
+
+    fn spawn_workers(_ctx: &SpiiceWorkerContext) -> Vec<SpiiceWorker> {
+        HOOK_CALLS.fetch_add(1, Ordering::SeqCst);
+        Vec::new()
+    }
+}
+
+impl SpiiceApp for HookApp {
+    fn app_info() -> AppInfo {
+        AppInfo {
+            id: "runtime-features-hook",
+            title: "Runtime Features Hook",
+            version: "1",
+        }
+    }
+}
+
 /// Contributes one worker that panics as soon as it runs.
 struct PanickingWorkerApp;
 
@@ -569,4 +599,35 @@ async fn a_worker_that_panics_is_reported_while_serving_continues() {
         1,
         "shutdown does not report the worker again"
     );
+}
+
+/// `boot_engine` gives an engine that answers its system authority without
+/// starting the runtime: the worker hook `build` calls has not run.
+#[tokio::test]
+async fn a_booted_engine_calls_no_worker_hook() {
+    let db = SplitRoleDb::create("proxiima_boot_engine", &[])
+        .await
+        .expect("PG required");
+    migrated_app::migrate_app::<HookApp>(db.platform_url()).await;
+    let app = Proxiima::<HookApp>::app().configure(|b| {
+        b.database_url(db.runtime_url())
+            .store_number(0)
+            .platform_database_url(db.platform_url())
+            .owner(company_owner(Uuid::now_v7()))
+            .served_surface(ServedSurface::All)
+    });
+
+    let booted = app.boot_engine().await.expect("engine boot");
+    booted
+        .engine()
+        .system_unit_of_work(booted.system_authority())
+        .expect("the engine answers its system authority");
+    assert_eq!(HOOK_CALLS.load(Ordering::SeqCst), 0, "no worker hook ran");
+    drop(booted);
+
+    let built = app.build().await.expect("build");
+    assert_eq!(HOOK_CALLS.load(Ordering::SeqCst), 1, "build calls the hook");
+    tokio::time::timeout(Duration::from_secs(10), built.shutdown())
+        .await
+        .expect("shutdown");
 }

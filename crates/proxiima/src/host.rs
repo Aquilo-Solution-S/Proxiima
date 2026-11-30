@@ -30,7 +30,7 @@ pub use crate::proxiima_host::{HostOwnerTransactions, ProxiimaHost};
 /// host's route that erases what a row's cutoff ages out.
 pub use crate::retention_http::RETENTION_ERASE_PATH;
 pub use crate::runtime::{
-    BuiltProxiima, Proxiima, RunningProxiima, StorageProxiima, layered_router,
+    BootedEngine, BuiltProxiima, Proxiima, RunningProxiima, StorageProxiima, layered_router,
     layered_router_with_revalidation, run, serve,
 };
 /// The type of the public field [`RuntimeConfig::auth`].
