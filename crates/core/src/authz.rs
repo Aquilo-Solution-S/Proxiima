@@ -1278,6 +1278,12 @@ impl AuthzContext {
         self
     }
 
+    /// The one owner a [narrowed](Self::narrowed_to_owner) context reads and
+    /// writes; `None` for a context that was never narrowed.
+    pub(crate) const fn confined_owner(&self) -> Option<OwnerId> {
+        self.owner_scope.grant().confined_to()
+    }
+
     /// Narrow to `owner`. The result is bound to that one owner, so it
     /// names no default.
     #[must_use]

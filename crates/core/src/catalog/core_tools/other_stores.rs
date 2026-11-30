@@ -14,10 +14,14 @@ pub(crate) fn service(ctx: &ToolCtx) -> Option<Arc<OtherStoresService>> {
     ctx.service::<OtherStoresService>()
 }
 
+/// The owner a store read acts for: the one owner a narrowed context is
+/// confined to, which is the only owner it may read as, else the call's owner.
+/// The call itself stays at its own owner.
 pub(crate) fn caller(ctx: &ToolCtx) -> StoreCaller<'_> {
+    let authz = ctx.authz();
     StoreCaller {
-        owner: ctx.owner(),
-        authz: ctx.authz(),
+        owner: authz.confined_owner().unwrap_or_else(|| ctx.owner()),
+        authz,
     }
 }
 

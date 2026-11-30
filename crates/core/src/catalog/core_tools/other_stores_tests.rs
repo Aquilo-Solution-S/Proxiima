@@ -8,6 +8,26 @@ use crate::storage_ports::other_stores::{
 };
 use futures::future::BoxFuture;
 
+/// A context narrowed to one owner reads another store as that owner, the
+/// only one it may read as, while the call stays at its own owner for labels.
+/// An unnarrowed context reads as the call's owner.
+#[test]
+fn a_narrowed_context_reads_another_store_as_the_owner_it_is_confined_to() {
+    let person = UserId::new(uuid::Uuid::now_v7());
+    let group = crate::OwnerId::from(crate::GroupId::new(uuid::Uuid::now_v7()));
+    let ctx = ctx_for(person, vec![(group, crate::access::Role::viewer())]);
+    assert_eq!(caller(&ctx).owner, crate::OwnerId::from(person));
+
+    let narrowed = ctx.clone().with_authz(
+        ctx.authz()
+            .clone()
+            .narrowed_to_owner(group)
+            .expect("the person holds a role in the group"),
+    );
+    assert_eq!(narrowed.owner(), crate::OwnerId::from(person));
+    assert_eq!(caller(&narrowed).owner, group);
+}
+
 #[test]
 fn a_search_response_must_carry_the_requested_store_number() {
     let hit = RemoteHit {
