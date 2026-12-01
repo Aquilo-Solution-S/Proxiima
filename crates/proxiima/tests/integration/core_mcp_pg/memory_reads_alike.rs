@@ -148,7 +148,8 @@ async fn a_memory_reads_the_same_from_search_and_by_id() {
         assert_eq!(interpretation_read["body"], claim, "{interpretation_read}");
 
         // Parity: the same memory reports the same body and tags either way.
-        let facts = search("alikeneedle", "Fact").await?;
+        let facts_for = |query: &'static str| search(query, "Fact");
+        let facts = facts_for("alikeneedle").await?;
         let note_hit = find(&facts, "memories", &m_p).clone();
         let note_read = read(format!("proxiima://memory/{m_p}")).await?;
         assert_eq!(note_hit["tags"], serde_json::json!(["alike"]), "{facts}");
@@ -159,6 +160,21 @@ async fn a_memory_reads_the_same_from_search_and_by_id() {
             assert_eq!(hit["body"], read["body"], "body parity: {hit} vs {read}");
             assert_eq!(hit["tags"], read["tags"], "tag parity: {hit} vs {read}");
         }
+
+        // A recorded utterance carries its question as its title.
+        let question = "alikequestion what is the plan?";
+        let m_u = handle(
+            call(
+                "core_record_utterance",
+                serde_json::json!({"speaker":"user","conversation_id":"alike",
+                    "text":format!("{question}\nand a second line")}),
+            )
+            .await?,
+        )?;
+        let utterance_hit = find(&facts_for("alikequestion").await?, "memories", &m_u).clone();
+        assert_eq!(utterance_hit["title"], question, "{utterance_hit}");
+        let utterance_read = read(format!("proxiima://memory/{m_u}")).await?;
+        assert_eq!(utterance_read["title"], question, "{utterance_read}");
 
         built.shutdown().await;
         Ok(())

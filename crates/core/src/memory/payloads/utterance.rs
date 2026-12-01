@@ -29,6 +29,9 @@ pub struct UtteranceV1 {
     pub text: String,
 }
 
+/// The longest title a memory carries.
+const TITLE_MAX_CHARS: usize = crate::ledger!(Proxiima.Memory.titleMax);
+
 impl FactPayload for UtteranceV1 {
     const SCHEMA_ID: &'static str = "core/utterance-v1";
     const SCHEMA_VERSION: u32 = 1;
@@ -58,7 +61,15 @@ impl FactPayload for UtteranceV1 {
 impl PayloadProjection for UtteranceV1 {
     const KEY_FIELDS: &'static [KeyField<Self>] = &[];
     fn display(&self) -> PayloadDisplay {
+        let title = self
+            .text
+            .lines()
+            .next()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(|line| line.chars().take(TITLE_MAX_CHARS).collect());
         PayloadDisplay {
+            title,
             body: Some(self.text.clone()),
             sketch: Some(self.text.clone()),
             ..PayloadDisplay::default()
@@ -86,9 +97,21 @@ mod projection_tests {
             text: "what the person said".into(),
         }
         .display();
-        assert_eq!(display.title, None);
+        assert_eq!(display.title.as_deref(), Some("what the person said"));
         assert_eq!(display.body.as_deref(), Some("what the person said"));
         assert_eq!(display.sketch.as_deref(), Some("what the person said"));
+    }
+    #[test]
+    fn title_is_the_first_line_cut_to_the_title_limit() {
+        let utterance = |text: String| UtteranceV1 {
+            speaker: Speaker::User,
+            conversation_id: "conversation".into(),
+            text,
+        };
+        let multi_line = utterance("  first line \nsecond line".into()).display();
+        assert_eq!(multi_line.title.as_deref(), Some("first line"));
+        let long = utterance("é".repeat(TITLE_MAX_CHARS + 1)).display();
+        assert_eq!(long.title, Some("é".repeat(TITLE_MAX_CHARS)));
     }
     #[test]
     fn durable_matches_current_wire_encoding() {
