@@ -156,7 +156,7 @@ pub enum SeriesEraseRefusalKind {
     /// An [`SeriesSelection::Ids`] list closes over more series or versions
     /// than one call may erase ([`MAX_ERASE_SERIES_PER_CALL`],
     /// [`MAX_ERASE_VERSIONS_PER_CALL`]), or any selection reaches one
-    /// indivisible unit over the version cap: a single series, or a ring of
+    /// indivisible unit over either cap: a single series, or a ring of
     /// series that reference one another. A paged selection is otherwise
     /// never refused for its size, and is refused before the first page.
     OverCap,

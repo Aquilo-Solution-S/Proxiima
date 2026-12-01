@@ -768,19 +768,20 @@ async fn page_footprint(
                 (unit, versions)
             })
             .collect();
-        // A unit over a page can never be erased. Refuse it before any of
-        // this closure is taken. Older seeds already in the page are a
+        // A unit over either cap of an `Ids` call can never be erased, nor
+        // erased again from the receipt it would leave. Refuse it before any
+        // of this closure is taken. Older seeds already in the page are a
         // finished page: commit them, and refuse this seed next call.
-        if let Some((unit, versions)) = units
-            .iter()
-            .find(|(_, versions)| *versions > request.max_versions)
-        {
+        if let Some((unit, versions)) = units.iter().find(|(unit, versions)| {
+            unit.len() > request.max_series || *versions > request.max_versions
+        }) {
             return Ok(page_or_refusal(
                 page,
                 over(vec![format!(
                     "t={seed}: {} series, {versions} versions that cannot be split \
-                     (max {} versions)",
+                     (max {} series, {} versions)",
                     unit.len(),
+                    request.max_series,
                     request.max_versions
                 )]),
             ));

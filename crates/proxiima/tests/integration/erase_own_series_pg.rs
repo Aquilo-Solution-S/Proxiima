@@ -349,6 +349,48 @@ async fn seed_mail(
     }
 }
 
+/// `size` stamp series, each version citing the next one's and the last the
+/// first's: one ring that no page can split, built through the stamp
+/// sidecar's foreign key to `proxiima_core.memory`.
+async fn seed_ring(pool: &sqlx::PgPool, owner: OwnerId, size: usize) -> Vec<MemoryId> {
+    let owner_id = owner.into_inner();
+    sqlx::query(
+        "ALTER TABLE proxiima_example.stamp_v1
+         ADD COLUMN IF NOT EXISTS parent_t uuid REFERENCES proxiima_core.memory (t)",
+    )
+    .execute(pool)
+    .await
+    .expect("the stamp references another memory");
+    test_fixtures::create_user(pool, UserId::new(owner_id))
+        .await
+        .expect("owner row");
+    let mut tx = pool.begin().await.expect("seed transaction");
+    sqlx::query("LOCK TABLE proxiima_core.memory, proxiima_core.goal IN SHARE ROW EXCLUSIVE MODE")
+        .execute(&mut *tx)
+        .await
+        .expect("coarse pin lock");
+    let ts = seed_admissions(
+        &mut tx,
+        owner_id,
+        StampV1::SCHEMA_ID,
+        "proxiima_example.stamp_v1",
+        size,
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO proxiima_example.stamp_v1 (t, owner_id, mark, parent_t)
+         SELECT x.t, $1, 'ring', ($2::uuid[])[(x.i % cardinality($2::uuid[]))::int + 1]
+           FROM unnest($2::uuid[]) WITH ORDINALITY AS x(t, i)",
+    )
+    .bind(owner_id)
+    .bind(&ts)
+    .execute(&mut *tx)
+    .await
+    .expect("stamp rows");
+    tx.commit().await.expect("the seed commits");
+    ts.into_iter().map(MemoryId::new).collect()
+}
+
 /// How many of `ts` are still admissions, and how many of those still have
 /// their referenced admission: a page that survived its attachment's erase
 /// would make the second smaller than the first.
@@ -1661,6 +1703,89 @@ async fn an_older_seed_commits_before_a_later_indivisible_one_is_refused() {
         );
         assert_eq!(standing(&h.pool, &young.all()).await, young_before);
         assert_eq!(standing(&h.pool, &long).await, long_before);
+        Ok(())
+    })
+    .await;
+}
+
+fn stamp_selection() -> SeriesSelection {
+    SeriesSelection::AdmittedBefore {
+        schema: SchemaId::new(StampV1::SCHEMA_ID.into()),
+        cutoff: time::OffsetDateTime::now_utc() + time::Duration::seconds(1),
+    }
+}
+
+/// One cap governs a retention page and an `Ids` list. A ring of series that
+/// reference one another is one unit, so a ring over the series cap is refused
+/// by both before any delete, and a ring at the cap is erased by both: what a
+/// page erases and records can be erased again from its receipt.
+#[tokio::test]
+async fn a_ring_over_the_series_cap_is_refused_by_a_page_and_an_id_list_alike() {
+    run(async |h| {
+        let (owner, authz) = personal();
+        let ring = seed_ring(&h.pool, owner, MAX_ERASE_SERIES_PER_CALL + 1).await;
+        let before = standing(&h.pool, &ring).await;
+        assert_eq!(before, [257, 257], "every stamp cites a stamp");
+        for mode in [EraseMode::DryRun, EraseMode::Erase] {
+            assert_eq!(
+                refusal_kind(erase(&h.engine, &authz, owner, stamp_selection(), mode).await),
+                SeriesEraseRefusalKind::OverCap,
+                "a page refuses the ring"
+            );
+            assert_eq!(
+                refusal_kind(
+                    erase(
+                        &h.engine,
+                        &authz,
+                        owner,
+                        SeriesSelection::Ids(ring[..1].to_vec()),
+                        mode,
+                    )
+                    .await
+                ),
+                SeriesEraseRefusalKind::OverCap,
+                "an id list refuses the ring"
+            );
+        }
+        assert_eq!(standing(&h.pool, &ring).await, before, "nothing was erased");
+        Ok(())
+    })
+    .await;
+}
+
+/// The ring at the cap: a page erases it whole, and the receipt's ids erase
+/// the same ring through `Ids`.
+#[tokio::test]
+async fn a_ring_at_the_series_cap_is_erased_by_a_page_and_again_by_its_receipt() {
+    run(async |h| {
+        let (owner, authz) = personal();
+        let ring = seed_ring(&h.pool, owner, MAX_ERASE_SERIES_PER_CALL).await;
+
+        let page = erase(
+            &h.engine,
+            &authz,
+            owner,
+            stamp_selection(),
+            EraseMode::DryRun,
+        )
+        .await?;
+        let mut named = page.versions.clone();
+        named.sort_unstable();
+        assert_eq!(named, ring, "the page is the whole ring");
+        assert!(!page.more_remaining);
+
+        let again = erase(
+            &h.engine,
+            &authz,
+            owner,
+            SeriesSelection::Ids(page.versions.clone()),
+            EraseMode::Erase,
+        )
+        .await?;
+        let mut erased = again.versions.clone();
+        erased.sort_unstable();
+        assert_eq!(erased, ring);
+        assert_eq!(standing(&h.pool, &ring).await, [0, 0]);
         Ok(())
     })
     .await;

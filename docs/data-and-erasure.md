@@ -162,8 +162,8 @@ next call selects the same oldest series again, with a closure smaller by what
 was erased, so one large record never stalls the series behind it. A referrer
 is always erased before or with what it references, so every commit leaves a
 consistent store, and a shared object goes with its last citing admission. An
-id list over the cap is refused whole, and so is one indivisible unit over a
-page, before any of that unit is erased: a single series or a ring of series
+id list over the cap is refused whole, and so is one indivisible unit over
+either cap, before any of that unit is erased: a single series or a ring of series
 that reference one another. Earlier pages can commit before the oversized unit
 is refused. Retrying an already erased series is a no-op. Rustdoc
 owns selection fields, caps, and receipt types.
