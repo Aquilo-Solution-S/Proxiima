@@ -176,7 +176,19 @@ const GOAL_CHANGE_V1: SchemaContract = SchemaContract {
     embedding: EmbeddingRecipe::Never {
         why: "a goal change has no content; its render is a template",
     },
-    transfer: TransferRule::StaysOnKey,
+    transfer: TransferRule::NotTransferable {
+        why: "a goal change cannot change owner: it names its Goal's versions, \
+              which stay with their owner, and it is read where that Goal is \
+              (`Proxiima.Goals.changeFactRead`)",
+        enforced_by: &[
+            Enforcement::EngineRefusal {
+                at: "core/src/engine/access_admin.rs::Engine::transfer_to_owner",
+            },
+            Enforcement::StorageBackstop {
+                at: "storage-pg/src/access/transfer.rs::transfer_to_owner",
+            },
+        ],
+    },
     provenance: Provenance::None,
     surfaces: &[memory_sidecar(
         "proxiima_core.goal_change_v1",

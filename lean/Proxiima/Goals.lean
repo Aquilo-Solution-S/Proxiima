@@ -226,6 +226,11 @@ def publishChangeFact : (listenable : Bool) → (stamped : Bool) → ChangeFactA
   | true, false => .missingStamp
   | true, true => .publish
 
+/-- A goal-change Fact names Goal versions, so it is read where its owner's Facts and Goals both are; it is written at its Goal's owner and, like the Goal, never transfers. -/
+def changeFactRead : (readsFacts readsGoals : Bool) → Bool
+  | true, true => true
+  | true, false | false, true | false, false => false
+
 /-- The variant-specific payload fields of a Goal change. -/
 inductive ChangeFields where
   | plain

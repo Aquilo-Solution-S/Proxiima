@@ -2186,3 +2186,133 @@ async fn a_derivation_meets_no_content_above_its_limit() -> TestResult {
     .await;
     result
 }
+
+/// An outbox consumer that keeps nothing: with one configured, a goal write
+/// also writes its `core/goal-change-v1` Fact.
+#[derive(Debug)]
+struct DiscardIntake;
+
+#[async_trait::async_trait]
+impl proxiima::DurableIntake for DiscardIntake {
+    async fn accept(
+        &self,
+        _event: &proxiima::ReceivedEvent,
+    ) -> Result<proxiima::Intake, proxiima::IntakeError> {
+        Ok(proxiima::Intake::Accepted)
+    }
+}
+
+/// `Proxiima.Goals.changeFactRead`: a goal-change Fact names its Goal's
+/// versions, so a role reads it only when it reads the owner's Goals as well
+/// as its Facts. A role that reads (or writes) Facts without Goal reads gets
+/// it from no entry or batch read, query or count; search never holds it (the
+/// schema declares no projection). The Fact stays with its Goal: it does not
+/// transfer.
+#[tokio::test]
+async fn a_goal_change_fact_is_read_only_by_a_reader_of_its_goal() -> TestResult {
+    let split_db = clone_split_core_db("proxiima_goal_change_read").await?;
+    let database = split_db.name().to_owned();
+    let group = OwnerId::from(GroupId::new(Uuid::now_v7()));
+    let other = OwnerId::from(GroupId::new(Uuid::now_v7()));
+    let (runtime_url, platform_url) = split_role_urls(&database).await?;
+    let source =
+        proxiima_core::publication::PublicationSource::new("urn:proxiima:goal-change-read")?;
+    let built = Proxiima::<KindRuleApp>::app()
+        .configure(|b| {
+            b.database_url(runtime_url)
+                .store_number(0)
+                .platform_database_url(platform_url)
+                .owner(group)
+                .served_surface(ServedSurface::All)
+                .publication(proxiima_core::publication::PublicationConfig::new(source))
+                .outbox_intake(Arc::new(DiscardIntake))
+        })
+        .build()
+        .await?;
+    let tools = built.host().core_mcp_tools();
+    let engine = built.host().engine();
+    let admin_pool = PgPool::connect(&db_url(&database)).await?;
+    for owner in [group, other] {
+        test_fixtures::create_group(&admin_pool, owner.as_group()).await?;
+    }
+    let admin = context(group, Role::admin());
+    set_goal(&tools, &admin, group, None).await?;
+    let (fact, goal): (Uuid, Uuid) =
+        sqlx::query_as("SELECT t, goal_t FROM proxiima_core.goal_change_v1")
+            .fetch_one(&admin_pool)
+            .await?;
+    let names = |seen: &str| seen.contains(&fact.to_string()) || seen.contains(&goal.to_string());
+    let admin_facts = engine.memory_counts(&admin).await?.fact;
+
+    for (name, role) in roles() {
+        let authz = context(group, role);
+        let reads = role.may_read(MemoryKind::Fact) && role.reads_goals();
+
+        let read = engine
+            .get_memory(
+                &authz,
+                &GetMemoryReadRequest {
+                    memory_id: MemoryId::new(fact),
+                    include_neighbor_edges: true,
+                    at: proxiima::host::ReadAt::Version,
+                },
+            )
+            .await;
+        match read {
+            Ok(response) => {
+                assert!(reads, "{name} reads it");
+                let seen = format!("{response:?}");
+                assert!(seen.contains(&goal.to_string()), "{name} reads the Goal");
+            }
+            Err(error) => assert!(!reads && hidden(&error), "{name}: {error}"),
+        }
+        let batch = engine
+            .get_memories(
+                &authz,
+                &GetMemoriesReadRequest {
+                    memory_ids: vec![MemoryId::new(fact)],
+                },
+            )
+            .await?;
+        assert_eq!(batch.memories.len(), usize::from(reads), "{name} batch");
+
+        let queried = engine
+            .query(
+                &authz,
+                &QueryRequest {
+                    schema_id: Some(proxiima_core::SchemaId::new(
+                        "core/goal-change-v1".to_owned(),
+                    )),
+                    ..QueryRequest::readable()
+                },
+            )
+            .await?;
+        assert_eq!(names(&format!("{queried:?}")), reads, "{name} query");
+
+        let facts = engine.memory_counts(&authz).await?.fact;
+        assert_eq!(facts, admin_facts - u64::from(!reads), "{name} counts");
+    }
+
+    let both = proxiima_core::test_fixtures::authenticated_context(
+        AuthzContext::for_subject_with_role(
+            UserId::new(Uuid::now_v7()),
+            [(group, Role::admin()), (other, Role::admin())],
+            AuthPath::HostBearer,
+        )
+        .with_tool_scope(ToolScope::All),
+    );
+    let moved = engine
+        .transfer_to_owner(
+            &both,
+            proxiima_core::EntityId::Memory(MemoryId::new(fact)),
+            other,
+        )
+        .await
+        .expect_err("a goal change stays with its Goal");
+    assert_eq!(moved.code, ErrorCode::InvalidArgument, "{moved}");
+    assert!(moved.message.contains("core/goal-change-v1"), "{moved}");
+
+    admin_pool.close().await;
+    built.shutdown().await;
+    Ok(())
+}

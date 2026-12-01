@@ -3401,6 +3401,15 @@ stateDiagram-v2
 
 - publish change fact: A listenable fresh revision emits a change Fact when stamped and is refused without a stamp.
 
+| reads facts | reads goals | change fact read |
+| --- | --- | --- |
+| yes | yes | yes |
+| yes | no | no |
+| no | yes | no |
+| no | no | no |
+
+- change fact read: A goal-change Fact names Goal versions, so it is read where its owner's Facts and Goals both are; it is written at its Goal's owner and, like the Goal, never transfers.
+
 | trimmed display length | display admitted |
 | --- | --- |
 | blank | no |

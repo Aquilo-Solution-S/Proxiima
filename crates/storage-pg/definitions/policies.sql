@@ -682,3 +682,21 @@ BEGIN
     END LOOP;
 END
 $goal_routes$;
+
+-- `Proxiima.Goals.changeFactRead`: a goal-change Fact names its Goal's
+-- versions, so it is read only on an owner whose Goals the scope reads. The
+-- Fact lives at its Goal's owner and does not transfer. The rule is ANDed into
+-- every owner route to the row, the write policy's (which also admits
+-- SELECT) and the Goal route included. `memory_head` keeps its index-only plans.
+DO $goal_change_read$
+DECLARE policy_name text; predicate text;
+BEGIN
+    FOREACH policy_name IN ARRAY ARRAY['proxiima_owner_read', 'proxiima_owner_write'] LOOP
+        SELECT pg_get_expr(p.polqual, p.polrelid) INTO predicate
+          FROM pg_policy p
+         WHERE p.polrelid = 'proxiima_core.memory'::regclass
+           AND p.polname = policy_name;
+        EXECUTE format($sql$ALTER POLICY %I ON proxiima_core.memory USING ((%s) AND (schema_id <> 'core/goal-change-v1'::text OR owner_id = ANY ((SELECT COALESCE(NULLIF(current_setting('app.read_goal', true), '')::uuid[], '{}'::uuid[]))::uuid[])))$sql$, policy_name, predicate);
+    END LOOP;
+END
+$goal_change_read$;

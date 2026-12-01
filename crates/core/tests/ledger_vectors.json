@@ -1371,6 +1371,11 @@
   {"out": "plain", "in": ["resume"]},
   {"out": "plain", "in": ["achieve"]},
   {"out": "plain", "in": ["abandon"]}],
+ "Proxiima.Goals.changeFactRead":
+ [{"out": true, "in": [true, true]},
+  {"out": false, "in": [true, false]},
+  {"out": false, "in": [false, true]},
+  {"out": false, "in": [false, false]}],
  "Proxiima.Goals.GoalState.terminal":
  [{"out": false, "in": ["Active"]},
   {"out": false, "in": ["Paused"]},
