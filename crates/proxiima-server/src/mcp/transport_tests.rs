@@ -822,9 +822,12 @@ fn delete_held_session(
 #[tokio::test]
 async fn a_silent_tool_does_not_hold_session_close_past_the_idle_timeout() {
     let idle = std::time::Duration::from_secs(2);
-    let mut transport = super::McpTransportConfig::default();
-    transport.session_idle_timeout =
-        Some(super::SessionIdleTimeout::new(idle).expect("above the progress floor"));
+    let transport = super::McpTransportConfig {
+        session_idle_timeout: Some(
+            super::SessionIdleTimeout::new(idle).expect("above the progress floor"),
+        ),
+        ..Default::default()
+    };
     let (service, session) =
         hold_tool_call(&tokio_util::sync::CancellationToken::new(), &transport).await;
     let delete_task = delete_held_session(service, session);
