@@ -36,26 +36,15 @@ pub struct SpiiceRegistry {
 
 impl Default for SpiiceRegistry {
     fn default() -> Self {
-        let mut registry = Self {
-            schemas: Vec::new(),
-            schema_capability_tags: Vec::new(),
-            protocol_ingress: Vec::new(),
-            mcp_tools: Vec::new(),
-            request_behaviors: vec![Arc::new(ScopeGateBehavior)],
-            spiices: Vec::new(),
-            contracts: Vec::new(),
-            scoped_schemas: Vec::new(),
-            owner_resolver: None,
-            authorization_hooks: Vec::new(),
-        };
+        let mut registry = Self::bare();
+        registry.request_behaviors.push(Arc::new(ScopeGateBehavior));
         registry
             .try_add_cited_object_schema::<crate::citations::UploadedBlobPayload>()
             .expect("built-in cited-object schema registration must be valid");
         crate::memory::register_all(&mut registry)
             .expect("built-in memory registration must be valid");
         crate::goal::register_all(&mut registry).expect("built-in goal registration must be valid");
-        crate::catalog::core_tools::register_all(&mut registry)
-            .expect("built-in MCP tool registration must be valid");
+        crate::catalog::core_tools::register_all(&mut registry);
         // Spiice #0's contract lands beside the registrations it describes:
         // `default()` is the single entry point, so a binary cannot link
         // core's registrations without its declaration.
@@ -66,6 +55,25 @@ impl Default for SpiiceRegistry {
 }
 
 impl SpiiceRegistry {
+    /// An empty registry. [`Default`] is the one that registers the built-ins;
+    /// this exists so that registration can build the substrate tool list
+    /// without calling itself.
+    #[must_use]
+    pub(crate) const fn bare() -> Self {
+        Self {
+            schemas: Vec::new(),
+            schema_capability_tags: Vec::new(),
+            protocol_ingress: Vec::new(),
+            mcp_tools: Vec::new(),
+            request_behaviors: Vec::new(),
+            spiices: Vec::new(),
+            contracts: Vec::new(),
+            scoped_schemas: Vec::new(),
+            owner_resolver: None,
+            authorization_hooks: Vec::new(),
+        }
+    }
+
     #[must_use]
     pub fn new() -> Self {
         Self::default()

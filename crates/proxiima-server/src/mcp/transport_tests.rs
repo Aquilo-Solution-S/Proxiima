@@ -12,13 +12,13 @@ use proxiima_core::{
 use tower::ServiceExt;
 
 use super::{MAX_REQUEST_BODY_BYTES, enforce_body_limit, guard_listener};
+use rmcp::transport::streamable_http_server::session::SessionManager;
+
 use crate::auth::EdgeAuth;
+use crate::mcp::DeliveringSessionManager;
 use crate::mcp::session::McpSessionBindings;
 use crate::security::{
     HostAllowlist, auth_layer_with_metadata, auth_layer_with_sessions, default_allowlist,
-};
-use rmcp::transport::streamable_http_server::session::{
-    SessionManager, local::LocalSessionManager,
 };
 
 /// The production stack over an OK `/mcp` stub. Auth is headless (rejects
@@ -71,8 +71,8 @@ impl Authenticator for TransportPrincipalAuth {
 /// bindings `bindings` builds, and the session store they own.
 fn transport_app(
     owner: OwnerId,
-    bindings: impl FnOnce(Arc<LocalSessionManager>) -> McpSessionBindings,
-) -> (Router, Arc<LocalSessionManager>, OwnerId, OwnerId) {
+    bindings: impl FnOnce(Arc<DeliveringSessionManager>) -> McpSessionBindings,
+) -> (Router, Arc<DeliveringSessionManager>, OwnerId, OwnerId) {
     transport_app_wrapping(owner, bindings, std::convert::identity)
 }
 
@@ -80,9 +80,9 @@ fn transport_app(
 /// around the native one.
 fn transport_app_wrapping<H>(
     owner: OwnerId,
-    bindings: impl FnOnce(Arc<LocalSessionManager>) -> McpSessionBindings,
+    bindings: impl FnOnce(Arc<DeliveringSessionManager>) -> McpSessionBindings,
     wrap: impl Fn(crate::DynamicHandler) -> H + Send + Sync + 'static,
-) -> (Router, Arc<LocalSessionManager>, OwnerId, OwnerId)
+) -> (Router, Arc<DeliveringSessionManager>, OwnerId, OwnerId)
 where
     H: rmcp::ServerHandler + Send + 'static,
 {
@@ -416,8 +416,8 @@ async fn streamable_transport_rejects_cross_principal_session_reuse() {
 }
 
 /// The session store holds no session the binding table does not.
-async fn store_len(store: &LocalSessionManager) -> usize {
-    store.sessions.read().await.len()
+async fn store_len(store: &DeliveringSessionManager) -> usize {
+    store.local().sessions.read().await.len()
 }
 
 async fn session_answers_404(app: &Router, owner: OwnerId, session: &http::HeaderValue) -> bool {
@@ -547,6 +547,170 @@ impl rmcp::ServerHandler for RenamingHandler {
     + '_ {
         self.0.call_tool(request, context)
     }
+}
+
+/// Holds `call_tool` until [`release`](Self::release) so a test can close
+/// the session while the response is still inside the handler.
+struct HoldingHandler {
+    inner: crate::DynamicHandler,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl rmcp::ServerHandler for HoldingHandler {
+    fn get_info(&self) -> rmcp::model::ServerConfig {
+        self.inner.get_info()
+    }
+
+    fn supported_protocol_versions(
+        &self,
+    ) -> std::borrow::Cow<'static, [rmcp::model::ProtocolVersion]> {
+        self.inner.supported_protocol_versions()
+    }
+
+    fn initialize(
+        &self,
+        request: rmcp::model::InitializeRequestParams,
+        context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
+    ) -> impl Future<Output = Result<rmcp::model::InitializeResult, rmcp::model::ErrorData>>
+    + rmcp::service::MaybeSendFuture
+    + '_ {
+        self.inner.initialize(request, context)
+    }
+
+    fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
+    ) -> impl Future<Output = Result<rmcp::model::CallToolResponse, rmcp::model::ErrorData>>
+    + rmcp::service::MaybeSendFuture
+    + '_ {
+        let entered = Arc::clone(&self.entered);
+        let release = Arc::clone(&self.release);
+        async move {
+            // Subscribe before announcing entry, so the test's release cannot
+            // land in the gap before this wait.
+            let release = release.notified();
+            tokio::pin!(release);
+            release.as_mut().enable();
+            entered.notify_waiters();
+            release.await;
+            self.inner.call_tool(request, context).await
+        }
+    }
+}
+
+/// A `tools/call` that is still running when the client deletes the session
+/// is written to that call's HTTP response.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one call, held, then released; the waits are the proof
+async fn a_response_pending_at_session_close_is_delivered() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (entered_for_handler, release_for_handler) = (Arc::clone(&entered), Arc::clone(&release));
+    let service = super::streamable_http_service_wrapping(
+        stub_host(),
+        &default_allowlist(),
+        &HostAllowlist::default(),
+        &tokio_util::sync::CancellationToken::new(),
+        &super::McpTransportConfig::default(),
+        move |handler| HoldingHandler {
+            inner: handler,
+            entered: Arc::clone(&entered_for_handler),
+            release: Arc::clone(&release_for_handler),
+        },
+    );
+    let owner = personal_owner();
+    let mut initialize = rpc_request(
+        "2025-11-25",
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "0" },
+            },
+        }),
+    );
+    initialize.extensions_mut().insert(auth_for(owner));
+    let initialized = service.clone().oneshot(initialize).await.unwrap();
+    let session = initialized.headers()["mcp-session-id"].clone();
+    assert!(
+        Messages::from_response(initialized)
+            .next_within(std::time::Duration::from_secs(5))
+            .await
+            .is_some(),
+        "initialize is answered"
+    );
+    let mut ready = rpc_request(
+        "2025-11-25",
+        &serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    );
+    ready
+        .headers_mut()
+        .insert("mcp-session-id", session.clone());
+    assert_eq!(
+        service.clone().oneshot(ready).await.unwrap().status(),
+        StatusCode::ACCEPTED
+    );
+
+    let mut call = rpc_request(
+        "2025-11-25",
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": "pending-1",
+            "method": "tools/call",
+            "params": { "name": "proxiima-stub_ping", "arguments": {} },
+        }),
+    );
+    call.headers_mut().insert("mcp-session-id", session.clone());
+    call.headers_mut()
+        .insert("Mcp-Name", "proxiima-stub_ping".parse().unwrap());
+    call.extensions_mut().insert(auth_for(owner));
+    let call_service = service.clone();
+    let entered_wait = entered.notified();
+    tokio::pin!(entered_wait);
+    entered_wait.as_mut().enable();
+    let call_task = tokio::spawn(async move {
+        let response = call_service.oneshot(call).await.unwrap();
+        Messages::from_response(response)
+            .next_within(std::time::Duration::from_secs(5))
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered_wait)
+        .await
+        .expect("the tool call is in flight");
+
+    let delete = Request::builder()
+        .method("DELETE")
+        .uri("http://localhost/mcp")
+        .header("Host", "localhost")
+        .header("MCP-Protocol-Version", "2025-11-25")
+        .header("mcp-session-id", session)
+        .body(Body::empty())
+        .unwrap();
+    let delete_task = tokio::spawn(async move { service.oneshot(delete).await.unwrap().status() });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(
+        !delete_task.is_finished(),
+        "close waits while the tool response is still pending"
+    );
+    release.notify_waiters();
+
+    let message = tokio::time::timeout(std::time::Duration::from_secs(5), call_task)
+        .await
+        .expect("the call finished")
+        .expect("the call task")
+        .expect("the pending response is delivered");
+    assert_eq!(message["id"], "pending-1", "{message}");
+    assert_eq!(message["result"]["isError"], false, "{message}");
+    let status = tokio::time::timeout(std::time::Duration::from_secs(5), delete_task)
+        .await
+        .expect("delete finished")
+        .expect("the delete task");
+    assert_eq!(status, StatusCode::ACCEPTED);
 }
 
 /// A service built around a host's handler answers through it: the wrapper

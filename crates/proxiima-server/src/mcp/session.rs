@@ -4,9 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use proxiima_core::OwnerId;
-use rmcp::transport::streamable_http_server::session::{
-    SessionManager, local::LocalSessionManager,
-};
+use rmcp::transport::streamable_http_server::session::SessionManager;
+
+use super::DeliveringSessionManager;
 use tokio::sync::RwLock;
 
 /// Idle lifetime of a session binding. A binding not observed within this
@@ -41,7 +41,7 @@ struct Binding {
 #[derive(Clone)]
 pub struct McpSessionBindings {
     inner: Arc<RwLock<HashMap<String, Binding>>>,
-    manager: Arc<LocalSessionManager>,
+    manager: Arc<DeliveringSessionManager>,
     idle_ttl: Duration,
     max_sessions: usize,
     clock_origin: Instant,
@@ -61,7 +61,7 @@ impl std::fmt::Debug for McpSessionBindings {
 }
 
 impl McpSessionBindings {
-    pub(crate) fn new(manager: Arc<LocalSessionManager>) -> Self {
+    pub(crate) fn new(manager: Arc<DeliveringSessionManager>) -> Self {
         Self {
             inner: Arc::default(),
             manager,
@@ -75,7 +75,7 @@ impl McpSessionBindings {
     /// exercising eviction deterministically.
     #[cfg(test)]
     pub(crate) fn with_limits(
-        manager: Arc<LocalSessionManager>,
+        manager: Arc<DeliveringSessionManager>,
         idle_ttl: Duration,
         max_sessions: usize,
     ) -> Self {

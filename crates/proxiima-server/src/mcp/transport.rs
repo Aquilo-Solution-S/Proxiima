@@ -19,6 +19,7 @@ use rmcp::transport::streamable_http_server::{
 };
 use tokio_util::sync::CancellationToken;
 
+use super::DeliveringSessionManager;
 use crate::mcp::handler::DynamicHandler;
 use crate::mcp::session::McpSessionBindings;
 use crate::problem::Problem;
@@ -33,7 +34,7 @@ use crate::server::ToolHost;
 /// [`DynamicHandler`], or a host's handler around it
 /// ([`streamable_http_service_wrapping`]).
 pub struct McpStreamableService<H = DynamicHandler> {
-    inner: StreamableHttpService<H, LocalSessionManager>,
+    inner: StreamableHttpService<H, DeliveringSessionManager>,
     sessions: McpSessionBindings,
 }
 
@@ -61,25 +62,34 @@ impl<H> std::fmt::Debug for McpStreamableService<H> {
 
 impl<H, B> tower::Service<http::Request<B>> for McpStreamableService<H>
 where
-    StreamableHttpService<H, LocalSessionManager>: tower::Service<http::Request<B>>,
+    B: http_body::Body + Send + 'static,
+    H: rmcp::ServerHandler + Send + 'static,
+    <B as http_body::Body>::Error: std::fmt::Display,
+    <B as http_body::Body>::Data: Send + 'static,
 {
-    type Response = <StreamableHttpService<H, LocalSessionManager> as tower::Service<
-        http::Request<B>,
-    >>::Response;
-    type Error =
-        <StreamableHttpService<H, LocalSessionManager> as tower::Service<http::Request<B>>>::Error;
-    type Future =
-        <StreamableHttpService<H, LocalSessionManager> as tower::Service<http::Request<B>>>::Future;
+    // The body rmcp returns from `StreamableHttpService`. Written out so this
+    // public impl does not name the crate-private session manager.
+    type Response = http::Response<
+        http_body_util::combinators::BoxBody<axum::body::Bytes, std::convert::Infallible>,
+    >;
+    type Error = std::convert::Infallible;
+    type Future = futures_util::future::BoxFuture<'static, Result<Self::Response, Self::Error>>;
 
     fn poll_ready(
         &mut self,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<(), Self::Error>> {
-        self.inner.poll_ready(cx)
+        <StreamableHttpService<H, DeliveringSessionManager> as tower::Service<http::Request<B>>>::poll_ready(
+            &mut self.inner,
+            cx,
+        )
     }
 
     fn call(&mut self, request: http::Request<B>) -> Self::Future {
-        self.inner.call(request)
+        <StreamableHttpService<H, DeliveringSessionManager> as tower::Service<http::Request<B>>>::call(
+            &mut self.inner,
+            request,
+        )
     }
 }
 
@@ -165,7 +175,7 @@ fn service_over_sessions<H>(
     host_allowlist: &HostAllowlist,
     cancel: &CancellationToken,
     transport: &McpTransportConfig,
-    bindings: impl FnOnce(Arc<LocalSessionManager>) -> McpSessionBindings,
+    bindings: impl FnOnce(Arc<DeliveringSessionManager>) -> McpSessionBindings,
     wrap: impl Fn(DynamicHandler) -> H + Send + Sync + 'static,
 ) -> McpStreamableService<H>
 where
@@ -181,11 +191,10 @@ where
         .with_legacy_session_mode(transport.legacy_session_mode)
         .with_json_response(transport.json_response)
         .with_max_request_body_bytes(transport.max_request_body_bytes);
-    let mut sessions = LocalSessionManager::default();
-    sessions.session_config.keep_alive =
-        transport.session_idle_timeout.map(SessionIdleTimeout::get);
+    let mut local = LocalSessionManager::default();
+    local.session_config.keep_alive = transport.session_idle_timeout.map(SessionIdleTimeout::get);
     let progress_heartbeat = transport.progress_heartbeat();
-    let sessions = Arc::new(sessions);
+    let sessions = Arc::new(DeliveringSessionManager::new(local));
     let inner = StreamableHttpService::new(
         move || {
             Ok(wrap(

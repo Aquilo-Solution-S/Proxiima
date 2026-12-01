@@ -67,6 +67,7 @@ pub struct SetRetentionArgs {
     /// `current` (default) or a space UUID you administer.
     #[serde(default)]
     pub space: Option<String>,
+    /// Schema id whose memory this row keeps, for example `core/simple-text-v1`.
     pub schema_id: String,
     /// Omit to keep for good.
     #[serde(default)]

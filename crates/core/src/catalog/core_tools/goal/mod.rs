@@ -117,13 +117,18 @@ pub struct GoalAccessArgs {
     /// The guest edits this Goal: its title, text and progress.
     #[serde(default)]
     pub works_goals: bool,
+    /// Whether the guest may change this Goal's grants. A group grant never does.
     #[serde(default)]
     pub manage: bool,
+    /// When this grant ends. Omit for a grant that does not expire.
     pub expires_at: Option<std::time::SystemTime>,
 }
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GoalSubjectArgs {
+    /// Stable Goal series UUID.
     pub goal_handle: String,
+    /// Person or group UUID. A group's members hold the grant as their own
+    /// role allows, and a group grant carries no `manage`.
     pub subject: String,
 }
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -132,11 +137,14 @@ pub struct GoalPublicationArgs {
     pub goal_handle: String,
     /// Exact memory version UUID.
     pub memory_id: String,
+    /// What a reader may do with the published version: `read` or `fork`.
     pub permitted_use: crate::PublicationUse,
 }
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GoalWorkArgs {
+    /// Stable Goal series UUID.
     pub goal_handle: String,
+    /// Working series UUID this action binds or unbinds.
     pub series: String,
 }
 
@@ -560,7 +568,9 @@ async fn goal_publish(
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GoalUnpublishArgs {
+    /// Stable Goal series UUID.
     pub goal_handle: String,
+    /// Exact memory version UUID.
     pub memory_id: String,
 }
 

@@ -1071,6 +1071,27 @@ fn evaluates(schema: &serde_json::Value, value: &serde_json::Value) -> bool {
     true
 }
 
+#[test]
+fn core_fork_goal_and_set_retention_describe_every_argument() {
+    let registry = crate::SpiiceRegistry::default().freeze_or_panic_for_tests();
+    let wanted = ["core_fork", "core_goal", "core_set_retention"];
+    let mut seen = 0;
+    for tool in registry.list_mcp_tools() {
+        if !wanted.contains(&tool.name) {
+            continue;
+        }
+        seen += 1;
+        let missing = super::undescribed_property_names(&tool.args_schema);
+        assert!(
+            missing.is_empty(),
+            "{} leaves {} without a description",
+            tool.name,
+            missing.join(", ")
+        );
+    }
+    assert_eq!(seen, wanted.len());
+}
+
 fn matches_type(kind: &str, value: &serde_json::Value) -> bool {
     match kind {
         "object" => value.is_object(),

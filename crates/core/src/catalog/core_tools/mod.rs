@@ -1,5 +1,8 @@
 //! Substrate-shipped MCP tools registered into every composite binary.
 
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 pub(crate) mod ancestry;
 pub mod citation_of_fact;
 pub mod episode;
@@ -56,9 +59,38 @@ pub(crate) fn resolve_page_limit(limit: Option<u32>) -> Result<u32, crate::ToolE
     Ok(limit.unwrap_or(DEFAULT_PAGE_LIMIT).min(MAX_PAGE_LIMIT))
 }
 
+static SUBSTRATE_TOOL_BUILDS: AtomicUsize = AtomicUsize::new(0);
+
+/// How many times this process has built the substrate tool list.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn substrate_tool_builds() -> usize {
+    SUBSTRATE_TOOL_BUILDS.load(Ordering::Relaxed)
+}
+
+fn built_substrate_tools() -> &'static [crate::ToolDescriptor] {
+    static BUILT: OnceLock<Vec<crate::ToolDescriptor>> = OnceLock::new();
+    BUILT.get_or_init(|| {
+        SUBSTRATE_TOOL_BUILDS.fetch_add(1, Ordering::Relaxed);
+        let mut registry = crate::SpiiceRegistry::bare();
+        install_substrate_tools(&mut registry)
+            .expect("built-in MCP tool registration must be valid");
+        registry.mcp_tools
+    })
+}
+
 /// Register every substrate-shipped MCP tool into the `SpiiceRegistry`.
 /// Called from `SpiiceRegistry::default()`.
-pub(crate) fn register_all(
+///
+/// The list is built once per process. Later registries clone those
+/// descriptors, so schema generation does not run again.
+pub(crate) fn register_all(registry: &mut crate::SpiiceRegistry) {
+    registry
+        .mcp_tools
+        .extend(built_substrate_tools().iter().cloned());
+}
+
+fn install_substrate_tools(
     registry: &mut crate::SpiiceRegistry,
 ) -> Result<(), crate::SpiiceRegistryError> {
     registry.try_add_tool::<SearchMemoriesTool>("core")?;
@@ -81,6 +113,33 @@ pub(crate) fn register_all(
     registry.try_add_tool::<RetentionTool>("core")?;
     registry.try_add_tool::<SetRetentionTool>("core")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod substrate_build_tests {
+    #[test]
+    fn the_substrate_tool_list_is_built_once_per_process() {
+        let before = super::substrate_tool_builds();
+        let first = crate::SpiiceRegistry::new();
+        let second = crate::SpiiceRegistry::new();
+        let after = super::substrate_tool_builds();
+        assert!(after >= 1, "the list is built");
+        assert!(
+            after - before <= 1,
+            "two registries built the substrate list {before} -> {after}"
+        );
+        let names = |registry: &crate::SpiiceRegistry| {
+            registry
+                .mcp_tools
+                .iter()
+                .map(|tool| tool.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&first), names(&second));
+        assert!(names(&first).contains(&"core_fork"));
+        assert!(names(&first).contains(&"core_goal"));
+        assert!(names(&first).contains(&"core_set_retention"));
+    }
 }
 
 #[cfg(test)]

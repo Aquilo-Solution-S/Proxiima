@@ -8,11 +8,14 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ForkArgs {
+    /// Exact memory version UUID to copy.
     pub source: String,
     /// Exactly one destination is required. An owner UUID creates a new
     /// durable owner series; a Goal UUID uses that Goal's working binding.
     pub owner: Option<String>,
+    /// Destination Goal UUID. Its working binding receives the copy. Omit when `owner` is set.
     pub working_goal: Option<String>,
+    /// Optional idempotency key (1-180 chars). The same key replays this copy.
     pub idempotency_key: Option<String>,
 }
 
