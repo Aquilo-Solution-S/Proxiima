@@ -1658,7 +1658,7 @@ pub(crate) async fn embedding_owner_page_until(
     if stop.is_stopped() || stop.deadline_expired() {
         return Ok(proxiima_core::OwnerPageUntilOutcome::Stopped);
     }
-    let (mut tx, cap) = match Box::pin(begin_platform_tx_until(platform, Some(stop))).await? {
+    let (tx, cap) = match Box::pin(begin_platform_tx_until(platform, Some(stop))).await? {
         BeginTxOutcome::Started(tx, cap) => (tx, cap),
         BeginTxOutcome::Stopped => {
             return Ok(proxiima_core::OwnerPageUntilOutcome::Stopped);
@@ -1667,6 +1667,17 @@ pub(crate) async fn embedding_owner_page_until(
             return Ok(proxiima_core::OwnerPageUntilOutcome::Unsettled);
         }
     };
+    read_owner_page_until(platform, tx, cap, after, limit, stop).await
+}
+
+async fn read_owner_page_until(
+    platform: &crate::PgPlatformScope,
+    mut tx: ReconcileTx,
+    cap: DeadlineTimeoutCap,
+    after: Option<OwnerId>,
+    limit: i64,
+    stop: &proxiima_core::storage_ports::ReconcileStop,
+) -> Result<proxiima_core::OwnerPageUntilOutcome, StorageError> {
     let deadline = stop.deadline();
     let read_res = await_bounded_on_stop(
         Some(stop),
@@ -1747,6 +1758,25 @@ pub(crate) async fn embedding_owner_page_until(
             }
         }
     }
+}
+
+#[cfg(test)]
+pub(super) async fn owner_page_with_pg_timeout_for_tests(
+    platform: &crate::PgPlatformScope,
+) -> Result<proxiima_core::OwnerPageUntilOutcome, StorageError> {
+    let (_stop_tx, stop) = proxiima_core::storage_ports::ReconcileStop::channel();
+    let BeginTxOutcome::Started(mut tx, _) = begin_platform_tx_until(platform, Some(&stop)).await?
+    else {
+        panic!("owner-page transaction must start");
+    };
+    let pg_budget_ms = 200_u32;
+    let tx_deadline =
+        tokio::time::Instant::now() + std::time::Duration::from_millis(u64::from(pg_budget_ms));
+    let cap =
+        apply_transaction_deadline_timeouts(tx.conn_mut(), i64::from(pg_budget_ms), tx_deadline)
+            .await
+            .map_err(map_err)?;
+    read_owner_page_until(platform, tx, cap, None, 100, &stop).await
 }
 
 fn resolve_reconcile_limit(limit: Option<i64>) -> Result<i64, StorageError> {

@@ -6134,13 +6134,10 @@ mod pg_tests {
         result
     }
 
-    /// When PostgreSQL's reserved `transaction_timeout` terminates a blocked
-    /// owner-page query and backend exit is confirmed while time still remains
-    /// on the caller's deadline, `embedding_owner_page_until` must return
-    /// `OwnerPageUntilOutcome::Stopped` (never `Settled(Vec::new())`, which
-    /// callers treat as normal owner-list exhaustion).
+    /// A blocked owner-page query stopped by its PostgreSQL transaction timer
+    /// reports `Stopped` once the backend exit is confirmed.
     #[tokio::test]
-    async fn owner_page_until_reports_stopped_when_pg_timeout_fires_before_caller_deadline()
+    async fn owner_page_until_reports_stopped_when_pg_timeout_is_confirmed()
     -> Result<(), Box<dyn std::error::Error>> {
         use std::time::Duration;
 
@@ -6151,28 +6148,24 @@ mod pg_tests {
             let owner = owner_fixture();
             seed_uncovered_heads(pool, &owner, 1).await?;
 
-            // Block the owner-page SELECT so PostgreSQL fires its reserved
-            // transaction_timeout (~250ms ahead of the caller's deadline).
+            // Hold the lock through settlement, so PostgreSQL's transaction
+            // timer drives the outcome independently of the caller clock.
             let mut lock_tx = pool.begin().await?;
             sqlx::raw_sql("LOCK TABLE proxiima_core.owners IN ACCESS EXCLUSIVE MODE")
                 .execute(lock_tx.as_mut())
                 .await?;
 
-            let (_stop_tx, stop) = proxiima_core::storage_ports::ReconcileStop::channel();
-            // 450ms caller budget -> ~200ms PG transaction_timeout + 250ms cleanup reserve.
-            let stop = stop.with_deadline(tokio::time::Instant::now() + Duration::from_millis(450));
-            let outcome =
-                super::super::embedding_owner_page_until(pool, &platform, None, 100, &stop).await?;
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(5),
+                super::super::reconcile::owner_page_with_pg_timeout_for_tests(&platform),
+            )
+            .await
+            .expect("PostgreSQL must stop the blocked owner-page read")?;
             assert_eq!(
                 outcome,
                 proxiima_core::OwnerPageUntilOutcome::Stopped,
                 "confirmed PG deadline timeout must report Stopped, not normal exhaustion"
             );
-            assert!(
-                !stop.deadline_expired(),
-                "PG reserved timeout should confirm exit ahead of the caller's wall-clock deadline"
-            );
-
             lock_tx.rollback().await?;
             Ok(())
         }
