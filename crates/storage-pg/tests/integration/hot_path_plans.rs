@@ -1013,7 +1013,8 @@ const LEXICAL_WINDOW: i64 = 20;
 
 /// Shared buffers a statement read or hit, planning included, from its
 /// `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)`. A function's own statements
-/// count toward the scan that calls it.
+/// count toward the scan that calls it, including a re-plan of an `EXECUTE`
+/// after `ANALYZE` invalidates it.
 fn buffers(explain: &serde_json::Value) -> i64 {
     ["Plan", "Planning"]
         .iter()
@@ -1025,11 +1026,30 @@ fn buffers(explain: &serde_json::Value) -> i64 {
         .sum()
 }
 
+/// Commit `ANALYZE` of the seeded tables on another connection.
+///
+/// The measurement transaction's read lock does not conflict with `ANALYZE`,
+/// so a committed analyze can land between the warm call and the measured
+/// call and make that call plan its inner statement again. Those reads are
+/// part of [`buffers`]. Refreshing before every measured call puts that cost
+/// on each sample.
+async fn analyze_seeded_tables(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
+    sqlx::raw_sql(
+        "ANALYZE proxiima_core.memory_head, proxiima_core.memory,
+             proxiima_core.projection, proxiima_core.agent_note_v1",
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// In relevance order, exact matches that fill the window end the lexical
 /// search: the function reads none of the rows only its rescue query
 /// matches. A call with rescue reads what the call without it reads, and a
 /// fraction of what the single pass, which ranked every match of either
-/// query, reads for the same request. Run as `proxiima_search` under the
+/// query, reads for the same request. Each measured call follows an `ANALYZE`
+/// of the seeded tables, so a plan invalidated between the warm call and the
+/// sample is part of both buffer counts. Run as `proxiima_search` under the
 /// reader's owner scope, as the function runs.
 #[tokio::test]
 async fn exact_matches_that_fill_the_window_end_the_lexical_search() {
@@ -1075,7 +1095,12 @@ async fn exact_matches_that_fill_the_window_end_the_lexical_search() {
             explain.push(function);
             let mut read = 0;
             // The first call warms the caches the second is measured on.
-            for _ in 0..2 {
+            // ANALYZE commits between them, on the tables the warm read
+            // still holds, and the measured call plans again.
+            for pass in 0..2 {
+                if pass == 1 {
+                    analyze_seeded_tables(pool).await?;
+                }
                 let plan: serde_json::Value = sqlx::query_scalar(explain.clone())
                     .bind("alpha beta")
                     .bind(LEXICAL_WINDOW)
@@ -1092,7 +1117,10 @@ async fn exact_matches_that_fill_the_window_end_the_lexical_search() {
         let mut explain = SqlText::new("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ");
         explain.push_text(&single_pass);
         let mut single_pass_read = 0;
-        for _ in 0..2 {
+        for pass in 0..2 {
+            if pass == 1 {
+                analyze_seeded_tables(pool).await?;
+            }
             let plan: serde_json::Value = sqlx::query_scalar(explain.clone())
                 .bind("alpha beta")
                 .bind(LEXICAL_WINDOW)
