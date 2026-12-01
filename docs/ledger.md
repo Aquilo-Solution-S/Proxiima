@@ -3340,17 +3340,18 @@ stateDiagram-v2
 | Abandoned | achieve | refused: wrongState |
 | Abandoned | abandon | refused: wrongState |
 
-| event | prompt revision | parent revision | may declare evidence | change fields |
-| --- | --- | --- | --- | --- |
-| set | replace | replace | yes | plain |
-| decompose | replace | replace | yes | parent |
-| modify | replace | carry | yes | plain |
-| pause (keep) | carry | carry | no | pending |
-| pause (discard) | carry | carry | no | pending |
-| resume | carry | carry | no | plain |
-| achieve | carry | carry | yes | plain |
-| abandon | carry | carry | no | plain |
+| event | command effect | prompt revision | parent revision | may declare evidence | change fields |
+| --- | --- | --- | --- | --- | --- |
+| set | additive (nonIdempotent) | replace | replace | yes | plain |
+| decompose | additive (idempotent) | replace | replace | yes | parent |
+| modify | additive (nonIdempotent) | replace | carry | yes | plain |
+| pause (keep) | destructive (nonIdempotent) | carry | carry | no | pending |
+| pause (discard) | destructive (nonIdempotent) | carry | carry | no | pending |
+| resume | additive (nonIdempotent) | carry | carry | no | plain |
+| achieve | additive (nonIdempotent) | carry | carry | yes | plain |
+| abandon | destructive (nonIdempotent) | carry | carry | no | plain |
 
+- command effect: The effect each Goal command declares as its own tool action: pause may drop queued work and abandon ends the series, so both are destructive; only decomposition, whose key is required, replays a keyless resend.
 - prompt revision: Declaring writes supply a prompt and lifecycle changes carry the stored prompt byte for byte.
 - parent revision: A child keeps the parent series chosen at birth alongside its exact parent dependency under `Causa.GoalStep`.
 - may declare evidence: Which Goal operations can supply an evidence statement, always optional.
@@ -7692,10 +7693,11 @@ a search takes, never what it answers.
 - idempotent
 - nonIdempotent
 
-**Effect**: Kinds of tool effect with replay behavior for writes.
+**Effect**: Kinds of tool effect with replay behavior for writes. A disclosure widens who can read or join a space or Goal.
 
 - readOnly
 - additive
+- disclose
 - destructive
 
 **Effect hints**: The MCP read, destructive and idempotent hints carried for an effect.
@@ -7842,16 +7844,19 @@ a search takes, never what it answers.
 
 - owner requirement: A read needs read access; other calls require the declared kind of owner work.
 
-| effect | replay of | effect hints |
-| --- | --- | --- |
-| readOnly | idempotent | read only: yes, destructive: —, idempotent: — |
-| additive (idempotent) | idempotent | read only: no, destructive: no, idempotent: yes |
-| additive (nonIdempotent) | nonIdempotent | read only: no, destructive: no, idempotent: no |
-| destructive (idempotent) | idempotent | read only: no, destructive: yes, idempotent: yes |
-| destructive (nonIdempotent) | nonIdempotent | read only: no, destructive: yes, idempotent: no |
+| effect | replay of | strength | effect hints |
+| --- | --- | --- | --- |
+| readOnly | idempotent | 0 | read only: yes, destructive: —, idempotent: — |
+| additive (idempotent) | idempotent | 1 | read only: no, destructive: no, idempotent: yes |
+| additive (nonIdempotent) | nonIdempotent | 1 | read only: no, destructive: no, idempotent: no |
+| disclose (idempotent) | idempotent | 2 | read only: no, destructive: yes, idempotent: yes |
+| disclose (nonIdempotent) | nonIdempotent | 2 | read only: no, destructive: yes, idempotent: no |
+| destructive (idempotent) | idempotent | 3 | read only: no, destructive: yes, idempotent: yes |
+| destructive (nonIdempotent) | nonIdempotent | 3 | read only: no, destructive: yes, idempotent: no |
 
 - replay of: Reads replay idempotently; writes use their declared replay behavior.
-- effect hints: Read annotations omit both write hints; write annotations carry destructive and replay hints.
+- strength: Effect kinds in total order: a read, an additive write, a disclosure, a destructive write. A dispatcher declares the strongest of its actions.
+- effect hints: Read annotations omit both write hints; write annotations carry destructive and replay hints, and a disclosure is marked destructive because a reader it admits cannot be made to forget.
 
 | reply | json reply | reply with output schema |
 | --- | --- | --- |

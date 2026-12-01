@@ -1040,7 +1040,7 @@ async fn a_conflicting_body_action_is_400_and_an_unknown_action_is_404() {
 
     // Rejected even when the values agree: silent agreement invites a client
     // that sets only the body field and breaks when the route changes.
-    for body_action in ["set", "transition"] {
+    for body_action in ["set", "pause"] {
         let answer = call(
             &router,
             Method::POST,

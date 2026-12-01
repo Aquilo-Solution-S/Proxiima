@@ -212,9 +212,11 @@ reported separately. Its continuation identifies the read and position,
 never an unreadable endpoint. Like other pages, later calls see current data
 rather than a retained snapshot.
 
-Goal transitions append a later version. `transition` `abandon` takes an
-Active or Paused goal in one write, so a paused goal never becomes Active on
-its way out; `mark_achieved` takes only an Active goal. Both closing actions refuse a Goal while a
+Goal lifecycle actions append a later version: `pause` takes an Active goal,
+`resume` a Paused one, and `abandon` an Active or Paused goal in one write, so
+a paused goal never becomes Active on its way out; `mark_achieved` takes only
+an Active goal. Over REST they are `POST /v1/tools/core_goal/pause`,
+`/resume` and `/abandon`. Both closing actions refuse a Goal while a
 decompose child is open, with `InvalidArgument` on `goal` and the message
 prefix `goal has open children: ` followed by the open children's current
 version IDs in child series handle order. A Goal can close once none of its

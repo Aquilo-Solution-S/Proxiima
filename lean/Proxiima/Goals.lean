@@ -1,3 +1,5 @@
+import Proxiima.ToolSurface
+
 /-! # Goals -/
 
 namespace Proxiima.Goals
@@ -78,6 +80,12 @@ def stateLabel : GoalState → String
   | .Paused => "Paused"
   | .Achieved => "Achieved"
   | .Abandoned => "Abandoned"
+
+/-- The effect each Goal command declares as its own tool action: pause may drop queued work and abandon ends the series, so both are destructive; only decomposition, whose key is required, replays a keyless resend. -/
+def commandEffect : Event → ToolSurface.Effect
+  | .set | .modify | .resume | .achieve => .additive .nonIdempotent
+  | .decompose => .additive .idempotent
+  | .pause .keep | .pause .discard | .abandon => .destructive .nonIdempotent
 
 /-- An abandoned child leaves the parent free to close. -/
 theorem not_achieve_needs_an_achieved_child : GoalState.isOpen .Abandoned = false := by decide

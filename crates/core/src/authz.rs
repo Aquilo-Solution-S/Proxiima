@@ -31,7 +31,7 @@ use crate::publication::{PublicationExtensions, PublicationExtensionsError};
 use crate::{GroupId, OwnerId, UserId};
 
 #[cfg(test)]
-pub(crate) use declaration::ALL_EFFECTS;
+pub(crate) use declaration::{ALL_EFFECTS, effect_vector};
 pub use declaration::{KeyDeclaration, OwnerNeed, Replay, ToolAudience, ToolEffect};
 pub use hooks::{
     AuthorizationHook, AuthzInput, AuthzOperation, AuthzOutcome, AuthzVeto,

@@ -463,8 +463,8 @@ async fn idempotency_rule_table() -> TestResult {
 
     // transition
     let tr_args = serde_json::json!({
-        "action": "transition", "goal": gh,
-        "transition": "pause", "pending": "keep",
+        "action": "pause", "goal": gh,
+        "pending": "keep",
         "idempotency_key": "goal-tr-k",
     });
     let gt = call("core_goal", tr_args.clone()).await?;
@@ -477,8 +477,8 @@ async fn idempotency_rule_table() -> TestResult {
     let err = call(
         "core_goal",
         serde_json::json!({
-            "action": "transition", "goal": gth,
-            "transition": "pause", "pending": "discard",
+            "action": "pause", "goal": gth,
+            "pending": "discard",
             "idempotency_key": "goal-tr-k",
         }),
     )
@@ -491,8 +491,8 @@ async fn idempotency_rule_table() -> TestResult {
     let resumed = call(
         "core_goal",
         serde_json::json!({
-            "action": "transition", "goal": gth,
-            "transition": "resume", "idempotency_key": "goal-resume-k",
+            "action": "resume", "goal": gth,
+            "idempotency_key": "goal-resume-k",
         }),
     )
     .await?;

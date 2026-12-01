@@ -5,14 +5,40 @@ use crate::{ResourceKey, ScopeKey, ToolName};
 
 use super::core_tools;
 
+/// The kind of a [`ToolEffect`] as the manifest spells it, without its replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectKind {
+    ReadOnly,
+    Additive,
+    /// Widens who can read or join a space or Goal.
+    Disclose,
+    Destructive,
+}
+
+impl EffectKind {
+    #[must_use]
+    pub const fn of(effect: ToolEffect) -> Self {
+        match effect {
+            ToolEffect::ReadOnly => Self::ReadOnly,
+            ToolEffect::Additive(_) => Self::Additive,
+            ToolEffect::Disclose(_) => Self::Disclose,
+            ToolEffect::Destructive(_) => Self::Destructive,
+        }
+    }
+}
+
 /// The MCP behaviour hints (`readOnlyHint`, `destructiveHint`,
-/// `idempotentHint`, `openWorldHint`) as the wire carries them.
+/// `idempotentHint`, `openWorldHint`) as the wire carries them, beside the
+/// effect's kind, which MCP has no hint for.
 ///
 /// A projection of a [`ToolEffect`], never a declaration: nothing reads it
 /// back. `destructive` and `idempotent` are `None` for a read, where MCP
 /// gives them no meaning.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 pub struct ToolAnnotations {
+    /// `None` for a tool that declares no effect, which every gate reads as a write.
+    pub effect: Option<EffectKind>,
     pub read_only: Option<bool>,
     pub destructive: Option<bool>,
     pub idempotent: Option<bool>,
@@ -30,11 +56,12 @@ impl ToolAnnotations {
             ToolEffect::Additive(replay) => {
                 (Some(false), Some(matches!(replay, Replay::Idempotent)))
             }
-            ToolEffect::Destructive(replay) => {
+            ToolEffect::Disclose(replay) | ToolEffect::Destructive(replay) => {
                 (Some(true), Some(matches!(replay, Replay::Idempotent)))
             }
         };
         Self {
+            effect: Some(EffectKind::of(effect)),
             read_only: Some(effect.is_read_only()),
             destructive,
             idempotent,
@@ -253,6 +280,56 @@ mod effect_tests {
         }
     }
 
+    /// The core keys that widen who reads or joins a space or Goal declare
+    /// themselves a disclosure, and no other core key does.
+    #[test]
+    fn exactly_the_widening_core_keys_disclose() {
+        let registry = crate::SpiiceRegistry::new().freeze_or_panic_for_tests();
+        let mut disclosing = Vec::new();
+        for tool in registry.list_mcp_tools() {
+            if tool.action_arg_specs.is_empty() && tool.argv_action_specs.is_empty() {
+                if tool.effect.is_some_and(super::ToolEffect::is_disclose) {
+                    assert_eq!(
+                        tool.effect,
+                        Some(super::ToolEffect::Disclose(Replay::NonIdempotent))
+                    );
+                    disclosing.push(tool.name.to_string());
+                }
+                continue;
+            }
+            for (action, effect) in tool.actions() {
+                if effect.is_disclose() {
+                    assert_eq!(effect, super::ToolEffect::Disclose(Replay::NonIdempotent));
+                    disclosing.push(format!("{}:{action}", tool.name));
+                }
+            }
+        }
+        disclosing.sort();
+        assert_eq!(
+            disclosing,
+            [
+                "core_fork",
+                "core_goal:bind_work",
+                "core_goal:grant_access",
+                "core_goal:publish",
+                "core_membership:add_member",
+            ]
+        );
+    }
+
+    /// The manifest tells a disclosure from a destructive write.
+    #[test]
+    fn a_disclosure_serializes_as_its_own_kind() {
+        let registry = crate::SpiiceRegistry::new().freeze_or_panic_for_tests();
+        let kind = |name: &str| {
+            serde_json::to_value(registry.mcp_tool(name).unwrap().annotations().unwrap())
+                .unwrap()["effect"]
+                .clone()
+        };
+        assert_eq!(kind(crate::protocol::tool::CORE_FORK), "disclose");
+        assert_eq!(kind(crate::protocol::tool::CORE_FORGET), "destructive");
+    }
+
     /// The projection never emits a combination MCP gives no meaning:
     /// a read carries no destructive/idempotent hint, a write carries both.
     #[test]
@@ -271,15 +348,7 @@ mod effect_tests {
             } else {
                 "nonIdempotent"
             };
-            let input = match effect {
-                super::ToolEffect::ReadOnly => serde_json::json!("readOnly"),
-                super::ToolEffect::Additive(replay) => serde_json::json!({
-                    "additive": [if replay == Replay::Idempotent { "idempotent" } else { "nonIdempotent" }]
-                }),
-                super::ToolEffect::Destructive(replay) => serde_json::json!({
-                    "destructive": [if replay == Replay::Idempotent { "idempotent" } else { "nonIdempotent" }]
-                }),
-            };
+            let input = crate::authz::effect_vector(effect);
             let hint_row = hints_rows.iter().find(|row| row["in"][0] == input).unwrap();
             let replay_row = replay_rows
                 .iter()

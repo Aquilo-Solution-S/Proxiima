@@ -42,8 +42,20 @@ pub const CORE_GOAL_ACTIONS: &[CoreActionMeta] = &[
     },
     CoreActionMeta {
         tool: CoreGoalTool::NAME,
-        action: "transition",
-        scope_key: protocol_action::CORE_GOAL_TRANSITION,
+        action: "pause",
+        scope_key: protocol_action::CORE_GOAL_PAUSE,
+        produces_schema_ids: &[],
+    },
+    CoreActionMeta {
+        tool: CoreGoalTool::NAME,
+        action: "resume",
+        scope_key: protocol_action::CORE_GOAL_RESUME,
+        produces_schema_ids: &[],
+    },
+    CoreActionMeta {
+        tool: CoreGoalTool::NAME,
+        action: "abandon",
+        scope_key: protocol_action::CORE_GOAL_ABANDON,
         produces_schema_ids: &[],
     },
     CoreActionMeta {
@@ -221,8 +233,12 @@ pub struct CoreGoalTool;
 pub enum CoreGoalArgs {
     /// Create an Active goal with optional Perspective motivations and evidence.
     Set(GoalSetArgs),
-    /// Pause, resume, or abandon a goal; abandon is refused while a child goal is Active or Paused.
-    Transition(GoalTransitionArgs),
+    /// Pause an Active goal; `pending` says what happens to its queued work.
+    Pause(GoalPauseArgs),
+    /// Resume a Paused goal.
+    Resume(GoalLifecycleArgs),
+    /// Abandon an Active or Paused goal; refused while a child goal is Active or Paused.
+    Abandon(GoalLifecycleArgs),
     /// Replace an Active goal's title, text and payload; omitted evidence carries over.
     Modify(GoalModifyArgs),
     /// Mark a goal Achieved, optionally citing memories that show it; a goal with child goals needs every
@@ -256,8 +272,9 @@ impl Tool for CoreGoalTool {
     const OPEN_WORLD: bool = true;
     const NAME: &'static str = protocol_tool::CORE_GOAL;
     const TITLE: &'static str = "Goals";
-    const DESCRIPTION: &'static str = "Write Goals: create, decompose, transition, edit, achieve, share, publish, or bind work. Use the latest head handle. Motivations and evidence are optional; pause needs pending=keep or discard.";
+    const DESCRIPTION: &'static str = "Write Goals: create, decompose, pause, resume, abandon, edit, achieve, share, publish, or bind work. Use the latest head handle. Motivations and evidence are optional; pause needs pending=keep or discard.";
     const PRODUCES_SCHEMA_IDS: &'static [&'static str] = CORE_GOAL_PRODUCES_SCHEMA_IDS;
+    // A Goal command's effect: `Proxiima.Goals.commandEffect`.
     const ACTION_ARG_SPECS: &'static [ActionArgSpec] = &[
         ActionArgSpec {
             action: "set",
@@ -291,7 +308,7 @@ impl Tool for CoreGoalTool {
                 "expires_at",
             ],
             required_fields: &["goal_handle", "subject", "read_ceiling", "write_ceiling"],
-            effect: ToolEffect::Additive(Replay::NonIdempotent),
+            effect: ToolEffect::Disclose(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
         },
@@ -309,7 +326,7 @@ impl Tool for CoreGoalTool {
             title: "Publish an exact memory version",
             allowed_fields: &["goal_handle", "memory_id", "permitted_use"],
             required_fields: &["goal_handle", "memory_id", "permitted_use"],
-            effect: ToolEffect::Additive(Replay::NonIdempotent),
+            effect: ToolEffect::Disclose(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
         },
@@ -327,7 +344,7 @@ impl Tool for CoreGoalTool {
             title: "Bind a working series",
             allowed_fields: &["goal_handle", "series"],
             required_fields: &["goal_handle", "series"],
-            effect: ToolEffect::Additive(Replay::NonIdempotent),
+            effect: ToolEffect::Disclose(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
         },
@@ -341,13 +358,29 @@ impl Tool for CoreGoalTool {
             need: OwnerNeed::Memory,
         },
         ActionArgSpec {
-            action: "transition",
-            title: "Change a goal's state",
-            allowed_fields: &["goal", "transition", "pending", "space", "idempotency_key"],
-            // `pending` is required for pause and refused for the other two:
-            // `GoalTransitionArgs::transition_kind` decides, once.
-            required_fields: &["goal", "transition"],
+            action: "pause",
+            title: "Pause a goal",
+            allowed_fields: &["goal", "pending", "space", "idempotency_key"],
+            required_fields: &["goal", "pending"],
+            effect: ToolEffect::Destructive(Replay::NonIdempotent),
+            audience: ToolAudience::Shared,
+            need: OwnerNeed::GoalWork,
+        },
+        ActionArgSpec {
+            action: "resume",
+            title: "Resume a goal",
+            allowed_fields: &["goal", "space", "idempotency_key"],
+            required_fields: &["goal"],
             effect: ToolEffect::Additive(Replay::NonIdempotent),
+            audience: ToolAudience::Shared,
+            need: OwnerNeed::GoalWork,
+        },
+        ActionArgSpec {
+            action: "abandon",
+            title: "Abandon a goal",
+            allowed_fields: &["goal", "space", "idempotency_key"],
+            required_fields: &["goal"],
+            effect: ToolEffect::Destructive(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::GoalWork,
         },
@@ -406,9 +439,35 @@ impl Tool for CoreGoalTool {
         Box::pin(async move {
             match args {
                 CoreGoalArgs::Set(args) => goal_set(ctx, args).await.map(CoreGoalOutput::Write),
-                CoreGoalArgs::Transition(args) => {
-                    goal_transition(ctx, args).await.map(CoreGoalOutput::Write)
-                }
+                CoreGoalArgs::Pause(args) => goal_transition(
+                    ctx,
+                    &args.goal,
+                    args.space.as_deref(),
+                    GoalTransitionKind::Pause {
+                        pending: args.pending,
+                    },
+                    args.idempotency_key,
+                )
+                .await
+                .map(CoreGoalOutput::Write),
+                CoreGoalArgs::Resume(args) => goal_transition(
+                    ctx,
+                    &args.goal,
+                    args.space.as_deref(),
+                    GoalTransitionKind::Resume,
+                    args.idempotency_key,
+                )
+                .await
+                .map(CoreGoalOutput::Write),
+                CoreGoalArgs::Abandon(args) => goal_transition(
+                    ctx,
+                    &args.goal,
+                    args.space.as_deref(),
+                    GoalTransitionKind::Abandon,
+                    args.idempotency_key,
+                )
+                .await
+                .map(CoreGoalOutput::Write),
                 CoreGoalArgs::Modify(args) => {
                     goal_modify(ctx, args).await.map(CoreGoalOutput::Write)
                 }
@@ -641,28 +700,15 @@ async fn goal_unbind_work(
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum GoalTransition {
-    #[serde(alias = "Pause", alias = "PAUSE")]
-    Pause,
-    #[serde(alias = "Resume", alias = "RESUME")]
-    Resume,
-    #[serde(alias = "Abandon", alias = "ABANDON")]
-    Abandon,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct GoalTransitionArgs {
-    #[schemars(description = "Latest Goal head handle `<uuid>`; stale handles are refused.")]
+pub struct GoalPauseArgs {
+    #[schemars(
+        description = "Latest Active Goal head handle `<uuid>`; stale handles are refused."
+    )]
     pub goal: String,
     #[schemars(
-        description = "pause Active, resume Paused, abandon Active or Paused; use mark_achieved to achieve. Abandon refuses open children."
+        description = "`keep` holds queued work for resume; `discard` drops it. Running work finishes either way."
     )]
-    pub transition: GoalTransition,
-    #[schemars(
-        description = "Required for pause; refused otherwise. `keep` holds queued work for resume; `discard` drops it. Running work finishes either way."
-    )]
-    pub pending: Option<PendingWork>,
+    pub pending: PendingWork,
     #[serde(default)]
     #[schemars(description = "Optional space key; omit to use the Goal's owner.")]
     pub space: Option<String>,
@@ -670,23 +716,16 @@ pub struct GoalTransitionArgs {
     pub idempotency_key: Option<String>,
 }
 
-impl GoalTransitionArgs {
-    /// Parse transition and pending together so only a pause carries a disposition.
-    fn transition_kind(&self) -> Result<GoalTransitionKind, ToolError> {
-        match (&self.transition, self.pending) {
-            (GoalTransition::Pause, Some(pending)) => Ok(GoalTransitionKind::Pause { pending }),
-            (GoalTransition::Pause, None) => Err(ToolError::InvalidInput(
-                "pending is required when transition is pause: \"keep\" (the scheduler holds the \
-                 queued work and runs it after a resume) or \"discard\" (it drops the queued work)"
-                    .into(),
-            )),
-            (GoalTransition::Resume, None) => Ok(GoalTransitionKind::Resume),
-            (GoalTransition::Abandon, None) => Ok(GoalTransitionKind::Abandon),
-            (GoalTransition::Resume | GoalTransition::Abandon, Some(_)) => Err(
-                ToolError::InvalidInput("pending applies only when transition is pause".into()),
-            ),
-        }
-    }
+/// Resume or abandon: a lifecycle step that carries nothing beside its Goal.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GoalLifecycleArgs {
+    #[schemars(description = "Latest Goal head handle `<uuid>`; stale handles are refused.")]
+    pub goal: String,
+    #[serde(default)]
+    #[schemars(description = "Optional space key; omit to use the Goal's owner.")]
+    pub space: Option<String>,
+    #[schemars(description = "Optional idempotency key (1-180 chars); changed content conflicts.")]
+    pub idempotency_key: Option<String>,
 }
 
 async fn existing_goal_owner(
@@ -726,12 +765,14 @@ async fn existing_goal_owner(
 
 async fn goal_transition(
     ctx: ToolCtx,
-    args: GoalTransitionArgs,
+    goal: &str,
+    space: Option<&str>,
+    transition: GoalTransitionKind,
+    idempotency_key: Option<String>,
 ) -> Result<GoalWriteOutput, ToolError> {
-    let transition = args.transition_kind()?;
-    let prior = ctx.resolve_goal(&args.goal)?;
-    let owner = existing_goal_owner(&ctx, prior, args.space.as_deref()).await?;
-    let request_id = IdempotencyKey::optional_or_generated("goal_transition", args.idempotency_key)
+    let prior = ctx.resolve_goal(goal)?;
+    let owner = existing_goal_owner(&ctx, prior, space).await?;
+    let request_id = IdempotencyKey::optional_or_generated("goal_transition", idempotency_key)
         .map_err(ToolError::InvalidInput)?;
     let engine = ctx.engine();
     let outcome = engine
@@ -1116,6 +1157,35 @@ mod tests {
             motivated_by: vec![target.into_inner().to_string()],
             space: None,
             idempotency_key: root,
+        }
+    }
+
+    #[test]
+    fn goal_actions_declare_the_ledger_command_effects() {
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../tests/ledger_vectors.json")).unwrap();
+        let rows = vectors["Proxiima.Goals.commandEffect"].as_array().unwrap();
+        assert!(!rows.is_empty());
+        for row in rows {
+            let action = match &row["in"][0] {
+                serde_json::Value::String(event) => match event.as_str() {
+                    "achieve" => "mark_achieved",
+                    other => other,
+                },
+                event => {
+                    assert!(event.get("pause").is_some(), "{row}");
+                    "pause"
+                }
+            };
+            let spec = CoreGoalTool::ACTION_ARG_SPECS
+                .iter()
+                .find(|spec| spec.action == action)
+                .unwrap_or_else(|| panic!("core_goal serves {action}"));
+            assert_eq!(
+                crate::authz::effect_vector(spec.effect),
+                row["out"],
+                "{action}"
+            );
         }
     }
 

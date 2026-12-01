@@ -201,7 +201,7 @@ fn a_call_refused_for_its_key_carries_the_key() {
         Some("core_goal".into())
     );
 
-    let ctx = test_ctx(palette(&["core_goal:transition"]));
+    let ctx = test_ctx(palette(&["core_goal:pause"]));
     assert!(matches!(
         ScopeGateBehavior::enforce_scope(protocol_tool::CORE_GOAL, &set, &ctx),
         Err(ToolError::NotAuthorized(ref key)) if key == "core_goal:set"
@@ -282,7 +282,7 @@ async fn a_behavior_wrapping_the_gate_reads_the_key_after_the_call() {
         Arc::new(KeyReader { seen: seen.clone() }),
         Arc::new(ScopeGateBehavior),
     ];
-    for scope in [ToolScope::All, palette(&["core_goal:transition"])] {
+    for scope in [ToolScope::All, palette(&["core_goal:pause"])] {
         let terminal: TerminalDispatch<'_> =
             Box::new(|_call| Box::pin(async { Ok(ToolReply::Structured(serde_json::json!({}))) }));
         let _ = Next::new(&behaviors, terminal)
@@ -515,11 +515,11 @@ fn owner_role_gate_allows_read_tools_and_rejects_write_tools_for_viewer() {
     );
 }
 
-/// Setting, modifying and transitioning a Goal are the Goal work
+/// Setting, modifying, pausing, resuming and abandoning a Goal are the Goal work
 /// `core_goal` declares: a viewer member runs those and no other write
 /// of the tool.
 #[test]
-fn core_goal_declares_set_modify_and_transition_goal_work() {
+fn core_goal_declares_set_modify_and_lifecycle_goal_work() {
     let group = OwnerId::from(crate::GroupId::new(uuid::Uuid::now_v7()));
     let authz = AuthzContext::for_subject_with_role(
         UserId::new(uuid::Uuid::now_v7()),
@@ -547,7 +547,7 @@ fn core_goal_declares_set_modify_and_transition_goal_work() {
             admitted.push(action);
         }
     }
-    assert_eq!(admitted, ["set", "transition", "modify"]);
+    assert_eq!(admitted, ["set", "pause", "resume", "abandon", "modify"]);
 }
 
 /// A host's Goal work declaration turns its write into Goal work and

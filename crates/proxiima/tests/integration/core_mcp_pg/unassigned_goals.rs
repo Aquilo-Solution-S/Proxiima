@@ -25,7 +25,7 @@ async fn recalled(env: &Env) -> TestResult<Vec<String>> {
 }
 
 async fn transition(env: &Env, goal: &str, state: &str) -> TestResult<String> {
-    let mut args = json!({"action": "transition", "goal": goal, "transition": state});
+    let mut args = json!({"action": state, "goal": goal});
     if state == "pause" {
         args["pending"] = json!("keep");
     }

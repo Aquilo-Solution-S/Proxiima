@@ -681,7 +681,7 @@ async fn multi_space_goal_and_memory_lifecycle_uses_one_http_session()
             bearer,
             5,
             "core_goal",
-            json!({"action": "transition", "space": shared_key, "goal": goal_id, "transition": "pause", "pending": "keep", "idempotency_key": "issue-668-pause"}),
+            json!({"action": "pause", "space": shared_key, "goal": goal_id, "pending": "keep", "idempotency_key": "issue-668-pause"}),
         )
         .await?,
     )?;
@@ -695,7 +695,7 @@ async fn multi_space_goal_and_memory_lifecycle_uses_one_http_session()
             bearer,
             51,
             "core_goal",
-            json!({"action": "transition", "space": shared_key, "goal": transition["handle"], "transition": "resume", "idempotency_key": "issue-668-resume"}),
+            json!({"action": "resume", "space": shared_key, "goal": transition["handle"], "idempotency_key": "issue-668-resume"}),
         )
         .await?,
     )?;
@@ -754,7 +754,7 @@ async fn multi_space_goal_and_memory_lifecycle_uses_one_http_session()
         (
             61,
             "transition",
-            json!({"action": "transition", "space": default_owner.to_string(), "goal": parent["handle"], "transition": "pause", "pending": "keep", "idempotency_key": "issue-668-wrong-transition"}),
+            json!({"action": "pause", "space": default_owner.to_string(), "goal": parent["handle"], "pending": "keep", "idempotency_key": "issue-668-wrong-transition"}),
         ),
         (
             62,
@@ -787,7 +787,7 @@ async fn multi_space_goal_and_memory_lifecycle_uses_one_http_session()
         &url,
         &session,
         bearer,
-        json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "core_goal", "arguments": {"action": "transition", "space": "unknown-space", "goal": goal_id, "transition": "resume", "idempotency_key": "issue-668-invalid"}}}),
+        json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "core_goal", "arguments": {"action": "resume", "space": "unknown-space", "goal": goal_id, "idempotency_key": "issue-668-invalid"}}}),
     )
     .await?;
     assert!(tool_error(invalid_space).contains("unknown memory space"));

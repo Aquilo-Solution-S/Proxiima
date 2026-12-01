@@ -562,7 +562,7 @@ fn not_authorized_message_lists_allowed_actions() {
     let auth = full_auth(scope);
     let err = tool_invocation_error_to_error_data(
         &registry,
-        ToolError::NotAuthorized(protocol_action::CORE_GOAL_TRANSITION.into()).into(),
+        ToolError::NotAuthorized(protocol_action::CORE_GOAL_PAUSE.into()).into(),
         Some(&auth),
     );
     assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_REQUEST);

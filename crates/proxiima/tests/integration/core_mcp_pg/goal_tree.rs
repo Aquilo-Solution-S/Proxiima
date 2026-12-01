@@ -49,12 +49,12 @@ async fn mark_achieved_on_a_parent_waits_for_its_children() {
     result.expect("mark_achieved waits for children");
 }
 
-/// T7: `core_goal transition abandon` on a parent with open children is
+/// T7: `core_goal abandon` on a parent with open children is
 /// refused as `InvalidArgument` naming them; once they are abandoned, the
 /// parent is.
 // `Proxiima.Goals.GoalState.isOpen`.
 #[tokio::test]
-async fn transition_abandon_on_a_parent_waits_for_its_children() {
+async fn abandon_on_a_parent_waits_for_its_children() {
     let env = Env::new("proxiima_goal_tree_abandon_mcp")
         .await
         .expect("PG required for tests");
@@ -75,8 +75,8 @@ async fn transition_abandon_on_a_parent_waits_for_its_children() {
             env.call(
                 "core_goal",
                 serde_json::json!({
-                    "action": "transition", "goal": goal,
-                    "transition": "abandon", "idempotency_key": key,
+                    "action": "abandon", "goal": goal,
+                    "idempotency_key": key,
                 }),
             )
         };
@@ -99,14 +99,14 @@ async fn transition_abandon_on_a_parent_waits_for_its_children() {
     }
     .await;
     env.shutdown().await;
-    result.expect("transition abandon waits for children");
+    result.expect("abandon waits for children");
 }
 
-/// #515 M1: `transition abandon` on a Paused goal is one write: no Active
+/// #515 M1: `abandon` on a Paused goal is one write: no Active
 /// version between, it replays, and abandoning the result again is refused.
 // `Proxiima.Goals.lifecycle`.
 #[tokio::test]
-async fn transition_abandon_on_a_paused_goal_is_one_write() {
+async fn abandon_on_a_paused_goal_is_one_write() {
     let env = Env::new("proxiima_goal_paused_abandon_mcp")
         .await
         .expect("PG required for tests");
@@ -114,18 +114,18 @@ async fn transition_abandon_on_a_paused_goal_is_one_write() {
         let fact = env.remember("paused fact").await?;
         let target = env.interpret("paused target", &fact).await?;
         let g = handle_of(&env.set_goal(&[&fact], &target, "m1-set").await?)?;
-        let transition = |goal: String, transition: &'static str, key: &'static str| {
+        let step = |goal: String, action: &'static str, key: &'static str| {
             let mut args = serde_json::json!({
-                "action": "transition", "goal": goal,
-                "transition": transition, "idempotency_key": key,
+                "action": action, "goal": goal,
+                "idempotency_key": key,
             });
-            if transition == "pause" {
+            if action == "pause" {
                 args["pending"] = serde_json::json!("keep");
             }
             env.call("core_goal", args)
         };
-        let paused = handle_of(&transition(g.clone(), "pause", "m1-pause").await?)?;
-        let out = transition(paused.clone(), "abandon", "m1-abandon").await?;
+        let paused = handle_of(&step(g.clone(), "pause", "m1-pause").await?)?;
+        let out = step(paused.clone(), "abandon", "m1-abandon").await?;
         assert_eq!(out["idempotent_replay"], false, "{out}");
         let abandoned = handle_of(&out)?;
         let id = |h: &str| uuid::Uuid::parse_str(h);
@@ -138,10 +138,10 @@ async fn transition_abandon_on_a_paused_goal_is_one_write() {
             ],
             "set, pause, abandon: no Active version between"
         );
-        let replay = transition(paused, "abandon", "m1-abandon").await?;
+        let replay = step(paused, "abandon", "m1-abandon").await?;
         assert_eq!(replay["idempotent_replay"], true, "{replay}");
         assert_eq!(handle_of(&replay)?, abandoned);
-        let refused = match transition(abandoned, "abandon", "m1-again").await {
+        let refused = match step(abandoned, "abandon", "m1-again").await {
             Ok(out) => return Err(format!("abandoning an Abandoned goal is refused: {out}").into()),
             Err(e) => e.to_string(),
         };
@@ -154,14 +154,89 @@ async fn transition_abandon_on_a_paused_goal_is_one_write() {
     }
     .await;
     env.shutdown().await;
-    result.expect("transition abandon on a Paused goal");
+    result.expect("abandon on a Paused goal");
+}
+
+/// Each lifecycle action refuses a head in the wrong state: resume an
+/// Active goal, pause a Paused one, and resume or pause an Abandoned one.
+// `Proxiima.Goals.lifecycle`.
+#[tokio::test]
+async fn each_lifecycle_action_refuses_a_head_in_the_wrong_state() {
+    let env = Env::new("proxiima_goal_lifecycle_refusals_mcp")
+        .await
+        .expect("PG required for tests");
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let fact = env.remember("lifecycle fact").await?;
+        let target = env.interpret("lifecycle target", &fact).await?;
+        let active = handle_of(&env.set_goal(&[&fact], &target, "lc-set").await?)?;
+        let step = |goal: String, action: &'static str, key: &'static str| {
+            let mut args = serde_json::json!({
+                "action": action, "goal": goal, "idempotency_key": key,
+            });
+            if action == "pause" {
+                args["pending"] = serde_json::json!("discard");
+            }
+            env.call("core_goal", args)
+        };
+        let refused =
+            |goal: String, action: &'static str, key: &'static str, named: &'static str| {
+                let call = step(goal, action, key);
+                async move {
+                    match call.await {
+                        Ok(out) => Err(format!("{action} is refused: {out}")),
+                        Err(e) => {
+                            let text = e.to_string();
+                            if text.contains(named) {
+                                Ok(())
+                            } else {
+                                Err(format!("{action} names {named}: {text}"))
+                            }
+                        }
+                    }
+                }
+            };
+        refused(
+            active.clone(),
+            "resume",
+            "lc-resume-active",
+            "Active -> Active",
+        )
+        .await?;
+        let paused = handle_of(&step(active, "pause", "lc-pause").await?)?;
+        refused(
+            paused.clone(),
+            "pause",
+            "lc-pause-paused",
+            "Paused -> Paused",
+        )
+        .await?;
+        let abandoned = handle_of(&step(paused, "abandon", "lc-abandon").await?)?;
+        refused(
+            abandoned.clone(),
+            "resume",
+            "lc-resume-abandoned",
+            "Abandoned -> Active",
+        )
+        .await?;
+        refused(
+            abandoned,
+            "pause",
+            "lc-pause-abandoned",
+            "Abandoned -> Paused",
+        )
+        .await?;
+        Ok(())
+    }
+    .await;
+    env.shutdown().await;
+    result.expect("each lifecycle action refuses the wrong state");
 }
 
 /// #515 M2: a Paused parent with open children is refused like an Active
 /// one; once the children are abandoned, the Paused parent is.
 // `Proxiima.Goals.GoalState.isOpen`.
 #[tokio::test]
-async fn transition_abandon_on_a_paused_parent_waits_for_its_children() {
+async fn abandon_on_a_paused_parent_waits_for_its_children() {
     let env = Env::new("proxiima_goal_paused_parent_mcp")
         .await
         .expect("PG required for tests");
@@ -178,18 +253,18 @@ async fn transition_abandon_on_a_paused_parent_waits_for_its_children() {
             .iter()
             .map(handle_of)
             .collect::<Result<_, _>>()?;
-        let transition = |goal: String, transition: &'static str, key: &'static str| {
+        let step = |goal: String, action: &'static str, key: &'static str| {
             let mut args = serde_json::json!({
-                "action": "transition", "goal": goal,
-                "transition": transition, "idempotency_key": key,
+                "action": action, "goal": goal,
+                "idempotency_key": key,
             });
-            if transition == "pause" {
+            if action == "pause" {
                 args["pending"] = serde_json::json!("keep");
             }
             env.call("core_goal", args)
         };
-        let paused = handle_of(&transition(parent, "pause", "m2-parent-pause").await?)?;
-        let refused = match transition(paused.clone(), "abandon", "m2-parent-early").await {
+        let paused = handle_of(&step(parent, "pause", "m2-parent-pause").await?)?;
+        let refused = match step(paused.clone(), "abandon", "m2-parent-early").await {
             Ok(out) => {
                 return Err(format!("a Paused parent with open children is refused: {out}").into());
             }
@@ -203,14 +278,14 @@ async fn transition_abandon_on_a_paused_parent_waits_for_its_children() {
                 "{child} not named: {refused}"
             );
         }
-        transition(children[0].clone(), "abandon", "m2-child-0").await?;
-        transition(children[1].clone(), "abandon", "m2-child-1").await?;
-        transition(paused, "abandon", "m2-parent-done").await?;
+        step(children[0].clone(), "abandon", "m2-child-0").await?;
+        step(children[1].clone(), "abandon", "m2-child-1").await?;
+        step(paused, "abandon", "m2-parent-done").await?;
         Ok(())
     }
     .await;
     env.shutdown().await;
-    result.expect("transition abandon on a Paused parent waits for children");
+    result.expect("abandon on a Paused parent waits for children");
 }
 
 type TestResult<T> = Result<T, Box<dyn std::error::Error>>;

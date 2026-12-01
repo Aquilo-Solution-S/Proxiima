@@ -774,8 +774,8 @@ async fn goal_g4_guest_can_edit_exact_readable_goal_without_source_membership() 
                 guest,
                 "core_goal",
                 serde_json::json!({
-                    "action": "transition", "goal": modified["handle"],
-                    "transition": "pause", "pending": "keep",
+                    "action": "pause", "goal": modified["handle"],
+                    "pending": "keep",
                     "idempotency_key": "g4-guest-pause",
                 }),
             )
@@ -786,8 +786,8 @@ async fn goal_g4_guest_can_edit_exact_readable_goal_without_source_membership() 
                 guest,
                 "core_goal",
                 serde_json::json!({
-                    "action": "transition", "goal": paused["handle"],
-                    "transition": "resume", "idempotency_key": "g4-guest-resume",
+                    "action": "resume", "goal": paused["handle"],
+                    "idempotency_key": "g4-guest-resume",
                 }),
             )
             .await
@@ -880,8 +880,8 @@ async fn goal_g4_guest_can_edit_exact_readable_goal_without_source_membership() 
                 guest,
                 "core_goal",
                 serde_json::json!({
-                    "action": "transition", "goal": achieved["handle"],
-                    "transition": "resume", "idempotency_key": "g4-revoked-write",
+                    "action": "resume", "goal": achieved["handle"],
+                    "idempotency_key": "g4-revoked-write",
                 }),
             )
             .await
@@ -892,8 +892,8 @@ async fn goal_g4_guest_can_edit_exact_readable_goal_without_source_membership() 
                 guest,
                 "core_goal",
                 serde_json::json!({
-                    "action": "transition", "goal": uuid::Uuid::now_v7(),
-                    "transition": "resume", "idempotency_key": "g4-unknown-write",
+                    "action": "resume", "goal": uuid::Uuid::now_v7(),
+                    "idempotency_key": "g4-unknown-write",
                 }),
             )
             .await

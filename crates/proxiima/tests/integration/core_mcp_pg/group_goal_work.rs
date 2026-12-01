@@ -112,8 +112,8 @@ async fn group_members_work_group_goals_without_writing_group_memory() {
             &viewer_authz,
             viewer,
             serde_json::json!({
-                "action": "transition", "space": space, "goal": modified,
-                "transition": "pause", "pending": "keep",
+                "action": "pause", "space": space, "goal": modified,
+                "pending": "keep",
             }),
         )
         .await
@@ -179,8 +179,7 @@ async fn group_members_work_group_goals_without_writing_group_memory() {
                 &outsider_authz,
                 outsider,
                 serde_json::json!({
-                    "action": "transition", "space": space, "goal": paused,
-                    "transition": "resume",
+                    "action": "resume", "space": space, "goal": paused,
                 }),
             )
             .await
@@ -210,7 +209,7 @@ async fn group_members_work_group_goals_without_writing_group_memory() {
             &admin_authz,
             admin,
             serde_json::json!({
-                "action": "transition", "space": space, "goal": paused, "transition": "resume",
+                "action": "resume", "space": space, "goal": paused,
             }),
         )
         .await

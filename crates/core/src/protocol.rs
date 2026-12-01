@@ -28,7 +28,9 @@ pub mod action {
     pub const CORE_FACT_FACTS_CITING_OBJECT: &str = "core_fact:facts_citing_object";
 
     pub const CORE_GOAL_SET: &str = "core_goal:set";
-    pub const CORE_GOAL_TRANSITION: &str = "core_goal:transition";
+    pub const CORE_GOAL_PAUSE: &str = "core_goal:pause";
+    pub const CORE_GOAL_RESUME: &str = "core_goal:resume";
+    pub const CORE_GOAL_ABANDON: &str = "core_goal:abandon";
     pub const CORE_GOAL_MODIFY: &str = "core_goal:modify";
     pub const CORE_GOAL_MARK_ACHIEVED: &str = "core_goal:mark_achieved";
     pub const CORE_GOAL_DECOMPOSE: &str = "core_goal:decompose";

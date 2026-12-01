@@ -718,7 +718,7 @@ mod tests {
 
         for body in [
             serde_json::json!({ "action": "set" }),
-            serde_json::json!({ "action": "transition" }),
+            serde_json::json!({ "action": "pause" }),
         ] {
             let err = inject_action(body, "set", "/v1/tools/core_goal/set")
                 .expect_err("a body action must be refused, agreeing or not");

@@ -153,15 +153,22 @@ inductive Replay where
   | idempotent | nonIdempotent
   deriving DecidableEq
 
-/-- Kinds of tool effect with replay behavior for writes. -/
+/-- Kinds of tool effect with replay behavior for writes. A disclosure widens who can read or join a space or Goal. -/
 inductive Effect where
-  | readOnly | additive (replay : Replay) | destructive (replay : Replay)
+  | readOnly | additive (replay : Replay) | disclose (replay : Replay) | destructive (replay : Replay)
   deriving DecidableEq
 
 /-- Reads replay idempotently; writes use their declared replay behavior. -/
 def replayOf : Effect → Replay
-  | .readOnly | .additive .idempotent | .destructive .idempotent => .idempotent
-  | .additive .nonIdempotent | .destructive .nonIdempotent => .nonIdempotent
+  | .readOnly | .additive .idempotent | .disclose .idempotent | .destructive .idempotent => .idempotent
+  | .additive .nonIdempotent | .disclose .nonIdempotent | .destructive .nonIdempotent => .nonIdempotent
+
+/-- Effect kinds in total order: a read, an additive write, a disclosure, a destructive write. A dispatcher declares the strongest of its actions. -/
+def strength : Effect → Nat
+  | .readOnly => 0
+  | .additive .idempotent | .additive .nonIdempotent => 1
+  | .disclose .idempotent | .disclose .nonIdempotent => 2
+  | .destructive .idempotent | .destructive .nonIdempotent => 3
 
 /-- The MCP read, destructive and idempotent hints carried for an effect. -/
 structure EffectHints where
@@ -169,11 +176,13 @@ structure EffectHints where
   destructive : Option Bool
   idempotent : Option Bool
 
-/-- Read annotations omit both write hints; write annotations carry destructive and replay hints. -/
+/-- Read annotations omit both write hints; write annotations carry destructive and replay hints, and a disclosure is marked destructive because a reader it admits cannot be made to forget. -/
 def effectHints : Effect → EffectHints
   | .readOnly => ⟨true, none, none⟩
   | .additive .idempotent => ⟨false, some false, some true⟩
   | .additive .nonIdempotent => ⟨false, some false, some false⟩
+  | .disclose .idempotent => ⟨false, some true, some true⟩
+  | .disclose .nonIdempotent => ⟨false, some true, some false⟩
   | .destructive .idempotent => ⟨false, some true, some true⟩
   | .destructive .nonIdempotent => ⟨false, some true, some false⟩
 

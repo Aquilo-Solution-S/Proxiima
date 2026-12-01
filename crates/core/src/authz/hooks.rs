@@ -62,7 +62,7 @@ pub enum AuthzOperation {
     GoalRead,
     /// Write `kind` on the owner.
     Write { kind: MemoryKind },
-    /// Set, modify or transition a Goal of the owner
+    /// Set, modify, pause, resume or abandon a Goal of the owner
     /// ([`crate::Role::works_goals`]).
     GoalWork,
     /// Owner-level administration ([`crate::Role::administers`]).

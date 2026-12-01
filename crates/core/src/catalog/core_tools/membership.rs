@@ -148,7 +148,7 @@ impl Tool for CoreMembershipTool {
             title: "Add a member",
             allowed_fields: &["group", "member", "relation"],
             required_fields: &["group", "member"],
-            effect: ToolEffect::Additive(Replay::NonIdempotent),
+            effect: ToolEffect::Disclose(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
         },

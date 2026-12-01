@@ -72,9 +72,9 @@ mod manifest_tests {
             .call_ungated(
                 ctx.clone(),
                 serde_json::json!({
-                    "action": "transition",
+                    "action": "pause",
                     "goal": goal,
-                    "transition": "pause",
+                    "pending": "keep",
                     "title": "belongs to set/modify",
                 }),
             )
@@ -83,11 +83,11 @@ mod manifest_tests {
         assert_eq!(err.kind(), ToolErrorKind::InvalidInput);
         let message = err.to_string();
         assert!(message.contains("title"), "message: {message}");
-        assert!(message.contains("transition"), "message: {message}");
+        assert!(message.contains("pause"), "message: {message}");
     }
 
     #[tokio::test]
-    async fn dispatcher_refuses_a_pending_that_does_not_fit_the_transition() {
+    async fn dispatcher_refuses_a_pending_that_does_not_fit_the_action() {
         let desc_ctx = wire_ctx();
         let desc = desc_ctx
             .registry()
@@ -97,38 +97,26 @@ mod manifest_tests {
             .expect("core_goal registered");
         // None of these reaches the engine (the test context has none): each
         // is refused where the argument is parsed.
-        for (transition, pending, named) in [
-            ("pause", None, vec!["keep", "discard"]),
-            (
-                "resume",
-                Some("keep"),
-                vec!["only when transition is pause"],
-            ),
-            (
-                "abandon",
-                Some("discard"),
-                vec!["only when transition is pause"],
-            ),
+        for (action, pending, named) in [
+            ("pause", None, vec!["pending"]),
+            ("resume", Some("keep"), vec!["pending", "resume"]),
+            ("abandon", Some("discard"), vec!["pending", "abandon"]),
             ("pause", Some("maybe"), vec!["maybe", "keep"]),
         ] {
             let ctx = wire_ctx();
             let goal = (GoalId::new(uuid::Uuid::now_v7())).into_inner().to_string();
-            let mut args = serde_json::json!({
-                "action": "transition",
-                "goal": goal,
-                "transition": transition,
-            });
+            let mut args = serde_json::json!({ "action": action, "goal": goal });
             if let Some(pending) = pending {
                 args["pending"] = pending.into();
             }
             let err = desc
                 .call_ungated(ctx, args)
                 .await
-                .expect_err("a pending that does not fit the transition is refused");
-            assert_eq!(err.kind(), ToolErrorKind::InvalidInput, "{transition}");
+                .expect_err("a pending that does not fit the action is refused");
+            assert_eq!(err.kind(), ToolErrorKind::InvalidInput, "{action}");
             let message = err.to_string();
             for name in named {
-                assert!(message.contains(name), "{transition}: {message}");
+                assert!(message.contains(name), "{action}: {message}");
             }
         }
     }

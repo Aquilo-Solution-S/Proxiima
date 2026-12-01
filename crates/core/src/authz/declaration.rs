@@ -13,16 +13,21 @@ use crate::OwnerAccess;
 /// | MCP / REST / `OpenAPI` hints | `ToolDescriptor::annotations_for_effect`, `ToolAnnotations::host` |
 /// | REST `QUERY` | admitted for [`Self::ReadOnly`] only |
 /// | [`crate::UnitOfWork::erase_own_series`] | admits only a call whose action is [`Self::Destructive`] |
+/// | a host that confirms before widening who reads | [`Self::is_disclose`] |
 ///
-/// Ordered by strength, `ReadOnly < Additive < Destructive`; a dispatcher's
-/// tool-level effect is the [`Self::join`] of its actions, so a dispatcher
-/// with one destructive action is a destructive tool.
+/// Ordered by strength, `ReadOnly < Additive < Disclose < Destructive`
+/// (`Proxiima.ToolSurface.strength`); a dispatcher's tool-level effect is
+/// the [`Self::join`] of its actions, so a dispatcher with one destructive
+/// action is a destructive tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ToolEffect {
     /// Reads only; idempotent by construction.
     ReadOnly,
     /// Writes; removes nothing it did not create.
     Additive(Replay),
+    /// Writes that widen who can read or join a space or Goal: a grant, a
+    /// publication, a binding, a member, a fork. Removes nothing.
+    Disclose(Replay),
     /// May remove or overwrite what it did not create.
     Destructive(Replay),
 }
@@ -43,6 +48,11 @@ impl ToolEffect {
     }
 
     #[must_use]
+    pub const fn is_disclose(self) -> bool {
+        matches!(self, Self::Disclose(_))
+    }
+
+    #[must_use]
     pub const fn is_destructive(self) -> bool {
         matches!(self, Self::Destructive(_))
     }
@@ -53,15 +63,17 @@ impl ToolEffect {
         // `Proxiima.ToolSurface.replayOf`.
         match self {
             Self::ReadOnly => Replay::Idempotent,
-            Self::Additive(replay) | Self::Destructive(replay) => replay,
+            Self::Additive(replay) | Self::Disclose(replay) | Self::Destructive(replay) => replay,
         }
     }
 
     const fn strength(self) -> u8 {
+        // `Proxiima.ToolSurface.strength`.
         match self {
             Self::ReadOnly => 0,
             Self::Additive(_) => 1,
-            Self::Destructive(_) => 2,
+            Self::Disclose(_) => 2,
+            Self::Destructive(_) => 3,
         }
     }
 
@@ -81,6 +93,7 @@ impl ToolEffect {
         match strongest {
             Self::ReadOnly => Self::ReadOnly,
             Self::Additive(_) => Self::Additive(replay),
+            Self::Disclose(_) => Self::Disclose(replay),
             Self::Destructive(_) => Self::Destructive(replay),
         }
     }
@@ -179,17 +192,74 @@ impl KeyDeclaration {
 }
 
 #[cfg(test)]
-pub(crate) const ALL_EFFECTS: [ToolEffect; 5] = [
+pub(crate) const ALL_EFFECTS: [ToolEffect; 7] = [
     ToolEffect::ReadOnly,
     ToolEffect::Additive(Replay::Idempotent),
     ToolEffect::Additive(Replay::NonIdempotent),
+    ToolEffect::Disclose(Replay::Idempotent),
+    ToolEffect::Disclose(Replay::NonIdempotent),
     ToolEffect::Destructive(Replay::Idempotent),
     ToolEffect::Destructive(Replay::NonIdempotent),
 ];
 
+/// An effect as the ledger vectors spell it.
+#[cfg(test)]
+pub(crate) fn effect_vector(effect: ToolEffect) -> serde_json::Value {
+    let replay = |replay| match replay {
+        Replay::Idempotent => "idempotent",
+        Replay::NonIdempotent => "nonIdempotent",
+    };
+    match effect {
+        ToolEffect::ReadOnly => serde_json::json!("readOnly"),
+        ToolEffect::Additive(r) => serde_json::json!({ "additive": [replay(r)] }),
+        ToolEffect::Disclose(r) => serde_json::json!({ "disclose": [replay(r)] }),
+        ToolEffect::Destructive(r) => serde_json::json!({ "destructive": [replay(r)] }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{ALL_EFFECTS, Replay, ToolEffect};
+    use super::{ALL_EFFECTS, Replay, ToolEffect, effect_vector};
+
+    #[test]
+    fn strength_matches_ledger_vectors() {
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/ledger_vectors.json")).unwrap();
+        let rows = vectors["Proxiima.ToolSurface.strength"].as_array().unwrap();
+        assert_eq!(rows.len(), ALL_EFFECTS.len());
+        for effect in ALL_EFFECTS {
+            let row = rows
+                .iter()
+                .find(|row| row["in"][0] == effect_vector(effect))
+                .unwrap();
+            assert_eq!(row["out"], effect.strength(), "{row}");
+        }
+    }
+
+    #[test]
+    fn a_disclosure_is_a_write_of_its_own_kind() {
+        for effect in ALL_EFFECTS {
+            assert_eq!(
+                effect.is_disclose(),
+                matches!(effect, ToolEffect::Disclose(_)),
+                "{effect:?}"
+            );
+        }
+        assert!(!ToolEffect::Disclose(Replay::Idempotent).is_destructive());
+        assert!(!ToolEffect::Disclose(Replay::Idempotent).is_read_only());
+        let disclose = |need| super::KeyDeclaration {
+            need,
+            ..super::KeyDeclaration::shared(Some(ToolEffect::Disclose(Replay::NonIdempotent)))
+        };
+        assert_eq!(
+            disclose(super::OwnerNeed::Memory).owner_access(),
+            crate::OwnerAccess::Write
+        );
+        assert_eq!(
+            disclose(super::OwnerNeed::GoalWork).owner_access(),
+            crate::OwnerAccess::GoalWork
+        );
+    }
 
     #[test]
     fn owner_requirement_matches_ledger_vectors() {
@@ -247,6 +317,16 @@ mod tests {
         assert_eq!(
             ToolEffect::Destructive(Replay::Idempotent)
                 .join(ToolEffect::Additive(Replay::NonIdempotent)),
+            ToolEffect::Destructive(Replay::NonIdempotent)
+        );
+        assert_eq!(
+            ToolEffect::Disclose(Replay::Idempotent)
+                .join(ToolEffect::Additive(Replay::NonIdempotent)),
+            ToolEffect::Disclose(Replay::NonIdempotent)
+        );
+        assert_eq!(
+            ToolEffect::Disclose(Replay::NonIdempotent)
+                .join(ToolEffect::Destructive(Replay::Idempotent)),
             ToolEffect::Destructive(Replay::NonIdempotent)
         );
         assert_eq!(

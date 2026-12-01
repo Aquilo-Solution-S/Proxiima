@@ -39,9 +39,9 @@ pub use crate::authz::{
 pub use error::ToolErrorKind;
 pub use ids::parse_wire_uuid;
 pub use manifest::{
-    CoreActionMeta, ToolAnnotations, all_core_actions, all_core_resources, canonical_scope_keys,
-    canonical_scope_keys_excluding, canonical_served_read_keys, core_action_meta,
-    how_to_resource_declaration, how_to_resource_key,
+    CoreActionMeta, EffectKind, ToolAnnotations, all_core_actions, all_core_resources,
+    canonical_scope_keys, canonical_scope_keys_excluding, canonical_served_read_keys,
+    core_action_meta, how_to_resource_declaration, how_to_resource_key,
 };
 pub use reply::{ResourceLink, ToolContent, ToolReply};
 pub use schema::{

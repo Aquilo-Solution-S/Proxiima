@@ -1104,7 +1104,7 @@ fn allows_action_requires_leaf_scope_key() {
     let scope = palette(&[protocol_action::CORE_GOAL_SET]);
 
     assert!(scope.allows_action(&tool(protocol_tool::CORE_GOAL), &action("set")));
-    assert!(!scope.allows_action(&tool(protocol_tool::CORE_GOAL), &action("transition")));
+    assert!(!scope.allows_action(&tool(protocol_tool::CORE_GOAL), &action("pause")));
     assert!(!scope.allows(&key(protocol_tool::CORE_GOAL)));
 }
 
@@ -1309,7 +1309,7 @@ fn typed_matching_equals_the_string_matchers() {
     const VOCABULARY: [&str; 11] = [
         "core_goal",
         "core_goal:set",
-        "core_goal:transition",
+        "core_goal:pause",
         "other:set",
         "core_search_memories",
         "core_search_memories:unknown",
@@ -1320,7 +1320,7 @@ fn typed_matching_equals_the_string_matchers() {
         "resource:core_goal",
     ];
     const DISPATCHERS: [&str; 3] = ["core_goal", "other", "flat"];
-    const ACTIONS: [&str; 3] = ["set", "transition", "unknown"];
+    const ACTIONS: [&str; 3] = ["set", "pause", "unknown"];
     const FLAT: [&str; 4] = ["core_search_memories", "flat", "resource", "core_goal"];
 
     let from_mask = |mask: u32| -> Vec<&str> {
