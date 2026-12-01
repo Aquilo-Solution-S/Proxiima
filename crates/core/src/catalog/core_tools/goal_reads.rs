@@ -48,6 +48,9 @@ pub struct GoalItem {
     /// Stable series handle (`<uuid>`). `goal` is this version's `t` and is
     /// retained for write references.
     pub handle: String,
+    /// The space the goal lives in: `current` for the caller's own, otherwise
+    /// the owner's `<uuid>`; the key `core_memory_spaces` lists for it.
+    pub space: String,
     pub by: uuid::Uuid,
     pub via: Option<uuid::Uuid>,
     pub title: String,
@@ -170,7 +173,7 @@ pub async fn list_goals(ctx: ToolCtx, args: ListGoalsArgs) -> Result<ListGoalsOu
     req.supersession = SupersessionStatus::HeadsOnly;
     let response = engine.query(ctx.authz(), &req).await?;
 
-    let goals = project_goals(response.goals);
+    let goals = project_goals(&ctx, response.goals);
     let next_cursor = response.next_cursor.and_then(|cursor| match cursor {
         QueryCursor::Goal { handle, goal_id } => {
             Some(encode_goal_cursor(handle, goal_id.into_inner(), &states))
@@ -213,7 +216,7 @@ pub async fn get_goal(ctx: ToolCtx, raw: &str) -> Result<GoalRead, ToolError> {
         .ok_or_else(|| ToolError::NotFound(format!("goal {raw} not found")))?;
     let links = engine.goal_links(ctx.authz(), row.handle).await?;
     Ok(GoalRead {
-        goal: project_goal(row),
+        goal: project_goal(&ctx, row),
         structure: links.into(),
     })
 }
@@ -235,14 +238,15 @@ async fn series_handle(
     Ok(response.goals.first().map_or(id, |version| version.handle))
 }
 
-fn project_goals(rows: Vec<crate::verbs::query::GoalRow>) -> Vec<GoalItem> {
-    rows.into_iter().map(project_goal).collect()
+fn project_goals(ctx: &ToolCtx, rows: Vec<crate::verbs::query::GoalRow>) -> Vec<GoalItem> {
+    rows.into_iter().map(|row| project_goal(ctx, row)).collect()
 }
 
-fn project_goal(row: crate::verbs::query::GoalRow) -> GoalItem {
+fn project_goal(ctx: &ToolCtx, row: crate::verbs::query::GoalRow) -> GoalItem {
     GoalItem {
         goal: row.id.into_inner().to_string(),
         handle: row.handle.to_string(),
+        space: super::memory_spaces::space_key_for_owner(ctx, row.owner),
         by: row.writer.by,
         via: row.writer.via,
         title: row.title,
@@ -320,6 +324,13 @@ mod tests {
     use crate::verbs::query::QueryCursor;
     use std::collections::BTreeSet;
 
+    fn ctx() -> crate::ToolCtx {
+        super::super::memory_spaces::test_ctx::ctx_for(
+            crate::UserId::new(uuid::Uuid::from_u128(9)),
+            Vec::new(),
+        )
+    }
+
     #[test]
     fn goal_reads_keep_each_versions_recorded_writer() {
         let handle = crate::new_memory_uuid(0);
@@ -353,7 +364,7 @@ mod tests {
                 changed_at: time::OffsetDateTime::UNIX_EPOCH,
             })
             .collect();
-        let goals = super::project_goals(rows);
+        let goals = super::project_goals(&ctx(), rows);
         let single = serde_json::to_value(&goals[0]).expect("single goal output");
         let list = serde_json::to_value(super::ListGoalsOutput {
             goals,
@@ -377,26 +388,29 @@ mod tests {
             head: uuid::Uuid::from_u128(head),
         };
         let read = super::GoalRead {
-            goal: super::project_goal(crate::verbs::query::GoalRow {
-                handle: crate::new_memory_uuid(0),
-                id: crate::GoalId::new(crate::new_memory_uuid(0)),
-                schema_id: crate::SchemaId::new("core/goal-v1".into()),
-                owner: crate::OwnerId::new(uuid::Uuid::from_u128(4)),
-                writer: crate::WriterAttribution {
-                    by: uuid::Uuid::from_u128(1),
-                    via: None,
+            goal: super::project_goal(
+                &ctx(),
+                crate::verbs::query::GoalRow {
+                    handle: crate::new_memory_uuid(0),
+                    id: crate::GoalId::new(crate::new_memory_uuid(0)),
+                    schema_id: crate::SchemaId::new("core/goal-v1".into()),
+                    owner: crate::OwnerId::new(uuid::Uuid::from_u128(4)),
+                    writer: crate::WriterAttribution {
+                        by: uuid::Uuid::from_u128(1),
+                        via: None,
+                    },
+                    title: "stored goal".into(),
+                    text: None,
+                    state: super::GoalState::Active,
+                    dependency_goal_ids: Vec::new(),
+                    historical_assignment: None,
+                    motivated_by: Vec::new(),
+                    evidence: Vec::new(),
+                    parent_handle: None,
+                    set_at: time::OffsetDateTime::UNIX_EPOCH,
+                    changed_at: time::OffsetDateTime::UNIX_EPOCH,
                 },
-                title: "stored goal".into(),
-                text: None,
-                state: super::GoalState::Active,
-                dependency_goal_ids: Vec::new(),
-                historical_assignment: None,
-                motivated_by: Vec::new(),
-                evidence: Vec::new(),
-                parent_handle: None,
-                set_at: time::OffsetDateTime::UNIX_EPOCH,
-                changed_at: time::OffsetDateTime::UNIX_EPOCH,
-            }),
+            ),
             structure: crate::verbs::query::GoalLinks {
                 children: vec![link(5, 7)],
                 work: vec![link(6, 8)],
