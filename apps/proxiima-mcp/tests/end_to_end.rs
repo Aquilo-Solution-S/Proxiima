@@ -33,7 +33,9 @@ const OUTPUT_SCHEMA_URL: &str = "https://proxiima.test/core-fact-output.json";
 /// retention added `core_retention` and `core_set_retention`, prose trimmed.
 /// Goal collaboration adds six actions, typed access/use vocabularies and
 /// `core_fork`; their descriptions are compacted before this bounded increase.
-const TOOLS_LIST_BUDGET: usize = 47_000;
+/// A search hit's `title` is output-schema structure, which carries no prose,
+/// and the list measures 47,041.
+const TOOLS_LIST_BUDGET: usize = 47_041;
 
 #[test]
 fn an_explicit_object_root_constrains_every_union_branch() {
