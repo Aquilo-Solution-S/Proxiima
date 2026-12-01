@@ -294,6 +294,9 @@ pub struct SearchMemoryOutput {
     #[schemars(with = "Option<String>")]
     pub occurred_at: Option<time::OffsetDateTime>,
     pub snippet: String,
+    /// The memory's display title. The snippet stays the matched text.
+    /// Absent when the payload has no title.
+    pub title: Option<String>,
     /// Mode score. Local lexical and semantic searches retain their raw scores;
     /// hybrid and federated relevance searches use reciprocal ranks
     /// (`Proxiima.Search.rankOffset`, k=20), comparable within this result list.
@@ -601,6 +604,7 @@ fn remote_hit_output(
         // Another store's hit reports no occurrence time.
         occurred_at: None,
         snippet: hit.snippet,
+        title: None,
         score: 0.0,
         lexical_score: 0.0,
         similarity_score: 0.0,
@@ -2082,38 +2086,16 @@ async fn search_statement(
                         row.owner_id
                     )))
                 })?;
-            let mid = row.memory_id.into_inner();
-            let created_at = row.created_at;
-            let tags = payloads
-                .get(&mid)
-                .and_then(|payload| payload.tags.clone())
-                .unwrap_or_default();
-            let hydrated = args
-                .include_body
-                .then(|| {
-                    payloads
-                        .get(&mid)
-                        .and_then(|payload| payload.body.clone())
-                        .map(|body| truncate_body(&body, prepared.body_max_chars))
-                })
-                .flatten();
-            let (body, body_truncated) = match hydrated {
-                Some((text, truncated)) => (Some(text), Some(truncated)),
-                None => (None, None),
-            };
-            let citation = citations.remove(&row.memory_id);
-            Ok(RankedMemoryOutput {
-                memory_id: mid,
-                created_at,
-                output: search_memory_output(
-                    space,
-                    row,
-                    tags,
-                    body,
-                    body_truncated,
-                    citation.as_ref(),
-                ),
-            })
+            let memory_id = row.memory_id;
+            let citation = citations.remove(&memory_id);
+            Ok(ranked_hit(
+                space,
+                row,
+                payloads.get(&memory_id.into_inner()),
+                args.include_body,
+                prepared.body_max_chars,
+                citation.as_ref(),
+            ))
         })
         .collect::<Result<_, ToolError>>()?;
     Ok(SpaceSearchResult {
@@ -2786,10 +2768,43 @@ fn effective_body_max_chars(requested: Option<usize>) -> usize {
     })
 }
 
+fn ranked_hit(
+    space: &ResolvedMemorySpace,
+    row: crate::verbs::query::MemorySearchResult,
+    payload: Option<&crate::MemoryGraphPayloadRow>,
+    include_body: bool,
+    body_max_chars: usize,
+    citation: Option<&crate::verbs::query::FactCitationReadback>,
+) -> RankedMemoryOutput {
+    let memory_id = row.memory_id.into_inner();
+    let created_at = row.created_at;
+    let tags = payload
+        .and_then(|payload| payload.tags.clone())
+        .unwrap_or_default();
+    let title = payload.and_then(|payload| payload.title.clone());
+    let hydrated = include_body
+        .then(|| {
+            payload
+                .and_then(|payload| payload.body.clone())
+                .map(|body| truncate_body(&body, body_max_chars))
+        })
+        .flatten();
+    let (body, body_truncated) = match hydrated {
+        Some((text, truncated)) => (Some(text), Some(truncated)),
+        None => (None, None),
+    };
+    RankedMemoryOutput {
+        memory_id,
+        created_at,
+        output: search_memory_output(space, row, tags, title, body, body_truncated, citation),
+    }
+}
+
 fn search_memory_output(
     space: &ResolvedMemorySpace,
     row: crate::verbs::query::MemorySearchResult,
     tags: Vec<String>,
+    title: Option<String>,
     body: Option<String>,
     body_truncated: Option<bool>,
     citation: Option<&crate::verbs::query::FactCitationReadback>,
@@ -2806,6 +2821,7 @@ fn search_memory_output(
         created_at: row.created_at,
         occurred_at: row.occurred_at,
         snippet: row.snippet,
+        title,
         score: row.score,
         lexical_score: row.lexical_score,
         similarity_score: row.similarity_score,

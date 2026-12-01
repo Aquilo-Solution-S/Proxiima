@@ -149,6 +149,7 @@ fn local_and_remote_search_outputs_keep_the_recorded_writer() {
             None,
             None,
             None,
+            None,
         );
         let remote = super::remote_hit_output(
             store,
@@ -212,6 +213,7 @@ fn a_citing_hit_names_its_cited_object_and_an_uncited_hit_has_no_citation() {
             Vec::new(),
             None,
             None,
+            None,
             citation,
         )
     };
@@ -247,6 +249,52 @@ fn a_citing_hit_names_its_cited_object_and_an_uncited_hit_has_no_citation() {
         let uncited = serde_json::to_value(uncited).expect("wire output");
         assert_eq!(uncited.get("citation"), None);
     }
+}
+
+#[test]
+fn a_hit_whose_snippet_differs_from_its_title_carries_the_title() {
+    use crate::SchemaId;
+    use crate::verbs::query::{EntityKind, MemorySearchResult};
+
+    let title = "Saturday problem";
+    let snippet = "The week decides the year";
+    let memory_id = MemoryId::new(crate::new_memory_uuid(0));
+    let payload = crate::MemoryGraphPayloadRow {
+        memory_id,
+        tags: Some(Vec::new()),
+        title: Some(title.into()),
+        body: None,
+    };
+    let hit = super::ranked_hit(
+        &crate::catalog::core_tools::memory_spaces::ResolvedMemorySpace {
+            key: "current".into(),
+            label: "Current owner".into(),
+            owner: crate::OwnerId::new(uuid::Uuid::from_u128(4)),
+        },
+        MemorySearchResult {
+            memory_id,
+            owner_id: crate::OwnerId::new(uuid::Uuid::from_u128(4)),
+            writer: crate::WriterAttribution {
+                by: uuid::Uuid::from_u128(2),
+                via: None,
+            },
+            kind: EntityKind::Fact,
+            schema_id: SchemaId::new("core/agent-note-v1".into()),
+            created_at: time::OffsetDateTime::UNIX_EPOCH,
+            occurred_at: Some(time::OffsetDateTime::UNIX_EPOCH),
+            snippet: snippet.into(),
+            score: 1.0,
+            lexical_score: 1.0,
+            similarity_score: 0.0,
+        },
+        Some(&payload),
+        false,
+        crate::MAX_TEXT_CAP_CHARS,
+        None,
+    );
+    assert_eq!(hit.output.title.as_deref(), Some(title));
+    assert_eq!(hit.output.snippet, snippet);
+    assert_ne!(hit.output.snippet, title);
 }
 
 #[test]
@@ -1539,6 +1587,7 @@ fn ranked_row(owner: u128, id: u128, score: f32) -> super::RankedMemoryOutput {
             None,
             None,
             None,
+            None,
         ),
     }
 }
@@ -2075,6 +2124,7 @@ mod other_stores {
             created_at: time::OffsetDateTime::UNIX_EPOCH,
             occurred_at: Some(time::OffsetDateTime::UNIX_EPOCH),
             snippet: String::new(),
+            title: None,
             score: 1.0,
             lexical_score: 1.0,
             similarity_score: 0.0,

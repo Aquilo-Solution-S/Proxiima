@@ -331,6 +331,8 @@ pub struct MemoryKindRow {
 pub struct MemoryGraphPayloadRow {
     pub memory_id: MemoryId,
     pub tags: Option<Vec<String>>,
+    /// Display title of the loaded sidecar. `None` when that payload has no title.
+    pub title: Option<String>,
     pub body: Option<String>,
 }
 

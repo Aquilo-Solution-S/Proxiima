@@ -186,8 +186,8 @@ pub(crate) async fn load_memory_graph_payloads_on_connection(
             )));
         }
     }
-    // Body and tags follow the schema's display rule, the same one by-id
-    // reads use, so a search hit and a read of the same memory agree.
+    // Title, body and tags follow the schema's display rule, the same one
+    // by-id reads use, so a search hit and a read of the same memory agree.
     let sketches = if include_body {
         let needs_fallback = identities
             .iter()
@@ -213,6 +213,7 @@ pub(crate) async fn load_memory_graph_payloads_on_connection(
             Ok(MemoryGraphPayloadRow {
                 memory_id: identity.memory_id,
                 tags: payload.map(|payload| spec.display_tags(Some(payload))),
+                title: payload.and_then(|payload| payload.display().title),
                 body: include_body
                     .then(|| spec.display_body(payload, sketch.map(String::as_str)))
                     .flatten(),
