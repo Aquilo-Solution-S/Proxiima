@@ -895,6 +895,12 @@ async fn assert_remote_and_batch_reads(
     assert_eq!(remote["space"], expected.owner.to_string());
     assert_eq!(remote["payload"], expected.payload);
     assert_eq!(remote["occurred_at"], occurred_at);
+    assert_eq!(
+        remote["created_at"],
+        expected
+            .created_at
+            .format(&time::format_description::well_known::Rfc3339)?
+    );
     assert_eq!(remote["body"], "zebra account in the crm");
     let batch = read_test_model_resource(
         tools,

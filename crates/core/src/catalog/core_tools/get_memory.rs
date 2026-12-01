@@ -65,6 +65,12 @@ pub struct GetMemoryOutput {
     pub kind: crate::EntityKind,
     pub schema_id: String,
     pub schema_version: u32,
+    /// When this version was written, in the RFC 3339 form
+    /// `core_search_memories` gives `created_at`. Present on every memory,
+    /// including another store's.
+    #[serde(with = "time::serde::rfc3339")]
+    #[schemars(with = "String")]
+    pub created_at: time::OffsetDateTime,
     /// When the observation occurred (a backdated import's `observed_at`,
     /// else the write time), in the RFC 3339 form `core_search_memories`
     /// gives `created_at`. Present on every Fact, including another store's.
@@ -191,6 +197,7 @@ pub(super) fn project_remote_memory(
         kind: memory.kind,
         schema_id: memory.schema_id,
         schema_version: memory.schema_version.into_inner(),
+        created_at: memory.created_at,
         occurred_at: memory.occurred_at,
         text: Some(memory.body.clone()),
         payload: memory.payload,
@@ -235,6 +242,7 @@ pub(super) fn project_memory_snapshot(
         kind: snapshot.kind,
         schema_id: snapshot.schema_id.as_str().to_string(),
         schema_version: snapshot.schema_version.into_inner(),
+        created_at: snapshot.created_at,
         occurred_at: snapshot.occurred_at,
         text: snapshot.text,
         payload,
@@ -293,6 +301,7 @@ mod tests {
                     schema_version: SchemaVersion::new(1),
                     owner: ctx.owner(),
                     writer,
+                    created_at: time::OffsetDateTime::UNIX_EPOCH,
                     occurred_at: Some(time::OffsetDateTime::UNIX_EPOCH),
                     text: Some("stored note".into()),
                     tags: Vec::new(),
@@ -315,12 +324,63 @@ mod tests {
             assert_eq!(remote.owner, remote_memory.owner.into_inner());
             assert_eq!(remote.space, remote_memory.owner.to_string());
             assert_eq!(remote.payload, remote_memory.payload);
+            assert_eq!(remote.created_at, remote_memory.created_at);
             assert_eq!(remote.occurred_at, remote_memory.occurred_at);
             for output in [local, remote] {
                 let wire = serde_json::to_value(output).expect("wire output");
                 assert_eq!(wire["by"], serde_json::json!(writer.by));
                 assert_eq!(wire.get("via"), Some(&serde_json::json!(writer.via)));
             }
+        }
+    }
+
+    /// A Fact answers both times; an Abstraction answers its write time and
+    /// no occurrence time, in the RFC 3339 form a search hit gives.
+    #[test]
+    fn memory_output_carries_the_write_time_on_every_kind() {
+        let ctx = ctx_for(UserId::new(uuid::Uuid::from_u128(1)), Vec::new());
+        let written = time::OffsetDateTime::UNIX_EPOCH + time::Duration::days(10);
+        let snapshot = |kind, occurred_at| MemorySnapshot {
+            memory_id: MemoryId::new(crate::new_memory_uuid(0)),
+            series: crate::SeriesHandle::new(crate::new_memory_uuid(0)),
+            kind,
+            schema_id: SchemaId::new("core/agent-note-v1".into()),
+            schema_version: SchemaVersion::new(1),
+            owner: ctx.owner(),
+            writer: WriterAttribution {
+                by: uuid::Uuid::from_u128(2),
+                via: None,
+            },
+            created_at: written,
+            occurred_at,
+            text: None,
+            tags: Vec::new(),
+            payload: None,
+            guided_by: Vec::new(),
+        };
+        let observed = written - time::Duration::days(3);
+        let fact = project_memory_snapshot(&ctx, snapshot(EntityKind::Fact, Some(observed)), None)
+            .expect("fact projection");
+        let abstraction =
+            project_memory_snapshot(&ctx, snapshot(EntityKind::Abstraction, None), None)
+                .expect("abstraction projection");
+        let remote = project_remote_memory(RemoteMemory {
+            created_at: written,
+            occurred_at: None,
+            kind: EntityKind::Abstraction,
+            ..RemoteMemory::fixture(crate::new_memory_uuid(1))
+        });
+        let rfc3339 = |time: time::OffsetDateTime| {
+            time.format(&time::format_description::well_known::Rfc3339)
+                .expect("RFC 3339")
+        };
+        let fact = serde_json::to_value(fact).expect("fact wire");
+        assert_eq!(fact["created_at"], rfc3339(written));
+        assert_eq!(fact["occurred_at"], rfc3339(observed));
+        for output in [abstraction, remote] {
+            let wire = serde_json::to_value(output).expect("abstraction wire");
+            assert_eq!(wire["created_at"], rfc3339(written));
+            assert!(wire.get("occurred_at").is_none(), "{wire}");
         }
     }
 
@@ -340,6 +400,9 @@ mod tests {
         assert!(required.contains(&serde_json::json!("by")));
         assert!(required.contains(&serde_json::json!("via")));
         assert!(required.contains(&serde_json::json!("owner")));
+        assert!(required.contains(&serde_json::json!("created_at")));
+        assert!(!required.contains(&serde_json::json!("occurred_at")));
+        assert_eq!(schema["properties"]["created_at"]["type"], "string");
         assert_eq!(schema["properties"]["by"]["type"], "string");
         assert_eq!(schema["properties"]["owner"]["type"], "string");
         assert_eq!(

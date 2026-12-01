@@ -20,7 +20,7 @@ pub(crate) async fn load_memory_by_id_on_connection(
     schemas: &[MemorySchemaSpec],
 ) -> Result<Option<MemorySnapshot>, StorageError> {
     let raw: Option<StoredMemoryRow> = sqlx::query_as(
-        "SELECT m.t, m.handle, m.kind AS kind, m.schema_id, m.owner_id, m.sidecar_tables, m.occurred_at, m.\"by\", m.via, m.guided_by FROM proxiima_core.live_memory m WHERE m.t = $1",
+        "SELECT m.t, m.handle, m.kind AS kind, m.schema_id, m.owner_id, m.sidecar_tables, proxiima_core.memory_created_at(m.t) AS created_at, m.occurred_at, m.\"by\", m.via, m.guided_by FROM proxiima_core.live_memory m WHERE m.t = $1",
     ).bind(memory_id.into_inner()).fetch_optional(&mut *connection).await.map_err(map_err)?;
     let Some(row) = raw.map(StoredMemoryRow::into_hydration) else {
         return Ok(None);
@@ -51,7 +51,7 @@ pub(crate) async fn load_memories_by_ids_on_connection(
         .collect();
     let ids: Vec<uuid::Uuid> = memory_ids.iter().map(|id| id.into_inner()).collect();
     let raw: Vec<StoredMemoryRow> = sqlx::query_as(
-        "SELECT m.t, m.handle, m.kind AS kind, m.schema_id, m.owner_id, m.sidecar_tables, m.occurred_at, m.\"by\", m.via, m.guided_by FROM proxiima_core.live_memory m WHERE m.owner_id = ANY($1::uuid[]) AND m.t = ANY($2::uuid[]) ORDER BY m.t",
+        "SELECT m.t, m.handle, m.kind AS kind, m.schema_id, m.owner_id, m.sidecar_tables, proxiima_core.memory_created_at(m.t) AS created_at, m.occurred_at, m.\"by\", m.via, m.guided_by FROM proxiima_core.live_memory m WHERE m.owner_id = ANY($1::uuid[]) AND m.t = ANY($2::uuid[]) ORDER BY m.t",
     ).bind(&owner_ids).bind(&ids).fetch_all(&mut *connection).await.map_err(map_err)?;
     let mut rows = raw
         .into_iter()
@@ -234,6 +234,7 @@ struct StoredMemoryRow {
     via: Option<uuid::Uuid>,
     guided_by: Vec<uuid::Uuid>,
     sidecar_tables: Vec<String>,
+    created_at: time::OffsetDateTime,
     occurred_at: Option<time::OffsetDateTime>,
 }
 
@@ -251,6 +252,7 @@ impl StoredMemoryRow {
             },
             guided_by: self.guided_by,
             sidecar_tables: self.sidecar_tables,
+            created_at: self.created_at,
             occurred_at: self.occurred_at,
         }
     }
@@ -265,6 +267,7 @@ struct MemoryHydrationRow {
     owner: OwnerId,
     writer: proxiima_core::WriterAttribution,
     sidecar_tables: Vec<String>,
+    created_at: time::OffsetDateTime,
     occurred_at: Option<time::OffsetDateTime>,
     guided_by: Vec<uuid::Uuid>,
 }
@@ -315,6 +318,7 @@ async fn snapshots_from_rows_on_connection(
             owner: row.owner,
             writer: row.writer,
             guided_by: row.guided_by.iter().copied().map(GoalId::new).collect(),
+            created_at: row.created_at,
             occurred_at: row.occurred_at,
             text: spec.display_body(
                 payload.as_ref(),
@@ -415,6 +419,7 @@ mod tests {
                 schema_id: UploadV1::SCHEMA_ID.to_owned(),
                 owner,
                 sidecar_tables: Vec::new(),
+                created_at: time::OffsetDateTime::UNIX_EPOCH,
                 occurred_at: None,
                 guided_by: Vec::new(),
             },
@@ -426,6 +431,7 @@ mod tests {
                 schema_id: AgentNoteV1::SCHEMA_ID.to_owned(),
                 owner,
                 sidecar_tables: vec!["proxiima_core.write_act_v1".to_owned()],
+                created_at: time::OffsetDateTime::UNIX_EPOCH,
                 occurred_at: None,
                 guided_by: Vec::new(),
             },

@@ -64,6 +64,9 @@ pub struct MemorySnapshot {
     pub schema_version: SchemaVersion,
     pub owner: OwnerId,
     pub writer: WriterAttribution,
+    /// When this version was written: the `created_at` a search hit reports,
+    /// on every kind.
+    pub created_at: time::OffsetDateTime,
     /// When the observation occurred (`memory.occurred_at`): `Some` for
     /// every Fact, `None` for an Abstraction or Perspective.
     pub occurred_at: Option<time::OffsetDateTime>,

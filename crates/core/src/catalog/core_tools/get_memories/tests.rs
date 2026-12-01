@@ -156,6 +156,7 @@ fn fixture() -> Fixture {
                 by: Uuid::from_u128(2),
                 via: None,
             },
+            created_at: time::OffsetDateTime::UNIX_EPOCH,
             occurred_at: Some(time::OffsetDateTime::UNIX_EPOCH),
             text: Some("local body".into()),
             tags: Vec::new(),
@@ -384,12 +385,14 @@ fn assert_read_projection(row: &GetMemoryOutput, local: &MemorySnapshot) {
     let writer = if row.memory == local.memory_id.into_inner().to_string() {
         assert_eq!(row.owner, local.owner.into_inner());
         assert_eq!(row.body.as_deref(), Some("local body"));
+        assert_eq!(row.created_at, local.created_at);
         assert_eq!(row.occurred_at, Some(time::OffsetDateTime::UNIX_EPOCH));
         local.writer
     } else {
         let remote = memory(row.memory.parse().expect("remote UUID"));
         assert_eq!(row.owner, remote.owner.into_inner());
         assert_eq!(row.payload, remote.payload);
+        assert_eq!(row.created_at, remote.created_at);
         assert_eq!(row.occurred_at, remote.occurred_at);
         assert_eq!(row.title.as_deref(), Some("remote title"));
         assert_eq!(row.body.as_deref(), Some("remote body"));

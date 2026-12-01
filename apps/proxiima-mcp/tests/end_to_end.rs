@@ -37,7 +37,9 @@ const OUTPUT_SCHEMA_URL: &str = "https://proxiima.test/core-fact-output.json";
 /// and the list measures 47,041.
 /// 47,691 when `core_fork`, `core_goal`, and `core_set_retention` describe
 /// every argument field.
-const TOOLS_LIST_BUDGET: usize = 47_691;
+/// 47,735 when `core_get_memory`'s output requires `created_at`, a field
+/// that carries no prose.
+const TOOLS_LIST_BUDGET: usize = 47_735;
 
 #[test]
 fn an_explicit_object_root_constrains_every_union_branch() {

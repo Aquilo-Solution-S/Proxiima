@@ -1314,6 +1314,8 @@ async fn a_remembered_observation_reads_back_when_it_occurred() {
         )
         .await?;
         let backdated_id = memory_id(&read);
+        let read_created_at = read["created_at"].clone();
+        assert_eq!(parse(&read["created_at"]), backdated_id.created_at());
         assert_eq!(parse(&read["occurred_at"]), observed);
         assert_eq!(read["by"], serde_json::json!(writer.by));
         assert_eq!(read.get("via"), Some(&serde_json::json!(writer.via)));
@@ -1348,6 +1350,7 @@ async fn a_remembered_observation_reads_back_when_it_occurred() {
             .iter()
             .find(|hit| hit["memory_id"] == backdated_id.into_inner().to_string())
             .unwrap_or_else(|| panic!("the backdated Fact is found: {found}"));
+        assert_eq!(hit["created_at"], read_created_at);
         assert_eq!(parse(&hit["occurred_at"]), observed);
         assert_eq!(hit["by"], serde_json::json!(writer.by));
         assert_eq!(hit.get("via"), Some(&serde_json::json!(writer.via)));
@@ -1379,6 +1382,7 @@ async fn a_remembered_observation_reads_back_when_it_occurred() {
         let derived_id = memory_id(&read);
         assert_eq!(read["by"], serde_json::json!(writer.by));
         assert_eq!(read.get("via"), Some(&serde_json::json!(writer.via)));
+        assert_eq!(parse(&read["created_at"]), derived_id.created_at());
         assert!(read.get("occurred_at").is_none(), "{read}");
 
         // The query verb's `MemoryRow`.
