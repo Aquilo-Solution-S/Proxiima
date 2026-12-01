@@ -194,7 +194,7 @@ where
     let mut local = LocalSessionManager::default();
     local.session_config.keep_alive = transport.session_idle_timeout.map(SessionIdleTimeout::get);
     let progress_heartbeat = transport.progress_heartbeat();
-    let sessions = Arc::new(DeliveringSessionManager::new(local));
+    let sessions = Arc::new(DeliveringSessionManager::new(local, cancel.child_token()));
     let inner = StreamableHttpService::new(
         move || {
             Ok(wrap(

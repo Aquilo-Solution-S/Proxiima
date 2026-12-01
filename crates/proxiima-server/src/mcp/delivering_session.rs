@@ -2,10 +2,14 @@
 //! its response written onto the HTTP stream.
 //!
 //! The session worker ends on close and drops that stream, so a response
-//! still inside the handler never reaches it.
+//! still inside the handler never reaches it. The wait ends earlier when
+//! the session's idle timeout, measured from when the request was received,
+//! has passed, or when the server is shutting down. Both bounds are the
+//! ones the session already runs on.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use futures_util::Stream;
 use rmcp::RoleServer;
@@ -17,6 +21,8 @@ use rmcp::transport::streamable_http_server::session::{
     RestoreOutcome, ServerSseMessage, SessionId, SessionManager,
 };
 use tokio::sync::Notify;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 /// The rmcp session store, plus one gate per session that [`SessionManager::close_session`]
 /// waits on.
@@ -24,17 +30,48 @@ use tokio::sync::Notify;
 pub(crate) struct DeliveringSessionManager {
     inner: LocalSessionManager,
     gates: Mutex<HashMap<SessionId, Arc<ResponseGate>>>,
+    shutdown: CancellationToken,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct ResponseGate {
-    pending: Mutex<HashSet<RequestId>>,
+    /// Request ids that still owe a response, each with the instant the
+    /// session idle timeout passes for that request. `None` is a session
+    /// whose idle timeout is off.
+    pending: Mutex<HashMap<RequestId, Option<Instant>>>,
+    bound: Option<Duration>,
     changed: Notify,
 }
 
+/// How long a close still waits for the requests in one gate.
+enum CloseBound {
+    /// Every owed response has been written, or every one of them is past
+    /// its idle timeout.
+    Done,
+    /// At least one request has no idle timeout. Only its response or
+    /// shutdown ends the wait.
+    Open,
+    /// Sleep this long, then every remaining request is past its timeout.
+    After(Duration),
+}
+
 impl ResponseGate {
+    fn new(bound: Option<Duration>) -> Self {
+        Self {
+            pending: Mutex::new(HashMap::new()),
+            bound,
+            changed: Notify::new(),
+        }
+    }
+
     fn begin(&self, id: RequestId) {
-        self.pending.lock().expect("pending responses").insert(id);
+        let deadline = self
+            .bound
+            .and_then(|bound| Instant::now().checked_add(bound));
+        self.pending
+            .lock()
+            .expect("pending responses")
+            .insert(id, deadline);
     }
 
     fn finish(&self, id: &RequestId) {
@@ -47,31 +84,69 @@ impl ResponseGate {
         }
     }
 
-    async fn wait_until_idle(&self) {
+    async fn wait_until_idle(&self, shutdown: &CancellationToken) {
         loop {
+            if shutdown.is_cancelled() {
+                return;
+            }
             let notified = self.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.pending.lock().expect("pending responses").is_empty() {
+            let bound = close_bound(&self.pending);
+            if matches!(bound, CloseBound::Done) {
                 return;
             }
-            notified.await;
+            tokio::select! {
+                biased;
+                () = &mut notified => {}
+                () = shutdown.cancelled() => return,
+                () = async {
+                    match bound {
+                        CloseBound::After(remaining) => tokio::time::sleep(remaining).await,
+                        CloseBound::Done | CloseBound::Open => std::future::pending().await,
+                    }
+                } => return,
+            }
         }
+    }
+}
+
+fn close_bound(pending: &Mutex<HashMap<RequestId, Option<Instant>>>) -> CloseBound {
+    let pending = pending.lock().expect("pending responses");
+    if pending.is_empty() {
+        return CloseBound::Done;
+    }
+    let mut latest = None;
+    for deadline in pending.values() {
+        let Some(deadline) = deadline else {
+            return CloseBound::Open;
+        };
+        latest = Some(latest.map_or(*deadline, |latest: Instant| latest.max(*deadline)));
+    }
+    let Some(latest) = latest else {
+        return CloseBound::Done;
+    };
+    let now = Instant::now();
+    if latest <= now {
+        CloseBound::Done
+    } else {
+        CloseBound::After(latest.saturating_duration_since(now))
     }
 }
 
 impl Default for DeliveringSessionManager {
     fn default() -> Self {
-        Self::new(LocalSessionManager::default())
+        Self::new(LocalSessionManager::default(), CancellationToken::new())
     }
 }
 
 impl DeliveringSessionManager {
     #[must_use]
-    pub(crate) fn new(inner: LocalSessionManager) -> Self {
+    pub(crate) fn new(inner: LocalSessionManager, shutdown: CancellationToken) -> Self {
         Self {
             inner,
             gates: Mutex::new(HashMap::new()),
+            shutdown,
         }
     }
 
@@ -83,7 +158,7 @@ impl DeliveringSessionManager {
     }
 
     fn open_gate(&self, id: SessionId) -> Arc<ResponseGate> {
-        let gate = Arc::new(ResponseGate::default());
+        let gate = Arc::new(ResponseGate::new(self.inner.session_config.keep_alive));
         self.gates
             .lock()
             .expect("pending response gates")
@@ -200,7 +275,7 @@ impl SessionManager for DeliveringSessionManager {
             .get(id)
             .cloned();
         if let Some(gate) = gate {
-            gate.wait_until_idle().await;
+            gate.wait_until_idle(&self.shutdown).await;
         }
         self.inner.close_session(id).await?;
         self.gates

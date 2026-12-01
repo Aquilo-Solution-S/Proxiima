@@ -713,6 +713,152 @@ async fn a_response_pending_at_session_close_is_delivered() {
     assert_eq!(status, StatusCode::ACCEPTED);
 }
 
+/// Opens a session and holds one `tools/call` until its release notify.
+async fn hold_tool_call(
+    cancel: &tokio_util::sync::CancellationToken,
+    transport: &super::McpTransportConfig,
+) -> (
+    super::McpStreamableService<HoldingHandler>,
+    axum::http::HeaderValue,
+) {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (entered_for_handler, release_for_handler) = (Arc::clone(&entered), Arc::clone(&release));
+    let service = super::streamable_http_service_wrapping(
+        stub_host(),
+        &default_allowlist(),
+        &HostAllowlist::default(),
+        cancel,
+        transport,
+        move |handler| HoldingHandler {
+            inner: handler,
+            entered: Arc::clone(&entered_for_handler),
+            release: Arc::clone(&release_for_handler),
+        },
+    );
+    let owner = personal_owner();
+    let mut initialize = rpc_request(
+        "2025-11-25",
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "0" },
+            },
+        }),
+    );
+    initialize.extensions_mut().insert(auth_for(owner));
+    let initialized = service.clone().oneshot(initialize).await.unwrap();
+    let session = initialized.headers()["mcp-session-id"].clone();
+    assert!(
+        Messages::from_response(initialized)
+            .next_within(std::time::Duration::from_secs(5))
+            .await
+            .is_some(),
+        "initialize is answered"
+    );
+    let mut ready = rpc_request(
+        "2025-11-25",
+        &serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    );
+    ready
+        .headers_mut()
+        .insert("mcp-session-id", session.clone());
+    assert_eq!(
+        service.clone().oneshot(ready).await.unwrap().status(),
+        StatusCode::ACCEPTED
+    );
+    let mut call = rpc_request(
+        "2025-11-25",
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": "pending-1",
+            "method": "tools/call",
+            "params": { "name": "proxiima-stub_ping", "arguments": {} },
+        }),
+    );
+    call.headers_mut().insert("mcp-session-id", session.clone());
+    call.headers_mut()
+        .insert("Mcp-Name", "proxiima-stub_ping".parse().unwrap());
+    call.extensions_mut().insert(auth_for(owner));
+    let call_service = service.clone();
+    let entered_wait = entered.notified();
+    tokio::pin!(entered_wait);
+    entered_wait.as_mut().enable();
+    tokio::spawn(async move {
+        let response = call_service.oneshot(call).await.unwrap();
+        Messages::from_response(response)
+            .next_within(std::time::Duration::from_secs(5))
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered_wait)
+        .await
+        .expect("the tool call is in flight");
+    // `release` stays unnotified: the tool does not answer.
+    drop(release);
+    (service, session)
+}
+
+fn delete_held_session(
+    service: super::McpStreamableService<HoldingHandler>,
+    session: axum::http::HeaderValue,
+) -> tokio::task::JoinHandle<StatusCode> {
+    let delete = Request::builder()
+        .method("DELETE")
+        .uri("http://localhost/mcp")
+        .header("Host", "localhost")
+        .header("MCP-Protocol-Version", "2025-11-25")
+        .header("mcp-session-id", session)
+        .body(Body::empty())
+        .unwrap();
+    tokio::spawn(async move { service.oneshot(delete).await.unwrap().status() })
+}
+
+/// A tool that never answers does not hold session close past the session
+/// idle timeout. The timeout is the one the session already uses.
+#[tokio::test]
+async fn a_silent_tool_does_not_hold_session_close_past_the_idle_timeout() {
+    let idle = std::time::Duration::from_secs(2);
+    let mut transport = super::McpTransportConfig::default();
+    transport.session_idle_timeout =
+        Some(super::SessionIdleTimeout::new(idle).expect("above the progress floor"));
+    let (service, session) =
+        hold_tool_call(&tokio_util::sync::CancellationToken::new(), &transport).await;
+    let delete_task = delete_held_session(service, session);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        !delete_task.is_finished(),
+        "close waits while the idle timeout is still ahead"
+    );
+    let status = tokio::time::timeout(idle + std::time::Duration::from_secs(3), delete_task)
+        .await
+        .expect("close ends at the session idle timeout")
+        .expect("the delete task");
+    assert_eq!(status, StatusCode::ACCEPTED);
+}
+
+/// Shutting down ends a close that a silent tool would otherwise hold.
+#[tokio::test]
+async fn shutdown_ends_a_close_a_silent_tool_is_holding() {
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let (service, session) = hold_tool_call(&shutdown, &super::McpTransportConfig::default()).await;
+    let delete_task = delete_held_session(service, session);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        !delete_task.is_finished(),
+        "close waits while the server is still up"
+    );
+    shutdown.cancel();
+    let status = tokio::time::timeout(std::time::Duration::from_secs(5), delete_task)
+        .await
+        .expect("shutdown ends the close")
+        .expect("the delete task");
+    assert_eq!(status, StatusCode::ACCEPTED);
+}
+
 /// A service built around a host's handler answers through it: the wrapper
 /// names the server, and the native handler it wraps runs the tool.
 #[tokio::test]
