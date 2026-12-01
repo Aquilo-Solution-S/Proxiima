@@ -241,10 +241,7 @@ async fn pin_bfs(
         .transpose()?;
     let seed_pins = engine.pin_nodes(ctx.authz(), walk.seeds).await?;
     if seed_pins.is_empty() {
-        return Err(ToolError::NotFound(format!(
-            "memory {} not found",
-            walk.raw_seeds[0]
-        )));
+        return Err(ToolError::memory_not_found(&walk.raw_seeds[0]));
     }
     let limit = walk.limit as usize;
     // The visits past the cursor whose leaves the page may be cut on: the

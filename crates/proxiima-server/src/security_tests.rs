@@ -612,6 +612,81 @@ async fn a_session_bound_to_an_unresolvable_party_is_not_found() {
     assert_eq!(status_of(app, request).await, StatusCode::NOT_FOUND);
 }
 
+// A session whose credential holds no role in the session's owner any more answers a call or a
+// read in the session, as the engine answers a caller it does not authorize, and any other request
+// as an unknown session. A new session at that owner stays refused before any session exists.
+#[tokio::test]
+async fn a_session_whose_owner_the_credential_no_longer_reaches_is_refused_in_the_session() {
+    let subject = UserId::new(uuid::Uuid::now_v7());
+    let owner = group_owner();
+    let memory = uuid::Uuid::now_v7();
+    let sessions = McpSessionBindings::default();
+    sessions.bind("sess-1", owner, subject.into()).await;
+    let app = group_access_app(
+        Arc::new(GroupMemberAuth { subject }),
+        Arc::new(PerOwnerAccess::new(subject, [])),
+        sessions,
+    );
+    let post = |session: Option<&str>, body: serde_json::Value| {
+        let mut request =
+            mcp_request("Bearer good-token").header("X-Proxiima-Owner", owner_key(owner));
+        if let Some(session) = session {
+            request = request.header("Mcp-Session-Id", session);
+        }
+        request.body(Body::from(body.to_string())).unwrap()
+    };
+    let refusal = |code: i64, message: String| serde_json::json!({"jsonrpc": "2.0", "id": 3, "error": {"code": code, "message": message}});
+    let answer = |request| {
+        let app = app.clone();
+        async move {
+            let (status, body) = effective_owners_response(app, request).await;
+            (
+                status,
+                serde_json::from_slice::<serde_json::Value>(&body).ok(),
+            )
+        }
+    };
+
+    let read = serde_json::json!({
+        "jsonrpc": "2.0", "id": 3, "method": "resources/read",
+        "params": {"uri": format!("proxiima://memory/{memory}")},
+    });
+    assert_eq!(
+        answer(post(Some("sess-1"), read.clone())).await,
+        (
+            StatusCode::OK,
+            Some(refusal(-32002, format!("memory {memory} not found")))
+        ),
+        "a memory read is not found"
+    );
+    let call = serde_json::json!({
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": {"name": "core_remember", "arguments": {}},
+    });
+    assert_eq!(
+        answer(post(Some("sess-1"), call)).await,
+        (
+            StatusCode::OK,
+            Some(refusal(
+                -32600,
+                "tool core_remember not authorized for this MCP token".to_owned()
+            ))
+        ),
+        "a call is not authorized"
+    );
+    let notification = serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+    assert_eq!(
+        answer(post(Some("sess-1"), notification)).await.0,
+        StatusCode::NOT_FOUND,
+        "a request that expects no answer"
+    );
+    assert_eq!(
+        answer(post(None, read)).await.0,
+        StatusCode::UNAUTHORIZED,
+        "a new session at the owner"
+    );
+}
+
 // Without an access port the edge is what it was: the authenticated
 // role map is the only answer, and a Group it lacks is refused.
 #[tokio::test]

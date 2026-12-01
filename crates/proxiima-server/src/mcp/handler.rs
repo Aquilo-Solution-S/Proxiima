@@ -680,6 +680,22 @@ fn not_authorized_message(
     }
 }
 
+/// The JSON-RPC refusal of `request`, a call or a read by a caller with no role in the owner it
+/// names: what the engine answers a caller it does not authorize or a memory it does not find.
+/// Any other request has no such answer.
+pub(crate) fn unauthorized_owner_refusal(request: &serde_json::Value) -> Option<ErrorData> {
+    let params = &request["params"];
+    match request["method"].as_str()? {
+        "resources/read" => Some(resource_invocation_error_to_error_data(
+            crate::server::unreadable_resource_error(params["uri"].as_str()?),
+        )),
+        "tools/call" => Some(mcp_tool_error_to_error_data(&ToolError::NotAuthorized(
+            params["name"].as_str()?.to_owned(),
+        ))),
+        _ => None,
+    }
+}
+
 fn resource_invocation_error_to_error_data(err: ToolInvocationError) -> ErrorData {
     match err {
         ToolInvocationError::NotAuthorized(name) => ErrorData::invalid_request(

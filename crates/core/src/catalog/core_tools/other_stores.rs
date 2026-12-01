@@ -26,7 +26,7 @@ pub(crate) fn caller(ctx: &ToolCtx) -> StoreCaller<'_> {
 }
 
 fn not_found(id: uuid::Uuid) -> ToolError {
-    ToolError::NotFound(format!("memory {id} not found"))
+    ToolError::memory_not_found(id)
 }
 
 /// THE mapping of a failed remote read onto the wire (#480).

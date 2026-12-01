@@ -26,6 +26,13 @@ pub enum ToolErrorKind {
 }
 
 impl ToolError {
+    /// The one answer for a memory the caller does not read: a memory that does not exist and one
+    /// the caller may not see are indistinguishable.
+    #[must_use]
+    pub fn memory_not_found(memory: impl std::fmt::Display) -> Self {
+        Self::NotFound(format!("memory {memory} not found"))
+    }
+
     #[must_use]
     pub fn kind(&self) -> ToolErrorKind {
         match self {

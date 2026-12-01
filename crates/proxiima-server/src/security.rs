@@ -21,8 +21,9 @@ use proxiima_core::{OwnerId, RevalidationConfig, revalidate_stream};
 
 use crate::ServerError;
 use crate::auth::EdgeAuth;
+use crate::mcp::handler::unauthorized_owner_refusal;
 use crate::mcp::session::{McpSessionBindings, parse_owner_key};
-use crate::mcp::transport::McpStreamableService;
+use crate::mcp::transport::{MAX_REQUEST_BODY_BYTES, McpStreamableService};
 use crate::oauth::{ResourceChallenges, ResourceServerMetadata};
 use crate::problem::Problem;
 
@@ -657,7 +658,7 @@ async fn mcp_auth(
     };
     let Some(ctx) = state.auth.bind_to_owner(resolved, selected_owner).await else {
         return if via_session {
-            Problem::session_not_found(&path).into_response()
+            refuse_in_session(request, &path).await
         } else {
             unauthorized(&state, &path)
         };
@@ -678,6 +679,31 @@ async fn mcp_auth(
         }
     }
     revalidate_response(response, expires_at, state.revalidation)
+}
+
+/// The answer to a request of an open session whose authenticated credential holds no role in
+/// the session's owner. A call or a read is answered in the session, with the refusal the engine
+/// gives a caller it does not authorize, so a client reads a refusal and not a lost session. Any
+/// other request is answered as an unknown session.
+async fn refuse_in_session(request: Request, path: &str) -> Response {
+    let refusal = async {
+        let body = axum::body::to_bytes(request.into_body(), MAX_REQUEST_BODY_BYTES)
+            .await
+            .ok()?;
+        let request: serde_json::Value = serde_json::from_slice(&body).ok()?;
+        let id = request.get("id").filter(|id| !id.is_null())?;
+        let error = unauthorized_owner_refusal(&request)?;
+        Some(serde_json::json!({ "jsonrpc": "2.0", "id": id, "error": error }))
+    }
+    .await;
+    match refusal {
+        Some(body) => (
+            [(http::header::CONTENT_TYPE, "application/json")],
+            body.to_string(),
+        )
+            .into_response(),
+        None => Problem::session_not_found(path).into_response(),
+    }
 }
 
 /// Outcome of resolving the caller's owner selection from the

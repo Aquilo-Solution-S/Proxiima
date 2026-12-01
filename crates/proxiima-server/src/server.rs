@@ -1028,6 +1028,19 @@ mod resource_path {
     }
 }
 
+/// What a caller with no role in the owner its request names is answered to a read of `uri`,
+/// without asking the engine: the memory a read names is not found (as for a memory the caller
+/// may not see), and any other resource is not authorized.
+pub(crate) fn unreadable_resource_error(uri: &str) -> ToolInvocationError {
+    match parse_resource_uri(uri) {
+        Ok(ParsedResource::Memory(args)) => {
+            ToolInvocationError::Tool(ToolError::memory_not_found(args.memory))
+        }
+        Ok(parsed) => ToolInvocationError::NotAuthorized(parsed.scope_key().to_string()),
+        Err(err) => err.into_invocation_error(uri),
+    }
+}
+
 fn parse_resource_uri(uri: &str) -> Result<ParsedResource, ResourceUriError> {
     let rest = uri
         .strip_prefix("proxiima://")

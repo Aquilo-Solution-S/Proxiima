@@ -199,10 +199,7 @@ pub async fn walk_memory_lineage(
     if matches!(direction, MemoryLineageDirection::Ancestors) {
         let page = walk_ancestors(&ctx, engine, start, depth, limit, after).await?;
         let Some(page) = page else {
-            return Err(ToolError::NotFound(format!(
-                "memory {} not found",
-                args.memory
-            )));
+            return Err(ToolError::memory_not_found(&args.memory));
         };
         let next_cursor = page
             .next_cursor
@@ -236,10 +233,7 @@ pub async fn walk_memory_lineage(
     // start does not exist or is not visible (deliberately
     // indistinguishable) — surface that instead of an empty walk.
     if response.nodes.is_empty() {
-        return Err(ToolError::NotFound(format!(
-            "memory {} not found",
-            args.memory
-        )));
+        return Err(ToolError::memory_not_found(&args.memory));
     }
 
     let node_ids: Vec<MemoryId> = response.nodes.iter().map(|node| node.memory_id).collect();

@@ -41,9 +41,7 @@ impl ToolCtx {
             .await?
             .into_iter()
             .next()
-            .ok_or_else(|| {
-                ToolError::NotFound(format!("memory {} not found", memory_id.into_inner()))
-            })
+            .ok_or_else(|| ToolError::memory_not_found(memory_id.into_inner()))
     }
 
     /// [`Self::resolve_memory_id_with_kind`] for each of `ids`, in order, with

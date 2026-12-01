@@ -130,14 +130,14 @@ pub async fn get_memory(ctx: ToolCtx, args: GetMemoryArgs) -> Result<GetMemoryOu
             // handle the caller actually passed.
             let err = ToolError::from(err);
             if err.kind() == crate::catalog::ToolErrorKind::NotFound {
-                ToolError::NotFound(format!("memory {} not found", args.memory))
+                ToolError::memory_not_found(&args.memory)
             } else {
                 err
             }
         })?;
     let snapshot = response
         .memory
-        .ok_or_else(|| ToolError::NotFound(format!("memory {} not found", args.memory)))?;
+        .ok_or_else(|| ToolError::memory_not_found(&args.memory))?;
     let neighbor_edges = if args.expand_neighbors {
         Some(neighbor_edges_from_rows(&ctx, response.neighbor_edges))
     } else {
