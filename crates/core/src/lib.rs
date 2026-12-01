@@ -100,7 +100,7 @@ pub use owner_scope::OwnerScope;
 pub use payload::*;
 pub use payload_projection::{
     DurablePayload, DurablePayloadBuilder, KeyField, KeyScalarKind, NaturalKeyDeclaration,
-    NaturalKeySnapshot, PayloadDisplay, PayloadProjection,
+    NaturalKeySnapshot, PayloadDisplay, PayloadProjection, cut_title,
 };
 pub use publication::{
     CLOUDEVENTS_DATA_CONTENT_TYPE, CLOUDEVENTS_SPEC_VERSION, DEFAULT_MAX_PAYLOAD_BYTES,

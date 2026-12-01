@@ -24,6 +24,16 @@ pub struct PayloadDisplay {
     pub tags: Vec<String>,
 }
 
+/// The longest title a memory carries.
+const TITLE_MAX_CHARS: usize = crate::ledger!(Proxiima.Memory.titleMax);
+
+/// `text` cut on a character boundary to the memory title limit: the one cut
+/// every payload's display title goes through.
+#[must_use]
+pub fn cut_title(text: &str) -> String {
+    text.chars().take(TITLE_MAX_CHARS).collect()
+}
+
 /// One schema-owned natural-key field.
 ///
 /// The field name and getter are private together: callers can use a field

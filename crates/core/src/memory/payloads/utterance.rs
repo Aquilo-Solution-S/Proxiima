@@ -29,9 +29,6 @@ pub struct UtteranceV1 {
     pub text: String,
 }
 
-/// The longest title a memory carries.
-const TITLE_MAX_CHARS: usize = crate::ledger!(Proxiima.Memory.titleMax);
-
 impl FactPayload for UtteranceV1 {
     const SCHEMA_ID: &'static str = "core/utterance-v1";
     const SCHEMA_VERSION: u32 = 1;
@@ -67,7 +64,7 @@ impl PayloadProjection for UtteranceV1 {
             .next()
             .map(str::trim)
             .filter(|line| !line.is_empty())
-            .map(|line| line.chars().take(TITLE_MAX_CHARS).collect());
+            .map(crate::cut_title);
         PayloadDisplay {
             title,
             body: Some(self.text.clone()),
@@ -110,8 +107,9 @@ mod projection_tests {
         };
         let multi_line = utterance("  first line \nsecond line".into()).display();
         assert_eq!(multi_line.title.as_deref(), Some("first line"));
-        let long = utterance("é".repeat(TITLE_MAX_CHARS + 1)).display();
-        assert_eq!(long.title, Some("é".repeat(TITLE_MAX_CHARS)));
+        let max = crate::ledger!(Proxiima.Memory.titleMax);
+        let long = utterance("é".repeat(max + 1)).display();
+        assert_eq!(long.title, Some("é".repeat(max)));
     }
     #[test]
     fn durable_matches_current_wire_encoding() {
