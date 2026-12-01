@@ -4538,7 +4538,7 @@ AS $function$
          WHERE relation.oid = relation_id AND relation.relkind IN ('r', 'p')
            AND ((namespace.nspname = 'proxiima_core' AND relation.relname IN (
                     'embeddings', 'embedding_heads',
-                    'agent_derivation_v1', 'agent_note_v1', 'interpretation_v1', 'utterance_v1'))
+                    'agent_derivation_v1', 'agent_note_v1', 'interpretation_v1', 'upload_v1', 'utterance_v1'))
              OR (EXISTS (
                  SELECT 1 FROM pg_attribute a WHERE a.attrelid = relation_id AND a.attname = 'search_tsv'
                    AND a.atttypid = 'tsvector'::regtype AND a.attnum > 0 AND NOT a.attisdropped
@@ -4814,7 +4814,7 @@ DO $install_candidate$
 DECLARE original_role name := current_user;
 BEGIN
 GRANT USAGE, CREATE ON SCHEMA proxiima_core TO proxiima_search;
-GRANT SELECT ON proxiima_core.agent_derivation_v1, proxiima_core.agent_note_v1, proxiima_core.interpretation_v1, proxiima_core.lexical_default, proxiima_core.lexical_languages, proxiima_core.memory, proxiima_core.memory_head, proxiima_core.projection, proxiima_core.utterance_v1 TO proxiima_search;
+GRANT SELECT ON proxiima_core.agent_derivation_v1, proxiima_core.agent_note_v1, proxiima_core.interpretation_v1, proxiima_core.lexical_default, proxiima_core.lexical_languages, proxiima_core.memory, proxiima_core.memory_head, proxiima_core.projection, proxiima_core.upload_v1, proxiima_core.utterance_v1 TO proxiima_search;
 DROP POLICY IF EXISTS proxiima_search_candidates ON proxiima_core.projection;
 CREATE POLICY proxiima_search_candidates ON proxiima_core.projection FOR SELECT TO proxiima_search USING (true);
 SET LOCAL ROLE proxiima_search;
@@ -4942,7 +4942,7 @@ DO $install_candidate$
 DECLARE original_role name := current_user;
 BEGIN
 GRANT USAGE, CREATE ON SCHEMA proxiima_core TO proxiima_search;
-GRANT SELECT ON proxiima_core.agent_derivation_v1, proxiima_core.agent_note_v1, proxiima_core.interpretation_v1, proxiima_core.lexical_default, proxiima_core.lexical_languages, proxiima_core.memory, proxiima_core.memory_head, proxiima_core.projection, proxiima_core.utterance_v1 TO proxiima_search;
+GRANT SELECT ON proxiima_core.agent_derivation_v1, proxiima_core.agent_note_v1, proxiima_core.interpretation_v1, proxiima_core.lexical_default, proxiima_core.lexical_languages, proxiima_core.memory, proxiima_core.memory_head, proxiima_core.projection, proxiima_core.upload_v1, proxiima_core.utterance_v1 TO proxiima_search;
 DROP POLICY IF EXISTS proxiima_search_candidates ON proxiima_core.projection;
 CREATE POLICY proxiima_search_candidates ON proxiima_core.projection FOR SELECT TO proxiima_search USING (true);
 DROP POLICY IF EXISTS proxiima_search_candidates ON proxiima_core.agent_derivation_v1;
@@ -4951,6 +4951,8 @@ DROP POLICY IF EXISTS proxiima_search_candidates ON proxiima_core.agent_note_v1;
 CREATE POLICY proxiima_search_candidates ON proxiima_core.agent_note_v1 FOR SELECT TO proxiima_search USING (true);
 DROP POLICY IF EXISTS proxiima_search_candidates ON proxiima_core.interpretation_v1;
 CREATE POLICY proxiima_search_candidates ON proxiima_core.interpretation_v1 FOR SELECT TO proxiima_search USING (true);
+DROP POLICY IF EXISTS proxiima_search_candidates ON proxiima_core.upload_v1;
+CREATE POLICY proxiima_search_candidates ON proxiima_core.upload_v1 FOR SELECT TO proxiima_search USING (true);
 DROP POLICY IF EXISTS proxiima_search_candidates ON proxiima_core.utterance_v1;
 CREATE POLICY proxiima_search_candidates ON proxiima_core.utterance_v1 FOR SELECT TO proxiima_search USING (true);
 SET LOCAL ROLE proxiima_search;
@@ -5029,6 +5031,29 @@ IF requested_schemas && ARRAY['core/interpretation-v1']::text[] THEN legs := leg
              AND $3::text[] IS NULL
           WHERE EXISTS (SELECT 1 FROM eligible_memory)
              AND EXISTS (SELECT 1 FROM proxiima_core.live_memory authorized_memory WHERE authorized_memory.t = m.t AND (authorized_memory.owner_id = ANY($7::uuid[]) OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL AND authorized_memory.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_ids() WHERE owner_id=ANY($7::uuid[])))) AND ($11::text IS NULL OR authorized_memory.kind::text = $11) AND (NOT $10::boolean OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL AND authorized_memory.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads())) OR EXISTS (SELECT 1 FROM proxiima_core.memory_head authorized_head WHERE authorized_head.owner_id = authorized_memory.owner_id AND authorized_head.t = authorized_memory.t AND authorized_head.handle = authorized_memory.handle AND authorized_head.schema_id = ANY(ARRAY[''core/interpretation-v1'']::text[]))))
+            AND ($4::timestamptz IS NULL
+                 OR proxiima_core.memory_created_at(m.t) >= $4)
+            AND ($5::timestamptz IS NULL
+                 OR proxiima_core.memory_created_at(m.t) <= $5)
+            AND ($6::uuid IS NULL OR m.t < $6)
+         ) leg)'::text; END IF;
+IF requested_schemas && ARRAY['core/upload-v1']::text[] THEN legs := legs || '(SELECT * FROM (
+         WITH eligible_memory AS MATERIALIZED (
+             SELECT source.t, source.handle, source.kind, source.owner_id, source.schema_id
+               FROM proxiima_core.live_memory source
+              WHERE source.owner_id = ANY($7::uuid[])
+                AND source.schema_id = ANY($8::text[])
+                AND source.schema_id = ANY(ARRAY[''core/upload-v1'']::text[])
+         )
+         SELECT m.t AS t,
+                0.25::real AS lexical_score
+           FROM eligible_memory m
+           JOIN proxiima_core.upload_v1 c
+             ON c.t = m.t
+            AND (lower(proxiima_core.lexical_join(VARIADIC ARRAY[NULLIF(c.filename, '''')])) LIKE $1 ESCAPE ''\'')
+             AND $3::text[] IS NULL
+          WHERE EXISTS (SELECT 1 FROM eligible_memory)
+             AND EXISTS (SELECT 1 FROM proxiima_core.live_memory authorized_memory WHERE authorized_memory.t = m.t AND (authorized_memory.owner_id = ANY($7::uuid[]) OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL AND authorized_memory.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_ids() WHERE owner_id=ANY($7::uuid[])))) AND ($11::text IS NULL OR authorized_memory.kind::text = $11) AND (NOT $10::boolean OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL AND authorized_memory.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads())) OR EXISTS (SELECT 1 FROM proxiima_core.memory_head authorized_head WHERE authorized_head.owner_id = authorized_memory.owner_id AND authorized_head.t = authorized_memory.t AND authorized_head.handle = authorized_memory.handle AND authorized_head.schema_id = ANY(ARRAY[''core/upload-v1'']::text[]))))
             AND ($4::timestamptz IS NULL
                  OR proxiima_core.memory_created_at(m.t) >= $4)
             AND ($5::timestamptz IS NULL

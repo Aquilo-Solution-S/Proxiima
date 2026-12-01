@@ -42,6 +42,14 @@ pub struct UploadV1 {
     pub content_hash: String,
 }
 
+impl UploadV1 {
+    /// The text-search configuration the file name is indexed under. A
+    /// filename is not prose: `simple` keeps its words as typed, where a
+    /// stemmer would turn "christmas" into "christma" and miss the file the
+    /// person named. The upload write stamps it on the search row.
+    pub const LEXICAL_LANGUAGE: &'static str = "simple";
+}
+
 impl FactPayload for UploadV1 {
     const SCHEMA_ID: &'static str = "core/upload-v1";
     const SCHEMA_VERSION: u32 = 1;
@@ -62,7 +70,9 @@ impl FactPayload for UploadV1 {
         )
     }
 
-    // The completed upload already stores the artifact description.
+    fn sidecar_table() -> Option<&'static str> {
+        Some("proxiima_core.upload_v1")
+    }
 }
 
 impl PayloadProjection for UploadV1 {

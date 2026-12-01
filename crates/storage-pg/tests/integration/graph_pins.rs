@@ -24,6 +24,7 @@ use proxiima_storage_pg::PgStorage;
 use proxiima_storage_pg::test_fixtures::create_core_db;
 use uuid::Uuid;
 
+/// The registry's schemas, and the sidecar-less test Fact these pins write.
 fn memory_schema_specs(registry: &proxiima_core::SpiiceRegistryFrozen) -> Vec<MemorySchemaSpec> {
     registry
         .schemas()
@@ -42,12 +43,18 @@ fn memory_schema_specs(registry: &proxiima_core::SpiiceRegistryFrozen) -> Vec<Me
                 schema.sidecar_table.clone(),
             ))
         })
+        .chain([MemorySchemaSpec::new(
+            EntityKind::Fact,
+            SchemaId::new("core/test-fact-v1".to_owned()),
+            SchemaVersion::new(1),
+            None,
+        )])
         .collect()
 }
 
 fn draft(kind: MemoryKind, refs: Vec<Uuid>, origins: Vec<Uuid>) -> FactWriteCommand {
     FactWriteCommand {
-        schema_id: SchemaId::new("core/upload-v1".to_owned()),
+        schema_id: SchemaId::new("core/test-fact-v1".to_owned()),
         schema_version: SchemaVersion::new(1),
         handle: None,
         source_id: None,

@@ -231,10 +231,11 @@ impl Engine {
             byte_len: staged.payload.byte_len,
             content_hash: content_hash.clone(),
         };
-        // No lexical language is stamped: a filename is not prose, and
-        // guessing a text-search configuration from one would be a guess
-        // about the document, which nobody has read yet.
-        let draft = FactWriteCommand::from_payload(UPLOAD_SOURCE_ID, &payload);
+        let draft = FactWriteCommand::from_payload(UPLOAD_SOURCE_ID, &payload)
+            .with_lexical_language(Some(UploadV1::LEXICAL_LANGUAGE.to_owned()));
+        let sidecars: Vec<SidecarPayload> = std::iter::once(SidecarPayload::fact(payload))
+            .chain(extensions.iter().cloned())
+            .collect();
 
         let cited_object = InlineCitedObjectDraft {
             schema_id: SchemaId::new(UPLOADED_BLOB_SCHEMA_ID.to_string()),
@@ -244,7 +245,7 @@ impl Engine {
             })?,
         };
         let (core, object) = self
-            .authorize_inline_cited_fact(authority, draft, cited_object, extensions)
+            .authorize_inline_cited_fact(authority, draft, cited_object, &sidecars)
             .await?;
 
         let resolved = *core.permit().owner();

@@ -18,6 +18,9 @@ mod candidates;
 #[path = "search_sidecar/listing.rs"]
 mod listing;
 
+#[path = "search_sidecar/upload_adoption.rs"]
+mod upload_adoption;
+
 use proxiima_core::spiice::{
     Band, BandComparability, LanguagePolicy, RankSource, SubstringArm, WEIGHT_UNIFORM,
 };
@@ -35,7 +38,7 @@ use proxiima_core::{
 };
 use proxiima_pg_testkit::{db_url, drop_db, split_role_urls_for};
 use proxiima_storage_pg::test_fixtures::{
-    TestNote, create_core_db, create_embedding_of, create_user,
+    TestNote, TestUpload, create_core_db, create_embedding_of, create_user,
 };
 use proxiima_storage_pg::{PgMigrationStorage, PgPlatformScope, PgPoolConfig, PgStorage, PgTuning};
 use uuid::Uuid;
@@ -51,15 +54,19 @@ const DOCS_BANDS: &[Band] = &[BAND_EXACT, BAND_RESCUE, BAND_SUBSTRING];
 const SUBSTRING_BACKLOG: usize = 25;
 
 fn note_projection() -> MemorySearchProjection {
-    // The shipped declaration, not a second copy of it. This fixture used
-    // to restate `core/agent-note-v1`'s columns by hand, which meant the
-    // test agreed with the contract only by coincidence.
+    core_projection("core/agent-note-v1")
+}
+
+/// The shipped declaration, not a second copy of it. This fixture used
+/// to restate `core/agent-note-v1`'s columns by hand, which meant the
+/// test agreed with the contract only by coincidence.
+fn core_projection(schema_id: &str) -> MemorySearchProjection {
     proxiima_core::SpiiceRegistry::new()
         .freeze_or_panic_for_tests()
         .search_projections()
         .iter()
-        .find(|projection| projection.schema_id.as_str() == "core/agent-note-v1")
-        .expect("core/agent-note-v1 is a search surface")
+        .find(|projection| projection.schema_id.as_str() == schema_id)
+        .unwrap_or_else(|| panic!("{schema_id} is a search surface"))
         .clone()
 }
 
@@ -519,6 +526,59 @@ async fn lexical_search_is_sidecar_first_then_owner_admit() {
 
     let _ = drop_db(&db_name).await;
     result.expect("sidecar-first search test failed");
+}
+
+/// An uploaded file is found by its name as typed, whole or by its words,
+/// under a deployment that stems (`english`), and a search for one file does
+/// not return another. The file's search row is written in the upload's own
+/// ingest.
+#[tokio::test]
+async fn an_uploaded_file_is_found_by_its_name_as_typed() {
+    let db_name = format!("proxiima_test_{}", Uuid::now_v7().simple());
+    if let Err(e) = create_core_db(&db_name).await {
+        panic!("PG required for tests but admin connect failed: {e}");
+    }
+    let url = db_url(&db_name);
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let pg = PgStorage::connect_for_tests(url.clone()).await?;
+        let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+        let sheet = TestUpload::new("christmas-pre-order-sheet.xlsx")
+            .create(&pg, owner)
+            .await?
+            .memory_id
+            .into_inner();
+        let plan = TestUpload::new("oven-plan.pdf")
+            .create(&pg, owner)
+            .await?
+            .memory_id
+            .into_inner();
+        let found = |query: &'static str| {
+            let pg = &pg;
+            async move {
+                let page = pg
+                    .search_memories(
+                        Some(&owner_scope_for_tests(&[owner])),
+                        &search_req(owner, query),
+                        &[core_projection("core/upload-v1")],
+                    )
+                    .await?;
+                Ok::<_, Box<dyn std::error::Error>>(
+                    page.results
+                        .iter()
+                        .map(|hit| hit.memory_id.into_inner())
+                        .collect::<Vec<_>>(),
+                )
+            }
+        };
+        assert_eq!(found("christmas-pre-order-sheet").await?, [sheet]);
+        assert_eq!(found("christmas pre order sheet").await?, [sheet]);
+        assert_eq!(found("oven-plan").await?, [plan]);
+        assert_eq!(found("oven").await?, [plan]);
+        Ok(())
+    }
+    .await;
+    let _ = drop_db(&db_name).await;
+    result.expect("upload name search failed");
 }
 
 #[tokio::test]

@@ -60,6 +60,20 @@ crate::pg_sidecar! {
 }
 
 crate::pg_sidecar! {
+    payload: proxiima_core::UploadV1,
+    row: UploadPayloadRow,
+    kinds: [Fact],
+    table: "proxiima_core.upload_v1",
+    key: t,
+    fields: {
+        filename => filename: (text),
+        mime => mime: (text),
+        byte_len => byte_len: (u64_as_i64),
+        content_hash => content_hash: (text),
+    },
+}
+
+crate::pg_sidecar! {
     payload: proxiima_core::AgentDerivationV1,
     row: AgentDerivationPayloadRow,
     kinds: [Abstraction, Perspective],
@@ -377,6 +391,7 @@ pub fn register_core_pg_sidecars(registry: &mut PgSidecarRegistry) {
     registry.add_fact::<proxiima_core::GoalChangeV1>();
     registry.add_fact::<proxiima_core::AgentNoteV1>();
     registry.add_fact::<proxiima_core::UtteranceV1>();
+    registry.add_fact::<proxiima_core::UploadV1>();
     registry.add_abstraction::<proxiima_core::AgentDerivationV1>();
     registry.add_perspective::<proxiima_core::AgentDerivationV1>();
     registry.add_perspective::<proxiima_core::InterpretationV1>();

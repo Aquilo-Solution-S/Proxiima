@@ -114,7 +114,7 @@
 ## proxiima_core.source_cursors (2)
 {"cursor":"\\x3333333333333333","owner_id":"<id012>","source":"src-b","updated_at":"<ts034>"}
 {"cursor":"\\x3333333333333333","owner_id":"<id039>","source":"src-a","updated_at":"<ts034>"}
-## proxiima_core.spiice_surface (7)
+## proxiima_core.spiice_surface (8)
 {"spiice_id":"core","table_name":"proxiima_core.agent_derivation_v1"}
 {"spiice_id":"core","table_name":"proxiima_core.agent_note_v1"}
 {"spiice_id":"core","table_name":"proxiima_core.interpretation_v1"}
@@ -122,9 +122,11 @@
 {"spiice_id":"core","table_name":"proxiima_core.utterance_v1"}
 {"spiice_id":"core","table_name":"proxiima_core.write_act_v1"}
 {"spiice_id":"core","table_name":"proxiima_core.goal_change_v1"}
+{"spiice_id":"core","table_name":"proxiima_core.upload_v1"}
 ## proxiima_core.task_goal_v1 (3)
 {"due_at":"<ts035>","priority":null,"t":"<id013>"}
 {"due_at":"<ts035>","priority":null,"t":"<id014>"}
 {"due_at":"<ts035>","priority":null,"t":"<id047>"}
+## proxiima_core.upload_v1 (0)
 ## proxiima_core.utterance_v1 (0)
 ## proxiima_core.write_act_v1 (0)

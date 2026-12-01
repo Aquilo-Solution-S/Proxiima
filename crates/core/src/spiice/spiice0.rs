@@ -275,14 +275,24 @@ const UTTERANCE_V1: SchemaContract = SchemaContract {
     natural_key_columns: crate::NaturalKeyDeclaration::EMPTY,
 };
 
+/// An upload is found by its file name, which the upload write indexes under
+/// [`crate::UploadV1::LEXICAL_LANGUAGE`] so it matches as typed.
 const UPLOAD_V1: SchemaContract = SchemaContract {
     id: SchemaRef::new(SPIICE_ID, "upload", 1),
     kind: PayloadKind::Fact,
-    sidecar_table: None,
-    search: SearchProjectionDecl::None {
-        why: "the Fact has no sidecar of its own; the artefact's typed description \
-              is the cited object it names",
+    sidecar_table: Some("proxiima_core.upload_v1"),
+    search: SearchProjectionDecl::Projected {
+        fields: &[WeightedField {
+            column: "filename",
+            kind: ColumnKind::Text,
+            weight: WEIGHT_UNIFORM,
+        }],
         tag_column: None,
+        language: LanguagePolicy::PerRow {
+            column: "lexical_language",
+        },
+        bands: BANDS,
+        substring: SubstringArm::MemoryFirstNestedLoop,
     },
     embedding: EmbeddingRecipe::Never {
         why: "the Fact is a receipt; the bytes are the blob. Tens of thousands of \
@@ -291,7 +301,11 @@ const UPLOAD_V1: SchemaContract = SchemaContract {
     },
     transfer: TransferRule::StaysOnKey,
     provenance: Provenance::None,
-    surfaces: &[],
+    surfaces: &[memory_sidecar(
+        "proxiima_core.upload_v1",
+        None,
+        Some(t_fkey("proxiima_core.upload_v1", "upload_v1_t_fkey")),
+    )],
     natural_key_columns: crate::NaturalKeyDeclaration::EMPTY,
 };
 

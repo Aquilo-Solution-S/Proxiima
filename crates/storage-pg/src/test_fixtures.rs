@@ -177,6 +177,7 @@ pub async fn stage_previous_head(
     )
     .execute(&mut *transaction)
     .await?;
+    undo_upload_sidecar(&mut transaction).await?;
     sqlx::query("DROP INDEX proxiima_core.embedding_heads_sweep_key_idx")
         .execute(&mut *transaction)
         .await?;
@@ -221,6 +222,60 @@ pub async fn stage_previous_head(
         .await?;
     }
     transaction.commit().await
+}
+
+/// Put a store back to before migration 0080: the upload sidecar, its
+/// memory declaration trigger, its surface row and its policy registration
+/// are gone, and the memories that were stamped with it are not. The upload
+/// rows it held go with the table.
+///
+/// # Errors
+///
+/// The database refusal of a statement.
+pub async fn undo_upload_sidecar(connection: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "DROP TRIGGER IF EXISTS memory_declares_proxiima_core_upload_v1 ON proxiima_core.memory",
+    )
+    .execute(&mut *connection)
+    .await?;
+    sqlx::query("ALTER TABLE proxiima_core.memory DISABLE TRIGGER memory_append_only")
+        .execute(&mut *connection)
+        .await?;
+    sqlx::query(
+        "UPDATE proxiima_core.memory
+            SET sidecar_tables = array_remove(sidecar_tables, 'proxiima_core.upload_v1')
+          WHERE 'proxiima_core.upload_v1' = ANY (sidecar_tables)",
+    )
+    .execute(&mut *connection)
+    .await?;
+    sqlx::query("ALTER TABLE proxiima_core.memory ENABLE TRIGGER memory_append_only")
+        .execute(&mut *connection)
+        .await?;
+    sqlx::query("DROP TABLE proxiima_core.upload_v1")
+        .execute(&mut *connection)
+        .await?;
+    sqlx::query(
+        "WITH installed AS (
+             DELETE FROM proxiima_core.owner_rls_installed
+              WHERE schema_name = 'proxiima_core' AND table_name = 'upload_v1'
+         )
+         DELETE FROM proxiima_core.owner_rls_table
+          WHERE schema_name = 'proxiima_core' AND table_name = 'upload_v1'",
+    )
+    .execute(&mut *connection)
+    .await?;
+    sqlx::query("ALTER TABLE proxiima_core.spiice_surface NO FORCE ROW LEVEL SECURITY")
+        .execute(&mut *connection)
+        .await?;
+    sqlx::query(
+        "DELETE FROM proxiima_core.spiice_surface WHERE table_name = 'proxiima_core.upload_v1'",
+    )
+    .execute(&mut *connection)
+    .await?;
+    sqlx::query("ALTER TABLE ONLY proxiima_core.spiice_surface FORCE ROW LEVEL SECURITY")
+        .execute(&mut *connection)
+        .await?;
+    Ok(())
 }
 
 /// Create `name` already migrated through the full core template of a store
@@ -1247,6 +1302,52 @@ impl TestNote {
             Vec::new(),
         )
         .with_sidecar_payloads_for_tests(vec![proxiima_core::SidecarPayload::fact(self.note)]);
+        pg.ingest_authorized_fact(&authorized, &proxiima_core::WriteSpaces::declined())
+            .await
+    }
+}
+
+/// A `core/upload-v1` Fact written the way the upload lane writes it: the
+/// payload through the ordinary ingest, with the language the lane names.
+#[derive(Debug, Clone)]
+pub struct TestUpload {
+    upload: proxiima_core::UploadV1,
+}
+
+impl TestUpload {
+    /// An upload of `filename`.
+    #[must_use]
+    pub fn new(filename: &str) -> Self {
+        Self {
+            upload: proxiima_core::UploadV1 {
+                filename: filename.to_owned(),
+                mime: "application/octet-stream".to_owned(),
+                byte_len: 3,
+                content_hash: Uuid::now_v7().simple().to_string(),
+            },
+        }
+    }
+
+    /// Write the upload under `owner`.
+    ///
+    /// # Errors
+    ///
+    /// The storage error the write refuses with.
+    pub async fn create(
+        self,
+        pg: &PgStorage,
+        owner: OwnerId,
+    ) -> Result<FactIngestOutcome, StorageError> {
+        use proxiima_core::FactPayload as _;
+        let command = FactWriteCommand::from_payload("test-upload", &self.upload)
+            .with_lexical_language(Some(proxiima_core::UploadV1::LEXICAL_LANGUAGE.to_owned()));
+        let authorized = proxiima_core::verbs::fact_ingest::AuthorizedFactWrite::new_for_tests(
+            OwnerWritePermit::new_for_tests(owner, MemoryKind::Fact),
+            command,
+            proxiima_core::UploadV1::sidecar_table().map(str::to_owned),
+            Vec::new(),
+        )
+        .with_sidecar_payloads_for_tests(vec![proxiima_core::SidecarPayload::fact(self.upload)]);
         pg.ingest_authorized_fact(&authorized, &proxiima_core::WriteSpaces::declined())
             .await
     }

@@ -281,6 +281,7 @@ async fn substring_legs_read_only_memories_of_their_own_schemas() {
             "agent_derivation_v1",
             "agent_note_v1",
             "interpretation_v1",
+            "upload_v1",
             "utterance_v1"
         ],
         "one leg per sidecar; plan: {plan}"

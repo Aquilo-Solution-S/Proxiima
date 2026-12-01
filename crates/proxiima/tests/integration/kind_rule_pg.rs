@@ -1594,6 +1594,7 @@ const TABLES: &[(&str, Rows)] = &[
     ("source_cursors", Rows::NoKind),
     ("store_identity", Rows::NoKind),
     ("task_goal_v1", Rows::Goal),
+    ("upload_v1", Rows::FactSidecar),
     ("utterance_v1", Rows::FactSidecar),
     ("vector_index_debt", Rows::Memory("entity_id")),
     ("write_act_v1", Rows::FactSidecar),

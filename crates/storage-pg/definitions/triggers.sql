@@ -232,6 +232,13 @@ CREATE CONSTRAINT TRIGGER memory_declares_proxiima_core_utterance_v1
     FOR EACH ROW
     WHEN ('proxiima_core.utterance_v1' = ANY (NEW.sidecar_tables))
     EXECUTE FUNCTION proxiima_core.assert_declared_sidecar_present('proxiima_core.utterance_v1', 't');
+DROP TRIGGER IF EXISTS memory_declares_proxiima_core_upload_v1 ON proxiima_core.memory;
+CREATE CONSTRAINT TRIGGER memory_declares_proxiima_core_upload_v1
+    AFTER INSERT OR UPDATE OF sidecar_tables ON proxiima_core.memory
+    DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW
+    WHEN ('proxiima_core.upload_v1' = ANY (NEW.sidecar_tables))
+    EXECUTE FUNCTION proxiima_core.assert_declared_sidecar_present('proxiima_core.upload_v1', 't');
 DROP TRIGGER IF EXISTS memory_declares_proxiima_core_write_act_v1 ON proxiima_core.memory;
 CREATE CONSTRAINT TRIGGER memory_declares_proxiima_core_write_act_v1
     AFTER INSERT OR UPDATE OF sidecar_tables ON proxiima_core.memory
@@ -401,6 +408,26 @@ CREATE OR REPLACE TRIGGER publication_origin_identity_immutable BEFORE UPDATE ON
 -- `Proxiima.Publication.immutablePublication`.
 CREATE OR REPLACE TRIGGER publication_outbox_capture_immutable BEFORE UPDATE ON proxiima_core.publication_outbox FOR EACH ROW EXECUTE FUNCTION proxiima_core.enforce_publication_immutable();
 
+
+-- upload_v1
+-- Generated declaration family: integrity.rs::declaration_trigger.
+CREATE OR REPLACE TRIGGER upload_v1_declared_by_memory
+    BEFORE INSERT ON proxiima_core.upload_v1
+    FOR EACH ROW
+    EXECUTE FUNCTION proxiima_core.assert_memory_declares_sidecar('t');
+-- Generated delete guard family: integrity.rs::delete_guard_trigger.
+DROP TRIGGER IF EXISTS upload_v1_declared_by_memory_on_delete ON proxiima_core.upload_v1;
+CREATE CONSTRAINT TRIGGER upload_v1_declared_by_memory_on_delete
+    AFTER DELETE ON proxiima_core.upload_v1
+    DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW
+    EXECUTE FUNCTION proxiima_core.assert_row_not_still_declared('proxiima_core.upload_v1', 't');
+-- Generated key repoint family: integrity.rs::key_repoint_trigger.
+CREATE OR REPLACE TRIGGER upload_v1_declared_by_memory_on_update
+    BEFORE UPDATE OF t ON proxiima_core.upload_v1
+    FOR EACH ROW
+    EXECUTE FUNCTION proxiima_core.assert_memory_declares_sidecar('t');
+CREATE OR REPLACE TRIGGER upload_v1_append_only BEFORE UPDATE ON proxiima_core.upload_v1 FOR EACH ROW EXECUTE FUNCTION proxiima_core.enforce_row_append_only();
 
 -- utterance_v1
 -- Generated declaration family: integrity.rs::declaration_trigger.

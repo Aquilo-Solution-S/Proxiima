@@ -439,7 +439,7 @@ async fn relations(
                 ) AS dangerous_set_role,
                 ((n.nspname = 'proxiima_core' AND c.relname IN (
                     'embeddings', 'embedding_heads',
-                    'agent_derivation_v1', 'agent_note_v1', 'interpretation_v1', 'utterance_v1'))
+                    'agent_derivation_v1', 'agent_note_v1', 'interpretation_v1', 'upload_v1', 'utterance_v1'))
                  OR (EXISTS (SELECT 1 FROM pg_attribute a
                               WHERE a.attrelid = c.oid AND a.attname = 'search_tsv'
                                 AND a.atttypid = 'tsvector'::regtype

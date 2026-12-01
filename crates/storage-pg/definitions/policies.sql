@@ -597,6 +597,9 @@ SELECT proxiima_core.owner_rls_apply_class('policies.sql', 'class owner_id', 'pr
 -- task_goal_v1
 SELECT proxiima_core.owner_rls_apply_class('policies.sql', 'class fk_parent', 'proxiima_core', 'task_goal_v1', 'fk_parent', NULL);
 
+-- upload_v1
+SELECT proxiima_core.owner_rls_apply_class('policies.sql', 'class fk_parent', 'proxiima_core', 'upload_v1', 'fk_parent', NULL);
+
 -- utterance_v1
 SELECT proxiima_core.owner_rls_apply_class('policies.sql', 'class fk_parent', 'proxiima_core', 'utterance_v1', 'fk_parent', NULL);
 
