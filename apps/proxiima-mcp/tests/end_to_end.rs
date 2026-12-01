@@ -35,7 +35,9 @@ const OUTPUT_SCHEMA_URL: &str = "https://proxiima.test/core-fact-output.json";
 /// `core_fork`; their descriptions are compacted before this bounded increase.
 /// A search hit's `title` is output-schema structure, which carries no prose,
 /// and the list measures 47,041.
-const TOOLS_LIST_BUDGET: usize = 47_041;
+/// 47,691 when `core_fork`, `core_goal`, and `core_set_retention` describe
+/// every argument field.
+const TOOLS_LIST_BUDGET: usize = 47_691;
 
 #[test]
 fn an_explicit_object_root_constrains_every_union_branch() {
