@@ -890,7 +890,8 @@ impl PgHostStateEraseContext {
     ) -> Result<(), StorageError> {
         crate::access::fences::lock_evolution_tables_for_erase_tx(tx).await?;
         crate::verbs::fact_embeddings::hold_route_revision_tx(tx.as_mut(), owner).await?;
-        crate::access::fences::lock_owner_fence_exclusive_tx(tx, owner).await?;
+        crate::access::fences::lock_owner_fences_exclusive_tx(tx, std::slice::from_ref(owner))
+            .await?;
         crate::holder_cap::hold_for_erase(tx.as_mut(), owner).await
     }
 

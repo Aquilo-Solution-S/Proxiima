@@ -127,4 +127,17 @@ impl OwnerInversePort for PgStorage {
         )
         .await
     }
+
+    async fn cold_objects_pending(&self, owner: OwnerId) -> Result<u64, StorageError> {
+        let mut tx = self.platform_scope.begin().await?;
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM proxiima_core.cold_purge_pending WHERE owner_id = $1",
+        )
+        .bind(owner.into_inner())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(crate::error::map_err)?;
+        tx.rollback().await.map_err(crate::error::map_err)?;
+        crate::sidecars::int_to_u64(pending, "cold_purge_pending")
+    }
 }

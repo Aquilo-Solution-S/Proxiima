@@ -659,6 +659,15 @@ SELECT proxiima_core.owner_rls_apply_class(
 SELECT proxiima_core.owner_rls_apply_class(
     'policies.sql', 'class ownerless', 'proxiima_core', 'holder_blob', 'ownerless', NULL);
 
+-- removed_owners: the ids of the persons an erase removed, and nothing else.
+-- The erase writes it in platform scope; every owner scope reads it, because
+-- every owner fence acquisition refuses a removed owner whatever the caller's
+-- own reach.
+SELECT proxiima_core.owner_rls_apply_class(
+    'policies.sql', 'class ownerless', 'proxiima_core', 'removed_owners', 'ownerless', NULL);
+
+ALTER POLICY proxiima_owner_read ON proxiima_core.removed_owners USING ((current_setting('app.proxiima_scope'::text, true) = 'owner'::text));
+
 -- vector_index_debt: read and written at its entity's kind, as its head is;
 -- the platform scope drains it.
 SELECT proxiima_core.owner_rls_apply_class('policies.sql', 'class owner_id', 'proxiima_core', 'vector_index_debt', 'owner_id', 'owner_id');

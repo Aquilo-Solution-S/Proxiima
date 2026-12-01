@@ -688,6 +688,9 @@ pub const DROPPED_TABLES: &[&str] = &[
     "holder_space_count",
     "holder_series",
     "holder_blob",
+    // Added after the baseline by 0081: the persons an erase removed,
+    // declared `EraseRule::Never` like `owners`; `removed_owner.rs` pins it.
+    "removed_owners",
     // Added after the baseline by 0076: search continuation plans, about a
     // search rather than an owner. `core_mcp_pg::embedding_routing` and the
     // store's own tests pin them.

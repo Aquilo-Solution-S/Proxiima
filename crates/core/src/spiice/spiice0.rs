@@ -1278,6 +1278,27 @@ const KERNEL_SURFACES: &[Surface] = &[
         completeness: None,
     },
     Surface {
+        table: "proxiima_core.removed_owners",
+        key: KeyShape::OwnerId,
+        owner_column: Some("owner_id"),
+        transfer: TransferRule::StaysOnKey,
+        erase: EraseRule::Never {
+            why: "the erase writes it: the mark that the person is removed outlives the erase \
+                  so a later write for them is refused",
+        },
+        export: ExportRule::Excluded {
+            why: "the store's record that the person is removed, not owner content",
+        },
+        forget: ForgetRule::Keep {
+            why: "the mark belongs to the person, not to any one memory",
+        },
+        lexical_language_column: None,
+        counter: CounterRule::Uncounted {
+            why: "one mark per removed person, which the erase writes and never deletes",
+        },
+        completeness: None,
+    },
+    Surface {
         table: "proxiima_core.owners",
         key: KeyShape::OwnerId,
         owner_column: Some("owner_id"),

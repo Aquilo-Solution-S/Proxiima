@@ -313,15 +313,13 @@ pub(crate) async fn admit_write_routes_raw_tx(
     let owners: Vec<OwnerId> = writes.iter().map(|(owner, ..)| *owner).collect();
     lock(conn, &owners, false).await?;
     let mut rows = stored_rows(conn, &owners).await?;
-    for (owner, revision, _) in writes {
-        refuse_below_floor(owner, *revision, floor_of(&rows, owner))
-            .map_err(AdmissionError::Refused)?;
-    }
+    let admitted: Vec<(OwnerId, Option<u64>)> = writes
+        .iter()
+        .map(|(owner, revision, _)| (*owner, *revision))
+        .collect();
+    refuse_below_floors(conn, &rows, &admitted).await?;
     let admission = settle_admitted_routes(conn, writes, &mut rows).await?;
-    for (owner, revision, _) in writes {
-        refuse_below_floor(owner, *revision, floor_of(&rows, owner))
-            .map_err(AdmissionError::Refused)?;
-    }
+    refuse_below_floors(conn, &rows, &admitted).await?;
     Ok(admission)
 }
 
@@ -352,9 +350,7 @@ pub(crate) async fn admit_read_routes_tx(
         lock_floor(conn, owner, FloorLock::Wait, FloorHold::Shared).await?;
     }
     let rows = stored_rows(conn, &owners).await?;
-    for (owner, revision) in reads {
-        refuse_below_floor(owner, *revision, floor_of(&rows, owner))?;
-    }
+    refuse_below_floors(conn, &rows, reads).await?;
     Ok(owners
         .into_iter()
         .map(|owner| {
@@ -1035,6 +1031,41 @@ pub(crate) async fn retire_spaces_tx(
         .execute(&mut *conn)
         .await
         .map_err(map_err)?;
+    Ok(())
+}
+
+/// Refuse each admitted `(owner, revision)` below its Owner's minimum, as
+/// [`refuse_below_floor`]. An Owner an erase removed answers `owner_removed`
+/// instead, so its caller ends rather than reading the route again: the one
+/// place a write or read admission answers a removed owner. Removal is
+/// permanent, so the read needs no lock, and it raises nothing, so a unit of
+/// work that goes on past a refused admission still can
+/// (`Proxiima.ErasureExport.removedOwnerOrder`).
+async fn refuse_below_floors(
+    conn: &mut PgConnection,
+    rows: &HashMap<OwnerId, RouteRow>,
+    admitted: &[(OwnerId, Option<u64>)],
+) -> Result<(), AdmissionError> {
+    for (owner, revision) in admitted {
+        let Err(stale) = refuse_below_floor(owner, *revision, floor_of(rows, owner)) else {
+            continue;
+        };
+        let removed: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM proxiima_core.removed_owners WHERE owner_id = $1)",
+        )
+        .bind(owner.into_inner())
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(AdmissionError::Sqlx)?;
+        return Err(AdmissionError::Refused(if removed {
+            StorageError::Refused {
+                rule: proxiima_core::StorageRule::OwnerRemoved,
+                detail: format!("owner {owner} is removed"),
+            }
+        } else {
+            stale
+        }));
+    }
     Ok(())
 }
 

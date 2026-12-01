@@ -615,6 +615,72 @@ pub(crate) fn auth_layer_with_sessions(
     )
 }
 
+/// The owner erase route's bearer middleware: as [`auth_layer_with_metadata`],
+/// except that it also admits a verified forwarded credential for an owner the
+/// store does not hold, so the erase can mark a person the store never held
+/// as removed. It injects an [`crate::EraseCaller`], which no other route takes
+/// (`Proxiima.Authentication.ownerEraseForwardingChecks`).
+#[must_use = "apply the returned layer to the owner erase router"]
+pub fn owner_erase_auth_layer<H>(
+    service: &McpStreamableService<H>,
+    auth: Arc<EdgeAuth>,
+    revalidation: RevalidationConfig,
+    metadata: Option<&ResourceServerMetadata>,
+) -> AuthLayer {
+    fn dispatch(
+        state: State<AuthLayerState>,
+        request: Request,
+        next: Next,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Response> + Send>> {
+        Box::pin(erase_auth(state, request, next))
+    }
+    middleware::from_fn_with_state(
+        AuthLayerState {
+            auth,
+            sessions: service.sessions().clone(),
+            revalidation,
+            challenges: metadata.and_then(ResourceChallenges::new),
+        },
+        dispatch as fn(_, _, _) -> _,
+    )
+}
+
+async fn erase_auth(
+    State(state): State<AuthLayerState>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let path = request.uri().path().to_owned();
+    let Some(token) = extract_bearer(&request) else {
+        return unauthorized(&state, &path);
+    };
+    let Some(resolved) = state.auth.resolve_unbound(&token).await else {
+        return unauthorized(&state, &path);
+    };
+    let owner = match selected_owner(
+        &state.sessions,
+        request.headers(),
+        resolved.principal(),
+        resolved.default_owner(),
+        resolved.verified_forwarded_owner(),
+    )
+    .await
+    {
+        OwnerSelection::Selected { owner, .. } => owner,
+        OwnerSelection::UnknownSession => {
+            return Problem::session_not_found(&path).into_response();
+        }
+        OwnerSelection::Missing => {
+            return Problem::owner_selection_refused(&path).into_response();
+        }
+    };
+    let Some(caller) = state.auth.bind_erase_caller(resolved, owner).await else {
+        return unauthorized(&state, &path);
+    };
+    request.extensions_mut().insert(caller);
+    next.run(request).await
+}
+
 async fn mcp_auth(
     State(state): State<AuthLayerState>,
     mut request: Request,

@@ -310,6 +310,26 @@ impl Idp {
         self.bearer_with_claims(sub, owner, extra.as_slice())
     }
 
+    /// A forwarder's credential for `owner` that vouches for the removal of
+    /// a person, with `drop` as the signed drop event and `extra` beside it.
+    fn bearer_removal(
+        &self,
+        owner: Uuid,
+        drop: Option<&str>,
+        extra: &[(&str, Value)],
+    ) -> TestResult<String> {
+        let writer = proxiima_core::WriterAttribution {
+            by: owner,
+            via: None,
+        };
+        let mut claims = vec![("vouch", json!("owner-removal"))];
+        if let Some(drop) = drop {
+            claims.push(("drop", json!(drop)));
+        }
+        claims.extend(extra.iter().cloned());
+        self.bearer_with_claims(FORWARDER_SUB, Some((owner, writer)), &claims)
+    }
+
     /// A forwarder's credential for `owner` that also carries `vouch`.
     fn bearer_vouched(&self, owner: Uuid, vouch: Value) -> TestResult<String> {
         let writer = proxiima_core::WriterAttribution {
@@ -463,6 +483,12 @@ impl Stack {
 
     async fn new_person(&self) -> TestResult<Uuid> {
         let person = Uuid::now_v7();
+        self.register_person(person).await?;
+        Ok(person)
+    }
+
+    /// Register `person` as every write does first.
+    async fn register_person(&self, person: Uuid) -> TestResult {
         let pool = sqlx::PgPool::connect(self.database.platform_url()).await?;
         let mut tx = pool.begin().await?;
         sqlx::query("SELECT set_config('app.proxiima_scope', 'platform', true)")
@@ -475,7 +501,7 @@ impl Stack {
         .await?;
         tx.commit().await?;
         pool.close().await;
-        Ok(person)
+        Ok(())
     }
 
     fn cleanup(self) {
@@ -1427,4 +1453,440 @@ async fn the_host_route_erases_only_the_vouched_owners_aged_series() {
     .await;
     stack.cleanup();
     result.expect("the retention route");
+}
+
+// --- the home's erase of a removed person -----------------------------------
+
+async fn owner_erase(
+    client: &reqwest::Client,
+    base: &str,
+    bearer: &str,
+    body: Value,
+    selected: Option<Uuid>,
+) -> TestResult<(StatusCode, Value)> {
+    let mut request = client
+        .post(format!("{base}{}", proxiima::host::OWNER_ERASE_PATH))
+        .header("Authorization", bearer)
+        .json(&body);
+    if let Some(owner) = selected {
+        request = request.header("X-Proxiima-Owner", owner.to_string());
+    }
+    let response = request.send().await?;
+    let status = response.status();
+    Ok((status, response.json().await.unwrap_or(Value::Null)))
+}
+
+/// A person's note in their own notebook, as the person wrote it.
+async fn own_note(
+    stack: &Stack,
+    running: &RunningProxiima,
+    person: Uuid,
+) -> TestResult<proxiima_core::MemoryId> {
+    let pool = sqlx::PgPool::connect(&stack.database.admin_url()).await?;
+    let notebook = proxiima_example::testkit::register_notebook(
+        &pool,
+        &proxiima_core::test_fixtures::owner_scope_for_tests(&[proxiima_core::OwnerId::new(
+            person,
+        )]),
+        proxiima_core::OwnerId::new(person),
+        "removal notebook",
+    )
+    .await
+    .map_err(|err| err.to_string())?;
+    pool.close().await;
+    note_at(
+        running,
+        person,
+        notebook,
+        "own",
+        time::OffsetDateTime::now_utc(),
+    )
+    .await
+}
+
+/// The home erases a removed person in a Spiice's store through the stock
+/// host: the vouched call erases the person's rows and answers the receipt;
+/// a second call and a call for a person the store never held answer zero
+/// counts; and the store refuses a later write for either.
+#[tokio::test]
+async fn the_owner_erase_route_erases_a_removed_person_and_keeps_them_removed() {
+    let stack = Stack::new().await;
+    migrated_app::migrate_app::<(SpiiceHost, proxiima_example::ExampleSpiice)>(
+        stack.database.platform_url(),
+    )
+    .await;
+    let result: TestResult = async {
+        let (running, base) = stack
+            .boot_app::<(SpiiceHost, proxiima_example::ExampleSpiice)>(&[])
+            .await?;
+        let client = reqwest::Client::new();
+        let person = stack.new_person().await?;
+        let other = stack.new_person().await?;
+        let note = own_note(&stack, &running, person).await?;
+        let others_note = own_note(&stack, &running, other).await?;
+
+        let bearer = stack.idp.bearer_removal(person, Some("drop-1"), &[])?;
+        let (status, body) = owner_erase(&client, &base, &bearer, json!({}), None).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["owner"], person.to_string(), "{body}");
+        assert_eq!(body["drop_event_id"], "drop-1", "{body}");
+        assert_eq!(body["counts"]["memories"], 1, "{body}");
+        assert_eq!(body["objects_pending"], 0, "{body}");
+        assert!(!present(&stack, note).await?, "the person's note goes");
+        assert!(
+            present(&stack, others_note).await?,
+            "another person's note stays"
+        );
+
+        let (status, body) = owner_erase(&client, &base, &bearer, json!({}), None).await?;
+        assert_eq!(status, StatusCode::OK, "a second call: {body}");
+        assert_eq!(body["counts"]["memories"], 0, "{body}");
+
+        let stranger = Uuid::now_v7();
+        let bearer = stack.idp.bearer_removal(stranger, Some("drop-2"), &[])?;
+        let (status, body) = owner_erase(&client, &base, &bearer, json!({}), None).await?;
+        assert_eq!(status, StatusCode::OK, "a person never held: {body}");
+        assert_eq!(body["counts"]["memories"], 0, "{body}");
+
+        for removed in [person, stranger] {
+            assert!(
+                stack.register_person(removed).await.is_err(),
+                "the store refuses a write for a removed person"
+            );
+        }
+        running.shutdown().await;
+        Ok(())
+    }
+    .await;
+    stack.cleanup();
+    result.expect("the owner erase route");
+}
+
+/// Each call that is not the home's vouched removal of the bound person is
+/// refused before the erase reads anything, and erases nothing.
+#[tokio::test]
+#[allow(clippy::too_many_lines, reason = "one row per refusal the route owes")]
+async fn the_owner_erase_route_refuses_every_call_but_the_vouched_removal() {
+    let stack = Stack::new().await;
+    migrated_app::migrate_app::<(SpiiceHost, proxiima_example::ExampleSpiice)>(
+        stack.database.platform_url(),
+    )
+    .await;
+    let result: TestResult = async {
+        let (running, base) = stack
+            .boot_app::<(SpiiceHost, proxiima_example::ExampleSpiice)>(&[])
+            .await?;
+        let client = reqwest::Client::new();
+        let person = stack.new_person().await?;
+        let other = stack.new_person().await?;
+        let group = stack.new_group().await?;
+        let note = own_note(&stack, &running, person).await?;
+        let writer = proxiima_core::WriterAttribution {
+            by: person,
+            via: None,
+        };
+        let removal =
+            |extra: &[(&str, Value)]| stack.idp.bearer_removal(person, Some("drop-1"), extra);
+        let oversized = "d".repeat(129);
+
+        for (who, bearer, body, selected, expected) in [
+            (
+                "no forwarded owner",
+                stack.idp.bearer(MEMBER_SUB)?,
+                json!({}),
+                None,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "no vouch",
+                stack.idp.bearer_for_owner(FORWARDER_SUB, person)?,
+                json!({}),
+                None,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "a retention vouch",
+                stack.idp.bearer_with_claims(
+                    FORWARDER_SUB,
+                    Some((person, writer)),
+                    &[("vouch", json!("retention")), ("drop", json!("drop-1"))],
+                )?,
+                json!({}),
+                None,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "an unknown vouch",
+                stack.idp.bearer_vouched(person, json!("everything"))?,
+                json!({}),
+                None,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "no drop",
+                stack.idp.bearer_removal(person, None, &[])?,
+                json!({}),
+                None,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "an empty drop",
+                stack.idp.bearer_removal(person, Some(""), &[])?,
+                json!({}),
+                None,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "an oversized drop",
+                stack.idp.bearer_removal(person, Some(&oversized), &[])?,
+                json!({}),
+                None,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "a body other than {}",
+                removal(&[])?,
+                json!({"cutoff": "now"}),
+                None,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "a body that is an array",
+                removal(&[])?,
+                json!([]),
+                None,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "a request bound to another owner",
+                removal(&[])?,
+                json!({}),
+                Some(other),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "another audience",
+                removal(&[("aud", json!("another-store"))])?,
+                json!({}),
+                None,
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                "another issuer",
+                removal(&[("iss", json!("https://issuer.invalid"))])?,
+                json!({}),
+                None,
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                "a group owner",
+                stack.idp.bearer_removal(group, Some("drop-1"), &[])?,
+                json!({}),
+                None,
+                StatusCode::CONFLICT,
+            ),
+        ] {
+            let (status, body) = owner_erase(&client, &base, &bearer, body, selected).await?;
+            assert_eq!(status, expected, "{who}: {body}");
+            assert!(present(&stack, note).await?, "{who} erased the note");
+        }
+
+        let (status, body) = retention_erase(
+            &client,
+            &base,
+            &removal(&[])?,
+            time::OffsetDateTime::now_utc(),
+        )
+        .await?;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "a removal on the retention route: {body}"
+        );
+        assert!(
+            present(&stack, note).await?,
+            "the retention route erased the note"
+        );
+        running.shutdown().await;
+        Ok(())
+    }
+    .await;
+    stack.cleanup();
+    result.expect("the owner erase refusals");
+}
+
+/// Only the owner erase route takes a credential for an owner the store does
+/// not hold: the MCP edge, the retention route and a spiice route refuse it.
+#[tokio::test]
+async fn an_unregistered_owner_reaches_no_route_but_the_owner_erase() {
+    let stack = Stack::new().await;
+    let result: TestResult = async {
+        let (running, base) = stack.boot(&[]).await?;
+        let client = reqwest::Client::new();
+        let stranger = Uuid::now_v7();
+        for bearer in [
+            stack.idp.bearer_for_owner(FORWARDER_SUB, stranger)?,
+            stack.idp.bearer_removal(stranger, Some("drop-1"), &[])?,
+        ] {
+            let response = mcp_post(&client, &base, &bearer)
+                .json(&json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "clientInfo": {"name": "test", "version": "1"},
+                    },
+                }))
+                .send()
+                .await?;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "the MCP edge");
+            let response = client
+                .get(format!("{base}{SLOW_PATH}"))
+                .header("Authorization", &bearer)
+                .send()
+                .await?;
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "a spiice route"
+            );
+            let (status, body) =
+                retention_erase(&client, &base, &bearer, time::OffsetDateTime::now_utc()).await?;
+            assert_eq!(
+                status,
+                StatusCode::UNAUTHORIZED,
+                "the retention route: {body}"
+            );
+        }
+        let bearer = stack.idp.bearer_removal(stranger, Some("drop-1"), &[])?;
+        let (status, body) = owner_erase(&client, &base, &bearer, json!({}), None).await?;
+        assert_eq!(status, StatusCode::OK, "the owner erase route: {body}");
+        running.shutdown().await;
+        Ok(())
+    }
+    .await;
+    stack.cleanup();
+    result.expect("an unregistered owner");
+}
+
+/// A spiice tool's context for `person`, as the host hands it to a tool.
+fn tool_ctx_for(running: &RunningProxiima, person: Uuid) -> proxiima::ToolCtx {
+    let owner = proxiima_core::OwnerId::new(person);
+    let authz = proxiima_core::test_fixtures::authenticated_context(
+        proxiima_core::AuthzContext::for_subject(owner.as_user(), proxiima::AuthPath::HostBearer),
+    );
+    proxiima::ToolCtx::new(
+        owner,
+        authz,
+        running.host().services().clone(),
+        proxiima::ToolCaller::new("test", "test", "0"),
+        running.host().engine().clone(),
+    )
+}
+
+/// A notebook insert on the spiice's own table, committed.
+async fn spiice_write(ctx: proxiima::ToolCtx, person: Uuid) -> Result<(), ToolError> {
+    let mut transaction = proxiima::spiice::owner_transaction(&ctx).await?;
+    transaction
+        .execute(
+            sqlx::query(
+                "INSERT INTO proxiima_example.notebooks (notebook_id, owner_id, name)
+                 VALUES ($1, $2, $3)",
+            )
+            .bind(Uuid::now_v7())
+            .bind(person)
+            .bind("after the removal"),
+        )
+        .await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
+fn assert_removed(result: &Result<(), ToolError>, who: &str) {
+    assert!(
+        matches!(
+            result,
+            Err(ToolError::Storage(proxiima_core::StorageError::Refused {
+                rule: proxiima_core::StorageRule::OwnerRemoved,
+                ..
+            }))
+        ),
+        "{who}: {result:?}"
+    );
+}
+
+/// Waits until `waiters` requests for the owner fence of `owner` queue.
+async fn wait_for_fence_waiters(pool: &sqlx::PgPool, owner: Uuid, waiters: i64) -> TestResult {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "WITH k AS (SELECT hashtextextended('proxiima-owner-fence:' || $1::text, 0) AS key)
+                 SELECT count(*)::bigint FROM pg_locks l CROSS JOIN k
+                  WHERE l.locktype = 'advisory' AND NOT l.granted
+                    AND l.classid::bigint = ((k.key >> 32) & 4294967295)
+                    AND l.objid::bigint = (k.key & 4294967295)",
+            )
+            .bind(owner)
+            .fetch_one(pool)
+            .await?;
+            if waiting >= waiters {
+                return Ok::<(), sqlx::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    Ok(())
+}
+
+/// A spiice's owner transaction holds the person's owner fence shared: one
+/// that waits for the erase and one begun after it are both refused.
+#[tokio::test]
+async fn a_spiice_transaction_for_a_removed_person_is_refused() {
+    let stack = Stack::new().await;
+    migrated_app::migrate_app::<(SpiiceHost, proxiima_example::ExampleSpiice)>(
+        stack.database.platform_url(),
+    )
+    .await;
+    let result: TestResult = async {
+        let (running, base) = stack
+            .boot_app::<(SpiiceHost, proxiima_example::ExampleSpiice)>(&[])
+            .await?;
+        let client = reqwest::Client::new();
+        let person = stack.new_person().await?;
+        let pool = sqlx::PgPool::connect(&stack.database.admin_url()).await?;
+        let mut holder = pool.acquire().await?;
+        sqlx::query("SELECT pg_advisory_lock_shared(hashtextextended('proxiima-owner-fence:' || $1::text, 0))")
+            .bind(person)
+            .execute(&mut *holder)
+            .await?;
+
+        let bearer = stack.idp.bearer_removal(person, Some("drop-1"), &[])?;
+        let erase = {
+            let (client, base) = (client.clone(), base.clone());
+            tokio::spawn(async move { owner_erase(&client, &base, &bearer, json!({}), None).await.map_err(|err| err.to_string()) })
+        };
+        wait_for_fence_waiters(&pool, person, 1).await?;
+        let waiting = tokio::spawn(spiice_write(tool_ctx_for(&running, person), person));
+        wait_for_fence_waiters(&pool, person, 2).await?;
+        sqlx::query("SELECT pg_advisory_unlock_shared(hashtextextended('proxiima-owner-fence:' || $1::text, 0))")
+            .bind(person)
+            .execute(&mut *holder)
+            .await?;
+
+        let (status, body) = erase.await??;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_removed(&waiting.await?, "a transaction waiting for the erase");
+        assert_removed(
+            &spiice_write(tool_ctx_for(&running, person), person).await,
+            "a transaction begun after the erase",
+        );
+        drop(holder);
+        pool.close().await;
+        running.shutdown().await;
+        Ok(())
+    }
+    .await;
+    stack.cleanup();
+    result.expect("a spiice transaction for a removed person");
 }

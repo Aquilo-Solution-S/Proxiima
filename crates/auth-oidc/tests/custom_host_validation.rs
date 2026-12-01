@@ -419,7 +419,7 @@ impl OwnerAccessPort for ForwardingOwnerAccess {
         &self,
         _subject: UserId,
         _owner: OwnerId,
-    ) -> Result<Option<proxiima_core::access::ForwarderRole>, AccessError> {
+    ) -> Result<Option<proxiima_core::access::ForwardedOwner>, AccessError> {
         panic!("the forwarded owner is resolved only after request owner agreement")
     }
 }

@@ -1013,6 +1013,12 @@ impl OwnerInversePort for RejectingStorage {
             "RejectingStorage rejects reads".into(),
         ))
     }
+
+    async fn cold_objects_pending(&self, _owner: crate::OwnerId) -> Result<u64, StorageError> {
+        Err(StorageError::Internal(
+            "RejectingStorage rejects reads".into(),
+        ))
+    }
 }
 
 #[async_trait::async_trait]

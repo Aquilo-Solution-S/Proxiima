@@ -59,6 +59,9 @@ pub trait OwnerInversePort: Send + Sync {
         auth: &crate::owner_inverse::ExportAuthorization,
         tables: &crate::owner_inverse::OwnerSurfaces,
     ) -> Result<crate::owner_inverse::OwnerExportBundle, StorageError>;
+
+    /// The purge queue's rows that still name `owner`.
+    async fn cold_objects_pending(&self, owner: crate::OwnerId) -> Result<u64, StorageError>;
 }
 
 /// THE provider seam for "who may erase an owner".

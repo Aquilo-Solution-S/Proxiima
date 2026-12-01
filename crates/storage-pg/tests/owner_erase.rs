@@ -863,10 +863,9 @@ async fn erase_personal_owner_drops_memory_keys_and_embeddings() {
 
 /// Whole-owner erase deletes the Owner's memories, vectors, heads and jobs
 /// but keeps its minimum route revision (`EraseRule::Never`, like the
-/// `owners` row). A write fence and a purge at revision 7 race the erase and
-/// all three commit with no deadlock; afterwards the minimum is 7 and a
-/// gateway lagging at revision 6 is refused, so the minimum never drops
-/// across the erase.
+/// `owners` row). A write fence and a purge at revision 7 raise the minimum,
+/// then the erase runs; afterwards the minimum is still 7, and every step for
+/// the removed person, at 7 or lagging at 6, answers `owner_removed`.
 #[tokio::test]
 async fn erase_personal_owner_keeps_the_minimum_route_revision() {
     use proxiima_core::embedding::{BoundEmbeddingClient, EmbeddingRoute};
@@ -904,21 +903,20 @@ async fn erase_personal_owner_keeps_the_minimum_route_revision() {
             user_id: user,
             drop_event_id: "test-drop".into(),
         });
-        let surfaces = contract_sidecar_tables();
-        let (erased, fenced, purged) = tokio::time::timeout(Duration::from_secs(30), async {
-            tokio::join!(
-                pg.erase_personal_owner(&auth, user, &surfaces),
-                engine.fence_embedding_writes_at_revision(&owner, 7),
-                engine.purge_embedding_spaces_at_revision(&owner, 7),
-            )
-        })
-        .await
-        .map_err(|_| "the erase, the fence and the purge did not all finish")?;
-        let OwnerEraseOutcome::Completed { .. } = erased? else {
+        assert!(matches!(
+            engine.fence_embedding_writes_at_revision(&owner, 7).await?,
+            proxiima_core::AtRevision::Done(_)
+        ));
+        assert!(matches!(
+            engine.purge_embedding_spaces_at_revision(&owner, 7).await?,
+            proxiima_core::AtRevision::Done(_)
+        ));
+        let OwnerEraseOutcome::Completed { .. } = pg
+            .erase_personal_owner(&auth, user, &contract_sidecar_tables())
+            .await?
+        else {
             panic!("expected a completed erase");
         };
-        assert!(matches!(fenced?, proxiima_core::AtRevision::Done(_)));
-        assert!(matches!(purged?, proxiima_core::AtRevision::Done(_)));
 
         let left: (i64, i64, i64, i64) = sqlx::query_as(
             "SELECT (SELECT count(*) FROM proxiima_core.memory WHERE owner_id = $1),
@@ -945,11 +943,58 @@ async fn erase_personal_owner_keeps_the_minimum_route_revision() {
         };
         assert_eq!(floor().await?, Some(7), "the erase keeps the minimum");
 
+        assert_removed(
+            "a purge at the minimum",
+            &engine.purge_embedding_spaces_at_revision(&owner, 7).await,
+        );
         router.set_route(owner, route_at(6));
         let lagging = engine.purge_embedding_spaces_at_revision(&owner, 6).await;
-        assert!(
-            matches!(lagging, Ok(proxiima_core::AtRevision::RouteMoved)),
-            "a purge below the kept minimum deletes nothing: {lagging:?}"
+        // Every step at a revision answers the removed person with the same
+        // typed refusal, and none of them deletes or records anything.
+        assert_removed("a purge", &lagging);
+        assert_removed(
+            "a fence",
+            &engine.fence_embedding_writes_at_revision(&owner, 6).await,
+        );
+        assert_removed(
+            "a coverage read",
+            &engine.embedding_coverage_at_revision(&owner, 6).await,
+        );
+        assert_removed(
+            "a reconcile",
+            &engine
+                .reconcile_embeddings_for_owner_at_revision(
+                    &owner,
+                    proxiima_core::EmbeddingReconcileScope::MissingOnly,
+                    Some(10),
+                    6,
+                )
+                .await,
+        );
+        // A write admitted below the minimum answers the removal, not a
+        // stale route: the floor refusal reads the mark.
+        let write = proxiima_core::verbs::fact_ingest::AuthorizedFactWrite::new_for_tests(
+            OwnerWritePermit::new_for_tests(owner, MemoryKind::Fact),
+            draft(Some(("src", "k3"))),
+            None,
+            Vec::new(),
+        );
+        assert_removed(
+            "a fact write",
+            &pg.ingest_authorized_fact_atomic(&write, &route_at(6).write_spaces(owner))
+                .await,
+        );
+        // An enqueue below the minimum likewise.
+        assert_removed(
+            "an enqueue",
+            &proxiima_core::storage_ports::EmbeddingJobPort::enqueue_missing_embedding_jobs(
+                &pg,
+                &permit,
+                &route_at(6).write_spaces(owner),
+                10,
+                &[],
+            )
+            .await,
         );
         assert_eq!(floor().await?, Some(7), "the minimum never drops");
         Ok(())
@@ -957,6 +1002,20 @@ async fn erase_personal_owner_keeps_the_minimum_route_revision() {
     .await;
     let _ = drop_db(&db_name).await;
     result.expect("owner erase keeps the minimum route revision");
+}
+
+/// Asserts that a step at a route revision refused a removed owner.
+fn assert_removed<T: std::fmt::Debug>(step: &str, answer: &Result<T, StorageError>) {
+    assert!(
+        matches!(
+            answer,
+            Err(StorageError::Refused {
+                rule: proxiima_core::StorageRule::OwnerRemoved,
+                ..
+            })
+        ),
+        "{step} answers owner_removed: {answer:?}"
+    );
 }
 
 /// #488: forget keeps the row, so an owner erase finds a forgotten memory in
@@ -2514,10 +2573,13 @@ async fn owner_erase_excludes_a_memory_transferred_away_before_its_fence() {
     result.expect("owner erase vs transfer barrier failed");
 }
 
-/// The destination half of transfer's two-owner fence is observable too. An
-/// initially empty destination erase queues after transfer has minted the
-/// destination owner and acquired its exclusive fence; transfer then commits the
-/// moved series, making the destination erase's empty snapshot stale.
+/// The destination half of transfer's two-owner fence is observable too. The
+/// erase of an empty destination group queues after transfer acquired its
+/// exclusive fence; transfer then commits the moved series, making the
+/// destination erase's empty snapshot stale. The group is registered first:
+/// an id the transfer registers as a person while the erase waits is a
+/// person when the erase reads it again under the fence, and a group erase
+/// refuses it (`an_erase_answers_on_a_registration_a_move_committed_while_it_waited`).
 #[tokio::test]
 async fn destination_erase_includes_a_memory_transferred_in_before_its_fence() {
     const TRANSFER_GATE: i64 = 7_514_006;
@@ -2527,6 +2589,7 @@ async fn destination_erase_includes_a_memory_transferred_in_before_its_fence() {
         let pool = pg.pool_for_tests();
         let source = OwnerId::from(UserId::new(Uuid::now_v7()));
         let destination = OwnerId::from(GroupId::new(Uuid::now_v7()));
+        create_group(pool, destination.as_group()).await?;
         let permit = OwnerWritePermit::new_for_tests(source, MemoryKind::Fact);
         let written = pg
             .ingest_fact_atomic(
@@ -2619,6 +2682,8 @@ async fn destination_source_erase_includes_a_series_transferred_in_before_its_fe
         let source = OwnerId::from(UserId::new(Uuid::now_v7()));
         let destination_id = GroupId::new(Uuid::now_v7());
         let destination = OwnerId::from(destination_id);
+        // Registered first, as in the whole-owner case above.
+        create_group(pool, destination_id).await?;
         let permit = OwnerWritePermit::new_for_tests(source, MemoryKind::Fact);
         let source_id = SourceId::new("destination-source-race");
         let written = pg

@@ -820,52 +820,81 @@ impl PublicationOriginEligibilityPort for PgStorage {
         original_owner: proxiima_core::OwnerId,
         fact_id: proxiima_core::MemoryId,
     ) -> Result<PublicationOriginEligibility, StorageError> {
-        // Hold, through the caller's host-state write and commit, the shared
-        // fence of the argued original owner (an origin answers Eligible only
-        // for it) and, when the caller can see the row, of the Fact's physical
-        // owner, sorted together, then the Fact's version lock. A whole-owner
-        // erase of the original owner holds its fence exclusively; an erase of
-        // a physical owner the caller cannot see takes the version lock of
-        // the Facts it received by transfer (`lock_received_published_facts`).
-        // Opening a nested pool transaction here would split the eligibility
-        // decision from that write and permit a time-of-check race.
-        let fact = fact_id.into_inner();
-        let physical: Option<Uuid> = sqlx::query_scalar(
-            "SELECT owner_id FROM proxiima_core.memory_including_forgotten WHERE t = $1",
-        )
-        .bind(fact)
-        .fetch_optional(tx.as_mut())
-        .await
-        .map_err(map_err)?;
-        let owners: Vec<proxiima_core::OwnerId> = std::iter::once(original_owner)
-            .chain(physical.map(Into::into))
-            .collect();
-        crate::access::fences::lock_owner_fences_shared_tx(tx, &owners).await?;
-        super::forget::lock_lifecycle_targets_tx(tx, &[fact]).await?;
-        let owner_id = original_owner.into_inner();
-        let eligible: bool = sqlx::query_scalar(
-            "SELECT EXISTS (
-                SELECT 1
-                  FROM proxiima_core.publication_origin origin
-                 WHERE origin.t = $1
-                   AND origin.original_owner_id = $2
-                   AND NOT EXISTS (
-                       SELECT 1 FROM proxiima_core.erased_pin_target erased
-                        WHERE erased.t = origin.t
-                   )
-            )",
-        )
-        .bind(fact_id.into_inner())
-        .bind(owner_id)
-        .fetch_one(tx.as_mut())
-        .await
-        .map_err(map_err)?;
-        Ok(if eligible {
-            PublicationOriginEligibility::Eligible
-        } else {
-            PublicationOriginEligibility::Ineligible
-        })
+        // A removed owner stays removed, and every fence acquisition refuses
+        // it (`Proxiima.ErasureExport.removedOwnerOrder`): an origin it held
+        // is revoked, so the answer is the negative one, which names no
+        // foreign owner. The check runs under a savepoint, so a refusal at
+        // any of its steps leaves the caller's transaction usable; the
+        // savepoint's release keeps its locks for the caller's commit.
+        let mut checked = sqlx::Connection::begin(tx.as_mut())
+            .await
+            .map_err(map_err)?;
+        match origin_eligibility(&mut checked, original_owner, fact_id).await {
+            Ok(eligibility) => {
+                checked.commit().await.map_err(map_err)?;
+                Ok(eligibility)
+            }
+            Err(StorageError::Refused {
+                rule: proxiima_core::StorageRule::OwnerRemoved,
+                ..
+            }) => {
+                checked.rollback().await.map_err(map_err)?;
+                Ok(PublicationOriginEligibility::Ineligible)
+            }
+            Err(other) => Err(other),
+        }
     }
+}
+
+/// Hold, through the caller's host-state write and commit, the shared fence
+/// of the argued original owner (an origin answers Eligible only for it)
+/// and, when the caller can see the row, of the Fact's physical owner, sorted
+/// together, then the Fact's version lock. A whole-owner erase of the
+/// original owner holds its fence exclusively; an erase of a physical owner
+/// the caller cannot see takes the version lock of the Facts it received by
+/// transfer (`lock_received_published_facts`). Opening a nested pool
+/// transaction here would split the eligibility decision from that write and
+/// permit a time-of-check race.
+async fn origin_eligibility(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    original_owner: proxiima_core::OwnerId,
+    fact_id: proxiima_core::MemoryId,
+) -> Result<PublicationOriginEligibility, StorageError> {
+    let fact = fact_id.into_inner();
+    let physical: Option<Uuid> = sqlx::query_scalar(
+        "SELECT owner_id FROM proxiima_core.memory_including_forgotten WHERE t = $1",
+    )
+    .bind(fact)
+    .fetch_optional(tx.as_mut())
+    .await
+    .map_err(map_err)?;
+    let owners: Vec<proxiima_core::OwnerId> = std::iter::once(original_owner)
+        .chain(physical.map(Into::into))
+        .collect();
+    crate::access::fences::lock_owner_fences_shared_tx(tx, &owners).await?;
+    super::forget::lock_lifecycle_targets_tx(tx, &[fact]).await?;
+    let eligible: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1
+              FROM proxiima_core.publication_origin origin
+             WHERE origin.t = $1
+               AND origin.original_owner_id = $2
+               AND NOT EXISTS (
+                   SELECT 1 FROM proxiima_core.erased_pin_target erased
+                    WHERE erased.t = origin.t
+               )
+        )",
+    )
+    .bind(fact)
+    .bind(original_owner.into_inner())
+    .fetch_one(tx.as_mut())
+    .await
+    .map_err(map_err)?;
+    Ok(if eligible {
+        PublicationOriginEligibility::Eligible
+    } else {
+        PublicationOriginEligibility::Ineligible
+    })
 }
 
 impl PgStorage {

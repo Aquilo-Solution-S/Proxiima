@@ -1624,3 +1624,77 @@ mod dispatcher {
         result.expect("unregistered command refusal");
     }
 }
+
+/// A host-state command holds its owner's fence shared, so one for a person
+/// the store's erase removed is refused.
+#[tokio::test]
+async fn a_host_state_command_for_a_removed_person_is_refused() {
+    let split_db = clone_split_core_db("proxiima_uow_hs_removed")
+        .await
+        .expect("PG required");
+    let (url, platform_url) = (
+        split_db.runtime_url().to_owned(),
+        split_db.platform_url().to_owned(),
+    );
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let participant = Arc::new(HostFixtureParticipant::default());
+        let built = boot_fixture(
+            &url,
+            &platform_url,
+            company_owner(Uuid::now_v7()),
+            Some(participant),
+        )
+        .await?;
+        let engine = built.host().engine().clone();
+        let person = UserId::new(Uuid::now_v7());
+        let owner = OwnerId::from(person);
+
+        // The home's signed word, as the stock host's route verifies it.
+        let mut claims = serde_json::Map::new();
+        claims.insert("vouch".into(), serde_json::json!("owner-removal"));
+        claims.insert("drop".into(), serde_json::json!("drop-1"));
+        let vouched = AuthzContext::from_verified_forwarded_owner(
+            UserId::new(Uuid::now_v7()),
+            owner,
+            proxiima_core::ForwardedReach::WHOLE,
+            proxiima_core::WriterAttribution {
+                by: person.into_inner(),
+                via: None,
+            },
+        )
+        .with_verified_claims(claims);
+        let system = AuthzContext::for_system(
+            built.system_authority(),
+            proxiima_core::OwnerRoles::empty_for_subject(UserId::new(Uuid::nil())),
+        );
+        let outcome = engine
+            .erase_removed_person(
+                &system,
+                proxiima_core::VouchedRemoval::from_verified(&vouched)?,
+            )
+            .await?;
+        assert!(
+            matches!(outcome, proxiima_core::OwnerEraseOutcome::Completed { .. }),
+            "{outcome:?}"
+        );
+
+        let authz = proxiima_core::test_fixtures::authenticated_context(AuthzContext::for_subject(
+            person,
+            AuthPath::HostBearer,
+        ));
+        let mut unit = engine.unit_of_work(&authz).await?;
+        let refused = unit
+            .apply_host_state(FixtureHostCommand::Read {
+                owner,
+                invocation_id: proxiima_core::MemoryId::new(Uuid::now_v7()),
+            })
+            .await
+            .expect_err("a host-state command for a removed person");
+        assert!(refused.message.contains("is removed"), "{refused:?}");
+        built.shutdown().await;
+        Ok(())
+    }
+    .await;
+    drop(split_db);
+    result.expect("a host-state command for a removed person");
+}

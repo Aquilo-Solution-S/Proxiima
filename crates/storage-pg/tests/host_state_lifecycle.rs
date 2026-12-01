@@ -1354,7 +1354,8 @@ async fn source_erase_exclusive_fence_makes_waiting_origin_check_see_revocation(
 ///
 /// The erase of A is held inside its host callback, with every lock it takes
 /// still held. A write of B, through a unit of work and through the direct
-/// admission path, commits meanwhile; a write of A waits for the erase.
+/// admission path, commits meanwhile; a write of A waits for the erase and
+/// then meets A removed (`Proxiima.ErasureExport.removedOwnerOrder`).
 #[tokio::test]
 async fn an_erase_fences_its_own_owner_and_no_other() {
     let (db_name, pg, lifecycle) = fresh_pg(6).await;
@@ -1395,7 +1396,13 @@ async fn an_erase_fences_its_own_owner_and_no_other() {
 
         let waiting_pg = pg.clone();
         let waiting = tokio::spawn(async move {
-            ingest(&waiting_pg, erased, "source-a", "erased-owner-during-erase").await
+            waiting_pg
+                .ingest_fact_atomic(
+                    &OwnerWritePermit::new_for_tests(erased, MemoryKind::Fact),
+                    &draft("source-a", "erased-owner-during-erase"),
+                    None,
+                )
+                .await
         });
         assert!(
             wait_for_advisory_waiters(pool, 1).await,
@@ -1406,7 +1413,16 @@ async fn an_erase_fences_its_own_owner_and_no_other() {
         gate.release.notify_one();
         assert!(matches!(erase.await??, OwnerEraseOutcome::Completed { .. }));
         lifecycle.set_erase_gate(None);
-        waiting.await?;
+        assert!(
+            matches!(
+                waiting.await?,
+                Err(proxiima_core::StorageError::Refused {
+                    rule: proxiima_core::StorageRule::OwnerRemoved,
+                    ..
+                })
+            ),
+            "the erased person's write is refused once the erase commits"
+        );
         assert_eq!(host_fact_count(pool, erased).await, 0);
         Ok(())
     }
@@ -2911,8 +2927,14 @@ async fn forget_restore_and_a_forget_only_unit_wait_for_an_erasing_owners_fence(
             ("unit forget", unit.await?),
         ] {
             assert!(
-                matches!(outcome, Err(StorageError::NotFound)),
-                "{name} finds nothing left of the erased owner: {outcome:?}"
+                matches!(
+                    outcome,
+                    Err(StorageError::Refused {
+                        rule: proxiima_core::StorageRule::OwnerRemoved,
+                        ..
+                    })
+                ),
+                "{name} is refused for the removed owner: {outcome:?}"
             );
         }
         assert_eq!(memory_rows_of(pool, erased).await, 0);
@@ -3075,6 +3097,108 @@ async fn an_origin_check_waits_for_the_erase_of_the_physical_owner_of_a_transfer
     origin_check_waits_for_the_erase_of(false).await;
 }
 
+/// The origin check fences the owners it read and then takes the Fact's
+/// version lock, which fences the Fact's owner again. Here the Fact moves
+/// from X to Y while the check waits on the original owner's fence, and Y's
+/// erase holds Y's fence when the check reaches its version lock. The erase
+/// removes Y, so that later step meets a removed owner: the answer is still
+/// the negative one, and the caller's transaction still commits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_origin_check_that_meets_a_removed_owner_at_its_version_lock_is_ineligible() {
+    let (db_name, pg, lifecycle) = fresh_pg(8).await;
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let pool = pg.pool_for_tests();
+        let mut ids = [Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7()];
+        ids.sort();
+        // The original owner sorts first, so the check takes its fence first.
+        let [original, first_holder, next_holder] = ids.map(|id| OwnerId::from(UserId::new(id)));
+        let fact = ingest(&pg, original, "source-a", "published").await;
+        // Raw INSERT on purpose, as in `origin_check_waits_for_the_erase_of`.
+        sqlx::query(
+            "INSERT INTO proxiima_core.publication_origin (t, original_owner_id, source_id)
+             VALUES ($1, $2, 'source-a')",
+        )
+        .bind(fact.into_inner())
+        .bind(original.into_inner())
+        .execute(pool)
+        .await?;
+        let transfer = |from: OwnerId, to: OwnerId| {
+            let pg = pg.clone();
+            async move {
+                pg.transfer_to_owner(
+                    &OwnerWritePermit::transfer_for_tests(from, MemoryKind::Fact, to),
+                    EntityId::Memory(fact),
+                    to,
+                    pg.surfaces(),
+                    &proxiima_core::WriteSpaces::declined(),
+                )
+                .await
+            }
+        };
+        assert!(transfer(original, first_holder).await?);
+
+        let original_fence = format!("proxiima-owner-fence:{}", original.into_inner());
+        let mut holder = pool.acquire().await?;
+        sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
+            .bind(&original_fence)
+            .execute(&mut *holder)
+            .await?;
+        let check_pg = pg.clone();
+        let check_pool = pool.clone();
+        let check = tokio::spawn(async move {
+            let mut tx = check_pool.begin().await.expect("begin checked UoW");
+            let eligibility = PublicationOriginEligibilityPort::check_in_transaction(
+                check_pg.as_ref(),
+                &mut tx,
+                original,
+                fact,
+            )
+            .await
+            .expect("a removed owner at any step is a negative answer");
+            tx.commit().await.expect("the checked UoW still commits");
+            eligibility
+        });
+        assert!(
+            wait_for_owner_fence_waiters(pool, original, 1).await,
+            "the check waits on the original owner's fence"
+        );
+        assert!(transfer(first_holder, next_holder).await?);
+
+        let gate = Arc::new(CallbackGate::default());
+        lifecycle.set_erase_gate(Some(gate.clone()));
+        let erase_pg = pg.clone();
+        let erase = tokio::spawn(async move {
+            erase_pg
+                .erase_personal_owner(
+                    &erase_auth(next_holder, None),
+                    next_holder.as_user(),
+                    erase_pg.surfaces(),
+                )
+                .await
+        });
+        gate.entered.notified().await;
+        sqlx::query("SELECT pg_advisory_unlock(hashtextextended($1, 0))")
+            .bind(&original_fence)
+            .execute(&mut *holder)
+            .await?;
+        assert!(
+            wait_for_owner_fence_waiters(pool, next_holder, 1).await,
+            "the check's version lock waits on the erasing owner's fence"
+        );
+        assert!(!check.is_finished());
+
+        gate.release.notify_one();
+        assert!(matches!(erase.await??, OwnerEraseOutcome::Completed { .. }));
+        lifecycle.set_erase_gate(None);
+        assert_eq!(check.await?, PublicationOriginEligibility::Ineligible);
+        Ok(())
+    }
+    .await;
+    lifecycle.set_erase_gate(None);
+    close_pg(&db_name).await;
+    result.expect("a removed owner at the version lock answers Ineligible");
+}
+
 /// A writer of Y that pins a memory of X meets the whole-owner erase of X on
 /// X's fence, not on a lock per memory of X.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3127,7 +3251,7 @@ async fn a_pin_of_an_erasing_owners_memory_waits_for_the_erase_and_is_then_refus
             matches!(
                 refused,
                 Err(StorageError::Refused {
-                    rule: proxiima_core::StorageRule::ReferencePinMissing,
+                    rule: proxiima_core::StorageRule::OwnerRemoved,
                     ..
                 })
             ),
@@ -3480,23 +3604,19 @@ async fn pin_writer_against_erase(pin: Pin, erase_first: bool) {
             let refused = writing
                 .await?
                 .expect_err("the pin of an erased memory is refused");
+            // The pin waited on the erased owner's fence, which refuses a
+            // removed owner (`Proxiima.ErasureExport.removedOwnerOrder`).
             let refused = proxiima_storage_pg::map_err(refused);
-            match pin {
-                Pin::RuntimeMemoryRef => assert!(
-                    matches!(
-                        refused,
-                        StorageError::Refused {
-                            rule: proxiima_core::StorageRule::ReferencePinMissing,
-                            ..
-                        }
-                    ),
-                    "{refused:?}"
+            assert!(
+                matches!(
+                    refused,
+                    StorageError::Refused {
+                        rule: proxiima_core::StorageRule::OwnerRemoved,
+                        ..
+                    }
                 ),
-                Pin::GoalEvidence => assert!(
-                    refused.to_string().contains("names erased target"),
-                    "{refused:?}"
-                ),
-            }
+                "{refused:?}"
+            );
             assert_eq!(memory_rows_of(pool, writer).await, 0);
         } else {
             let (release, released) = tokio::sync::oneshot::channel();

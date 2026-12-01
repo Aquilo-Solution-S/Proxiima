@@ -42,7 +42,9 @@ pub(crate) async fn lock_evolution_tables_for_erase_tx(
 /// whole-owner erase takes the single-owner fence exclusively, which excludes
 /// every version-lock holder on the owner's rows, so it takes no version, handle
 /// or origin locks of its own. Multi-owner transfers use the separate
-/// canonical-order exclusive helper below.
+/// canonical-order exclusive helper below. The shared fence refuses an owner
+/// a whole personal owner erase removed
+/// (`Proxiima.ErasureExport.removedOwnerOrder`).
 ///
 /// # Errors
 ///
@@ -68,12 +70,21 @@ pub(crate) async fn lock_owner_fences_shared_tx(
     lock_owner_fences(tx, owners, false).await
 }
 
-/// Acquire an exclusive owner fence for the whole-owner erase boundary.
-pub(crate) async fn lock_owner_fence_exclusive_tx(
+/// Acquire an exclusive owner fence for the whole-owner erase boundary,
+/// through `proxiima_core.lock_owner_fence_for_erase`: the one acquisition
+/// that does not refuse a removed owner, so an erase of an owner it already
+/// removed finishes (`Proxiima.ErasureExport.removedOwnerOrder`). Only the
+/// erase calls it; the runtime role may not execute it.
+pub(crate) async fn lock_owner_fence_for_erase_tx(
     tx: &mut Transaction<'_, Postgres>,
     owner: &OwnerId,
 ) -> Result<(), StorageError> {
-    lock_owner_fences(tx, std::slice::from_ref(owner), true).await
+    sqlx::query("SELECT proxiima_core.lock_owner_fence_for_erase($1)")
+        .bind(owner.into_inner())
+        .execute(&mut **tx)
+        .await
+        .map_err(map_err)?;
+    Ok(())
 }
 
 /// Non-blocking shared owner fence (`try_lock` counterpart of
@@ -81,6 +92,11 @@ pub(crate) async fn lock_owner_fence_exclusive_tx(
 /// or transfer holds the owner's exclusive fence. Allows background vector
 /// debt drain and sweep repair to serialize against whole-owner erase while
 /// keeping whole-owner erase at O(1) advisory locks regardless of corpus size.
+///
+/// It does not refuse a removed owner, and need not: the erase that removed
+/// the owner settled its debt, and no row of a removed owner can be written
+/// again, since every other fence acquisition refuses it, so the drain finds
+/// nothing of that owner to settle.
 pub(crate) async fn try_lock_owner_fence_shared(
     tx: &mut sqlx::PgConnection,
     owner: OwnerId,
@@ -111,9 +127,10 @@ pub(crate) async fn lock_owner_fences_exclusive_tx(
     lock_owner_fences(tx, owners, true).await
 }
 
-/// The one owner-fence acquisition. The entry points above differ only in arity
-/// and lock mode; the key, the sorted order and the exclusive-owner record live
-/// in `proxiima_core.lock_owner_fences`, the one taker of the key.
+/// The owner-fence acquisition for every caller but the erase. The entry
+/// points above differ only in arity and lock mode; the key, the sorted order,
+/// the exclusive-owner record and the refusal of a removed owner live in
+/// `proxiima_core.lock_owner_fences`.
 async fn lock_owner_fences(
     tx: &mut Transaction<'_, Postgres>,
     owners: &[OwnerId],

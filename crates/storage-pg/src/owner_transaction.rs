@@ -116,7 +116,12 @@ impl OwnerTransactions {
             .ok_or_else(|| {
                 StorageError::Forbidden("authenticated scope for the served owner required".into())
             })?;
-        self.begin(scope).await
+        let mut transaction = self.begin(scope).await?;
+        // Every write holds its owner's fence shared, which refuses a removed
+        // owner and lets that owner's erase wait for the transaction.
+        crate::access::fences::lock_owner_fence_shared_tx(&mut transaction.transaction, &owner)
+            .await?;
+        Ok(transaction)
     }
 
     /// Begin a transaction under `scope`, as

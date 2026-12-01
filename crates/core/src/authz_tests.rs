@@ -248,11 +248,11 @@ impl OwnerAccessPort for ForwardedOwnerAccess {
         &self,
         subject: UserId,
         owner: OwnerId,
-    ) -> Result<Option<crate::ForwarderRole>, crate::AccessError> {
+    ) -> Result<Option<crate::ForwardedOwner>, crate::AccessError> {
         self.probes.fetch_add(1, Ordering::SeqCst);
         Ok(
             (subject == self.subject && owner == self.owner && self.registered)
-                .then_some(self.role),
+                .then_some(crate::ForwardedOwner::Registered(self.role)),
         )
     }
 }
@@ -327,10 +327,7 @@ async fn forwarded_owner_scope_is_exact_and_keeps_the_forwarding_identity() {
                     .is_none()
             );
             assert!(
-                pending
-                    .with_authenticated_forwarded_owner(&port, owner)
-                    .await
-                    .is_none(),
+                registered(&pending, &port, owner).await.is_none(),
                 "unsealed claims grant nothing"
             );
             let sealed = authenticate(
@@ -339,21 +336,13 @@ async fn forwarded_owner_scope_is_exact_and_keeps_the_forwarding_identity() {
             )
             .await
             .unwrap();
-            assert!(
-                sealed
-                    .with_authenticated_forwarded_owner(&port, unrelated)
-                    .await
-                    .is_none()
-            );
+            assert!(registered(&sealed, &port, unrelated).await.is_none());
             assert_eq!(
                 port.probes.load(Ordering::SeqCst),
                 0,
                 "selection mismatch must precede target lookup"
             );
-            let bound = sealed
-                .with_authenticated_forwarded_owner(&port, owner)
-                .await
-                .unwrap();
+            let bound = registered(&sealed, &port, owner).await.unwrap();
             assert_eq!(port.probes.load(Ordering::SeqCst), 1);
             assert_eq!(bound.subject(), subject);
             assert_eq!(bound.writer(), forwarded_writer());
@@ -441,9 +430,7 @@ async fn forwarded_owner_reads_no_further_than_its_claimed_reach() {
             )
             .await
             .unwrap();
-            let bound = sealed
-                .with_authenticated_forwarded_owner(&port, owner)
-                .await;
+            let bound = registered(&sealed, &port, owner).await;
             for kind in MemoryKind::ALL {
                 assert_eq!(
                     bound
@@ -490,12 +477,7 @@ async fn forwarded_owner_refuses_expiry_unknown_owners_and_unconfigured_subjects
     )
     .with_expires_at(Some(SystemTime::UNIX_EPOCH))
     .seal_verified_scope();
-    assert!(
-        expired
-            .with_authenticated_forwarded_owner(&port, owner)
-            .await
-            .is_none()
-    );
+    assert!(registered(&expired, &port, owner).await.is_none());
     let unconfigured = AuthzContext::from_verified_forwarded_owner(
         UserId::new(uuid::Uuid::now_v7()),
         owner,
@@ -503,12 +485,7 @@ async fn forwarded_owner_refuses_expiry_unknown_owners_and_unconfigured_subjects
         forwarded_writer(),
     )
     .seal_verified_scope();
-    assert!(
-        unconfigured
-            .with_authenticated_forwarded_owner(&port, owner)
-            .await
-            .is_none()
-    );
+    assert!(registered(&unconfigured, &port, owner).await.is_none());
     assert_eq!(port.probes.load(Ordering::SeqCst), 0);
     let unknown = AuthzContext::from_verified_forwarded_owner(
         subject,
@@ -517,12 +494,7 @@ async fn forwarded_owner_refuses_expiry_unknown_owners_and_unconfigured_subjects
         forwarded_writer(),
     )
     .seal_verified_scope();
-    assert!(
-        unknown
-            .with_authenticated_forwarded_owner(&port, owner)
-            .await
-            .is_none()
-    );
+    assert!(registered(&unknown, &port, owner).await.is_none());
     assert_eq!(port.probes.load(Ordering::SeqCst), 1);
 }
 
@@ -552,10 +524,7 @@ async fn forwarded_owner_binding_cannot_extend_the_sealed_expiry() {
         (Some(sealed_expiry + Duration::from_mins(1)), sealed_expiry),
         (Some(earlier), earlier),
     ] {
-        let bound = pending
-            .clone()
-            .with_expires_at(changed)
-            .with_authenticated_forwarded_owner(&port, owner)
+        let bound = registered(&pending.clone().with_expires_at(changed), &port, owner)
             .await
             .unwrap();
         assert_eq!(bound.expires_at(), Some(expected));
@@ -566,12 +535,7 @@ async fn forwarded_owner_binding_cannot_extend_the_sealed_expiry() {
         );
     }
     let expired = pending.with_expires_at(Some(SystemTime::UNIX_EPOCH));
-    assert!(
-        expired
-            .with_authenticated_forwarded_owner(&port, owner)
-            .await
-            .is_none()
-    );
+    assert!(registered(&expired, &port, owner).await.is_none());
     assert_eq!(port.probes.load(Ordering::SeqCst), 3);
 }
 
@@ -1682,4 +1646,17 @@ async fn goal_principal_is_only_direct_unconfined_bearer() {
             .goal_principal()
             .is_none()
     );
+}
+
+/// Bind `context` to `owner` through `port`: the context a registered
+/// owner's binding gives, and none for an unregistered owner's.
+async fn registered(
+    context: &AuthzContext,
+    port: &dyn OwnerAccessPort,
+    owner: OwnerId,
+) -> Option<AuthzContext> {
+    match context.bind_forwarded_owner(port, owner).await? {
+        ForwardedBinding::Registered(context) => Some(context),
+        ForwardedBinding::Unregistered(_) => None,
+    }
 }

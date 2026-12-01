@@ -698,6 +698,7 @@ pub async fn dump_database(
                 | "holder_space_count"
                 | "holder_series"
                 | "holder_blob"
+                | "removed_owners"
                 | "vector_index_debt"
                 | "publication_backlog"
                 | "retention"

@@ -437,7 +437,7 @@ async fn drain_debt_skips_an_owner_whose_exclusive_fence_is_held() {
     .unwrap();
 
     let mut erase_tx = pool.begin().await.unwrap();
-    crate::access::fences::lock_owner_fence_exclusive_tx(&mut erase_tx, &owner)
+    crate::access::fences::lock_owner_fence_for_erase_tx(&mut erase_tx, &owner)
         .await
         .unwrap();
     let vectors = StoreVectors::Remote(index.clone());
@@ -664,7 +664,7 @@ async fn drain_debt_advances_past_locked_owner_prefix_to_pay_later_owners() {
     }
 
     let mut erase_tx = pool.begin().await.unwrap();
-    crate::access::fences::lock_owner_fence_exclusive_tx(&mut erase_tx, &owner_a)
+    crate::access::fences::lock_owner_fence_for_erase_tx(&mut erase_tx, &owner_a)
         .await
         .unwrap();
 

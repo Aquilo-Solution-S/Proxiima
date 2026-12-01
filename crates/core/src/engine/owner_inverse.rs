@@ -6,7 +6,7 @@ use crate::error::ProtocolError;
 use crate::owner_inverse::{
     EraseAuthorization, ExportAuthorization, OwnerEraseContext, OwnerEraseOutcome,
     OwnerEraseRefusal, OwnerEraseTarget, OwnerExportBundle, OwnerExportContext, OwnerExportTarget,
-    OwnerSurfaces,
+    OwnerSurfaces, RemovalError, VouchedRemoval,
 };
 use crate::storage_ports::{OperatorMaintenanceProof, OwnerEraseAuthorityHandle};
 use crate::{EmbeddingAnnObservability, EmbeddingOrphanSweepOutcome};
@@ -18,6 +18,19 @@ enum EraseAdmission {
     Admitted(EraseAuthorization),
     /// Turned away with the operation ID carried by the receipt.
     Refused(OwnerEraseOutcome),
+}
+
+/// What shows that a personal owner was dropped.
+enum DropEvidence<'a> {
+    /// A group owner declares no drop event; storage rechecks abandonment.
+    None,
+    /// The host's drop proof port is asked.
+    AskHost {
+        user_id: UserId,
+        drop_event_id: &'a str,
+    },
+    /// The host's signed claims vouched for it ([`VouchedRemoval`]).
+    Vouched,
 }
 
 /// The answer to an authority question, or the port that must give it.
@@ -216,14 +229,13 @@ impl Engine {
     /// Drain shared-database users to one release before admitting owner erase,
     /// because the fencing protocol can differ between releases.
     ///
-    /// `drop_event` is `Some` exactly for the two personal targets. A group
-    /// owner declares no drop event; its abandonment is what storage rechecks
-    /// under lock instead.
+    /// A group owner declares no drop event; its abandonment is what storage
+    /// rechecks under lock instead.
     async fn admit_erase(
         &self,
         authz: &AuthzContext,
         target: OwnerEraseTarget,
-        drop_event: Option<(UserId, &str)>,
+        drop: DropEvidence<'_>,
     ) -> Result<EraseAdmission, ProtocolError> {
         let audit = Self::erase_context(authz, target.clone());
         let operation_id = audit.operation_id();
@@ -234,17 +246,25 @@ impl Engine {
             }));
         }
 
-        let drop_proof_verified = drop_event.is_some();
-        if let Some((user_id, drop_event_id)) = drop_event
-            && let Err(reason) = self
+        let drop_proof_verified = match drop {
+            DropEvidence::None => false,
+            DropEvidence::Vouched => true,
+            DropEvidence::AskHost {
+                user_id,
+                drop_event_id,
+            } => match self
                 .verify_personal_owner_drop(user_id, drop_event_id)
                 .await
-        {
-            return Ok(EraseAdmission::Refused(OwnerEraseOutcome::Refused {
-                operation_id,
-                reason,
-            }));
-        }
+            {
+                Ok(verified) => verified,
+                Err(reason) => {
+                    return Ok(EraseAdmission::Refused(OwnerEraseOutcome::Refused {
+                        operation_id,
+                        reason,
+                    }));
+                }
+            },
+        };
 
         Ok(EraseAdmission::Admitted(EraseAuthorization::new(
             audit,
@@ -296,7 +316,11 @@ impl Engine {
         group_id: GroupId,
     ) -> Result<OwnerEraseOutcome, ProtocolError> {
         let auth = match self
-            .admit_erase(authz, OwnerEraseTarget::GroupOwner { group_id }, None)
+            .admit_erase(
+                authz,
+                OwnerEraseTarget::GroupOwner { group_id },
+                DropEvidence::None,
+            )
             .await?
         {
             EraseAdmission::Admitted(auth) => auth,
@@ -329,20 +353,97 @@ impl Engine {
             user_id,
             drop_event_id: drop_event_id.clone(),
         };
+        let drop = DropEvidence::AskHost {
+            user_id,
+            drop_event_id: &drop_event_id,
+        };
+        self.erase_dropped_person(authz, target, drop)
+            .await
+            .map_err(|err| match err {
+                RemovalError::Admission(err) => err,
+                RemovalError::Storage(e) => {
+                    ProtocolError::internal(format!("erase_personal_owner: {e}"))
+                }
+            })
+    }
+
+    /// Erase a removed person on the host's signed word: [`VouchedRemoval`]
+    /// stands in for the drop proof port. The erase marks the person removed
+    /// even where the store held nothing of them, so a later write for that
+    /// person is refused.
+    ///
+    /// Requires `OwnerEraseAuthorityPort` approval or [`AuthPath::System`].
+    ///
+    /// # Errors
+    ///
+    /// [`RemovalError::Admission`] when the authority provider cannot be
+    /// asked, [`RemovalError::Storage`] when storage fails.
+    pub async fn erase_removed_person(
+        &self,
+        authz: &AuthzContext,
+        removal: VouchedRemoval,
+    ) -> Result<OwnerEraseOutcome, RemovalError> {
+        let target = OwnerEraseTarget::PersonalOwner {
+            user_id: removal.user_id(),
+            drop_event_id: removal.drop_event_id().to_owned(),
+        };
+        self.erase_dropped_person(authz, target, DropEvidence::Vouched)
+            .await
+    }
+
+    /// The purge queue's rows that still name `owner`: the objects an erase
+    /// owes and the store has not yet deleted.
+    ///
+    /// Requires system, owner-erase or operator-maintenance authority.
+    ///
+    /// # Errors
+    ///
+    /// [`RemovalError::Admission`] when the caller lacks that authority,
+    /// [`RemovalError::Storage`] when the read fails.
+    pub async fn cold_objects_pending(
+        &self,
+        authz: &AuthzContext,
+        owner: crate::OwnerId,
+    ) -> Result<u64, RemovalError> {
+        if !self
+            .operator_maintenance_authorized(authz)
+            .await
+            .map_err(RemovalError::Admission)?
+        {
+            return Err(RemovalError::Admission(ProtocolError::forbidden(
+                "the purge queue requires operator maintenance authorization",
+            )));
+        }
+        self.storage
+            .owner_inverse
+            .owner_erase
+            .cold_objects_pending(owner)
+            .await
+            .map_err(RemovalError::Storage)
+    }
+
+    async fn erase_dropped_person(
+        &self,
+        authz: &AuthzContext,
+        target: OwnerEraseTarget,
+        drop: DropEvidence<'_>,
+    ) -> Result<OwnerEraseOutcome, RemovalError> {
         let auth = match self
-            .admit_erase(authz, target, Some((user_id, &drop_event_id)))
-            .await?
+            .admit_erase(authz, target, drop)
+            .await
+            .map_err(RemovalError::Admission)?
         {
             EraseAdmission::Admitted(auth) => auth,
             EraseAdmission::Refused(outcome) => return Ok(outcome),
         };
+        let user_id = auth.audit().owner().as_user();
         let surfaces = self.owner_surfaces();
         self.storage
             .owner_inverse
             .owner_erase
             .erase_personal_owner(&auth, user_id, &surfaces)
             .await
-            .map_err(|e| ProtocolError::internal(format!("erase_personal_owner: {e}")))
+            .map_err(RemovalError::Storage)
     }
 
     /// Erase one source scope for an abandoned group owner.
@@ -361,7 +462,7 @@ impl Engine {
             group_id,
             source_id: source_id.clone(),
         };
-        let auth = match self.admit_erase(authz, target, None).await? {
+        let auth = match self.admit_erase(authz, target, DropEvidence::None).await? {
             EraseAdmission::Admitted(auth) => auth,
             EraseAdmission::Refused(outcome) => return Ok(outcome),
         };
@@ -394,10 +495,11 @@ impl Engine {
             source_id: source_id.clone(),
             drop_event_id: drop_event_id.clone(),
         };
-        let auth = match self
-            .admit_erase(authz, target, Some((user_id, &drop_event_id)))
-            .await?
-        {
+        let drop = DropEvidence::AskHost {
+            user_id,
+            drop_event_id: &drop_event_id,
+        };
+        let auth = match self.admit_erase(authz, target, drop).await? {
             EraseAdmission::Admitted(auth) => auth,
             EraseAdmission::Refused(outcome) => return Ok(outcome),
         };

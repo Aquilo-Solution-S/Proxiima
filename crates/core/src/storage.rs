@@ -182,6 +182,9 @@ pub enum StorageRule {
     /// or ending or lowering the account's admin row while it is named
     /// (`Proxiima.HolderCaps.adminRowWriteAdmitted`).
     GroupAccountAdmin,
+    /// The write names a person the store's erase removed
+    /// (`Proxiima.ErasureExport.removedOwnerOrder`).
+    OwnerRemoved,
     /// A rule name this release does not know, kept as raised.
     Unknown(String),
 }
@@ -201,7 +204,7 @@ pub enum RuleClass {
 
 impl StorageRule {
     /// Every known rule; [`StorageRule::Unknown`] is not among them.
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 23] = [
         Self::SchemaEvolutionCompleted,
         Self::SidecarNotDeclared,
         Self::MigrationLaneRequired,
@@ -224,6 +227,7 @@ impl StorageRule {
         Self::HolderCapMemories,
         Self::HolderCapCitedBytes,
         Self::GroupAccountAdmin,
+        Self::OwnerRemoved,
     ];
 
     /// The CONSTRAINT name SQL raises; for `Unknown`, the name as raised.
@@ -252,6 +256,7 @@ impl StorageRule {
             Self::HolderCapMemories => "holder_cap_memories",
             Self::HolderCapCitedBytes => "holder_cap_cited_bytes",
             Self::GroupAccountAdmin => "group_account_admin",
+            Self::OwnerRemoved => "owner_removed",
             Self::Unknown(name) => name,
         }
     }
@@ -283,7 +288,8 @@ impl StorageRule {
             | Self::ClosedHandle
             | Self::HolderCapMemories
             | Self::HolderCapCitedBytes
-            | Self::GroupAccountAdmin => RuleClass::Conflict,
+            | Self::GroupAccountAdmin
+            | Self::OwnerRemoved => RuleClass::Conflict,
             Self::MigrationLaneRequired
             | Self::AuthoritySubjectNotPerson
             | Self::SearchScopeNotAuthorized

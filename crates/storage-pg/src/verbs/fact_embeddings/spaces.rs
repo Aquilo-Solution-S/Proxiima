@@ -191,9 +191,10 @@ impl CoverageCounts {
 /// `owner`'s embedding state in every space it has vectors, heads, jobs or
 /// (on a host index, `vectors`) index debt in, and in each of `spaces`, the
 /// spaces of a route read at `route_revision`: read under `owner`'s route
-/// revision lock held shared, so no purge runs while it reads, in one
-/// statement with the minimum it checks `route_revision` against, so no
-/// write that raised the minimum shows in counts checked below it.
+/// revision lock and owner fence held shared, so no purge runs while it
+/// reads, in one statement with the minimum it checks `route_revision`
+/// against, so no write that raised the minimum shows in counts checked
+/// below it. A removed owner is refused at the fence.
 ///
 /// # Errors
 ///
@@ -217,6 +218,10 @@ pub(crate) async fn embedding_coverage(
     let mut tx = crate::platform_scope::begin_platform_transaction(pool, platform).await?;
     let result = async {
         super::route_revision::hold_route_revision_tx(tx.as_mut(), owner).await?;
+        // The owner fence, after the route revision lock as in a purge: it
+        // refuses a removed owner, whom every route step answers as done
+        // (`Proxiima.ErasureExport.removedOwnerOrder`).
+        crate::access::fences::lock_owner_fence_shared_tx(&mut tx, owner).await?;
         let rows = sqlx::query_as::<_, CoverageRow>(EMBEDDING_COVERAGE_SQL)
             .bind(owner.into_inner())
             .bind(non_embeddable_schemas)

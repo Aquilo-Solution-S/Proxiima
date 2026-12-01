@@ -28,9 +28,22 @@ def vouchClaim : String := "vouch"
 /-- The vouch value accepted for a verified forwarded retention caller. -/
 def retentionVouch : String := "retention"
 
+/-- The route that receives a forwarded erase of a removed person. -/
+def ownerErasePath : String := "/owner/erase"
+
+/-- The vouch value accepted for a verified forwarded removal of a person. -/
+def ownerRemovalVouch : String := "owner-removal"
+
+/-- The signed claim that names the host's drop event of a removed person. -/
+def dropClaim : String := "drop"
+
+/-- The longest drop event in characters. -/
+def dropEventMaxChars : Nat := 128
+
 /-- The evidence that a target owner may be erased. -/
 inductive OwnerEraseEvidence where
   | personal (dropVerified : Bool)
+  | groupForPersonalTarget
   | other (hasMembers : Bool)
   deriving DecidableEq
 
@@ -38,14 +51,27 @@ inductive OwnerEraseEvidence where
 inductive OwnerEraseAdmission where
   | allow
   | missingDropProof
+  | notAPerson
   | stillLive
   deriving DecidableEq
 
-/-- A registered personal owner needs verified drop proof and any other owner must have no members. -/
+/-- A registered personal owner needs verified drop proof, a personal target never erases a registered group, and any other owner must have no members. -/
 def admitOwnerErase : OwnerEraseEvidence → OwnerEraseAdmission
   | .personal true | .other false => .allow
   | .personal false => .missingDropProof
+  | .groupForPersonalTarget => .notAPerson
   | .other true => .stillLive
+
+/-- What a whole personal owner erase leaves of the person: the removed mark, under the exclusive owner fence. Every other acquisition of the owner fence, shared or exclusive, refuses a marked owner, and so does registering a marked id as an owner of any kind; the erase's own acquisition alone does not. -/
+inductive RemovedOwnerStep where
+  | holdExclusiveFence
+  | eraseOwnedRows
+  | markRemoved
+  deriving DecidableEq
+
+/-- The erase marks the owner removed in the transaction that erased its rows. -/
+def removedOwnerOrder : List RemovedOwnerStep :=
+  [.holdExclusiveFence, .eraseOwnedRows, .markRemoved]
 
 /-- Outcomes of the shared owner-inverse authority route. -/
 inductive AuthorityRoute where
@@ -308,6 +334,19 @@ inductive RemoteAdmission where
 /-- The remote retention checks performed before the series selection. -/
 def remoteAdmission : List RemoteAdmission :=
   [.forwardedOwner, .signedRetentionVouch, .sameRequestOwner, .cutoffNotFuture]
+
+/-- A remote erase of a removed person must establish a verified forwarded owner, the removal vouch, the signed drop event and owner binding. The owner need not be registered: a store that never held the person still marks them removed. -/
+inductive RemovalAdmission where
+  | forwardedOwner
+  | signedRemovalVouch
+  | signedDropEvent
+  | sameRequestOwner
+  | personalOwner
+  deriving DecidableEq
+
+/-- The remote removal checks performed before the erase reads any owned row. -/
+def removalAdmission : List RemovalAdmission :=
+  [.forwardedOwner, .signedRemovalVouch, .signedDropEvent, .sameRequestOwner, .personalOwner]
 
 /-- The loop order for a remotely requested retention erase. -/
 inductive RetentionPageStep where

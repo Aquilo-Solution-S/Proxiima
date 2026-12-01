@@ -8,7 +8,8 @@ use crate::access::upload_keys::{
 use std::collections::BTreeMap;
 
 use proxiima_core::owner_inverse::{
-    EraseAuthorization, OwnerEraseCounts, OwnerEraseOutcome, OwnerEraseRefusal, OwnerSurfaces,
+    EraseAuthorization, OwnerEraseCounts, OwnerEraseOutcome, OwnerEraseRefusal, OwnerEraseTarget,
+    OwnerSurfaces,
 };
 use proxiima_core::spiice::{EraseLeg, HostStateEraseDisposition, KeyShape};
 use proxiima_core::storage_ports::{
@@ -19,7 +20,7 @@ use proxiima_core::{ColdObjectStore, GroupId, OwnerId, SourceId, StorageError};
 use sqlx::{PgPool, Postgres, Transaction};
 
 use crate::access::fences::{
-    lock_owner_fence_exclusive_tx, lock_owner_fence_shared_tx, lock_source_fence_exclusive_tx,
+    lock_owner_fence_for_erase_tx, lock_owner_fence_shared_tx, lock_source_fence_exclusive_tx,
 };
 use crate::access::owner_columns::lock_group_membership_tx;
 use crate::error::{map_err, with_bounded_retry};
@@ -190,6 +191,10 @@ pub(crate) async fn erase_with_lifecycle(
                 }
                 let selected = erase_selected(
                     &mut tx,
+                    Admission {
+                        auth,
+                        still_live: refusal.clone(),
+                    },
                     owner,
                     selection,
                     surfaces,
@@ -198,7 +203,12 @@ pub(crate) async fn erase_with_lifecycle(
                 )
                 .await;
                 let (cold_purge, settled_entities) = match selected {
-                    Ok(done) => done,
+                    Ok(Fenced::Selected(cold_purge, settled_entities)) => {
+                        (cold_purge, settled_entities)
+                    }
+                    Ok(Fenced::Refused(reason)) => {
+                        return Ok(EraseAttempt::Refused(refused(auth, reason)));
+                    }
                     Err(crate::vector_index::SettleDebtError::InFlightIntents(intents)) => {
                         drop(tx);
                         crate::vector_index::invalidate_publish_intents(pool, platform, &intents)
@@ -228,6 +238,10 @@ pub(crate) async fn erase_with_lifecycle(
                     }
                     Err(crate::vector_index::SettleDebtError::Storage(error)) => return Err(error),
                 };
+                // Last, so nothing the erase does after it meets the mark.
+                if let OwnerEraseTarget::PersonalOwner { .. } = auth.audit().target() {
+                    mark_removed(&mut tx, owner).await?;
+                }
                 tx.commit().await.map_err(map_err)?;
                 return Ok(EraseAttempt::Completed(cold_purge, outcome));
             }
@@ -238,6 +252,22 @@ pub(crate) async fn erase_with_lifecycle(
         }
     })
     .await
+}
+
+/// Mark a whole erased person removed, under the exclusive owner fence the
+/// erase holds, so every later registration of that owner is refused.
+/// `Proxiima.ErasureExport.removedOwnerOrder`.
+async fn mark_removed(tx: &mut Tx<'_>, owner: OwnerId) -> Result<(), StorageError> {
+    sqlx::query(
+        "INSERT INTO proxiima_core.removed_owners (owner_id)
+         VALUES ($1)
+         ON CONFLICT (owner_id) DO NOTHING",
+    )
+    .bind(owner.into_inner())
+    .execute(&mut **tx)
+    .await
+    .map_err(map_err)?;
+    Ok(())
 }
 
 /// The receipt, read off the per-transaction count table and the debt the
@@ -311,8 +341,9 @@ async fn finalize_cold_purge(
 /// under the membership lock, never by the shape of the caller's request.
 ///
 /// A user owner is erased only with the host drop proof the engine verified.
-/// Any other owner (a registered group, or an id never registered) is erased
-/// only once it has no members; `still_live` names that refusal.
+/// A personal target never erases a registered group. Any other owner (a
+/// registered group, or an id never registered) is erased only once it has
+/// no members; `still_live` names that refusal.
 // `Proxiima.ErasureExport.admitOwnerErase`.
 async fn erase_precondition(
     tx: &mut Tx<'_>,
@@ -322,20 +353,24 @@ async fn erase_precondition(
 ) -> Result<Option<OwnerEraseRefusal>, StorageError> {
     let group_id = owner.as_group();
     lock_group_membership_tx(tx, group_id).await?;
-    let is_user: bool = sqlx::query_scalar(
-        "SELECT EXISTS (
-                SELECT 1 FROM proxiima_core.owners
-                 WHERE owner_id = $1 AND kind = 'personal'
-            )",
-    )
-    .bind(owner.into_inner())
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(map_err)?;
-    if is_user {
-        return Ok(
-            (!auth.drop_proof_verified()).then_some(OwnerEraseRefusal::PersonalDropNotVerified)
-        );
+    let kind: Option<String> =
+        sqlx::query_scalar("SELECT kind::text FROM proxiima_core.owners WHERE owner_id = $1")
+            .bind(owner.into_inner())
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(map_err)?;
+    let personal_target = matches!(
+        auth.audit().target(),
+        OwnerEraseTarget::PersonalOwner { .. } | OwnerEraseTarget::PersonalSourceScope { .. }
+    );
+    match kind.as_deref() {
+        Some("personal") => {
+            return Ok(
+                (!auth.drop_proof_verified()).then_some(OwnerEraseRefusal::PersonalDropNotVerified)
+            );
+        }
+        Some(_) if personal_target => return Ok(Some(OwnerEraseRefusal::NotAPerson)),
+        _ => {}
     }
     if group_member_count(tx, group_id).await? > 0 {
         return Ok(Some(still_live));
@@ -544,14 +579,31 @@ async fn delete_selected_sketches(tx: &mut Tx<'_>) -> Result<u64, StorageError> 
     Ok(memories.saturating_add(goals))
 }
 
+/// The erase's admission, read again once the owner fence is held
+/// ([`erase_selected`]).
+pub(crate) struct Admission<'a> {
+    auth: &'a EraseAuthorization,
+    still_live: OwnerEraseRefusal,
+}
+
+/// What [`erase_selected`] did once it held the owner fence.
+pub(crate) enum Fenced {
+    /// The registration read under the fence refuses the erase.
+    Refused(OwnerEraseRefusal),
+    /// The selection was erased, with its object debt and settled entities.
+    Selected(ColdPurgePlan, Vec<uuid::Uuid>),
+}
+
+#[allow(clippy::too_many_arguments)] // the erase's admission, scope, surfaces and stores
 async fn erase_selected(
     tx: &mut Tx<'_>,
+    admission: Admission<'_>,
     owner: OwnerId,
     scope: SelectionScope<'_>,
     surfaces: &OwnerSurfaces,
     lifecycle: Option<&crate::RegisteredHostStateLifecycle>,
     vectors: &crate::vector_index::StoreVectors,
-) -> Result<(ColdPurgePlan, Vec<uuid::Uuid>), crate::vector_index::SettleDebtError> {
+) -> Result<Fenced, crate::vector_index::SettleDebtError> {
     // Core membership state is outside the spiice surface contract. Remove
     // the erased person's rows and the erased group's parent edge in this
     // transaction; membership triggers maintain the projection.
@@ -569,6 +621,16 @@ async fn erase_selected(
             .map_err(map_err)?;
     }
     open_erase_bookkeeping(tx, surfaces, owner, scope).await?;
+    // The admission was read before the owner fence, and a move that
+    // registered the owner may have committed while the erase waited for it.
+    // The fence now excludes every write and move that registers it, so this
+    // read decides, before anything the erase finds is acted on: a refusal
+    // rolls back the transaction and commits nothing.
+    if let Some(reason) =
+        erase_precondition(tx, admission.auth, owner, admission.still_live).await?
+    {
+        return Ok(Fenced::Refused(reason));
+    }
     let settled_entities = if matches!(vectors, crate::vector_index::StoreVectors::Remote(_)) {
         let entities = lock_selected_embedding_keys(tx, owner, scope).await?;
         let in_flight = match scope {
@@ -641,7 +703,10 @@ async fn erase_selected(
     let mut entries = blobs.cold_purge.entries().to_vec();
     entries.sort_unstable_by(|a, b| a.object_key.cmp(&b.object_key));
     entries.dedup_by(|a, b| a.object_key == b.object_key);
-    Ok((ColdPurgePlan::from_entries(entries), settled_entities))
+    Ok(Fenced::Selected(
+        ColdPurgePlan::from_entries(entries),
+        settled_entities,
+    ))
 }
 
 fn validate_lifecycle_dispatch(
@@ -953,7 +1018,7 @@ async fn open_erase_bookkeeping(
     // discover that and handed the caller back a `Retryable` it could only
     // answer by starting over.
     match scope {
-        SelectionScope::Owner => lock_owner_fence_exclusive_tx(tx, &owner).await?,
+        SelectionScope::Owner => lock_owner_fence_for_erase_tx(tx, &owner).await?,
         SelectionScope::Source(source_id) => {
             lock_owner_fence_shared_tx(tx, &owner).await?;
             lock_source_fence_exclusive_tx(tx, &owner, source_id.as_str()).await?;
@@ -2296,8 +2361,20 @@ mod tests {
             let mut tx = super::begin_bulk_erase_tx(erase_pg.pool_for_tests(), &erase_platform)
                 .await
                 .map_err(crate::vector_index::SettleDebtError::Storage)?;
+            let auth = proxiima_core::owner_inverse::EraseAuthorization::new_for_tests(
+                proxiima_core::owner_inverse::OwnerEraseTarget::PersonalSourceScope {
+                    user_id: owner.as_user(),
+                    source_id: source.clone(),
+                    drop_event_id: "test-drop".into(),
+                },
+            );
             super::erase_selected(
                 &mut tx,
+                super::Admission {
+                    auth: &auth,
+                    still_live:
+                        proxiima_core::owner_inverse::OwnerEraseRefusal::SourceScopeOwnerStillLive,
+                },
                 owner,
                 super::SelectionScope::Source(&source),
                 erase_pg.surfaces(),

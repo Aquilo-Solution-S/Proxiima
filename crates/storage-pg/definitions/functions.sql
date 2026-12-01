@@ -2625,9 +2625,36 @@ END
 $function$;
 REVOKE ALL ON FUNCTION proxiima_core.lock_group_trees(p_left uuid, p_right uuid) FROM PUBLIC;
 
--- The one taker of the owner fence key. Fences are taken in sorted order. An
--- exclusive taker also records its owners in a transaction-local setting that
--- lock_erased_target reads as a hint; the hint is never trusted.
+-- Refuse an owner the erase removed. Every acquisition of an owner fence and
+-- every registration of an owner runs this; only the erase's own acquisition,
+-- lock_owner_fence_for_erase, does not. Every scope reads the marks
+-- (policies.sql). `Proxiima.ErasureExport.removedOwnerOrder`.
+CREATE OR REPLACE FUNCTION proxiima_core.refuse_removed_owners(owners uuid[])
+ RETURNS void
+ LANGUAGE plpgsql
+ SET search_path TO 'pg_catalog', 'proxiima_core', 'pg_temp'
+AS $function$
+DECLARE
+    removed uuid;
+BEGIN
+    SELECT r.owner_id INTO removed
+      FROM proxiima_core.removed_owners r
+     WHERE r.owner_id = ANY (COALESCE(owners, '{}'::uuid[]))
+     ORDER BY r.owner_id
+     LIMIT 1;
+    IF removed IS NOT NULL THEN
+        RAISE EXCEPTION 'owner % is removed', removed
+            USING ERRCODE = 'PX001', CONSTRAINT = 'owner_removed';
+    END IF;
+END;
+$function$;
+
+-- The taker of the owner fence key for every caller but the erase, which
+-- takes its owner's fence through lock_owner_fence_for_erase. Fences are
+-- taken in sorted order, and a removed owner is refused once its fence is
+-- held, in either mode. An exclusive taker also records its owners in a
+-- transaction-local setting that lock_erased_target reads as a hint; the hint
+-- is never trusted.
 CREATE OR REPLACE FUNCTION proxiima_core.lock_owner_fences(owners uuid[], exclusive boolean)
  RETURNS void
  LANGUAGE plpgsql
@@ -2667,8 +2694,37 @@ BEGIN
             true
         );
     END IF;
+    PERFORM proxiima_core.refuse_removed_owners(owners);
 END;
 $function$;
+
+-- The erase's own exclusive acquisition of its owner's fence: the one
+-- acquisition that does not refuse a removed owner, so an erase of an owner
+-- it already removed finishes. It records the hint as lock_owner_fences does.
+-- No role but its owner, the platform role that runs the erase, may execute it.
+CREATE OR REPLACE FUNCTION proxiima_core.lock_owner_fence_for_erase(owner uuid)
+ RETURNS void
+ LANGUAGE plpgsql
+ SET search_path TO 'pg_catalog', 'proxiima_core', 'pg_temp'
+AS $function$
+DECLARE
+    recorded text[] := string_to_array(
+        COALESCE(current_setting('proxiima_core.owner_fence_exclusive', true), ''), ','
+    );
+BEGIN
+    PERFORM pg_advisory_xact_lock(
+        hashtextextended('proxiima-owner-fence:' || owner::text, 0)
+    );
+    IF NOT owner::text = ANY (recorded) THEN
+        PERFORM set_config(
+            'proxiima_core.owner_fence_exclusive',
+            array_to_string(recorded || owner::text, ','),
+            true
+        );
+    END IF;
+END;
+$function$;
+REVOKE ALL ON FUNCTION proxiima_core.lock_owner_fence_for_erase(owner uuid) FROM PUBLIC;
 
 -- The one taker of the version lock (`proxiima-forget:<t>`). Every holder of a
 -- version lock on a row holds the shared or exclusive fence of that row's
@@ -3993,6 +4049,9 @@ BEGIN
     -- Personal registration is the v0.0.30 first-seen path.  The owners
     -- primary key and immutable-owner trigger already serialize it; taking a
     -- per-owner advisory lock here would add one lock to every memory write.
+    -- A removed owner is registered as no kind again
+    -- (`Proxiima.ErasureExport.removedOwnerOrder`).
+    PERFORM proxiima_core.refuse_removed_owners(ARRAY[NEW.owner_id]);
     IF NEW.kind = 'personal' THEN
         PERFORM set_config('app.proxiima_scope', COALESCE(previous_scope, ''), true);
         RETURN NEW;

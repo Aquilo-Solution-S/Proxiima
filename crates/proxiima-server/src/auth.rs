@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use proxiima_core::{
-    AuthPath, Authenticator, AuthzContext, Credentials, GroupId, OwnerAccessPort, OwnerId,
-    ServedSurface, authenticate,
+    AuthPath, Authenticator, AuthzContext, Credentials, ForwardedBinding, GroupId, OwnerAccessPort,
+    OwnerId, ServedSurface, authenticate,
 };
 
 /// Per-request MCP auth context injected by the edge middleware.
@@ -26,6 +26,66 @@ impl AuthContext {
     #[must_use]
     fn bound(authz: AuthzContext, owner: OwnerId) -> Self {
         Self { owner, authz }
+    }
+}
+
+/// A verified forwarded credential for an owner the store does not hold. It
+/// holds no owner role, and the stock host hands it to the owner erase route
+/// alone (`Proxiima.Authentication.ownerEraseForwardingChecks`). It has no
+/// conversion into an [`AuthContext`]:
+///
+/// ```compile_fail
+/// fn act(caller: proxiima_server::UnregisteredOwner) -> proxiima_server::AuthContext {
+///     caller.into()
+/// }
+/// ```
+#[derive(Debug, Clone)]
+pub struct UnregisteredOwner {
+    owner: OwnerId,
+    authz: AuthzContext,
+}
+
+impl UnregisteredOwner {
+    /// The owner the credential names and the request selected.
+    #[must_use]
+    pub const fn owner(&self) -> OwnerId {
+        self.owner
+    }
+
+    /// The verified credential, with no owner role.
+    #[must_use]
+    pub const fn authz(&self) -> &AuthzContext {
+        &self.authz
+    }
+}
+
+/// The caller of the owner erase route, the one route that also takes a
+/// verified forwarded credential for an owner the store does not hold.
+#[derive(Debug, Clone)]
+pub enum EraseCaller {
+    /// A request bound to its owner, as every other route takes it.
+    Bound(AuthContext),
+    /// A verified forwarded credential for an unregistered owner.
+    Unregistered(UnregisteredOwner),
+}
+
+impl EraseCaller {
+    /// The owner the request is bound to.
+    #[must_use]
+    pub const fn owner(&self) -> OwnerId {
+        match self {
+            Self::Bound(auth) => auth.owner,
+            Self::Unregistered(caller) => caller.owner,
+        }
+    }
+
+    /// The caller's authorization context and verified claims.
+    #[must_use]
+    pub const fn authz(&self) -> &AuthzContext {
+        match self {
+            Self::Bound(auth) => &auth.authz,
+            Self::Unregistered(caller) => &caller.authz,
+        }
     }
 }
 
@@ -145,12 +205,35 @@ impl EdgeAuth {
         resolved: ResolvedAuth,
         owner: OwnerId,
     ) -> Option<AuthContext> {
+        match self.bind_erase_caller(resolved, owner).await? {
+            EraseCaller::Bound(auth) => Some(auth),
+            EraseCaller::Unregistered(_) => None,
+        }
+    }
+
+    /// [`Self::bind_to_owner`], keeping a verified forwarded credential for
+    /// an owner the store does not hold: the owner erase route's binding.
+    pub(crate) async fn bind_erase_caller(
+        &self,
+        resolved: ResolvedAuth,
+        owner: OwnerId,
+    ) -> Option<EraseCaller> {
         if resolved.verified_forwarded_owner().is_some() {
-            let authz = resolved
+            return match resolved
                 .authz
-                .with_authenticated_forwarded_owner(self.owner_access.as_deref()?, owner)
-                .await?;
-            return Some(AuthContext::bound(authz, owner));
+                .bind_forwarded_owner(self.owner_access.as_deref()?, owner)
+                .await?
+            {
+                ForwardedBinding::Registered(authz) => {
+                    Some(EraseCaller::Bound(AuthContext::bound(authz, owner)))
+                }
+                ForwardedBinding::Unregistered(authz) => {
+                    Some(EraseCaller::Unregistered(UnregisteredOwner {
+                        owner,
+                        authz,
+                    }))
+                }
+            };
         }
         if let Some(port) = self.owner_access.as_deref()
             && port
@@ -172,7 +255,10 @@ impl EdgeAuth {
         if !resolved.carries(owner) {
             return None;
         }
-        Some(AuthContext::bound(resolved.authz, owner))
+        Some(EraseCaller::Bound(AuthContext::bound(
+            resolved.authz,
+            owner,
+        )))
     }
 
     /// Authenticate `raw_bearer` on an accepted path without narrowing to

@@ -445,6 +445,96 @@ pub enum OwnerEraseTarget {
     },
 }
 
+/// A removed person's erase, vouched by the host's signed claims: a verified
+/// forwarded owner, `vouch = owner-removal` and the host's `drop` event.
+/// [`crate::Engine::erase_removed_person`] takes it in place of asking the
+/// host's drop proof port.
+///
+/// It is built only from a context's verified claims, never from a request
+/// body:
+///
+/// ```compile_fail
+/// let _: proxiima_core::VouchedRemoval = serde_json::from_str("{}").unwrap();
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VouchedRemoval {
+    user_id: UserId,
+    drop_event_id: String,
+}
+
+/// Why a context's claims vouch for no removal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum VouchedRemovalError {
+    #[error("the credential names no forwarded owner")]
+    NoForwardedOwner,
+    #[error("the credential does not vouch for the removal of a person")]
+    NotVouched,
+    #[error("the credential carries no drop event of 1 to 128 characters")]
+    NoDropEvent,
+}
+
+impl VouchedRemoval {
+    /// The removal `authz`'s verified claims vouch for.
+    ///
+    /// # Errors
+    ///
+    /// [`VouchedRemovalError`] when the context has no verified forwarded
+    /// owner, its `vouch` is not `owner-removal`, or its `drop` is missing,
+    /// not a string, empty or longer than 128 characters.
+    pub fn from_verified(authz: &crate::AuthzContext) -> Result<Self, VouchedRemovalError> {
+        // `Proxiima.ErasureExport.removalAdmission`.
+        let owner = authz
+            .verified_forwarded_owner()
+            .ok_or(VouchedRemovalError::NoForwardedOwner)?;
+        let claims = authz
+            .verified_claims()
+            .ok_or(VouchedRemovalError::NotVouched)?;
+        let vouch = claims.get(crate::ledger!(Proxiima.ErasureExport.vouchClaim));
+        if vouch.and_then(serde_json::Value::as_str)
+            != Some(crate::ledger!(Proxiima.ErasureExport.ownerRemovalVouch))
+        {
+            return Err(VouchedRemovalError::NotVouched);
+        }
+        let drop_event_id = claims
+            .get(crate::ledger!(Proxiima.ErasureExport.dropClaim))
+            .and_then(serde_json::Value::as_str)
+            .filter(|drop| {
+                (1..=crate::ledger!(Proxiima.ErasureExport.dropEventMaxChars))
+                    .contains(&drop.chars().count())
+            })
+            .ok_or(VouchedRemovalError::NoDropEvent)?;
+        Ok(Self {
+            user_id: owner.as_user(),
+            drop_event_id: drop_event_id.to_owned(),
+        })
+    }
+
+    /// The removed person.
+    #[must_use]
+    pub const fn user_id(&self) -> UserId {
+        self.user_id
+    }
+
+    /// The host's drop event.
+    #[must_use]
+    pub fn drop_event_id(&self) -> &str {
+        &self.drop_event_id
+    }
+}
+
+/// Why [`crate::Engine::erase_removed_person`] or
+/// [`crate::Engine::cold_objects_pending`] did not answer.
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum RemovalError {
+    /// The engine refused or could not ask before storage ran.
+    #[error(transparent)]
+    Admission(crate::error::ProtocolError),
+    /// Storage failed; [`crate::StorageError::Retryable`] and
+    /// [`crate::StorageError::Unavailable`] committed nothing and may be retried.
+    #[error(transparent)]
+    Storage(crate::storage::StorageError),
+}
+
 /// A request to perform owner erase.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OwnerEraseRequest {
@@ -675,6 +765,8 @@ pub enum OwnerEraseRefusal {
     PersonalDropNotVerified,
     /// The required drop proof port is unavailable.
     DropProofPortUnavailable,
+    /// A personal target names an owner the store holds as a group.
+    NotAPerson,
 }
 
 /// Internal audit context for a owner-erase operation.

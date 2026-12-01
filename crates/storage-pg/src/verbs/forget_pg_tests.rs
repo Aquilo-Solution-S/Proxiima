@@ -548,7 +548,10 @@ async fn a_physical_erase_waits_for_a_schema_evolutions_tables_before_it_takes_t
         );
         tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            crate::access::fences::lock_owner_fence_exclusive_tx(&mut evolution, &owner),
+            crate::access::fences::lock_owner_fences_exclusive_tx(
+                &mut evolution,
+                std::slice::from_ref(&owner),
+            ),
         )
         .await??;
         evolution.commit().await?;

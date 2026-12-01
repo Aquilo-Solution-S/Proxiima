@@ -257,10 +257,13 @@ impl OwnerAccessPort for ForwardedOwnerRegistry {
         &self,
         subject: UserId,
         owner: OwnerId,
-    ) -> Result<Option<ForwarderRole>, AccessError> {
+    ) -> Result<Option<proxiima_core::ForwardedOwner>, AccessError> {
         self.probes.fetch_add(1, Ordering::SeqCst);
-        Ok((subject == self.subject && self.owners.contains(&owner))
-            .then_some(ForwarderRole::Editor))
+        Ok(
+            (subject == self.subject && self.owners.contains(&owner)).then_some(
+                proxiima_core::ForwardedOwner::Registered(ForwarderRole::Editor),
+            ),
+        )
     }
 }
 

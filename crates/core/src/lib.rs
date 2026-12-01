@@ -94,7 +94,8 @@ pub use operator_proofs::*;
 pub use owner::*;
 pub use owner_inverse::{
     OwnerEraseCounts, OwnerEraseOutcome, OwnerEraseRefusal, OwnerEraseRequest, OwnerEraseTarget,
-    OwnerExportBundle, OwnerExportRequest, OwnerExportTarget,
+    OwnerExportBundle, OwnerExportRequest, OwnerExportTarget, RemovalError, VouchedRemoval,
+    VouchedRemovalError,
 };
 pub use owner_scope::OwnerScope;
 pub use payload::*;

@@ -11,7 +11,8 @@ use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use proxiima_core::{
-    AccessError, ForwarderRole, GroupId, OwnerAccessPort, OwnerId, OwnerRoles, Role, UserId,
+    AccessError, ForwardedOwner, ForwarderRole, GroupId, OwnerAccessPort, OwnerId, OwnerRoles,
+    Role, UserId,
 };
 
 use crate::ProxiimaError;
@@ -162,15 +163,16 @@ impl OwnerAccessPort for ForwarderOwnerAccess {
         &self,
         subject: UserId,
         owner: OwnerId,
-    ) -> Result<Option<ForwarderRole>, AccessError> {
+    ) -> Result<Option<ForwardedOwner>, AccessError> {
         if !self.policy.is_forwarder(subject) {
             return Ok(None);
         }
-        Ok(self
-            .owners
-            .is_registered_owner(owner)
-            .await?
-            .then_some(self.policy.role))
+        // `Proxiima.Authentication.forwardingChecks` (`.registeredOwner`).
+        Ok(Some(if self.owners.is_registered_owner(owner).await? {
+            ForwardedOwner::Registered(self.policy.role)
+        } else {
+            ForwardedOwner::Unregistered
+        }))
     }
 
     async fn resolve_group_role(
@@ -230,7 +232,7 @@ impl OwnerAccessPort for LateOwnerAccess {
         &self,
         subject: UserId,
         owner: OwnerId,
-    ) -> Result<Option<ForwarderRole>, AccessError> {
+    ) -> Result<Option<ForwardedOwner>, AccessError> {
         self.target()?
             .resolve_forwarded_owner_role(subject, owner)
             .await
@@ -313,7 +315,13 @@ mod tests {
             .await
             .unwrap()
             .expect("registered owner gets the configured policy role");
-        assert_eq!(policy_role, ForwarderRole::Editor);
+        assert_eq!(
+            policy_role,
+            ForwardedOwner::Registered(ForwarderRole::Editor)
+        );
+        let ForwardedOwner::Registered(policy_role) = policy_role else {
+            unreachable!("asserted registered above")
+        };
         assert!(!policy_role.role().manages());
         assert_eq!(
             port.resolve_group_role(forwarder, group).await.unwrap(),
@@ -359,7 +367,7 @@ mod tests {
                 port.resolve_forwarded_owner_role(forwarder, owner)
                     .await
                     .unwrap(),
-                Some(ForwarderRole::Editor)
+                Some(ForwardedOwner::Registered(ForwarderRole::Editor))
             );
             assert!(
                 port.resolve_roles_for_subject(forwarder)
@@ -381,8 +389,8 @@ mod tests {
             port.resolve_forwarded_owner_role(forwarder, OwnerId::new(uuid::Uuid::now_v7()))
                 .await
                 .unwrap(),
-            None,
-            "an owner the authoritative registry never saw is refused"
+            Some(ForwardedOwner::Unregistered),
+            "an owner the authoritative registry never saw is unregistered, at no role"
         );
         assert_eq!(
             port.resolve_group_role(forwarder, group).await.unwrap(),
@@ -490,7 +498,7 @@ mod tests {
             late.resolve_forwarded_owner_role(subject, owner)
                 .await
                 .unwrap(),
-            Some(ForwarderRole::Ingest)
+            Some(ForwardedOwner::Registered(ForwarderRole::Ingest))
         );
         assert_eq!(late.resolve_group_role(subject, group).await.unwrap(), None);
     }

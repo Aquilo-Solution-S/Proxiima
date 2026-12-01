@@ -673,6 +673,15 @@ impl ForwarderRole {
     }
 }
 
+/// What the owner registry answers for a verified forwarded owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForwardedOwner {
+    /// The store holds the owner: the forwarder acts at this capped role.
+    Registered(ForwarderRole),
+    /// The store holds no such owner. Only the owner erase acts on it.
+    Unregistered,
+}
+
 #[async_trait]
 pub trait OwnerAccessPort: Send + Sync {
     /// # Errors
@@ -690,7 +699,8 @@ pub trait OwnerAccessPort: Send + Sync {
         Ok(false)
     }
 
-    /// Resolve the policy role for exactly one verified, registered owner.
+    /// Resolve the policy role for exactly one verified owner, or that the
+    /// registry does not hold it; `None` when this subject forwards nothing.
     /// Ordinary memberships never contribute to this answer. Callers check
     /// claim/selection agreement before invoking this target-owner probe.
     ///
@@ -701,7 +711,7 @@ pub trait OwnerAccessPort: Send + Sync {
         &self,
         _subject: UserId,
         _owner: OwnerId,
-    ) -> Result<Option<ForwarderRole>, AccessError> {
+    ) -> Result<Option<ForwardedOwner>, AccessError> {
         Ok(None)
     }
 

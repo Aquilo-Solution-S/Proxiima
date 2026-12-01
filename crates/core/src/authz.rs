@@ -23,7 +23,7 @@ use tokio::time::{Instant, Sleep};
 
 use crate::MemoryKind;
 use crate::OwnerScope;
-use crate::access::{ForwardedReach, OwnerAccessPort, OwnerRoles, Role};
+use crate::access::{ForwardedOwner, ForwardedReach, OwnerAccessPort, OwnerRoles, Role};
 use crate::auth::{AuthError, Credentials};
 use crate::error::ProtocolError;
 use crate::owner_scope::ScopeGrant;
@@ -507,6 +507,17 @@ pub struct AuthzContext {
     /// The engine binding of the [`SystemAuthority`] [`Self::for_system`]
     /// was given. A System context without it drives no write gate.
     system_binding: Option<SystemAuthorityBinding>,
+}
+
+/// A verified forwarded credential bound to its owner, by what the owner
+/// registry holds. Only the owner erase takes `Unregistered`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ForwardedBinding {
+    /// Sealed to the registered owner at the capped forwarding role.
+    Registered(AuthzContext),
+    /// The verified credential for an owner the registry does not hold. It
+    /// holds no owner role.
+    Unregistered(AuthzContext),
 }
 
 /// The registered tool a context was handed to, and the declared effect of
@@ -1100,16 +1111,18 @@ impl AuthzContext {
         }
     }
 
-    /// Resolve a verified forwarding claim after owner selection. The result
-    /// is sealed to that one owner with the non-managing policy ceiling, met
-    /// with the claim's reach. A missing/expired credential,
-    /// mismatched selection, unknown owner or failed policy/registry lookup
-    /// returns no authority.
-    pub async fn with_authenticated_forwarded_owner(
+    /// Resolve a verified forwarding claim after owner selection. A
+    /// registered owner's context is sealed to that one owner with the
+    /// non-managing policy ceiling, met with the claim's reach. An
+    /// unregistered owner's context keeps the verified credential and holds
+    /// no role. A missing/expired credential, mismatched selection, a subject
+    /// the policy does not name or a failed policy/registry lookup returns
+    /// `None`.
+    pub async fn bind_forwarded_owner(
         &self,
         port: &dyn OwnerAccessPort,
         owner: OwnerId,
-    ) -> Option<Self> {
+    ) -> Option<ForwardedBinding> {
         let scope = self.owner_scope()?;
         // `Proxiima.Authentication.forwardingChecks`.
         let claim = self.forwarded.filter(|claim| claim.owner == owner)?;
@@ -1126,13 +1139,19 @@ impl AuthzContext {
         {
             return None;
         }
-        let role = port
+        let role = match port
             .resolve_forwarded_owner_role(subject, owner)
             .await
             .inspect_err(|error| {
                 tracing::warn!(%error, "forwarded owner: registry resolution failed");
             })
-            .ok()??;
+            .ok()??
+        {
+            ForwardedOwner::Registered(role) => role,
+            ForwardedOwner::Unregistered => {
+                return Some(ForwardedBinding::Unregistered(self.clone()));
+            }
+        };
         // Forwarded authority uses only the selected owner's capped role,
         // reaching no further than the claim
         // (`Proxiima.Authentication.forwardedReadLimit`,
@@ -1146,6 +1165,7 @@ impl AuthzContext {
             scope.writer(),
         ));
         next.narrowed_to_owner(owner)
+            .map(ForwardedBinding::Registered)
     }
 
     #[must_use]

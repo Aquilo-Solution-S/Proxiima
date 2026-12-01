@@ -20,7 +20,7 @@ pub mod security;
 pub mod selfdoc;
 mod server;
 
-pub use auth::{AuthContext, EdgeAuth};
+pub use auth::{AuthContext, EdgeAuth, EraseCaller, UnregisteredOwner};
 pub use error::ServerError;
 pub use host_resources::{HostResource, HostResourceContent, HostResourceTemplate, HostResources};
 pub use host_tools::{HostTool, HostTools, MAX_HOST_INSTRUCTIONS_CHARS};
@@ -48,6 +48,6 @@ pub use request_scope::RequestHeaderAllowlist;
 pub use security::{
     AuthLayer, CorsLayer, HostAllowlist, HostGuardLayer, OriginAllowlist, assert_loopback,
     auth_layer_with_config, auth_layer_with_metadata, cors_layer, default_allowlist,
-    host_guard_layer,
+    host_guard_layer, owner_erase_auth_layer,
 };
 pub use server::{MAX_HOST_TOOL_NAME_CHARS, ToolHost, ToolInvocationError, reject_nul_in_args};

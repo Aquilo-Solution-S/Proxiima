@@ -1021,9 +1021,12 @@ impl proxiima_core::OwnerAccessPort for EditorForwarder {
         &self,
         subject: UserId,
         owner: OwnerId,
-    ) -> Result<Option<proxiima_core::ForwarderRole>, proxiima_core::AccessError> {
-        Ok((subject == self.forwarder && owner == self.owner)
-            .then_some(proxiima_core::ForwarderRole::Editor))
+    ) -> Result<Option<proxiima_core::ForwardedOwner>, proxiima_core::AccessError> {
+        Ok(
+            (subject == self.forwarder && owner == self.owner).then_some(
+                proxiima_core::ForwardedOwner::Registered(proxiima_core::ForwarderRole::Editor),
+            ),
+        )
     }
 }
 
@@ -1035,7 +1038,7 @@ async fn forwarded(group: OwnerId, read: AccessCeiling, goals: GoalAccess) -> Op
         forwarder,
         owner: group,
     };
-    proxiima_core::test_fixtures::authenticated_context(
+    match proxiima_core::test_fixtures::authenticated_context(
         AuthzContext::from_verified_forwarded_owner(
             forwarder,
             group,
@@ -1047,8 +1050,12 @@ async fn forwarded(group: OwnerId, read: AccessCeiling, goals: GoalAccess) -> Op
         )
         .with_tool_scope(ToolScope::All),
     )
-    .with_authenticated_forwarded_owner(&port, group)
+    .bind_forwarded_owner(&port, group)
     .await
+    {
+        Some(proxiima_core::ForwardedBinding::Registered(context)) => Some(context),
+        Some(proxiima_core::ForwardedBinding::Unregistered(_)) | None => None,
+    }
 }
 
 /// `Proxiima.Authentication.forwardedReadLimit`: an editor forwarder whose
@@ -1547,6 +1554,7 @@ const TABLES: &[(&str, Rows)] = &[
     ("holder_space_count", Rows::NoKind),
     ("holder_series", Rows::NoKind),
     ("holder_blob", Rows::NoKind),
+    ("removed_owners", Rows::NoKind),
     ("embeddings", Rows::Memory("entity_id")),
     ("erased_pin_target", Rows::NoKind),
     ("export_erase_fence", Rows::NoKind),

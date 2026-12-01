@@ -1197,6 +1197,10 @@ pub(crate) async fn reconcile_owner_embeddings(
             options.open_writes,
         )
         .await?;
+        // The owner fence after the route revision lock, as in a purge, and
+        // before the floor check and the admission: a removed owner is
+        // refused here, whatever revision the call names.
+        crate::access::fences::lock_owner_fence_shared_tx(&mut tx, owner).await?;
         let mut total = EmbeddingReconcileOutcome::default();
         if budget == 0 || options.spaces.is_empty() {
             let floor = super::route_revision::route_min_revision_tx(tx.as_mut(), owner).await?;

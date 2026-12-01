@@ -401,8 +401,14 @@ impl SourceCursorPort for PgStorage {
             crate::owner_scope::require_owner_scope(permit.owner_scope())?,
         )
         .await?;
-        let result =
-            verbs::source_cursors::store_source_cursor(tx.as_mut(), permit, source, cursor).await;
+        // The owner fence, shared as for every permit write: a write admitted
+        // before the owner's erase waits for it and is then refused, so no
+        // cursor of a removed owner comes back.
+        let result = async {
+            access::fences::lock_owner_fence_shared_tx(&mut tx, permit.owner()).await?;
+            verbs::source_cursors::store_source_cursor(tx.as_mut(), permit, source, cursor).await
+        }
+        .await;
         crate::owner_scope::finish_transaction(tx, result).await
     }
 

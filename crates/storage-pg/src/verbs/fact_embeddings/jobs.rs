@@ -632,6 +632,10 @@ pub async fn enqueue_missing_embedding_jobs(
         let route =
             super::route_revision::admit_route_revision_tx(tx.as_mut(), permit.owner(), spaces)
                 .await?;
+        // The owner fence after the admission, in the module's lock order: an
+        // enqueue admitted before the owner's erase waits for it and is then
+        // refused, so no job of a removed owner comes back.
+        crate::access::fences::lock_owner_fence_shared_tx(&mut tx, permit.owner()).await?;
         let mut enqueued = 0_u64;
         for space in spaces.spaces() {
             enqueued += enqueue_missing_embedding_jobs_on_connection(

@@ -474,7 +474,7 @@
 - ingest
 - editor
 
-**Forwarding check**: A forwarded request keeps its subject, verifies owner agreement and resolves only the claim's registered personal or group owner at the configured capped role, read no higher than its claimed ceiling and its claimed Goal access.
+**Forwarding check**: A forwarded request keeps its subject, verifies owner agreement and resolves only the claim's registered personal or group owner at the configured capped role, read no higher than its claimed ceiling and its claimed Goal access. The owner erase route alone also takes an owner the registry does not hold, at no role: `ownerEraseForwardingChecks`.
 
 - verifiedIdentityAndWriter
 - exactOwner
@@ -624,6 +624,8 @@
 **forwarding cap** = read: perspective, write: perspective, goals: reads, administers: no, manages: no: Forwarded roles may read Goals and have neither Goal work, owner administration nor group management.
 
 **forwarding checks** = \[verifiedIdentityAndWriter, exactOwner, liveCredential, configuredCeiling, claimedReadCeiling, claimedGoalAccess, registeredOwner]: The identity, owner, time, role, read, Goal and registry checks for a forwarded request.
+
+**owner erase forwarding checks** = \[verifiedIdentityAndWriter, exactOwner, liveCredential, configuredCeiling, claimedReadCeiling, claimedGoalAccess]: The checks for a forwarded request to the owner erase route: every forwarding check except the registered owner, so a store that never held a removed person still marks them removed.
 
 **scope sources** = \[verifiedCredential, singleOwnerBoot]: The verified-credential and personal-owner boot paths that seal owner authority.
 
@@ -2475,13 +2477,21 @@ stateDiagram-v2
 **Owner erase evidence**: The evidence that a target owner may be erased.
 
 - personal
+- groupForPersonalTarget
 - other
 
 **Owner erase admission**: The preconditions storage distinguishes while holding the membership fence.
 
 - allow
 - missingDropProof
+- notAPerson
 - stillLive
+
+**Removed owner step**: What a whole personal owner erase leaves of the person: the removed mark, under the exclusive owner fence. Every other acquisition of the owner fence, shared or exclusive, refuses a marked owner, and so does registering a marked id as an owner of any kind; the erase's own acquisition alone does not.
+
+- holdExclusiveFence
+- eraseOwnedRows
+- markRemoved
 
 **Authority route**: Outcomes of the shared owner-inverse authority route.
 
@@ -2627,6 +2637,14 @@ stateDiagram-v2
 - sameRequestOwner
 - cutoffNotFuture
 
+**Removal admission**: A remote erase of a removed person must establish a verified forwarded owner, the removal vouch, the signed drop event and owner binding. The owner need not be registered: a store that never held the person still marks them removed.
+
+- forwardedOwner
+- signedRemovalVouch
+- signedDropEvent
+- sameRequestOwner
+- personalOwner
+
 **Retention page step**: The loop order for a remotely requested retention erase.
 
 - eraseEligibleSeries
@@ -2728,6 +2746,16 @@ stateDiagram-v2
 
 **retention vouch** = "retention": The vouch value accepted for a verified forwarded retention caller.
 
+**owner erase path** = "/owner/erase": The route that receives a forwarded erase of a removed person.
+
+**owner removal vouch** = "owner-removal": The vouch value accepted for a verified forwarded removal of a person.
+
+**drop claim** = "drop": The signed claim that names the host's drop event of a removed person.
+
+**drop event max chars** = 128: The longest drop event in characters.
+
+**removed owner order** = \[holdExclusiveFence, eraseOwnedRows, markRemoved]: The erase marks the owner removed in the transaction that erased its rows.
+
 **erase receipt outcomes** = \[completed, notFound, unauthorized, refused]: The outcomes carrying the operation ID minted for the attempt.
 
 **completion order** = \[settleHostIndex, commitDatabaseAndColdDebt, attemptColdPurge, reportOutstandingDebt]: The order of index settlement, database commit, cold purge attempt and debt reporting.
@@ -2748,6 +2776,8 @@ stateDiagram-v2
 
 **remote admission** = \[forwardedOwner, signedRetentionVouch, sameRequestOwner, cutoffNotFuture]: The remote retention checks performed before the series selection.
 
+**removal admission** = \[forwardedOwner, signedRemovalVouch, signedDropEvent, sameRequestOwner, personalOwner]: The remote removal checks performed before the erase reads any owned row.
+
 **retention page order** = \[eraseEligibleSeries, commitPage, sumReceipt, repeatWhileMore]: Remote retention commits each page before adding its receipt to the answer.
 
 **export snapshot order** = \[takeSharedEraseFence, readRepeatableReadOnlySnapshot]: Export waits for the shared erase fence before taking its repeatable read snapshot.
@@ -2764,10 +2794,11 @@ stateDiagram-v2
 | --- | --- |
 | personal (yes) | allow |
 | personal (no) | missingDropProof |
+| groupForPersonalTarget | notAPerson |
 | other (yes) | stillLive |
 | other (no) | allow |
 
-- admit owner erase: A registered personal owner needs verified drop proof and any other owner must have no members.
+- admit owner erase: A registered personal owner needs verified drop proof, a personal target never erases a registered group, and any other owner must have no members.
 
 | authority route | inverse authority |
 | --- | --- |

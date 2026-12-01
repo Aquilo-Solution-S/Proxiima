@@ -1303,6 +1303,10 @@ fn build_router<A: SpiiceApp>(
     };
     let retention_router =
         crate::retention_http::router(app_ctx.host().engine.clone(), Arc::clone(system_authority));
+    let owner_erase_router = crate::retention_http::owner_erase_router(
+        app_ctx.host().engine.clone(),
+        Arc::clone(system_authority),
+    );
     let app_router = A::mount_http(Router::new(), app_ctx.clone());
     let public_router = A::mount_public_http(Router::new(), app_ctx);
     let mcp_service = edge.mcp_service();
@@ -1312,6 +1316,14 @@ fn build_router<A: SpiiceApp>(
         edge.revalidation,
         edge.resource_metadata.as_ref(),
     );
+    // The one route that also admits a forwarded credential for an owner this
+    // store does not hold (`Proxiima.Authentication.ownerEraseForwardingChecks`).
+    let owner_erase_router = owner_erase_router.layer(proxiima_server::owner_erase_auth_layer(
+        &mcp_service,
+        Arc::clone(&edge.edge_auth),
+        edge.revalidation,
+        edge.resource_metadata.as_ref(),
+    ));
     let protected_router = Router::new()
         .nest_service(proxiima_server::MCP_PATH, mcp_service)
         .merge(edge.rest_router.clone())
@@ -1319,7 +1331,9 @@ fn build_router<A: SpiiceApp>(
         .merge(app_router)
         .layer(auth_layer);
     // `Proxiima.Transport.routeGuards`; overlapping method/path pairs panic at merge.
-    let mut router = protected_router.merge(public_router);
+    let mut router = protected_router
+        .merge(owner_erase_router)
+        .merge(public_router);
     if let Some(md) = &edge.resource_metadata {
         router = router.merge(proxiima_server::public_discovery_router(md));
     }

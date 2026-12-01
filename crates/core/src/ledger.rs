@@ -497,6 +497,22 @@ macro_rules! ledger {
     (Proxiima.ErasureExport.retentionVouch) => {
         "retention"
     };
+    // The route that receives a forwarded erase of a removed person.
+    (Proxiima.ErasureExport.ownerErasePath) => {
+        "/owner/erase"
+    };
+    // The vouch value accepted for a verified forwarded removal of a person.
+    (Proxiima.ErasureExport.ownerRemovalVouch) => {
+        "owner-removal"
+    };
+    // The signed claim that names the host's drop event of a removed person.
+    (Proxiima.ErasureExport.dropClaim) => {
+        "drop"
+    };
+    // The longest drop event in characters.
+    (Proxiima.ErasureExport.dropEventMaxChars) => {
+        128
+    };
     // The largest trimmed Goal title in characters.
     (Proxiima.Goals.titleMax) => {
         240

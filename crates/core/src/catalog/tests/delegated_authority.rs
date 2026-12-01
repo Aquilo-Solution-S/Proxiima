@@ -681,10 +681,11 @@ impl OwnerAccessPort for ForwardedAccess {
         &self,
         subject: UserId,
         owner: OwnerId,
-    ) -> Result<Option<crate::ForwarderRole>, AccessError> {
+    ) -> Result<Option<crate::ForwardedOwner>, AccessError> {
         Ok(
-            (subject == self.0.requested_subject && owner == self.0.owner)
-                .then_some(crate::ForwarderRole::Editor),
+            (subject == self.0.requested_subject && owner == self.0.owner).then_some(
+                crate::ForwardedOwner::Registered(crate::ForwarderRole::Editor),
+            ),
         )
     }
 }
@@ -704,10 +705,11 @@ async fn forwarded_owner_cannot_delegate_even_with_ordinary_membership() {
     )
     .with_expires_at(Some(SystemTime::now() + Duration::from_mins(1)))
     .seal_verified_scope();
-    let forwarded = pending
-        .with_authenticated_forwarded_owner(&policy, owner)
-        .await
-        .unwrap();
+    let Some(crate::ForwardedBinding::Registered(forwarded)) =
+        pending.bind_forwarded_owner(&policy, owner).await
+    else {
+        panic!("the forwarder policy binds the registered owner");
+    };
     assert!(forwarded.may_write(&owner, MemoryKind::Fact));
     let (_engine, service, command) =
         runtime(registry(true), store.clone(), access, ServedSurface::All);

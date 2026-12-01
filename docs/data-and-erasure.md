@@ -55,7 +55,9 @@ erase authority by holding a user's token.
 
 Group-owner operations take the membership lock and recheck that the group has
 no members inside the transaction. Personal-owner operations require the host's
-`OwnerDropProofPort` to confirm the named drop event. Source-scope operations
+`OwnerDropProofPort` to confirm the named drop event, or a `VouchedRemoval`
+built from a request's verified claims (below), and refuse an id the store
+holds as a group (`NotAPerson`). Source-scope operations
 keep those preconditions and narrow the selection to attributable rows. Rows
 without source attribution are outside a source selection.
 
@@ -66,6 +68,25 @@ person the host named as a group's account keeps that admin row until the host
 names another account or clears it, so their whole-owner erase is refused with
 `StorageRule::GroupAccountAdmin` until then
 ([holder caps](host-integration.md#holder-caps)).
+
+A whole personal-owner erase marks the person removed, in its own transaction
+and under the owner fence it holds exclusively. Every other acquisition of
+that fence, shared or exclusive, refuses a removed person with
+`StorageRule::OwnerRemoved`. Every write holds the fence shared, a spiice's
+`OwnerTransaction` and a host-state command included, and a move holds it
+exclusively at both ends: a write that commits first is erased, and one that
+waits for the erase or begins after it is refused. A pin, forget, restore,
+source cursor, embedding enqueue, or erase of one source or memory that names
+the person is refused the same way. Registering a removed id as an owner of
+any kind is refused too. A person the store never held is marked as well, so a
+first write that races their erase is refused. The whole-owner erase alone
+takes the fence without that refusal, so erasing a removed person again
+finishes. An embedding route step for a removed person answers the same
+`owner_removed` refusal, and an origin check answers `Ineligible`. A
+whole-owner erase reads its target's registration again once it holds the
+fence and answers on that read, so a move that registered the target while the
+erase waited keeps what it moved. The mark holds the id alone and outlives the
+erase, as the owner registry does.
 
 Register host-state lifecycle participants at boot when host tables must follow
 these operations. The registered participant/table descriptor bounds callbacks;
@@ -200,6 +221,29 @@ remains, and answers the summed receipt. An ordinary caller, a forwarded call
 without the vouch (the forwarder's role is below admin and never erases), and
 a vouch it does not know are refused before anything is read, and so is a
 cutoff later than the stock host's clock.
+
+### A removed person
+
+The host that removes a person erases them in another store through that
+store's stock host: `POST /owner/erase` (`OWNER_ERASE_PATH`) with the body
+`{}`. The call must carry a forwarded credential for the person that also
+carries the signed claims `"vouch": "owner-removal"` and `"drop"`, the host's
+drop event of 1 to 128 characters; the request must be bound to that person.
+The stock host builds a `VouchedRemoval` from those verified claims alone, in
+place of asking `OwnerDropProofPort`, erases under its own system authority,
+and answers `{owner, drop_event_id, counts, objects_pending}`, where
+`objects_pending` counts the purge queue's rows that still name the person. A
+second call answers zero counts, and so does a call for a person the store
+never held: this is the one route that admits a forwarded credential for an
+owner the store's registry does not hold, at no role
+([forwarding checks](ledger.md#authentication)). An ordinary caller, a
+forwarded call without the vouch, the retention vouch, a vouch it does not
+know, a missing or oversized `drop` and a request bound to another owner are
+refused before anything is read; `vouch = owner-removal` on
+`/retention/erase` is refused the same way. A group answers `409`, as every
+storage refusal does; a retryable storage failure answers `503`. No answer
+carries a row's text. The person's memories in a group's space stay with the
+group.
 
 ## Receipts and export
 

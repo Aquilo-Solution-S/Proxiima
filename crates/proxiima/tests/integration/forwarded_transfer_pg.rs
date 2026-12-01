@@ -51,7 +51,7 @@ async fn a_forwarded_context_cannot_borrow_the_destination_membership() {
     let port = ForwarderPolicy::new([forwarder], ForwarderRole::Editor)
         .expect("policy")
         .wrap(resolver.clone(), resolver);
-    let forwarded_ctx = authenticated_context(
+    let binding = authenticated_context(
         AuthzContext::from_verified_forwarded_owner(
             forwarder,
             source,
@@ -63,9 +63,11 @@ async fn a_forwarded_context_cannot_borrow_the_destination_membership() {
         )
         .with_expires_at(Some(SystemTime::now() + Duration::from_mins(1))),
     )
-    .with_authenticated_forwarded_owner(port.as_ref(), source)
-    .await
-    .expect("the forwarder policy resolves the verified owner");
+    .bind_forwarded_owner(port.as_ref(), source)
+    .await;
+    let Some(proxiima_core::ForwardedBinding::Registered(forwarded_ctx)) = binding else {
+        panic!("the forwarder policy resolves the verified owner");
+    };
     let ordinary =
         authenticated_context(AuthzContext::for_subject(forwarder, AuthPath::HostBearer));
 

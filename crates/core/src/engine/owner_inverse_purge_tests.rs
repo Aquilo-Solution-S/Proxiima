@@ -133,6 +133,10 @@ impl OwnerInversePort for FixedOutcomeErase {
     ) -> Result<OwnerExportBundle, StorageError> {
         Err(StorageError::Internal("export not used in test".into()))
     }
+
+    async fn cold_objects_pending(&self, _owner: crate::OwnerId) -> Result<u64, StorageError> {
+        Ok(0)
+    }
 }
 
 /// `OwnerDropProofPort` that always verifies the drop (personal-owner path).
