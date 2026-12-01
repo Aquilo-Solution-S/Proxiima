@@ -59,7 +59,6 @@ impl PayloadProjection for UtteranceV1 {
     const KEY_FIELDS: &'static [KeyField<Self>] = &[];
     fn display(&self) -> PayloadDisplay {
         PayloadDisplay {
-            title: Some(self.conversation_id.clone()),
             body: Some(self.text.clone()),
             sketch: Some(self.text.clone()),
             ..PayloadDisplay::default()
@@ -78,6 +77,19 @@ impl PayloadProjection for UtteranceV1 {
 #[cfg(test)]
 mod projection_tests {
     use super::*;
+
+    #[test]
+    fn display_is_headed_by_its_text_not_its_conversation_id() {
+        let display = UtteranceV1 {
+            speaker: Speaker::User,
+            conversation_id: "conversation".into(),
+            text: "what the person said".into(),
+        }
+        .display();
+        assert_eq!(display.title, None);
+        assert_eq!(display.body.as_deref(), Some("what the person said"));
+        assert_eq!(display.sketch.as_deref(), Some("what the person said"));
+    }
     #[test]
     fn durable_matches_current_wire_encoding() {
         let value = UtteranceV1 {
