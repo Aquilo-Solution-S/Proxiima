@@ -1256,6 +1256,23 @@ pub(crate) async fn advance_embedding_route_revision(
     crate::owner_scope::finish_transaction(tx, result).await
 }
 
+/// The route revision floor of each of `owners` that has one, read on an
+/// open platform connection so callers with bounded transaction settlement
+/// can share one query and preserve raw database errors.
+pub(super) async fn embedding_route_min_revisions_on_conn(
+    conn: &mut PgConnection,
+    owners: &[OwnerId],
+) -> Result<HashMap<OwnerId, u64>, AdmissionError> {
+    if owners.is_empty() {
+        return Ok(HashMap::new());
+    }
+    stored_rows(conn, owners).await.map(|rows| {
+        rows.into_iter()
+            .filter_map(|(owner, row)| row.min_revision.map(|floor| (owner, floor)))
+            .collect()
+    })
+}
+
 /// The route revision floor of each of `owners` that has one.
 pub(crate) async fn embedding_route_min_revisions(
     pool: &sqlx::PgPool,
@@ -1266,13 +1283,8 @@ pub(crate) async fn embedding_route_min_revisions(
         return Ok(HashMap::new());
     }
     let mut tx = crate::platform_scope::begin_platform_transaction(pool, platform).await?;
-    let result = stored_rows(tx.as_mut(), owners)
+    let result = embedding_route_min_revisions_on_conn(tx.as_mut(), owners)
         .await
-        .map(|rows| {
-            rows.into_iter()
-                .filter_map(|(owner, row)| row.min_revision.map(|floor| (owner, floor)))
-                .collect()
-        })
         .map_err(StorageError::from);
     crate::owner_scope::finish_transaction(tx, result).await
 }

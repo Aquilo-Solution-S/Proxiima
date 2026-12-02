@@ -711,6 +711,21 @@ impl EmbeddingMaintenancePort for PgStorage {
         )
         .await
     }
+
+    async fn embedding_route_min_revisions_until(
+        &self,
+        owners: &[OwnerId],
+        stop: &proxiima_core::storage_ports::ReconcileStop,
+        _proof: OperatorMaintenanceProof,
+    ) -> Result<proxiima_core::RouteFloorsUntilOutcome, StorageError> {
+        verbs::fact_embeddings::embedding_route_min_revisions_until(
+            &self.pool,
+            &self.platform_scope,
+            owners,
+            stop,
+        )
+        .await
+    }
 }
 
 /// Each write's Owner and the revision of the route that embedded it, for the

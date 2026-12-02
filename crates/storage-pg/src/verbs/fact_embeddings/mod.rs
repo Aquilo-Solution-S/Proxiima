@@ -4,9 +4,9 @@ mod jobs;
 mod ops;
 mod reconcile;
 pub(crate) use reconcile::{
-    embedding_owner_page, embedding_owner_page_until, reconcile_embeddings_with_lease,
-    reconcile_embeddings_with_platform, reconcile_embeddings_with_platform_until,
-    reconcile_owner_embeddings,
+    embedding_owner_page, embedding_owner_page_until, embedding_route_min_revisions_until,
+    reconcile_embeddings_with_lease, reconcile_embeddings_with_platform,
+    reconcile_embeddings_with_platform_until, reconcile_owner_embeddings,
 };
 mod route_revision;
 pub use route_revision::publish_embedding_route_revisions;

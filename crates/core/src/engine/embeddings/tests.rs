@@ -1127,6 +1127,90 @@ async fn reconcile_routed_owners_until_propagates_owner_page_stopped_before_call
     );
 }
 
+/// Route lookups and space reconciles share one connection pool smaller than
+/// the lookup concurrency: a lookup holds a connection across a yield, and a
+/// reconcile needs one. Every Owner still reconciles, without waiting for a
+/// pool timeout, because lookups in flight keep running while a group
+/// reconciles.
+#[tokio::test]
+async fn reconcile_routed_owners_until_does_not_deadlock_when_lookup_concurrency_exceeds_shared_pool()
+ {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use crate::embedding::{BoundEmbeddingClient, EmbeddingRoute};
+    use crate::storage_ports::{OwnerPageUntilOutcome, ReconcileStop, ReconcileUntilOutcome};
+    use crate::test_fixtures::ConstantEmbedding;
+    use crate::{EmbeddingReconcileOutcome, OwnerId, StorageError};
+
+    let pool = Arc::new(tokio::sync::Semaphore::new(2));
+    let owners: Vec<OwnerId> = (0..24)
+        .map(|n| OwnerId::new(uuid::Uuid::from_u128(70_000 + n)))
+        .collect();
+    let route = EmbeddingRoute::current(
+        BoundEmbeddingClient::bind(Arc::new(ConstantEmbedding::zero("pooled"))).expect("bind"),
+    );
+    let reconciled: Arc<Mutex<Vec<OwnerId>>> = Arc::default();
+    let recorded = Arc::clone(&reconciled);
+    let page = owners.clone();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(2),
+        super::reconcile_routed_owners_until(
+            Some(100),
+            &ReconcileStop::never(),
+            |after, _limit| {
+                let page = if after.is_none() {
+                    page.clone()
+                } else {
+                    Vec::new()
+                };
+                async move { Ok::<_, StorageError>(OwnerPageUntilOutcome::Settled(page)) }
+            },
+            |_owner| {
+                let pool = Arc::clone(&pool);
+                let route = route.clone();
+                async move {
+                    let connection = pool.acquire().await.expect("pool open");
+                    tokio::task::yield_now().await;
+                    drop(connection);
+                    Ok(route)
+                }
+            },
+            |_space, _revision, owners, _budget| {
+                let pool = Arc::clone(&pool);
+                let recorded = Arc::clone(&recorded);
+                async move {
+                    let _connection = pool.acquire().await.expect("pool open");
+                    let count = owners.len() as u64;
+                    recorded.lock().unwrap().extend(owners);
+                    Ok::<_, StorageError>(ReconcileUntilOutcome::Settled(
+                        EmbeddingReconcileOutcome {
+                            scanned: count,
+                            enqueued: count,
+                            skipped: 0,
+                        },
+                    ))
+                }
+            },
+        ),
+    )
+    .await
+    .expect("no route lookup holds the pool while a group reconciles")
+    .expect("reconcile_routed_owners_until");
+
+    assert_eq!(
+        outcome,
+        ReconcileUntilOutcome::Settled(EmbeddingReconcileOutcome {
+            scanned: 24,
+            enqueued: 24,
+            skipped: 0,
+        })
+    );
+    let mut reconciled = reconciled.lock().unwrap().clone();
+    reconciled.sort_by_key(|owner| owner.into_inner());
+    assert_eq!(reconciled, owners);
+}
+
 /// The job and text ports a drain test hands its claims through: claims are
 /// taken once, and every released claim is recorded.
 mod drain_ports {
@@ -2269,6 +2353,15 @@ struct MoveStore {
     /// Owners whose open writes hold their route revision lock for one
     /// reconcile.
     busy: std::sync::Mutex<std::collections::HashSet<crate::OwnerId>>,
+    /// The one owner page a reconcile sweep reads.
+    owners: Vec<crate::OwnerId>,
+    /// The minimum the first minimum read raises the floor to, right after
+    /// it answered.
+    raised_after_read: std::sync::Mutex<Option<u64>>,
+    /// How many Owners each minimum read named.
+    floor_reads: std::sync::Mutex<Vec<usize>>,
+    /// Each sweep reconcile: its route revision and Owners.
+    reconciled: std::sync::Mutex<Vec<(Option<u64>, Vec<crate::OwnerId>)>>,
 }
 
 impl MoveStore {
@@ -2314,12 +2407,25 @@ impl crate::storage_ports::EmbeddingMaintenancePort for MoveStore {
     }
     async fn reconcile_embeddings_until(
         &self,
-        _options: crate::EmbeddingReconcileOptions<'_>,
+        options: crate::EmbeddingReconcileOptions<'_>,
         _policy: crate::EmbeddingRuntimePolicy,
         _stop: &crate::storage_ports::ReconcileStop,
         _proof: crate::storage_ports::OperatorMaintenanceProof,
     ) -> Result<crate::storage_ports::ReconcileUntilOutcome, crate::StorageError> {
-        Err(crate::StorageError::Internal("unused".into()))
+        let owners = options.owners.expect("a sweep names its owners").to_vec();
+        self.reconciled
+            .lock()
+            .expect("reconciled lock")
+            .push((options.route_revision, owners.clone()));
+        self.reach(options.route_revision)?;
+        let count = owners.len() as u64;
+        Ok(crate::storage_ports::ReconcileUntilOutcome::Settled(
+            crate::EmbeddingReconcileOutcome {
+                scanned: count,
+                enqueued: count,
+                skipped: 0,
+            },
+        ))
     }
     async fn embedding_owner_page(
         &self,
@@ -2331,12 +2437,16 @@ impl crate::storage_ports::EmbeddingMaintenancePort for MoveStore {
     }
     async fn embedding_owner_page_until(
         &self,
-        _after: Option<crate::OwnerId>,
+        after: Option<crate::OwnerId>,
         _limit: i64,
         _stop: &crate::storage_ports::ReconcileStop,
         _proof: crate::storage_ports::OperatorMaintenanceProof,
     ) -> Result<crate::OwnerPageUntilOutcome, crate::StorageError> {
-        Ok(crate::OwnerPageUntilOutcome::Settled(Vec::new()))
+        Ok(crate::OwnerPageUntilOutcome::Settled(if after.is_none() {
+            self.owners.clone()
+        } else {
+            Vec::new()
+        }))
     }
     async fn embedding_coverage(
         &self,
@@ -2446,10 +2556,18 @@ impl crate::storage_ports::EmbeddingMaintenancePort for MoveStore {
         owners: &[crate::OwnerId],
         _proof: crate::storage_ports::OperatorMaintenanceProof,
     ) -> Result<std::collections::HashMap<crate::OwnerId, u64>, crate::StorageError> {
-        let floor = *self.floor.lock().expect("floor lock");
+        self.floor_reads
+            .lock()
+            .expect("floor reads lock")
+            .push(owners.len());
+        let mut floor = self.floor.lock().expect("floor lock");
+        let read = *floor;
+        if let Some(raised) = self.raised_after_read.lock().expect("raise lock").take() {
+            *floor = Some(raised);
+        }
         Ok(owners
             .iter()
-            .filter_map(|owner| floor.map(|floor| (*owner, floor)))
+            .filter_map(|owner| read.map(|read| (*owner, read)))
             .collect())
     }
 }
@@ -2555,6 +2673,314 @@ async fn a_model_move_call_acts_only_at_its_own_revision() {
             }
         }
     }
+}
+
+/// A reconcile sweep reads the minimum route revisions of an owner page once,
+/// not once per Owner. When the minimum rises after that read, storage
+/// refuses each grouped reconcile as stale, and every Owner routed again
+/// alone reads its minimum afresh and reconciles at the raised revision.
+#[tokio::test]
+async fn reconcile_embeddings_until_batches_floor_reads_per_page_and_refreshes_on_stale_retry() {
+    use std::sync::Arc;
+
+    use crate::embedding::{BoundEmbeddingClient, EmbeddingRoute};
+    use crate::test_fixtures::ConstantEmbedding;
+
+    let client =
+        BoundEmbeddingClient::bind(Arc::new(ConstantEmbedding::zero("model-x"))).expect("bind");
+    let at = |revision| EmbeddingRoute::current(client.clone()).with_revision(revision);
+    let owners: Vec<crate::OwnerId> = (0..20)
+        .map(|n| crate::OwnerId::new(uuid::Uuid::from_u128(80_000 + n)))
+        .collect();
+    let sweep = |raised: Option<u64>| {
+        let owners = owners.clone();
+        let at = &at;
+        async move {
+            let store = Arc::new(MoveStore {
+                owners,
+                raised_after_read: std::sync::Mutex::new(raised),
+                ..MoveStore::default()
+            });
+            let engine = crate::Engine::new_or_panic_for_tests(
+                crate::SpiiceRegistry::new().try_freeze().expect("freeze"),
+                crate::StoragePorts::rejecting_with_embedding_maintenance(store.clone()),
+            )
+            .with_embedding_router(Arc::new(LaggingRouter {
+                cached: std::sync::Mutex::new(at(1)),
+                fresh: std::sync::Mutex::new(at(2)),
+            }));
+            let outcome = engine
+                .reconcile_embeddings_until(
+                    crate::EmbeddingReconcileScope::MissingOnly,
+                    Some(100),
+                    std::future::pending(),
+                    None,
+                )
+                .await
+                .expect("sweep");
+            assert_eq!(outcome.counts().enqueued, 20, "{outcome:?}");
+            store
+        }
+    };
+
+    let steady = sweep(None).await;
+    assert_eq!(*steady.floor_reads.lock().unwrap(), vec![20]);
+
+    let raised = sweep(Some(2)).await;
+    let mut reads = vec![20];
+    reads.extend(std::iter::repeat_n(1, 20));
+    assert_eq!(*raised.floor_reads.lock().unwrap(), reads);
+    let mut settled: Vec<crate::OwnerId> = raised
+        .reconciled
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(revision, _)| *revision == Some(2))
+        .flat_map(|(_, owners)| owners.clone())
+        .collect();
+    settled.sort_by_key(|owner| owner.into_inner());
+    assert_eq!(settled, owners);
+}
+
+#[derive(Debug)]
+enum FloorReadBehavior {
+    Pending(std::sync::Arc<tokio::sync::Notify>),
+    Unsettled,
+}
+
+#[derive(Debug)]
+struct FloorBehaviorStore {
+    owner: crate::OwnerId,
+    behavior: FloorReadBehavior,
+}
+
+#[async_trait::async_trait]
+impl crate::storage_ports::EmbeddingMaintenancePort for FloorBehaviorStore {
+    async fn embedding_ann_observability(
+        &self,
+        _policy: crate::EmbeddingRuntimePolicy,
+        _proof: crate::storage_ports::OperatorMaintenanceProof,
+    ) -> Result<crate::storage_ports::EmbeddingAnnObservability, crate::StorageError> {
+        Err(crate::StorageError::Internal("unused".into()))
+    }
+    async fn sweep_orphan_embedding_rows(
+        &self,
+        _proof: crate::storage_ports::OperatorMaintenanceProof,
+    ) -> Result<crate::EmbeddingOrphanSweepOutcome, crate::StorageError> {
+        Ok(crate::EmbeddingOrphanSweepOutcome::default())
+    }
+    async fn reconcile_embeddings(
+        &self,
+        _options: crate::EmbeddingReconcileOptions<'_>,
+        _policy: crate::EmbeddingRuntimePolicy,
+        _proof: crate::storage_ports::OperatorMaintenanceProof,
+    ) -> Result<crate::EmbeddingReconcileOutcome, crate::StorageError> {
+        Ok(crate::EmbeddingReconcileOutcome::default())
+    }
+    async fn reconcile_embeddings_until(
+        &self,
+        _options: crate::EmbeddingReconcileOptions<'_>,
+        _policy: crate::EmbeddingRuntimePolicy,
+        _stop: &crate::storage_ports::ReconcileStop,
+        _proof: crate::storage_ports::OperatorMaintenanceProof,
+    ) -> Result<crate::storage_ports::ReconcileUntilOutcome, crate::StorageError> {
+        unreachable!("floor read stops before space reconcile runs")
+    }
+    async fn embedding_owner_page(
+        &self,
+        _after: Option<crate::OwnerId>,
+        _limit: i64,
+        _proof: crate::storage_ports::OperatorMaintenanceProof,
+    ) -> Result<Vec<crate::OwnerId>, crate::StorageError> {
+        Ok(Vec::new())
+    }
+    async fn embedding_owner_page_until(
+        &self,
+        after: Option<crate::OwnerId>,
+        _limit: i64,
+        _stop: &crate::storage_ports::ReconcileStop,
+        _proof: crate::storage_ports::OperatorMaintenanceProof,
+    ) -> Result<crate::storage_ports::OwnerPageUntilOutcome, crate::StorageError> {
+        Ok(crate::storage_ports::OwnerPageUntilOutcome::Settled(
+            if after.is_none() {
+                vec![self.owner]
+            } else {
+                Vec::new()
+            },
+        ))
+    }
+    async fn embedding_coverage(
+        &self,
+        _owner: &crate::OwnerId,
+        _spaces: &[crate::EmbeddingSpace],
+        _non_embeddable_schemas: &[String],
+        _route_revision: Option<u64>,
+        _proof: crate::storage_ports::OperatorMaintenanceProof,
+    ) -> Result<Vec<(crate::EmbeddingSpace, crate::EmbeddingSpaceCounts)>, crate::StorageError>
+    {
+        Ok(Vec::new())
+    }
+    async fn reconcile_owner_embeddings(
+        &self,
+        _options: crate::OwnerReconcileOptions<'_>,
+        _policy: crate::EmbeddingRuntimePolicy,
+        _proof: crate::storage_ports::OperatorMaintenanceProof,
+    ) -> Result<crate::EmbeddingReconcileOutcome, crate::StorageError> {
+        Ok(crate::EmbeddingReconcileOutcome::default())
+    }
+    async fn purge_embedding_spaces(
+        &self,
+        _owner: &crate::OwnerId,
+        _keep: &[crate::EmbeddingSpace],
+        _limit: i64,
+        _route_revision: Option<u64>,
+        _proof: crate::storage_ports::OperatorMaintenanceProof,
+    ) -> Result<crate::EmbeddingPurgeOutcome, crate::StorageError> {
+        Ok(crate::EmbeddingPurgeOutcome::default())
+    }
+    async fn embedding_catch_ups(
+        &self,
+        _cursor: Option<crate::CatchUpCursor>,
+        _limit: i64,
+        _proof: crate::storage_ports::OperatorMaintenanceProof,
+    ) -> Result<crate::EmbeddingCatchUps, crate::StorageError> {
+        Ok(crate::EmbeddingCatchUps::default())
+    }
+    async fn settle_embedding_catch_up(
+        &self,
+        _catch_up: &crate::EmbeddingCatchUp,
+        _proof: crate::storage_ports::OperatorMaintenanceProof,
+    ) -> Result<(), crate::StorageError> {
+        Ok(())
+    }
+    async fn advance_embedding_route_revision(
+        &self,
+        _owner: &crate::OwnerId,
+        min_revision: u64,
+        _routed: &[crate::EmbeddingSpace],
+        _proof: crate::storage_ports::OperatorMaintenanceProof,
+    ) -> Result<u64, crate::StorageError> {
+        Ok(min_revision)
+    }
+    async fn embedding_route_min_revisions(
+        &self,
+        _owners: &[crate::OwnerId],
+        _proof: crate::storage_ports::OperatorMaintenanceProof,
+    ) -> Result<std::collections::HashMap<crate::OwnerId, u64>, crate::StorageError> {
+        match &self.behavior {
+            FloorReadBehavior::Pending(entered) => {
+                entered.notify_one();
+                std::future::pending().await
+            }
+            FloorReadBehavior::Unsettled => Ok(std::collections::HashMap::new()),
+        }
+    }
+    async fn embedding_route_min_revisions_until(
+        &self,
+        owners: &[crate::OwnerId],
+        stop: &crate::storage_ports::ReconcileStop,
+        proof: crate::storage_ports::OperatorMaintenanceProof,
+    ) -> Result<crate::storage_ports::RouteFloorsUntilOutcome, crate::StorageError> {
+        match &self.behavior {
+            FloorReadBehavior::Pending(_) => {
+                tokio::select! {
+                    biased;
+                    () = stop.wait() => Ok(crate::storage_ports::RouteFloorsUntilOutcome::Stopped),
+                    res = self.embedding_route_min_revisions(owners, proof) => {
+                        res.map(crate::storage_ports::RouteFloorsUntilOutcome::Settled)
+                    }
+                }
+            }
+            FloorReadBehavior::Unsettled => {
+                Ok(crate::storage_ports::RouteFloorsUntilOutcome::Unsettled)
+            }
+        }
+    }
+}
+
+/// A stop signal arriving while the batched page floor read is pending ends
+/// the sweep as `Stopped` immediately, and an `Unsettled` floor read
+/// propagates as `ReconcileUntilOutcome::Unsettled` so quiescence is not
+/// acknowledged while PostgreSQL may still hold transaction state.
+#[tokio::test]
+async fn reconcile_embeddings_until_stops_during_pending_floor_read_and_propagates_unsettled() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use crate::embedding::{BoundEmbeddingClient, EmbeddingRoute};
+    use crate::storage_ports::ReconcileUntilOutcome;
+    use crate::test_fixtures::ConstantEmbedding;
+    use crate::{EmbeddingReconcileOutcome, OwnerId};
+
+    let owner = OwnerId::new(uuid::Uuid::from_u128(90_001));
+    let client =
+        BoundEmbeddingClient::bind(Arc::new(ConstantEmbedding::zero("model-x"))).expect("bind");
+    let route = EmbeddingRoute::current(client);
+
+    // 1. Stop arriving while floor read is pending settles as `Stopped`.
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let stop_tx = Arc::new(tokio::sync::Notify::new());
+    let store = Arc::new(FloorBehaviorStore {
+        owner,
+        behavior: FloorReadBehavior::Pending(Arc::clone(&entered)),
+    });
+    let engine = crate::Engine::new_or_panic_for_tests(
+        crate::SpiiceRegistry::new().try_freeze().expect("freeze"),
+        crate::StoragePorts::rejecting_with_embedding_maintenance(store),
+    )
+    .with_embedding_router(Arc::new(LaggingRouter {
+        cached: std::sync::Mutex::new(route.clone()),
+        fresh: std::sync::Mutex::new(route.clone()),
+    }));
+    let stop_wait = Arc::clone(&stop_tx);
+    let stopper = tokio::spawn(async move {
+        entered.notified().await;
+        stop_wait.notify_one();
+    });
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(2),
+        engine.reconcile_embeddings_until(
+            crate::EmbeddingReconcileScope::MissingOnly,
+            Some(100),
+            async move { stop_tx.notified().await },
+            None,
+        ),
+    )
+    .await
+    .expect("stop ends pending floor read promptly")
+    .expect("reconcile_embeddings_until");
+    stopper.await.expect("stopper");
+    assert_eq!(
+        outcome,
+        ReconcileUntilOutcome::Stopped(EmbeddingReconcileOutcome::default())
+    );
+
+    // 2. Unsettled floor read propagates as `Unsettled`.
+    let unsettled_store = Arc::new(FloorBehaviorStore {
+        owner,
+        behavior: FloorReadBehavior::Unsettled,
+    });
+    let unsettled_engine = crate::Engine::new_or_panic_for_tests(
+        crate::SpiiceRegistry::new().try_freeze().expect("freeze"),
+        crate::StoragePorts::rejecting_with_embedding_maintenance(unsettled_store),
+    )
+    .with_embedding_router(Arc::new(LaggingRouter {
+        cached: std::sync::Mutex::new(route.clone()),
+        fresh: std::sync::Mutex::new(route),
+    }));
+    let outcome = unsettled_engine
+        .reconcile_embeddings_until(
+            crate::EmbeddingReconcileScope::MissingOnly,
+            Some(100),
+            std::future::pending(),
+            None,
+        )
+        .await
+        .expect("reconcile_embeddings_until");
+    assert_eq!(
+        outcome,
+        ReconcileUntilOutcome::Unsettled(EmbeddingReconcileOutcome::default())
+    );
 }
 
 /// Replays `Proxiima.Embeddings.catchUpOwed` through the drain's catch-up of

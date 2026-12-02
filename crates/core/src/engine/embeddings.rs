@@ -397,27 +397,34 @@ where
         };
         let mut pending_owners = page.into_iter();
         let mut in_flight = FuturesUnordered::new();
+        // Lookups that finished while a group reconciled, in finishing order.
+        let mut buffered = Vec::new();
         while budget > 0 {
             if stop.is_stopped() || stop.deadline_expired() {
                 return Ok(crate::ReconcileUntilOutcome::Stopped(total));
             }
-            let refill = ROUTE_LOOKUP_CONCURRENCY.saturating_sub(in_flight.len());
-            for owner in pending_owners.by_ref().take(refill) {
-                in_flight.push(start_route(owner));
-            }
-            if in_flight.is_empty() {
-                break;
-            }
-            let first = tokio::select! {
-                biased;
-                () = stop.wait() => return Ok(crate::ReconcileUntilOutcome::Stopped(total)),
-                next = in_flight.next() => next,
-            };
-            let Some(first) = first else {
-                break;
-            };
             let mut batch = Vec::with_capacity(ROUTE_LOOKUP_CONCURRENCY);
-            batch.push(first);
+            if buffered.is_empty() {
+                let refill = ROUTE_LOOKUP_CONCURRENCY.saturating_sub(in_flight.len());
+                for owner in pending_owners.by_ref().take(refill) {
+                    in_flight.push(start_route(owner));
+                }
+                if in_flight.is_empty() {
+                    break;
+                }
+                let first = tokio::select! {
+                    biased;
+                    () = stop.wait() => return Ok(crate::ReconcileUntilOutcome::Stopped(total)),
+                    next = in_flight.next() => next,
+                };
+                let Some(first) = first else {
+                    break;
+                };
+                batch.push(first);
+            } else {
+                let take = buffered.len().min(ROUTE_LOOKUP_CONCURRENCY);
+                batch.extend(buffered.drain(..take));
+            }
             while batch.len() < ROUTE_LOOKUP_CONCURRENCY {
                 let Some(ready) = in_flight.next().now_or_never().flatten() else {
                     break;
@@ -432,13 +439,17 @@ where
                     return Ok(crate::ReconcileUntilOutcome::Stopped(total));
                 }
                 // Settle every started write transaction before observing `stop`.
-                let end = reconcile_group(
-                    group,
-                    stop,
-                    &route_owner,
-                    &mut reconcile_space,
-                    &mut total,
-                    &mut budget,
+                let end = drive_while_draining_routes(
+                    reconcile_group(
+                        group,
+                        stop,
+                        &route_owner,
+                        &mut reconcile_space,
+                        &mut total,
+                        &mut budget,
+                    ),
+                    &mut in_flight,
+                    &mut buffered,
                 )
                 .await?;
                 if let Some(end) = end {
@@ -452,6 +463,45 @@ where
         after = Some(last);
     }
     Ok(crate::ReconcileUntilOutcome::Settled(total))
+}
+
+/// Await `group` while polling `in_flight` on the same task, collecting the
+/// lookups that finish into `buffered` without starting new ones.
+///
+/// A lookup holding a pooled connection that `group` also waits for releases
+/// it only when polled, so leaving `in_flight` unpolled while `group` runs
+/// deadlocks a pool smaller than the lookup concurrency until it times out.
+/// `group` is never dropped early: a started write transaction settles
+/// before the caller observes `stop`.
+async fn drive_while_draining_routes<G, S>(
+    group: G,
+    in_flight: &mut S,
+    buffered: &mut Vec<S::Item>,
+) -> G::Output
+where
+    G: std::future::Future,
+    S: futures::Stream + Unpin,
+{
+    use futures::StreamExt as _;
+    let mut group = std::pin::pin!(group);
+    std::future::poll_fn(|cx| {
+        loop {
+            if let std::task::Poll::Ready(output) = group.as_mut().poll(cx) {
+                return std::task::Poll::Ready(output);
+            }
+            let mut released = false;
+            while let std::task::Poll::Ready(Some(item)) = in_flight.poll_next_unpin(cx) {
+                buffered.push(item);
+                released = true;
+            }
+            // A lookup that finished may have released what `group` waits
+            // for: poll `group` again before yielding.
+            if !released {
+                return std::task::Poll::Pending;
+            }
+        }
+    })
+    .await
 }
 
 /// Reconcile one group of Owners routed to one space at one revision, and
@@ -2264,28 +2314,41 @@ impl Engine {
             stop,
             deadline,
             |stop| async move {
+                // The minimum route revision of each Owner of the page being
+                // routed, read once with the page. A first lookup takes its
+                // Owner's entry; a lookup again after a stale refusal finds
+                // none and reads the minimum afresh.
+                let floors = std::sync::Mutex::new(std::collections::HashMap::new());
                 reconcile_routed_owners_until(
                     limit,
                     &stop,
                     |after, page_limit| {
                         let stop = &stop;
+                        let floors = &floors;
                         async move {
-                            maintenance
-                                .embedding_owner_page_until(
-                                    after,
-                                    page_limit,
-                                    stop,
-                                    crate::storage_ports::OperatorMaintenanceProof::new(),
-                                )
+                            self.reconcile_owner_page_with_floors(after, page_limit, stop, floors)
                                 .await
                         }
                     },
                     // An Owner whose route still lags its durable minimum
                     // revision is skipped like one the host cannot route.
-                    |owner| async move {
-                        self.embedding_route_at_floor(&owner)
-                            .await
+                    |owner| {
+                        let floor = floors
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(&owner);
+                        async move {
+                            match floor {
+                                Some(floor) => match self.embedding_route(&owner).await {
+                                    Ok(route) => {
+                                        self.embedding_route_meeting(&owner, route, floor).await
+                                    }
+                                    Err(err) => Err(FloorRouteError::Route(err)),
+                                },
+                                None => self.embedding_route_at_floor(&owner).await,
+                            }
                             .map_err(|err| EmbeddingRouteError::new(err.to_string()))
+                        }
                     },
                     |space, revision, owners, budget| {
                         let stop = &stop;
@@ -2314,6 +2377,56 @@ impl Engine {
             },
         )
         .await
+    }
+
+    async fn reconcile_owner_page_with_floors(
+        &self,
+        after: Option<OwnerId>,
+        page_limit: i64,
+        stop: &crate::storage_ports::ReconcileStop,
+        floors: &std::sync::Mutex<std::collections::HashMap<OwnerId, Option<u64>>>,
+    ) -> Result<crate::OwnerPageUntilOutcome, StorageError> {
+        let maintenance = &self.storage.owner_inverse.embedding_maintenance;
+        let outcome = maintenance
+            .embedding_owner_page_until(
+                after,
+                page_limit,
+                stop,
+                crate::storage_ports::OperatorMaintenanceProof::new(),
+            )
+            .await?;
+        let crate::OwnerPageUntilOutcome::Settled(page) = &outcome else {
+            return Ok(outcome);
+        };
+        if page.is_empty() {
+            return Ok(outcome);
+        }
+        if stop.is_stopped() || stop.deadline_expired() {
+            return Ok(crate::OwnerPageUntilOutcome::Stopped);
+        }
+        let page_floors = match maintenance
+            .embedding_route_min_revisions_until(
+                page,
+                stop,
+                crate::storage_ports::OperatorMaintenanceProof::new(),
+            )
+            .await?
+        {
+            crate::RouteFloorsUntilOutcome::Settled(floors) => floors,
+            crate::RouteFloorsUntilOutcome::Stopped => {
+                return Ok(crate::OwnerPageUntilOutcome::Stopped);
+            }
+            crate::RouteFloorsUntilOutcome::Unsettled => {
+                return Ok(crate::OwnerPageUntilOutcome::Unsettled);
+            }
+        };
+        *floors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = page
+            .iter()
+            .map(|owner| (*owner, page_floors.get(owner).copied()))
+            .collect();
+        Ok(outcome)
     }
 
     /// [`Self::reconcile_embeddings`] for one Owner: enqueue `owner`'s

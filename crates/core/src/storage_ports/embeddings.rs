@@ -651,6 +651,21 @@ pub enum OwnerPageUntilOutcome {
     Unsettled,
 }
 
+/// Outcome of a bounded route-floor read
+/// ([`EmbeddingMaintenancePort::embedding_route_min_revisions_until`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RouteFloorsUntilOutcome {
+    /// The read transaction settled cleanly and produced the durable minimum
+    /// route revision of each requested owner that has one.
+    Settled(std::collections::HashMap<crate::OwnerId, u64>),
+    /// Stop or deadline cut the floor read short and PostgreSQL confirmed
+    /// rollback or backend exit (or no transaction started).
+    Stopped,
+    /// The connection was discarded before PostgreSQL confirmed abort or
+    /// rollback of the floor-read transaction.
+    Unsettled,
+}
+
 /// One Owner's embedding state in one space.
 ///
 /// `embedded` and `failed_permanent_heads` are disjoint parts of the
@@ -1146,6 +1161,33 @@ pub trait EmbeddingMaintenancePort: Send + Sync {
         owners: &[OwnerId],
         proof: OperatorMaintenanceProof,
     ) -> Result<std::collections::HashMap<OwnerId, u64>, StorageError>;
+
+    /// [`Self::embedding_route_min_revisions`] with a cooperative
+    /// [`ReconcileStop`] honoring the stop signal and optional wall-clock
+    /// deadline, reporting [`RouteFloorsUntilOutcome::Unsettled`] whenever the
+    /// connection is discarded before PostgreSQL confirms abort or rollback.
+    async fn embedding_route_min_revisions_until(
+        &self,
+        owners: &[OwnerId],
+        stop: &ReconcileStop,
+        proof: OperatorMaintenanceProof,
+    ) -> Result<RouteFloorsUntilOutcome, StorageError> {
+        if owners.is_empty() {
+            return Ok(RouteFloorsUntilOutcome::Settled(
+                std::collections::HashMap::new(),
+            ));
+        }
+        if stop.is_stopped() || stop.deadline_expired() {
+            return Ok(RouteFloorsUntilOutcome::Stopped);
+        }
+        tokio::select! {
+            biased;
+            () = stop.wait() => Ok(RouteFloorsUntilOutcome::Stopped),
+            floors = self.embedding_route_min_revisions(owners, proof) => {
+                floors.map(RouteFloorsUntilOutcome::Settled)
+            }
+        }
+    }
 }
 
 #[cfg(test)]

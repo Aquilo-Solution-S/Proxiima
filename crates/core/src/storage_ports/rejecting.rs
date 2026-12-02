@@ -693,6 +693,17 @@ impl EmbeddingMaintenancePort for RejectingStorage {
             "RejectingStorage rejects operational embedding reads".into(),
         ))
     }
+
+    async fn embedding_route_min_revisions_until(
+        &self,
+        _owners: &[crate::OwnerId],
+        _stop: &super::embeddings::ReconcileStop,
+        _proof: OperatorMaintenanceProof,
+    ) -> Result<super::embeddings::RouteFloorsUntilOutcome, StorageError> {
+        Err(StorageError::Internal(
+            "RejectingStorage rejects operational embedding reads".into(),
+        ))
+    }
 }
 
 #[async_trait::async_trait]

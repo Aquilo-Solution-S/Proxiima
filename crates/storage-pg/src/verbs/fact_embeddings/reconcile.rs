@@ -1674,6 +1674,97 @@ pub(crate) async fn embedding_owner_page_until(
     read_owner_page_until(platform, tx, cap, after, limit, stop).await
 }
 
+/// Outcome of one stop- and deadline-aware read-only platform transaction.
+enum BoundedReadOutcome<T> {
+    Settled(T),
+    Stopped,
+    Unsettled,
+}
+
+async fn finish_readonly_reconcile_until<T>(
+    platform: &crate::PgPlatformScope,
+    tx: ReconcileTx,
+    cap: DeadlineTimeoutCap,
+    stop: &proxiima_core::storage_ports::ReconcileStop,
+    label: &str,
+    read_res: Option<Result<T, super::route_revision::AdmissionError>>,
+) -> Result<BoundedReadOutcome<T>, StorageError> {
+    let deadline = stop.deadline();
+    // Read-only maintenance reads never need a write COMMIT: ROLLBACK returns
+    // the clean connection to the pool; any unconfirmed abort or rollback
+    // reports `Unsettled` so startup reconciliation does not acknowledge
+    // quiescence while PostgreSQL may still hold transaction locks.
+    match read_res {
+        None => {
+            tx.discard();
+            tracing::warn!(
+                "{label} query interrupted before PostgreSQL confirmed abort; \
+                 discarded connection and reporting unsettled transaction"
+            );
+            Ok(BoundedReadOutcome::Unsettled)
+        }
+        Some(Ok(value)) => {
+            if tx.rollback_or_discard(deadline).await {
+                if stop.is_stopped() || stop.deadline_expired() {
+                    Ok(BoundedReadOutcome::Stopped)
+                } else {
+                    Ok(BoundedReadOutcome::Settled(value))
+                }
+            } else {
+                tracing::warn!(
+                    "{label} rollback was not confirmed by PostgreSQL; \
+                     discarded connection and reporting unsettled transaction"
+                );
+                Ok(BoundedReadOutcome::Unsettled)
+            }
+        }
+        Some(Err(super::route_revision::AdmissionError::Sqlx(err)))
+            if cap.is_deadline_timeout(&err) =>
+        {
+            let backend = tx.backend_id();
+            tx.discard();
+            if confirm_backend_exited(platform, backend, deadline).await {
+                Ok(BoundedReadOutcome::Stopped)
+            } else {
+                tracing::warn!(
+                    error = %err,
+                    "{label} deadline timeout received before PostgreSQL backend exit was \
+                     confirmed; reporting unsettled transaction"
+                );
+                Ok(BoundedReadOutcome::Unsettled)
+            }
+        }
+        Some(Err(super::route_revision::AdmissionError::Sqlx(err)))
+            if is_pg_session_terminated(&err) =>
+        {
+            let backend = tx.backend_id();
+            tx.discard();
+            if confirm_backend_exited(platform, backend, deadline).await {
+                Err(map_err(err))
+            } else {
+                tracing::warn!(
+                    error = %err,
+                    "{label} fatal PostgreSQL error received before backend exit was \
+                     confirmed; reporting unsettled transaction"
+                );
+                Ok(BoundedReadOutcome::Unsettled)
+            }
+        }
+        Some(Err(err)) => {
+            if tx.rollback_or_discard(deadline).await {
+                Err(StorageError::from(err))
+            } else {
+                tracing::warn!(
+                    error = %StorageError::from(err),
+                    "{label} rollback after error was not confirmed by PostgreSQL; \
+                     discarded connection and reporting unsettled transaction"
+                );
+                Ok(BoundedReadOutcome::Unsettled)
+            }
+        }
+    }
+}
+
 async fn read_owner_page_until(
     platform: &crate::PgPlatformScope,
     mut tx: ReconcileTx,
@@ -1692,75 +1783,56 @@ async fn read_owner_page_until(
             .fetch_all(tx.conn_mut()),
     )
     .await
-    .map(|res| res.map(|rows| rows.into_iter().map(OwnerId::new).collect::<Vec<_>>()));
-    // Read-only owner paging never needs a write COMMIT: ROLLBACK returns the
-    // clean connection to the pool; any unconfirmed abort or rollback reports
-    // `Unsettled` so startup reconciliation does not acknowledge quiescence
-    // while PostgreSQL may still hold transaction locks.
-    match read_res {
-        None => {
-            tx.discard();
-            tracing::warn!(
-                "owner-page query interrupted before PostgreSQL confirmed abort; \
-                 discarded connection and reporting unsettled transaction"
-            );
-            Ok(proxiima_core::OwnerPageUntilOutcome::Unsettled)
+    .map(|res| {
+        res.map(|rows| rows.into_iter().map(OwnerId::new).collect::<Vec<_>>())
+            .map_err(super::route_revision::AdmissionError::Sqlx)
+    });
+    match finish_readonly_reconcile_until(platform, tx, cap, stop, "owner-page", read_res).await? {
+        BoundedReadOutcome::Settled(rows) => {
+            Ok(proxiima_core::OwnerPageUntilOutcome::Settled(rows))
         }
-        Some(Ok(rows)) => {
-            if tx.rollback_or_discard(deadline).await {
-                if stop.is_stopped() || stop.deadline_expired() {
-                    Ok(proxiima_core::OwnerPageUntilOutcome::Stopped)
-                } else {
-                    Ok(proxiima_core::OwnerPageUntilOutcome::Settled(rows))
-                }
-            } else {
-                tracing::warn!(
-                    "owner-page rollback was not confirmed by PostgreSQL; \
-                     discarded connection and reporting unsettled transaction"
-                );
-                Ok(proxiima_core::OwnerPageUntilOutcome::Unsettled)
-            }
+        BoundedReadOutcome::Stopped => Ok(proxiima_core::OwnerPageUntilOutcome::Stopped),
+        BoundedReadOutcome::Unsettled => Ok(proxiima_core::OwnerPageUntilOutcome::Unsettled),
+    }
+}
+
+/// [`super::embedding_route_min_revisions`] under the same stop- and
+/// deadline-aware [`ReconcileTx`] lifecycle as [`embedding_owner_page_until`].
+pub(crate) async fn embedding_route_min_revisions_until(
+    _pool: &PgPool,
+    platform: &crate::PgPlatformScope,
+    owners: &[OwnerId],
+    stop: &proxiima_core::storage_ports::ReconcileStop,
+) -> Result<proxiima_core::RouteFloorsUntilOutcome, StorageError> {
+    if owners.is_empty() {
+        return Ok(proxiima_core::RouteFloorsUntilOutcome::Settled(
+            std::collections::HashMap::new(),
+        ));
+    }
+    if stop.is_stopped() || stop.deadline_expired() {
+        return Ok(proxiima_core::RouteFloorsUntilOutcome::Stopped);
+    }
+    let (mut tx, cap) = match Box::pin(begin_platform_tx_until(platform, Some(stop))).await? {
+        BeginTxOutcome::Started(tx, cap) => (tx, cap),
+        BeginTxOutcome::Stopped => {
+            return Ok(proxiima_core::RouteFloorsUntilOutcome::Stopped);
         }
-        Some(Err(err)) if cap.is_deadline_timeout(&err) => {
-            let backend = tx.backend_id();
-            tx.discard();
-            if confirm_backend_exited(platform, backend, deadline).await {
-                Ok(proxiima_core::OwnerPageUntilOutcome::Stopped)
-            } else {
-                tracing::warn!(
-                    error = %err,
-                    "owner-page deadline timeout received before PostgreSQL backend exit was \
-                     confirmed; reporting unsettled transaction"
-                );
-                Ok(proxiima_core::OwnerPageUntilOutcome::Unsettled)
-            }
+        BeginTxOutcome::Unsettled => {
+            return Ok(proxiima_core::RouteFloorsUntilOutcome::Unsettled);
         }
-        Some(Err(err)) if is_pg_session_terminated(&err) => {
-            let backend = tx.backend_id();
-            tx.discard();
-            if confirm_backend_exited(platform, backend, deadline).await {
-                Err(map_err(err))
-            } else {
-                tracing::warn!(
-                    error = %err,
-                    "owner-page fatal PostgreSQL error received before backend exit was \
-                     confirmed; reporting unsettled transaction"
-                );
-                Ok(proxiima_core::OwnerPageUntilOutcome::Unsettled)
-            }
+    };
+    let read_res = await_bounded_on_stop(
+        Some(stop),
+        stop.deadline(),
+        super::route_revision::embedding_route_min_revisions_on_conn(tx.conn_mut(), owners),
+    )
+    .await;
+    match finish_readonly_reconcile_until(platform, tx, cap, stop, "route-floor", read_res).await? {
+        BoundedReadOutcome::Settled(floors) => {
+            Ok(proxiima_core::RouteFloorsUntilOutcome::Settled(floors))
         }
-        Some(Err(err)) => {
-            if tx.rollback_or_discard(deadline).await {
-                Err(map_err(err))
-            } else {
-                tracing::warn!(
-                    error = %err,
-                    "owner-page rollback after error was not confirmed by PostgreSQL; \
-                     discarded connection and reporting unsettled transaction"
-                );
-                Ok(proxiima_core::OwnerPageUntilOutcome::Unsettled)
-            }
-        }
+        BoundedReadOutcome::Stopped => Ok(proxiima_core::RouteFloorsUntilOutcome::Stopped),
+        BoundedReadOutcome::Unsettled => Ok(proxiima_core::RouteFloorsUntilOutcome::Unsettled),
     }
 }
 

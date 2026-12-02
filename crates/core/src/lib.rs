@@ -407,6 +407,6 @@ pub use storage_ports::{
     MemoryInspectPort, MemoryReadPort, OpenWrites, OperatorMaintenanceProof, OwnerAccessReadPort,
     OwnerDropProofPort, OwnerEraseAuthorityPort, OwnerInversePort, OwnerMembershipAdminPort,
     OwnerPageUntilOutcome, OwnerReconcileOptions, OwnerTransferPort, PinTargetKind,
-    ReconcileUntilOutcome, SearchContinuationPlan, SearchContinuationPort, SourceCursorPort,
-    StateSurfaceName, StoragePorts, check_diagnostic_unit_count,
+    ReconcileUntilOutcome, RouteFloorsUntilOutcome, SearchContinuationPlan, SearchContinuationPort,
+    SourceCursorPort, StateSurfaceName, StoragePorts, check_diagnostic_unit_count,
 };

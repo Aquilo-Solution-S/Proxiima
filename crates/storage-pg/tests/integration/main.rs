@@ -40,6 +40,7 @@ pub mod owner_erase_differential;
 pub mod owner_reads_pg;
 pub mod owner_transfer;
 pub mod query_tags;
+pub mod reconcile_pool_contention;
 pub mod removed_owner;
 pub mod retention;
 pub mod rls_guard_pg;

@@ -8843,4 +8843,58 @@ mod pg_tests {
         drop_db(&db_name).await?;
         result
     }
+
+    /// When the platform pool is saturated, the stop-aware batched floor read
+    /// stops at the caller's deadline instead of waiting for `acquire_timeout`
+    /// or surfacing a pool-timeout error.
+    #[tokio::test]
+    async fn batched_floor_read_stops_at_deadline_when_platform_pool_is_saturated()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (pg, db_name) = fresh_pg("proxiima_spg_floor_read_stop").await;
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let (_runtime_url, platform_url) =
+                proxiima_pg_testkit::split_role_urls(&db_name).await?;
+            let acquire_timeout = std::time::Duration::from_secs(2);
+            let pool_config = crate::PgPoolConfig {
+                max_connections: 2,
+                acquire_timeout,
+                ..crate::PgPoolConfig::default()
+            };
+            let platform_pool = pool_config.connect_lazy(&platform_url)?;
+            let platform =
+                crate::PgPlatformScope::new(platform_pool.clone(), &["proxiima_core"]).await?;
+
+            let mut held = Vec::with_capacity(2);
+            for _ in 0..2 {
+                held.push(platform_pool.acquire().await?);
+            }
+
+            let owner = owner_fixture();
+            let (_stop_tx, stop) = proxiima_core::storage_ports::ReconcileStop::channel();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(150);
+            let stop = stop.with_deadline(deadline);
+
+            let started = std::time::Instant::now();
+            let outcome = super::super::embedding_route_min_revisions_until(
+                pg.pool_for_tests(),
+                &platform,
+                &[owner],
+                &stop,
+            )
+            .await?;
+            let elapsed = started.elapsed();
+            drop(held);
+
+            assert_eq!(outcome, proxiima_core::RouteFloorsUntilOutcome::Stopped);
+            assert!(
+                elapsed < acquire_timeout,
+                "floor read waited past deadline into acquire timeout: {elapsed:?}"
+            );
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
 }

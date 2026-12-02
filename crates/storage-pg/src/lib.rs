@@ -1644,8 +1644,9 @@ impl PgStorage {
         lock: &EmbeddingMaintenanceLock,
     ) -> Result<EmbeddingReconcileOutcome, StorageError> {
         // The minimum route revision of each Owner of the page being routed,
-        // read with the page: every route of a page is looked up before the
-        // next page is read.
+        // read with the page. A first lookup takes its Owner's entry; a
+        // lookup again after a stale refusal finds none and reads the minimum
+        // afresh.
         let floors = std::sync::Mutex::new(std::collections::HashMap::new());
         let outcome = proxiima_core::engine::reconcile_routed_owners(
             limit,
@@ -1668,7 +1669,10 @@ impl PgStorage {
                     .await?;
                     *floors
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = page_floors;
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = page
+                        .iter()
+                        .map(|owner| (*owner, page_floors.get(owner).copied()))
+                        .collect();
                     Ok(page)
                 }
             },
@@ -1676,9 +1680,24 @@ impl PgStorage {
                 let floor = floors
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .get(&owner)
-                    .copied();
-                async move { router.route_at_floor(&owner, floor).await }
+                    .remove(&owner);
+                async move {
+                    let floor = match floor {
+                        Some(floor) => floor,
+                        None => verbs::fact_embeddings::embedding_route_min_revisions(
+                            &self.pool,
+                            &self.platform_scope,
+                            std::slice::from_ref(&owner),
+                        )
+                        .await
+                        .map_err(|err| {
+                            proxiima_core::embedding::EmbeddingRouteError::new(err.to_string())
+                        })?
+                        .get(&owner)
+                        .copied(),
+                    };
+                    router.route_at_floor(&owner, floor).await
+                }
             },
             |space, route_revision, owners, budget| async move {
                 verbs::fact_embeddings::reconcile_embeddings_with_lease(
