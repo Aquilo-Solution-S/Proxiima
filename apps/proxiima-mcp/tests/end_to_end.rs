@@ -39,7 +39,8 @@ const OUTPUT_SCHEMA_URL: &str = "https://proxiima.test/core-fact-output.json";
 /// every argument field.
 /// 47,735 when `core_get_memory`'s output requires `created_at`, a field
 /// that carries no prose.
-const TOOLS_LIST_BUDGET: usize = 47_735;
+/// 37,591 when every `outputSchema` shrank to the object root.
+const TOOLS_LIST_BUDGET: usize = 37_591;
 
 #[test]
 fn an_explicit_object_root_constrains_every_union_branch() {
@@ -376,25 +377,36 @@ async fn oidc_host_auth_serves_tools_list() -> Result<(), Box<dyn std::error::Er
     );
     for tool in listed {
         assert_eq!(
-            tool["outputSchema"]["type"], "object",
-            "strict MCP clients require object output roots: {tool}"
+            tool["outputSchema"],
+            json!({"type": "object"}),
+            "tools/list carries the object root alone: {tool}"
         );
-        assert_plain_wire_schemas(tool);
+        assert_plain_input_schema(tool);
     }
-    assert_search_listing_schemas(listed);
+    assert_search_listing_schemas(listed, running.host().registry());
     let size = serde_json::to_string(&body["result"])?.len();
     assert!(
         size <= TOOLS_LIST_BUDGET,
         "tools/list is {size} bytes, over its {TOOLS_LIST_BUDGET}-byte budget"
     );
 
-    assert_union_reply_matches_schema(&client, &url, &session_id, &bearer, listed).await?;
+    assert_union_reply_matches_schema(
+        &client,
+        &url,
+        &session_id,
+        &bearer,
+        running.host().registry(),
+    )
+    .await?;
 
     running.shutdown().await;
     Ok(())
 }
 
-fn assert_search_listing_schemas(listed: &[serde_json::Value]) {
+fn assert_search_listing_schemas(
+    listed: &[serde_json::Value],
+    registry: &proxiima_core::SpiiceRegistryFrozen,
+) {
     let search = listed
         .iter()
         .find(|tool| tool["name"] == "core_search_memories")
@@ -409,7 +421,9 @@ fn assert_search_listing_schemas(listed: &[serde_json::Value]) {
         "the served search accepts a listing without query or mode: {input}"
     );
     assert!(input["properties"]["exclude_schema_ids"]["maxItems"].is_number());
-    let output = &search["outputSchema"];
+    // The listing publishes the object root alone; the typed contract is
+    // the registered schema, which `OpenAPI` projects.
+    let output = registered_output_schema(registry, "core_search_memories");
     assert!(
         !output["required"]
             .as_array()
@@ -420,18 +434,29 @@ fn assert_search_listing_schemas(listed: &[serde_json::Value]) {
     );
 }
 
-/// One reply against the output schema `tools/list` published for its tool,
-/// as a strict client checks it.
-fn assert_reply_matches_listed_schema(
-    listed: &[serde_json::Value],
+/// The full output schema a tool registered: what `tools/list` no longer
+/// carries and `/v1/openapi.json` projects.
+fn registered_output_schema<'a>(
+    registry: &'a proxiima_core::SpiiceRegistryFrozen,
+    name: &str,
+) -> &'a serde_json::Value {
+    &registry
+        .list_mcp_tools()
+        .iter()
+        .find(|tool| provider_safe_tool_name(tool.name) == name)
+        .unwrap_or_else(|| panic!("{name} registered"))
+        .output_schema
+}
+
+/// One reply against the output schema its tool registered, as a strict
+/// client holding the typed contract checks it.
+fn assert_reply_matches_registered_schema(
+    registry: &proxiima_core::SpiiceRegistryFrozen,
     name: &str,
     output: &serde_json::Value,
 ) {
     assert!(output.is_object(), "{name} replied {output}");
-    let schema = &listed
-        .iter()
-        .find(|tool| tool["name"] == name)
-        .unwrap_or_else(|| panic!("{name} listed"))["outputSchema"];
+    let schema = registered_output_schema(registry, name);
     let url = format!("https://proxiima.test/{name}-output.json");
     let mut compiler = Compiler::new();
     compiler
@@ -442,16 +467,14 @@ fn assert_reply_matches_listed_schema(
         .compile(&url, &mut schemas)
         .expect("published output schema compiles");
     if let Err(error) = schemas.validate(output, index) {
-        panic!("{name} structuredContent must validate against outputSchema: {error:#}");
+        panic!("{name} structuredContent must validate against its output schema: {error:#}");
     }
 }
 
-/// `tools/list` carries plain JSON Schema: no `x-` extension anywhere, no
-/// `$schema`, and output schemas without prose (`description`, `title`,
-/// `examples`) — models never see an output schema; clients only validate
-/// against it.
-fn assert_plain_wire_schemas(tool: &serde_json::Value) {
-    fn visit(schema: &serde_json::Value, name: &str, output: bool, path: &str) {
+/// `tools/list` carries a plain JSON Schema input: no `x-` extension
+/// anywhere and no `$schema`.
+fn assert_plain_input_schema(tool: &serde_json::Value) {
+    fn visit(schema: &serde_json::Value, name: &str, path: &str) {
         let Some(map) = schema.as_object() else {
             return;
         };
@@ -459,10 +482,6 @@ fn assert_plain_wire_schemas(tool: &serde_json::Value) {
             assert!(
                 !key.starts_with("x-") && key != "$schema",
                 "{name}: `{key}` at {path}"
-            );
-            assert!(
-                !output || !["description", "title", "examples"].contains(&key.as_str()),
-                "{name}: output schema keeps `{key}` at {path}"
             );
         }
         for keyword in ["properties", "patternProperties", "$defs"] {
@@ -472,12 +491,7 @@ fn assert_plain_wire_schemas(tool: &serde_json::Value) {
                 .into_iter()
                 .flatten()
             {
-                visit(
-                    subschema,
-                    name,
-                    output,
-                    &format!("{path}/{keyword}/{child}"),
-                );
+                visit(subschema, name, &format!("{path}/{keyword}/{child}"));
             }
         }
         for keyword in ["anyOf", "oneOf", "allOf", "prefixItems"] {
@@ -488,12 +502,7 @@ fn assert_plain_wire_schemas(tool: &serde_json::Value) {
                 .flatten()
                 .enumerate()
             {
-                visit(
-                    subschema,
-                    name,
-                    output,
-                    &format!("{path}/{keyword}/{index}"),
-                );
+                visit(subschema, name, &format!("{path}/{keyword}/{index}"));
             }
         }
         for keyword in [
@@ -506,13 +515,12 @@ fn assert_plain_wire_schemas(tool: &serde_json::Value) {
             "contains",
         ] {
             if let Some(subschema) = map.get(keyword) {
-                visit(subschema, name, output, &format!("{path}/{keyword}"));
+                visit(subschema, name, &format!("{path}/{keyword}"));
             }
         }
     }
     let name = tool["name"].as_str().unwrap_or_default();
-    visit(&tool["inputSchema"], name, false, "inputSchema");
-    visit(&tool["outputSchema"], name, true, "outputSchema");
+    visit(&tool["inputSchema"], name, "inputSchema");
 }
 
 async fn assert_union_reply_matches_schema(
@@ -520,7 +528,7 @@ async fn assert_union_reply_matches_schema(
     url: &str,
     session_id: &str,
     bearer: &str,
-    listed: &[serde_json::Value],
+    registry: &proxiima_core::SpiiceRegistryFrozen,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let cited_object_id = Uuid::now_v7().to_string();
     let called = post_rpc(
@@ -545,7 +553,7 @@ async fn assert_union_reply_matches_schema(
     assert!(output.is_object(), "{called}");
     assert_eq!(output["cited_object_id"], cited_object_id);
     assert_eq!(output["facts"], json!([]));
-    assert_reply_matches_listed_schema(listed, "core_fact", output);
+    assert_reply_matches_registered_schema(registry, "core_fact", output);
 
     // A write reply whose type skips a field when unset: the published
     // schema must not require what serde leaves out.
@@ -565,7 +573,7 @@ async fn assert_union_reply_matches_schema(
         )
         .await?;
         let output = &remembered["result"]["structuredContent"];
-        assert_reply_matches_listed_schema(listed, "core_remember", output);
+        assert_reply_matches_registered_schema(registry, "core_remember", output);
         facts.push(output["handle"].clone());
     }
     let derived = call(
@@ -579,8 +587,8 @@ async fn assert_union_reply_matches_schema(
         }),
     )
     .await?;
-    assert_reply_matches_listed_schema(
-        listed,
+    assert_reply_matches_registered_schema(
+        registry,
         "core_derive",
         &derived["result"]["structuredContent"],
     );
@@ -598,14 +606,14 @@ async fn assert_union_reply_matches_schema(
         found["result"]["structuredContent"].is_object(),
         "core_search_memories missing structuredContent: {found}"
     );
-    assert_reply_matches_listed_schema(
-        listed,
+    assert_reply_matches_registered_schema(
+        registry,
         "core_search_memories",
         &found["result"]["structuredContent"],
     );
     let spaces = call(8, "core_memory_spaces", json!({})).await?;
-    assert_reply_matches_listed_schema(
-        listed,
+    assert_reply_matches_registered_schema(
+        registry,
         "core_memory_spaces",
         &spaces["result"]["structuredContent"],
     );

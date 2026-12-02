@@ -514,9 +514,7 @@ impl ServerHandler for DynamicHandler {
                         Cow::Borrowed(descriptor.description),
                         Arc::new(rmcp::model::object(schema)),
                     )
-                    .with_raw_output_schema(Arc::new(rmcp::model::object(mcp_wire_output_schema(
-                        &descriptor.output_schema,
-                    ))));
+                    .with_raw_output_schema(Arc::new(wire_output_schema()));
                     match annotations_for_auth(caller, descriptor) {
                         Some(annotations) => tool.annotate(to_rmcp_annotations(annotations)),
                         None => tool,
@@ -554,9 +552,7 @@ impl ServerHandler for DynamicHandler {
                     Cow::Borrowed(descriptor.description),
                     Arc::new(rmcp::model::object(descriptor.args_schema.clone())),
                 )
-                .with_raw_output_schema(Arc::new(rmcp::model::object(
-                    mcp_wire_output_schema(&descriptor.output_schema),
-                )));
+                .with_raw_output_schema(Arc::new(wire_output_schema()));
                 match annotations_for_auth(Caller::new(None), descriptor) {
                     Some(annotations) => tool.annotate(to_rmcp_annotations(annotations)),
                     None => tool,
@@ -1505,10 +1501,12 @@ fn host_wire_output_schema(
         return Ok(None);
     };
     normalize_mcp_output_schema(schema)?;
-    match mcp_wire_output_schema(schema) {
-        serde_json::Value::Object(wire) => Ok(Some(wire)),
-        _ => Err("MCP output schema must be a JSON object".to_owned()),
-    }
+    Ok(Some(wire_output_schema()))
+}
+
+/// The `outputSchema` every listed tool carries: [`mcp_wire_output_schema`].
+fn wire_output_schema() -> JsonObject {
+    rmcp::model::object(mcp_wire_output_schema())
 }
 
 #[cfg(test)]

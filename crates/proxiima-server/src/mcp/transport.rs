@@ -4,7 +4,8 @@
 //! The service is a Tower service composed into
 //! `axum::Router::nest_service("/mcp", service)`. Proxiima wraps it
 //! with shared listener-level Host and Origin validation. rmcp retains its
-//! own `/mcp` DNS-rebinding guard as defense in depth.
+//! own `/mcp` DNS-rebinding guard as defense in depth. The service gzips
+//! its JSON replies for clients that accept it, and never an event stream.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,6 +19,7 @@ use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
 use tokio_util::sync::CancellationToken;
+use tower_http::compression::{Compression, CompressionBody, Predicate};
 
 use super::DeliveringSessionManager;
 use crate::mcp::handler::DynamicHandler;
@@ -34,8 +36,29 @@ use crate::server::ToolHost;
 /// [`DynamicHandler`], or a host's handler around it
 /// ([`streamable_http_service_wrapping`]).
 pub struct McpStreamableService<H = DynamicHandler> {
-    inner: StreamableHttpService<H, DeliveringSessionManager>,
+    inner: Compression<StreamableHttpService<H, DeliveringSessionManager>, JsonOnly>,
     sessions: McpSessionBindings,
+}
+
+/// Compress `application/json` replies and nothing else. A `tools/list` of
+/// a large catalogue is hundreds of KB of JSON that gzip shrinks about
+/// tenfold; `text/event-stream` must reach the client frame by frame, so it
+/// is never handed to the encoder, which would buffer it.
+#[derive(Clone, Copy, Debug)]
+struct JsonOnly;
+
+impl Predicate for JsonOnly {
+    fn should_compress<B>(&self, response: &http::Response<B>) -> bool
+    where
+        B: http_body::Body,
+    {
+        response
+            .headers()
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|essence| essence.trim().eq_ignore_ascii_case("application/json"))
+    }
 }
 
 impl<H> McpStreamableService<H> {
@@ -70,7 +93,9 @@ where
     // The body rmcp returns from `StreamableHttpService`. Written out so this
     // public impl does not name the crate-private session manager.
     type Response = http::Response<
-        http_body_util::combinators::BoxBody<axum::body::Bytes, std::convert::Infallible>,
+        CompressionBody<
+            http_body_util::combinators::BoxBody<axum::body::Bytes, std::convert::Infallible>,
+        >,
     >;
     type Error = std::convert::Infallible;
     type Future = futures_util::future::BoxFuture<'static, Result<Self::Response, Self::Error>>;
@@ -79,17 +104,20 @@ where
         &mut self,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<(), Self::Error>> {
-        <StreamableHttpService<H, DeliveringSessionManager> as tower::Service<http::Request<B>>>::poll_ready(
+        <Compression<StreamableHttpService<H, DeliveringSessionManager>, JsonOnly> as tower::Service<http::Request<B>>>::poll_ready(
             &mut self.inner,
             cx,
         )
     }
 
     fn call(&mut self, request: http::Request<B>) -> Self::Future {
-        <StreamableHttpService<H, DeliveringSessionManager> as tower::Service<http::Request<B>>>::call(
+        Box::pin(<Compression<
+            StreamableHttpService<H, DeliveringSessionManager>,
+            JsonOnly,
+        > as tower::Service<http::Request<B>>>::call(
             &mut self.inner,
             request,
-        )
+        ))
     }
 }
 
@@ -205,7 +233,7 @@ where
         config,
     );
     McpStreamableService {
-        inner,
+        inner: Compression::new(inner).compress_when(JsonOnly),
         sessions: bindings(sessions),
     }
 }

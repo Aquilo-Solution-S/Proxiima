@@ -59,7 +59,7 @@ fn host_tool(output_schema: Value) -> HostTool {
 }
 
 #[test]
-fn host_object_union_metadata_has_object_type_and_retains_its_branches_without_prose() {
+fn host_object_union_metadata_lists_the_object_root_alone() {
     for union in ["oneOf", "anyOf"] {
         let schema = json!({
             "title": "HostUnion",
@@ -70,13 +70,7 @@ fn host_object_union_metadata_has_object_type_and_retains_its_branches_without_p
         });
         let metadata = host_tool_metadata(host_tool(schema.clone())).expect("object union listed");
         let metadata = serde_json::to_value(metadata).unwrap();
-        assert_eq!(metadata["outputSchema"]["type"], "object");
-        // The wire output schema is structural: annotation keywords go.
-        assert!(
-            metadata["outputSchema"].get("title").is_none(),
-            "{metadata}"
-        );
-        assert_eq!(metadata["outputSchema"][union], schema[union]);
+        assert_eq!(metadata["outputSchema"], json!({"type": "object"}));
     }
 }
 

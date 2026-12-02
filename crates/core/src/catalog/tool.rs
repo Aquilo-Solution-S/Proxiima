@@ -77,8 +77,9 @@ pub struct ToolDescriptor {
     /// is rendered from; `None` for a flat or argv-keyed tool.
     pub dispatcher_schema: Option<crate::catalog::DispatcherSchema>,
     /// JSON Schema for the tool's reply envelope, documented. `tools/list`
-    /// sends [`mcp_wire_output_schema`](crate::catalog::mcp_wire_output_schema)
-    /// of it. `produces_schema_ids` names the registry payloads it writes —
+    /// sends only [`mcp_wire_output_schema`](crate::catalog::mcp_wire_output_schema),
+    /// the object root; the `OpenAPI` document carries this one whole.
+    /// `produces_schema_ids` names the registry payloads it writes —
     /// a different thing.
     pub output_schema: serde_json::Value,
     pub action_arg_specs: &'static [ActionArgSpec],

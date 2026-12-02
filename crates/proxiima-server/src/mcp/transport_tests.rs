@@ -2118,6 +2118,124 @@ async fn first_message(
     Messages::of(service, request).await.next().await
 }
 
+/// A JSON answer goes out gzipped to a client that accepts gzip.
+#[tokio::test]
+async fn json_replies_are_gzipped() {
+    use http_body_util::BodyExt;
+
+    let mut list = per_request_rpc("2026-07-28", "tools/list", serde_json::json!({}));
+    list.headers_mut()
+        .insert("Accept-Encoding", "gzip".parse().unwrap());
+    let service = super::streamable_http_service_with_transport(
+        stub_host(),
+        &default_allowlist(),
+        &crate::security::HostAllowlist::default(),
+        &tokio_util::sync::CancellationToken::new(),
+        &super::McpTransportConfig {
+            json_response: true,
+            legacy_session_mode: false,
+            ..super::McpTransportConfig::default()
+        },
+    );
+    let response = service.oneshot(list).await.unwrap();
+    assert_eq!(response.headers()["content-type"], "application/json");
+    assert_eq!(response.headers()["content-encoding"], "gzip");
+    assert_eq!(response.headers()["vary"], "accept-encoding");
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(body[..2], [0x1f, 0x8b], "a gzip member starts here");
+}
+
+/// Announces a progress notification, then holds the tool call until
+/// [`release`](Self::release): a reply stream whose second event the test
+/// sends only after it has read the first.
+struct ProgressThenHold {
+    inner: crate::DynamicHandler,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl rmcp::ServerHandler for ProgressThenHold {
+    fn get_info(&self) -> rmcp::model::ServerConfig {
+        self.inner.get_info()
+    }
+
+    fn supported_protocol_versions(
+        &self,
+    ) -> std::borrow::Cow<'static, [rmcp::model::ProtocolVersion]> {
+        self.inner.supported_protocol_versions()
+    }
+
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, rmcp::model::ErrorData> {
+        let token = context.meta.get_progress_token().expect("a progress token");
+        context
+            .peer
+            .notify_progress(rmcp::model::ProgressNotificationParam::new(token, 1.0))
+            .await
+            .expect("the stream is open");
+        self.release.notified().await;
+        self.inner.call_tool(request, context).await
+    }
+}
+
+/// An event stream is never handed to the encoder: the first event reaches
+/// the client while the reply is still open, and the tool is held until
+/// the test has read it, so a layer that buffers the stream cannot pass.
+#[tokio::test]
+async fn event_streams_are_not_compressed_or_buffered() {
+    let release = Arc::new(tokio::sync::Notify::new());
+    let release_for_handler = Arc::clone(&release);
+    let service = super::streamable_http_service_wrapping(
+        stub_host(),
+        &default_allowlist(),
+        &HostAllowlist::default(),
+        &tokio_util::sync::CancellationToken::new(),
+        &super::McpTransportConfig::default(),
+        move |handler| ProgressThenHold {
+            inner: handler,
+            release: Arc::clone(&release_for_handler),
+        },
+    );
+    let mut call = rpc_request(
+        "2026-07-28",
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": "streamed-1",
+            "method": "tools/call",
+            "params": {
+                "name": "proxiima-stub_ping",
+                "arguments": {},
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                    "io.modelcontextprotocol/clientInfo": { "name": "claude-code", "version": "2.1.0" },
+                    "progressToken": "streamed",
+                },
+            },
+        }),
+    );
+    call.headers_mut()
+        .insert("Accept-Encoding", "gzip".parse().unwrap());
+    call.headers_mut()
+        .insert("Mcp-Name", "proxiima-stub_ping".parse().unwrap());
+    call.extensions_mut().insert(auth_for(personal_owner()));
+    let response = tokio::time::timeout(std::time::Duration::from_secs(5), service.oneshot(call))
+        .await
+        .expect("the stream's headers arrive before its first event ends")
+        .unwrap();
+    assert_eq!(response.headers()["content-type"], "text/event-stream");
+    assert!(response.headers().get("content-encoding").is_none());
+    let mut stream = Messages::from_response(response);
+
+    let progress = stream.next().await;
+    assert_eq!(progress["method"], "notifications/progress", "{progress}");
+    release.notify_one();
+    let reply = stream.next().await;
+    assert_eq!(reply["id"], "streamed-1", "{reply}");
+}
+
 /// `2026-07-28` has no handshake, so an `initialize` naming it settles
 /// on the newest revision that has one.
 #[tokio::test]

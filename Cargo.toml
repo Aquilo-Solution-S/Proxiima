@@ -67,6 +67,7 @@ http-body = "1"
 http-body-util = "0.1.2"
 tokio-util = "0.7.9"
 tower = "0.5.2"
+tower-http = { version = "0.6", default-features = false, features = ["compression-gzip"] }
 hex = "0.4.3"
 whatlang = "0.18"
 sha2 = "0.11"

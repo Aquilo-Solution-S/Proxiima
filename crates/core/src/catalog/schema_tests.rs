@@ -574,7 +574,7 @@ fn core_goal_modify_nullable_evidence_is_safe_on_the_flat_root() {
     }
 }
 
-/// Every registered tool's wire schemas are plain JSON Schema: no `x-`
+/// Every registered tool's wire input schema is plain JSON Schema: no `x-`
 /// keyword, no `$schema`, no root Rust type name, no non-standard
 /// `format`; a dispatcher's is its full render.
 #[test]
@@ -596,7 +596,6 @@ fn registered_wire_schemas_are_plain_json_schema() {
     for tool in registry.list_mcp_tools() {
         let mut found = Vec::new();
         keywords(&tool.args_schema, &mut found);
-        keywords(&mcp_wire_output_schema(&tool.output_schema), &mut found);
         assert!(
             !tool.args_schema.to_string().contains("\"default\":null"),
             "{}: default null",
@@ -650,34 +649,10 @@ fn doc_comment_wraps_are_rejoined_but_paragraphs_and_lists_kept() {
 }
 
 #[test]
-fn the_wire_output_schema_keeps_validation_and_property_names() {
-    let documented = serde_json::json!({
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "Reply",
-        "description": "What the tool returns.",
-        "type": "object",
-        "properties": {
-            "description": {
-                "type": "string",
-                "description": "A field named description.",
-                "examples": ["text"]
-            },
-            "count": { "type": "integer", "format": "uint32", "minimum": 0, "default": 1 },
-            "at": { "type": "string", "format": "date-time", "title": "When" }
-        },
-        "required": ["description"]
-    });
+fn the_wire_output_schema_is_the_object_root_alone() {
     assert_eq!(
-        mcp_wire_output_schema(&documented),
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "description": { "type": "string" },
-                "count": { "type": "integer", "minimum": 0 },
-                "at": { "type": "string", "format": "date-time" }
-            },
-            "required": ["description"]
-        })
+        mcp_wire_output_schema(),
+        serde_json::json!({ "type": "object" })
     );
 }
 

@@ -167,34 +167,21 @@ fn strip_nonstandard_formats(value: &mut serde_json::Value) {
     for_each_subschema_mut(map, &mut strip_nonstandard_formats);
 }
 
-/// The output schema as `tools/list` sends it: validation keywords only.
+/// The output schema as `tools/list` and the single-tool read send it: the
+/// object root every MCP output schema declares, and nothing below it.
 ///
-/// Output-schema prose never reaches a model — model APIs carry a tool's
-/// name, description and input schema — so `outputSchema` is a client-side
-/// validation contract and its annotations are payload. Drops
-/// `description`, `title`, `examples`, `default`, `$comment`, `$schema` and
-/// non-standard `format` at every schema position; property *names* are
-/// untouched. The registry keeps the documented schema for the REST
-/// projection's `OpenAPI` document.
+/// Model APIs carry a tool's name, description and input schema, never its
+/// `outputSchema`, so the schema is payload: on a multi-action tool its
+/// per-action unions are most of the entry, and a `tools/list` of many
+/// such tools runs to hundreds of KB. The schema a tool registers or a host
+/// declares is validated to be object-rooted
+/// ([`normalize_mcp_output_schema`]) before it is listed; the registry keeps
+/// that documented schema whole in `ToolDescriptor::output_schema`, which
+/// the REST projection's `OpenAPI` document reads. A client that needs the
+/// typed reply contract takes it from there, not from the listing.
 #[must_use]
-pub fn mcp_wire_output_schema(schema: &serde_json::Value) -> serde_json::Value {
-    let mut wire = schema.clone();
-    if let Some(root) = wire.as_object_mut() {
-        root.remove("$schema");
-    }
-    strip_annotations(&mut wire);
-    strip_nonstandard_formats(&mut wire);
-    wire
-}
-
-fn strip_annotations(value: &mut serde_json::Value) {
-    let Some(map) = value.as_object_mut() else {
-        return;
-    };
-    for key in ["description", "title", "examples", "default", "$comment"] {
-        map.remove(key);
-    }
-    for_each_subschema_mut(map, &mut strip_annotations);
+pub fn mcp_wire_output_schema() -> serde_json::Value {
+    serde_json::json!({ "type": "object" })
 }
 
 /// Generate a `$ref`-free draft-2020-12 *output* schema for `T`.
