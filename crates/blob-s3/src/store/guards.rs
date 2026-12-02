@@ -7,7 +7,7 @@
 use std::time::Duration;
 
 use aws_sdk_s3::presigning::PresigningConfig;
-use proxiima_core::{AuthzContext, MemoryKind, OwnerId};
+use proxiima_core::{AuthzContext, MemoryKind, OwnerId, StorageError};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
@@ -84,10 +84,9 @@ pub(super) fn validate_prepare(
         return Err(BlobError::State("byte_len exceeds Postgres bigint".into()));
     }
     if req.byte_len > max_blob_bytes {
-        return Err(BlobError::State(format!(
-            "byte_len {} exceeds max blob size {max_blob_bytes}",
-            req.byte_len
-        )));
+        return Err(BlobError::Storage(StorageError::BlobTooLarge {
+            max_bytes: max_blob_bytes,
+        }));
     }
     Ok(())
 }
@@ -169,7 +168,10 @@ mod tests {
     fn validate_prepare_rejects_byte_len_over_cap() {
         let err =
             validate_prepare(&prepare_req(1_025), 1_024).expect_err("over-cap byte_len rejected");
-        assert!(err.to_string().contains("exceeds max blob size"));
+        assert!(matches!(
+            err,
+            BlobError::Storage(StorageError::BlobTooLarge { max_bytes: 1_024 })
+        ));
     }
 
     #[test]
