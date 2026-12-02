@@ -62,7 +62,7 @@ def admitOwnerErase : OwnerEraseEvidence → OwnerEraseAdmission
   | .groupForPersonalTarget => .notAPerson
   | .other true => .stillLive
 
-/-- What a whole personal owner erase leaves of the person: the removed mark, under the exclusive owner fence. Every other acquisition of the owner fence, shared or exclusive, refuses a marked owner, and so does registering a marked id as an owner of any kind; the erase's own acquisition alone does not. -/
+/-- What a whole personal owner erase leaves of the person: the removed mark, under the exclusive owner fence. Every other acquisition of the owner fence, shared or exclusive, refuses a marked owner, and so does registering a marked id as an owner of any kind; the erase's own acquisitions alone do not, whole or of one source, so an erase on a removed person answers its admission. -/
 inductive RemovedOwnerStep where
   | holdExclusiveFence
   | eraseOwnedRows

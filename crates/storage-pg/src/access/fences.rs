@@ -87,6 +87,23 @@ pub(crate) async fn lock_owner_fence_for_erase_tx(
     Ok(())
 }
 
+/// Acquire a shared owner fence for a source-scope erase, through
+/// `proxiima_core.lock_owner_fence_shared_for_erase`: like the whole erase's
+/// own acquisition, it does not refuse a removed owner, so the erase answers
+/// its admission (`Proxiima.ErasureExport.removedOwnerOrder`). Only the erase
+/// calls it; the runtime role may not execute it.
+pub(crate) async fn lock_owner_fence_shared_for_erase_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: &OwnerId,
+) -> Result<(), StorageError> {
+    sqlx::query("SELECT proxiima_core.lock_owner_fence_shared_for_erase($1)")
+        .bind(owner.into_inner())
+        .execute(&mut **tx)
+        .await
+        .map_err(map_err)?;
+    Ok(())
+}
+
 /// Non-blocking shared owner fence (`try_lock` counterpart of
 /// [`lock_owner_fence_shared_tx`]): returns `false` while a whole-owner erase
 /// or transfer holds the owner's exclusive fence. Allows background vector

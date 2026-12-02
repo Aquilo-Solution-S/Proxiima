@@ -1786,6 +1786,93 @@ async fn erasing_a_users_id_through_the_group_path_without_the_drop_proof_is_ref
     result.expect("user id through the group path");
 }
 
+/// A group source-scope erase holds the owner fence shared, as a writer does.
+/// A retention write under that shared fence registers the id as a person
+/// after the erase read its admission; the erase reads it again before it
+/// erases anything, and refuses the person it has no drop proof for.
+#[tokio::test]
+async fn a_group_source_erase_refuses_an_id_registered_as_a_person_while_it_runs() {
+    use proxiima_core::KeepDays;
+    use proxiima_core::storage_ports::RetentionPort;
+
+    let (db_name, pg) = fresh_owner_erase_pg().await;
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let pool = pg.pool_for_tests();
+        let group_id = GroupId::new(Uuid::now_v7());
+        let source = SourceId::new("registered-while-erased");
+        // The holder regime lock, which the erase's bookkeeping takes shared
+        // after its first admission read.
+        let regime: i64 = sqlx::query_scalar("SELECT proxiima_core.holder_regime_lock_key()")
+            .fetch_one(pool)
+            .await?;
+        let mut gate = hold_session_advisory_lock(pool, regime).await?;
+        let erase_pg = pg.clone();
+        let erase_source = source.clone();
+        let mut erase = tokio::spawn(async move {
+            let auth = EraseAuthorization::new_for_tests(OwnerEraseTarget::GroupSourceScope {
+                group_id,
+                source_id: erase_source.clone(),
+            });
+            erase_pg
+                .erase_group_source_scope(
+                    &auth,
+                    group_id,
+                    &erase_source,
+                    &contract_sidecar_tables(),
+                )
+                .await
+        });
+        let driven: Result<(), Box<dyn std::error::Error>> = async {
+            wait_for_ungranted_advisory_key(pool, regime).await?;
+            let person = OwnerId::from(UserId::new(group_id.into_inner()));
+            pg.set_retention(
+                &OwnerWritePermit::new_for_tests(person, MemoryKind::Fact),
+                &SchemaId::new("core/test-fact-v1".to_string()),
+                Some(KeepDays::new(30)?),
+            )
+            .await?;
+            release_session_advisory_lock(&mut gate, regime).await?;
+            Ok(())
+        }
+        .await;
+        drop(gate);
+        // The erase ends here on every path, before the database is dropped.
+        let finished = finished(&mut erase, driven.is_err()).await;
+        driven?;
+        let outcome = finished??;
+        match outcome {
+            OwnerEraseOutcome::Refused {
+                reason: OwnerEraseRefusal::PersonalDropNotVerified,
+                ..
+            } => Ok(()),
+            other => Err(format!("expected PersonalDropNotVerified, got {other:?}").into()),
+        }
+    }
+    .await;
+    let _ = drop_db(&db_name).await;
+    result.expect("a source erase meets a registration under the shared fence");
+}
+
+/// Ends `task` before its test tears down: aborted first when `abort`, or
+/// when it does not finish within the test's bound, and awaited either way.
+async fn finished<T>(
+    task: &mut tokio::task::JoinHandle<T>,
+    abort: bool,
+) -> Result<T, Box<dyn std::error::Error>> {
+    const PATIENCE: Duration = Duration::from_secs(10);
+    if abort {
+        task.abort();
+    }
+    match tokio::time::timeout(PATIENCE, &mut *task).await {
+        Ok(joined) => Ok(joined?),
+        Err(elapsed) => {
+            task.abort();
+            let _ = tokio::time::timeout(PATIENCE, &mut *task).await;
+            Err(elapsed.into())
+        }
+    }
+}
+
 #[tokio::test]
 async fn erase_group_owner_refuses_while_membership_rows_exist() {
     let db_name = format!("proxiima_test_{}", Uuid::now_v7().simple());

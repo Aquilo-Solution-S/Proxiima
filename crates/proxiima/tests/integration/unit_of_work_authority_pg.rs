@@ -46,6 +46,11 @@ struct Snapshot {
 
 enum AuthorityAction {
     Read,
+    /// Signals once the unit holds its owner's fence and waits for `go` before it reads.
+    ReadAfter {
+        fenced: tokio::sync::oneshot::Sender<()>,
+        go: tokio::sync::oneshot::Receiver<()>,
+    },
     RecordGoal {
         goal: Uuid,
         fail_after_insert: bool,
@@ -97,6 +102,16 @@ impl HostStateHandler<AuthorityCommand> for AuthorityHandler {
         permit: &HostStateWritePermit,
         command: AgreedCommand<AuthorityCommand>,
     ) -> Result<HostStateOutcome<Snapshot>, StorageError> {
+        let action = match command.into_inner().action {
+            AuthorityAction::ReadAfter { fenced, go } => {
+                fenced.send(()).expect("the test waits for the fence");
+                go.await.map_err(|_| {
+                    StorageError::Internal("the test ended before it released the read".into())
+                })?;
+                AuthorityAction::Read
+            }
+            action => action,
+        };
         let memberships = session.authority_memberships().await?;
         let snapshot = Snapshot {
             subject: memberships.subject(),
@@ -107,8 +122,8 @@ impl HostStateHandler<AuthorityCommand> for AuthorityHandler {
                 .collect(),
         };
         let tx = session.transaction();
-        match command.into_inner().action {
-            AuthorityAction::Read => {}
+        match action {
+            AuthorityAction::Read | AuthorityAction::ReadAfter { .. } => {}
             AuthorityAction::RecordGoal {
                 goal,
                 fail_after_insert,
@@ -844,4 +859,110 @@ async fn existing_memberships_survive_definition_upgrade_and_reapplication() -> 
     runtime.close().await;
     h.close().await;
     Ok(())
+}
+
+/// A personal unit holds its owner's fence shared and then reads the person's
+/// authority, which takes the person's owner-kind lock: a Fact follow-up's
+/// order. A whole erase of that person deletes the person's membership,
+/// which takes the same owner-kind lock, and takes the owner fence first, so
+/// it waits for the unit holding nothing the unit's read needs. The read
+/// goes ahead while the erase still waits, and the erase finishes after the
+/// unit commits.
+#[tokio::test]
+async fn a_whole_erase_waits_for_a_personal_unit_that_reads_its_authority() -> TestResult {
+    let h = Harness::new().await?;
+    let group = h.group().await?;
+    h.add(group, h.subject.into(), Relation::Editor).await?;
+    let owner = OwnerId::from(h.subject);
+
+    let mut claims = serde_json::Map::new();
+    claims.insert("vouch".into(), serde_json::json!("owner-removal"));
+    claims.insert("drop".into(), serde_json::json!("drop-1"));
+    let vouched = AuthzContext::from_verified_forwarded_owner(
+        UserId::new(Uuid::now_v7()),
+        owner,
+        proxiima_core::ForwardedReach::WHOLE,
+        proxiima_core::WriterAttribution {
+            by: h.subject.into_inner(),
+            via: None,
+        },
+    )
+    .with_verified_claims(claims);
+    let removal = proxiima_core::VouchedRemoval::from_verified(&vouched)?;
+    let system = AuthzContext::for_system(
+        h.built.system_authority(),
+        proxiima_core::OwnerRoles::empty_for_subject(UserId::new(Uuid::nil())),
+    );
+    let engine = h.built.host().engine().clone();
+    let fence = format!("proxiima-owner-fence:{}", h.subject.into_inner());
+
+    let (fenced, on_fence) = tokio::sync::oneshot::channel();
+    let (go, on_go) = tokio::sync::oneshot::channel();
+    let mut unit = h.built.host().engine().unit_of_work(&h.authz).await?;
+    let read = unit.apply_host_state(AuthorityCommand {
+        owner,
+        action: AuthorityAction::ReadAfter { fenced, go: on_go },
+    });
+    let mut erase = None;
+    // Once the unit holds its fence, the erase starts and waits for it; then the unit reads.
+    let drive = async {
+        on_fence.await?;
+        erase = Some(tokio::spawn(async move {
+            engine.erase_removed_person(&system, removal).await
+        }));
+        wait_for_fence(&h.admin, &fence, None).await?;
+        go.send(()).map_err(|()| "the unit waits to read")?;
+        TestResult::Ok(())
+    };
+    let (outcome, driven) = tokio::join!(read, drive);
+    let mut unit = Some(unit);
+    let checked: TestResult = async {
+        driven?;
+        let snapshot = match outcome? {
+            HostStateOutcome::Permitted(snapshot) => snapshot,
+            other => return Err(format!("the authority read was not permitted: {other:?}").into()),
+        };
+        if snapshot.roles.get(&group.into_inner()) != Some(&Role::editor()) {
+            return Err(format!(
+                "the unit reads the membership the erase has not yet deleted: {snapshot:?}"
+            )
+            .into());
+        }
+        // The erase still waits for the fence: it was never aborted and retried,
+        // which would have it wait for the owner-kind lock the unit now holds.
+        wait_for_fence(&h.admin, &fence, None).await?;
+        unit.take().expect("the unit is open").commit().await?;
+        Ok(())
+    }
+    .await;
+    // The erase ends here on every path, before the unit and the fixture.
+    let erased = match erase.as_mut() {
+        Some(task) => Some(finished(task, checked.is_err()).await),
+        None => None,
+    };
+    drop(unit);
+    h.close().await;
+    checked?;
+    let outcome = erased.ok_or("the erase never started")???;
+    match outcome {
+        proxiima_core::OwnerEraseOutcome::Completed { .. } => Ok(()),
+        other => Err(format!("expected a completed erase, got {other:?}").into()),
+    }
+}
+
+/// Ends `task` before its test tears down: aborted first when `abort`, or
+/// when it does not finish within the test's bound, and awaited either way.
+async fn finished<T>(task: &mut tokio::task::JoinHandle<T>, abort: bool) -> TestResult<T> {
+    const PATIENCE: Duration = Duration::from_secs(10);
+    if abort {
+        task.abort();
+    }
+    match tokio::time::timeout(PATIENCE, &mut *task).await {
+        Ok(joined) => Ok(joined?),
+        Err(elapsed) => {
+            task.abort();
+            let _ = tokio::time::timeout(PATIENCE, &mut *task).await;
+            Err(elapsed.into())
+        }
+    }
 }

@@ -91,15 +91,16 @@ def routeLockRetryAttempts : Nat := 5
 /-- The per-attempt multiplier of the route revision lock retry delay, in milliseconds. -/
 def routeLockRetryDelayMillis : Nat := 100
 
-/-- The fences acquired by erase where it serializes with evolution and with a purge batch. -/
+/-- The fences acquired by erase where it serializes with evolution, with a purge batch and with every holder of the Owner's fence. -/
 inductive EraseFence where
   | evolutionTables
   | routeRevisionLock
   | ownerFence
+  | membershipLocks
   deriving DecidableEq
 
-/-- Erase waits on the evolution tables, then takes the Owner's route revision lock shared, before its owner fence. -/
-def eraseFenceOrder : List EraseFence := [.evolutionTables, .routeRevisionLock, .ownerFence]
+/-- Erase waits on the evolution tables, then takes the Owner's route revision lock shared, before its owner fence. Its membership tree and owner-kind locks come after the owner fence, as a holder of the Owner's shared fence takes them when it reads the Owner's authority, so neither waits for the other while holding what the other needs. -/
+def eraseFenceOrder : List EraseFence := [.evolutionTables, .routeRevisionLock, .ownerFence, .membershipLocks]
 
 /-- The cutover order from anchored SQL through the remaining lane SQL. -/
 inductive CutoverStage where

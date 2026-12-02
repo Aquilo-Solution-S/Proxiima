@@ -12,8 +12,8 @@ use proxiima_core::storage_ports::{
 };
 use proxiima_core::verbs::fact_ingest::FactWriteCommand;
 use proxiima_core::{
-    EntityId, GroupId, MemoryId, MemoryKind, OwnerId, Relation, SchemaId, SchemaVersion, SqlText,
-    StorageError, StorageRule, UserId, WriteSpaces,
+    EntityId, GroupId, MemoryId, MemoryKind, OwnerId, Relation, SchemaId, SchemaVersion, SourceId,
+    SqlText, StorageError, StorageRule, UserId, WriteSpaces,
 };
 use proxiima_pg_testkit::{db_url, drop_db};
 use proxiima_storage_pg::PgStorage;
@@ -155,6 +155,78 @@ async fn an_erased_person_stays_removed_and_their_writes_are_refused() {
             "a person the store never held erases to nothing"
         );
         assert_removed_refusal(write(&pg, OwnerId::from(stranger), "first").await);
+        Ok(())
+    })
+    .await;
+}
+
+/// A person the store held, erased whole: removed, with the registry row kept.
+async fn removed_person(pg: &PgStorage) -> Result<UserId, Box<dyn std::error::Error>> {
+    let user = UserId::new(Uuid::now_v7());
+    write(pg, OwnerId::from(user), "before").await?;
+    assert_eq!(erased_memories(&erase(pg, user).await?), 1);
+    Ok(user)
+}
+
+fn refusal(outcome: &OwnerEraseOutcome) -> Option<OwnerEraseRefusal> {
+    match outcome {
+        OwnerEraseOutcome::Refused { reason, .. } => Some(reason.clone()),
+        _ => None,
+    }
+}
+
+/// An erase of one source takes its owner's fence through the erase's own
+/// entry, so a group-source request on a person an erase removed reads its
+/// admission and is refused as a request on any person is, with its receipt.
+#[tokio::test]
+async fn a_group_source_erase_of_a_removed_person_is_refused_as_a_person() {
+    with_store("group source of a removed person", |pg| async move {
+        let group = OwnerId::from(removed_person(&pg).await?).as_group();
+        let source = SourceId::new("src");
+        let auth = EraseAuthorization::new_for_tests(OwnerEraseTarget::GroupSourceScope {
+            group_id: group,
+            source_id: source.clone(),
+        });
+        let outcome = pg
+            .erase_group_source_scope(&auth, group, &source, &surfaces())
+            .await?;
+        assert_eq!(
+            refusal(&outcome),
+            Some(OwnerEraseRefusal::PersonalDropNotVerified),
+            "{outcome:?}"
+        );
+        Ok(())
+    })
+    .await;
+}
+
+/// A personal-source request on a person an erase removed is refused when
+/// the host does not verify the drop, and erases nothing left when it does.
+#[tokio::test]
+async fn a_personal_source_erase_of_a_removed_person_answers_its_drop_proof() {
+    with_store("personal source of a removed person", |pg| async move {
+        let user = removed_person(&pg).await?;
+        let source = SourceId::new("src");
+        let target = OwnerEraseTarget::PersonalSourceScope {
+            user_id: user,
+            source_id: source.clone(),
+            drop_event_id: "drop-2".into(),
+        };
+        let unverified =
+            EraseAuthorization::new_for_tests(target.clone()).with_drop_proof_for_tests(false);
+        let outcome = pg
+            .erase_personal_source_scope(&unverified, user, &source, &surfaces())
+            .await?;
+        assert_eq!(
+            refusal(&outcome),
+            Some(OwnerEraseRefusal::PersonalDropNotVerified),
+            "{outcome:?}"
+        );
+        let verified = EraseAuthorization::new_for_tests(target);
+        let outcome = pg
+            .erase_personal_source_scope(&verified, user, &source, &surfaces())
+            .await?;
+        assert_eq!(erased_memories(&outcome), 0);
         Ok(())
     })
     .await;

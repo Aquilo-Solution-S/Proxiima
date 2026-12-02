@@ -2626,8 +2626,9 @@ $function$;
 REVOKE ALL ON FUNCTION proxiima_core.lock_group_trees(p_left uuid, p_right uuid) FROM PUBLIC;
 
 -- Refuse an owner the erase removed. Every acquisition of an owner fence and
--- every registration of an owner runs this; only the erase's own acquisition,
--- lock_owner_fence_for_erase, does not. Every scope reads the marks
+-- every registration of an owner runs this; only the erase's own acquisitions,
+-- lock_owner_fence_for_erase and lock_owner_fence_shared_for_erase, do not.
+-- Every scope reads the marks
 -- (policies.sql). `Proxiima.ErasureExport.removedOwnerOrder`.
 CREATE OR REPLACE FUNCTION proxiima_core.refuse_removed_owners(owners uuid[])
  RETURNS void
@@ -2650,7 +2651,8 @@ END;
 $function$;
 
 -- The taker of the owner fence key for every caller but the erase, which
--- takes its owner's fence through lock_owner_fence_for_erase. Fences are
+-- takes its owner's fence through lock_owner_fence_for_erase, or
+-- lock_owner_fence_shared_for_erase for one source. Fences are
 -- taken in sorted order, and a removed owner is refused once its fence is
 -- held, in either mode. An exclusive taker also records its owners in a
 -- transaction-local setting that lock_erased_target reads as a hint; the hint
@@ -2726,11 +2728,36 @@ END;
 $function$;
 REVOKE ALL ON FUNCTION proxiima_core.lock_owner_fence_for_erase(owner uuid) FROM PUBLIC;
 
+-- A source-scope erase's own shared acquisition of its owner's fence. Like
+-- the whole erase's, it does not refuse a removed owner, so the erase reads
+-- its admission under the fence and answers a request on a removed person as
+-- it answers any person. It records no hint: the fence is shared. No role but
+-- its owner, the platform role that runs the erase, may execute it.
+CREATE OR REPLACE FUNCTION proxiima_core.lock_owner_fence_shared_for_erase(owner uuid)
+ RETURNS void
+ LANGUAGE plpgsql
+ SET search_path TO 'pg_catalog', 'proxiima_core', 'pg_temp'
+AS $function$
+BEGIN
+    PERFORM pg_advisory_xact_lock_shared(
+        hashtextextended('proxiima-owner-fence:' || owner::text, 0)
+    );
+END;
+$function$;
+REVOKE ALL ON FUNCTION proxiima_core.lock_owner_fence_shared_for_erase(owner uuid) FROM PUBLIC;
+
 -- The one taker of the version lock (`proxiima-forget:<t>`). Every holder of a
 -- version lock on a row holds the shared or exclusive fence of that row's
 -- owner, so an owner's exclusive fence excludes every such holder.
 -- Targets without a row have no owner and need no fence. Every writer runs
 -- READ COMMITTED, so each lookup sees rows committed since the last one.
+-- The owners settle under their fences before the version locks: a transfer
+-- that moved a target away has committed once its source's fence is granted,
+-- and while the current owner's fence is held no transfer moves the row
+-- again. So the version locks are never held while the fence of an owner a
+-- transfer moved a target to is awaited, which is the order its erase takes
+-- them in. Only a row first committed after the version locks adds an owner
+-- after them.
 -- The lookup runs under the caller's row security: the runtime role may not
 -- execute a definer, so the pin triggers, which bind platform scope before
 -- they call this, fence every owner, and a direct caller fences the owners
@@ -2766,17 +2793,18 @@ BEGIN
                 FROM proxiima_core.goal g
                WHERE g.t = ANY (ids)
           ) rows;
-        EXIT WHEN version_locked AND owners <@ held;
-        IF owners <> '{}'::uuid[] THEN
+        IF owners <@ held THEN
+            EXIT WHEN version_locked;
+            FOREACH target IN ARRAY ids LOOP
+                PERFORM pg_advisory_xact_lock(
+                    hashtextextended('proxiima-forget:' || target::text, 0)
+                );
+            END LOOP;
+            version_locked := true;
+        ELSE
             PERFORM proxiima_core.lock_owner_fences(owners, false);
+            held := held || owners;
         END IF;
-        held := held || owners;
-        FOREACH target IN ARRAY ids LOOP
-            PERFORM pg_advisory_xact_lock(
-                hashtextextended('proxiima-forget:' || target::text, 0)
-            );
-        END LOOP;
-        version_locked := true;
     END LOOP;
 END;
 $function$;

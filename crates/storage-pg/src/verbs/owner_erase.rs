@@ -20,7 +20,8 @@ use proxiima_core::{ColdObjectStore, GroupId, OwnerId, SourceId, StorageError};
 use sqlx::{PgPool, Postgres, Transaction};
 
 use crate::access::fences::{
-    lock_owner_fence_for_erase_tx, lock_owner_fence_shared_tx, lock_source_fence_exclusive_tx,
+    lock_owner_fence_for_erase_tx, lock_owner_fence_shared_for_erase_tx,
+    lock_source_fence_exclusive_tx,
 };
 use crate::access::owner_columns::lock_group_membership_tx;
 use crate::error::{map_err, with_bounded_retry};
@@ -184,6 +185,7 @@ pub(crate) async fn erase_with_lifecycle(
         async move {
             for _ in 0..MAX_INTENT_INVALIDATION_ROUNDS {
                 let mut tx = begin_bulk_erase_tx(pool, platform).await?;
+                fence_erased_owner(&mut tx, owner, selection).await?;
                 if let Some(reason) =
                     erase_precondition(&mut tx, auth, owner, refusal.clone()).await?
                 {
@@ -338,7 +340,9 @@ async fn finalize_cold_purge(
 }
 
 /// The erase precondition, decided by the registered kind of the target id
-/// under the membership lock, never by the shape of the caller's request.
+/// under the owner fence and the membership lock, never by the shape of the
+/// caller's request. The fence excludes every write and move that registers
+/// the owner, so this one read decides before anything is erased.
 ///
 /// A user owner is erased only with the host drop proof the engine verified.
 /// A personal target never erases a registered group. Any other owner (a
@@ -579,21 +583,22 @@ async fn delete_selected_sketches(tx: &mut Tx<'_>) -> Result<u64, StorageError> 
     Ok(memories.saturating_add(goals))
 }
 
-/// The erase's admission, read again once the owner fence is held
+/// The erase's admission, which a source-scope erase reads again
 /// ([`erase_selected`]).
 pub(crate) struct Admission<'a> {
     auth: &'a EraseAuthorization,
     still_live: OwnerEraseRefusal,
 }
 
-/// What [`erase_selected`] did once it held the owner fence.
+/// What [`erase_selected`] did under the owner fence.
 pub(crate) enum Fenced {
-    /// The registration read under the fence refuses the erase.
+    /// The admission read again under the shared fence refuses the erase.
     Refused(OwnerEraseRefusal),
     /// The selection was erased, with its object debt and settled entities.
     Selected(ColdPurgePlan, Vec<uuid::Uuid>),
 }
 
+/// Erase the selection under the owner fence [`fence_erased_owner`] took.
 #[allow(clippy::too_many_arguments)] // the erase's admission, scope, surfaces and stores
 async fn erase_selected(
     tx: &mut Tx<'_>,
@@ -606,7 +611,9 @@ async fn erase_selected(
 ) -> Result<Fenced, crate::vector_index::SettleDebtError> {
     // Core membership state is outside the spiice surface contract. Remove
     // the erased person's rows and the erased group's parent edge in this
-    // transaction; membership triggers maintain the projection.
+    // transaction; membership triggers maintain the projection. Their tree
+    // and owner-kind locks come after the owner fence, as in every holder of
+    // the owner's shared fence that reads its authority or moves it.
     if matches!(scope, SelectionScope::Owner) {
         let owner_id = owner.into_inner();
         sqlx::query("DELETE FROM proxiima_core.group_memberships WHERE member_user_id = $1")
@@ -621,13 +628,14 @@ async fn erase_selected(
             .map_err(map_err)?;
     }
     open_erase_bookkeeping(tx, surfaces, owner, scope).await?;
-    // The admission was read before the owner fence, and a move that
-    // registered the owner may have committed while the erase waited for it.
-    // The fence now excludes every write and move that registers it, so this
-    // read decides, before anything the erase finds is acted on: a refusal
-    // rolls back the transaction and commits nothing.
-    if let Some(reason) =
-        erase_precondition(tx, admission.auth, owner, admission.still_live).await?
+    // A source-scope erase holds the owner fence shared, as every writer
+    // does, so a write may have registered the owner since the admission was
+    // read; the owner registry takes no lock of its own on a first write. The
+    // admission is read again before anything is erased. The whole-owner
+    // erase read it under its exclusive fence, which excludes every write.
+    if let SelectionScope::Source(_) = scope
+        && let Some(reason) =
+            erase_precondition(tx, admission.auth, owner, admission.still_live).await?
     {
         return Ok(Fenced::Refused(reason));
     }
@@ -972,6 +980,49 @@ async fn validate_erase_receipt(
     Ok(())
 }
 
+/// The erase's first locks on the Owner: its route revision lock, then its
+/// owner fence. Everything else the erase takes on the Owner comes after: the
+/// membership and owner-kind locks of [`erase_precondition`] and of the
+/// membership deletes, as every holder of the Owner's shared fence takes
+/// them, so an erase never holds one of them while it waits for the fence.
+/// `Proxiima.SchemaEvolution.eraseFenceOrder`.
+async fn fence_erased_owner(
+    tx: &mut Tx<'_>,
+    owner: OwnerId,
+    scope: SelectionScope<'_>,
+) -> Result<(), StorageError> {
+    // The Owner's route revision lock, shared, comes before the owner fence,
+    // as in every other transaction that deletes the Owner's embedding jobs,
+    // heads or vectors: a purge batch takes it exclusively before the fence,
+    // its job rows and the embedding keys, so the erase waits for a running
+    // batch while it holds nothing the batch needs. Without it a source-scoped
+    // erase, whose owner fence is only shared, takes embedding keys and then
+    // waits on a job row the batch holds while the batch waits on those keys.
+    crate::verbs::fact_embeddings::hold_route_revision_tx(tx.as_mut(), &owner).await?;
+    // The owner fence protects
+    // original-publication provenance against checked host UoWs through
+    // commit: a check holds the shared fence of the origin's original owner.
+    // The scope fence keeps the core selection exact
+    // while preserving different-source concurrency for direct storage
+    // admissions that do not carry host lifecycle state, and no other
+    // owner's write waits.
+    //
+    // Selecting first and revalidating afterwards was the earlier shape, and
+    // it could not make progress under load. The window between the selection
+    // and the fence is a full scan of the owner, so on a busy owner some
+    // writer had almost always crossed it; every attempt paid two scans to
+    // discover that and handed the caller back a `Retryable` it could only
+    // answer by starting over.
+    match scope {
+        SelectionScope::Owner => lock_owner_fence_for_erase_tx(tx, &owner).await?,
+        SelectionScope::Source(source_id) => {
+            lock_owner_fence_shared_for_erase_tx(tx, &owner).await?;
+            lock_source_fence_exclusive_tx(tx, &owner, source_id.as_str()).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Build the selection sets and open the per-transaction count table the
 /// deletions below tally into, seeded with a zero for every counter the
 /// frozen contracts declare.
@@ -993,37 +1044,6 @@ async fn open_erase_bookkeeping(
     owner: OwnerId,
     scope: SelectionScope<'_>,
 ) -> Result<(), StorageError> {
-    // The Owner's route revision lock, shared, comes before the owner fence,
-    // as in every other transaction that deletes the Owner's embedding jobs,
-    // heads or vectors: a purge batch takes it exclusively before the fence,
-    // its job rows and the embedding keys, so the erase waits for a running
-    // batch while it holds nothing the batch needs. Without it a source-scoped
-    // erase, whose owner fence is only shared, takes embedding keys and then
-    // waits on a job row the batch holds while the batch waits on those keys.
-    // `Proxiima.SchemaEvolution.eraseFenceOrder`.
-    crate::verbs::fact_embeddings::hold_route_revision_tx(tx.as_mut(), &owner).await?;
-    // The owner fence below is the first lock of the erase on the Owner's
-    // rows. It protects
-    // original-publication provenance against checked host UoWs through
-    // commit: a check holds the shared fence of the origin's original owner.
-    // The scope fence keeps the core selection exact
-    // while preserving different-source concurrency for direct storage
-    // admissions that do not carry host lifecycle state, and no other
-    // owner's write waits.
-    //
-    // Selecting first and revalidating afterwards was the earlier shape, and
-    // it could not make progress under load. The window between the selection
-    // and the fence is a full scan of the owner, so on a busy owner some
-    // writer had almost always crossed it; every attempt paid two scans to
-    // discover that and handed the caller back a `Retryable` it could only
-    // answer by starting over.
-    match scope {
-        SelectionScope::Owner => lock_owner_fence_for_erase_tx(tx, &owner).await?,
-        SelectionScope::Source(source_id) => {
-            lock_owner_fence_shared_tx(tx, &owner).await?;
-            lock_source_fence_exclusive_tx(tx, &owner, source_id.as_str()).await?;
-        }
-    }
     // After the fence, as a writer takes them, and before anything remote.
     crate::holder_cap::hold_for_erase(tx.as_mut(), &owner).await?;
     create_selected_sets(tx, owner, scope).await?;
@@ -2222,7 +2242,7 @@ mod tests {
         let owner = proxiima_core::OwnerId::from(UserId::new(uuid::Uuid::now_v7()));
         let other = proxiima_core::OwnerId::from(UserId::new(uuid::Uuid::now_v7()));
         let mut blocker = pool.begin().await.expect("begin shared-fence blocker");
-        super::lock_owner_fence_shared_tx(&mut blocker, &owner)
+        crate::access::fences::lock_owner_fence_shared_tx(&mut blocker, &owner)
             .await
             .expect("hold the owner fence shared");
 
@@ -2232,12 +2252,7 @@ mod tests {
             .expect("the erase transaction begins without any lock");
         let attempt = tokio::time::timeout(
             Duration::from_secs(8),
-            super::open_erase_bookkeeping(
-                &mut tx,
-                pg.surfaces(),
-                owner,
-                super::SelectionScope::Owner,
-            ),
+            super::fence_erased_owner(&mut tx, owner, super::SelectionScope::Owner),
         )
         .await
         .expect("the owner fence wait is bounded by lock_timeout");
@@ -2253,12 +2268,7 @@ mod tests {
             .expect("begin the other owner's erase");
         tokio::time::timeout(
             Duration::from_secs(2),
-            super::open_erase_bookkeeping(
-                &mut tx,
-                pg.surfaces(),
-                other,
-                super::SelectionScope::Owner,
-            ),
+            super::fence_erased_owner(&mut tx, other, super::SelectionScope::Owner),
         )
         .await
         .expect("another owner's fence is free")
@@ -2269,7 +2279,7 @@ mod tests {
         let mut tx = super::begin_bulk_erase_tx(pool, &platform)
             .await
             .expect("a fresh attempt begins");
-        super::open_erase_bookkeeping(&mut tx, pg.surfaces(), owner, super::SelectionScope::Owner)
+        super::fence_erased_owner(&mut tx, owner, super::SelectionScope::Owner)
             .await
             .expect("a fresh attempt acquires the fence after release");
         tx.commit().await.expect("empty retry transaction commits");
@@ -2359,6 +2369,9 @@ mod tests {
             let source = SourceId::new("source-a");
             let vectors = crate::vector_index::StoreVectors::Remote(index);
             let mut tx = super::begin_bulk_erase_tx(erase_pg.pool_for_tests(), &erase_platform)
+                .await
+                .map_err(crate::vector_index::SettleDebtError::Storage)?;
+            super::fence_erased_owner(&mut tx, owner, super::SelectionScope::Source(&source))
                 .await
                 .map_err(crate::vector_index::SettleDebtError::Storage)?;
             let auth = proxiima_core::owner_inverse::EraseAuthorization::new_for_tests(

@@ -977,6 +977,15 @@ impl EraseAuthorization {
             verified,
         )
     }
+
+    /// Test-only: the same authorization with the host's drop proof answered
+    /// `verified`, as the engine mints it from the host's port.
+    #[cfg(any(test, feature = "testkit"))]
+    #[must_use]
+    pub const fn with_drop_proof_for_tests(mut self, verified: bool) -> Self {
+        self.drop_proof_verified = verified;
+        self
+    }
 }
 
 impl ExportAuthorization {

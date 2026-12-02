@@ -2487,7 +2487,7 @@ stateDiagram-v2
 - notAPerson
 - stillLive
 
-**Removed owner step**: What a whole personal owner erase leaves of the person: the removed mark, under the exclusive owner fence. Every other acquisition of the owner fence, shared or exclusive, refuses a marked owner, and so does registering a marked id as an owner of any kind; the erase's own acquisition alone does not.
+**Removed owner step**: What a whole personal owner erase leaves of the person: the removed mark, under the exclusive owner fence. Every other acquisition of the owner fence, shared or exclusive, refuses a marked owner, and so does registering a marked id as an owner of any kind; the erase's own acquisitions alone do not, whole or of one source, so an erase on a removed person answers its admission.
 
 - holdExclusiveFence
 - eraseOwnedRows
@@ -7011,11 +7011,12 @@ stateDiagram-v2
 - sortedSourceSchemaKeys
 - ownerRouteLocks
 
-**Erase fence**: The fences acquired by erase where it serializes with evolution and with a purge batch.
+**Erase fence**: The fences acquired by erase where it serializes with evolution, with a purge batch and with every holder of the Owner's fence.
 
 - evolutionTables
 - routeRevisionLock
 - ownerFence
+- membershipLocks
 
 **Cutover stage**: The cutover order from anchored SQL through the remaining lane SQL.
 
@@ -7063,7 +7064,7 @@ stateDiagram-v2
 
 **route lock retry delay millis** = 100: The per-attempt multiplier of the route revision lock retry delay, in milliseconds.
 
-**erase fence order** = \[evolutionTables, routeRevisionLock, ownerFence]: Erase waits on the evolution tables, then takes the Owner's route revision lock shared, before its owner fence.
+**erase fence order** = \[evolutionTables, routeRevisionLock, ownerFence, membershipLocks]: Erase waits on the evolution tables, then takes the Owner's route revision lock shared, before its owner fence. Its membership tree and owner-kind locks come after the owner fence, as a holder of the Owner's shared fence takes them when it reads the Owner's authority, so neither waits for the other while holding what the other needs.
 
 **cutover order** = \[runSqlThroughAnchor, transformOwnerInputs, checkpointStepConstraints, retireSourcesAndFinishClosure, runTrailingSql]: Trailing SQL follows closure and source retirement.
 
