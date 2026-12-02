@@ -1702,12 +1702,12 @@ async fn a_restore_through_an_alias_routes_the_resolved_owner() {
             permit: &OwnerWritePermit,
             _memory_id: MemoryId,
             embedding_spaces: &WriteSpaces,
-        ) -> Result<(), StorageError> {
+        ) -> Result<bool, StorageError> {
             self.0
                 .lock()
                 .unwrap()
                 .push((*permit.owner(), embedding_spaces.clone()));
-            Ok(())
+            Ok(true)
         }
     }
 

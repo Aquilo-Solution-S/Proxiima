@@ -754,6 +754,11 @@ pub struct FactIngestOutcome {
     /// was written. Always false for a fresh admission.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub forgotten: bool,
+    /// The version this admission displaced as its series head: the head the
+    /// write found, under the series lock, when it committed. `None` for a
+    /// replay and for the first version of a series.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub displaced: Option<MemoryId>,
 }
 
 #[cfg(test)]

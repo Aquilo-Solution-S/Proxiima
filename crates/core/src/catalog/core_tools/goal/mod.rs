@@ -232,6 +232,8 @@ pub struct GoalSetArgs {
 pub struct GoalWriteOutput {
     pub handle: String,
     pub goal_handle: String,
+    /// The owner the Goal version was written in.
+    pub owner: uuid::Uuid,
     /// Index rows the write asserted. Not handles: an edge has no id.
     pub edge_count: usize,
     pub idempotent_replay: bool,
@@ -540,7 +542,7 @@ async fn goal_set(ctx: ToolCtx, args: GoalSetArgs) -> Result<GoalWriteOutput, To
         )
         .await
         .map_err(ToolError::Protocol)?;
-    Ok(format_goal_write_output(&ctx, &outcome))
+    Ok(format_goal_write_output(space.owner, &outcome))
 }
 
 fn collaboration_goal(raw: &str) -> Result<GoalHandle, ToolError> {
@@ -796,7 +798,7 @@ async fn goal_transition(
         )
         .await
         .map_err(ToolError::Protocol)?;
-    Ok(format_goal_write_output(&ctx, &outcome))
+    Ok(format_goal_write_output(owner, &outcome))
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -838,7 +840,7 @@ async fn goal_mark_achieved(
         )
         .await
         .map_err(ToolError::Protocol)?;
-    Ok(format_goal_write_output(&ctx, &outcome))
+    Ok(format_goal_write_output(owner, &outcome))
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -890,7 +892,7 @@ async fn goal_modify(ctx: ToolCtx, args: GoalModifyArgs) -> Result<GoalWriteOutp
         )
         .await
         .map_err(ToolError::Protocol)?;
-    Ok(format_goal_write_output(&ctx, &outcome))
+    Ok(format_goal_write_output(owner, &outcome))
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -991,7 +993,7 @@ async fn goal_decompose(
         children: outcome
             .children
             .into_iter()
-            .map(|child| format_goal_write_output(&ctx, &child.outcome))
+            .map(|child| format_goal_write_output(space.owner, &child.outcome))
             .collect(),
         idempotent_replay: outcome.idempotent_replay,
     })
@@ -1095,10 +1097,11 @@ fn resolve_goal_motivations(
 pub(crate) const OPERATOR_AUTHORSHIP: GoalAuthorship =
     GoalAuthorship::System(SystemOrigin::Operator);
 
-fn format_goal_write_output(_ctx: &ToolCtx, outcome: &GoalWriteOutcome) -> GoalWriteOutput {
+fn format_goal_write_output(owner: crate::OwnerId, outcome: &GoalWriteOutcome) -> GoalWriteOutput {
     GoalWriteOutput {
         handle: outcome.goal_id.into_inner().to_string(),
         goal_handle: outcome.goal_handle.into_inner().to_string(),
+        owner: owner.into_inner(),
         edge_count: outcome.edge_count,
         idempotent_replay: outcome.idempotent_replay,
     }

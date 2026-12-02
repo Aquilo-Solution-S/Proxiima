@@ -365,6 +365,7 @@ impl crate::MemoryAuthoringPort for RecordingAuthoring {
             memory_id: req.memory_id,
             idempotent_replay: false,
             forgotten: false,
+            displaced: None,
             edge_count: req.origins.len() + req.references.len(),
             embedding_deferred: false,
         })
@@ -392,7 +393,7 @@ impl crate::MemoryAuthoringPort for RecordingAuthoring {
         _permit: &OwnerWritePermit,
         _memory_id: MemoryId,
         _embedding_spaces: &crate::WriteSpaces,
-    ) -> Result<(), StorageError> {
-        Ok(())
+    ) -> Result<bool, StorageError> {
+        Ok(true)
     }
 }

@@ -1562,6 +1562,7 @@ pub async fn create_external_origin(
         memory_id: memory,
         idempotent_replay: false,
         forgotten: false,
+        displaced: None,
     };
     crate::verbs::derive_append::record_external_edges(&mut tx, &outcome, &[remote], &[]).await?;
     tx.commit()

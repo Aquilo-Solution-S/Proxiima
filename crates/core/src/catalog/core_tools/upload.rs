@@ -581,6 +581,7 @@ mod tests {
                 idempotent_replay: true,
                 cited_object_id: None,
                 forgotten,
+                displaced: None,
             },
         };
         let forgotten =

@@ -163,7 +163,7 @@ impl MemoryAuthoringPort for RejectingStorage {
         _permit: &OwnerWritePermit,
         _memory_id: crate::MemoryId,
         _embedding_spaces: &crate::WriteSpaces,
-    ) -> Result<(), StorageError> {
+    ) -> Result<bool, StorageError> {
         Err(StorageError::Internal(
             "RejectingStorage rejects writes".into(),
         ))

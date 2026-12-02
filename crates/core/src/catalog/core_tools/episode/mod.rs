@@ -175,6 +175,16 @@ pub struct EpisodeCommitOutput {
     /// Absent when none is.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub forgotten: Vec<String>,
+    /// Items that replayed an earlier write: each answers with its handle
+    /// above and wrote nothing. Includes `forgotten`. Absent when none is.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub replayed: Vec<String>,
+    /// The versions this episode's items displaced as their series heads.
+    /// Absent when none is.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub superseded: Vec<String>,
+    /// The owner every item was written in.
+    pub owner: uuid::Uuid,
 }
 
 struct Slot {
@@ -189,6 +199,29 @@ struct EpisodeSlots {
     derive: Option<Slot>,
     stance: Vec<Slot>,
     forgotten: Vec<String>,
+    replayed: Vec<String>,
+    superseded: Vec<String>,
+}
+
+impl EpisodeSlots {
+    /// Keeps what an item's admission says beside its handle: a replay, a
+    /// forgotten one, or the head it displaced.
+    fn admitted(
+        &mut self,
+        handle: &str,
+        replayed: bool,
+        forgotten: bool,
+        displaced: Option<MemoryId>,
+    ) {
+        if replayed {
+            self.replayed.push(handle.to_owned());
+        }
+        if forgotten {
+            self.forgotten.push(handle.to_owned());
+        }
+        self.superseded
+            .extend(displaced.map(|head| head.into_inner().to_string()));
+    }
 }
 
 /// The one context every `episode_commit` write phase needs: the open
@@ -287,6 +320,9 @@ async fn episode_commit(
         goals,
         bound,
         forgotten: slots.forgotten,
+        replayed: slots.replayed,
+        superseded: slots.superseded,
+        owner: space.owner.into_inner(),
     })
 }
 
@@ -368,9 +404,12 @@ impl EpisodeWrite<'_> {
                 .map_err(|err| map_bound_fact_error(err, "remember", pin))?;
             reject_bound_replay(pin, outcome.idempotent_replay, "remember")?;
             let handle = outcome.memory_id.into_inner().to_string();
-            if outcome.forgotten {
-                self.slots.forgotten.push(handle.clone());
-            }
+            self.slots.admitted(
+                &handle,
+                outcome.idempotent_replay,
+                outcome.forgotten,
+                outcome.displaced,
+            );
             if pin {
                 self.bound.push(handle.clone());
             }
@@ -383,6 +422,10 @@ impl EpisodeWrite<'_> {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the episode's derive keeps its revision, admission and slot together"
+    )]
     async fn write_derive(
         &mut self,
         item: &EpisodeDeriveItem,
@@ -473,9 +516,12 @@ impl EpisodeWrite<'_> {
             .map_err(|err| map_bound_derived_error(err, "derive", pin))?;
         reject_bound_replay(pin, outcome.idempotent_replay, "derive")?;
         let handle = outcome.memory_id.into_inner().to_string();
-        if outcome.forgotten {
-            self.slots.forgotten.push(handle.clone());
-        }
+        self.slots.admitted(
+            &handle,
+            outcome.idempotent_replay,
+            outcome.forgotten,
+            outcome.displaced,
+        );
         if pin {
             self.bound.push(handle.clone());
         }
@@ -550,9 +596,12 @@ impl EpisodeWrite<'_> {
                 .map_err(|err| map_bound_derived_error(err, "stance", pin))?;
             reject_bound_replay(pin, outcome.idempotent_replay, "stance")?;
             let handle = outcome.memory_id.into_inner().to_string();
-            if outcome.forgotten {
-                self.slots.forgotten.push(handle.clone());
-            }
+            self.slots.admitted(
+                &handle,
+                outcome.idempotent_replay,
+                outcome.forgotten,
+                outcome.displaced,
+            );
             if pin {
                 self.bound.push(handle.clone());
             }
@@ -599,6 +648,8 @@ impl EpisodeWrite<'_> {
                 .map_err(|err| map_bound_fact_error(err, "goal", pin))?;
             reject_bound_replay(pin, outcome.idempotent_replay, "goal")?;
             let handle = outcome.goal_id.into_inner().to_string();
+            self.slots
+                .admitted(&handle, outcome.idempotent_replay, false, None);
             if pin {
                 self.bound.push(handle.clone());
             }

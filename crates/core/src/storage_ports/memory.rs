@@ -74,6 +74,8 @@ pub trait MemoryAuthoringPort: Send + Sync {
     /// lexical language, embedding jobs for `embedding_spaces`) and move the
     /// series head back. Restoring a live memory with a restorable schema is
     /// a no-op success. An absent, foreign or unwritable-kind `t` is `NotFound`.
+    /// Answers whether the memory was forgotten, as the restore read it under
+    /// its row lock: true when it came back, false when it was live.
     ///
     /// `embedding_spaces` are the spaces the permit Owner's route names now,
     /// not the ones the memory had vectors in before the forget.
@@ -85,7 +87,7 @@ pub trait MemoryAuthoringPort: Send + Sync {
         _permit: &OwnerWritePermit,
         _memory_id: MemoryId,
         _embedding_spaces: &crate::WriteSpaces,
-    ) -> Result<(), StorageError> {
+    ) -> Result<bool, StorageError> {
         Err(StorageError::Internal(
             "storage backend does not implement memory restore".into(),
         ))

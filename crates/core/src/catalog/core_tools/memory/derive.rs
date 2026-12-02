@@ -171,6 +171,10 @@ pub struct DeriveOutput {
     /// the write was not repeated and the memory stays forgotten.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub forgotten: bool,
+    /// The version this write displaced as its series head. Absent on a
+    /// replay and on a series' first version.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub superseded: Option<String>,
     /// Number of index rows this write asserted. An edge has no handle
     /// to return: the row is `(source, target, kind)` and re-running the
     /// same derivation re-asserts the same rows.
@@ -386,6 +390,7 @@ async fn derive_call(ctx: ToolCtx, args: DeriveArgs) -> Result<DeriveOutput, Too
         handle: outcome.memory_id.into_inner().to_string(),
         idempotent_replay: outcome.idempotent_replay,
         forgotten: outcome.forgotten,
+        superseded: outcome.displaced.map(|head| head.into_inner().to_string()),
         edge_count: outcome.edge_count,
         embedding_deferred: outcome.embedding_deferred,
     })

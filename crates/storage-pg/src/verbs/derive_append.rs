@@ -80,6 +80,8 @@ pub(crate) struct DerivedOutcome {
     /// The replay matched a forgotten memory: nothing was written and it
     /// stays forgotten.
     pub forgotten: bool,
+    /// The series head this write displaced (`FactIngestOutcome::displaced`).
+    pub displaced: Option<MemoryId>,
 }
 
 /// A derived write that reaches the admission answers with its outcome; a
@@ -90,6 +92,7 @@ impl From<FactIngestOutcome> for DerivedOutcome {
             memory_id: outcome.memory_id,
             idempotent_replay: outcome.idempotent_replay,
             forgotten: outcome.forgotten,
+            displaced: outcome.displaced,
         }
     }
 }
@@ -371,6 +374,7 @@ async fn admit_derived(
                     memory_id: proxiima_core::MemoryId::new(replay.memory_id),
                     idempotent_replay: true,
                     forgotten: replay.forgotten,
+                    displaced: None,
                 });
             }
             proxiima_core::verbs::idempotency::KeyVerdict::Fresh => {}
@@ -487,6 +491,7 @@ async fn derived_replay_in_lifecycle(
                     memory_id: MemoryId::new(t),
                     idempotent_replay: true,
                     forgotten,
+                    displaced: None,
                 }));
             }
         }
@@ -530,6 +535,7 @@ async fn derived_replay_in_lifecycle(
             memory_id: MemoryId::new(t),
             idempotent_replay: true,
             forgotten: true,
+            displaced: None,
         }));
     }
     Ok(None)

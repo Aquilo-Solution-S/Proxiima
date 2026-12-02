@@ -72,6 +72,10 @@ pub struct InterpretOutput {
     /// forgotten: the write was not repeated and it stays forgotten.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub forgotten: bool,
+    /// The version this write displaced as its series head. Absent on a
+    /// replay and on a series' first version.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub superseded: Option<String>,
     /// Number of index rows the write asserted — one `reference` per
     /// distinct subject. Not handles: an edge has no id.
     pub edge_count: usize,
@@ -133,6 +137,7 @@ impl Tool for InterpretTool {
                 handle: outcome.memory_id.into_inner().to_string(),
                 idempotent_replay: outcome.idempotent_replay,
                 forgotten: outcome.forgotten,
+                superseded: outcome.displaced.map(|head| head.into_inner().to_string()),
                 edge_count: outcome.edge_count,
             })
         })

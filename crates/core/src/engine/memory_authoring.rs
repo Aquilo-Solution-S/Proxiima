@@ -135,6 +135,7 @@ impl From<AuthorDerivedOutcome> for DerivedMemoryOutcome {
             memory_id: outcome.memory_id,
             idempotent_replay: outcome.idempotent_replay,
             forgotten: outcome.forgotten,
+            displaced: outcome.displaced,
             edge_count: outcome.edge_count,
             embedding_deferred: outcome.embedding_deferred,
         }
@@ -257,6 +258,9 @@ pub struct DerivedMemoryOutcome {
     /// The replay matched a forgotten memory: nothing was written and it
     /// stays forgotten.
     pub forgotten: bool,
+    /// The version this write displaced as its series head; `None` for a
+    /// replay and for the first version of a series.
+    pub displaced: Option<MemoryId>,
     /// Pins declared by this write (`origins` + `refs`). A count, not a
     /// list of handles: a pin has no id to hand back, and re-running the
     /// write re-asserts the same column values.
@@ -679,7 +683,8 @@ impl Engine {
     /// Restore one owned forgotten memory `t`: it is searchable, recallable
     /// and the head of its series again (unless a newer live version is).
     /// Restoring a live memory with a restorable schema is a no-op success.
-    /// No object store is involved.
+    /// No object store is involved. Answers whether the memory came back:
+    /// false for a memory that was live.
     ///
     /// The restored memory is queued for embedding in the spaces the
     /// Owner's route names now; a route error refuses the restore like any
@@ -695,7 +700,7 @@ impl Engine {
         authority: &A,
         owner: OwnerId,
         memory_id: MemoryId,
-    ) -> Result<(), ProtocolError>
+    ) -> Result<bool, ProtocolError>
     where
         A: EngineAuthority + ?Sized,
     {

@@ -17,6 +17,8 @@ pub struct RestoreArgs {
 pub struct RestoreOutput {
     pub ok: bool,
     pub memory: String,
+    /// The memory was forgotten and is back; false when it was already live.
+    pub restored: bool,
 }
 
 /// The inverse of [`super::ForgetTool`], served as its own tool so its effect
@@ -43,12 +45,13 @@ impl Tool for RestoreTool {
             let (space, authz) =
                 super::super::memory_spaces::resolve_space_for_write(&ctx, args.space.as_deref())?;
             let engine = ctx.engine();
-            engine
+            let restored = engine
                 .restore_memory(&authz, space.owner, memory_id)
                 .await?;
             Ok(RestoreOutput {
                 ok: true,
                 memory: args.memory,
+                restored,
             })
         })
     }

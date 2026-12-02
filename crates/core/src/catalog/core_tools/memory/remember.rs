@@ -96,6 +96,10 @@ pub struct RememberOutput {
     /// the write was not repeated and the memory stays forgotten.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub forgotten: bool,
+    /// The version this write displaced as its series head. Absent on a
+    /// replay and on a series' first version.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub superseded: Option<String>,
 }
 
 #[derive(Debug)]
@@ -136,6 +140,7 @@ impl Tool for RememberTool {
                 handle: outcome.memory_id.into_inner().to_string(),
                 idempotent_replay: outcome.idempotent_replay,
                 forgotten: outcome.forgotten,
+                superseded: outcome.displaced.map(|head| head.into_inner().to_string()),
             })
         })
     }

@@ -1232,6 +1232,7 @@ impl<'a> UnitOfWork<'a> {
             memory_id: outcome.memory_id,
             idempotent_replay: outcome.idempotent_replay,
             forgotten: outcome.forgotten,
+            displaced: outcome.displaced,
             edge_count: outcome.edge_count,
             embedding_deferred: outcome.embedding_deferred,
         })

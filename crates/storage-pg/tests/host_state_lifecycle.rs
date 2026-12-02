@@ -2972,6 +2972,7 @@ async fn forget_restore_and_a_forget_only_unit_wait_for_an_erasing_owners_fence(
                 let permit = OwnerWritePermit::new_for_tests(erased, MemoryKind::Fact);
                 pg.restore_memory(&permit, to_restore, &proxiima_core::WriteSpaces::declined())
                     .await
+                    .map(|_restored| ())
             }
         });
         let unit = tokio::spawn({
