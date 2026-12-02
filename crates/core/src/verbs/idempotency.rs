@@ -41,16 +41,22 @@ impl IdempotencyKey {
         }
     }
 
-    #[must_use]
-    pub fn generated(prefix: &str) -> Self {
-        Self(format!("{prefix}:{}", uuid::Uuid::now_v7()))
+    /// A fresh key under `prefix`, admitted as any caller's key is.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::new`], when the composed key is longer than
+    /// [`Self::MAX_CHARS`].
+    pub fn generated(prefix: &str) -> Result<Self, String> {
+        Self::new(format!("{prefix}:{}", uuid::Uuid::now_v7()))
     }
 
     /// # Errors
     ///
-    /// Returns an error when `raw` is present but fails [`Self::new`].
+    /// Returns an error when `raw` is present but fails [`Self::new`], or the
+    /// generated key does.
     pub fn optional_or_generated(prefix: &str, raw: Option<String>) -> Result<Self, String> {
-        raw.map_or_else(|| Ok(Self::generated(prefix)), Self::new)
+        raw.map_or_else(|| Self::generated(prefix), Self::new)
     }
 
     /// # Errors
@@ -529,6 +535,16 @@ mod tests {
             .tags(["a", "b", "a"])
             .build();
         assert_eq!(a, b);
+    }
+
+    /// A generated key passes the admission a caller's key passes, so a host
+    /// that stores it and parses it back gets the same key.
+    #[test]
+    fn a_generated_key_is_admitted_like_a_callers() {
+        assert!(IdempotencyKey::generated(&"p".repeat(IdempotencyKey::MAX_CHARS)).is_err());
+        let padded = IdempotencyKey::generated("  padded").unwrap();
+        assert_eq!(IdempotencyKey::new(padded.as_str()).unwrap(), padded);
+        assert!(padded.as_str().starts_with("padded:"));
     }
 
     #[test]

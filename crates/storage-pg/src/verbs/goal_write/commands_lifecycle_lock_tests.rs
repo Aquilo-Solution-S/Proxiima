@@ -87,7 +87,7 @@ async fn goal_motivations_require_same_owner_perspectives() {
             title: request_id.into(),
             text: None,
             state: GoalState::Active,
-            request_id: request_id.into(),
+            request_id: crate::test_fixtures::goal_request_key(request_id),
             close_fact_t: None,
 
             motivated_by: vec![target],
@@ -218,7 +218,7 @@ async fn run_concurrent_successor_race(
         title: request_id.into(),
         text: None,
         state: GoalState::Active,
-        request_id: request_id.into(),
+        request_id: crate::test_fixtures::goal_request_key(request_id),
         close_fact_t: None,
 
         motivated_by: vec![],
@@ -310,7 +310,7 @@ async fn decomposition_locks_the_union_before_first_goal_persist() {
             title: request_id.into(),
             text: None,
             state: GoalState::Active,
-            request_id: request_id.into(),
+            request_id: crate::test_fixtures::goal_request_key(request_id),
             close_fact_t: None,
 
             motivated_by: vec![],
@@ -419,7 +419,7 @@ async fn concurrent_successors_classify_stale_head_before_persisting() {
                 title: "prior".into(),
                 text: None,
                 state: GoalState::Active,
-                request_id: "successor-prior".into(),
+                request_id: crate::test_fixtures::goal_request_key("successor-prior"),
                 close_fact_t: None,
 
                 motivated_by: vec![],
@@ -489,7 +489,7 @@ async fn low_level_write_act_is_reserved_until_union_lock_release() {
                 title: "reserved write-act".into(),
                 text: None,
                 state: GoalState::Active,
-                request_id: "reserved-write-act".into(),
+                request_id: crate::test_fixtures::goal_request_key("reserved-write-act"),
                 close_fact_t: None,
 
                 motivated_by: vec![],
@@ -570,13 +570,15 @@ async fn terminal_close_fact_is_reserved_until_union_lock_release() {
             topology: GoalTopologyWrite::new(Vec::new(), Vec::new(), Vec::new())?,
             supersedes_goal_id: None,
             authorship: GoalAuthorship::User,
-            request_id: "reserved-close".into(),
+            request_id: proxiima_core::verbs::goal_write::IdempotencyKey::new("reserved-close")
+                .expect("a valid key"),
         };
         let pool = pg.pool_for_tests();
         let mut tx = pool.begin().await?;
         let prepared = prepare_goal_insert(
             &mut tx,
             &draft,
+            &crate::verbs::goal_timeseries::GoalRequestKey::Caller(draft.request_id.clone()),
             None,
             GoalChange::Set,
             GoalAtomicContext {

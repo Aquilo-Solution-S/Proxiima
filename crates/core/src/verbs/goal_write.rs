@@ -14,10 +14,10 @@ use crate::{
 /// since the entry gate. The engine answers it as `entry not found`, the
 /// answer an unknown id gets at the gate.
 pub const EVIDENCE_DOES_NOT_EXIST: &str = "evidence does not exist";
-/// A revision that omits its evidence carries only this store's ids; evidence
-/// of another store is named again, so it is read again at its source.
+/// A revision that omits its evidence carries another store's evidence only
+/// with a read of it at its source (`ModifyGoalAtomicRequest::carried_remote_evidence`).
 pub const REMOTE_EVIDENCE_NOT_CARRIED: &str =
-    "evidence of another store is not carried; name the evidence again";
+    "evidence of another store is carried only when it is read again";
 
 /// The lifecycle state of a Goal version: `Proxiima.Goals.GoalState`.
 #[derive(
@@ -203,7 +203,7 @@ pub enum GoalWriteBuildError {
     InvalidText(TrimmedLenViolation),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GoalDraft {
     pub owner: OwnerId,
     pub schema_id: SchemaId,
@@ -211,13 +211,12 @@ pub struct GoalDraft {
     pub title: String,
     pub text: String,
     pub payload: Vec<u8>,
-    #[serde(skip)]
     pub sidecar_payload: Option<SidecarPayload>,
     pub state: GoalState,
     pub topology: GoalTopologyWrite,
     pub supersedes_goal_id: Option<GoalId>,
     pub authorship: GoalAuthorship,
-    pub request_id: String,
+    pub request_id: IdempotencyKey,
 }
 
 impl GoalDraft {
@@ -242,7 +241,7 @@ impl GoalDraft {
             topology,
             supersedes_goal_id: None,
             authorship,
-            request_id: request_id.into_string(),
+            request_id,
         }
     }
 
@@ -615,6 +614,11 @@ pub struct ModifyGoalAtomicRequest<'a> {
     pub request_id: IdempotencyKey,
     pub context: GoalAtomicContext<'a>,
     pub evidence: Option<Vec<GoalEvidenceRef>>,
+    /// Reads, at their source, of the prior version's evidence of other
+    /// stores, for a revision that omits `evidence`. The store carries another
+    /// store's id only with its read here, admitted as a pin target
+    /// (`Proxiima.Goals.changeFactRead`); this store's evidence carries as is.
+    pub carried_remote_evidence: Vec<ReadOrigin>,
     pub motivated_by: Option<Vec<GoalMotivationRef>>,
 }
 
@@ -625,6 +629,67 @@ pub struct ChildGoalDraft {
     pub request_id: IdempotencyKey,
 }
 
+/// A decomposition's children: at least one and at most
+/// [`ChildGoalDrafts::MAX`] (`Proxiima.Goals.decomposeChildMax`), whichever
+/// entry builds them.
+#[derive(Debug)]
+pub struct ChildGoalDrafts(Vec<ChildGoalDraft>);
+
+impl ChildGoalDrafts {
+    pub const MAX: usize = crate::ledger!(Proxiima.Goals.decomposeChildMax);
+
+    /// Admit a decomposition of `count` children, before they are built.
+    ///
+    /// # Errors
+    ///
+    /// The reason when `count` is zero or above [`Self::MAX`].
+    pub fn admit_count(count: usize) -> Result<(), String> {
+        match count {
+            0 => Err("children must contain at least one child goal".into()),
+            count if count > Self::MAX => Err(format!(
+                "children must contain at most {} child goals",
+                Self::MAX
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// # Errors
+    ///
+    /// As [`Self::admit_count`].
+    pub fn new(children: Vec<ChildGoalDraft>) -> Result<Self, String> {
+        Self::admit_count(children.len())?;
+        Ok(Self(children))
+    }
+
+    /// Each child mapped by `f`, in order; the count stays admitted.
+    ///
+    /// # Errors
+    ///
+    /// The first error `f` returns.
+    pub fn try_map<E>(
+        &self,
+        f: impl FnMut(&ChildGoalDraft) -> Result<ChildGoalDraft, E>,
+    ) -> Result<Self, E> {
+        self.0.iter().map(f).collect::<Result<_, _>>().map(Self)
+    }
+}
+
+impl std::ops::Deref for ChildGoalDrafts {
+    type Target = [ChildGoalDraft];
+
+    fn deref(&self) -> &[ChildGoalDraft] {
+        &self.0
+    }
+}
+
+/// A slice keeps its length, so a child changed in place keeps the count.
+impl std::ops::DerefMut for ChildGoalDrafts {
+    fn deref_mut(&mut self) -> &mut [ChildGoalDraft] {
+        &mut self.0
+    }
+}
+
 #[derive(Debug)]
 pub struct DecomposeGoalAtomicRequest<'a> {
     pub owner: OwnerId,
@@ -632,7 +697,7 @@ pub struct DecomposeGoalAtomicRequest<'a> {
     pub authorship: GoalAuthorship,
     pub context: GoalAtomicContext<'a>,
     pub topology: GoalTopologyWrite,
-    pub children: Vec<ChildGoalDraft>,
+    pub children: ChildGoalDrafts,
 }
 
 /// A normalized command for probing replay before re-admitting mutable targets.

@@ -103,8 +103,8 @@ pub async fn ensure_core_template(vectors: VectorStorage) -> Result<String, sqlx
 /// Turn a store freshly installed from this tree into one at the previous
 /// head, the shape [`crate::run_core_migrations`] adopts: the column the
 /// baseline dropped and the type a later migration dropped are back, the
-/// post-baseline confidence constraint and `embedding_jobs.retry_position`
-/// column/index changes are absent, and the ledger is the previous head's,
+/// post-baseline confidence constraint, `embedding_jobs.retry_position`
+/// column/index changes and the Goal edit key space are absent, and the ledger is the previous head's,
 /// with its pgvector row when `vectors` is [`VectorStorage::Local`]. `pool`
 /// connects as the store's migration role.
 ///
@@ -206,6 +206,19 @@ pub async fn stage_previous_head(
     )
     .execute(&mut *transaction)
     .await?;
+    for statement in [
+        "DROP INDEX proxiima_core.goal_caller_request_key,
+             proxiima_core.goal_replay_declaration_caller_key,
+             proxiima_core.goal_replay_declaration_edit_key",
+        "ALTER TABLE proxiima_core.goal
+             DROP COLUMN edit_request,
+             ADD CONSTRAINT goal_owner_id_request_id_key UNIQUE (owner_id, request_id)",
+        "ALTER TABLE proxiima_core.goal_replay_declaration
+             DROP COLUMN edit_request,
+             ADD CONSTRAINT goal_replay_declaration_pkey PRIMARY KEY (owner_id, request_id)",
+    ] {
+        sqlx::query(statement).execute(&mut *transaction).await?;
+    }
     sqlx::query("DELETE FROM public._sqlx_migrations WHERE version <= $1")
         .bind(crate::CORE_MIGRATION_VERSION_CEILING)
         .execute(&mut *transaction)
@@ -1384,7 +1397,7 @@ impl TestGoal {
                 title: "test goal".to_owned(),
                 text: None,
                 state: proxiima_core::verbs::goal_write::GoalState::Active,
-                request_id: request_id.to_owned(),
+                request_id: goal_request_key(request_id),
                 close_fact_t: None,
                 motivated_by: Vec::new(),
                 dependency_t: Vec::new(),
@@ -1817,4 +1830,33 @@ pub async fn export_owner_for_assertions(
     let mut bytes = Vec::new();
     port.export_owner(auth, surfaces, &mut bytes).await?;
     Ok(ParsedOwnerExport::parse(&bytes).expect("a successful export streams a complete export"))
+}
+
+/// A caller's Goal request key.
+///
+/// # Panics
+///
+/// When `key` is not a valid idempotency key.
+#[must_use]
+pub fn goal_request_key(key: &str) -> crate::verbs::goal_timeseries::GoalRequestKey {
+    crate::verbs::goal_timeseries::GoalRequestKey::Caller(
+        proxiima_core::verbs::goal_write::IdempotencyKey::new(key.to_owned())
+            .expect("a fixture names a valid key"),
+    )
+}
+
+/// The `request_id` an edit of the Goal series `goal` under the caller's
+/// `key` is declared with in the edits' key space (`edit_request`), for
+/// fixtures that insert a declaration an earlier binary wrote.
+///
+/// # Panics
+///
+/// When `key` is not a valid idempotency key.
+#[must_use]
+pub fn goal_edit_request_key(goal: uuid::Uuid, key: &str) -> String {
+    let key = goal_request_key(key).caller_key().clone();
+    crate::verbs::goal_timeseries::GoalRequestKey::Edit(
+        crate::verbs::goal_timeseries::GoalEditKey::new(goal, key),
+    )
+    .stored()
 }

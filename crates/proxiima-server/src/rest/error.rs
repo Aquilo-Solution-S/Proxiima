@@ -154,7 +154,8 @@ fn storage_status(err: &StorageError) -> (Status, &'static str, &'static str) {
     match err {
         StorageError::ConstraintViolation(_)
         | StorageError::BlobTooLarge { .. }
-        | StorageError::GoalChildrenOpen { .. } => {
+        | StorageError::GoalChildrenOpen { .. }
+        | StorageError::ReplayStoredByEarlierRelease { .. } => {
             (Status::BAD_REQUEST, "invalid-input", "Invalid input")
         }
         // A host's cap keeps its own problem type, the one its protocol code

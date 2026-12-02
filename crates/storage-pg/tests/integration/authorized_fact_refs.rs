@@ -431,8 +431,7 @@ async fn create_goal(
                     request_id: IdempotencyKey::new(format!(
                         "authorized-fact-refs-goal-{}",
                         Uuid::now_v7()
-                    ))?
-                    .into_string(),
+                    ))?,
                 },
                 context: GoalAtomicContext {
                     registry,

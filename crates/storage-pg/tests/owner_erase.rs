@@ -507,7 +507,7 @@ fn goal_draft(request_id: &str) -> GoalWriteCommand {
         title: "late goal".into(),
         text: None,
         state: GoalState::Active,
-        request_id: request_id.into(),
+        request_id: proxiima_storage_pg::test_fixtures::goal_request_key(request_id),
         close_fact_t: None,
 
         motivated_by: Vec::new(),
@@ -2017,7 +2017,7 @@ async fn erase_group_owner_completes_when_abandoned() {
                 title: "erase me".into(),
                 text: None,
                 state: GoalState::Active,
-                request_id: "erase-g".into(),
+                request_id: proxiima_storage_pg::test_fixtures::goal_request_key("erase-g"),
                 close_fact_t: None,
 
                 motivated_by: Vec::new(),

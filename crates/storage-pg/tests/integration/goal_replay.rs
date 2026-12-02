@@ -126,7 +126,7 @@ fn decompose_request<'a>(
             Vec::new(),
             Vec::new(),
         )?,
-        children: vec![
+        children: proxiima_core::verbs::goal_write::ChildGoalDrafts::new(vec![
             ChildGoalDraft {
                 payload: simple_payload(first_title),
                 evidence: vec![GoalEvidenceRef::new(evidence)],
@@ -137,7 +137,8 @@ fn decompose_request<'a>(
                 evidence: vec![GoalEvidenceRef::new(evidence)],
                 request_id: IdempotencyKey::new(second_request_id)?,
             },
-        ],
+        ])
+        .expect("admitted children"),
     })
 }
 
@@ -164,7 +165,7 @@ fn active_draft(
         )?,
         supersedes_goal_id: None,
         authorship: GoalAuthorship::User,
-        request_id: IdempotencyKey::new(request_id)?.into_string(),
+        request_id: IdempotencyKey::new(request_id)?,
     })
 }
 
@@ -425,6 +426,7 @@ async fn every_goal_verb_writes_one_goal_change_fact_and_a_replay_writes_none() 
         let resumed = pg.transition_goal_atomic(&resume,
                 GoalEditPermit::Owner(&permit)).await?.goal_id;
         let modify = ModifyGoalAtomicRequest {
+                    carried_remote_evidence: Vec::new(),
                     motivated_by: None,
             owner,
             prior_goal_id: resumed,
@@ -875,6 +877,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
         let modify_first = pg
             .modify_goal_atomic(
                 &ModifyGoalAtomicRequest {
+                    carried_remote_evidence: Vec::new(),
                     motivated_by: None,
                     owner,
                     prior_goal_id: modify_source.goal_id,
@@ -892,6 +895,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
         let modify_replay = pg
             .modify_goal_atomic(
                 &ModifyGoalAtomicRequest {
+                    carried_remote_evidence: Vec::new(),
                     motivated_by: None,
                     owner,
                     prior_goal_id: modify_source.goal_id,
@@ -908,6 +912,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
         let changed = pg
             .modify_goal_atomic(
                 &ModifyGoalAtomicRequest {
+                    carried_remote_evidence: Vec::new(),
                     motivated_by: None,
                     owner,
                     prior_goal_id: modify_source.goal_id,
@@ -925,6 +930,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
         let fresh = pg
             .modify_goal_atomic(
                 &ModifyGoalAtomicRequest {
+                    carried_remote_evidence: Vec::new(),
                     motivated_by: None,
                     owner,
                     prior_goal_id: modify_first.goal_id,
@@ -1250,6 +1256,40 @@ async fn a_goal_without_a_replay_declaration_fails_closed() {
     .await;
     let _ = drop_db(&db_name).await;
     result.expect("missing Goal replay declaration must fail closed");
+}
+
+/// `Proxiima.Goals.requestReplay`: a create's key is parsed once where it
+/// enters, so its probe, its lock and its row name one key, and a key sent
+/// with surrounding whitespace retries exactly.
+#[tokio::test]
+async fn a_create_key_with_surrounding_whitespace_retries_exactly() {
+    let (db_name, pg) = fresh_pg().await;
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+        let permit = OwnerWritePermit::admin_for_tests(owner);
+        let registry = SpiiceRegistry::new().freeze_or_panic_for_tests();
+        let assignment = ingest_grounded_perspective(&pg, &permit).await?;
+        let create = || -> Result<CreateGoalAtomicRequest<'_>, Box<dyn std::error::Error>> {
+            Ok(CreateGoalAtomicRequest {
+                draft: active_draft(
+                    owner,
+                    assignment.memory_id,
+                    "  padded-create  ",
+                    "padded",
+                    Vec::new(),
+                )?,
+                context: context(&registry),
+                write_act_t: None,
+            })
+        };
+        let first = pg.create_goal_atomic(&create()?, &permit).await?;
+        let replay = pg.create_goal_atomic(&create()?, &permit).await?;
+        assert_exact_replay(&first, &replay);
+        Ok(())
+    }
+    .await;
+    let _ = drop_db(&db_name).await;
+    result.expect("a padded create key retries exactly");
 }
 
 /// Wait until `n` backends of this database are parked on a lock. The pause

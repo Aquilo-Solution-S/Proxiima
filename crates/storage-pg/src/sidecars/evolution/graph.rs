@@ -5,7 +5,8 @@ use super::refused;
 use crate::error::map_err;
 
 /// `Proxiima.Edges.pinAdmissionWitness` and `Causa.schema_migration_validates_retained_store`.
-/// A goal-change Fact is no fork anchor (`Proxiima.Goals.changeFactRead`).
+/// A goal-change Fact is no fork anchor, and an erased read or evidence target
+/// is kept only by the original row, rewritten in place (`Proxiima.Goals.changeFactRead`).
 pub(super) async fn validate(tx: &mut Transaction<'_, Postgres>) -> Result<(), StorageError> {
     // `Proxiima.Edges.pinField`.
     let invalid: bool = sqlx::query_scalar("SELECT EXISTS (
@@ -29,7 +30,9 @@ pub(super) async fn validate(tx: &mut Transaction<'_, Postgres>) -> Result<(), S
             LEFT JOIN proxiima_core.erased_pin_target witness ON witness.t=pin.id
             CROSS JOIN LATERAL (SELECT COALESCE(target.kind::text,CASE WHEN target_goal.t IS NOT NULL THEN 'goal' END,witness.kind::text) kind) actual
             WHERE (target.t IS NULL AND target_goal.t IS NULL AND NOT (
-                    witness.t IS NOT NULL AND proxiima_core.schema_evolution_existing_pin_permits('memory',m.t,pin.id)))
+                    witness.t IS NOT NULL AND CASE WHEN pin.role='read'
+                      THEN EXISTS (SELECT 1 FROM proxiima_core.schema_evolution_authority a WHERE a.xact=pg_current_xact_id() AND a.record_kind='memory' AND a.source_id=m.t AND a.target_id=m.t)
+                      ELSE proxiima_core.schema_evolution_existing_pin_permits('memory',m.t,pin.id) END))
                OR (pin.role IN ('origin','reference','fork') AND pin.id>=m.t)
                OR NOT COALESCE(CASE pin.role
                     WHEN 'origin' THEN actual.kind=ANY(proxiima_core.memory_pin_kinds('origins',m.kind))
@@ -69,7 +72,9 @@ async fn validate_goal_pins(tx: &mut Transaction<'_, Postgres>) -> Result<(), St
         CROSS JOIN LATERAL (SELECT COALESCE(target.kind::text,CASE WHEN target_goal.t IS NOT NULL THEN 'goal' END,witness.kind::text) kind) actual
         WHERE EXISTS (SELECT 1 FROM proxiima_core.schema_evolution_authority a WHERE a.xact=pg_current_xact_id() AND a.record_kind='goal' AND a.target_id=g.t)
           AND ((target.t IS NULL AND target_goal.t IS NULL AND NOT (
-                 witness.t IS NOT NULL AND proxiima_core.schema_evolution_existing_pin_permits('goal',g.t,pin.id)))
+                 witness.t IS NOT NULL AND CASE WHEN pin.role='evidence'
+                   THEN EXISTS (SELECT 1 FROM proxiima_core.schema_evolution_authority a WHERE a.xact=pg_current_xact_id() AND a.record_kind='goal' AND a.source_id=g.t AND a.target_id=g.t)
+                   ELSE proxiima_core.schema_evolution_existing_pin_permits('goal',g.t,pin.id) END))
             OR NOT COALESCE(CASE pin.role
                  WHEN 'assignment' THEN actual.kind='perspective' AND (target.t IS NULL OR target.owner_id=g.owner_id)
                  WHEN 'motivation' THEN actual.kind='perspective' AND (target.t IS NULL OR target.owner_id=g.owner_id)

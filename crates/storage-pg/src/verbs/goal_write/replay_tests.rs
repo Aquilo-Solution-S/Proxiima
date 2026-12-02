@@ -35,7 +35,7 @@ fn replacement() -> GoalPayloadWrite {
 }
 
 fn rewrite_identity(raw: Value) -> Value {
-    rewrite_goal_replay(raw, &replacement(), &|id| Ok(id), &|id| Ok(id)).expect("rewrite")
+    rewrite_goal_replay(raw, Some(&replacement()), &|id| Ok(id), &|id| Ok(id)).expect("rewrite")
 }
 
 #[test]
@@ -81,21 +81,23 @@ fn rewrite_roundtrips_all_goal_replay_verbs_and_replaces_payload_slots() {
             }),
         }),
         serialized(&ReplayDeclaration {
-            version: 1,
+            version: 2,
             command: ReplayCommand::Modify(ModifyBody {
                 prior_goal_id: id,
                 replacement: payload(),
                 authorship: "user",
                 evidence: Some(vec![ReplayEvidenceRef { memory_id: id }]),
+                motivated_by: Some(vec![ReplayMotivationRef { perspective_id: id }]),
             }),
         }),
         serialized(&ReplayDeclaration {
-            version: 1,
+            version: 2,
             command: ReplayCommand::DecomposeChild(DecomposeChildBody {
                 parent_goal_id: id,
                 authorship: "user",
                 topology: (&topology()).into(),
                 child_index: 0,
+                batch: vec!["child".to_owned()],
                 payload: payload(),
                 evidence: vec![ReplayEvidenceRef { memory_id: id }],
             }),
@@ -105,7 +107,10 @@ fn rewrite_roundtrips_all_goal_replay_verbs_and_replaces_payload_slots() {
         let rewritten = rewrite_identity(raw.clone());
         let reparsed: StoredReplayDeclaration =
             serde_json::from_value(rewritten.clone()).expect("rewritten v1 declaration");
-        assert_eq!(reparsed.version, 1);
+        assert_eq!(
+            u64::from(reparsed.version),
+            raw["version"].as_u64().expect("version")
+        );
         assert_eq!(rewritten["version"], raw["version"]);
         assert_eq!(rewritten["verb"], raw["verb"]);
         if raw["verb"] == "transition" || raw["verb"] == "achieve" {
@@ -133,16 +138,31 @@ fn rewrite_refuses_unknown_version_and_closed_values() {
         let mut raw = base.clone();
         raw[field] = value;
         assert!(
-            rewrite_goal_replay(raw, &replacement(), &|id| Ok(id), &|id| Ok(id)).is_err(),
+            rewrite_goal_replay(raw, Some(&replacement()), &|id| Ok(id), &|id| Ok(id)).is_err(),
             "{field}"
         );
     }
 }
 
 #[test]
-fn rewrite_refuses_unknown_sidecar_kind() {
+fn rewrite_keeps_an_earlier_release_declaration_as_stored() {
     let raw = json!({
         "version": 1,
+        "verb": "decompose_child",
+        "parent_goal_id": uuid::Uuid::from_u128(1),
+        "child_index": 0
+    });
+    let failing = |_| Err(internal("an earlier release's ids are not mapped"));
+    assert_eq!(
+        rewrite_goal_replay(raw.clone(), Some(&replacement()), &failing, &failing).expect("kept"),
+        raw
+    );
+}
+
+#[test]
+fn rewrite_refuses_unknown_sidecar_kind() {
+    let raw = json!({
+        "version": 2,
         "verb": "modify",
         "prior_goal_id": uuid::Uuid::from_u128(1),
         "replacement": {
@@ -153,9 +173,9 @@ fn rewrite_refuses_unknown_sidecar_kind() {
                 "schema_version": 1, "payload": {}
             }
         },
-        "authorship": "user", "evidence": null
+        "authorship": "user", "evidence": null, "motivated_by": null
     });
-    assert!(rewrite_goal_replay(raw, &replacement(), &|id| Ok(id), &|id| Ok(id)).is_err());
+    assert!(rewrite_goal_replay(raw, Some(&replacement()), &|id| Ok(id), &|id| Ok(id)).is_err());
 }
 
 #[test]
@@ -172,7 +192,7 @@ fn rewrite_propagates_mapping_refusal() {
     });
     let result = rewrite_goal_replay(
         raw,
-        &replacement(),
+        Some(&replacement()),
         &|_| Err(internal("memory map refused")),
         &|_| Err(internal("goal map refused")),
     );
@@ -334,18 +354,19 @@ fn achieve_declaration_preserves_the_versioned_wire_shape() {
 fn modify_declaration_preserves_the_versioned_wire_shape() {
     let id = uuid::Uuid::from_u128(1);
     let modify = ReplayDeclaration {
-        version: 1,
+        version: 2,
         command: ReplayCommand::Modify(ModifyBody {
             prior_goal_id: id,
             replacement: payload(),
             authorship: "user",
             evidence: None,
+            motivated_by: None,
         }),
     };
     assert_eq!(
         serialized(&modify),
         json!({
-            "version": 1,
+            "version": 2,
             "verb": "modify",
             "prior_goal_id": id,
             "replacement": {
@@ -357,7 +378,8 @@ fn modify_declaration_preserves_the_versioned_wire_shape() {
                 "sidecar": null
             },
             "authorship": "user",
-            "evidence": null
+            "evidence": null,
+            "motivated_by": null
         })
     );
 }
@@ -366,12 +388,13 @@ fn modify_declaration_preserves_the_versioned_wire_shape() {
 fn decompose_child_declaration_preserves_the_versioned_wire_shape() {
     let id = uuid::Uuid::from_u128(1);
     let child = ReplayDeclaration {
-        version: 1,
+        version: 2,
         command: ReplayCommand::DecomposeChild(DecomposeChildBody {
             parent_goal_id: id,
             authorship: "user",
             topology: (&topology()).into(),
             child_index: 0,
+            batch: vec!["child".to_owned()],
             payload: payload(),
             evidence: Vec::new(),
         }),
@@ -379,12 +402,13 @@ fn decompose_child_declaration_preserves_the_versioned_wire_shape() {
     assert_eq!(
         serialized(&child),
         json!({
-            "version": 1,
+            "version": 2,
             "verb": "decompose_child",
             "parent_goal_id": id,
             "authorship": "user",
             "topology": {"motivated_by": [], "dependencies": [], "evidence": []},
             "child_index": 0,
+            "batch": ["child"],
             "payload": {
                 "schema_id": "test/schema-v1",
                 "schema_version": 1,
@@ -396,4 +420,99 @@ fn decompose_child_declaration_preserves_the_versioned_wire_shape() {
             "evidence": []
         })
     );
+}
+
+/// A host sidecar whose durable object lists the same fields in either order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct OrderedGoal {
+    first: u8,
+    second: u8,
+    #[serde(skip)]
+    reversed: bool,
+}
+
+impl proxiima_core::GoalPayload for OrderedGoal {
+    const SCHEMA_ID: &'static str = "test/ordered-goal-v1";
+    const SCHEMA_VERSION: u32 = 1;
+
+    fn goal_key(&self) -> Vec<u8> {
+        proxiima_core::PayloadKeyBuilder::new(Self::SCHEMA_ID, Self::SCHEMA_VERSION).finish()
+    }
+}
+
+impl proxiima_core::PayloadProjection for OrderedGoal {
+    const KEY_FIELDS: &'static [proxiima_core::KeyField<Self>] = &[];
+
+    fn display(&self) -> proxiima_core::PayloadDisplay {
+        proxiima_core::PayloadDisplay::default()
+    }
+
+    fn durable(&self) -> Result<proxiima_core::DurablePayload, String> {
+        let mut builder = proxiima_core::DurablePayloadBuilder::new();
+        if self.reversed {
+            builder.field("second", &self.second)?;
+            builder.field("first", &self.first)?;
+        } else {
+            builder.field("first", &self.first)?;
+            builder.field("second", &self.second)?;
+        }
+        Ok(builder.finish())
+    }
+}
+
+/// `Proxiima.Goals.decomposeReplay`: a retry whose sidecar objects list their
+/// fields in another order declares the same batch, as PostgreSQL compares it.
+#[test]
+fn a_batch_declaration_holds_across_sidecar_field_order() {
+    let registry = proxiima_core::SpiiceRegistry::new().freeze_or_panic_for_tests();
+    let request = |reversed: bool| DecomposeGoalAtomicRequest {
+        owner: OwnerId::new(uuid::Uuid::from_u128(1)),
+        parent_goal_id: GoalId::new(uuid::Uuid::from_u128(2)),
+        authorship: GoalAuthorship::User,
+        context: proxiima_core::verbs::goal_write::GoalAtomicContext {
+            registry: &registry,
+            author_self_perspective_id: None,
+            publication: None,
+        },
+        topology: topology(),
+        children: proxiima_core::verbs::goal_write::ChildGoalDrafts::new(
+            ["one", "two"]
+                .into_iter()
+                .map(|key| ChildGoalDraft {
+                    payload: GoalPayloadWrite::from_payload(
+                        key,
+                        "text",
+                        OrderedGoal {
+                            first: 1,
+                            second: 2,
+                            reversed,
+                        },
+                    )
+                    .expect("child payload"),
+                    evidence: Vec::new(),
+                    request_id: IdempotencyKey::new(key).expect("child key"),
+                })
+                .collect(),
+        )
+        .expect("admitted children"),
+    };
+    let declare = |reversed| {
+        decompose_replay_declarations(&request(reversed))
+            .expect("declarations")
+            .iter()
+            .map(|declaration| serde_json::to_string(declaration).expect("serialize"))
+            .collect::<Vec<_>>()
+    };
+    let (straight, reversed) = (declare(false), declare(true));
+    assert_ne!(
+        straight, reversed,
+        "the two retries spell their objects differently"
+    );
+    for (straight, reversed) in straight.iter().zip(&reversed) {
+        assert_eq!(
+            serde_json::from_str::<Value>(straight).expect("json"),
+            serde_json::from_str::<Value>(reversed).expect("json"),
+            "an object's field order is no part of the identity"
+        );
+    }
 }

@@ -4,7 +4,7 @@ use proxiima_core::StorageError;
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
-use super::{MigrationInput, MigrationPlan, PgSchemaEvolution};
+use super::{MigrationInput, MigrationPlan, PgSchemaEvolution, refused};
 use crate::error::map_err;
 
 // `Proxiima.SchemaEvolution.rebuildParts`.
@@ -105,13 +105,37 @@ pub(super) async fn rebuild(
         )
         .await?;
     }
-    // External provenance is a captured witness. Every declared successor
-    // retains the contributor's witness, without turning it into a live pin.
+    refuse_unread_remote_pins(tx, input, plan).await
+}
+
+/// `Proxiima.Goals.changeFactRead`: another store's pin is admitted only as a
+/// read of it at its source, which a migration cannot make. The original row,
+/// rewritten in place, keeps the pins it holds; a new admission of a source
+/// that pins another store's memory is refused.
+async fn refuse_unread_remote_pins(
+    tx: &mut Transaction<'_, Postgres>,
+    input: &MigrationInput,
+    plan: &MigrationPlan,
+) -> Result<(), StorageError> {
     for source in &input.memories {
-        for target in plan.mappings[&source.id().into_inner()].targets() {
-            sqlx::query("INSERT INTO proxiima_core.memory_external_origin(t,memory,edge_kind)
-                SELECT $1,memory,edge_kind FROM proxiima_core.memory_external_origin WHERE t=$2 ON CONFLICT DO NOTHING")
-                .bind(target).bind(source.id().into_inner()).execute(&mut **tx).await.map_err(map_err)?;
+        let source_id = source.id().into_inner();
+        if plan.mappings[&source_id]
+            .targets()
+            .all(|target| target == source_id)
+        {
+            continue;
+        }
+        let pins_another_store: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM proxiima_core.memory_external_origin WHERE t=$1)",
+        )
+        .bind(source_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(map_err)?;
+        if pins_another_store {
+            return Err(refused(format!(
+                "{source_id} pins a memory of another store; a migration keeps it only on the original row"
+            )));
         }
     }
     Ok(())

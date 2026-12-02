@@ -17,10 +17,12 @@ use proxiima_core::spiice::{
 };
 use proxiima_core::test_fixtures::authenticated_context;
 use proxiima_core::verbs::goal_write::{
-    GoalAuthorship, GoalCreateRequest, GoalTopologyWrite, GoalTransitionKind, GoalWriteOutcome,
-    IdempotencyKey,
+    ChildGoalDraft, DecomposeGoalOutcome, GoalAuthorship, GoalCreateRequest, GoalTopologyWrite,
+    GoalTransitionKind, GoalWriteOutcome, IdempotencyKey,
 };
-use proxiima_core::{AuthPath, AuthzContext, GoalId, OwnerId, PendingWork, Role, UserId};
+use proxiima_core::{
+    AuthPath, AuthzContext, GoalDecomposeRequest, GoalId, OwnerId, PendingWork, Role, UserId,
+};
 use proxiima_storage_pg::{
     PgMigrationStorage, PgPlatformScope, PgPoolConfig, PgSidecarRegistry, PgStorage, PgTuning,
     register_core_pg_sidecars,
@@ -39,7 +41,13 @@ const V1_ID: &str = "evolution-goal-test/goal-v1";
 const V2_ID: &str = "evolution-goal-test/goal-v2";
 const V1_TABLE: &str = "evolution_goal_test.goal_v1";
 const V2_TABLE: &str = "evolution_goal_test.goal_v2";
+const V3_ID: &str = "evolution-goal-test/paused-v1";
+const V4_ID: &str = "evolution-goal-test/active-v1";
+const V3_TABLE: &str = "evolution_goal_test.goal_v3";
+const V4_TABLE: &str = "evolution_goal_test.goal_v4";
 const ANCHOR: i64 = 2_026_110_600_101;
+const ANCHOR_SPLIT: i64 = 2_026_110_600_102;
+const ANCHOR_STEP: i64 = 2_026_110_600_103;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 struct GoalV1 {
@@ -49,6 +57,16 @@ struct GoalV1 {
 struct GoalV2 {
     key: String,
     label: String,
+}
+/// The paused versions a split cutover moves out of `GoalV1`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+struct GoalV3 {
+    key: String,
+}
+/// What a later step moves `GoalV2` to.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+struct GoalV4 {
+    key: String,
 }
 
 macro_rules! goal_payload {
@@ -83,6 +101,8 @@ macro_rules! goal_payload {
 }
 goal_payload!(GoalV1, V1_ID, 1, "evolution_goal_test.goal_v1");
 goal_payload!(GoalV2, V2_ID, 2, "evolution_goal_test.goal_v2");
+goal_payload!(GoalV3, V3_ID, 1, "evolution_goal_test.goal_v3");
+goal_payload!(GoalV4, V4_ID, 1, "evolution_goal_test.goal_v4");
 
 #[derive(Debug)]
 struct GoalRow {
@@ -140,6 +160,8 @@ macro_rules! goal_sidecar {
 }
 goal_sidecar!(GoalV1, "evolution_goal_test.goal_v1");
 goal_sidecar!(GoalV2, "evolution_goal_test.goal_v2");
+goal_sidecar!(GoalV3, "evolution_goal_test.goal_v3");
+goal_sidecar!(GoalV4, "evolution_goal_test.goal_v4");
 
 impl PgMigrationGoalPayload for GoalV1 {
     fn load<'a>(
@@ -164,6 +186,42 @@ impl PgMigrationGoalPayload for GoalV1 {
                     .await?
                 {
                     out.push((*id, GoalV1 { key: row.key }));
+                }
+            }
+            Ok(out)
+        })
+    }
+}
+
+impl PgMigrationGoalPayload for GoalV2 {
+    fn load<'a>(
+        mut ctx: PgSidecarReadCtx<'a>,
+        ids: &'a [GoalId],
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<Vec<(GoalId, GoalV2)>, proxiima_core::StorageError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            let mut out = Vec::new();
+            for id in ids {
+                if let Some(row) = ctx
+                    .reborrow()
+                    .fetch_optional_by_memory_id::<GoalRow>(
+                        "SELECT t,key FROM evolution_goal_test.goal_v2 WHERE t=$1",
+                        proxiima_core::MemoryId::new(id.into_inner()),
+                    )
+                    .await?
+                {
+                    out.push((
+                        *id,
+                        GoalV2 {
+                            key: row.key,
+                            label: "v2".into(),
+                        },
+                    ));
                 }
             }
             Ok(out)
@@ -229,6 +287,84 @@ static C2: SchemaContract = SchemaContract {
     surfaces: &[SURFACE_V2],
     natural_key_columns: proxiima_core::NaturalKeyDeclaration::EMPTY,
 };
+static SURFACE_V3: Surface = Surface {
+    table: V3_TABLE,
+    key: KeyShape::GoalT { column: "t" },
+    owner_column: None,
+    transfer: TransferRule::StaysOnKey,
+    erase: EraseRule::ByKey,
+    export: ExportRule::Rows,
+    forget: ForgetRule::DeleteWithMemory,
+    lexical_language_column: None,
+    counter: CounterRule::Counted("sidecar_rows"),
+    completeness: Some(DbConstraint {
+        relation: V3_TABLE,
+        name: "goal_v3_t_fkey",
+    }),
+};
+static SURFACE_V4: Surface = Surface {
+    table: V4_TABLE,
+    key: KeyShape::GoalT { column: "t" },
+    owner_column: None,
+    transfer: TransferRule::StaysOnKey,
+    erase: EraseRule::ByKey,
+    export: ExportRule::Rows,
+    forget: ForgetRule::DeleteWithMemory,
+    lexical_language_column: None,
+    counter: CounterRule::Counted("sidecar_rows"),
+    completeness: Some(DbConstraint {
+        relation: V4_TABLE,
+        name: "goal_v4_t_fkey",
+    }),
+};
+static C3: SchemaContract = SchemaContract {
+    id: SchemaRef::new(SPIICE, "paused", 1),
+    kind: proxiima_core::verbs::schema::PayloadKind::Goal,
+    sidecar_table: Some(V3_TABLE),
+    search: SearchProjectionDecl::None {
+        why: "receipt",
+        tag_column: None,
+    },
+    embedding: EmbeddingRecipe::Never { why: "receipt" },
+    transfer: TransferRule::StaysOnKey,
+    provenance: Provenance::None,
+    surfaces: &[SURFACE_V3],
+    natural_key_columns: proxiima_core::NaturalKeyDeclaration::EMPTY,
+};
+static C4: SchemaContract = SchemaContract {
+    id: SchemaRef::new(SPIICE, "active", 1),
+    kind: proxiima_core::verbs::schema::PayloadKind::Goal,
+    sidecar_table: Some(V4_TABLE),
+    search: SearchProjectionDecl::None {
+        why: "receipt",
+        tag_column: None,
+    },
+    embedding: EmbeddingRecipe::Never { why: "receipt" },
+    transfer: TransferRule::StaysOnKey,
+    provenance: Provenance::None,
+    surfaces: &[SURFACE_V4],
+    natural_key_columns: proxiima_core::NaturalKeyDeclaration::EMPTY,
+};
+/// Active versions to `GoalV2`, paused ones to `GoalV3`.
+static EV_SPLIT: SchemaEvolution = SchemaEvolution::new(
+    "goal-v1-split-by-state",
+    &[C1],
+    &[C2, C3],
+    ANCHOR_SPLIT,
+    &[],
+    "split goal representation by state",
+    "redeploy the split consumers",
+);
+/// `GoalV2` alone to `GoalV4`.
+static EV_STEP: SchemaEvolution = SchemaEvolution::new(
+    "goal-v2-to-active",
+    &[C2],
+    &[C4],
+    ANCHOR_STEP,
+    &[],
+    "move active goals again",
+    "redeploy the active consumer",
+);
 static EV: SchemaEvolution = SchemaEvolution::new(
     "goal-v1-to-v2",
     &[C1],
@@ -259,6 +395,38 @@ static NEW_CONTRACT: SpiiceContract = SpiiceContract {
     ordinal: 41,
     schemas: &[C2],
     evolutions: &[EV],
+    retired_facts: &[],
+    state_surfaces: &[],
+    scopes: &[],
+    kernel_surfaces: &[],
+    tools: &[],
+    resources: &[],
+    projection: ProjectionDecl::None { why: "receipt" },
+    bespoke_erase_legs: &[],
+    bespoke_transfer_legs: &[],
+};
+
+static SPLIT_CONTRACT: SpiiceContract = SpiiceContract {
+    spiice_id: SPIICE,
+    ordinal: 41,
+    schemas: &[C2, C3],
+    evolutions: &[EV_SPLIT],
+    retired_facts: &[],
+    state_surfaces: &[],
+    scopes: &[],
+    kernel_surfaces: &[],
+    tools: &[],
+    resources: &[],
+    projection: ProjectionDecl::None { why: "receipt" },
+    bespoke_erase_legs: &[],
+    bespoke_transfer_legs: &[],
+};
+
+static STEP_CONTRACT: SpiiceContract = SpiiceContract {
+    spiice_id: SPIICE,
+    ordinal: 41,
+    schemas: &[C3, C4],
+    evolutions: &[EV_SPLIT, EV_STEP],
     retired_facts: &[],
     state_surfaces: &[],
     scopes: &[],
@@ -452,6 +620,35 @@ async fn create_and_modify_old_goal(
     (first, modified)
 }
 
+const CHILD_KEYS: [&str; 2] = ["goal-child-evolution-a", "goal-child-evolution-b"];
+
+/// The decomposition of `parent` under [`CHILD_KEYS`], each child built by `payload`.
+fn decomposition<P: GoalPayload>(
+    owner: OwnerId,
+    parent: GoalId,
+    topology: &GoalTopologyWrite,
+    payload: impl Fn(&str) -> P,
+) -> GoalDecomposeRequest {
+    GoalDecomposeRequest {
+        owner,
+        parent_goal_id: parent,
+        authorship: GoalAuthorship::User,
+        topology: topology.clone(),
+        children: proxiima_core::verbs::goal_write::ChildGoalDrafts::new(
+            CHILD_KEYS
+                .into_iter()
+                .map(|key| ChildGoalDraft {
+                    payload: GoalPayloadWrite::from_payload(key, "child", payload(key)).unwrap(),
+                    evidence: Vec::new(),
+                    request_id: IdempotencyKey::new(key).unwrap(),
+                })
+                .collect(),
+        )
+        .expect("admitted children"),
+        author_self_perspective_id: None,
+    }
+}
+
 #[tokio::test]
 async fn goal_schema_evolution_preserves_ids_series_sidecars_and_replay() {
     let db = split_core_db::clone_split_core_db("proxiima_goal_evolution")
@@ -495,6 +692,15 @@ async fn goal_schema_evolution_preserves_ids_series_sidecars_and_replay() {
     let request = IdempotencyKey::new("goal-create-evolution").unwrap();
     let (first, modified) =
         create_and_modify_old_goal(&engine, &authz, owner, &topology, &request).await;
+    let decomposed = engine
+        .decompose_goal(
+            &authz,
+            &decomposition(owner, modified.goal_id, &topology, |key| GoalV1 {
+                key: key.into(),
+            }),
+        )
+        .await
+        .unwrap();
     let mut rn = SpiiceRegistry::new();
     register(&mut rn, false).unwrap();
     let rn = rn.try_freeze().unwrap();
@@ -523,6 +729,7 @@ async fn goal_schema_evolution_preserves_ids_series_sidecars_and_replay() {
         request,
         first,
         modified,
+        decomposed,
         admin,
     })
     .await;
@@ -539,6 +746,7 @@ struct GoalEvolutionFinish {
     request: IdempotencyKey,
     first: GoalWriteOutcome,
     modified: GoalWriteOutcome,
+    decomposed: DecomposeGoalOutcome,
     admin: sqlx::PgPool,
 }
 
@@ -549,6 +757,37 @@ async fn insert_owner(admin: &sqlx::PgPool, owner: OwnerId) {
     )
     .await
     .unwrap();
+}
+
+/// `Proxiima.SchemaEvolution.identityRoutes`: the decomposition's retry in
+/// the migrated representation replays its whole batch.
+async fn assert_migrated_batch_replays(
+    engine: &proxiima_core::Engine,
+    authz: &AuthzContext,
+    owner: OwnerId,
+    parent: GoalId,
+    topology: &GoalTopologyWrite,
+    decomposed: &DecomposeGoalOutcome,
+) {
+    let redecomposed = engine
+        .decompose_goal(
+            authz,
+            &decomposition(owner, parent, topology, |key| GoalV2 {
+                key: key.into(),
+                label: "v2".into(),
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(redecomposed.idempotent_replay, "a migrated batch replays");
+    let ids = |outcome: &DecomposeGoalOutcome| {
+        outcome
+            .children
+            .iter()
+            .map(|child| child.outcome.goal_id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&redecomposed), ids(decomposed));
 }
 
 async fn finish_goal_evolution(finish: GoalEvolutionFinish) {
@@ -563,6 +802,7 @@ async fn finish_goal_evolution(finish: GoalEvolutionFinish) {
         request,
         first,
         modified,
+        decomposed,
         admin,
     } = finish;
     let new = storage(runtime.as_str(), platform.as_str(), &rn, sn).await;
@@ -572,7 +812,7 @@ async fn finish_goal_evolution(finish: GoalEvolutionFinish) {
             &authz,
             GoalCreateRequest {
                 owner,
-                topology,
+                topology: topology.clone(),
                 title: "goal".into(),
                 text: "body".into(),
                 payload: GoalV2 {
@@ -588,6 +828,15 @@ async fn finish_goal_evolution(finish: GoalEvolutionFinish) {
         .unwrap();
     assert_eq!(replay.goal_id, first.goal_id);
     assert_eq!(modified.goal_handle, first.goal_handle);
+    assert_migrated_batch_replays(
+        &engine2,
+        &authz,
+        owner,
+        modified.goal_id,
+        &topology,
+        &decomposed,
+    )
+    .await;
 
     let paused = engine2
         .transition_goal(
@@ -627,7 +876,7 @@ async fn finish_goal_evolution(finish: GoalEvolutionFinish) {
             .fetch_all(&admin)
             .await
             .unwrap();
-    assert_eq!(ids.len(), 4);
+    assert_eq!(ids.len(), 6);
     assert!(ids.iter().all(|(_, s)| s == V2_ID));
     let old_count: i64 = sqlx::query_scalar("SELECT count(*) FROM evolution_goal_test.goal_v1")
         .fetch_one(&admin)
@@ -638,5 +887,5 @@ async fn finish_goal_evolution(finish: GoalEvolutionFinish) {
         .await
         .unwrap();
     assert_eq!(old_count, 0);
-    assert_eq!(new_count, 4);
+    assert_eq!(new_count, 6);
 }

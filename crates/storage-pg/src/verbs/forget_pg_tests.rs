@@ -1213,7 +1213,7 @@ async fn hard_erase_witnesses_each_hot_memory_kind() {
                 title: "witness me".into(),
                 text: None,
                 state: GoalState::Active,
-                request_id: "witness-goal".into(),
+                request_id: crate::test_fixtures::goal_request_key("witness-goal"),
                 close_fact_t: None,
 
                 motivated_by: Vec::new(),

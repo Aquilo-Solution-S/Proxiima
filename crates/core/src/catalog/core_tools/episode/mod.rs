@@ -625,27 +625,49 @@ impl EpisodeWrite<'_> {
         let mut goals = Vec::new();
         for (idx, (item, key)) in items.into_iter().enumerate() {
             let payload = encode_goal_payload(ctx, item.payload.clone())?;
-            let evidence = resolve_goal_evidence(ctx, &self.slots, &item.evidence).await?;
+            let (evidence, names_another_store) =
+                local_goal_evidence(ctx, &self.slots, &item.evidence)?;
             let motivated_by = resolve_goal_motivations(ctx, &self.slots, &item.motivated_by)?;
-            let topology = GoalTopologyWrite::new(motivated_by, Vec::new(), evidence)
-                .map_err(ToolError::Protocol)?;
-            let request_id = key.unwrap_or_else(|| IdempotencyKey::generated("episode_goal"));
+            let topology = |evidence| {
+                GoalTopologyWrite::new(motivated_by.clone(), Vec::new(), evidence)
+                    .map_err(ToolError::Protocol)
+            };
+            let request_id = match key {
+                Some(key) => key,
+                None => IdempotencyKey::generated("episode_goal").map_err(ToolError::Other)?,
+            };
             let pin = bind.goal.contains(&idx);
-            let outcome = self
-                .uow
-                .create_goal_from_payload_write(
-                    GoalCreatePayloadWriteRequest {
-                        owner,
-                        topology,
-                        payload,
-                        request_id,
-                        authorship: OPERATOR_AUTHORSHIP,
-                        author_self_perspective_id: ctx.caller_self_perspective(),
-                    },
-                    pin.then_some(act_id),
-                )
-                .await
-                .map_err(|err| map_bound_fact_error(err, "goal", pin))?;
+            let write_act_t = pin.then_some(act_id);
+            let mut request = GoalCreatePayloadWriteRequest {
+                owner,
+                topology: topology(evidence)?,
+                payload,
+                request_id,
+                authorship: OPERATOR_AUTHORSHIP,
+                author_self_perspective_id: ctx.caller_self_perspective(),
+            };
+            // `Proxiima.Goals.requestReplay`: evidence of another store is
+            // read at its source only for a goal that has not committed.
+            let replay = if names_another_store {
+                self.uow
+                    .goal_create_replay(&request, write_act_t)
+                    .await
+                    .map_err(|err| map_bound_fact_error(err, "goal", pin))?
+            } else {
+                None
+            };
+            let outcome = if let Some(replay) = replay {
+                replay
+            } else {
+                if names_another_store {
+                    request.topology =
+                        topology(resolve_goal_evidence(ctx, &self.slots, &item.evidence).await?)?;
+                }
+                self.uow
+                    .create_goal_from_payload_write(request, write_act_t)
+                    .await
+                    .map_err(|err| map_bound_fact_error(err, "goal", pin))?
+            };
             reject_bound_replay(pin, outcome.idempotent_replay, "goal")?;
             let handle = outcome.goal_id.into_inner().to_string();
             self.slots
@@ -718,6 +740,27 @@ async fn resolve_stance_subject(
     interpret::resolve_subject(ctx, handle).await
 }
 
+/// The named evidence as local refs, and whether any names another store
+/// (`Proxiima.Goals.requestReplay`). Earlier slots already carry their kind.
+fn local_goal_evidence(
+    ctx: &ToolCtx,
+    slots: &EpisodeSlots,
+    evidence: &[String],
+) -> Result<(Vec<GoalEvidenceRef>, bool), ToolError> {
+    let store_number = ctx.engine().store_number();
+    let mut resolved = Vec::with_capacity(evidence.len());
+    let mut names_another_store = false;
+    for handle in evidence {
+        let id = match resolve_local_slot(slots, handle)? {
+            Some(slot) => slot_evidence(slot)?,
+            None => ctx.resolve_memory(handle)?,
+        };
+        names_another_store |= crate::memory_store_number(id.into_inner()) != store_number;
+        resolved.push(GoalEvidenceRef::new(id));
+    }
+    Ok((resolved, names_another_store))
+}
+
 /// Earlier slots already carry their kind. Storage checks that the target is still live.
 async fn resolve_goal_evidence(
     ctx: &ToolCtx,
@@ -727,18 +770,7 @@ async fn resolve_goal_evidence(
     let mut resolved = Vec::with_capacity(evidence.len());
     for handle in evidence {
         if let Some(slot) = resolve_local_slot(slots, handle)? {
-            // A forgotten replay slot needs no case here: storage refuses it
-            // and the unit of work answers "entry not found".
-            match slot.class {
-                MemoryKind::Fact | MemoryKind::Abstraction => {
-                    resolved.push(GoalEvidenceRef::new(slot.id));
-                }
-                MemoryKind::Perspective => {
-                    return Err(ToolError::InvalidInput(
-                        "Goal evidence must reference a Fact or Abstraction".into(),
-                    ));
-                }
-            }
+            resolved.push(GoalEvidenceRef::new(slot_evidence(slot)?));
         } else {
             resolved.extend(
                 super::goal::resolve_goal_evidence_handles(ctx, std::slice::from_ref(handle))
@@ -747,6 +779,17 @@ async fn resolve_goal_evidence(
         }
     }
     Ok(resolved)
+}
+
+fn slot_evidence(slot: &Slot) -> Result<MemoryId, ToolError> {
+    // A forgotten replay slot needs no case here: storage refuses it and the
+    // unit of work answers "entry not found".
+    match slot.class {
+        MemoryKind::Fact | MemoryKind::Abstraction => Ok(slot.id),
+        MemoryKind::Perspective => Err(ToolError::InvalidInput(
+            "Goal evidence must reference a Fact or Abstraction".into(),
+        )),
+    }
 }
 
 fn resolve_goal_motivations(

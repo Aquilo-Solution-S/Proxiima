@@ -100,7 +100,9 @@ async fn goal(
             title: "goal read fixture".into(),
             text: None,
             state,
-            request_id: Uuid::now_v7().to_string(),
+            request_id: proxiima_storage_pg::test_fixtures::goal_request_key(
+                &Uuid::now_v7().to_string(),
+            ),
             close_fact_t,
 
             motivated_by: Vec::new(),

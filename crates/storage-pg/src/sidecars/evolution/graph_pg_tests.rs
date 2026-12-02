@@ -787,8 +787,9 @@ async fn migrate_fact_pins(
 
 /// `Proxiima.Goals.changeFactRead`: a migration stores no goal-change pin a
 /// row did not hold. The original row keeps the read it held; a goal-change
-/// Fact as a fork anchor, or a goal-change read come back as a reference, is
-/// refused by the pin checks, and the anchor also by the graph check.
+/// read come back as a reference is refused by the pin checks, and so is a
+/// goal-change Fact as the fork anchor of a Fact with no other pin, which the
+/// graph check also refuses.
 #[tokio::test]
 async fn a_migration_stores_no_new_goal_change_pin() {
     let database = format!("proxiima_test_{}", Uuid::now_v7().simple());
@@ -803,6 +804,9 @@ async fn a_migration_stores_no_new_goal_change_pin() {
             seed_legacy_fact(&database, owner, "core/goal-change-v1", Vec::new()).await?;
         let (handle, legacy) =
             seed_legacy_fact(&database, owner, SOURCE_SCHEMA, vec![change]).await?;
+        // A Fact with no pin at all: its fork anchor is its only pin.
+        let (plain_handle, plain) =
+            seed_legacy_fact(&database, owner, SOURCE_SCHEMA, Vec::new()).await?;
 
         let (mut tx, kept) = migrate_fact_pins(
             &platform,
@@ -837,8 +841,8 @@ async fn a_migration_stores_no_new_goal_change_pin() {
         let (mut tx, anchored) = migrate_fact_pins(
             &platform,
             owner,
-            handle,
-            legacy,
+            plain_handle,
+            plain,
             "UPDATE proxiima_core.memory SET schema_id = $1, forked_from = $3 WHERE t = $2",
             change,
         )
@@ -859,16 +863,16 @@ async fn a_migration_stores_no_new_goal_change_pin() {
               source_handle, target_handle, record_owner, primary_target)
              VALUES ('memory', $1, $1, $2, $3, $4, $4, $5, true)",
         )
-        .bind(legacy)
+        .bind(plain)
         .bind(SOURCE_SCHEMA)
         .bind(TARGET_SCHEMA)
-        .bind(handle)
+        .bind(plain_handle)
         .bind(owner)
         .execute(&mut *tx)
         .await?;
         sqlx::query("UPDATE proxiima_core.memory_head SET schema_id = $1 WHERE handle = $2")
             .bind(TARGET_SCHEMA)
-            .bind(handle)
+            .bind(plain_handle)
             .execute(&mut *tx)
             .await?;
         sqlx::query(
@@ -876,7 +880,7 @@ async fn a_migration_stores_no_new_goal_change_pin() {
         )
         .bind(TARGET_SCHEMA)
         .bind(change)
-        .bind(legacy)
+        .bind(plain)
         .execute(&mut *tx)
         .await?;
         let error = graph::validate(&mut tx)

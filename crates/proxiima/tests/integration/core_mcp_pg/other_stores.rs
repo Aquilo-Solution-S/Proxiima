@@ -2521,6 +2521,10 @@ fn goal_change_fact(handle: Uuid) -> Entry {
 /// another store's evidence again, so a goal-change Fact there is refused as
 /// fresh evidence is; the store does not carry another store's id unread.
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one story: a guest carry, its replay with the other store down, then the refusals"
+)]
 async fn a_goal_revision_reads_another_stores_evidence_again() {
     let split_db = clone_split_core_db("proxiima_other_stores_evidence_carry")
         .await
@@ -2546,6 +2550,15 @@ async fn a_goal_revision_reads_another_stores_evidence_again() {
             .await?;
         let tools = built.host().core_mcp_tools();
         let authz = space_authz(owner, vec![owner], Role::admin());
+        let local = call_test_model_tool(
+            &tools,
+            authz.clone(),
+            owner,
+            "core_remember",
+            serde_json::json!({"title": "local basis", "body": "local basis", "tags": []}),
+        )
+        .await?;
+        let local = local["handle"].as_str().ok_or("handle")?.to_owned();
         let set = call_test_model_tool(
             &tools,
             authz.clone(),
@@ -2554,12 +2567,68 @@ async fn a_goal_revision_reads_another_stores_evidence_again() {
             serde_json::json!({
                 "action": "set", "schema_id": "core/simple-text-v1",
                 "title": "carried", "text": "carried", "body": {},
-                "evidence": [basis.to_string()], "idempotency_key": "carried",
+                "evidence": [local.clone(), basis.to_string()], "idempotency_key": "carried",
             }),
         )
         .await?;
-        let prior =
-            proxiima_core::GoalId::new(Uuid::parse_str(set["handle"].as_str().ok_or("handle")?)?);
+
+        // A Goal editor who cannot read the local evidence revises the Goal
+        // with evidence omitted: it carries unchanged, the local id as it
+        // stands and the remote one with the editor's read of it.
+        let guest = OwnerId::from(UserId::new(Uuid::now_v7()));
+        built
+            .host()
+            .engine()
+            .grant_goal_access(
+                &authz,
+                &proxiima_core::GoalAudienceGrantInput {
+                    goal: proxiima_core::GoalHandle::new(Uuid::parse_str(
+                        set["goal_handle"].as_str().ok_or("goal_handle")?,
+                    )?),
+                    subject: guest,
+                    role: Role::editor(),
+                    expires_at: None,
+                },
+            )
+            .await?;
+        let guest_authz = space_authz(guest, vec![guest], Role::admin());
+        let revise = || {
+            call_test_model_tool(
+                &tools,
+                guest_authz.clone(),
+                guest,
+                "core_goal",
+                serde_json::json!({
+                    "action": "modify", "goal": set["handle"],
+                    "schema_id": "core/simple-text-v1", "title": "carried-again",
+                    "text": "carried-again", "body": {}, "idempotency_key": "carried-again",
+                }),
+            )
+        };
+        let carried = revise().await?;
+        let goals =
+            read_test_model_resource(&tools, authz.clone(), owner, "proxiima://goals").await?;
+        let version = goals["goals"]
+            .as_array()
+            .ok_or("goals")?
+            .iter()
+            .find(|item| item["goal"] == carried["handle"])
+            .ok_or("the carried version")?;
+        assert_eq!(
+            version["evidence"],
+            serde_json::json!([local, basis.to_string()]),
+            "{version}"
+        );
+
+        // The exact retry answers the committed revision without reading the
+        // other store, which is down.
+        fake.put(1, basis, Entry::Unavailable);
+        let replayed = revise().await?;
+        assert_eq!(replayed["handle"], carried["handle"]);
+        assert_eq!(replayed["idempotent_replay"], true, "{replayed}");
+        let prior = proxiima_core::GoalId::new(Uuid::parse_str(
+            carried["handle"].as_str().ok_or("handle")?,
+        )?);
 
         // The Goal predates the rule: its remote evidence now answers as a
         // goal-change Fact.
@@ -2718,4 +2787,166 @@ async fn a_fork_reads_another_stores_pins_again() {
     }
     .await;
     result.expect("fork remote pin test failed");
+}
+
+/// `Proxiima.Goals.requestReplay`: the exact retry of a committed Goal that
+/// names evidence of another store answers the stored Goal and reads no
+/// other store, so it answers while that store is down.
+#[tokio::test]
+async fn a_replayed_goal_set_reads_no_other_store() {
+    let split_db = clone_split_core_db("proxiima_other_stores_set_replay")
+        .await
+        .expect("PG required for tests");
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+        let basis = remote_id(1, "set-basis");
+        let fake = Arc::new(FakeStores::default().with(
+            1,
+            basis,
+            Entry::Readable(fact(basis, "remote basis")),
+        ));
+        let built = Proxiima::<AgentMemoryApp>::app()
+            .configure(|b| {
+                b.database_url(split_db.runtime_url().to_owned())
+                    .store_number(0)
+                    .platform_database_url(split_db.platform_url().to_owned())
+                    .owner(owner)
+                    .served_surface(proxiima_core::ServedSurface::All)
+                    .other_stores(fake.clone())
+            })
+            .build()
+            .await?;
+        let tools = built.host().core_mcp_tools();
+        let authz = space_authz(owner, vec![owner], Role::admin());
+        let set = || {
+            call_test_model_tool(
+                &tools,
+                authz.clone(),
+                owner,
+                "core_goal",
+                serde_json::json!({
+                    "action": "set", "schema_id": "core/simple-text-v1",
+                    "title": "set once", "text": "set once", "body": {},
+                    "evidence": [basis.to_string()], "idempotency_key": "set-once",
+                }),
+            )
+        };
+        let first = set().await?;
+        assert!(
+            !fake.take_reads().is_empty(),
+            "a fresh Goal reads its evidence"
+        );
+
+        fake.put(1, basis, Entry::Unavailable);
+        let replayed = set().await?;
+        assert_eq!(replayed["handle"], first["handle"]);
+        assert_eq!(replayed["idempotent_replay"], true, "{replayed}");
+        assert_eq!(
+            fake.take_reads(),
+            Vec::new(),
+            "the replay reads no other store"
+        );
+        built.shutdown().await;
+        Ok(())
+    }
+    .await;
+    result.expect("replayed goal set test failed");
+}
+
+/// An exact retry of a committed achievement, decomposition or episode Goal
+/// that names evidence of another store answers its stored result and reads
+/// no other store, as a Goal set does.
+#[tokio::test]
+async fn a_replayed_goal_write_reads_no_other_store() {
+    let split_db = clone_split_core_db("proxiima_other_stores_write_replay")
+        .await
+        .expect("PG required for tests");
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+        let basis = remote_id(1, "write-basis");
+        let readable = || Entry::Readable(fact(basis, "remote basis"));
+        let fake = Arc::new(FakeStores::default().with(1, basis, readable()));
+        let built = Proxiima::<AgentMemoryApp>::app()
+            .configure(|b| {
+                b.database_url(split_db.runtime_url().to_owned())
+                    .store_number(0)
+                    .platform_database_url(split_db.platform_url().to_owned())
+                    .owner(owner)
+                    .served_surface(proxiima_core::ServedSurface::All)
+                    .other_stores(fake.clone())
+            })
+            .build()
+            .await?;
+        let tools = built.host().core_mcp_tools();
+        let authz = space_authz(owner, vec![owner], Role::admin());
+        let call = |tool: &'static str, args: serde_json::Value| {
+            call_test_model_tool(&tools, authz.clone(), owner, tool, args)
+        };
+        let set = |key: &str| {
+            call(
+                "core_goal",
+                serde_json::json!({
+                    "action": "set", "schema_id": "core/simple-text-v1",
+                    "title": key, "text": key, "body": {}, "idempotency_key": key,
+                }),
+            )
+        };
+        let goal = set("achieve-me").await?["handle"].clone();
+        let parent = set("decompose-me").await?["handle"].clone();
+        let evidence = serde_json::json!([basis.to_string()]);
+        let writes = [
+            (
+                "core_goal",
+                serde_json::json!({
+                    "action": "mark_achieved", "goal": goal,
+                    "evidence": evidence, "idempotency_key": "achieve-once",
+                }),
+            ),
+            (
+                "core_goal",
+                serde_json::json!({
+                    "action": "decompose", "parent_goal": parent,
+                    "children": [{"schema_id": "core/simple-text-v1", "title": "child",
+                        "text": "child", "body": {}, "evidence": evidence}],
+                    "idempotency_key": "decompose-once",
+                }),
+            ),
+            (
+                "core_episode_commit",
+                serde_json::json!({
+                    "goal": [{"schema_id": "core/simple-text-v1", "title": "episode goal",
+                        "text": "episode goal", "body": {}, "evidence": evidence,
+                        "idempotency_key": "episode-goal-once"}],
+                }),
+            ),
+        ];
+        for (tool, args) in writes {
+            fake.put(1, basis, readable());
+            let first = call(tool, args.clone()).await?;
+            assert!(!fake.take_reads().is_empty(), "a fresh write reads: {args}");
+
+            fake.put(1, basis, Entry::Unavailable);
+            let replayed = call(tool, args.clone()).await?;
+            assert_eq!(
+                fake.take_reads(),
+                Vec::new(),
+                "the replay reads no other store: {args}"
+            );
+            if tool == "core_episode_commit" {
+                assert_eq!(replayed["goals"], first["goals"], "{replayed}");
+                assert_eq!(replayed["replayed"], first["goals"], "{replayed}");
+            } else {
+                assert_eq!(replayed["handle"], first["handle"], "{replayed}");
+                assert_eq!(
+                    replayed["children"][0]["handle"], first["children"][0]["handle"],
+                    "{replayed}"
+                );
+                assert_eq!(replayed["idempotent_replay"], true, "{replayed}");
+            }
+        }
+        built.shutdown().await;
+        Ok(())
+    }
+    .await;
+    result.expect("replayed goal write test failed");
 }

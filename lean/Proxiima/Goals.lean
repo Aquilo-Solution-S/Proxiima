@@ -135,12 +135,13 @@ def motivationDeclaration : String := "goal.motivated_by"
 /-- Operators use their authorship category in the durable command and its replay identity. -/
 def operatorAuthorship : String := "system_operator"
 
-/-- The durable request comparison made under the owner and request key. -/
+/-- The durable request comparison made under the owner and request key. An edit's key is scoped to the Goal it edits, in a key space of its own, so no caller's key meets it; it is the same whichever authority admits the caller: authority is checked, not keyed. -/
 inductive RequestMatch where
   | fresh
   | exact
   | different
   | missingDeclaration
+  | earlierRelease
   deriving DecidableEq
 
 /-- Whether the replay may be returned, must be refused, or needs fresh admission. -/
@@ -148,29 +149,33 @@ inductive ReplayAction where
   | freshAdmission
   | returnOriginal
   | conflict
+  | refuse
   deriving DecidableEq
 
-/-- Fresh requests enter admission, exact replays return the original, and differing or undeclared requests conflict. -/
+/-- Fresh requests enter admission, exact replays return the original, and differing or undeclared requests conflict. A declaration of the same verb an earlier release stored in another shape cannot be compared, so its request is refused: neither replayed nor a conflict. Another verb under the key is a different request. -/
 def requestReplay : RequestMatch → ReplayAction
   | .fresh => .freshAdmission
   | .exact => .returnOriginal
   | .different => .conflict
   | .missingDeclaration => .conflict
+  | .earlierRelease => .refuse
 
-/-- The replay status across a decomposition's complete request set. -/
+/-- The replay status across a decomposition's complete request set. Each child's declaration names the whole ordered set, so children of different requests are never exact together. -/
 inductive DecomposeReplay where
   | allFresh
   | allExact
   | mixed
   | conflicting
+  | earlierRelease
   deriving DecidableEq
 
-/-- Decomposition admits the whole request set or answers its whole replay. -/
+/-- Decomposition admits the whole request set or answers its whole replay; a child an earlier release stored refuses the set. -/
 def decomposeReplay : DecomposeReplay → ReplayAction
   | .allFresh => .freshAdmission
   | .allExact => .returnOriginal
   | .mixed => .conflict
   | .conflicting => .conflict
+  | .earlierRelease => .refuse
 
 /-- The durable parts compared for replay, separate from an episode's write-act binding. -/
 inductive ReplayField where

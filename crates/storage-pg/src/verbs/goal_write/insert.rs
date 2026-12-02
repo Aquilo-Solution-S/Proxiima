@@ -1,7 +1,8 @@
 use super::{
-    GoalAtomicContext, GoalDraft, GoalId, GoalState, GoalWritePreparation, InsertedGoal,
-    PayloadKind, PgSidecarKey, PgSidecarRegistryFrozen, Postgres, RowColumns, StorageError,
-    Transaction, lock_prepared_goal_write, persist_prepared_goal_write, prepare_goal_write,
+    GoalAtomicContext, GoalDraft, GoalId, GoalRequestKey, GoalState, GoalWritePreparation,
+    InsertedGoal, PayloadKind, PgSidecarKey, PgSidecarRegistryFrozen, Postgres, RowColumns,
+    StorageError, Transaction, lock_prepared_goal_write, persist_prepared_goal_write,
+    prepare_goal_write,
 };
 use crate::verbs::goal_timeseries::{
     GoalChangeFact, GoalWriteCommand, attach_goal_change_fact_reservation,
@@ -35,6 +36,7 @@ pub(super) async fn insert_or_replay_goal(
     tx: &mut Transaction<'_, Postgres>,
     sidecars: &PgSidecarRegistryFrozen,
     draft: &GoalDraft,
+    key: &GoalRequestKey,
     expected_prior: Option<GoalId>,
     change: GoalChange,
     context: GoalAtomicContext<'_>,
@@ -45,6 +47,7 @@ pub(super) async fn insert_or_replay_goal(
     let prepared = prepare_goal_insert(
         &mut attempt,
         draft,
+        key,
         expected_prior,
         change,
         context,
@@ -71,21 +74,22 @@ pub(super) async fn insert_or_replay_goal(
     Ok(outcome)
 }
 
-/// Serialize goal writes that carry the same owner and request id for the
+/// Serialize goal writes that carry the same owner and request key for the
 /// rest of the transaction. The `proxiima-goal-request:` prefix keeps the key
 /// apart from the owner fence, series handles and lifecycle keys; the key is
 /// hashed in the server and neither id is logged.
 async fn lock_goal_request(
     tx: &mut Transaction<'_, Postgres>,
     owner: &proxiima_core::OwnerId,
-    request_id: &str,
+    request_id: &GoalRequestKey,
 ) -> Result<(), StorageError> {
     sqlx::query(
-        "SELECT pg_advisory_xact_lock(
-                    hashtextextended('proxiima-goal-request:' || $1::text || ':' || $2, 0))",
+        "SELECT pg_advisory_xact_lock(hashtextextended(
+                    'proxiima-goal-request:' || $1::text || ':' || $2::text || ':' || $3, 0))",
     )
     .bind(owner.into_inner())
-    .bind(request_id)
+    .bind(request_id.edit_request())
+    .bind(request_id.stored())
     .execute(&mut **tx)
     .await
     .map_err(crate::error::map_err)?;
@@ -128,6 +132,7 @@ async fn resolve_series_edge(
 pub(super) async fn prepare_goal_insert<'a>(
     tx: &mut Transaction<'_, Postgres>,
     draft: &GoalDraft,
+    key: &GoalRequestKey,
     expected_prior: Option<GoalId>,
     change: GoalChange,
     context: GoalAtomicContext<'a>,
@@ -138,8 +143,8 @@ pub(super) async fn prepare_goal_insert<'a>(
 
     // Serialize on the request key so a concurrent retry sees the first write's
     // replay record before it looks up mutable targets.
-    lock_goal_request(tx, &owner, &draft.request_id).await?;
-    if let Some(existing) = load_goal_by_request_id(tx, &owner, &draft.request_id).await? {
+    lock_goal_request(tx, &owner, key).await?;
+    if let Some(existing) = load_goal_by_request_id(tx, &owner, key).await? {
         return Ok(PreparedGoalInsert {
             draft: draft.clone(),
             context,
@@ -171,7 +176,7 @@ pub(super) async fn prepare_goal_insert<'a>(
         title: draft.title.clone(),
         text: columns.text.map(str::to_owned),
         state: draft.state,
-        request_id: draft.request_id.clone(),
+        request_id: key.clone(),
         close_fact_t: None,
 
         motivated_by: draft

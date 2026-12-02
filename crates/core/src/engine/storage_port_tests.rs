@@ -359,7 +359,8 @@ async fn goal_helper_accepts_only_goal_command_handles() {
             pending: crate::PendingWork::Keep,
         },
         authorship: crate::verbs::goal_write::GoalAuthorship::User,
-        request_id: crate::verbs::goal_write::IdempotencyKey::generated("test"),
+        request_id: crate::verbs::goal_write::IdempotencyKey::generated("test")
+            .expect("admitted key"),
         context: crate::verbs::goal_write::GoalAtomicContext {
             registry: &registry,
             author_self_perspective_id: None,

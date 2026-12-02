@@ -2569,18 +2569,21 @@ impl OracleWorld {
                 Vec::new(),
                 Vec::new(),
             )?,
-            children: vec![ChildGoalDraft {
-                payload: GoalPayloadWrite {
-                    schema_id: SchemaId::new("core/simple-text-v1".into()),
-                    schema_version: SchemaVersion::new(1),
-                    title: format!("child-{seq}"),
-                    text: format!("child goal {seq}"),
-                    payload: Vec::new(),
-                    sidecar_payload: None,
+            children: proxiima_core::verbs::goal_write::ChildGoalDrafts::new(vec![
+                ChildGoalDraft {
+                    payload: GoalPayloadWrite {
+                        schema_id: SchemaId::new("core/simple-text-v1".into()),
+                        schema_version: SchemaVersion::new(1),
+                        title: format!("child-{seq}"),
+                        text: format!("child goal {seq}"),
+                        payload: Vec::new(),
+                        sidecar_payload: None,
+                    },
+                    evidence,
+                    request_id: IdempotencyKey::new(format!("goal-child-{seq}")).expect("key"),
                 },
-                evidence,
-                request_id: IdempotencyKey::new(format!("goal-child-{seq}")).expect("key"),
-            }],
+            ])
+            .expect("admitted children"),
             author_self_perspective_id: None,
         };
         let outcome = self

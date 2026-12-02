@@ -855,7 +855,7 @@ async fn every_declared_key_that_is_unique_is_unique_in_the_catalog() {
         // One vector per (entity, model, version).
         "proxiima_core.embeddings",
         // Several request aliases may resolve to one migrated Goal admission.
-        // The (owner_id, request_id) primary key breaks export ties.
+        // DerivedFrom, so no bundle orders by it.
         "proxiima_core.goal_replay_declaration",
         // PK is (owner_id, source_id, ingest_key): one memory may hold
         // several admission receipts. Exported; the PK breaks the ties.

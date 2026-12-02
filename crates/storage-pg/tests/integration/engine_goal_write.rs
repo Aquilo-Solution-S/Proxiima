@@ -244,11 +244,14 @@ async fn decompose_goal_rejects_foreign_perspective_target() -> TestResult {
                 parent_goal_id: parent.goal_id,
                 authorship: GoalAuthorship::User,
                 topology: topology(vec![GoalMotivationRef::perspective(foreign)]),
-                children: vec![ChildGoalDraft {
-                    payload: payload_write("child"),
-                    evidence: Vec::new(),
-                    request_id: request_id("decompose-foreign-target"),
-                }],
+                children: proxiima_core::verbs::goal_write::ChildGoalDrafts::new(vec![
+                    ChildGoalDraft {
+                        payload: payload_write("child"),
+                        evidence: Vec::new(),
+                        request_id: request_id("decompose-foreign-target"),
+                    },
+                ])
+                .expect("admitted children"),
                 author_self_perspective_id: None,
             },
         )
@@ -334,16 +337,56 @@ async fn a_hook_sees_each_goal_write_under_its_declared_need() -> TestResult {
                 parent_goal_id: parent.goal_id,
                 authorship: GoalAuthorship::User,
                 topology: topology(Vec::new()),
-                children: vec![ChildGoalDraft {
-                    payload: payload_write("child"),
-                    evidence: Vec::new(),
-                    request_id: request_id("need-decompose-child"),
-                }],
+                children: proxiima_core::verbs::goal_write::ChildGoalDrafts::new(vec![
+                    ChildGoalDraft {
+                        payload: payload_write("child"),
+                        evidence: Vec::new(),
+                        request_id: request_id("need-decompose-child"),
+                    },
+                ])
+                .expect("admitted children"),
                 author_self_perspective_id: None,
             },
         )
         .await?;
     assert_eq!(needs.take(), [AuthzOperation::OwnerAdmin], "decompose");
+    Ok(())
+}
+
+// `Proxiima.Goals.decomposeReplay`.
+#[tokio::test]
+async fn a_decomposition_replays_only_its_own_batch() -> TestResult {
+    let w = World::new("engine_goal_decompose_batch").await;
+    let parent = w.create_goal("batch-parent").await?;
+    let child = |title: &str| ChildGoalDraft {
+        payload: payload_write(title),
+        evidence: Vec::new(),
+        request_id: request_id(title),
+    };
+    let w = &w;
+    let decompose = |children: Vec<ChildGoalDraft>| {
+        let request = GoalDecomposeRequest {
+            owner: w.owner,
+            parent_goal_id: parent.goal_id,
+            authorship: GoalAuthorship::User,
+            topology: topology(Vec::new()),
+            children: proxiima_core::verbs::goal_write::ChildGoalDrafts::new(children)
+                .expect("admitted children"),
+            author_self_perspective_id: None,
+        };
+        async move { w.engine.decompose_goal(&w.authz, &request).await }
+    };
+    decompose(vec![child("batch-one-a"), child("batch-one-b")]).await?;
+    decompose(vec![child("batch-two-a"), child("batch-two-b")]).await?;
+    let replayed = decompose(vec![child("batch-one-a"), child("batch-one-b")]).await?;
+    assert!(replayed.idempotent_replay, "a batch replays as a whole");
+
+    let goals = w.goal_count().await?;
+    let mixed = decompose(vec![child("batch-one-a"), child("batch-two-b")])
+        .await
+        .expect_err("children of two batches are no committed batch");
+    assert_eq!(mixed.code, ErrorCode::IdempotencyConflict, "{mixed:?}");
+    assert_eq!(w.goal_count().await?, goals, "nothing is written");
     Ok(())
 }
 

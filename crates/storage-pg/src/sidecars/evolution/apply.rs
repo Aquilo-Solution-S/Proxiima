@@ -215,25 +215,62 @@ async fn goal_replay(
         }
         input.mapped_one(id)
     };
-    for source in &input.goals {
-        let mapping = &plan.mappings[&source.id().into_inner()];
-        let target = plan
-            .goals
-            .iter()
-            .find(|target| target.id == mapping.primary)
-            .ok_or_else(|| refused("missing Goal replay target"))?;
-        let declarations:Vec<(String,serde_json::Value)>=sqlx::query_as("SELECT request_id,declaration FROM proxiima_core.goal_replay_declaration WHERE owner_id=$1 AND goal_t=$2")
-            .bind(input.owner.into_inner()).bind(source.id().into_inner()).fetch_all(&mut **tx).await.map_err(map_err)?;
-        for (request, declaration) in declarations {
-            let rewritten = crate::verbs::goal_write::rewrite_goal_replay(
-                declaration,
-                &target.payload,
-                &map,
-                &map,
-            )?;
-            sqlx::query("UPDATE proxiima_core.goal_replay_declaration SET goal_t=$1,declaration=$2 WHERE owner_id=$3 AND request_id=$4")
-                .bind(target.id).bind(rewritten).bind(input.owner.into_inner()).bind(request).execute(&mut **tx).await.map_err(map_err)?;
-        }
+    let sources: Vec<Uuid> = input
+        .goals
+        .iter()
+        .map(|source| source.id().into_inner())
+        .collect();
+    // A declaration moves with its result, and an edit's also with its
+    // predecessor: a later step can move the predecessor alone, and an exact
+    // retry names the predecessor's migrated version.
+    let declarations: Vec<(Uuid, bool, String, serde_json::Value)> = sqlx::query_as(
+        "SELECT goal_t, edit_request, request_id, declaration
+           FROM proxiima_core.goal_replay_declaration
+          WHERE owner_id = $1
+            AND (goal_t = ANY($2)
+                 OR (edit_request AND (declaration->>'prior_goal_id')::uuid = ANY($2)))",
+    )
+    .bind(input.owner.into_inner())
+    .bind(&sources)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(map_err)?;
+    for (goal_t, edit_request, request, declaration) in declarations {
+        // The result's primary target when the result itself moves.
+        let result = plan
+            .mappings
+            .get(&goal_t)
+            .map(|mapping| {
+                plan.goals
+                    .iter()
+                    .find(|target| target.id == mapping.primary)
+                    .ok_or_else(|| refused("missing Goal replay target"))
+            })
+            .transpose()?;
+        // An edit's key moves with the series of its mapped predecessor, the
+        // version an exact retry names.
+        let moved = if edit_request {
+            let prior = map(crate::verbs::goal_write::edit_predecessor(&declaration)?)?;
+            let series: Uuid = sqlx::query_scalar(
+                "SELECT handle FROM proxiima_core.goal WHERE owner_id = $1 AND t = $2",
+            )
+            .bind(input.owner.into_inner())
+            .bind(prior)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(map_err)?;
+            crate::verbs::goal_timeseries::GoalEditKey::rehomed(&request, series)?
+        } else {
+            request.clone()
+        };
+        let rewritten = crate::verbs::goal_write::rewrite_goal_replay(
+            declaration,
+            result.map(|target| &target.payload),
+            &map,
+            &map,
+        )?;
+        sqlx::query("UPDATE proxiima_core.goal_replay_declaration SET goal_t=$1,declaration=$2,request_id=$6 WHERE owner_id=$3 AND goal_t=$7 AND edit_request=$4 AND request_id=$5")
+            .bind(result.map_or(goal_t, |target| target.id)).bind(rewritten).bind(input.owner.into_inner()).bind(edit_request).bind(request).bind(moved).bind(goal_t).execute(&mut **tx).await.map_err(map_err)?;
     }
     Ok(())
 }
