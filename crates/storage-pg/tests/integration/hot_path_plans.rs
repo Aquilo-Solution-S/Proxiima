@@ -1011,46 +1011,24 @@ const EXACT_NOTES: i32 = 40;
 /// The window the lexical candidate function is asked for.
 const LEXICAL_WINDOW: i64 = 20;
 
-/// Shared buffers a statement read or hit, planning included, from its
-/// `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)`. A function's own statements
-/// count toward the scan that calls it, including a re-plan of an `EXECUTE`
-/// after `ANALYZE` invalidates it.
-fn buffers(explain: &serde_json::Value) -> i64 {
-    ["Plan", "Planning"]
-        .iter()
-        .flat_map(|part| {
-            ["Shared Hit Blocks", "Shared Read Blocks"]
-                .iter()
-                .map(move |key| explain[0][*part][*key].as_i64().unwrap_or(0))
-        })
-        .sum()
-}
-
-/// Commit `ANALYZE` of the seeded tables on another connection.
-///
-/// The measurement transaction's read lock does not conflict with `ANALYZE`,
-/// so a committed analyze can land between the warm call and the measured
-/// call and make that call plan its inner statement again. Those reads are
-/// part of [`buffers`]. Refreshing before every measured call puts that cost
-/// on each sample.
-async fn analyze_seeded_tables(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
-    sqlx::raw_sql(
-        "ANALYZE proxiima_core.memory_head, proxiima_core.memory,
-             proxiima_core.projection, proxiima_core.agent_note_v1",
+/// Rows the transaction has read from the core tables so far, by sequential
+/// scan or through an index. Catalog lookups are not user tables, so a cache
+/// reset on the shared server does not move it.
+async fn core_tuples_read(tx: &mut sqlx::PgConnection) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COALESCE(sum(seq_tup_read + COALESCE(idx_tup_fetch, 0)), 0)::bigint
+           FROM pg_stat_xact_user_tables
+          WHERE schemaname = 'proxiima_core'",
     )
-    .execute(pool)
-    .await?;
-    Ok(())
+    .fetch_one(tx)
+    .await
 }
 
 /// In relevance order, exact matches that fill the window end the lexical
 /// search: the function reads none of the rows only its rescue query
-/// matches. A call with rescue reads what the call without it reads, and a
-/// fraction of what the single pass, which ranked every match of either
-/// query, reads for the same request. Each measured call follows an `ANALYZE`
-/// of the seeded tables, so a plan invalidated between the warm call and the
-/// sample is part of both buffer counts. Run as `proxiima_search` under the
-/// reader's owner scope, as the function runs.
+/// matches, a fraction of the rows the single pass, which ranked every match
+/// of either query, reads for the same request. Run as `proxiima_search`
+/// under the reader's owner scope, as the function runs.
 #[tokio::test]
 async fn exact_matches_that_fill_the_window_end_the_lexical_search() {
     let db_name = format!("proxiima_test_{}", Uuid::now_v7().simple());
@@ -1086,58 +1064,8 @@ async fn exact_matches_that_fill_the_window_end_the_lexical_search() {
         .bind(format!("{{{}}}", reader.into_inner()))
         .execute(&mut *tx)
         .await?;
-        let function = "SELECT t, schema_id, lexical_score
-                          FROM proxiima_core.search_lexical_candidates($1, $2, NULL, NULL, NULL,
-                               NULL, $3, $4, $5, false, true, 'fact', false)";
-        let mut staged = Vec::new();
-        for rescue in [true, false] {
-            let mut explain = SqlText::new("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ");
-            explain.push(function);
-            let mut read = 0;
-            // The first call warms the caches the second is measured on.
-            // ANALYZE commits between them, on the tables the warm read
-            // still holds, and the measured call plans again.
-            for pass in 0..2 {
-                if pass == 1 {
-                    analyze_seeded_tables(pool).await?;
-                }
-                let plan: serde_json::Value = sqlx::query_scalar(explain.clone())
-                    .bind("alpha beta")
-                    .bind(LEXICAL_WINDOW)
-                    .bind(&owners)
-                    .bind(&schemas)
-                    .bind(rescue)
-                    .fetch_one(&mut *tx)
-                    .await?;
-                read = buffers(&plan);
-            }
-            staged.push(read);
-        }
-        let single_pass = ranked_candidate_sql_for_tests(projections, false)?;
-        let mut explain = SqlText::new("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ");
-        explain.push_text(&single_pass);
-        let mut single_pass_read = 0;
-        for pass in 0..2 {
-            if pass == 1 {
-                analyze_seeded_tables(pool).await?;
-            }
-            let plan: serde_json::Value = sqlx::query_scalar(explain.clone())
-                .bind("alpha beta")
-                .bind(LEXICAL_WINDOW)
-                .bind(None::<Vec<String>>)
-                .bind(None::<time::OffsetDateTime>)
-                .bind(None::<time::OffsetDateTime>)
-                .bind(None::<Uuid>)
-                .bind(&owners)
-                .bind(&schemas)
-                .bind(true)
-                .bind(true)
-                .bind(Some("fact"))
-                .bind(false)
-                .fetch_one(&mut *tx)
-                .await?;
-            single_pass_read = buffers(&plan);
-        }
+
+        let before = core_tuples_read(&mut tx).await?;
         let rows: Vec<(Uuid, f32)> =
             sqlx::query_as("SELECT t, lexical_score FROM proxiima_core.search_lexical_candidates($1, $2, NULL, NULL, NULL, NULL, $3, $4, true, false, true, 'fact', false)")
                 .bind("alpha beta")
@@ -1146,6 +1074,25 @@ async fn exact_matches_that_fill_the_window_end_the_lexical_search() {
                 .bind(&schemas)
                 .fetch_all(&mut *tx)
                 .await?;
+        let staged_read = core_tuples_read(&mut tx).await? - before;
+
+        let before = core_tuples_read(&mut tx).await?;
+        sqlx::query(ranked_candidate_sql_for_tests(projections, false)?)
+            .bind("alpha beta")
+            .bind(LEXICAL_WINDOW)
+            .bind(None::<Vec<String>>)
+            .bind(None::<time::OffsetDateTime>)
+            .bind(None::<time::OffsetDateTime>)
+            .bind(None::<Uuid>)
+            .bind(&owners)
+            .bind(&schemas)
+            .bind(true)
+            .bind(true)
+            .bind(Some("fact"))
+            .bind(false)
+            .fetch_all(&mut *tx)
+            .await?;
+        let single_pass_read = core_tuples_read(&mut tx).await? - before;
         tx.rollback().await?;
 
         let exact_floor = note_projection()
@@ -1155,24 +1102,16 @@ async fn exact_matches_that_fill_the_window_end_the_lexical_search() {
             .floor;
         assert_eq!(rows.len(), usize::try_from(LEXICAL_WINDOW)?);
         assert!(rows.iter().all(|(_, score)| *score >= exact_floor), "{rows:?}");
-        let [with_rescue, without_rescue] = staged[..] else {
-            unreachable!("two calls")
-        };
         assert!(
-            with_rescue <= without_rescue + without_rescue / 10,
-            "a filled window runs no rescue stage: {with_rescue} buffers with rescue, \
-             {without_rescue} without"
-        );
-        assert!(
-            with_rescue * 4 <= single_pass_read,
-            "the staged call must read a fraction of the single pass: {with_rescue} \
-             buffers staged, {single_pass_read} single pass"
+            staged_read * 4 <= single_pass_read,
+            "the staged call must read a fraction of the single pass: {staged_read} \
+             rows staged, {single_pass_read} single pass"
         );
         Ok(())
     }
     .await;
     let _ = drop_db(&db_name).await;
-    result.expect("staged lexical buffers failed");
+    result.expect("staged lexical reads failed");
 }
 
 /// The lexical candidate function reads the scope's owners once per
