@@ -1,4 +1,5 @@
-//! A listed goal, and the single-goal read, name the space the goal lives in.
+//! A listed goal, and the single-goal read, name the space the goal lives in;
+//! a goal write answers with the owner it wrote the version in.
 
 use super::{
     AgentMemoryApp, GroupId, OwnerId, PgStorage, Proxiima, Relation, Role, UserId, Uuid,
@@ -7,6 +8,7 @@ use super::{
 };
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // one group fixture, a set and an edit per space
 async fn a_goal_names_the_space_it_lives_in() {
     let split_db = clone_split_core_db("proxiima_goal_space")
         .await
@@ -47,7 +49,10 @@ async fn a_goal_names_the_space_it_lives_in() {
         let group_key = server_issued_group_space_selector(&tools, authz.clone(), member).await;
 
         let mut sets = Vec::new();
-        for (title, space) in [("own goal", "current"), ("group goal", group_key.as_str())] {
+        for (title, space, owner) in [
+            ("own goal", "current", member),
+            ("group goal", group_key.as_str(), group),
+        ] {
             let set = call_test_model_tool(
                 &tools,
                 authz.clone(),
@@ -59,6 +64,28 @@ async fn a_goal_names_the_space_it_lives_in() {
                 }),
             )
             .await?;
+            assert_eq!(
+                set["owner"],
+                owner.into_inner().to_string(),
+                "{title}: {set}"
+            );
+            // An edit without `space` writes the next version in the goal's own owner.
+            let paused = call_test_model_tool(
+                &tools,
+                authz.clone(),
+                member,
+                "core_goal",
+                serde_json::json!({
+                    "action": "pause", "goal": set["handle"], "pending": "keep",
+                }),
+            )
+            .await?;
+            assert_ne!(paused["handle"], set["handle"], "{title}: {paused}");
+            assert_eq!(
+                paused["owner"],
+                owner.into_inner().to_string(),
+                "{title} paused: {paused}"
+            );
             sets.push((
                 title,
                 space,

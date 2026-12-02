@@ -864,15 +864,17 @@ const LOCK_OWNED_FOR_RESTORE_SQL: &str = "SELECT handle, kind, schema_id, sideca
           FOR UPDATE";
 
 /// Takes the same lock footprint as forget, leaves lifecycle scope and commits `tx`.
+/// Answers whether the memory was forgotten and came back.
 pub(crate) async fn restore_memory_oneshot_in_transaction(
     mut tx: Transaction<'static, Postgres>,
     sidecars: &PgSidecarRegistryFrozen,
     t: Uuid,
     reach: &Reach,
     embeddings: crate::verbs::fact_embeddings::RouteSpaces<'_>,
-) -> Result<(), StorageError> {
-    restore_marked(&mut tx, sidecars, t, reach, embeddings).await?;
-    crate::write_wake::commit(tx).await
+) -> Result<bool, StorageError> {
+    let restored = restore_marked(&mut tx, sidecars, t, reach, embeddings).await?;
+    crate::write_wake::commit(tx).await?;
+    Ok(restored)
 }
 
 pub(crate) async fn restore_marked(
@@ -881,7 +883,7 @@ pub(crate) async fn restore_marked(
     t: Uuid,
     reach: &Reach,
     embeddings: crate::verbs::fact_embeddings::RouteSpaces<'_>,
-) -> Result<(), StorageError> {
+) -> Result<bool, StorageError> {
     let lifecycle = crate::lifecycle_scope::PgLifecycleScope::enter(tx.as_mut()).await?;
     let result = restore_in_lifecycle(tx, sidecars, t, reach, embeddings).await;
     lifecycle.finish(tx.as_mut(), result).await
@@ -893,7 +895,7 @@ async fn restore_in_lifecycle(
     t: Uuid,
     reach: &Reach,
     embeddings: crate::verbs::fact_embeddings::RouteSpaces<'_>,
-) -> Result<(), StorageError> {
+) -> Result<bool, StorageError> {
     // The route revision lock comes before every other lock of the owner.
     let route = crate::verbs::fact_embeddings::admit_route_revision_tx(
         tx.as_mut(),
@@ -957,7 +959,8 @@ async fn restore_in_lifecycle(
         }
         sync_memory_head(tx, handle).await?;
     }
-    route.persist(tx.as_mut()).await
+    route.persist(tx.as_mut()).await?;
+    Ok(forgotten)
 }
 
 /// Hard-delete one admission of an abandoned owner.

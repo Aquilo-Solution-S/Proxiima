@@ -302,6 +302,15 @@ async fn restore_moves_the_head_back_and_a_live_restore_changes_nothing() {
         let mut later = draft(None);
         later.handle = Some(first.handle);
         let second = pg.ingest_fact_atomic(&permit, &later, None).await?;
+        assert_eq!(
+            first.displaced, None,
+            "a series' first version displaces none"
+        );
+        assert_eq!(
+            second.displaced,
+            Some(first.memory_id),
+            "the second version displaced the first as head"
+        );
         let head = || async {
             sqlx::query_scalar::<_, Uuid>(
                 "SELECT t FROM proxiima_core.memory_head WHERE handle = $1",
@@ -329,27 +338,23 @@ async fn restore_moves_the_head_back_and_a_live_restore_changes_nothing() {
             "forget keeps the sketch: it is the memory's own text"
         );
 
-        pg.restore_memory(
-            &permit,
-            second.memory_id,
-            &proxiima_core::WriteSpaces::declined(),
-        )
-        .await?;
+        let restored = pg
+            .restore_memory(
+                &permit,
+                second.memory_id,
+                &proxiima_core::WriteSpaces::declined(),
+            )
+            .await?;
+        assert!(restored, "a forgotten memory comes back");
         assert_eq!(head().await?, second.memory_id.into_inner(), "head again");
         assert_eq!(state(second.memory_id.into_inner()).await?, (false, 1));
 
-        pg.restore_memory(
-            &permit,
-            second.memory_id,
-            &proxiima_core::WriteSpaces::declined(),
-        )
-        .await?;
-        pg.restore_memory(
-            &permit,
-            first.memory_id,
-            &proxiima_core::WriteSpaces::declined(),
-        )
-        .await?;
+        for live in [second.memory_id, first.memory_id] {
+            let restored = pg
+                .restore_memory(&permit, live, &proxiima_core::WriteSpaces::declined())
+                .await?;
+            assert!(!restored, "a live memory does not come back");
+        }
         assert_eq!(head().await?, second.memory_id.into_inner(), "no-op");
         assert_eq!(state(first.memory_id.into_inner()).await?, (false, 1));
 

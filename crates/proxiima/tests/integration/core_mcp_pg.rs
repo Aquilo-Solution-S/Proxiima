@@ -44,6 +44,9 @@ mod host_reads;
 #[path = "core_mcp_pg/forgotten_reads.rs"]
 mod forgotten_reads;
 
+#[path = "core_mcp_pg/write_answers.rs"]
+mod write_answers;
+
 #[path = "core_mcp_pg/goal_evidence_kinds.rs"]
 mod goal_evidence_kinds;
 

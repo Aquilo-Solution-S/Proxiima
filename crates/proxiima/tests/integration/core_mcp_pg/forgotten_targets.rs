@@ -260,14 +260,18 @@ async fn the_owner_restores_a_forgotten_memory_through_core_restore() {
         let restored = call("core_restore", serde_json::json!({"memory": memory})).await?;
         assert_eq!(
             restored,
-            serde_json::json!({"ok": true, "memory": memory}),
-            "the output is unchanged"
+            serde_json::json!({"ok": true, "memory": memory, "restored": true}),
+            "the memory came back"
         );
         let back = read(memory.clone()).await?;
         assert_eq!(back["handle"], memory.as_str(), "{back}");
 
         let again = call("core_restore", serde_json::json!({"memory": memory})).await?;
-        assert_eq!(again["ok"], true, "restoring a live memory is a no-op");
+        assert_eq!(
+            again,
+            serde_json::json!({"ok": true, "memory": memory, "restored": false}),
+            "restoring a live memory is a no-op"
+        );
         assert!(read(memory.clone()).await.is_ok());
         Ok(())
     }

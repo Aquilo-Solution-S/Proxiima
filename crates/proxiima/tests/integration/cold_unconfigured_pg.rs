@@ -25,7 +25,7 @@ struct ForgetObservation {
     lifecycle_before_forget: LifecycleState,
     lifecycle_after_forget: LifecycleState,
     lifecycle_after_restart: LifecycleState,
-    restore: Result<(), ProtocolError>,
+    restore: Result<bool, ProtocolError>,
     readable_after_restore: Option<AgentNoteV1>,
     expected: AgentNoteV1,
 }
@@ -83,8 +83,8 @@ async fn forget_without_s3_marks_the_row_and_hides_it_across_restart() -> TestRe
         "the head survives restart"
     );
     assert!(
-        observed.restore.is_ok(),
-        "restore needs no S3: {observed:?}"
+        matches!(observed.restore, Ok(true)),
+        "restore needs no S3 and brings the memory back: {observed:?}"
     );
     assert_eq!(
         observed.readable_after_restore.as_ref(),

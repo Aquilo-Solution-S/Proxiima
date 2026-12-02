@@ -109,6 +109,7 @@ impl MemoryAuthoringPort for PgStorage {
                 memory_id: outcome.memory_id,
                 idempotent_replay: outcome.idempotent_replay,
                 forgotten: outcome.forgotten,
+                displaced: outcome.displaced,
                 edge_count,
                 // A replay wrote nothing, so it deferred nothing: the row it
                 // found already carries whatever vector (or job) the write
@@ -194,7 +195,7 @@ impl MemoryAuthoringPort for PgStorage {
         permit: &OwnerWritePermit,
         memory_id: MemoryId,
         embedding_spaces: &proxiima_core::WriteSpaces,
-    ) -> Result<(), StorageError> {
+    ) -> Result<bool, StorageError> {
         let t = memory_id.into_inner();
         let storage = self.clone();
         let sidecars = self.sidecars.clone();

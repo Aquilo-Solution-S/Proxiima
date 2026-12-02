@@ -310,6 +310,7 @@ async fn decide_admission_replay(
                         idempotent_replay: true,
                         cited_object_id: None,
                         forgotten: replay.forgotten,
+                        displaced: None,
                     })
                 }
                 proxiima_core::verbs::idempotency::KeyVerdict::Fresh => AdmissionReplay::Admit,
@@ -649,6 +650,7 @@ async fn load_ingest_replay(
         cited_object_id: None,
         handle: replay_row.0,
         forgotten: replay_row.3,
+        displaced: None,
     }))
 }
 
@@ -797,6 +799,7 @@ pub(crate) async fn claim_prepared_memory_admission(
                     idempotent_replay: true,
                     cited_object_id: None,
                     forgotten: replay.forgotten,
+                    displaced: None,
                 }));
             }
         }
@@ -933,6 +936,7 @@ pub(crate) async fn materialize_prepared_memory_admission_after_locks(
         cited_object_id: prepared.draft.blob_id,
         handle: prepared.handle,
         forgotten: false,
+        displaced: prepared.expected_head_t.map(MemoryId::new),
     })
 }
 

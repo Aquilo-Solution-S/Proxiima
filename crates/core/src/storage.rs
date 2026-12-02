@@ -641,6 +641,9 @@ pub struct AuthorDerivedOutcome {
     /// not repeated and the memory stays forgotten. Always false for a new
     /// admission.
     pub forgotten: bool,
+    /// The version this write displaced as its series head; `None` for a
+    /// replay and for the first version of a series.
+    pub displaced: Option<MemoryId>,
     /// Pins this write declared (`origins` + `refs`). A count, not a
     /// list: pins live in the row's own columns, so replaying the write
     /// re-asserts the same values and there is no pin id to hand back.

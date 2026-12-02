@@ -448,6 +448,7 @@ async fn author_work_memory_once(
         memory_id: outcome.memory_id,
         idempotent_replay: outcome.idempotent_replay,
         forgotten: outcome.forgotten,
+        displaced: outcome.displaced,
         edge_count,
         embedding_deferred: !req.queued_spaces.is_empty() && !outcome.idempotent_replay,
     })
