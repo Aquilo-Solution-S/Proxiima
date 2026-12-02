@@ -385,10 +385,11 @@ macro_rules! proxiima_spiice {
 }
 
 pub use goal_collaboration::{
-    ForkCommandPermit, ForkDestinationPermit, ForkMemoryOutcome, ForkMemoryRequest,
-    GoalAudienceGrantInput, GoalCollaborationPort, GoalCommandPermit, GoalEditPermit, GoalHandle,
-    GoalPrincipalScope, GoalPublicationInput, GoalWorkBindingInput, GoalWorkPermit,
-    MemoryDestination, PublicationUse, RetainedPins, RevisionCopyPermit, RevisionPinSnapshot,
+    FORK_PIN_NOT_READ, ForkCommandPermit, ForkDestinationPermit, ForkMemoryOutcome,
+    ForkMemoryRequest, GoalAudienceGrantInput, GoalCollaborationPort, GoalCommandPermit,
+    GoalEditPermit, GoalHandle, GoalPrincipalScope, GoalPublicationInput, GoalWorkBindingInput,
+    GoalWorkPermit, MemoryDestination, PublicationUse, RetainedPins, RevisionCopyPermit,
+    RevisionPinSnapshot,
 };
 pub use storage_ports::{
     AtRevision, CatchUpCursor, CitationPort, DelegatedAuthorityError, DelegatedAuthorityService,

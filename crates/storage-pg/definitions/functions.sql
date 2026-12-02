@@ -1187,6 +1187,7 @@ AS $function$
 DECLARE
     previous_scope text := current_setting('app.proxiima_scope', true);
     pin uuid;
+    kept_evidence uuid[] := '{}';
 BEGIN
     PERFORM set_config('app.proxiima_scope', 'platform', true);
     PERFORM proxiima_core.lock_pin_targets(
@@ -1213,6 +1214,22 @@ BEGIN
     THEN
         RAISE EXCEPTION 'goal t % collides with an existing entity', NEW.t
             USING ERRCODE = 'PX002';
+    END IF;
+    -- `Proxiima.Goals.changeFactRead`: a goal-change Fact of this store is no
+    -- evidence. Another store's is refused where its answer is read. Only the
+    -- original row, rewritten in place, keeps the evidence it already held.
+    IF TG_OP = 'UPDATE' THEN
+        kept_evidence := OLD.evidence_t;
+    END IF;
+    SELECT p.id INTO pin
+      FROM unnest(NEW.evidence_t) AS p(id)
+      JOIN proxiima_core.memory_including_forgotten m ON m.t = p.id
+     WHERE m.schema_id = 'core/goal-change-v1'
+       AND p.id <> ALL (kept_evidence)
+     LIMIT 1;
+    IF FOUND THEN
+        RAISE EXCEPTION 'evidence % names a goal-change Fact, which is no pin target', pin
+            USING ERRCODE = 'PX001', CONSTRAINT = 'goal_change_pinned';
     END IF;
     IF EXISTS (
         SELECT 1
@@ -3863,6 +3880,10 @@ DECLARE
     origin_kinds text[] := proxiima_core.memory_pin_kinds('origins', NEW.kind);
     pin_lock_mode text := current_setting('proxiima_core.pin_lock_mode', true);
     pin_lock_count integer;
+    kept_origins uuid[] := '{}';
+    kept_refs uuid[] := '{}';
+    kept_reads uuid[] := '{}';
+    kept_forked_from uuid;
 BEGIN
     PERFORM set_config('app.proxiima_scope', 'platform', true);
     -- Until decided, the setting counts the target locks this transaction
@@ -3924,7 +3945,7 @@ BEGIN
             USING ERRCODE = 'PX002';
     END IF;
 
-    IF NEW.kind = 'fact' AND pin_targets = ARRAY[NEW.t] THEN
+    IF NEW.kind = 'fact' AND pin_targets = ARRAY[NEW.t] AND NEW.forked_from IS NULL THEN
         PERFORM set_config('app.proxiima_scope', COALESCE(previous_scope, ''), true);
         RETURN NEW;
     END IF;
@@ -3944,7 +3965,7 @@ BEGIN
             USING ERRCODE = 'PX001', CONSTRAINT = 'derived_memory_pins_nothing';
     END IF;
 
-    IF pin_targets = ARRAY[NEW.t] THEN
+    IF pin_targets = ARRAY[NEW.t] AND NEW.forked_from IS NULL THEN
         PERFORM set_config('app.proxiima_scope', COALESCE(previous_scope, ''), true);
         RETURN NEW;
     END IF;
@@ -3985,6 +4006,43 @@ BEGIN
     IF FOUND THEN
         RAISE EXCEPTION 'read pin % does not exist as a Memory', pin
             USING ERRCODE = 'PX002';
+    END IF;
+
+    -- `Proxiima.Goals.changeFactRead`: a goal-change Fact is no pin target. A
+    -- certified read of one is left out before the row is stored; a declared
+    -- origin, reference or fork anchor is refused. Only the original row,
+    -- rewritten in place, keeps a pin it already held in the same field.
+    IF TG_OP = 'UPDATE' THEN
+        kept_origins := OLD.origins;
+        kept_refs := OLD.refs;
+        kept_reads := OLD.reads;
+        kept_forked_from := OLD.forked_from;
+    END IF;
+    IF TG_WHEN = 'BEFORE' THEN
+        NEW.reads := ARRAY(
+            SELECT p.id
+              FROM unnest(NEW.reads) WITH ORDINALITY AS p(id, at)
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM proxiima_core.memory_including_forgotten m
+                  WHERE m.t = p.id AND m.schema_id = 'core/goal-change-v1')
+             ORDER BY p.at
+        );
+    END IF;
+    SELECT p.id INTO pin
+      FROM (SELECT o.id FROM unnest(NEW.origins) AS o(id) WHERE o.id <> ALL (kept_origins)
+            UNION ALL
+            SELECT r.id FROM unnest(NEW.refs) AS r(id) WHERE r.id <> ALL (kept_refs)
+            UNION ALL
+            SELECT r.id FROM unnest(NEW.reads) AS r(id) WHERE r.id <> ALL (kept_reads)
+            UNION ALL
+            SELECT NEW.forked_from WHERE NEW.forked_from IS DISTINCT FROM kept_forked_from
+           ) AS p(id)
+      JOIN proxiima_core.memory_including_forgotten m ON m.t = p.id
+     WHERE m.schema_id = 'core/goal-change-v1'
+     LIMIT 1;
+    IF FOUND THEN
+        RAISE EXCEPTION 'pin % names a goal-change Fact, which is no pin target', pin
+            USING ERRCODE = 'PX001', CONSTRAINT = 'goal_change_pinned';
     END IF;
 
     -- `goal_refs` carries only Goal targets.

@@ -255,12 +255,49 @@ impl RemoteMemory {
 pub struct ReadOrigin {
     handle: Uuid,
     kind: EntityKind,
+    /// The store reported a `core/goal-change-v1` Fact.
+    goal_change: bool,
 }
 
 impl ReadOrigin {
+    fn read(handle: Uuid, memory: &RemoteMemory) -> Self {
+        Self {
+            handle,
+            kind: memory.kind,
+            goal_change: memory.schema_id
+                == <crate::memory::payloads::GoalChangeV1 as crate::FactPayload>::SCHEMA_ID,
+        }
+    }
+
     #[must_use]
     pub const fn handle(&self) -> Uuid {
         self.handle
+    }
+
+    /// The handle a write may declare as a pin in `field`. A goal-change
+    /// Fact is no pin target (`Proxiima.Goals.changeFactRead`).
+    ///
+    /// # Errors
+    ///
+    /// `invalid_argument` on `field` for a goal-change Fact.
+    pub fn pin_target(&self, field: &str) -> Result<Uuid, crate::error::ProtocolError> {
+        if self.goal_change {
+            return Err(crate::error::ProtocolError::invalid_argument(
+                field,
+                format!(
+                    "{} is a goal-change Fact, which is no pin target",
+                    self.handle
+                ),
+            ));
+        }
+        Ok(self.handle)
+    }
+
+    /// Whether a write keeps it as a certified read: a goal-change Fact is
+    /// left out (`Proxiima.Goals.changeFactRead`).
+    #[must_use]
+    pub const fn kept_as_read(&self) -> bool {
+        !self.goal_change
     }
 
     /// The layer the store reported for it.
@@ -272,7 +309,21 @@ impl ReadOrigin {
     /// A read this crate's unit tests stand in for, without a port.
     #[cfg(test)]
     pub(crate) const fn for_tests(handle: Uuid, kind: EntityKind) -> Self {
-        Self { handle, kind }
+        Self {
+            handle,
+            kind,
+            goal_change: false,
+        }
+    }
+
+    /// A read of another store's goal-change Fact, for this crate's unit tests.
+    #[cfg(test)]
+    pub(crate) const fn goal_change_for_tests(handle: Uuid) -> Self {
+        Self {
+            handle,
+            kind: EntityKind::Fact,
+            goal_change: true,
+        }
     }
 }
 
@@ -669,13 +720,7 @@ impl OtherStoresService {
     ) -> Result<Option<(ReadOrigin, RemoteMemory)>, OtherStoresError> {
         Ok(
             match self.read_bounded(caller, id, ReadAt::Version).await? {
-                RemoteRead::Found(memory) => Some((
-                    ReadOrigin {
-                        handle: id,
-                        kind: memory.kind,
-                    },
-                    *memory,
-                )),
+                RemoteRead::Found(memory) => Some((ReadOrigin::read(id, &memory), *memory)),
                 RemoteRead::NotFound | RemoteRead::Erased => None,
             },
         )
@@ -706,13 +751,9 @@ impl OtherStoresService {
             .zip(handles)
             .map(|(result, handle)| {
                 result.map(|read| match read {
-                    RemoteRead::Found(memory) => RemoteOriginRead::Found(
-                        ReadOrigin {
-                            handle: *handle,
-                            kind: memory.kind,
-                        },
-                        memory,
-                    ),
+                    RemoteRead::Found(memory) => {
+                        RemoteOriginRead::Found(ReadOrigin::read(*handle, &memory), memory)
+                    }
                     RemoteRead::NotFound => RemoteOriginRead::NotFound,
                     RemoteRead::Erased => RemoteOriginRead::Erased,
                 })

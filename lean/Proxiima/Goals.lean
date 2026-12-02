@@ -234,7 +234,7 @@ def publishChangeFact : (listenable : Bool) → (stamped : Bool) → ChangeFactA
   | true, false => .missingStamp
   | true, true => .publish
 
-/-- A goal-change Fact names Goal versions, so it is read where its owner's Facts and Goals both are; it is written at its Goal's owner and, like the Goal, never transfers. -/
+/-- A goal-change Fact names Goal versions, so it is read where its owner's Facts and Goals both are; it is written at its Goal's owner and, like the Goal, never transfers. It is no pin target, so no row stored under this rule names it to a reader this rule refuses, after an erase or from another owner or store: an origin, reference, fork anchor or Goal evidence naming one is refused, whether declared, carried into a revision or copied by a fork or a migration, and a certified read of one is not kept. Only a row stored before this rule keeps such a pin, as that original row and in the field that held it. -/
 def changeFactRead : (readsFacts readsGoals : Bool) → Bool
   | true, true => true
   | true, false | false, true | false, false => false

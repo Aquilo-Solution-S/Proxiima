@@ -520,3 +520,101 @@ fn federated_comparison_matches_ledger_vectors() {
         );
     }
 }
+
+/// Answers every read with a memory of `self.0`'s schema, under the
+/// requested handle.
+struct SchemaStore(&'static str);
+
+impl OtherStores for SchemaStore {
+    fn stores<'a>(
+        &'a self,
+        _caller: StoreCaller<'a>,
+    ) -> BoxFuture<'a, Result<Vec<StoreInfo>, OtherStoresError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn search<'a>(
+        &'a self,
+        _caller: StoreCaller<'a>,
+        _store: u16,
+        _args: &'a RemoteSearch,
+    ) -> BoxFuture<'a, Result<RemoteSearchResult, OtherStoresError>> {
+        Box::pin(async {
+            Ok(RemoteSearchResult {
+                hits: Vec::new(),
+                neighbor_edges: Vec::new(),
+                degraded_to_lexical: false,
+            })
+        })
+    }
+
+    fn read<'a>(
+        &'a self,
+        _caller: StoreCaller<'a>,
+        id: Uuid,
+        _at: ReadAt,
+    ) -> BoxFuture<'a, Result<RemoteRead, OtherStoresError>> {
+        let schema_id = self.0.to_owned();
+        Box::pin(async move {
+            Ok(RemoteRead::Found(Box::new(RemoteMemory {
+                schema_id,
+                ..RemoteMemory::fixture(id)
+            })))
+        })
+    }
+
+    fn neighbor_edges<'a>(
+        &'a self,
+        _caller: StoreCaller<'a>,
+        _id: Uuid,
+    ) -> BoxFuture<'a, Result<RemoteGraphRead<Vec<RemoteEdge>>, OtherStoresError>> {
+        Box::pin(async { Ok(RemoteGraphRead::NotFound) })
+    }
+
+    fn ancestors<'a>(
+        &'a self,
+        _caller: StoreCaller<'a>,
+        _id: Uuid,
+        _page: &'a RemoteAncestorsPage,
+    ) -> BoxFuture<'a, Result<RemoteGraphRead<RemoteAncestors>, OtherStoresError>> {
+        Box::pin(async { Ok(RemoteGraphRead::NotFound) })
+    }
+}
+
+/// `Proxiima.Goals.changeFactRead`: another store's goal-change Fact is no
+/// pin target. Its witness refuses to be declared as an origin, a reference
+/// or Goal evidence, and is not kept as a certified read; any other memory
+/// it reads is both.
+#[tokio::test]
+async fn another_stores_goal_change_fact_is_no_pin_target() {
+    let owner = crate::UserId::new(Uuid::nil());
+    let authz = AuthzContext::for_subject(owner, crate::AuthPath::System);
+    let caller = || StoreCaller {
+        owner: owner.into(),
+        authz: &authz,
+    };
+    for (schema, pinned) in [("core/goal-change-v1", false), ("test/fact-v1", true)] {
+        let service = OtherStoresService::new(Arc::new(SchemaStore(schema)));
+        let id = crate::new_memory_uuid(1);
+        let (single, _) = service
+            .read_origin(caller(), id)
+            .await
+            .expect("the store answers")
+            .expect("the memory is readable");
+        let batch = match service
+            .read_origins_bounded(caller(), &[id])
+            .await
+            .remove(0)
+        {
+            Ok(RemoteOriginRead::Found(origin, _)) => origin,
+            other => panic!("{schema}: {other:?}"),
+        };
+        for origin in [single, batch] {
+            for field in ["origins", "references", "evidence"] {
+                let target = origin.pin_target(field);
+                assert_eq!(target.is_ok(), pinned, "{schema} {field}: {target:?}");
+            }
+            assert_eq!(origin.kept_as_read(), pinned, "{schema}");
+        }
+    }
+}

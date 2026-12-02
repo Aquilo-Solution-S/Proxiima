@@ -56,8 +56,9 @@ async fn evidence_target(
     }
 }
 
-/// Carry evidence in its prior order, rechecking local targets and retaining
-/// remote ones already read at declaration.
+/// Carry evidence in its prior order, rechecking each target. Evidence of
+/// another store is not carried: this store cannot read it again, so a revision
+/// restates it through a fresh read at its source (`Proxiima.Goals.changeFactRead`).
 /// Read from the Goal row so a missing Memory cannot shorten the statement.
 pub(super) async fn carried_evidence(
     tx: &mut Transaction<'_, Postgres>,
@@ -77,12 +78,12 @@ pub(super) async fn carried_evidence(
     .map_err(map_err)?;
     let mut out = Vec::new();
     for id in ids.unwrap_or_default() {
-        let memory_id = MemoryId::new(id);
-        out.push(if proxiima_core::memory_store_number(id) == store_number {
-            evidence_target(tx, GoalEvidenceRef::new(memory_id)).await?
-        } else {
-            EvidenceTarget { memory_id }
-        });
+        if proxiima_core::memory_store_number(id) != store_number {
+            return Err(StorageError::ConstraintViolation(
+                proxiima_core::verbs::goal_write::REMOTE_EVIDENCE_NOT_CARRIED.into(),
+            ));
+        }
+        out.push(evidence_target(tx, GoalEvidenceRef::new(MemoryId::new(id))).await?);
     }
     Ok(out)
 }

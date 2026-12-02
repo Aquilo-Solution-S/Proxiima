@@ -403,7 +403,7 @@ pub struct MemoryLineageRequest {
     pub direction: MemoryLineageDirection,
     pub depth: u8,
     /// Edges per page, cut by [`crate::page_end`]: past it only over edges
-    /// whose target is redacted.
+    /// whose target is erased or redacted.
     pub limit: u32,
     /// Keyset resume point from a previous response's `next_cursor`;
     /// `None` starts from the first page.
@@ -922,7 +922,7 @@ pub struct EdgeReadRequest {
     #[serde(default)]
     pub filter: EdgeFilter,
     /// Edges per page, cut by [`crate::page_end`]: past it only over edges
-    /// whose target is redacted and not the one `filter` names.
+    /// whose target is erased or redacted and not the one `filter` names.
     pub limit: u32,
     /// Resume after this keyset position (newest-first order).
     #[serde(default)]

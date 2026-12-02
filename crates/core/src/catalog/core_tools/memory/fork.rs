@@ -1,6 +1,8 @@
+use crate::EdgeKind;
 use crate::catalog::{Replay, ToolEffect};
 use crate::goal_collaboration::{ForkMemoryRequest, MemoryDestination};
 use crate::protocol::tool as protocol_tool;
+use crate::storage_ports::other_stores::ReadOrigin;
 use crate::verbs::idempotency::IdempotencyKey;
 use crate::{Tool, ToolCtx, ToolError};
 use schemars::JsonSchema;
@@ -61,6 +63,7 @@ impl Tool for ForkTool {
             let request_id =
                 IdempotencyKey::optional_or_generated("memory_fork", args.idempotency_key)
                     .map_err(ToolError::InvalidInput)?;
+            let other_store_pins = restated_other_store_pins(&ctx, source).await?;
             let outcome = ctx
                 .engine()
                 .fork_memory(
@@ -69,6 +72,7 @@ impl Tool for ForkTool {
                         source,
                         destination,
                         request_id,
+                        other_store_pins,
                     },
                 )
                 .await
@@ -81,4 +85,26 @@ impl Tool for ForkTool {
             })
         })
     }
+}
+
+/// The source's origins and references in other stores, read again at their
+/// source as the caller: the copy keeps another store's pin only as this read
+/// admits it (`Proxiima.Goals.changeFactRead`).
+async fn restated_other_store_pins(
+    ctx: &ToolCtx,
+    source: crate::MemoryId,
+) -> Result<Vec<ReadOrigin>, ToolError> {
+    let mut pins: Vec<uuid::Uuid> = ctx
+        .engine()
+        .external_edges(ctx.authz(), &[source])
+        .await?
+        .into_iter()
+        .filter_map(|(_, target, kind)| match kind {
+            EdgeKind::Origin | EdgeKind::Reference => Some(target),
+            EdgeKind::Read => None,
+        })
+        .collect();
+    pins.sort_unstable();
+    pins.dedup();
+    crate::catalog::core_tools::other_stores::resolve_remote_origins(ctx, &pins).await
 }

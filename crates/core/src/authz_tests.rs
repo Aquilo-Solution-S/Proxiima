@@ -1660,3 +1660,29 @@ async fn registered(
         ForwardedBinding::Unregistered(_) => None,
     }
 }
+
+/// `Proxiima.Goals.changeFactRead`: a certified read of another store's
+/// goal-change Fact counts as read, so the write goes ahead, and is not kept
+/// as a read pin; another memory read beside it is kept.
+#[test]
+fn another_stores_goal_change_read_is_read_but_not_kept() {
+    let change = crate::MemoryId::new(crate::new_memory_uuid(1));
+    let other = crate::MemoryId::new(crate::new_memory_uuid(1));
+    let reads =
+        crate::ReadSet::new([change, other].map(|memory| crate::ReadPin::OtherStore { memory }))
+            .expect("two reads");
+    let bound = BoundReadSet {
+        reads,
+        reader: None,
+        other_store: vec![
+            crate::storage_ports::other_stores::ReadOrigin::goal_change_for_tests(
+                change.into_inner(),
+            ),
+            crate::storage_ports::other_stores::ReadOrigin::for_tests(
+                other.into_inner(),
+                crate::verbs::query::EntityKind::Fact,
+            ),
+        ],
+    };
+    assert_eq!(bound.other_store_reads(), Ok(vec![other.into_inner()]));
+}

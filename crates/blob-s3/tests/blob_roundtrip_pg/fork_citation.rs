@@ -209,6 +209,7 @@ async fn execute_fork(
             &ForkMemoryRequest {
                 source: memory,
                 destination: MemoryDestination::Owner(destination),
+                other_store_pins: Vec::new(),
                 request_id: IdempotencyKey::new("fork-s3-memory").expect("fork key"),
             },
         )

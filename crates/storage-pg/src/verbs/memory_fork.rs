@@ -129,6 +129,17 @@ async fn load_fork_source(
     );
     let external_origins: Vec<Uuid> = sqlx::query_scalar("SELECT memory FROM proxiima_core.memory_external_origin WHERE t=$1 AND edge_kind='origin' ORDER BY memory").bind(request.source.into_inner()).fetch_all(&mut **tx).await.map_err(map_err)?;
     let external_references: Vec<Uuid> = sqlx::query_scalar("SELECT memory FROM proxiima_core.memory_external_origin WHERE t=$1 AND edge_kind='reference' ORDER BY memory").bind(request.source.into_inner()).fetch_all(&mut **tx).await.map_err(map_err)?;
+    // Another store's pin is copied only as the caller read it again and the
+    // engine admitted it as a pin target (`Proxiima.Goals.changeFactRead`).
+    if external_origins
+        .iter()
+        .chain(&external_references)
+        .any(|pin| !permit.other_store_pins().contains(pin))
+    {
+        return Err(StorageError::ConstraintViolation(
+            proxiima_core::FORK_PIN_NOT_READ.into(),
+        ));
+    }
     Ok(ForkSource {
         source_owner,
         cited_blob: source.get("blob_id"),

@@ -2508,3 +2508,214 @@ async fn a_read_in_another_store_is_recorded_as_a_read() {
     .await;
     result.expect("other-store read test failed");
 }
+
+/// Another store's Fact as it answers once it is a `core/goal-change-v1` Fact.
+fn goal_change_fact(handle: Uuid) -> Entry {
+    Entry::Readable(Box::new(RemoteMemory {
+        schema_id: "core/goal-change-v1".into(),
+        ..*fact(handle, "a goal changed")
+    }))
+}
+
+/// `Proxiima.Goals.changeFactRead`: a revision that omits its evidence reads
+/// another store's evidence again, so a goal-change Fact there is refused as
+/// fresh evidence is; the store does not carry another store's id unread.
+#[tokio::test]
+async fn a_goal_revision_reads_another_stores_evidence_again() {
+    let split_db = clone_split_core_db("proxiima_other_stores_evidence_carry")
+        .await
+        .expect("PG required for tests");
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+        let basis = remote_id(1, "carried-basis");
+        let fake = Arc::new(FakeStores::default().with(
+            1,
+            basis,
+            Entry::Readable(fact(basis, "remote basis")),
+        ));
+        let built = Proxiima::<AgentMemoryApp>::app()
+            .configure(|b| {
+                b.database_url(split_db.runtime_url().to_owned())
+                    .store_number(0)
+                    .platform_database_url(split_db.platform_url().to_owned())
+                    .owner(owner)
+                    .served_surface(proxiima_core::ServedSurface::All)
+                    .other_stores(fake.clone())
+            })
+            .build()
+            .await?;
+        let tools = built.host().core_mcp_tools();
+        let authz = space_authz(owner, vec![owner], Role::admin());
+        let set = call_test_model_tool(
+            &tools,
+            authz.clone(),
+            owner,
+            "core_goal",
+            serde_json::json!({
+                "action": "set", "schema_id": "core/simple-text-v1",
+                "title": "carried", "text": "carried", "body": {},
+                "evidence": [basis.to_string()], "idempotency_key": "carried",
+            }),
+        )
+        .await?;
+        let prior =
+            proxiima_core::GoalId::new(Uuid::parse_str(set["handle"].as_str().ok_or("handle")?)?);
+
+        // The Goal predates the rule: its remote evidence now answers as a
+        // goal-change Fact.
+        fake.put(1, basis, goal_change_fact(basis));
+        let refused = call_test_model_tool(
+            &tools,
+            authz.clone(),
+            owner,
+            "core_goal",
+            serde_json::json!({
+                "action": "modify", "goal": prior.into_inner().to_string(),
+                "schema_id": "core/simple-text-v1", "title": "revised",
+                "text": "revised", "body": {}, "idempotency_key": "revised",
+            }),
+        )
+        .await
+        .expect_err("carried goal-change evidence refuses");
+        assert_eq!(
+            refused.kind(),
+            proxiima::CoreMcpErrorKind::InvalidInput,
+            "{refused}"
+        );
+        assert!(refused.to_string().contains("goal-change"), "{refused}");
+
+        // A host call that omits evidence carries this store's ids only.
+        let direct = built
+            .host()
+            .engine()
+            .modify_goal(
+                &authz,
+                &proxiima_core::GoalModifyRequest {
+                    owner,
+                    prior_goal_id: prior,
+                    replacement: proxiima_core::verbs::goal_write::GoalPayloadWrite::from_payload(
+                        "revised",
+                        "revised",
+                        proxiima_core::SimpleTextGoalV1 {},
+                    )?,
+                    authorship: proxiima_core::verbs::goal_write::GoalAuthorship::User,
+                    request_id: proxiima_core::verbs::goal_write::IdempotencyKey::new(
+                        "revised-direct",
+                    )?,
+                    evidence: None,
+                    motivated_by: None,
+                    author_self_perspective_id: None,
+                },
+            )
+            .await
+            .expect_err("an unread remote carry refuses");
+        assert!(
+            direct
+                .message
+                .contains(proxiima_core::verbs::goal_write::REMOTE_EVIDENCE_NOT_CARRIED),
+            "{direct}"
+        );
+        built.shutdown().await;
+        Ok(())
+    }
+    .await;
+    result.expect("goal revision evidence carry test failed");
+}
+
+/// `Proxiima.Goals.changeFactRead`: a fork reads the source's pins of another
+/// store again, so a goal-change Fact there is refused as a fresh origin is;
+/// the store copies no such pin unread.
+#[tokio::test]
+async fn a_fork_reads_another_stores_pins_again() {
+    let split_db = clone_split_core_db("proxiima_other_stores_fork_pins")
+        .await
+        .expect("PG required for tests");
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+        let basis = remote_id(1, "fork-basis");
+        let fake = Arc::new(FakeStores::default().with(
+            1,
+            basis,
+            Entry::Readable(fact(basis, "remote basis")),
+        ));
+        let built = Proxiima::<AgentMemoryApp>::app()
+            .configure(|b| {
+                b.database_url(split_db.runtime_url().to_owned())
+                    .store_number(0)
+                    .platform_database_url(split_db.platform_url().to_owned())
+                    .owner(owner)
+                    .served_surface(proxiima_core::ServedSurface::All)
+                    .other_stores(fake.clone())
+            })
+            .build()
+            .await?;
+        let tools = built.host().core_mcp_tools();
+        let authz = space_authz(owner, vec![owner], Role::admin());
+        let call = |name: &'static str, args: serde_json::Value| {
+            call_test_model_tool(&tools, authz.clone(), owner, name, args)
+        };
+        let local = call(
+            "core_remember",
+            serde_json::json!({"title": "local fact", "body": "local basis", "tags": []}),
+        )
+        .await?;
+        let derived = call(
+            "core_derive",
+            serde_json::json!({
+                "kind": "Abstraction", "title": "both", "body": "both",
+                "source_handles": [local["handle"], basis.to_string()],
+                "model_id": "test-model",
+            }),
+        )
+        .await?;
+        let source = derived["handle"].as_str().ok_or("handle")?.to_owned();
+        let fork = |key: &'static str| {
+            call(
+                "core_fork",
+                serde_json::json!({
+                    "source": source.clone(), "owner": owner.into_inner(), "idempotency_key": key,
+                }),
+            )
+        };
+        fork("ordinary-fork").await?;
+
+        // The Abstraction predates the rule: its remote origin now answers as
+        // a goal-change Fact.
+        fake.put(1, basis, goal_change_fact(basis));
+        let refused = fork("goal-change-fork")
+            .await
+            .expect_err("a goal-change pin of another store refuses the fork");
+        assert_eq!(
+            refused.kind(),
+            proxiima::CoreMcpErrorKind::InvalidInput,
+            "{refused}"
+        );
+        assert!(refused.to_string().contains("goal-change"), "{refused}");
+
+        // A host call that names no read of the remote pin copies nothing.
+        let direct = built
+            .host()
+            .engine()
+            .fork_memory(
+                &authz,
+                &proxiima_core::ForkMemoryRequest {
+                    source: proxiima_core::MemoryId::new(Uuid::parse_str(&source)?),
+                    destination: proxiima_core::MemoryDestination::Owner(owner),
+                    request_id: proxiima_core::verbs::idempotency::IdempotencyKey::new(
+                        "unread-fork",
+                    )?,
+                    other_store_pins: Vec::new(),
+                },
+            )
+            .await
+            .expect_err("an unread remote pin refuses the fork");
+        assert!(
+            direct.message.contains(proxiima_core::FORK_PIN_NOT_READ),
+            "{direct}"
+        );
+        built.shutdown().await;
+        Ok(())
+    }
+    .await;
+    result.expect("fork remote pin test failed");
+}

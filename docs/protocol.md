@@ -194,7 +194,14 @@ writes an independent edge.
 
 Goal resources expose `motivated_by`; Perspective reads expose `guided_by`.
 Both name exact versions, with unreadable targets omitted from these role
-fields. Generic memory-source edge traversal includes Perspective guidance;
+fields. A goal-change Fact is no pin target
+([`Proxiima.Goals.changeFactRead`](ledger.md#goals)): a write that names
+one as an origin, a reference, a fork anchor or Goal evidence, of this store or
+another, is refused, and a certified read of one is not kept. Evidence and pins
+of another store are read again where a Goal revision carries them or a fork
+copies them. A page cursor names no erased
+or unreadable target other than one the request named
+([`Proxiima.Edges.TargetProjection.named`](ledger.md#edges)). Generic memory-source edge traversal includes Perspective guidance;
 Goal-owned motivation is read through the Goal resource. Owner export keeps
 the stored declarations, including historical assignments.
 

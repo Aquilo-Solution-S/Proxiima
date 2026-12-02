@@ -186,10 +186,10 @@ fn admitted_external_origins(
             format!("{} is a {:?}; {ORIGIN_KINDS}", off.handle(), off.kind()),
         ));
     }
-    Ok(external
+    external
         .iter()
-        .map(crate::storage_ports::other_stores::ReadOrigin::handle)
-        .collect())
+        .map(|origin| origin.pin_target("origins"))
+        .collect()
 }
 
 /// Reject conflicting roles for one external pin in the same admission.
@@ -199,8 +199,8 @@ fn external_references(
 ) -> Result<Vec<uuid::Uuid>, ProtocolError> {
     let references: Vec<uuid::Uuid> = references
         .iter()
-        .map(crate::storage_ports::other_stores::ReadOrigin::handle)
-        .collect();
+        .map(|reference| reference.pin_target("references"))
+        .collect::<Result<_, _>>()?;
     if let Some(both) = references.iter().find(|id| origins.contains(id)) {
         return Err(ProtocolError::invalid_argument(
             "references",

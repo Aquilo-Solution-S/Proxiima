@@ -299,6 +299,17 @@ impl EdgeTargetProjection {
             Self::Redacted | Self::Forgotten | Self::Erased => None,
         }
     }
+
+    /// Whether a page cursor may name this target
+    /// (`Proxiima.Edges.TargetProjection.named`): its reader reads the
+    /// target, or would were it not forgotten.
+    #[must_use]
+    pub const fn names_target(self) -> bool {
+        match self {
+            Self::Visible { .. } | Self::Forgotten => true,
+            Self::Erased | Self::Redacted => false,
+        }
+    }
 }
 
 /// A whole edge, as read. Four fields is the entire model — there is no
@@ -620,11 +631,12 @@ pub fn project_window_edges(nodes: &[PinNode], cap: usize) -> Vec<Edge> {
 }
 
 /// How many of `len` ordered edges a page of at most `limit` holds, given
-/// which of them `names` a target its reader may know. A page that leaves
-/// edges for the next ends on such an edge, so its cursor, which names the
-/// page's last edge, names nothing redacted: it hands its trailing redacted
+/// which of them `names` a target its reader may know
+/// ([`EdgeTargetProjection::names_target`]). A page that leaves edges for
+/// the next ends on such an edge, so its cursor, which names the page's last
+/// edge, names no erased or redacted target: it hands its trailing unnamed
 /// edges to the next page, or, when its first `limit` edges are all
-/// redacted, runs on through the first edge that is not.
+/// unnamed, runs on through the first edge that is named.
 #[must_use]
 pub fn page_end(len: usize, limit: usize, names: impl Fn(usize) -> bool) -> usize {
     if len <= limit {

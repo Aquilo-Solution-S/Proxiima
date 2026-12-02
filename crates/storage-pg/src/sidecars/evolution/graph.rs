@@ -5,6 +5,7 @@ use super::refused;
 use crate::error::map_err;
 
 /// `Proxiima.Edges.pinAdmissionWitness` and `Causa.schema_migration_validates_retained_store`.
+/// A goal-change Fact is no fork anchor (`Proxiima.Goals.changeFactRead`).
 pub(super) async fn validate(tx: &mut Transaction<'_, Postgres>) -> Result<(), StorageError> {
     // `Proxiima.Edges.pinField`.
     let invalid: bool = sqlx::query_scalar("SELECT EXISTS (
@@ -35,7 +36,7 @@ pub(super) async fn validate(tx: &mut Transaction<'_, Postgres>) -> Result<(), S
                     WHEN 'reference' THEN actual.kind=ANY(proxiima_core.memory_pin_kinds('refs',m.kind))
                     WHEN 'goal' THEN actual.kind=ANY(proxiima_core.memory_pin_kinds('goal_refs',m.kind))
                     WHEN 'guidance' THEN actual.kind=ANY(proxiima_core.memory_pin_kinds('guided_by',m.kind)) AND (target_goal.t IS NULL OR target_goal.owner_id=m.owner_id)
-                    WHEN 'fork' THEN actual.kind=m.kind::text
+                    WHEN 'fork' THEN actual.kind=m.kind::text AND target.schema_id IS DISTINCT FROM 'core/goal-change-v1'
                     WHEN 'read' THEN actual.kind=ANY(proxiima_core.memory_pin_kinds('reads',m.kind))
                   END,false)
           )

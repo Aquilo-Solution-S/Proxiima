@@ -72,6 +72,11 @@ impl From<OwnerId> for MemoryDestination {
     }
 }
 
+/// The refusal of a fork whose source pins a memory of another store that the
+/// request did not read again (`ForkMemoryRequest::other_store_pins`).
+pub const FORK_PIN_NOT_READ: &str =
+    "the source pins a memory of another store; read it again to copy the pin";
+
 /// Fork one exact A/P version. The idempotency key identifies this copy,
 /// independently of later edits to the destination series.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,6 +84,10 @@ pub struct ForkMemoryRequest {
     pub source: MemoryId,
     pub destination: MemoryDestination,
     pub request_id: crate::verbs::idempotency::IdempotencyKey,
+    /// The source's origins and references in other stores, read again at
+    /// their source. The copy keeps another store's pin only when it is read
+    /// here and admitted as a pin target (`Proxiima.Goals.changeFactRead`).
+    pub other_store_pins: Vec<crate::storage_ports::other_stores::ReadOrigin>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -171,6 +180,8 @@ pub struct ForkCommandPermit {
     queued_spaces: crate::WriteSpaces,
     /// The authorizing context's read set (#677): the fork keeps it.
     reads: crate::authz::BoundReadSet,
+    /// Other-store pins of the source, read again and admitted as pin targets.
+    other_store_pins: Vec<uuid::Uuid>,
 }
 
 /// The exact pin declarations read from a forked revision. This is a storage
@@ -329,6 +340,7 @@ impl ForkCommandPermit {
         destination: ForkDestinationPermit,
         queued_spaces: crate::WriteSpaces,
         reads: crate::authz::BoundReadSet,
+        other_store_pins: Vec<uuid::Uuid>,
     ) -> Self {
         Self {
             scope,
@@ -337,6 +349,7 @@ impl ForkCommandPermit {
             destination,
             queued_spaces,
             reads,
+            other_store_pins,
         }
     }
     #[must_use]
@@ -365,6 +378,13 @@ impl ForkCommandPermit {
     #[must_use]
     pub const fn reads(&self) -> &crate::authz::BoundReadSet {
         &self.reads
+    }
+    /// The other-store pins this fork may copy: each was read again at its
+    /// source and admitted as a pin target. Storage refuses a source pin of
+    /// another store that is not among them.
+    #[must_use]
+    pub fn other_store_pins(&self) -> &[uuid::Uuid] {
+        &self.other_store_pins
     }
 }
 

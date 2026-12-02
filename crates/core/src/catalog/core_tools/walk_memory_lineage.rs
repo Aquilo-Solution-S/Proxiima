@@ -414,7 +414,7 @@ fn resume_point(after: Option<MemoryLineageCursor>) -> (u8, Option<(uuid::Uuid, 
 /// Every edge of a level is listed, newest `(source, target)` first; only
 /// unseen local targets are expanded. A page holds at most `limit` edges,
 /// other-store ones included, cut by [`crate::page_end`] so that its cursor
-/// names no redacted target, and resumes on the same keyset
+/// names no erased or redacted target, and resumes on the same keyset
 /// `(distance, source, target)` the storage walk used, so its cursor shape
 /// is unchanged.
 async fn walk_ancestors(
@@ -617,8 +617,7 @@ impl AncestorSeen {
         self.live.contains_key(&hop.edge.source)
             && match hop.edge.target {
                 AncestorTarget::Local(id) => {
-                    crate::project_memory_target(id, &self.live, &self.unread)
-                        != crate::EdgeTargetProjection::Redacted
+                    crate::project_memory_target(id, &self.live, &self.unread).names_target()
                 }
                 AncestorTarget::Remote(id) => self.remote.visible(id).is_some(),
             }

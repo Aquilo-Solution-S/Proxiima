@@ -394,6 +394,7 @@ async fn typed_perspective_fork_is_a_new_series_and_replays_by_key() {
     let request = ForkMemoryRequest {
         source,
         destination: MemoryDestination::Owner(owner),
+        other_store_pins: Vec::new(),
         request_id: IdempotencyKey::new("fork-key").expect("key"),
     };
     let first = host
@@ -430,6 +431,7 @@ async fn cross_owner_abstraction_fork_mounts_citation_without_copying_bytes() {
     let request = ForkMemoryRequest {
         source: source.memory,
         destination: MemoryDestination::Owner(bob_owner),
+        other_store_pins: Vec::new(),
         request_id: IdempotencyKey::new("cited-abstraction-fork").expect("fork key"),
     };
     let fork = host
@@ -468,6 +470,7 @@ async fn cross_owner_abstraction_fork_mounts_citation_without_copying_bytes() {
         .fork_memory(
             &bob_auth,
             &ForkMemoryRequest {
+                other_store_pins: Vec::new(),
                 request_id: IdempotencyKey::new("another-cited-fork").expect("fork key"),
                 ..request
             },
@@ -503,6 +506,7 @@ async fn same_owner_abstraction_fork_reuses_its_citation() {
             &ForkMemoryRequest {
                 source: source.memory,
                 destination: MemoryDestination::Owner(owner),
+                other_store_pins: Vec::new(),
                 request_id: IdempotencyKey::new("same-owner-citation").expect("fork key"),
             },
         )
@@ -539,6 +543,7 @@ async fn a_missing_captured_upload_refuses_the_fork_atomically() {
             &ForkMemoryRequest {
                 source: source.memory,
                 destination: MemoryDestination::Owner(OwnerId::from(bob)),
+                other_store_pins: Vec::new(),
                 request_id: IdempotencyKey::new("missing-captured-upload").expect("fork key"),
             },
         )
@@ -583,6 +588,7 @@ async fn a_foreign_owner_citation_refuses_the_fork_atomically() {
             &ForkMemoryRequest {
                 source: malformed,
                 destination: MemoryDestination::Owner(owner),
+                other_store_pins: Vec::new(),
                 request_id: IdempotencyKey::new("foreign-citation").expect("fork key"),
             },
         )
@@ -701,6 +707,7 @@ async fn cross_owner_fork_requires_fork_consent_and_goal_write_role() {
     let owner_request = |key: &str| ForkMemoryRequest {
         source,
         destination: MemoryDestination::Owner(bob_owner),
+        other_store_pins: Vec::new(),
         request_id: IdempotencyKey::new(key).expect("fork request key"),
     };
     assert!(
@@ -869,6 +876,7 @@ async fn cross_owner_fork_requires_fork_consent_and_goal_write_role() {
                 &ForkMemoryRequest {
                     source: source_two,
                     destination: MemoryDestination::Owner(bob_owner),
+                    other_store_pins: Vec::new(),
                     request_id: IdempotencyKey::new("fork-owner").expect("reused request key"),
                 },
             )
@@ -919,6 +927,7 @@ async fn cross_owner_fork_requires_fork_consent_and_goal_write_role() {
             &ForkMemoryRequest {
                 source,
                 destination: MemoryDestination::WorkingGoal(editor_goal),
+                other_store_pins: Vec::new(),
                 request_id: IdempotencyKey::new("same-goal-collaborator-key").expect("fork key"),
             },
         )
@@ -931,6 +940,7 @@ async fn cross_owner_fork_requires_fork_consent_and_goal_write_role() {
             &ForkMemoryRequest {
                 source,
                 destination: MemoryDestination::WorkingGoal(editor_goal),
+                other_store_pins: Vec::new(),
                 request_id: IdempotencyKey::new("same-goal-collaborator-key").expect("fork key"),
             },
         )
@@ -944,6 +954,7 @@ async fn cross_owner_fork_requires_fork_consent_and_goal_write_role() {
             &ForkMemoryRequest {
                 source,
                 destination: MemoryDestination::WorkingGoal(editor_goal),
+                other_store_pins: Vec::new(),
                 request_id: IdempotencyKey::new("same-goal-collaborator-key").expect("fork key"),
             },
         )
@@ -958,6 +969,7 @@ async fn cross_owner_fork_requires_fork_consent_and_goal_write_role() {
             &ForkMemoryRequest {
                 source,
                 destination: MemoryDestination::WorkingGoal(editor_goal),
+                other_store_pins: Vec::new(),
                 request_id: IdempotencyKey::new("fork-editor-goal").expect("fork key"),
             },
         )
@@ -1110,6 +1122,7 @@ async fn cross_owner_fork_requires_fork_consent_and_goal_write_role() {
                 &ForkMemoryRequest {
                     source,
                     destination: MemoryDestination::WorkingGoal(viewer_goal),
+                    other_store_pins: Vec::new(),
                     request_id: IdempotencyKey::new("fork-viewer-goal").expect("fork key"),
                 },
             )
@@ -1276,6 +1289,7 @@ async fn a_fork_keeps_the_host_read_set() {
             &ForkMemoryRequest {
                 source,
                 destination: MemoryDestination::Owner(owner),
+                other_store_pins: Vec::new(),
                 request_id: IdempotencyKey::new("fork-reads").expect("key"),
             },
         )
@@ -1395,6 +1409,7 @@ impl ForkRace {
         let request = ForkMemoryRequest {
             source: self.source.memory,
             destination: MemoryDestination::Owner(self.bob_owner),
+            other_store_pins: Vec::new(),
             request_id: IdempotencyKey::new("fork-vs-erase").expect("fork key"),
         };
         tokio::spawn(async move { host.engine.fork_memory(&auth, &request).await })
@@ -1581,6 +1596,7 @@ async fn a_fork_revision_waits_on_its_route_lock_before_it_locks_the_fork() {
             &ForkMemoryRequest {
                 source,
                 destination: MemoryDestination::Owner(owner),
+                other_store_pins: Vec::new(),
                 request_id: IdempotencyKey::new("fork-revision-route-order").expect("fork key"),
             },
         )
