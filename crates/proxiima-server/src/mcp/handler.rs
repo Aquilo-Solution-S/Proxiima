@@ -740,6 +740,9 @@ const CAPACITY_EXHAUSTED_CODE: &str = "capacity_exhausted";
 const STORE_UNAVAILABLE_CODE: &str = "store_unavailable";
 const IDEMPOTENCY_CONFLICT_CODE: &str = "idempotency_conflict";
 
+/// `error.data.code` of a blob over the store's cap, with the cap in bytes as `data.max_bytes`.
+const BLOB_TOO_LARGE_CODE: &str = "blob_too_large";
+
 /// Classify an [`ToolError`] by JSON-RPC code: caller-input faults —
 /// including references to missing entities — → `invalid_params` (-32602);
 /// well-formed-but-illegal requests → `invalid_request` (-32600); declared
@@ -753,7 +756,7 @@ const IDEMPOTENCY_CONFLICT_CODE: &str = "idempotency_conflict";
 pub fn mcp_tool_error_to_error_data(err: &ToolError) -> ErrorData {
     match err.kind() {
         ToolErrorKind::InvalidInput | ToolErrorKind::NotFound => {
-            ErrorData::invalid_params(err.client_message(), None)
+            ErrorData::invalid_params(err.client_message(), blob_too_large_data(err))
         }
         ToolErrorKind::InvalidRequest => {
             if let Some(data) = idempotency_conflict_data(err).or_else(|| holder_cap_data(err)) {
@@ -803,6 +806,15 @@ fn holder_cap_data(err: &ToolError) -> Option<serde_json::Value> {
         _ => return None,
     };
     Some(serde_json::json!({ "code": code }))
+}
+
+fn blob_too_large_data(err: &ToolError) -> Option<serde_json::Value> {
+    match err {
+        ToolError::Storage(proxiima_core::StorageError::BlobTooLarge { max_bytes }) => {
+            Some(serde_json::json!({ "code": BLOB_TOO_LARGE_CODE, "max_bytes": max_bytes }))
+        }
+        _ => None,
+    }
 }
 
 fn idempotency_conflict_data(err: &ToolError) -> Option<serde_json::Value> {

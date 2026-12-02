@@ -152,7 +152,9 @@ const fn protocol_status(code: ErrorCode) -> (Status, &'static str, &'static str
 
 fn storage_status(err: &StorageError) -> (Status, &'static str, &'static str) {
     match err {
-        StorageError::ConstraintViolation(_) | StorageError::GoalChildrenOpen { .. } => {
+        StorageError::ConstraintViolation(_)
+        | StorageError::BlobTooLarge { .. }
+        | StorageError::GoalChildrenOpen { .. } => {
             (Status::BAD_REQUEST, "invalid-input", "Invalid input")
         }
         // A host's cap keeps its own problem type, the one its protocol code

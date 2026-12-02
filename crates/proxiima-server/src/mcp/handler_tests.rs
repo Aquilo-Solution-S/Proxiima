@@ -1265,6 +1265,20 @@ fn the_deepest_reachable_argument_tree_is_walked() {
     );
 }
 
+/// A blob over the store's cap stays -32602 and carries the cap in bytes as typed data, so a
+/// client never reads it out of the message.
+#[test]
+fn a_blob_over_the_cap_names_the_cap_in_the_error_data() {
+    let err = mcp_tool_error_to_error_data(&ToolError::Storage(
+        proxiima_core::StorageError::BlobTooLarge { max_bytes: 1_024 },
+    ));
+    assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+    assert_eq!(
+        err.data,
+        Some(serde_json::json!({ "code": "blob_too_large", "max_bytes": 1_024 }))
+    );
+}
+
 /// A host's holder cap is a well-formed request refused by the holder's
 /// holdings: -32600 with `data.code` naming which cap, from either the
 /// protocol error or the raw storage rule.

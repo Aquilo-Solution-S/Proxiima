@@ -34,6 +34,10 @@ pub enum StorageError {
     RouteRevisionStale(String),
     #[error("constraint violation: {0}")]
     ConstraintViolation(String),
+    /// A blob's declared length is over the store's cap on one blob. The cap
+    /// travels typed, so a client shows it without reading the message.
+    #[error("byte_len exceeds max blob size {max_bytes}")]
+    BlobTooLarge { max_bytes: u64 },
     #[error("conflict: {0}")]
     Conflict(String),
     /// A newly minted memory or Goal UUID hit an existing admission primary key.

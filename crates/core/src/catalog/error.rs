@@ -60,6 +60,7 @@ impl ToolError {
             },
             Self::Storage(storage) => match storage {
                 crate::StorageError::ConstraintViolation(_)
+                | crate::StorageError::BlobTooLarge { .. }
                 | crate::StorageError::GoalChildrenOpen { .. } => ToolErrorKind::InvalidInput,
                 crate::StorageError::Refused { rule, .. } => match rule.class() {
                     crate::RuleClass::Invalid => ToolErrorKind::InvalidInput,
