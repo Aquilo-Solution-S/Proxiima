@@ -79,7 +79,7 @@ impl PayloadProjection for UploadV1 {
     const KEY_FIELDS: &'static [KeyField<Self>] = &[];
     fn display(&self) -> PayloadDisplay {
         PayloadDisplay {
-            title: Some(crate::cut_title(&format!("uploaded {}", self.filename))),
+            title: Some(crate::cut_title(&self.filename)),
             body: Some(self.render()),
             sketch: Some(self.render()),
             ..PayloadDisplay::default()
@@ -115,12 +115,12 @@ mod projection_tests {
             upload("christmas-pre-order-sheet.txt".into())
                 .display()
                 .title,
-            Some("uploaded christmas-pre-order-sheet.txt".into())
+            Some("christmas-pre-order-sheet.txt".into())
         );
         let max = crate::ledger!(Proxiima.Memory.titleMax);
         let long = upload("é".repeat(max)).display().title.expect("title");
         assert_eq!(long.chars().count(), max);
-        assert!(long.starts_with("uploaded éé"));
+        assert!(long.starts_with("éé"));
     }
     #[test]
     fn durable_matches_current_wire_encoding() {
