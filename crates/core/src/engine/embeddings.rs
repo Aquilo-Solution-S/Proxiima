@@ -963,7 +963,16 @@ impl Engine {
         let guard = self.embedding_control.admit_write(*owner);
         let route = match session {
             None => self.embedding_route_at_floor(owner).await,
-            Some(session) => self.embedding_route_at_session_floor(owner, session).await,
+            // Only a unit passes its session: a conflict the floor read meets
+            // there is the unit's to run again, as on every step of it.
+            Some(session) => match self.embedding_route_at_session_floor(owner, session).await {
+                Err(FloorRouteError::Floor(err)) => {
+                    return Err(super::unit_of_work::unit_storage_error(|err| {
+                        route_refusal(owner, &FloorRouteError::Floor(err))
+                    })(err));
+                }
+                route => route,
+            },
         };
         // Whatever minimum was read before the write's transaction: a fence
         // that commits in between raises it, and storage would then refuse a
@@ -2658,17 +2667,19 @@ fn refused_write(
     owner: &OwnerId,
     route: Result<EmbeddingRoute, FloorRouteError>,
 ) -> Result<EmbeddingRoute, ProtocolError> {
-    route.map_err(|err| {
-        tracing::warn!(
-            owner = %owner.to_string(),
-            error = %err,
-            "embedding route refused for a write"
-        );
-        ProtocolError::internal(match err {
-            FloorRouteError::Route(_) => "no embedding route for this owner",
-            FloorRouteError::Floor(_) => "embedding route minimum revision unavailable",
-            FloorRouteError::Lags { .. } => "embedding route lags this owner's minimum revision",
-        })
+    route.map_err(|err| route_refusal(owner, &err))
+}
+
+fn route_refusal(owner: &OwnerId, err: &FloorRouteError) -> ProtocolError {
+    tracing::warn!(
+        owner = %owner.to_string(),
+        error = %err,
+        "embedding route refused for a write"
+    );
+    ProtocolError::internal(match err {
+        FloorRouteError::Route(_) => "no embedding route for this owner",
+        FloorRouteError::Floor(_) => "embedding route minimum revision unavailable",
+        FloorRouteError::Lags { .. } => "embedding route lags this owner's minimum revision",
     })
 }
 

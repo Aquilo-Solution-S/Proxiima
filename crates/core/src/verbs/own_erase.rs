@@ -232,9 +232,10 @@ impl From<SeriesEraseError> for ProtocolError {
                     Self::invalid_argument("selection", refusal.to_string())
                 }
             },
-            SeriesEraseError::Retryable(message) => {
-                Self::internal(format!("retryable erase conflict: {message}"))
-            }
+            // `Proxiima.HostState.unitRetriedWhole`.
+            SeriesEraseError::Retryable(message) => Self::capacity_exhausted(format!(
+                "the erase conflicted with another writer; run it again: {message}"
+            )),
             SeriesEraseError::Protocol(err) => err,
         }
     }

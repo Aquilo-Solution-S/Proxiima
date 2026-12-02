@@ -677,13 +677,22 @@ async fn hundred_thousand_memories_commit_under_the_coarse_lock() {
             "{slots} lock slots: per-target locks would not overflow this server"
         );
 
+        // Registered first, on its own: a first registration takes the id's
+        // membership tree lock, which the count of target locks below would
+        // include.
         let owner_id = Uuid::now_v7();
         let mut tx = platform.begin().await?;
         sqlx::query("SELECT set_config('app.proxiima_scope', 'platform', true)")
             .execute(&mut *tx)
             .await?;
-        sqlx::query(COARSE).execute(&mut *tx).await?;
         ensure_owner_row(&mut tx, &OwnerId::new(owner_id)).await?;
+        tx.commit().await?;
+
+        let mut tx = platform.begin().await?;
+        sqlx::query("SELECT set_config('app.proxiima_scope', 'platform', true)")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(COARSE).execute(&mut *tx).await?;
         for _ in 0..10 {
             insert_facts(&mut tx, owner_id, 9_900).await?;
         }
@@ -691,6 +700,23 @@ async fn hundred_thousand_memories_commit_under_the_coarse_lock() {
         let (mode, advisory) = pin_lock_state(&mut tx).await?;
         assert_eq!(mode.as_deref(), Some("coarse"));
         assert_eq!(advisory, DECIDE_AFTER);
+        tx.commit().await?;
+
+        // A registration in the bulk transaction itself: its tree lock is no
+        // pin-target lock, so the target locks the writes took stop at the
+        // decision all the same.
+        let combined_owner = Uuid::now_v7();
+        let mut tx = platform.begin().await?;
+        sqlx::query("SELECT set_config('app.proxiima_scope', 'platform', true)")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(COARSE).execute(&mut *tx).await?;
+        ensure_owner_row(&mut tx, &OwnerId::new(combined_owner)).await?;
+        let (_, before) = pin_lock_state(&mut tx).await?;
+        insert_facts(&mut tx, combined_owner, DECIDE_AFTER + 1).await?;
+        let (mode, after) = pin_lock_state(&mut tx).await?;
+        assert_eq!(mode.as_deref(), Some("coarse"));
+        assert_eq!(after - before, DECIDE_AFTER);
         tx.commit().await?;
 
         let mut tx = platform.begin().await?;

@@ -53,4 +53,16 @@ def dispatchLeavesUnitUsable : DispatchResult → Bool
   | .permitted | .alreadyApplied | .refused => true
   | .storageFault | .invalidReply | .cancelled => false
 
+/-- Where a unit meets the database. -/
+inductive UnitSessionStep where
+  | begin
+  | write
+  | readOrLock
+  | hostStateCallback
+  | commit
+  deriving DecidableEq
+
+/-- A unit commits once and cannot replay its writes, so a transient conflict the database detects on its session, a deadlock (`40P01`), a serialization failure (`40001`) or a lock wait past its bound (`55P03`), answers `capacity_exhausted` at every one of these steps, a series erase's write included; the unit itself is not run again, and a fresh unit runs the work again only if the caller retries. Any other storage failure keeps the step's own answer. A unit that two lock orders cross, such as a first registration after an authority read (`Proxiima.SchemaEvolution.eraseFenceOrder`) or an origin check after the unit's own fence (`Proxiima.Publication.originCheckOrder`), costs its caller one such retry. -/
+def unitRetriedWhole : List UnitSessionStep := [.begin, .write, .readOrLock, .hostStateCallback, .commit]
+
 end Proxiima.HostState

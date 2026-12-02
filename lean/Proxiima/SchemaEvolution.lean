@@ -99,7 +99,7 @@ inductive EraseFence where
   | membershipLocks
   deriving DecidableEq
 
-/-- Erase waits on the evolution tables, then takes the Owner's route revision lock shared, before its owner fence. Its membership tree and owner-kind locks come after the owner fence, as a holder of the Owner's shared fence takes them when it reads the Owner's authority, so neither waits for the other while holding what the other needs. -/
+/-- Erase waits on the evolution tables, then takes the Owner's route revision lock shared, before its owner fence. Its membership tree and owner-kind locks come after the owner fence, as a holder of the Owner's shared fence takes them when it reads the Owner's authority, so neither waits for the other while holding what the other needs. The erase reads its admission once, under the membership tree lock of the Owner's id, and holds that lock to its commit. A first registration of the id as a person takes the same lock after the owner fence, so a person registered while a source-scope erase runs under the shared owner fence commits after the erase. A unit that read its subject's authority, which takes the owner-kind lock, and then registers the subject takes the tree lock after it, the reverse of a membership write; PostgreSQL aborts one of the two as a deadlock: an aborted transaction reruns whole (`Proxiima.Admission.retryTransaction`), and an aborted unit answers `capacity_exhausted`, which a caller that retries runs in a fresh unit (`Proxiima.HostState.unitRetriedWhole`). -/
 def eraseFenceOrder : List EraseFence := [.evolutionTables, .routeRevisionLock, .ownerFence, .membershipLocks]
 
 /-- The cutover order from anchored SQL through the remaining lane SQL. -/

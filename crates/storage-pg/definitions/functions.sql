@@ -4074,13 +4074,19 @@ DECLARE
     existing_kind proxiima_core.owner_kind;
 BEGIN
     PERFORM set_config('app.proxiima_scope', 'platform', true);
-    -- Personal registration is the v0.0.30 first-seen path.  The owners
-    -- primary key and immutable-owner trigger already serialize it; taking a
-    -- per-owner advisory lock here would add one lock to every memory write.
     -- A removed owner is registered as no kind again
     -- (`Proxiima.ErasureExport.removedOwnerOrder`).
     PERFORM proxiima_core.refuse_removed_owners(ARRAY[NEW.owner_id]);
+    -- Personal registration is the first-seen path of every write. A
+    -- registered id changes nothing and takes no lock, so a write of a known
+    -- owner adds none. A first registration takes the id's membership tree
+    -- lock, which an erase holds from its admission read to its commit, so a
+    -- person registered while an erase runs commits after it
+    -- (`Proxiima.SchemaEvolution.eraseFenceOrder`).
     IF NEW.kind = 'personal' THEN
+        IF NOT EXISTS (SELECT 1 FROM proxiima_core.owners WHERE owner_id = NEW.owner_id) THEN
+            PERFORM proxiima_core.lock_group_tree(NEW.owner_id);
+        END IF;
         PERFORM set_config('app.proxiima_scope', COALESCE(previous_scope, ''), true);
         RETURN NEW;
     END IF;

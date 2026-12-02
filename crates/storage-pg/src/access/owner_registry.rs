@@ -17,7 +17,10 @@ use sqlx::PgConnection;
 /// No authorization runs here. The caller supplies its authorized owner-scoped
 /// transaction (RLS limits admission to its writable owners), or a
 /// platform-scoped transaction for a host operation. Acquire the shared owner
-/// fence before admission, as on memory and Goal writes.
+/// fence before admission, as on memory and Goal writes. A first registration
+/// then takes the id's membership tree lock in the owners guard, which an
+/// erase holds from its admission read to its commit
+/// (`Proxiima.SchemaEvolution.eraseFenceOrder`).
 /// This function never begins, commits, rolls back, retries or sets a scope;
 /// on a retryable error, the caller retries its whole transaction. All effects
 /// are database rows in that transaction; no post-commit call is needed.

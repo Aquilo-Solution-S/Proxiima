@@ -712,9 +712,9 @@ impl<'a> UnitOfWork<'a> {
                     let session = factory
                         .begin_goal_work(permit.owner_write_permit(), goal)
                         .await
-                        .map_err(|err| {
+                        .map_err(unit_storage_error(|err| {
                             super::errors::map_write_storage_error(err, "goal", "goal not found")
-                        })?;
+                        }))?;
                     self.session = Some(session);
                     return self.session.as_mut().ok_or_else(|| {
                         ProtocolError::internal("unit of work session missing after begin")
@@ -736,7 +736,9 @@ impl<'a> UnitOfWork<'a> {
                     ));
                 }
             }
-            .map_err(|err| ProtocolError::internal(err.to_string()))?;
+            .map_err(unit_storage_error(|err| {
+                ProtocolError::internal(err.to_string())
+            }))?;
             self.session = Some(session);
         }
         self.session
@@ -862,7 +864,9 @@ impl<'a> UnitOfWork<'a> {
         session
             .advisory_xact_lock(key)
             .await
-            .map_err(|err| ProtocolError::internal(err.to_string()))?;
+            .map_err(unit_storage_error(|err| {
+                ProtocolError::internal(err.to_string())
+            }))?;
         Ok(session.as_mut())
     }
 
@@ -882,7 +886,9 @@ impl<'a> UnitOfWork<'a> {
             .await?
             .advisory_xact_lock_shared(key)
             .await
-            .map_err(|err| ProtocolError::internal(err.to_string()))
+            .map_err(unit_storage_error(|err| {
+                ProtocolError::internal(err.to_string())
+            }))
     }
 
     /// Read `owner`'s own sidecar rows inside THIS transaction.
@@ -916,7 +922,9 @@ impl<'a> UnitOfWork<'a> {
             .await?
             .read_own_sidecar(write_permit.owner_write_permit(), read)
             .await
-            .map_err(|err| ProtocolError::internal(err.to_string()))
+            .map_err(unit_storage_error(|err| {
+                ProtocolError::internal(err.to_string())
+            }))
     }
 
     /// Current owned series head for a sidecar key, read inside THIS
@@ -951,7 +959,9 @@ impl<'a> UnitOfWork<'a> {
                 columns,
             )
             .await
-            .map_err(|err| ProtocolError::internal(err.to_string()))
+            .map_err(unit_storage_error(|err| {
+                ProtocolError::internal(err.to_string())
+            }))
     }
 
     /// Execute a typed, authorized host-owned state operation on this unit's
@@ -1052,16 +1062,15 @@ impl<'a> UnitOfWork<'a> {
             // The latch stays unsettled: a participant fault poisons the unit.
             // A conflict the database detected under the participant, such as
             // a deadlock against a transfer (`Proxiima.Publication.originCheckOrder`),
-            // is answered as a commit conflict is: the caller runs the unit again.
-            Err(err @ crate::storage::StorageError::Retryable(_)) => {
-                return Err(commit_storage_error(err));
-            }
+            // is answered as every conflict in a unit is: the caller runs it again.
             Err(err) => {
-                return Err(super::errors::map_write_storage_error(
-                    err,
-                    "host_state",
-                    "host-state participant not registered",
-                ));
+                return Err(unit_storage_error(|err| {
+                    super::errors::map_write_storage_error(
+                        err,
+                        "host_state",
+                        "host-state participant not registered",
+                    )
+                })(err));
             }
         };
         match reply.downcast::<C::Outcome>() {
@@ -1157,7 +1166,7 @@ impl<'a> UnitOfWork<'a> {
             .ingest_authorized_fact(&authorized, &embedding_spaces)
             .await;
         latch.settle();
-        let outcome = ingested.map_err(super::errors::map_fact_ingest_error)?;
+        let outcome = ingested.map_err(unit_storage_error(super::errors::map_fact_ingest_error))?;
         if !outcome.idempotent_replay {
             self.written.push(outcome.memory_id);
             self.written_kinds
@@ -1182,7 +1191,7 @@ impl<'a> UnitOfWork<'a> {
             .author_derived(&storage_req, item.write_permit.owner_write_permit())
             .await;
         latch.settle();
-        let outcome = authored.map_err(|err| {
+        let outcome = authored.map_err(unit_storage_error(|err| {
             if replay_only
                 && matches!(
                     err,
@@ -1203,7 +1212,7 @@ impl<'a> UnitOfWork<'a> {
                 "derived",
                 "derived write referenced row not found",
             )
-        })?;
+        }))?;
         // Citing a same-unit forgotten replay is allowed only when this item also replays.
         if replay_only && !outcome.idempotent_replay {
             self.poisoned = true;
@@ -1299,7 +1308,9 @@ impl<'a> UnitOfWork<'a> {
                 permit.owner_write_permit(),
             )
             .await
-            .map_err(super::goal_write::map_goal_storage_error)?;
+            .map_err(unit_storage_error(
+                super::goal_write::map_goal_storage_error,
+            ))?;
         if let Some(outcome) = replay {
             return outcome.into_goal().map_err(ProtocolError::internal);
         }
@@ -1325,7 +1336,9 @@ impl<'a> UnitOfWork<'a> {
             .create_goal(&atomic, permit.owner_write_permit())
             .await;
         latch.settle();
-        let outcome = created.map_err(super::goal_write::map_goal_storage_error)?;
+        let outcome = created.map_err(unit_storage_error(
+            super::goal_write::map_goal_storage_error,
+        ))?;
         if !outcome.idempotent_replay {
             self.written_goals.push((outcome.goal_id, *permit.owner()));
         }
@@ -1408,9 +1421,9 @@ impl<'a> UnitOfWork<'a> {
             .forget_memory(write_permit.owner_write_permit(), memory_id)
             .await;
         latch.settle();
-        forgotten.map_err(|err| {
+        forgotten.map_err(unit_storage_error(|err| {
             super::errors::map_write_storage_error(err, "memory", "memory not found")
-        })
+        }))
     }
 
     /// Hard-erase whole series of `spiice_id`'s own memory schemas under
@@ -1563,14 +1576,27 @@ impl<'a> UnitOfWork<'a> {
     }
 }
 
+/// Every storage failure on a unit's session answers through here: a
+/// conflict the database detected takes [`commit_storage_error`], wherever in
+/// the unit it arises, and every other failure takes the verb's `otherwise`.
+/// `Proxiima.HostState.unitRetriedWhole`.
+pub(in crate::engine) fn unit_storage_error(
+    otherwise: impl FnOnce(crate::storage::StorageError) -> ProtocolError,
+) -> impl FnOnce(crate::storage::StorageError) -> ProtocolError {
+    move |err| match err {
+        err @ crate::storage::StorageError::Retryable(_) => commit_storage_error(err),
+        other => otherwise(other),
+    }
+}
+
 /// A unit commits once and cannot replay its writes, so the caller re-runs
 /// the whole unit. Commit-time holder caps keep their own codes; a conflict the
 /// database detected (a deadlock between two units that lock the same
 /// holders' cap rows in opposite orders, a serialization failure, or one a
-/// host-state participant met) is declared backpressure, which a caller
-/// retries, not an internal fault. A cap row is
-/// locked when each series reconciles at commit, in queue order, so the locks
-/// cannot be taken in holder order beforehand.
+/// write, a lock or a host-state participant met before the commit) is
+/// declared backpressure, which a caller retries, not an internal fault. A
+/// cap row is locked when each series reconciles at commit, in queue order,
+/// so the locks cannot be taken in holder order beforehand.
 fn commit_storage_error(err: crate::storage::StorageError) -> ProtocolError {
     if let Some(refusal) = super::errors::holder_cap_refusal(&err) {
         return refusal;
@@ -2112,21 +2138,44 @@ pub(crate) mod tests {
         }
     }
 
-    /// A session whose participant meets a deadlock; nothing else is called.
-    struct DeadlockedParticipantSession;
+    /// The step of a unit at which [`ConflictedSession`] meets a deadlock.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ConflictAt {
+        Participant,
+        RouteFloor,
+        FactWrite,
+    }
+
+    /// A session that meets a deadlock at its step. It grants a shared lock,
+    /// which opens it, and reads no route floor; nothing else is called.
+    struct ConflictedSession(ConflictAt);
 
     fn not_called() -> StorageError {
-        StorageError::Unavailable("the participant session runs only host state".to_owned())
+        StorageError::Unavailable("the session runs only the step under test".to_owned())
+    }
+
+    fn deadlock() -> StorageError {
+        StorageError::Retryable("deadlock detected".into())
+    }
+
+    impl ConflictedSession {
+        fn at(&self, step: ConflictAt) -> StorageError {
+            if self.0 == step {
+                deadlock()
+            } else {
+                not_called()
+            }
+        }
     }
 
     #[async_trait::async_trait]
-    impl WriteSession for DeadlockedParticipantSession {
+    impl WriteSession for ConflictedSession {
         async fn advisory_xact_lock(&mut self, _key: i64) -> Result<(), StorageError> {
             Err(not_called())
         }
 
         async fn advisory_xact_lock_shared(&mut self, _key: i64) -> Result<(), StorageError> {
-            Err(not_called())
+            Ok(())
         }
 
         async fn read_own_sidecar(
@@ -2151,7 +2200,10 @@ pub(crate) mod tests {
             &mut self,
             _owner: &OwnerId,
         ) -> Result<Option<u64>, StorageError> {
-            Err(not_called())
+            match self.0 {
+                ConflictAt::RouteFloor => Err(deadlock()),
+                _ => Ok(None),
+            }
         }
 
         async fn ingest_authorized_fact(
@@ -2159,7 +2211,7 @@ pub(crate) mod tests {
             _authorized: &crate::verbs::fact_ingest::AuthorizedFactWrite,
             _embedding_spaces: &crate::WriteSpaces,
         ) -> Result<crate::verbs::fact_ingest::FactIngestOutcome, StorageError> {
-            Err(not_called())
+            Err(self.at(ConflictAt::FactWrite))
         }
 
         async fn author_derived(
@@ -2199,7 +2251,7 @@ pub(crate) mod tests {
             _permit: &crate::storage_ports::HostStateWritePermit,
             _request: crate::storage_ports::HostStateRequest,
         ) -> Result<crate::storage_ports::HostStateReply, StorageError> {
-            Err(StorageError::Retryable("deadlock detected".into()))
+            Err(self.at(ConflictAt::Participant))
         }
 
         async fn commit(self: Box<Self>) -> Result<(), StorageError> {
@@ -2207,10 +2259,10 @@ pub(crate) mod tests {
         }
     }
 
-    struct DeadlockedParticipantFactory;
+    struct ConflictedFactory(ConflictAt);
 
     #[async_trait::async_trait]
-    impl WriteSessionFactory for DeadlockedParticipantFactory {
+    impl WriteSessionFactory for ConflictedFactory {
         fn host_state_descriptor(&self) -> Option<HostStateParticipantDescriptor> {
             Some(DESCRIPTOR)
         }
@@ -2219,14 +2271,14 @@ pub(crate) mod tests {
             &self,
             _scope: Option<&crate::OwnerScope>,
         ) -> Result<Box<dyn WriteSession>, StorageError> {
-            Ok(Box::new(DeadlockedParticipantSession))
+            Ok(Box::new(ConflictedSession(self.0)))
         }
     }
 
     #[tokio::test]
     async fn a_participant_conflict_asks_the_caller_to_run_the_unit_again() {
-        let (engine, system, _) =
-            engine_with(Arc::new(DeadlockedParticipantFactory)).into_runtime_authorities();
+        let (engine, system, _) = engine_with(Arc::new(ConflictedFactory(ConflictAt::Participant)))
+            .into_runtime_authorities();
         let authority = engine
             .host_state_maintenance_authority(&system)
             .expect("the participant descriptor is valid")
@@ -2244,6 +2296,54 @@ pub(crate) mod tests {
         unit.commit()
             .await
             .expect_err("the unit the participant left is not committed");
+    }
+
+    /// A Fact written on an open unit that meets a deadlock at `step`.
+    async fn fact_write_meeting(step: ConflictAt) -> crate::ProtocolError {
+        let engine = engine_with(Arc::new(ConflictedFactory(step)));
+        let user = UserId::new(uuid::Uuid::now_v7());
+        let owner = OwnerId::from(user);
+        // The subject's own id holds the personal role.
+        let authz = crate::AuthzContext::for_subject_with_role(
+            user,
+            std::iter::empty(),
+            crate::AuthPath::HostBearer,
+        );
+        let mut unit = engine.unit_of_work(&authz).await.expect("a unit opens");
+        // Open the session, so the write reads its route floor in it.
+        unit.advisory_xact_lock_shared(1)
+            .await
+            .expect("the session opens");
+        let note = crate::AgentNoteV1 {
+            note_id: uuid::Uuid::now_v7(),
+            title: "conflict".into(),
+            body: "a write that meets a deadlock".into(),
+            tags: Vec::new(),
+            idempotency_key: None,
+        };
+        unit.ingest_fact(super::FactWrite::new(owner, "conflict", &note))
+            .await
+            .expect_err("the write met a deadlock")
+    }
+
+    #[tokio::test]
+    async fn a_fact_write_conflict_asks_the_caller_to_run_the_unit_again() {
+        let err = fact_write_meeting(ConflictAt::FactWrite).await;
+        assert_eq!(
+            err.code,
+            crate::error::ErrorCode::CapacityExhausted,
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_route_floor_conflict_asks_the_caller_to_run_the_unit_again() {
+        let err = fact_write_meeting(ConflictAt::RouteFloor).await;
+        assert_eq!(
+            err.code,
+            crate::error::ErrorCode::CapacityExhausted,
+            "{err:?}"
+        );
     }
 }
 

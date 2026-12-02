@@ -3629,6 +3629,16 @@ stateDiagram-v2
 - invalidReply
 - cancelled
 
+**Unit session step**: Where a unit meets the database.
+
+- begin
+- write
+- readOrLock
+- hostStateCallback
+- commit
+
+**unit retried whole** = \[begin, write, readOrLock, hostStateCallback, commit]: A unit commits once and cannot replay its writes, so a transient conflict the database detects on its session, a deadlock (`40P01`), a serialization failure (`40001`) or a lock wait past its bound (`55P03`), answers `capacity_exhausted` at every one of these steps, a series erase's write included; the unit itself is not run again, and a fresh unit runs the work again only if the caller retries. Any other storage failure keeps the step's own answer. A unit that two lock orders cross, such as a first registration after an authority read (`Proxiima.SchemaEvolution.eraseFenceOrder`) or an origin check after the unit's own fence (`Proxiima.Publication.originCheckOrder`), costs its caller one such retry.
+
 | registration | registration | merge registration |
 | --- | --- | --- |
 | absent | absent | absent |
@@ -6106,7 +6116,7 @@ stateDiagram-v2
 
 **envelope section order** = \[substrate, extensions, data]: The serialization order of structured event sections.
 
-**origin check order** = \[ownerFences, versionLock]: The shared fences of the argued original owner and of the Fact's owner the caller can see, sorted together, then the Fact's version lock. The order is not canonical across the caller's unit: a host-state unit holds its own owner's fence before its callback asks, so the check can take another owner's fence after it, the reverse of a transfer between the two. PostgreSQL then aborts one of them as a deadlock, a transient conflict: an aborted transfer reruns whole (`Proxiima.Admission.retryTransaction`), and an aborted unit answers `capacity_exhausted`, as for a commit conflict; a caller that retries opens a fresh unit.
+**origin check order** = \[ownerFences, versionLock]: The shared fences of the argued original owner and of the Fact's owner the caller can see, sorted together, then the Fact's version lock. The order is not canonical across the caller's unit: a host-state unit holds its own owner's fence before its callback asks, so the check can take another owner's fence after it, the reverse of a transfer between the two. PostgreSQL then aborts one of them as a deadlock, a transient conflict: an aborted transfer reruns whole (`Proxiima.Admission.retryTransaction`), and an aborted unit answers `capacity_exhausted` (`Proxiima.HostState.unitRetriedWhole`); a fresh unit runs only if the caller retries.
 
 **sealed event identity** = \[physicalFactId, unversionedSchema, versionedSchemaUri, occurrenceTime, bytes, blake3Digest]: The envelope identity binds the physical Fact, schema, occurrence, bytes and digest.
 
@@ -7071,7 +7081,7 @@ stateDiagram-v2
 
 **route lock retry delay millis** = 100: The per-attempt multiplier of the route revision lock retry delay, in milliseconds.
 
-**erase fence order** = \[evolutionTables, routeRevisionLock, ownerFence, membershipLocks]: Erase waits on the evolution tables, then takes the Owner's route revision lock shared, before its owner fence. Its membership tree and owner-kind locks come after the owner fence, as a holder of the Owner's shared fence takes them when it reads the Owner's authority, so neither waits for the other while holding what the other needs.
+**erase fence order** = \[evolutionTables, routeRevisionLock, ownerFence, membershipLocks]: Erase waits on the evolution tables, then takes the Owner's route revision lock shared, before its owner fence. Its membership tree and owner-kind locks come after the owner fence, as a holder of the Owner's shared fence takes them when it reads the Owner's authority, so neither waits for the other while holding what the other needs. The erase reads its admission once, under the membership tree lock of the Owner's id, and holds that lock to its commit. A first registration of the id as a person takes the same lock after the owner fence, so a person registered while a source-scope erase runs under the shared owner fence commits after the erase. A unit that read its subject's authority, which takes the owner-kind lock, and then registers the subject takes the tree lock after it, the reverse of a membership write; PostgreSQL aborts one of the two as a deadlock: an aborted transaction reruns whole (`Proxiima.Admission.retryTransaction`), and an aborted unit answers `capacity_exhausted`, which a caller that retries runs in a fresh unit (`Proxiima.HostState.unitRetriedWhole`).
 
 **cutover order** = \[runSqlThroughAnchor, transformOwnerInputs, checkpointStepConstraints, retireSourcesAndFinishClosure, runTrailingSql]: Trailing SQL follows closure and source retirement.
 

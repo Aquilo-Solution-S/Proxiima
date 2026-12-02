@@ -915,7 +915,6 @@ async fn a_whole_erase_waits_for_a_personal_unit_that_reads_its_authority() -> T
         TestResult::Ok(())
     };
     let (outcome, driven) = tokio::join!(read, drive);
-    let mut unit = Some(unit);
     let checked: TestResult = async {
         driven?;
         let snapshot = match outcome? {
@@ -931,18 +930,25 @@ async fn a_whole_erase_waits_for_a_personal_unit_that_reads_its_authority() -> T
         // The erase still waits for the fence: it was never aborted and retried,
         // which would have it wait for the owner-kind lock the unit now holds.
         wait_for_fence(&h.admin, &fence, None).await?;
-        unit.take().expect("the unit is open").commit().await?;
         Ok(())
     }
     .await;
+    // The unit commits when the checks held, which lets the waiting erase
+    // finish. `commit` consumes the unit, so a commit that fails has ended it
+    // already, and the erase is then cancelled as after a failed check. A
+    // failed check keeps the unit open until the erase is joined.
+    let (ended, unit) = match checked {
+        Ok(()) => (unit.commit().await.map_err(Into::into), None),
+        Err(error) => (Err(error), Some(unit)),
+    };
     // The erase ends here on every path, before the unit and the fixture.
     let erased = match erase.as_mut() {
-        Some(task) => Some(finished(task, checked.is_err()).await),
+        Some(task) => Some(finished(task, ended.is_err()).await),
         None => None,
     };
     drop(unit);
     h.close().await;
-    checked?;
+    ended?;
     let outcome = erased.ok_or("the erase never started")???;
     match outcome {
         proxiima_core::OwnerEraseOutcome::Completed { .. } => Ok(()),
@@ -951,7 +957,9 @@ async fn a_whole_erase_waits_for_a_personal_unit_that_reads_its_authority() -> T
 }
 
 /// Ends `task` before its test tears down: aborted first when `abort`, or
-/// when it does not finish within the test's bound, and awaited either way.
+/// when it does not finish within the test's bound, and joined either way.
+/// An aborted task ends at its next await, so the join after an abort is
+/// unbounded: a bound there could return with the task still running.
 async fn finished<T>(task: &mut tokio::task::JoinHandle<T>, abort: bool) -> TestResult<T> {
     const PATIENCE: Duration = Duration::from_secs(10);
     if abort {
@@ -961,7 +969,7 @@ async fn finished<T>(task: &mut tokio::task::JoinHandle<T>, abort: bool) -> Test
         Ok(joined) => Ok(joined?),
         Err(elapsed) => {
             task.abort();
-            let _ = tokio::time::timeout(PATIENCE, &mut *task).await;
+            let _ = (&mut *task).await;
             Err(elapsed.into())
         }
     }

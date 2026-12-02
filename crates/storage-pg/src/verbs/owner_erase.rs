@@ -193,10 +193,6 @@ pub(crate) async fn erase_with_lifecycle(
                 }
                 let selected = erase_selected(
                     &mut tx,
-                    Admission {
-                        auth,
-                        still_live: refusal.clone(),
-                    },
                     owner,
                     selection,
                     surfaces,
@@ -205,12 +201,7 @@ pub(crate) async fn erase_with_lifecycle(
                 )
                 .await;
                 let (cold_purge, settled_entities) = match selected {
-                    Ok(Fenced::Selected(cold_purge, settled_entities)) => {
-                        (cold_purge, settled_entities)
-                    }
-                    Ok(Fenced::Refused(reason)) => {
-                        return Ok(EraseAttempt::Refused(refused(auth, reason)));
-                    }
+                    Ok(selected) => selected,
                     Err(crate::vector_index::SettleDebtError::InFlightIntents(intents)) => {
                         drop(tx);
                         crate::vector_index::invalidate_publish_intents(pool, platform, &intents)
@@ -341,8 +332,11 @@ async fn finalize_cold_purge(
 
 /// The erase precondition, decided by the registered kind of the target id
 /// under the owner fence and the membership lock, never by the shape of the
-/// caller's request. The fence excludes every write and move that registers
-/// the owner, so this one read decides before anything is erased.
+/// caller's request. The membership lock is the id's tree lock, which every
+/// registration of the id and every membership write on it takes, and the
+/// erase holds it to its commit, so this one read decides the whole erase,
+/// under the shared fence of a source-scope erase as under the exclusive
+/// fence of a whole one (`Proxiima.SchemaEvolution.eraseFenceOrder`).
 ///
 /// A user owner is erased only with the host drop proof the engine verified.
 /// A personal target never erases a registered group. Any other owner (a
@@ -583,32 +577,16 @@ async fn delete_selected_sketches(tx: &mut Tx<'_>) -> Result<u64, StorageError> 
     Ok(memories.saturating_add(goals))
 }
 
-/// The erase's admission, which a source-scope erase reads again
-/// ([`erase_selected`]).
-pub(crate) struct Admission<'a> {
-    auth: &'a EraseAuthorization,
-    still_live: OwnerEraseRefusal,
-}
-
-/// What [`erase_selected`] did under the owner fence.
-pub(crate) enum Fenced {
-    /// The admission read again under the shared fence refuses the erase.
-    Refused(OwnerEraseRefusal),
-    /// The selection was erased, with its object debt and settled entities.
-    Selected(ColdPurgePlan, Vec<uuid::Uuid>),
-}
-
-/// Erase the selection under the owner fence [`fence_erased_owner`] took.
-#[allow(clippy::too_many_arguments)] // the erase's admission, scope, surfaces and stores
+/// Erase the selection under the owner fence [`fence_erased_owner`] took,
+/// returning its object debt and settled entities.
 async fn erase_selected(
     tx: &mut Tx<'_>,
-    admission: Admission<'_>,
     owner: OwnerId,
     scope: SelectionScope<'_>,
     surfaces: &OwnerSurfaces,
     lifecycle: Option<&crate::RegisteredHostStateLifecycle>,
     vectors: &crate::vector_index::StoreVectors,
-) -> Result<Fenced, crate::vector_index::SettleDebtError> {
+) -> Result<(ColdPurgePlan, Vec<uuid::Uuid>), crate::vector_index::SettleDebtError> {
     // Core membership state is outside the spiice surface contract. Remove
     // the erased person's rows and the erased group's parent edge in this
     // transaction; membership triggers maintain the projection. Their tree
@@ -628,17 +606,6 @@ async fn erase_selected(
             .map_err(map_err)?;
     }
     open_erase_bookkeeping(tx, surfaces, owner, scope).await?;
-    // A source-scope erase holds the owner fence shared, as every writer
-    // does, so a write may have registered the owner since the admission was
-    // read; the owner registry takes no lock of its own on a first write. The
-    // admission is read again before anything is erased. The whole-owner
-    // erase read it under its exclusive fence, which excludes every write.
-    if let SelectionScope::Source(_) = scope
-        && let Some(reason) =
-            erase_precondition(tx, admission.auth, owner, admission.still_live).await?
-    {
-        return Ok(Fenced::Refused(reason));
-    }
     let settled_entities = if matches!(vectors, crate::vector_index::StoreVectors::Remote(_)) {
         let entities = lock_selected_embedding_keys(tx, owner, scope).await?;
         let in_flight = match scope {
@@ -711,10 +678,7 @@ async fn erase_selected(
     let mut entries = blobs.cold_purge.entries().to_vec();
     entries.sort_unstable_by(|a, b| a.object_key.cmp(&b.object_key));
     entries.dedup_by(|a, b| a.object_key == b.object_key);
-    Ok(Fenced::Selected(
-        ColdPurgePlan::from_entries(entries),
-        settled_entities,
-    ))
+    Ok((ColdPurgePlan::from_entries(entries), settled_entities))
 }
 
 fn validate_lifecycle_dispatch(
@@ -2374,20 +2338,8 @@ mod tests {
             super::fence_erased_owner(&mut tx, owner, super::SelectionScope::Source(&source))
                 .await
                 .map_err(crate::vector_index::SettleDebtError::Storage)?;
-            let auth = proxiima_core::owner_inverse::EraseAuthorization::new_for_tests(
-                proxiima_core::owner_inverse::OwnerEraseTarget::PersonalSourceScope {
-                    user_id: owner.as_user(),
-                    source_id: source.clone(),
-                    drop_event_id: "test-drop".into(),
-                },
-            );
             super::erase_selected(
                 &mut tx,
-                super::Admission {
-                    auth: &auth,
-                    still_live:
-                        proxiima_core::owner_inverse::OwnerEraseRefusal::SourceScopeOwnerStillLive,
-                },
                 owner,
                 super::SelectionScope::Source(&source),
                 erase_pg.surfaces(),

@@ -314,36 +314,70 @@ fn source_fence_key(owner: OwnerId, source: &str) -> String {
     format!("proxiima-source-fence:{}:{source}", owner.into_inner())
 }
 
-async fn wait_for_ungranted_advisory_label(
+/// The one bound on this file's waits. A test takes its deadline once,
+/// `BOUND` from the start of its gated interval, and every handshake on
+/// `pg_locks`, gate release and join in that interval ends by it.
+const BOUND: Duration = Duration::from_secs(10);
+
+/// The erase's SQL lock timeout in [`fresh_owner_erase_pg`]'s store, above a
+/// whole gated interval, so a gated attempt never times out and retries
+/// inside one.
+const FIXTURE_LOCK_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// The deadline of a gated interval that starts now.
+fn deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + BOUND
+}
+
+/// The backend of this test's database that waits on the advisory lock
+/// `key`, and, when `blocker` names a backend, is blocked by it.
+async fn advisory_waiter(
     pool: &PgPool,
-    label: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    key: i64,
+    blocker: Option<i32>,
+    deadline: tokio::time::Instant,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    let waiter = tokio::time::timeout_at(deadline, async {
         loop {
-            let waiting: bool = sqlx::query_scalar(
-                "WITH lock_key AS (
-                     SELECT hashtextextended($1, 0) AS key
-                 )
-                 SELECT EXISTS (
-                     SELECT 1
-                       FROM pg_locks l
-                       CROSS JOIN lock_key k
-                      WHERE l.locktype = 'advisory'
-                        AND NOT l.granted
-                        AND l.classid::bigint = ((k.key >> 32) & 4294967295)
-                        AND l.objid::bigint = (k.key & 4294967295)
-                 )",
+            let waiter: Option<i32> = sqlx::query_scalar(
+                "SELECT l.pid
+                   FROM pg_locks l
+                  WHERE l.locktype = 'advisory'
+                    AND NOT l.granted
+                    AND l.database = (SELECT oid FROM pg_database
+                                       WHERE datname = current_database())
+                    AND l.classid::bigint = (($1::bigint >> 32) & 4294967295)
+                    AND l.objid::bigint = ($1::bigint & 4294967295)
+                    AND ($2::integer IS NULL OR $2 = ANY (pg_blocking_pids(l.pid)))
+                  LIMIT 1",
             )
-            .bind(label)
-            .fetch_one(pool)
+            .bind(key)
+            .bind(blocker)
+            .fetch_optional(pool)
             .await?;
-            if waiting {
-                return Ok::<(), sqlx::Error>(());
+            if let Some(waiter) = waiter {
+                return Ok::<i32, sqlx::Error>(waiter);
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await??;
+    Ok(waiter)
+}
+
+async fn advisory_label_key(pool: &PgPool, label: &str) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT hashtextextended($1, 0)")
+        .bind(label)
+        .fetch_one(pool)
+        .await
+}
+
+async fn wait_for_ungranted_advisory_label(
+    pool: &PgPool,
+    label: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let key = advisory_label_key(pool, label).await?;
+    advisory_waiter(pool, key, None, deadline()).await?;
     Ok(())
 }
 
@@ -351,32 +385,7 @@ async fn wait_for_ungranted_advisory_key(
     pool: &PgPool,
     key: i64,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let waiting: bool = sqlx::query_scalar(
-                "WITH lock_key AS (
-                     SELECT $1::bigint AS key
-                 )
-                 SELECT EXISTS (
-                     SELECT 1
-                       FROM pg_locks l
-                       CROSS JOIN lock_key k
-                      WHERE l.locktype = 'advisory'
-                        AND NOT l.granted
-                        AND l.classid::bigint = ((k.key >> 32) & 4294967295)
-                        AND l.objid::bigint = (k.key & 4294967295)
-                 )",
-            )
-            .bind(key)
-            .fetch_one(pool)
-            .await?;
-            if waiting {
-                return Ok::<(), sqlx::Error>(());
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await??;
+    advisory_waiter(pool, key, None, deadline()).await?;
     Ok(())
 }
 
@@ -395,13 +404,16 @@ async fn hold_session_advisory_lock(
 async fn release_session_advisory_lock(
     connection: &mut sqlx::pool::PoolConnection<Postgres>,
     key: i64,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let unlocked: bool = sqlx::query_scalar("SELECT pg_advisory_unlock($1)")
         .bind(key)
         .fetch_one(&mut **connection)
         .await?;
-    assert!(unlocked, "the test must release its session advisory lock");
-    Ok(())
+    if unlocked {
+        Ok(())
+    } else {
+        Err("the test did not hold its session advisory lock".into())
+    }
 }
 
 async fn fresh_owner_erase_pg() -> (String, PgStorage) {
@@ -412,6 +424,8 @@ async fn fresh_owner_erase_pg() -> (String, PgStorage) {
     let pg = PgStorage::connect_for_tests(db_url(&db_name))
         .await
         .expect("connect");
+    pg.platform_scope_for_host()
+        .set_fence_lock_timeout(FIXTURE_LOCK_TIMEOUT);
     (db_name, pg)
 }
 
@@ -1786,12 +1800,14 @@ async fn erasing_a_users_id_through_the_group_path_without_the_drop_proof_is_ref
     result.expect("user id through the group path");
 }
 
-/// A group source-scope erase holds the owner fence shared, as a writer does.
-/// A retention write under that shared fence registers the id as a person
-/// after the erase read its admission; the erase reads it again before it
-/// erases anything, and refuses the person it has no drop proof for.
+/// A group source-scope erase holds the owner fence shared, as a writer does,
+/// and reads its admission under the id's membership tree lock, which it holds
+/// to its commit. A retention write that registers the id as a person takes
+/// the same lock after its own shared fence, so it waits behind the erase:
+/// the erase completes on the admission it read, and the person is registered
+/// after it commits.
 #[tokio::test]
-async fn a_group_source_erase_refuses_an_id_registered_as_a_person_while_it_runs() {
+async fn a_personal_registration_waits_behind_a_group_source_erase() {
     use proxiima_core::KeepDays;
     use proxiima_core::storage_ports::RetentionPort;
 
@@ -1799,16 +1815,28 @@ async fn a_group_source_erase_refuses_an_id_registered_as_a_person_while_it_runs
     let result: Result<(), Box<dyn std::error::Error>> = async {
         let pool = pg.pool_for_tests();
         let group_id = GroupId::new(Uuid::now_v7());
+        let person = OwnerId::from(UserId::new(group_id.into_inner()));
         let source = SourceId::new("registered-while-erased");
+        let keep = KeepDays::new(30)?;
         // The holder regime lock, which the erase's bookkeeping takes shared
-        // after its first admission read.
+        // after its admission read.
         let regime: i64 = sqlx::query_scalar("SELECT proxiima_core.holder_regime_lock_key()")
             .fetch_one(pool)
             .await?;
         let mut gate = hold_session_advisory_lock(pool, regime).await?;
+        let gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *gate)
+            .await?;
+        let tree = advisory_label_key(
+            pool,
+            &format!("proxiima-group-tree:{}", group_id.into_inner()),
+        )
+        .await?;
+        // The gated interval: from here every wait ends by this deadline.
+        let deadline = deadline();
         let erase_pg = pg.clone();
         let erase_source = source.clone();
-        let mut erase = tokio::spawn(async move {
+        let mut erase = Spawned::new(async move {
             let auth = EraseAuthorization::new_for_tests(OwnerEraseTarget::GroupSourceScope {
                 group_id,
                 source_id: erase_source.clone(),
@@ -1822,54 +1850,84 @@ async fn a_group_source_erase_refuses_an_id_registered_as_a_person_while_it_runs
                 )
                 .await
         });
+        let mut registration = None;
         let driven: Result<(), Box<dyn std::error::Error>> = async {
-            wait_for_ungranted_advisory_key(pool, regime).await?;
-            let person = OwnerId::from(UserId::new(group_id.into_inner()));
-            pg.set_retention(
-                &OwnerWritePermit::new_for_tests(person, MemoryKind::Fact),
-                &SchemaId::new("core/test-fact-v1".to_string()),
-                Some(KeepDays::new(30)?),
-            )
-            .await?;
-            release_session_advisory_lock(&mut gate, regime).await?;
+            // The erase has read its admission and holds the tree lock.
+            let erase_pid = advisory_waiter(pool, regime, Some(gate_pid), deadline).await?;
+            let register_pg = pg.clone();
+            registration = Some(Spawned::new(async move {
+                register_pg
+                    .set_retention(
+                        &OwnerWritePermit::new_for_tests(person, MemoryKind::Fact),
+                        &SchemaId::new("core/test-fact-v1".to_string()),
+                        Some(keep),
+                    )
+                    .await
+            }));
+            // The registration waits on that tree lock, behind the erase.
+            advisory_waiter(pool, tree, Some(erase_pid), deadline).await?;
             Ok(())
         }
         .await;
+        let unlocked = match tokio::time::timeout_at(
+            deadline,
+            release_session_advisory_lock(&mut gate, regime),
+        )
+        .await
+        {
+            Ok(unlocked) => unlocked,
+            Err(elapsed) => Err(elapsed.into()),
+        };
         drop(gate);
-        // The erase ends here on every path, before the database is dropped.
-        let finished = finished(&mut erase, driven.is_err()).await;
         driven?;
-        let outcome = finished??;
-        match outcome {
-            OwnerEraseOutcome::Refused {
-                reason: OwnerEraseRefusal::PersonalDropNotVerified,
-                ..
-            } => Ok(()),
-            other => Err(format!("expected PersonalDropNotVerified, got {other:?}").into()),
+        unlocked?;
+        let outcome = erase.finished(deadline).await??;
+        let mut registration = registration.ok_or("the registration never started")?;
+        registration.finished(deadline).await??;
+        if !matches!(outcome, OwnerEraseOutcome::Completed { .. }) {
+            return Err(format!("expected the erase to complete, got {outcome:?}").into());
         }
+        let kind: Option<String> =
+            sqlx::query_scalar("SELECT kind::text FROM proxiima_core.owners WHERE owner_id = $1")
+                .bind(person.into_inner())
+                .fetch_optional(pool)
+                .await?;
+        if kind.as_deref() != Some("personal") {
+            return Err(format!("expected the id registered as a person, got {kind:?}").into());
+        }
+        Ok(())
     }
     .await;
     let _ = drop_db(&db_name).await;
-    result.expect("a source erase meets a registration under the shared fence");
+    result.expect("a personal registration waits behind a source erase");
 }
 
-/// Ends `task` before its test tears down: aborted first when `abort`, or
-/// when it does not finish within the test's bound, and awaited either way.
-async fn finished<T>(
-    task: &mut tokio::task::JoinHandle<T>,
-    abort: bool,
-) -> Result<T, Box<dyn std::error::Error>> {
-    const PATIENCE: Duration = Duration::from_secs(10);
-    if abort {
-        task.abort();
+/// A task a test spawned. Dropping the guard aborts the task, so every path
+/// out of the test stops it: a failed handshake, a failed unlock, or a join
+/// that missed its deadline.
+struct Spawned<T>(tokio::task::JoinHandle<T>);
+
+impl<T: Send + 'static> Spawned<T> {
+    fn new(task: impl std::future::Future<Output = T> + Send + 'static) -> Self {
+        Self(tokio::spawn(task))
     }
-    match tokio::time::timeout(PATIENCE, &mut *task).await {
-        Ok(joined) => Ok(joined?),
-        Err(elapsed) => {
-            task.abort();
-            let _ = tokio::time::timeout(PATIENCE, &mut *task).await;
-            Err(elapsed.into())
-        }
+
+    fn is_finished(&self) -> bool {
+        self.0.is_finished()
+    }
+
+    /// The task's output by `deadline`.
+    async fn finished(
+        &mut self,
+        deadline: tokio::time::Instant,
+    ) -> Result<T, Box<dyn std::error::Error>> {
+        Ok(tokio::time::timeout_at(deadline, &mut self.0).await??)
+    }
+}
+
+impl<T> Drop for Spawned<T> {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -2329,11 +2387,11 @@ async fn owner_erase_includes_a_fact_that_committed_before_its_fence() {
 
         release_session_advisory_lock(&mut admission_gate, ADMISSION_GATE).await?;
         drop(admission_gate);
-        let late_outcome = tokio::time::timeout(Duration::from_secs(10), late).await???;
+        let late_outcome = tokio::time::timeout(BOUND, late).await???;
         assert!(!late_outcome.idempotent_replay);
         let late_t = late_outcome.memory_id.into_inner();
 
-        let erase_result = tokio::time::timeout(Duration::from_secs(10), erase).await??;
+        let erase_result = tokio::time::timeout(BOUND, erase).await??;
         assert!(
             erase_result.is_ok(),
             "the erase must wait for the in-flight admission, not refuse: {erase_result:?}"
@@ -2419,11 +2477,11 @@ async fn source_erase_includes_a_fact_that_committed_before_its_fence() {
 
         release_session_advisory_lock(&mut admission_gate, ADMISSION_GATE).await?;
         drop(admission_gate);
-        let late_outcome = tokio::time::timeout(Duration::from_secs(10), late).await???;
+        let late_outcome = tokio::time::timeout(BOUND, late).await???;
         assert!(!late_outcome.idempotent_replay);
         let late_t = late_outcome.memory_id.into_inner();
 
-        let erase_result = tokio::time::timeout(Duration::from_secs(10), erase).await??;
+        let erase_result = tokio::time::timeout(BOUND, erase).await??;
         assert!(
             erase_result.is_ok(),
             "the source erase must wait for the in-flight admission: {erase_result:?}"
@@ -2511,14 +2569,13 @@ async fn source_erase_allows_different_source_admission_while_lifecycle_locked()
                 .ingest_fact_atomic(&survivor_permit, &draft(Some(("source-b", "key-b"))), None)
                 .await
         });
-        let surviving_admission =
-            tokio::time::timeout(Duration::from_secs(10), survivor).await???;
+        let surviving_admission = tokio::time::timeout(BOUND, survivor).await???;
         assert!(!surviving_admission.idempotent_replay);
         let surviving_t = surviving_admission.memory_id.into_inner();
         assert_ne!(erased_admission.handle, surviving_admission.handle);
 
         lifecycle_gate.commit().await?;
-        let erase_result = tokio::time::timeout(Duration::from_secs(10), erase).await??;
+        let erase_result = tokio::time::timeout(BOUND, erase).await??;
         assert!(
             matches!(erase_result, Ok(OwnerEraseOutcome::Completed { .. })),
             "source-A erase should complete after its lifecycle gate opens: {erase_result:?}"
@@ -2616,13 +2673,13 @@ async fn owner_erase_excludes_a_memory_transferred_away_before_its_fence() {
 
         release_session_advisory_lock(&mut transfer_gate, TRANSFER_GATE).await?;
         drop(transfer_gate);
-        let transferred = tokio::time::timeout(Duration::from_secs(10), transfer).await??;
+        let transferred = tokio::time::timeout(BOUND, transfer).await??;
         assert!(
             transferred?,
             "the transfer should commit after its trigger opens"
         );
 
-        let erase_result = tokio::time::timeout(Duration::from_secs(10), erase).await??;
+        let erase_result = tokio::time::timeout(BOUND, erase).await??;
         // The transfer holds both endpoint fences when the erase queues, so
         // the erase waits and then selects a scope the Memory has already left.
         // It succeeds having erased nothing of the moved series.
@@ -2719,13 +2776,13 @@ async fn destination_erase_includes_a_memory_transferred_in_before_its_fence() {
 
         release_session_advisory_lock(&mut transfer_gate, TRANSFER_GATE).await?;
         drop(transfer_gate);
-        let transferred = tokio::time::timeout(Duration::from_secs(10), transfer).await??;
+        let transferred = tokio::time::timeout(BOUND, transfer).await??;
         assert!(
             transferred?,
             "the transfer should commit after its trigger opens"
         );
 
-        let erase_result = tokio::time::timeout(Duration::from_secs(10), erase).await??;
+        let erase_result = tokio::time::timeout(BOUND, erase).await??;
         // The erase acquires the destination fence only after the transfer
         // commits, so the moved Memory is outside the scope it then selects.
         assert!(
@@ -2822,8 +2879,8 @@ async fn destination_source_erase_includes_a_series_transferred_in_before_its_fe
 
         release_session_advisory_lock(&mut transfer_gate, TRANSFER_GATE).await?;
         drop(transfer_gate);
-        assert!(tokio::time::timeout(Duration::from_secs(10), transfer).await???);
-        let erase_result = tokio::time::timeout(Duration::from_secs(10), erase).await??;
+        assert!(tokio::time::timeout(BOUND, transfer).await???);
+        let erase_result = tokio::time::timeout(BOUND, erase).await??;
         assert!(
             erase_result.is_ok(),
             "destination source erase must complete after the transfer commits: {erase_result:?}"
@@ -2897,7 +2954,7 @@ async fn owner_erase_includes_a_goal_that_committed_before_its_fence() {
 
         release_session_advisory_lock(&mut admission_gate, ADMISSION_GATE).await?;
         drop(admission_gate);
-        let goal_outcome = tokio::time::timeout(Duration::from_secs(10), goal).await??;
+        let goal_outcome = tokio::time::timeout(BOUND, goal).await??;
         let goal_outcome =
             goal_outcome.map_err(|error| std::io::Error::other(error.to_string()))?;
         let goal_t = goal_outcome.t;
@@ -2905,7 +2962,7 @@ async fn owner_erase_includes_a_goal_that_committed_before_its_fence() {
             .write_act_t
             .expect("the Goal admission must return its lifecycle write-act");
 
-        let erase_result = tokio::time::timeout(Duration::from_secs(10), erase).await??;
+        let erase_result = tokio::time::timeout(BOUND, erase).await??;
         assert!(
             erase_result.is_ok(),
             "the erase must wait for the in-flight Goal write: {erase_result:?}"
@@ -3028,8 +3085,8 @@ async fn a_locker_that_raced_a_transfer_ends_up_holding_the_new_owners_fence() {
 
         release_session_advisory_lock(&mut transfer_gate, TRANSFER_GATE).await?;
         drop(transfer_gate);
-        assert!(tokio::time::timeout(Duration::from_secs(10), transfer).await???);
-        let (pid, tx) = tokio::time::timeout(Duration::from_secs(10), locker).await???;
+        assert!(tokio::time::timeout(BOUND, transfer).await???);
+        let (pid, tx) = tokio::time::timeout(BOUND, locker).await???;
 
         assert_eq!(
             owner_fence_modes_held(pool, pid, destination).await?,
@@ -3258,16 +3315,15 @@ async fn a_late_pin_and_a_transfer_of_its_owners_deadlock_and_the_loser_retries(
 
         let (fenced_tx, fenced) = tokio::sync::oneshot::channel();
         let (go_tx, go) = tokio::sync::oneshot::channel();
-        let writer = tokio::spawn(writer_attempt(pool.clone(), Some((fenced_tx, go))));
+        let mut writer = Spawned::new(writer_attempt(pool.clone(), Some((fenced_tx, go))));
         fenced.await?;
-        let transfer = tokio::spawn(transfer_attempt(pool.clone()));
+        let mut transfer = Spawned::new(transfer_attempt(pool.clone()));
         wait_for_ungranted_advisory_label(&pool, &owner_fence_key(y)).await?;
         go_tx.send(()).expect("writer is parked");
 
-        let (written, transferred) = tokio::time::timeout(Duration::from_secs(30), async {
-            tokio::join!(writer, transfer)
-        })
-        .await?;
+        let deadline = deadline();
+        let written = writer.finished(deadline).await;
+        let transferred = transfer.finished(deadline).await;
         let (written, transferred) = (written?, transferred?);
         let victim = match (&written, &transferred) {
             (Err(_), Ok(())) => Victim::Writer,
@@ -3319,7 +3375,7 @@ async fn a_writer_pinning_late_and_a_transfer_both_finish_after_the_cycle() {
         let mut gate = hold_session_advisory_lock(pool, WRITER_GATE).await?;
 
         let writer_pg = pg.clone();
-        let writer = tokio::spawn(async move {
+        let mut writer = Spawned::new(async move {
             let mut command = draft(None);
             command.refs = vec![pinned];
             writer_pg
@@ -3332,7 +3388,7 @@ async fn a_writer_pinning_late_and_a_transfer_both_finish_after_the_cycle() {
         });
         wait_for_ungranted_advisory_key(pool, WRITER_GATE).await?;
         let transfer_pg = pg.clone();
-        let transfer = tokio::spawn(async move {
+        let mut transfer = Spawned::new(async move {
             transfer_pg
                 .transfer_to_owner(
                     &OwnerWritePermit::transfer_for_tests(x, MemoryKind::Fact, y),
@@ -3347,10 +3403,9 @@ async fn a_writer_pinning_late_and_a_transfer_both_finish_after_the_cycle() {
         release_session_advisory_lock(&mut gate, WRITER_GATE).await?;
         drop(gate);
 
-        let (written, transferred) = tokio::time::timeout(Duration::from_secs(30), async {
-            tokio::join!(writer, transfer)
-        })
-        .await?;
+        let deadline = deadline();
+        let written = writer.finished(deadline).await;
+        let transferred = transfer.finished(deadline).await;
         let written = written??;
         assert!(transferred??, "the transfer commits");
         let owner_of = |t: Uuid| async move {
@@ -3406,7 +3461,7 @@ async fn a_writer_pinning_late_queues_behind_a_transfer_that_went_first() {
         let mut gate = hold_session_advisory_lock(pool, TRANSFER_GATE).await?;
 
         let transfer_pg = pg.clone();
-        let transfer = tokio::spawn(async move {
+        let mut transfer = Spawned::new(async move {
             transfer_pg
                 .transfer_to_owner(
                     &OwnerWritePermit::transfer_for_tests(x, MemoryKind::Fact, y),
@@ -3419,7 +3474,7 @@ async fn a_writer_pinning_late_queues_behind_a_transfer_that_went_first() {
         });
         wait_for_ungranted_advisory_key(pool, TRANSFER_GATE).await?;
         let writer_pg = pg.clone();
-        let writer = tokio::spawn(async move {
+        let mut writer = Spawned::new(async move {
             let mut command = draft(None);
             command.refs = vec![pinned];
             writer_pg
@@ -3435,8 +3490,11 @@ async fn a_writer_pinning_late_queues_behind_a_transfer_that_went_first() {
         release_session_advisory_lock(&mut gate, TRANSFER_GATE).await?;
         drop(gate);
 
-        assert!(tokio::time::timeout(Duration::from_secs(30), transfer).await???);
-        let written = tokio::time::timeout(Duration::from_secs(30), writer).await???;
+        let deadline = deadline();
+        let transferred = transfer.finished(deadline).await;
+        let written = writer.finished(deadline).await;
+        assert!(transferred??);
+        let written = written??;
         let owner: Uuid =
             sqlx::query_scalar("SELECT owner_id FROM proxiima_core.memory WHERE t = $1")
                 .bind(written.memory_id.into_inner())
