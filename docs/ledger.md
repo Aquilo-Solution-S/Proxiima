@@ -1733,6 +1733,15 @@ stateDiagram-v2
 
 - project target: Live wins over readable forgotten or erased witnesses, and other targets are redacted.
 
+| target projection | named |
+| --- | --- |
+| visible | yes |
+| forgotten | yes |
+| erased | no |
+| redacted | no |
+
+- named: A page cursor names a target only where its reader reads it, or would were it not forgotten, or where the request named it: an erased or redacted target ends no page that leaves edges for the next.
+
 | provenance | local ancestor kinds |
 | --- | --- |
 | undeclared | \[origin, read] |
@@ -3440,7 +3449,7 @@ stateDiagram-v2
 | no | yes | no |
 | no | no | no |
 
-- change fact read: A goal-change Fact names Goal versions, so it is read where its owner's Facts and Goals both are; it is written at its Goal's owner and, like the Goal, never transfers.
+- change fact read: A goal-change Fact names Goal versions, so it is read where its owner's Facts and Goals both are; it is written at its Goal's owner and, like the Goal, never transfers. It is no pin target, so no row stored under this rule names it to a reader this rule refuses, after an erase or from another owner or store: an origin, reference, fork anchor or Goal evidence naming one is refused, whether declared, carried into a revision or copied by a fork or a migration, and a certified read of one is not kept. Only a row stored before this rule keeps such a pin, as that original row and in the field that held it.
 
 | trimmed display length | display admitted |
 | --- | --- |

@@ -737,11 +737,11 @@ pub struct GoalLifecycleArgs {
     pub idempotency_key: Option<String>,
 }
 
-async fn existing_goal_owner(
+async fn existing_goal(
     ctx: &ToolCtx,
     prior: crate::GoalId,
     space: Option<&str>,
-) -> Result<crate::OwnerId, ToolError> {
+) -> Result<crate::verbs::query::GoalRow, ToolError> {
     let selected = space
         .map(|raw| {
             super::memory_spaces::resolve_space_owner(
@@ -769,7 +769,7 @@ async fn existing_goal_owner(
     if selected.is_some_and(|space| space.owner != row.owner) {
         return Err(ToolError::NotFound("Goal not found".into()));
     }
-    Ok(row.owner)
+    Ok(row)
 }
 
 async fn goal_transition(
@@ -780,7 +780,7 @@ async fn goal_transition(
     idempotency_key: Option<String>,
 ) -> Result<GoalWriteOutput, ToolError> {
     let prior = ctx.resolve_goal(goal)?;
-    let owner = existing_goal_owner(&ctx, prior, space).await?;
+    let owner = existing_goal(&ctx, prior, space).await?.owner;
     let request_id = IdempotencyKey::optional_or_generated("goal_transition", idempotency_key)
         .map_err(ToolError::InvalidInput)?;
     let engine = ctx.engine();
@@ -820,7 +820,9 @@ async fn goal_mark_achieved(
     args: GoalMarkAchievedArgs,
 ) -> Result<GoalWriteOutput, ToolError> {
     let prior = ctx.resolve_goal(&args.goal)?;
-    let owner = existing_goal_owner(&ctx, prior, args.space.as_deref()).await?;
+    let owner = existing_goal(&ctx, prior, args.space.as_deref())
+        .await?
+        .owner;
     let evidence = resolve_goal_evidence_handles(&ctx, &args.evidence).await?;
     let request_id =
         IdempotencyKey::optional_or_generated("goal_mark_achieved", args.idempotency_key)
@@ -863,11 +865,12 @@ pub struct GoalModifyArgs {
 
 async fn goal_modify(ctx: ToolCtx, args: GoalModifyArgs) -> Result<GoalWriteOutput, ToolError> {
     let prior = ctx.resolve_goal(&args.goal)?;
-    let owner = existing_goal_owner(&ctx, prior, args.space.as_deref()).await?;
+    let row = existing_goal(&ctx, prior, args.space.as_deref()).await?;
+    let owner = row.owner;
     let payload = encode_goal_payload(&ctx, args.payload)?;
     let evidence = match args.evidence.as_ref() {
         Some(evidence) => Some(resolve_goal_evidence_handles(&ctx, evidence).await?),
-        None => None,
+        None => restated_remote_evidence(&ctx, &row.evidence).await?,
     };
     let motivated_by = match args.motivated_by.as_ref() {
         Some(handles) => Some(resolve_goal_motivations(&ctx, handles)?),
@@ -1080,6 +1083,28 @@ pub(crate) async fn resolve_goal_evidence_handles(
             }
         })
         .collect())
+}
+
+/// An omitted evidence list carries forward, but the store carries only its own
+/// ids: evidence of another store is read again at its source and restated, so
+/// it passes the admission fresh evidence passes (`Proxiima.Goals.changeFactRead`).
+/// `None` when the prior version names no evidence of another store.
+async fn restated_remote_evidence(
+    ctx: &ToolCtx,
+    prior_evidence: &[crate::MemoryId],
+) -> Result<Option<Vec<GoalEvidenceRef>>, ToolError> {
+    let store_number = ctx.engine().store_number();
+    if prior_evidence
+        .iter()
+        .all(|id| crate::memory_store_number(id.into_inner()) == store_number)
+    {
+        return Ok(None);
+    }
+    let handles: Vec<String> = prior_evidence
+        .iter()
+        .map(|id| id.into_inner().to_string())
+        .collect();
+    resolve_goal_evidence_handles(ctx, &handles).await.map(Some)
 }
 
 fn resolve_goal_motivations(

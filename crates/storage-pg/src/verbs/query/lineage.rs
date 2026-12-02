@@ -7,8 +7,7 @@ use proxiima_core::verbs::query::{
 };
 use proxiima_core::verbs::schema::MemorySearchProjection;
 use proxiima_core::{
-    Edge, EdgeEndpoint, EdgeKind, EdgeTargetProjection, EntityRef, MemoryId, MemoryKind, OwnerId,
-    SchemaId, StorageError,
+    Edge, EdgeEndpoint, EdgeKind, EntityRef, MemoryId, MemoryKind, OwnerId, SchemaId, StorageError,
 };
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -190,7 +189,7 @@ struct Walked {
 }
 
 /// The page of `walked`, cut by [`proxiima_core::page_end`] so that its
-/// cursor names no redacted target, or `None` when that cut needs hops past
+/// cursor names no erased or redacted target, or `None` when that cut needs hops past
 /// the ones read.
 async fn assemble_lineage_page_on_connection(
     connection: &mut PgConnection,
@@ -232,8 +231,7 @@ async fn assemble_lineage_page_on_connection(
         .map(|h| project_lineage_edge(h, &live, &unread))
         .collect();
     let end = proxiima_core::page_end(edges.len(), page_len, |at| {
-        live.contains_key(&MemoryId::new(hops[at].src))
-            && edges[at].edge.target != EdgeTargetProjection::Redacted
+        live.contains_key(&MemoryId::new(hops[at].src)) && edges[at].edge.target.names_target()
     });
     if end == hops.len() && !exhausted {
         return Ok(None);

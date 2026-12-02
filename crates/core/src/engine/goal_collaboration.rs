@@ -62,6 +62,11 @@ impl Engine {
         let (queued_spaces, _write_guard) = self
             .embedding_spaces_for_write(&owner, schema.as_str())
             .await?;
+        let other_store_pins = request
+            .other_store_pins
+            .iter()
+            .map(|origin| origin.pin_target("source"))
+            .collect::<Result<Vec<_>, _>>()?;
         let permit = crate::ForkCommandPermit::new(
             scope.clone(),
             request.source,
@@ -69,6 +74,7 @@ impl Engine {
             destination,
             queued_spaces,
             authz.bound_reads(),
+            other_store_pins,
         );
         self.storage()
             .goal_command

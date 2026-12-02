@@ -170,8 +170,7 @@ fn page_hops(
         .map(|hop| project_hop_edge(hop, visible))
         .collect();
     let end = crate::page_end(edges.len(), page_len, |at| {
-        edges[at].target != EdgeTargetProjection::Redacted
-            || named == Some(hops[at].target.entity())
+        edges[at].target.names_target() || named == Some(hops[at].target.entity())
     });
     let truncated = end < hops.len();
     hops.truncate(end);

@@ -408,6 +408,21 @@ fn projected_target_precedence_matches_ledger_vectors() {
 }
 
 #[test]
+fn a_named_target_matches_ledger_vectors() {
+    let endpoint = EdgeEndpoint::memory(MemoryKind::Fact, MemoryId::new(uuid::Uuid::now_v7()));
+    for row in ledger_rows::<[String; 1], bool>("Proxiima.Edges.TargetProjection.named", 4) {
+        let projection = match row.input[0].as_str() {
+            "visible" => EdgeTargetProjection::visible(endpoint),
+            "forgotten" => EdgeTargetProjection::Forgotten,
+            "erased" => EdgeTargetProjection::Erased,
+            "redacted" => EdgeTargetProjection::Redacted,
+            other => panic!("unknown target projection {other}"),
+        };
+        assert_eq!(projection.names_target(), row.out, "{:?}", row.input);
+    }
+}
+
+#[test]
 fn a_page_that_leaves_edges_ends_on_one_its_reader_may_name() {
     // `n` names a target; `r` is redacted.
     let cut = |edges: &str, limit| page_end(edges.len(), limit, |at| &edges[at..=at] == "n");

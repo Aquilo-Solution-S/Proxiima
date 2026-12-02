@@ -117,6 +117,157 @@ async fn a_pin_to_an_erased_memory_reads_erased_target() {
     result.expect("erased targets");
 }
 
+/// `Proxiima.Edges.TargetProjection.named`: a page that leaves edges for the
+/// next ends on a target its reader may name, and an erased one is not:
+/// paged one edge at a time, the lineage walk and the edge listing of an
+/// Abstraction over a kept Fact and an erased one name the erased id in no
+/// page or cursor.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the walk, the engine walk and the edge listing page one fixture"
+)]
+async fn a_page_cursor_names_no_erased_target() {
+    let split_db = clone_split_core_db("proxiima_erased_target_cursors")
+        .await
+        .expect("PG required for tests");
+    let (runtime_url, platform_url) = (
+        split_db.runtime_url().to_owned(),
+        split_db.platform_url().to_owned(),
+    );
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let personal = OwnerId::from(UserId::new(Uuid::now_v7()));
+        let group_id = GroupId::new(Uuid::now_v7());
+        let group = OwnerId::from(group_id);
+        let built = Proxiima::<AgentMemoryApp>::app()
+            .configure(|b| {
+                b.database_url(runtime_url.clone())
+                    .store_number(0)
+                    .platform_database_url(platform_url.clone())
+                    .owner(personal)
+                    .served_surface(proxiima_core::ServedSurface::All)
+            })
+            .build()
+            .await?;
+        register_abandoned_group(&platform_url, group_id).await?;
+        let tools = built.host().core_mcp_tools();
+        let engine = built.host().engine();
+        let authz = space_authz(personal, vec![personal, group], Role::admin());
+        let shared = server_issued_group_space_selector(&tools, authz.clone(), personal).await;
+        let call = |tool: &'static str, args: serde_json::Value| {
+            call_test_model_tool(&tools, authz.clone(), personal, tool, args)
+        };
+        let handle = |made: serde_json::Value| made["handle"].as_str().expect("handle").to_owned();
+        let remember = |space: serde_json::Value, title: &'static str| {
+            call(
+                "core_remember",
+                serde_json::json!({"space": space, "title": title, "body": title, "tags": []}),
+            )
+        };
+
+        // The kept Fact is older, so the erased one's edge sorts first.
+        let kept = handle(remember(serde_json::json!("current"), "kept fact").await?);
+        let erased = handle(remember(serde_json::json!(shared), "group fact").await?);
+        let derived = handle(
+            call(
+                "core_derive",
+                serde_json::json!({
+                    "kind": "Abstraction",
+                    "title": "personal conclusion",
+                    "body": "personal conclusion",
+                    "source_handles": [kept, erased],
+                    "model_id": "test-model"
+                }),
+            )
+            .await?,
+        );
+        erase_group(engine, group_id).await?;
+        let derived_id = proxiima_core::MemoryId::new(Uuid::parse_str(&derived)?);
+        let names = |seen: &str| seen.contains(&erased);
+
+        let mut cursor: Option<String> = None;
+        let mut targets = Vec::new();
+        for _ in 0..4 {
+            let query = cursor
+                .as_ref()
+                .map_or_else(String::new, |token| format!("&cursor={token}"));
+            let page = read_test_model_resource(
+                &tools,
+                authz.clone(),
+                personal,
+                &format!("proxiima://memory/{derived}/lineage?limit=1{query}"),
+            )
+            .await?;
+            assert!(!names(&page.to_string()), "{page}");
+            targets.extend(edge_targets(&page["edges"]).into_iter().map(str::to_owned));
+            cursor = page["next_cursor"].as_str().map(str::to_owned);
+            let Some(token) = &cursor else { break };
+            let wrapped: serde_json::Value = proxiima_core::catalog::cursor::decode_token(token)
+                .ok_or("a lineage cursor is a token")?;
+            assert!(!names(&wrapped.to_string()), "{wrapped}");
+        }
+        assert!(cursor.is_none(), "the served walk ends");
+        assert_eq!(targets, ["erased target", kept.as_str()]);
+
+        let mut after = None;
+        for _ in 0..4 {
+            let page = engine
+                .walk_memory_lineage(
+                    &authz,
+                    &proxiima::MemoryLineageRequest {
+                        owner: personal,
+                        start_memory_id: derived_id,
+                        direction: proxiima::MemoryLineageDirection::Ancestors,
+                        depth: 2,
+                        limit: 1,
+                        after,
+                    },
+                )
+                .await?;
+            let seen = format!("{:?} {:?}", page.edges, page.next_cursor);
+            assert!(!names(&seen), "{seen}");
+            after = page.next_cursor;
+            if after.is_none() {
+                break;
+            }
+        }
+        assert!(after.is_none(), "the engine walk ends");
+
+        let mut cursor = None;
+        let mut listed = 0;
+        for _ in 0..4 {
+            let page = engine
+                .read_edges(
+                    &authz,
+                    &proxiima::host::EdgeReadRequest {
+                        filter: proxiima::host::EdgeFilter {
+                            kind: None,
+                            source: Some(proxiima_core::EntityRef::Memory(derived_id)),
+                            target: None,
+                        },
+                        limit: 1,
+                        cursor,
+                    },
+                )
+                .await?;
+            listed += page.edges.len();
+            let seen = format!("{:?} {:?}", page.edges, page.next_cursor);
+            assert!(!names(&seen), "{seen}");
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert!(cursor.is_none(), "the edge listing ends");
+        assert_eq!(listed, 2, "both origins are listed");
+
+        built.shutdown().await;
+        Ok(())
+    }
+    .await;
+    result.expect("erased target cursors");
+}
+
 /// An abandoned group: registered as a group, with no members, so its owner
 /// may be erased.
 pub(super) async fn register_abandoned_group(

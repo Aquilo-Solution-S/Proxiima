@@ -434,7 +434,9 @@ impl BoundReadSet {
         &self.reads
     }
 
-    /// The other-store reads, each read through the port as the caller.
+    /// The other-store reads a write keeps, each read through the port as
+    /// the caller. A goal-change Fact is read but not kept
+    /// (`Proxiima.Goals.changeFactRead`).
     ///
     /// # Errors
     ///
@@ -442,16 +444,18 @@ impl BoundReadSet {
     /// that did not come through a tool call, or one whose other-store
     /// read was never resolved.
     pub fn other_store_reads(&self) -> Result<Vec<uuid::Uuid>, crate::MemoryId> {
-        self.reads
-            .other_store()
-            .map(|memory| {
-                self.other_store
-                    .iter()
-                    .any(|read| read.handle() == memory.into_inner())
-                    .then_some(memory.into_inner())
-                    .ok_or(memory)
-            })
-            .collect()
+        let mut kept = Vec::new();
+        for memory in self.reads.other_store() {
+            let read = self
+                .other_store
+                .iter()
+                .find(|read| read.handle() == memory.into_inner())
+                .ok_or(memory)?;
+            if read.kept_as_read() {
+                kept.push(memory.into_inner());
+            }
+        }
+        Ok(kept)
     }
 
     /// The owner scope that must be able to read each of them; `None` when

@@ -2355,6 +2355,7 @@ impl OracleWorld {
                 &ForkMemoryRequest {
                     source,
                     destination: MemoryDestination::Owner(self.owners[idx].owner),
+                    other_store_pins: Vec::new(),
                     request_id: IdempotencyKey::new(format!("fork-{seq}")).expect("key"),
                 },
             )
@@ -2904,6 +2905,7 @@ impl OracleWorld {
                 &ForkMemoryRequest {
                     source: tmp_abs,
                     destination: MemoryDestination::Owner(self.owners[owner_idx].owner),
+                    other_store_pins: Vec::new(),
                     request_id: IdempotencyKey::new(format!("seed-erased-fork-{seq}"))
                         .expect("key"),
                 },

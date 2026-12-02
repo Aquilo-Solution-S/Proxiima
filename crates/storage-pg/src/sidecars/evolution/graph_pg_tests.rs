@@ -695,3 +695,198 @@ async fn graph_rejects_migrated_perspective_origin_to_fact() {
     drop_db(&database).await.expect("drop test database");
     result.expect("Perspective origin graph validation");
 }
+
+/// One Fact row and its head under `schema`, pinning `reads`. The admin
+/// connection stores it with triggers off: a row written before
+/// `Proxiima.Goals.changeFactRead`, whose reads may name a goal-change Fact.
+async fn seed_legacy_fact(
+    database: &str,
+    owner: Uuid,
+    schema: &str,
+    reads: Vec<Uuid>,
+) -> Result<(Uuid, Uuid), sqlx::Error> {
+    let (handle, t) = (Uuid::now_v7(), Uuid::now_v7());
+    let admin = PgPool::connect(&proxiima_pg_testkit::db_url(database)).await?;
+    let mut tx = admin.begin().await?;
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO proxiima_core.memory_head (handle, kind, schema_id, owner_id, t)
+         VALUES ($1, 'fact', $2, $3, $4)",
+    )
+    .bind(handle)
+    .bind(schema)
+    .bind(owner)
+    .bind(t)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO proxiima_core.memory
+         (handle, t, kind, owner_id, schema_id, occurred_at, reads, \"by\")
+         VALUES ($1, $2, 'fact', $3, $4, now(), $5, $3)",
+    )
+    .bind(handle)
+    .bind(t)
+    .bind(owner)
+    .bind(schema)
+    .bind(reads)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    admin.close().await;
+    Ok((handle, t))
+}
+
+/// Migrate `fact_t` in place to [`TARGET_SCHEMA`] with `update`, an `UPDATE`
+/// of the row that binds the schema as `$1`, the row as `$2` and `anchor` as
+/// `$3`, and run the deferred pin checks (alone) now.
+async fn migrate_fact_pins(
+    pool: &PgPool,
+    owner: Uuid,
+    fact_handle: Uuid,
+    fact_t: Uuid,
+    update: &'static str,
+    anchor: Uuid,
+) -> Result<(Transaction<'static, Postgres>, Result<(), sqlx::Error>), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT set_config('app.proxiima_scope', 'platform', true)")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO proxiima_core.schema_evolution_authority
+         (record_kind, source_id, target_id, source_schema, target_schema,
+          source_handle, target_handle, record_owner, primary_target)
+         VALUES ('memory', $1, $1, $2, $3, $4, $4, $5, true)",
+    )
+    .bind(fact_t)
+    .bind(SOURCE_SCHEMA)
+    .bind(TARGET_SCHEMA)
+    .bind(fact_handle)
+    .bind(owner)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE proxiima_core.memory_head SET schema_id = $1 WHERE handle = $2")
+        .bind(TARGET_SCHEMA)
+        .bind(fact_handle)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(update)
+        .bind(TARGET_SCHEMA)
+        .bind(fact_t)
+        .bind(anchor)
+        .execute(&mut *tx)
+        .await?;
+    let checked =
+        sqlx::query("SET CONSTRAINTS proxiima_core.memory_pin_checks_on_update IMMEDIATE")
+            .execute(&mut *tx)
+            .await
+            .map(drop);
+    Ok((tx, checked))
+}
+
+/// `Proxiima.Goals.changeFactRead`: a migration stores no goal-change pin a
+/// row did not hold. The original row keeps the read it held; a goal-change
+/// Fact as a fork anchor, or a goal-change read come back as a reference, is
+/// refused by the pin checks, and the anchor also by the graph check.
+#[tokio::test]
+async fn a_migration_stores_no_new_goal_change_pin() {
+    let database = format!("proxiima_test_{}", Uuid::now_v7().simple());
+    create_core_db(&database)
+        .await
+        .expect("PG required for test");
+    let result = async {
+        let (_, platform_url) = split_role_urls(&database).await?;
+        let platform = PgPool::connect(&platform_url).await?;
+        let owner = owner_id(&platform).await?;
+        let (_, change) =
+            seed_legacy_fact(&database, owner, "core/goal-change-v1", Vec::new()).await?;
+        let (handle, legacy) =
+            seed_legacy_fact(&database, owner, SOURCE_SCHEMA, vec![change]).await?;
+
+        let (mut tx, kept) = migrate_fact_pins(
+            &platform,
+            owner,
+            handle,
+            legacy,
+            "UPDATE proxiima_core.memory SET schema_id = $1, reads = reads
+              WHERE t = $2 AND $3::uuid IS NOT NULL",
+            change,
+        )
+        .await?;
+        kept.expect("the original row keeps the read it held");
+        graph::validate(&mut tx)
+            .await
+            .expect("the graph check admits the read the row held");
+        tx.rollback().await?;
+
+        let (tx, moved) = migrate_fact_pins(
+            &platform,
+            owner,
+            handle,
+            legacy,
+            "UPDATE proxiima_core.memory SET schema_id = $1, refs = reads
+              WHERE t = $2 AND $3::uuid IS NOT NULL",
+            change,
+        )
+        .await?;
+        let moved = moved.expect_err("a read does not come back as a reference");
+        assert!(moved.to_string().contains("goal-change"), "{moved}");
+        tx.rollback().await?;
+
+        let (mut tx, anchored) = migrate_fact_pins(
+            &platform,
+            owner,
+            handle,
+            legacy,
+            "UPDATE proxiima_core.memory SET schema_id = $1, forked_from = $3 WHERE t = $2",
+            change,
+        )
+        .await?;
+        let anchored = anchored.expect_err("a goal-change Fact is no fork anchor");
+        assert!(anchored.to_string().contains("goal-change"), "{anchored}");
+        tx.rollback().await?;
+
+        // The graph check refuses the anchor on its own, before the deferred
+        // pin checks run at commit.
+        tx = platform.begin().await?;
+        sqlx::query("SELECT set_config('app.proxiima_scope', 'platform', true)")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO proxiima_core.schema_evolution_authority
+             (record_kind, source_id, target_id, source_schema, target_schema,
+              source_handle, target_handle, record_owner, primary_target)
+             VALUES ('memory', $1, $1, $2, $3, $4, $4, $5, true)",
+        )
+        .bind(legacy)
+        .bind(SOURCE_SCHEMA)
+        .bind(TARGET_SCHEMA)
+        .bind(handle)
+        .bind(owner)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("UPDATE proxiima_core.memory_head SET schema_id = $1 WHERE handle = $2")
+            .bind(TARGET_SCHEMA)
+            .bind(handle)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "UPDATE proxiima_core.memory SET schema_id = $1, forked_from = $2 WHERE t = $3",
+        )
+        .bind(TARGET_SCHEMA)
+        .bind(change)
+        .bind(legacy)
+        .execute(&mut *tx)
+        .await?;
+        let error = graph::validate(&mut tx)
+            .await
+            .expect_err("a goal-change Fact is no fork anchor");
+        assert!(error.to_string().contains("provenance"), "{error}");
+        tx.rollback().await?;
+        Ok::<(), sqlx::Error>(())
+    }
+    .await;
+    drop_db(&database).await.expect("drop test database");
+    result.expect("migration goal-change pins");
+}

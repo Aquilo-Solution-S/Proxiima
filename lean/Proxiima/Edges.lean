@@ -77,6 +77,11 @@ def projectTarget : (live forgotten erased : Bool) → TargetProjection
   | false, false, true => .erased
   | false, false, false => .redacted
 
+/-- A page cursor names a target only where its reader reads it, or would were it not forgotten, or where the request named it: an erased or redacted target ends no page that leaves edges for the next. -/
+def TargetProjection.named : TargetProjection → Bool
+  | .visible | .forgotten => true
+  | .erased | .redacted => false
+
 /-- The origin or subject declaration a schema contributes to ancestor traversal. -/
 inductive Provenance where
   | undeclared

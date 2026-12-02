@@ -1881,6 +1881,11 @@
   {"out": false, "in": [false, true, false]},
   {"out": false, "in": [false, false, true]},
   {"out": true, "in": [false, false, false]}],
+ "Proxiima.Edges.TargetProjection.named":
+ [{"out": true, "in": ["visible"]},
+  {"out": true, "in": ["forgotten"]},
+  {"out": false, "in": ["erased"]},
+  {"out": false, "in": ["redacted"]}],
  "Proxiima.DatabaseAuthority.storageErrorCategory":
  [{"out": "internal", "in": ["read", "conflictOrConstraint"]},
   {"out": "internal", "in": ["read", "exhaustedTransient"]},

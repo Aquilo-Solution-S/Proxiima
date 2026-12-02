@@ -189,6 +189,9 @@ pub enum StorageRule {
     /// The write names a person the store's erase removed
     /// (`Proxiima.ErasureExport.removedOwnerOrder`).
     OwnerRemoved,
+    /// The write declares a pin to a goal-change Fact, which is no pin
+    /// target (`Proxiima.Goals.changeFactRead`).
+    GoalChangePinned,
     /// A rule name this release does not know, kept as raised.
     Unknown(String),
 }
@@ -208,7 +211,7 @@ pub enum RuleClass {
 
 impl StorageRule {
     /// Every known rule; [`StorageRule::Unknown`] is not among them.
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 24] = [
         Self::SchemaEvolutionCompleted,
         Self::SidecarNotDeclared,
         Self::MigrationLaneRequired,
@@ -232,6 +235,7 @@ impl StorageRule {
         Self::HolderCapCitedBytes,
         Self::GroupAccountAdmin,
         Self::OwnerRemoved,
+        Self::GoalChangePinned,
     ];
 
     /// The CONSTRAINT name SQL raises; for `Unknown`, the name as raised.
@@ -261,6 +265,7 @@ impl StorageRule {
             Self::HolderCapCitedBytes => "holder_cap_cited_bytes",
             Self::GroupAccountAdmin => "group_account_admin",
             Self::OwnerRemoved => "owner_removed",
+            Self::GoalChangePinned => "goal_change_pinned",
             Self::Unknown(name) => name,
         }
     }
@@ -281,7 +286,8 @@ impl StorageRule {
             | Self::ReadCommittedRequired
             | Self::GroupContainsItself
             | Self::MemberIsGroup
-            | Self::DerivedMemoryPinsNothing => RuleClass::Invalid,
+            | Self::DerivedMemoryPinsNothing
+            | Self::GoalChangePinned => RuleClass::Invalid,
             Self::GroupCycle
             | Self::OwnerHasPersonMemberships
             | Self::GoalMotivationOwnerDiffers

@@ -14,6 +14,10 @@ use crate::{
 /// since the entry gate. The engine answers it as `entry not found`, the
 /// answer an unknown id gets at the gate.
 pub const EVIDENCE_DOES_NOT_EXIST: &str = "evidence does not exist";
+/// A revision that omits its evidence carries only this store's ids; evidence
+/// of another store is named again, so it is read again at its source.
+pub const REMOTE_EVIDENCE_NOT_CARRIED: &str =
+    "evidence of another store is not carried; name the evidence again";
 
 /// The lifecycle state of a Goal version: `Proxiima.Goals.GoalState`.
 #[derive(

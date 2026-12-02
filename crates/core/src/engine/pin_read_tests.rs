@@ -34,31 +34,42 @@ fn page_hops_redacts_targets_absent_from_visible() {
     ));
 }
 
-/// A page's cursor names its last edge, so no page ends on a redacted one
-/// while edges follow it; every edge is still listed once.
+/// A page's cursor names its last edge, so no page ends on a redacted or
+/// erased one while edges follow it
+/// (`Proxiima.Edges.TargetProjection.named`); every edge is still listed
+/// once.
 #[test]
-fn page_hops_never_end_a_continued_page_on_a_redacted_target() {
+fn page_hops_never_end_a_continued_page_on_an_unnamed_target() {
     let source = MemoryId::new(uuid::Uuid::now_v7());
     let older = MemoryId::new(uuid::Uuid::now_v7());
     let hidden = MemoryId::new(uuid::Uuid::now_v7());
+    let erased = MemoryId::new(uuid::Uuid::now_v7());
     let newer = MemoryId::new(uuid::Uuid::now_v7());
     let seen = super::Seen {
         live: HashMap::from([(older, MemoryKind::Fact), (newer, MemoryKind::Fact)]),
-        unread: crate::verbs::query::UnreadTargets::default(),
+        unread: crate::verbs::query::UnreadTargets {
+            forgotten: Vec::new(),
+            erased: vec![erased],
+        },
     };
-    let hops =
-        || Vec::from([older, hidden, newer].map(|target| hop(source, target, EdgeKind::Reference)));
-    for limit in 1..=3 {
+    let hops = || {
+        Vec::from(
+            [older, hidden, erased, newer].map(|target| hop(source, target, EdgeKind::Reference)),
+        )
+    };
+    for limit in 1..=4 {
         let mut cursor = None;
         let mut listed = 0;
         loop {
             let page = page_hops(hops(), cursor, limit, &seen, None);
             listed += page.edges.len();
             let Some(next) = page.next_cursor else { break };
-            assert_ne!(next.target, EntityRef::Memory(hidden), "limit {limit}");
+            for unnamed in [hidden, erased] {
+                assert_ne!(next.target, EntityRef::Memory(unnamed), "limit {limit}");
+            }
             cursor = Some(next);
         }
-        assert_eq!(listed, 3, "limit {limit}");
+        assert_eq!(listed, 4, "limit {limit}");
     }
 }
 

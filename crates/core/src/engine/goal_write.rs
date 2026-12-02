@@ -394,8 +394,8 @@ impl Engine {
                 .await
                 .map_err(|err| super::errors::internal_storage_error("load_goal_evidence", &err))?;
             if let Some(ids) = carried {
-                // A carried id of another store was read when it was named;
-                // this store neither holds nor can re-authorize it.
+                // Storage refuses a carried id of another store: only a caller
+                // that reads it again at its source can restate it.
                 let evidence: Vec<_> = ids
                     .into_iter()
                     .filter(|id| crate::memory_store_number(id.into_inner()) == self.store_number())
@@ -566,12 +566,18 @@ impl Engine {
                     .await?;
             }
         }
-        let held: Vec<EntityId> = topology
-            .evidence()
-            .iter()
-            .filter(|item| item.remote_origin().is_none() && !written.contains(&item.memory_id()))
-            .map(|item| EntityId::Memory(item.memory_id()))
-            .collect();
+        let mut held: Vec<EntityId> = Vec::new();
+        for item in topology.evidence() {
+            match item.remote_origin() {
+                Some(origin) => {
+                    origin.pin_target("evidence")?;
+                }
+                None if !written.contains(&item.memory_id()) => {
+                    held.push(EntityId::Memory(item.memory_id()));
+                }
+                None => {}
+            }
+        }
         self.authorize_entry_reads(authz, &held).await?;
         Ok(())
     }
@@ -644,11 +650,15 @@ impl Engine {
         authz: &AuthzContext,
         evidence: impl IntoIterator<Item = &'a GoalEvidenceRef>,
     ) -> Result<(), ProtocolError> {
-        let held: Vec<EntityId> = evidence
-            .into_iter()
-            .filter(|item| item.remote_origin().is_none())
-            .map(|item| EntityId::Memory(item.memory_id()))
-            .collect();
+        let mut held: Vec<EntityId> = Vec::new();
+        for item in evidence {
+            match item.remote_origin() {
+                Some(origin) => {
+                    origin.pin_target("evidence")?;
+                }
+                None => held.push(EntityId::Memory(item.memory_id())),
+            }
+        }
         self.authorize_entry_reads(authz, &held).await?;
         Ok(())
     }

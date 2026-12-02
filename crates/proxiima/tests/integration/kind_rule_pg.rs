@@ -2325,3 +2325,134 @@ async fn a_goal_change_fact_is_read_only_by_a_reader_of_its_goal() -> TestResult
     built.shutdown().await;
     Ok(())
 }
+
+/// `Proxiima.Goals.changeFactRead`: a goal-change Fact is no pin target, so
+/// no stored row can name it later to a reader without its Goal's read,
+/// whether the Fact is erased by then or lives on another owner. An Admin
+/// who reads it may not declare it as a derivation's origin, an
+/// interpretation's subject, or evidence of a Goal on another owner; a write
+/// whose certified reads name it goes ahead without that read pin. The Admin
+/// still reads the Fact itself.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "each pin field is refused on one fixture"
+)]
+async fn a_goal_change_fact_is_no_pin_target() -> TestResult {
+    let split_db = clone_split_core_db("proxiima_goal_change_pins").await?;
+    let database = split_db.name().to_owned();
+    let group = OwnerId::from(GroupId::new(Uuid::now_v7()));
+    let other = OwnerId::from(GroupId::new(Uuid::now_v7()));
+    let (runtime_url, platform_url) = split_role_urls(&database).await?;
+    let source =
+        proxiima_core::publication::PublicationSource::new("urn:proxiima:goal-change-pins")?;
+    let built = Proxiima::<KindRuleApp>::app()
+        .configure(|b| {
+            b.database_url(runtime_url)
+                .store_number(0)
+                .platform_database_url(platform_url)
+                .owner(group)
+                .served_surface(ServedSurface::All)
+                .publication(proxiima_core::publication::PublicationConfig::new(source))
+                .outbox_intake(Arc::new(DiscardIntake))
+        })
+        .build()
+        .await?;
+    let tools = built.host().core_mcp_tools();
+    let engine = built.host().engine();
+    let admin_pool = PgPool::connect(&db_url(&database)).await?;
+    for owner in [group, other] {
+        test_fixtures::create_group(&admin_pool, owner.as_group()).await?;
+    }
+    let admin = context(group, Role::admin());
+    set_goal(&tools, &admin, group, None).await?;
+    let fact: Uuid = sqlx::query_scalar("SELECT t FROM proxiima_core.goal_change_v1")
+        .fetch_one(&admin_pool)
+        .await?;
+    let change = json!({"handle": fact.to_string()});
+    let refused = |name: &str, made: Result<Value, proxiima::CoreMcpError>| match made {
+        Ok(value) => Err(format!("{name} pinned the goal-change Fact: {value}")),
+        Err(error) if error.to_string().contains("no pin target") => Ok(()),
+        Err(error) => Err(format!("{name}: {error}")),
+    };
+
+    refused(
+        "an origin",
+        derive(
+            &tools,
+            &admin,
+            group,
+            (EntityKind::Abstraction, "over a change"),
+            &change,
+        )
+        .await,
+    )?;
+    refused(
+        "a subject",
+        call(
+            &tools,
+            &admin,
+            group,
+            "core_interpret",
+            json!({"claim": "kindrule about a change", "confidence": 50,
+                   "subjects": [change["handle"]]}),
+        )
+        .await,
+    )?;
+    let both = proxiima_core::test_fixtures::authenticated_context(
+        AuthzContext::for_subject_with_role(
+            UserId::new(Uuid::now_v7()),
+            [(group, Role::admin()), (other, Role::admin())],
+            AuthPath::HostBearer,
+        )
+        .with_tool_scope(ToolScope::All),
+    );
+    refused(
+        "evidence on another owner",
+        call(
+            &tools,
+            &both,
+            other,
+            "core_goal",
+            json!({"action": "set", "schema_id": "core/simple-text-v1",
+                   "title": "kindrule evidence goal", "text": "kindrule evidence goal",
+                   "body": {}, "evidence": [change["handle"]]}),
+        )
+        .await,
+    )?;
+
+    let kept = remember(&tools, &admin, group, "kindrule read before").await?;
+    let reading = admin.clone().with_read_set(proxiima::host::ReadSet::new(
+        [fact, handle_id(&kept)?].map(|memory| proxiima::host::ReadPin::Local {
+            memory: MemoryId::new(memory),
+            space: group,
+        }),
+    )?)?;
+    let read_pin = handle_id(&remember(&tools, &reading, group, "kindrule reads a change").await?)?;
+    let written = engine
+        .query(
+            &admin,
+            &QueryRequest {
+                memory_ids: vec![MemoryId::new(read_pin)],
+                ..QueryRequest::readable()
+            },
+        )
+        .await?;
+    let reads = &written.memories.first().ok_or("the write is stored")?.reads;
+    assert_eq!(reads, &[MemoryId::new(handle_id(&kept)?)], "{written:?}");
+
+    engine
+        .get_memory(
+            &admin,
+            &GetMemoryReadRequest {
+                memory_id: MemoryId::new(fact),
+                include_neighbor_edges: false,
+                at: proxiima::host::ReadAt::Version,
+            },
+        )
+        .await?;
+
+    admin_pool.close().await;
+    built.shutdown().await;
+    Ok(())
+}
