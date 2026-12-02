@@ -3,7 +3,7 @@
 use aws_sdk_s3::primitives::ByteStream;
 use proxiima_core::citations::UploadedBlobPayload;
 use proxiima_core::storage_ports::CitedBlobStaged;
-use proxiima_core::{AuthzContext, OwnerId};
+use proxiima_core::{AuthzContext, OwnerId, StorageError, StorageRule};
 use proxiima_storage_pg::verbs::forget::ColdPurgeEntry;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -692,7 +692,25 @@ impl CitedBlobStore {
         // under the same lock, so holding it here is what keeps the two
         // answers from being taken against different snapshots.
         // `Proxiima.Citations.settlementLockOrder`.
-        lock_fence_and_keys(&mut tx, owner, std::slice::from_ref(canonical_key)).await?;
+        if let Err(refusal) =
+            lock_fence_and_keys(&mut tx, owner, std::slice::from_ref(canonical_key)).await
+        {
+            // A removed owner's erase has committed and no row of theirs is
+            // left, but the bytes this stage just published may have landed
+            // after that erase's debt drained: owe them before answering.
+            if matches!(
+                refusal,
+                BlobError::Storage(StorageError::Refused {
+                    rule: StorageRule::OwnerRemoved,
+                    ..
+                })
+            ) {
+                drop(tx);
+                self.resolve_erased_owner_row(upload_id, canonical_key)
+                    .await?;
+            }
+            return Err(refusal);
+        }
         let rows_affected = sqlx::query(
             "UPDATE proxiima_core.blob_uploads \
                 SET object_key = $1, content_hash = $2, sha256 = $3, etag = $4 \
@@ -714,9 +732,9 @@ impl CitedBlobStore {
             {
                 stage_locator_decision(observed.status, observed.blob_id, rows_affected)?
             } else {
+                tx.commit().await.map_err(BlobError::Db)?;
                 self.resolve_erased_owner_row(upload_id, canonical_key)
                     .await?;
-                tx.commit().await.map_err(BlobError::Db)?;
                 return Ok(None);
             }
         } else {
@@ -733,7 +751,8 @@ impl CitedBlobStore {
         Ok(Some(decision))
     }
 
-    /// The row this stage was writing is gone. Decide, under the canonical
+    /// The row this stage was writing is gone, or its owner was removed with
+    /// all their rows. Decide, under the canonical
     /// key's object fence, whether the bytes it just published are owed to
     /// anyone — and if they are not, OWE them durably.
     ///
@@ -765,8 +784,8 @@ impl CitedBlobStore {
     ///
     /// Both the refcount and the debt run under the platform scope: a row a
     /// transfer moved to another owner is invisible under this owner's scope,
-    /// and the debt row has no owner to scope it by. The caller's transaction
-    /// still holds the canonical key's lock, so no erase can decide this key
+    /// and the debt row has no owner to scope it by. Both run under the
+    /// canonical key's lock, taken here, so no erase can decide this key
     /// between the read and the write.
     async fn resolve_erased_owner_row(
         &self,
@@ -774,6 +793,11 @@ impl CitedBlobStore {
         canonical_key: &str,
     ) -> Result<(), BlobError> {
         let mut platform_tx = self.platform_scope.begin().await?;
+        proxiima_storage_pg::access::fences::lock_object_keys_tx(
+            &mut platform_tx,
+            &[canonical_key.to_owned()],
+        )
+        .await?;
         let still_referenced: bool = sqlx::query_scalar(
             "SELECT EXISTS (
                  SELECT 1

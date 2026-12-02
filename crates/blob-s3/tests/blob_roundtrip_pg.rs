@@ -15,7 +15,7 @@ use proxiima_core::storage_ports::{
 use proxiima_core::test_fixtures::owner_fixture;
 use proxiima_core::{
     AuthPath, AuthzContext, ColdObjectStore, EntityId, ErrorCode, GroupId, OwnerId, Relation,
-    SpiiceRegistry, StorageError, UserId,
+    SpiiceRegistry, StorageError, StorageRule, UserId,
 };
 use sha2::Digest;
 use std::num::NonZeroU64;
@@ -3383,14 +3383,12 @@ async fn post_put_expiry_race_repairs_locator_and_purges_pending_versions() {
 }
 
 /// The other half of the window: the erase SNAPSHOT is taken before the
-/// canonical PUT, so the erase can never have seen the canonical key at all.
+/// canonical PUT, so the erase can never have seen the canonical object.
 ///
-/// This is the case that proves the enqueue has to live in the stage. While
-/// the erase is deciding, the row still says `pending/<upload_id>` — that is
-/// the only key its refcount can reach, and the only key it enqueues. The
-/// canonical object does not exist yet, and by the time it does the erase has
-/// committed and is out of the picture. No amount of locking on the erase
-/// side can close that; only the writer of the bytes can.
+/// The erase owes the canonical key the row implies, but its debt may drain
+/// before a later PUT lands, so the stage that published the bytes owes them
+/// again. It meets the removed owner at its fence and still owes them before
+/// it answers.
 ///
 /// The rendezvous holds the erase inside its own DELETE (a statement trigger
 /// waiting on an advisory lock the test holds), so the stage's snapshot,
@@ -3461,7 +3459,9 @@ async fn erase_snapshotted_before_the_canonical_put_still_owes_the_object() {
     .await
     .expect("hold erase barrier");
 
-    let erase_pg = pg.clone().with_cold(Arc::new(store.cold_store()));
+    // No wired store: the erase's own purge would race the debt the stage
+    // owes again, and the test reads that debt before its drain.
+    let erase_pg = pg.clone();
     let erase_task = tokio::spawn(async move {
         use proxiima_core::owner_inverse::{EraseAuthorization, OwnerEraseTarget};
         let user_id = owner.as_user();
@@ -3521,6 +3521,10 @@ async fn erase_snapshotted_before_the_canonical_put_still_owes_the_object() {
     }
     // The canonical bytes now exist and the erase has still not committed:
     // the window this test names is open.
+    let released_at: String = sqlx::query_scalar("SELECT clock_timestamp()::text")
+        .fetch_one(&pool)
+        .await
+        .expect("read the release time");
     drop(barrier);
 
     erase_task
@@ -3532,12 +3536,34 @@ async fn erase_snapshotted_before_the_canonical_put_still_owes_the_object() {
         .expect("stage task join")
         .expect_err("an erased owner row is not a successful stage");
     assert!(
-        matches!(error, BlobError::State(ref message) if message == "upload not found for Owner")
+        matches!(
+            error,
+            BlobError::Storage(StorageError::Refused {
+                rule: StorageRule::OwnerRemoved,
+                ..
+            })
+        ),
+        "{error:?}"
+    );
+    let owed_again: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM proxiima_core.cold_purge_pending
+              WHERE object_key = $1 AND enqueued_at > $2::timestamptz
+         )",
+    )
+    .bind(&canonical_key)
+    .bind(&released_at)
+    .fetch_one(&pool)
+    .await
+    .expect("read the stage's debt");
+    assert!(
+        owed_again,
+        "the stage owes the bytes it published after the erase committed"
     );
 
     // The erase owes the key the row implies even though it never saw the
-    // object; the stage that lost to it owes the same key again. Whichever
-    // order their purges ran in, a drain leaves neither bytes nor debt.
+    // object; the stage that lost to it owes the same key again. A drain
+    // leaves neither bytes nor debt.
     let stores: Vec<String> = sqlx::query_scalar(
         "SELECT object_store FROM proxiima_core.cold_purge_pending WHERE object_key = $1",
     )
