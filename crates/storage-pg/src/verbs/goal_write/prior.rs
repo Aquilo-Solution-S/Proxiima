@@ -2,7 +2,7 @@ use super::{
     ChildGoalDraft, EvidenceTarget, GoalAuthorship, GoalDraft, GoalId, GoalPayloadWrite, GoalState,
     MemoryId, OwnerId, Postgres, SchemaId, StorageError, StoredGoal, Transaction, map_err,
 };
-use proxiima_core::verbs::goal_write::GoalTransitionKind;
+use proxiima_core::verbs::goal_write::{GoalTransitionKind, IdempotencyKey};
 use proxiima_core::verbs::schema::PayloadKind;
 
 type PriorRow = (
@@ -148,7 +148,7 @@ pub(super) fn draft_from_stored(
     state: GoalState,
     supersedes: Option<GoalId>,
     authorship: GoalAuthorship,
-    request_id: &str,
+    request_id: &IdempotencyKey,
     evidence: &[EvidenceTarget],
 ) -> GoalDraft {
     GoalDraft {
@@ -181,7 +181,7 @@ pub(super) fn draft_from_stored(
         .expect("stored topology has unique dependencies"),
         supersedes_goal_id: supersedes,
         authorship,
-        request_id: request_id.to_string(),
+        request_id: request_id.clone(),
     }
 }
 
@@ -193,7 +193,7 @@ pub(super) struct DraftFromPayload<'a> {
     pub(super) dependencies: Vec<GoalId>,
     pub(super) supersedes: Option<GoalId>,
     pub(super) authorship: GoalAuthorship,
-    pub(super) request_id: &'a str,
+    pub(super) request_id: &'a IdempotencyKey,
     pub(super) evidence: &'a [EvidenceTarget],
 }
 
@@ -223,7 +223,7 @@ pub(super) fn draft_from_payload(input: DraftFromPayload<'_>) -> GoalDraft {
         .expect("stored topology has unique dependencies"),
         supersedes_goal_id: input.supersedes,
         authorship: input.authorship,
-        request_id: input.request_id.to_string(),
+        request_id: input.request_id.clone(),
     }
 }
 

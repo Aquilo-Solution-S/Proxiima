@@ -740,6 +740,9 @@ pub async fn dump_database(
                 // replay, export and transfer-refusal tests; this baseline
                 // predates them and compares every surviving older column.
                 object.remove("motivated_by");
+                // 0082 gives a Goal edit's key a key space of its own; the
+                // replay tests pin it, and the corpus writes no edit.
+                object.remove("edit_request");
             }
             if table == "memory"
                 && let Some(object) = row.as_object_mut()

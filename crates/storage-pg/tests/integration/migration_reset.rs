@@ -742,3 +742,87 @@ async fn a_previous_head_store_is_adopted_and_a_shorter_one_refused() {
         );
     }
 }
+
+/// A Goal key of 2,676 bytes: the longest an earlier release's unique index
+/// held, of printable text no compression shortens.
+fn near_limit_goal_key() -> String {
+    let mut state: u32 = 0x9E37_79B9;
+    (0..2_676)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            char::from(b'!' + u8::try_from(state % 94).expect("below 94"))
+        })
+        .collect()
+}
+
+/// `Proxiima.Goals.requestReplay`: migration 0082 gives an edit's key its own
+/// space without widening an index tuple, so a store whose create row and
+/// declaration hold the longest key the earlier index held is adopted.
+#[tokio::test]
+async fn a_previous_head_store_with_a_near_limit_goal_key_is_adopted() {
+    let vectors = VectorStorage::HostIndex;
+    let Some((name, migration, _guard)) = migration_db("long_key", vectors).await else {
+        return;
+    };
+    migration.run_migrations().await.expect("fresh migration");
+    let pool = migration.clone_pool_for_backend();
+    stage_previous_head(&pool, vectors)
+        .await
+        .expect("previous head");
+    let key = near_limit_goal_key();
+    let admin = sqlx::PgPool::connect(&proxiima_pg_testkit::db_url(&name))
+        .await
+        .expect("admin");
+    let mut tx = admin.begin().await.expect("transaction");
+    // The rows an earlier release stored, without the triggers and keys of
+    // their Goal series, which the index rebuild does not read.
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .expect("replica role");
+    let (goal, owner) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+    sqlx::query(
+        "INSERT INTO proxiima_core.goal
+             (handle, t, owner_id, title, state, \"by\", request_id, schema_id)
+         VALUES ($1, $1, $2, 'long key', 'Active',
+                 '00000000-0000-0000-0000-000000000509'::uuid, $3, 'core/goal-v1')",
+    )
+    .bind(goal)
+    .bind(owner)
+    .bind(&key)
+    .execute(&mut *tx)
+    .await
+    .expect("the earlier index holds the key");
+    sqlx::query(
+        "INSERT INTO proxiima_core.goal_replay_declaration
+             (goal_t, owner_id, request_id, declaration, edge_count)
+         VALUES ($1, $2, $3, '{}'::jsonb, 0)",
+    )
+    .bind(goal)
+    .bind(owner)
+    .bind(&key)
+    .execute(&mut *tx)
+    .await
+    .expect("the earlier primary key holds the key");
+    tx.commit().await.expect("commit");
+
+    migration
+        .run_migrations()
+        .await
+        .expect("adoption through 0082");
+    let caller_rows: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM proxiima_core.goal
+                  WHERE owner_id = $1 AND request_id = $2 AND NOT edit_request)
+              + (SELECT count(*) FROM proxiima_core.goal_replay_declaration
+                  WHERE owner_id = $1 AND request_id = $2 AND NOT edit_request)",
+    )
+    .bind(owner)
+    .bind(&key)
+    .fetch_one(&admin)
+    .await
+    .expect("rows");
+    assert_eq!(caller_rows, 2, "both rows stay in the callers' key space");
+    admin.close().await;
+}

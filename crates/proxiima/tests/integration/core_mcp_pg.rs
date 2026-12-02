@@ -95,6 +95,9 @@ mod read_veto;
 #[path = "core_mcp_pg/idempotency_rule.rs"]
 mod idempotency_rule;
 
+#[path = "core_mcp_pg/goal_replay_identity.rs"]
+mod goal_replay_identity;
+
 #[path = "core_mcp_pg/membership_refusal.rs"]
 mod membership_refusal;
 

@@ -2451,7 +2451,7 @@ async fn visible_home_owners_answer_each_entity_in_order() {
                 title: "home owner".into(),
                 text: None,
                 state: GoalState::Active,
-                request_id: "home-owner-goal".into(),
+                request_id: proxiima_storage_pg::test_fixtures::goal_request_key("home-owner-goal"),
                 close_fact_t: None,
 
                 motivated_by: Vec::new(),
@@ -2522,7 +2522,7 @@ async fn transfer_refuses_goal_entities() {
                 title: "transfer me".into(),
                 text: None,
                 state: GoalState::Active,
-                request_id: "pub-g".into(),
+                request_id: proxiima_storage_pg::test_fixtures::goal_request_key("pub-g"),
                 close_fact_t: None,
 
                 motivated_by: Vec::new(),

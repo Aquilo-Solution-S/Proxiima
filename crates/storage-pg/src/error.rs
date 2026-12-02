@@ -499,7 +499,7 @@ mod memory_collision_tests {
             ));
         }
         for (table, constraint) in [
-            ("goal", "goal_owner_id_request_id_key"),
+            ("goal", "goal_caller_request_key"),
             ("content", "content_pkey"),
             ("ingest_keys", "ingest_keys_pkey"),
             ("memory", "some_future_unique"),

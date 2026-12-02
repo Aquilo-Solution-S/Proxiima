@@ -2112,7 +2112,7 @@ async fn goal_replay_declaration_enforces_identity_and_cascade() {
         .bind(owner)
         .execute(pool)
         .await
-        .expect_err("owner/request is the primary key");
+        .expect_err("owner/request is unique among callers' keys");
         assert_eq!(
             err.as_database_error()
                 .and_then(sqlx::error::DatabaseError::code),
@@ -2120,7 +2120,7 @@ async fn goal_replay_declaration_enforces_identity_and_cascade() {
             "{err}"
         );
         assert!(
-            err.to_string().contains("goal_replay_declaration_pkey"),
+            err.to_string().contains("goal_replay_declaration_caller_key"),
             "{err}"
         );
         let missing_goal = Uuid::now_v7();

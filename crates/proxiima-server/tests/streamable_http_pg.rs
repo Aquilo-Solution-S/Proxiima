@@ -865,7 +865,11 @@ async fn multi_space_goal_and_memory_lifecycle_uses_one_http_session()
         "exact motivating Perspective is stored in the selected space"
     );
     let refused_writes: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM proxiima_core.goal WHERE request_id LIKE '%issue-668-wrong-%'",
+        // A create's key is on its Goal row; an edit's only on its declaration.
+        "SELECT (SELECT count(*) FROM proxiima_core.goal
+                  WHERE request_id LIKE '%issue-668-wrong-%')
+              + (SELECT count(*) FROM proxiima_core.goal_replay_declaration
+                  WHERE request_id LIKE '%issue-668-wrong-%')",
     )
     .fetch_one(&admin)
     .await?;

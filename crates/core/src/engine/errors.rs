@@ -97,6 +97,9 @@ pub(crate) fn map_write_storage_error(
             existing,
         } => ProtocolError::idempotency_conflict(request_id, existing),
         StorageError::ReplayChanged(drift) => ProtocolError::replay_changed(drift),
+        StorageError::ReplayStoredByEarlierRelease { .. } => {
+            ProtocolError::invalid_argument("idempotency_key", err.to_string())
+        }
         StorageError::ConstraintViolation(message) | StorageError::Conflict(message) => {
             ProtocolError::invalid_argument(field, message)
         }

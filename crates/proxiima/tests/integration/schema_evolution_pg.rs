@@ -1486,6 +1486,54 @@ async fn fact_schema_evolution_splits_one_source_and_keeps_one_publication() {
     erasure::assert_split_capture_erasure(&seeded, &target_ids).await;
 }
 
+/// `Proxiima.Goals.changeFactRead`: another store's pin is admitted only as a
+/// read of it at its source, which a migration cannot make, so a split that
+/// would copy a Fact's other-store read onto new admissions is refused and
+/// leaves the store unchanged.
+#[tokio::test]
+async fn a_schema_evolution_copies_no_unread_pin_of_another_store() {
+    let seeded = seed_v1_facts(vec![FactV1 {
+        task_id: Uuid::now_v7(),
+        ended_at: 7,
+        text: "pins another store".into(),
+    }])
+    .await;
+    let admin = sqlx::PgPool::connect(&seeded.db.admin_url()).await.unwrap();
+    // Raw INSERT on purpose: a read another store certified, the edge a
+    // migration finds on the source and cannot read again.
+    sqlx::query(
+        "INSERT INTO proxiima_core.memory_external_origin (t, memory, edge_kind)
+         VALUES ($1, $2, 'read')",
+    )
+    .bind(seeded.ids[0])
+    .bind(proxiima_core::new_memory_uuid(7))
+    .execute(&admin)
+    .await
+    .unwrap();
+    let pg = PgMigrationStorage::connect_with_config(
+        seeded.db.platform_url(),
+        PgPoolConfig::default(),
+        PgTuning::default(),
+    )
+    .await
+    .unwrap();
+    let mut r2 = SpiiceRegistry::new();
+    register_v2(&mut r2).unwrap();
+    let r2 = r2.try_freeze().unwrap();
+    let f2 = sidecars_v2_with(evolve_split).freeze_against(&r2).unwrap();
+    let refused = proxiima::run_core_and_spiice_migrations(&pg, AppV2Split::migrators(), &f2)
+        .await
+        .expect_err("an unread pin of another store refuses the split");
+    assert!(refused.to_string().contains("another store"), "{refused}");
+    let targets: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM proxiima_core.memory WHERE schema_id=$1")
+            .bind(TARGET_ID)
+            .fetch_one(&admin)
+            .await
+            .unwrap();
+    assert_eq!(targets, 0, "the refused migration writes no target");
+}
+
 #[tokio::test]
 async fn fact_schema_evolution_runs_v1_to_v3_chain_with_only_v3_active() {
     let source = FactV1 {

@@ -73,7 +73,7 @@ async fn goal_write_replay_terminal_and_write_act() {
                 title: "ship v008".into(),
                 text: None,
                 state: GoalState::Active,
-                request_id: "req-1".into(),
+                request_id: proxiima_storage_pg::test_fixtures::goal_request_key("req-1"),
                 close_fact_t: None,
 
                 motivated_by: Vec::new(),
@@ -126,7 +126,7 @@ async fn goal_write_replay_terminal_and_write_act() {
                 title: "ignored".into(),
                 text: None,
                 state: GoalState::Active,
-                request_id: "req-1".into(),
+                request_id: proxiima_storage_pg::test_fixtures::goal_request_key("req-1"),
                 close_fact_t: None,
 
                 motivated_by: Vec::new(),
@@ -156,7 +156,7 @@ async fn goal_write_replay_terminal_and_write_act() {
                 title: "ship v008".into(),
                 text: None,
                 state: GoalState::Achieved,
-                request_id: "req-close".into(),
+                request_id: proxiima_storage_pg::test_fixtures::goal_request_key("req-close"),
                 close_fact_t: Some(close.memory_id.into_inner()),
 
                 motivated_by: Vec::new(),
@@ -204,7 +204,7 @@ async fn goal_write_replay_terminal_and_write_act() {
                 title: "again".into(),
                 text: None,
                 state: GoalState::Active,
-                request_id: "req-after-term".into(),
+                request_id: proxiima_storage_pg::test_fixtures::goal_request_key("req-after-term"),
                 close_fact_t: None,
 
                 motivated_by: Vec::new(),
@@ -273,7 +273,7 @@ async fn goal_query_projects_motivation_and_evidence_filters() {
                 title: "assigned".into(),
                 text: None,
                 state: GoalState::Active,
-                request_id: "req-assign".into(),
+                request_id: proxiima_storage_pg::test_fixtures::goal_request_key("req-assign"),
                 close_fact_t: None,
 
                 motivated_by: vec![assignment.memory_id.into_inner()],
@@ -342,7 +342,9 @@ async fn goal_query_projects_motivation_and_evidence_filters() {
                 title: "assigned elsewhere".into(),
                 text: None,
                 state: GoalState::Active,
-                request_id: "req-assign-second".into(),
+                request_id: proxiima_storage_pg::test_fixtures::goal_request_key(
+                    "req-assign-second",
+                ),
                 close_fact_t: None,
 
                 motivated_by: vec![second.memory_id.into_inner()],
@@ -408,7 +410,7 @@ async fn goal_query_projects_motivation_and_evidence_filters() {
                 title: "unassigned".into(),
                 text: None,
                 state: GoalState::Active,
-                request_id: "req-unassigned".into(),
+                request_id: proxiima_storage_pg::test_fixtures::goal_request_key("req-unassigned"),
                 close_fact_t: None,
 
                 motivated_by: Vec::new(),

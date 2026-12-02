@@ -9,11 +9,11 @@ use crate::storage::StorageError;
 use crate::storage_ports::GoalCommandStoragePorts;
 use crate::storage_ports::OwnerWritePermit;
 use crate::verbs::goal_write::{
-    AchieveGoalAtomicRequest, ChildGoalDraft, CreateGoalAtomicRequest, DecomposeGoalAtomicRequest,
-    DecomposeGoalOutcome, GoalAtomicContext, GoalAuthorship, GoalCreateRequest, GoalDraft,
-    GoalEvidenceRef, GoalPayloadWrite, GoalReplayOutcome, GoalReplayRequest, GoalTopologyWrite,
-    GoalTransitionKind, GoalWriteBuildError, GoalWriteOutcome, IdempotencyKey,
-    ModifyGoalAtomicRequest, TransitionGoalAtomicRequest,
+    AchieveGoalAtomicRequest, ChildGoalDraft, ChildGoalDrafts, CreateGoalAtomicRequest,
+    DecomposeGoalAtomicRequest, DecomposeGoalOutcome, GoalAtomicContext, GoalAuthorship,
+    GoalCreateRequest, GoalDraft, GoalEvidenceRef, GoalPayloadWrite, GoalReplayOutcome,
+    GoalReplayRequest, GoalTopologyWrite, GoalTransitionKind, GoalWriteBuildError,
+    GoalWriteOutcome, IdempotencyKey, ModifyGoalAtomicRequest, TransitionGoalAtomicRequest,
 };
 use crate::verbs::schema::PayloadKind;
 use crate::{EntityKind, FactPayload, GoalChangeV1, GoalPayload, MemoryId, SchemaVersion};
@@ -66,7 +66,7 @@ pub struct GoalDecomposeRequest {
     pub parent_goal_id: crate::GoalId,
     pub authorship: GoalAuthorship,
     pub topology: GoalTopologyWrite,
-    pub children: Vec<ChildGoalDraft>,
+    pub children: ChildGoalDrafts,
     pub author_self_perspective_id: Option<MemoryId>,
 }
 
@@ -206,12 +206,40 @@ impl Engine {
             .await
     }
 
-    async fn create_goal_payload_authorized(
+    /// The stored answer of an exact retry of a committed
+    /// [`Self::create_goal_from_payload_write`], or `None` when the request has
+    /// not committed. It reads no other store, so a caller looks it up before
+    /// reading what a fresh write would need (`Proxiima.Goals.requestReplay`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create_goal_from_payload_write`] for authorization, the
+    /// payload and a changed replay.
+    pub async fn goal_create_replay(
         &self,
         authz: &AuthzContext,
+        req: &GoalCreatePayloadWriteRequest,
+    ) -> Result<Option<GoalWriteOutcome>, ProtocolError> {
+        let permit = self.authorize_goal_work(authz, &req.owner).await?;
+        let req = GoalCreatePayloadWriteRequest {
+            payload: self.normalize_payload_write(req.payload.clone())?,
+            ..req.clone()
+        };
+        let atomic = self.create_goal_atomic(authz, &permit, &req)?;
+        resolve_single_goal_replay(
+            &self.storage().goal_command,
+            GoalReplayRequest::Create(&atomic),
+            GoalEditPermit::Owner(permit.owner_write_permit()),
+        )
+        .await
+    }
+
+    fn create_goal_atomic<'a>(
+        &'a self,
+        authz: &'a AuthzContext,
         permit: &WritePermit,
         req: &GoalCreatePayloadWriteRequest,
-    ) -> Result<GoalWriteOutcome, ProtocolError> {
+    ) -> Result<CreateGoalAtomicRequest<'a>, ProtocolError> {
         let draft = GoalDraft::active_from_payload_write(
             *permit.owner(),
             req.payload.clone(),
@@ -220,11 +248,20 @@ impl Engine {
             req.request_id.clone(),
         );
         let context = self.goal_atomic_context(authz, req.author_self_perspective_id)?;
-        let atomic = CreateGoalAtomicRequest {
+        Ok(CreateGoalAtomicRequest {
             draft,
             context,
             write_act_t: None,
-        };
+        })
+    }
+
+    async fn create_goal_payload_authorized(
+        &self,
+        authz: &AuthzContext,
+        permit: &WritePermit,
+        req: &GoalCreatePayloadWriteRequest,
+    ) -> Result<GoalWriteOutcome, ProtocolError> {
+        let atomic = self.create_goal_atomic(authz, permit, req)?;
         if let Some(replay) = resolve_single_goal_replay(
             &self.storage().goal_command,
             GoalReplayRequest::Create(&atomic),
@@ -304,18 +341,7 @@ impl Engine {
         authz: &AuthzContext,
         req: &GoalMarkAchievedRequest,
     ) -> Result<GoalWriteOutcome, ProtocolError> {
-        let permit = self
-            .authorize_goal_edit(authz, req.owner, req.prior_goal_id, GoalEdit::Achieve)
-            .await?;
-        let context = self.goal_atomic_context(authz, req.author_self_perspective_id)?;
-        let atomic = AchieveGoalAtomicRequest {
-            owner: req.owner,
-            prior_goal_id: req.prior_goal_id,
-            authorship: req.authorship.clone(),
-            request_id: req.request_id.clone(),
-            context,
-            evidence: req.evidence.clone(),
-        };
+        let (permit, atomic) = self.prepare_mark_achieved(authz, req).await?;
         if let Some(replay) = resolve_single_goal_replay(
             &self.storage().goal_command,
             GoalReplayRequest::Achieve(&atomic),
@@ -337,6 +363,48 @@ impl Engine {
             .map_err(|err| map_goal_edit_storage_error(permit.permit(), err))
     }
 
+    /// The stored answer of an exact retry of a committed
+    /// [`Self::mark_goal_achieved`], or `None` when the request has not
+    /// committed. It reads no other store, so a caller looks it up before
+    /// reading what a fresh write would need (`Proxiima.Goals.requestReplay`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::mark_goal_achieved`] for authorization and a changed replay.
+    pub async fn goal_mark_achieved_replay(
+        &self,
+        authz: &AuthzContext,
+        req: &GoalMarkAchievedRequest,
+    ) -> Result<Option<GoalWriteOutcome>, ProtocolError> {
+        let (permit, atomic) = self.prepare_mark_achieved(authz, req).await?;
+        resolve_single_goal_replay(
+            &self.storage().goal_command,
+            GoalReplayRequest::Achieve(&atomic),
+            permit.permit(),
+        )
+        .await
+    }
+
+    async fn prepare_mark_achieved<'a>(
+        &'a self,
+        authz: &'a AuthzContext,
+        req: &GoalMarkAchievedRequest,
+    ) -> Result<(GoalEditAuthority, AchieveGoalAtomicRequest<'a>), ProtocolError> {
+        let permit = self
+            .authorize_goal_edit(authz, req.owner, req.prior_goal_id, GoalEdit::Achieve)
+            .await?;
+        let context = self.goal_atomic_context(authz, req.author_self_perspective_id)?;
+        let atomic = AchieveGoalAtomicRequest {
+            owner: req.owner,
+            prior_goal_id: req.prior_goal_id,
+            authorship: req.authorship.clone(),
+            request_id: req.request_id.clone(),
+            context,
+            evidence: req.evidence.clone(),
+        };
+        Ok((permit, atomic))
+    }
+
     /// Replace the content of an Active Goal.
     ///
     /// # Errors
@@ -351,6 +419,38 @@ impl Engine {
         authz: &AuthzContext,
         req: &GoalModifyRequest,
     ) -> Result<GoalWriteOutcome, ProtocolError> {
+        self.modify_goal_carrying(authz, req, &[]).await
+    }
+
+    /// The stored answer of an exact retry of a committed [`Self::modify_goal`],
+    /// or `None` when the request has not committed. It reads no other store,
+    /// so a caller looks it up before reading what a fresh write would need
+    /// (`Proxiima.Goals.requestReplay`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::modify_goal`] for authorization, the payload and a changed
+    /// replay.
+    pub async fn goal_modify_replay(
+        &self,
+        authz: &AuthzContext,
+        req: &GoalModifyRequest,
+    ) -> Result<Option<GoalWriteOutcome>, ProtocolError> {
+        let (permit, atomic) = self.prepare_goal_modify(authz, req, &[]).await?;
+        resolve_single_goal_replay(
+            &self.storage().goal_command,
+            GoalReplayRequest::Modify(&atomic),
+            permit.permit(),
+        )
+        .await
+    }
+
+    async fn prepare_goal_modify<'a>(
+        &'a self,
+        authz: &'a AuthzContext,
+        req: &GoalModifyRequest,
+        carried_remote_evidence: &[crate::storage_ports::other_stores::ReadOrigin],
+    ) -> Result<(GoalEditAuthority, ModifyGoalAtomicRequest<'a>), ProtocolError> {
         let permit = self
             .authorize_goal_edit(authz, req.owner, req.prior_goal_id, GoalEdit::Work)
             .await?;
@@ -369,8 +469,31 @@ impl Engine {
             request_id: req.request_id.clone(),
             context,
             evidence: req.evidence.clone(),
+            carried_remote_evidence: carried_remote_evidence.to_vec(),
             motivated_by: req.motivated_by.clone(),
         };
+        Ok((permit, atomic))
+    }
+
+    /// [`Self::modify_goal`] for a revision that omits `evidence` while the
+    /// prior version names evidence of another store: `carried_remote_evidence`
+    /// holds the caller's reads of it at its source, and the store carries
+    /// another store's id only with such a read (`Proxiima.Goals.changeFactRead`).
+    /// The replay declaration stays the omitted list.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::modify_goal`]; `InvalidArgument` when carried evidence of
+    /// another store has no read here or is a goal-change Fact.
+    pub async fn modify_goal_carrying(
+        &self,
+        authz: &AuthzContext,
+        req: &GoalModifyRequest,
+        carried_remote_evidence: &[crate::storage_ports::other_stores::ReadOrigin],
+    ) -> Result<GoalWriteOutcome, ProtocolError> {
+        let (permit, atomic) = self
+            .prepare_goal_modify(authz, req, carried_remote_evidence)
+            .await?;
         if let Some(replay) = resolve_single_goal_replay(
             &self.storage().goal_command,
             GoalReplayRequest::Modify(&atomic),
@@ -394,8 +517,8 @@ impl Engine {
                 .await
                 .map_err(|err| super::errors::internal_storage_error("load_goal_evidence", &err))?;
             if let Some(ids) = carried {
-                // Storage refuses a carried id of another store: only a caller
-                // that reads it again at its source can restate it.
+                // A carried id of another store is admitted by storage against
+                // the caller's read of it (`carried_remote_evidence`).
                 let evidence: Vec<_> = ids
                     .into_iter()
                     .filter(|id| crate::memory_store_number(id.into_inner()) == self.store_number())
@@ -433,20 +556,7 @@ impl Engine {
         authz: &AuthzContext,
         req: &GoalDecomposeRequest,
     ) -> Result<DecomposeGoalOutcome, ProtocolError> {
-        let permit = self.authorize_owner_admin(authz, &req.owner).await?;
-        let mut children = Vec::with_capacity(req.children.len());
-        for child in &req.children {
-            children.push(self.normalize_child_goal_draft(child)?);
-        }
-        let context = self.goal_atomic_context(authz, req.author_self_perspective_id)?;
-        let atomic = DecomposeGoalAtomicRequest {
-            owner: *permit.owner(),
-            parent_goal_id: req.parent_goal_id,
-            authorship: req.authorship.clone(),
-            context,
-            topology: req.topology.clone(),
-            children,
-        };
+        let (permit, atomic) = self.prepare_decompose(authz, req).await?;
         if let Some(replay) = resolve_decompose_goal_replay(
             &self.storage().goal_command,
             GoalReplayRequest::Decompose(&atomic),
@@ -471,6 +581,50 @@ impl Engine {
             .decompose_goal_atomic(&atomic, permit.owner_write_permit())
             .await
             .map_err(map_goal_storage_error)
+    }
+
+    /// The stored answer of an exact retry of a committed
+    /// [`Self::decompose_goal`], or `None` when the request has not committed.
+    /// It reads no other store, so a caller looks it up before reading what a
+    /// fresh write would need (`Proxiima.Goals.requestReplay`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::decompose_goal`] for authorization, the payloads and a
+    /// changed replay.
+    pub async fn goal_decompose_replay(
+        &self,
+        authz: &AuthzContext,
+        req: &GoalDecomposeRequest,
+    ) -> Result<Option<DecomposeGoalOutcome>, ProtocolError> {
+        let (permit, atomic) = self.prepare_decompose(authz, req).await?;
+        resolve_decompose_goal_replay(
+            &self.storage().goal_command,
+            GoalReplayRequest::Decompose(&atomic),
+            permit.owner_write_permit(),
+        )
+        .await
+    }
+
+    async fn prepare_decompose<'a>(
+        &'a self,
+        authz: &'a AuthzContext,
+        req: &GoalDecomposeRequest,
+    ) -> Result<(WritePermit, DecomposeGoalAtomicRequest<'a>), ProtocolError> {
+        let permit = self.authorize_owner_admin(authz, &req.owner).await?;
+        let children = req
+            .children
+            .try_map(|child| self.normalize_child_goal_draft(child))?;
+        let context = self.goal_atomic_context(authz, req.author_self_perspective_id)?;
+        let atomic = DecomposeGoalAtomicRequest {
+            owner: *permit.owner(),
+            parent_goal_id: req.parent_goal_id,
+            authorship: req.authorship.clone(),
+            context,
+            topology: req.topology.clone(),
+            children,
+        };
+        Ok((permit, atomic))
     }
 
     /// Prepare a publication stamp for a listenable Goal change.
@@ -929,11 +1083,14 @@ mod tests {
             parent_goal_id: goal_id(),
             authorship: tool_authorship(),
             topology: topology(memory_id()),
-            children: vec![ChildGoalDraft {
-                payload: payload_write(),
-                evidence: Vec::new(),
-                request_id: request_id("decompose-child"),
-            }],
+            children: proxiima_core::verbs::goal_write::ChildGoalDrafts::new(vec![
+                ChildGoalDraft {
+                    payload: payload_write(),
+                    evidence: Vec::new(),
+                    request_id: request_id("decompose-child"),
+                },
+            ])
+            .expect("admitted children"),
             author_self_perspective_id: None,
         };
         let err = engine()

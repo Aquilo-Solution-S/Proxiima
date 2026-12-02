@@ -1,10 +1,12 @@
 use super::{
     AchieveGoalAtomicRequest, ChildGoalDraft, CreateGoalAtomicRequest, DecomposeGoalAtomicRequest,
-    DecomposeGoalOutcome, DecomposedGoalOutcome, GoalAuthorship, GoalDraft, GoalId,
-    GoalPayloadWrite, GoalReplayOutcome, GoalReplayRequest, GoalWriteOutcome,
+    DecomposeGoalOutcome, DecomposedGoalOutcome, GoalAuthorship, GoalDraft, GoalEditKey, GoalId,
+    GoalPayloadWrite, GoalReplayOutcome, GoalReplayRequest, GoalRequestKey, GoalWriteOutcome,
     ModifyGoalAtomicRequest, OwnerId, PgConnection, StorageError, SystemOrigin,
     TransitionGoalAtomicRequest, internal, map_err,
 };
+use crate::verbs::goal_timeseries::goal_request_join;
+use proxiima_core::goal_collaboration::GoalEditPermit;
 use proxiima_core::verbs::goal_write::GoalTransitionKind;
 use proxiima_core::verbs::idempotency::{IdempotencyKey, KeyVerdict, judge};
 use serde::{Deserialize, Serialize, Serializer};
@@ -80,6 +82,7 @@ struct ModifyBody {
     replacement: ReplayPayload,
     authorship: &'static str,
     evidence: Option<Vec<ReplayEvidenceRef>>,
+    motivated_by: Option<Vec<ReplayMotivationRef>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -88,6 +91,7 @@ struct DecomposeChildBody {
     authorship: &'static str,
     topology: ReplayTopology,
     child_index: usize,
+    batch: Vec<String>,
     payload: ReplayPayload,
     evidence: Vec<ReplayEvidenceRef>,
 }
@@ -214,9 +218,58 @@ enum ReplayCommand {
     DecomposeChild(DecomposeChildBody),
 }
 
-/// Every Goal command declaration carries the same format version. The
-/// closed command enum owns the verb spelling, so a declaration cannot pair
-/// one verb with another verb's body.
+/// The verb a stored declaration names, read before its body so a
+/// declaration an earlier release stored is recognised by its verb's version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+enum ReplayVerb {
+    #[serde(rename = "create")]
+    Create,
+    #[serde(rename = "transition")]
+    Transition,
+    #[serde(rename = "achieve")]
+    Achieve,
+    #[serde(rename = "modify")]
+    Modify,
+    #[serde(rename = "decompose_child")]
+    DecomposeChild,
+}
+
+impl ReplayVerb {
+    /// The shape a verb's declaration is stored in. A change to what a verb
+    /// declares takes its next version, so the retry of a declaration an
+    /// earlier release stored answers
+    /// [`StorageError::ReplayStoredByEarlierRelease`] instead of a false
+    /// conflict or a false replay. Revisions name their motivations and
+    /// decomposition children their whole request since version 2.
+    const fn version(self) -> u8 {
+        match self {
+            Self::Create | Self::Transition | Self::Achieve => 1,
+            Self::Modify | Self::DecomposeChild => 2,
+        }
+    }
+}
+
+impl ReplayCommand {
+    const fn verb(&self) -> ReplayVerb {
+        match self {
+            Self::Create(_) => ReplayVerb::Create,
+            Self::Transition(_) => ReplayVerb::Transition,
+            Self::Achieve(_) => ReplayVerb::Achieve,
+            Self::Modify(_) => ReplayVerb::Modify,
+            Self::DecomposeChild(_) => ReplayVerb::DecomposeChild,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct StoredDeclarationHead {
+    version: u8,
+    verb: ReplayVerb,
+}
+
+/// A Goal command declaration in its verb's current version
+/// ([`ReplayVerb::version`]). The closed command enum owns the verb
+/// spelling, so a declaration cannot pair one verb with another verb's body.
 #[derive(Debug, Serialize)]
 pub(super) struct ReplayDeclaration {
     version: u8,
@@ -347,6 +400,7 @@ struct StoredModifyBody {
     replacement: StoredPayload,
     authorship: StoredAuthorship,
     evidence: Option<Vec<StoredEvidenceRef>>,
+    motivated_by: Option<Vec<StoredMotivationRef>>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -356,6 +410,7 @@ struct StoredDecomposeChildBody {
     authorship: StoredAuthorship,
     topology: StoredTopology,
     child_index: usize,
+    batch: Vec<String>,
     payload: StoredPayload,
     evidence: Vec<StoredEvidenceRef>,
 }
@@ -422,31 +477,43 @@ fn replacement_payload_value(
         .map_err(|error| internal(format!("encode replacement Goal payload: {error}")))
 }
 
-/// Rewrite one persisted v1 declaration at the database boundary. The stored
+/// Rewrite one persisted declaration at the database boundary. The stored
 /// sidecar remains opaque JSON; only typed replay structure and IDs are parsed.
+/// `replacement` is the payload of the declaration's result when that result
+/// moves, and `None` when only a version or memory it names moves.
+/// An earlier release's declaration answers only its refusal
+/// ([`StorageError::ReplayStoredByEarlierRelease`]), so it stays as stored.
 pub(crate) fn rewrite_goal_replay(
     raw: Value,
-    replacement: &GoalPayloadWrite,
+    replacement: Option<&GoalPayloadWrite>,
     map_memory: &dyn Fn(uuid::Uuid) -> Result<uuid::Uuid, StorageError>,
     map_goal: &dyn Fn(uuid::Uuid) -> Result<uuid::Uuid, StorageError>,
 ) -> Result<Value, StorageError> {
+    let head: StoredDeclarationHead = serde_json::from_value(raw.clone())
+        .map_err(|error| internal(format!("invalid Goal replay declaration: {error}")))?;
+    match head.version.cmp(&head.verb.version()) {
+        std::cmp::Ordering::Less => return Ok(raw),
+        std::cmp::Ordering::Equal => {}
+        std::cmp::Ordering::Greater => {
+            return Err(internal(format!(
+                "unsupported Goal replay declaration version {}",
+                head.version
+            )));
+        }
+    }
     let mut declaration: StoredReplayDeclaration = serde_json::from_value(raw)
         .map_err(|error| internal(format!("invalid Goal replay declaration: {error}")))?;
-    if declaration.version != 1 {
-        return Err(internal(format!(
-            "unsupported Goal replay declaration version {}",
-            declaration.version
-        )));
-    }
-    let replacement = replacement_payload_value(replacement)?;
+    let replacement = replacement.map(replacement_payload_value).transpose()?;
     match &mut declaration.command {
         StoredReplayCommand::Create(body) => {
-            body.draft.payload.clone_from(&replacement.payload);
-            body.draft.schema_id.clone_from(&replacement.schema_id);
-            body.draft.schema_version = replacement.schema_version;
-            body.draft.title.clone_from(&replacement.title);
-            body.draft.text.clone_from(&replacement.text);
-            body.draft.sidecar.clone_from(&replacement.sidecar);
+            if let Some(replacement) = &replacement {
+                body.draft.payload.clone_from(&replacement.payload);
+                body.draft.schema_id.clone_from(&replacement.schema_id);
+                body.draft.schema_version = replacement.schema_version;
+                body.draft.title.clone_from(&replacement.title);
+                body.draft.text.clone_from(&replacement.text);
+                body.draft.sidecar.clone_from(&replacement.sidecar);
+            }
             body.draft.supersedes_goal_id =
                 body.draft.supersedes_goal_id.map(map_goal).transpose()?;
             rewrite_stored_topology(&mut body.draft.topology, map_memory, map_goal)?;
@@ -462,14 +529,21 @@ pub(crate) fn rewrite_goal_replay(
         }
         StoredReplayCommand::Modify(body) => {
             body.prior_goal_id = map_goal(body.prior_goal_id)?;
-            body.replacement.clone_from(&replacement);
+            if let Some(replacement) = &replacement {
+                body.replacement.clone_from(replacement);
+            }
             if let Some(evidence) = &mut body.evidence {
                 rewrite_stored_evidence(evidence, map_memory)?;
+            }
+            for reference in body.motivated_by.iter_mut().flatten() {
+                reference.perspective_id = map_memory(reference.perspective_id)?;
             }
         }
         StoredReplayCommand::DecomposeChild(body) => {
             body.parent_goal_id = map_goal(body.parent_goal_id)?;
-            body.payload.clone_from(&replacement);
+            if let Some(replacement) = &replacement {
+                body.payload.clone_from(replacement);
+            }
             rewrite_stored_topology(&mut body.topology, map_memory, map_goal)?;
             rewrite_stored_evidence(&mut body.evidence, map_memory)?;
         }
@@ -481,9 +555,25 @@ pub(crate) fn rewrite_goal_replay(
     })
 }
 
+/// The Goal version a stored edit declaration names as its predecessor: the
+/// version an exact retry names, whose series scopes the edit's key.
+pub(crate) fn edit_predecessor(raw: &Value) -> Result<uuid::Uuid, StorageError> {
+    #[derive(Deserialize)]
+    struct Prior {
+        prior_goal_id: uuid::Uuid,
+    }
+    serde_json::from_value::<Prior>(raw.clone())
+        .map(|prior| prior.prior_goal_id)
+        .map_err(|error| {
+            internal(format!(
+                "Goal edit declaration names no predecessor: {error}"
+            ))
+        })
+}
+
 fn replay_declaration(command: ReplayCommand) -> ReplayDeclaration {
     ReplayDeclaration {
-        version: 1,
+        version: command.verb().version(),
         command,
     }
 }
@@ -546,8 +636,7 @@ pub(super) fn transition_replay_declaration(
         GoalTransitionKind::Pause { pending } => Some(pending),
         GoalTransitionKind::Resume | GoalTransitionKind::Abandon => None,
     };
-    // `Proxiima.Goals.replayIdentity`. Resume and abandon declare nothing new, so a
-    // declaration stored before `pending` existed still matches them.
+    // `Proxiima.Goals.replayIdentity`. Resume and abandon declare no `pending`.
     replay_declaration(ReplayCommand::Transition(TransitionBody {
         prior_goal_id: prior,
         next_state: ReplayGoalState(req.transition.next_state()),
@@ -577,6 +666,14 @@ pub(super) fn modify_replay_declaration(
             .evidence
             .as_ref()
             .map(|evidence| evidence.iter().copied().map(Into::into).collect()),
+        motivated_by: req.motivated_by.as_ref().map(|motivations| {
+            motivations
+                .iter()
+                .map(|reference| ReplayMotivationRef {
+                    perspective_id: reference.perspective_id().into_inner(),
+                })
+                .collect()
+        }),
     })))
 }
 
@@ -586,12 +683,35 @@ type ReplayProbeRow = (
     Option<uuid::Uuid>,
     Option<i32>,
     Option<bool>,
+    Option<sqlx::types::Json<StoredDeclarationHead>>,
 );
 
-pub(super) fn decompose_child_replay_declaration(
+/// Refuses a key whose declaration an earlier release stored for the same
+/// verb in an older shape: it cannot be compared with this release's, so
+/// neither a replay nor a conflict would be true. Another verb under the key
+/// is a different request, and the comparison answers it as a conflict.
+fn refuse_earlier_release(
+    declaration: &ReplayDeclaration,
+    stored: Option<&StoredDeclarationHead>,
+    request_id: &IdempotencyKey,
+) -> Result<(), StorageError> {
+    match stored {
+        Some(head)
+            if head.verb == declaration.command.verb() && head.version < declaration.version =>
+        {
+            Err(StorageError::ReplayStoredByEarlierRelease {
+                request_id: request_id.as_str().to_owned(),
+            })
+        }
+        _ => Ok(()),
+    }
+}
+
+fn decompose_child_replay_declaration(
     req: &DecomposeGoalAtomicRequest<'_>,
     child: &ChildGoalDraft,
     child_index: usize,
+    batch: &[String],
 ) -> Result<ReplayDeclaration, StorageError> {
     let parent = req.parent_goal_id.into_inner();
     Ok(replay_declaration(ReplayCommand::DecomposeChild(
@@ -600,19 +720,28 @@ pub(super) fn decompose_child_replay_declaration(
             authorship: authorship_declaration(&req.authorship),
             topology: (&req.topology).into(),
             child_index,
+            batch: batch.to_vec(),
             payload: payload_declaration(&child.payload)?,
             evidence: child.evidence.iter().copied().map(Into::into).collect(),
         },
     )))
 }
 
+/// Every child declares the ordered keys of its whole request set, so
+/// children of different requests never replay together; each child's own row
+/// comparison covers its payload and evidence (`Proxiima.Goals.decomposeReplay`).
 pub(super) fn decompose_replay_declarations(
     req: &DecomposeGoalAtomicRequest<'_>,
 ) -> Result<Vec<ReplayDeclaration>, StorageError> {
+    let batch = req
+        .children
+        .iter()
+        .map(|child| child.request_id.as_str().to_owned())
+        .collect::<Vec<_>>();
     req.children
         .iter()
         .enumerate()
-        .map(|(index, child)| decompose_child_replay_declaration(req, child, index))
+        .map(|(index, child)| decompose_child_replay_declaration(req, child, index, &batch))
         .collect()
 }
 
@@ -633,13 +762,17 @@ pub(super) async fn resolve_decompose_replay_set(
         .map_err(|error| internal(format!("serialize Goal replay declaration: {error}")))?;
     let rows: Vec<ReplayProbeRow> = sqlx::query_as(
         "SELECT r.ordinality::bigint, g.t, g.handle, d.edge_count,
-                d.declaration = r.declaration::jsonb
+                d.declaration = r.declaration::jsonb,
+                CASE WHEN d.declaration IS NOT NULL THEN
+                  jsonb_build_object('version', d.declaration->'version', 'verb', d.declaration->'verb')
+                END
            FROM unnest($2::text[], $3::text[]) WITH ORDINALITY
                   AS r(request_id, declaration, ordinality)
            LEFT JOIN proxiima_core.goal_replay_declaration d
-             ON d.owner_id = $1 AND d.request_id = r.request_id
+             ON d.owner_id = $1 AND NOT d.edit_request AND d.request_id = r.request_id
            LEFT JOIN proxiima_core.goal admitted
-             ON admitted.owner_id = $1 AND admitted.request_id = r.request_id
+             ON admitted.owner_id = $1 AND NOT admitted.edit_request
+            AND admitted.request_id = r.request_id
            LEFT JOIN proxiima_core.goal g
              ON g.t = COALESCE(d.goal_t, admitted.t)
           ORDER BY r.ordinality",
@@ -657,12 +790,15 @@ pub(super) async fn resolve_decompose_replay_set(
     }
     let mut replayed = Vec::with_capacity(rows.len());
     let mut reused: Option<&str> = None;
-    for (child, (_, goal_t, goal_handle, edge_count, matches)) in req.children.iter().zip(rows) {
+    for ((child, declaration), (_, goal_t, goal_handle, edge_count, matches, stored)) in
+        req.children.iter().zip(declarations).zip(rows)
+    {
         let Some(goal_t) = goal_t else {
             replayed.push(None);
             continue;
         };
         let key = &child.request_id;
+        refuse_earlier_release(declaration, stored.as_deref(), key)?;
         match judge(Some((goal_t, matches == Some(true))), key) {
             Ok(KeyVerdict::Replay(t)) => {
                 reused.get_or_insert(child.request_id.as_str());
@@ -694,9 +830,40 @@ pub(super) async fn resolve_decompose_replay_set(
     }))
 }
 
+/// The stored key of a Goal edit: the caller's key scoped to the Goal it
+/// edits, whichever authority admits the caller. Authority is checked, not
+/// keyed, so an exact retry finds its replay after the caller's route changes
+/// (`Proxiima.Goals.requestReplay`).
+pub(super) async fn edit_request_key(
+    conn: &mut PgConnection,
+    permit: &GoalEditPermit<'_>,
+    prior: GoalId,
+    original: &IdempotencyKey,
+) -> Result<GoalRequestKey, StorageError> {
+    // A Goal grant names the Goal it admits; the owner's authority reads it
+    // from the edited version.
+    let goal = match permit.goal() {
+        Some(goal) => goal.into_inner(),
+        None => sqlx::query_scalar(
+            "SELECT handle FROM proxiima_core.goal WHERE owner_id = $1 AND t = $2",
+        )
+        .bind(permit.owner().into_inner())
+        .bind(prior.into_inner())
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(map_err)?
+        .ok_or(StorageError::NotFound)?,
+    };
+    Ok(GoalRequestKey::Edit(GoalEditKey::new(
+        goal,
+        original.clone(),
+    )))
+}
+
 pub(crate) async fn resolve_goal_command_replay_on(
     conn: &mut PgConnection,
     req: GoalReplayRequest<'_, '_>,
+    permit: &GoalEditPermit<'_>,
 ) -> Result<Option<GoalReplayOutcome>, StorageError> {
     match req {
         GoalReplayRequest::Create(req) => {
@@ -704,27 +871,30 @@ pub(crate) async fn resolve_goal_command_replay_on(
             resolve_goal_replay(
                 conn,
                 &req.draft.owner(),
-                &req.draft.request_id,
+                &GoalRequestKey::Caller(req.draft.request_id.clone()),
                 &declaration,
             )
             .await
             .map(|outcome| outcome.map(GoalReplayOutcome::Goal))
         }
         GoalReplayRequest::Transition(req) => {
+            let key = edit_request_key(conn, permit, req.prior_goal_id, &req.request_id).await?;
             let declaration = transition_replay_declaration(req);
-            resolve_goal_replay(conn, &req.owner, req.request_id.as_str(), &declaration)
+            resolve_goal_replay(conn, &req.owner, &key, &declaration)
                 .await
                 .map(|outcome| outcome.map(GoalReplayOutcome::Goal))
         }
         GoalReplayRequest::Achieve(req) => {
+            let key = edit_request_key(conn, permit, req.prior_goal_id, &req.request_id).await?;
             let declaration = achieve_replay_declaration(req);
-            resolve_goal_replay(conn, &req.owner, req.request_id.as_str(), &declaration)
+            resolve_goal_replay(conn, &req.owner, &key, &declaration)
                 .await
                 .map(|outcome| outcome.map(GoalReplayOutcome::Goal))
         }
         GoalReplayRequest::Modify(req) => {
+            let key = edit_request_key(conn, permit, req.prior_goal_id, &req.request_id).await?;
             let declaration = modify_replay_declaration(req)?;
-            resolve_goal_replay(conn, &req.owner, req.request_id.as_str(), &declaration)
+            resolve_goal_replay(conn, &req.owner, &key, &declaration)
                 .await
                 .map(|outcome| outcome.map(GoalReplayOutcome::Goal))
         }
@@ -742,30 +912,44 @@ pub(crate) async fn resolve_goal_command_replay_on(
 pub(super) async fn resolve_goal_replay(
     conn: &mut PgConnection,
     owner: &OwnerId,
-    request_id: &str,
+    request_id: &GoalRequestKey,
     declaration: &ReplayDeclaration,
 ) -> Result<Option<GoalWriteOutcome>, StorageError> {
-    let row: Option<(uuid::Uuid, uuid::Uuid, Option<i32>, Option<bool>)> = sqlx::query_as(
-        "SELECT g.t, g.handle, d.edge_count, d.declaration = $3::jsonb
-           FROM (VALUES ($1::uuid, $2::text)) request(owner_id, request_id)
-           LEFT JOIN proxiima_core.goal_replay_declaration d
-             ON d.owner_id = request.owner_id AND d.request_id = request.request_id
-           LEFT JOIN proxiima_core.goal admitted
-             ON admitted.owner_id = request.owner_id AND admitted.request_id = request.request_id
-           JOIN proxiima_core.goal g ON g.t = COALESCE(d.goal_t, admitted.t)",
-    )
-    .bind(owner.into_inner())
-    .bind(request_id)
-    .bind(sqlx::types::Json(declaration))
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(map_err)?;
-    let Some((goal_t, goal_handle, edge_count, matches)) = row else {
+    type Probe = (
+        uuid::Uuid,
+        uuid::Uuid,
+        Option<i32>,
+        Option<bool>,
+        Option<sqlx::types::Json<StoredDeclarationHead>>,
+    );
+    macro_rules! probe {
+        ($space:tt) => {
+            concat!(
+                "SELECT g.t, g.handle, d.edge_count, d.declaration = $3::jsonb,
+                        CASE WHEN d.declaration IS NOT NULL THEN
+                          jsonb_build_object('version', d.declaration->'version', 'verb', d.declaration->'verb')
+                        END",
+                goal_request_join!($space)
+            )
+        };
+    }
+    let sql = match request_id {
+        GoalRequestKey::Caller(_) => probe!(caller),
+        GoalRequestKey::Edit(_) => probe!(edit),
+    };
+    let row: Option<Probe> = sqlx::query_as(sql)
+        .bind(owner.into_inner())
+        .bind(request_id.stored())
+        .bind(sqlx::types::Json(declaration))
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(map_err)?;
+    let Some((goal_t, goal_handle, edge_count, matches, stored)) = row else {
         return Ok(None);
     };
-    let key =
-        IdempotencyKey::new(request_id.to_string()).map_err(StorageError::ConstraintViolation)?;
-    match judge(Some((goal_t, matches == Some(true))), &key) {
+    let caller_key = request_id.caller_key();
+    refuse_earlier_release(declaration, stored.as_deref(), caller_key)?;
+    match judge(Some((goal_t, matches == Some(true))), caller_key) {
         Ok(KeyVerdict::Replay(t)) => replay_outcome(t, goal_handle, edge_count).map(Some),
         Ok(KeyVerdict::Fresh) => Ok(None),
         Err(conflict) => Err(idempotency_conflict(&conflict.key, Some(conflict.existing))),
@@ -791,7 +975,7 @@ fn replay_outcome(
 pub(super) async fn require_goal_replay(
     conn: &mut PgConnection,
     owner: &OwnerId,
-    request_id: &str,
+    request_id: &GoalRequestKey,
     declaration: &ReplayDeclaration,
 ) -> Result<GoalWriteOutcome, StorageError> {
     resolve_goal_replay(conn, owner, request_id, declaration)
@@ -801,11 +985,12 @@ pub(super) async fn require_goal_replay(
 
 pub(super) async fn record_goal_replay_declaration(
     conn: &mut PgConnection,
+    key: &GoalRequestKey,
     declaration: &ReplayDeclaration,
     outcome: &GoalWriteOutcome,
 ) -> Result<(), StorageError> {
-    let (owner_id, request_id): (uuid::Uuid, String) =
-        sqlx::query_as("SELECT owner_id, request_id FROM proxiima_core.goal WHERE t = $1")
+    let owner_id: uuid::Uuid =
+        sqlx::query_scalar("SELECT owner_id FROM proxiima_core.goal WHERE t = $1")
             .bind(outcome.goal_id.into_inner())
             .fetch_one(&mut *conn)
             .await
@@ -814,11 +999,12 @@ pub(super) async fn record_goal_replay_declaration(
         .map_err(|_| internal("Goal replay edge_count exceeds PostgreSQL integer"))?;
     sqlx::query(
         "INSERT INTO proxiima_core.goal_replay_declaration
-             (owner_id, request_id, goal_t, declaration, edge_count)
-         VALUES ($1, $2, $3, $4, $5)",
+             (owner_id, edit_request, request_id, goal_t, declaration, edge_count)
+         VALUES ($1, $2, $3, $4, $5, $6)",
     )
     .bind(owner_id)
-    .bind(request_id)
+    .bind(key.edit_request())
+    .bind(key.stored())
     .bind(outcome.goal_id.into_inner())
     .bind(sqlx::types::Json(declaration))
     .bind(edge_count)

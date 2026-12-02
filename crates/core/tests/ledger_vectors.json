@@ -1281,7 +1281,8 @@
  [{"out": "freshAdmission", "in": ["fresh"]},
   {"out": "returnOriginal", "in": ["exact"]},
   {"out": "conflict", "in": ["different"]},
-  {"out": "conflict", "in": ["missingDeclaration"]}],
+  {"out": "conflict", "in": ["missingDeclaration"]},
+  {"out": "refuse", "in": ["earlierRelease"]}],
  "Proxiima.Goals.replayIdentity":
  [{"out": true, "in": ["command"]},
   {"out": true, "in": ["expectedHead"]},
@@ -1375,7 +1376,8 @@
  [{"out": "freshAdmission", "in": ["allFresh"]},
   {"out": "returnOriginal", "in": ["allExact"]},
   {"out": "conflict", "in": ["mixed"]},
-  {"out": "conflict", "in": ["conflicting"]}],
+  {"out": "conflict", "in": ["conflicting"]},
+  {"out": "refuse", "in": ["earlierRelease"]}],
  "Proxiima.Goals.commandEffect":
  [{"out": {"additive": ["nonIdempotent"]}, "in": ["set"]},
   {"out": {"additive": ["idempotent"]}, "in": ["decompose"]},

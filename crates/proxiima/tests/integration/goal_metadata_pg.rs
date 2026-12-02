@@ -525,16 +525,19 @@ async fn g4_guest_cannot_discover_open_child_on_achievement_or_abandonment() {
                 parent_goal_id: parent_id,
                 authorship: GoalAuthorship::User,
                 topology: GoalTopologyWrite::new(Vec::new(), Vec::new(), Vec::new()).unwrap(),
-                children: vec![ChildGoalDraft {
-                    payload: GoalPayloadWrite::from_payload(
-                        "private child title",
-                        "private child progress",
-                        SimpleTextGoalV1 {},
-                    )
-                    .unwrap(),
-                    evidence: Vec::new(),
-                    request_id: IdempotencyKey::new("redaction-child").unwrap(),
-                }],
+                children: proxiima_core::verbs::goal_write::ChildGoalDrafts::new(vec![
+                    ChildGoalDraft {
+                        payload: GoalPayloadWrite::from_payload(
+                            "private child title",
+                            "private child progress",
+                            SimpleTextGoalV1 {},
+                        )
+                        .unwrap(),
+                        evidence: Vec::new(),
+                        request_id: IdempotencyKey::new("redaction-child").unwrap(),
+                    },
+                ])
+                .expect("admitted children"),
                 author_self_perspective_id: None,
             },
         )
@@ -653,16 +656,19 @@ async fn g4_guest_cannot_create_decompose_edit_unrelated_or_change_motivation() 
                 parent_goal_id: parent_id,
                 authorship: GoalAuthorship::User,
                 topology: GoalTopologyWrite::new(Vec::new(), Vec::new(), Vec::new()).unwrap(),
-                children: vec![ChildGoalDraft {
-                    payload: GoalPayloadWrite::from_payload(
-                        "guest child",
-                        "must not exist",
-                        SimpleTextGoalV1 {},
-                    )
-                    .unwrap(),
-                    evidence: Vec::new(),
-                    request_id: IdempotencyKey::new("guest-decompose-denied").unwrap(),
-                }],
+                children: proxiima_core::verbs::goal_write::ChildGoalDrafts::new(vec![
+                    ChildGoalDraft {
+                        payload: GoalPayloadWrite::from_payload(
+                            "guest child",
+                            "must not exist",
+                            SimpleTextGoalV1 {},
+                        )
+                        .unwrap(),
+                        evidence: Vec::new(),
+                        request_id: IdempotencyKey::new("guest-decompose-denied").unwrap(),
+                    },
+                ])
+                .expect("admitted children"),
                 author_self_perspective_id: None,
             },
         )

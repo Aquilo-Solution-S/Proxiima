@@ -3237,25 +3237,28 @@ stateDiagram-v2
 - carry
 - replace
 
-**Request match**: The durable request comparison made under the owner and request key.
+**Request match**: The durable request comparison made under the owner and request key. An edit's key is scoped to the Goal it edits, in a key space of its own, so no caller's key meets it; it is the same whichever authority admits the caller: authority is checked, not keyed.
 
 - fresh
 - exact
 - different
 - missingDeclaration
+- earlierRelease
 
 **Replay action**: Whether the replay may be returned, must be refused, or needs fresh admission.
 
 - freshAdmission
 - returnOriginal
 - conflict
+- refuse
 
-**Decompose replay**: The replay status across a decomposition's complete request set.
+**Decompose replay**: The replay status across a decomposition's complete request set. Each child's declaration names the whole ordered set, so children of different requests are never exact together.
 
 - allFresh
 - allExact
 - mixed
 - conflicting
+- earlierRelease
 
 **Replay field**: The durable parts compared for replay, separate from an episode's write-act binding.
 
@@ -3403,8 +3406,9 @@ stateDiagram-v2
 | exact | returnOriginal |
 | different | conflict |
 | missingDeclaration | conflict |
+| earlierRelease | refuse |
 
-- request replay: Fresh requests enter admission, exact replays return the original, and differing or undeclared requests conflict.
+- request replay: Fresh requests enter admission, exact replays return the original, and differing or undeclared requests conflict. A declaration of the same verb an earlier release stored in another shape cannot be compared, so its request is refused: neither replayed nor a conflict. Another verb under the key is a different request.
 
 | decompose replay | decompose replay |
 | --- | --- |
@@ -3412,8 +3416,9 @@ stateDiagram-v2
 | allExact | returnOriginal |
 | mixed | conflict |
 | conflicting | conflict |
+| earlierRelease | refuse |
 
-- decompose replay: Decomposition admits the whole request set or answers its whole replay.
+- decompose replay: Decomposition admits the whole request set or answers its whole replay; a child an earlier release stored refuses the set.
 
 | replay field | replay identity |
 | --- | --- |

@@ -42,15 +42,15 @@ use prior::{
 };
 use replay::{
     ReplayDeclaration, achieve_replay_declaration, create_replay_declaration,
-    decompose_replay_declarations, modify_replay_declaration, record_goal_replay_declaration,
-    require_goal_replay, resolve_decompose_replay_set, resolve_goal_replay,
-    transition_replay_declaration,
+    decompose_replay_declarations, edit_request_key, modify_replay_declaration,
+    record_goal_replay_declaration, require_goal_replay, resolve_decompose_replay_set,
+    resolve_goal_replay, transition_replay_declaration,
 };
 use types::{EvidenceTarget, InsertedGoal, RowColumns, StoredGoal};
 
 pub(crate) use crate::verbs::goal_timeseries::{
-    GoalWritePreparation, lock_prepared_goal_write, lock_prepared_goal_writes,
-    persist_prepared_goal_write, prepare_goal_write,
+    GoalEditKey, GoalRequestKey, GoalWritePreparation, lock_prepared_goal_write,
+    lock_prepared_goal_writes, persist_prepared_goal_write, prepare_goal_write,
 };
 
 pub(crate) use commands::{
@@ -58,4 +58,4 @@ pub(crate) use commands::{
     modify_goal_atomic, transition_goal_atomic,
 };
 pub(crate) use replay::resolve_goal_command_replay_on;
-pub(crate) use replay::rewrite_goal_replay;
+pub(crate) use replay::{edit_predecessor, rewrite_goal_replay};

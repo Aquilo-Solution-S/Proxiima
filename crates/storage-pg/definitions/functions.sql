@@ -347,16 +347,23 @@ BEGIN
         RETURN NEW;
     END IF;
     IF NEW.record_kind = 'memory' THEN
-        SELECT source.origins || source.refs || source.goal_refs || source.guided_by || source.reads
-               || CASE WHEN source.forked_from IS NULL THEN '{}'::uuid[] ELSE ARRAY[source.forked_from] END
+        -- A certified read is the original row's own: a migration keeps it
+        -- only on that row, rewritten in place (`Proxiima.Goals.changeFactRead`),
+        -- so it is no captured pin another field or admission may retain.
+        SELECT ARRAY(
+                   SELECT unnest(source.origins || source.refs || source.goal_refs || source.guided_by || source.reads
+               || CASE WHEN source.forked_from IS NULL THEN '{}'::uuid[] ELSE ARRAY[source.forked_from] END)
+                   EXCEPT ALL SELECT unnest(source.reads))
           INTO NEW.source_pins
           FROM proxiima_core.memory_including_forgotten source
          WHERE source.t = NEW.source_id
            AND source.schema_id = NEW.source_schema
            AND source.owner_id = NEW.record_owner;
     ELSIF NEW.record_kind = 'goal' THEN
+        -- Evidence is kept only by the original row, rewritten in place
+        -- (`Proxiima.Goals.changeFactRead`): no captured pin.
         SELECT array_remove(ARRAY[source.close_fact_t, source.assignment_t, source.write_act_t], NULL)
-               || source.dependency_t || source.evidence_t || source.motivated_by
+               || source.dependency_t || source.motivated_by
           INTO NEW.source_pins
           FROM proxiima_core.goal source
          WHERE source.t = NEW.source_id
@@ -471,13 +478,27 @@ CREATE OR REPLACE FUNCTION proxiima_core.schema_evolution_replay_guard()
  RETURNS trigger LANGUAGE plpgsql
 AS $function$
 BEGIN
-    IF NOT proxiima_core.schema_evolution_target_matches(
-        'goal', OLD.goal_t, NEW.goal_t,
-        (SELECT schema_id FROM proxiima_core.goal WHERE t = NEW.goal_t),
-        OLD.owner_id
+    -- A declaration moves with its result, and an edit's also with its
+    -- predecessor alone.
+    IF NOT (
+        proxiima_core.schema_evolution_target_matches(
+            'goal', OLD.goal_t, NEW.goal_t,
+            (SELECT schema_id FROM proxiima_core.goal WHERE t = NEW.goal_t),
+            OLD.owner_id
+        )
+        OR (OLD.edit_request AND NEW.goal_t = OLD.goal_t
+            AND proxiima_core.schema_evolution_target_matches(
+                'goal', (OLD.declaration->>'prior_goal_id')::uuid,
+                (NEW.declaration->>'prior_goal_id')::uuid,
+                (SELECT schema_id FROM proxiima_core.goal
+                  WHERE t = (NEW.declaration->>'prior_goal_id')::uuid),
+                OLD.owner_id
+            ))
     )
        OR NEW.owner_id IS DISTINCT FROM OLD.owner_id
-       OR NEW.request_id IS DISTINCT FROM OLD.request_id
+       OR NEW.edit_request IS DISTINCT FROM OLD.edit_request
+       -- An edit's key moves with its Goal's series; a caller's key never moves.
+       OR (NEW.request_id IS DISTINCT FROM OLD.request_id AND NOT OLD.edit_request)
     THEN
         RAISE EXCEPTION 'append-only: goal replay identity does not accept UPDATE'
             USING ERRCODE = 'PX002';
@@ -1190,6 +1211,11 @@ DECLARE
     kept_evidence uuid[] := '{}';
 BEGIN
     PERFORM set_config('app.proxiima_scope', 'platform', true);
+    -- `Proxiima.Goals.changeFactRead`: only the original row, rewritten in
+    -- place, keeps the evidence it already held.
+    IF TG_OP = 'UPDATE' THEN
+        kept_evidence := OLD.evidence_t;
+    END IF;
     PERFORM proxiima_core.lock_pin_targets(
         array_remove(
             ARRAY[NEW.t, NEW.close_fact_t, NEW.assignment_t, NEW.write_act_t],
@@ -1201,9 +1227,14 @@ BEGIN
      WHERE e.t = ANY (
          array_remove(
              ARRAY[NEW.close_fact_t, NEW.assignment_t, NEW.write_act_t], NULL
-         ) || NEW.dependency_t || NEW.evidence_t || NEW.motivated_by
+         ) || NEW.dependency_t || NEW.motivated_by
      )
        AND NOT proxiima_core.schema_evolution_existing_pin_permits('goal', NEW.t, e.t)
+     UNION ALL
+    SELECT e.t
+      FROM proxiima_core.erased_pin_target e
+     WHERE e.t = ANY (NEW.evidence_t)
+       AND e.t <> ALL (kept_evidence)
      LIMIT 1;
     IF FOUND THEN
         RAISE EXCEPTION 'goal declaration names erased target %', pin
@@ -1218,9 +1249,6 @@ BEGIN
     -- `Proxiima.Goals.changeFactRead`: a goal-change Fact of this store is no
     -- evidence. Another store's is refused where its answer is read. Only the
     -- original row, rewritten in place, keeps the evidence it already held.
-    IF TG_OP = 'UPDATE' THEN
-        kept_evidence := OLD.evidence_t;
-    END IF;
     SELECT p.id INTO pin
       FROM unnest(NEW.evidence_t) AS p(id)
       JOIN proxiima_core.memory_including_forgotten m ON m.t = p.id
@@ -3892,6 +3920,14 @@ DECLARE
     kept_forked_from uuid;
 BEGIN
     PERFORM set_config('app.proxiima_scope', 'platform', true);
+    -- `Proxiima.Goals.changeFactRead`: only the original row, rewritten in
+    -- place, keeps a pin it already held, in the field that held it.
+    IF TG_OP = 'UPDATE' THEN
+        kept_origins := OLD.origins;
+        kept_refs := OLD.refs;
+        kept_reads := OLD.reads;
+        kept_forked_from := OLD.forked_from;
+    END IF;
     -- Until decided, the setting counts the target locks this transaction
     -- asked for here. Past 256, one pg_locks read decides the rest of the
     -- transaction; it scans the whole lock table, so a small write never pays
@@ -4023,7 +4059,7 @@ BEGIN
       FROM unnest(NEW.reads) AS p(id)
       LEFT JOIN proxiima_core.memory_including_forgotten m ON m.t = p.id
      WHERE m.t IS NULL
-       AND NOT proxiima_core.schema_evolution_existing_pin_permits('memory', NEW.t, p.id)
+       AND p.id <> ALL (kept_reads)
      LIMIT 1;
     IF FOUND THEN
         RAISE EXCEPTION 'read pin % does not exist as a Memory', pin
@@ -4034,12 +4070,6 @@ BEGIN
     -- certified read of one is left out before the row is stored; a declared
     -- origin, reference or fork anchor is refused. Only the original row,
     -- rewritten in place, keeps a pin it already held in the same field.
-    IF TG_OP = 'UPDATE' THEN
-        kept_origins := OLD.origins;
-        kept_refs := OLD.refs;
-        kept_reads := OLD.reads;
-        kept_forked_from := OLD.forked_from;
-    END IF;
     IF TG_WHEN = 'BEFORE' THEN
         NEW.reads := ARRAY(
             SELECT p.id
@@ -4108,8 +4138,9 @@ BEGIN
     SELECT m.handle INTO pin_handle
       FROM proxiima_core.memory_including_forgotten m
       JOIN proxiima_core.closed_handle c ON c.handle = m.handle
-     WHERE m.t = ANY (memory_pins)
-       AND NOT proxiima_core.schema_evolution_existing_pin_permits('memory', NEW.t, m.t)
+     WHERE (m.t = ANY (NEW.origins || NEW.refs)
+            AND NOT proxiima_core.schema_evolution_existing_pin_permits('memory', NEW.t, m.t))
+        OR (m.t = ANY (NEW.reads) AND m.t <> ALL (kept_reads))
      LIMIT 1;
     IF FOUND THEN
         RAISE EXCEPTION 'closed_handle: no new pin to %', pin_handle

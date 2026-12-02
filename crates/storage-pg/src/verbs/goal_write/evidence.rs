@@ -3,6 +3,7 @@ use super::{
     StorageError, Transaction, map_err,
 };
 use crate::pg_enums::PgMemoryKind;
+use proxiima_core::storage_ports::other_stores::ReadOrigin;
 
 pub(super) async fn validate_evidence_in_owner(
     tx: &mut Transaction<'_, Postgres>,
@@ -56,15 +57,16 @@ async fn evidence_target(
     }
 }
 
-/// Carry evidence in its prior order, rechecking each target. Evidence of
-/// another store is not carried: this store cannot read it again, so a revision
-/// restates it through a fresh read at its source (`Proxiima.Goals.changeFactRead`).
+/// Carry evidence in its prior order, rechecking local targets. Evidence of
+/// another store carries only with the caller's read of it, admitted as a pin
+/// target (`Proxiima.Goals.changeFactRead`).
 /// Read from the Goal row so a missing Memory cannot shorten the statement.
 pub(super) async fn carried_evidence(
     tx: &mut Transaction<'_, Postgres>,
     owner: &OwnerId,
     goal_id: GoalId,
     store_number: u16,
+    remote_reads: &[ReadOrigin],
 ) -> Result<Vec<EvidenceTarget>, StorageError> {
     let ids: Option<Vec<uuid::Uuid>> = sqlx::query_scalar(
         "SELECT evidence_t
@@ -78,12 +80,21 @@ pub(super) async fn carried_evidence(
     .map_err(map_err)?;
     let mut out = Vec::new();
     for id in ids.unwrap_or_default() {
-        if proxiima_core::memory_store_number(id) != store_number {
-            return Err(StorageError::ConstraintViolation(
-                proxiima_core::verbs::goal_write::REMOTE_EVIDENCE_NOT_CARRIED.into(),
-            ));
+        if proxiima_core::memory_store_number(id) == store_number {
+            out.push(evidence_target(tx, GoalEvidenceRef::new(MemoryId::new(id))).await?);
+            continue;
         }
-        out.push(evidence_target(tx, GoalEvidenceRef::new(MemoryId::new(id))).await?);
+        let read = remote_reads
+            .iter()
+            .find(|read| read.handle() == id)
+            .ok_or_else(|| {
+                StorageError::ConstraintViolation(
+                    proxiima_core::verbs::goal_write::REMOTE_EVIDENCE_NOT_CARRIED.into(),
+                )
+            })?;
+        read.pin_target("evidence")
+            .map_err(|refused| StorageError::ConstraintViolation(refused.message))?;
+        out.push(evidence_target(tx, GoalEvidenceRef::remote(*read)).await?);
     }
     Ok(out)
 }

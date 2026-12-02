@@ -739,6 +739,10 @@ pub const UNPAIRED_COLUMNS: &[(&str, &str)] = &[
     // 0074 adds monotonic vector publication generations for host vector
     // indexes; `semantic_vector_index` pins the column directly.
     ("embedding_heads", "vector_generation"),
+    // 0082 gives a Goal edit's key a key space of its own; `goal_text.rs`
+    // and `goal_replay_identity.rs` pin it directly.
+    ("goal", "edit_request"),
+    ("goal_replay_declaration", "edit_request"),
 ];
 
 fn names_relation(table: &str, relation: &str) -> bool {

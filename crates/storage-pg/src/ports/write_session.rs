@@ -690,7 +690,12 @@ impl WriteSession for PgWriteSession {
         permit: &OwnerWritePermit,
     ) -> Result<Option<GoalReplayOutcome>, StorageError> {
         super::validate_permit_owner(permit, &req.owner())?;
-        verbs::goal_write::resolve_goal_command_replay_on(self.tx_mut()?.as_mut(), req).await
+        verbs::goal_write::resolve_goal_command_replay_on(
+            self.tx_mut()?.as_mut(),
+            req,
+            &proxiima_core::goal_collaboration::GoalEditPermit::Owner(permit),
+        )
+        .await
     }
 
     async fn create_goal(

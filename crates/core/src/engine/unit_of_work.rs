@@ -1280,12 +1280,33 @@ impl<'a> UnitOfWork<'a> {
             .await
     }
 
-    async fn create_goal_payload_authorized(
+    /// The stored answer of an exact retry of a committed
+    /// [`Self::create_goal_from_payload_write`], or `None` when the request has
+    /// not committed. It reads no other store, so a caller looks it up before
+    /// reading what a fresh write would need (`Proxiima.Goals.requestReplay`).
+    pub(crate) async fn goal_create_replay(
         &mut self,
-        req: super::GoalCreatePayloadWriteRequest,
+        req: &super::GoalCreatePayloadWriteRequest,
+        write_act_t: Option<MemoryId>,
+    ) -> Result<Option<GoalWriteOutcome>, ProtocolError> {
+        let permit = self
+            .engine
+            .authorize_goal_work(self.authz()?, &req.owner)
+            .await?;
+        let req = super::GoalCreatePayloadWriteRequest {
+            payload: self.engine.normalize_payload_write(req.payload.clone())?,
+            ..req.clone()
+        };
+        let atomic = self.create_goal_atomic(&req, write_act_t, &permit)?;
+        self.resolve_goal_create_replay(&atomic, &permit).await
+    }
+
+    fn create_goal_atomic(
+        &self,
+        req: &super::GoalCreatePayloadWriteRequest,
         write_act_t: Option<MemoryId>,
         permit: &super::pipeline::WritePermit,
-    ) -> Result<GoalWriteOutcome, ProtocolError> {
+    ) -> Result<CreateGoalAtomicRequest<'a>, ProtocolError> {
         let draft = GoalDraft::active_from_payload_write(
             *permit.owner(),
             req.payload.clone(),
@@ -1296,24 +1317,43 @@ impl<'a> UnitOfWork<'a> {
         let context = self
             .engine
             .goal_atomic_context(self.authz()?, req.author_self_perspective_id)?;
-        let atomic = CreateGoalAtomicRequest {
+        Ok(CreateGoalAtomicRequest {
             draft,
             context,
             write_act_t,
-        };
+        })
+    }
+
+    async fn resolve_goal_create_replay(
+        &mut self,
+        atomic: &CreateGoalAtomicRequest<'_>,
+        permit: &super::pipeline::WritePermit,
+    ) -> Result<Option<GoalWriteOutcome>, ProtocolError> {
         let replay = self
             .ensure_session()
             .await?
             .resolve_goal_replay(
-                GoalReplayRequest::Create(&atomic),
+                GoalReplayRequest::Create(atomic),
                 permit.owner_write_permit(),
             )
             .await
             .map_err(unit_storage_error(
                 super::goal_write::map_goal_storage_error,
             ))?;
-        if let Some(outcome) = replay {
-            return outcome.into_goal().map_err(ProtocolError::internal);
+        replay
+            .map(|outcome| outcome.into_goal().map_err(ProtocolError::internal))
+            .transpose()
+    }
+
+    async fn create_goal_payload_authorized(
+        &mut self,
+        req: super::GoalCreatePayloadWriteRequest,
+        write_act_t: Option<MemoryId>,
+        permit: &super::pipeline::WritePermit,
+    ) -> Result<GoalWriteOutcome, ProtocolError> {
+        let atomic = self.create_goal_atomic(&req, write_act_t, permit)?;
+        if let Some(outcome) = self.resolve_goal_create_replay(&atomic, permit).await? {
+            return Ok(outcome);
         }
         self.engine
             .validate_goal_topology_authorized_visible(

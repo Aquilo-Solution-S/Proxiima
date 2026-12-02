@@ -23,23 +23,6 @@ fn validate_edit_permit(permit: &GoalEditPermit<'_>, owner: &OwnerId) -> Result<
     Ok(())
 }
 
-fn edit_request_key(
-    permit: GoalEditPermit<'_>,
-    original: &proxiima_core::verbs::goal_write::IdempotencyKey,
-) -> Result<proxiima_core::verbs::goal_write::IdempotencyKey, StorageError> {
-    match permit {
-        GoalEditPermit::Owner(_) => Ok(original.clone()),
-        GoalEditPermit::Goal(goal) => {
-            let digest = blake3::hash(original.as_str().as_bytes());
-            proxiima_core::verbs::goal_write::IdempotencyKey::new(format!(
-                "goal-edit:{}:{digest}",
-                goal.goal().into_inner()
-            ))
-            .map_err(StorageError::ConstraintViolation)
-        }
-    }
-}
-
 async fn resolve_edit_replay(
     storage: &PgStorage,
     request: GoalReplayRequest<'_, '_>,
@@ -48,7 +31,8 @@ async fn resolve_edit_replay(
 ) -> Result<Option<GoalReplayOutcome>, StorageError> {
     use crate::verbs::goal_write::authority::{begin_goal_edit, revalidate_goal_edit};
     let (mut tx, fence) = begin_goal_edit(storage, permit, prior, &[], &[], None, None).await?;
-    let result = verbs::goal_write::resolve_goal_command_replay_on(&mut tx, request).await?;
+    let result =
+        verbs::goal_write::resolve_goal_command_replay_on(&mut tx, request, &permit).await?;
     revalidate_goal_edit(storage, &mut tx, fence.as_ref()).await?;
     crate::owner_scope::finish_transaction(tx, Ok(result)).await
 }
@@ -68,47 +52,21 @@ impl GoalWritePort for PgStorage {
                     crate::owner_scope::require_owner_scope(owner.owner_scope())?,
                 )
                 .await?;
-                let result = verbs::goal_write::resolve_goal_command_replay_on(&mut tx, req).await;
+                let result =
+                    verbs::goal_write::resolve_goal_command_replay_on(&mut tx, req, &permit).await;
                 crate::owner_scope::finish_transaction(tx, result).await
             }
-            GoalEditPermit::Goal(_) => match req {
-                GoalReplayRequest::Transition(request) => {
-                    let mut request = request.clone();
-                    request.request_id = edit_request_key(permit, &request.request_id)?;
-                    resolve_edit_replay(
-                        self,
-                        GoalReplayRequest::Transition(&request),
-                        permit,
-                        request.prior_goal_id,
-                    )
-                    .await
-                }
-                GoalReplayRequest::Achieve(request) => {
-                    let mut request = request.clone();
-                    request.request_id = edit_request_key(permit, &request.request_id)?;
-                    resolve_edit_replay(
-                        self,
-                        GoalReplayRequest::Achieve(&request),
-                        permit,
-                        request.prior_goal_id,
-                    )
-                    .await
-                }
-                GoalReplayRequest::Modify(request) => {
-                    let mut request = request.clone();
-                    request.request_id = edit_request_key(permit, &request.request_id)?;
-                    resolve_edit_replay(
-                        self,
-                        GoalReplayRequest::Modify(&request),
-                        permit,
-                        request.prior_goal_id,
-                    )
-                    .await
-                }
-                GoalReplayRequest::Create(_) | GoalReplayRequest::Decompose(_) => {
-                    Err(StorageError::NotFound)
-                }
-            },
+            GoalEditPermit::Goal(_) => {
+                let prior = match req {
+                    GoalReplayRequest::Transition(request) => request.prior_goal_id,
+                    GoalReplayRequest::Achieve(request) => request.prior_goal_id,
+                    GoalReplayRequest::Modify(request) => request.prior_goal_id,
+                    GoalReplayRequest::Create(_) | GoalReplayRequest::Decompose(_) => {
+                        return Err(StorageError::NotFound);
+                    }
+                };
+                resolve_edit_replay(self, req, permit, prior).await
+            }
         }
     }
 
@@ -127,9 +85,7 @@ impl GoalWritePort for PgStorage {
         permit: GoalEditPermit<'_>,
     ) -> Result<GoalWriteOutcome, StorageError> {
         validate_edit_permit(&permit, &req.owner)?;
-        let mut req = req.clone();
-        req.request_id = edit_request_key(permit, &req.request_id)?;
-        verbs::goal_write::transition_goal_atomic(self, &req, &permit, self.store_number).await
+        verbs::goal_write::transition_goal_atomic(self, req, &permit, self.store_number).await
     }
 
     async fn achieve_goal_atomic(
@@ -138,9 +94,7 @@ impl GoalWritePort for PgStorage {
         permit: GoalEditPermit<'_>,
     ) -> Result<GoalWriteOutcome, StorageError> {
         validate_edit_permit(&permit, &req.owner)?;
-        let mut req = req.clone();
-        req.request_id = edit_request_key(permit, &req.request_id)?;
-        verbs::goal_write::achieve_goal_atomic(self, &req, &permit, self.store_number).await
+        verbs::goal_write::achieve_goal_atomic(self, req, &permit, self.store_number).await
     }
 
     async fn modify_goal_atomic(
@@ -149,9 +103,7 @@ impl GoalWritePort for PgStorage {
         permit: GoalEditPermit<'_>,
     ) -> Result<GoalWriteOutcome, StorageError> {
         validate_edit_permit(&permit, &req.owner)?;
-        let mut req = req.clone();
-        req.request_id = edit_request_key(permit, &req.request_id)?;
-        verbs::goal_write::modify_goal_atomic(self, &req, &permit, self.store_number).await
+        verbs::goal_write::modify_goal_atomic(self, req, &permit, self.store_number).await
     }
 
     async fn decompose_goal_atomic(

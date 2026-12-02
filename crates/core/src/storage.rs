@@ -104,6 +104,13 @@ pub enum StorageError {
     /// the message to learn which declaration drifted.
     #[error("{0}")]
     ReplayChanged(ReplayDrift),
+    /// A request key names an admission whose replay declaration an earlier
+    /// release stored in another shape. Its retry cannot be compared, so it
+    /// is refused: neither replayed nor answered as a conflict.
+    #[error(
+        "request {request_id} was stored by an earlier release and cannot be replayed; send it again with a new key"
+    )]
+    ReplayStoredByEarlierRelease { request_id: String },
     /// The host's read set (#677) named a memory the caller cannot read in
     /// the named space, or no such memory, checked inside the write's own
     /// transaction. The whole write is rolled back. One variant for

@@ -233,7 +233,7 @@ async fn goal_audience_fixture(
                 title: "Blob publication".into(),
                 text: "Read one exact uploaded fact".into(),
                 payload: SimpleTextGoalV1 {},
-                request_id: IdempotencyKey::generated("blob-publication"),
+                request_id: IdempotencyKey::generated("blob-publication").expect("admitted key"),
                 authorship: GoalAuthorship::User,
                 author_self_perspective_id: None,
             },

@@ -88,7 +88,7 @@ async fn perspective_evidence_is_rejected_in_tx() {
                         topology,
                         supersedes_goal_id: None,
                         authorship: GoalAuthorship::User,
-                        request_id: IdempotencyKey::new("d7-evidence")?.into_string(),
+                        request_id: IdempotencyKey::new("d7-evidence")?,
                     },
                     context: GoalAtomicContext {
                         registry: &registry,
@@ -130,7 +130,7 @@ async fn perspective_evidence_is_rejected_in_tx() {
                         topology,
                         supersedes_goal_id: None,
                         authorship: GoalAuthorship::User,
-                        request_id: IdempotencyKey::new("d7-valid")?.into_string(),
+                        request_id: IdempotencyKey::new("d7-valid")?,
                     },
                     context: GoalAtomicContext {
                         registry: &registry,
@@ -183,7 +183,7 @@ async fn perspective_evidence_is_rejected_in_tx() {
                         )?,
                         supersedes_goal_id: None,
                         authorship: GoalAuthorship::User,
-                        request_id: IdempotencyKey::new("d7-stale-evidence")?.into_string(),
+                        request_id: IdempotencyKey::new("d7-stale-evidence")?,
                     },
                     context: GoalAtomicContext {
                         registry: &registry,
@@ -203,6 +203,7 @@ async fn perspective_evidence_is_rejected_in_tx() {
         let err = pg
             .modify_goal_atomic(
                 &ModifyGoalAtomicRequest {
+                    carried_remote_evidence: Vec::new(),
                     motivated_by: None,
                     owner,
                     prior_goal_id: stale_goal.goal_id,
@@ -269,7 +270,7 @@ async fn perspective_evidence_is_rejected_in_tx() {
                         topology: operator_fact_topology,
                         supersedes_goal_id: None,
                         authorship: operator.clone(),
-                        request_id: IdempotencyKey::new("d7-operator-fact")?.into_string(),
+                        request_id: IdempotencyKey::new("d7-operator-fact")?,
                     },
                     context: GoalAtomicContext {
                         registry: &registry,
@@ -307,7 +308,7 @@ async fn perspective_evidence_is_rejected_in_tx() {
                         topology: operator_abstraction_topology,
                         supersedes_goal_id: None,
                         authorship: operator,
-                        request_id: IdempotencyKey::new("d7-operator-abstraction")?.into_string(),
+                        request_id: IdempotencyKey::new("d7-operator-abstraction")?,
                     },
                     context: GoalAtomicContext {
                         registry: &registry,
@@ -365,7 +366,7 @@ async fn perspective_evidence_is_rejected_in_tx() {
                         )?,
                         supersedes_goal_id: None,
                         authorship: GoalAuthorship::User,
-                        request_id: IdempotencyKey::new("d7-perspective-close")?.into_string(),
+                        request_id: IdempotencyKey::new("d7-perspective-close")?,
                     },
                     context: GoalAtomicContext {
                         registry: &registry,
@@ -417,7 +418,7 @@ async fn perspective_evidence_is_rejected_in_tx() {
                         )?,
                         supersedes_goal_id: None,
                         authorship: GoalAuthorship::User,
-                        request_id: IdempotencyKey::new("d7-decompose-parent")?.into_string(),
+                        request_id: IdempotencyKey::new("d7-decompose-parent")?,
                     },
                     context: GoalAtomicContext {
                         registry: &registry,
@@ -444,7 +445,7 @@ async fn perspective_evidence_is_rejected_in_tx() {
                         Vec::new(),
                         Vec::new(),
                     )?,
-                    children: vec![
+                    children: proxiima_core::verbs::goal_write::ChildGoalDrafts::new(vec![
                         ChildGoalDraft {
                             payload: GoalPayloadWrite {
                                 schema_id: SchemaId::new("core/simple-text-v1".into()),
@@ -469,7 +470,7 @@ async fn perspective_evidence_is_rejected_in_tx() {
                             evidence: vec![GoalEvidenceRef::new(perspective.memory_id)],
                             request_id: IdempotencyKey::new("d7-child-invalid")?,
                         },
-                    ],
+                    ]).expect("admitted children"),
                 },
                 &permit)
             .await
@@ -592,7 +593,8 @@ impl Fixture {
                         topology,
                         supersedes_goal_id: None,
                         authorship,
-                        request_id: key.into(),
+                        request_id: proxiima_core::verbs::goal_write::IdempotencyKey::new(key)
+                            .expect("a valid key"),
                     },
                     context: context(registry),
                     write_act_t: None,
@@ -613,6 +615,7 @@ impl Fixture {
         self.pg
             .modify_goal_atomic(
                 &ModifyGoalAtomicRequest {
+                    carried_remote_evidence: Vec::new(),
                     motivated_by: None,
                     owner: self.owner,
                     prior_goal_id: prior,
@@ -727,10 +730,11 @@ async fn operator_modify_and_decompose_accept_fact_evidence() {
                         Vec::new(),
                         Vec::new(),
                     )?,
-                    children: vec![
+                    children: proxiima_core::verbs::goal_write::ChildGoalDrafts::new(vec![
                         child("f2-child-fact", vec![fact])?,
                         child("f2-child-mixed", vec![fact, abs])?,
-                    ],
+                    ])
+                    .expect("admitted children"),
                 },
                 &fx.permit,
             )
@@ -833,11 +837,14 @@ async fn unassigned_operator_goals_allow_empty_evidence_through_successors() {
                     authorship: operator_authorship(),
                     context: context(&registry),
                     topology: GoalTopologyWrite::new(Vec::new(), Vec::new(), Vec::new())?,
-                    children: vec![ChildGoalDraft {
-                        payload: payload("unassigned child"),
-                        evidence: Vec::new(),
-                        request_id: IdempotencyKey::new("unassigned-child")?,
-                    }],
+                    children: proxiima_core::verbs::goal_write::ChildGoalDrafts::new(vec![
+                        ChildGoalDraft {
+                            payload: payload("unassigned child"),
+                            evidence: Vec::new(),
+                            request_id: IdempotencyKey::new("unassigned-child")?,
+                        },
+                    ])
+                    .expect("admitted children"),
                 },
                 &fx.permit,
             )

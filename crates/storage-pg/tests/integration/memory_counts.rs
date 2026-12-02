@@ -74,7 +74,7 @@ async fn seed(pg: &PgStorage, owner: OwnerId, extra_facts: u64) -> TestResult<Se
         title: request_id.into(),
         text: None,
         state,
-        request_id: request_id.into(),
+        request_id: proxiima_storage_pg::test_fixtures::goal_request_key(request_id),
         close_fact_t: matches!(state, GoalState::Achieved).then(|| series.memory_id.into_inner()),
 
         motivated_by: Vec::new(),

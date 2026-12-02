@@ -171,7 +171,8 @@ impl Tree {
             topology: self.topology(dependencies, true),
             supersedes_goal_id: None,
             authorship: GoalAuthorship::User,
-            request_id: request.into(),
+            request_id: proxiima_core::verbs::goal_write::IdempotencyKey::new(request)
+                .expect("a valid key"),
         };
         let outcome = self
             .pg
@@ -197,14 +198,17 @@ impl Tree {
                     authorship: GoalAuthorship::User,
                     context: self.context(),
                     topology: self.topology(&[], false),
-                    children: children
-                        .iter()
-                        .map(|request| ChildGoalDraft {
-                            payload: payload(request),
-                            evidence: vec![GoalEvidenceRef::new(self.fact)],
-                            request_id: key(request),
-                        })
-                        .collect(),
+                    children: proxiima_core::verbs::goal_write::ChildGoalDrafts::new(
+                        children
+                            .iter()
+                            .map(|request| ChildGoalDraft {
+                                payload: payload(request),
+                                evidence: vec![GoalEvidenceRef::new(self.fact)],
+                                request_id: key(request),
+                            })
+                            .collect(),
+                    )
+                    .expect("admitted children"),
                 },
                 &self.permit,
             )
@@ -251,6 +255,7 @@ impl Tree {
             .pg
             .modify_goal_atomic(
                 &ModifyGoalAtomicRequest {
+                    carried_remote_evidence: Vec::new(),
                     motivated_by: None,
                     owner: self.owner,
                     prior_goal_id: prior,

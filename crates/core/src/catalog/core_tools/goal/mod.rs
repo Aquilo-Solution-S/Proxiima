@@ -7,9 +7,9 @@ use crate::engine::{
 };
 use crate::protocol::{action as protocol_action, tool as protocol_tool};
 use crate::verbs::goal_write::{
-    ChildGoalDraft, GoalAuthorship, GoalEvidenceRef, GoalMotivationRef, GoalPayloadWrite,
-    GoalTopologyWrite, GoalTransitionKind, GoalWriteOutcome, IdempotencyKey, MAX_GOAL_TEXT_CHARS,
-    MAX_GOAL_TITLE_CHARS, SystemOrigin,
+    ChildGoalDraft, ChildGoalDrafts, GoalAuthorship, GoalEvidenceRef, GoalMotivationRef,
+    GoalPayloadWrite, GoalTopologyWrite, GoalTransitionKind, GoalWriteOutcome, IdempotencyKey,
+    MAX_GOAL_TEXT_CHARS, MAX_GOAL_TITLE_CHARS, SystemOrigin,
 };
 use crate::verbs::schema::PayloadKind;
 use crate::{GoalHandle, PendingWork, SchemaId, SchemaVersion};
@@ -17,7 +17,7 @@ use crate::{Tool, ToolCtx, ToolError};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-const MAX_CHILD_GOALS: usize = crate::ledger!(Proxiima.Goals.decomposeChildMax);
+const MAX_CHILD_GOALS: usize = ChildGoalDrafts::MAX;
 const DECOMPOSE_CHILD_PREFIX: &str = crate::ledger!(Proxiima.Goals.decomposeChildPrefix);
 const DECOMPOSE_ROOT_KEY_MAX: usize = crate::ledger!(Proxiima.Goals.decomposeRootKeyMax);
 
@@ -520,26 +520,38 @@ async fn goal_set(ctx: ToolCtx, args: GoalSetArgs) -> Result<GoalWriteOutput, To
         super::memory_spaces::SpaceDefault::Current,
     )?;
     let payload = encode_goal_payload(&ctx, args.payload)?;
-    let evidence = resolve_goal_evidence_handles(&ctx, &args.evidence).await?;
+    let (named, names_another_store) = local_evidence(&ctx, &args.evidence)?;
     let motivated_by = resolve_goal_motivations(&ctx, &args.motivated_by)?;
-    let topology =
-        GoalTopologyWrite::new(motivated_by, Vec::new(), evidence).map_err(ToolError::Protocol)?;
+    let topology = |evidence| {
+        GoalTopologyWrite::new(motivated_by.clone(), Vec::new(), evidence)
+            .map_err(ToolError::Protocol)
+    };
     let request_id = IdempotencyKey::optional_or_generated("goal_set", args.idempotency_key)
         .map_err(ToolError::InvalidInput)?;
-    let authorship = OPERATOR_AUTHORSHIP;
+    let mut request = GoalCreatePayloadWriteRequest {
+        owner: space.owner,
+        topology: topology(named)?,
+        payload,
+        request_id,
+        authorship: OPERATOR_AUTHORSHIP,
+        author_self_perspective_id: ctx.caller_self_perspective(),
+    };
     let engine = ctx.engine();
+    // Evidence of another store is read at its source only for a write that
+    // has not committed: an exact retry answers its stored result first
+    // (`Proxiima.Goals.requestReplay`).
+    if names_another_store {
+        if let Some(replay) = engine
+            .goal_create_replay(ctx.authz(), &request)
+            .await
+            .map_err(ToolError::Protocol)?
+        {
+            return Ok(format_goal_write_output(space.owner, &replay));
+        }
+        request.topology = topology(resolve_goal_evidence_handles(&ctx, &args.evidence).await?)?;
+    }
     let outcome = engine
-        .create_goal_from_payload_write(
-            ctx.authz(),
-            &GoalCreatePayloadWriteRequest {
-                owner: space.owner,
-                topology,
-                payload,
-                request_id,
-                authorship,
-                author_self_perspective_id: ctx.caller_self_perspective(),
-            },
-        )
+        .create_goal_from_payload_write(ctx.authz(), &request)
         .await
         .map_err(ToolError::Protocol)?;
     Ok(format_goal_write_output(space.owner, &outcome))
@@ -823,23 +835,32 @@ async fn goal_mark_achieved(
     let owner = existing_goal(&ctx, prior, args.space.as_deref())
         .await?
         .owner;
-    let evidence = resolve_goal_evidence_handles(&ctx, &args.evidence).await?;
+    let (evidence, names_another_store) = local_evidence(&ctx, &args.evidence)?;
     let request_id =
         IdempotencyKey::optional_or_generated("goal_mark_achieved", args.idempotency_key)
             .map_err(ToolError::InvalidInput)?;
+    let mut request = GoalMarkAchievedRequest {
+        owner,
+        prior_goal_id: prior,
+        authorship: GoalAuthorship::System(SystemOrigin::Tool),
+        request_id,
+        evidence,
+        author_self_perspective_id: ctx.caller_self_perspective(),
+    };
     let engine = ctx.engine();
+    // `Proxiima.Goals.requestReplay`, as in `goal_set`.
+    if names_another_store {
+        if let Some(replay) = engine
+            .goal_mark_achieved_replay(ctx.authz(), &request)
+            .await
+            .map_err(ToolError::Protocol)?
+        {
+            return Ok(format_goal_write_output(owner, &replay));
+        }
+        request.evidence = resolve_goal_evidence_handles(&ctx, &args.evidence).await?;
+    }
     let outcome = engine
-        .mark_goal_achieved(
-            ctx.authz(),
-            &GoalMarkAchievedRequest {
-                owner,
-                prior_goal_id: prior,
-                authorship: GoalAuthorship::System(SystemOrigin::Tool),
-                request_id,
-                evidence,
-                author_self_perspective_id: ctx.caller_self_perspective(),
-            },
-        )
+        .mark_goal_achieved(ctx.authz(), &request)
         .await
         .map_err(ToolError::Protocol)?;
     Ok(format_goal_write_output(owner, &outcome))
@@ -868,9 +889,14 @@ async fn goal_modify(ctx: ToolCtx, args: GoalModifyArgs) -> Result<GoalWriteOutp
     let row = existing_goal(&ctx, prior, args.space.as_deref()).await?;
     let owner = row.owner;
     let payload = encode_goal_payload(&ctx, args.payload)?;
-    let evidence = match args.evidence.as_ref() {
-        Some(evidence) => Some(resolve_goal_evidence_handles(&ctx, evidence).await?),
-        None => restated_remote_evidence(&ctx, &row.evidence).await?,
+    let named = match args.evidence.as_ref() {
+        Some(handles) => Some(
+            handles
+                .iter()
+                .map(|handle| ctx.resolve_memory(handle))
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        None => None,
     };
     let motivated_by = match args.motivated_by.as_ref() {
         Some(handles) => Some(resolve_goal_motivations(&ctx, handles)?),
@@ -878,21 +904,52 @@ async fn goal_modify(ctx: ToolCtx, args: GoalModifyArgs) -> Result<GoalWriteOutp
     };
     let request_id = IdempotencyKey::optional_or_generated("goal_modify", args.idempotency_key)
         .map_err(ToolError::InvalidInput)?;
+    let mut request = GoalModifyRequest {
+        owner,
+        prior_goal_id: prior,
+        replacement: payload,
+        authorship: OPERATOR_AUTHORSHIP,
+        request_id,
+        evidence: named
+            .as_ref()
+            .map(|ids| ids.iter().copied().map(GoalEvidenceRef::new).collect()),
+        motivated_by,
+        author_self_perspective_id: ctx.caller_self_perspective(),
+    };
     let engine = ctx.engine();
+    // Evidence of another store is read at its source only for a write that
+    // has not committed: an exact retry answers its stored result first
+    // (`Proxiima.Goals.requestReplay`).
+    let remote: Vec<uuid::Uuid> = named
+        .as_deref()
+        .unwrap_or(row.evidence.as_slice())
+        .iter()
+        .map(|id| id.into_inner())
+        .filter(|id| crate::memory_store_number(*id) != engine.store_number())
+        .collect();
+    let mut carried_remote_evidence = Vec::new();
+    if !remote.is_empty() {
+        if let Some(replay) = engine
+            .goal_modify_replay(ctx.authz(), &request)
+            .await
+            .map_err(ToolError::Protocol)?
+        {
+            return Ok(format_goal_write_output(owner, &replay));
+        }
+        match args.evidence.as_ref() {
+            Some(handles) => {
+                request.evidence = Some(resolve_goal_evidence_handles(&ctx, handles).await?);
+            }
+            // An omitted list carries forward unchanged; only its evidence of
+            // other stores is read again (`Proxiima.Goals.changeFactRead`).
+            None => {
+                carried_remote_evidence =
+                    super::other_stores::resolve_remote_origins(&ctx, &remote).await?;
+            }
+        }
+    }
     let outcome = engine
-        .modify_goal(
-            ctx.authz(),
-            &GoalModifyRequest {
-                owner,
-                prior_goal_id: prior,
-                replacement: payload,
-                authorship: OPERATOR_AUTHORSHIP,
-                request_id,
-                evidence,
-                motivated_by,
-                author_self_perspective_id: ctx.caller_self_perspective(),
-            },
-        )
+        .modify_goal_carrying(ctx.authz(), &request, &carried_remote_evidence)
         .await
         .map_err(ToolError::Protocol)?;
     Ok(format_goal_write_output(owner, &outcome))
@@ -944,16 +1001,7 @@ async fn goal_decompose(
         "(child keys append \":<index>\")",
     )
     .map_err(ToolError::InvalidInput)?;
-    if args.children.is_empty() {
-        return Err(ToolError::InvalidInput(
-            "children must contain at least one child goal".into(),
-        ));
-    }
-    if args.children.len() > MAX_CHILD_GOALS {
-        return Err(ToolError::InvalidInput(format!(
-            "children must contain at most {MAX_CHILD_GOALS} child goals"
-        )));
-    }
+    ChildGoalDrafts::admit_count(args.children.len()).map_err(ToolError::InvalidInput)?;
     let space = super::memory_spaces::resolve_space_owner(
         &ctx,
         args.space.as_deref(),
@@ -964,10 +1012,13 @@ async fn goal_decompose(
     let topology = GoalTopologyWrite::new(motivated_by, Vec::new(), Vec::new())
         .map_err(ToolError::Protocol)?;
     let mut children = Vec::with_capacity(args.children.len());
-    for (index, child) in args.children.into_iter().enumerate() {
+    let mut names_another_store = false;
+    for (index, child) in args.children.iter().enumerate() {
+        let (evidence, remote) = local_evidence(&ctx, &child.evidence)?;
+        names_another_store |= remote;
         children.push(ChildGoalDraft {
-            payload: encode_goal_payload(&ctx, child.payload)?,
-            evidence: resolve_goal_evidence_handles(&ctx, &child.evidence).await?,
+            payload: encode_goal_payload(&ctx, child.payload.clone())?,
+            evidence,
             // Cannot fail: the root bound leaves room for every child key.
             request_id: root_key
                 .child(DECOMPOSE_CHILD_PREFIX, index)
@@ -976,21 +1027,37 @@ async fn goal_decompose(
                 })?,
         });
     }
+    let mut request = GoalDecomposeRequest {
+        owner: space.owner,
+        parent_goal_id: parent,
+        authorship: OPERATOR_AUTHORSHIP,
+        topology,
+        children: ChildGoalDrafts::new(children).map_err(ToolError::InvalidInput)?,
+        author_self_perspective_id: ctx.caller_self_perspective(),
+    };
     let engine = ctx.engine();
-    let outcome = engine
-        .decompose_goal(
-            ctx.authz(),
-            &GoalDecomposeRequest {
-                owner: space.owner,
-                parent_goal_id: parent,
-                authorship: OPERATOR_AUTHORSHIP,
-                topology,
-                children,
-                author_self_perspective_id: ctx.caller_self_perspective(),
-            },
-        )
-        .await
-        .map_err(ToolError::Protocol)?;
+    // `Proxiima.Goals.requestReplay`, as in `goal_set`.
+    let replay = if names_another_store {
+        engine
+            .goal_decompose_replay(ctx.authz(), &request)
+            .await
+            .map_err(ToolError::Protocol)?
+    } else {
+        None
+    };
+    let outcome = if let Some(replay) = replay {
+        replay
+    } else {
+        if names_another_store {
+            for (draft, child) in request.children.iter_mut().zip(&args.children) {
+                draft.evidence = resolve_goal_evidence_handles(&ctx, &child.evidence).await?;
+            }
+        }
+        engine
+            .decompose_goal(ctx.authz(), &request)
+            .await
+            .map_err(ToolError::Protocol)?
+    };
     Ok(GoalDecomposeOutput {
         parent_goal: parent.into_inner().to_string(),
         children: outcome
@@ -1052,6 +1119,24 @@ pub(crate) fn encode_goal_payload(
     })
 }
 
+/// The named evidence as local refs, and whether any names another store: such
+/// a write looks up its stored replay before it reads that evidence at its
+/// source (`Proxiima.Goals.requestReplay`).
+fn local_evidence(
+    ctx: &ToolCtx,
+    evidence: &[String],
+) -> Result<(Vec<GoalEvidenceRef>, bool), ToolError> {
+    let ids = evidence
+        .iter()
+        .map(|handle| ctx.resolve_memory(handle))
+        .collect::<Result<Vec<_>, _>>()?;
+    let store_number = ctx.engine().store_number();
+    let remote = ids
+        .iter()
+        .any(|id| crate::memory_store_number(id.into_inner()) != store_number);
+    Ok((ids.into_iter().map(GoalEvidenceRef::new).collect(), remote))
+}
+
 /// Resolve bare UUIDs, reading other-store evidence at its source as the caller;
 /// it is refused when its store is unavailable or the caller may not read it.
 pub(crate) async fn resolve_goal_evidence_handles(
@@ -1083,28 +1168,6 @@ pub(crate) async fn resolve_goal_evidence_handles(
             }
         })
         .collect())
-}
-
-/// An omitted evidence list carries forward, but the store carries only its own
-/// ids: evidence of another store is read again at its source and restated, so
-/// it passes the admission fresh evidence passes (`Proxiima.Goals.changeFactRead`).
-/// `None` when the prior version names no evidence of another store.
-async fn restated_remote_evidence(
-    ctx: &ToolCtx,
-    prior_evidence: &[crate::MemoryId],
-) -> Result<Option<Vec<GoalEvidenceRef>>, ToolError> {
-    let store_number = ctx.engine().store_number();
-    if prior_evidence
-        .iter()
-        .all(|id| crate::memory_store_number(id.into_inner()) == store_number)
-    {
-        return Ok(None);
-    }
-    let handles: Vec<String> = prior_evidence
-        .iter()
-        .map(|id| id.into_inner().to_string())
-        .collect();
-    resolve_goal_evidence_handles(ctx, &handles).await.map(Some)
 }
 
 fn resolve_goal_motivations(
