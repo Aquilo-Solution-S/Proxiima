@@ -220,6 +220,23 @@ impl HostStateWritePermit {
         }
     }
 
+    /// Test-only constructor for a host-state command its owner authorized,
+    /// for a storage test that drives a write session without the engine.
+    #[cfg(any(test, feature = "testkit"))]
+    #[must_use]
+    pub const fn owner_authorized_for_tests(
+        owner: OwnerId,
+        participant_id: crate::storage_ports::HostStateParticipantId,
+        tables: &'static [crate::storage_ports::StateSurfaceName],
+    ) -> Self {
+        Self::new(
+            owner,
+            participant_id,
+            tables,
+            HostStateWriteOrigin::OwnerAuthorized { principal: owner },
+        )
+    }
+
     /// Owner stamped by the engine for this host-state operation.
     #[must_use]
     pub const fn owner(&self) -> &OwnerId {

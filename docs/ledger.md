@@ -5949,6 +5949,11 @@ stateDiagram-v2
 - erased
 - missing
 
+**Origin check lock**: The locks an origin check takes inside its caller's transaction.
+
+- ownerFences
+- versionLock
+
 **Intake outcome**: The outcome of attempting intake for one claimed event.
 
 - accepted
@@ -6100,6 +6105,8 @@ stateDiagram-v2
 **stamped provenance** = \[deploymentSource, admittedOwner, authorizedModel, hostBoundExtensions]: The capture plan stamps source, owner and authorized host provenance.
 
 **envelope section order** = \[substrate, extensions, data]: The serialization order of structured event sections.
+
+**origin check order** = \[ownerFences, versionLock]: The shared fences of the argued original owner and of the Fact's owner the caller can see, sorted together, then the Fact's version lock. The order is not canonical across the caller's unit: a host-state unit holds its own owner's fence before its callback asks, so the check can take another owner's fence after it, the reverse of a transfer between the two. PostgreSQL then aborts one of them as a deadlock, a transient conflict: an aborted transfer reruns whole (`Proxiima.Admission.retryTransaction`), and an aborted unit answers `capacity_exhausted`, as for a commit conflict; a caller that retries opens a fresh unit.
 
 **sealed event identity** = \[physicalFactId, unversionedSchema, versionedSchemaUri, occurrenceTime, bytes, blake3Digest]: The envelope identity binds the physical Fact, schema, occurrence, bytes and digest.
 

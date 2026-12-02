@@ -1050,6 +1050,12 @@ impl<'a> UnitOfWork<'a> {
                 reply
             }
             // The latch stays unsettled: a participant fault poisons the unit.
+            // A conflict the database detected under the participant, such as
+            // a deadlock against a transfer (`Proxiima.Publication.originCheckOrder`),
+            // is answered as a commit conflict is: the caller runs the unit again.
+            Err(err @ crate::storage::StorageError::Retryable(_)) => {
+                return Err(commit_storage_error(err));
+            }
             Err(err) => {
                 return Err(super::errors::map_write_storage_error(
                     err,
@@ -1560,8 +1566,9 @@ impl<'a> UnitOfWork<'a> {
 /// A unit commits once and cannot replay its writes, so the caller re-runs
 /// the whole unit. Commit-time holder caps keep their own codes; a conflict the
 /// database detected (a deadlock between two units that lock the same
-/// holders' cap rows in opposite orders, a serialization failure) is declared
-/// backpressure, which a caller retries, not an internal fault. A cap row is
+/// holders' cap rows in opposite orders, a serialization failure, or one a
+/// host-state participant met) is declared backpressure, which a caller
+/// retries, not an internal fault. A cap row is
 /// locked when each series reconciles at commit, in queue order, so the locks
 /// cannot be taken in holder order beforehand.
 fn commit_storage_error(err: crate::storage::StorageError) -> ProtocolError {
@@ -1570,7 +1577,7 @@ fn commit_storage_error(err: crate::storage::StorageError) -> ProtocolError {
     }
     match err {
         crate::storage::StorageError::Retryable(message) => ProtocolError::capacity_exhausted(
-            format!("the commit conflicted with another writer; run the unit again: {message}"),
+            format!("the unit conflicted with another writer; run the unit again: {message}"),
         ),
         other => ProtocolError::internal(other.to_string()),
     }
@@ -2035,7 +2042,10 @@ pub(crate) mod tests {
     }
 
     fn engine(begin_calls: Arc<AtomicUsize>) -> Engine {
-        let factory = Arc::new(BeginSpyFactory { begin_calls });
+        engine_with(Arc::new(BeginSpyFactory { begin_calls }))
+    }
+
+    fn engine_with(factory: crate::storage_ports::WriteSessionFactoryHandle) -> Engine {
         Engine::try_compose(
             StoragePorts::rejecting_with_write_session(factory),
             crate::publication::PublicationConfig::default(),
@@ -2087,6 +2097,153 @@ pub(crate) mod tests {
 
         assert!(err.to_string().contains("no state surfaces"));
         assert_eq!(begin_calls.load(Ordering::SeqCst), 0);
+    }
+    struct StateCommand {
+        owner: OwnerId,
+    }
+
+    impl HostStateCommand for StateCommand {
+        const PARTICIPANT_ID: HostStateParticipantId = PARTICIPANT_ID;
+        const TABLES: &'static [StateSurfaceName] = STATE_TABLES;
+        type Outcome = ();
+
+        fn owner(&self) -> OwnerId {
+            self.owner
+        }
+    }
+
+    /// A session whose participant meets a deadlock; nothing else is called.
+    struct DeadlockedParticipantSession;
+
+    fn not_called() -> StorageError {
+        StorageError::Unavailable("the participant session runs only host state".to_owned())
+    }
+
+    #[async_trait::async_trait]
+    impl WriteSession for DeadlockedParticipantSession {
+        async fn advisory_xact_lock(&mut self, _key: i64) -> Result<(), StorageError> {
+            Err(not_called())
+        }
+
+        async fn advisory_xact_lock_shared(&mut self, _key: i64) -> Result<(), StorageError> {
+            Err(not_called())
+        }
+
+        async fn read_own_sidecar(
+            &mut self,
+            _permit: &crate::storage_ports::OwnerWritePermit,
+            _read: &crate::storage_ports::SidecarSessionRead<'_>,
+        ) -> Result<Vec<serde_json::Value>, StorageError> {
+            Err(not_called())
+        }
+
+        async fn owned_series_head_memory_id(
+            &mut self,
+            _permit: &crate::storage_ports::OwnerWritePermit,
+            _schema_id: &crate::SchemaId,
+            _sidecar_table: &str,
+            _columns: &[(&str, crate::verbs::query::SidecarAtom)],
+        ) -> Result<Option<crate::MemoryId>, StorageError> {
+            Err(not_called())
+        }
+
+        async fn embedding_route_min_revision(
+            &mut self,
+            _owner: &OwnerId,
+        ) -> Result<Option<u64>, StorageError> {
+            Err(not_called())
+        }
+
+        async fn ingest_authorized_fact(
+            &mut self,
+            _authorized: &crate::verbs::fact_ingest::AuthorizedFactWrite,
+            _embedding_spaces: &crate::WriteSpaces,
+        ) -> Result<crate::verbs::fact_ingest::FactIngestOutcome, StorageError> {
+            Err(not_called())
+        }
+
+        async fn author_derived(
+            &mut self,
+            _req: &crate::storage::AuthorDerivedRequest<'_>,
+            _permit: &crate::storage_ports::OwnerWritePermit,
+        ) -> Result<crate::storage::AuthorDerivedOutcome, StorageError> {
+            Err(not_called())
+        }
+
+        async fn forget_memory(
+            &mut self,
+            _permit: &crate::storage_ports::OwnerWritePermit,
+            _memory_id: crate::MemoryId,
+        ) -> Result<(), StorageError> {
+            Err(not_called())
+        }
+
+        async fn resolve_goal_replay(
+            &mut self,
+            _req: crate::verbs::goal_write::GoalReplayRequest<'_, '_>,
+            _permit: &crate::storage_ports::OwnerWritePermit,
+        ) -> Result<Option<crate::verbs::goal_write::GoalReplayOutcome>, StorageError> {
+            Err(not_called())
+        }
+
+        async fn create_goal(
+            &mut self,
+            _req: &crate::verbs::goal_write::CreateGoalAtomicRequest<'_>,
+            _permit: &crate::storage_ports::OwnerWritePermit,
+        ) -> Result<crate::verbs::goal_write::GoalWriteOutcome, StorageError> {
+            Err(not_called())
+        }
+
+        async fn apply_host_state(
+            &mut self,
+            _permit: &crate::storage_ports::HostStateWritePermit,
+            _request: crate::storage_ports::HostStateRequest,
+        ) -> Result<crate::storage_ports::HostStateReply, StorageError> {
+            Err(StorageError::Retryable("deadlock detected".into()))
+        }
+
+        async fn commit(self: Box<Self>) -> Result<(), StorageError> {
+            Ok(())
+        }
+    }
+
+    struct DeadlockedParticipantFactory;
+
+    #[async_trait::async_trait]
+    impl WriteSessionFactory for DeadlockedParticipantFactory {
+        fn host_state_descriptor(&self) -> Option<HostStateParticipantDescriptor> {
+            Some(DESCRIPTOR)
+        }
+
+        async fn begin(
+            &self,
+            _scope: Option<&crate::OwnerScope>,
+        ) -> Result<Box<dyn WriteSession>, StorageError> {
+            Ok(Box::new(DeadlockedParticipantSession))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_participant_conflict_asks_the_caller_to_run_the_unit_again() {
+        let (engine, system, _) =
+            engine_with(Arc::new(DeadlockedParticipantFactory)).into_runtime_authorities();
+        let authority = engine
+            .host_state_maintenance_authority(&system)
+            .expect("the participant descriptor is valid")
+            .expect("the test backend has a host-state participant");
+        let owner = OwnerId::from(UserId::new(uuid::Uuid::nil()));
+        let mut unit = engine
+            .host_state_unit_of_work(&authority, owner)
+            .expect("the capability belongs to the engine");
+
+        let err = unit
+            .apply_host_state(StateCommand { owner })
+            .await
+            .expect_err("the participant met a deadlock");
+        assert_eq!(err.code, crate::error::ErrorCode::CapacityExhausted);
+        unit.commit()
+            .await
+            .expect_err("the unit the participant left is not committed");
     }
 }
 

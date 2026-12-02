@@ -244,6 +244,15 @@ def originEligible : OriginEvidence → Bool
   | .retained => true
   | .erased | .missing => false
 
+/-- The locks an origin check takes inside its caller's transaction. -/
+inductive OriginCheckLock where
+  | ownerFences
+  | versionLock
+  deriving DecidableEq
+
+/-- The shared fences of the argued original owner and of the Fact's owner the caller can see, sorted together, then the Fact's version lock. The order is not canonical across the caller's unit: a host-state unit holds its own owner's fence before its callback asks, so the check can take another owner's fence after it, the reverse of a transfer between the two. PostgreSQL then aborts one of them as a deadlock, a transient conflict: an aborted transfer reruns whole (`Proxiima.Admission.retryTransaction`), and an aborted unit answers `capacity_exhausted`, as for a commit conflict; a caller that retries opens a fresh unit. -/
+def originCheckOrder : List OriginCheckLock := [.ownerFences, .versionLock]
+
 /-- The outcome of attempting intake for one claimed event. -/
 inductive IntakeOutcome where
   | accepted | rejected | malformed | intakeError | panic | timeout

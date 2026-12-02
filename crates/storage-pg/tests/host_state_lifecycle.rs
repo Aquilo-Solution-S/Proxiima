@@ -1,7 +1,7 @@
 //! Real-Postgres acceptance coverage for the frozen host lifecycle port.
 #![allow(clippy::doc_markdown, clippy::too_many_lines)]
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use proxiima_core::owner_inverse::{
@@ -16,11 +16,11 @@ use proxiima_core::storage_ports::publication::{
     PublicationOriginEligibility, PublicationOriginEligibilityPort,
 };
 use proxiima_core::storage_ports::{
-    FactIngestPort, HostStateEraseReceipt, HostStateEraseRequest, HostStateEraseScope,
-    HostStateEraseTableCount, HostStateExportReceipt, HostStateExportRequest, HostStateExportTable,
-    HostStateParticipantId, HostStateReply, HostStateRequest, HostStateWritePermit,
-    MemoryAuthoringPort, OwnerInversePort, OwnerTransferPort, OwnerWritePermit, StateSurfaceName,
-    WriteSessionFactory,
+    FactIngestPort, HostStateCommand, HostStateEraseReceipt, HostStateEraseRequest,
+    HostStateEraseScope, HostStateEraseTableCount, HostStateExportReceipt, HostStateExportRequest,
+    HostStateExportTable, HostStateParticipantId, HostStateReply, HostStateRequest,
+    HostStateWritePermit, MemoryAuthoringPort, OwnerInversePort, OwnerTransferPort,
+    OwnerWritePermit, StateSurfaceName, WriteSessionFactory,
 };
 use proxiima_core::test_fixtures::owner_scope_for_tests;
 use proxiima_core::verbs::fact_ingest::FactWriteCommand;
@@ -240,6 +240,10 @@ struct Lifecycle {
     exact_fact_fences_held: Mutex<Option<bool>>,
     erase_gate: Mutex<Option<Arc<CallbackGate>>>,
     export_gate: Mutex<Option<Arc<CallbackGate>>>,
+    /// Holds the next origin check after its unit took its owner's fence.
+    check_gate: Mutex<Option<Arc<CallbackGate>>>,
+    /// The store the participant's origin check runs against.
+    origin_checker: OnceLock<Weak<PgStorage>>,
 }
 
 impl Lifecycle {
@@ -253,6 +257,8 @@ impl Lifecycle {
             exact_fact_fences_held: Mutex::new(None),
             erase_gate: Mutex::new(None),
             export_gate: Mutex::new(None),
+            check_gate: Mutex::new(None),
+            origin_checker: OnceLock::new(),
         }
     }
 
@@ -284,6 +290,10 @@ impl Lifecycle {
 
     fn set_export_gate(&self, gate: Option<Arc<CallbackGate>>) {
         *self.export_gate.lock().expect("export gate mutex") = gate;
+    }
+
+    fn set_check_gate(&self, gate: Option<Arc<CallbackGate>>) {
+        *self.check_gate.lock().expect("check gate mutex") = gate;
     }
 }
 
@@ -693,15 +703,39 @@ impl PgHostStateParticipant for HostParticipant {
             .then(|| self.lifecycle.clone() as Arc<dyn PgHostStateLifecyclePort>)
     }
 
+    /// The fixture's one command: an origin check inside the unit, as a
+    /// host's callback runs it.
     async fn apply(
         &self,
-        _session: &mut proxiima_storage_pg::PgHostStateSession<'_, '_>,
+        session: &mut proxiima_storage_pg::PgHostStateSession<'_, '_>,
         _permit: &HostStateWritePermit,
-        _request: HostStateRequest,
+        request: HostStateRequest,
     ) -> Result<HostStateReply, StorageError> {
-        Err(StorageError::Internal(
-            "unused lifecycle fixture participant".into(),
-        ))
+        let check = request.downcast::<OriginCheck>()?;
+        let gate = self
+            .lifecycle
+            .check_gate
+            .lock()
+            .expect("check gate mutex")
+            .take();
+        if let Some(gate) = gate {
+            gate.entered.notify_one();
+            gate.release.notified().await;
+        }
+        let checker = self
+            .lifecycle
+            .origin_checker
+            .get()
+            .and_then(Weak::upgrade)
+            .ok_or_else(|| StorageError::Internal("no origin checker".into()))?;
+        let eligibility = PublicationOriginEligibilityPort::check_in_transaction(
+            checker.as_ref(),
+            session.transaction(),
+            check.original,
+            check.fact,
+        )
+        .await?;
+        Ok(HostStateReply::permitted(eligibility))
     }
 }
 
@@ -868,7 +902,32 @@ async fn fresh_pg(max_connections: u32) -> (String, Arc<PgStorage>, Arc<Lifecycl
     .execute(pool)
     .await
     .expect("host lifecycle tables enforce RLS");
-    (db_name, Arc::new(pg), lifecycle)
+    let pg = Arc::new(pg);
+    lifecycle
+        .origin_checker
+        .set(Arc::downgrade(&pg))
+        .expect("one store per lifecycle");
+    (db_name, pg, lifecycle)
+}
+
+/// A host-state command of `owner` that checks the origin of `fact` as
+/// published by `original`.
+struct OriginCheck {
+    owner: OwnerId,
+    original: OwnerId,
+    fact: MemoryId,
+}
+
+const ORIGIN_CHECK_TABLES: &[StateSurfaceName] = &[StateSurfaceName::new(FACTS_TABLE)];
+
+impl HostStateCommand for OriginCheck {
+    const PARTICIPANT_ID: HostStateParticipantId = PARTICIPANT_ID;
+    const TABLES: &'static [StateSurfaceName] = ORIGIN_CHECK_TABLES;
+    type Outcome = PublicationOriginEligibility;
+
+    fn owner(&self) -> OwnerId {
+        self.owner
+    }
 }
 
 async fn close_pg(db_name: &str) {
@@ -2816,6 +2875,17 @@ async fn wait_for_owner_fence_waiters(pool: &PgPool, owner: OwnerId, expected: i
     false
 }
 
+/// How long a test waits for PostgreSQL to report what it already did.
+const PATIENCE: Duration = Duration::from_secs(30);
+
+/// The deadlocks PostgreSQL has detected in this test's database.
+async fn database_deadlocks(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT deadlocks FROM pg_stat_database WHERE datname = current_database()")
+        .fetch_one(pool)
+        .await
+        .expect("deadlock count probe")
+}
+
 /// Row-lock waiters of this test's database: a backend parked on a row
 /// another transaction holds. The wait shows as a transaction-id lock, which
 /// names no database, so the backend's own database scopes the count: other
@@ -3197,6 +3267,142 @@ async fn an_origin_check_that_meets_a_removed_owner_at_its_version_lock_is_ineli
     lifecycle.set_erase_gate(None);
     close_pg(&db_name).await;
     result.expect("a removed owner at the version lock answers Ineligible");
+}
+
+/// A host-state unit of B takes B's fence before its callback checks the
+/// origin of a Fact A published and still holds, so the check takes A's fence
+/// after B's. A transfer A → B takes A's fence and then waits for B's. The
+/// two take the fences in opposite orders (`Proxiima.Publication.originCheckOrder`),
+/// and PostgreSQL aborts one of them as a deadlock (`40P01`), a transient
+/// conflict: whichever side it chose is retried, the transfer whole and the
+/// unit, which answers `Retryable`, as a fresh unit. Both commit, and the
+/// database counts the deadlock. The run waits about one `deadlock_timeout`
+/// (one second by default) for PostgreSQL to find the cycle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_origin_check_unit_and_a_transfer_into_it_both_commit_after_a_deadlock_retry() {
+    let (db_name, pg, lifecycle) = fresh_pg(8).await;
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let pool = pg.pool_for_tests();
+        let mut ids = [Uuid::now_v7(), Uuid::now_v7()];
+        ids.sort();
+        // The publisher sorts first, so the transfer takes its fence first.
+        let [publisher, receiver] = ids.map(|id| OwnerId::from(UserId::new(id)));
+        let fact = ingest(&pg, publisher, "source-a", "published").await;
+        // Raw INSERT on purpose, as in `origin_check_waits_for_the_erase_of`.
+        sqlx::query(
+            "INSERT INTO proxiima_core.publication_origin (t, original_owner_id, source_id)
+             VALUES ($1, $2, 'source-a')",
+        )
+        .bind(fact.into_inner())
+        .bind(publisher.into_inner())
+        .execute(pool)
+        .await?;
+        let moving_fact = ingest(&pg, publisher, "source-a", "moving").await;
+
+        let deadlocks_before = database_deadlocks(pool).await;
+        let scope = owner_scope_for_tests(&[publisher, receiver]);
+        let permit = HostStateWritePermit::owner_authorized_for_tests(
+            receiver,
+            PARTICIPANT_ID,
+            ORIGIN_CHECK_TABLES,
+        );
+        let gate = Arc::new(CallbackGate::default());
+        lifecycle.set_check_gate(Some(gate.clone()));
+        let (start_transfer, transfer_started) = tokio::sync::oneshot::channel::<()>();
+        let moving = async {
+            transfer_started.await.ok()?;
+            Some(
+                pg.transfer_to_owner(
+                    &OwnerWritePermit::transfer_for_tests(publisher, MemoryKind::Fact, receiver),
+                    EntityId::Memory(moving_fact),
+                    receiver,
+                    pg.surfaces(),
+                    &proxiima_core::WriteSpaces::declined(),
+                )
+                .await,
+            )
+        };
+        // The unit's first attempt holds at the gate with B's fence; the
+        // transfer starts there, and the check runs once it waits on B.
+        let driving = async {
+            let entered = tokio::time::timeout(Duration::from_secs(10), gate.entered.notified())
+                .await
+                .is_ok();
+            let _ = start_transfer.send(());
+            let transfer_waits_on_b = wait_for_owner_fence_waiters(pool, receiver, 1).await;
+            gate.release.notify_one();
+            (entered, transfer_waits_on_b)
+        };
+        // Every attempt runs whatever the one before answered, so the unit
+        // always ends and the transfer always finishes.
+        let unit = async {
+            let mut answers = Vec::new();
+            for _ in 0..2 {
+                let mut session = match WriteSessionFactory::begin(pg.as_ref(), Some(&scope)).await
+                {
+                    Ok(session) => session,
+                    Err(err) => {
+                        answers.push(Err(err));
+                        break;
+                    }
+                };
+                let reply = session
+                    .apply_host_state(
+                        &permit,
+                        HostStateRequest::from_command(OriginCheck {
+                            owner: receiver,
+                            original: publisher,
+                            fact,
+                        }),
+                    )
+                    .await
+                    .and_then(HostStateReply::downcast::<PublicationOriginEligibility>);
+                let retry = matches!(reply, Err(StorageError::Retryable(_)));
+                answers.push(match reply {
+                    Ok((_, eligibility)) => session.commit().await.map(|()| eligibility),
+                    Err(err) => Err(err),
+                });
+                if !retry {
+                    break;
+                }
+            }
+            answers
+        };
+        let (moved, (entered, transfer_waits_on_b), answers) = tokio::join!(moving, driving, unit);
+        assert!(entered, "the unit's callback runs under B's fence");
+        assert!(
+            transfer_waits_on_b,
+            "the transfer holds A's fence and waits for B's"
+        );
+        let (last, retried) = answers.split_last().expect("the unit ran");
+        assert!(
+            retried.iter().all(|answer| matches!(
+                answer,
+                Err(StorageError::Retryable(message)) if message.contains("SQLSTATE 40P01")
+            )),
+            "a unit is run again only after a deadlock: {answers:?}"
+        );
+        assert_eq!(
+            last.as_ref().map_err(ToString::to_string),
+            Ok(&PublicationOriginEligibility::Eligible),
+            "{answers:?}"
+        );
+        assert!(moved.expect("the transfer ran")?, "the transfer commits");
+        // The victim's backend reports the deadlock when it next flushes its
+        // statistics; a lock timeout (`55P03`) never counts here.
+        tokio::time::timeout(PATIENCE, async {
+            while database_deadlocks(pool).await <= deadlocks_before {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("PostgreSQL counted the deadlock");
+        Ok(())
+    }
+    .await;
+    lifecycle.set_check_gate(None);
+    close_pg(&db_name).await;
+    result.expect("an origin check unit and a transfer into it both commit");
 }
 
 /// A writer of Y that pins a memory of X meets the whole-owner erase of X on
