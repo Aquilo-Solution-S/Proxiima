@@ -40,9 +40,9 @@ use serde::{Deserialize, Serialize};
     rename_all = "snake_case"
 )]
 pub enum PendingWork {
-    /// The scheduler holds the queued work and runs it after a resume.
+    // Keep: the scheduler holds the queued work and runs it after a resume.
     Keep,
-    /// The scheduler drops the queued work, ready or waiting to retry.
+    // Discard: the scheduler drops the queued work, ready or waiting to retry.
     Discard,
 }
 

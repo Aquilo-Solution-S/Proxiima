@@ -40,7 +40,10 @@ const OUTPUT_SCHEMA_URL: &str = "https://proxiima.test/core-fact-output.json";
 /// 47,735 when `core_get_memory`'s output requires `created_at`, a field
 /// that carries no prose.
 /// 37,591 when every `outputSchema` shrank to the object root.
-const TOOLS_LIST_BUDGET: usize = 37_591;
+/// 32,443 when `core_goal`, `core_episode_commit`, `core_search_memories` and
+/// `core_upload` kept one constraint line per input field, the teaching
+/// moving to `proxiima://how-to`.
+const TOOLS_LIST_BUDGET: usize = 32_443;
 
 #[test]
 fn an_explicit_object_root_constrains_every_union_branch() {

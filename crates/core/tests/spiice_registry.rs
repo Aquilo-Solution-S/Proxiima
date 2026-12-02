@@ -137,26 +137,19 @@ fn core_goal_action_metadata_preserves_required_fields() {
         "the action guide must carry decompose's required fields: {guide}",
     );
 
-    // A shared field whose prose differs by action carries every action's
-    // prose inline; none points a client at a document it cannot read.
-    let evidence = schema
-        .pointer("/properties/evidence/description")
-        .and_then(serde_json::Value::as_str)
-        .expect("evidence root description");
-    assert!(
-        evidence.starts_with("Depends on `action`:"),
-        "shared evidence prose must be per action: {evidence}",
-    );
-    for action in ["set", "modify", "mark_achieved"] {
+    // A modify that omits `evidence` or `motivated_by` keeps the links and an
+    // empty list removes them: the advertised schema says so in one sentence
+    // that every action's reading of the field shares.
+    for field in ["evidence", "motivated_by"] {
+        let description = schema
+            .pointer(&format!("/properties/{field}/description"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_else(|| panic!("{field} root description"));
         assert!(
-            evidence.contains(&format!("\n- {action}: ")),
-            "evidence prose must cover {action}: {evidence}",
+            description.contains("omit keeps the links, `[]` removes them"),
+            "modify must distinguish omitted {field} from clearing it: {description}",
         );
     }
-    assert!(
-        evidence.contains("empty list clears it"),
-        "modify must distinguish omitted evidence from clearing it: {evidence}",
-    );
     for field in ["title", "schema_id"] {
         let description = schema
             .pointer(&format!("/properties/{field}/description"))

@@ -18,9 +18,10 @@ use std::fmt::Write as _;
 
 use proxiima_core::Tool;
 use proxiima_core::catalog::core_tools::{
-    CoreGoalTool, DeriveTool, ForgetTool, InterpretTool, MemorySpacesTool, RecallTool,
-    RecordUtteranceTool, RememberTool, SearchMemoriesTool, ThinkTool,
+    CoreGoalTool, CoreUploadTool, DeriveTool, EpisodeCommitTool, ForgetTool, InterpretTool,
+    MemorySpacesTool, RecallTool, RecordUtteranceTool, RememberTool, SearchMemoriesTool, ThinkTool,
 };
+use proxiima_core::protocol::action as protocol_action;
 use proxiima_core::protocol::resource as protocol_resource;
 
 use crate::host_tools::MAX_HOST_INSTRUCTIONS_CHARS;
@@ -60,6 +61,12 @@ struct Surface {
     get_memories: bool,
     lineage: bool,
     goals: bool,
+    goal_set: bool,
+    goal_decompose: bool,
+    goal_mark_achieved: bool,
+    episode_commit: bool,
+    upload: bool,
+    schemas: bool,
 }
 
 impl Surface {
@@ -68,6 +75,8 @@ impl Surface {
         advertised_resources: &BTreeSet<&str>,
     ) -> Self {
         let has_tool = |id: &str| advertised_tools.contains(id);
+        // An action counts only with its tool: the tool's id is what the texts name.
+        let has_goal_action = |key: &str| has_tool(CoreGoalTool::NAME) && has_tool(key);
         let has_resource = |id: &str| advertised_resources.contains(id);
         Self {
             how_to: has_resource(protocol_resource::HOW_TO),
@@ -84,6 +93,12 @@ impl Surface {
             get_memories: has_resource(protocol_resource::MEMORIES),
             lineage: has_resource(protocol_resource::MEMORY_LINEAGE),
             goals: has_tool(CoreGoalTool::NAME),
+            goal_set: has_goal_action(protocol_action::CORE_GOAL_SET),
+            goal_decompose: has_goal_action(protocol_action::CORE_GOAL_DECOMPOSE),
+            goal_mark_achieved: has_goal_action(protocol_action::CORE_GOAL_MARK_ACHIEVED),
+            episode_commit: has_tool(EpisodeCommitTool::NAME),
+            upload: has_tool(CoreUploadTool::NAME),
+            schemas: has_resource(protocol_resource::SCHEMAS),
         }
     }
 }
@@ -227,11 +242,12 @@ pub fn build_instructions(
                  Fact loses its grounding. ",
             );
         }
-        if s.goals {
-            out.push_str(
-                "Set intent that drives memory with `core_goal` action=set (decompose with \
-                 action=decompose). ",
-            );
+        if s.goal_set {
+            out.push_str("Set intent that drives memory with `core_goal` action=set");
+            if s.goal_decompose {
+                out.push_str(" (decompose with action=decompose)");
+            }
+            out.push_str(". ");
         }
         out.push_str(
             "Pass `idempotency_key` on any write you might replay (imports, re-runs): an \
@@ -403,10 +419,14 @@ pub fn how_to_markdown(
     push_edges(&mut out, s);
     push_idempotency(&mut out, s);
     push_worked_example(&mut out, s);
+    push_goals(&mut out, s, advertised_tools);
+    push_episode_commit(&mut out, s);
     push_consolidating(&mut out, s);
     push_reading(&mut out, s);
     push_tiered_recall(&mut out, s);
+    push_search_arguments(&mut out, s);
     push_forgetting(&mut out, s);
+    push_upload(&mut out, s, advertised_tools);
 
     out.push_str("## Recall before acting\n\n");
     out.push_str(
@@ -487,10 +507,12 @@ fn push_capture_table(out: &mut String, s: Surface) {
              interpretation Perspective |\n",
         );
     }
-    if s.goals {
-        out.push_str(
-            "| Set an intent / objective to pursue | `core_goal` action=set (+ action=decompose) |\n",
-        );
+    if s.goal_set {
+        out.push_str("| Set an intent / objective to pursue | `core_goal` action=set");
+        if s.goal_decompose {
+            out.push_str(" (+ action=decompose)");
+        }
+        out.push_str(" |\n");
     }
     if s.recall {
         out.push_str(
@@ -549,7 +571,7 @@ fn push_edges(out: &mut String, s: Surface) {
 
 fn push_idempotency(out: &mut String, s: Surface) {
     // Any keyed write advertises the rule; name only tools this surface has.
-    if !(s.remember || s.record_utterance || s.derive || s.goals) {
+    if !(s.remember || s.record_utterance || s.derive || s.goals || s.episode_commit) {
         return;
     }
     out.push_str(
@@ -563,8 +585,8 @@ fn push_idempotency(out: &mut String, s: Surface) {
         named.push("`core_derive`");
     }
     // Episode remember shares core_remember's key space; name it only when
-    // remember is advertised (episode_commit is not a NAMEABLE_TOOLS entry).
-    if s.remember {
+    // both tools are advertised.
+    if s.remember && s.episode_commit {
         named.push("episode remember");
     }
     if named.is_empty() {
@@ -597,14 +619,297 @@ fn push_worked_example(out: &mut String, s: Surface) {
         "3. **Take a stance.** When your view genuinely shifts: \
          `core_derive(kind=\"Perspective\", source_handles=[\"abstraction-d\"], …)` → `perspective-e`."
     );
-    if s.goals {
-        let _ = writeln!(
-            out,
-            "4. **Wire intent.** `core_goal` action=set to record what to pursue; \
-             action=decompose to break it down. Close children before their parent, then mark the \
-             parent achieved when its work is done."
-        );
+    if s.goal_set {
+        out.push_str("4. **Wire intent.** `core_goal` action=set to record what to pursue");
+        if s.goal_decompose {
+            out.push_str("; action=decompose to break it down");
+        }
+        out.push_str(". ");
+        out.push_str(match (s.goal_decompose, s.goal_mark_achieved) {
+            (true, true) => {
+                "Close children before their parent, then mark the parent achieved when its work \
+                 is done."
+            }
+            (true, false) => "Close children before their parent.",
+            (false, true) => "Mark the goal achieved when its work is done.",
+            (false, false) => "",
+        });
+        out.push('\n');
     }
+    out.push('\n');
+}
+
+/// The paragraphs of a dispatcher's guide whose action `advertised` holds, in
+/// order: a caller is never taught an action it cannot run.
+fn push_actions(out: &mut String, advertised: &BTreeSet<&str>, guide: &[(&str, String)]) {
+    for (action, paragraph) in guide {
+        if advertised.contains(action) {
+            out.push_str(paragraph);
+            out.push('\n');
+        }
+    }
+}
+
+/// The lifecycle actions' paragraphs, each keyed by its action's scope key.
+fn goal_lifecycle_guide(s: Surface) -> Vec<(&'static str, String)> {
+    use protocol_action as a;
+    let schemas = if s.schemas {
+        ", listed at `proxiima://schemas?kind=Goal`"
+    } else {
+        ""
+    };
+    vec![
+        (
+            a::CORE_GOAL_SET,
+            format!(
+                "- **set** creates an Active goal from a Goal schema (`schema_id`, e.g. \
+                 `core/simple-text-v1`{schemas}; `schema_version` defaults to 1), a `title`, a \
+                 `text` and an optional `body` payload (`{{}}` by default). `evidence` cites \
+                 supporting Facts or Abstractions by UUID; `motivated_by` names the exact \
+                 Perspective versions behind the goal. An omitted `space` is the session default."
+            ),
+        ),
+        (
+            a::CORE_GOAL_MODIFY,
+            "- **modify** replaces an Active goal's title, text and payload. An omitted `evidence` \
+             or `motivated_by` keeps the links the goal has; a list replaces them and an empty \
+             list removes them. An omitted `space` is the Goal's owner."
+                .to_owned(),
+        ),
+        (
+            a::CORE_GOAL_PAUSE,
+            "- **pause** holds an Active goal: `pending=keep` makes the scheduler hold the queued \
+             work and run it after a resume; `pending=discard` drops it, ready or waiting to \
+             retry. Running work finishes either way. An omitted `space` is the Goal's owner."
+                .to_owned(),
+        ),
+        (
+            a::CORE_GOAL_RESUME,
+            "- **resume** takes a Paused goal back. An omitted `space` is the Goal's owner."
+                .to_owned(),
+        ),
+        (
+            a::CORE_GOAL_ABANDON,
+            "- **abandon** ends an Active or Paused goal and is refused while a child goal is \
+             Active or Paused. An omitted `space` is the Goal's owner."
+                .to_owned(),
+        ),
+        (
+            a::CORE_GOAL_MARK_ACHIEVED,
+            "- **mark_achieved** closes a goal and may cite completion `evidence` (Fact or \
+             Abstraction UUIDs). A goal with child goals needs every child Achieved or \
+             Abandoned, so close children before the parent. An omitted `space` is the Goal's \
+             owner."
+                .to_owned(),
+        ),
+        (
+            a::CORE_GOAL_DECOMPOSE,
+            "- **decompose** creates Active child Goals under `parent_goal`, which must be an \
+             Active goal named by its latest head handle. A child carries payload fields \
+             (`schema_id`, `schema_version`, `title`, `text`, `body`) and `evidence`; \
+             `motivated_by`, `space` and the required `idempotency_key` belong to the call, and \
+             each child's key derives from that key. The parent keeps its head; the reply holds \
+             one head per child. A parent closes only after its children close. An omitted \
+             `space` is the session default."
+                .to_owned(),
+        ),
+    ]
+}
+
+/// The sharing, publishing and binding actions' paragraphs.
+fn goal_collaboration_guide() -> Vec<(&'static str, String)> {
+    use protocol_action as a;
+    vec![
+        (
+            a::CORE_GOAL_GRANT_ACCESS,
+            "- **grant_access** gives a `subject` (a person or group UUID) bounded access: \
+             `read_ceiling` is the published memory the guest reads, by kind (`None`, `Fact`, \
+             `Abstraction`, `Perspective`), and the guest reads the Goal itself whatever it is; \
+             `write_ceiling` is the Goal work memory the guest writes, by kind. `works_goals` \
+             lets the guest edit the Goal's title, text and progress, and `manage` lets it \
+             change the Goal's grants. A group's members hold the grant as their own role \
+             allows, and a group grant carries no `manage`: it is refused. `expires_at` ends \
+             the grant; omit it for one that does not expire."
+                .to_owned(),
+        ),
+        (
+            a::CORE_GOAL_REVOKE_ACCESS,
+            "- **revoke_access** removes a subject's access.".to_owned(),
+        ),
+        (
+            a::CORE_GOAL_PUBLISH,
+            "- **publish** makes one exact memory version (`memory_id`) readable, with \
+             `permitted_use` `Read` or `Fork`."
+                .to_owned(),
+        ),
+        (
+            a::CORE_GOAL_UNPUBLISH,
+            "- **unpublish** withdraws that exact publication.".to_owned(),
+        ),
+        (
+            a::CORE_GOAL_BIND_WORK,
+            "- **bind_work** attaches a working `series` UUID.".to_owned(),
+        ),
+        (
+            a::CORE_GOAL_UNBIND_WORK,
+            "- **unbind_work** removes that binding.".to_owned(),
+        ),
+    ]
+}
+
+fn push_goals(out: &mut String, s: Surface, advertised: &BTreeSet<&str>) {
+    if !s.goals {
+        return;
+    }
+    let (lifecycle, collaboration) = (goal_lifecycle_guide(s), goal_collaboration_guide());
+    let any =
+        |guide: &[(&str, String)]| guide.iter().any(|(action, _)| advertised.contains(action));
+    if !any(&lifecycle) && !any(&collaboration) {
+        return;
+    }
+    out.push_str("## Goals\n\n");
+    out.push_str(
+        "`core_goal` writes a Goal and its lifecycle. Each `action` takes only the fields the \
+         schema lists for it, and every field's bounds are in the schema. A lifecycle action \
+         names the Goal by its latest head handle (`goal`) and returns the Goal's new head \
+         handle; a stale handle is refused. `idempotency_key` is optional unless the schema \
+         requires it for the action; see Idempotency.\n\n",
+    );
+    push_actions(out, advertised, &lifecycle);
+    if any(&collaboration) {
+        out.push_str(
+            "\nSharing, publishing and binding name a Goal by its stable series UUID, \
+             `goal_handle`, and return it:\n\n",
+        );
+        push_actions(out, advertised, &collaboration);
+    }
+    out.push('\n');
+}
+
+fn push_episode_commit(out: &mut String, s: Surface) {
+    if !s.episode_commit {
+        return;
+    }
+    out.push_str("## Episode commit\n\n");
+    out.push_str(
+        "`core_episode_commit` writes one episode in a call: Facts (`remember`), an optional \
+         Abstraction (`derive`), interpretation Perspectives (`stance`, each a `claim` over \
+         `subjects`) and Active Goals (`goal`). Items in the call name each other by 0-based \
+         keys: `remember:N`, `derive`, `stance:N`, `goal:N`. `derive`'s `source_handles` take \
+         Facts or Abstractions by UUID, or a `remember:N` key; a stance's `subjects` take memory \
+         UUIDs, `remember:N`, `derive` or an earlier `stance:N`; a goal's `evidence` takes a \
+         Fact or Abstraction `<uuid>`, `remember:N` or `derive`, and its `motivated_by` exact \
+         Perspective versions. `bind` links items to the call's write-act Fact by those keys; a \
+         bound item must be new, and one that replays an existing write fails the call.\n\n",
+    );
+    out.push_str(
+        "Each item's `idempotency_key` is unique among items of its kind and follows the rules \
+         under Idempotency; `supersedes` revises a live agent-note Fact (`remember`) or a live \
+         Abstraction (`derive`) and requires a new `idempotency_key`. Tags are stored \
+         lowercase. A stance's `confidence` defaults to 80. `model_id` omitted records the \
+         host-supplied one. `derive`'s `language` is a PostgreSQL text-search config (e.g. \
+         `german`), an ISO 639 / BCP-47 code (e.g. `de`) or `auto`; omitted, the database \
+         default. `space` applies to every item; omitted, the current owner.\n\n",
+    );
+}
+
+fn push_search_arguments(out: &mut String, s: Surface) {
+    if !s.search {
+        return;
+    }
+    out.push_str("## Searching and listing\n\n");
+    out.push_str(
+        "`core_search_memories` searches by `query` or lists: omit `query` and pass \
+         `order: \"recency\"`, which a listing requires and which takes no `mode`. `mode` \
+         defaults to hybrid, which falls back to lexical search without embeddings; `semantic` \
+         requires them. A `limit` above the page maximum is clamped. `supersession` is \
+         `heads_only` (the default, the latest version of each memory) or `all` (older versions \
+         too).\n\n",
+    );
+    let schemas = if s.schemas {
+        " (ids at `proxiima://schemas`)"
+    } else {
+        ""
+    };
+    let _ = write!(
+        out,
+        "Filters: `kind` (omit for all kinds), `schema_id`{schemas}, \
+         `exclude_schema_ids` (removed before paging), `tags` (matched in stored form, trimmed \
+         and lowercased, so `Rust` and `rust` filter alike; empty means no tag filter) with \
+         `tag_match` `any` or `all`, and `since` and `until` (inclusive `created_at` bounds, \
+         RFC 3339). `min_score` (0..=1, needs a query) is the raw relevance floor, applied to \
+         either leg before hybrid fusion or to the sole leg in lexical or semantic mode. \
+         `semantic_weight` (0..=1, default 0.5, needs a hybrid query) puts the complement on \
+         the lexical leg.\n\n",
+    );
+    let _ = write!(
+        out,
+        "`include_neighbor_edges` adds one-hop pins (source, target, kind) touching the exact \
+         result versions. `include_body` adds each body, cut at `body_max_chars` (default {}, \
+         larger values clamped): a cut body sets `body_truncated=true`",
+        proxiima_core::MAX_TEXT_CAP_CHARS
+    );
+    if let Some(read) = hydrate_read(s) {
+        let _ = write!(out, ", and {read} returns the full text");
+    }
+    out.push_str(".\n\n");
+    out.push_str("`spaces` ");
+    if s.memory_spaces {
+        out.push_str("takes keys from `core_memory_spaces`; ");
+    } else {
+        out.push_str("takes space keys; ");
+    }
+    out.push_str(
+        "empty or omitted searches the current owner. `all_spaces: true` searches every space \
+         you may read, with `spaces` left empty. `cursor` is the previous response's \
+         `next_cursor` and returns the page after it: the query, mode, filters, order, spaces \
+         and score arguments must stay unchanged, while `limit`, `include_body` and \
+         `include_neighbor_edges` may vary.\n\n",
+    );
+}
+
+fn push_upload(out: &mut String, s: Surface, advertised: &BTreeSet<&str>) {
+    use protocol_action as a;
+    if !s.upload {
+        return;
+    }
+    let found = if s.search {
+        ", which `core_search_memories` finds by file name"
+    } else {
+        ""
+    };
+    let guide = [
+        (
+            a::CORE_UPLOAD_PREPARE,
+            "- **prepare** with `filename` (e.g. `handbuch.pdf`), `mime` (e.g. \
+             `application/pdf`) and the exact `byte_len` mints the `PUT` and records the pending \
+             upload. Send the bytes to the returned URL yourself."
+                .to_owned(),
+        ),
+        (
+            a::CORE_UPLOAD_COMPLETE,
+            format!(
+                "- **complete** with the `upload_id` from `prepare` verifies the uploaded length \
+                 against `byte_len`, persists the canonical cited object and records the upload \
+                 as a `core/upload-v1` Fact citing it{found}."
+            ),
+        ),
+        (
+            a::CORE_UPLOAD_ABORT,
+            "- **abort** with the `upload_id` discards a pending upload and its pending object."
+                .to_owned(),
+        ),
+    ];
+    if !guide.iter().any(|(action, _)| advertised.contains(action)) {
+        return;
+    }
+    out.push_str("## Uploading a file\n\n");
+    out.push_str(
+        "Artefact bytes never travel through a tool call: `core_upload` hands out a presigned \
+         S3 `PUT` and records the arrival. `space` selects where the upload is recorded; \
+         omitted, the current owner.\n\n",
+    );
+    push_actions(out, advertised, &guide);
     out.push('\n');
 }
 
@@ -837,18 +1142,30 @@ fn push_forget_replacement(out: &mut String, s: Surface) {
 mod tests {
     use super::*;
 
+    /// What a caller who may run every action advertises: each tool id and
+    /// the scope key of each of its core actions.
+    fn with_actions(tools: BTreeSet<&'static str>) -> BTreeSet<&'static str> {
+        let actions = proxiima_core::all_core_actions()
+            .filter(|meta| tools.contains(meta.tool))
+            .map(|meta| meta.scope_key)
+            .collect::<Vec<_>>();
+        tools.into_iter().chain(actions).collect()
+    }
+
     fn full_tool_set() -> BTreeSet<&'static str> {
-        [
-            RememberTool::NAME,
-            DeriveTool::NAME,
-            InterpretTool::NAME,
-            SearchMemoriesTool::NAME,
-            RecallTool::NAME,
-            ThinkTool::NAME,
-            CoreGoalTool::NAME,
-        ]
-        .into_iter()
-        .collect()
+        with_actions(
+            [
+                RememberTool::NAME,
+                DeriveTool::NAME,
+                InterpretTool::NAME,
+                SearchMemoriesTool::NAME,
+                RecallTool::NAME,
+                ThinkTool::NAME,
+                CoreGoalTool::NAME,
+            ]
+            .into_iter()
+            .collect(),
+        )
     }
 
     fn full_resource_set() -> BTreeSet<&'static str> {
@@ -856,6 +1173,7 @@ mod tests {
             protocol_resource::MEMORY,
             protocol_resource::MEMORIES,
             protocol_resource::MEMORY_LINEAGE,
+            protocol_resource::SCHEMAS,
             protocol_resource::HOW_TO,
         ]
         .into_iter()
@@ -891,7 +1209,7 @@ mod tests {
     }
 
     /// Every tool id the generated texts can name.
-    const NAMEABLE_TOOLS: [&str; 10] = [
+    const NAMEABLE_TOOLS: [&str; 12] = [
         "core_remember",
         "core_record_utterance",
         "core_derive",
@@ -902,11 +1220,45 @@ mod tests {
         "core_goal",
         "core_memory_spaces",
         "core_forget",
+        "core_episode_commit",
+        "core_upload",
     ];
 
     /// The whole surface, every nameable tool advertised.
     fn whole_surface() -> BTreeSet<&'static str> {
-        NAMEABLE_TOOLS.into_iter().collect()
+        with_actions(NAMEABLE_TOOLS.into_iter().collect())
+    }
+
+    /// An action the caller may not run is taught nowhere, and a resource
+    /// that is not served is linked nowhere; the actions beside it stay.
+    #[test]
+    fn a_guide_follows_the_advertised_actions_and_resources() {
+        let resources = full_resource_set();
+        for (hidden, kept) in [
+            ("core_goal:revoke_access", "grant_access"),
+            ("core_goal:decompose", "mark_achieved"),
+            ("core_upload:abort", "**complete**"),
+        ] {
+            let mut tools = whole_surface();
+            assert!(tools.remove(hidden), "{hidden}");
+            let how_to = how_to_markdown(&tools, &resources);
+            let (_, action) = hidden.split_once(':').unwrap();
+            assert!(!how_to.contains(&format!("**{action}**")), "{hidden}");
+            assert!(how_to.contains(kept), "{kept}");
+        }
+        let mut tools = whole_surface();
+        for action in proxiima_core::all_core_actions()
+            .filter(|meta| meta.tool == CoreGoalTool::NAME)
+            .map(|meta| meta.scope_key)
+        {
+            tools.remove(action);
+        }
+        assert!(!how_to_markdown(&tools, &resources).contains("## Goals"));
+
+        let mut served = resources.clone();
+        assert!(how_to_markdown(&whole_surface(), &served).contains("proxiima://schemas"));
+        served.remove(protocol_resource::SCHEMAS);
+        assert!(!how_to_markdown(&whole_surface(), &served).contains("proxiima://schemas"));
     }
 
     /// A tool that is not advertised is named by neither text, whichever one
@@ -1099,10 +1451,12 @@ mod tests {
     /// purpose; dropping a spiice's gated text must leave them alone.
     #[test]
     fn core_only_surface_instructions_are_unchanged() {
-        let tools: BTreeSet<&str> = NAMEABLE_TOOLS
-            .into_iter()
-            .filter(|name| name.starts_with("core_"))
-            .collect();
+        let tools = with_actions(
+            NAMEABLE_TOOLS
+                .into_iter()
+                .filter(|name| name.starts_with("core_"))
+                .collect(),
+        );
         let resources = full_resource_set();
         let instructions = build_instructions(&tools, &resources);
         let how_to = how_to_markdown(&tools, &resources);

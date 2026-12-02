@@ -14,6 +14,12 @@
       "category": "development"
     },
     {
+      "name": "proxiima-goals",
+      "description": "A skill for setting, decomposing, sharing and closing Goals in Proxiima. Add the Proxiima MCP server with your CLI first.",
+      "source": "./plugins/proxiima-goals",
+      "category": "development"
+    },
+    {
       "name": "proxiima-compaction",
       "description": "Reminds the agent to consolidate into Proxiima after its context is compacted. Needs the proxiima plugin's consolidate skill.",
       "source": "./plugins/proxiima-compaction",

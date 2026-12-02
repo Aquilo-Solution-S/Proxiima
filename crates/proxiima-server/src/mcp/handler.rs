@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use proxiima_core::catalog::{
     ResourceLink, ToolAnnotations, ToolContent, ToolDescriptor, ToolDescriptorView, ToolEffect,
-    ToolErrorKind, ToolReply, all_core_resources, mcp_wire_output_schema,
+    ToolErrorKind, ToolReply, all_core_resources, core_action_meta, mcp_wire_output_schema,
     normalize_mcp_output_schema, provider_safe_tool_name, tool_name_matches,
 };
 use proxiima_core::{
@@ -180,19 +180,30 @@ impl DynamicHandler {
     }
 }
 
-/// Canonical ids of the tools a listing shows `caller`. The filter
-/// `list_tools` applies, so self-documentation never references a tool the
-/// caller cannot see.
+/// Canonical ids of the tools a listing shows `caller`, and the scope key of
+/// each core dispatcher action it may run. The filters `list_tools` applies,
+/// so self-documentation never references a tool or an action the caller
+/// cannot see.
 pub(crate) fn advertised_tool_ids(
     registry: &SpiiceRegistryFrozen,
     caller: Caller<'_>,
 ) -> BTreeSet<&'static str> {
-    registry
+    let mut ids = BTreeSet::new();
+    for descriptor in registry
         .list_mcp_tools()
         .iter()
         .filter(|descriptor| tool_allowed_for_auth(caller, descriptor))
-        .map(|descriptor| descriptor.name)
-        .collect()
+    {
+        ids.insert(descriptor.name);
+        ids.extend(
+            descriptor
+                .actions()
+                .filter(|(action, _)| action_allowed_for_auth(caller, descriptor, action))
+                .filter_map(|(action, _)| core_action_meta(descriptor.name, action))
+                .map(|meta| meta.scope_key),
+        );
+    }
+    ids
 }
 
 /// The tool context request behaviors judge one listing with: the caller's

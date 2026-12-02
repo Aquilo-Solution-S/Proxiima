@@ -1,0 +1,50 @@
+---
+name: recall
+description: Recall what Proxiima already holds before you act. Find the spaces to read, choose the cheapest read that answers the question, read the hits whole, and walk back to the Facts under a conclusion. Use before a decision, before debugging unfamiliar code, or when the user asks what you remember.
+---
+
+# Recall
+
+The server's `proxiima://how-to` resource documents the tools and handles
+named here, and what each search argument does. This skill only puts them in
+order.
+
+1. **Find the spaces first.** Call `core_memory_spaces`, then recall in each
+   space the question concerns. Judgment: skip this when the host offers one
+   space. Why: an omitted `space` reads the current owner alone, so a memory
+   written in another space is absent without any sign of it. Example: a
+   decision stored in the team's space is invisible to a recall in your own.
+2. **Choose the read by what you hold.**
+   - A question or a situation, and no handle yet: `core_recall`. It returns
+     short sketches (no bodies) of what the situation is about, the
+     Perspectives about it and the Active Goals, and it is how your own
+     stance comes back.
+   - Words, a tag, a schema or a time range: `core_search_memories`, one
+     call per `kind`. Why: Abstractions and Perspectives match a question's
+     words more broadly than the dated Facts under them, so in one small
+     `limit` they push those Facts out.
+   - A memory you already hold: `core_think` walks its provenance (ancestors,
+     descendants, episode siblings) page by page. It is not a search.
+
+   Judgment: start with `core_recall`, and search when it names the subject
+   but not the detail you need. Example: "how do we deploy" starts with a
+   recall; "which release moved to Thursdays" is a search over Facts.
+3. **Read what you will rely on whole.** A sketch or a hit carries no full
+   text and a search body is cut at its cap. Read the few memories you will
+   act on through `proxiima://memories?ids=…` (or `proxiima://memory/{id}`
+   where only the single read exists). Judgment: hydrate only those. Why: a
+   cut body can drop the number, name or date the answer needs.
+4. **Walk down to the Facts under a conclusion.** An Abstraction keeps a
+   conclusion and often drops the exact names, numbers and dates of its
+   Facts, and a similarity search misses them. For a multi-step or
+   detail-sensitive question, read
+   `proxiima://memory/{id}/lineage?direction=ancestors&depth=1` of the top two
+   or three Abstractions and hydrate the Fact targets of their `origin`
+   edges that the search did not return, about five to ten in all. Ignore
+   `read` pins: they are what the writer had read, and they ground nothing.
+   When time matters, read those Facts in the order they occurred: a later
+   Fact may change what an earlier one said.
+5. **Say what the memory did not answer.** If nothing found bears on the
+   question, say so and carry on without it. Why: a guess presented as a
+   recalled decision is worse than no recall. Example: "memory holds nothing
+   on the retry policy" beats a plausible policy.

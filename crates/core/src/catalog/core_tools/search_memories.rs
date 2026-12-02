@@ -123,90 +123,75 @@ where
 pub struct SearchMemoriesArgs {
     #[schemars(
         length(min = 1, max = crate::catalog::MAX_QUERY_CHARS),
-        description = "Optional search query; omit for a listing with order=recency."
+        description = "Search text; omit with order=recency to list."
     )]
     pub query: Option<String>,
     #[serde(default)]
-    #[schemars(
-        description = "Query searches default to hybrid (lexical fallback without embeddings); semantic requires embeddings, and listings forbid mode."
-    )]
+    #[schemars(description = "Default hybrid; not allowed in a listing.")]
     pub mode: Option<SearchMemoriesMode>,
     #[serde(default = "default_limit")]
-    #[schemars(
-        range(min = 1),
-        description = "Max results per page; values above 50 are clamped."
-    )]
+    #[schemars(range(min = 1), description = "Page size; above 50 is clamped.")]
     pub limit: u32,
     #[serde(default = "default_supersession")]
-    #[schemars(
-        description = "heads_only (default): latest version of each memory only. all: include older versions."
-    )]
+    #[schemars(description = "heads_only (default) or all versions.")]
     pub supersession: SearchMemoriesSupersession,
     #[serde(default, deserialize_with = "search_kind")]
     #[schemars(description = "Omit for all kinds.")]
     pub kind: Option<MemoryKind>,
     #[serde(default)]
-    #[schemars(
-        description = "Only this schema, e.g. `core/agent-note-v1`; ids via `proxiima://schemas`."
-    )]
+    #[schemars(description = "Only this schema, e.g. `core/agent-note-v1`.")]
     pub schema_id: Option<String>,
     #[serde(default)]
-    #[schemars(length(max = MAX_EXCLUDED_SCHEMA_IDS), description = "Schema ids excluded before paging.")]
+    #[schemars(length(max = MAX_EXCLUDED_SCHEMA_IDS), description = "Schema ids to omit.")]
     pub exclude_schema_ids: Vec<String>,
     #[serde(default)]
     #[schemars(
         length(max = MAX_TAGS),
-        description = "Optional tag filter. Tags are matched in stored form — trimmed and lowercased — so `Rust` and `rust` filter alike. Empty means no tag filter."
+        description = "Tag filter (trimmed, lowercased); empty is none."
     )]
     pub tags: Vec<String>,
     #[serde(default)]
-    #[schemars(description = "Whether a result needs any or all of `tags`.")]
+    #[schemars(description = "Match any or all of `tags`.")]
     pub tag_match: TagMatch,
     #[serde(default)]
-    #[schemars(description = "Optional inclusive lower created_at bound as an RFC3339 timestamp.")]
+    #[schemars(description = "Earliest created_at (RFC 3339).")]
     pub since: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Optional inclusive upper created_at bound as an RFC3339 timestamp.")]
+    #[schemars(description = "Latest created_at (RFC 3339).")]
     pub until: Option<String>,
     #[serde(default)]
-    #[schemars(description = "recency = newest first and is required for a listing.")]
+    #[schemars(description = "recency: newest first; required to list.")]
     pub order: SearchOrder,
     #[serde(default)]
-    #[schemars(
-        description = "Requires a query: minimum raw relevance score in 0..=1, applied to either leg before hybrid fusion or the sole leg in lexical/semantic mode."
-    )]
+    #[schemars(description = "Needs a query: minimum raw score, 0..=1.")]
     pub min_score: Option<f32>,
     #[serde(default)]
-    #[schemars(
-        description = "Requires a hybrid query: semantic fusion weight in 0..=1 (default 0.5), with the complement on the lexical leg."
-    )]
+    #[schemars(description = "Needs a hybrid query: semantic weight, 0..=1.")]
     pub semantic_weight: Option<f32>,
     #[serde(default)]
-    #[schemars(
-        description = "Also return one-hop pins (source, target, kind) touching the exact result versions."
-    )]
+    #[schemars(description = "Also return one-hop pins of each result.")]
     pub include_neighbor_edges: bool,
     #[serde(default)]
-    #[schemars(description = "Include each result's body (see body_max_chars).")]
+    #[schemars(description = "Include each result's body.")]
     pub include_body: bool,
     #[serde(default)]
     #[schemars(
         range(min = 1),
-        description = "Body character cap for include_body; default 8000, larger values are clamped. A cut body sets body_truncated=true; read the full text via proxiima://memory/{id}."
+        description = "Body cap; default 8000, larger is clamped."
     )]
     pub body_max_chars: Option<usize>,
     #[serde(default)]
     #[schemars(
         length(max = MAX_SEARCH_SPACES),
-        description = "Memory space keys from core_memory_spaces. Empty/omitted searches current owner."
+        description = "Space keys; empty is the current owner."
     )]
     pub spaces: Vec<String>,
     #[serde(default)]
-    #[schemars(description = "true: every space you may read; leave spaces empty.")]
+    #[schemars(description = "Every readable space; leave `spaces` empty.")]
     pub all_spaces: bool,
     #[serde(default)]
     #[schemars(
-        description = "Opaque pagination cursor from a previous response's next_cursor. Returns the page after it. Query, mode, filters, order, spaces, and score knobs must stay unchanged; limit, include_body, and include_neighbor_edges may vary."
+        description = "Previous page's `next_cursor`; keep query, filters, order and score arguments unchanged."
     )]
     pub cursor: Option<String>,
     /// Stores to search. Left out of the static schema: a deployment with

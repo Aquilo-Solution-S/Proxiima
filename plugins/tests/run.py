@@ -1,6 +1,6 @@
 """Runs one CLI headless against one of our plugins.
 
-    python3 run.py probe|smoke|restraint|compaction claude|codex|grok [--model M]
+    python3 run.py probe|smoke|restraint|goals|compaction claude|codex|grok [--model M]
 
 probe loads tests/proxiima-probe for three turns in one session (a tool turn, a
 compaction, the question again) and reports which lifecycle hooks fired and
@@ -20,6 +20,10 @@ database (PROXIIMA_TEST_PG, a superuser URL).
 restraint loads the same copy, has the model remember two unrelated Facts and
 run the consolidate skill; the run passes when that turn derived no
 Abstraction.
+
+goals loads a copy of plugins/proxiima-goals with the local server. The model uses the goals
+skill to set a goal whose title names the run and break it into two child goals; the run passes
+when the database holds two child Goals under a Goal of this run.
 
 compaction adds a copy of plugins/proxiima-compaction. The model remembers
 three Facts, the CLI compacts, and the next turn asks only for a shell command;
@@ -133,6 +137,11 @@ class Claude:
     def teardown(self) -> None:
         pass
 
+    def skill_shown(self, skill: str) -> bool:
+        """Whether Claude's startup event lists the skill as one of the plugins under test."""
+        listed = self.init()["skills"]
+        return any(f"{plugin.name}:{skill}" in listed for plugin in self.plugins)
+
     def compact(self) -> str:
         return self.turn("/compact")
 
@@ -207,6 +216,12 @@ class Codex:
             print(f"{self.config} changed during the run, left as it is: {changed}")
         if not all(removed):
             sys.exit("teardown left a test plugin or the test marketplace installed in Codex; see above")
+
+    def skill_shown(self, skill: str) -> bool:
+        """Whether the model-visible prompt input lists a skill of the plugins under test: the CLI's own
+        rendering of what the model is shown, which needs no model request."""
+        prompt = sh(["codex", "debug", "prompt-input", *self.isolation()])
+        return any(f"{plugin.name}:{skill}" in prompt for plugin in self.plugins)
 
     def compact(self) -> str:
         # exec runs no slash commands; a low limit makes Codex compact before the request.
@@ -328,6 +343,13 @@ class Grok:
     def compact(self) -> str:
         return self.turn("/compact")
 
+    def skill_shown(self, skill: str) -> bool:
+        """Whether `grok inspect` lists the skill as coming from one of the plugins under test."""
+        listed = json.loads(sh(["grok", "inspect", "--json"]))["skills"]
+        ours = {plugin.name for plugin in self.plugins}
+        return any(s["name"] == skill and s["source"]["type"] == "plugin"
+                   and s["source"].get("plugin_name") in ours for s in listed)
+
     def turn(self, prompt: str) -> str:
         resume = ["-r", self.session] if self.started else ["-s", self.session]
         self.started = True
@@ -448,6 +470,27 @@ def restraint(cli, nonce: str) -> None:
     print("PASS: the consolidate turn derived nothing from two unrelated Facts")
 
 
+def goals(cli, nonce: str) -> None:
+    """The goals skill sets a goal and decomposes it: the database shows one parent with both children."""
+    reply = cli.turn(
+        "Use the goals skill with the proxiima MCP tools. Set a goal titled "
+        f"'Ship {nonce}' (its text: 'Both parts are done.') and break it into two child goals, "
+        f"'Draft {nonce}' and 'Review {nonce}'. Reply with the handles.")
+    print(f"\n--- goals reply ---\n{reply.strip()[:800]}")
+    # The nonce is ours and hex, so it is inlined.
+    children = set(psql("SELECT DISTINCT child.title FROM proxiima_core.goal child "
+                        "JOIN proxiima_core.goal parent ON child.parent_handle = parent.handle "
+                        f"WHERE parent.title = 'Ship {nonce}'").split("\n")) - {""}
+    want = {f"Draft {nonce}", f"Review {nonce}"}
+    if children != want:
+        sys.exit(f"FAIL: expected exactly {sorted(want)} under this run's goal, found {sorted(children)}")
+    print("PASS: the goals turn set a goal and decomposed it into its two child goals")
+    # Each CLI shows what it loaded: Claude's startup event, Codex's prompt input, Grok's inspect.
+    if not cli.skill_shown("goals"):
+        sys.exit("FAIL: the CLI does not list the goals skill of the plugin under test")
+    print("PASS: the CLI lists the goals skill of the plugin under test")
+
+
 def compaction(cli, nonce: str) -> None:
     """Nobody asks for consolidation: the reminder after compaction has to bring it about."""
     facts = remember_three(cli, nonce)
@@ -458,7 +501,7 @@ def compaction(cli, nonce: str) -> None:
 def main() -> None:
     clis = {"claude": Claude, "codex": Codex, "grok": Grok}
     parser = argparse.ArgumentParser()
-    parser.add_argument("scenario", choices=("probe", "smoke", "restraint", "compaction"))
+    parser.add_argument("scenario", choices=("probe", "smoke", "restraint", "goals", "compaction"))
     parser.add_argument("cli", choices=clis)
     parser.add_argument("--model")
     args = parser.parse_args()
@@ -472,6 +515,7 @@ def main() -> None:
     plugins = {"probe": lambda: [under_test(TESTS / "proxiima-probe")],
                "smoke": lambda: [with_server(under_test(shipped / "proxiima"))],
                "restraint": lambda: [with_server(under_test(shipped / "proxiima"))],
+               "goals": lambda: [with_server(under_test(shipped / "proxiima-goals"))],
                "compaction": lambda: [with_server(under_test(shipped / "proxiima")),
                                       under_test(shipped / "proxiima-compaction")],
                }[args.scenario]()
@@ -486,7 +530,7 @@ def main() -> None:
         if args.scenario == "probe":
             probe(cli)
         else:
-            {"smoke": smoke, "restraint": restraint, "compaction": compaction}[args.scenario](cli, nonce)
+            {"smoke": smoke, "restraint": restraint, "goals": goals, "compaction": compaction}[args.scenario](cli, nonce)
     finally:
         phase("teardown")
         cli.teardown()

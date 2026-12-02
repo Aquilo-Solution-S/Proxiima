@@ -49,46 +49,43 @@ pub struct CoreUploadTool;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct UploadPrepareArgs {
-    #[schemars(description = "Filename of the artefact being uploaded, e.g. 'handbuch.pdf'.")]
+    #[schemars(description = "Filename, e.g. 'handbuch.pdf'.")]
     pub filename: String,
-    #[schemars(description = "MIME type of the artefact bytes, e.g. 'application/pdf'.")]
+    #[schemars(description = "MIME type, e.g. 'application/pdf'.")]
     pub mime: String,
-    #[schemars(
-        description = "Exact byte length of the artefact. Completion verifies the uploaded length against it."
-    )]
+    #[schemars(description = "Exact byte length.")]
     pub byte_len: u64,
     #[serde(default)]
-    #[schemars(description = "Memory space key from core_memory_spaces; omit for current owner.")]
+    #[schemars(description = "Memory space key; omit for the current owner.")]
     pub space: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct UploadCompleteArgs {
-    #[schemars(description = "The `upload_id` returned by the prepare action.")]
+    #[schemars(description = "From `prepare`.")]
     pub upload_id: String,
     #[serde(default)]
-    #[schemars(description = "Memory space key from core_memory_spaces; omit for current owner.")]
+    #[schemars(description = "Memory space key; omit for the current owner.")]
     pub space: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct UploadAbortArgs {
-    #[schemars(description = "The `upload_id` returned by the prepare action.")]
+    #[schemars(description = "From `prepare`.")]
     pub upload_id: String,
     #[serde(default)]
-    #[schemars(description = "Memory space key from core_memory_spaces; omit for current owner.")]
+    #[schemars(description = "Memory space key; omit for the current owner.")]
     pub space: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum CoreUploadArgs {
-    /// Mint a presigned S3 PUT for one artefact and record the pending upload.
+    /// Mint a presigned S3 PUT for one artefact.
     Prepare(UploadPrepareArgs),
-    /// Verify an uploaded artefact, persist its canonical cited object, and record the upload
-    /// as a core/upload-v1 Fact citing it.
+    /// Verify an uploaded artefact and record it as a Fact.
     Complete(UploadCompleteArgs),
-    /// Abort a pending upload and discard its pending object.
+    /// Abort a pending upload.
     Abort(UploadAbortArgs),
 }
 

@@ -73,6 +73,33 @@ An `idempotency_key` names one request: the same key with the same content repla
 3. **Take a stance.** When your view genuinely shifts: `core_derive(kind="Perspective", source_handles=["abstraction-d"], …)` → `perspective-e`.
 4. **Wire intent.** `core_goal` action=set to record what to pursue; action=decompose to break it down. Close children before their parent, then mark the parent achieved when its work is done.
 
+## Goals
+
+`core_goal` writes a Goal and its lifecycle. Each `action` takes only the fields the schema lists for it, and every field's bounds are in the schema. A lifecycle action names the Goal by its latest head handle (`goal`) and returns the Goal's new head handle; a stale handle is refused. `idempotency_key` is optional unless the schema requires it for the action; see Idempotency.
+
+- **set** creates an Active goal from a Goal schema (`schema_id`, e.g. `core/simple-text-v1`, listed at `proxiima://schemas?kind=Goal`; `schema_version` defaults to 1), a `title`, a `text` and an optional `body` payload (`{}` by default). `evidence` cites supporting Facts or Abstractions by UUID; `motivated_by` names the exact Perspective versions behind the goal. An omitted `space` is the session default.
+- **modify** replaces an Active goal's title, text and payload. An omitted `evidence` or `motivated_by` keeps the links the goal has; a list replaces them and an empty list removes them. An omitted `space` is the Goal's owner.
+- **pause** holds an Active goal: `pending=keep` makes the scheduler hold the queued work and run it after a resume; `pending=discard` drops it, ready or waiting to retry. Running work finishes either way. An omitted `space` is the Goal's owner.
+- **resume** takes a Paused goal back. An omitted `space` is the Goal's owner.
+- **abandon** ends an Active or Paused goal and is refused while a child goal is Active or Paused. An omitted `space` is the Goal's owner.
+- **mark_achieved** closes a goal and may cite completion `evidence` (Fact or Abstraction UUIDs). A goal with child goals needs every child Achieved or Abandoned, so close children before the parent. An omitted `space` is the Goal's owner.
+- **decompose** creates Active child Goals under `parent_goal`, which must be an Active goal named by its latest head handle. A child carries payload fields (`schema_id`, `schema_version`, `title`, `text`, `body`) and `evidence`; `motivated_by`, `space` and the required `idempotency_key` belong to the call, and each child's key derives from that key. The parent keeps its head; the reply holds one head per child. A parent closes only after its children close. An omitted `space` is the session default.
+
+Sharing, publishing and binding name a Goal by its stable series UUID, `goal_handle`, and return it:
+
+- **grant_access** gives a `subject` (a person or group UUID) bounded access: `read_ceiling` is the published memory the guest reads, by kind (`None`, `Fact`, `Abstraction`, `Perspective`), and the guest reads the Goal itself whatever it is; `write_ceiling` is the Goal work memory the guest writes, by kind. `works_goals` lets the guest edit the Goal's title, text and progress, and `manage` lets it change the Goal's grants. A group's members hold the grant as their own role allows, and a group grant carries no `manage`: it is refused. `expires_at` ends the grant; omit it for one that does not expire.
+- **revoke_access** removes a subject's access.
+- **publish** makes one exact memory version (`memory_id`) readable, with `permitted_use` `Read` or `Fork`.
+- **unpublish** withdraws that exact publication.
+- **bind_work** attaches a working `series` UUID.
+- **unbind_work** removes that binding.
+
+## Episode commit
+
+`core_episode_commit` writes one episode in a call: Facts (`remember`), an optional Abstraction (`derive`), interpretation Perspectives (`stance`, each a `claim` over `subjects`) and Active Goals (`goal`). Items in the call name each other by 0-based keys: `remember:N`, `derive`, `stance:N`, `goal:N`. `derive`'s `source_handles` take Facts or Abstractions by UUID, or a `remember:N` key; a stance's `subjects` take memory UUIDs, `remember:N`, `derive` or an earlier `stance:N`; a goal's `evidence` takes a Fact or Abstraction `<uuid>`, `remember:N` or `derive`, and its `motivated_by` exact Perspective versions. `bind` links items to the call's write-act Fact by those keys; a bound item must be new, and one that replays an existing write fails the call.
+
+Each item's `idempotency_key` is unique among items of its kind and follows the rules under Idempotency; `supersedes` revises a live agent-note Fact (`remember`) or a live Abstraction (`derive`) and requires a new `idempotency_key`. Tags are stored lowercase. A stance's `confidence` defaults to 80. `model_id` omitted records the host-supplied one. `derive`'s `language` is a PostgreSQL text-search config (e.g. `german`), an ISO 639 / BCP-47 code (e.g. `de`) or `auto`; omitted, the database default. `space` applies to every item; omitted, the current owner.
+
 ## Consolidating
 
 **Supersede only a real change.** Pass `supersedes` when the earlier Abstraction or Perspective no longer holds: a state or policy that changed, said outright or implied by a new state that cannot stand beside the old one. Name the earlier state in the replacement's body, so a question framed around it still finds the replacement: "deploys now go out on Thursdays; until March they went out on Fridays". Evidence that only adds to a conclusion gets an Abstraction of its own beside it, or nothing.
@@ -95,6 +122,16 @@ Discover available reads with `resources/list` and `resources/templates/list`. S
 
 **Ground a summary in its Facts.** An Abstraction keeps a conclusion and often drops the exact names, numbers and dates of the Facts it was made from, and a similarity search often misses those Facts. When a retrieved Abstraction bears on a multi-step or detail-sensitive question, read `proxiima://memory/{id}/lineage?direction=ancestors&depth=1` and take the targets of the `origin` edges whose source is that Abstraction: the memories it was made from. The walk lists `read` pins too, the memories its writer had read, which ground nothing. Hydrate the readable Fact targets (no `status`) the search did not return, through `proxiima://memories?ids=…`. Keep it bounded: the top two or three Abstractions, about five to ten extra Facts. Example: "the team moved deploys to Thursdays" says when; its Facts say which release moved and who decided.
 
+## Searching and listing
+
+`core_search_memories` searches by `query` or lists: omit `query` and pass `order: "recency"`, which a listing requires and which takes no `mode`. `mode` defaults to hybrid, which falls back to lexical search without embeddings; `semantic` requires them. A `limit` above the page maximum is clamped. `supersession` is `heads_only` (the default, the latest version of each memory) or `all` (older versions too).
+
+Filters: `kind` (omit for all kinds), `schema_id` (ids at `proxiima://schemas`), `exclude_schema_ids` (removed before paging), `tags` (matched in stored form, trimmed and lowercased, so `Rust` and `rust` filter alike; empty means no tag filter) with `tag_match` `any` or `all`, and `since` and `until` (inclusive `created_at` bounds, RFC 3339). `min_score` (0..=1, needs a query) is the raw relevance floor, applied to either leg before hybrid fusion or to the sole leg in lexical or semantic mode. `semantic_weight` (0..=1, default 0.5, needs a hybrid query) puts the complement on the lexical leg.
+
+`include_neighbor_edges` adds one-hop pins (source, target, kind) touching the exact result versions. `include_body` adds each body, cut at `body_max_chars` (default 8000, larger values clamped): a cut body sets `body_truncated=true`, and `proxiima://memories?ids=…` returns the full text.
+
+`spaces` takes keys from `core_memory_spaces`; empty or omitted searches the current owner. `all_spaces: true` searches every space you may read, with `spaces` left empty. `cursor` is the previous response's `next_cursor` and returns the page after it: the query, mode, filters, order, spaces and score arguments must stay unchanged, while `limit`, `include_body` and `include_neighbor_edges` may vary.
+
 ## Forgetting a subject
 
 `core_forget` hides one memory version from search, recall, walks and other stores until it is restored; it erases nothing. It reaches neither the memory's other versions, as forgetting a head makes the newest version left the head again, nor what was made from it: an Abstraction over a forgotten Fact stays readable, its body may still say what the Fact said, and its lineage shows the Fact as `forgotten`. A walk stops at a forgotten memory, so find everything before you forget anything:
@@ -104,6 +141,14 @@ Discover available reads with `resources/list` and `resources/templates/list`. S
 3. **Record what each rests on.** Before forgetting, note for every Abstraction and Perspective you will forget its `space` and its grounds: every target of its `origin` edges (`proxiima://memory/{id}/lineage?direction=ancestors&depth=1`, following `next_cursor` through every page), or an interpretation's subjects (`reference` edges from the same paged walk or `?expand_neighbors=true`).
 4. **Forget them.** `core_forget` each selected memory that lives in the requested writable spaces, one per call, with the `space` it lives in. A match in another store, outside the requested spaces, or in a space you cannot write is not yours to forget: report it apart from what you forgot.
 5. **Replace what still holds.** For each forgotten Abstraction or Perspective in the requested spaces whose recorded grounds still support it without the subject, write a fresh one in the same `space` over the surviving grounds only, Abstractions before the Perspectives that may rest on them: `core_derive` for an Abstraction, or for a Perspective over Abstractions; `core_interpret` over the surviving subjects for an interpretation. Keep the subject out of its title, body and tags, and never send a forgotten memory's content again: under its old key it replays and stays forgotten, under a new key it is a live copy. Use no `supersedes`, which takes only a live memory. What no surviving ground supports stays forgotten.
+
+## Uploading a file
+
+Artefact bytes never travel through a tool call: `core_upload` hands out a presigned S3 `PUT` and records the arrival. `space` selects where the upload is recorded; omitted, the current owner.
+
+- **prepare** with `filename` (e.g. `handbuch.pdf`), `mime` (e.g. `application/pdf`) and the exact `byte_len` mints the `PUT` and records the pending upload. Send the bytes to the returned URL yourself.
+- **complete** with the `upload_id` from `prepare` verifies the uploaded length against `byte_len`, persists the canonical cited object and records the upload as a `core/upload-v1` Fact citing it, which `core_search_memories` finds by file name.
+- **abort** with the `upload_id` discards a pending upload and its pending object.
 
 ## Recall before acting
 

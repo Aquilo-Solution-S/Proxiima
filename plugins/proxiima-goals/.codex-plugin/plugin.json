@@ -1,0 +1,5 @@
+{
+  "name": "proxiima-goals",
+  "description": "A skill for setting, decomposing, sharing and closing Goals in Proxiima. Add the Proxiima MCP server with your CLI first.",
+  "skills": "./skills/"
+}

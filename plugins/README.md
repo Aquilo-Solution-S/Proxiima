@@ -7,7 +7,8 @@ capability, so each CLI's own plugin enable/disable is the opt-in.
 
 | Plugin | What it adds |
 |---|---|
-| [`proxiima`](proxiima/) | The [`consolidate`](proxiima/skills/consolidate/SKILL.md) skill: decide what the session established, remember the observations no Fact holds yet, then derive an Abstraction per conclusion. The [`forget`](proxiima/skills/forget/SKILL.md) skill: follow the server's how-to to forget every version of a subject's memories and what was made from them, then derive replacements from what remains |
+| [`proxiima`](proxiima/) | The [`recall`](proxiima/skills/recall/SKILL.md) skill: find the spaces to read, choose between `core_recall`, `core_search_memories` and `core_think`, read the hits whole, and walk down to the Facts under a conclusion. The [`consolidate`](proxiima/skills/consolidate/SKILL.md) skill: decide what the session established, remember the observations no Fact holds yet, then derive an Abstraction per conclusion. The [`forget`](proxiima/skills/forget/SKILL.md) skill: follow the server's how-to to forget every version of a subject's memories and what was made from them, then derive replacements from what remains |
+| [`proxiima-goals`](proxiima-goals/) | The [`goals`](proxiima-goals/skills/goals/SKILL.md) skill, for agents that work with Goals: frame a goal so its end can be checked, record its motivations and evidence, decompose it, share or publish it only after asking, and mark it achieved with evidence. Opt-in: a separate plugin, so an agent that sets no goals carries none of it |
 | [`proxiima-compaction`](proxiima-compaction/) | After the agent's context is compacted, its next tool call carries a reminder to run `consolidate`. Needs `proxiima` and `python3` |
 
 The compaction reminder arrives with a tool result because that is the one
@@ -44,6 +45,8 @@ Its docstring describes the scenarios:
   [get started](../docs/get-started.md)) and checks the database for an
   Abstraction over the session's Facts.
 - `restraint` checks that consolidating two unrelated Facts derives nothing.
+- `goals` loads `proxiima-goals`, asks for a goal broken into two child goals,
+  and checks the database for a Goal of this run with two children.
 - `compaction` adds `proxiima-compaction`, compacts, and checks that the next
   turn consolidates without being asked.
 

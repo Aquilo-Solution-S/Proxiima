@@ -32,6 +32,23 @@ const _: () = {
     );
 };
 
+// One description per field every action shares, so the rendered schema
+// carries one line per field instead of one per action; the per-action
+// teaching is in `proxiima://how-to`.
+const GOAL_HANDLE_DOC: &str = "Latest head handle.";
+const EVIDENCE_DOC: &str =
+    "Fact or Abstraction UUIDs; modify: omit keeps the links, `[]` removes them.";
+const MOTIVATED_BY_DOC: &str =
+    "Perspective version UUIDs; modify: omit keeps the links, `[]` removes them.";
+const SPACE_DOC: &str = "Space key; omit for the default.";
+
+fn idempotency_key_doc() -> String {
+    format!(
+        "1-{} chars; decompose: at most {DECOMPOSE_ROOT_KEY_MAX} chars.",
+        IdempotencyKey::MAX_CHARS
+    )
+}
+
 const CORE_GOAL_PRODUCES_SCHEMA_IDS: &[&str] = &[];
 pub const CORE_GOAL_ACTIONS: &[CoreActionMeta] = &[
     CoreActionMeta {
@@ -116,47 +133,44 @@ pub const CORE_GOAL_ACTIONS: &[CoreActionMeta] = &[
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GoalAccessArgs {
-    /// Stable Goal series UUID.
+    /// Goal series UUID.
     pub goal_handle: String,
-    /// Person or group UUID. A group's members hold the grant as their own
-    /// role allows, and a group grant carries no `manage`.
+    /// Person or group UUID.
     pub subject: String,
-    /// The published memory the guest reads, by kind. The guest reads the
-    /// Goal itself whatever this is.
+    /// Memory kind the guest reads.
     pub read_ceiling: crate::AccessCeiling,
-    /// The Goal work memory the guest writes, by kind.
+    /// Memory kind the guest writes.
     pub write_ceiling: crate::AccessCeiling,
-    /// The guest edits this Goal: its title, text and progress.
+    /// The guest edits the Goal.
     #[serde(default)]
     pub works_goals: bool,
-    /// Whether the guest may change this Goal's grants. A group grant never does.
+    /// The guest may change grants; refused for a group grant.
     #[serde(default)]
     pub manage: bool,
-    /// When this grant ends. Omit for a grant that does not expire.
+    /// Grant end.
     pub expires_at: Option<std::time::SystemTime>,
 }
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GoalSubjectArgs {
-    /// Stable Goal series UUID.
+    /// Goal series UUID.
     pub goal_handle: String,
-    /// Person or group UUID. A group's members hold the grant as their own
-    /// role allows, and a group grant carries no `manage`.
+    /// Person or group UUID.
     pub subject: String,
 }
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GoalPublicationArgs {
-    /// Stable Goal series UUID.
+    /// Goal series UUID.
     pub goal_handle: String,
-    /// Exact memory version UUID.
+    /// Memory version UUID.
     pub memory_id: String,
-    /// What a reader may do with the published version: `read` or `fork`.
+    /// Read or Fork.
     pub permitted_use: crate::PublicationUse,
 }
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GoalWorkArgs {
-    /// Stable Goal series UUID.
+    /// Goal series UUID.
     pub goal_handle: String,
-    /// Working series UUID this action binds or unbinds.
+    /// Working series UUID.
     pub series: String,
 }
 
@@ -171,26 +185,24 @@ pub struct GoalCollaborationOutput {
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct GoalPayloadArgs {
-    #[schemars(
-        description = "Goal schema id, e.g. `core/simple-text-v1`; see `proxiima://schemas?kind=Goal`."
-    )]
+    #[schemars(description = "E.g. `core/simple-text-v1`.")]
     pub schema_id: String,
-    #[schemars(description = "Version of `schema_id`. Omit for 1.")]
+    #[schemars(description = "Default 1.")]
     pub schema_version: Option<u32>,
     #[schemars(
         length(max = MAX_GOAL_TITLE_CHARS),
-        description = format!("Goal title, 1-{MAX_GOAL_TITLE_CHARS} trimmed chars.")
+        description = format!("1-{MAX_GOAL_TITLE_CHARS} trimmed chars.")
     )]
     pub title: String,
     #[schemars(
         length(max = MAX_GOAL_TEXT_CHARS),
-        description = format!("Goal prose, 1-{MAX_GOAL_TEXT_CHARS} trimmed chars.")
+        description = format!("1-{MAX_GOAL_TEXT_CHARS} trimmed chars.")
     )]
     pub text: String,
     #[serde(default = "default_empty_object")]
     #[schemars(
         with = "std::collections::BTreeMap<String, serde_json::Value>",
-        description = "Schema-defined payload; omit for `{}`."
+        description = "Payload; default `{}`."
     )]
     pub body: serde_json::Value,
 }
@@ -204,15 +216,15 @@ pub struct GoalSetArgs {
     #[serde(flatten)]
     pub payload: GoalPayloadArgs,
     #[serde(default)]
-    #[schemars(description = "Optional supporting Fact or Abstraction UUIDs.")]
+    #[schemars(description = EVIDENCE_DOC)]
     pub evidence: Vec<String>,
     #[serde(default)]
-    #[schemars(description = "Exact motivating Perspective version UUIDs.")]
+    #[schemars(description = MOTIVATED_BY_DOC)]
     pub motivated_by: Vec<String>,
     #[serde(default)]
-    #[schemars(description = "Optional memory space key; omit for the session default.")]
+    #[schemars(description = SPACE_DOC)]
     pub space: Option<String>,
-    #[schemars(description = "Optional idempotency key (1-180 chars); changed content conflicts.")]
+    #[schemars(description = idempotency_key_doc())]
     pub idempotency_key: Option<String>,
 }
 
@@ -231,32 +243,31 @@ pub struct CoreGoalTool;
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum CoreGoalArgs {
-    /// Create an Active goal with optional Perspective motivations and evidence.
+    /// Create a goal.
     Set(GoalSetArgs),
-    /// Pause an Active goal; `pending` says what happens to its queued work.
+    /// Pause a goal.
     Pause(GoalPauseArgs),
-    /// Resume a Paused goal.
+    /// Resume a goal.
     Resume(GoalLifecycleArgs),
-    /// Abandon an Active or Paused goal; refused while a child goal is Active or Paused.
+    /// Abandon a goal.
     Abandon(GoalLifecycleArgs),
-    /// Replace an Active goal's title, text and payload; omitted evidence carries over.
+    /// Edit a goal.
     Modify(GoalModifyArgs),
-    /// Mark a goal Achieved, optionally citing memories that show it; a goal with child goals needs every
-    /// child Achieved or Abandoned.
+    /// Achieve a goal.
     MarkAchieved(GoalMarkAchievedArgs),
-    /// Create Active child Goals under a parent goal.
+    /// Add child Goals.
     Decompose(GoalDecomposeArgs),
-    /// Grant a subject bounded read/write access to a Goal.
+    /// Grant access.
     GrantAccess(GoalAccessArgs),
-    /// Revoke a subject's Goal access.
+    /// Revoke access.
     RevokeAccess(GoalSubjectArgs),
-    /// Publish one exact memory version for the Goal.
+    /// Publish a memory version.
     Publish(GoalPublicationArgs),
-    /// Withdraw one exact Goal publication.
+    /// Unpublish a version.
     Unpublish(GoalUnpublishArgs),
-    /// Bind a working series to the Goal.
+    /// Bind a series.
     BindWork(GoalWorkArgs),
-    /// Remove a working-series binding from the Goal.
+    /// Unbind a series.
     UnbindWork(GoalWorkArgs),
 }
 
@@ -627,9 +638,9 @@ async fn goal_publish(
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GoalUnpublishArgs {
-    /// Stable Goal series UUID.
+    /// Goal series UUID.
     pub goal_handle: String,
-    /// Exact memory version UUID.
+    /// Memory version UUID.
     pub memory_id: String,
 }
 
@@ -701,30 +712,26 @@ async fn goal_unbind_work(
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GoalPauseArgs {
-    #[schemars(
-        description = "Latest Active Goal head handle `<uuid>`; stale handles are refused."
-    )]
+    #[schemars(description = GOAL_HANDLE_DOC)]
     pub goal: String,
-    #[schemars(
-        description = "`keep` holds queued work for resume; `discard` drops it. Running work finishes either way."
-    )]
+    #[schemars(description = "Hold (`keep`) or drop (`discard`) queued work.")]
     pub pending: PendingWork,
     #[serde(default)]
-    #[schemars(description = "Optional space key; omit to use the Goal's owner.")]
+    #[schemars(description = SPACE_DOC)]
     pub space: Option<String>,
-    #[schemars(description = "Optional idempotency key (1-180 chars); changed content conflicts.")]
+    #[schemars(description = idempotency_key_doc())]
     pub idempotency_key: Option<String>,
 }
 
 /// Resume or abandon: a lifecycle step that carries nothing beside its Goal.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GoalLifecycleArgs {
-    #[schemars(description = "Latest Goal head handle `<uuid>`; stale handles are refused.")]
+    #[schemars(description = GOAL_HANDLE_DOC)]
     pub goal: String,
     #[serde(default)]
-    #[schemars(description = "Optional space key; omit to use the Goal's owner.")]
+    #[schemars(description = SPACE_DOC)]
     pub space: Option<String>,
-    #[schemars(description = "Optional idempotency key (1-180 chars); changed content conflicts.")]
+    #[schemars(description = idempotency_key_doc())]
     pub idempotency_key: Option<String>,
 }
 
@@ -794,19 +801,15 @@ async fn goal_transition(
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GoalMarkAchievedArgs {
-    #[schemars(
-        description = "Latest Goal head handle `<uuid>`; stale handles and open children are refused."
-    )]
+    #[schemars(description = GOAL_HANDLE_DOC)]
     pub goal: String,
     #[serde(default)]
-    #[schemars(description = "Optional completion-evidence Fact or Abstraction UUIDs.")]
+    #[schemars(description = EVIDENCE_DOC)]
     pub evidence: Vec<String>,
     #[serde(default)]
-    #[schemars(description = "Optional space key; omit to use the Goal's owner.")]
+    #[schemars(description = SPACE_DOC)]
     pub space: Option<String>,
-    #[schemars(
-        description = "Optional idempotency key (1-180 chars); same content replays, changed content conflicts."
-    )]
+    #[schemars(description = idempotency_key_doc())]
     pub idempotency_key: Option<String>,
 }
 
@@ -840,23 +843,19 @@ async fn goal_mark_achieved(
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GoalModifyArgs {
-    #[schemars(description = "Latest Goal head handle `<uuid>`; stale handles are refused.")]
+    #[schemars(description = GOAL_HANDLE_DOC)]
     pub goal: String,
     #[serde(flatten)]
     pub payload: GoalPayloadArgs,
-    #[schemars(description = "Replacement evidence UUIDs; omit to keep; an empty list clears it.")]
+    #[schemars(description = EVIDENCE_DOC)]
     pub evidence: Option<Vec<String>>,
     #[serde(default)]
-    #[schemars(
-        description = "Motivation UUIDs; omit to keep, empty list to clear, exact Perspectives to replace."
-    )]
+    #[schemars(description = MOTIVATED_BY_DOC)]
     pub motivated_by: Option<Vec<String>>,
     #[serde(default)]
-    #[schemars(description = "Optional space key; omit to use the Goal's owner.")]
+    #[schemars(description = SPACE_DOC)]
     pub space: Option<String>,
-    #[schemars(
-        description = "Optional idempotency key (1-180 chars); same content replays, changed content conflicts."
-    )]
+    #[schemars(description = idempotency_key_doc())]
     pub idempotency_key: Option<String>,
 }
 
@@ -896,22 +895,20 @@ async fn goal_modify(ctx: ToolCtx, args: GoalModifyArgs) -> Result<GoalWriteOutp
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GoalDecomposeArgs {
-    #[schemars(description = "Parent Goal's current head handle.")]
+    #[schemars(description = "Parent's head handle.")]
     pub parent_goal: String,
     #[schemars(
         length(min = 1, max = MAX_CHILD_GOALS),
-        description = format!("1-{MAX_CHILD_GOALS} child Goals; each starts Active. Parents close only after children close.")
+        description = format!("1-{MAX_CHILD_GOALS} child Goals.")
     )]
     pub children: Vec<ChildGoalInput>,
     #[serde(default)]
-    #[schemars(description = "Exact motivating Perspective version UUIDs for each child.")]
+    #[schemars(description = MOTIVATED_BY_DOC)]
     pub motivated_by: Vec<String>,
     #[serde(default)]
-    #[schemars(description = "Optional space key; omit for the session default.")]
+    #[schemars(description = SPACE_DOC)]
     pub space: Option<String>,
-    #[schemars(
-        description = format!("Idempotency key, at most {DECOMPOSE_ROOT_KEY_MAX} chars; each child key derives from it.")
-    )]
+    #[schemars(description = idempotency_key_doc())]
     pub idempotency_key: String,
 }
 
@@ -920,7 +917,7 @@ pub struct ChildGoalInput {
     #[serde(flatten)]
     pub payload: GoalPayloadArgs,
     #[serde(default)]
-    #[schemars(description = "Optional supporting Fact or Abstraction UUIDs.")]
+    #[schemars(description = "Fact or Abstraction UUIDs.")]
     pub evidence: Vec<String>,
 }
 
