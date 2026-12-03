@@ -257,6 +257,14 @@ pub struct SearchMemoryOutput {
     /// The UUID of this memory admission, also carried by `memory`.
     pub memory_id: uuid::Uuid,
     pub memory: String,
+    /// The series every version of this memory shares.
+    pub series: uuid::Uuid,
+    /// Whether this version is the head of its series as the caller sees it.
+    /// A search with `supersession: all` answers older versions of a series
+    /// beside it, with `false`; a heads-only search answers `true` on every
+    /// hit. A version a Goal publishes to the caller is its head for that
+    /// caller, though the owner reads a newer one.
+    pub is_current: bool,
     pub space: String,
     /// The authoritative owner UUID, independent of the selected space key
     /// and the principal that wrote this memory.
@@ -578,6 +586,8 @@ fn remote_hit_output(
     SearchMemoryOutput {
         memory_id: hit.handle,
         memory: hit.handle.to_string(),
+        series: hit.series,
+        is_current: hit.is_current,
         // As a read of another store's memory reports it: the owner's UUID.
         space: hit.owner.to_string(),
         owner: hit.owner.into_inner(),
@@ -2803,6 +2813,8 @@ fn search_memory_output(
     SearchMemoryOutput {
         memory_id: row.memory_id.into_inner(),
         memory: row.memory_id.into_inner().to_string(),
+        series: row.series,
+        is_current: row.is_current,
         space: space.key.clone(),
         owner: space.owner.into_inner(),
         by: row.writer.by,

@@ -101,6 +101,8 @@ mod tests {
         let t = uuid::Uuid::from_u128(t);
         (
             MemorySearchResult {
+                series: uuid::Uuid::nil(),
+                is_current: true,
                 writer: crate::test_fixtures::writer(),
                 memory_id: MemoryId::new(t),
                 owner_id: proxiima_core::OwnerId::new(uuid::Uuid::from_u128(1)),

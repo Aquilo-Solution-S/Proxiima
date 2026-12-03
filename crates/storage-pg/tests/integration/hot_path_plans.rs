@@ -975,6 +975,12 @@ async fn candidate_head_checks_read_the_owners_heads() {
             Some(f64::from(u32::try_from(batch.len())?)),
             "admission admits every head of the batch; plan:\n{plan}"
         );
+        assert_eq!(
+            head_scans(&plan).len(),
+            1,
+            "a heads-only admission probes the head once per hit, the flag \
+             reads what the filter found; plan:\n{plan}"
+        );
         plans.push(("search admission", plan));
 
         for (label, plan) in plans {

@@ -254,6 +254,13 @@ pub struct MemorySearchRequest {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MemorySearchResult {
     pub memory_id: MemoryId,
+    /// The series every version of this memory shares.
+    pub series: uuid::Uuid,
+    /// Whether this hit is the head of its series as the caller sees it: the
+    /// head the series reads as, or the version a Goal publishes to the
+    /// caller. Only a search that includes superseded versions answers
+    /// `false`.
+    pub is_current: bool,
     /// The Owner whose memory this is, which tells one Owner's hits from
     /// another's in a search of several.
     pub owner_id: OwnerId,
@@ -1008,6 +1015,8 @@ mod tests {
                 via,
             };
             let result = super::MemorySearchResult {
+                series: uuid::Uuid::nil(),
+                is_current: true,
                 memory_id: crate::MemoryId::new(crate::new_memory_uuid(0)),
                 owner_id: crate::OwnerId::new(uuid::Uuid::from_u128(3)),
                 writer,

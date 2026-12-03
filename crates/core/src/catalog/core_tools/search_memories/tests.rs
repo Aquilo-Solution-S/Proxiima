@@ -88,6 +88,8 @@ fn another_stores_hit_names_the_owner_its_store_reported() {
     let hit = super::remote_hit_output(
         1,
         RemoteHit {
+            series: uuid::Uuid::from_u128(9),
+            is_current: false,
             handle: crate::new_memory_uuid(1),
             owner,
             writer: crate::WriterAttribution {
@@ -109,6 +111,8 @@ fn another_stores_hit_names_the_owner_its_store_reported() {
     assert_eq!(wire["space"], serde_json::json!(owner.to_string()));
     assert_eq!(wire["owner"], serde_json::json!(owner.into_inner()));
     assert_eq!(wire["store"], serde_json::json!(1));
+    assert_eq!(wire["series"], serde_json::json!(uuid::Uuid::from_u128(9)));
+    assert_eq!(wire["is_current"], serde_json::json!(false));
     let parsed: super::SearchMemoryOutput =
         serde_json::from_value(wire).expect("an embedder parses the hit");
     assert_eq!(parsed.owner, owner.into_inner());
@@ -133,6 +137,8 @@ fn local_and_remote_search_outputs_keep_the_recorded_writer() {
                 owner: crate::OwnerId::new(uuid::Uuid::from_u128(4)),
             },
             MemorySearchResult {
+                series: uuid::Uuid::nil(),
+                is_current: true,
                 memory_id: MemoryId::new(crate::new_memory_uuid(0)),
                 owner_id: crate::OwnerId::new(uuid::Uuid::from_u128(4)),
                 writer,
@@ -154,6 +160,8 @@ fn local_and_remote_search_outputs_keep_the_recorded_writer() {
         let remote = super::remote_hit_output(
             store,
             RemoteHit {
+                series: uuid::Uuid::nil(),
+                is_current: true,
                 handle: crate::new_memory_uuid(store),
                 owner: crate::OwnerId::new(uuid::Uuid::from_u128(2)),
                 writer,
@@ -198,6 +206,8 @@ fn a_citing_hit_names_its_cited_object_and_an_uncited_hit_has_no_citation() {
                 owner: crate::OwnerId::new(uuid::Uuid::from_u128(4)),
             },
             MemorySearchResult {
+                series: uuid::Uuid::nil(),
+                is_current: true,
                 memory_id: MemoryId::new(crate::new_memory_uuid(0)),
                 owner_id: crate::OwnerId::new(uuid::Uuid::from_u128(4)),
                 writer,
@@ -221,6 +231,8 @@ fn a_citing_hit_names_its_cited_object_and_an_uncited_hit_has_no_citation() {
         super::remote_hit_output(
             1,
             RemoteHit {
+                series: uuid::Uuid::nil(),
+                is_current: true,
                 handle: crate::new_memory_uuid(1),
                 owner: crate::OwnerId::new(uuid::Uuid::from_u128(2)),
                 writer,
@@ -272,6 +284,8 @@ fn a_hit_whose_snippet_differs_from_its_title_carries_the_title() {
             owner: crate::OwnerId::new(uuid::Uuid::from_u128(4)),
         },
         MemorySearchResult {
+            series: uuid::Uuid::nil(),
+            is_current: true,
             memory_id,
             owner_id: crate::OwnerId::new(uuid::Uuid::from_u128(4)),
             writer: crate::WriterAttribution {
@@ -876,6 +890,8 @@ async fn continuation_reuses_first_page_query_vectors_despite_provider_variation
     let owner_b = lane(2, None).space.owner;
     let row =
         |owner: crate::OwnerId, id: u128, score: f32| crate::verbs::query::MemorySearchResult {
+            series: uuid::Uuid::nil(),
+            is_current: true,
             memory_id: MemoryId::new(uuid::Uuid::from_u128(id)),
             owner_id: owner,
             writer: crate::WriterAttribution {
@@ -1264,6 +1280,8 @@ async fn a_resolved_owner_is_routed_searched_and_attributed() {
     let memory_id = MemoryId::new(uuid::Uuid::from_u128(20));
     let read = Arc::new(crate::engine::storage_port_tests::ReadOnlyFake {
         search_rows: vec![crate::verbs::query::MemorySearchResult {
+            series: uuid::Uuid::nil(),
+            is_current: true,
             memory_id,
             owner_id: resolved,
             writer: crate::WriterAttribution {
@@ -1568,6 +1586,8 @@ fn ranked_row(owner: u128, id: u128, score: f32) -> super::RankedMemoryOutput {
         output: super::search_memory_output(
             &space,
             MemorySearchResult {
+                series: uuid::Uuid::nil(),
+                is_current: true,
                 memory_id: MemoryId::new(memory_id),
                 owner_id: space.owner,
                 writer: crate::WriterAttribution {
@@ -1869,6 +1889,8 @@ fn twenty_readable_spaces(registry: crate::SpiiceRegistry) -> (crate::ToolCtx, V
         .iter()
         .enumerate()
         .map(|(n, owner)| crate::verbs::query::MemorySearchResult {
+            series: uuid::Uuid::nil(),
+            is_current: true,
             memory_id: MemoryId::new(uuid::Uuid::from_u128(1000 + n as u128)),
             owner_id: *owner,
             writer: crate::WriterAttribution {
@@ -2113,6 +2135,8 @@ mod other_stores {
     fn local_hit() -> SearchMemoryOutput {
         let memory_id = crate::new_memory_uuid(0);
         SearchMemoryOutput {
+            series: uuid::Uuid::nil(),
+            is_current: true,
             memory_id,
             memory: memory_id.to_string(),
             space: "current".into(),
@@ -2138,6 +2162,8 @@ mod other_stores {
 
     fn remote_hit(store: u16) -> RemoteHit {
         RemoteHit {
+            series: uuid::Uuid::nil(),
+            is_current: true,
             handle: crate::new_memory_uuid(store),
             owner: crate::OwnerId::new(uuid::Uuid::from_u128(2)),
             writer: crate::WriterAttribution {
@@ -3150,6 +3176,8 @@ async fn neighbor_edges_are_invariant_to_statement_grouping() {
         );
         Arc::new(crate::engine::storage_port_tests::ReadOnlyFake {
             search_rows: vec![crate::verbs::query::MemorySearchResult {
+                series: uuid::Uuid::nil(),
+                is_current: true,
                 memory_id: hit_a,
                 owner_id: owner_a,
                 writer: crate::WriterAttribution {
@@ -3356,6 +3384,8 @@ async fn fully_degraded_hybrid_cursor_continues_across_independent_engines() {
     let id2 = uuid::Uuid::from_u128(102);
     let rows = vec![
         MemorySearchResult {
+            series: uuid::Uuid::nil(),
+            is_current: true,
             memory_id: MemoryId::new(id1),
             owner_id: owner,
             writer: crate::WriterAttribution {
@@ -3372,6 +3402,8 @@ async fn fully_degraded_hybrid_cursor_continues_across_independent_engines() {
             similarity_score: 0.0,
         },
         MemorySearchResult {
+            series: uuid::Uuid::nil(),
+            is_current: true,
             memory_id: MemoryId::new(id2),
             owner_id: owner,
             writer: crate::WriterAttribution {
@@ -3668,6 +3700,8 @@ async fn a_cursor_minted_by_core_search_memories_rejects_a_reworded_route_before
 
     let owner = OwnerId::new(uuid::Uuid::from_u128(99_101));
     let make_row = |id: u128, score: f32| crate::verbs::query::MemorySearchResult {
+        series: uuid::Uuid::nil(),
+        is_current: true,
         memory_id: MemoryId::new(uuid::Uuid::from_u128(id)),
         owner_id: owner,
         writer: crate::WriterAttribution {
@@ -3814,6 +3848,8 @@ async fn a_hybrid_continuation_returns_unavailable_on_transient_route_error_and_
 
     let owner = OwnerId::new(uuid::Uuid::from_u128(99_102));
     let make_row = |id: u128, score: f32| crate::verbs::query::MemorySearchResult {
+        series: uuid::Uuid::nil(),
+        is_current: true,
         memory_id: MemoryId::new(uuid::Uuid::from_u128(id)),
         owner_id: owner,
         writer: crate::WriterAttribution {
@@ -3939,6 +3975,8 @@ async fn a_degraded_hybrid_lane_keeps_its_cursor_through_its_owners_outage_and_r
     let owner_a = lane(1, None).space.owner;
     let owner_b = lane(2, None).space.owner;
     let row = |owner: OwnerId, id: u128| crate::verbs::query::MemorySearchResult {
+        series: uuid::Uuid::nil(),
+        is_current: true,
         memory_id: MemoryId::new(uuid::Uuid::from_u128(id)),
         owner_id: owner,
         writer: crate::WriterAttribution {
@@ -4082,6 +4120,8 @@ async fn a_fully_refused_hybrid_search_pages_as_one_lexical_statement() {
     let first = lane(1, None).space.owner;
     let second = OwnerId::from(crate::GroupId::new(uuid::Uuid::from_u128(2)));
     let row = |owner: OwnerId, id: u128, score: f32| MemorySearchResult {
+        series: uuid::Uuid::nil(),
+        is_current: true,
         memory_id: MemoryId::new(uuid::Uuid::from_u128(id)),
         owner_id: owner,
         writer: crate::WriterAttribution {

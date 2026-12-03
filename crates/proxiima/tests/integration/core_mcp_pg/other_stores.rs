@@ -197,6 +197,8 @@ impl OtherStores for FakeStores {
                     .filter_map(|entry| match entry {
                         Entry::Readable(memory) if remote_matches(memory, args) => {
                             Some(RemoteHit {
+                                series: uuid::Uuid::nil(),
+                                is_current: true,
                                 handle: memory.handle,
                                 owner: memory.owner,
                                 writer: memory.writer,
