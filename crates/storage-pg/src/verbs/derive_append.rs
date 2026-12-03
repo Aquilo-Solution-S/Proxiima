@@ -411,7 +411,7 @@ async fn admit_derived(
         draft.guided_by,
     )
     .await?;
-    super::memory_timeseries::lock_prepared_memory_admission(tx, &prepared).await?;
+    let locked = super::memory_timeseries::lock_prepared_memory_admission(tx, prepared).await?;
     // A concurrent writer can commit between the first replay probe and
     // preparation. Preparation then observes its head and legitimately
     // passes the locked head comparison. Recheck under the existing fences
@@ -423,7 +423,7 @@ async fn admit_derived(
     {
         return Ok(replay);
     }
-    let prepared = super::memory_timeseries::claim_prepared_memory_admission(tx, prepared).await?;
+    let locked = super::memory_timeseries::claim_prepared_memory_admission(tx, locked).await?;
     let content_id = resolve_derived_content_id(
         tx,
         draft,
@@ -432,7 +432,7 @@ async fn admit_derived(
         input.content.payloads,
     )
     .await?;
-    super::memory_timeseries::materialize_prepared_memory_admission(tx, prepared, None, content_id)
+    super::memory_timeseries::materialize_locked_memory_admission(tx, locked, None, content_id)
         .await
         .map(DerivedOutcome::from)
 }

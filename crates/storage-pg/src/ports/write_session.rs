@@ -157,6 +157,9 @@ struct PgWriteSession {
     series_erase: Option<SeriesEraseState>,
     /// The Owners whose route revision lock this session holds.
     route_revision_held: Vec<proxiima_core::OwnerId>,
+    /// The fences, `owners` rows and routes this session's Fact admissions
+    /// already hold, so a later Fact takes none of them again.
+    fact_writes: verbs::fact_ingest::SessionWriteCache,
     /// Whether the session holds a lock: a Goal work unit holds the owner
     /// fences of its Goal's and sources' Owners from begin, and every write
     /// or advisory lock of the session takes one.
@@ -199,6 +202,9 @@ impl PgWriteSession {
         owner: proxiima_core::OwnerId,
         spaces: Option<&proxiima_core::WriteSpaces>,
     ) -> Result<(), StorageError> {
+        // Whatever this write admits, the Fact route cached for the Owner is
+        // no longer known to be its latest.
+        self.fact_writes.forget_route(&owner);
         let holds_locks = self.holds_locks;
         let settle = match spaces {
             Some(spaces) if holds_locks => verbs::fact_embeddings::route_write(&owner, spaces)?,
@@ -410,6 +416,7 @@ impl WriteSessionFactory for PgStorage {
                 erased_entities: Vec::new(),
             }),
             route_revision_held: vec![*permit.owner()],
+            fact_writes: verbs::fact_ingest::SessionWriteCache::default(),
             holds_locks: true,
         }))
     }
@@ -421,7 +428,15 @@ impl PgStorage {
         tx: Transaction<'static, Postgres>,
         holds_locks: bool,
     ) -> Box<dyn WriteSession> {
-        Box::new(PgWriteSession {
+        Box::new(self.write_session(tx, holds_locks))
+    }
+
+    fn write_session(
+        &self,
+        tx: Transaction<'static, Postgres>,
+        holds_locks: bool,
+    ) -> PgWriteSession {
+        PgWriteSession {
             store_number: self.store_number,
             tx: Some(tx),
             sidecars: self.sidecars.clone(),
@@ -431,8 +446,9 @@ impl PgStorage {
             host_state: self.host_state.clone(),
             series_erase: None,
             route_revision_held: Vec::new(),
+            fact_writes: verbs::fact_ingest::SessionWriteCache::default(),
             holds_locks,
-        })
+        }
     }
 }
 
@@ -509,11 +525,13 @@ impl WriteSession for PgWriteSession {
         authorized: &AuthorizedFactWrite,
         embedding_spaces: &proxiima_core::WriteSpaces,
     ) -> Result<FactIngestOutcome, StorageError> {
-        self.hold_route_revision(
-            *authorized.owner_write_permit().owner(),
-            Some(embedding_spaces),
-        )
-        .await?;
+        let owner = *authorized.owner_write_permit().owner();
+        // An identical route an earlier Fact of this session admitted holds
+        // what `hold_route_revision` would take.
+        if !self.fact_writes.route_admitted(&owner, embedding_spaces) {
+            self.hold_route_revision(owner, Some(embedding_spaces))
+                .await?;
+        }
         let sidecar_payloads = authorized.sidecar_payloads();
         let fact_sidecars = self.sidecars.writing(authorized.draft());
         let payloads = sidecar_payloads.to_vec();
@@ -537,6 +555,7 @@ impl WriteSession for PgWriteSession {
         })?;
         let outcome = verbs::fact_ingest::ingest_authorized_fact_in_tx(
             tx,
+            &mut self.fact_writes,
             &self.sidecars,
             authorized,
             embedding_spaces,
@@ -777,6 +796,9 @@ impl WriteSession for PgWriteSession {
             ));
         }
         state.ran = true;
+        // The erase settles the Owner's rows itself; a later Fact admits its
+        // route again.
+        self.fact_writes.forget_routes();
         let lock_vector_keys =
             matches!(state.vectors, crate::vector_index::StoreVectors::Remote(_));
         let pool = state.pool.clone();
@@ -868,3 +890,10 @@ impl WriteSession for PgWriteSession {
         Ok(())
     }
 }
+
+// Counts what a session's Fact admissions call, from inside its own
+// transaction, which only a module that can reach the session's transaction
+// can read.
+#[cfg(test)]
+#[path = "write_session_fact_ingest_pg_tests.rs"]
+mod fact_ingest_pg_tests;

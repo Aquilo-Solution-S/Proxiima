@@ -62,6 +62,7 @@ impl FactIngestPort for PgStorage {
                 // `Proxiima.Admission.typedFactCommit`.
                 let outcome = verbs::fact_ingest::ingest_authorized_fact_in_tx(
                     &mut tx,
+                    &mut crate::verbs::fact_ingest::SessionWriteCache::default(),
                     &self.sidecars,
                     authorized,
                     embedding_spaces,

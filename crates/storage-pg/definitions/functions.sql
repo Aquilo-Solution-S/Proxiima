@@ -2786,8 +2786,8 @@ CREATE OR REPLACE FUNCTION proxiima_core.lock_pin_targets(targets uuid[])
 AS $function$
 DECLARE
     ids uuid[];
-    target uuid;
     owners uuid[];
+    new_owners uuid[];
     held uuid[] := '{}'::uuid[];
     version_locked boolean := false;
 BEGIN
@@ -2812,15 +2812,21 @@ BEGIN
           ) rows;
         IF owners <@ held THEN
             EXIT WHEN version_locked;
-            FOREACH target IN ARRAY ids LOOP
-                PERFORM pg_advisory_xact_lock(
-                    hashtextextended('proxiima-forget:' || target::text, 0)
-                );
-            END LOOP;
+            -- One statement, in the sorted order of `ids`.
+            PERFORM pg_advisory_xact_lock(
+                        hashtextextended('proxiima-forget:' || u.target::text, 0)
+                    )
+               FROM unnest(ids) WITH ORDINALITY AS u(target, ord)
+              ORDER BY u.ord;
             version_locked := true;
         ELSE
-            PERFORM proxiima_core.lock_owner_fences(owners, false);
-            held := held || owners;
+            -- Only the owners not yet fenced; each is taken once.
+            SELECT COALESCE(array_agg(o ORDER BY o), '{}'::uuid[])
+              INTO new_owners
+              FROM unnest(owners) AS o
+             WHERE NOT (o = ANY (held));
+            PERFORM proxiima_core.lock_owner_fences(new_owners, false);
+            held := held || new_owners;
         END IF;
     END LOOP;
 END;
@@ -3919,6 +3925,22 @@ BEGIN
     IF pin_lock_mode = 'coarse' THEN
         LOCK TABLE proxiima_core.memory, proxiima_core.goal
             IN SHARE ROW EXCLUSIVE MODE;
+    ELSIF TG_OP = 'INSERT' AND NEW.kind = 'fact' AND pin_targets = ARRAY[NEW.t]
+          AND NEW.forked_from IS NULL
+    THEN
+        -- A new Fact that pins nothing locks only its own `t`. Taken without
+        -- waiting, the version lock is held before any lock an owner fence
+        -- orders after it, so no wait can close a cycle. Held, no other
+        -- transaction holds it: every row at this `t`, Goal or erased
+        -- target is committed, and the checks below, each with its own
+        -- snapshot, see it (an existing Memory row is refused by
+        -- `memory_t_key`). Contended, the ordinary path takes the owner
+        -- fences first.
+        IF NOT pg_try_advisory_xact_lock(
+            hashtextextended('proxiima-forget:' || NEW.t::text, 0)
+        ) THEN
+            PERFORM proxiima_core.lock_pin_targets(pin_targets);
+        END IF;
     ELSE
         PERFORM proxiima_core.lock_pin_targets(pin_targets);
     END IF;

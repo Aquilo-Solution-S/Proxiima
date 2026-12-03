@@ -537,6 +537,7 @@ async fn a_failing_sidecar_rolls_back_the_fact_and_its_capture() {
     let mut tx = pool.begin().await.expect("begin");
     let err = crate::verbs::fact_ingest::ingest_authorized_fact_in_tx(
         &mut tx,
+        &mut crate::verbs::fact_ingest::SessionWriteCache::default(),
         pg.sidecars(),
         &authorized,
         &proxiima_core::WriteSpaces::declined(),
@@ -595,6 +596,7 @@ async fn a_failure_after_the_capture_takes_the_captured_record_with_it() {
     let mut tx = pool.begin().await.expect("begin");
     let outcome = crate::verbs::fact_ingest::ingest_authorized_fact_in_tx(
         &mut tx,
+        &mut crate::verbs::fact_ingest::SessionWriteCache::default(),
         pg.sidecars(),
         &authorized,
         &proxiima_core::WriteSpaces::declined(),

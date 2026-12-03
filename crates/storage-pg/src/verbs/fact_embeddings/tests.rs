@@ -206,6 +206,7 @@ mod pg_tests {
             .map_err(crate::error::map_err)?;
         let outcome = crate::verbs::fact_ingest::ingest_authorized_fact_in_tx(
             &mut tx,
+            &mut crate::verbs::fact_ingest::SessionWriteCache::default(),
             pg.sidecars(),
             &authorized,
             embedding_spaces,

@@ -243,14 +243,15 @@ async fn admit_fork(
             extra_targets: &[request.source.into_inner()],
             guided_by: &[],
             forked_from: Some(request.source.into_inner()),
+            held: super::memory_timeseries::FencesHeld::default(),
         },
     )
     .await?;
-    super::memory_timeseries::lock_prepared_memory_admission(tx, &prepared).await?;
-    let prepared = super::memory_timeseries::claim_prepared_memory_admission(tx, prepared).await?;
-    let outcome = match prepared {
-        super::memory_timeseries::PreparedMemoryAdmission::Replay(outcome) => outcome,
-        super::memory_timeseries::PreparedMemoryAdmission::New(prepared) => {
+    let locked = super::memory_timeseries::lock_prepared_memory_admission(tx, prepared).await?;
+    let locked = super::memory_timeseries::claim_prepared_memory_admission(tx, locked).await?;
+    let outcome = match locked {
+        super::memory_timeseries::LockedPreparedMemoryAdmission::Replay(outcome) => outcome,
+        locked @ super::memory_timeseries::LockedPreparedMemoryAdmission::New(_) => {
             // Copy citation metadata only on first admission, sharing the source object's bytes.
             let blob_id = match cited_blob {
                 Some(blob_id) => Some(
@@ -274,14 +275,13 @@ async fn admit_fork(
                 &payloads,
             )
             .await?;
-            let outcome =
-                super::memory_timeseries::materialize_prepared_memory_admission_after_locks(
-                    tx,
-                    prepared,
-                    blob_id,
-                    content_row,
-                )
-                .await?;
+            let outcome = super::memory_timeseries::materialize_locked_memory_admission(
+                tx,
+                locked,
+                blob_id,
+                content_row,
+            )
+            .await?;
             storage
                 .sidecars
                 .writing(draft)

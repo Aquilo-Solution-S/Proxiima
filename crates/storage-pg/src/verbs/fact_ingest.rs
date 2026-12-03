@@ -25,12 +25,54 @@ use proxiima_core::{AuthorizedFactWrite, MemoryId, OwnerId, SidecarPayload, Stor
 use sqlx::{Acquire, PgPool, Postgres, Transaction};
 
 pub(crate) use super::memory_timeseries::ContentResolution;
+use super::memory_timeseries::HeldOwnerFences;
 use crate::access::scope_surfaces::ScopeFenceTarget;
 use crate::error::{map_err, with_bounded_retry};
 use crate::sidecars::PgSidecarRegistryFrozen;
 
 pub type FactIngestSidecarFuture<'t> =
     Pin<Box<dyn Future<Output = Result<(), StorageError>> + Send + 't>>;
+
+/// What the Fact admissions of one transaction already hold, so a later Fact
+/// of the same transaction takes none of it again: the owner and source
+/// fences and `owners` rows its new admissions committed, and the latest
+/// route each Owner's writes were admitted and persisted under.
+///
+/// Every entry is held until the transaction ends: an admission records its
+/// fences only once its savepoint was released into the transaction, and a
+/// route only once its admission was persisted. A route entry stands for the
+/// route revision lock and the floor-write lock the admission holds, and for
+/// the floor raise, retired-space drop and catch-up it already wrote, so an
+/// identical route admits nothing new. Only the latest route of an Owner is
+/// kept, and it is dropped before any other route of that Owner is admitted,
+/// so a route an Owner's minimum has since passed is admitted again and
+/// refused.
+#[derive(Debug, Default)]
+pub(crate) struct SessionWriteCache {
+    fences: HeldOwnerFences,
+    routes: std::collections::BTreeMap<OwnerId, proxiima_core::WriteSpaces>,
+}
+
+impl SessionWriteCache {
+    /// Whether `owner`'s latest admitted route is exactly `spaces`.
+    pub(crate) fn route_admitted(
+        &self,
+        owner: &OwnerId,
+        spaces: &proxiima_core::WriteSpaces,
+    ) -> bool {
+        self.routes.get(owner) == Some(spaces)
+    }
+
+    /// Drop `owner`'s route, before anything else admits a route of it.
+    pub(crate) fn forget_route(&mut self, owner: &OwnerId) {
+        self.routes.remove(owner);
+    }
+
+    /// Drop every route, after a write that settles route rows of its own.
+    pub(crate) fn forget_routes(&mut self) {
+        self.routes.clear();
+    }
+}
 
 /// How [`ingest_core`] settles the write's side effects: which embedding
 /// spaces to enqueue and how the write's citation resolves to a `blob_id`.
@@ -240,6 +282,7 @@ pub(crate) async fn ingest_fact_command_in_tx(
     };
     let outcome = ingest_core(
         tx,
+        &mut HeldOwnerFences::default(),
         AuthorizedFactInput::new(
             authorized.owner_write_permit(),
             authorized.draft(),
@@ -458,6 +501,7 @@ async fn verify_cited_object_ref_in_tx(
 /// sidecar insertion. The caller owns transaction rollback/commit.
 pub(crate) async fn ingest_authorized_fact_in_tx<F>(
     tx: &mut Transaction<'_, Postgres>,
+    cache: &mut SessionWriteCache,
     sidecars: &PgSidecarRegistryFrozen,
     authorized: &AuthorizedFactWrite,
     embedding_spaces: &proxiima_core::WriteSpaces,
@@ -471,9 +515,18 @@ where
     ) -> FactIngestSidecarFuture<'t>,
 {
     let owner = authorized.owner_write_permit().owner();
-    // The route revision lock comes before every other lock of the owner.
-    let route =
-        crate::verbs::fact_embeddings::admit_route_revision_tx(tx, owner, embedding_spaces).await?;
+    // The route revision lock comes before every other lock of the owner. An
+    // identical route an earlier write of this transaction admitted and
+    // persisted holds it, and its floor-write lock, until commit.
+    let route = if cache.route_admitted(owner, embedding_spaces) {
+        None
+    } else {
+        cache.forget_route(owner);
+        Some(
+            crate::verbs::fact_embeddings::admit_route_revision_tx(tx, owner, embedding_spaces)
+                .await?,
+        )
+    };
     let (content, upload) = match authorized.citation() {
         AuthorizedCitation::None => (
             ContentResolution {
@@ -489,7 +542,9 @@ where
             // Admission replays can return before the ordinary owner fence.
             // Fence both new writes and replays before any corpus row locks.
             if let Some(upload_id) = upload_completion {
-                crate::access::fences::lock_owner_fence_shared_tx(tx, owner).await?;
+                if !cache.fences.holds_owner(owner) {
+                    crate::access::fences::lock_owner_fence_shared_tx(tx, owner).await?;
+                }
                 let key = proxiima_core::citations::uploaded_blob_object_key(*upload_id);
                 crate::access::fences::lock_object_keys_tx(tx, std::slice::from_ref(&key)).await?;
             }
@@ -506,6 +561,7 @@ where
     };
     let outcome = ingest_core(
         tx,
+        &mut cache.fences,
         AuthorizedFactInput::new(
             authorized.owner_write_permit(),
             authorized.draft(),
@@ -530,7 +586,12 @@ where
         )
         .await?;
     }
-    route.persist(tx).await?;
+    if let Some(route) = route {
+        route.persist(tx).await?;
+        if !embedding_spaces.is_declined() {
+            cache.routes.insert(*owner, embedding_spaces.clone());
+        }
+    }
     Ok(outcome)
 }
 
@@ -542,6 +603,7 @@ const CITED_CONTENT: ContentResolution<'static> = ContentResolution {
 
 async fn ingest_core<F>(
     tx: &mut Transaction<'_, Postgres>,
+    fences: &mut HeldOwnerFences,
     authorized: AuthorizedFactInput<'_>,
     options: IngestCoreOptions<'_>,
     input: FactAdmissionInput<'_>,
@@ -557,9 +619,14 @@ where
     let mut retried_collision = false;
     let (mut outcome, occurred_at, blob_id) = loop {
         let mut attempt = tx.begin().await.map_err(map_err)?;
-        match admit_fact(&mut attempt, authorized, options, input, content).await {
+        let held = fences.held(authorized.owner, authorized.draft.source_id.as_deref());
+        match admit_fact(&mut attempt, authorized, options, input, content, held).await {
             Ok(outcome) => {
                 attempt.commit().await.map_err(map_err)?;
+                // Only now are the savepoint's fences the transaction's.
+                if !outcome.0.idempotent_replay {
+                    fences.record(*authorized.owner, authorized.draft.source_id.as_deref());
+                }
                 break outcome;
             }
             Err(StorageError::MemoryIdCollision) if !retried_collision => {
@@ -618,6 +685,7 @@ async fn admit_fact(
     options: IngestCoreOptions<'_>,
     input: FactAdmissionInput<'_>,
     content: ContentResolution<'_>,
+    held: super::memory_timeseries::FencesHeld,
 ) -> Result<
     (
         FactIngestOutcome,
@@ -647,17 +715,18 @@ async fn admit_fact(
             scopes: input.scopes,
             reads,
         },
+        held,
     )
     .await?;
-    super::memory_timeseries::lock_prepared_memory_admission(tx, &prepared).await?;
-    let prepared = super::memory_timeseries::claim_prepared_memory_admission(tx, prepared).await?;
-    if let super::memory_timeseries::PreparedMemoryAdmission::Replay(mut outcome) = prepared {
+    let locked = super::memory_timeseries::lock_prepared_memory_admission(tx, prepared).await?;
+    let locked = super::memory_timeseries::claim_prepared_memory_admission(tx, locked).await?;
+    if let super::memory_timeseries::LockedPreparedMemoryAdmission::Replay(mut outcome) = locked {
         outcome.cited_object_id =
             citation_object_for_t(tx, owner.into_inner(), outcome.memory_id).await?;
         return Ok((outcome, None, draft.blob_id));
     }
 
-    let occurred_at = prepared.occurred_at();
+    let occurred_at = locked.occurred_at();
     let mut write = draft.clone();
     if write.blob_id.is_none() {
         write.blob_id = persist_citation_timeseries(tx, owner, draft, options.citation).await?;
@@ -676,9 +745,9 @@ async fn admit_fact(
         }
         (None, None) => None,
     };
-    let outcome = super::memory_timeseries::materialize_prepared_memory_admission(
+    let outcome = super::memory_timeseries::materialize_locked_memory_admission(
         tx,
-        prepared,
+        locked,
         write.blob_id,
         content_id,
     )
