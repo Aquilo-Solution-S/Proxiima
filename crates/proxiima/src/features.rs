@@ -793,6 +793,8 @@ async fn embedding_worker(engine: Arc<Engine>, cancel: CancellationToken, mut ga
                 Some(proxiima_core::EMBEDDING_RECONCILE_DEFAULT_LIMIT),
                 stop,
                 Some(deadline),
+                &proxiima_core::storage_ports::ReconcileCursor::default(),
+                &proxiima_core::storage_ports::UnsettledBackends::default(),
             )
             .await
         {
@@ -1259,6 +1261,7 @@ mod embedding_tests {
                 _options: EmbeddingReconcileOptions<'_>,
                 _policy: proxiima_core::EmbeddingRuntimePolicy,
                 _stop: &ReconcileStop,
+                _cursor: &proxiima_core::storage_ports::ReconcileCursor,
                 _proof: OperatorMaintenanceProof,
             ) -> Result<ReconcileUntilOutcome, StorageError> {
                 self.entered.notify_one();
@@ -1266,6 +1269,14 @@ mod embedding_tests {
                 Ok(ReconcileUntilOutcome::Unsettled(
                     EmbeddingReconcileOutcome::default(),
                 ))
+            }
+            async fn end_reconcile_backend(
+                &self,
+                _backend: &proxiima_core::storage_ports::ReconcileBackend,
+                _proof: OperatorMaintenanceProof,
+            ) -> Result<proxiima_core::storage_ports::ReconcileBackendProbe, StorageError>
+            {
+                Ok(proxiima_core::storage_ports::ReconcileBackendProbe::Gone)
             }
             async fn embedding_owner_page(
                 &self,
@@ -1566,11 +1577,20 @@ mod embedding_tests {
                 _options: EmbeddingReconcileOptions<'_>,
                 _policy: proxiima_core::EmbeddingRuntimePolicy,
                 _stop: &ReconcileStop,
+                _cursor: &proxiima_core::storage_ports::ReconcileCursor,
                 _proof: OperatorMaintenanceProof,
             ) -> Result<ReconcileUntilOutcome, StorageError> {
                 Ok(ReconcileUntilOutcome::Settled(
                     EmbeddingReconcileOutcome::default(),
                 ))
+            }
+            async fn end_reconcile_backend(
+                &self,
+                _backend: &proxiima_core::storage_ports::ReconcileBackend,
+                _proof: OperatorMaintenanceProof,
+            ) -> Result<proxiima_core::storage_ports::ReconcileBackendProbe, StorageError>
+            {
+                Ok(proxiima_core::storage_ports::ReconcileBackendProbe::Gone)
             }
             async fn embedding_owner_page(
                 &self,

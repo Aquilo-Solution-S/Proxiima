@@ -395,11 +395,19 @@ async fn route_failure_matches_ledger_vectors() {
             _options: EmbeddingReconcileOptions<'_>,
             _policy: crate::EmbeddingRuntimePolicy,
             _stop: &ReconcileStop,
+            _cursor: &crate::storage_ports::ReconcileCursor,
             _proof: OperatorMaintenanceProof,
         ) -> Result<ReconcileUntilOutcome, StorageError> {
             Ok(ReconcileUntilOutcome::Settled(
                 EmbeddingReconcileOutcome::default(),
             ))
+        }
+        async fn end_reconcile_backend(
+            &self,
+            _backend: &crate::storage_ports::ReconcileBackend,
+            _proof: crate::storage_ports::OperatorMaintenanceProof,
+        ) -> Result<crate::storage_ports::ReconcileBackendProbe, crate::StorageError> {
+            Ok(crate::storage_ports::ReconcileBackendProbe::Gone)
         }
         async fn embedding_owner_page(
             &self,
@@ -2410,6 +2418,7 @@ impl crate::storage_ports::EmbeddingMaintenancePort for MoveStore {
         options: crate::EmbeddingReconcileOptions<'_>,
         _policy: crate::EmbeddingRuntimePolicy,
         _stop: &crate::storage_ports::ReconcileStop,
+        _cursor: &crate::storage_ports::ReconcileCursor,
         _proof: crate::storage_ports::OperatorMaintenanceProof,
     ) -> Result<crate::storage_ports::ReconcileUntilOutcome, crate::StorageError> {
         let owners = options.owners.expect("a sweep names its owners").to_vec();
@@ -2426,6 +2435,13 @@ impl crate::storage_ports::EmbeddingMaintenancePort for MoveStore {
                 skipped: 0,
             },
         ))
+    }
+    async fn end_reconcile_backend(
+        &self,
+        _backend: &crate::storage_ports::ReconcileBackend,
+        _proof: crate::storage_ports::OperatorMaintenanceProof,
+    ) -> Result<crate::storage_ports::ReconcileBackendProbe, crate::StorageError> {
+        Ok(crate::storage_ports::ReconcileBackendProbe::Gone)
     }
     async fn embedding_owner_page(
         &self,
@@ -2715,6 +2731,8 @@ async fn reconcile_embeddings_until_batches_floor_reads_per_page_and_refreshes_o
                     Some(100),
                     std::future::pending(),
                     None,
+                    &crate::storage_ports::ReconcileCursor::default(),
+                    &crate::storage_ports::UnsettledBackends::default(),
                 )
                 .await
                 .expect("sweep");
@@ -2782,9 +2800,17 @@ impl crate::storage_ports::EmbeddingMaintenancePort for FloorBehaviorStore {
         _options: crate::EmbeddingReconcileOptions<'_>,
         _policy: crate::EmbeddingRuntimePolicy,
         _stop: &crate::storage_ports::ReconcileStop,
+        _cursor: &crate::storage_ports::ReconcileCursor,
         _proof: crate::storage_ports::OperatorMaintenanceProof,
     ) -> Result<crate::storage_ports::ReconcileUntilOutcome, crate::StorageError> {
         unreachable!("floor read stops before space reconcile runs")
+    }
+    async fn end_reconcile_backend(
+        &self,
+        _backend: &crate::storage_ports::ReconcileBackend,
+        _proof: crate::storage_ports::OperatorMaintenanceProof,
+    ) -> Result<crate::storage_ports::ReconcileBackendProbe, crate::StorageError> {
+        Ok(crate::storage_ports::ReconcileBackendProbe::Gone)
     }
     async fn embedding_owner_page(
         &self,
@@ -2944,6 +2970,8 @@ async fn reconcile_embeddings_until_stops_during_pending_floor_read_and_propagat
             Some(100),
             async move { stop_tx.notified().await },
             None,
+            &crate::storage_ports::ReconcileCursor::default(),
+            &crate::storage_ports::UnsettledBackends::default(),
         ),
     )
     .await
@@ -2974,6 +3002,8 @@ async fn reconcile_embeddings_until_stops_during_pending_floor_read_and_propagat
             Some(100),
             std::future::pending(),
             None,
+            &crate::storage_ports::ReconcileCursor::default(),
+            &crate::storage_ports::UnsettledBackends::default(),
         )
         .await
         .expect("reconcile_embeddings_until");

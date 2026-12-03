@@ -793,6 +793,7 @@ mod pg_tests {
                 .bind(cursor)
                 .bind(PAGE)
                 .bind(None::<Vec<Uuid>>)
+                .bind(None::<Vec<Uuid>>)
                 .fetch_one(&mut *tx)
                 .await?;
             tx.rollback().await?;
@@ -808,6 +809,464 @@ mod pg_tests {
             Ok(())
         }
         .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// A reconcile page over three named Owners, as the startup pass runs it:
+    /// each Owner's range from its own start (`$11`), or from the age `Since`
+    /// names, merged in key order. The page holds the first `PAGE` keys of
+    /// those ranges, across all three Owners, and reads at most `PAGE` keys of
+    /// each range, a probe of each kept row for being forgotten and a lock of
+    /// each candidate, under a custom plan and under a generic one. See
+    /// `Proxiima.Embeddings.reconcilePageSize`.
+    #[tokio::test]
+    async fn a_reconcile_page_over_named_owners_reads_their_ranges_in_key_order()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const PAGE: i64 = proxiima_core::ledger!(Proxiima.Embeddings.reconcilePageSize);
+        let (pg, db_name) = fresh_pg("proxiima_spg_embed").await;
+        let _platform = pg.platform_scope_for_host();
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests();
+            let owners = [
+                owner_fixture(),
+                OwnerId::new(Uuid::now_v7()),
+                OwnerId::new(Uuid::now_v7()),
+            ];
+            // Key order: each Owner's first block, then each Owner's second.
+            for count in [1_000, 5_000] {
+                for owner in &owners {
+                    seed_uncovered_heads(pool, owner, count).await?;
+                }
+            }
+            sqlx::query("VACUUM (ANALYZE) proxiima_core.memory")
+                .execute(pool)
+                .await?;
+            sqlx::query("VACUUM (ANALYZE) proxiima_core.memory_head")
+                .execute(pool)
+                .await?;
+            let keys = |owner: OwnerId, offset: i64| {
+                sqlx::query_scalar::<_, Uuid>(
+                    "SELECT t FROM proxiima_core.memory WHERE owner_id = $1
+                      ORDER BY t OFFSET $2 LIMIT 1",
+                )
+                .bind(owner.into_inner())
+                .bind(offset)
+                .fetch_one(pool)
+            };
+            // The second Owner resumes halfway through its first block, so
+            // the page holds the first Owner's first block, the rest of the
+            // second Owner's and the start of the third Owner's.
+            let starts = [Uuid::nil(), keys(owners[1], 499).await?, Uuid::nil()];
+            let since: time::OffsetDateTime = sqlx::query_scalar(
+                "SELECT proxiima_core.memory_created_at($1)",
+            )
+            .bind(keys(owners[0], 600).await?)
+            .fetch_one(pool)
+            .await?;
+            for since in [None, Some(since)] {
+                let expected: Vec<Uuid> = sqlx::query_scalar(
+                    "SELECT m.t
+                       FROM proxiima_core.memory m
+                       JOIN unnest($1::uuid[], $2::uuid[]) AS s(owner_id, after)
+                         ON m.owner_id = s.owner_id AND m.t > s.after
+                      WHERE $3::timestamptz IS NULL
+                         OR proxiima_core.memory_created_at(m.t) >= $3
+                      ORDER BY m.t
+                      LIMIT $4",
+                )
+                .bind(owners.map(OwnerId::into_inner).to_vec())
+                .bind(starts.to_vec())
+                .bind(since)
+                .bind(PAGE)
+                .fetch_all(pool)
+                .await?;
+                let page_owners: std::collections::BTreeSet<Uuid> = sqlx::query_scalar(
+                    "SELECT owner_id FROM proxiima_core.memory WHERE t = ANY($1)",
+                )
+                .bind(&expected)
+                .fetch_all(pool)
+                .await?
+                .into_iter()
+                .collect();
+                assert_eq!(page_owners.len(), 3, "the page crosses all three Owners");
+                for generic in [false, true] {
+                    let page = named_owner_page(pool, &owners, &starts, since, generic).await?;
+                    assert_eq!(
+                        page.jobs, expected,
+                        "the page is the first {PAGE} keys of the ranges (since {since:?}, generic {generic})"
+                    );
+                    assert_eq!(
+                        (page.examined, page.last),
+                        (PAGE, expected.last().copied()),
+                        "the page ends at the {PAGE}th key"
+                    );
+                    let (memory_rows, memory_seq_scans) = memory_work(&page.plan);
+                    let bound = f64::from(u32::try_from(
+                        (owners.len() + 2) * usize::try_from(PAGE)?,
+                    )?);
+                    assert!(
+                        memory_rows <= bound,
+                        "the page read {memory_rows} rows of the memory tables, more than {bound} \
+                         (since {since:?}, generic {generic}); plan: {}",
+                        page.plan
+                    );
+                    assert_eq!(
+                        memory_seq_scans, 0,
+                        "the page scanned the table; plan: {}",
+                        page.plan
+                    );
+                }
+            }
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// What [`named_owner_page`] saw.
+    struct NamedOwnerPage {
+        plan: serde_json::Value,
+        /// The jobs the page enqueued, in key order: every key it held.
+        jobs: Vec<Uuid>,
+        examined: i64,
+        last: Option<Uuid>,
+    }
+
+    /// Run the reconcile statement once over `owners` from `starts` (from
+    /// `since`, folded into the range bound as the pass folds it), as a
+    /// prepared statement under `EXPLAIN ANALYZE`, with a generic plan when
+    /// `generic`, then once more to read what the page returns; rolled back,
+    /// on a connection of its own that closes after.
+    async fn named_owner_page(
+        pool: &sqlx::PgPool,
+        owners: &[OwnerId],
+        starts: &[Uuid],
+        since: Option<time::OffsetDateTime>,
+        generic: bool,
+    ) -> Result<NamedOwnerPage, Box<dyn std::error::Error>> {
+        use sqlx::{Acquire as _, Row as _};
+
+        const PAGE: i64 = proxiima_core::ledger!(Proxiima.Embeddings.reconcilePageSize);
+        let uuids = |sql: &mut proxiima_core::SqlText, keys: &mut dyn Iterator<Item = Uuid>| {
+            sql.push("ARRAY[");
+            for (i, key) in keys.enumerate() {
+                sql.push(if i == 0 { "'" } else { ", '" })
+                    .push_uuid(key)
+                    .push("'");
+            }
+            sql.push("]::uuid[]");
+        };
+        // `EXECUTE` takes its arguments as literals: a utility statement
+        // reads no bound parameter.
+        let mut execute = proxiima_core::SqlText::new("EXECUTE reconcile_page(");
+        execute
+            .push_literal(STUB_SPACE.model_id())?
+            .push(", 1000000, ");
+        let after = if let Some(since) = since {
+            execute
+                .push("'since', TIMESTAMPTZ 'epoch' + ")
+                .push_i64(i64::try_from(since.unix_timestamp_nanos() / 1_000_000)?)
+                .push(" * INTERVAL '1 millisecond'");
+            super::super::reconcile::since_floor(since)
+        } else {
+            execute.push("'missing_only', NULL");
+            Uuid::nil()
+        };
+        execute.push(", '{}', 1024, ");
+        uuids(&mut execute, &mut owners.iter().map(|o| o.into_inner()));
+        execute
+            .push(", '")
+            .push_uuid(after)
+            .push("', ")
+            .push_i64(PAGE)
+            .push(", NULL, ");
+        uuids(&mut execute, &mut starts.iter().copied());
+        execute.push(")");
+        let mut explain = proxiima_core::SqlText::new("EXPLAIN (ANALYZE, FORMAT JSON) ");
+        explain.push_text(&execute);
+        let mut prepare = proxiima_core::SqlText::new(
+            "PREPARE reconcile_page(text, bigint, text, timestamptz, text[], smallint, uuid[], \
+             uuid, bigint, uuid[], uuid[]) AS ",
+        );
+        prepare.push(super::super::reconcile_embeddings_sql_for_tests());
+
+        let mut conn = pool.acquire().await?.detach();
+        let mut tx = conn.begin().await?;
+        if generic {
+            sqlx::query("SET LOCAL plan_cache_mode = force_generic_plan")
+                .execute(&mut *tx)
+                .await?;
+        }
+        sqlx::raw_sql(prepare).execute(&mut *tx).await?;
+        let plan: serde_json::Value = sqlx::query_scalar(explain).fetch_one(&mut *tx).await?;
+        let jobs: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT entity_id FROM proxiima_core.embedding_jobs ORDER BY entity_id",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let returned = sqlx::query(execute).fetch_one(&mut *tx).await?;
+        let page = NamedOwnerPage {
+            plan,
+            jobs,
+            examined: returned.try_get("examined")?,
+            last: returned.try_get("last_examined")?,
+        };
+        tx.rollback().await?;
+        Ok(page)
+    }
+
+    /// `since_floor` bounds a range at the keys created at or after `since`,
+    /// as `memory_created_at` reads a key's millisecond.
+    #[test]
+    fn since_floor_admits_the_keys_created_at_or_after_since() {
+        let millis: u64 = 1_750_000_000_123;
+        let key = Uuid::new_v7(uuid::Timestamp::from_unix(
+            uuid::NoContext,
+            millis / 1_000,
+            u32::try_from(millis % 1_000).expect("millis") * 1_000_000,
+        ));
+        let at = |nanos: i128| time::OffsetDateTime::from_unix_timestamp_nanos(nanos).expect("at");
+        let key_nanos = i128::from(millis) * 1_000_000;
+        let floor = super::super::reconcile::since_floor;
+        assert!(floor(at(key_nanos - 1)) < key, "created after since");
+        assert!(floor(at(key_nanos)) < key, "created in since's millisecond");
+        assert!(
+            floor(at(key_nanos + 1)) > key,
+            "created before since, in its millisecond"
+        );
+        assert_eq!(floor(at(-1)), Uuid::nil(), "before every key");
+    }
+
+    /// One startup-style pass over `owner` with `limit`, sharing `cursor`
+    /// and recording its backends in `unsettled`.
+    async fn sweep(
+        pool: &sqlx::PgPool,
+        platform: &crate::PgPlatformScope,
+        owner: OwnerId,
+        limit: i64,
+        cursor: &proxiima_core::storage_ports::ReconcileCursor,
+        unsettled: &proxiima_core::storage_ports::UnsettledBackends,
+    ) -> Result<proxiima_core::ReconcileUntilOutcome, StorageError> {
+        let owners = [owner];
+        let (_stop_tx, stop) = proxiima_core::storage_ports::ReconcileStop::channel();
+        super::super::reconcile_embeddings_with_platform_until(
+            pool,
+            platform,
+            EmbeddingReconcileOptions {
+                owners: Some(&owners),
+                ..missing_only(limit)
+            },
+            stale_claim_seconds(),
+            &stop.with_unsettled(unsettled.clone()),
+            cursor,
+        )
+        .await
+    }
+
+    fn settled(scanned: u64, enqueued: u64) -> proxiima_core::ReconcileUntilOutcome {
+        proxiima_core::ReconcileUntilOutcome::Settled(proxiima_core::EmbeddingReconcileOutcome {
+            scanned,
+            enqueued,
+            skipped: scanned - enqueued,
+        })
+    }
+
+    /// Remove every job, as if the drain had taken them, and answer their
+    /// heads.
+    async fn take_jobs(
+        pool: &sqlx::PgPool,
+    ) -> Result<std::collections::BTreeSet<Uuid>, sqlx::Error> {
+        Ok(sqlx::query_scalar::<_, Uuid>(
+            "DELETE FROM proxiima_core.embedding_jobs RETURNING entity_id",
+        )
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .collect())
+    }
+
+    /// Passes sharing a cursor, each with a budget of one page, enqueue
+    /// different heads: the second resumes after the first page. Each pass's
+    /// jobs are removed after it, so its heads are missing again and only
+    /// the cursor keeps the next pass off them. The sweep that reached the
+    /// end starts again at the first memory, so the third pass reaches the
+    /// first page's heads again. Every transaction settles, so no backend is
+    /// left to end. See `Proxiima.Embeddings.reconcilePageSize`.
+    #[tokio::test]
+    async fn passes_resume_after_the_page_the_last_one_read_and_wrap_at_the_end()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const PAGE: i64 = proxiima_core::ledger!(Proxiima.Embeddings.reconcilePageSize);
+        let (pg, db_name) = fresh_pg("proxiima_spg_reconcile_resume").await;
+        let platform = pg.platform_scope_for_host();
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests();
+            let owner = owner_fixture();
+            seed_uncovered_heads(pool, &owner, 2 * i32::try_from(PAGE)?).await?;
+            let cursor = proxiima_core::storage_ports::ReconcileCursor::default();
+            let unsettled = proxiima_core::storage_ports::UnsettledBackends::default();
+            let mut passes = Vec::new();
+            for _ in 0..3 {
+                let outcome = sweep(pool, &platform, owner, PAGE, &cursor, &unsettled).await?;
+                assert_eq!(outcome, settled(2_000, 2_000));
+                assert_eq!(unsettled.pending(), []);
+                passes.push(take_jobs(pool).await?);
+            }
+            assert!(
+                passes[0].is_disjoint(&passes[1]),
+                "the second pass enqueued heads the first one had"
+            );
+            assert_eq!(passes[2], passes[0], "the third pass wrapped to the start");
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// A job on the first page that turns `failed` after the sweep passed it
+    /// is enqueued again once the sweep wraps: the cursor gives every memory
+    /// a turn, not every change one sweep.
+    #[tokio::test]
+    async fn a_job_that_fails_behind_the_cursor_is_enqueued_after_the_wrap()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const PAGE: i64 = proxiima_core::ledger!(Proxiima.Embeddings.reconcilePageSize);
+        let (pg, db_name) = fresh_pg("proxiima_spg_reconcile_wrap").await;
+        let platform = pg.platform_scope_for_host();
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let pool = pg.pool_for_tests();
+            let owner = owner_fixture();
+            seed_uncovered_heads(pool, &owner, 2 * i32::try_from(PAGE)?).await?;
+            let cursor = proxiima_core::storage_ports::ReconcileCursor::default();
+            let unsettled = proxiima_core::storage_ports::UnsettledBackends::default();
+            assert_eq!(
+                sweep(pool, &platform, owner, PAGE, &cursor, &unsettled).await?,
+                settled(2_000, 2_000)
+            );
+            let failed: Uuid = sqlx::query_scalar(
+                "UPDATE proxiima_core.embedding_jobs
+                    SET status = 'failed', last_error = 'provider down'
+                  WHERE entity_id = (SELECT entity_id FROM proxiima_core.embedding_jobs
+                                      ORDER BY entity_id LIMIT 1)
+              RETURNING entity_id",
+            )
+            .fetch_one(pool)
+            .await?;
+            assert_eq!(
+                sweep(pool, &platform, owner, 2 * PAGE, &cursor, &unsettled).await?,
+                settled(2_001, 2_001),
+                "the second page, then the failed job after the wrap"
+            );
+            let status: String = sqlx::query_scalar(
+                "SELECT status::text FROM proxiima_core.embedding_jobs WHERE entity_id = $1",
+            )
+            .bind(failed)
+            .fetch_one(pool)
+            .await?;
+            assert_eq!(status, "pending");
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
+    /// A candidate the first page skips (it moved to another Owner while
+    /// the page waited on its lock) holds the cursor before it, though the
+    /// second page succeeds, so the next pass reaches it once it is back.
+    #[tokio::test]
+    async fn a_skipped_candidate_holds_the_cursor_before_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::time::Duration;
+
+        const PAGE: i64 = proxiima_core::ledger!(Proxiima.Embeddings.reconcilePageSize);
+        let (pg, db_name) = fresh_pg("proxiima_spg_reconcile_skip").await;
+        let platform = pg.platform_scope_for_host();
+        let result: Result<(), Box<dyn std::error::Error>> =
+            async {
+                let pool = pg.pool_for_tests();
+                let owner = owner_fixture();
+                let other = OwnerId::new(Uuid::now_v7());
+                crate::test_fixtures::create_user(pool, other.as_user()).await?;
+                seed_uncovered_heads(pool, &owner, 2 * i32::try_from(PAGE)?).await?;
+                let keys: Vec<Uuid> = sqlx::query_scalar(
+                    "SELECT t FROM proxiima_core.memory WHERE owner_id = $1 ORDER BY t LIMIT 1001",
+                )
+                .bind(owner.into_inner())
+                .fetch_all(pool)
+                .await?;
+                let (before, skipped) = (keys[999], keys[1_000]);
+                let move_to = |to: OwnerId| {
+                    sqlx::query("UPDATE proxiima_core.memory SET owner_id = $2 WHERE t = $1")
+                        .bind(skipped)
+                        .bind(to.into_inner())
+                };
+
+                let mut transfer = pool.begin().await?;
+                move_to(other).execute(transfer.as_mut()).await?;
+                let cursor = Arc::new(proxiima_core::storage_ports::ReconcileCursor::default());
+                let unsettled = proxiima_core::storage_ports::UnsettledBackends::default();
+                let pass = tokio::spawn({
+                    let (pool, platform) = (pool.clone(), platform.clone());
+                    let (cursor, unsettled) = (Arc::clone(&cursor), unsettled.clone());
+                    async move {
+                        sweep(&pool, &platform, owner, 2 * PAGE - 1, &cursor, &unsettled).await
+                    }
+                });
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let waiting: i64 = sqlx::query_scalar(
+                            "SELECT count(*)::bigint
+                           FROM pg_stat_activity
+                          WHERE datname = current_database()
+                            AND wait_event_type = 'Lock'
+                            AND query LIKE '%WITH RECURSIVE named AS%'",
+                        )
+                        .fetch_one(pool)
+                        .await
+                        .unwrap_or(0);
+                        if waiting > 0 {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("the page waits on the moving memory's lock");
+                transfer.commit().await?;
+                assert_eq!(
+                    pass.await??,
+                    settled(3_999, 3_999),
+                    "every other candidate of both pages"
+                );
+                assert_eq!(
+                    cursor.after(&owner, &STUB_SPACE, EmbeddingReconcileScope::MissingOnly),
+                    Some(before),
+                    "the cursor stops before the skipped candidate"
+                );
+
+                move_to(owner).execute(pool).await?;
+                assert_eq!(
+                    sweep(pool, &platform, owner, PAGE, &cursor, &unsettled).await?,
+                    settled(1, 1)
+                );
+                let job: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM proxiima_core.embedding_jobs
+                  WHERE owner_id = $1 AND entity_id = $2",
+                )
+                .bind(owner.into_inner())
+                .bind(skipped)
+                .fetch_one(pool)
+                .await?;
+                assert_eq!(job, 1, "the next pass reached the skipped candidate");
+                Ok(())
+            }
+            .await;
         drop(pg);
         drop_db(&db_name).await?;
         result
@@ -3197,6 +3656,7 @@ mod pg_tests {
                         missing_only(100),
                         stale_claim_seconds(),
                         &stop,
+                        &proxiima_core::storage_ports::ReconcileCursor::default(),
                     )
                     .await
                 }
@@ -3285,6 +3745,7 @@ mod pg_tests {
                     missing_only(100),
                     stale_claim_seconds(),
                     &stop,
+                    &proxiima_core::storage_ports::ReconcileCursor::default(),
                 ),
             )
             .await
@@ -3365,6 +3826,7 @@ mod pg_tests {
                         missing_only(100),
                         stale_claim_seconds(),
                         &stop,
+                        &proxiima_core::storage_ports::ReconcileCursor::default(),
                     )
                     .await
                 }
@@ -3453,6 +3915,35 @@ mod pg_tests {
         result
     }
 
+    /// A transaction PostgreSQL ends with `transaction_timeout` after the
+    /// scan's deadline has passed settles as an ordinary expiry: confirming
+    /// that its backend exited gets its own bound from the timeout, not what
+    /// is left of the deadline (here nothing). Before, the confirmation shared
+    /// the deadline and an ordinary expiry read as unsettled, which ended the
+    /// embedding worker.
+    #[tokio::test]
+    async fn a_transaction_timeout_after_the_deadline_settles_as_expired()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::time::Duration;
+        let (pg, db_name) = fresh_pg("proxiima_spg_reconcile_timeout_settles").await;
+        let platform = pg.platform_scope_for_host();
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let (_tx, stop) = proxiima_core::storage_ports::ReconcileStop::channel();
+            let expired =
+                stop.with_deadline(tokio::time::Instant::now() - Duration::from_millis(1));
+            assert!(
+                super::super::reconcile::settle_transaction_timeout_for_tests(&platform, &expired)
+                    .await?,
+                "the timed-out backend's exit is confirmed and the pass ends DeadlineExpired"
+            );
+            Ok(())
+        }
+        .await;
+        drop(pg);
+        drop_db(&db_name).await?;
+        result
+    }
+
     /// When a PostgreSQL 17/18 session already has a nonzero
     /// `transaction_timeout` (such as 60s), `apply_transaction_deadline_timeouts`
     /// disarms and rearms the active timer to the shorter startup budget so a
@@ -3520,6 +4011,7 @@ mod pg_tests {
                     missing_only(100),
                     stale_claim_seconds(),
                     &stop,
+                    &proxiima_core::storage_ports::ReconcileCursor::default(),
                 ),
             )
             .await
@@ -3564,6 +4056,7 @@ mod pg_tests {
                     missing_only(100),
                     stale_claim_seconds(),
                     &long_stop,
+                    &proxiima_core::storage_ports::ReconcileCursor::default(),
                 ),
             )
             .await
@@ -3786,6 +4279,7 @@ mod pg_tests {
 
             let (_tx, stop) = proxiima_core::storage_ports::ReconcileStop::channel();
             let stop = stop.with_deadline(tokio::time::Instant::now() + Duration::from_millis(250));
+            let unsettled = proxiima_core::storage_ports::UnsettledBackends::default();
             let started = tokio::time::Instant::now();
             let outcome = tokio::time::timeout(
                 Duration::from_secs(4),
@@ -3794,7 +4288,8 @@ mod pg_tests {
                     &proxy_platform,
                     missing_only(100),
                     stale_claim_seconds(),
-                    &stop,
+                    &stop.with_unsettled(unsettled.clone()),
+                    &proxiima_core::storage_ports::ReconcileCursor::default(),
                 ),
             )
             .await
@@ -3814,6 +4309,16 @@ mod pg_tests {
                     proxiima_core::EmbeddingReconcileOutcome::default()
                 ),
                 "unconfirmed commit must surface UnsettledCommit so callers do not acknowledge quiescence"
+            );
+            // The pass left its backend to end: it is ended and seen gone.
+            let [backend] = unsettled.pending()[..] else {
+                panic!("one unconfirmed backend: {:?}", unsettled.pending());
+            };
+            assert_eq!(
+                super::super::end_reconcile_backend(&pg.platform_scope_for_host(), &backend)
+                    .await?,
+                proxiima_core::storage_ports::ReconcileBackendProbe::Gone,
+                "the unconfirmed backend is ended and gone"
             );
 
             // PostgreSQL actually committed locally before the withheld reply,
@@ -4032,6 +4537,7 @@ mod pg_tests {
                             missing_only(100),
                             stale_claim_seconds(),
                             &stop,
+                            &proxiima_core::storage_ports::ReconcileCursor::default(),
                         ),
                     )
                     .await
@@ -4232,6 +4738,7 @@ mod pg_tests {
                 missing_only(100),
                 stale_claim_seconds(),
                 &stop,
+                &proxiima_core::storage_ports::ReconcileCursor::default(),
             )
             .await?;
             assert!(
@@ -4779,6 +5286,7 @@ mod pg_tests {
                 missing_only(100),
                 stale_claim_seconds(),
                 &stop,
+                &proxiima_core::storage_ports::ReconcileCursor::default(),
             )
             .await?;
             assert!(
@@ -5197,6 +5705,7 @@ mod pg_tests {
                     missing_only(100),
                     stale_claim_seconds(),
                     &stop,
+                    &proxiima_core::storage_ports::ReconcileCursor::default(),
                 )
                 .await
             });
@@ -5385,6 +5894,7 @@ mod pg_tests {
                     missing_only(100),
                     stale_claim_seconds(),
                     &stop,
+                    &proxiima_core::storage_ports::ReconcileCursor::default(),
                 )
                 .await
             });
@@ -5470,6 +5980,7 @@ mod pg_tests {
                     missing_only(100),
                     stale_claim_seconds(),
                     &stop,
+                    &proxiima_core::storage_ports::ReconcileCursor::default(),
                 )
                 .await
             });
@@ -5521,127 +6032,98 @@ mod pg_tests {
         result
     }
 
-    /// `confirm_backend_exited` returns `false` while the target PostgreSQL
-    /// backend is still present in `pg_stat_activity` (or past deadline),
-    /// returns `false` whenever the probe reaches a different PostgreSQL
-    /// instance or timeline (failover safety, even if the PID is absent from
-    /// `pg_stat_activity`), and returns `true` only once the original instance
-    /// confirms the backend has exited and released all transaction locks.
+    /// The bounded confirmation after a failed transaction and the worker's
+    /// attempt to end a backend share one probe. On the backend's own
+    /// instance it finds the backend running while it lives and gone once it
+    /// exited. A probe that reaches another instance or timeline (another
+    /// postmaster start, system identifier or timeline) settles nothing and
+    /// terminates nothing, even where that instance shows no such pid: after
+    /// a failover the old instance may still hold the transaction's locks.
     #[tokio::test]
-    #[allow(clippy::too_many_lines)]
-    async fn reconcile_until_confirms_backend_exit_in_pg_stat_activity()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use std::time::Duration;
+    async fn a_backend_settles_only_on_its_own_instance() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use proxiima_core::storage_ports::{ReconcileBackend, ReconcileBackendProbe};
 
         let (pg, db_name) = fresh_pg("proxiima_spg_reconcile_backend_exit").await;
         let platform = pg.platform_scope_for_host();
         let result: Result<(), Box<dyn std::error::Error>> = async {
-            let conn = platform.acquire_connection().await?;
-            let mut tx_conn = conn.detach();
-            let (pid, backend_start, postmaster_start, system_identifier, timeline_id): (
-                i32,
-                time::OffsetDateTime,
-                time::OffsetDateTime,
-                i64,
-                i32,
-            ) = sqlx::query_as(
-                "SELECT pg_backend_pid(),
-                        a.backend_start,
-                        pg_postmaster_start_time(),
-                        cs.system_identifier,
-                        cc.timeline_id
-                   FROM pg_stat_activity a
-                  CROSS JOIN pg_control_system() cs
-                  CROSS JOIN pg_control_checkpoint() cc
-                  WHERE a.pid = pg_backend_pid()
-                    AND a.backend_start IS NOT NULL",
-            )
-            .fetch_one(&mut tx_conn)
-            .await?;
+            let mut live = platform.acquire_connection().await?.detach();
+            let (pid, backend_start, postmaster_start, system_identifier, timeline_id) =
+                sqlx::query_as(
+                    "SELECT pg_backend_pid(),
+                            a.backend_start,
+                            pg_postmaster_start_time(),
+                            cs.system_identifier,
+                            cc.timeline_id
+                       FROM pg_stat_activity a
+                      CROSS JOIN pg_control_system() cs
+                      CROSS JOIN pg_control_checkpoint() cc
+                      WHERE a.pid = pg_backend_pid()",
+                )
+                .fetch_one(&mut live)
+                .await?;
+            let backend = ReconcileBackend {
+                pid,
+                backend_start,
+                postmaster_start,
+                system_identifier,
+                timeline_id,
+            };
+            let platform = &platform;
+            let confirm = |backend| {
+                super::super::reconcile::confirm_backend_exited_for_tests(platform, backend)
+            };
+            let end = |backend: ReconcileBackend| async move {
+                super::super::end_reconcile_backend(platform, &backend).await
+            };
 
-            // While the backend is still alive on the same instance,
-            // confirmation must return false within the short deadline rather
-            // than assuming locks are gone.
-            let short = tokio::time::Instant::now() + Duration::from_millis(60);
             assert!(
-                !super::super::reconcile::confirm_backend_exited_for_tests(
-                    &platform,
-                    pid,
-                    backend_start,
-                    postmaster_start,
-                    system_identifier,
-                    timeline_id,
-                    Some(short),
-                )
-                .await,
-                "live backend must not be confirmed exited"
+                !confirm(backend).await,
+                "a live backend is not confirmed gone"
             );
-
-            // Simulate probing a different PostgreSQL instance after failover
-            // where the original backend PID does not exist in `pg_stat_activity`
-            // at all: differing postmaster_start, system_identifier, or
-            // timeline_id must each refuse confirmation (returning false ->
-            // Unsettled) instead of falsely assuming instance A exited.
-            let generous = tokio::time::Instant::now() + Duration::from_secs(2);
-            let absent_pid = -1;
-            assert!(
-                !super::super::reconcile::confirm_backend_exited_for_tests(
-                    &platform,
-                    absent_pid,
-                    backend_start,
-                    postmaster_start - time::Duration::seconds(1),
-                    system_identifier,
-                    timeline_id,
-                    Some(generous),
-                )
-                .await,
-                "different postmaster_start must not confirm exit"
-            );
-            assert!(
-                !super::super::reconcile::confirm_backend_exited_for_tests(
-                    &platform,
-                    absent_pid,
-                    backend_start,
-                    postmaster_start,
-                    system_identifier.wrapping_add(1),
-                    timeline_id,
-                    Some(generous),
-                )
-                .await,
-                "different system_identifier must not confirm exit"
-            );
-            assert!(
-                !super::super::reconcile::confirm_backend_exited_for_tests(
-                    &platform,
-                    absent_pid,
-                    backend_start,
-                    postmaster_start,
-                    system_identifier,
-                    timeline_id.wrapping_add(1),
-                    Some(generous),
-                )
-                .await,
-                "different timeline_id must not confirm exit"
+            for elsewhere in [
+                ReconcileBackend {
+                    postmaster_start: postmaster_start - time::Duration::seconds(1),
+                    ..backend
+                },
+                ReconcileBackend {
+                    system_identifier: system_identifier.wrapping_add(1),
+                    ..backend
+                },
+                ReconcileBackend {
+                    timeline_id: timeline_id.wrapping_add(1),
+                    ..backend
+                },
+            ] {
+                let absent = ReconcileBackend {
+                    pid: -1,
+                    ..elsewhere
+                };
+                assert!(!confirm(absent).await, "{absent:?}");
+                assert_eq!(
+                    end(absent).await?,
+                    ReconcileBackendProbe::OtherInstance,
+                    "{absent:?}"
+                );
+                assert_eq!(
+                    end(elsewhere).await?,
+                    ReconcileBackendProbe::OtherInstance,
+                    "{elsewhere:?}"
+                );
+            }
+            let still: i32 = sqlx::query_scalar("SELECT 1").fetch_one(&mut live).await?;
+            assert_eq!(
+                still, 1,
+                "an attempt on another instance terminated nothing"
             );
 
-            // Closing the connection terminates the backend on the same
-            // instance; confirmation then returns true strictly within the
-            // deadline.
-            drop(tx_conn);
-            let generous = tokio::time::Instant::now() + Duration::from_secs(2);
-            assert!(
-                super::super::reconcile::confirm_backend_exited_for_tests(
-                    &platform,
-                    pid,
-                    backend_start,
-                    postmaster_start,
-                    system_identifier,
-                    timeline_id,
-                    Some(generous),
-                )
-                .await,
-                "exited backend on same instance must be confirmed gone from pg_stat_activity"
+            assert_eq!(
+                end(backend).await?,
+                ReconcileBackendProbe::Gone,
+                "the backend's own instance ends it"
             );
+            assert!(confirm(backend).await, "an ended backend is confirmed gone");
+            drop(live);
             Ok(())
         }
         .await;
@@ -5855,6 +6337,7 @@ mod pg_tests {
                 missing_only(100),
                 stale_claim_seconds(),
                 &stop,
+                &proxiima_core::storage_ports::ReconcileCursor::default(),
             )
             .await?;
             assert!(
@@ -5879,6 +6362,7 @@ mod pg_tests {
                 missing_only(100),
                 stale_claim_seconds(),
                 &stop2,
+                &proxiima_core::storage_ports::ReconcileCursor::default(),
             )
             .await
             .expect_err("confirmed COMMIT error must propagate");
@@ -6045,6 +6529,7 @@ mod pg_tests {
                 missing_only(100),
                 stale_claim_seconds(),
                 &stop,
+                &proxiima_core::storage_ports::ReconcileCursor::default(),
             )
             .await?;
             assert!(
@@ -6408,7 +6893,7 @@ mod pg_tests {
                            FROM pg_stat_activity
                           WHERE datname = current_database()
                             AND wait_event_type = 'Lock'
-                            AND query LIKE '%WITH page AS%'",
+                            AND query LIKE '%WITH RECURSIVE named AS%'",
                     )
                     .fetch_one(pool)
                     .await
@@ -7519,6 +8004,7 @@ mod pg_tests {
                     missing_only(100),
                     stale_claim_seconds(),
                     &stop,
+                    &proxiima_core::storage_ports::ReconcileCursor::default(),
                 ),
             )
             .await

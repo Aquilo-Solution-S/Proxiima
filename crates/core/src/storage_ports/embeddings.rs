@@ -479,7 +479,7 @@ impl sqlx::Decode<'_, sqlx::Postgres> for EmbeddingJobState {
 }
 
 /// Which memories a global embedding reconciliation scans.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EmbeddingReconcileScope {
     MissingOnly,
     IncludeStale,
@@ -811,6 +811,134 @@ impl<T> AtRevision<T> {
     }
 }
 
+/// Which sweep a [`ReconcileCursor`] position belongs to: one Owner's scan of
+/// one space in one scope.
+type SweepKey = (OwnerId, EmbeddingSpace, EmbeddingReconcileScope);
+
+/// Where each bounded reconcile sweep has settled to, per Owner, embedding
+/// space and scope, so that a later pass resumes after it instead of reading
+/// the same memories again. A position covers only a contiguous prefix in
+/// which every candidate was enqueued, and a sweep that reaches the end of
+/// its range starts again at the first memory: the cursor promises each
+/// memory a turn, not that one sweep sees every change behind it. The caller
+/// holds it in memory across passes; a new one starts every sweep at the
+/// first memory, as a process restart does.
+#[derive(Debug, Default)]
+pub struct ReconcileCursor(std::sync::Mutex<std::collections::HashMap<SweepKey, uuid::Uuid>>);
+
+impl ReconcileCursor {
+    /// The memory key after which `owner`'s sweep of `space` in `scope`
+    /// resumes, if one has settled past any.
+    #[must_use]
+    pub fn after(
+        &self,
+        owner: &OwnerId,
+        space: &EmbeddingSpace,
+        scope: EmbeddingReconcileScope,
+    ) -> Option<uuid::Uuid> {
+        self.lock().get(&(*owner, space.clone(), scope)).copied()
+    }
+
+    /// Record that `owners`' sweeps of `space` in `scope` have settled every
+    /// memory up to `key`. A position never moves back.
+    pub fn advance(
+        &self,
+        owners: &[OwnerId],
+        space: &EmbeddingSpace,
+        scope: EmbeddingReconcileScope,
+        key: uuid::Uuid,
+    ) {
+        let mut map = self.lock();
+        for owner in owners {
+            let after = map.entry((*owner, space.clone(), scope)).or_insert(key);
+            *after = (*after).max(key);
+        }
+    }
+
+    /// Start `owners`' sweeps of `space` in `scope` again at the first
+    /// memory: they reached the end of their range.
+    pub fn restart(
+        &self,
+        owners: &[OwnerId],
+        space: &EmbeddingSpace,
+        scope: EmbeddingReconcileScope,
+    ) {
+        let mut map = self.lock();
+        for owner in owners {
+            map.remove(&(*owner, space.clone(), scope));
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<SweepKey, uuid::Uuid>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// A PostgreSQL backend that ran a reconcile transaction: the instance it
+/// ran on (`pg_postmaster_start_time()`, `pg_control_system()`'s system
+/// identifier, `pg_control_checkpoint()`'s timeline) and the backend as
+/// `pg_stat_activity` names it there (a reused `pid` has another
+/// `backend_start`). Absence from another instance's `pg_stat_activity` says
+/// nothing about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReconcileBackend {
+    pub pid: i32,
+    pub backend_start: time::OffsetDateTime,
+    pub postmaster_start: time::OffsetDateTime,
+    pub system_identifier: i64,
+    pub timeline_id: i32,
+}
+
+/// What a probe of a [`ReconcileBackend`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReconcileBackendProbe {
+    /// Its instance no longer shows it: its transaction ended and its locks
+    /// are released.
+    Gone,
+    /// Its instance still shows it.
+    Running,
+    /// The probe reached another instance or timeline, which cannot tell.
+    OtherInstance,
+}
+
+/// The backends whose reconcile transactions ended without PostgreSQL
+/// confirming that they settled, so they may still hold locks. Storage
+/// records a backend when it opens a transaction on it and removes it once
+/// PostgreSQL confirms the transaction settled; the holder ends what is left
+/// ([`EmbeddingMaintenancePort::end_reconcile_backend`]) before it treats the
+/// pass as settled.
+#[derive(Debug, Clone, Default)]
+pub struct UnsettledBackends(std::sync::Arc<std::sync::Mutex<Vec<ReconcileBackend>>>);
+
+impl UnsettledBackends {
+    /// Record `backend` as running a transaction not yet confirmed settled.
+    pub fn record(&self, backend: ReconcileBackend) {
+        let mut backends = self.lock();
+        if !backends.contains(&backend) {
+            backends.push(backend);
+        }
+    }
+
+    /// Remove `backend`: its transaction settled, or it was seen to end.
+    pub fn settle(&self, backend: &ReconcileBackend) {
+        self.lock().retain(|recorded| recorded != backend);
+    }
+
+    /// The backends still to be seen ended, oldest first.
+    #[must_use]
+    pub fn pending(&self) -> Vec<ReconcileBackend> {
+        self.lock().clone()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<ReconcileBackend>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 /// Cooperative stop handle shared between owner-route streaming and per-page
 /// storage transactions.
 ///
@@ -826,6 +954,7 @@ impl<T> AtRevision<T> {
 pub struct ReconcileStop {
     rx: Option<tokio::sync::watch::Receiver<bool>>,
     deadline: Option<tokio::time::Instant>,
+    unsettled: Option<UnsettledBackends>,
 }
 
 /// The trigger side of a [`ReconcileStop`].
@@ -849,6 +978,7 @@ impl ReconcileStop {
         Self {
             rx: None,
             deadline: None,
+            unsettled: None,
         }
     }
 
@@ -861,6 +991,7 @@ impl ReconcileStop {
             Self {
                 rx: Some(rx),
                 deadline: None,
+                unsettled: None,
             },
         )
     }
@@ -876,6 +1007,20 @@ impl ReconcileStop {
     #[must_use]
     pub const fn deadline(&self) -> Option<tokio::time::Instant> {
         self.deadline
+    }
+
+    /// Attach the record of backends whose transactions storage opens under
+    /// this handle and has not yet confirmed settled.
+    #[must_use]
+    pub fn with_unsettled(mut self, unsettled: UnsettledBackends) -> Self {
+        self.unsettled = Some(unsettled);
+        self
+    }
+
+    /// The attached record of unsettled backends, if any.
+    #[must_use]
+    pub const fn unsettled(&self) -> Option<&UnsettledBackends> {
+        self.unsettled.as_ref()
     }
 
     /// Remaining wall-clock budget before the attached deadline, or `None`
@@ -1026,14 +1171,26 @@ pub trait EmbeddingMaintenancePort: Send + Sync {
     /// checked during connection acquisition, transaction setup, and before
     /// admitting each write transaction, honoring any attached wall-clock
     /// deadline so an adapter cannot silently outlive cancellation or start
-    /// writes after `stop` latches.
+    /// writes after `stop` latches. Each named Owner's scan resumes after
+    /// `cursor` and advances it as its pages commit.
     async fn reconcile_embeddings_until(
         &self,
         options: EmbeddingReconcileOptions<'_>,
         policy: crate::EmbeddingRuntimePolicy,
         stop: &ReconcileStop,
+        cursor: &ReconcileCursor,
         proof: OperatorMaintenanceProof,
     ) -> Result<ReconcileUntilOutcome, StorageError>;
+
+    /// End `backend` with `pg_terminate_backend` if its instance still shows
+    /// it, and answer what `pg_stat_activity` shows after: only
+    /// [`ReconcileBackendProbe::Gone`] settles a reconcile transaction
+    /// PostgreSQL did not confirm.
+    async fn end_reconcile_backend(
+        &self,
+        backend: &ReconcileBackend,
+        proof: OperatorMaintenanceProof,
+    ) -> Result<ReconcileBackendProbe, StorageError>;
 
     /// Up to `limit` Owners after `after`, in a stable order: the engine
     /// pages every Owner to route it before reconciling.

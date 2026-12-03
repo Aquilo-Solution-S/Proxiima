@@ -560,6 +560,7 @@ impl EmbeddingMaintenancePort for PgStorage {
         options: proxiima_core::EmbeddingReconcileOptions<'_>,
         policy: proxiima_core::EmbeddingRuntimePolicy,
         stop: &proxiima_core::storage_ports::ReconcileStop,
+        cursor: &proxiima_core::storage_ports::ReconcileCursor,
         _proof: OperatorMaintenanceProof,
     ) -> Result<proxiima_core::ReconcileUntilOutcome, StorageError> {
         verbs::fact_embeddings::reconcile_embeddings_with_platform_until(
@@ -568,8 +569,17 @@ impl EmbeddingMaintenancePort for PgStorage {
             options,
             policy.stale_claim_timeout_seconds(),
             stop,
+            cursor,
         )
         .await
+    }
+
+    async fn end_reconcile_backend(
+        &self,
+        backend: &proxiima_core::storage_ports::ReconcileBackend,
+        _proof: OperatorMaintenanceProof,
+    ) -> Result<proxiima_core::storage_ports::ReconcileBackendProbe, StorageError> {
+        verbs::fact_embeddings::end_reconcile_backend(&self.platform_scope, backend).await
     }
 
     async fn embedding_owner_page(
