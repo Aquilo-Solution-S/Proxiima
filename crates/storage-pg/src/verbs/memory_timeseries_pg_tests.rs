@@ -618,11 +618,6 @@ fn read_pin_precedence_matches_ledger_vectors() {
         serde_json::from_value(root["Proxiima.Edges.keepReadPin"].clone()).unwrap();
     assert_eq!(rows.len(), 8);
     let id = Uuid::now_v7();
-    let reads = proxiima_core::ReadSet::new([proxiima_core::ReadPin::Local {
-        memory: proxiima_core::MemoryId::new(id),
-        space: OwnerId::new(Uuid::now_v7()),
-    }])
-    .unwrap();
     for row in rows {
         let slots = row.stronger.map(|pinned| {
             if pinned {
@@ -632,7 +627,7 @@ fn read_pin_precedence_matches_ledger_vectors() {
             }
         });
         assert_eq!(
-            super::stored_local_reads(&reads, &slots).as_slice(),
+            super::stored_local_reads(vec![id], &slots).as_slice(),
             if row.out {
                 std::slice::from_ref(&id)
             } else {

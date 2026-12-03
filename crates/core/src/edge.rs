@@ -103,9 +103,8 @@ pub enum ReadSetError {
 }
 
 impl ReadSet {
-    /// The most memories one read set names. Every pin is probed inside the
-    /// write's transaction and stored on the written row, so the set is
-    /// bounded where it is built.
+    /// The most memories one read set names, bounding pin validation and
+    /// storage for a write.
     pub const MAX_PINS: usize = crate::ledger!(Proxiima.Edges.maxReadPins);
 
     /// The empty read set: what a write no host session made carries.

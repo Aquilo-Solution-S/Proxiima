@@ -411,14 +411,25 @@ pub enum OwnerAccess {
     GoalWork,
 }
 
+/// How storage handles a local pin it cannot resolve in the bound reader's scope.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReadSetPolicy {
+    /// Refuse the write.
+    #[default]
+    Strict,
+    /// Omit the unavailable local pin from the write.
+    Replay,
+}
+
 /// A host read set (#677), the owner scope its local reads are judged by
 /// (the scope of the context it was bound on, before the write narrowed
 /// it), and the other-store reads the caller has read through the port.
-/// Built by [`AuthzContext::with_read_set`]; storage reads it from the
-/// write permit. The default is the empty set.
+/// Built by [`AuthzContext::with_read_set`] or [`AuthzContext::with_replay_read_set`];
+/// storage reads it from the write permit. The default is the empty set.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BoundReadSet {
     reads: crate::ReadSet,
+    policy: ReadSetPolicy,
     // Boxed: every write permit carries one, and an inline scope would
     // dwarf the permit enums that hold them.
     reader: Option<Box<OwnerScope>>,
@@ -428,6 +439,12 @@ pub struct BoundReadSet {
 }
 
 impl BoundReadSet {
+    /// The write's policy for unavailable local pins.
+    #[must_use]
+    pub const fn policy(&self) -> ReadSetPolicy {
+        self.policy
+    }
+
     /// The memories the session read.
     #[must_use]
     pub const fn reads(&self) -> &crate::ReadSet {
@@ -1282,7 +1299,40 @@ impl AuthzContext {
     /// [`crate::ReadSetError::ConflictingSpace`] when the merged set names
     /// one memory in two spaces; [`crate::ReadSetError::TooMany`] when it
     /// passes [`crate::ReadSet::MAX_PINS`].
-    pub fn with_read_set(mut self, reads: crate::ReadSet) -> Result<Self, crate::ReadSetError> {
+    pub fn with_read_set(self, reads: crate::ReadSet) -> Result<Self, crate::ReadSetError> {
+        self.bind_read_set(reads, ReadSetPolicy::Strict)
+    }
+
+    /// Bind a held write's frozen read set on the host-authenticated context.
+    /// Like [`Self::with_read_set`], this is for trusted host call context.
+    /// The write keeps each local pin still live and readable in its named
+    /// space in the write transaction (`Proxiima.Edges.admitLocalRead`).
+    /// Other-store reads retain the contract of [`Self::with_read_set`].
+    /// If either nonempty set was bound strictly, the combined set stays strict.
+    ///
+    /// # Errors
+    ///
+    /// The same merge errors as [`Self::with_read_set`].
+    pub fn with_replay_read_set(self, reads: crate::ReadSet) -> Result<Self, crate::ReadSetError> {
+        self.bind_read_set(reads, ReadSetPolicy::Replay)
+    }
+
+    fn bind_read_set(
+        mut self,
+        reads: crate::ReadSet,
+        policy: ReadSetPolicy,
+    ) -> Result<Self, crate::ReadSetError> {
+        let policy = if self.read_set.reads.is_empty() {
+            policy
+        } else if reads.is_empty() {
+            self.read_set.policy
+        } else {
+            match (self.read_set.policy, policy) {
+                (ReadSetPolicy::Replay, ReadSetPolicy::Replay) => ReadSetPolicy::Replay,
+                (ReadSetPolicy::Strict, ReadSetPolicy::Strict | ReadSetPolicy::Replay)
+                | (ReadSetPolicy::Replay, ReadSetPolicy::Strict) => ReadSetPolicy::Strict,
+            }
+        };
         let reader = self
             .read_set
             .reader
@@ -1292,6 +1342,7 @@ impl AuthzContext {
         let other_store = std::mem::take(&mut self.read_set.other_store);
         self.read_set = BoundReadSet {
             reads,
+            policy,
             reader,
             other_store,
         };

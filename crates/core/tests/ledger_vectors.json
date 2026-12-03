@@ -1883,6 +1883,11 @@
   {"out": false, "in": [false, true, false]},
   {"out": false, "in": [false, false, true]},
   {"out": true, "in": [false, false, false]}],
+ "Proxiima.Edges.admitLocalRead":
+ [{"out": "keep", "in": ["strict", true]},
+  {"out": "refuse", "in": ["strict", false]},
+  {"out": "keep", "in": ["replay", true]},
+  {"out": "omit", "in": ["replay", false]}],
  "Proxiima.Edges.TargetProjection.named":
  [{"out": true, "in": ["visible"]},
   {"out": true, "in": ["forgotten"]},

@@ -316,3 +316,48 @@ async fn fact_reference_unreadable_writes_nothing() -> TestResult {
     assert_eq!(w.engine.memory_counts(&w.authz).await?, before);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_replayed_write_omits_a_forgotten_read_pin() -> TestResult {
+    use proxiima_core::{FactWrite, ReadPin, ReadSet};
+
+    let w = World::new("replay_read_pins").await;
+    let live = w.fact(w.owner).await?;
+    let forgotten = w.fact(w.owner).await?;
+    let reads = ReadSet::new([forgotten, live].map(|memory| ReadPin::Local {
+        memory,
+        space: w.owner,
+    }))?;
+    let strict = w.authz.clone().with_read_set(reads.clone())?;
+    let replay = w.authz.clone().with_replay_read_set(reads.clone())?;
+    let replay_then_strict = replay.clone().with_read_set(reads.clone())?;
+    let strict_then_replay = strict.clone().with_replay_read_set(reads)?;
+    w.engine.forget_memory(&w.authz, w.owner, forgotten).await?;
+
+    for (context, name) in [
+        (&strict, "strict"),
+        (&replay_then_strict, "replay then strict"),
+        (&strict_then_replay, "strict then replay"),
+    ] {
+        let body = payload(name, Vec::new());
+        let error = w
+            .engine
+            .ingest_fact(context, FactWrite::new(w.owner, "test/read-pins", &body))
+            .await
+            .expect_err("a strict binding refuses the forgotten read");
+        assert_eq!(error.code, ErrorCode::Forbidden);
+    }
+
+    let body = payload("replay", Vec::new());
+    let committed = w
+        .engine
+        .ingest_fact(&replay, FactWrite::new(w.owner, "test/read-pins", &body))
+        .await?;
+    let stored: Vec<Uuid> =
+        sqlx::query_scalar("SELECT reads FROM proxiima_core.memory WHERE t = $1")
+            .bind(committed.memory_id.into_inner())
+            .fetch_one(w.pg.pool_for_tests())
+            .await?;
+    assert_eq!(stored, [live.into_inner()]);
+    Ok(())
+}

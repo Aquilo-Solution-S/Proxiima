@@ -1673,6 +1673,7 @@ fn another_stores_goal_change_read_is_read_but_not_kept() {
             .expect("two reads");
     let bound = BoundReadSet {
         reads,
+        policy: ReadSetPolicy::Strict,
         reader: None,
         other_store: vec![
             crate::storage_ports::other_stores::ReadOrigin::goal_change_for_tests(
