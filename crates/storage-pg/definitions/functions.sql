@@ -4990,6 +4990,13 @@ DECLARE
     exact_count bigint := 0;
     do_rescue boolean := COALESCE(rescue, false);
     do_recency boolean := COALESCE(recency, false);
+    stage_limit bigint;
+    stage_seen bigint;
+    stage_count bigint;
+    out_t uuid[];
+    out_schema text[];
+    out_score real[];
+    rec record;
 BEGIN
 IF do_recency AND do_rescue THEN
     rescue_tsq := COALESCE(
@@ -4998,20 +5005,76 @@ IF do_recency AND do_rescue THEN
                         NULLIF(replace(plainto_tsquery(proxiima_core.lexical_config(), analyzed)::text, ' & ', ' | '), '')::tsquery
                     );
     IF rescue_tsq IS NOT NULL AND tsquerysend(rescue_tsq) IS DISTINCT FROM tsquerysend(exact_tsq) THEN
-        RETURN QUERY EXECUTE '
+        stage_limit := candidate_limit;
+    stage_seen := 0;
+    out_t := ARRAY[]::uuid[];
+    out_schema := ARRAY[]::text[];
+    out_score := ARRAY[]::real[];
+    FOR rec IN EXECUTE 'WITH lang_tsq AS MATERIALIZED (
+             SELECT l.config, websearch_to_tsquery(l.config, $1) AS tsq
+               FROM proxiima_core.lexical_languages l
+         ), top_proj AS MATERIALIZED (
          SELECT p.memory_id AS t,
                 p.schema_id,
                 GREATEST(
                     CASE WHEN p.search_tsv @@ $13::tsquery
-                         THEN 0.50 + LEAST(COALESCE(ts_rank_cd(p.search_tsv, websearch_to_tsquery(p.lexical_language, $1), 32), 0.0), 1.0) * 0.50
+                         THEN 0.50 + LEAST(COALESCE(ts_rank_cd(p.search_tsv, lt.tsq, 32), 0.0), 1.0) * 0.50
                          ELSE 0.0 END, CASE WHEN $14::tsquery IS NOT NULL AND p.search_tsv @@ $14::tsquery
                     THEN 0.25 + LEAST(COALESCE(ts_rank(p.search_tsv, $14::tsquery, 33), 0.0) * 100.0, 1.0) * 0.20
                     ELSE 0.0 END,
                     0.0
                 )::real AS lexical_score
-           FROM proxiima_core.projection p
+           FROM proxiima_core.projection p, lang_tsq lt
           WHERE p.owner_id = ANY($7::uuid[])
             AND p.schema_id = ANY($8::text[])
+            AND lt.config = p.lexical_language
+            AND (p.search_tsv @@ $13::tsquery OR ($14::tsquery IS NOT NULL AND p.search_tsv @@ $14::tsquery))
+             AND (p.owner_id = ANY((SELECT proxiima_core.search_owner_ids())::uuid[])
+                   OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL
+                       AND p.memory_id IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_ids() WHERE owner_id=ANY($7::uuid[])))) AND ($3::text[] IS NULL OR CASE WHEN $12::boolean THEN p.tag @> $3::text[] ELSE p.tag && $3::text[] END)
+            AND ($4::timestamptz IS NULL
+                 OR proxiima_core.memory_created_at(p.memory_id) >= $4)
+            AND ($5::timestamptz IS NULL
+                 OR proxiima_core.memory_created_at(p.memory_id) <= $5)
+            AND ($6::uuid IS NULL OR p.memory_id < $6)
+          ORDER BY p.memory_id DESC
+          LIMIT LEAST($2::bigint * 4, 4000))
+         SELECT tp.t, tp.schema_id, tp.lexical_score, (admitted.ok IS NOT NULL) AS admitted
+           FROM top_proj tp
+           LEFT JOIN LATERAL (SELECT 1 AS ok FROM proxiima_core.live_memory authorized_memory WHERE authorized_memory.t = tp.t AND (authorized_memory.owner_id = ANY($7::uuid[]) OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL AND authorized_memory.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_ids() WHERE owner_id=ANY($7::uuid[])))) AND ($11::text IS NULL OR authorized_memory.kind::text = $11) AND (NOT $10::boolean OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL AND authorized_memory.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads())) OR EXISTS (SELECT 1 FROM proxiima_core.memory_head authorized_head WHERE authorized_head.owner_id = authorized_memory.owner_id AND authorized_head.t = authorized_memory.t AND authorized_head.handle = authorized_memory.handle)) LIMIT 1) admitted ON true
+          ORDER BY tp.t DESC' USING analyzed, stage_limit, requested_tags, since_time, until_time, before_id, requested_owners, requested_schemas, rescue, heads_only, requested_kind, tag_all, exact_tsq, rescue_tsq LOOP
+        stage_seen := stage_seen + 1;
+        IF rec.admitted THEN
+            out_t := array_append(out_t, rec.t);
+            out_schema := array_append(out_schema, rec.schema_id);
+            out_score := array_append(out_score, rec.lexical_score);
+            EXIT WHEN cardinality(out_t) >= stage_limit;
+        END IF;
+    END LOOP;
+    IF cardinality(out_t) >= stage_limit OR stage_seen < LEAST(stage_limit * 4, 4000) THEN
+        RETURN QUERY SELECT u.t, u.schema_id, u.lexical_score
+                       FROM unnest(out_t, out_schema, out_score) WITH ORDINALITY AS u(t, schema_id, lexical_score, ord)
+                      ORDER BY u.ord;
+        stage_count := cardinality(out_t);
+    ELSE
+        RETURN QUERY EXECUTE 'WITH lang_tsq AS MATERIALIZED (
+             SELECT l.config, websearch_to_tsquery(l.config, $1) AS tsq
+               FROM proxiima_core.lexical_languages l
+         )
+         SELECT p.memory_id AS t,
+                p.schema_id,
+                GREATEST(
+                    CASE WHEN p.search_tsv @@ $13::tsquery
+                         THEN 0.50 + LEAST(COALESCE(ts_rank_cd(p.search_tsv, lt.tsq, 32), 0.0), 1.0) * 0.50
+                         ELSE 0.0 END, CASE WHEN $14::tsquery IS NOT NULL AND p.search_tsv @@ $14::tsquery
+                    THEN 0.25 + LEAST(COALESCE(ts_rank(p.search_tsv, $14::tsquery, 33), 0.0) * 100.0, 1.0) * 0.20
+                    ELSE 0.0 END,
+                    0.0
+                )::real AS lexical_score
+           FROM proxiima_core.projection p, lang_tsq lt
+          WHERE p.owner_id = ANY($7::uuid[])
+            AND p.schema_id = ANY($8::text[])
+            AND lt.config = p.lexical_language
             AND (p.search_tsv @@ $13::tsquery OR ($14::tsquery IS NOT NULL AND p.search_tsv @@ $14::tsquery))
              AND (p.owner_id = ANY((SELECT proxiima_core.search_owner_ids())::uuid[])
                    OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL
@@ -5020,23 +5083,103 @@ IF do_recency AND do_rescue THEN
                  OR proxiima_core.memory_created_at(p.memory_id) >= $4)
             AND ($5::timestamptz IS NULL
                  OR proxiima_core.memory_created_at(p.memory_id) <= $5)
-            AND ($6::uuid IS NULL OR p.memory_id < $6)' || ' ORDER BY p.memory_id DESC LIMIT $2' USING analyzed, candidate_limit, requested_tags, since_time, until_time, before_id, requested_owners, requested_schemas, rescue, heads_only, requested_kind, tag_all, exact_tsq, rescue_tsq;
+            AND ($6::uuid IS NULL OR p.memory_id < $6)' || ' ORDER BY p.memory_id DESC' || ' LIMIT $2' USING analyzed, stage_limit, requested_tags, since_time, until_time, before_id, requested_owners, requested_schemas, rescue, heads_only, requested_kind, tag_all, exact_tsq, rescue_tsq;
+        GET DIAGNOSTICS stage_count = ROW_COUNT;
+    END IF;
         RETURN;
     END IF;
 END IF;
 IF exact_tsq IS NOT NULL AND exact_tsq <> ''::tsquery THEN
-    RETURN QUERY EXECUTE '
+    stage_limit := candidate_limit;
+    stage_seen := 0;
+    out_t := ARRAY[]::uuid[];
+    out_schema := ARRAY[]::text[];
+    out_score := ARRAY[]::real[];
+    FOR rec IN EXECUTE CASE WHEN do_recency THEN 'WITH lang_tsq AS MATERIALIZED (
+             SELECT l.config, websearch_to_tsquery(l.config, $1) AS tsq
+               FROM proxiima_core.lexical_languages l
+         ), top_proj AS MATERIALIZED (
          SELECT p.memory_id AS t,
                 p.schema_id,
                 GREATEST(
-                    CASE WHEN p.search_tsv @@ $13::tsquery
-                         THEN 0.50 + LEAST(COALESCE(ts_rank_cd(p.search_tsv, websearch_to_tsquery(p.lexical_language, $1), 32), 0.0), 1.0) * 0.50
-                         ELSE 0.0 END,
+                    0.50 + LEAST(COALESCE(ts_rank_cd(p.search_tsv, lt.tsq, 32), 0.0), 1.0) * 0.50,
                     0.0
                 )::real AS lexical_score
-           FROM proxiima_core.projection p
+           FROM proxiima_core.projection p, lang_tsq lt
           WHERE p.owner_id = ANY($7::uuid[])
             AND p.schema_id = ANY($8::text[])
+            AND lt.config = p.lexical_language
+            AND (p.search_tsv @@ $13::tsquery)
+             AND (p.owner_id = ANY((SELECT proxiima_core.search_owner_ids())::uuid[])
+                   OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL
+                       AND p.memory_id IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_ids() WHERE owner_id=ANY($7::uuid[])))) AND ($3::text[] IS NULL OR CASE WHEN $12::boolean THEN p.tag @> $3::text[] ELSE p.tag && $3::text[] END)
+            AND ($4::timestamptz IS NULL
+                 OR proxiima_core.memory_created_at(p.memory_id) >= $4)
+            AND ($5::timestamptz IS NULL
+                 OR proxiima_core.memory_created_at(p.memory_id) <= $5)
+            AND ($6::uuid IS NULL OR p.memory_id < $6)
+          ORDER BY p.memory_id DESC
+          LIMIT LEAST($2::bigint * 4, 4000))
+         SELECT tp.t, tp.schema_id, tp.lexical_score, (admitted.ok IS NOT NULL) AS admitted
+           FROM top_proj tp
+           LEFT JOIN LATERAL (SELECT 1 AS ok FROM proxiima_core.live_memory authorized_memory WHERE authorized_memory.t = tp.t AND (authorized_memory.owner_id = ANY($7::uuid[]) OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL AND authorized_memory.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_ids() WHERE owner_id=ANY($7::uuid[])))) AND ($11::text IS NULL OR authorized_memory.kind::text = $11) AND (NOT $10::boolean OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL AND authorized_memory.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads())) OR EXISTS (SELECT 1 FROM proxiima_core.memory_head authorized_head WHERE authorized_head.owner_id = authorized_memory.owner_id AND authorized_head.t = authorized_memory.t AND authorized_head.handle = authorized_memory.handle)) LIMIT 1) admitted ON true
+          ORDER BY tp.t DESC' ELSE 'WITH lang_tsq AS MATERIALIZED (
+             SELECT l.config, websearch_to_tsquery(l.config, $1) AS tsq
+               FROM proxiima_core.lexical_languages l
+         ), top_proj AS MATERIALIZED (
+         SELECT p.memory_id AS t,
+                p.schema_id,
+                GREATEST(
+                    0.50 + LEAST(COALESCE(ts_rank_cd(p.search_tsv, lt.tsq, 32), 0.0), 1.0) * 0.50,
+                    0.0
+                )::real AS lexical_score
+           FROM proxiima_core.projection p, lang_tsq lt
+          WHERE p.owner_id = ANY($7::uuid[])
+            AND p.schema_id = ANY($8::text[])
+            AND lt.config = p.lexical_language
+            AND (p.search_tsv @@ $13::tsquery)
+             AND (p.owner_id = ANY((SELECT proxiima_core.search_owner_ids())::uuid[])
+                   OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL
+                       AND p.memory_id IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_ids() WHERE owner_id=ANY($7::uuid[])))) AND ($3::text[] IS NULL OR CASE WHEN $12::boolean THEN p.tag @> $3::text[] ELSE p.tag && $3::text[] END)
+            AND ($4::timestamptz IS NULL
+                 OR proxiima_core.memory_created_at(p.memory_id) >= $4)
+            AND ($5::timestamptz IS NULL
+                 OR proxiima_core.memory_created_at(p.memory_id) <= $5)
+            AND ($6::uuid IS NULL OR p.memory_id < $6)
+          ORDER BY lexical_score DESC, p.memory_id DESC
+          LIMIT LEAST($2::bigint * 4, 4000))
+         SELECT tp.t, tp.schema_id, tp.lexical_score, (admitted.ok IS NOT NULL) AS admitted
+           FROM top_proj tp
+           LEFT JOIN LATERAL (SELECT 1 AS ok FROM proxiima_core.live_memory authorized_memory WHERE authorized_memory.t = tp.t AND (authorized_memory.owner_id = ANY($7::uuid[]) OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL AND authorized_memory.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_ids() WHERE owner_id=ANY($7::uuid[])))) AND ($11::text IS NULL OR authorized_memory.kind::text = $11) AND (NOT $10::boolean OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL AND authorized_memory.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads())) OR EXISTS (SELECT 1 FROM proxiima_core.memory_head authorized_head WHERE authorized_head.owner_id = authorized_memory.owner_id AND authorized_head.t = authorized_memory.t AND authorized_head.handle = authorized_memory.handle)) LIMIT 1) admitted ON true
+          ORDER BY tp.lexical_score DESC, tp.t DESC' END USING analyzed, stage_limit, requested_tags, since_time, until_time, before_id, requested_owners, requested_schemas, rescue, heads_only, requested_kind, tag_all, exact_tsq, rescue_tsq LOOP
+        stage_seen := stage_seen + 1;
+        IF rec.admitted THEN
+            out_t := array_append(out_t, rec.t);
+            out_schema := array_append(out_schema, rec.schema_id);
+            out_score := array_append(out_score, rec.lexical_score);
+            EXIT WHEN cardinality(out_t) >= stage_limit;
+        END IF;
+    END LOOP;
+    IF cardinality(out_t) >= stage_limit OR stage_seen < LEAST(stage_limit * 4, 4000) THEN
+        RETURN QUERY SELECT u.t, u.schema_id, u.lexical_score
+                       FROM unnest(out_t, out_schema, out_score) WITH ORDINALITY AS u(t, schema_id, lexical_score, ord)
+                      ORDER BY u.ord;
+        stage_count := cardinality(out_t);
+    ELSE
+        RETURN QUERY EXECUTE 'WITH lang_tsq AS MATERIALIZED (
+             SELECT l.config, websearch_to_tsquery(l.config, $1) AS tsq
+               FROM proxiima_core.lexical_languages l
+         )
+         SELECT p.memory_id AS t,
+                p.schema_id,
+                GREATEST(
+                    0.50 + LEAST(COALESCE(ts_rank_cd(p.search_tsv, lt.tsq, 32), 0.0), 1.0) * 0.50,
+                    0.0
+                )::real AS lexical_score
+           FROM proxiima_core.projection p, lang_tsq lt
+          WHERE p.owner_id = ANY($7::uuid[])
+            AND p.schema_id = ANY($8::text[])
+            AND lt.config = p.lexical_language
             AND (p.search_tsv @@ $13::tsquery)
              AND (p.owner_id = ANY((SELECT proxiima_core.search_owner_ids())::uuid[])
                    OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL
@@ -5045,8 +5188,10 @@ IF exact_tsq IS NOT NULL AND exact_tsq <> ''::tsquery THEN
                  OR proxiima_core.memory_created_at(p.memory_id) >= $4)
             AND ($5::timestamptz IS NULL
                  OR proxiima_core.memory_created_at(p.memory_id) <= $5)
-            AND ($6::uuid IS NULL OR p.memory_id < $6)' || CASE WHEN do_recency THEN ' ORDER BY p.memory_id DESC' ELSE ' ORDER BY lexical_score DESC, p.memory_id DESC' END || ' LIMIT $2' USING analyzed, candidate_limit, requested_tags, since_time, until_time, before_id, requested_owners, requested_schemas, rescue, heads_only, requested_kind, tag_all, exact_tsq, rescue_tsq;
-    GET DIAGNOSTICS exact_count = ROW_COUNT;
+            AND ($6::uuid IS NULL OR p.memory_id < $6)' || CASE WHEN do_recency THEN ' ORDER BY p.memory_id DESC' ELSE ' ORDER BY lexical_score DESC, p.memory_id DESC' END || ' LIMIT $2' USING analyzed, stage_limit, requested_tags, since_time, until_time, before_id, requested_owners, requested_schemas, rescue, heads_only, requested_kind, tag_all, exact_tsq, rescue_tsq;
+        GET DIAGNOSTICS stage_count = ROW_COUNT;
+    END IF;
+    exact_count := stage_count;
 END IF;
 IF do_recency OR NOT do_rescue OR exact_count >= candidate_limit THEN
     RETURN;
@@ -5059,13 +5204,55 @@ rescue_tsq := COALESCE(
 IF rescue_tsq IS NULL OR tsquerysend(rescue_tsq) IS NOT DISTINCT FROM tsquerysend(exact_tsq) THEN
     RETURN;
 END IF;
-RETURN QUERY EXECUTE '
+stage_limit := candidate_limit - exact_count;
+    stage_seen := 0;
+    out_t := ARRAY[]::uuid[];
+    out_schema := ARRAY[]::text[];
+    out_score := ARRAY[]::real[];
+    FOR rec IN EXECUTE 'WITH top_proj AS MATERIALIZED (
          SELECT p.memory_id AS t,
                 p.schema_id,
                 GREATEST(
-                    CASE WHEN $14::tsquery IS NOT NULL AND p.search_tsv @@ $14::tsquery
-                    THEN 0.25 + LEAST(COALESCE(ts_rank(p.search_tsv, $14::tsquery, 33), 0.0) * 100.0, 1.0) * 0.20
-                    ELSE 0.0 END,
+                    0.25 + LEAST(COALESCE(ts_rank(p.search_tsv, $14::tsquery, 33), 0.0) * 100.0, 1.0) * 0.20,
+                    0.0
+                )::real AS lexical_score
+           FROM proxiima_core.projection p
+          WHERE p.owner_id = ANY($7::uuid[])
+            AND p.schema_id = ANY($8::text[])
+            AND ($14::tsquery IS NOT NULL AND p.search_tsv @@ $14::tsquery AND NOT COALESCE(p.search_tsv @@ $13::tsquery, false))
+             AND (p.owner_id = ANY((SELECT proxiima_core.search_owner_ids())::uuid[])
+                   OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL
+                       AND p.memory_id IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_ids() WHERE owner_id=ANY($7::uuid[])))) AND ($3::text[] IS NULL OR CASE WHEN $12::boolean THEN p.tag @> $3::text[] ELSE p.tag && $3::text[] END)
+            AND ($4::timestamptz IS NULL
+                 OR proxiima_core.memory_created_at(p.memory_id) >= $4)
+            AND ($5::timestamptz IS NULL
+                 OR proxiima_core.memory_created_at(p.memory_id) <= $5)
+            AND ($6::uuid IS NULL OR p.memory_id < $6)
+          ORDER BY lexical_score DESC, p.memory_id DESC
+          LIMIT LEAST($2::bigint * 4, 4000))
+         SELECT tp.t, tp.schema_id, tp.lexical_score, (admitted.ok IS NOT NULL) AS admitted
+           FROM top_proj tp
+           LEFT JOIN LATERAL (SELECT 1 AS ok FROM proxiima_core.live_memory authorized_memory WHERE authorized_memory.t = tp.t AND (authorized_memory.owner_id = ANY($7::uuid[]) OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL AND authorized_memory.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_ids() WHERE owner_id=ANY($7::uuid[])))) AND ($11::text IS NULL OR authorized_memory.kind::text = $11) AND (NOT $10::boolean OR (NULLIF(current_setting(''app.goal_subject'', true), '''') IS NOT NULL AND authorized_memory.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads())) OR EXISTS (SELECT 1 FROM proxiima_core.memory_head authorized_head WHERE authorized_head.owner_id = authorized_memory.owner_id AND authorized_head.t = authorized_memory.t AND authorized_head.handle = authorized_memory.handle)) LIMIT 1) admitted ON true
+          ORDER BY tp.lexical_score DESC, tp.t DESC' USING analyzed, stage_limit, requested_tags, since_time, until_time, before_id, requested_owners, requested_schemas, rescue, heads_only, requested_kind, tag_all, exact_tsq, rescue_tsq LOOP
+        stage_seen := stage_seen + 1;
+        IF rec.admitted THEN
+            out_t := array_append(out_t, rec.t);
+            out_schema := array_append(out_schema, rec.schema_id);
+            out_score := array_append(out_score, rec.lexical_score);
+            EXIT WHEN cardinality(out_t) >= stage_limit;
+        END IF;
+    END LOOP;
+    IF cardinality(out_t) >= stage_limit OR stage_seen < LEAST(stage_limit * 4, 4000) THEN
+        RETURN QUERY SELECT u.t, u.schema_id, u.lexical_score
+                       FROM unnest(out_t, out_schema, out_score) WITH ORDINALITY AS u(t, schema_id, lexical_score, ord)
+                      ORDER BY u.ord;
+        stage_count := cardinality(out_t);
+    ELSE
+        RETURN QUERY EXECUTE '
+         SELECT p.memory_id AS t,
+                p.schema_id,
+                GREATEST(
+                    0.25 + LEAST(COALESCE(ts_rank(p.search_tsv, $14::tsquery, 33), 0.0) * 100.0, 1.0) * 0.20,
                     0.0
                 )::real AS lexical_score
            FROM proxiima_core.projection p
@@ -5079,7 +5266,9 @@ RETURN QUERY EXECUTE '
                  OR proxiima_core.memory_created_at(p.memory_id) >= $4)
             AND ($5::timestamptz IS NULL
                  OR proxiima_core.memory_created_at(p.memory_id) <= $5)
-            AND ($6::uuid IS NULL OR p.memory_id < $6)' || ' ORDER BY lexical_score DESC, p.memory_id DESC LIMIT $2' USING analyzed, candidate_limit - exact_count, requested_tags, since_time, until_time, before_id, requested_owners, requested_schemas, rescue, heads_only, requested_kind, tag_all, exact_tsq, rescue_tsq;
+            AND ($6::uuid IS NULL OR p.memory_id < $6)' || ' ORDER BY lexical_score DESC, p.memory_id DESC' || ' LIMIT $2' USING analyzed, stage_limit, requested_tags, since_time, until_time, before_id, requested_owners, requested_schemas, rescue, heads_only, requested_kind, tag_all, exact_tsq, rescue_tsq;
+        GET DIAGNOSTICS stage_count = ROW_COUNT;
+    END IF;
 END;
 END
 $candidate_function$;$generated_function$;

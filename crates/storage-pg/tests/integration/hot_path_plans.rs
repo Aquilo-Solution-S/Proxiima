@@ -32,7 +32,7 @@ use proxiima_storage_pg::verbs::query::{
     goal_visible_memories_sql_for_tests, inbound_pin_sql_for_tests, memory_page_sql_for_tests,
     ranked_candidate_sql_for_tests, ranked_projection_sql_for_tests, search_admit_sql_for_tests,
     search_owners_sql_for_tests, semantic_candidate_admission_sql_for_tests,
-    set_hnsw_search_sql_for_tests, staged_candidate_sql_for_tests,
+    set_hnsw_search_sql_for_tests, staged_candidate_sql_for_tests, staged_probe_sql_for_tests,
     substring_candidate_sql_for_tests, substring_sql_for_tests,
 };
 use proxiima_storage_pg::verbs::{
@@ -1112,6 +1112,156 @@ async fn exact_matches_that_fill_the_window_end_the_lexical_search() {
     .await;
     let _ = drop_db(&db_name).await;
     result.expect("staged lexical reads failed");
+}
+
+/// The large owner of the bounded-admission gate: most of its notes match
+/// the query…
+const LARGE_OWNER_NOTES: i32 = 16_000;
+/// …and the neighbour whose notes match it too.
+const NEIGHBOUR_MATCHES: i32 = 4_000;
+/// Memory and head rows a window of [`LEXICAL_WINDOW`] may read, far below
+/// the owner's [`LARGE_OWNER_NOTES`]: each stage's probe authorizes at most
+/// four windows of rows.
+const BOUNDED_ADMISSION_READS: i64 = 2_000;
+
+/// Rows the transaction has read from `memory` and `memory_head` so far.
+async fn memory_tuples_read(tx: &mut sqlx::PgConnection) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COALESCE(sum(seq_tup_read + COALESCE(idx_tup_fetch, 0)), 0)::bigint
+           FROM pg_stat_xact_user_tables
+          WHERE schemaname = 'proxiima_core' AND relname IN ('memory', 'memory_head')",
+    )
+    .fetch_one(tx)
+    .await
+}
+
+/// On an owner whose matches number in the tens of thousands, the lexical
+/// function authorizes the rows of its window, not every match: it returns
+/// the single pass's rows and scores while reading a bounded number of
+/// memory and head rows, and its probes reach the owner's matches through
+/// the composite GIN, owner and text condition both.
+#[tokio::test]
+async fn a_large_owner_authorizes_only_its_window() {
+    let db_name = format!("proxiima_test_{}", Uuid::now_v7().simple());
+    if let Err(e) = create_core_db(&db_name).await {
+        panic!("PG required for tests but admin connect failed: {e}");
+    }
+    let url = db_url(&db_name);
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let pg = PgStorage::connect_for_tests(url.clone()).await?;
+        let pool = pg.pool_for_tests();
+        let reader = OwnerId::from(UserId::new(Uuid::now_v7()));
+        seed_projection_corpus(pool, reader, "needle", LARGE_OWNER_NOTES * 9 / 10).await?;
+        seed_projection_corpus(pool, reader, "haystack", LARGE_OWNER_NOTES / 10).await?;
+        let neighbour = OwnerId::from(UserId::new(Uuid::now_v7()));
+        seed_projection_corpus(pool, neighbour, "needle", NEIGHBOUR_MATCHES).await?;
+        sqlx::raw_sql(
+            "VACUUM (ANALYZE) proxiima_core.memory_head, proxiima_core.memory,
+                 proxiima_core.projection, proxiima_core.agent_note_v1",
+        )
+        .execute(pool)
+        .await?;
+
+        let registry = proxiima_core::SpiiceRegistry::new().freeze_or_panic_for_tests();
+        let projections = registry.search_projections();
+        let owners = vec![reader.into_inner()];
+        let schemas = vec!["core/agent-note-v1"];
+        let mut tx = pool.begin().await?;
+        sqlx::query("SET LOCAL ROLE proxiima_search")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "SELECT set_config('app.proxiima_scope', 'owner', true),
+                    set_config('app.owner', $1, true)",
+        )
+        .bind(format!("{{{}}}", reader.into_inner()))
+        .execute(&mut *tx)
+        .await?;
+        // No note holds `omega`: the second query ranks by its rescue stage.
+        for query in ["needle", "needle omega"] {
+            for recency in [false, true] {
+                let before = memory_tuples_read(&mut tx).await?;
+                let rows: Vec<(Uuid, String, f32)> = sqlx::query_as(
+                    "SELECT t, schema_id, lexical_score FROM proxiima_core.search_lexical_candidates(
+                         $1, $2, NULL, NULL, NULL, NULL, $3, $4, true, $5, true, 'fact', false)",
+                )
+                .bind(query)
+                .bind(LEXICAL_WINDOW)
+                .bind(&owners)
+                .bind(&schemas)
+                .bind(recency)
+                .fetch_all(&mut *tx)
+                .await?;
+                let read = memory_tuples_read(&mut tx).await? - before;
+                let single_pass: Vec<(Uuid, String, f32)> =
+                    sqlx::query_as(ranked_candidate_sql_for_tests(projections, recency)?)
+                        .bind(query)
+                        .bind(LEXICAL_WINDOW)
+                        .bind(None::<Vec<String>>)
+                        .bind(None::<time::OffsetDateTime>)
+                        .bind(None::<time::OffsetDateTime>)
+                        .bind(None::<Uuid>)
+                        .bind(&owners)
+                        .bind(&schemas)
+                        .bind(true)
+                        .bind(true)
+                        .bind(Some("fact"))
+                        .bind(false)
+                        .fetch_all(&mut *tx)
+                        .await?;
+                let bits = |rows: &[(Uuid, String, f32)]| {
+                    rows.iter()
+                        .map(|(t, schema, score)| (*t, schema.clone(), score.to_bits()))
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(bits(&rows), bits(&single_pass), "{query} recency={recency}");
+                assert_eq!(rows.len(), usize::try_from(LEXICAL_WINDOW)?, "{query}");
+                assert!(
+                    read < BOUNDED_ADMISSION_READS,
+                    "{query} recency={recency} read {read} memory and head rows for a \
+                     window of {LEXICAL_WINDOW} on {LARGE_OWNER_NOTES} notes"
+                );
+            }
+        }
+
+        let [exact, _, rescue, _] = staged_probe_sql_for_tests(projections)?;
+        for (label, probe, analyzed, exact_tsq) in [
+            ("exact probe", exact, "needle", "needl"),
+            ("rescue probe", rescue, "needle omega", "needl & omega"),
+        ] {
+            let plan: serde_json::Value = sqlx::query_scalar(explain_json(probe))
+                .bind(analyzed)
+                .bind(LEXICAL_WINDOW)
+                .bind(None::<Vec<String>>)
+                .bind(None::<time::OffsetDateTime>)
+                .bind(None::<time::OffsetDateTime>)
+                .bind(None::<Uuid>)
+                .bind(&owners)
+                .bind(&schemas)
+                .bind(true)
+                .bind(true)
+                .bind(Some("fact"))
+                .bind(false)
+                .bind(exact_tsq)
+                .bind("needl | omega")
+                .fetch_one(&mut *tx)
+                .await?;
+            let index_cond = gin_index_cond(&plan, "core_projection_owner_tsv_gin")
+                .unwrap_or_else(|| panic!("the {label} must reach the composite GIN; plan:\n{plan}"));
+            assert!(
+                index_cond.contains("owner_id")
+                    && index_cond.contains("search_tsv")
+                    && index_cond.contains("@@"),
+                "the {label} must index the owner and the text condition; \
+                 index cond was `{index_cond}`; plan:\n{plan}"
+            );
+        }
+        tx.rollback().await?;
+        Ok(())
+    }
+    .await;
+    let _ = drop_db(&db_name).await;
+    result.expect("large-owner bounded admission failed");
 }
 
 /// The lexical candidate function reads the scope's owners once per

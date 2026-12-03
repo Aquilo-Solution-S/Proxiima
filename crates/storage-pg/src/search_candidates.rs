@@ -153,7 +153,7 @@ pub(crate) fn ranked_presence_sql(table: &str) -> Result<SqlText, StorageError> 
     sql.push_ident(&name).push(
         "($1::text, 1::bigint, $2::text[], $3::timestamptz, $4::timestamptz, \
          NULL::uuid, ARRAY[pair.owner_id], ARRAY[pair.schema_id], $7::boolean, \
-         false, $8::boolean, $9::text, $10::boolean))",
+         true, $8::boolean, $9::text, $10::boolean))",
     );
     Ok(sql)
 }
@@ -360,10 +360,17 @@ fn candidate_definitions_for_projection(
 /// The `USING` clause of one candidate statement: `$1` the query, `$2` the
 /// limit, `$3`..`$12` the request's filters in parameter order, then `extra`.
 fn using(query: &'static str, limit: &'static str, extra: &'static str) -> SqlText {
+    let mut sql = using_list(query, limit, extra);
+    sql.push(";");
+    sql
+}
+
+/// [`using`] without its statement's closing semicolon.
+fn using_list(query: &'static str, limit: &'static str, extra: &'static str) -> SqlText {
     SqlText::fill(
         "USING {query}, {limit}, requested_tags, since_time, until_time, before_id, \
          requested_owners, requested_schemas, rescue, heads_only, requested_kind, \
-         tag_all{extra};",
+         tag_all{extra}",
         &[
             ("{query}", &SqlText::new(query)),
             ("{limit}", &SqlText::new(limit)),
@@ -403,9 +410,40 @@ fn single_pass_execution(query: &RankedCandidates) -> SqlText {
 /// words) runs no rescue stage; equality compares `tsquerysend(...)` because
 /// `PostgreSQL`'s `tsquery` `=` ignores prefix (`:*`) and weight modifiers.
 /// Recency order interleaves the two kinds, so one statement over both serves
-/// it.
+/// it. Each stage runs as [`stage_execution`] runs it, for `stage_limit` rows.
 fn staged_execution(stages: &StagedCandidates) -> SqlText {
-    let bound = ", exact_tsq, rescue_tsq";
+    let order_by = |order| {
+        let mut sql = SqlText::new("' ORDER BY ");
+        sql.push(RankedCandidates::order_sql(order)).push("'");
+        sql
+    };
+    let by_recency = |recency: SqlText, relevance: SqlText| {
+        SqlText::fill(
+            "CASE WHEN do_recency THEN {recency} ELSE {relevance} END",
+            &[("{recency}", &recency), ("{relevance}", &relevance)],
+        )
+    };
+    let merged = stage_execution(
+        &literal(&stages.merged.probe(SearchOrder::Recency)),
+        &literal(&stages.merged.full().body),
+        &order_by(SearchOrder::Recency),
+    );
+    let exact = stage_execution(
+        &by_recency(
+            literal(&stages.exact.probe(SearchOrder::Recency)),
+            literal(&stages.exact.probe(SearchOrder::Relevance)),
+        ),
+        &literal(&stages.exact.full().body),
+        &by_recency(
+            order_by(SearchOrder::Recency),
+            order_by(SearchOrder::Relevance),
+        ),
+    );
+    let rescue = stage_execution(
+        &literal(&stages.rescue.probe(SearchOrder::Relevance)),
+        &literal(&stages.rescue.full().body),
+        &order_by(SearchOrder::Relevance),
+    );
     SqlText::fill(
         "DECLARE
     analyzed text := {analyzed};
@@ -414,17 +452,26 @@ fn staged_execution(stages: &StagedCandidates) -> SqlText {
     exact_count bigint := 0;
     do_rescue boolean := COALESCE(rescue, false);
     do_recency boolean := COALESCE(recency, false);
+    stage_limit bigint;
+    stage_seen bigint;
+    stage_count bigint;
+    out_t uuid[];
+    out_schema text[];
+    out_score real[];
+    rec record;
 BEGIN
 IF do_recency AND do_rescue THEN
     rescue_tsq := {rescue_tsq};
     IF rescue_tsq IS NOT NULL AND tsquerysend(rescue_tsq) IS DISTINCT FROM tsquerysend(exact_tsq) THEN
-        RETURN QUERY EXECUTE {merged} || ' ORDER BY {recency} LIMIT $2' {using}
+        stage_limit := candidate_limit;
+{merged}
         RETURN;
     END IF;
 END IF;
 IF exact_tsq IS NOT NULL AND exact_tsq <> ''::tsquery THEN
-    RETURN QUERY EXECUTE {exact} || CASE WHEN do_recency THEN ' ORDER BY {recency}' ELSE ' ORDER BY {relevance}' END || ' LIMIT $2' {using}
-    GET DIAGNOSTICS exact_count = ROW_COUNT;
+    stage_limit := candidate_limit;
+{exact}
+    exact_count := stage_count;
 END IF;
 IF do_recency OR NOT do_rescue OR exact_count >= candidate_limit THEN
     RETURN;
@@ -433,28 +480,64 @@ rescue_tsq := {rescue_tsq};
 IF rescue_tsq IS NULL OR tsquerysend(rescue_tsq) IS NOT DISTINCT FROM tsquerysend(exact_tsq) THEN
     RETURN;
 END IF;
-RETURN QUERY EXECUTE {rescue} || ' ORDER BY {relevance} LIMIT $2' {rescue_using}
+stage_limit := candidate_limit - exact_count;
+{rescue}
 END;",
         &[
             ("{analyzed}", &stages.analyzed_sql("query_text")),
             ("{exact_tsq}", &stages.exact_tsquery_sql("analyzed")),
             ("{rescue_tsq}", &stages.rescue_tsquery_sql("analyzed")),
-            ("{merged}", &literal(&stages.merged.body)),
-            ("{exact}", &literal(&stages.exact.body)),
-            ("{rescue}", &literal(&stages.rescue.body)),
+            ("{merged}", &merged),
+            ("{exact}", &exact),
+            ("{rescue}", &rescue),
+        ],
+    )
+}
+
+/// One stage of [`staged_execution`]: the first `stage_limit` authorized rows
+/// of `full` in `order`, counted into `stage_count`.
+///
+/// The stage walks its probe, which ranks a bounded prefix of the rows `full`
+/// matches before any authorization, in the same order, and keeps the
+/// authorized ones. When those fill the window, or the probe returned fewer
+/// rows than its budget and so every matching row, they are exactly the rows
+/// `full` returns. Otherwise rows beyond the probe may belong in the window,
+/// and the stage runs `full`.
+fn stage_execution(probe: &SqlText, full: &SqlText, order: &SqlText) -> SqlText {
+    let bound = ", exact_tsq, rescue_tsq";
+    SqlText::fill(
+        "    stage_seen := 0;
+    out_t := ARRAY[]::uuid[];
+    out_schema := ARRAY[]::text[];
+    out_score := ARRAY[]::real[];
+    FOR rec IN EXECUTE {probe} {using_list} LOOP
+        stage_seen := stage_seen + 1;
+        IF rec.admitted THEN
+            out_t := array_append(out_t, rec.t);
+            out_schema := array_append(out_schema, rec.schema_id);
+            out_score := array_append(out_score, rec.lexical_score);
+            EXIT WHEN cardinality(out_t) >= stage_limit;
+        END IF;
+    END LOOP;
+    IF cardinality(out_t) >= stage_limit OR stage_seen < {probe_limit} THEN
+        RETURN QUERY SELECT u.t, u.schema_id, u.lexical_score
+                       FROM unnest(out_t, out_schema, out_score) WITH ORDINALITY AS u(t, schema_id, lexical_score, ord)
+                      ORDER BY u.ord;
+        stage_count := cardinality(out_t);
+    ELSE
+        RETURN QUERY EXECUTE {full} || {order} || ' LIMIT $2' {using}
+        GET DIAGNOSTICS stage_count = ROW_COUNT;
+    END IF;",
+        &[
+            ("{probe}", probe),
+            ("{using_list}", &using_list("analyzed", "stage_limit", bound)),
             (
-                "{recency}",
-                &SqlText::new(RankedCandidates::order_sql(SearchOrder::Recency)),
+                "{probe_limit}",
+                &crate::verbs::query::probe_limit_sql("stage_limit"),
             ),
-            (
-                "{relevance}",
-                &SqlText::new(RankedCandidates::order_sql(SearchOrder::Relevance)),
-            ),
-            ("{using}", &using("analyzed", "candidate_limit", bound)),
-            (
-                "{rescue_using}",
-                &using("analyzed", "candidate_limit - exact_count", bound),
-            ),
+            ("{full}", full),
+            ("{order}", order),
+            ("{using}", &using("analyzed", "stage_limit", bound)),
         ],
     )
 }
@@ -625,6 +708,200 @@ mod tests {
         );
         assert!(super::per_owner_call_sql("unqualified").is_err());
         assert!(super::ranked_presence_sql("a.b; DROP TABLE x").is_err());
+    }
+
+    /// The presence probe asks in recency order: any one row answers whether
+    /// a candidate exists, and recency stops at the first instead of scoring
+    /// every match. Rescue still widens it: a recency call with rescue runs
+    /// the statement over both kinds of match.
+    #[test]
+    fn the_presence_probe_asks_in_recency_order() {
+        let sql = super::ranked_presence_sql("proxiima_fixture.note_projection").unwrap();
+        assert!(
+            sql.as_str()
+                .contains("ARRAY[pair.schema_id], $7::boolean, true, $8::boolean"),
+            "{}",
+            sql.as_str()
+        );
+    }
+
+    fn core_note() -> proxiima_core::verbs::schema::MemorySearchProjection {
+        proxiima_core::SpiiceRegistry::new()
+            .freeze_or_panic_for_tests()
+            .search_projections()
+            .iter()
+            .find(|projection| projection.schema_id.as_str() == "core/agent-note-v1")
+            .expect("core/agent-note-v1 is a search surface")
+            .clone()
+    }
+
+    fn core_stages() -> crate::verbs::query::StagedCandidates {
+        match crate::verbs::query::projection_ranked_candidates(&[core_note()]) {
+            Ok(Some(crate::verbs::query::LexicalCandidates::Staged(stages))) => stages,
+            _ => panic!("core's note projection stages its lexical search"),
+        }
+    }
+
+    /// A per-row surface analyzes the query once per registered configuration
+    /// per statement, never once per matching row, and only where a statement
+    /// ranks exact matches: the rescue stage binds its tsquery.
+    #[test]
+    fn the_language_tsqueries_are_computed_once_per_statement() {
+        use proxiima_core::verbs::query::SearchOrder;
+
+        let stages = core_stages();
+        let single_pass =
+            crate::verbs::query::ranked_candidate_sql_for_tests(&[core_note()], false)
+                .expect("single pass");
+        let artifacts = super::candidate_artifacts(&proxiima_core::SPIICE_0).expect("artifacts");
+        let ranks_exact = [
+            stages.exact.full().body,
+            stages.exact.probe(SearchOrder::Relevance),
+            stages.exact.probe(SearchOrder::Recency),
+            stages.merged.full().body,
+            stages.merged.probe(SearchOrder::Recency),
+            single_pass,
+        ];
+        let rescue_only = [
+            stages.rescue.full().body,
+            stages.rescue.probe(SearchOrder::Relevance),
+        ];
+        for sql in ranks_exact.iter().chain(&rescue_only).chain(
+            artifacts
+                .iter()
+                .map(|artifact| &artifact.forward)
+                .collect::<Vec<_>>(),
+        ) {
+            assert!(
+                !sql.as_str()
+                    .contains("websearch_to_tsquery(p.lexical_language"),
+                "{}",
+                sql.as_str()
+            );
+        }
+        for sql in &ranks_exact {
+            let sql = sql.as_str();
+            assert!(
+                sql.contains("lang_tsq AS MATERIALIZED")
+                    && sql.contains("AND lt.config = p.lexical_language")
+                    && sql.contains("ts_rank_cd(p.search_tsv, lt.tsq"),
+                "{sql}"
+            );
+        }
+        for sql in &rescue_only {
+            assert!(!sql.as_str().contains("lang_tsq"), "{}", sql.as_str());
+        }
+        // A pinned surface has one configuration: it ranks on the exact
+        // tsquery itself.
+        let pinned = proxiima_core::verbs::schema::MemorySearchProjection {
+            language: proxiima_core::spiice::LanguagePolicy::Pinned("simple"),
+            ..core_note()
+        };
+        let Ok(Some(crate::verbs::query::LexicalCandidates::Staged(pinned))) =
+            crate::verbs::query::projection_ranked_candidates(&[pinned])
+        else {
+            panic!("a pinned note projection stages too");
+        };
+        assert!(!pinned.exact.full().body.as_str().contains("lang_tsq"));
+    }
+
+    /// A stage that selects one arm's matches scores them on that arm without
+    /// testing the match again; the statement over both still tests each.
+    #[test]
+    fn a_single_arm_stage_scores_without_retesting_its_match() {
+        let stages = core_stages();
+        let exact = stages.exact.full().body;
+        let rescue = stages.rescue.full().body;
+        let merged = stages.merged.full().body;
+        assert!(
+            !exact.as_str().contains("CASE WHEN p.search_tsv @@"),
+            "{}",
+            exact.as_str()
+        );
+        assert!(
+            !rescue.as_str().contains("CASE WHEN $14"),
+            "{}",
+            rescue.as_str()
+        );
+        assert!(!rescue.as_str().contains("CASE WHEN p.search_tsv @@"));
+        assert!(
+            merged
+                .as_str()
+                .contains("CASE WHEN p.search_tsv @@ $13::tsquery")
+                && merged.as_str().contains(
+                    "CASE WHEN $14::tsquery IS NOT NULL AND p.search_tsv @@ $14::tsquery"
+                ),
+            "{}",
+            merged.as_str()
+        );
+    }
+
+    /// A probe ranks a bounded prefix of the projection's matches before any
+    /// authorization, then checks each one's with the full statement's own
+    /// condition, in the same order.
+    #[test]
+    fn a_probe_ranks_the_projection_before_authorizing() {
+        use proxiima_core::verbs::query::SearchOrder;
+
+        let stages = core_stages();
+        for (probe, order) in [
+            (
+                stages.exact.probe(SearchOrder::Relevance),
+                "ORDER BY lexical_score DESC, p.memory_id DESC",
+            ),
+            (
+                stages.exact.probe(SearchOrder::Recency),
+                "ORDER BY p.memory_id DESC",
+            ),
+            (
+                stages.rescue.probe(SearchOrder::Relevance),
+                "ORDER BY lexical_score DESC, p.memory_id DESC",
+            ),
+            (
+                stages.merged.probe(SearchOrder::Recency),
+                "ORDER BY p.memory_id DESC",
+            ),
+        ] {
+            let probe = probe.as_str();
+            let (ranked, authorized) = probe
+                .split_once("FROM top_proj tp")
+                .expect("the probe reads its ranked prefix");
+            assert!(!ranked.contains("authorized_memory"), "{probe}");
+            assert!(
+                ranked.contains(order) && ranked.contains("LIMIT LEAST($2::bigint * 4, 4000)"),
+                "{probe}"
+            );
+            let outer = if order.contains("lexical_score") {
+                "ORDER BY tp.lexical_score DESC, tp.t DESC"
+            } else {
+                "ORDER BY tp.t DESC"
+            };
+            assert!(authorized.trim_end().ends_with(outer), "{probe}");
+            assert!(
+                authorized.contains(
+                    "LEFT JOIN LATERAL (SELECT 1 AS ok FROM proxiima_core.live_memory \
+                     authorized_memory WHERE authorized_memory.t = tp.t AND"
+                ),
+                "{probe}"
+            );
+        }
+        // The full statement authorizes with the same condition, on `p`.
+        let full = stages.exact.full().body;
+        let probe = stages.exact.probe(SearchOrder::Relevance);
+        let condition = |sql: &str, memory_id: &str| {
+            let start = sql
+                .find(&format!("authorized_memory.t = {memory_id}"))
+                .expect("an authorization");
+            let end = sql[start..]
+                .find("authorized_head.handle = authorized_memory.handle")
+                .expect("its head check")
+                + start;
+            sql[start..end].replace(memory_id, "{t}")
+        };
+        assert_eq!(
+            condition(full.as_str(), "p.memory_id"),
+            condition(probe.as_str(), "tp.t")
+        );
     }
 
     /// The lexical function stages only when its exact band's rendered floor

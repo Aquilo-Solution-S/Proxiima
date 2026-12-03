@@ -1516,15 +1516,9 @@ fn ranked_projection_sql(
     } else {
         RankedRows::Exact
     };
-    ranked_projection_sql_parts(
-        spiice,
-        QuerySide::Analyzed,
-        rows,
-        &tag_pred,
-        &admit_side_restriction(req, RANKED_MEMORY_ID)?,
-        None,
-    )
-    .map(|query| query.statement(candidate_order(req)))
+    let admit = admit_side_restriction(req, RANKED_MEMORY_ID)?;
+    ranked_projection_sql_parts(spiice, QuerySide::Analyzed, rows, &tag_pred, None)
+        .map(|parts| parts.body(&admit).statement(candidate_order(req)))
 }
 
 /// One ranked query body, before its closed ordering and limit.
@@ -1572,12 +1566,49 @@ pub(crate) enum LexicalCandidates {
 pub(crate) struct StagedCandidates {
     multilingual: bool,
     /// The rows the exact query matches.
-    pub(crate) exact: RankedCandidates,
+    pub(crate) exact: StagedStatement,
     /// The rows the rescue query matches and the exact one does not.
-    pub(crate) rescue: RankedCandidates,
+    pub(crate) rescue: StagedStatement,
     /// The rows either query matches, for recency order, which interleaves
     /// the two kinds.
-    pub(crate) merged: RankedCandidates,
+    pub(crate) merged: StagedStatement,
+}
+
+/// One stage of the staged function, in its two shapes over one ranked core.
+///
+/// The probe ranks the projection alone and checks each of its first
+/// [`probe_limit_sql`] rows' authorization in the stage's order, so a stage
+/// whose window fills from them never reads the memories of the rows it does
+/// not return. The full statement authorizes every matching row; the function
+/// runs it only when the probe saw its whole budget and still had rows left
+/// to fill, where the probe cannot know which rows lie beyond it.
+pub(crate) struct StagedStatement {
+    parts: RankedParts,
+}
+
+impl StagedStatement {
+    /// Every authorized matching row, before its ordering and limit.
+    pub(crate) fn full(&self) -> RankedCandidates {
+        self.parts
+            .body(&candidate_authorization("p.memory_id", &SqlText::new("")))
+    }
+
+    /// The first [`probe_limit_sql`] of `$2` matching rows in `order`, each as
+    /// `t, schema_id, lexical_score, admitted`, in that order.
+    pub(crate) fn probe(&self, order: SearchOrder) -> SqlText {
+        self.parts.probe(order)
+    }
+}
+
+/// How many projection rows a stage's probe reads for a window of `limit`:
+/// four times the window, so a window survives three rows in four failing
+/// authorization, and never more than 4 000, so the probe stays a bounded
+/// prefix of the full statement.
+pub(crate) fn probe_limit_sql(limit: &'static str) -> SqlText {
+    SqlText::fill(
+        "LEAST({limit} * 4, 4000)",
+        &[("{limit}", &SqlText::new(limit))],
+    )
 }
 
 impl StagedCandidates {
@@ -1620,13 +1651,33 @@ enum QuerySide {
 }
 
 impl QuerySide {
-    /// What precedes the `SELECT`, and what follows the projection's alias
-    /// in its `FROM`.
-    fn prelude(self, multilingual: bool) -> (SqlText, &'static str) {
+    /// The `WITH` entries that precede the `SELECT`, and what follows the
+    /// projection's alias in its `FROM`.
+    fn prelude(self, multilingual: bool) -> (Vec<SqlText>, &'static str) {
         match self {
-            Self::Analyzed => (query_side_cte(multilingual), " p, q"),
-            Self::Bound => (SqlText::new(""), " p"),
+            Self::Analyzed => (vec![query_side_cte(multilingual)], " p, q"),
+            Self::Bound => (Vec::new(), " p"),
         }
+    }
+
+    /// Each registered configuration's exact tsquery, computed once per
+    /// statement rather than once per matching row.
+    fn language_tsqueries(self) -> SqlText {
+        let (text, _, _) = self.operands();
+        let from = match self {
+            Self::Analyzed => ", q",
+            Self::Bound => "",
+        };
+        SqlText::fill(
+            "lang_tsq AS MATERIALIZED (
+             SELECT l.config, websearch_to_tsquery(l.config, {text}) AS tsq
+               FROM proxiima_core.lexical_languages l{from}
+         )",
+            &[
+                ("{text}", &SqlText::new(text)),
+                ("{from}", &SqlText::new(from)),
+            ],
+        )
     }
 
     /// The analyzed text, the exact tsquery and the rescue tsquery.
@@ -1647,24 +1698,26 @@ fn ranked_projection_sql_parts(
     side: QuerySide,
     rows: RankedRows,
     tag_pred: &SqlText,
-    admit_pred: &SqlText,
     rescue_switch: Option<&'static str>,
-) -> Result<RankedCandidates, StorageError> {
+) -> Result<RankedParts, StorageError> {
     let head = spiice.head();
     let table = PgIdent::table(&head.projection_table)?;
     let tsv = "p.search_tsv";
     let multilingual = multilingual(head);
-    let (mut body, from) = side.prelude(multilingual);
-    let (text, exact_tsq, rescue_tsq) = side.operands();
+    let (mut ctes, from) = side.prelude(multilingual);
+    let (_, exact_tsq, rescue_tsq) = side.operands();
     // A per-row surface ranks each row against the query analyzed in the
-    // row's own configuration.
-    let rank_tsq = if multilingual {
-        SqlText::fill(
-            "websearch_to_tsquery(p.lexical_language, {text})",
-            &[("{text}", &SqlText::new(text))],
-        )
+    // row's own configuration: one tsquery per registered configuration,
+    // joined on the row's. Every row's configuration is registered (its
+    // column references `lexical_languages`), and the function asserts the
+    // owner scope that reads them, so the join keeps every row.
+    let ranks_exact = !matches!(rows, RankedRows::RescueOnly);
+    let per_language = multilingual && ranks_exact;
+    let rank_tsq = if per_language {
+        ctes.push(side.language_tsqueries());
+        "lt.tsq"
     } else {
-        SqlText::new(exact_tsq)
+        exact_tsq
     };
     let weights = rank_weight_array(head)?;
     // The score windows and the `ts_rank` normalization flags are READ OFF
@@ -1686,30 +1739,18 @@ fn ranked_projection_sql_parts(
         .push(tsv)
         .push(" @@ ")
         .push(rescue_tsq);
-    let mut exact_score = SqlText::new("CASE WHEN ");
-    exact_score.push_text(&exact_match).push(
-        "
-                         THEN ",
-    );
+    let mut exact_score = SqlText::new("");
     push_band_floor(&mut exact_score, exact)?;
     exact_score
         .push(" + LEAST(COALESCE(ts_rank_cd(")
         .push_text(&weights)
         .push(tsv)
         .push(", ")
-        .push_text(&rank_tsq);
+        .push(rank_tsq);
     push_normalization(&mut exact_score, exact);
     exact_score.push("), 0.0), 1.0) * ");
     push_band_width(&mut exact_score, exact)?;
-    exact_score.push(
-        "
-                         ELSE 0.0 END",
-    );
-    let mut rescue_score = SqlText::new("CASE WHEN ");
-    rescue_score.push_text(&rescue_match).push(
-        "
-                    THEN ",
-    );
+    let mut rescue_score = SqlText::new("");
     push_band_floor(&mut rescue_score, rescue_band)?;
     rescue_score
         .push(" + LEAST(COALESCE(ts_rank(")
@@ -1720,11 +1761,8 @@ fn ranked_projection_sql_parts(
     push_normalization(&mut rescue_score, rescue_band);
     rescue_score.push("), 0.0) * 100.0, 1.0) * ");
     push_band_width(&mut rescue_score, rescue_band)?;
-    rescue_score.push(
-        "
-                    ELSE 0.0 END",
-    );
-    // A row scores the higher of the arms that rank it.
+    // A row scores the higher of the arms that rank it. A statement that
+    // selects one arm's rows has already matched each of them on that arm.
     let (scores, matched) = match rows {
         RankedRows::Exact => (exact_score, exact_match),
         RankedRows::RescueOnly => {
@@ -1736,43 +1774,67 @@ fn ranked_projection_sql_parts(
             (rescue_score, matched)
         }
         RankedRows::Both => {
-            let mut scores = exact_score;
-            scores.push(", ").push_text(&rescue_score);
+            let scores = SqlText::fill(
+                "CASE WHEN {exact_match}
+                         THEN {exact_score}
+                         ELSE 0.0 END, CASE WHEN {rescue_match}
+                    THEN {rescue_score}
+                    ELSE 0.0 END",
+                &[
+                    ("{exact_match}", &exact_match),
+                    ("{exact_score}", &exact_score),
+                    ("{rescue_match}", &rescue_match),
+                    ("{rescue_score}", &rescue_score),
+                ],
+            );
             let mut matched = exact_match;
             matched.push(" OR (").push_text(&rescue_match).push(")");
             (scores, matched)
         }
     };
-    body.push(
+    let mut select = SqlText::new(
         "
          SELECT p.memory_id AS t,
                 p.schema_id,
                 GREATEST(
                     ",
-    )
-    .push_text(&scores)
-    .push(
-        ",
+    );
+    select
+        .push_text(&scores)
+        .push(
+            ",
                     0.0
                 )::real AS lexical_score
            FROM ",
-    )
-    .push_ident(&table)
-    .push(from)
-    .push(
+        )
+        .push_ident(&table)
+        .push(from);
+    if per_language {
+        select.push(", lang_tsq lt");
+    }
+    select.push(
         "
           WHERE p.owner_id = ANY($7::uuid[])
-            AND p.schema_id = ANY($8::text[])
+            AND p.schema_id = ANY($8::text[])",
+    );
+    if per_language {
+        select.push(
+            "
+            AND lt.config = p.lexical_language",
+        );
+    }
+    select
+        .push(
+            "
             AND (",
-    )
-    .push_text(&matched)
-    .push(
-        ")
+        )
+        .push_text(&matched)
+        .push(
+            ")
             ",
-    )
-    .push_text(tag_pred)
-    .push_text(admit_pred)
-    .push(
+        )
+        .push_text(tag_pred);
+    let tail = SqlText::new(
         "
             AND ($4::timestamptz IS NULL
                  OR proxiima_core.memory_created_at(p.memory_id) >= $4)
@@ -1780,7 +1842,67 @@ fn ranked_projection_sql_parts(
                  OR proxiima_core.memory_created_at(p.memory_id) <= $5)
             AND ($6::uuid IS NULL OR p.memory_id < $6)",
     );
-    Ok(RankedCandidates { body })
+    Ok(RankedParts { ctes, select, tail })
+}
+
+/// One ranked query, split where its statements place their authorization:
+/// the `WITH` entries, the `SELECT` through the projection's own predicates,
+/// and the time and cursor predicates that close its `WHERE`.
+struct RankedParts {
+    ctes: Vec<SqlText>,
+    select: SqlText,
+    tail: SqlText,
+}
+
+impl RankedParts {
+    /// `WITH` and the entries, the probe's `extra` last, or nothing.
+    fn with(&self, extra: Option<&SqlText>) -> SqlText {
+        let mut sql = SqlText::new("");
+        for (index, cte) in self.ctes.iter().chain(extra).enumerate() {
+            sql.push(if index == 0 { "WITH " } else { ", " })
+                .push_text(cte);
+        }
+        sql
+    }
+
+    /// The statement that authorizes each matching row with `admit_pred`.
+    fn body(&self, admit_pred: &SqlText) -> RankedCandidates {
+        let mut body = self.with(None);
+        body.push_text(&self.select)
+            .push_text(admit_pred)
+            .push_text(&self.tail);
+        RankedCandidates { body }
+    }
+
+    /// The first [`probe_limit_sql`] of `$2` matching rows in `order`, ranked
+    /// on the projection alone, then each one's authorization in that order.
+    fn probe(&self, order: SearchOrder) -> SqlText {
+        let mut top = SqlText::new("top_proj AS MATERIALIZED (");
+        top.push_text(&self.select)
+            .push_text(&self.tail)
+            .push("\n          ORDER BY ")
+            .push(RankedCandidates::order_sql(order))
+            .push("\n          LIMIT ")
+            .push_text(&probe_limit_sql("$2::bigint"))
+            .push(")");
+        let mut sql = self.with(Some(&top));
+        sql.push(
+            "
+         SELECT tp.t, tp.schema_id, tp.lexical_score, (admitted.ok IS NOT NULL) AS admitted
+           FROM top_proj tp
+           LEFT JOIN LATERAL (SELECT 1 AS ok FROM proxiima_core.live_memory authorized_memory WHERE ",
+        )
+        .push_text(&candidate_authorization_body("tp.t", &SqlText::new("")))
+        .push(
+            " LIMIT 1) admitted ON true
+          ORDER BY ",
+        )
+        .push(match order {
+            SearchOrder::Relevance => "tp.lexical_score DESC, tp.t DESC",
+            SearchOrder::Recency => "tp.t DESC",
+        });
+        sql
+    }
 }
 
 /// Whether every exact score the ranked statements render lies above every
@@ -1854,9 +1976,9 @@ pub(crate) fn projection_ranked_candidates(
     let candidates = if bands_are_disjoint(spiice.bands)? {
         LexicalCandidates::Staged(StagedCandidates {
             multilingual: multilingual(spiice.head()),
-            exact: candidate_statement(&spiice, QuerySide::Bound, RankedRows::Exact)?,
-            rescue: candidate_statement(&spiice, QuerySide::Bound, RankedRows::RescueOnly)?,
-            merged: candidate_statement(&spiice, QuerySide::Bound, RankedRows::Both)?,
+            exact: staged_statement(&spiice, RankedRows::Exact)?,
+            rescue: staged_statement(&spiice, RankedRows::RescueOnly)?,
+            merged: staged_statement(&spiice, RankedRows::Both)?,
         })
     } else {
         LexicalCandidates::SinglePass(candidate_statement(
@@ -1878,6 +2000,23 @@ fn candidate_statement(
     rows: RankedRows,
 ) -> Result<RankedCandidates, StorageError> {
     let admit = candidate_authorization("p.memory_id", &SqlText::new(""));
+    candidate_parts(spiice, side, rows).map(|parts| parts.body(&admit))
+}
+
+/// A stage of the staged function: its full statement and its probe.
+fn staged_statement(
+    spiice: &SpiiceScan<'_>,
+    rows: RankedRows,
+) -> Result<StagedStatement, StorageError> {
+    candidate_parts(spiice, QuerySide::Bound, rows).map(|parts| StagedStatement { parts })
+}
+
+/// The candidate statements' ranked core, before their authorization.
+fn candidate_parts(
+    spiice: &SpiiceScan<'_>,
+    side: QuerySide,
+    rows: RankedRows,
+) -> Result<RankedParts, StorageError> {
     // The scope's owners as one value per statement: the function's own
     // `search_path` keeps the planner from inlining it, so a bare call runs
     // once for every row the tsquery matches.
@@ -1891,7 +2030,7 @@ fn candidate_statement(
         QuerySide::Analyzed => Some("$9::boolean"),
         QuerySide::Bound => None,
     };
-    ranked_projection_sql_parts(spiice, side, rows, &tags, &admit, rescue_switch)
+    ranked_projection_sql_parts(spiice, side, rows, &tags, rescue_switch)
 }
 
 /// The participating schemas the candidate functions render: those on core
@@ -2048,8 +2187,17 @@ fn candidate_tags(column: &SqlText) -> SqlText {
 fn candidate_authorization(memory_id: &'static str, head_filter: &SqlText) -> SqlText {
     let mut sql = SqlText::new(
         " AND EXISTS (SELECT 1 FROM proxiima_core.live_memory authorized_memory \
-         WHERE authorized_memory.t = ",
+         WHERE ",
     );
+    sql.push_text(&candidate_authorization_body(memory_id, head_filter))
+        .push(")");
+    sql
+}
+
+/// The condition [`candidate_authorization`] asks of `authorized_memory`,
+/// the live memory version `memory_id`.
+fn candidate_authorization_body(memory_id: &'static str, head_filter: &SqlText) -> SqlText {
+    let mut sql = SqlText::new("authorized_memory.t = ");
     sql
     .push(memory_id)
     .push(" \
@@ -2065,7 +2213,7 @@ fn candidate_authorization(memory_id: &'static str, head_filter: &SqlText) -> Sq
          AND authorized_head.t = authorized_memory.t \
          AND authorized_head.handle = authorized_memory.handle")
     .push_text(head_filter)
-    .push(")))");
+    .push("))");
     sql
 }
 
@@ -2285,7 +2433,7 @@ fn search_admit_sql(heads_only: bool) -> SqlText {
 /// `q.any_tsq`, each computed once.
 fn query_side_cte(multilingual: bool) -> SqlText {
     SqlText::fill(
-        "WITH analyzed_query AS MATERIALIZED (
+        "analyzed_query AS MATERIALIZED (
              SELECT {analyzed} AS analyzed
          ), q AS MATERIALIZED (
              SELECT s.analyzed,
@@ -3283,9 +3431,38 @@ pub fn staged_candidate_sql_for_tests(
 ) -> Result<[SqlText; 3], StorageError> {
     match projection_ranked_candidates(projections)? {
         Some(LexicalCandidates::Staged(stages)) => Ok([
-            stages.exact.statement(SearchOrder::Relevance),
-            stages.rescue.statement(SearchOrder::Relevance),
-            stages.merged.statement(SearchOrder::Recency),
+            stages.exact.full().statement(SearchOrder::Relevance),
+            stages.rescue.full().statement(SearchOrder::Relevance),
+            stages.merged.full().statement(SearchOrder::Recency),
+        ]),
+        Some(LexicalCandidates::SinglePass(_)) => Err(StorageError::Internal(
+            "the projections' bands overlap; their function runs the single pass".into(),
+        )),
+        None => Err(StorageError::Internal(
+            "no ranked arm in the projections".into(),
+        )),
+    }
+}
+
+/// The probes of the migrated `search_lexical_candidates` function's stages,
+/// for the plan pins: the exact stage's in relevance and in recency order,
+/// the rescue stage's in relevance order, and the recency statement's. They
+/// bind what [`staged_candidate_sql_for_tests`]'s statements bind.
+///
+/// # Errors
+///
+/// As [`staged_candidate_sql_for_tests`].
+#[cfg(any(test, feature = "testkit"))]
+#[doc(hidden)]
+pub fn staged_probe_sql_for_tests(
+    projections: &[MemorySearchProjection],
+) -> Result<[SqlText; 4], StorageError> {
+    match projection_ranked_candidates(projections)? {
+        Some(LexicalCandidates::Staged(stages)) => Ok([
+            stages.exact.probe(SearchOrder::Relevance),
+            stages.exact.probe(SearchOrder::Recency),
+            stages.rescue.probe(SearchOrder::Relevance),
+            stages.merged.probe(SearchOrder::Recency),
         ]),
         Some(LexicalCandidates::SinglePass(_)) => Err(StorageError::Internal(
             "the projections' bands overlap; their function runs the single pass".into(),

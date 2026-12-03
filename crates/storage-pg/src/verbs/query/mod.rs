@@ -44,7 +44,7 @@ pub(crate) use memories::query_memories_on_connection;
 #[cfg(any(test, feature = "testkit"))]
 pub use memories::{memory_page_sql_for_tests, memory_page_sql_for_tests_with_schemas};
 pub(crate) use search::{
-    LexicalCandidates, RankedCandidates, StagedCandidates, SubstringCandidates,
+    LexicalCandidates, RankedCandidates, StagedCandidates, SubstringCandidates, probe_limit_sql,
     projection_ranked_candidates, projection_substring_candidates,
 };
 pub(crate) use search::{SEARCH_OWNERS_SQL, search_memories_on_connection};
@@ -53,7 +53,7 @@ pub use search::{
     goal_visible_memories_sql_for_tests, ranked_candidate_sql_for_tests,
     ranked_projection_sql_for_tests, search_admit_sql_for_tests, search_owners_sql_for_tests,
     semantic_candidate_admission_sql_for_tests, staged_candidate_sql_for_tests,
-    substring_candidate_sql_for_tests, substring_sql_for_tests,
+    staged_probe_sql_for_tests, substring_candidate_sql_for_tests, substring_sql_for_tests,
 };
 #[cfg(any(test, feature = "testkit"))]
 pub use series_handle::explain_owned_head_handle_for_tests;

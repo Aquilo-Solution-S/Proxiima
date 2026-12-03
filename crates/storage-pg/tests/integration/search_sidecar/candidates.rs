@@ -1106,3 +1106,211 @@ async fn empty_exact_query_with_nonempty_rescue_matches_single_pass() -> TestRes
     }
     Ok(())
 }
+
+/// A stage whose probe finds its whole budget of best matches unauthorized
+/// still returns the single pass's rows: superseded versions outrank and
+/// outdate every live match, in both arms, so each stage's probe reads only
+/// rows a heads-only call does not admit, and the stage runs its full
+/// statement.
+#[tokio::test]
+async fn a_probe_of_unauthorized_matches_falls_back_to_the_full_stage() -> TestResult {
+    let (pg, _database) = fresh_pg("staged_lexical_probe_fallback").await;
+    let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+    let scope = owner_scope_for_tests(&[owner]);
+    // Live matches first, so every superseded version is newer.
+    let mut live_exact = Vec::new();
+    for n in 1..=3 {
+        live_exact.push(
+            seed_note(
+                &pg,
+                owner,
+                &format!("live {n}"),
+                "a harbor lantern among many other quiet filler words",
+            )
+            .await?,
+        );
+    }
+    for n in 1..=10 {
+        seed_note(
+            &pg,
+            owner,
+            &format!("live quay {n}"),
+            "the harbor quay among many other quiet filler words",
+        )
+        .await?;
+    }
+    // More than four windows of each kind: the probe of a five-row window
+    // reads twenty rows.
+    let mut drafts = Vec::new();
+    for n in 1..=25 {
+        drafts.push(
+            TestNote::new(&format!("draft {n}"), &"harbor lantern ".repeat(8))
+                .create(&pg, owner)
+                .await?,
+        );
+        drafts.push(
+            TestNote::new(&format!("rescue draft {n}"), &"harbor ".repeat(8))
+                .create(&pg, owner)
+                .await?,
+        );
+    }
+    for draft in drafts {
+        TestNote::new("rewritten", "meadow")
+            .handle(draft.handle)
+            .create(&pg, owner)
+            .await?;
+    }
+    let registry = proxiima_core::SpiiceRegistry::new().freeze_or_panic_for_tests();
+    let owners = [owner.into_inner()];
+    let base = LexicalCall {
+        limit: 5,
+        ..LexicalCall::new("harbor lantern", &owners, &["core/agent-note-v1"], "fact")
+    };
+    for rescue in [Some(true), Some(false)] {
+        for recency in [Some(false), Some(true)] {
+            let call = LexicalCall {
+                rescue,
+                recency,
+                ..base.clone()
+            };
+            let (rows, single_pass) =
+                lexical_and_single_pass(&pg, &scope, registry.search_projections(), &call).await?;
+            assert_single_pass_rows(&rows, &single_pass, &call);
+            let expected = if rescue == Some(true) { 5 } else { 3 };
+            assert_eq!(rows.len(), expected, "{call:?}");
+        }
+    }
+    // Relevance with rescue: the three live exact matches, then two live
+    // rescue matches.
+    let (rows, _) =
+        lexical_and_single_pass(&pg, &scope, registry.search_projections(), &base).await?;
+    let mut exact: Vec<Uuid> = rows[..3].iter().map(|row| row.0).collect();
+    exact.sort_unstable();
+    live_exact.sort_unstable();
+    assert_eq!(exact, live_exact);
+    // A probe that reads every heads-only match unauthorized, including the
+    // live ones, falls back to an empty full stage.
+    let call = LexicalCall {
+        kind: Some("abstraction"),
+        ..base.clone()
+    };
+    let (rows, single_pass) =
+        lexical_and_single_pass(&pg, &scope, registry.search_projections(), &call).await?;
+    assert_single_pass_rows(&rows, &single_pass, &call);
+    assert!(rows.is_empty());
+    // Without the head restriction the superseded versions are admitted,
+    // and the probe fills the window from them.
+    for recency in [Some(false), Some(true)] {
+        let call = LexicalCall {
+            heads_only: false,
+            recency,
+            ..base.clone()
+        };
+        let (rows, single_pass) =
+            lexical_and_single_pass(&pg, &scope, registry.search_projections(), &call).await?;
+        assert_single_pass_rows(&rows, &single_pass, &call);
+        assert_eq!(rows.len(), 5, "{call:?}");
+    }
+    Ok(())
+}
+
+/// Notes in two registered languages rank each against the query analyzed
+/// in its own configuration, as the single pass ranks them.
+#[tokio::test]
+async fn notes_in_two_languages_rank_as_the_single_pass_ranks_them() -> TestResult {
+    let (pg, _database) = fresh_pg("staged_lexical_two_languages").await;
+    let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+    let scope = owner_scope_for_tests(&[owner]);
+    for n in 1..=6 {
+        seed_note_lang(
+            &pg,
+            owner,
+            &format!("Getriebe {n}"),
+            &format!("{}die Antriebswelle im Getriebe", "Lager ".repeat(n)),
+            Some("german"),
+            &[],
+        )
+        .await?;
+        seed_note_lang(
+            &pg,
+            owner,
+            &format!("gearbox {n}"),
+            &format!("{}the drive shafts of the Getriebe", "bearings ".repeat(n)),
+            Some("english"),
+            &[],
+        )
+        .await?;
+    }
+    let mut tx = pg.pool_for_tests().begin().await?;
+    let languages: Vec<String> =
+        sqlx::query_scalar("SELECT config::text FROM proxiima_core.lexical_languages ORDER BY 1")
+            .fetch_all(&mut *tx)
+            .await?;
+    tx.rollback().await?;
+    assert!(
+        languages.contains(&"english".to_owned()) && languages.contains(&"german".to_owned()),
+        "{languages:?}"
+    );
+    let registry = proxiima_core::SpiiceRegistry::new().freeze_or_panic_for_tests();
+    let owners = [owner.into_inner()];
+    let base = LexicalCall::new("Getriebe", &owners, &["core/agent-note-v1"], "fact");
+    for query in [
+        "Getriebe",
+        "Getriebe Lager",
+        "shafts Antriebswelle",
+        "bearings",
+    ] {
+        for rescue in [Some(true), Some(false)] {
+            for recency in [Some(false), Some(true)] {
+                for limit in [2, 8, 40] {
+                    let call = LexicalCall {
+                        query,
+                        limit,
+                        rescue,
+                        recency,
+                        ..base.clone()
+                    };
+                    let (rows, single_pass) =
+                        lexical_and_single_pass(&pg, &scope, registry.search_projections(), &call)
+                            .await?;
+                    assert_single_pass_rows(&rows, &single_pass, &call);
+                }
+            }
+        }
+    }
+    let (rows, _) = lexical_and_single_pass(
+        &pg,
+        &scope,
+        registry.search_projections(),
+        &LexicalCall {
+            limit: 40,
+            ..base.clone()
+        },
+    )
+    .await?;
+    assert_eq!(rows.len(), 12, "both languages match `Getriebe`");
+    // Independent check that per-row language ranking uses the row's German
+    // tsquery rather than the English deployment tsquery: German stems
+    // `Antriebswellen` to `antriebswell`, whereas English leaves it unstemmed
+    // and would score every German row at the exact floor.
+    let (german_rows, _) = lexical_and_single_pass(
+        &pg,
+        &scope,
+        registry.search_projections(),
+        &LexicalCall {
+            query: "Antriebswellen",
+            limit: 40,
+            rescue: Some(false),
+            ..base.clone()
+        },
+    )
+    .await?;
+    assert_eq!(german_rows.len(), 6, "all six German notes match");
+    assert!(
+        german_rows
+            .iter()
+            .all(|row| f32::from_bits(row.2) > exact_floor()),
+        "German-stemmed matches must score above the exact floor: {german_rows:?}"
+    );
+    Ok(())
+}
