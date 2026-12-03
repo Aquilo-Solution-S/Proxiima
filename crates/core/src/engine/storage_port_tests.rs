@@ -595,6 +595,7 @@ mod storage_port_tests_support {
             options: crate::EmbeddingReconcileOptions<'_>,
             policy: crate::EmbeddingRuntimePolicy,
             stop: &crate::storage_ports::ReconcileStop,
+            _cursor: &crate::storage_ports::ReconcileCursor,
             proof: crate::OperatorMaintenanceProof,
         ) -> Result<crate::ReconcileUntilOutcome, StorageError> {
             if stop.is_stopped() || stop.deadline_expired() {
@@ -607,6 +608,13 @@ mod storage_port_tests_support {
                 .map(crate::ReconcileUntilOutcome::Settled)
         }
 
+        async fn end_reconcile_backend(
+            &self,
+            _backend: &crate::storage_ports::ReconcileBackend,
+            _proof: crate::OperatorMaintenanceProof,
+        ) -> Result<crate::storage_ports::ReconcileBackendProbe, StorageError> {
+            Ok(crate::storage_ports::ReconcileBackendProbe::Gone)
+        }
         async fn embedding_owner_page(
             &self,
             _after: Option<crate::OwnerId>,

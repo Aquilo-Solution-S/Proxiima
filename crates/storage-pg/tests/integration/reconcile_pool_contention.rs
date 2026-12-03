@@ -95,6 +95,8 @@ async fn a_sweep_wider_than_the_pool_queues_every_owner_without_a_pool_timeout()
                 Some(100),
                 std::future::pending(),
                 None,
+                &proxiima_core::storage_ports::ReconcileCursor::default(),
+                &proxiima_core::storage_ports::UnsettledBackends::default(),
             )
             .await?;
         let elapsed = started.elapsed();

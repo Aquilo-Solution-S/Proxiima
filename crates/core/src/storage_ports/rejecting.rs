@@ -575,8 +575,19 @@ impl EmbeddingMaintenancePort for RejectingStorage {
         _options: super::embeddings::EmbeddingReconcileOptions<'_>,
         _policy: crate::EmbeddingRuntimePolicy,
         _stop: &super::embeddings::ReconcileStop,
+        _cursor: &super::embeddings::ReconcileCursor,
         _proof: OperatorMaintenanceProof,
     ) -> Result<super::embeddings::ReconcileUntilOutcome, StorageError> {
+        Err(StorageError::Internal(
+            "RejectingStorage rejects embedding maintenance".into(),
+        ))
+    }
+
+    async fn end_reconcile_backend(
+        &self,
+        _backend: &super::embeddings::ReconcileBackend,
+        _proof: OperatorMaintenanceProof,
+    ) -> Result<crate::storage_ports::ReconcileBackendProbe, StorageError> {
         Err(StorageError::Internal(
             "RejectingStorage rejects embedding maintenance".into(),
         ))
@@ -1155,11 +1166,20 @@ impl EmbeddingMaintenancePort for RouteFloorsForTests {
         options: super::embeddings::EmbeddingReconcileOptions<'_>,
         policy: crate::EmbeddingRuntimePolicy,
         stop: &super::embeddings::ReconcileStop,
+        cursor: &super::embeddings::ReconcileCursor,
         proof: OperatorMaintenanceProof,
     ) -> Result<super::embeddings::ReconcileUntilOutcome, StorageError> {
         RejectingStorage
-            .reconcile_embeddings_until(options, policy, stop, proof)
+            .reconcile_embeddings_until(options, policy, stop, cursor, proof)
             .await
+    }
+
+    async fn end_reconcile_backend(
+        &self,
+        backend: &super::embeddings::ReconcileBackend,
+        proof: OperatorMaintenanceProof,
+    ) -> Result<crate::storage_ports::ReconcileBackendProbe, StorageError> {
+        RejectingStorage.end_reconcile_backend(backend, proof).await
     }
 
     async fn embedding_owner_page(

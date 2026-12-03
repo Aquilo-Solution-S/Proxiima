@@ -6,6 +6,7 @@ use crate::sidecars::int_to_u64;
 
 use super::ensure_nonnegative_limit;
 
+use proxiima_core::storage_ports::{ReconcileBackend, ReconcileBackendProbe, UnsettledBackends};
 pub use proxiima_core::{
     EmbeddingReconcileOptions, EmbeddingReconcileOutcome, EmbeddingReconcileScope,
 };
@@ -31,16 +32,92 @@ const RECLAIM_OWNER_PAGE: i64 = proxiima_core::ledger!(Proxiima.Embeddings.recon
 /// `$10`, when set, names the only Owners whose candidates are enqueued: the
 /// Owners of a pass over every Owner that [`PAGE_OWNERS_SQL`] found and
 /// whose minimum route revision admits the pass.
+///
+/// The page reads an index range whatever the corpus holds: over every Owner
+/// the key index from `$8` on, and for named Owners (`$7`) each Owner's
+/// `(owner_id, t)` range from `$8`, or from its own start `$11` (aligned with
+/// `$7`, null for none) where that is later, at most `$9` rows each, merged in
+/// key order. `walk` steps through a named Owner's range one row at a time,
+/// each step the first row after the last in `(owner_id, t)` order: a
+/// `LIMIT 1` that `memory_owner_t_handle_idx` answers without sorting,
+/// however the statistics stand. Read as one ordered range with a limit, the
+/// planner could read the key index filtered by Owner, or the Owner's whole
+/// range and sort it. Each row the page keeps is then probed by key for being
+/// forgotten (`live`). `$8` is never null (the nil key starts a pass), so the
+/// range bound is an index condition in a generic plan as well. `settled_to`
+/// is the last key before the first candidate the page did not enqueue, one
+/// the limit left or that lost its Owner, live-state or lock recheck: the end
+/// of the prefix whose every candidate was enqueued.
+///
+/// `Since` folds its age into `$8`: a key's first 48 bits are its creation
+/// time in milliseconds, so the memories created at or after `since` are the
+/// keys after [`since_floor`], an index bound like the cursor. The age filter
+/// in the statement states the same condition.
+///
+/// A page is one transaction of its own: the backend's identity read before
+/// it opens, `BEGIN`, the platform binding, the `transaction_timeout` read and
+/// its arming (one or two statements), the route admission (one lock per
+/// named Owner, one read of their stored routes, and the settlement of each
+/// Owner's route), this statement (the only one that reads memories), the
+/// route persistence (one statement per Owner whose route it raises or
+/// records) and `COMMIT`. This statement probes at most `$9` keys per named
+/// Owner before the merge keeps `$9` of them; each kept row is then probed
+/// once each for being forgotten, its head and its embedding head, and
+/// locked if it is a candidate.
 const RECONCILE_EMBEDDINGS_SQL: &str = "
-WITH page AS MATERIALIZED (
-     SELECT m.t, m.handle, m.owner_id
-       FROM proxiima_core.live_memory m
-      WHERE ($8::uuid IS NULL OR m.t > $8)
-        AND ($7::uuid[] IS NULL OR m.owner_id = ANY($7::uuid[]))
-        AND ($3::text <> 'since'
-             OR proxiima_core.memory_created_at(m.t) >= $4)
-      ORDER BY m.t ASC
-      LIMIT $9
+WITH RECURSIVE named AS (
+     SELECT DISTINCT n.owner_id, GREATEST(n.after, $8::uuid) AS after
+       FROM unnest($7::uuid[], $11::uuid[]) AS n(owner_id, after)
+ ),
+ walk(owner_id, t, handle, depth) AS (
+     SELECT named.owner_id, f.t, f.handle, 1
+       FROM named
+      CROSS JOIN LATERAL (
+            SELECT m.t, m.handle
+              FROM proxiima_core.memory_including_forgotten m
+             WHERE (m.owner_id, m.t) > (named.owner_id, named.after)
+               AND m.owner_id <= named.owner_id
+               AND ($3::text <> 'since'
+                    OR proxiima_core.memory_created_at(m.t) >= $4)
+             ORDER BY m.owner_id, m.t
+             LIMIT 1
+      ) f
+     UNION ALL
+     SELECT w.owner_id, f.t, f.handle, w.depth + 1
+       FROM walk w
+      CROSS JOIN LATERAL (
+            SELECT m.t, m.handle
+              FROM proxiima_core.memory_including_forgotten m
+             WHERE (m.owner_id, m.t) > (w.owner_id, w.t)
+               AND m.owner_id <= w.owner_id
+               AND ($3::text <> 'since'
+                    OR proxiima_core.memory_created_at(m.t) >= $4)
+             ORDER BY m.owner_id, m.t
+             LIMIT 1
+      ) f
+      WHERE w.depth < $9
+ ),
+ page AS MATERIALIZED (
+     (SELECT m.t, m.handle, m.owner_id, true AS live
+        FROM proxiima_core.live_memory m
+       WHERE $7::uuid[] IS NULL
+         AND m.t > $8::uuid
+         AND ($3::text <> 'since'
+              OR proxiima_core.memory_created_at(m.t) >= $4)
+       ORDER BY m.t ASC
+       LIMIT $9)
+     UNION ALL
+     (SELECT k.t, k.handle, k.owner_id, COALESCE(lv.live, false) AS live
+        FROM (SELECT w.t, w.handle, w.owner_id
+                FROM walk w
+               ORDER BY w.t ASC
+               LIMIT $9) k
+        LEFT JOIN LATERAL (
+             SELECT true AS live
+               FROM proxiima_core.live_memory l
+              WHERE l.t = k.t
+              LIMIT 1
+        ) lv ON true)
  ),
  scoped AS MATERIALIZED (
      SELECT p.t AS memory_id,
@@ -61,7 +138,8 @@ WITH page AS MATERIALIZED (
                AND eh.dim = $6
              LIMIT 1
        ) h2 ON true
-      WHERE mh.schema_id <> ALL($5::text[])
+      WHERE p.live
+        AND mh.schema_id <> ALL($5::text[])
  ),
  eligible AS MATERIALIZED (
      SELECT s.*
@@ -117,7 +195,15 @@ WITH page AS MATERIALIZED (
      (SELECT count(*)::bigint FROM limited) AS scanned,
      (SELECT count(*)::bigint FROM inserted) AS enqueued,
      (SELECT count(*)::bigint FROM page) AS examined,
-     (SELECT t FROM page ORDER BY t DESC LIMIT 1) AS last_examined";
+     (SELECT t FROM page ORDER BY t DESC LIMIT 1) AS last_examined,
+     (SELECT p.t
+        FROM page p
+       WHERE p.t < ALL (
+             SELECT e.memory_id
+               FROM eligible e
+              WHERE NOT EXISTS (SELECT 1 FROM limited l WHERE l.memory_id = e.memory_id))
+       ORDER BY p.t DESC
+       LIMIT 1) AS settled_to";
 
 /// The Owners of the page [`RECONCILE_EMBEDDINGS_SQL`] reads over every
 /// Owner, with its `$3, $4, $8, $9` bound here as `$1, $2, $3, $4`, in id
@@ -127,7 +213,7 @@ SELECT DISTINCT p.owner_id
   FROM (
      SELECT m.owner_id
        FROM proxiima_core.live_memory m
-      WHERE ($3::uuid IS NULL OR m.t > $3)
+      WHERE m.t > $3::uuid
         AND ($1::text <> 'since'
              OR proxiima_core.memory_created_at(m.t) >= $2)
       ORDER BY m.t ASC
@@ -226,6 +312,7 @@ pub(super) async fn reconcile_embeddings_with_reclaim_page_for_tests(
         stale_claim_timeout_seconds,
         None,
         None,
+        None,
         reclaim_owner_page,
     ))
     .await
@@ -256,19 +343,21 @@ pub(crate) async fn reconcile_embeddings_with_platform(
 }
 
 pub(crate) async fn reconcile_embeddings_with_platform_until(
-    pool: &PgPool,
+    _pool: &PgPool,
     platform: &crate::PgPlatformScope,
     options: EmbeddingReconcileOptions<'_>,
     stale_claim_timeout_seconds: i64,
     stop: &proxiima_core::storage_ports::ReconcileStop,
+    cursor: &proxiima_core::storage_ports::ReconcileCursor,
 ) -> Result<proxiima_core::ReconcileUntilOutcome, StorageError> {
-    Box::pin(reconcile_embeddings_inner(
-        pool,
+    Box::pin(reconcile_embeddings_paged(
         platform,
         options,
         stale_claim_timeout_seconds,
         None,
         Some(stop),
+        Some(cursor),
+        RECLAIM_OWNER_PAGE,
     ))
     .await
 }
@@ -394,14 +483,17 @@ async fn apply_transaction_deadline_timeouts(
 
 /// Grace window for bounded cleanup (`ROLLBACK` or settling a healthy read
 /// after explicit stop) when no tighter wall-clock deadline is attached; when
-/// a deadline IS attached, cleanup is strictly capped at that deadline and
-/// never overruns it.
+/// a deadline IS attached, `ROLLBACK` is capped at that deadline. Confirming
+/// that a backend exited after `25P04` or a `FATAL` error is cleanup of a
+/// transaction the deadline already ended: it gets this whole window from the
+/// error, not what is left of the deadline.
 const ROLLBACK_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Cleanup reserve carved out inside an attached wall-clock deadline when
-/// arming PostgreSQL's `transaction_timeout` so server-side `25P04` delivery
-/// or client `ROLLBACK` finishes strictly before the caller's absolute
-/// deadline (`Proxiima.Embeddings.startupReconcileSeconds`).
+/// arming PostgreSQL's `transaction_timeout` so server-side `25P04` reaches
+/// the client, or a client `ROLLBACK` finishes, before the caller's absolute
+/// deadline (`Proxiima.Embeddings.startupReconcileSeconds`) drops the
+/// statement in flight.
 const CLEANUP_RESERVE: std::time::Duration = std::time::Duration::from_millis(250);
 
 fn reserved_tx_budget(remaining: std::time::Duration) -> std::time::Duration {
@@ -409,15 +501,6 @@ fn reserved_tx_budget(remaining: std::time::Duration) -> std::time::Duration {
     remaining
         .saturating_sub(reserve)
         .max(std::time::Duration::from_millis(1))
-}
-
-#[derive(Clone, Copy)]
-struct BackendId {
-    pid: i32,
-    backend_start: time::OffsetDateTime,
-    postmaster_start: time::OffsetDateTime,
-    system_identifier: i64,
-    timeline_id: i32,
 }
 
 /// One explicit platform transaction owned by its raw `PoolConnection`.
@@ -430,9 +513,14 @@ struct BackendId {
 /// [`sqlx::pool::PoolConnection::detach`] to synchronously release the pool
 /// permit and close the socket without entering `SQLx`'s background
 /// `return_to_pool` cleanup.
+///
+/// Opened under a stop that carries [`UnsettledBackends`], the transaction's
+/// backend stays recorded there until PostgreSQL confirms the transaction
+/// settled: a confirmed `COMMIT` or `ROLLBACK`, or the backend seen to exit.
 struct ReconcileTx {
     conn: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
-    backend: Option<BackendId>,
+    backend: Option<ReconcileBackend>,
+    unsettled: Option<UnsettledBackends>,
 }
 
 impl ReconcileTx {
@@ -440,15 +528,37 @@ impl ReconcileTx {
         Self {
             conn: Some(conn),
             backend: None,
+            unsettled: None,
         }
     }
 
-    fn set_backend(&mut self, backend: BackendId) {
+    /// Name the connection's backend, and record it in `unsettled` until
+    /// the transaction settles.
+    fn track(&mut self, backend: ReconcileBackend, unsettled: Option<&UnsettledBackends>) {
         self.backend = Some(backend);
+        if let Some(unsettled) = unsettled {
+            unsettled.record(backend);
+            self.unsettled = Some(unsettled.clone());
+        }
     }
 
-    const fn backend_id(&self) -> Option<BackendId> {
-        self.backend
+    fn settled(&self) {
+        if let (Some(unsettled), Some(backend)) = (&self.unsettled, self.backend) {
+            unsettled.settle(&backend);
+        }
+    }
+
+    /// Discard the connection, then confirm within [`ROLLBACK_GRACE`] that its
+    /// backend exited, which settles its record.
+    async fn discard_and_confirm_exit(self, platform: &crate::PgPlatformScope) -> bool {
+        let backend = self.backend;
+        let unsettled = self.unsettled.clone();
+        self.discard();
+        let exited = confirm_backend_exited(platform, backend).await;
+        if exited && let (Some(unsettled), Some(backend)) = (unsettled, backend) {
+            unsettled.settle(&backend);
+        }
+        exited
     }
 
     fn conn_mut(&mut self) -> &mut sqlx::PgConnection {
@@ -460,6 +570,7 @@ impl ReconcileTx {
     /// Return the connection cleanly to the pool after a confirmed `COMMIT` or
     /// `ROLLBACK`.
     fn return_clean(mut self) {
+        self.settled();
         drop(self.conn.take());
     }
 
@@ -573,10 +684,10 @@ fn is_pg_session_terminated(err: &sqlx::Error) -> bool {
         })
 }
 
-/// Confirm via `pg_stat_activity` strictly within `deadline` (or at most
-/// [`ROLLBACK_GRACE`] when no tighter deadline is attached) that PostgreSQL
-/// finished `proc_exit` (`ShutdownPostgres` -> `AbortOutOfAnyTransaction` ->
-/// `LockReleaseAll` -> `pgstat_beshutdown_hook`) for `backend`.
+/// Confirm via `pg_stat_activity`, within [`ROLLBACK_GRACE`] of the error that
+/// ended the transaction, that PostgreSQL finished `proc_exit`
+/// (`ShutdownPostgres` -> `AbortOutOfAnyTransaction` -> `LockReleaseAll` ->
+/// `pgstat_beshutdown_hook`) for `backend`.
 ///
 /// PostgreSQL 18 flushes `FATAL`/`PANIC` `ErrorResponse` frames (including
 /// `25P04` `transaction_timeout`) before `proc_exit` aborts the open
@@ -585,59 +696,20 @@ fn is_pg_session_terminated(err: &sqlx::Error) -> bool {
 /// report `Unsettled` whenever confirmation does not succeed within the bound.
 async fn confirm_backend_exited(
     platform: &crate::PgPlatformScope,
-    backend: Option<BackendId>,
-    deadline: Option<tokio::time::Instant>,
+    backend: Option<ReconcileBackend>,
 ) -> bool {
     let Some(backend) = backend else {
         return false;
     };
-    let now = tokio::time::Instant::now();
-    let cap = match deadline {
-        Some(deadline) => {
-            if now >= deadline {
-                return false;
-            }
-            deadline.min(now + ROLLBACK_GRACE)
-        }
-        None => now + ROLLBACK_GRACE,
-    };
+    let cap = tokio::time::Instant::now() + ROLLBACK_GRACE;
     let Some(Ok(mut conn)) = await_deadline(Some(cap), platform.acquire_connection()).await else {
         return false;
     };
     loop {
-        // Verify the probe reached the exact PostgreSQL postmaster instance and
-        // timeline that opened the transaction (`pg_postmaster_start_time()`,
-        // `pg_control_system().system_identifier`, and
-        // `pg_control_checkpoint().timeline_id`). After a failover or pool
-        // reroute onto another PostgreSQL instance, `pg_stat_activity` on the
-        // new instance never contains the old backend, so probing without
-        // instance proof would falsely confirm settlement while instance A may
-        // still hold transaction locks.
-        let check = sqlx::query_as::<_, (bool, bool)>(
-            "SELECT (
-                 pg_postmaster_start_time() = $3
-                 AND cs.system_identifier = $4
-                 AND cc.timeline_id = $5
-             ) AS same_instance,
-             EXISTS(
-                 SELECT 1
-                   FROM pg_stat_activity
-                  WHERE pid = $1
-                    AND backend_start = $2
-             ) AS backend_alive
-               FROM pg_control_system() cs
-              CROSS JOIN pg_control_checkpoint() cc",
-        )
-        .bind(backend.pid)
-        .bind(backend.backend_start)
-        .bind(backend.postmaster_start)
-        .bind(backend.system_identifier)
-        .bind(backend.timeline_id)
-        .fetch_one(&mut *conn);
-        match await_deadline(Some(cap), check).await {
-            Some(Ok((false, _))) => return false,
-            Some(Ok((true, false))) => return true,
-            Some(Ok((true, true))) => {
+        match await_deadline(Some(cap), probe_backend(&mut conn, &backend)).await {
+            Some(Ok(ReconcileBackendProbe::OtherInstance)) => return false,
+            Some(Ok(ReconcileBackendProbe::Gone)) => return true,
+            Some(Ok(ReconcileBackendProbe::Running)) => {
                 let now = tokio::time::Instant::now();
                 if now >= cap {
                     return false;
@@ -653,6 +725,46 @@ async fn confirm_backend_exited(
     }
 }
 
+/// What `conn`'s instance shows of `backend`. The probe first verifies that
+/// it reached the instance and timeline that ran `backend`
+/// (`pg_postmaster_start_time()`, `pg_control_system().system_identifier`,
+/// `pg_control_checkpoint().timeline_id`): after a failover or a pool reroute
+/// onto another instance, that instance's `pg_stat_activity` never shows the
+/// old backend, so its absence there would falsely settle a transaction the
+/// old instance may still run.
+async fn probe_backend(
+    conn: &mut sqlx::PgConnection,
+    backend: &ReconcileBackend,
+) -> Result<ReconcileBackendProbe, sqlx::Error> {
+    let (same_instance, alive) = sqlx::query_as::<_, (bool, bool)>(
+        "SELECT (
+             pg_postmaster_start_time() = $3
+             AND cs.system_identifier = $4
+             AND cc.timeline_id = $5
+         ) AS same_instance,
+         EXISTS(
+             SELECT 1
+               FROM pg_stat_activity
+              WHERE pid = $1
+                AND backend_start = $2
+         ) AS backend_alive
+           FROM pg_control_system() cs
+          CROSS JOIN pg_control_checkpoint() cc",
+    )
+    .bind(backend.pid)
+    .bind(backend.backend_start)
+    .bind(backend.postmaster_start)
+    .bind(backend.system_identifier)
+    .bind(backend.timeline_id)
+    .fetch_one(conn)
+    .await?;
+    Ok(match (same_instance, alive) {
+        (false, _) => ReconcileBackendProbe::OtherInstance,
+        (true, true) => ReconcileBackendProbe::Running,
+        (true, false) => ReconcileBackendProbe::Gone,
+    })
+}
+
 /// Settle one reconcile transaction against `stop` and `cap`:
 ///
 /// - On deadline expiry or bounded stop expiry during the statement (`None`):
@@ -663,10 +775,10 @@ async fn confirm_backend_exited(
 ///   responses (including `25P04` `transaction_timeout`), PostgreSQL 18 flushes
 ///   the error frame before `proc_exit` aborts the transaction and releases
 ///   locks; discard the connection and confirm backend exit via
-///   [`confirm_backend_exited`] strictly within `deadline` before reporting
-///   `DeadlineExpired` or propagating `Err`, otherwise report `Unsettled`. For
-///   non-fatal errors, confirm `ROLLBACK` via [`ReconcileTx::rollback_or_discard`]
-///   or report `Unsettled`.
+///   [`confirm_backend_exited`], within its own [`ROLLBACK_GRACE`] whatever is
+///   left of `deadline`, before reporting `DeadlineExpired` or propagating
+///   `Err`, otherwise report `Unsettled`. For non-fatal errors, confirm
+///   `ROLLBACK` via [`ReconcileTx::rollback_or_discard`] or report `Unsettled`.
 /// - On step success (`Some(Ok(value))`): roll back if `stop.deadline_expired()`,
 ///   otherwise await `COMMIT` bounded by `stop` and `deadline`. Any unconfirmed
 ///   `COMMIT` (deadline, stop grace expiry, `FATAL`, or transport error)
@@ -691,9 +803,7 @@ async fn settle_reconcile_tx<T>(
         }
         Some(Err(step_err)) => match step_err {
             ReconcileStepError::Sqlx(err) if cap.is_deadline_timeout(&err) => {
-                let backend = tx.backend_id();
-                tx.discard();
-                if confirm_backend_exited(platform, backend, deadline).await {
+                if tx.discard_and_confirm_exit(platform).await {
                     Ok(ReconcileSettlement::DeadlineExpired)
                 } else {
                     tracing::warn!(
@@ -705,9 +815,7 @@ async fn settle_reconcile_tx<T>(
                 }
             }
             ReconcileStepError::Sqlx(err) if is_pg_session_terminated(&err) => {
-                let backend = tx.backend_id();
-                tx.discard();
-                if stop.is_none() || confirm_backend_exited(platform, backend, deadline).await {
+                if stop.is_none() || tx.discard_and_confirm_exit(platform).await {
                     Err(map_err(err))
                 } else {
                     tracing::warn!(
@@ -779,9 +887,7 @@ async fn commit_reconcile_tx<T>(
         }
         Some(Err(err)) => {
             if cap.is_deadline_timeout(&err) {
-                let backend = tx.backend_id();
-                tx.discard();
-                if Box::pin(confirm_backend_exited(platform, backend, deadline)).await {
+                if Box::pin(tx.discard_and_confirm_exit(platform)).await {
                     Ok(ReconcileSettlement::DeadlineExpired)
                 } else {
                     tracing::warn!(
@@ -908,6 +1014,28 @@ async fn begin_platform_tx_until(
     }
 
     let mut tx = ReconcileTx::new(conn);
+    // Name the backend before any transaction opens on it, so that every
+    // transaction this pass leaves unconfirmed can be seen to end.
+    if let Some(stop) = stop {
+        match await_bounded_on_stop(Some(stop), deadline, fetch_backend_id(tx.conn_mut())).await {
+            Some(Ok(Some(backend))) => tx.track(backend, stop.unsettled()),
+            Some(Ok(None)) => {
+                tx.return_clean();
+                return Err(StorageError::Unavailable(
+                    "reconcile connection's backend is missing from pg_stat_activity".into(),
+                ));
+            }
+            Some(Err(err)) => {
+                tx.discard();
+                return Err(map_err(err));
+            }
+            // No transaction opened: nothing waits to settle.
+            None => {
+                tx.discard();
+                return Ok(BeginTxOutcome::Stopped);
+            }
+        }
+    }
     match await_bounded_on_stop(
         stop,
         deadline,
@@ -942,30 +1070,12 @@ async fn begin_platform_tx_until(
     if stop.is_some_and(|s| s.is_stopped() || s.deadline_expired()) {
         return Ok(rollback_on_setup_stop(tx, deadline).await);
     }
-    if stop.is_some() {
-        match await_bounded_on_stop(stop, deadline, fetch_backend_id(tx.conn_mut())).await {
-            Some(Ok(Some(backend))) => tx.set_backend(backend),
-            Some(Ok(None)) => {}
-            Some(Err(err)) => {
-                return if tx.rollback_or_discard(deadline).await {
-                    Err(map_err(err))
-                } else {
-                    Ok(BeginTxOutcome::Unsettled)
-                };
-            }
-            None => {
-                tx.discard();
-                return Ok(BeginTxOutcome::Unsettled);
-            }
-        }
-        if stop.is_some_and(|s| s.is_stopped() || s.deadline_expired()) {
-            return Ok(rollback_on_setup_stop(tx, deadline).await);
-        }
-    }
     arm_deadline_timeout_in_tx(platform, tx, stop, deadline).await
 }
 
-async fn fetch_backend_id(conn: &mut sqlx::PgConnection) -> Result<Option<BackendId>, sqlx::Error> {
+async fn fetch_backend_id(
+    conn: &mut sqlx::PgConnection,
+) -> Result<Option<ReconcileBackend>, sqlx::Error> {
     let row = sqlx::query_as::<_, (i32, time::OffsetDateTime, time::OffsetDateTime, i64, i32)>(
         "SELECT pg_backend_pid(),
                 a.backend_start,
@@ -981,7 +1091,7 @@ async fn fetch_backend_id(conn: &mut sqlx::PgConnection) -> Result<Option<Backen
     .fetch_optional(conn)
     .await?;
     Ok(row.map(
-        |(pid, backend_start, postmaster_start, system_identifier, timeline_id)| BackendId {
+        |(pid, backend_start, postmaster_start, system_identifier, timeline_id)| ReconcileBackend {
             pid,
             backend_start,
             postmaster_start,
@@ -1018,9 +1128,7 @@ async fn arm_deadline_timeout_in_tx(
     {
         Some(Ok(cap)) => cap,
         Some(Err(err)) if is_pg_session_terminated(&err) => {
-            let backend = tx.backend_id();
-            tx.discard();
-            return if confirm_backend_exited(platform, backend, deadline).await {
+            return if tx.discard_and_confirm_exit(platform).await {
                 Err(map_err(err))
             } else {
                 Ok(BeginTxOutcome::Unsettled)
@@ -1072,6 +1180,7 @@ async fn reconcile_embeddings_inner(
         stale_claim_timeout_seconds,
         lease,
         stop,
+        None,
         RECLAIM_OWNER_PAGE,
     )
     .await
@@ -1083,6 +1192,7 @@ async fn reconcile_embeddings_paged(
     stale_claim_timeout_seconds: i64,
     lease: Option<&crate::maintenance_lease::MaintenanceLease>,
     stop: Option<&proxiima_core::storage_ports::ReconcileStop>,
+    cursor: Option<&proxiima_core::storage_ports::ReconcileCursor>,
     reclaim_owner_page: i64,
 ) -> Result<proxiima_core::ReconcileUntilOutcome, StorageError> {
     let mut budget = resolve_reconcile_limit(options.limit)?;
@@ -1110,6 +1220,13 @@ async fn reconcile_embeddings_paged(
         }
     }
 
+    let mut sweep = cursor.zip(options.owners).map(|(cursor, owners)| Sweep {
+        cursor,
+        owners,
+        options,
+        settled_prefix: true,
+    });
+    let mut starts = sweep.as_ref().map(Sweep::starts);
     // One page per transaction bounds the result cardinality and downstream head probes.
     let mut after = None;
     loop {
@@ -1131,7 +1248,7 @@ async fn reconcile_embeddings_paged(
         let page = await_bounded_on_stop(
             stop,
             deadline,
-            reconcile_page(tx.conn_mut(), options, budget, after),
+            reconcile_page(tx.conn_mut(), options, budget, after, starts.as_deref()),
         )
         .await;
         let page = extend_lease_step(tx.conn_mut(), lease, page).await;
@@ -1147,15 +1264,117 @@ async fn reconcile_embeddings_paged(
                     return Ok(proxiima_core::ReconcileUntilOutcome::Unsettled(total));
                 }
             };
+        if let Some(sweep) = &mut sweep {
+            sweep.settle(&page);
+        }
         total.scanned += page.scanned;
         total.enqueued += page.enqueued;
         total.skipped += page.scanned.saturating_sub(page.enqueued);
         budget = budget.saturating_sub(i64::try_from(page.scanned).unwrap_or(i64::MAX));
         match page.next {
             Some(next) if budget > 0 => after = Some(next),
-            _ => return Ok(proxiima_core::ReconcileUntilOutcome::Settled(total)),
+            Some(_) => return Ok(proxiima_core::ReconcileUntilOutcome::Settled(total)),
+            None => {
+                if let Some(sweep) = &sweep
+                    && let Some(starts) = &mut starts
+                    && sweep.reached_the_end(starts)
+                    && budget > 0
+                {
+                    after = None;
+                    continue;
+                }
+                return Ok(proxiima_core::ReconcileUntilOutcome::Settled(total));
+            }
         }
     }
+}
+
+/// A pass over named Owners as part of the sweeps `cursor` holds.
+struct Sweep<'a> {
+    cursor: &'a proxiima_core::storage_ports::ReconcileCursor,
+    owners: &'a [OwnerId],
+    options: EmbeddingReconcileOptions<'a>,
+    /// Whether every page so far enqueued every candidate it found: only
+    /// that prefix moves the cursor.
+    settled_prefix: bool,
+}
+
+impl Sweep<'_> {
+    /// Where each Owner's range starts: where its sweep settled to.
+    fn starts(&self) -> Vec<uuid::Uuid> {
+        self.owners
+            .iter()
+            .map(|owner| {
+                self.cursor
+                    .after(owner, self.options.space, self.options.scope)
+                    .unwrap_or_else(uuid::Uuid::nil)
+            })
+            .collect()
+    }
+
+    /// Move the cursor over the prefix `page` settled, while every page
+    /// before it settled whole.
+    fn settle(&mut self, page: &ReconcilePage) {
+        if !self.settled_prefix {
+            return;
+        }
+        if let Some(key) = page.settled_to {
+            self.cursor
+                .advance(self.owners, self.options.space, self.options.scope, key);
+        }
+        self.settled_prefix = page.settled_to == page.last;
+    }
+
+    /// The ranges from `starts` are read to their end. A sweep that settled
+    /// them starts again at the first memory; true when this pass began
+    /// further on, so it goes on from there with `starts` reset.
+    fn reached_the_end(&self, starts: &mut [uuid::Uuid]) -> bool {
+        if !self.settled_prefix {
+            return false;
+        }
+        self.cursor
+            .restart(self.owners, self.options.space, self.options.scope);
+        let resumed = starts.iter().any(|start| !start.is_nil());
+        starts.fill(uuid::Uuid::nil());
+        resumed
+    }
+}
+
+/// End `backend` if its instance still shows it, waiting up to
+/// [`ROLLBACK_GRACE`] for it to exit, and answer what the instance shows
+/// after. Every statement runs on one connection that [`probe_backend`]
+/// verified reached `backend`'s instance first: another instance's answer is
+/// [`ReconcileBackendProbe::OtherInstance`] and terminates nothing. A reused
+/// `pid` has another `backend_start`, so no other backend is touched. The
+/// connection leaves the pool and closes after, so a caller that drops the
+/// call midway leaves no pooled connection mid-statement.
+///
+/// # Errors
+///
+/// Maps SQL and pool failures through the shared mapper.
+pub(crate) async fn end_reconcile_backend(
+    platform: &crate::PgPlatformScope,
+    backend: &ReconcileBackend,
+) -> Result<ReconcileBackendProbe, StorageError> {
+    let mut conn = platform.acquire_connection().await?.detach();
+    let probe = probe_backend(&mut conn, backend).await.map_err(map_err)?;
+    if probe != ReconcileBackendProbe::Running {
+        return Ok(probe);
+    }
+    let grace_ms = i64::try_from(ROLLBACK_GRACE.as_millis()).unwrap_or(i64::MAX);
+    sqlx::query(
+        "SELECT pg_terminate_backend(a.pid, $3)
+           FROM pg_stat_activity a
+          WHERE a.pid = $1
+            AND a.backend_start = $2",
+    )
+    .bind(backend.pid)
+    .bind(backend.backend_start)
+    .bind(grace_ms)
+    .fetch_all(&mut conn)
+    .await
+    .map_err(map_err)?;
+    probe_backend(&mut conn, backend).await.map_err(map_err)
 }
 
 /// `owner`'s reconcile in every space of `options`, in one transaction that
@@ -1249,6 +1468,7 @@ pub(crate) async fn reconcile_owner_embeddings(
                         space_options(space, pass, budget),
                         budget,
                         after,
+                        None,
                     )
                     .await
                     .map_err(step_storage_error)?;
@@ -1469,9 +1689,24 @@ impl From<super::route_revision::AdmissionError> for ReconcileStepError {
 struct ReconcilePage {
     scanned: u64,
     enqueued: u64,
-    /// The last head the page read, when the page was full and more may
-    /// follow it.
+    /// The last key before the first candidate the page did not enqueue,
+    /// or [`Self::last`] when it enqueued every one.
+    settled_to: Option<uuid::Uuid>,
+    /// The last head the page read.
+    last: Option<uuid::Uuid>,
+    /// [`Self::last`] when the page was full and more may follow it.
     next: Option<uuid::Uuid>,
+}
+
+/// The largest key below every memory created at or after `since`: the
+/// millisecond `since` falls in, rounded up, in a key's first 48 bits and
+/// nothing after them. A memory key carries its version after those bits, so
+/// no memory has this key.
+pub(super) fn since_floor(since: time::OffsetDateTime) -> uuid::Uuid {
+    const MILLIS_MAX: i128 = (1 << 48) - 1;
+    let millis = (since.unix_timestamp_nanos() + 999_999).div_euclid(1_000_000);
+    let millis = u128::try_from(millis.clamp(0, MILLIS_MAX)).unwrap_or_default();
+    uuid::Uuid::from_u128(millis << 80)
 }
 
 async fn reconcile_page(
@@ -1479,12 +1714,18 @@ async fn reconcile_page(
     options: EmbeddingReconcileOptions<'_>,
     limit: i64,
     after: Option<uuid::Uuid>,
+    starts: Option<&[uuid::Uuid]>,
 ) -> Result<ReconcilePage, ReconcileStepError> {
     let (scope, since) = match options.scope {
         EmbeddingReconcileScope::MissingOnly => ("missing_only", None),
         EmbeddingReconcileScope::IncludeStale => ("include_stale", None),
         EmbeddingReconcileScope::Since(since) => ("since", Some(since)),
     };
+    // Every memory key follows the nil key, so a pass starts there, or at
+    // the age `Since` names.
+    let after = after
+        .unwrap_or_else(uuid::Uuid::nil)
+        .max(since.map_or_else(uuid::Uuid::nil, since_floor));
 
     // Route revision locks, after the lease and before the enqueue touches
     // a row: a pass whose route a model move left behind queues nothing for
@@ -1507,25 +1748,29 @@ async fn reconcile_page(
     let owner_ids: Option<Vec<uuid::Uuid>> = options
         .owners
         .map(|owners| owners.iter().copied().map(OwnerId::into_inner).collect());
-    let row: (i64, i64, i64, Option<uuid::Uuid>) = sqlx::query_as(RECONCILE_EMBEDDINGS_SQL)
-        .bind(options.space.model_id())
-        .bind(limit)
-        .bind(scope)
-        .bind(since)
-        .bind(options.non_embeddable_schemas)
-        .bind(crate::pgvector::Lane::of(options.space.dim()).width)
-        .bind(owner_ids)
-        .bind(after)
-        .bind(RECONCILE_PAGE)
-        .bind(enqueue_owners)
-        .fetch_one(&mut *pool)
-        .await
-        .map_err(ReconcileStepError::Sqlx)?;
+    let row: (i64, i64, i64, Option<uuid::Uuid>, Option<uuid::Uuid>) =
+        sqlx::query_as(RECONCILE_EMBEDDINGS_SQL)
+            .bind(options.space.model_id())
+            .bind(limit)
+            .bind(scope)
+            .bind(since)
+            .bind(options.non_embeddable_schemas)
+            .bind(crate::pgvector::Lane::of(options.space.dim()).width)
+            .bind(owner_ids)
+            .bind(after)
+            .bind(RECONCILE_PAGE)
+            .bind(enqueue_owners)
+            .bind(starts)
+            .fetch_one(&mut *pool)
+            .await
+            .map_err(ReconcileStepError::Sqlx)?;
     route.persist_raw(&mut *pool).await?;
 
     Ok(ReconcilePage {
         scanned: int_to_u64(row.0, "scanned").map_err(ReconcileStepError::Storage)?,
         enqueued: int_to_u64(row.1, "enqueued").map_err(ReconcileStepError::Storage)?,
+        settled_to: row.4,
+        last: row.3,
         next: if int_to_u64(row.2, "examined").map_err(ReconcileStepError::Storage)?
             == u64::try_from(RECONCILE_PAGE).unwrap_or(u64::MAX)
         {
@@ -1569,28 +1814,54 @@ pub(super) async fn settle_reconcile_tx_for_tests(
     ))
 }
 
+/// Settle against `stop` a reconcile transaction that PostgreSQL ended with
+/// `transaction_timeout` (`25P04`), and say whether it settled as
+/// [`ReconcileSettlement::DeadlineExpired`].
+#[cfg(test)]
+pub(super) async fn settle_transaction_timeout_for_tests(
+    platform: &crate::PgPlatformScope,
+    stop: &proxiima_core::storage_ports::ReconcileStop,
+) -> Result<bool, StorageError> {
+    let (_begin_tx, begin_stop) = proxiima_core::storage_ports::ReconcileStop::channel();
+    let BeginTxOutcome::Started(mut tx, _) =
+        begin_platform_tx_until(platform, Some(&begin_stop)).await?
+    else {
+        panic!("reconcile transaction must start");
+    };
+    // A one-millisecond timer ends the transaction in whichever statement
+    // PostgreSQL next reaches an interrupt check.
+    let armed_at = tokio::time::Instant::now();
+    let err = match apply_transaction_deadline_timeouts(tx.conn_mut(), 1, armed_at).await {
+        Err(err) => err,
+        Ok(_) => sqlx::query("SELECT pg_sleep(60)")
+            .execute(tx.conn_mut())
+            .await
+            .expect_err("transaction_timeout ends the statement"),
+    };
+    let cap = DeadlineTimeoutCap {
+        tx_deadline: Some(armed_at),
+    };
+    assert!(cap.is_deadline_timeout(&err), "expected 25P04, got {err}");
+    Ok(matches!(
+        settle_reconcile_tx(
+            platform,
+            tx,
+            Some(Err::<(), _>(ReconcileStepError::Sqlx(err))),
+            Some(stop),
+            cap,
+            |()| false,
+        )
+        .await?,
+        ReconcileSettlement::DeadlineExpired
+    ))
+}
+
 #[cfg(test)]
 pub(super) async fn confirm_backend_exited_for_tests(
     platform: &crate::PgPlatformScope,
-    pid: i32,
-    backend_start: time::OffsetDateTime,
-    postmaster_start: time::OffsetDateTime,
-    system_identifier: i64,
-    timeline_id: i32,
-    deadline: Option<tokio::time::Instant>,
+    backend: ReconcileBackend,
 ) -> bool {
-    confirm_backend_exited(
-        platform,
-        Some(BackendId {
-            pid,
-            backend_start,
-            postmaster_start,
-            system_identifier,
-            timeline_id,
-        }),
-        deadline,
-    )
-    .await
+    confirm_backend_exited(platform, Some(backend)).await
 }
 
 #[cfg(test)]
@@ -1721,9 +1992,7 @@ async fn finish_readonly_reconcile_until<T>(
         Some(Err(super::route_revision::AdmissionError::Sqlx(err)))
             if cap.is_deadline_timeout(&err) =>
         {
-            let backend = tx.backend_id();
-            tx.discard();
-            if confirm_backend_exited(platform, backend, deadline).await {
+            if tx.discard_and_confirm_exit(platform).await {
                 Ok(BoundedReadOutcome::Stopped)
             } else {
                 tracing::warn!(
@@ -1737,9 +2006,7 @@ async fn finish_readonly_reconcile_until<T>(
         Some(Err(super::route_revision::AdmissionError::Sqlx(err)))
             if is_pg_session_terminated(&err) =>
         {
-            let backend = tx.backend_id();
-            tx.discard();
-            if confirm_backend_exited(platform, backend, deadline).await {
+            if tx.discard_and_confirm_exit(platform).await {
                 Err(map_err(err))
             } else {
                 tracing::warn!(

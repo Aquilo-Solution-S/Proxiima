@@ -2269,7 +2269,14 @@ impl Engine {
         limit: Option<i64>,
     ) -> Result<crate::EmbeddingReconcileOutcome, StorageError> {
         match self
-            .reconcile_embeddings_until(scope, limit, std::future::pending(), None)
+            .reconcile_embeddings_until(
+                scope,
+                limit,
+                std::future::pending(),
+                None,
+                &crate::storage_ports::ReconcileCursor::default(),
+                &crate::storage_ports::UnsettledBackends::default(),
+            )
             .await?
         {
             crate::ReconcileUntilOutcome::Settled(outcome)
@@ -2289,7 +2296,11 @@ impl Engine {
     /// disconnects without confirmed settlement from PostgreSQL, returns
     /// [`crate::ReconcileUntilOutcome::Unsettled`] so the caller does not
     /// acknowledge quiescence or start draining while PostgreSQL may still
-    /// hold that transaction's locks.
+    /// hold that transaction's locks; `unsettled` then names the backends
+    /// that ran them, for the caller to end
+    /// ([`Self::end_reconcile_backend`]). Each Owner's scan resumes after
+    /// `cursor` and advances it, so a later pass with the same cursor reads
+    /// on from where this one stopped.
     ///
     /// # Errors
     ///
@@ -2300,6 +2311,8 @@ impl Engine {
         limit: Option<i64>,
         stop: F,
         deadline: Option<tokio::time::Instant>,
+        cursor: &crate::storage_ports::ReconcileCursor,
+        unsettled: &crate::storage_ports::UnsettledBackends,
     ) -> Result<crate::ReconcileUntilOutcome, StorageError>
     where
         F: std::future::Future<Output = ()> + Send,
@@ -2314,6 +2327,7 @@ impl Engine {
             stop,
             deadline,
             |stop| async move {
+                let stop = stop.with_unsettled(unsettled.clone());
                 // The minimum route revision of each Owner of the page being
                 // routed, read once with the page. A first lookup takes its
                 // Owner's entry; a lookup again after a stale refusal finds
@@ -2367,6 +2381,7 @@ impl Engine {
                                     },
                                     self.embedding_runtime_policy(),
                                     stop,
+                                    cursor,
                                     crate::storage_ports::OperatorMaintenanceProof::new(),
                                 )
                                 .await
@@ -2377,6 +2392,26 @@ impl Engine {
             },
         )
         .await
+    }
+
+    /// End a backend a reconcile pass left unconfirmed, if it still runs,
+    /// and answer whether it is seen gone.
+    ///
+    /// # Errors
+    ///
+    /// Returns storage errors from the probe.
+    pub async fn end_reconcile_backend(
+        &self,
+        backend: &crate::storage_ports::ReconcileBackend,
+    ) -> Result<crate::storage_ports::ReconcileBackendProbe, StorageError> {
+        self.storage
+            .owner_inverse
+            .embedding_maintenance
+            .end_reconcile_backend(
+                backend,
+                crate::storage_ports::OperatorMaintenanceProof::new(),
+            )
+            .await
     }
 
     async fn reconcile_owner_page_with_floors(
