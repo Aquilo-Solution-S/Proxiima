@@ -69,7 +69,7 @@ impl Backoff {
     }
 
     // `Ord::clamp` panics when the configured floor exceeds the ceiling.
-    fn next(self, current: Duration, ceiling: Duration) -> Duration {
+    pub(crate) fn next(self, current: Duration, ceiling: Duration) -> Duration {
         // `Proxiima.Operations.backoffBound`
         current
             .saturating_mul(proxiima_core::ledger!(
