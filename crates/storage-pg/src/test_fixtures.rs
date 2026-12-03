@@ -104,9 +104,10 @@ pub async fn ensure_core_template(vectors: VectorStorage) -> Result<String, sqlx
 /// head, the shape [`crate::run_core_migrations`] adopts: the column the
 /// baseline dropped and the type a later migration dropped are back, the
 /// post-baseline confidence constraint, `embedding_jobs.retry_position`
-/// column/index changes and the Goal edit key space are absent, and the ledger is the previous head's,
-/// with its pgvector row when `vectors` is [`VectorStorage::Local`]. `pool`
-/// connects as the store's migration role.
+/// column/index changes, the Goal edit key space and the memory `via` index
+/// are absent, and the ledger is the previous head's, with its pgvector row
+/// when `vectors` is [`VectorStorage::Local`]. `pool` connects as the store's
+/// migration role.
 ///
 /// # Errors
 ///
@@ -207,6 +208,7 @@ pub async fn stage_previous_head(
     .execute(&mut *transaction)
     .await?;
     for statement in [
+        "DROP INDEX proxiima_core.memory_via_idx",
         "DROP INDEX proxiima_core.goal_caller_request_key,
              proxiima_core.goal_replay_declaration_caller_key,
              proxiima_core.goal_replay_declaration_edit_key",
