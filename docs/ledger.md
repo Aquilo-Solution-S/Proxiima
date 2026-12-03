@@ -1667,6 +1667,17 @@ stateDiagram-v2
 - liveReadableTarget
 - capturedSourcePin
 
+**Read set policy**: The host's binding for a write's read set, applied in the write transaction.
+
+- strict: Refuse the write if any local pin is no longer live and readable in its named space.
+- replay: Omit each local pin that is no longer live and readable in its named space.
+
+**Local read admission**: The outcome of checking a local read pin inside a write.
+
+- keep
+- omit
+- refuse
+
 **grounding fields** = \[origins, refs]: Local storage fields that can ground a derived Memory, per `Causa.GroundsInFact`.
 
 **pin order** = \[origin, reference, read]: The order of pin kinds in a projection.
@@ -1771,6 +1782,15 @@ stateDiagram-v2
 | schemaEvolution | capturedSourcePin |
 
 - pin admission witness: Fresh pins require a live readable target, while a retained pin requires an exact captured source pin.
+
+| read set policy | live readable in space | admit local read |
+| --- | --- | --- |
+| strict | yes | keep |
+| strict | no | refuse |
+| replay | yes | keep |
+| replay | no | omit |
+
+- admit local read: A write keeps live readable local pins. Replay alone can omit an unavailable local pin.
 
 ## Embeddings
 

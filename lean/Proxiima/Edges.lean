@@ -137,6 +137,27 @@ def pinAdmissionWitness : Admission → AdmissionWitness
 /-- The pin kinds compared for external-edge replay. -/
 def externalReplayKinds : List PinKind := [.origin, .reference]
 
+/-- The host's binding for a write's read set, applied in the write transaction. -/
+inductive ReadSetPolicy where
+  /-- Refuse the write if any local pin is no longer live and readable in its named space. -/
+  | strict
+  /-- Omit each local pin that is no longer live and readable in its named space. -/
+  | replay
+  deriving DecidableEq
+
+/-- The outcome of checking a local read pin inside a write. -/
+inductive LocalReadAdmission where
+  | keep
+  | omit
+  | refuse
+  deriving DecidableEq
+
+/-- A write keeps live readable local pins. Replay alone can omit an unavailable local pin. -/
+def admitLocalRead : ReadSetPolicy → (liveReadableInSpace : Bool) → LocalReadAdmission
+  | .strict, true | .replay, true => .keep
+  | .strict, false => .refuse
+  | .replay, false => .omit
+
 /-- The largest host read set, counted in distinct exact versions. -/
 def maxReadPins : Nat := 1024
 

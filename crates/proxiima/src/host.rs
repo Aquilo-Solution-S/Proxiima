@@ -532,7 +532,7 @@ pub use proxiima_core::{
 /// The memories a session read before it writes
 /// ([`AuthzContext::with_read_set`], #677): the set, one named memory, and
 /// the refusal building one gives.
-pub use proxiima_core::{BoundReadSet, ReadPin, ReadSet, ReadSetError};
+pub use proxiima_core::{BoundReadSet, ReadPin, ReadSet, ReadSetError, ReadSetPolicy};
 /// The tool-descriptor and handle vocabulary of [`ToolDescriptor`],
 /// [`ToolError`],
 /// [`RequestHeaderAllowlist::extract`]: a

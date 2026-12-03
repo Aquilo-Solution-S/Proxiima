@@ -208,9 +208,6 @@ pub(crate) struct PreparedMemoryAdmissionNew {
     guided_by: Vec<Uuid>,
     /// The host's read set, checked when the admission materializes.
     reads: BoundReadSet,
-    /// The local reads the row stores: each one that is not also an origin
-    /// or a reference of the row, which the stronger pin already names.
-    read_pins: Vec<Uuid>,
     sidecar_tables: Vec<String>,
     handle: Uuid,
     handle_origin: HandleOrigin,
@@ -500,15 +497,6 @@ pub(crate) async fn prepare_memory_admission_at(
     });
 
     let guided_by: Vec<Uuid> = options.guided_by.iter().map(|id| id.into_inner()).collect();
-    let stronger: [&[Uuid]; 5] = [
-        &persisted_origins,
-        &refs,
-        &goal_refs,
-        &guided_by,
-        inherited_fork_anchor.as_slice(),
-    ];
-    let read_pins = stored_local_reads(admission.reads.reads(), &stronger);
-    // A local read a stronger pin already names is a target through it.
     let targets: Vec<Uuid> = std::iter::once(t)
         .chain(expected_head_t)
         .chain(persisted_origins.iter().copied())
@@ -517,7 +505,13 @@ pub(crate) async fn prepare_memory_admission_at(
         .chain(options.extra_targets.iter().copied())
         .chain(inherited_fork_anchor)
         .chain(guided_by.iter().copied())
-        .chain(read_pins.iter().copied())
+        .chain(
+            admission
+                .reads
+                .reads()
+                .local()
+                .map(|(id, _)| id.into_inner()),
+        )
         .collect();
     let mut draft = draft.clone();
     if reobservation_key.is_some() {
@@ -535,7 +529,6 @@ pub(crate) async fn prepare_memory_admission_at(
             goal_refs,
             guided_by,
             reads: admission.reads.clone(),
-            read_pins,
             sidecar_tables: admission.sidecar_tables.to_vec(),
             handle,
             handle_origin,
@@ -1113,11 +1106,21 @@ async fn materialize_validated(
     if blob_id.is_some() {
         prepared.draft.blob_id = blob_id;
     }
-    let other_store_reads = validate_read_set(tx, &prepared.reads).await?;
+    let reads = validate_read_set(tx, &prepared.reads).await?;
+    let read_pins = stored_local_reads(
+        reads.local,
+        &[
+            &prepared.origins,
+            &prepared.refs,
+            &prepared.goal_refs,
+            &prepared.guided_by,
+            prepared.forked_from.as_slice(),
+        ],
+    );
     let content_id = resolve_admission_content_id(tx, &prepared, content_id).await?;
     advance_memory_head(tx, &prepared).await?;
-    insert_memory_revision(tx, &prepared, content_id).await?;
-    record_other_store_reads(tx, prepared.t, &other_store_reads).await?;
+    insert_memory_revision(tx, &prepared, content_id, &read_pins).await?;
+    record_other_store_reads(tx, prepared.t, &reads.other_store).await?;
     refresh_memory_sketch(tx, &prepared).await?;
     Ok(FactIngestOutcome {
         receipt_id: None,
@@ -1131,52 +1134,54 @@ async fn materialize_validated(
 }
 
 /// Keep local reads in observation order under `Proxiima.Edges.keepReadPin`.
-fn stored_local_reads(reads: &proxiima_core::ReadSet, stronger: &[&[Uuid]]) -> Vec<Uuid> {
+fn stored_local_reads(reads: Vec<Uuid>, stronger: &[&[Uuid]]) -> Vec<Uuid> {
     reads
-        .local()
-        .map(|(id, _)| id.into_inner())
+        .into_iter()
         .filter(|id| !stronger.iter().any(|pins| pins.contains(id)))
         .collect()
 }
 
-/// Every memory the host's read set names must be one the caller can read.
-/// A local one must be live in the space the host named, checked here in
-/// the write's own transaction. Owner RLS is the readability rule: the
-/// probe runs under the read set's reader scope (the caller's scope before
-/// the write narrowed it to its space), so a memory outside the caller's
-/// readable owners is absent exactly like one that does not exist. An
-/// other-store one must have been read through the other-stores port as
-/// the caller before the write; that cannot be repeated inside this
-/// transaction.
-///
-/// Returns the other-store reads to record.
-///
-/// # Errors
-///
-/// [`StorageError::UnreadableRead`] naming the first memory that fails; the
-/// caller's transaction then rolls the whole write back.
+struct ValidatedReads {
+    local: Vec<Uuid>,
+    other_store: Vec<Uuid>,
+}
+
+/// Resolve local pins under the bound reader's scope in the write transaction,
+/// after the lifecycle locks have been taken. An unavailable local pin
+/// refuses a strict write and is omitted on replay (`Proxiima.Edges.admitLocalRead`).
+/// Other-store pins still require evidence from the other-stores port.
 async fn validate_read_set(
     tx: &mut Transaction<'_, Postgres>,
     bound: &BoundReadSet,
-) -> Result<Vec<Uuid>, StorageError> {
+) -> Result<ValidatedReads, StorageError> {
+    use proxiima_core::ReadSetPolicy;
+
     let other_store = bound
         .other_store_reads()
         .map_err(|memory| StorageError::UnreadableRead { memory })?;
-    let local: Vec<(MemoryId, OwnerId)> = bound.reads().local().collect();
-    if local.is_empty() {
-        return Ok(other_store);
+    let local = bound.reads().local();
+    let ids: Vec<Uuid> = local.map(|(id, _)| id.into_inner()).collect();
+    if ids.is_empty() {
+        return Ok(ValidatedReads {
+            local: ids,
+            other_store,
+        });
     }
-    let ids: Vec<Uuid> = local.iter().map(|(id, _)| id.into_inner()).collect();
     let readable =
         crate::owner_scope::live_memory_owners_as(tx.as_mut(), bound.reader(), &ids).await?;
     let readable: std::collections::HashMap<Uuid, Uuid> = readable.into_iter().collect();
-    match local
-        .iter()
-        .find(|(memory, space)| readable.get(&memory.into_inner()) != Some(&space.into_inner()))
-    {
-        Some((memory, _)) => Err(StorageError::UnreadableRead { memory: *memory }),
-        None => Ok(other_store),
+    let mut local = Vec::with_capacity(ids.len());
+    for (memory, space) in bound.reads().local() {
+        if readable.get(&memory.into_inner()) == Some(&space.into_inner()) {
+            local.push(memory.into_inner());
+        } else {
+            match bound.policy() {
+                ReadSetPolicy::Strict => return Err(StorageError::UnreadableRead { memory }),
+                ReadSetPolicy::Replay => {}
+            }
+        }
     }
+    Ok(ValidatedReads { local, other_store })
 }
 
 /// Record the other-store reads of a fresh row in `memory_external_origin`
@@ -1300,6 +1305,7 @@ async fn insert_memory_revision(
     tx: &mut Transaction<'_, Postgres>,
     prepared: &PreparedMemoryAdmissionNew,
     content_id: Option<Uuid>,
+    read_pins: &[Uuid],
 ) -> Result<(), StorageError> {
     // `Proxiima.Memory.versionAction`.
     let draft = &prepared.draft;
@@ -1333,7 +1339,7 @@ async fn insert_memory_revision(
     .bind(prepared.writer.via)
     .bind(prepared.forked_from)
     .bind(stamped_language(draft.lexical_language.as_deref()))
-    .bind(&prepared.read_pins)
+    .bind(read_pins)
     .execute(tx.as_mut())
     .await
     .map_err(map_err)?;
