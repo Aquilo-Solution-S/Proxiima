@@ -1,6 +1,7 @@
 //! Owner-registry and membership writes can participate in a host transaction.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -396,6 +397,113 @@ async fn direct_group_relations_read_the_callers_rows_without_a_fence() -> TestR
         expected
     );
     after.rollback().await?;
+    Ok(())
+}
+
+/// The many-subject reads answer, in one statement each, what the single reads answer one by one,
+/// in the same order: an entry per person (empty for one with no row), the parent edge of each
+/// attached group, however the ids are ordered or repeated. They read the caller's snapshot, and
+/// take no lock a writer's open edits of committed rows hold.
+#[tokio::test]
+async fn batched_display_reads_answer_what_the_single_reads_answer() -> TestResult {
+    let db = clone_db().await;
+    let scope = platform_scope(&db).await;
+    // Group ids are time-ordered, so `a < b < c < d`.
+    let [a, b, c, d] = std::array::from_fn(|_| GroupId::new(Uuid::now_v7()));
+    let [member, editor, nobody] = std::array::from_fn(|_| UserId::new(Uuid::now_v7()));
+    let mut setup = scope.begin().await?;
+    for user in [member, editor, nobody] {
+        proxiima_storage_pg::access::owner_registry::ensure_owner_row(
+            &mut setup,
+            &OwnerId::from(user),
+        )
+        .await?;
+    }
+    for group in [a, b, c, d] {
+        proxiima::register_group(&mut setup, group).await?;
+    }
+    // Two children under different parents.
+    proxiima::add_group_member(&mut setup, a, c.into(), Relation::Editor).await?;
+    proxiima::add_group_member(&mut setup, b, d.into(), Relation::Viewer).await?;
+    // `member` has three groups and two relations in one of them, set so that sorting by relation
+    // first, in either of its two orders, differs from sorting by group first.
+    proxiima::add_group_member(&mut setup, a, member.into(), Relation::Editor).await?;
+    proxiima::add_group_member(&mut setup, b, member.into(), Relation::Viewer).await?;
+    proxiima::add_group_member(&mut setup, b, member.into(), Relation::Admin).await?;
+    proxiima::add_group_member(&mut setup, c, member.into(), Relation::Admin).await?;
+    proxiima::add_group_member(&mut setup, d, editor.into(), Relation::Admin).await?;
+    setup.commit().await?;
+
+    // Ids out of order, one repeated in each call.
+    let people = [nobody, member, editor, member];
+    let groups = [d, a, c, d];
+    let mut reader = scope.begin().await?;
+    assert_batched_reads_equal_single_reads(&mut reader, &people, &groups).await?;
+    let relations = proxiima::direct_group_relations_of(&mut reader, &people).await?;
+    assert_eq!(relations[&member].len(), 4);
+    let parents = proxiima::group_parents(&mut reader, &groups).await?;
+    assert_eq!(parents.len(), 2, "only the attached groups have an entry");
+    assert!(
+        proxiima::direct_group_relations_of(&mut reader, &[])
+            .await?
+            .is_empty()
+    );
+    assert!(proxiima::group_parents(&mut reader, &[]).await?.is_empty());
+    reader.rollback().await?;
+
+    // A writer's open edits of committed rows do not hold the reads back, and they answer the
+    // committed values; the writer's own reads see its edits, as the single reads do.
+    let mut writer = scope.begin().await?;
+    proxiima::remove_group_member(&mut writer, a, member.into()).await?;
+    proxiima::remove_group_member(&mut writer, a, c.into()).await?;
+    assert_batched_reads_equal_single_reads(&mut writer, &people, &groups).await?;
+    let mut other = scope.begin().await?;
+    let seen = tokio::time::timeout(Duration::from_secs(5), async {
+        Ok::<_, proxiima::AccessError>((
+            proxiima::direct_group_relations_of(&mut other, &people).await?,
+            proxiima::group_parents(&mut other, &groups).await?,
+        ))
+    })
+    .await
+    .expect("the reads take no lock the open membership edits hold")?;
+    assert_eq!(seen.0[&member].len(), 4, "the committed rows");
+    assert_eq!(seen.1.len(), 2, "the committed edges");
+    other.rollback().await?;
+    writer.rollback().await?;
+    Ok(())
+}
+
+async fn assert_batched_reads_equal_single_reads(
+    tx: &mut sqlx::PgConnection,
+    people: &[UserId],
+    groups: &[GroupId],
+) -> TestResult {
+    let relations = proxiima::direct_group_relations_of(tx, people).await?;
+    assert_eq!(
+        relations.keys().copied().collect::<BTreeSet<_>>(),
+        people.iter().copied().collect::<BTreeSet<_>>(),
+        "an entry for each requested person and for no other"
+    );
+    for person in people {
+        assert_eq!(
+            relations[person],
+            proxiima::direct_group_relations(tx, *person).await?
+        );
+    }
+    let parents = proxiima::group_parents(tx, groups).await?;
+    let mut attached = BTreeSet::new();
+    for group in groups {
+        let parent = proxiima::group_parent(tx, *group).await?;
+        assert_eq!(parents.get(group).copied(), parent);
+        if parent.is_some() {
+            attached.insert(*group);
+        }
+    }
+    assert_eq!(
+        parents.keys().copied().collect::<BTreeSet<_>>(),
+        attached,
+        "an entry for each requested group that has a parent and for no other"
+    );
     Ok(())
 }
 

@@ -369,8 +369,11 @@ pub use proxiima_storage_pg::{
 /// [`direct_group_relations`] is the relations written on the person's own
 /// membership rows, neither inherited nor folded into one role.
 /// [`group_parent`] reads a group's direct parent edge without a tree fence.
+/// [`direct_group_relations_of`] and [`group_parents`] read those facts for many subjects or
+/// groups in one statement each.
 pub use proxiima_storage_pg::{
-    direct_group_relations, group_parent, group_role, roles_for_subject,
+    direct_group_relations, direct_group_relations_of, group_parent, group_parents, group_role,
+    roles_for_subject,
 };
 /// The `rmcp` crate Proxiima's MCP handler is built on, at the version and
 /// feature set the workspace pins (`server`, `transport-streamable-http-server`).

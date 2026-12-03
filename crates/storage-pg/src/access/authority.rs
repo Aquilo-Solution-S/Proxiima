@@ -499,6 +499,68 @@ pub(super) async fn direct_groups_of(
     Ok(group_memberships(rows))
 }
 
+/// The rows each of `subjects` holds in `group_memberships`, in one statement: an entry per
+/// subject, empty when it holds none, each in group and relation order.
+pub(super) async fn direct_groups_of_many(
+    conn: &mut PgConnection,
+    subjects: &[UserId],
+) -> Result<std::collections::BTreeMap<UserId, Vec<DirectGroupMembership>>, StorageError> {
+    let ids: Vec<Uuid> = subjects
+        .iter()
+        .map(|subject| subject.into_inner())
+        .collect();
+    let rows: Vec<(Uuid, Uuid, Relation)> = sqlx::query_as(
+        "SELECT member_user_id, group_id, relation FROM proxiima_core.group_memberships
+          WHERE member_user_id = ANY($1) ORDER BY member_user_id, group_id, relation",
+    )
+    .bind(&ids)
+    .fetch_all(conn)
+    .await
+    .map_err(map_err)?;
+    let mut found: std::collections::BTreeMap<UserId, Vec<DirectGroupMembership>> = subjects
+        .iter()
+        .map(|subject| (*subject, Vec::new()))
+        .collect();
+    for (subject, group, relation) in rows {
+        found
+            .entry(UserId::new(subject))
+            .or_default()
+            .push(DirectGroupMembership {
+                group: GroupId::new(group),
+                relation,
+            });
+    }
+    Ok(found)
+}
+
+/// The parent edge of each of `groups` that has one, in one statement.
+pub(super) async fn parents_of_many(
+    conn: &mut PgConnection,
+    groups: &[GroupId],
+) -> Result<std::collections::BTreeMap<GroupId, DirectGroupMembership>, StorageError> {
+    let ids: Vec<Uuid> = groups.iter().map(|group| group.into_inner()).collect();
+    let rows: Vec<(Uuid, Uuid, Relation)> = sqlx::query_as(
+        "SELECT child_group_id, parent_group_id, relation FROM proxiima_core.group_edges
+          WHERE child_group_id = ANY($1)",
+    )
+    .bind(&ids)
+    .fetch_all(conn)
+    .await
+    .map_err(map_err)?;
+    Ok(rows
+        .into_iter()
+        .map(|(child, parent, relation)| {
+            (
+                GroupId::new(child),
+                DirectGroupMembership {
+                    group: GroupId::new(parent),
+                    relation,
+                },
+            )
+        })
+        .collect())
+}
+
 pub(super) async fn parent_of(
     conn: &mut PgConnection,
     group: GroupId,
