@@ -434,6 +434,8 @@ async fn readable_search_preserves_authorized_cross_owner_inbound_pins() {
         );
         std::sync::Arc::new(crate::engine::storage_port_tests::ReadOnlyFake {
             search_rows: vec![crate::verbs::query::MemorySearchResult {
+                series: uuid::Uuid::nil(),
+                is_current: true,
                 memory_id: hit_a,
                 owner_id: owner_a,
                 writer: crate::WriterAttribution {

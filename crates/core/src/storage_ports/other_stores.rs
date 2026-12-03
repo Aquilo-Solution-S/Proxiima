@@ -173,6 +173,11 @@ pub struct RemoteBody {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RemoteHit {
     pub handle: Uuid,
+    /// The series the version belongs to; the same on every version of it.
+    pub series: Uuid,
+    /// Whether this version is the head of its series as the issuing store
+    /// shows it to the caller.
+    pub is_current: bool,
     /// The memory's owner in the issuing store, independent of its writer.
     pub owner: OwnerId,
     pub writer: WriterAttribution,

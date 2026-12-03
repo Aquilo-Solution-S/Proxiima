@@ -147,6 +147,8 @@ impl proxiima::host::OtherStores for ForwardTo {
                         .parse()
                         .ok()?;
                     Some(proxiima::host::RemoteHit {
+                        series: uuid::Uuid::nil(),
+                        is_current: true,
                         handle,
                         owner: self.owner,
                         writer: proxiima_core::WriterAttribution {

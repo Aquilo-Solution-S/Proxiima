@@ -129,6 +129,8 @@ struct SubstringRow {
 
 #[derive(Debug, sqlx::FromRow)]
 struct AdmitRow {
+    series: uuid::Uuid,
+    is_current: bool,
     owner_id: uuid::Uuid,
     by: uuid::Uuid,
     via: Option<uuid::Uuid>,
@@ -2398,15 +2400,17 @@ fn rank_weight_array(projection: &MemorySearchProjection) -> Result<SqlText, Sto
 /// (`Proxiima.Identity.seriesContract`), so `HeadsOnly` looks the physical
 /// head up among its memory's owner's heads alone.
 fn search_admit_sql(heads_only: bool) -> SqlText {
-    let head_filter = if heads_only {
-        " AND (EXISTS (SELECT 1 FROM proxiima_core.memory_head h
-                        WHERE h.owner_id = m.owner_id AND h.handle = m.handle AND h.t = m.t)
-                OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
-                    AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads())))"
-    } else {
-        ""
-    };
-    let mut sql = SqlText::new("SELECT m.t,
+    // A heads-only admission keeps the heads alone, so the filter already
+    // answers the flag; only a search over every version probes for it.
+    let is_current = if heads_only { "TRUE" } else { IS_SERIES_HEAD };
+    let mut sql = SqlText::new(
+        "SELECT m.t,
+                m.handle AS series,
+                (",
+    );
+    sql.push(is_current)
+        .push(
+            ") AS is_current,
                 m.owner_id,
                 m.kind,
                 m.schema_id,
@@ -2423,10 +2427,21 @@ fn search_admit_sql(heads_only: bool) -> SqlText {
                  OR proxiima_core.memory_created_at(m.t) >= $5)
             AND ($6::timestamptz IS NULL
                  OR proxiima_core.memory_created_at(m.t) <= $6)
-            ");
-    sql.push(head_filter);
+            ",
+        );
+    if heads_only {
+        sql.push(" AND (").push(IS_SERIES_HEAD).push(")");
+    }
     sql
 }
+
+/// Whether `m` is a head its reader sees: its series' head, or the version a
+/// Goal publishes to the caller as the head. The one predicate a heads-only
+/// admission filters by and a search over every version reports per hit.
+const IS_SERIES_HEAD: &str = "EXISTS (SELECT 1 FROM proxiima_core.memory_head h
+                        WHERE h.owner_id = m.owner_id AND h.handle = m.handle AND h.t = m.t)
+                OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
+                    AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))";
 
 /// The query side of a statement that analyzes the raw query `$1` itself:
 /// `q.analyzed`, the exact tsquery `q.tsq` and the rescue tsquery
@@ -3115,6 +3130,8 @@ async fn admit_semantic_candidates_on_connection(
 fn hybrid_remote_admit_sql(heads_only: bool) -> SqlText {
     let mut sql = SqlText::new(
         "SELECT base.t,
+                base.series,
+                base.is_current,
                 base.owner_id,
                 base.kind,
                 base.schema_id,
@@ -3237,6 +3254,8 @@ fn admit_row_to_result(
     };
     Some(MemorySearchResult {
         memory_id: MemoryId::new(row.t),
+        series: row.series,
+        is_current: row.is_current,
         owner_id: OwnerId::new(row.owner_id),
         writer: proxiima_core::WriterAttribution {
             by: row.by,

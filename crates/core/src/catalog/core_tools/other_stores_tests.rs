@@ -31,6 +31,8 @@ fn a_narrowed_context_reads_another_store_as_the_owner_it_is_confined_to() {
 #[test]
 fn a_search_response_must_carry_the_requested_store_number() {
     let hit = RemoteHit {
+        series: uuid::Uuid::nil(),
+        is_current: true,
         handle: crate::new_memory_uuid(2),
         owner: crate::OwnerId::new(uuid::Uuid::from_u128(2)),
         writer: crate::WriterAttribution {

@@ -2059,3 +2059,68 @@ async fn a_superseded_backlog_does_not_starve_the_substring_leg() {
     let _ = drop_db(&db_name).await;
     result.expect("substring starvation check failed");
 }
+
+/// A search over every version says, per hit, which series it belongs to and
+/// whether it is that series' current version, from the one admission
+/// statement that finds the hits.
+#[tokio::test]
+async fn a_search_over_every_version_says_which_hit_is_current() {
+    let db_name = format!("proxiima_test_{}", Uuid::now_v7().simple());
+    if let Err(e) = create_core_db(&db_name).await {
+        panic!("PG required for tests but admin connect failed: {e}");
+    }
+    let url = db_url(&db_name);
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let pg = PgStorage::connect_for_tests(url.clone()).await?;
+        let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+        let older = TestNote::new("Oven batch 33", "baked at 180 degrees")
+            .create(&pg, owner)
+            .await?;
+        let newer = TestNote::new("Oven batch 33", "baked at 190 degrees")
+            .handle(older.handle)
+            .create(&pg, owner)
+            .await?;
+        let other = seed_note(&pg, owner, "Oven batch 34", "baked at 200 degrees").await?;
+
+        let search = |supersession| {
+            let pg = &pg;
+            async move {
+                let mut req = search_req(owner, "baked");
+                req.supersession = supersession;
+                req.limit = 10;
+                pg.search_memories(
+                    Some(&owner_scope_for_tests(&[owner])),
+                    &req,
+                    &[note_projection()],
+                )
+                .await
+            }
+        };
+        let every = search(SupersessionStatus::IncludeSuperseded).await?;
+        let said: std::collections::BTreeMap<Uuid, (Uuid, bool)> = every
+            .results
+            .iter()
+            .map(|row| (row.memory_id.into_inner(), (row.series, row.is_current)))
+            .collect();
+        let older_id = older.memory_id.into_inner();
+        let newer_id = newer.memory_id.into_inner();
+        assert_eq!(said.len(), 3, "every version answers: {said:?}");
+        assert_eq!(said[&older_id], (older.handle, false));
+        assert_eq!(said[&newer_id], (older.handle, true));
+        assert!(
+            said[&other].1 && said[&other].0 != older.handle,
+            "another series' only version is its current one, under its own series"
+        );
+
+        let heads = search(SupersessionStatus::HeadsOnly).await?;
+        assert!(
+            heads.results.iter().all(|row| row.is_current),
+            "a heads-only search answers current versions alone"
+        );
+        assert_eq!(heads.results.len(), 2);
+        Ok(())
+    }
+    .await;
+    let _ = drop_db(&db_name).await;
+    result.expect("current-version check failed");
+}
