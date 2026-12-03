@@ -183,21 +183,15 @@ impl HostStateExportRequest {
     }
 }
 
-/// Rows for one included host table. Counts are derived from `rows` by
-/// storage; participants cannot submit a second, potentially divergent tally.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HostStateExportTable {
-    pub table: StateSurfaceName,
-    pub rows: Vec<serde_json::Value>,
-}
-
-/// Whole-owner callback result. The table list is a vector so duplicate and
-/// missing table names remain observable and can fail closed.
+/// Whole-owner callback result. The rows themselves were streamed during
+/// the callback; the receipt names the tables it exported. The table list is
+/// a vector so duplicate and missing table names remain observable and can
+/// fail closed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostStateExportReceipt {
     pub participant: HostStateParticipantId,
     pub owner: OwnerId,
-    pub tables: Vec<HostStateExportTable>,
+    pub tables: Vec<StateSurfaceName>,
 }
 
 #[cfg(test)]

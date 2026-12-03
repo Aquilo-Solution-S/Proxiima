@@ -1008,7 +1008,10 @@ goal_test!(
         let auth = ExportAuthorization::new_for_tests(OwnerExportTarget::PersonalOwner {
             user_id: h.user_id(),
         });
-        let bundle = h.pg.export_owner_bundle(&auth, &surfaces).await?;
+        let bundle = proxiima_storage_pg::test_fixtures::export_owner_for_assertions(
+            &h.pg, &auth, &surfaces,
+        )
+        .await?;
         let exported: BTreeMap<String, serde_json::Value> = bundle
             .table("proxiima_core.goal")
             .iter()

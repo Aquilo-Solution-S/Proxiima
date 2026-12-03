@@ -1,7 +1,9 @@
 //! Export projects pins from memory rows; no reconstructed Edge table.
 #![allow(clippy::doc_markdown, clippy::too_many_lines)]
 
-use proxiima_core::owner_inverse::{ExportAuthorization, OwnerExportTarget, OwnerSurfaces};
+use proxiima_core::owner_inverse::{
+    ExportAuthorization, OwnerExportPin, OwnerExportPinKind, OwnerExportTarget, OwnerSurfaces,
+};
 use proxiima_core::storage_ports::FactIngestPort;
 use proxiima_core::storage_ports::{MemoryAuthoringPort, OwnerInversePort, OwnerWritePermit};
 use proxiima_core::verbs::fact_ingest::FactWriteCommand;
@@ -12,7 +14,8 @@ use proxiima_core::{
 use proxiima_pg_testkit::{db_url, drop_db};
 use proxiima_storage_pg::PgStorage;
 use proxiima_storage_pg::test_fixtures::{
-    TestGoal, create_content, create_core_db, insert_goal_grant,
+    TestGoal, create_content, create_core_db, export_owner_for_assertions as export,
+    insert_goal_grant,
 };
 use uuid::Uuid;
 
@@ -108,9 +111,7 @@ async fn export_edges_are_the_pins_already_on_memory() {
 
         let auth =
             ExportAuthorization::new_for_tests(OwnerExportTarget::PersonalOwner { user_id: user });
-        let bundle = pg
-            .export_owner_bundle(&auth, &contract_sidecar_tables())
-            .await?;
+        let bundle = export(&pg, &auth, &contract_sidecar_tables()).await?;
         assert_eq!(bundle.count("proxiima_core.memory"), 2);
         let writer = permit.owner_scope().expect("sealed fixture scope").writer();
         for row in &bundle.tables["proxiima_core.memory"] {
@@ -118,19 +119,14 @@ async fn export_edges_are_the_pins_already_on_memory() {
             assert!(row["via"].is_null());
         }
         assert_eq!(bundle.count("edges"), 1);
-        assert_eq!(bundle.edges.len(), 1);
         assert_eq!(
-            bundle.edges[0]["kind"].as_str(),
-            Some("origin"),
+            bundle.edges,
+            [OwnerExportPin {
+                source_t: derived.memory_id.into_inner(),
+                target_t: leaf.memory_id.into_inner(),
+                kind: OwnerExportPinKind::Origin,
+            }],
             "pin kind follows the origins array, not an Edge table"
-        );
-        assert_eq!(
-            bundle.edges[0]["source_t"].as_str(),
-            Some(derived.memory_id.into_inner().to_string()).as_deref()
-        );
-        assert_eq!(
-            bundle.edges[0]["target_t"].as_str(),
-            Some(leaf.memory_id.into_inner().to_string()).as_deref()
         );
         Ok(())
     }
@@ -245,9 +241,7 @@ async fn export_carries_forgotten_rows_and_sketches() {
 
         let auth =
             ExportAuthorization::new_for_tests(OwnerExportTarget::PersonalOwner { user_id: user });
-        let bundle = pg
-            .export_owner_bundle(&auth, &contract_sidecar_tables())
-            .await?;
+        let bundle = export(&pg, &auth, &contract_sidecar_tables()).await?;
 
         assert_eq!(
             bundle.count("proxiima_core.memory"),
@@ -436,7 +430,7 @@ async fn export_carries_registered_citation_sidecar_rows() {
 
         let auth =
             ExportAuthorization::new_for_tests(OwnerExportTarget::PersonalOwner { user_id: user });
-        let bundle = pg.export_owner_bundle(&auth, &citation_surfaces()).await?;
+        let bundle = export(&pg, &auth, &citation_surfaces()).await?;
 
         let tables: Vec<&str> = bundle.tables.keys().map(String::as_str).collect();
         assert_eq!(
@@ -509,9 +503,7 @@ async fn export_carries_owner_scoped_opaque_blob_metadata() {
 
         let auth =
             ExportAuthorization::new_for_tests(OwnerExportTarget::PersonalOwner { user_id: user });
-        let bundle = pg
-            .export_owner_bundle(&auth, &contract_sidecar_tables())
-            .await?;
+        let bundle = export(&pg, &auth, &contract_sidecar_tables()).await?;
 
         assert_eq!(bundle.count("proxiima_core.blob"), 1);
         let blobs = bundle.table("proxiima_core.blob");
@@ -549,37 +541,10 @@ async fn export_carries_owner_scoped_opaque_blob_metadata() {
     result.expect("opaque blob export test failed");
 }
 
-#[test]
-fn exported_counts_follow_edits_to_rows() {
-    let user_id = UserId::new(Uuid::now_v7());
-    let mut bundle = proxiima_core::OwnerExportBundle {
-        operation_id: Uuid::now_v7(),
-        target: OwnerExportTarget::PersonalOwner { user_id },
-        owner: OwnerId::from(user_id),
-        derived_requester: None,
-        derived_auth_path: "System".into(),
-        exported_at: time::OffsetDateTime::UNIX_EPOCH,
-        tables: [("fixture".into(), vec![serde_json::json!({"t": 1})])].into(),
-        edges: vec![serde_json::json!({"source": 1, "target": 2})],
-    };
-    assert_eq!(
-        serde_json::to_value(&bundle).expect("export encodes")["counts"],
-        serde_json::json!({"fixture": 1, "edges": 1})
-    );
-    assert_eq!(bundle.count("fixture"), 1);
-    assert_eq!(bundle.count("edges"), 1);
-    bundle.tables.get_mut("fixture").expect("table").clear();
-    bundle.edges.clear();
-    assert_eq!(
-        serde_json::to_value(&bundle).expect("edited export encodes")["counts"],
-        serde_json::json!({"fixture": 0, "edges": 0})
-    );
-}
-
 /// The bundle carries EXACTLY the surfaces the contracts declare
 /// exportable — including the ones that came back empty.
 ///
-/// `OwnerExportBundle`'s own doc states that invariant, and the differential
+/// `OwnerExportRecord`'s own doc states that invariant, and the differential
 /// harness cannot check it: it strips empty sections before comparing,
 /// deliberately, because its goldens were captured from a corpus and a corpus
 /// writes what it writes. So a surface dropped from the generator's loop simply
@@ -619,7 +584,7 @@ async fn the_bundle_carries_every_exportable_surface_even_when_empty() {
         let auth = ExportAuthorization::new_for_tests(OwnerExportTarget::PersonalOwner {
             user_id: UserId::new(Uuid::now_v7()),
         });
-        let bundle = pg.export_owner_bundle(&auth, &surfaces).await?;
+        let bundle = export(&pg, &auth, &surfaces).await?;
         let actual: std::collections::BTreeSet<&str> =
             bundle.tables.keys().map(String::as_str).collect();
 
@@ -707,9 +672,7 @@ async fn export_carries_the_owners_content_rows() {
 
         let auth =
             ExportAuthorization::new_for_tests(OwnerExportTarget::PersonalOwner { user_id: user });
-        let bundle = pg
-            .export_owner_bundle(&auth, &contract_sidecar_tables())
-            .await?;
+        let bundle = export(&pg, &auth, &contract_sidecar_tables()).await?;
         let rows = bundle.table("proxiima_core.content");
         assert_eq!(rows.len(), 1, "the owner's content row, nobody else's");
         let mut fields: Vec<&str> = rows[0]
@@ -779,9 +742,7 @@ async fn export_carries_goal_controller_grants_only() {
         let auth = ExportAuthorization::new_for_tests(OwnerExportTarget::PersonalOwner {
             user_id: controller_user,
         });
-        let bundle = pg
-            .export_owner_bundle(&auth, &contract_sidecar_tables())
-            .await?;
+        let bundle = export(&pg, &auth, &contract_sidecar_tables()).await?;
         let rows = bundle.table("proxiima_core.goal_access_grant");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["goal_handle"], goal.to_string());
@@ -845,9 +806,7 @@ async fn export_carries_source_owned_goal_publication_fields() {
         let auth = ExportAuthorization::new_for_tests(OwnerExportTarget::PersonalOwner {
             user_id: source_user,
         });
-        let bundle = pg
-            .export_owner_bundle(&auth, &contract_sidecar_tables())
-            .await?;
+        let bundle = export(&pg, &auth, &contract_sidecar_tables()).await?;
         let rows = bundle.table("proxiima_core.goal_memory_publication");
         assert_eq!(rows.len(), 1);
         let mut fields: Vec<&str> = rows[0]
@@ -919,9 +878,7 @@ async fn a_forgotten_memorys_origins_and_refs_are_edges() {
 
         let auth =
             ExportAuthorization::new_for_tests(OwnerExportTarget::PersonalOwner { user_id: user });
-        let bundle = pg
-            .export_owner_bundle(&auth, &contract_sidecar_tables())
-            .await?;
+        let bundle = export(&pg, &auth, &contract_sidecar_tables()).await?;
         let forgotten_rows = bundle
             .table("proxiima_core.memory")
             .iter()
@@ -931,23 +888,18 @@ async fn a_forgotten_memorys_origins_and_refs_are_edges() {
             })
             .count();
         assert_eq!(forgotten_rows, 1, "the forgotten row is in the bundle");
-        let from_forgotten: Vec<(String, String)> = bundle
+        let from_forgotten: Vec<(OwnerExportPinKind, Uuid)> = bundle
             .edges
             .iter()
-            .filter(|edge| edge["source_t"].as_str() == Some(derived.to_string().as_str()))
-            .map(|edge| {
-                (
-                    edge["kind"].as_str().unwrap_or_default().to_owned(),
-                    edge["target_t"].as_str().unwrap_or_default().to_owned(),
-                )
-            })
+            .filter(|edge| edge.source_t == derived)
+            .map(|edge| (edge.kind, edge.target_t))
             .collect();
         assert!(
-            from_forgotten.contains(&("origin".to_owned(), origin.to_string())),
+            from_forgotten.contains(&(OwnerExportPinKind::Origin, origin)),
             "the forgotten memory's origin pin is an edge: {from_forgotten:?}"
         );
         assert!(
-            from_forgotten.contains(&("reference".to_owned(), referenced.to_string())),
+            from_forgotten.contains(&(OwnerExportPinKind::Reference, referenced)),
             "the forgotten memory's ref pin is an edge: {from_forgotten:?}"
         );
         assert_eq!(bundle.count("edges"), bundle.edges.len());
@@ -956,4 +908,575 @@ async fn a_forgotten_memorys_origins_and_refs_are_edges() {
     .await;
     let _ = drop_db(&db_name).await;
     result.expect("forgotten pin edges failed");
+}
+
+/// The pins an exported memory or goal row declares, computed from the
+/// streamed rows themselves: the oracle the projected pin lines must equal.
+fn pins_declared_by_rows(
+    memories: &[serde_json::Value],
+    goals: &[serde_json::Value],
+) -> Vec<OwnerExportPin> {
+    let uuid = |value: &serde_json::Value| -> Option<Uuid> { value.as_str()?.parse().ok() };
+    let mut pins = Vec::new();
+    let mut push = |row: &serde_json::Value, column: &str, kind: OwnerExportPinKind| {
+        let Some(source_t) = uuid(&row["t"]) else {
+            return;
+        };
+        let targets: Vec<Uuid> = match &row[column] {
+            serde_json::Value::Array(items) => items.iter().filter_map(uuid).collect(),
+            scalar => uuid(scalar).into_iter().collect(),
+        };
+        for target_t in targets {
+            pins.push(OwnerExportPin {
+                source_t,
+                target_t,
+                kind,
+            });
+        }
+    };
+    for row in memories {
+        push(row, "origins", OwnerExportPinKind::Origin);
+        push(row, "refs", OwnerExportPinKind::Reference);
+        push(row, "goal_refs", OwnerExportPinKind::Reference);
+        push(row, "guided_by", OwnerExportPinKind::Reference);
+        push(row, "reads", OwnerExportPinKind::Read);
+        push(row, "forked_from", OwnerExportPinKind::Reference);
+    }
+    for row in goals {
+        push(row, "motivated_by", OwnerExportPinKind::Reference);
+    }
+    pins
+}
+
+fn pin_order_key(pin: &OwnerExportPin) -> (String, String, &'static str) {
+    (
+        pin.source_t.to_string(),
+        pin.target_t.to_string(),
+        pin.kind.as_label(),
+    )
+}
+
+/// A large owner streams as one header, every exportable surface's rows in
+/// its declared key order or its empty marker, the deduplicated pins in
+/// `(source_t, target_t, kind)` order — a forgotten memory's included — and
+/// a trailer whose counts are the lines streamed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_large_owner_streams_every_surface_pin_and_count() {
+    const FACTS: usize = 400;
+    const ABSTRACTIONS: usize = 200;
+    let db_name = format!("proxiima_test_{}", Uuid::now_v7().simple());
+    if let Err(e) = create_core_db(&db_name).await {
+        panic!("PG required for tests but admin connect failed: {e}");
+    }
+    let url = db_url(&db_name);
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let pg = PgStorage::connect_for_tests(url.clone()).await?;
+        let user = UserId::new(Uuid::now_v7());
+        let owner = OwnerId::from(user);
+        let permit = OwnerWritePermit::new_for_tests(owner, MemoryKind::Fact);
+        let mut facts = Vec::with_capacity(FACTS);
+        for i in 0..FACTS {
+            let command = sketched(MemoryKind::Fact, &format!("fact number {i}"));
+            facts.push(
+                pg.ingest_fact_atomic(&permit, &command, None)
+                    .await?
+                    .memory_id
+                    .into_inner(),
+            );
+        }
+        let mut abstractions = Vec::with_capacity(ABSTRACTIONS);
+        for i in 0..ABSTRACTIONS {
+            // An origin also named as a reference is two pins of two kinds.
+            let reference = facts[(i + 2) % FACTS];
+            let origin = facts[i % FACTS];
+            let command = draft(
+                MemoryKind::Abstraction,
+                vec![reference, reference, origin],
+                vec![origin, facts[(i + 1) % FACTS]],
+            );
+            abstractions.push(
+                pg.ingest_fact_atomic(&permit, &command, None)
+                    .await?
+                    .memory_id
+                    .into_inner(),
+            );
+        }
+        // Ingest keeps one copy per array, so a second field names the same
+        // reference: a fork parent equal to the first ref. No write path
+        // forks onto a referenced memory; a trigger-free update states it.
+        let mut seed = pg.pool_for_tests().acquire().await?;
+        sqlx::query("SET session_replication_role = replica")
+            .execute(&mut *seed)
+            .await?;
+        // Raw UPDATE: the duplicate across fields is not reachable through a write path.
+        let forked = sqlx::query(
+            "UPDATE proxiima_core.memory SET forked_from = refs[1]
+              WHERE t = ANY($1) AND cardinality(refs) > 0",
+        )
+        .bind(abstractions.iter().step_by(10).copied().collect::<Vec<_>>())
+        .execute(&mut *seed)
+        .await?
+        .rows_affected();
+        assert_eq!(forked, 20);
+        sqlx::query("RESET session_replication_role")
+            .execute(&mut *seed)
+            .await?;
+        drop(seed);
+        let abstraction_permit = OwnerWritePermit::new_for_tests(owner, MemoryKind::Abstraction);
+        for forgotten in abstractions.iter().step_by(20) {
+            MemoryAuthoringPort::forget_memory(&pg, &abstraction_permit, MemoryId::new(*forgotten))
+                .await?;
+        }
+        let perspective = proxiima_storage_pg::test_fixtures::TestDerived::perspective(
+            MemoryId::new(abstractions[1]),
+        )
+        .create(&pg, owner)
+        .await?
+        .memory_id;
+        TestGoal::new("large-owner-goal")
+            .motivated_by(perspective)
+            .create(&pg, owner)
+            .await?;
+
+        let surfaces = contract_sidecar_tables();
+        let auth =
+            ExportAuthorization::new_for_tests(OwnerExportTarget::PersonalOwner { user_id: user });
+        let mut stream = Vec::new();
+        let trailer = pg.export_owner(&auth, &surfaces, &mut stream).await?;
+        let parsed = proxiima_storage_pg::test_fixtures::ParsedOwnerExport::parse(&stream)?;
+        assert_eq!(
+            parsed.trailer, trailer,
+            "the returned trailer is the streamed one"
+        );
+        assert_eq!(parsed.owner(), owner);
+
+        let lines: Vec<serde_json::Value> = stream
+            .split_inclusive(|byte| *byte == b'\n')
+            .map(serde_json::from_slice)
+            .collect::<Result<_, _>>()?;
+        assert_eq!(lines[0]["record"], "header");
+        assert_eq!(lines[lines.len() - 1]["record"], "trailer");
+        let empty_markers = lines
+            .iter()
+            .filter(|line| line["record"] == "empty_surface")
+            .count();
+        let row_lines = lines.iter().filter(|line| line["record"] == "row").count();
+        let pin_lines = lines.iter().filter(|line| line["record"] == "pin").count();
+        assert_eq!(lines.len(), 2 + row_lines + empty_markers + pin_lines);
+
+        // Exactly the exportable surfaces, each once, empty ones marked.
+        let expected: std::collections::BTreeSet<&str> = surfaces
+            .surfaces()
+            .iter()
+            .filter(|surface| surface.export.carries_rows())
+            .map(|surface| surface.table)
+            .collect();
+        let streamed: std::collections::BTreeSet<&str> =
+            parsed.table_order.iter().map(String::as_str).collect();
+        assert_eq!(streamed, expected);
+        assert_eq!(parsed.table_order.len(), expected.len());
+        let empty_tables = parsed
+            .tables
+            .values()
+            .filter(|rows| rows.is_empty())
+            .count();
+        assert_eq!(empty_markers, empty_tables);
+        assert!(
+            empty_tables > 0,
+            "a fresh store has surfaces this owner never wrote"
+        );
+        for (table, rows) in &parsed.tables {
+            assert_eq!(parsed.count(table), rows.len(), "{table}");
+        }
+
+        // Rows in declared key order.
+        let memory = parsed.table("proxiima_core.memory");
+        assert_eq!(memory.len(), FACTS + ABSTRACTIONS + 1);
+        assert_eq!(
+            row_lines,
+            parsed.tables.values().map(Vec::len).sum::<usize>()
+        );
+        let ts: Vec<Uuid> = memory
+            .iter()
+            .map(|row| row["t"].as_str().expect("t").parse())
+            .collect::<Result<_, _>>()?;
+        assert!(
+            ts.windows(2).all(|pair| pair[0] < pair[1]),
+            "memory rows follow t"
+        );
+        assert_eq!(
+            memory
+                .iter()
+                .filter(|row| !row["forgotten_at"].is_null())
+                .count(),
+            ABSTRACTIONS.div_ceil(20)
+        );
+        assert!(parsed.count("proxiima_core.sketch") >= FACTS);
+
+        // Pins: the deduplicated, ordered projection of the streamed rows.
+        let mut declared = pins_declared_by_rows(memory, parsed.table("proxiima_core.goal"));
+        let undeduplicated = declared.len();
+        declared.sort_by(|left, right| pin_order_key(left).cmp(&pin_order_key(right)));
+        declared.dedup();
+        assert!(
+            declared.len() < undeduplicated,
+            "the fixture declares duplicate pins for the projection to collapse"
+        );
+        assert_eq!(parsed.edges, declared);
+        assert!(
+            parsed
+                .edges
+                .windows(2)
+                .all(|pair| pin_order_key(&pair[0]) < pin_order_key(&pair[1])),
+            "pins are strictly ordered, so none repeats"
+        );
+        assert_eq!(pin_lines, parsed.edges.len());
+        assert_eq!(parsed.count("edges"), parsed.edges.len());
+        let forgotten = abstractions[0];
+        assert!(
+            parsed
+                .edges
+                .iter()
+                .any(|pin| pin.source_t == forgotten && pin.kind == OwnerExportPinKind::Origin),
+            "a forgotten memory keeps its pins"
+        );
+        assert!(
+            parsed
+                .edges
+                .iter()
+                .any(|pin| pin.target_t == perspective.into_inner()),
+            "the goal's motivation is a pin"
+        );
+        Ok(())
+    }
+    .await;
+    let _ = drop_db(&db_name).await;
+    result.expect("large owner stream failed");
+}
+
+/// Accepts writes until `limit` bytes are taken, then fails every write.
+struct FailingSink {
+    taken: Vec<u8>,
+    limit: usize,
+}
+
+impl tokio::io::AsyncWrite for FailingSink {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.taken.len() + buf.len() > self.limit {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "the reader went away",
+            )));
+        }
+        self.taken.extend_from_slice(buf);
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// A sink that fails mid-export fails the export, and what it took is a
+/// stream without a trailer, which a reader refuses as cut.
+#[tokio::test]
+async fn a_sink_failing_mid_export_leaves_a_stream_without_a_trailer() {
+    use proxiima_storage_pg::test_fixtures::{OwnerExportStreamError, ParsedOwnerExport};
+    let db_name = format!("proxiima_test_{}", Uuid::now_v7().simple());
+    if let Err(e) = create_core_db(&db_name).await {
+        panic!("PG required for tests but admin connect failed: {e}");
+    }
+    let url = db_url(&db_name);
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let pg = PgStorage::connect_for_tests(url.clone()).await?;
+        let user = UserId::new(Uuid::now_v7());
+        let owner = OwnerId::from(user);
+        let permit = OwnerWritePermit::new_for_tests(owner, MemoryKind::Fact);
+        for i in 0..20 {
+            pg.ingest_fact_atomic(&permit, &sketched(MemoryKind::Fact, &format!("f{i}")), None)
+                .await?;
+        }
+        let surfaces = contract_sidecar_tables();
+        let auth =
+            ExportAuthorization::new_for_tests(OwnerExportTarget::PersonalOwner { user_id: user });
+        let mut whole = Vec::new();
+        pg.export_owner(&auth, &surfaces, &mut whole).await?;
+        assert!(ParsedOwnerExport::parse(&whole).is_ok());
+
+        // Cut halfway, and one byte short of the trailer's last line.
+        for limit in [whole.len() / 2, whole.len() - 1] {
+            let mut sink = FailingSink {
+                taken: Vec::new(),
+                limit,
+            };
+            let error = pg
+                .export_owner(&auth, &surfaces, &mut sink)
+                .await
+                .expect_err("a failing sink fails the export");
+            assert!(
+                matches!(&error, proxiima_core::StorageError::Internal(message)
+                    if message.starts_with("owner export sink write failed")),
+                "{error:?}"
+            );
+            assert!(
+                whole.starts_with(&sink.taken),
+                "the taken bytes are a prefix"
+            );
+            assert!(
+                !sink
+                    .taken
+                    .split_inclusive(|byte| *byte == b'\n')
+                    .any(|line| line.starts_with(br#"{"counts""#)),
+                "no trailer before the cut"
+            );
+            assert_eq!(
+                ParsedOwnerExport::parse(&sink.taken),
+                Err(OwnerExportStreamError::NoTrailer)
+            );
+        }
+        // The failed exports released their snapshot connections.
+        pg.export_owner(&auth, &surfaces, &mut Vec::new()).await?;
+        Ok(())
+    }
+    .await;
+    let _ = drop_db(&db_name).await;
+    result.expect("cut stream detection failed");
+}
+
+/// Everything one export streams comes from one snapshot: a Fact, a Goal and
+/// a pin committed for the same owner while the export is paused after its
+/// header are wholly absent from it, and wholly present in the next one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writes_committed_during_an_export_are_absent_from_it() {
+    use proxiima_storage_pg::test_fixtures::{ParsedOwnerExport, TestDerived};
+    use tokio::io::AsyncReadExt as _;
+    let db_name = format!("proxiima_test_{}", Uuid::now_v7().simple());
+    if let Err(e) = create_core_db(&db_name).await {
+        panic!("PG required for tests but admin connect failed: {e}");
+    }
+    let url = db_url(&db_name);
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let pg = std::sync::Arc::new(PgStorage::connect_for_tests(url.clone()).await?);
+        let user = UserId::new(Uuid::now_v7());
+        let owner = OwnerId::from(user);
+        let permit = OwnerWritePermit::new_for_tests(owner, MemoryKind::Fact);
+        let leaf = pg
+            .ingest_fact_atomic(&permit, &sketched(MemoryKind::Fact, "before"), None)
+            .await?
+            .memory_id;
+        let abstraction = TestDerived::abstraction(leaf)
+            .create(&pg, owner)
+            .await?
+            .memory_id;
+        let perspective = TestDerived::perspective(abstraction)
+            .create(&pg, owner)
+            .await?
+            .memory_id;
+        let surfaces = contract_sidecar_tables();
+        let auth =
+            ExportAuthorization::new_for_tests(OwnerExportTarget::PersonalOwner { user_id: user });
+
+        // A pipe smaller than one line: the export blocks on its next
+        // write until the reader reads on.
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        let export_pg = pg.clone();
+        let export_surfaces = surfaces.clone();
+        let export_auth =
+            ExportAuthorization::new_for_tests(OwnerExportTarget::PersonalOwner { user_id: user });
+        let paused = tokio::spawn(async move {
+            let trailer = export_pg
+                .export_owner(&export_auth, &export_surfaces, &mut writer)
+                .await;
+            drop(writer);
+            trailer
+        });
+        let mut first = Vec::new();
+        while !first.contains(&b'\n') {
+            let mut byte = [0_u8; 1];
+            reader.read_exact(&mut byte).await?;
+            first.push(byte[0]);
+        }
+        assert!(
+            first.starts_with(br#"{"derived_auth_path""#),
+            "the header comes first"
+        );
+        assert!(!paused.is_finished(), "the export waits on its reader");
+
+        // Another connection commits a Fact, a pin and a Goal for the owner.
+        let fact = pg
+            .ingest_fact_atomic(&permit, &sketched(MemoryKind::Fact, "during"), None)
+            .await?
+            .memory_id;
+        let pinned = pg
+            .ingest_fact_atomic(
+                &permit,
+                &draft(
+                    MemoryKind::Abstraction,
+                    vec![leaf.into_inner()],
+                    vec![fact.into_inner()],
+                ),
+                None,
+            )
+            .await?
+            .memory_id;
+        let goal = TestGoal::new("during-export")
+            .motivated_by(perspective)
+            .create(&pg, owner)
+            .await?;
+
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).await?;
+        let trailer = paused.await??;
+        first.extend_from_slice(&rest);
+        let during = ParsedOwnerExport::parse(&first)?;
+        assert_eq!(during.trailer, trailer);
+
+        let mentions = |parsed: &ParsedOwnerExport, id: Uuid| {
+            let id = id.to_string();
+            parsed
+                .tables
+                .values()
+                .flatten()
+                .any(|row| row.to_string().contains(&id))
+                || parsed
+                    .edges
+                    .iter()
+                    .any(|pin| pin.source_t.to_string() == id || pin.target_t.to_string() == id)
+        };
+        for id in [fact.into_inner(), pinned.into_inner(), goal.t, goal.handle] {
+            assert!(
+                !mentions(&during, id),
+                "{id} was committed after the snapshot"
+            );
+        }
+        assert_eq!(during.count("proxiima_core.memory"), 3);
+        assert_eq!(during.count("proxiima_core.goal"), 0);
+        assert_eq!(
+            during.count("edges"),
+            2,
+            "abstraction→leaf, perspective→abstraction"
+        );
+
+        let after = export(&*pg, &auth, &surfaces).await?;
+        for id in [fact.into_inner(), pinned.into_inner(), goal.t] {
+            assert!(mentions(&after, id), "{id} is in the next export");
+        }
+        assert_eq!(after.count("proxiima_core.memory"), 5);
+        assert_eq!(after.count("proxiima_core.goal"), 1);
+        for pin in [
+            OwnerExportPin {
+                source_t: pinned.into_inner(),
+                target_t: fact.into_inner(),
+                kind: OwnerExportPinKind::Origin,
+            },
+            OwnerExportPin {
+                source_t: pinned.into_inner(),
+                target_t: leaf.into_inner(),
+                kind: OwnerExportPinKind::Reference,
+            },
+            OwnerExportPin {
+                source_t: goal.t,
+                target_t: perspective.into_inner(),
+                kind: OwnerExportPinKind::Reference,
+            },
+        ] {
+            assert!(after.edges.contains(&pin), "{pin:?} is in the next export");
+        }
+        assert_eq!(after.count("edges"), during.count("edges") + 3);
+        Ok(())
+    }
+    .await;
+    let _ = drop_db(&db_name).await;
+    result.expect("single-snapshot export failed");
+}
+
+/// An export whose allowlist exposes exactly one pin column still executes
+/// cleanly in Postgres and deduplicates repeated elements within that array.
+#[tokio::test]
+async fn a_single_pin_column_allowlist_executes_and_deduplicates_in_postgres() {
+    let db_name = format!("proxiima_test_{}", Uuid::now_v7().simple());
+    if let Err(e) = create_core_db(&db_name).await {
+        panic!("PG required for tests but admin connect failed: {e}");
+    }
+    let url = db_url(&db_name);
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let pg = PgStorage::connect_for_tests(url.clone()).await?;
+        let user = UserId::new(Uuid::now_v7());
+        let owner = OwnerId::from(user);
+        let permit = OwnerWritePermit::new_for_tests(owner, MemoryKind::Fact);
+        let target = pg
+            .ingest_fact_atomic(&permit, &sketched(MemoryKind::Fact, "target"), None)
+            .await?
+            .memory_id
+            .into_inner();
+        let source = pg
+            .ingest_fact_atomic(
+                &permit,
+                &draft(MemoryKind::Abstraction, vec![target], vec![target]),
+                None,
+            )
+            .await?
+            .memory_id
+            .into_inner();
+
+        // Inject a repeated element inside `refs` so the single-arm query
+        // must deduplicate within one column, not only across `UNION` arms.
+        let mut seed = pg.pool_for_tests().acquire().await?;
+        sqlx::query("SET session_replication_role = replica")
+            .execute(&mut *seed)
+            .await?;
+        sqlx::query("UPDATE proxiima_core.memory SET refs = ARRAY[$1, $1] WHERE t = $2")
+            .bind(target)
+            .bind(source)
+            .execute(&mut *seed)
+            .await?;
+        sqlx::query("RESET session_replication_role")
+            .execute(&mut *seed)
+            .await?;
+        drop(seed);
+
+        let mut declared = contract_sidecar_tables().surfaces().to_vec();
+        for surface in &mut declared {
+            match surface.table {
+                "proxiima_core.memory" => {
+                    surface.export = proxiima_core::spiice::ExportRule::Allowlist(&["t", "refs"]);
+                }
+                "proxiima_core.goal" => {
+                    surface.export = proxiima_core::spiice::ExportRule::Allowlist(&["t"]);
+                }
+                _ => {}
+            }
+        }
+        let narrowed = OwnerSurfaces::from_surfaces(declared);
+        let auth =
+            ExportAuthorization::new_for_tests(OwnerExportTarget::PersonalOwner { user_id: user });
+        let parsed = export(&pg, &auth, &narrowed).await?;
+        assert_eq!(
+            parsed.edges,
+            vec![OwnerExportPin {
+                source_t: source,
+                target_t: target,
+                kind: OwnerExportPinKind::Reference,
+            }]
+        );
+        assert_eq!(parsed.count("edges"), 1);
+        Ok(())
+    }
+    .await;
+    let _ = drop_db(&db_name).await;
+    result.expect("single-arm pin projection failed");
 }

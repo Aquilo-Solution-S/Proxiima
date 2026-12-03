@@ -271,17 +271,52 @@ fn host_api_can_construct_every_series_selection() {
 
 #[test]
 fn host_api_can_ask_for_and_hold_an_owner_export() {
-    // `Engine::export_owner_bundle` is `pub`, takes a
-    // `OwnerExportTarget` and returns a `OwnerExportBundle`, and
-    // neither was on the facade: a host could call the verb, could not
-    // build its argument, and could not name what came back. Erase was
-    // reachable and export was not, so the destructive half of an owner's
-    // rights shipped without the portable half.
-    // Naming the return type is the half that inference cannot supply.
-    fn count_rows(bundle: &proxiima::OwnerExportBundle, table: &str) -> usize {
-        bundle.table(table).len()
+    // `Engine::export_owner` is `pub`, takes an `OwnerExportTarget` and
+    // streams `OwnerExportRecord` lines into the host's sink. If the record
+    // types were not on the facade a host could call the verb but could not
+    // build its argument or read back what it wrote. Erase was reachable and
+    // export was not once, so the destructive half of an owner's rights
+    // shipped without the portable half.
+    // Naming the types is the half that inference cannot supply.
+    async fn export_into(
+        engine: &proxiima::Engine,
+        authz: &proxiima::AuthzContext,
+        target: proxiima::OwnerExportTarget,
+        sink: &mut Vec<u8>,
+    ) -> Result<proxiima::OwnerExportTrailer, proxiima::ProtocolError> {
+        engine.export_owner(authz, target, sink).await
     }
-    let _ = count_rows;
+    fn read_line(line: &[u8]) -> Option<usize> {
+        match serde_json::from_slice::<proxiima::OwnerExportRecord>(line).ok()? {
+            proxiima::OwnerExportRecord::Header(proxiima::OwnerExportHeader { .. }) => Some(0),
+            proxiima::OwnerExportRecord::Row { .. }
+            | proxiima::OwnerExportRecord::EmptySurface { .. } => Some(1),
+            proxiima::OwnerExportRecord::Pin(proxiima::OwnerExportPin { kind, .. }) => {
+                Some(match kind {
+                    proxiima::OwnerExportPinKind::Origin => 2,
+                    proxiima::OwnerExportPinKind::Reference => 3,
+                    proxiima::OwnerExportPinKind::Read => 4,
+                })
+            }
+            proxiima::OwnerExportRecord::Trailer(trailer) => Some(trailer.count("edges")),
+        }
+    }
+    // A host lifecycle participant streams its tables through the sink.
+    async fn stream_one_table(
+        sink: &mut proxiima::HostStateExportSink<'_>,
+        table: proxiima::StateSurfaceName,
+        row: &serde_json::Value,
+    ) -> Result<(), proxiima::StorageError> {
+        let mut writer: proxiima::HostStateTableWriter<'_, '_> = sink.begin_table(table)?;
+        writer.write_row(row).await?;
+        writer.finish().await
+    }
+    let _ = export_into;
+    let _ = stream_one_table;
+    assert_eq!(
+        read_line(b"{\"record\":\"trailer\",\"counts\":{\"edges\":7}}"),
+        Some(7)
+    );
 
     let targets: [proxiima::OwnerExportTarget; 2] = [
         proxiima::OwnerExportTarget::GroupOwner {

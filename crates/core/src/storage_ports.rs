@@ -92,7 +92,7 @@ pub use host_state::{
 };
 pub use host_state_lifecycle::{
     HostStateEraseReceipt, HostStateEraseRequest, HostStateEraseScope, HostStateEraseSelection,
-    HostStateEraseTableCount, HostStateExportReceipt, HostStateExportRequest, HostStateExportTable,
+    HostStateEraseTableCount, HostStateExportReceipt, HostStateExportRequest,
     HostStateFactCopyLocator,
 };
 pub use memory::{

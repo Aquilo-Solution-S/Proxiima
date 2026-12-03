@@ -505,9 +505,12 @@ async fn transfer_moves_all_routed_chunks_and_purges_unrouted_spaces() {
 
         let export =
             ExportAuthorization::new_for_tests(OwnerExportTarget::PersonalOwner { user_id: user });
-        let bundle = pg
-            .export_owner_bundle(&export, &contract_sidecar_tables())
-            .await?;
+        let bundle = proxiima_storage_pg::test_fixtures::export_owner_for_assertions(
+            &pg,
+            &export,
+            &contract_sidecar_tables(),
+        )
+        .await?;
         for table in [
             "proxiima_core.embeddings",
             "proxiima_core.embedding_heads",

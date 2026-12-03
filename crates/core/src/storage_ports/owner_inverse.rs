@@ -54,11 +54,16 @@ pub trait OwnerInversePort: Send + Sync {
         tables: &crate::owner_inverse::OwnerSurfaces,
     ) -> Result<crate::owner_inverse::OwnerEraseOutcome, StorageError>;
 
-    async fn export_owner_bundle(
+    /// Stream one owner's export as JSON Lines into `sink`, from one
+    /// read-only snapshot, and return the trailer it wrote last.
+    ///
+    /// On error the sink holds a prefix without a trailer.
+    async fn export_owner(
         &self,
         auth: &crate::owner_inverse::ExportAuthorization,
         tables: &crate::owner_inverse::OwnerSurfaces,
-    ) -> Result<crate::owner_inverse::OwnerExportBundle, StorageError>;
+        sink: &mut (dyn tokio::io::AsyncWrite + Send + Unpin),
+    ) -> Result<crate::owner_inverse::OwnerExportTrailer, StorageError>;
 
     /// The purge queue's rows that still name `owner`.
     async fn cold_objects_pending(&self, owner: crate::OwnerId) -> Result<u64, StorageError>;

@@ -209,7 +209,9 @@ async fn export_carries_hot_and_forgotten_external_origins() -> TestResult {
 
     let auth =
         ExportAuthorization::new_for_tests(OwnerExportTarget::PersonalOwner { user_id: user });
-    let bundle = pg.export_owner_bundle(&auth, &surfaces()).await?;
+    let bundle =
+        proxiima_storage_pg::test_fixtures::export_owner_for_assertions(&pg, &auth, &surfaces())
+            .await?;
     let rows = bundle
         .tables
         .get(TABLE)
@@ -345,7 +347,12 @@ async fn several_origins_export_byte_identically_across_insert_orders() -> TestR
         for memory in order {
             create_external_origin(pg.pool_for_tests(), MemoryId::new(t), memory).await?;
         }
-        let bundle = pg.export_owner_bundle(&auth, &surfaces()).await?;
+        let bundle = proxiima_storage_pg::test_fixtures::export_owner_for_assertions(
+            &pg,
+            &auth,
+            &surfaces(),
+        )
+        .await?;
         let rows = bundle.tables.get(TABLE).cloned().unwrap_or_default();
         exports.push(serde_json::to_vec(&rows)?);
         let memories: Vec<String> = rows

@@ -579,97 +579,125 @@ impl OwnerExportTarget {
     }
 }
 
-/// A request to export one owner's owner bundle.
+/// A request to export one owner's rows and pins.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OwnerExportRequest {
     /// The target owner to export.
     pub target: OwnerExportTarget,
 }
 
-/// Owner-scoped export bundle: one entry per declared exportable surface.
+/// The kind of one pin projected into an owner export.
 ///
-/// The shape is DERIVED: `tables` has exactly the surfaces whose
-/// [`ExportRule`] is `Rows` or `Allowlist`, and
-/// `counts` is a projection of `tables` and `edges`, so a new surface
-/// joins the bundle by declaring itself and nothing else. A typed field per table would put
-/// every new surface behind a hand edit here.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OwnerExportBundle {
+/// A closed set: `origin` from a memory's origins, `reference` from its
+/// declared reference fields and a goal's motivations, `read` from host read
+/// pins.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum OwnerExportPinKind {
+    Origin,
+    Reference,
+    Read,
+}
+
+impl OwnerExportPinKind {
+    /// The wire label, identical to the serde spelling.
+    #[must_use]
+    pub const fn as_label(&self) -> &'static str {
+        match self {
+            Self::Origin => "origin",
+            Self::Reference => "reference",
+            Self::Read => "read",
+        }
+    }
+
+    /// Parse a wire label; `None` for anything outside the closed set.
+    #[must_use]
+    pub fn from_label(label: &str) -> Option<Self> {
+        match label {
+            "origin" => Some(Self::Origin),
+            "reference" => Some(Self::Reference),
+            "read" => Some(Self::Read),
+            _ => None,
+        }
+    }
+}
+
+/// One pin projected from an exported Memory or Goal row. There is no edge
+/// table, so the export carries the projection as its own records.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OwnerExportPin {
+    pub source_t: uuid::Uuid,
+    pub target_t: uuid::Uuid,
+    pub kind: OwnerExportPinKind,
+}
+
+/// The first line of an owner export stream: who asked, for which owner,
+/// and when.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OwnerExportHeader {
     pub operation_id: uuid::Uuid,
     pub target: OwnerExportTarget,
     pub owner: OwnerId,
     pub derived_requester: Option<UserId>,
     pub derived_auth_path: String,
     pub exported_at: time::OffsetDateTime,
-    /// Table name → its rows, in the surface's declared key order. Every
-    /// exportable surface is present, including the ones that came back
-    /// empty: absence in the bundle would otherwise be indistinguishable
-    /// from a surface the export forgot.
-    pub tables: BTreeMap<String, Vec<serde_json::Value>>,
-    /// Pins projected from exported Memory rows and Goal motivation declarations.
-    /// The bundle carries the projection in its own field because there is no edge table.
-    pub edges: Vec<serde_json::Value>,
 }
 
-#[derive(serde::Serialize)]
-#[serde(remote = "OwnerExportBundle", rename = "OwnerExportBundle")]
-struct OwnerExportBundleWire {
-    operation_id: uuid::Uuid,
-    target: OwnerExportTarget,
-    owner: OwnerId,
-    derived_requester: Option<UserId>,
-    derived_auth_path: String,
-    exported_at: time::OffsetDateTime,
-    #[serde(getter = "OwnerExportBundle::counts")]
-    counts: BTreeMap<String, usize>,
-    tables: BTreeMap<String, Vec<serde_json::Value>>,
-    edges: Vec<serde_json::Value>,
+/// The last line of an owner export stream.
+///
+/// The key set is DERIVED: one count per exportable surface (rows emitted,
+/// zero for a surface that emitted its empty marker) plus `edges`, the pins
+/// emitted. It is written only after the export snapshot committed, so a
+/// stream without it is a cut stream.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OwnerExportTrailer {
+    pub counts: BTreeMap<String, usize>,
 }
 
-impl serde::Serialize for OwnerExportBundle {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        OwnerExportBundleWire::serialize(self, serializer)
-    }
-}
-
-impl OwnerExportBundle {
-    /// The rows exported from one table, or an empty slice when the table is
-    /// not part of the bundle.
-    #[must_use]
-    pub fn table(&self, table: &str) -> &[serde_json::Value] {
-        self.tables.get(table).map_or(&[], Vec::as_slice)
-    }
-
-    /// The count of the returned rows or edges under `key`, or zero.
+impl OwnerExportTrailer {
+    /// The count under `key`, or zero.
     #[must_use]
     pub fn count(&self, key: &str) -> usize {
-        match key {
-            "edges" => self.edges.len(),
-            table => self.table(table).len(),
-        }
+        self.counts.get(key).copied().unwrap_or(0)
     }
+}
 
-    /// One count per returned table, plus the projected edge count.
-    #[must_use]
-    pub fn counts(&self) -> BTreeMap<String, usize> {
-        let mut counts: BTreeMap<_, _> = self
-            .tables
-            .iter()
-            .map(|(table, rows)| (table.clone(), rows.len()))
-            .collect();
-        // Edges are a separate projection without an exported table.
-        counts.insert("edges".into(), self.edges.len());
-        counts
-    }
+/// One JSON Lines record of an owner export stream.
+///
+/// A stream is one `header`, then for every exportable surface either its
+/// `row` records in the surface's declared key order or one `empty_surface`
+/// record, then the `pin` records in `(source_t, target_t, kind)` order, then
+/// one `trailer`. Absence of a surface is therefore distinguishable from a
+/// surface the export forgot, and absence of the trailer from a complete
+/// stream.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "record", rename_all = "snake_case")]
+pub enum OwnerExportRecord {
+    Header(OwnerExportHeader),
+    Row {
+        table: String,
+        row: serde_json::Value,
+    },
+    EmptySurface {
+        table: String,
+    },
+    Pin(OwnerExportPin),
+    Trailer(OwnerExportTrailer),
+}
 
-    /// Serialize the bundle to recursively sorted-key JSON bytes.
+impl OwnerExportRecord {
+    /// One recursively sorted-key, single-line JSON object followed by `\n`.
     ///
     /// # Errors
     ///
-    /// Returns a serde error if the bundle cannot be represented as JSON.
-    pub fn canonical_json_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
+    /// Returns a serde error if the record cannot be represented as JSON.
+    pub fn to_jsonl_line(&self) -> Result<Vec<u8>, serde_json::Error> {
         let value = serde_json::to_value(self)?;
-        Ok(crate::canonical_json_bytes(&value))
+        let mut line = crate::canonical_json_bytes(&value);
+        line.push(b'\n');
+        Ok(line)
     }
 }
 
@@ -1056,5 +1084,71 @@ mod untransferable_schema_tests {
         assert!(why.starts_with("a goal series cannot change owner"));
         assert_eq!(surfaces.untransferable_schema("core/agent-note-v1"), None);
         assert_eq!(surfaces.untransferable_schema("nowhere/unknown-v1"), None);
+    }
+}
+
+#[cfg(test)]
+mod export_record_tests {
+    use super::{OwnerExportPin, OwnerExportPinKind, OwnerExportRecord};
+
+    #[test]
+    fn pin_kind_labels_round_trip_and_match_serde() {
+        for kind in [
+            OwnerExportPinKind::Origin,
+            OwnerExportPinKind::Reference,
+            OwnerExportPinKind::Read,
+        ] {
+            assert_eq!(OwnerExportPinKind::from_label(kind.as_label()), Some(kind));
+            assert_eq!(
+                serde_json::to_value(kind).unwrap(),
+                serde_json::Value::from(kind.as_label())
+            );
+        }
+        assert_eq!(OwnerExportPinKind::from_label("Origin"), None);
+        assert_eq!(OwnerExportPinKind::from_label("edge"), None);
+    }
+
+    /// A line is one sorted-key JSON object ending in a newline, and it
+    /// parses back to the record it came from.
+    #[test]
+    fn a_jsonl_line_is_canonical_and_round_trips() {
+        let pin = OwnerExportRecord::Pin(OwnerExportPin {
+            source_t: uuid::Uuid::from_u128(1),
+            target_t: uuid::Uuid::from_u128(2),
+            kind: OwnerExportPinKind::Reference,
+        });
+        let line = pin.to_jsonl_line().unwrap();
+        assert_eq!(
+            line,
+            b"{\"kind\":\"reference\",\"record\":\"pin\",\
+              \"source_t\":\"00000000-0000-0000-0000-000000000001\",\
+              \"target_t\":\"00000000-0000-0000-0000-000000000002\"}\n"
+        );
+        let back: OwnerExportRecord = serde_json::from_slice(&line).unwrap();
+        assert_eq!(back, pin);
+
+        let row = OwnerExportRecord::Row {
+            table: "t.x".into(),
+            row: serde_json::json!({"z": {"b": 1, "a": "line\nbreak"}, "a": 2}),
+        };
+        let line = row.to_jsonl_line().unwrap();
+        assert_eq!(
+            line,
+            b"{\"record\":\"row\",\"row\":{\"a\":2,\"z\":{\"a\":\"line\\nbreak\",\"b\":1}},\
+              \"table\":\"t.x\"}\n"
+        );
+        assert_eq!(line.split(|byte| *byte == b'\n').count(), 2);
+        assert_eq!(
+            serde_json::from_slice::<OwnerExportRecord>(&line).unwrap(),
+            row
+        );
+
+        let empty = OwnerExportRecord::EmptySurface {
+            table: "t.y".into(),
+        };
+        assert_eq!(
+            empty.to_jsonl_line().unwrap(),
+            b"{\"record\":\"empty_surface\",\"table\":\"t.y\"}\n"
+        );
     }
 }

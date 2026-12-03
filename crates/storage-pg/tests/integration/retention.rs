@@ -80,7 +80,12 @@ async fn owner_export_carries_the_rows_and_owner_erase_takes_them()
         let export = ExportAuthorization::new_for_tests(OwnerExportTarget::PersonalOwner {
             user_id: person,
         });
-        let bundle = pg.export_owner_bundle(&export, &surfaces()).await?;
+        let bundle = proxiima_storage_pg::test_fixtures::export_owner_for_assertions(
+            &pg,
+            &export,
+            &surfaces(),
+        )
+        .await?;
         let mut exported: Vec<(String, i64)> = bundle.tables["proxiima_core.retention"]
             .iter()
             .map(|row| {

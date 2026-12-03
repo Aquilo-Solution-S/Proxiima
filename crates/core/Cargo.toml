@@ -24,7 +24,7 @@ serde_json = { workspace = true }
 sqlx = { workspace = true }
 uuid = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["process", "time"] }
+tokio = { workspace = true, features = ["io-util", "process", "time"] }
 async-trait = { workspace = true }
 bytes = { workspace = true }
 base64 = { workspace = true }

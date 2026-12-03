@@ -1,5 +1,6 @@
 use proxiima_core::owner_inverse::{
-    EraseAuthorization, ExportAuthorization, OwnerEraseOutcome, OwnerEraseTarget, OwnerExportBundle,
+    EraseAuthorization, ExportAuthorization, OwnerEraseOutcome, OwnerEraseTarget,
+    OwnerExportTrailer,
 };
 use proxiima_core::storage_ports::OwnerInversePort;
 use proxiima_core::{GroupId, OwnerId, SourceId, StorageError, UserId};
@@ -112,20 +113,14 @@ impl OwnerInversePort for PgStorage {
         .await
     }
 
-    async fn export_owner_bundle(
+    async fn export_owner(
         &self,
         auth: &ExportAuthorization,
         tables: &proxiima_core::owner_inverse::OwnerSurfaces,
-    ) -> Result<OwnerExportBundle, StorageError> {
+        sink: &mut (dyn tokio::io::AsyncWrite + Send + Unpin),
+    ) -> Result<OwnerExportTrailer, StorageError> {
         let lifecycle = self.host_lifecycle_for_surfaces(tables)?;
-        verbs::owner_export::export_owner_bundle(
-            &self.pool,
-            &self.platform_scope,
-            auth,
-            tables,
-            lifecycle,
-        )
-        .await
+        verbs::owner_export::export_owner(&self.platform_scope, auth, tables, lifecycle, sink).await
     }
 
     async fn cold_objects_pending(&self, owner: OwnerId) -> Result<u64, StorageError> {

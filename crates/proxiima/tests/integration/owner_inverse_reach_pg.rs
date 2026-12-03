@@ -16,7 +16,6 @@ use example_engine::{described, expect_described, initialize_store_number, migra
 use proxiima::spiice::{PgSidecarRegistry, SpiiceBundle, register_core_pg_sidecars};
 use proxiima_core::owner_inverse::{ExportAuthorization, OwnerExportTarget, OwnerSurfaces};
 use proxiima_core::spiice::ExportRule;
-use proxiima_core::storage_ports::OwnerInversePort;
 use proxiima_core::{SpiiceRegistry, SpiiceRegistryFrozen, UserId};
 use proxiima_example::ExampleSpiice;
 use proxiima_storage_pg::{PgPlatformScope, PgStorage};
@@ -89,7 +88,7 @@ fn no_erased_surface_of_core_or_example_is_excluded_from_the_export() {
 /// The bundle carries EXACTLY the surfaces both contracts declare
 /// exportable — including the ones that came back empty.
 ///
-/// `OwnerExportBundle`'s own doc states that invariant, and nothing checked
+/// `OwnerExportRecord`'s own doc states that invariant, and nothing checked
 /// it. The differential harness could not: it strips empty sections before
 /// comparing, deliberately, because its goldens were captured from a corpus
 /// and a corpus writes what it writes. So a mutation dropping one surface
@@ -124,7 +123,9 @@ async fn the_bundle_carries_every_exportable_surface_of_both_spiices() {
         let auth = ExportAuthorization::new_for_tests(OwnerExportTarget::PersonalOwner {
             user_id: UserId::new(Uuid::now_v7()),
         });
-        let bundle = pg.export_owner_bundle(&auth, &surfaces).await?;
+        let bundle =
+            proxiima_storage_pg::test_fixtures::export_owner_for_assertions(&pg, &auth, &surfaces)
+                .await?;
         let actual: BTreeSet<&str> = bundle.tables.keys().map(String::as_str).collect();
         assert_eq!(
             actual,

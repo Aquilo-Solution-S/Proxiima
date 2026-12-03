@@ -18,9 +18,9 @@ use proxiima_core::storage_ports::publication::{
 use proxiima_core::storage_ports::{
     FactIngestPort, HostStateCommand, HostStateEraseReceipt, HostStateEraseRequest,
     HostStateEraseScope, HostStateEraseTableCount, HostStateExportReceipt, HostStateExportRequest,
-    HostStateExportTable, HostStateParticipantId, HostStateReply, HostStateRequest,
-    HostStateWritePermit, MemoryAuthoringPort, OwnerInversePort, OwnerTransferPort,
-    OwnerWritePermit, StateSurfaceName, WriteSessionFactory,
+    HostStateParticipantId, HostStateReply, HostStateRequest, HostStateWritePermit,
+    MemoryAuthoringPort, OwnerInversePort, OwnerTransferPort, OwnerWritePermit, StateSurfaceName,
+    WriteSessionFactory,
 };
 use proxiima_core::test_fixtures::owner_scope_for_tests;
 use proxiima_core::verbs::fact_ingest::FactWriteCommand;
@@ -30,10 +30,11 @@ use proxiima_core::{
 };
 use proxiima_pg_testkit::{db_url, drop_db};
 use proxiima_storage_pg::test_fixtures::{
-    create_core_db, create_embedding_of, create_group, create_source_cursor, insert_delegated_grant,
+    create_core_db, create_embedding_of, create_group, create_source_cursor,
+    export_owner_for_assertions, insert_delegated_grant,
 };
 use proxiima_storage_pg::{
-    PgHostStateLifecyclePort, PgHostStateParticipant, PgPoolConfig, PgStorage,
+    HostStateExportSink, PgHostStateLifecyclePort, PgHostStateParticipant, PgPoolConfig, PgStorage,
 };
 use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres, Row, Transaction};
@@ -217,12 +218,18 @@ enum EraseFault {
 enum ExportFault {
     None,
     ExtraField,
+    SwallowedExtraField,
+    SwallowedSinkError,
     PersistentWrite,
     ForeignParticipant,
     ForeignOwner,
     MissingTable,
     DuplicateTable,
     ForeignTable,
+    UnfinishedTable,
+    RewrittenTable,
+    StreamedForeignTable,
+    StreamedExcludedTable,
 }
 
 #[derive(Default)]
@@ -605,7 +612,9 @@ impl PgHostStateLifecyclePort for Lifecycle {
         &self,
         tx: &mut Transaction<'_, Postgres>,
         request: HostStateExportRequest,
+        sink: &mut HostStateExportSink<'_>,
     ) -> Result<HostStateExportReceipt, StorageError> {
+        use proxiima_core::TryStreamExt as _;
         let fault = *self.export_fault.lock().expect("export fault mutex");
         if fault == ExportFault::PersistentWrite {
             // Raw INSERT on purpose: a write made during export injects a persistent-write fault
@@ -630,7 +639,8 @@ impl PgHostStateLifecyclePort for Lifecycle {
                 gate.entered.notify_one();
                 gate.release.notified().await;
             }
-            let mut rows: Vec<Value> = sqlx::query_scalar(
+            let mut writer = sink.begin_table(*name)?;
+            let mut rows = sqlx::query_scalar::<_, Value>(
                 "SELECT jsonb_build_object(
                     'fact_id', fact_id,
                     'owner_id', owner_id,
@@ -642,19 +652,41 @@ impl PgHostStateLifecyclePort for Lifecycle {
                   ORDER BY fact_id",
             )
             .bind(request.owner().into_inner())
-            .fetch_all(&mut **tx)
-            .await
-            .map_err(|error| pg_error(&error))?;
-            if fault == ExportFault::ExtraField {
-                rows.push(json!({
-                    "fact_id": Uuid::now_v7(),
-                    "owner_id": request.owner().into_inner(),
-                    "source_id": "extra",
-                    "payload": "\\x01",
-                    "storage_secret": "must-not-escape"
-                }));
+            .fetch(&mut **tx);
+            while let Some(row) = rows.try_next().await.map_err(|error| pg_error(&error))? {
+                if fault == ExportFault::SwallowedSinkError {
+                    let _ = writer.write_row(&row).await;
+                } else {
+                    writer.write_row(&row).await?;
+                }
             }
-            tables.push(HostStateExportTable { table: *name, rows });
+            drop(rows);
+            if matches!(
+                fault,
+                ExportFault::ExtraField | ExportFault::SwallowedExtraField
+            ) {
+                let result = writer
+                    .write_row(&json!({
+                        "fact_id": Uuid::now_v7(),
+                        "owner_id": request.owner().into_inner(),
+                        "source_id": "extra",
+                        "payload": "\\x01",
+                        "storage_secret": "must-not-escape"
+                    }))
+                    .await;
+                if fault == ExportFault::ExtraField {
+                    result?;
+                }
+            }
+            if matches!(
+                fault,
+                ExportFault::SwallowedExtraField | ExportFault::SwallowedSinkError
+            ) {
+                let _ = writer.finish().await;
+            } else if fault != ExportFault::UnfinishedTable {
+                writer.finish().await?;
+            }
+            tables.push(*name);
         }
         let mut receipt = HostStateExportReceipt {
             participant: self.participant_id,
@@ -672,12 +704,29 @@ impl PgHostStateLifecyclePort for Lifecycle {
                 receipt.tables.pop();
             }
             ExportFault::DuplicateTable => {
-                receipt.tables.push(receipt.tables[0].clone());
+                receipt.tables.push(receipt.tables[0]);
             }
             ExportFault::ForeignTable => {
-                receipt.tables[0].table = StateSurfaceName::new("proxiima_core.unknown_table");
+                receipt.tables[0] = StateSurfaceName::new("proxiima_core.unknown_table");
             }
-            ExportFault::None | ExportFault::ExtraField | ExportFault::PersistentWrite => {}
+            ExportFault::RewrittenTable => {
+                // The sink refuses a table begun twice, whatever the receipt says.
+                sink.begin_table(receipt.tables[0])?;
+            }
+            ExportFault::StreamedForeignTable => {
+                // The sink refuses a table the owner export does not include.
+                sink.begin_table(StateSurfaceName::new("proxiima_core.unknown_table"))?;
+            }
+            ExportFault::StreamedExcludedTable => {
+                // The sink refuses a declared table whose rule carries no rows.
+                sink.begin_table(StateSurfaceName::new(METADATA_TABLE))?;
+            }
+            ExportFault::None
+            | ExportFault::ExtraField
+            | ExportFault::SwallowedExtraField
+            | ExportFault::SwallowedSinkError
+            | ExportFault::PersistentWrite
+            | ExportFault::UnfinishedTable => {}
         }
         Ok(receipt)
     }
@@ -1151,10 +1200,9 @@ async fn source_erase_binds_exact_hot_and_cooled_fact_selection_and_owner_kind()
         let group_export_auth = ExportAuthorization::new_for_tests(OwnerExportTarget::GroupOwner {
             group_id: group.as_group(),
         });
-        let group_bundle = pg
-            .export_owner_bundle(&group_export_auth, pg.surfaces())
-            .await?;
-        assert_eq!(group_bundle.owner, group);
+        let group_bundle =
+            export_owner_for_assertions(&*pg, &group_export_auth, pg.surfaces()).await?;
+        assert_eq!(group_bundle.owner(), group);
         assert_eq!(group_bundle.tables[FACTS_TABLE].len(), 1);
         assert!(!group_bundle.tables.contains_key(METADATA_TABLE));
         let auth = group_erase_auth(group);
@@ -2105,8 +2153,7 @@ async fn lifecycle_boot_rejects_missing_callback_and_invalid_descriptor() {
         let export_auth =
             ExportAuthorization::new_for_tests(OwnerExportTarget::PersonalOwner { user_id });
         assert!(
-            direct
-                .export_owner_bundle(&export_auth, &direct_surfaces)
+            export_owner_for_assertions(&direct, &export_auth, &direct_surfaces)
                 .await
                 .is_err()
         );
@@ -2115,6 +2162,48 @@ async fn lifecycle_boot_rejects_missing_callback_and_invalid_descriptor() {
     .await;
     close_pg(&db_name).await;
     result.expect("boot lifecycle validation failed");
+}
+
+struct TransientHostRowFailSink {
+    bytes: Vec<u8>,
+    failed_once: bool,
+}
+
+impl tokio::io::AsyncWrite for TransientHostRowFailSink {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if !self.failed_once
+            && buf
+                .windows(FACTS_TABLE.len())
+                .any(|w| w == FACTS_TABLE.as_bytes())
+        {
+            self.failed_once = true;
+            self.bytes.extend_from_slice(&buf[..buf.len().min(8)]);
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "transient write error",
+            )));
+        }
+        self.bytes.extend_from_slice(buf);
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
 }
 
 #[tokio::test]
@@ -2130,7 +2219,7 @@ async fn export_uses_one_read_only_snapshot_and_allowlist() {
         let auth = ExportAuthorization::new_for_tests(OwnerExportTarget::PersonalOwner {
             user_id: owner.as_user(),
         });
-        let bundle = pg.export_owner_bundle(&auth, pg.surfaces()).await?;
+        let bundle = export_owner_for_assertions(&*pg, &auth, pg.surfaces()).await?;
         let rows = bundle.tables.get(FACTS_TABLE).expect("host Facts exported");
         assert_eq!(rows.len(), 1);
         let expected_payload = format!("\\x{}", hex(&bytes));
@@ -2148,19 +2237,50 @@ async fn export_uses_one_read_only_snapshot_and_allowlist() {
 
         for fault in [
             ExportFault::ExtraField,
+            ExportFault::SwallowedExtraField,
             ExportFault::PersistentWrite,
             ExportFault::ForeignParticipant,
             ExportFault::ForeignOwner,
             ExportFault::MissingTable,
             ExportFault::DuplicateTable,
             ExportFault::ForeignTable,
+            ExportFault::UnfinishedTable,
+            ExportFault::RewrittenTable,
+            ExportFault::StreamedForeignTable,
+            ExportFault::StreamedExcludedTable,
         ] {
             lifecycle.set_export_fault(fault);
+            let mut raw = Vec::new();
             assert!(
-                pg.export_owner_bundle(&auth, pg.surfaces()).await.is_err(),
+                pg.export_owner(&auth, pg.surfaces(), &mut raw)
+                    .await
+                    .is_err(),
                 "export fault {fault:?} is rejected"
             );
+            assert!(
+                proxiima_storage_pg::test_fixtures::ParsedOwnerExport::parse(&raw).is_err(),
+                "export fault {fault:?} emits no completion trailer"
+            );
         }
+        // A transient sink write error discarded by the callback still poisons
+        // completion and prevents a trailer over malformed bytes.
+        lifecycle.set_export_fault(ExportFault::SwallowedSinkError);
+        let mut transient_sink = TransientHostRowFailSink {
+            bytes: Vec::new(),
+            failed_once: false,
+        };
+        assert!(
+            pg.export_owner(&auth, pg.surfaces(), &mut transient_sink)
+                .await
+                .is_err(),
+            "a swallowed sink write error still fails the export"
+        );
+        assert!(transient_sink.failed_once);
+        assert!(
+            proxiima_storage_pg::test_fixtures::ParsedOwnerExport::parse(&transient_sink.bytes)
+                .is_err(),
+            "a swallowed sink write error emits no completion trailer"
+        );
         lifecycle.set_export_fault(ExportFault::None);
         let still_one = host_fact_count(pool, owner).await;
         assert_eq!(
@@ -2194,7 +2314,7 @@ async fn export_behind_a_long_erase_gives_up_with_a_retryable_error() {
         let started = std::time::Instant::now();
         let queued = tokio::time::timeout(
             Duration::from_secs(15),
-            pg.export_owner_bundle(&auth, pg.surfaces()),
+            export_owner_for_assertions(&*pg, &auth, pg.surfaces()),
         )
         .await
         .expect("the export's wait for the fence is bounded");
@@ -2215,7 +2335,7 @@ async fn export_behind_a_long_erase_gives_up_with_a_retryable_error() {
             "the timed-out export left no fence lock behind"
         );
         erase.rollback().await?;
-        pg.export_owner_bundle(&auth, pg.surfaces()).await?;
+        export_owner_for_assertions(&*pg, &auth, pg.surfaces()).await?;
         Ok(())
     }
     .await;
@@ -2367,9 +2487,7 @@ async fn erase_fence_orders_write_session_and_export_snapshot_and_cancellation_l
         let export = tokio::spawn(async move {
             let auth =
                 ExportAuthorization::new_for_tests(OwnerExportTarget::PersonalOwner { user_id });
-            export_pg
-                .export_owner_bundle(&auth, export_pg.surfaces())
-                .await
+            export_owner_for_assertions(&*export_pg, &auth, export_pg.surfaces()).await
         });
         assert!(
             wait_for_fence_waiters(pool, 1).await,
@@ -2404,9 +2522,7 @@ async fn erase_fence_orders_write_session_and_export_snapshot_and_cancellation_l
         let cancel = tokio::spawn(async move {
             let auth =
                 ExportAuthorization::new_for_tests(OwnerExportTarget::PersonalOwner { user_id });
-            cancel_pg
-                .export_owner_bundle(&auth, cancel_pg.surfaces())
-                .await
+            export_owner_for_assertions(&*cancel_pg, &auth, cancel_pg.surfaces()).await
         });
         assert!(
             wait_for_fence_waiters(pool, 1).await,
@@ -2417,7 +2533,7 @@ async fn erase_fence_orders_write_session_and_export_snapshot_and_cancellation_l
         fence.rollback().await?;
         let recovered =
             ExportAuthorization::new_for_tests(OwnerExportTarget::PersonalOwner { user_id });
-        let bundle = pg.export_owner_bundle(&recovered, pg.surfaces()).await?;
+        let bundle = export_owner_for_assertions(&*pg, &recovered, pg.surfaces()).await?;
         assert_eq!(
             bundle.counts().get(FACTS_TABLE),
             Some(&0),
@@ -2534,9 +2650,7 @@ async fn export_snapshot_keeps_unfenced_cursor_and_grant_writes_coherent() {
         let first = tokio::spawn(async move {
             let auth =
                 ExportAuthorization::new_for_tests(OwnerExportTarget::PersonalOwner { user_id });
-            export_pg
-                .export_owner_bundle(&auth, export_pg.surfaces())
-                .await
+            export_owner_for_assertions(&*export_pg, &auth, export_pg.surfaces()).await
         });
         tokio::time::timeout(Duration::from_secs(5), gate.entered.notified()).await?;
         writer.commit().await?;
@@ -2558,7 +2672,7 @@ async fn export_snapshot_keeps_unfenced_cursor_and_grant_writes_coherent() {
 
         lifecycle.set_export_gate(None);
         let auth = ExportAuthorization::new_for_tests(OwnerExportTarget::PersonalOwner { user_id });
-        let after_commit = pg.export_owner_bundle(&auth, pg.surfaces()).await?;
+        let after_commit = export_owner_for_assertions(&*pg, &auth, pg.surfaces()).await?;
         assert_eq!(
             after_commit.tables["proxiima_core.source_cursors"][0]["cursor"].as_str(),
             Some(r"\xccdd")
@@ -2771,9 +2885,7 @@ async fn cancelling_max_one_export_waiting_on_the_fence_releases_its_connection(
         let export = tokio::spawn(async move {
             let auth =
                 ExportAuthorization::new_for_tests(OwnerExportTarget::PersonalOwner { user_id });
-            export_pg
-                .export_owner_bundle(&auth, export_pg.surfaces())
-                .await
+            export_owner_for_assertions(&*export_pg, &auth, export_pg.surfaces()).await
         });
         assert!(wait_for_fence_waiters(pg.pool_for_tests(), 1).await);
         export.abort();
@@ -2782,8 +2894,8 @@ async fn cancelling_max_one_export_waiting_on_the_fence_releases_its_connection(
         barrier_pool.close().await;
 
         let auth = ExportAuthorization::new_for_tests(OwnerExportTarget::PersonalOwner { user_id });
-        let bundle = pg.export_owner_bundle(&auth, pg.surfaces()).await?;
-        assert_eq!(bundle.owner, owner);
+        let bundle = export_owner_for_assertions(&*pg, &auth, pg.surfaces()).await?;
+        assert_eq!(bundle.owner(), owner);
         assert!(wait_for_no_fence_locks(pg.pool_for_tests()).await);
         Ok(())
     }
@@ -2826,9 +2938,7 @@ async fn an_export_queued_behind_the_fence_reads_what_its_holder_committed() {
             let auth = ExportAuthorization::new_for_tests(OwnerExportTarget::PersonalOwner {
                 user_id: owner.as_user(),
             });
-            export_pg
-                .export_owner_bundle(&auth, export_pg.surfaces())
-                .await
+            export_owner_for_assertions(&*export_pg, &auth, export_pg.surfaces()).await
         });
         assert!(
             wait_for_fence_waiters(pool, 1).await,

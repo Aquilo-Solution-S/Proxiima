@@ -31,7 +31,7 @@ use proxiima_core::{
 use proxiima_example::testkit::{erase_notebook_with_scope, register_notebook};
 use proxiima_example::{ExampleSpiice, NoteV1};
 use proxiima_pg_testkit::{create_db, db_url, drop_db, unique_db_name};
-use proxiima_storage_pg::{PgHostStateLifecyclePort, PgHostStateParticipant};
+use proxiima_storage_pg::{HostStateExportSink, PgHostStateLifecyclePort, PgHostStateParticipant};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
@@ -202,6 +202,7 @@ impl PgHostStateLifecyclePort for Lifecycle {
         &self,
         _tx: &mut Transaction<'_, Postgres>,
         request: HostStateExportRequest,
+        _sink: &mut HostStateExportSink<'_>,
     ) -> Result<HostStateExportReceipt, StorageError> {
         if !request.included_tables().is_empty() {
             return Err(StorageError::Internal(

@@ -1,112 +1,155 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use proxiima_core::StorageError;
-use proxiima_core::owner_inverse::{ExportAuthorization, OwnerExportBundle, OwnerSurfaces};
+use proxiima_core::owner_inverse::{
+    ExportAuthorization, OwnerExportHeader, OwnerExportPin, OwnerExportPinKind, OwnerExportRecord,
+    OwnerExportTrailer, OwnerSurfaces,
+};
 use proxiima_core::spiice::{ExportRule, KeyShape, Surface};
+use proxiima_core::{StorageError, TryStreamExt as _};
 use serde_json::Value;
-use sqlx::PgPool;
+use tokio::io::{AsyncWrite, AsyncWriteExt as _};
 
 use crate::error::map_err;
+use crate::ports::HostStateExportSink;
 use proxiima_core::{PgIdent, SqlText};
 use sqlx::{Postgres, Transaction};
 
-/// One owner's bundle: every surface the contract declares exportable, as
-/// table name → rows, plus the pins projected from those rows.
+/// The trailer key the pin count is reported under.
+const EDGES: &str = "edges";
+
+/// Stream one owner's export as JSON Lines into `sink`.
 ///
-/// The statement is generated from the declaration, so a surface is in the
-/// bundle iff it declares `Rows` or `Allowlist`, with exactly the fields it
-/// names, ordered by the key it names.
-pub async fn export_owner_bundle(
-    _pool: &PgPool,
+/// Every surface the contract declares exportable is read through a cursor
+/// in one read-only snapshot and written row by row, so memory stays flat
+/// whatever the owner's size: a header, every exportable surface's rows in
+/// its declared key order (or its empty marker), the pins projected from
+/// the same snapshot, and — only once the snapshot committed — the trailer.
+///
+/// The statements are generated from the declaration, so a surface is in
+/// the stream iff it declares `Rows` or `Allowlist`, with exactly the fields
+/// it names, ordered by the key it names.
+pub async fn export_owner(
     platform: &crate::PgPlatformScope,
     auth: &ExportAuthorization,
     surfaces: &OwnerSurfaces,
     lifecycle: Option<crate::RegisteredHostStateLifecycle>,
-) -> Result<OwnerExportBundle, StorageError> {
-    let owner = auth.audit().owner();
-    let owner_id = owner.into_inner();
+    sink: &mut (dyn AsyncWrite + Send + Unpin),
+) -> Result<OwnerExportTrailer, StorageError> {
     validate_lifecycle_dispatch(surfaces, lifecycle.as_ref())?;
     // Forgotten rows keep their mark. The snapshot reads no object bytes.
-    let tx = platform.begin_export_snapshot().await?;
-    export_owner_bundle_snapshot(tx, auth, owner, owner_id, surfaces, lifecycle.as_ref()).await
-}
-
-async fn export_owner_bundle_snapshot(
-    mut tx: Transaction<'static, Postgres>,
-    auth: &ExportAuthorization,
-    owner: proxiima_core::OwnerId,
-    owner_id: uuid::Uuid,
-    surfaces: &OwnerSurfaces,
-    lifecycle: Option<&crate::RegisteredHostStateLifecycle>,
-) -> Result<OwnerExportBundle, StorageError> {
-    let mut tables: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-    for surface in surfaces.generic_surfaces() {
-        if !surface.export.carries_rows() {
-            continue;
-        }
-        let primary_key = primary_key_columns(&mut tx, surface.table).await?;
-        let statement = export_statement(surface, &primary_key)?;
-        let Some(sql) = statement else {
-            continue;
-        };
-        let rows: Vec<Value> = sqlx::query_scalar::<_, Value>(sql)
-            .bind(owner_id)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(map_err)?;
-        tables.insert(surface.table.to_owned(), rows);
-    }
-
-    invoke_host_lifecycle_export(&mut tx, surfaces, owner, lifecycle, &mut tables).await?;
-    let expected_tables = surfaces
-        .surfaces()
-        .iter()
-        .filter(|surface| surface.export.carries_rows())
-        .map(|surface| surface.table)
-        .collect::<std::collections::BTreeSet<_>>();
-    let actual_tables = tables
-        .keys()
-        .map(String::as_str)
-        .collect::<std::collections::BTreeSet<_>>();
-    if actual_tables != expected_tables {
-        return Err(StorageError::Internal(
-            "owner export did not return the exact included declared surface set".into(),
-        ));
-    }
-
-    // Project pins from the same snapshot as the exported rows.
-    let mut edges = pins_from_memories(
-        tables
-            .get("proxiima_core.memory")
-            .map_or(&[][..], Vec::as_slice),
-    );
-    edges.extend(pins_from_goals(
-        tables
-            .get("proxiima_core.goal")
-            .map_or(&[][..], Vec::as_slice),
-    ));
-    edges.sort_by_key(pin_sort_key);
-    edges.dedup_by(|left, right| pin_sort_key(left) == pin_sort_key(right));
-
-    let bundle = OwnerExportBundle {
+    let mut tx = platform.begin_export_snapshot().await?;
+    let owner = auth.audit().owner();
+    let header = OwnerExportHeader {
         operation_id: auth.audit().operation_id(),
         target: auth.audit().target().clone(),
         owner,
         derived_requester: auth.audit().derived_requester(),
         derived_auth_path: format!("{:?}", auth.audit().derived_auth_path()),
         exported_at: auth.audit().requested_at(),
-        tables,
-        edges,
     };
+    write_record(sink, &OwnerExportRecord::Header(header)).await?;
+
+    let owner_id = owner.into_inner();
+    let mut counts = BTreeMap::new();
+    for surface in surfaces.generic_surfaces() {
+        if !surface.export.carries_rows() {
+            continue;
+        }
+        let primary_key = primary_key_columns(&mut tx, surface.table).await?;
+        let Some(sql) = export_statement(surface, &primary_key)? else {
+            continue;
+        };
+        let mut rows = sqlx::query_scalar::<_, Value>(sql)
+            .bind(owner_id)
+            .fetch(&mut *tx);
+        let mut row_count = 0;
+        while let Some(row) = rows.try_next().await.map_err(map_err)? {
+            let record = OwnerExportRecord::Row {
+                table: surface.table.to_owned(),
+                row,
+            };
+            write_record(sink, &record).await?;
+            row_count += 1;
+        }
+        drop(rows);
+        if row_count == 0 {
+            let record = OwnerExportRecord::EmptySurface {
+                table: surface.table.to_owned(),
+            };
+            write_record(sink, &record).await?;
+        }
+        counts.insert(surface.table.to_owned(), row_count);
+    }
+
+    counts.extend(
+        invoke_host_lifecycle_export(&mut tx, surfaces, owner, lifecycle.as_ref(), sink).await?,
+    );
+    let expected_tables = surfaces
+        .surfaces()
+        .iter()
+        .filter(|surface| surface.export.carries_rows())
+        .map(|surface| surface.table)
+        .collect::<BTreeSet<_>>();
+    if !counts
+        .keys()
+        .map(String::as_str)
+        .eq(expected_tables.iter().copied())
+    {
+        return Err(StorageError::Internal(
+            "owner export did not stream the exact included declared surface set".into(),
+        ));
+    }
+
+    // Pins come from the same snapshot as the exported rows.
+    let mut edge_count = 0;
+    if let Some(sql) = pin_projection_statement(surfaces)? {
+        let mut pins = sqlx::query_as::<_, (uuid::Uuid, uuid::Uuid, String)>(sql)
+            .bind(owner_id)
+            .fetch(&mut *tx);
+        while let Some((source_t, target_t, kind)) = pins.try_next().await.map_err(map_err)? {
+            let Some(kind) = OwnerExportPinKind::from_label(&kind) else {
+                return Err(StorageError::Internal(format!(
+                    "owner export projected an unknown pin kind {kind:?}"
+                )));
+            };
+            let pin = OwnerExportPin {
+                source_t,
+                target_t,
+                kind,
+            };
+            write_record(sink, &OwnerExportRecord::Pin(pin)).await?;
+            edge_count += 1;
+        }
+    }
+    counts.insert(EDGES.to_owned(), edge_count);
+
+    // The trailer follows the commit, so a failed commit leaves a cut stream.
     tx.commit().await.map_err(map_err)?;
-    Ok(bundle)
+    let trailer = OwnerExportTrailer { counts };
+    write_record(sink, &OwnerExportRecord::Trailer(trailer.clone())).await?;
+    sink.flush().await.map_err(|err| sink_failed(&err))?;
+    Ok(trailer)
+}
+
+/// Encode one record as a JSON line and write it to the export stream.
+pub(crate) async fn write_record(
+    sink: &mut (dyn AsyncWrite + Send + Unpin),
+    record: &OwnerExportRecord,
+) -> Result<(), StorageError> {
+    let line = record
+        .to_jsonl_line()
+        .map_err(|err| StorageError::Internal(format!("owner export record is not JSON: {err}")))?;
+    sink.write_all(&line).await.map_err(|err| sink_failed(&err))
+}
+
+fn sink_failed(err: &std::io::Error) -> StorageError {
+    StorageError::Internal(format!("owner export sink write failed: {err}"))
 }
 
 fn validate_lifecycle_dispatch(
     surfaces: &OwnerSurfaces,
     lifecycle: Option<&crate::RegisteredHostStateLifecycle>,
 ) -> Result<(), StorageError> {
-    use std::collections::BTreeSet;
     let expected = surfaces
         .host_lifecycle_surfaces()
         .iter()
@@ -138,16 +181,18 @@ fn validate_lifecycle_dispatch(
     Ok(())
 }
 
+/// Run the host lifecycle callback in the export snapshot, streaming into
+/// the same sink, and return the row count of each table it streamed.
 async fn invoke_host_lifecycle_export(
     tx: &mut Transaction<'_, Postgres>,
     surfaces: &OwnerSurfaces,
     owner: proxiima_core::OwnerId,
     lifecycle: Option<&crate::RegisteredHostStateLifecycle>,
-    tables: &mut BTreeMap<String, Vec<Value>>,
-) -> Result<(), StorageError> {
+    sink: &mut (dyn AsyncWrite + Send + Unpin),
+) -> Result<BTreeMap<String, usize>, StorageError> {
     validate_lifecycle_dispatch(surfaces, lifecycle)?;
     let Some(lifecycle) = lifecycle else {
-        return Ok(());
+        return Ok(BTreeMap::new());
     };
     let included_tables = surfaces
         .host_lifecycle_surfaces()
@@ -155,6 +200,13 @@ async fn invoke_host_lifecycle_export(
         .filter(|policy| policy.owner_export.carries_rows())
         .map(|policy| policy.table)
         .collect::<Vec<_>>();
+    let mut host_sink = HostStateExportSink::new(
+        sink,
+        surfaces
+            .host_lifecycle_surfaces()
+            .iter()
+            .map(|policy| (policy.table, policy.owner_export)),
+    );
     // The lifecycle callback runs in the read-only export snapshot. Erase uses its authorized write transaction.
     let receipt = lifecycle
         .port
@@ -165,78 +217,42 @@ async fn invoke_host_lifecycle_export(
                 owner,
                 included_tables.clone(),
             ),
+            &mut host_sink,
         )
         .await?;
+    // Any sink write or row-validation failure latched during the callback
+    // poisons completion even if the callback discarded the error.
+    host_sink.check_clean()?;
     // The receipt names this participant and owner and lists each included table once.
     if receipt.participant != lifecycle.descriptor.participant_id() || receipt.owner != owner {
         return Err(StorageError::Internal(
             "host lifecycle export receipt has a foreign participant or owner".into(),
         ));
     }
-    let expected = included_tables
-        .iter()
-        .copied()
-        .collect::<std::collections::BTreeSet<_>>();
-    let mut received = std::collections::BTreeMap::new();
-    for table in receipt.tables {
-        if received.insert(table.table, table.rows).is_some() {
-            return Err(StorageError::Internal(
-                "host lifecycle export receipt contains a duplicate table".into(),
-            ));
-        }
+    let expected = included_tables.iter().copied().collect::<BTreeSet<_>>();
+    let received = receipt.tables.iter().copied().collect::<BTreeSet<_>>();
+    if received.len() != receipt.tables.len() {
+        return Err(StorageError::Internal(
+            "host lifecycle export receipt contains a duplicate table".into(),
+        ));
     }
-    let actual = received
-        .keys()
-        .copied()
-        .collect::<std::collections::BTreeSet<_>>();
-    if actual != expected {
+    if received != expected {
         return Err(StorageError::Internal(
             "host lifecycle export receipt does not contain the exact included table set".into(),
         ));
     }
-    for (table, rows) in received {
-        let policy = surfaces
-            .host_lifecycle_surfaces()
-            .iter()
-            .find(|policy| policy.table == table)
-            .expect("exact receipt table set was checked against frozen policies");
-        validate_host_export_rows(table.as_str(), policy.owner_export, &rows)?;
-        tables.insert(table.as_str().to_owned(), rows);
+    // Duplicates cannot finish: the sink refuses a table begun twice.
+    let finished = host_sink
+        .finished_tables()
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>();
+    if finished != expected {
+        return Err(StorageError::Internal(
+            "host lifecycle export did not stream the exact included table set".into(),
+        ));
     }
-    Ok(())
-}
-
-fn validate_host_export_rows(
-    table: &str,
-    policy: ExportRule,
-    rows: &[Value],
-) -> Result<(), StorageError> {
-    for row in rows {
-        let Some(object) = row.as_object() else {
-            return Err(StorageError::Internal(format!(
-                "host lifecycle export row for {table} is not a JSON object"
-            )));
-        };
-        match policy {
-            ExportRule::Rows => {}
-            ExportRule::Allowlist(fields) => {
-                if object.len() != fields.len()
-                    || fields.iter().any(|field| !object.contains_key(*field))
-                {
-                    return Err(StorageError::Internal(format!(
-                        "host lifecycle export row for {table} differs from its field allowlist"
-                    )));
-                }
-            }
-            ExportRule::Excluded { .. } | ExportRule::DerivedFrom { .. } => {
-                return Err(StorageError::Internal(format!(
-                    "host lifecycle table {table} carries no rows in the bundle but appeared \
-                     in the export receipt"
-                )));
-            }
-        }
-    }
-    Ok(())
+    Ok(host_sink.into_counts())
 }
 
 /// The statement one surface's declaration earns it, or `None` when the
@@ -342,7 +358,7 @@ fn export_statement(
     Ok(Some(sql))
 }
 
-/// The statement [`export_owner_bundle`] runs for `surface`, given the
+/// The statement [`export_owner`] runs for `surface`, given the
 /// table's primary-key columns in index order.
 ///
 /// It is [`export_statement`] itself, so a plan test of this text is a plan
@@ -416,84 +432,129 @@ async fn primary_key_columns(
     .map_err(map_err)
 }
 
-/// Pin edges of memory rows, forgotten or not.
-fn pins_from_memories(memories: &[Value]) -> Vec<Value> {
-    let mut edges = Vec::new();
-    for memory in memories {
-        let Some(source_t) = memory.get("t") else {
-            continue;
-        };
-        push_pins(&mut edges, source_t, memory.get("origins"), "origin");
-        push_pins(&mut edges, source_t, memory.get("refs"), "reference");
-        push_pins(&mut edges, source_t, memory.get("goal_refs"), "reference");
-        push_pins(&mut edges, source_t, memory.get("guided_by"), "reference");
-        push_pins(&mut edges, source_t, memory.get("reads"), "read");
-        push_scalar_pin(&mut edges, source_t, memory.get("forked_from"), "reference");
+/// The memory array columns that carry pins, each with the pin kind it
+/// projects.
+const MEMORY_PIN_ARRAYS: &[(&str, OwnerExportPinKind)] = &[
+    ("origins", OwnerExportPinKind::Origin),
+    ("refs", OwnerExportPinKind::Reference),
+    ("goal_refs", OwnerExportPinKind::Reference),
+    ("guided_by", OwnerExportPinKind::Reference),
+    ("reads", OwnerExportPinKind::Read),
+];
+
+/// The memory scalar column that carries a pin.
+const MEMORY_PIN_SCALAR: (&str, OwnerExportPinKind) =
+    ("forked_from", OwnerExportPinKind::Reference);
+
+/// The goal array column that carries a pin.
+const GOAL_PIN_ARRAY: (&str, OwnerExportPinKind) = ("motivated_by", OwnerExportPinKind::Reference);
+
+/// Whether the owner export carries `column` of `surface`.
+fn exports_column(surface: &Surface, column: &str) -> bool {
+    match surface.export {
+        ExportRule::Rows => true,
+        ExportRule::Allowlist(fields) => fields.contains(&column),
+        ExportRule::Excluded { .. } | ExportRule::DerivedFrom { .. } => false,
     }
-    edges.sort_by_key(pin_sort_key);
-    edges
 }
 
-fn pins_from_goals(goals: &[Value]) -> Vec<Value> {
-    let mut edges = Vec::new();
-    for goal in goals {
-        let Some(source_t) = goal.get("t") else {
-            continue;
-        };
-        push_pins(&mut edges, source_t, goal.get("motivated_by"), "reference");
-    }
-    edges.sort_by_key(pin_sort_key);
-    edges
-}
-
-fn pin_sort_key(edge: &Value) -> (String, String, String) {
-    (
-        edge.get("source_t")
-            .map(ToString::to_string)
-            .unwrap_or_default(),
-        edge.get("target_t")
-            .map(ToString::to_string)
-            .unwrap_or_default(),
-        edge.get("kind")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
-    )
-}
-
-fn push_pins(edges: &mut Vec<Value>, source_t: &Value, pins: Option<&Value>, kind: &'static str) {
-    let Some(Value::Array(pins)) = pins else {
-        return;
+/// The statement projecting one owner's pins, or `None` when the export
+/// carries no pin column.
+///
+/// A pin is projected from a column only when the export carries that
+/// column and the row's `t`, so the pins describe exactly the rows the
+/// stream holds. Memory is read through the view that keeps forgotten rows,
+/// whose pins stay with them. `UNION` removes a pin two columns declare,
+/// and the order is total over `(source_t, target_t, kind)`.
+fn pin_projection_statement(surfaces: &OwnerSurfaces) -> Result<Option<SqlText>, StorageError> {
+    let declared = |table: &str| {
+        surfaces
+            .surfaces()
+            .iter()
+            .find(|surface| surface.table == table)
+            .filter(|surface| surface.export.carries_rows() && exports_column(surface, "t"))
     };
-    for pin in pins {
-        edges.push(serde_json::json!({
-            "source_t": source_t,
-            "target_t": pin,
-            "kind": kind,
-        }));
+    let mut arms: Vec<SqlText> = Vec::new();
+    if let Some(memory) = declared("proxiima_core.memory") {
+        for (column, kind) in MEMORY_PIN_ARRAYS {
+            if exports_column(memory, column) {
+                arms.push(array_pin_arm(
+                    "proxiima_core.memory_including_forgotten",
+                    column,
+                    *kind,
+                )?);
+            }
+        }
+        let (column, kind) = MEMORY_PIN_SCALAR;
+        if exports_column(memory, column) {
+            let column = PgIdent::column(column)?;
+            let mut arm = SqlText::new("SELECT m.t AS source_t, m.");
+            arm.push_ident(&column)
+                .push(" AS target_t, '")
+                .push(kind.as_label())
+                .push("'::text AS kind\n                  FROM proxiima_core.memory_including_forgotten m\n                 WHERE m.owner_id = $1 AND m.")
+                .push_ident(&column)
+                .push(" IS NOT NULL");
+            arms.push(arm);
+        }
     }
+    if let Some(goal) = declared("proxiima_core.goal") {
+        let (column, kind) = GOAL_PIN_ARRAY;
+        if exports_column(goal, column) {
+            arms.push(array_pin_arm("proxiima_core.goal", column, kind)?);
+        }
+    }
+    if arms.is_empty() {
+        return Ok(None);
+    }
+    let mut sql = SqlText::new("SELECT source_t, target_t, kind\n  FROM (");
+    if arms.len() == 1 {
+        // `UNION` deduplicates multi-arm queries; deduplicate a single arm in
+        // a subquery so the outer `ORDER BY` collation expressions stay valid
+        // under Postgres's `SELECT DISTINCT` rules.
+        sql.push("SELECT DISTINCT source_t, target_t, kind\n          FROM (")
+            .push_text(&arms[0])
+            .push(") single_arm");
+    } else {
+        for (i, arm) in arms.iter().enumerate() {
+            if i > 0 {
+                sql.push("\n        UNION\n        ");
+            }
+            sql.push_text(arm);
+        }
+    }
+    // Byte order, whatever the database collation: the order is part of the
+    // stream's bytes.
+    sql.push(
+        ") pins\n ORDER BY source_t::text COLLATE \"C\", target_t::text COLLATE \"C\", kind COLLATE \"C\"",
+    );
+    Ok(Some(sql))
 }
 
-fn push_scalar_pin(
-    edges: &mut Vec<Value>,
-    source_t: &Value,
-    target_t: Option<&Value>,
-    kind: &'static str,
-) {
-    let Some(target_t) = target_t.filter(|value| !value.is_null()) else {
-        return;
-    };
-    edges.push(serde_json::json!({
-        "source_t": source_t,
-        "target_t": target_t,
-        "kind": kind,
-    }));
+/// One `UNION` arm: every non-null element of `column` on the owner's rows
+/// of `table`, as a pin of `kind` from the row's `t`.
+fn array_pin_arm(
+    table: &'static str,
+    column: &str,
+    kind: OwnerExportPinKind,
+) -> Result<SqlText, StorageError> {
+    let table = PgIdent::table(table)?;
+    let column = PgIdent::column(column)?;
+    let mut arm = SqlText::new("SELECT r.t AS source_t, pin AS target_t, '");
+    arm.push(kind.as_label())
+        .push("'::text AS kind\n                  FROM ")
+        .push_ident(&table)
+        .push(" r\n                 CROSS JOIN LATERAL unnest(r.")
+        .push_ident(&column)
+        .push(") AS pin\n                 WHERE r.owner_id = $1 AND pin IS NOT NULL");
+    Ok(arm)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{export_statement, pin_sort_key, pins_from_goals, pins_from_memories};
+    use super::{export_statement, pin_projection_statement};
     use proxiima_core::SPIICE_0;
+    use proxiima_core::owner_inverse::OwnerSurfaces;
     use proxiima_core::spiice::{ExportRule, Surface};
     use serde_json::json;
 
@@ -573,91 +634,179 @@ mod tests {
             .unwrap_or_else(|| panic!("spiice #0 declares {table}"))
     }
 
-    #[test]
-    fn a_memory_row_with_null_pins_contributes_no_edges() {
-        let source = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
-        let edges = pins_from_memories(&[json!({
-            "t": source,
-            "origins": null,
-            "refs": null,
-        })]);
-        assert!(edges.is_empty());
+    fn spiice0_surfaces() -> OwnerSurfaces {
+        OwnerSurfaces::for_registry(
+            &proxiima_core::SpiiceRegistry::new().freeze_or_panic_for_tests(),
+        )
     }
 
+    fn flat(sql: &str) -> String {
+        sql.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// Every pin column of memory and goal is one `UNION` arm, memory is
+    /// read with its forgotten rows, and the order is total and byte-wise.
     #[test]
-    fn pins_come_from_memory_origin_and_ref_arrays() {
-        let source = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
-        let origin = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
-        let reference = "cccccccc-cccc-cccc-cccc-cccccccccccc";
-        let edges = pins_from_memories(&[json!({
-            "t": source,
-            "origins": [origin],
-            "refs": [reference],
-        })]);
-        assert_eq!(
-            edges,
-            vec![
-                json!({"source_t": source, "target_t": origin, "kind": "origin"}),
-                json!({"source_t": source, "target_t": reference, "kind": "reference"}),
-            ]
+    fn pins_project_every_declared_pin_column_in_one_ordered_union() {
+        let sql = pin_projection_statement(&spiice0_surfaces())
+            .expect("generates")
+            .expect("spiice #0 exports memory and goal");
+        let sql = flat(sql.as_str());
+        for (column, kind) in [
+            ("origins", "origin"),
+            ("refs", "reference"),
+            ("goal_refs", "reference"),
+            ("guided_by", "reference"),
+            ("reads", "read"),
+        ] {
+            assert!(
+                sql.contains(&format!(
+                    "SELECT r.t AS source_t, pin AS target_t, '{kind}'::text AS kind \
+                     FROM proxiima_core.memory_including_forgotten r \
+                     CROSS JOIN LATERAL unnest(r.{column}) AS pin \
+                     WHERE r.owner_id = $1 AND pin IS NOT NULL"
+                )),
+                "{column}: {sql}"
+            );
+        }
+        assert!(
+            sql.contains(
+                "SELECT m.t AS source_t, m.forked_from AS target_t, 'reference'::text AS kind \
+                 FROM proxiima_core.memory_including_forgotten m \
+                 WHERE m.owner_id = $1 AND m.forked_from IS NOT NULL"
+            ),
+            "{sql}"
         );
-        assert!(pin_sort_key(&edges[0]) < pin_sort_key(&edges[1]));
-    }
-
-    #[test]
-    fn causal_memory_and_goal_declarations_are_reference_edges() {
-        let memory = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
-        let goal = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
-        let edges = pins_from_memories(&[json!({
-            "t": memory,
-            "origins": [],
-            "refs": [],
-            "goal_refs": [],
-            "guided_by": [goal],
-            "forked_from": "cccccccc-cccc-cccc-cccc-cccccccccccc",
-        })]);
-        let goal_edges = pins_from_goals(&[json!({
-            "t": goal,
-            "motivated_by": [memory],
-        })]);
-        assert_eq!(edges[0]["kind"], "reference");
-        assert_eq!(goal_edges[0]["kind"], "reference");
-    }
-
-    #[test]
-    fn host_read_pins_export_as_read_edges() {
-        let source = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
-        let read = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
-        let edges = pins_from_memories(&[json!({
-            "t": source,
-            "origins": [],
-            "refs": [],
-            "reads": [read],
-        })]);
-        assert_eq!(
-            edges,
-            vec![json!({"source_t": source, "target_t": read, "kind": "read"})]
+        assert!(
+            sql.contains(
+                "SELECT r.t AS source_t, pin AS target_t, 'reference'::text AS kind \
+                 FROM proxiima_core.goal r CROSS JOIN LATERAL unnest(r.motivated_by) AS pin \
+                 WHERE r.owner_id = $1 AND pin IS NOT NULL"
+            ),
+            "{sql}"
+        );
+        assert_eq!(sql.matches(" UNION ").count(), 6, "{sql}");
+        assert!(!sql.contains("UNION ALL"), "duplicates collapse: {sql}");
+        assert!(!sql.contains("FROM proxiima_core.memory r"), "{sql}");
+        assert!(
+            sql.starts_with("SELECT source_t, target_t, kind FROM (SELECT "),
+            "{sql}"
+        );
+        assert!(
+            sql.ends_with(
+                ") pins ORDER BY source_t::text COLLATE \"C\", target_t::text COLLATE \"C\", \
+                 kind COLLATE \"C\""
+            ),
+            "{sql}"
         );
     }
 
+    /// A pin column the export does not carry projects no pins, and a
+    /// memory surface without `t` or without rows projects none at all.
     #[test]
-    fn forked_from_is_a_reference_edge() {
-        let source = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
-        let parent = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
-        let edges = pins_from_memories(&[json!({
-            "t": source,
-            "origins": [],
-            "refs": [],
-            "forked_from": parent,
-        })]);
-        assert_eq!(
-            edges,
-            vec![json!({
-                "source_t": source,
-                "target_t": parent,
-                "kind": "reference",
-            })]
+    fn pins_follow_the_export_allowlist() {
+        let surfaces = spiice0_surfaces();
+        let narrowed = |memory: ExportRule, goal: ExportRule| {
+            let mut declared = surfaces.surfaces().to_vec();
+            for surface in &mut declared {
+                match surface.table {
+                    "proxiima_core.memory" => surface.export = memory,
+                    "proxiima_core.goal" => surface.export = goal,
+                    _ => {}
+                }
+            }
+            OwnerSurfaces::from_surfaces(declared)
+        };
+
+        let sql = pin_projection_statement(&narrowed(
+            ExportRule::Allowlist(&["t", "refs"]),
+            ExportRule::Allowlist(&["t"]),
+        ))
+        .expect("generates")
+        .expect("refs is carried");
+        let sql = flat(sql.as_str());
+        assert!(sql.contains("unnest(r.refs)"), "{sql}");
+        for absent in [
+            "origins",
+            "goal_refs",
+            "guided_by",
+            "reads",
+            "forked_from",
+            "motivated_by",
+        ] {
+            assert!(!sql.contains(absent), "{absent}: {sql}");
+        }
+        assert!(!sql.contains("UNION"), "{sql}");
+        assert!(
+            sql.starts_with(
+                "SELECT source_t, target_t, kind FROM (SELECT DISTINCT source_t, target_t, kind FROM ("
+            ),
+            "{sql}"
         );
+
+        assert!(
+            pin_projection_statement(&narrowed(
+                ExportRule::Allowlist(&["origins", "refs"]),
+                ExportRule::Excluded { why: "test" },
+            ))
+            .expect("generates")
+            .is_none(),
+            "without `t` no pin has a source"
+        );
+    }
+
+    /// Every streamed line is one canonical JSON object: keys sorted at
+    /// every depth, one trailing newline, and it parses back to its record.
+    #[test]
+    fn a_streamed_row_line_is_canonical_and_round_trips() {
+        use proxiima_core::owner_inverse::{
+            OwnerExportPin, OwnerExportPinKind, OwnerExportRecord, OwnerExportTrailer,
+        };
+        let records = [
+            OwnerExportRecord::Row {
+                table: "proxiima_core.memory".into(),
+                row: json!({"t": "a", "origins": ["b"], "nested": {"z": 1, "a": null}}),
+            },
+            OwnerExportRecord::EmptySurface {
+                table: "proxiima_core.sketch".into(),
+            },
+            OwnerExportRecord::Pin(OwnerExportPin {
+                source_t: uuid::Uuid::from_u128(2),
+                target_t: uuid::Uuid::from_u128(1),
+                kind: OwnerExportPinKind::Read,
+            }),
+            OwnerExportRecord::Trailer(OwnerExportTrailer {
+                counts: [
+                    ("edges".to_owned(), 1),
+                    ("proxiima_core.memory".to_owned(), 1),
+                ]
+                .into(),
+            }),
+        ];
+        let mut stream = Vec::new();
+        for record in &records {
+            let line = record.to_jsonl_line().expect("encodes");
+            assert_eq!(line.last(), Some(&b'\n'));
+            assert_eq!(line.split(|byte| *byte == b'\n').count(), 2);
+            stream.extend_from_slice(&line);
+        }
+        let text = String::from_utf8(stream.clone()).expect("UTF-8");
+        let mut lines = text.lines();
+        assert_eq!(
+            lines.next(),
+            Some(
+                r#"{"record":"row","row":{"nested":{"a":null,"z":1},"origins":["b"],"t":"a"},"table":"proxiima_core.memory"}"#
+            )
+        );
+        assert_eq!(
+            lines.next(),
+            Some(r#"{"record":"empty_surface","table":"proxiima_core.sketch"}"#)
+        );
+        let parsed = stream
+            .split_inclusive(|byte| *byte == b'\n')
+            .map(|line| serde_json::from_slice::<OwnerExportRecord>(line).expect("parses"))
+            .collect::<Vec<_>>();
+        assert_eq!(parsed, records);
     }
 
     /// Pinning the generated text is what keeps an allowlist an allowlist

@@ -365,7 +365,6 @@ async fn a_transfer_moves_a_forgotten_memory_and_keeps_the_flag() {
 #[tokio::test]
 async fn export_lists_a_forgotten_memory_with_its_forgotten_at() {
     use proxiima_core::owner_inverse::{ExportAuthorization, OwnerExportTarget};
-    use proxiima_core::storage_ports::OwnerInversePort;
     let (pg, _guard) = fresh_pg("s8_export").await;
     let user = UserId::new(Uuid::now_v7());
     let owner = OwnerId::from(user);
@@ -378,8 +377,7 @@ async fn export_lists_a_forgotten_memory_with_its_forgotten_at() {
     let forgotten = forgotten_note(&pg, owner).await;
     let auth =
         ExportAuthorization::new_for_tests(OwnerExportTarget::PersonalOwner { user_id: user });
-    let bundle = pg
-        .export_owner_bundle(&auth, &surfaces())
+    let bundle = crate::test_fixtures::export_owner_for_assertions(&pg, &auth, &surfaces())
         .await
         .expect("export");
     let row = |t: Uuid| {

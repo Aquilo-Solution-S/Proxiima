@@ -26,7 +26,9 @@ use proxiima_core::{
     MemoryId, OwnerId, StorageError, UserId,
 };
 use proxiima_example::ExampleSpiice;
-use proxiima_storage_pg::{PgHostStateLifecyclePort, PgHostStateParticipant, PgHostStateSession};
+use proxiima_storage_pg::{
+    HostStateExportSink, PgHostStateLifecyclePort, PgHostStateParticipant, PgHostStateSession,
+};
 use sqlx::{PgPool, Postgres, Transaction};
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
@@ -274,6 +276,7 @@ impl PgHostStateLifecyclePort for Probe {
         &self,
         _: &mut Transaction<'_, Postgres>,
         _: HostStateExportRequest,
+        _: &mut HostStateExportSink<'_>,
     ) -> Result<HostStateExportReceipt, StorageError> {
         unreachable!("boot does not export")
     }

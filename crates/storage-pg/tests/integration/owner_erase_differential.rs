@@ -941,7 +941,9 @@ fn tables() -> OwnerSurfaces {
 async fn export_dump(pg: &PgStorage, user: UserId) -> Result<String, Box<dyn std::error::Error>> {
     let auth =
         ExportAuthorization::new_for_tests(OwnerExportTarget::PersonalOwner { user_id: user });
-    let bundle = pg.export_owner_bundle(&auth, &tables()).await?;
+    let bundle =
+        proxiima_storage_pg::test_fixtures::export_owner_for_assertions(pg, &auth, &tables())
+            .await?;
     let mut sections: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     for (table, rows) in &bundle.tables {
         // #478 began exporting these (allowlisted); the pinned baseline did
@@ -952,7 +954,14 @@ async fn export_dump(pg: &PgStorage, user: UserId) -> Result<String, Box<dyn std
         }
         sections.insert(table.clone(), rows.clone());
     }
-    sections.insert("edges".into(), bundle.edges.clone());
+    sections.insert(
+        "edges".into(),
+        bundle
+            .edges
+            .iter()
+            .map(serde_json::to_value)
+            .collect::<Result<_, _>>()?,
+    );
     let mut out = String::new();
     for (table, rows) in sections {
         if rows.is_empty() {

@@ -8,7 +8,7 @@ use crate::access::AccessError;
 use crate::authz::{AuthPath, AuthzContext};
 use crate::owner_inverse::{
     EraseAuthorization, ExportAuthorization, OwnerEraseCounts, OwnerEraseOutcome,
-    OwnerEraseRefusal, OwnerExportBundle,
+    OwnerEraseRefusal, OwnerExportRecord, OwnerExportTarget, OwnerExportTrailer,
 };
 use crate::storage::StorageError;
 use crate::storage_ports::{
@@ -126,12 +126,21 @@ impl OwnerInversePort for FixedOutcomeErase {
         Ok(self.outcome.clone())
     }
 
-    async fn export_owner_bundle(
+    async fn export_owner(
         &self,
         _auth: &ExportAuthorization,
         _tables: &crate::owner_inverse::OwnerSurfaces,
-    ) -> Result<OwnerExportBundle, StorageError> {
-        Err(StorageError::Internal("export not used in test".into()))
+        sink: &mut (dyn tokio::io::AsyncWrite + Send + Unpin),
+    ) -> Result<OwnerExportTrailer, StorageError> {
+        use tokio::io::AsyncWriteExt as _;
+        let trailer = OwnerExportTrailer::default();
+        let line = OwnerExportRecord::Trailer(trailer.clone())
+            .to_jsonl_line()
+            .map_err(|e| StorageError::Internal(e.to_string()))?;
+        sink.write_all(&line)
+            .await
+            .map_err(|e| StorageError::Internal(e.to_string()))?;
+        Ok(trailer)
     }
 
     async fn cold_objects_pending(&self, _owner: crate::OwnerId) -> Result<u64, StorageError> {
@@ -427,4 +436,43 @@ async fn the_personal_scopes_refuse_before_storage_without_a_verified_drop() {
             "only the two group scopes may reach storage without a drop event"
         );
     }
+}
+
+/// The engine hands the caller's sink to the storage port and returns the
+/// trailer the port wrote.
+#[tokio::test]
+async fn owner_export_streams_into_the_callers_sink() {
+    let engine = engine_with(Arc::new(FixedOutcomeErase::completed()), None);
+    let mut sink = Vec::new();
+    let target = OwnerExportTarget::GroupOwner {
+        group_id: GroupId::new(uuid::Uuid::now_v7()),
+    };
+
+    let trailer = engine
+        .export_owner(&system_authz(), target, &mut sink)
+        .await
+        .expect("system export reaches storage");
+
+    assert_eq!(trailer, OwnerExportTrailer::default());
+    assert_eq!(sink, b"{\"counts\":{},\"record\":\"trailer\"}\n");
+}
+
+/// A refused export writes nothing: the authority check runs before the
+/// sink reaches storage.
+#[tokio::test]
+async fn a_refused_owner_export_writes_no_bytes() {
+    let engine = engine_with(Arc::new(FixedOutcomeErase::completed()), None);
+    let authz = AuthzContext::for_subject(UserId::new(uuid::Uuid::now_v7()), AuthPath::HostBearer);
+    let mut sink = Vec::new();
+    let target = OwnerExportTarget::GroupOwner {
+        group_id: GroupId::new(uuid::Uuid::now_v7()),
+    };
+
+    let error = engine
+        .export_owner(&authz, target, &mut sink)
+        .await
+        .expect_err("no provider refuses a host export");
+
+    assert_eq!(error.code, crate::ErrorCode::Forbidden);
+    assert!(sink.is_empty());
 }

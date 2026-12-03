@@ -109,17 +109,19 @@ pub use proxiima_core::models::EmbedCaps;
 /// constructible by a host depending on `proxiima` alone — an exported
 /// enum whose variants cannot be built is not actually exported.
 ///
-/// The export half comes with it. `Engine::export_owner_bundle` is `pub`
-/// and returns a [`OwnerExportBundle`] built from a
-/// [`OwnerExportTarget`], and neither type was nameable from
-/// `proxiima` — so a host could call the verb, could not declare a variable
-/// for what it returned, and could not build the argument at all. The
-/// portability half of an owner's rights was reachable only by a crate that
-/// depended on `proxiima-core` directly, which is the coupling the tiered
-/// facade exists to prevent.
+/// The export half comes with it. `Engine::export_owner` is `pub`, takes
+/// an [`OwnerExportTarget`] and streams [`OwnerExportRecord`] lines — an
+/// [`OwnerExportHeader`], rows, [`OwnerExportPin`]s of an
+/// [`OwnerExportPinKind`], and an [`OwnerExportTrailer`] — into the host's
+/// sink. A host depending on `proxiima` alone can build the argument and
+/// read every line back; without these on the facade the portability half
+/// of an owner's rights would be reachable only by a crate depending on
+/// `proxiima-core` directly, which is the coupling the tiered facade exists
+/// to prevent.
 pub use proxiima_core::owner_inverse::{
     OwnerEraseCounts, OwnerEraseOutcome, OwnerEraseRefusal, OwnerEraseRequest, OwnerEraseTarget,
-    OwnerExportBundle, OwnerExportRequest, OwnerExportTarget,
+    OwnerExportHeader, OwnerExportPin, OwnerExportPinKind, OwnerExportRecord, OwnerExportRequest,
+    OwnerExportTarget, OwnerExportTrailer,
 };
 pub use proxiima_core::read_models::MemorySnapshot;
 /// The disposition inside `EraseRule::HostState { whole_owner, source,
@@ -157,10 +159,10 @@ pub use proxiima_core::storage_ports::{
     CitedBlobOwnerReconcileOutcome, CitedBlobOwnerReconcilePort, CitedBlobOwnerReconcileService,
     CitedBlobReadError, CitedBlobReadPort, CitedBlobReadService, CitedBlobReconcileOutcome,
     HostStateEraseReceipt, HostStateEraseRequest, HostStateEraseScope, HostStateEraseTableCount,
-    HostStateExportReceipt, HostStateExportRequest, HostStateExportTable,
-    HostStateParticipantDescriptor, HostStateParticipantId, HostStateReply, HostStateReplyKind,
-    HostStateRequest, HostStateWriteOrigin, HostStateWritePermit, MAX_RECONCILE_SAMPLE,
-    StateSurfaceName, VerifiedCitedBlob,
+    HostStateExportReceipt, HostStateExportRequest, HostStateParticipantDescriptor,
+    HostStateParticipantId, HostStateReply, HostStateReplyKind, HostStateRequest,
+    HostStateWriteOrigin, HostStateWritePermit, MAX_RECONCILE_SAMPLE, StateSurfaceName,
+    VerifiedCitedBlob,
 };
 pub use proxiima_core::storage_ports::{
     CandidateBound, VectorCandidate, VectorCandidateFilter, VectorCandidatePage, VectorEntry,
@@ -220,8 +222,11 @@ pub use proxiima_storage_pg::{HnswIterativeScan, PgPoolConfig, PgTuning};
 /// [`crate::UnitOfWork`] transaction. Host API only; Spiice SDK does not export it.
 /// Its [`PgHostStateSession`] provides the live transaction and authenticated
 /// subject membership reads, returned as read-only [`SubjectMemberships`].
+/// Its [`PgHostStateLifecyclePort`] streams owner exports through a
+/// [`HostStateExportSink`], one [`HostStateTableWriter`] per table.
 pub use proxiima_storage_pg::{
-    PgHostStateLifecyclePort, PgHostStateParticipant, PgHostStateSession, SubjectMemberships,
+    HostStateExportSink, HostStateTableWriter, PgHostStateLifecyclePort, PgHostStateParticipant,
+    PgHostStateSession, SubjectMemberships,
 };
 // `GoalWriteBuildError`'s variants carry this, so a host that matches on
 // them cannot bind the payload without being able to name its type. An

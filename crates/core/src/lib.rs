@@ -84,6 +84,10 @@ pub use engine::*;
 pub use entity::*;
 pub use env::{EnvLookup, ProcessEnv, Setting, SettingKind, env_from_pairs, parse_bool_word};
 pub use error::*;
+/// The stream adapter storage backends read SQL cursors with, one row at a
+/// time, without each backend depending on `futures-util` itself.
+#[doc(hidden)]
+pub use futures_util::TryStreamExt;
 pub use goal::{SimpleTextGoalV1, TaskGoalV1, TaskPriority};
 pub use ids::*;
 pub use memory::*;
@@ -94,8 +98,8 @@ pub use operator_proofs::*;
 pub use owner::*;
 pub use owner_inverse::{
     OwnerEraseCounts, OwnerEraseOutcome, OwnerEraseRefusal, OwnerEraseRequest, OwnerEraseTarget,
-    OwnerExportBundle, OwnerExportRequest, OwnerExportTarget, RemovalError, VouchedRemoval,
-    VouchedRemovalError,
+    OwnerExportHeader, OwnerExportPin, OwnerExportPinKind, OwnerExportRecord, OwnerExportRequest,
+    OwnerExportTarget, OwnerExportTrailer, RemovalError, VouchedRemoval, VouchedRemovalError,
 };
 pub use owner_scope::OwnerScope;
 pub use payload::*;

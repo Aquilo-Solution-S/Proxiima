@@ -1015,11 +1015,12 @@ impl OwnerInversePort for RejectingStorage {
         ))
     }
 
-    async fn export_owner_bundle(
+    async fn export_owner(
         &self,
         _auth: &crate::owner_inverse::ExportAuthorization,
         _tables: &crate::owner_inverse::OwnerSurfaces,
-    ) -> Result<crate::owner_inverse::OwnerExportBundle, StorageError> {
+        _sink: &mut (dyn tokio::io::AsyncWrite + Send + Unpin),
+    ) -> Result<crate::owner_inverse::OwnerExportTrailer, StorageError> {
         Err(StorageError::Internal(
             "RejectingStorage rejects reads".into(),
         ))

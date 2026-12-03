@@ -5,7 +5,7 @@ use crate::authz::{AuthPath, AuthzContext};
 use crate::error::ProtocolError;
 use crate::owner_inverse::{
     EraseAuthorization, ExportAuthorization, OwnerEraseContext, OwnerEraseOutcome,
-    OwnerEraseRefusal, OwnerEraseTarget, OwnerExportBundle, OwnerExportContext, OwnerExportTarget,
+    OwnerEraseRefusal, OwnerEraseTarget, OwnerExportContext, OwnerExportTarget, OwnerExportTrailer,
     OwnerSurfaces, RemovalError, VouchedRemoval,
 };
 use crate::storage_ports::{OperatorMaintenanceProof, OwnerEraseAuthorityHandle};
@@ -272,20 +272,24 @@ impl Engine {
         )))
     }
 
-    /// Export one owner's owner bundle.
+    /// Stream one owner's export as JSON Lines into `sink`.
     ///
     /// Requires owner-erase authority. Export is
-    /// non-destructive: personal-owner drop proof does not gate it.
+    /// non-destructive: personal-owner drop proof does not gate it. The
+    /// stream ends with an [`OwnerExportRecord::Trailer`](crate::OwnerExportRecord::Trailer),
+    /// which is also returned; a stream without it was cut.
     ///
     /// # Errors
     ///
-    /// Returns forbidden when the caller lacks owner-erase authority,
-    /// or internal when storage export fails.
-    pub async fn export_owner_bundle(
+    /// Returns forbidden when the caller lacks owner-erase authority (no
+    /// byte is written), or internal when storage export or a sink write
+    /// fails.
+    pub async fn export_owner<W: tokio::io::AsyncWrite + Send + Unpin>(
         &self,
         authz: &AuthzContext,
         target: OwnerExportTarget,
-    ) -> Result<OwnerExportBundle, ProtocolError> {
+        sink: &mut W,
+    ) -> Result<OwnerExportTrailer, ProtocolError> {
         if !self.export_authority_grants(authz, &target).await? {
             return Err(ProtocolError::forbidden(
                 "owner export requires owner-erase authority",
@@ -297,9 +301,9 @@ impl Engine {
         self.storage
             .owner_inverse
             .owner_erase
-            .export_owner_bundle(&auth, &surfaces)
+            .export_owner(&auth, &surfaces, sink)
             .await
-            .map_err(|e| ProtocolError::internal(format!("export_owner_bundle: {e}")))
+            .map_err(|e| ProtocolError::internal(format!("export_owner: {e}")))
     }
 
     /// Erase an abandoned group owner and all its owned rows.

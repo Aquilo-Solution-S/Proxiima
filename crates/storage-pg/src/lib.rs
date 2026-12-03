@@ -119,8 +119,9 @@ pub use owner_transaction::{
 pub use platform_scope::{PgPlatformScope, begin_migration_transaction};
 pub use pool_config::PgPoolConfig;
 pub use ports::{
-    AgreedCommand, CommandRegistrationError, HostStateHandler, PgCommandDispatcher,
-    PgHostStateLifecyclePort, PgHostStateParticipant, PgHostStateSession, SubjectMemberships,
+    AgreedCommand, CommandRegistrationError, HostStateExportSink, HostStateHandler,
+    HostStateTableWriter, PgCommandDispatcher, PgHostStateLifecyclePort, PgHostStateParticipant,
+    PgHostStateSession, SubjectMemberships,
 };
 pub use rls_guard::assert_runtime_rls;
 pub use sidecars::{
