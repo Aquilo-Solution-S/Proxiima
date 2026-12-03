@@ -123,8 +123,13 @@ async fn seed_projection_corpus(
     .bind(rows)
     .execute(pool)
     .await?;
-    // The stamp and the rows it promises land in one transaction.
+    // The stamp and the rows it promises land in one transaction. Take the
+    // coarse table locks so bulk seeding (>256 rows) does not exhaust
+    // `max_locks_per_transaction` with one advisory lock per row.
     let mut stamped = pool.begin().await?;
+    sqlx::query("LOCK TABLE proxiima_core.memory, proxiima_core.goal IN SHARE ROW EXCLUSIVE MODE")
+        .execute(&mut *stamped)
+        .await?;
     // Raw INSERT on purpose: bulk volume.
     sqlx::query(
         "INSERT INTO proxiima_core.memory
