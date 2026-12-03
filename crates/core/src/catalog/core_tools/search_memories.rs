@@ -1023,7 +1023,13 @@ async fn peek_frozen_plan(
         );
     }
     plan::FrozenPlan::decode(&stored.body).map_err(|err| {
-        tracing::warn!(error = %err, "search continuation plan body unreadable");
+        // The error's Display can echo a stored value, and the body holds the search's query.
+        tracing::warn!(
+            category = ?err.classify(),
+            line = err.line(),
+            column = err.column(),
+            "search continuation plan body unreadable"
+        );
         cursor_expired()
     })
 }
