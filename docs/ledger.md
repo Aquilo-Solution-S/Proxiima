@@ -2176,7 +2176,7 @@ stateDiagram-v2
 
 **recall comparison** = \[exact, approximate]: Compare exact and approximate chunk neighbors.
 
-**worker start** = \[reconcile, gatedDrain]: Startup attempts reconcile once before the first gated claim.
+**worker start** = \[reconcile, gatedDrain]: Startup reconciles before the first gated claim. A transaction PostgreSQL has not confirmed settled leaves its backend, named by `pg_backend_pid()` and `backend_start`, possibly holding locks; the worker ends that backend with `pg_terminate_backend` and probes `pg_stat_activity`, with backoff, until no row names it. Only that absence settles it: not a later pass, a stop, a failed probe or a pass over other Owners. Neither the drain nor quiescence proceeds before then, and a pass whose work did not settle runs again, with backoff. Each pass resumes each Owner's sweep where the process's earlier passes settled every candidate, and a sweep that reaches the end starts again at the first memory; a restart starts at the first memory.
 
 | width | index encoding |
 | --- | --- |

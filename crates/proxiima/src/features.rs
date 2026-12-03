@@ -9,6 +9,7 @@ use proxiima_core::quiesce::GateWorker;
 use proxiima_core::storage_ports::publication::{
     PublicationConsumerPort, PublicationOutboxPort, PublicationRetentionPort,
 };
+use proxiima_core::storage_ports::{ReconcileCursor, UnsettledBackends};
 use proxiima_core::write_wake::WriteWake;
 use proxiima_core::{
     Engine, FeatureControlError, FeatureStatus, QuiesceGate, SpiiceServices, StorageError,
@@ -765,17 +766,22 @@ async fn wait_until_closing(gate: &mut GateWorker) {
 /// progress return, then parks. Startup reconcile streams completed route
 /// lookups in bounded batches under [`STARTUP_RECONCILE_BUDGET`] and yields
 /// pending lookups at once to a quiesce request, shutdown cancellation, or
-/// budget expiry, while settling every started write transaction up to the
-/// startup deadline. If an already-sent `COMMIT` remains unconfirmed at the
-/// deadline (so PostgreSQL may still hold locks in synchronous replication),
-/// the worker ends without entering the drain loop or acknowledging
-/// quiescence, surfacing `FeatureStatus::Stopped` and an ended worker on
-/// `/readyz`.
+/// budget expiry, while settling every started write transaction. A pass
+/// that leaves a transaction PostgreSQL has not confirmed settled (an
+/// already-sent `COMMIT` with no reply, say, so its backend may still hold
+/// locks) neither starts the drain nor acknowledges quiescence until that
+/// backend is seen gone: the worker ends it and probes `pg_stat_activity`,
+/// [`embedding_backoff`] apart, until no row names it. The pass then runs
+/// again, with the same backoff, until one settles its work. Every pass
+/// resumes each Owner's scan where the worker's earlier passes stopped; a
+/// restart starts at the first memory.
 async fn embedding_worker(engine: Arc<Engine>, cancel: CancellationToken, mut gate: GateWorker) {
     let policy = engine.embedding_runtime_policy();
+    let backoff = embedding_backoff(policy.worker_interval());
+    let cursor = ReconcileCursor::default();
+    let unsettled = UnsettledBackends::default();
     // `Proxiima.Embeddings.workerStart`. Recurring scans run through maintain-embeddings.
     if !cancel.is_cancelled() && !gate.is_closing() {
-        let deadline = tokio::time::Instant::now() + STARTUP_RECONCILE_BUDGET;
         let stop = async {
             tokio::select! {
                 biased;
@@ -787,52 +793,9 @@ async fn embedding_worker(engine: Arc<Engine>, cancel: CancellationToken, mut ga
                 }
             }
         };
-        match engine
-            .reconcile_embeddings_until(
-                proxiima_core::EmbeddingReconcileScope::MissingOnly,
-                Some(proxiima_core::EMBEDDING_RECONCILE_DEFAULT_LIMIT),
-                stop,
-                Some(deadline),
-                &proxiima_core::storage_ports::ReconcileCursor::default(),
-                &proxiima_core::storage_ports::UnsettledBackends::default(),
-            )
-            .await
-        {
-            Ok(
-                res @ (proxiima_core::ReconcileUntilOutcome::Settled(_)
-                | proxiima_core::ReconcileUntilOutcome::Stopped(_)),
-            ) => {
-                let outcome = res.counts();
-                if (res.is_stopped() || tokio::time::Instant::now() >= deadline)
-                    && !cancel.is_cancelled()
-                    && !gate.is_closing()
-                {
-                    tracing::warn!(
-                        budget_secs = STARTUP_RECONCILE_BUDGET.as_secs(),
-                        "startup embedding reconcile exceeded wall-clock budget; proceeding to drain"
-                    );
-                }
-                if outcome.enqueued > 0 {
-                    tracing::info!(
-                        scanned = outcome.scanned,
-                        enqueued = outcome.enqueued,
-                        "startup embedding reconcile enqueued missing jobs"
-                    );
-                }
-            }
-            Ok(proxiima_core::ReconcileUntilOutcome::Unsettled(outcome)) => {
-                tracing::error!(
-                    scanned = outcome.scanned,
-                    enqueued = outcome.enqueued,
-                    "startup embedding reconcile ended with an unconfirmed PostgreSQL \
-                     transaction; ending embedding worker instead of acknowledging quiescence \
-                     or starting drain while locks may still be held"
-                );
-                return;
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "startup embedding reconcile failed");
-            }
+        let settled = startup_reconcile(&engine, stop, &cursor, &unsettled).await;
+        if !reconcile_until_settled(&engine, &cancel, backoff, &cursor, &unsettled, settled).await {
+            return;
         }
     }
     if cancel.is_cancelled() {
@@ -848,10 +811,188 @@ async fn embedding_worker(engine: Arc<Engine>, cancel: CancellationToken, mut ga
         // Subscribed before the first drain, so a write that commits while
         // one runs wakes the worker right after it.
         Wake::OnIdle(WriteWake::subscribe()),
-        embedding_backoff(policy.worker_interval()),
+        backoff,
         pass,
     )
     .await;
+}
+
+/// One startup reconcile pass under [`STARTUP_RECONCILE_BUDGET`], ended
+/// early by `stop`, resuming after `cursor`. False when PostgreSQL did not
+/// confirm that a transaction the pass started settled; its backend is then
+/// in `unsettled`.
+async fn startup_reconcile(
+    engine: &Engine,
+    stop: impl std::future::Future<Output = ()> + Send,
+    cursor: &ReconcileCursor,
+    unsettled: &UnsettledBackends,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + STARTUP_RECONCILE_BUDGET;
+    match engine
+        .reconcile_embeddings_until(
+            proxiima_core::EmbeddingReconcileScope::MissingOnly,
+            Some(proxiima_core::EMBEDDING_RECONCILE_DEFAULT_LIMIT),
+            stop,
+            Some(deadline),
+            cursor,
+            unsettled,
+        )
+        .await
+    {
+        Ok(
+            res @ (proxiima_core::ReconcileUntilOutcome::Settled(_)
+            | proxiima_core::ReconcileUntilOutcome::Stopped(_)),
+        ) => {
+            let outcome = res.counts();
+            if tokio::time::Instant::now() >= deadline {
+                tracing::warn!(
+                    budget_secs = STARTUP_RECONCILE_BUDGET.as_secs(),
+                    scanned = outcome.scanned,
+                    enqueued = outcome.enqueued,
+                    "startup embedding reconcile exceeded wall-clock budget; proceeding to drain"
+                );
+            } else if outcome.enqueued > 0 {
+                tracing::info!(
+                    scanned = outcome.scanned,
+                    enqueued = outcome.enqueued,
+                    "startup embedding reconcile enqueued missing jobs"
+                );
+            }
+            true
+        }
+        Ok(proxiima_core::ReconcileUntilOutcome::Unsettled(outcome)) => {
+            tracing::error!(
+                scanned = outcome.scanned,
+                enqueued = outcome.enqueued,
+                unconfirmed_backends = unsettled.pending().len(),
+                "startup embedding reconcile ended with an unconfirmed PostgreSQL transaction; \
+                 the drain waits until its backend is seen gone"
+            );
+            false
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "startup embedding reconcile failed");
+            true
+        }
+    }
+}
+
+/// End every backend in `unsettled` and, unless the last pass `settled`,
+/// run the startup reconcile again, `backoff` apart, until one settles.
+/// False when the worker was cancelled first. A quiesce stops neither: the
+/// worker reaches no checkpoint, so none acknowledges quiescence, while a
+/// backend may still hold locks.
+async fn reconcile_until_settled(
+    engine: &Engine,
+    cancel: &CancellationToken,
+    backoff: Backoff,
+    cursor: &ReconcileCursor,
+    unsettled: &UnsettledBackends,
+    mut settled: bool,
+) -> bool {
+    let mut wait = backoff.floor;
+    let mut attempt = 0_u32;
+    loop {
+        if !end_unsettled_backends(engine, cancel, backoff, unsettled).await {
+            return false;
+        }
+        if settled {
+            return true;
+        }
+        attempt = attempt.saturating_add(1);
+        tracing::warn!(
+            attempt,
+            retry_in_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+            "embedding worker runs the unsettled startup reconcile again"
+        );
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return false,
+            () = tokio::time::sleep(wait) => {}
+        }
+        settled = startup_reconcile(engine, cancel.cancelled(), cursor, unsettled).await;
+        wait = backoff.next(wait, backoff.idle_max);
+    }
+}
+
+/// How long one attempt to end an unconfirmed reconcile backend may take: a
+/// probe, a termination that waits up to a second for the backend to exit,
+/// and a second probe, each on a connection taken from the pool. An attempt
+/// that has not answered by then failed, and the next one runs.
+const END_BACKEND_ATTEMPT: Duration = Duration::from_secs(10);
+
+/// End each backend in `unsettled` and probe, `backoff` apart, until its
+/// instance shows it gone (`Proxiima.Embeddings.workerStart`). Nothing else
+/// settles one: not a later pass, a stop, a failed or stalled attempt, an
+/// answer from another instance, or a pass over other Owners. False when
+/// the worker was cancelled first; the backend stays unsettled.
+async fn end_unsettled_backends(
+    engine: &Engine,
+    cancel: &CancellationToken,
+    backoff: Backoff,
+    unsettled: &UnsettledBackends,
+) -> bool {
+    use proxiima_core::storage_ports::ReconcileBackendProbe;
+
+    for backend in unsettled.pending() {
+        let mut wait = backoff.floor;
+        for attempt in 1_u32.. {
+            let retry_in_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+            let ended = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return false,
+                ended = tokio::time::timeout(
+                    END_BACKEND_ATTEMPT,
+                    engine.end_reconcile_backend(&backend),
+                ) => ended,
+            };
+            match ended {
+                Ok(Ok(ReconcileBackendProbe::Gone)) => {
+                    unsettled.settle(&backend);
+                    tracing::info!(
+                        pid = backend.pid,
+                        attempt,
+                        "unconfirmed reconcile backend is gone"
+                    );
+                    break;
+                }
+                Ok(Ok(ReconcileBackendProbe::Running)) => tracing::warn!(
+                    pid = backend.pid,
+                    attempt,
+                    retry_in_ms,
+                    "unconfirmed reconcile backend still runs; ending it again"
+                ),
+                Ok(Ok(ReconcileBackendProbe::OtherInstance)) => tracing::warn!(
+                    pid = backend.pid,
+                    attempt,
+                    retry_in_ms,
+                    "the probe reached another PostgreSQL instance than the unconfirmed \
+                     reconcile backend's; probing again"
+                ),
+                Ok(Err(err)) => tracing::warn!(
+                    pid = backend.pid,
+                    attempt,
+                    retry_in_ms,
+                    error = %err,
+                    "could not end an unconfirmed reconcile backend"
+                ),
+                Err(_) => tracing::warn!(
+                    pid = backend.pid,
+                    attempt,
+                    retry_in_ms,
+                    timeout_secs = END_BACKEND_ATTEMPT.as_secs(),
+                    "ending an unconfirmed reconcile backend did not answer in time"
+                ),
+            }
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return false,
+                () = tokio::time::sleep(wait) => {}
+            }
+            wait = backoff.next(wait, backoff.idle_max);
+        }
+    }
+    true
 }
 
 /// Idle drains wait longer each round that found nothing, from the
@@ -1203,281 +1344,413 @@ mod embedding_tests {
         }
     }
 
-    /// When startup reconciliation reports `UnsettledCommit`, `embedding_worker`
-    /// must end without acknowledging quiescence (`quiesce()` resolves to
-    /// `FeatureControlError::Stopped`, never `Ok(())`) and without entering the
-    /// drain loop while PostgreSQL may still hold reconcile locks.
-    #[tokio::test]
-    #[allow(clippy::too_many_lines)]
-    async fn startup_reconcile_unsettled_commit_ends_worker_without_acknowledging_quiescence() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+    /// How one scripted startup pass ends.
+    #[derive(Debug, Clone, Copy)]
+    enum PassEnd {
+        /// The reconcile leaves backend `pid` unconfirmed once `wait` is over.
+        Unconfirmed {
+            pid: i32,
+            wait: PassWait,
+        },
+        /// The Owner-page read leaves backend `pid` unconfirmed once released.
+        UnconfirmedOwnerPage {
+            pid: i32,
+        },
+        Stopped,
+        Settled,
+    }
 
+    #[derive(Debug, Clone, Copy)]
+    enum PassWait {
+        /// Until the test releases the pass.
+        Release,
+        /// Until the pass's budget runs out.
+        Deadline,
+    }
+
+    type Events = Arc<std::sync::Mutex<Vec<String>>>;
+
+    fn push(events: &Events, event: impl Into<String>) {
+        events.lock().expect("events").push(event.into());
+    }
+
+    /// What one scripted attempt to end a backend answers; `None` never
+    /// answers.
+    type ProbeAnswer = Option<proxiima_core::storage_ports::ReconcileBackendProbe>;
+
+    /// One Owner whose startup passes end as `passes` says (then `Settled`),
+    /// and whose attempts to end an unconfirmed backend answer as `probes`
+    /// says, the last answer repeating. Every pass, attempt and claim lands
+    /// in `events`; `recorded` is the worker's record of unsettled backends.
+    #[derive(Debug)]
+    struct ScriptedReconcile {
+        owner: proxiima_core::OwnerId,
+        passes: Vec<PassEnd>,
+        probes: Vec<ProbeAnswer>,
+        pass: std::sync::atomic::AtomicUsize,
+        attempts: std::sync::atomic::AtomicUsize,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        probed: tokio::sync::Notify,
+        recorded: std::sync::Mutex<Option<UnsettledBackends>>,
+        events: Events,
+    }
+
+    /// A backend of the instance a scripted pass ran on.
+    fn scripted_backend(pid: i32) -> proxiima_core::storage_ports::ReconcileBackend {
+        proxiima_core::storage_ports::ReconcileBackend {
+            pid,
+            backend_start: time::OffsetDateTime::UNIX_EPOCH,
+            postmaster_start: time::OffsetDateTime::UNIX_EPOCH,
+            system_identifier: 1,
+            timeline_id: 1,
+        }
+    }
+
+    impl ScriptedReconcile {
+        fn current(&self) -> (usize, PassEnd) {
+            let pass = self.pass.load(std::sync::atomic::Ordering::SeqCst);
+            (
+                pass,
+                self.passes
+                    .get(pass - 1)
+                    .copied()
+                    .unwrap_or(PassEnd::Settled),
+            )
+        }
+
+        async fn leave_unconfirmed(
+            &self,
+            stop: &proxiima_core::storage_ports::ReconcileStop,
+            pid: i32,
+            wait: PassWait,
+        ) {
+            match wait {
+                PassWait::Release => {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+                PassWait::Deadline => {
+                    tokio::time::sleep_until(stop.deadline().expect("a startup budget")).await;
+                }
+            }
+            let unsettled = stop
+                .unsettled()
+                .expect("the worker records unconfirmed backends");
+            unsettled.record(scripted_backend(pid));
+            *self.recorded.lock().expect("recorded") = Some(unsettled.clone());
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl proxiima_core::storage_ports::EmbeddingMaintenancePort for ScriptedReconcile {
+        async fn embedding_ann_observability(
+            &self,
+            _policy: proxiima_core::EmbeddingRuntimePolicy,
+            _proof: proxiima_core::OperatorMaintenanceProof,
+        ) -> Result<proxiima_core::storage_ports::EmbeddingAnnObservability, StorageError> {
+            Err(StorageError::Internal("unused".into()))
+        }
+        async fn sweep_orphan_embedding_rows(
+            &self,
+            _proof: proxiima_core::OperatorMaintenanceProof,
+        ) -> Result<proxiima_core::storage_ports::EmbeddingOrphanSweepOutcome, StorageError>
+        {
+            Err(StorageError::Internal("unused".into()))
+        }
+        async fn reconcile_embeddings(
+            &self,
+            _options: proxiima_core::EmbeddingReconcileOptions<'_>,
+            _policy: proxiima_core::EmbeddingRuntimePolicy,
+            _proof: proxiima_core::OperatorMaintenanceProof,
+        ) -> Result<proxiima_core::EmbeddingReconcileOutcome, StorageError> {
+            Err(StorageError::Internal("unused".into()))
+        }
+        async fn reconcile_embeddings_until(
+            &self,
+            _options: proxiima_core::EmbeddingReconcileOptions<'_>,
+            _policy: proxiima_core::EmbeddingRuntimePolicy,
+            stop: &proxiima_core::storage_ports::ReconcileStop,
+            _cursor: &ReconcileCursor,
+            _proof: proxiima_core::OperatorMaintenanceProof,
+        ) -> Result<proxiima_core::ReconcileUntilOutcome, StorageError> {
+            let counts = proxiima_core::EmbeddingReconcileOutcome::default();
+            let (pass, end) = self.current();
+            Ok(match end {
+                PassEnd::Unconfirmed { pid, wait } => {
+                    self.leave_unconfirmed(stop, pid, wait).await;
+                    push(&self.events, format!("pass {pass} left backend {pid}"));
+                    proxiima_core::ReconcileUntilOutcome::Unsettled(counts)
+                }
+                PassEnd::UnconfirmedOwnerPage { .. } => unreachable!("the page ended the pass"),
+                PassEnd::Stopped => {
+                    push(&self.events, format!("pass {pass} stopped"));
+                    proxiima_core::ReconcileUntilOutcome::Stopped(counts)
+                }
+                PassEnd::Settled => {
+                    push(&self.events, format!("pass {pass} settled"));
+                    proxiima_core::ReconcileUntilOutcome::Settled(counts)
+                }
+            })
+        }
+        async fn end_reconcile_backend(
+            &self,
+            backend: &proxiima_core::storage_ports::ReconcileBackend,
+            _proof: proxiima_core::OperatorMaintenanceProof,
+        ) -> Result<proxiima_core::storage_ports::ReconcileBackendProbe, StorageError> {
+            use proxiima_core::storage_ports::ReconcileBackendProbe;
+
+            let attempt = self
+                .attempts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let answer = self
+                .probes
+                .get(attempt)
+                .or(self.probes.last())
+                .copied()
+                .expect("a scripted answer");
+            let said = match answer {
+                Some(ReconcileBackendProbe::Gone) => "gone",
+                Some(ReconcileBackendProbe::Running) => "running",
+                Some(ReconcileBackendProbe::OtherInstance) => "other instance",
+                None => "no answer",
+            };
+            push(&self.events, format!("end {}: {said}", backend.pid));
+            self.probed.notify_one();
+            match answer {
+                Some(answer) => Ok(answer),
+                None => std::future::pending().await,
+            }
+        }
+        async fn embedding_owner_page(
+            &self,
+            _after: Option<proxiima_core::OwnerId>,
+            _limit: i64,
+            _proof: proxiima_core::OperatorMaintenanceProof,
+        ) -> Result<Vec<proxiima_core::OwnerId>, StorageError> {
+            Err(StorageError::Internal("unused".into()))
+        }
+        async fn embedding_owner_page_until(
+            &self,
+            after: Option<proxiima_core::OwnerId>,
+            _limit: i64,
+            stop: &proxiima_core::storage_ports::ReconcileStop,
+            _proof: proxiima_core::OperatorMaintenanceProof,
+        ) -> Result<proxiima_core::OwnerPageUntilOutcome, StorageError> {
+            if after.is_some() {
+                return Ok(proxiima_core::OwnerPageUntilOutcome::Settled(Vec::new()));
+            }
+            self.pass.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (pass, end) = self.current();
+            if let PassEnd::UnconfirmedOwnerPage { pid } = end {
+                self.leave_unconfirmed(stop, pid, PassWait::Release).await;
+                push(&self.events, format!("pass {pass} page left backend {pid}"));
+                return Ok(proxiima_core::OwnerPageUntilOutcome::Unsettled);
+            }
+            Ok(proxiima_core::OwnerPageUntilOutcome::Settled(vec![
+                self.owner,
+            ]))
+        }
+        async fn embedding_coverage(
+            &self,
+            _owner: &proxiima_core::OwnerId,
+            _spaces: &[proxiima_core::EmbeddingSpace],
+            _non_embeddable_schemas: &[String],
+            _route_revision: Option<u64>,
+            _proof: proxiima_core::OperatorMaintenanceProof,
+        ) -> Result<
+            Vec<(
+                proxiima_core::EmbeddingSpace,
+                proxiima_core::storage_ports::EmbeddingSpaceCounts,
+            )>,
+            StorageError,
+        > {
+            Err(StorageError::Internal("unused".into()))
+        }
+        async fn purge_embedding_spaces(
+            &self,
+            _owner: &proxiima_core::OwnerId,
+            _keep: &[proxiima_core::EmbeddingSpace],
+            _limit: i64,
+            _route_revision: Option<u64>,
+            _proof: proxiima_core::OperatorMaintenanceProof,
+        ) -> Result<proxiima_core::storage_ports::EmbeddingPurgeOutcome, StorageError> {
+            Err(StorageError::Internal("unused".into()))
+        }
+        async fn reconcile_owner_embeddings(
+            &self,
+            _options: proxiima_core::OwnerReconcileOptions<'_>,
+            _policy: proxiima_core::EmbeddingRuntimePolicy,
+            _proof: proxiima_core::OperatorMaintenanceProof,
+        ) -> Result<proxiima_core::EmbeddingReconcileOutcome, StorageError> {
+            Err(StorageError::Internal("unused".into()))
+        }
+        async fn embedding_catch_ups(
+            &self,
+            _cursor: Option<proxiima_core::CatchUpCursor>,
+            _limit: i64,
+            _proof: proxiima_core::OperatorMaintenanceProof,
+        ) -> Result<proxiima_core::EmbeddingCatchUps, StorageError> {
+            Ok(proxiima_core::EmbeddingCatchUps::default())
+        }
+        async fn settle_embedding_catch_up(
+            &self,
+            _catch_up: &proxiima_core::EmbeddingCatchUp,
+            _proof: proxiima_core::OperatorMaintenanceProof,
+        ) -> Result<(), StorageError> {
+            Ok(())
+        }
+        async fn advance_embedding_route_revision(
+            &self,
+            _owner: &proxiima_core::OwnerId,
+            min_revision: u64,
+            _routed: &[proxiima_core::EmbeddingSpace],
+            _proof: proxiima_core::OperatorMaintenanceProof,
+        ) -> Result<u64, StorageError> {
+            Ok(min_revision)
+        }
+        async fn embedding_route_min_revisions(
+            &self,
+            _owners: &[proxiima_core::OwnerId],
+            _proof: proxiima_core::OperatorMaintenanceProof,
+        ) -> Result<std::collections::HashMap<proxiima_core::OwnerId, u64>, StorageError> {
+            Ok(std::collections::HashMap::new())
+        }
+    }
+
+    /// Logs each claim (which finds no job) in `events`.
+    #[derive(Debug)]
+    struct ClaimLog {
+        events: Events,
+        claimed: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl proxiima_core::storage_ports::EmbeddingJobPort for ClaimLog {
+        async fn claim_pending_embedding_jobs(
+            &self,
+            _limit: i64,
+            _skip_owners: &[proxiima_core::OwnerId],
+            _skip_owner_spaces: &[(proxiima_core::OwnerId, proxiima_core::EmbeddingSpace)],
+        ) -> Result<Vec<proxiima_core::EmbeddingJobClaim>, StorageError> {
+            push(&self.events, "claim");
+            self.claimed.notify_one();
+            Ok(Vec::new())
+        }
+        async fn complete_embedding_job(
+            &self,
+            _claim: &proxiima_core::EmbeddingJobClaim,
+        ) -> Result<(), StorageError> {
+            Ok(())
+        }
+        async fn drain_vector_index_debt(&self, _limit: i64) -> Result<u64, StorageError> {
+            Ok(0)
+        }
+        async fn renew_embedding_jobs(
+            &self,
+            _claims: &[proxiima_core::EmbeddingJobClaim],
+        ) -> Result<u64, StorageError> {
+            Ok(0)
+        }
+        async fn reclaim_stale_embedding_jobs(
+            &self,
+            _older_than_seconds: i64,
+        ) -> Result<u64, StorageError> {
+            Ok(0)
+        }
+        async fn fail_embedding_job(
+            &self,
+            _claim: &proxiima_core::EmbeddingJobClaim,
+            _error: &str,
+        ) -> Result<(), StorageError> {
+            Ok(())
+        }
+        async fn fail_embedding_job_permanently(
+            &self,
+            _claim: &proxiima_core::EmbeddingJobClaim,
+            _route_revision: Option<u64>,
+            _error: &str,
+        ) -> Result<(), StorageError> {
+            Ok(())
+        }
+        async fn release_embedding_jobs(
+            &self,
+            _claims: &[proxiima_core::EmbeddingJobClaim],
+            _error: &str,
+        ) -> Result<(), StorageError> {
+            Ok(())
+        }
+        async fn defer_embedding_jobs(
+            &self,
+            _claims: &[proxiima_core::EmbeddingJobClaim],
+            _error: &str,
+        ) -> Result<(), StorageError> {
+            Ok(())
+        }
+        async fn enqueue_missing_embedding_jobs(
+            &self,
+            _permit: &proxiima_core::storage_ports::OwnerWritePermit,
+            _spaces: &proxiima_core::WriteSpaces,
+            _limit: i64,
+            _non_embeddable_schemas: &[String],
+        ) -> Result<u64, StorageError> {
+            Ok(0)
+        }
+        async fn count_embedding_job_status(
+            &self,
+            _scope: Option<&proxiima_core::OwnerScope>,
+            _owner: &proxiima_core::OwnerId,
+        ) -> Result<proxiima_core::storage_ports::EmbeddingJobStatusCounts, StorageError> {
+            Ok(proxiima_core::storage_ports::EmbeddingJobStatusCounts::default())
+        }
+        async fn embedding_job_diagnostics(
+            &self,
+            _scope: Option<&proxiima_core::OwnerScope>,
+            _owner: &proxiima_core::OwnerId,
+            _entities: &[proxiima_core::MemoryId],
+        ) -> Result<Vec<proxiima_core::storage_ports::EmbeddingJobDiagnostic>, StorageError>
+        {
+            Ok(Vec::new())
+        }
+    }
+
+    /// The embedding worker over a routed Owner whose startup passes end as
+    /// `passes` say, its scripted port, and the claim log.
+    fn scripted_worker(
+        passes: Vec<PassEnd>,
+        probes: Vec<ProbeAnswer>,
+    ) -> (Arc<Engine>, Arc<ScriptedReconcile>, Arc<ClaimLog>, Events) {
         use proxiima_core::embedding::BoundEmbeddingClient;
-        use proxiima_core::quiesce::FeatureControlError;
-        use proxiima_core::storage_ports::{
-            EmbeddingAnnObservability, EmbeddingJobDiagnostic, EmbeddingJobPort,
-            EmbeddingJobStatusCounts, EmbeddingMaintenancePort, EmbeddingOrphanSweepOutcome,
-            EmbeddingPurgeOutcome, EmbeddingReconcileOptions, EmbeddingReconcileOutcome,
-            EmbeddingSpaceCounts, OperatorMaintenanceProof, OwnerWritePermit, ReconcileStop,
-            ReconcileUntilOutcome,
-        };
         use proxiima_core::test_fixtures::{ConstantEmbedding, TestEmbeddingRouter};
-        use proxiima_core::{
-            EmbeddingJobClaim, EmbeddingSpace, MemoryId, OwnerId, OwnerScope, StoragePorts,
-        };
 
-        #[derive(Debug)]
-        struct UnsettledMaintenancePort {
-            owner: OwnerId,
-            entered: Arc<tokio::sync::Notify>,
-            release: Arc<tokio::sync::Notify>,
-        }
-
-        #[async_trait::async_trait]
-        impl EmbeddingMaintenancePort for UnsettledMaintenancePort {
-            async fn embedding_ann_observability(
-                &self,
-                _policy: proxiima_core::EmbeddingRuntimePolicy,
-                _proof: OperatorMaintenanceProof,
-            ) -> Result<EmbeddingAnnObservability, StorageError> {
-                Err(StorageError::Internal("unused".into()))
-            }
-            async fn sweep_orphan_embedding_rows(
-                &self,
-                _proof: OperatorMaintenanceProof,
-            ) -> Result<EmbeddingOrphanSweepOutcome, StorageError> {
-                Err(StorageError::Internal("unused".into()))
-            }
-            async fn reconcile_embeddings(
-                &self,
-                _options: EmbeddingReconcileOptions<'_>,
-                _policy: proxiima_core::EmbeddingRuntimePolicy,
-                _proof: OperatorMaintenanceProof,
-            ) -> Result<EmbeddingReconcileOutcome, StorageError> {
-                Ok(EmbeddingReconcileOutcome::default())
-            }
-            async fn reconcile_embeddings_until(
-                &self,
-                _options: EmbeddingReconcileOptions<'_>,
-                _policy: proxiima_core::EmbeddingRuntimePolicy,
-                _stop: &ReconcileStop,
-                _cursor: &proxiima_core::storage_ports::ReconcileCursor,
-                _proof: OperatorMaintenanceProof,
-            ) -> Result<ReconcileUntilOutcome, StorageError> {
-                self.entered.notify_one();
-                self.release.notified().await;
-                Ok(ReconcileUntilOutcome::Unsettled(
-                    EmbeddingReconcileOutcome::default(),
-                ))
-            }
-            async fn end_reconcile_backend(
-                &self,
-                _backend: &proxiima_core::storage_ports::ReconcileBackend,
-                _proof: OperatorMaintenanceProof,
-            ) -> Result<proxiima_core::storage_ports::ReconcileBackendProbe, StorageError>
-            {
-                Ok(proxiima_core::storage_ports::ReconcileBackendProbe::Gone)
-            }
-            async fn embedding_owner_page(
-                &self,
-                after: Option<OwnerId>,
-                _limit: i64,
-                _proof: OperatorMaintenanceProof,
-            ) -> Result<Vec<OwnerId>, StorageError> {
-                Ok(if after.is_none() {
-                    vec![self.owner]
-                } else {
-                    Vec::new()
-                })
-            }
-            async fn embedding_owner_page_until(
-                &self,
-                after: Option<OwnerId>,
-                limit: i64,
-                _stop: &ReconcileStop,
-                proof: OperatorMaintenanceProof,
-            ) -> Result<proxiima_core::OwnerPageUntilOutcome, StorageError> {
-                self.embedding_owner_page(after, limit, proof)
-                    .await
-                    .map(proxiima_core::OwnerPageUntilOutcome::Settled)
-            }
-            async fn embedding_coverage(
-                &self,
-                _owner: &OwnerId,
-                _spaces: &[EmbeddingSpace],
-                _non_embeddable_schemas: &[String],
-                _route_revision: Option<u64>,
-                _proof: OperatorMaintenanceProof,
-            ) -> Result<Vec<(EmbeddingSpace, EmbeddingSpaceCounts)>, StorageError> {
-                Ok(Vec::new())
-            }
-            async fn purge_embedding_spaces(
-                &self,
-                _owner: &OwnerId,
-                _keep: &[EmbeddingSpace],
-                _limit: i64,
-                _route_revision: Option<u64>,
-                _proof: OperatorMaintenanceProof,
-            ) -> Result<EmbeddingPurgeOutcome, StorageError> {
-                Ok(EmbeddingPurgeOutcome::default())
-            }
-
-            async fn reconcile_owner_embeddings(
-                &self,
-                options: proxiima_core::OwnerReconcileOptions<'_>,
-                policy: proxiima_core::EmbeddingRuntimePolicy,
-                proof: proxiima_core::OperatorMaintenanceProof,
-            ) -> Result<proxiima_core::EmbeddingReconcileOutcome, proxiima_core::StorageError>
-            {
-                let _ = (options, policy, proof);
-                Ok(proxiima_core::EmbeddingReconcileOutcome::default())
-            }
-
-            async fn embedding_catch_ups(
-                &self,
-                cursor: Option<proxiima_core::CatchUpCursor>,
-                limit: i64,
-                proof: proxiima_core::OperatorMaintenanceProof,
-            ) -> Result<proxiima_core::EmbeddingCatchUps, proxiima_core::StorageError> {
-                let _ = (cursor, limit, proof);
-                Ok(proxiima_core::EmbeddingCatchUps::default())
-            }
-
-            async fn settle_embedding_catch_up(
-                &self,
-                catch_up: &proxiima_core::EmbeddingCatchUp,
-                proof: proxiima_core::OperatorMaintenanceProof,
-            ) -> Result<(), proxiima_core::StorageError> {
-                let _ = (catch_up, proof);
-                Ok(())
-            }
-
-            async fn advance_embedding_route_revision(
-                &self,
-                _owner: &OwnerId,
-                min_revision: u64,
-                _routed: &[proxiima_core::EmbeddingSpace],
-                _proof: OperatorMaintenanceProof,
-            ) -> Result<u64, StorageError> {
-                Ok(min_revision)
-            }
-
-            async fn embedding_route_min_revisions(
-                &self,
-                _owners: &[OwnerId],
-                _proof: OperatorMaintenanceProof,
-            ) -> Result<std::collections::HashMap<OwnerId, u64>, StorageError> {
-                Ok(std::collections::HashMap::new())
-            }
-        }
-
-        #[derive(Debug)]
-        struct CountingJobPort(AtomicUsize);
-
-        #[async_trait::async_trait]
-        impl EmbeddingJobPort for CountingJobPort {
-            async fn claim_pending_embedding_jobs(
-                &self,
-                _limit: i64,
-                _skip_owners: &[OwnerId],
-                _skip_owner_spaces: &[(OwnerId, EmbeddingSpace)],
-            ) -> Result<Vec<EmbeddingJobClaim>, StorageError> {
-                self.0.fetch_add(1, Ordering::SeqCst);
-                Ok(Vec::new())
-            }
-            async fn complete_embedding_job(
-                &self,
-                _claim: &EmbeddingJobClaim,
-            ) -> Result<(), StorageError> {
-                Ok(())
-            }
-            async fn drain_vector_index_debt(&self, _limit: i64) -> Result<u64, StorageError> {
-                Ok(0)
-            }
-            async fn renew_embedding_jobs(
-                &self,
-                _claims: &[EmbeddingJobClaim],
-            ) -> Result<u64, StorageError> {
-                Ok(0)
-            }
-            async fn reclaim_stale_embedding_jobs(
-                &self,
-                _older_than_seconds: i64,
-            ) -> Result<u64, StorageError> {
-                Ok(0)
-            }
-            async fn fail_embedding_job(
-                &self,
-                _claim: &EmbeddingJobClaim,
-                _error: &str,
-            ) -> Result<(), StorageError> {
-                Ok(())
-            }
-            async fn fail_embedding_job_permanently(
-                &self,
-                _claim: &EmbeddingJobClaim,
-                _route_revision: Option<u64>,
-                _error: &str,
-            ) -> Result<(), StorageError> {
-                Ok(())
-            }
-            async fn release_embedding_jobs(
-                &self,
-                _claims: &[EmbeddingJobClaim],
-                _error: &str,
-            ) -> Result<(), StorageError> {
-                Ok(())
-            }
-            async fn defer_embedding_jobs(
-                &self,
-                _claims: &[EmbeddingJobClaim],
-                _error: &str,
-            ) -> Result<(), StorageError> {
-                Ok(())
-            }
-            async fn enqueue_missing_embedding_jobs(
-                &self,
-                _permit: &OwnerWritePermit,
-                _spaces: &proxiima_core::WriteSpaces,
-                _limit: i64,
-                _non_embeddable_schemas: &[String],
-            ) -> Result<u64, StorageError> {
-                Ok(0)
-            }
-            async fn count_embedding_job_status(
-                &self,
-                _scope: Option<&OwnerScope>,
-                _owner: &OwnerId,
-            ) -> Result<EmbeddingJobStatusCounts, StorageError> {
-                Ok(EmbeddingJobStatusCounts::default())
-            }
-            async fn embedding_job_diagnostics(
-                &self,
-                _scope: Option<&OwnerScope>,
-                _owner: &OwnerId,
-                _entities: &[MemoryId],
-            ) -> Result<Vec<EmbeddingJobDiagnostic>, StorageError> {
-                Ok(Vec::new())
-            }
-        }
-
-        let owner = OwnerId::new(uuid::Uuid::from_u128(99));
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        let maintenance = Arc::new(UnsettledMaintenancePort {
+        let owner = proxiima_core::OwnerId::new(uuid::Uuid::from_u128(99));
+        let events = Events::default();
+        let maintenance = Arc::new(ScriptedReconcile {
             owner,
-            entered: Arc::clone(&entered),
-            release: Arc::clone(&release),
+            passes,
+            probes,
+            pass: std::sync::atomic::AtomicUsize::new(0),
+            attempts: std::sync::atomic::AtomicUsize::new(0),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            probed: tokio::sync::Notify::new(),
+            recorded: std::sync::Mutex::new(None),
+            events: Arc::clone(&events),
         });
-        let job_port = Arc::new(CountingJobPort(AtomicUsize::new(0)));
-        let ports =
-            StoragePorts::rejecting_with_embedding_ports_for_tests(job_port.clone(), maintenance);
+        let claims = Arc::new(ClaimLog {
+            events: Arc::clone(&events),
+            claimed: tokio::sync::Notify::new(),
+        });
+        let ports = proxiima_core::StoragePorts::rejecting_with_embedding_ports_for_tests(
+            claims.clone(),
+            maintenance.clone(),
+        );
         let router = Arc::new(TestEmbeddingRouter::default());
         router.set_owner(
             owner,
             Some(
                 BoundEmbeddingClient::bind(Arc::new(ConstantEmbedding::prefixed(
-                    "unsettled-768",
+                    "scripted-768",
                     &[1.0_f32],
                 )))
                 .expect("bound"),
@@ -1492,339 +1765,164 @@ mod embedding_tests {
             )
             .with_embedding_router(router),
         );
+        (engine, maintenance, claims, events)
+    }
+
+    /// Quiesce the worker while its first pass is held, release the pass,
+    /// and resume once quiescence resolves; the events up to the first claim.
+    async fn quiesce_through(passes: Vec<PassEnd>, probes: Vec<ProbeAnswer>) -> Vec<String> {
+        let (engine, maintenance, claims, events) = scripted_worker(passes, probes);
         let (control, gate) = QuiesceGate::new();
         let cancel = CancellationToken::new();
         let worker = tokio::spawn(embedding_worker(engine, cancel.clone(), gate));
 
-        entered.notified().await;
+        maintenance.entered.notified().await;
         let mut quiesce = Box::pin(control.quiesce());
         assert!(
             futures::FutureExt::now_or_never(quiesce.as_mut()).is_none(),
-            "quiesce must wait while startup reconcile transaction is in flight"
+            "quiesce waits while the first pass runs"
         );
         assert_eq!(control.status(), FeatureStatus::Quiescing);
-        release.notify_one();
-
-        assert_eq!(
-            quiesce.await,
-            Err(FeatureControlError::Stopped),
-            "unsettled startup commit must stop the worker instead of acknowledging quiescence"
-        );
+        maintenance.release.notify_one();
+        assert_eq!(quiesce.await, Ok(()));
+        push(&events, "quiesced");
+        control.resume().expect("the worker is running");
+        claims.claimed.notified().await;
+        cancel.cancel();
         worker.await.expect("worker exits cleanly");
-        assert_eq!(control.status(), FeatureStatus::Stopped);
+        let events = events.lock().expect("events").clone();
+        events[..=events.iter().position(|e| e == "claim").expect("a claim")].to_vec()
+    }
+
+    /// A pass that leaves a transaction unconfirmed acknowledges no
+    /// quiescence until its backend is seen gone. A later pass that only
+    /// stops settles nothing; the probe does
+    /// (`Proxiima.Embeddings.workerStart`).
+    #[tokio::test(start_paused = true)]
+    async fn an_unconfirmed_pass_holds_quiescence_until_its_backend_is_seen_gone() {
+        let events = quiesce_through(
+            vec![
+                PassEnd::Unconfirmed {
+                    pid: 7,
+                    wait: PassWait::Release,
+                },
+                PassEnd::Stopped,
+            ],
+            vec![
+                Some(proxiima_core::storage_ports::ReconcileBackendProbe::Running),
+                Some(proxiima_core::storage_ports::ReconcileBackendProbe::Gone),
+            ],
+        )
+        .await;
         assert_eq!(
-            job_port.0.load(Ordering::SeqCst),
-            0,
-            "drain loop must never claim jobs after an unsettled startup commit"
+            events,
+            [
+                "pass 1 left backend 7",
+                "end 7: running",
+                "end 7: gone",
+                "pass 2 stopped",
+                "quiesced",
+                "claim",
+            ]
         );
     }
 
-    /// When quiesce fires while `embedding_owner_page_until` is still cleaning
-    /// up, `reconcile_routed_owners_until` must let the owner-page call finish
-    /// its bounded cleanup (rather than dropping the future and reporting
-    /// `Settled`), and an `OwnerPageUntilOutcome::Unsettled` result must end
-    /// the worker without acknowledging quiescence.
-    #[tokio::test]
-    #[allow(clippy::too_many_lines)]
-    async fn startup_reconcile_unsettled_owner_page_waits_for_cleanup_and_refuses_quiescence() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        use proxiima_core::embedding::BoundEmbeddingClient;
-        use proxiima_core::quiesce::FeatureControlError;
-        use proxiima_core::storage_ports::{
-            EmbeddingAnnObservability, EmbeddingJobDiagnostic, EmbeddingJobPort,
-            EmbeddingJobStatusCounts, EmbeddingMaintenancePort, EmbeddingOrphanSweepOutcome,
-            EmbeddingPurgeOutcome, EmbeddingReconcileOptions, EmbeddingReconcileOutcome,
-            EmbeddingSpaceCounts, OperatorMaintenanceProof, OwnerPageUntilOutcome,
-            OwnerWritePermit, ReconcileStop, ReconcileUntilOutcome,
-        };
-        use proxiima_core::test_fixtures::{ConstantEmbedding, TestEmbeddingRouter};
-        use proxiima_core::{
-            EmbeddingJobClaim, EmbeddingSpace, MemoryId, OwnerId, OwnerScope, StoragePorts,
-        };
-
-        #[derive(Debug)]
-        struct UnsettledOwnerPagePort {
-            entered: Arc<tokio::sync::Notify>,
-            release: Arc<tokio::sync::Notify>,
-        }
-
-        #[async_trait::async_trait]
-        impl EmbeddingMaintenancePort for UnsettledOwnerPagePort {
-            async fn embedding_ann_observability(
-                &self,
-                _policy: proxiima_core::EmbeddingRuntimePolicy,
-                _proof: OperatorMaintenanceProof,
-            ) -> Result<EmbeddingAnnObservability, StorageError> {
-                Err(StorageError::Internal("unused".into()))
-            }
-            async fn sweep_orphan_embedding_rows(
-                &self,
-                _proof: OperatorMaintenanceProof,
-            ) -> Result<EmbeddingOrphanSweepOutcome, StorageError> {
-                Ok(EmbeddingOrphanSweepOutcome::default())
-            }
-            async fn reconcile_embeddings(
-                &self,
-                _options: EmbeddingReconcileOptions<'_>,
-                _policy: proxiima_core::EmbeddingRuntimePolicy,
-                _proof: OperatorMaintenanceProof,
-            ) -> Result<EmbeddingReconcileOutcome, StorageError> {
-                Ok(EmbeddingReconcileOutcome::default())
-            }
-            async fn reconcile_embeddings_until(
-                &self,
-                _options: EmbeddingReconcileOptions<'_>,
-                _policy: proxiima_core::EmbeddingRuntimePolicy,
-                _stop: &ReconcileStop,
-                _cursor: &proxiima_core::storage_ports::ReconcileCursor,
-                _proof: OperatorMaintenanceProof,
-            ) -> Result<ReconcileUntilOutcome, StorageError> {
-                Ok(ReconcileUntilOutcome::Settled(
-                    EmbeddingReconcileOutcome::default(),
-                ))
-            }
-            async fn end_reconcile_backend(
-                &self,
-                _backend: &proxiima_core::storage_ports::ReconcileBackend,
-                _proof: OperatorMaintenanceProof,
-            ) -> Result<proxiima_core::storage_ports::ReconcileBackendProbe, StorageError>
-            {
-                Ok(proxiima_core::storage_ports::ReconcileBackendProbe::Gone)
-            }
-            async fn embedding_owner_page(
-                &self,
-                _after: Option<OwnerId>,
-                _limit: i64,
-                _proof: OperatorMaintenanceProof,
-            ) -> Result<Vec<OwnerId>, StorageError> {
-                Ok(Vec::new())
-            }
-            async fn embedding_owner_page_until(
-                &self,
-                _after: Option<OwnerId>,
-                _limit: i64,
-                _stop: &ReconcileStop,
-                _proof: OperatorMaintenanceProof,
-            ) -> Result<OwnerPageUntilOutcome, StorageError> {
-                self.entered.notify_one();
-                self.release.notified().await;
-                Ok(OwnerPageUntilOutcome::Unsettled)
-            }
-            async fn embedding_coverage(
-                &self,
-                _owner: &OwnerId,
-                _spaces: &[EmbeddingSpace],
-                _non_embeddable_schemas: &[String],
-                _route_revision: Option<u64>,
-                _proof: OperatorMaintenanceProof,
-            ) -> Result<Vec<(EmbeddingSpace, EmbeddingSpaceCounts)>, StorageError> {
-                Ok(Vec::new())
-            }
-            async fn purge_embedding_spaces(
-                &self,
-                _owner: &OwnerId,
-                _keep: &[EmbeddingSpace],
-                _limit: i64,
-                _route_revision: Option<u64>,
-                _proof: OperatorMaintenanceProof,
-            ) -> Result<EmbeddingPurgeOutcome, StorageError> {
-                Ok(EmbeddingPurgeOutcome::default())
-            }
-
-            async fn reconcile_owner_embeddings(
-                &self,
-                options: proxiima_core::OwnerReconcileOptions<'_>,
-                policy: proxiima_core::EmbeddingRuntimePolicy,
-                proof: proxiima_core::OperatorMaintenanceProof,
-            ) -> Result<proxiima_core::EmbeddingReconcileOutcome, proxiima_core::StorageError>
-            {
-                let _ = (options, policy, proof);
-                Ok(proxiima_core::EmbeddingReconcileOutcome::default())
-            }
-
-            async fn embedding_catch_ups(
-                &self,
-                cursor: Option<proxiima_core::CatchUpCursor>,
-                limit: i64,
-                proof: proxiima_core::OperatorMaintenanceProof,
-            ) -> Result<proxiima_core::EmbeddingCatchUps, proxiima_core::StorageError> {
-                let _ = (cursor, limit, proof);
-                Ok(proxiima_core::EmbeddingCatchUps::default())
-            }
-
-            async fn settle_embedding_catch_up(
-                &self,
-                catch_up: &proxiima_core::EmbeddingCatchUp,
-                proof: proxiima_core::OperatorMaintenanceProof,
-            ) -> Result<(), proxiima_core::StorageError> {
-                let _ = (catch_up, proof);
-                Ok(())
-            }
-
-            async fn advance_embedding_route_revision(
-                &self,
-                _owner: &OwnerId,
-                min_revision: u64,
-                _routed: &[proxiima_core::EmbeddingSpace],
-                _proof: OperatorMaintenanceProof,
-            ) -> Result<u64, StorageError> {
-                Ok(min_revision)
-            }
-
-            async fn embedding_route_min_revisions(
-                &self,
-                _owners: &[OwnerId],
-                _proof: OperatorMaintenanceProof,
-            ) -> Result<std::collections::HashMap<OwnerId, u64>, StorageError> {
-                Ok(std::collections::HashMap::new())
-            }
-        }
-
-        #[derive(Debug)]
-        struct CountingJobPort(AtomicUsize);
-
-        #[async_trait::async_trait]
-        impl EmbeddingJobPort for CountingJobPort {
-            async fn claim_pending_embedding_jobs(
-                &self,
-                _limit: i64,
-                _skip_owners: &[OwnerId],
-                _skip_owner_spaces: &[(OwnerId, EmbeddingSpace)],
-            ) -> Result<Vec<EmbeddingJobClaim>, StorageError> {
-                self.0.fetch_add(1, Ordering::SeqCst);
-                Ok(Vec::new())
-            }
-            async fn complete_embedding_job(
-                &self,
-                _claim: &EmbeddingJobClaim,
-            ) -> Result<(), StorageError> {
-                Ok(())
-            }
-            async fn drain_vector_index_debt(&self, _limit: i64) -> Result<u64, StorageError> {
-                Ok(0)
-            }
-            async fn renew_embedding_jobs(
-                &self,
-                _claims: &[EmbeddingJobClaim],
-            ) -> Result<u64, StorageError> {
-                Ok(0)
-            }
-            async fn reclaim_stale_embedding_jobs(
-                &self,
-                _older_than_seconds: i64,
-            ) -> Result<u64, StorageError> {
-                Ok(0)
-            }
-            async fn fail_embedding_job(
-                &self,
-                _claim: &EmbeddingJobClaim,
-                _error: &str,
-            ) -> Result<(), StorageError> {
-                Ok(())
-            }
-            async fn fail_embedding_job_permanently(
-                &self,
-                _claim: &EmbeddingJobClaim,
-                _route_revision: Option<u64>,
-                _error: &str,
-            ) -> Result<(), StorageError> {
-                Ok(())
-            }
-            async fn release_embedding_jobs(
-                &self,
-                _claims: &[EmbeddingJobClaim],
-                _error: &str,
-            ) -> Result<(), StorageError> {
-                Ok(())
-            }
-            async fn defer_embedding_jobs(
-                &self,
-                _claims: &[EmbeddingJobClaim],
-                _error: &str,
-            ) -> Result<(), StorageError> {
-                Ok(())
-            }
-            async fn enqueue_missing_embedding_jobs(
-                &self,
-                _permit: &OwnerWritePermit,
-                _spaces: &proxiima_core::WriteSpaces,
-                _limit: i64,
-                _non_embeddable_schemas: &[String],
-            ) -> Result<u64, StorageError> {
-                Ok(0)
-            }
-            async fn count_embedding_job_status(
-                &self,
-                _scope: Option<&OwnerScope>,
-                _owner: &OwnerId,
-            ) -> Result<EmbeddingJobStatusCounts, StorageError> {
-                Ok(EmbeddingJobStatusCounts::default())
-            }
-            async fn embedding_job_diagnostics(
-                &self,
-                _scope: Option<&OwnerScope>,
-                _owner: &OwnerId,
-                _entities: &[MemoryId],
-            ) -> Result<Vec<EmbeddingJobDiagnostic>, StorageError> {
-                Ok(Vec::new())
-            }
-        }
-
-        let owner = OwnerId::new(uuid::Uuid::from_u128(100));
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        let maintenance = Arc::new(UnsettledOwnerPagePort {
-            entered: Arc::clone(&entered),
-            release: Arc::clone(&release),
-        });
-        let job_port = Arc::new(CountingJobPort(AtomicUsize::new(0)));
-        let ports =
-            StoragePorts::rejecting_with_embedding_ports_for_tests(job_port.clone(), maintenance);
-        let router = Arc::new(TestEmbeddingRouter::default());
-        router.set_owner(
-            owner,
-            Some(
-                BoundEmbeddingClient::bind(Arc::new(ConstantEmbedding::prefixed(
-                    "unsettled-page-768",
-                    &[1.0_f32],
-                )))
-                .expect("bound"),
-            ),
+    /// An unconfirmed Owner-page read holds quiescence the same way: the
+    /// pass waits for the read's cleanup, and its backend is seen gone
+    /// before the worker parks.
+    #[tokio::test(start_paused = true)]
+    async fn an_unconfirmed_owner_page_holds_quiescence_until_its_backend_is_seen_gone() {
+        let events = quiesce_through(
+            vec![PassEnd::UnconfirmedOwnerPage { pid: 8 }, PassEnd::Settled],
+            vec![Some(
+                proxiima_core::storage_ports::ReconcileBackendProbe::Gone,
+            )],
+        )
+        .await;
+        assert_eq!(
+            events,
+            [
+                "pass 1 page left backend 8",
+                "end 8: gone",
+                "pass 2 settled",
+                "quiesced",
+                "claim",
+            ]
         );
-        let engine = Arc::new(
-            Engine::new_or_panic_for_tests(
-                proxiima_core::SpiiceRegistry::new()
-                    .try_freeze()
-                    .expect("freeze"),
-                ports,
-            )
-            .with_embedding_router(router),
+    }
+
+    /// A pass that runs out its budget with its transaction unconfirmed
+    /// starts no drain until its backend is seen gone: an answer from
+    /// another instance settles nothing, nor does one that it still runs.
+    /// The first claim follows the attempt that sees it gone and the pass
+    /// run again.
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_pass_drains_once_its_backend_is_seen_gone() {
+        let start = tokio::time::Instant::now();
+        let (engine, _maintenance, claims, events) = scripted_worker(
+            vec![PassEnd::Unconfirmed {
+                pid: 9,
+                wait: PassWait::Deadline,
+            }],
+            vec![
+                Some(proxiima_core::storage_ports::ReconcileBackendProbe::OtherInstance),
+                Some(proxiima_core::storage_ports::ReconcileBackendProbe::Running),
+                Some(proxiima_core::storage_ports::ReconcileBackendProbe::Gone),
+            ],
         );
-        let (control, gate) = QuiesceGate::new();
         let cancel = CancellationToken::new();
+        let (_control, gate) = QuiesceGate::new();
         let worker = tokio::spawn(embedding_worker(engine, cancel.clone(), gate));
-
-        entered.notified().await;
-        let mut quiesce = Box::pin(control.quiesce());
-        assert!(
-            futures::FutureExt::now_or_never(quiesce.as_mut()).is_none(),
-            "quiesce must wait for embedding_owner_page_until to finish cleanup"
-        );
-        assert_eq!(control.status(), FeatureStatus::Quiescing);
-        release.notify_one();
-
-        assert_eq!(
-            quiesce.await,
-            Err(FeatureControlError::Stopped),
-            "unsettled owner-page read must stop the worker instead of acknowledging quiescence"
-        );
+        claims.claimed.notified().await;
+        cancel.cancel();
         worker.await.expect("worker exits cleanly");
-        assert_eq!(control.status(), FeatureStatus::Stopped);
+        assert!(start.elapsed() >= STARTUP_RECONCILE_BUDGET);
+        let events = events.lock().expect("events").clone();
         assert_eq!(
-            job_port.0.load(Ordering::SeqCst),
-            0,
-            "drain loop must never claim jobs after an unsettled owner-page read"
+            events[..6],
+            [
+                "pass 1 left backend 9",
+                "end 9: other instance",
+                "end 9: running",
+                "end 9: gone",
+                "pass 2 settled",
+                "claim",
+            ]
+        );
+    }
+
+    /// An attempt to end a backend that never answers counts as failed once
+    /// its time is up, and the next attempt runs; shutdown interrupts the
+    /// one in flight, and the worker exits with the backend unsettled and
+    /// no claim made.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_interrupts_an_attempt_that_never_answers() {
+        let (engine, maintenance, _claims, events) = scripted_worker(
+            vec![PassEnd::Unconfirmed {
+                pid: 10,
+                wait: PassWait::Deadline,
+            }],
+            vec![None],
+        );
+        let cancel = CancellationToken::new();
+        let (_control, gate) = QuiesceGate::new();
+        let worker = tokio::spawn(embedding_worker(engine, cancel.clone(), gate));
+        maintenance.probed.notified().await;
+        maintenance.probed.notified().await;
+        cancel.cancel();
+        worker.await.expect("worker exits cleanly");
+        assert_eq!(
+            *events.lock().expect("events"),
+            [
+                "pass 1 left backend 10",
+                "end 10: no answer",
+                "end 10: no answer",
+            ]
+        );
+        let recorded = maintenance.recorded.lock().expect("recorded").clone();
+        assert_eq!(
+            recorded.expect("the pass recorded its backend").pending(),
+            [scripted_backend(10)]
         );
     }
 }
