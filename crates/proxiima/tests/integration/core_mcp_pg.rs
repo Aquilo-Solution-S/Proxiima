@@ -98,6 +98,9 @@ mod idempotency_rule;
 #[path = "core_mcp_pg/membership_refusal.rs"]
 mod membership_refusal;
 
+#[path = "core_mcp_pg/forget_by_handle.rs"]
+mod forget_by_handle;
+
 mod embedding_failure_regressions {
     use super::*;
     use proxiima::host::{EmbedCaps, OpenAiCompatConfig, OpenAiCompatEmbeddingClient};

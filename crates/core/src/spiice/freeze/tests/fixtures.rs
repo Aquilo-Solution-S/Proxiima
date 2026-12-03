@@ -324,6 +324,7 @@ pub(super) fn register_fixture_tool(
         open_world: false,
         effect,
         audience: crate::catalog::ToolAudience::Shared,
+        omitted_space: crate::catalog::OmittedSpace::Session,
         call,
         title: "Test tool",
     });

@@ -280,7 +280,7 @@ async fn the_owner_restores_a_forgotten_memory_through_core_restore() {
 }
 
 /// Issue #667: forget and restore select the same writable memory space as
-/// other memory writes. Omitting the selector keeps the current-owner default.
+/// other memory writes. An omitted selector is `forget_by_handle`'s.
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
@@ -350,16 +350,6 @@ async fn forget_and_restore_follow_an_explicit_memory_space() {
             .as_str()
             .ok_or("handle")?
             .to_owned();
-
-        // The old owner-only path cannot reach a memory in the selected group.
-        let no_space_forget = call("core_forget", serde_json::json!({"memory": memory}))
-            .await
-            .expect_err("omitting space must keep the current-owner boundary");
-        let no_space_restore = call("core_restore", serde_json::json!({"memory": memory}))
-            .await
-            .expect_err("omitting space must keep the current-owner boundary");
-        assert_eq!(no_space_forget.kind(), CoreMcpErrorKind::NotFound);
-        assert_eq!(no_space_restore.kind(), CoreMcpErrorKind::NotFound);
 
         let before = search(shared.clone()).await?;
         assert!(

@@ -670,6 +670,31 @@ impl Engine {
         A: EngineAuthority + ?Sized,
     {
         let write_permit = self.authorize_write_limit(authority, &owner).await?;
+        self.forget_with(&write_permit, memory_id).await
+    }
+
+    /// [`Self::forget_memory`] in the memory's own space: its home among
+    /// the owners `authz` writes. Any refusal of that home, a host write
+    /// veto's included, answers as an absent `t` does.
+    ///
+    /// # Errors
+    ///
+    /// Returns `NotFound` alike for an absent `t` and for one outside what
+    /// `authz` writes, and storage errors from the forget transaction.
+    pub async fn forget_memory_in_its_space(
+        &self,
+        authz: &crate::AuthzContext,
+        memory_id: MemoryId,
+    ) -> Result<(), ProtocolError> {
+        let write_permit = self.own_space_permit(authz, memory_id).await?;
+        self.forget_with(&write_permit, memory_id).await
+    }
+
+    async fn forget_with(
+        &self,
+        write_permit: &super::pipeline::WritePermit,
+        memory_id: MemoryId,
+    ) -> Result<(), ProtocolError> {
         self.storage()
             .memory_authoring
             .memory_authoring
@@ -705,6 +730,62 @@ impl Engine {
         A: EngineAuthority + ?Sized,
     {
         let write_permit = self.authorize_write_limit(authority, &owner).await?;
+        self.restore_with(&write_permit, memory_id).await
+    }
+
+    /// [`Self::restore_memory`] in the memory's own space: its home among
+    /// the owners `authz` writes. Any refusal of that home, a host write
+    /// veto's included, answers as an absent `t` does.
+    ///
+    /// # Errors
+    ///
+    /// Returns `NotFound` alike for an absent `t` and for one outside what
+    /// `authz` writes, and storage errors from the restore transaction.
+    pub async fn restore_memory_in_its_space(
+        &self,
+        authz: &crate::AuthzContext,
+        memory_id: MemoryId,
+    ) -> Result<bool, ProtocolError> {
+        let write_permit = self.own_space_permit(authz, memory_id).await?;
+        self.restore_with(&write_permit, memory_id).await
+    }
+
+    /// The write permit on memory `t`'s home, live or forgotten, among the
+    /// owners `authz` writes. The caller named no space, so any refusal of
+    /// that home, a kind above its write ceiling and a host veto's included,
+    /// answers as an absent `t` does, before the write routes anything. The
+    /// write checks the home and kind again under its lock, so a memory moved
+    /// in between answers `NotFound` there.
+    async fn own_space_permit(
+        &self,
+        authz: &crate::AuthzContext,
+        memory_id: MemoryId,
+    ) -> Result<super::pipeline::WritePermit, ProtocolError> {
+        self.operation_authority(authz)?;
+        let absent = || ProtocolError::not_found("memory not found");
+        let write = authz.writable_owners(MemoryKind::Fact);
+        let (owner, kind, _) = self
+            .storage()
+            .access_admin
+            .owner_access_read
+            .visible_home_owner(authz.owner_scope(), EntityId::Memory(memory_id), &write)
+            .await
+            .map_err(|err| super::errors::internal_storage_error("visible_home_owner", &err))?
+            .ok_or_else(absent)?;
+        if !MemoryKind::of(kind).is_some_and(|kind| authz.may_write(&owner, kind)) {
+            return Err(absent());
+        }
+        let authz = authz.clone().narrowed_to_owner(owner).ok_or_else(absent)?;
+        self.authorize_write_limit(&authz, &owner)
+            .await
+            .map_err(|_| absent())
+    }
+
+    async fn restore_with(
+        &self,
+        write_permit: &super::pipeline::WritePermit,
+        memory_id: MemoryId,
+    ) -> Result<bool, ProtocolError> {
         // Route the Owner the permit resolved `owner` to: the memory is its.
         let (embedding_spaces, _write_guard) = self
             .write_route(write_permit.owner_write_permit().owner())
