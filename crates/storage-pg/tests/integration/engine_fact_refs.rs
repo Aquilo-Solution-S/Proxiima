@@ -123,6 +123,18 @@ impl World {
         Ok(TestMemory::fact().create(&self.pg, owner).await?.memory_id)
     }
 
+    async fn write(
+        &self,
+        context: &AuthzContext,
+        name: &str,
+    ) -> Result<proxiima_core::FactIngestOutcome, proxiima_core::ProtocolError> {
+        let authorized = self
+            .engine
+            .authorize_fact_ingest(context, draft(&payload(name, Vec::new())), &[])
+            .await?;
+        self.engine.ingest_authorized_fact(&authorized).await
+    }
+
     async fn goal(&self, name: &str) -> TestResult<GoalId> {
         Ok(GoalId::new(
             TestGoal::new(name).create(&self.pg, self.owner).await?.t,
@@ -319,7 +331,7 @@ async fn fact_reference_unreadable_writes_nothing() -> TestResult {
 
 #[tokio::test]
 async fn a_replayed_write_omits_a_forgotten_read_pin() -> TestResult {
-    use proxiima_core::{FactWrite, ReadPin, ReadSet};
+    use proxiima_core::{ReadPin, ReadSet};
 
     let w = World::new("replay_read_pins").await;
     let live = w.fact(w.owner).await?;
@@ -339,20 +351,14 @@ async fn a_replayed_write_omits_a_forgotten_read_pin() -> TestResult {
         (&replay_then_strict, "replay then strict"),
         (&strict_then_replay, "strict then replay"),
     ] {
-        let body = payload(name, Vec::new());
         let error = w
-            .engine
-            .ingest_fact(context, FactWrite::new(w.owner, "test/read-pins", &body))
+            .write(context, name)
             .await
             .expect_err("a strict binding refuses the forgotten read");
-        assert_eq!(error.code, ErrorCode::Forbidden);
+        assert_eq!(error.code, ErrorCode::Forbidden, "{error}");
     }
 
-    let body = payload("replay", Vec::new());
-    let committed = w
-        .engine
-        .ingest_fact(&replay, FactWrite::new(w.owner, "test/read-pins", &body))
-        .await?;
+    let committed = w.write(&replay, "replay").await?;
     let stored: Vec<Uuid> =
         sqlx::query_scalar("SELECT reads FROM proxiima_core.memory WHERE t = $1")
             .bind(committed.memory_id.into_inner())
