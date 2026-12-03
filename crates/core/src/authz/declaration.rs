@@ -124,6 +124,19 @@ pub enum ToolAudience {
     Owner,
 }
 
+/// Where a call that omits `space` acts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum OmittedSpace {
+    /// The session's owner, which the scope gate checks the caller's role on.
+    #[default]
+    Session,
+    /// The home of the memory the call names. The scope gate checks only
+    /// that the tool is allowed, so a tool that declares this must resolve
+    /// the home and take its write permit itself: a handle read across
+    /// spaces names no space.
+    Memory,
+}
+
 /// What a key asks of the owner a call selects, beside what it does.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum OwnerNeed {

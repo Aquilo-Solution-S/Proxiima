@@ -42,8 +42,9 @@ when their target is redacted.
 
 `core_forget` and `core_restore` accept the same optional `space` key as
 `core_remember`. Pass a key from `core_memory_spaces` and the memory's UUID
-to hide or restore it in that space; omit the key to use the session's selected
-owner. The key grants no write authority.
+to hide or restore it in that space; omit the key to act in the memory's own
+space when the caller writes it. A memory outside the caller's write reach
+answers as an absent one does. The key grants no write authority.
 
 Goal creation and decomposition use the optional `space` selector, defaulting
 to the session owner. Existing Goal edits resolve the named Goal's owner when

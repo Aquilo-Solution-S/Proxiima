@@ -33,8 +33,8 @@ pub use behavior::{
 // the same way the core authoring tools do — the transport edges only see a
 // top-level field, so re-implementing this is how a nested one gets through.
 pub use crate::authz::{
-    KeyDeclaration, OwnerNeed, Replay, ToolAudience, ToolEffect, provider_safe_tool_name,
-    tool_name_matches,
+    KeyDeclaration, OmittedSpace, OwnerNeed, Replay, ToolAudience, ToolEffect,
+    provider_safe_tool_name, tool_name_matches,
 };
 pub use error::ToolErrorKind;
 pub use ids::parse_wire_uuid;

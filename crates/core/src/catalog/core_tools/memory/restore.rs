@@ -1,4 +1,4 @@
-use crate::catalog::{Replay, ToolEffect};
+use crate::catalog::{OmittedSpace, Replay, ToolEffect};
 use crate::protocol::tool as protocol_tool;
 use crate::{Tool, ToolCtx, ToolError};
 use schemars::JsonSchema;
@@ -6,10 +6,12 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct RestoreArgs {
-    #[schemars(description = "Memory UUID in the selected space.")]
+    #[schemars(description = "Memory UUID.")]
     pub memory: String,
     #[serde(default)]
-    #[schemars(description = "Memory space key from core_memory_spaces. Omit for current owner.")]
+    #[schemars(
+        description = "Memory space key from core_memory_spaces. Omit for the memory's own space."
+    )]
     pub space: Option<String>,
 }
 
@@ -33,6 +35,7 @@ impl Tool for RestoreTool {
     const TITLE: &'static str = "Restore a memory";
     const DESCRIPTION: &'static str = "Bring back a forgotten memory; a live one is unchanged.";
     const EFFECT: Option<ToolEffect> = Some(ToolEffect::Additive(Replay::Idempotent));
+    const OMITTED_SPACE: OmittedSpace = OmittedSpace::Memory;
     type Args = RestoreArgs;
     type Output = RestoreOutput;
 
@@ -42,12 +45,21 @@ impl Tool for RestoreTool {
     ) -> futures::future::BoxFuture<'static, Result<RestoreOutput, ToolError>> {
         Box::pin(async move {
             let memory_id = ctx.resolve_memory(&args.memory)?;
-            let (space, authz) =
-                super::super::memory_spaces::resolve_space_for_write(&ctx, args.space.as_deref())?;
             let engine = ctx.engine();
-            let restored = engine
-                .restore_memory(&authz, space.owner, memory_id)
-                .await?;
+            let restored = match args.space.as_deref() {
+                Some(raw) => {
+                    let (space, authz) =
+                        super::super::memory_spaces::resolve_space_for_write(&ctx, Some(raw))?;
+                    engine
+                        .restore_memory(&authz, space.owner, memory_id)
+                        .await?
+                }
+                None => {
+                    engine
+                        .restore_memory_in_its_space(ctx.authz(), memory_id)
+                        .await?
+                }
+            };
             Ok(RestoreOutput {
                 ok: true,
                 memory: args.memory,

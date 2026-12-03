@@ -185,6 +185,7 @@ impl SpiiceRegistry {
             argv_action_specs: T::ARGV_ACTION_SPECS,
             effect: <T as Tool>::EFFECT,
             audience: <T as Tool>::AUDIENCE,
+            omitted_space: <T as Tool>::OMITTED_SPACE,
             open_world: T::OPEN_WORLD,
             call,
         });

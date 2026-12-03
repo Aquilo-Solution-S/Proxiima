@@ -740,6 +740,9 @@ pub trait Tool: Send + Sync + 'static {
     /// gating does not read it. See
     /// [`crate::catalog::ToolDescriptor::audience`].
     const AUDIENCE: crate::catalog::ToolAudience = crate::catalog::ToolAudience::Shared;
+    /// Where a call that omits `space` acts; see
+    /// [`crate::catalog::OmittedSpace`].
+    const OMITTED_SPACE: crate::catalog::OmittedSpace = crate::catalog::OmittedSpace::Session;
     /// What this tool does with a top-level argument key its `Args` schema
     /// does not declare. Default
     /// [`UnknownFieldPolicy::Refuse`](crate::catalog::UnknownFieldPolicy::Refuse):

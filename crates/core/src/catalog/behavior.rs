@@ -3,7 +3,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use futures::future::BoxFuture;
 
-use super::core_tools::memory_spaces::{ResolvedMemorySpace, SpaceDefault, resolve_space_owner};
+use super::core_tools::memory_spaces::{SpaceDefault, resolve_space_owner};
 use super::tool::{AdmittedToolInput, RegisteredInput, ResolvedToolInput};
 use super::{KeyDeclaration, OwnerNeed, Replay, ToolDescriptor, ToolEffect, ToolReply};
 use crate::{ActionName, OwnerAccess, ScopeKey, ToolCtx, ToolError};
@@ -350,8 +350,9 @@ impl ScopeGateBehavior {
             }
             declared.owner_access()
         };
-        let owner = Self::resolve_scope_owner(tool, args, descriptor, action, ctx)?;
-        Self::enforce_owner_role(tool, access, owner.owner, ctx)?;
+        if let Some(owner) = Self::resolve_scope_owner(tool, args, descriptor, action, ctx)? {
+            Self::enforce_owner_role(tool, access, owner, ctx)?;
+        }
         let admitted = descriptor.zip(resolved).map(|(descriptor, resolved)| {
             AdmittedToolInput::new(descriptor.name, ctx.owner(), args, resolved)
         });
@@ -395,20 +396,18 @@ impl ScopeGateBehavior {
     /// Resolve the owner selected by a call's optional `space` argument for
     /// the scope gate. The tool's own space resolver remains the source of
     /// truth for the operation; this gate uses the same resolver for the
-    /// owner-role decision instead of trusting the bound owner.
+    /// owner-role decision instead of trusting the bound owner. `None` for an
+    /// omitted space the tool resolves from its memory
+    /// ([`crate::catalog::OmittedSpace::Memory`]).
     fn resolve_scope_owner(
         tool: &str,
         args: &serde_json::Value,
         descriptor: Option<&ToolDescriptor>,
         action: Option<&str>,
         ctx: &ToolCtx,
-    ) -> Result<ResolvedMemorySpace, ToolError> {
+    ) -> Result<Option<crate::OwnerId>, ToolError> {
         let Some(properties) = Self::space_properties(descriptor, action) else {
-            return Ok(ResolvedMemorySpace {
-                key: "current".into(),
-                label: "Current owner".into(),
-                owner: ctx.owner(),
-            });
+            return Ok(Some(ctx.owner()));
         };
         let mut normalized = args.clone();
         super::tool::coerce_space_aliases(tool, &mut normalized, &properties)?;
@@ -419,7 +418,14 @@ impl ScopeGateBehavior {
                     ToolError::InvalidInput("space must be a string or null".into())
                 })?),
             };
-        resolve_space_owner(ctx, raw, SpaceDefault::Current)
+        if raw.is_none()
+            && descriptor.is_some_and(|descriptor| {
+                descriptor.omitted_space == crate::catalog::OmittedSpace::Memory
+            })
+        {
+            return Ok(None);
+        }
+        resolve_space_owner(ctx, raw, SpaceDefault::Current).map(|space| Some(space.owner))
     }
 
     fn space_properties(

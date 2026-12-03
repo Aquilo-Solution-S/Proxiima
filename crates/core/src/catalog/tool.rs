@@ -96,6 +96,8 @@ pub struct ToolDescriptor {
     /// the owner alone. See [`ToolAudience`] for what the declaration is
     /// and is not.
     pub audience: ToolAudience,
+    /// Where a call that omits `space` acts ([`crate::Tool::OMITTED_SPACE`]).
+    pub omitted_space: crate::catalog::OmittedSpace,
     /// Whether any operation of this tool can reach outside the deployment.
     pub open_world: bool,
     /// The registered terminal. Requires the scope gate to admit this input.
@@ -500,6 +502,7 @@ impl std::fmt::Debug for ToolDescriptor {
             .field("effect", &self.effect)
             .field("open_world", &self.open_world)
             .field("audience", &self.audience)
+            .field("omitted_space", &self.omitted_space)
             .field("call", &"<callable>")
             .finish()
     }

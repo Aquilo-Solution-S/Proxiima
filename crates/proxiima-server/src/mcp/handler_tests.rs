@@ -33,6 +33,7 @@ fn spiice_descriptor(name: &'static str, effect: Option<ToolEffect>) -> ToolDesc
         open_world: false,
         effect,
         audience: proxiima_core::catalog::ToolAudience::Shared,
+        omitted_space: proxiima_core::catalog::OmittedSpace::Session,
         call: &|_, _| Box::pin(async { Ok(serde_json::json!({})) }),
         title: "Test tool",
     }
