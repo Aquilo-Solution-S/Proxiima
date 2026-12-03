@@ -88,7 +88,10 @@ pub use access::{
 };
 /// Membership and role probes on a caller's connection (see [`access::roles_for_subject`]):
 /// what the resolver answers, for a host that already holds a transaction.
-pub use access::{direct_group_relations, group_parent, group_role, roles_for_subject};
+pub use access::{
+    direct_group_relations, direct_group_relations_of, group_parent, group_parents, group_role,
+    roles_for_subject,
+};
 /// Owner-registry and membership writes on a caller's platform transaction.
 /// No authorization runs, the authorization hooks included: the host vouches
 /// for these writes as for its own rows. No transaction control, scope setting or retry runs; the caller

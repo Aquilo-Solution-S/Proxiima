@@ -666,6 +666,13 @@ tree fence. `None` means no parent edge is visible, including an unattached or
 absent group. Use these facts for display snapshots; committing operations
 retain the authority session and its fences.
 
+A display that reads many people or groups at once calls
+`direct_group_relations_of(&mut *tx, &people).await` and
+`group_parents(&mut *tx, &groups).await`: one statement each, however many ids
+they take, under the same scope, snapshot and absence of fences. The first
+answers an entry per person, empty for one with no row; the second only the
+groups that have a parent edge.
+
 Inside an authenticated Proxiima write callback, use
 `PgHostStateSession::authority_memberships` for the current subject's effective
 memberships instead. That session derives its subject from the sealed write

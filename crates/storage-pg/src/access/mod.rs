@@ -249,6 +249,45 @@ pub async fn group_parent(
         .map_err(|err| resolution_error(&err))
 }
 
+/// [`direct_group_relations`] of many subjects in one statement: an entry per subject, empty when
+/// it holds no row, each in group and relation order.
+///
+/// Like its single-subject sibling, it takes no membership fence, controls no transaction and sets
+/// no scope: it reads what the connection's scope and snapshot admit, including the caller's
+/// uncommitted rows. Pass a `Transaction` as `&mut *tx`. The answer is a display fact, not an
+/// authorization witness.
+///
+/// # Errors
+///
+/// Returns [`AccessError::Resolution`] when the query fails.
+pub async fn direct_group_relations_of(
+    conn: &mut PgConnection,
+    subjects: &[UserId],
+) -> Result<std::collections::BTreeMap<UserId, Vec<DirectGroupMembership>>, AccessError> {
+    authority::direct_groups_of_many(conn, subjects)
+        .await
+        .map_err(|err| resolution_error(&err))
+}
+
+/// [`group_parent`] of many groups in one statement: the direct parent edge of each group that has
+/// one. An unattached or absent group has no entry.
+///
+/// Like its single-group sibling, it takes no membership fence, controls no transaction and sets
+/// no scope, and its answer is a display fact, not an authorization witness. Pass a `Transaction`
+/// as `&mut *tx`.
+///
+/// # Errors
+///
+/// Returns [`AccessError::Resolution`] when the query fails.
+pub async fn group_parents(
+    conn: &mut PgConnection,
+    groups: &[GroupId],
+) -> Result<std::collections::BTreeMap<GroupId, DirectGroupMembership>, AccessError> {
+    authority::parents_of_many(conn, groups)
+        .await
+        .map_err(|err| resolution_error(&err))
+}
+
 fn resolution_error(err: &StorageError) -> AccessError {
     AccessError::Resolution(err.to_string())
 }
