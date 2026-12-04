@@ -105,7 +105,7 @@ const CORPUS_ROWS: i32 = 4_000;
 /// the admissions need a statement of their own too. The projection rows
 /// ride along with the sidecars, because referential integrity is an AFTER
 /// trigger.
-async fn seed_projection_corpus(
+pub(super) async fn seed_projection_corpus(
     pool: &sqlx::PgPool,
     owner: OwnerId,
     term: &str,
@@ -266,7 +266,7 @@ async fn hot_path_plans_use_expected_indexes() {
         let pg = PgStorage::connect_for_tests(url.clone()).await?;
         let pool = pg.pool_for_tests();
         let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
-        let leaf_id = TestNote::new("Needle title", "needle body")
+        let leaf_id = TestNote::new("Needle compass title", "needle body")
             .create(&pg, owner)
             .await?
             .memory_id;
@@ -285,7 +285,10 @@ async fn hot_path_plans_use_expected_indexes() {
         // owner-only scan through the tag GIN would visit our whole corpus.
         seed_projection_corpus(pool, owner, "haystack", CORPUS_ROWS).await?;
         let neighbour = OwnerId::from(UserId::new(Uuid::now_v7()));
-        seed_projection_corpus(pool, neighbour, "needle", CORPUS_ROWS).await?;
+        // The staged query's broader OR must also be selective: it matches
+        // a quarter of the neighbour's notes and only the caller's leaf.
+        seed_projection_corpus(pool, neighbour, "needle", CORPUS_ROWS * 3 / 4).await?;
+        seed_projection_corpus(pool, neighbour, "needle compass harbor", CORPUS_ROWS / 4).await?;
         // Flush GIN pending lists before comparing settled read paths.
         sqlx::query("VACUUM (ANALYZE) proxiima_core.projection")
             .execute(pool)
@@ -361,14 +364,13 @@ async fn hot_path_plans_use_expected_indexes() {
         );
         // Both relevance stages of the migrated function read the same
         // composite GIN with the owner in its index condition, one with the
-        // exact query and one with the rescue query. The recency statement
-        // may walk the primary key backwards instead, as a recency single
-        // pass may: which is cheaper depends on how dense the matches are.
+        // exact query and one with the rescue query. Recency can also
+        // read an owner/schema range in newest-first order.
         let projections = [projection.clone()];
         let [exact, rescue, _] = staged_candidate_sql_for_tests(&projections)?;
         for stage in [exact, rescue] {
             let plan: serde_json::Value = sqlx::query_scalar(explain_json(stage))
-                .bind("needle haystack")
+                .bind("compass harbor")
                 .bind(20_i64)
                 .bind(None::<Vec<String>>)
                 .bind(None::<time::OffsetDateTime>)
@@ -380,8 +382,8 @@ async fn hot_path_plans_use_expected_indexes() {
                 .bind(true)
                 .bind(Some("fact"))
                 .bind(false)
-                .bind("needl & haystack")
-                .bind("needl | haystack")
+                .bind("compass & harbor")
+                .bind("compass | harbor")
                 .fetch_one(&mut *tx)
                 .await?;
             let index_cond = gin_index_cond(&plan, "core_projection_owner_tsv_gin")
@@ -1233,6 +1235,28 @@ async fn a_large_owner_authorizes_only_its_window() {
                      window of {LEXICAL_WINDOW} on {LARGE_OWNER_NOTES} notes"
                 );
             }
+        }
+
+        // A missing schema and an idle owner's newest match both resolve in an
+        // owner/schema index range, even when the neighbour has newer matches.
+        for schema in ["core/agent-derivation-v1", "core/agent-note-v1"] {
+            let reads = "SELECT seq_tup_read + idx_tup_fetch FROM pg_stat_xact_user_tables
+                           WHERE schemaname = 'proxiima_core' AND relname = 'projection'";
+            let before: i64 = sqlx::query_scalar(reads).fetch_one(&mut *tx).await?;
+            let found: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM proxiima_core.search_lexical_candidates(
+                    'body', 1, NULL, NULL, NULL, NULL, $1, ARRAY[$2::text], true, true, true, NULL, false))",
+            )
+            .bind(&owners)
+            .bind(schema)
+            .fetch_one(&mut *tx)
+            .await?;
+            let after: i64 = sqlx::query_scalar(reads).fetch_one(&mut *tx).await?;
+            assert_eq!(found, schema == "core/agent-note-v1");
+            assert!(
+                after - before <= 4,
+                "{schema}: read {} projection tuples", after - before
+            );
         }
 
         let [exact, _, rescue, _] = staged_probe_sql_for_tests(projections)?;

@@ -204,6 +204,17 @@ pub fn projection_artifacts(
     }))
 }
 
+/// Install the table's recency access path on a populated spiice during
+/// migration. PostgreSQL chooses an available name; the table can already
+/// have an equivalent index from its own migrations.
+pub(crate) fn install_recency_index(table: &str) -> Result<SqlText, StorageError> {
+    let relation = SqlText::from(&PgIdent::table(table)?);
+    Ok(SqlText::fill(
+        include_str!("../migrations/0084_projection_owner_schema_recency.sql"),
+        &[("proxiima_core.projection", &relation)],
+    ))
+}
+
 /// The `CREATE TABLE` of a projection table and, in a spiice's schema, the
 /// installer calls for its keys into core.
 fn create_table_sql(

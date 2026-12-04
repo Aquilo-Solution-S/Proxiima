@@ -47,6 +47,34 @@ fn vector_lane_selection_matches_ledger_vectors() {
     }
 }
 
+#[tokio::test]
+async fn recency_upgrade_reuses_existing_core_index_names() -> Result<(), Box<dyn std::error::Error>>
+{
+    let (pg, _database) =
+        proxiima_storage_pg::test_fixtures::fresh_pg("core_recency_upgrade").await;
+    let mut tx = pg.pool_for_tests().begin().await?;
+    let indexes = "SELECT indexrelid::bigint FROM pg_index
+                    WHERE indrelid = 'proxiima_core.projection'::regclass ORDER BY indexrelid";
+    let original: Vec<i64> = sqlx::query_scalar(indexes).fetch_all(tx.as_mut()).await?;
+    for rename in [
+        "ALTER INDEX proxiima_core.projection_owner_id_schema_id_memory_id_idx RENAME TO projection_owner_schema_t_idx",
+        "ALTER INDEX proxiima_core.projection_owner_schema_t_idx RENAME TO existing_recency",
+    ] {
+        sqlx::query(proxiima_core::SqlText::new(rename))
+            .execute(tx.as_mut())
+            .await?;
+        sqlx::raw_sql(include_str!(
+            "../../migrations/0084_projection_owner_schema_recency.sql"
+        ))
+        .execute(tx.as_mut())
+        .await?;
+        let upgraded: Vec<i64> = sqlx::query_scalar(indexes).fetch_all(tx.as_mut()).await?;
+        assert_eq!(upgraded, original);
+    }
+    tx.rollback().await?;
+    Ok(())
+}
+
 trait DatabaseFixture {
     fn pool_for_tests(&self) -> &sqlx::PgPool;
 }
