@@ -68,6 +68,7 @@ mod ports;
 pub mod projection;
 mod rls_guard;
 pub mod search_candidates;
+mod session_admission;
 pub mod settings;
 pub mod sidecars;
 mod store_wide;
@@ -127,6 +128,7 @@ pub use ports::{
     PgHostStateSession, SubjectMemberships,
 };
 pub use rls_guard::assert_runtime_rls;
+pub use session_admission::PgSessionAdmission;
 pub use sidecars::{
     PgMigrationSchemas, PgSchemaEvolution, PgSidecarKey, PgSidecarRegistry,
     PgSidecarRegistryFrozen, core_pg_sidecars, register_core_pg_sidecars,
@@ -1219,6 +1221,7 @@ impl PgStorage {
             platform_scope,
             store_number,
             vector_index::StoreVectors::Local,
+            None,
         )
         .await
     }
@@ -1246,6 +1249,39 @@ impl PgStorage {
             platform_scope,
             store_number,
             vector_index::StoreVectors::Remote(index),
+            None,
+        )
+        .await
+    }
+
+    /// A host's serving storage: [`Self::connect_with_vector_index`] when
+    /// `index` is set, otherwise [`Self::connect_with_config`], with
+    /// `admission` run on every connection the store's pool opens.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::connect_with_config`]; `PoolTimedOut` when `admission`
+    /// refuses every connection boot dials to validate on.
+    pub async fn connect_serving(
+        url: &str,
+        pool_config: PgPoolConfig,
+        tuning: PgTuning,
+        platform_scope: PgPlatformScope,
+        store_number: u16,
+        index: Option<Arc<dyn proxiima_core::storage_ports::VectorIndex>>,
+        admission: Option<Arc<dyn PgSessionAdmission>>,
+    ) -> Result<Self, StorageError> {
+        Self::connect_for_purpose(
+            url,
+            pool_config,
+            tuning,
+            platform_scope,
+            store_number,
+            index.map_or(
+                vector_index::StoreVectors::Local,
+                vector_index::StoreVectors::Remote,
+            ),
+            admission,
         )
         .await
     }
@@ -1257,6 +1293,7 @@ impl PgStorage {
         platform_scope: PgPlatformScope,
         store_number: u16,
         vectors: vector_index::StoreVectors,
+        admission: Option<Arc<dyn PgSessionAdmission>>,
     ) -> Result<Self, StorageError> {
         let pool_config = pool_config.validate()?;
         // Send the timeout as a startup option so it takes effect on every pooled connection.
@@ -1268,7 +1305,7 @@ impl PgStorage {
         // validation, and on a server near `max_connections` each refused
         // connect was retried until the acquire timeout failed the boot.
         let pool = pool_config
-            .pool_options()
+            .serving_pool_options(admission)
             .connect_lazy_with(connect_options);
         let mut conn = pool
             .acquire()

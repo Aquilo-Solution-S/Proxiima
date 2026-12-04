@@ -16,7 +16,9 @@ use proxiima_server::{
     HostResources, HostTools, McpTransportConfig, RequestHeaderAllowlist, ResourceServerMetadata,
     SessionIdleTimeout,
 };
-use proxiima_storage_pg::{PgHostStateParticipant, PgPlatformScope, PgPoolConfig, PgTuning};
+use proxiima_storage_pg::{
+    PgHostStateParticipant, PgPlatformScope, PgPoolConfig, PgSessionAdmission, PgTuning,
+};
 
 use crate::MissingMigrationPolicy;
 use crate::config::{
@@ -82,6 +84,7 @@ pub struct RuntimeBuilder {
     missing_migration_policy: Option<MissingMigrationPolicy>,
     pg_pool_config: Option<PgPoolConfig>,
     pg_tuning: Option<PgTuning>,
+    pg_session_admission: Option<Arc<dyn PgSessionAdmission>>,
     authenticator: Option<Arc<dyn Authenticator>>,
     platform_authenticator: Option<PlatformAuthenticatorFactory>,
     host_tools: Option<Arc<dyn HostTools>>,
@@ -144,6 +147,7 @@ impl std::fmt::Debug for RuntimeBuilder {
             missing_migration_policy,
             pg_pool_config,
             pg_tuning,
+            pg_session_admission,
             authenticator,
             platform_authenticator,
             host_tools,
@@ -195,6 +199,7 @@ impl std::fmt::Debug for RuntimeBuilder {
             .field("missing_migration_policy", &missing_migration_policy)
             .field("pg_pool_config", &pg_pool_config)
             .field("pg_tuning", &pg_tuning)
+            .field("has_pg_session_admission", &pg_session_admission.is_some())
             .field("has_authenticator", &authenticator.is_some())
             .field(
                 "has_platform_authenticator",
@@ -264,6 +269,7 @@ impl RuntimeBuilder {
                 .or(base.missing_migration_policy),
             pg_pool_config: self.pg_pool_config.or(base.pg_pool_config),
             pg_tuning: self.pg_tuning.or(base.pg_tuning),
+            pg_session_admission: self.pg_session_admission.or(base.pg_session_admission),
             authenticator,
             platform_authenticator,
             host_tools: self.host_tools.or(base.host_tools),
@@ -678,6 +684,15 @@ impl RuntimeBuilder {
     #[must_use]
     pub fn pg_tuning(mut self, pg_tuning: PgTuning) -> Self {
         self.pg_tuning = Some(pg_tuning);
+        self
+    }
+
+    /// Admit every connection the serving pools open through `admission`
+    /// ([`PgSessionAdmission`]): the platform and the runtime pool, not the
+    /// migrate step's connection.
+    #[must_use]
+    pub fn pg_session_admission(mut self, admission: Arc<dyn PgSessionAdmission>) -> Self {
+        self.pg_session_admission = Some(admission);
         self
     }
 
@@ -1207,6 +1222,7 @@ impl RuntimeBuilder {
                 .map(|build| build(store_number))
                 .transpose()?,
             host_state_participant: self.host_state_participant.take(),
+            pg_session_admission: self.pg_session_admission.take(),
         };
         Ok((config, parts))
     }
@@ -1406,6 +1422,9 @@ pub struct StorageParts {
     /// The host-state participant of the write session
     /// ([`RuntimeBuilder::host_state_participant`]).
     pub host_state_participant: Option<Arc<dyn PgHostStateParticipant>>,
+    /// The admission of each serving connection
+    /// ([`RuntimeBuilder::pg_session_admission`]).
+    pub pg_session_admission: Option<Arc<dyn PgSessionAdmission>>,
 }
 
 impl std::fmt::Debug for StorageParts {
@@ -1415,6 +1434,10 @@ impl std::fmt::Debug for StorageParts {
             .field(
                 "has_host_state_participant",
                 &self.host_state_participant.is_some(),
+            )
+            .field(
+                "has_pg_session_admission",
+                &self.pg_session_admission.is_some(),
             )
             .finish()
     }

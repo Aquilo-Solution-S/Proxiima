@@ -154,7 +154,7 @@ pub(crate) async fn connect_storage<A: SpiiceBundle>(
         SchemaStep::Validate,
     )
     .await?;
-    let pg = connect_serving_storage(config, &registry, parts.vector_index.clone()).await?;
+    let pg = connect_serving_storage(config, &registry, parts).await?;
     let pg = if let Some(participant) = parts.host_state_participant.clone() {
         pg.with_host_state_participant(participant)
     } else {
@@ -271,7 +271,7 @@ pub(crate) async fn boot<A: SpiiceBundle>(
 async fn connect_serving_storage(
     config: &StorageConfig,
     registry: &proxiima_core::SpiiceRegistryFrozen,
-    vector_index: Option<Arc<dyn proxiima_core::storage_ports::VectorIndex>>,
+    parts: &StorageParts,
 ) -> Result<PgStorage, ProxiimaError> {
     let schema_names = composed_schema_names(registry);
     let schema_refs: Vec<&str> = schema_names.iter().map(String::as_str).collect();
@@ -279,35 +279,25 @@ async fn connect_serving_storage(
     // `Proxiima.DatabaseAuthority.connectionPurpose`
     let platform_pool = config
         .pg_pool_config
-        .connect_lazy(&config.platform_database_url)
+        .connect_lazy_admitted(
+            &config.platform_database_url,
+            parts.pg_session_admission.clone(),
+        )
         .map_err(storage_error)?;
     let platform_scope = PgPlatformScope::new(platform_pool, &schema_refs)
         .await
         .map_err(|error| ProxiimaError::Storage(error.into()))?;
-    let pg = match vector_index {
-        Some(index) => {
-            PgStorage::connect_with_vector_index(
-                &config.database_url,
-                config.pg_pool_config,
-                config.pg_tuning,
-                platform_scope,
-                config.store_number,
-                index,
-            )
-            .await
-        }
-        None => {
-            PgStorage::connect_with_config(
-                &config.database_url,
-                config.pg_pool_config,
-                config.pg_tuning,
-                platform_scope,
-                config.store_number,
-            )
-            .await
-        }
-    };
-    pg.map_err(storage_error)
+    PgStorage::connect_serving(
+        &config.database_url,
+        config.pg_pool_config,
+        config.pg_tuning,
+        platform_scope,
+        config.store_number,
+        parts.vector_index.clone(),
+        parts.pg_session_admission.clone(),
+    )
+    .await
+    .map_err(storage_error)
 }
 
 /// Register every configured outbox consumer, before any capture of this

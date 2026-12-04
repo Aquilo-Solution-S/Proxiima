@@ -1,10 +1,12 @@
 //! Postgres connection-pool policy, resolved once before pool construction.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use proxiima_core::{Setting, StorageError};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
+use crate::PgSessionAdmission;
 use crate::settings::{
     PROXIIMA_PG_ACQUIRE_TIMEOUT_SECS, PROXIIMA_PG_IDLE_TIMEOUT_SECS, PROXIIMA_PG_MAX_CONNECTIONS,
     PROXIIMA_PG_MAX_LIFETIME_SECS, PROXIIMA_PG_STATEMENT_TIMEOUT_MS,
@@ -165,9 +167,23 @@ impl PgPoolConfig {
     /// Returns [`StorageError::Unavailable`] when max connections is zero or
     /// the URL does not parse.
     pub fn connect_lazy(self, url: &str) -> Result<sqlx::PgPool, StorageError> {
+        self.connect_lazy_admitted(url, None)
+    }
+
+    /// [`Self::connect_lazy`], with `admission` run on every connection the
+    /// pool opens before it lends it ([`PgSessionAdmission`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::connect_lazy`].
+    pub fn connect_lazy_admitted(
+        self,
+        url: &str,
+        admission: Option<Arc<dyn PgSessionAdmission>>,
+    ) -> Result<sqlx::PgPool, StorageError> {
         let config = self.validate()?;
         Ok(config
-            .pool_options()
+            .serving_pool_options(admission)
             .connect_lazy_with(config.connect_options(url)?))
     }
 
@@ -197,6 +213,22 @@ impl PgPoolConfig {
             .acquire_timeout(self.acquire_timeout)
             .idle_timeout(self.idle_timeout)
             .max_lifetime(self.max_lifetime)
+    }
+
+    /// [`Self::pool_options`], admitting each connection the pool opens
+    /// through `admission`.
+    pub(crate) fn serving_pool_options(
+        self,
+        admission: Option<Arc<dyn PgSessionAdmission>>,
+    ) -> PgPoolOptions {
+        let options = self.pool_options();
+        let Some(admission) = admission else {
+            return options;
+        };
+        options.after_connect(move |connection, _meta| {
+            let admission = Arc::clone(&admission);
+            Box::pin(async move { admission.admit(connection).await })
+        })
     }
 }
 
@@ -340,6 +372,74 @@ mod tests {
         let second = pool.acquire().await.expect("second connection");
         assert_eq!(pool.size(), 2);
         drop((first, second));
+        pool.close().await;
+    }
+
+    /// Records the session of each connection it admits, or refuses every
+    /// one, counting the refusals.
+    #[derive(Default)]
+    struct Recorder {
+        admitted: std::sync::Mutex<Vec<i32>>,
+        refused: std::sync::atomic::AtomicUsize,
+        refuse: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl PgSessionAdmission for Recorder {
+        async fn admit(&self, connection: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
+            if self.refuse {
+                self.refused
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Err(sqlx::Error::Protocol("refused by the host".into()));
+            }
+            let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(connection)
+                .await?;
+            self.admitted.lock().unwrap().push(pid);
+            Ok(())
+        }
+    }
+
+    async fn session(connection: &mut sqlx::PgConnection) -> i32 {
+        sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(connection)
+            .await
+            .expect("the session's pid")
+    }
+
+    /// Every connection an admitted pool lends was admitted first; a pool
+    /// whose admission refuses lends none, and the acquire ends at its
+    /// deadline (sqlx dials again after a refused connection).
+    #[tokio::test]
+    async fn an_admitted_pool_lends_only_admitted_connections() {
+        let Some(url) = proxiima_pg_testkit::admin_url_or_skip() else {
+            return;
+        };
+        let recorder = Arc::new(Recorder::default());
+        let pool = PgPoolConfig::default()
+            .connect_lazy_admitted(&url, Some(recorder.clone()))
+            .expect("lazy pool");
+        let mut first = pool.acquire().await.expect("first connection");
+        let mut second = pool.acquire().await.expect("second connection");
+        let lent = [session(&mut first).await, session(&mut second).await];
+        assert_eq!(*recorder.admitted.lock().unwrap(), lent);
+        drop((first, second));
+        pool.close().await;
+
+        let refusing = Arc::new(Recorder {
+            refuse: true,
+            ..Recorder::default()
+        });
+        let pool = PgPoolConfig {
+            acquire_timeout: Duration::from_millis(500),
+            ..PgPoolConfig::default()
+        }
+        .connect_lazy_admitted(&url, Some(refusing.clone()))
+        .expect("lazy pool");
+        let refused = pool.acquire().await.expect_err("no connection is lent");
+        assert!(matches!(refused, sqlx::Error::PoolTimedOut), "{refused}");
+        assert!(refusing.refused.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+        assert_eq!(pool.size(), 0, "no refused connection is kept");
         pool.close().await;
     }
 }

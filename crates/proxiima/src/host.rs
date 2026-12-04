@@ -217,7 +217,7 @@ pub use proxiima_storage_pg::{
 ///
 /// Both are nameable from the host facade and have programmatic builder
 /// methods; hosts do not need process environment to configure either block.
-pub use proxiima_storage_pg::{HnswIterativeScan, PgPoolConfig, PgTuning};
+pub use proxiima_storage_pg::{HnswIterativeScan, PgPoolConfig, PgSessionAdmission, PgTuning};
 /// Startup-registered participant that runs host-owned state SQL on the
 /// [`crate::UnitOfWork`] transaction. Host API only; Spiice SDK does not export it.
 /// Its [`PgHostStateSession`] provides the live transaction and authenticated
