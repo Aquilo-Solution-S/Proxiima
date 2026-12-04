@@ -642,12 +642,14 @@ SELECT proxiima_core.owner_rls_apply_class(
 SELECT proxiima_core.owner_rls_apply_class(
     'policies.sql', 'class ownerless', 'proxiima_core', 'search_continuation_plans', 'ownerless', NULL);
 
--- holder_cap, group_account and the holder counters: the host's caps on a
--- person, the accounts it names for groups and what the counters count,
--- written in platform scope. No owner reads or writes them; the triggers that
--- maintain and check them run as definer.
+-- holder_cap, space_cap, group_account and the holder counters: the host's
+-- caps on a person and on a space, the accounts it names for groups and what
+-- the counters count, written in platform scope. No owner reads or writes
+-- them; the triggers that maintain and check them run as definer.
 SELECT proxiima_core.owner_rls_apply_class(
     'policies.sql', 'class ownerless', 'proxiima_core', 'holder_cap', 'ownerless', NULL);
+SELECT proxiima_core.owner_rls_apply_class(
+    'policies.sql', 'class ownerless', 'proxiima_core', 'space_cap', 'ownerless', NULL);
 SELECT proxiima_core.owner_rls_apply_class(
     'policies.sql', 'class ownerless', 'proxiima_core', 'group_account', 'ownerless', NULL);
 SELECT proxiima_core.owner_rls_apply_class(

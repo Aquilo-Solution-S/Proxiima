@@ -56,6 +56,7 @@ impl ToolError {
                 | crate::error::ErrorCode::DuplicateTriggerInRequest
                 | crate::error::ErrorCode::HolderCapMemories
                 | crate::error::ErrorCode::HolderCapCitedBytes
+                | crate::error::ErrorCode::SpaceCapMemories
                 | crate::error::ErrorCode::Suppressed => ToolErrorKind::InvalidRequest,
             },
             Self::Storage(storage) => match storage {

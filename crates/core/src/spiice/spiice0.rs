@@ -891,6 +891,29 @@ const KERNEL_SURFACES: &[Surface] = &[
         completeness: None,
     },
     Surface {
+        table: "proxiima_core.space_cap",
+        key: KeyShape::Custom(&["space_id"]),
+        owner_column: Some("space_id"),
+        // The cap is the host's limit on a space: a moved series counts
+        // against the space it lands in.
+        transfer: TransferRule::StaysOnKey,
+        erase: EraseRule::Never {
+            why: "the host's limit on a space, not owner content: it outlives an erase \
+                  (matching proxiima_core.owners) so a space written again meets the same cap",
+        },
+        export: ExportRule::Excluded {
+            why: "the host's own configuration of the space, not owner content",
+        },
+        forget: ForgetRule::Keep {
+            why: "the cap belongs to the space, not to any one memory",
+        },
+        lexical_language_column: None,
+        counter: CounterRule::Uncounted {
+            why: "one limit row per space, not an owned entity a receipt reports",
+        },
+        completeness: None,
+    },
+    Surface {
         table: "proxiima_core.group_account",
         key: KeyShape::Custom(&["group_id"]),
         owner_column: Some("group_id"),

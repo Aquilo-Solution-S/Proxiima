@@ -1,5 +1,6 @@
-//! A host's caps on what one person holds, what each holder holds, and the
-//! account a group's memories count against (`Proxiima.HolderCaps`).
+//! A host's caps on what one person holds and on what one space holds, what
+//! each holder holds, and the account a group's memories count against
+//! (`Proxiima.HolderCaps`).
 //!
 //! A live memory counts against its holder (`proxiima_core.holder_of`): the
 //! person whose own space holds it; in a group, the writer of its current
@@ -8,7 +9,8 @@
 //! The engine enforces a cap where the write commits, by a trigger over
 //! `proxiima_core.holder_cap` (see `definitions/triggers.sql`); a write past it
 //! is refused with [`proxiima_core::StorageRule::HolderCapMemories`] or
-//! [`proxiima_core::StorageRule::HolderCapCitedBytes`].
+//! [`proxiima_core::StorageRule::HolderCapCitedBytes`], and a write past a
+//! space's cap with [`proxiima_core::StorageRule::SpaceCapMemories`].
 
 use proxiima_core::{GroupId, OwnerId, StorageError};
 use sqlx::{PgConnection, Postgres, Transaction};
@@ -101,6 +103,44 @@ pub async fn set_holder_cap(
     tx.commit().await.map_err(map_err)
 }
 
+/// Set `space`'s cap on the live memories it holds, whoever wrote them,
+/// replacing any earlier one; `None` lifts it and leaves the space uncapped.
+///
+/// The cap shares the holder caps' counters and regime: the store's first
+/// holder or space cap counts the store, its last lift drops the counters, and
+/// the change holds the cap regime exclusively, so it waits for every write
+/// that is committing (`Proxiima.HolderCaps.counterWork`). The commit-time
+/// check reads the space's total, which every write that changes it holds
+/// until it commits, so concurrent writes and a batch alike stop at the cap
+/// (`Proxiima.HolderCaps.holderCapRefuses`). A cap refuses nothing the space
+/// already holds. The call runs in its own platform-scope transaction, begun
+/// by `scope` and committed here; a host that sets it inside its own
+/// transaction calls `proxiima_core.set_space_cap` there as SQL, under the
+/// guard [`set_holder_cap`] names, before that transaction writes memories: a
+/// census counts what it already wrote as held, and the check then sees no
+/// raise for it.
+///
+/// # Errors
+///
+/// [`StorageError::ConstraintViolation`] for a value above `i64::MAX`,
+/// [`StorageError::Conflict`] for a cap on a space that is not a registered
+/// owner, and the database's refusal otherwise.
+pub async fn set_space_cap(
+    scope: &PgPlatformScope,
+    space: OwnerId,
+    memories: Option<u64>,
+) -> Result<(), StorageError> {
+    let memories = cap_column(memories, "memories")?;
+    let mut tx = scope.begin().await?;
+    sqlx::query("SELECT proxiima_core.set_space_cap($1, $2)")
+        .bind(space.into_inner())
+        .bind(memories)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_err)?;
+    tx.commit().await.map_err(map_err)
+}
+
 /// Name `account` as the person `group`'s memories count against when their
 /// writer has no role in it, or clear it with `None`, on the host's own
 /// platform-scoped READ COMMITTED transaction (pass `&mut *tx`). It holds the
@@ -173,8 +213,8 @@ pub(crate) async fn hold_for_erase(
     Ok(())
 }
 
-/// Commit `tx` after checking each holder it raised against its cap, once
-/// every change of the transaction is counted. Every write the engine commits
+/// Commit `tx` after checking each holder and space it raised against its
+/// cap, once every change of the transaction is counted. Every write the engine commits
 /// goes through this; a host that writes memories on its own transaction and
 /// wants its caps enforced commits through it as well.
 ///
@@ -188,8 +228,10 @@ pub(crate) async fn hold_for_erase(
 /// [`StorageError::Refused`] with [`proxiima_core::StorageRule::HolderCapMemories`]
 /// or [`proxiima_core::StorageRule::HolderCapCitedBytes`] when the transaction
 /// raised a holder and leaves them over a cap
-/// (`Proxiima.HolderCaps.holderCapRefuses`), and the database's error
-/// otherwise.
+/// (`Proxiima.HolderCaps.holderCapRefuses`),
+/// [`proxiima_core::StorageRule::SpaceCapMemories`] when it raised a space and
+/// leaves it over its cap (`Proxiima.HolderCaps.holderCapRefuses`), and the
+/// database's error otherwise.
 pub async fn commit_with_holder_caps(
     mut tx: Transaction<'static, Postgres>,
 ) -> Result<(), StorageError> {

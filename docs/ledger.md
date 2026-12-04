@@ -3542,12 +3542,12 @@ stateDiagram-v2
 - endOrLowerAdmin: Deleting the person's direct `admin` row, or replacing it with a lower relation.
 - other: Any other row write.
 
-**Cap change**: A change of one holder's cap.
+**Cap change**: A change of one holder's or one space's cap.
 
-- firstCap: The store's first cap.
-- furtherCap: A cap set while another holder has one.
+- firstCap: The store's first cap, of a holder or a space.
+- furtherCap: A cap set while another holder or space has one.
 - lastLift: Lifting the store's last cap.
-- furtherLift: Lifting a cap while another holder keeps one.
+- furtherLift: Lifting a cap while another holder or space keeps one.
 
 **Counter work**: What a cap change does to the counters.
 
@@ -3631,7 +3631,7 @@ stateDiagram-v2
 | settles | no | yes | no |
 | settles | no | no | no |
 
-- holder cap refuses: The commit-time check refuses a holder only when the transaction added for it, its own changes raised the holder's count, and the holder ends over the cap; a holder over a lowered cap can still shrink, and a departure that puts an account over its cap refuses its next adding write and no forget.
+- holder cap refuses: The commit-time check refuses a holder only when the transaction added for it, its own changes raised the holder's count, and the holder ends over the cap; a holder over a lowered cap can still shrink, and a departure that puts an account over its cap refuses its next adding write and no forget. A space cap, which bounds the live memories one space holds whoever holds them, refuses a capped space by the same rule, read from the space's total. The check takes no lock for it: the transaction holds that total since its `counters` step, so concurrent writers of one space count one after the other and a batch is counted whole, and neither leaves a space over its cap.
 
 ## Host state
 

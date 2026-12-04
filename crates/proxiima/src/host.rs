@@ -342,14 +342,15 @@ pub use proxiima_storage_pg::{
     PgAuthorityGroup, PgAuthorityPerson, PgAuthoritySession, RegisteredOwner,
 };
 /// A host's per-person caps on the live memories a person holds and on the
-/// bytes they cite, set and read through its [`PgPlatformScope`], the
-/// holdings they bound, and the account a group's memories count against,
-/// named on the host's own transaction (`Proxiima.HolderCaps`). A refused
-/// write answers [`ErrorCode::HolderCapMemories`] or
-/// [`ErrorCode::HolderCapCitedBytes`].
+/// bytes they cite, and its per-space cap on the live memories a space holds,
+/// set and read through its [`PgPlatformScope`], the holdings they bound, and
+/// the account a group's memories count against, named on the host's own
+/// transaction (`Proxiima.HolderCaps`). A refused write answers
+/// [`ErrorCode::HolderCapMemories`], [`ErrorCode::HolderCapCitedBytes`] or
+/// [`ErrorCode::SpaceCapMemories`].
 pub use proxiima_storage_pg::{
     HolderCap, HolderHoldings, commit_with_holder_caps, holder_holdings, holder_of,
-    set_group_account, set_holder_cap,
+    set_group_account, set_holder_cap, set_space_cap,
 };
 /// Owner-registry and membership writes on a host's own transaction.
 ///

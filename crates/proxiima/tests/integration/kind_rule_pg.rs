@@ -1549,6 +1549,7 @@ const TABLES: &[(&str, Rows)] = &[
     ("embedding_jobs", Rows::Memory("entity_id")),
     ("embedding_route_revisions", Rows::NoKind),
     ("holder_cap", Rows::NoKind),
+    ("space_cap", Rows::NoKind),
     ("group_account", Rows::NoKind),
     ("holder_count", Rows::NoKind),
     ("holder_space_count", Rows::NoKind),

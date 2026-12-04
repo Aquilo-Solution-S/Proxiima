@@ -69,19 +69,20 @@ pub(in crate::engine) fn map_fact_ingest_error(err: StorageError) -> ProtocolErr
     map_write_storage_error(err, "fact", "fact ingest referenced row not found")
 }
 
-/// The typed refusal of a host's holder cap, when `err` is one. Every path that
-/// commits a write answers it through here, so no commit path flattens a cap
-/// into `Internal`.
-pub(crate) fn holder_cap_refusal(err: &StorageError) -> Option<ProtocolError> {
+/// The typed refusal of a host's holder or space cap, when `err` is one. Every
+/// path that commits a write answers it through here, so no commit path
+/// flattens a cap into `Internal`.
+pub(crate) fn cap_refusal(err: &StorageError) -> Option<ProtocolError> {
     let StorageError::Refused { rule, detail } = err else {
         return None;
     };
     let code = match rule {
         StorageRule::HolderCapMemories => ErrorCode::HolderCapMemories,
         StorageRule::HolderCapCitedBytes => ErrorCode::HolderCapCitedBytes,
+        StorageRule::SpaceCapMemories => ErrorCode::SpaceCapMemories,
         _ => return None,
     };
-    Some(ProtocolError::holder_cap(code, detail.clone()))
+    Some(ProtocolError::cap_reached(code, detail.clone()))
 }
 
 pub(crate) fn map_write_storage_error(
@@ -107,9 +108,12 @@ pub(crate) fn map_write_storage_error(
             ProtocolError::invalid_argument(field, err.to_string())
         }
         StorageError::Refused {
-            rule: StorageRule::HolderCapMemories | StorageRule::HolderCapCitedBytes,
+            rule:
+                StorageRule::HolderCapMemories
+                | StorageRule::HolderCapCitedBytes
+                | StorageRule::SpaceCapMemories,
             ..
-        } => holder_cap_refusal(&err).expect("a holder cap rule maps to its code"),
+        } => cap_refusal(&err).expect("a cap rule maps to its code"),
         StorageError::Refused { rule, detail } => match rule.class() {
             RuleClass::Invalid | RuleClass::Conflict => {
                 let field = if rule == StorageRule::ReadCommittedRequired {
@@ -204,10 +208,10 @@ mod tests {
         }
     }
 
-    /// A host's `RequestBehavior` tells the two caps apart from the
-    /// `ToolError` a write returns, and neither is an `Internal` fault.
+    /// A host's `RequestBehavior` tells the caps apart from the `ToolError` a
+    /// write returns, and none is an `Internal` fault.
     #[test]
-    fn each_holder_cap_reaches_the_tool_caller_as_its_own_code() {
+    fn each_cap_reaches_the_tool_caller_as_its_own_code() {
         use crate::{ToolError, ToolErrorKind};
         for (rule, code) in [
             (StorageRule::HolderCapMemories, ErrorCode::HolderCapMemories),
@@ -215,6 +219,7 @@ mod tests {
                 StorageRule::HolderCapCitedBytes,
                 ErrorCode::HolderCapCitedBytes,
             ),
+            (StorageRule::SpaceCapMemories, ErrorCode::SpaceCapMemories),
         ] {
             let detail = "holder holds 3 live memories, over its cap of 2";
             let error = map_write_storage_error(

@@ -428,3 +428,66 @@ async fn a_unit_over_the_holder_cap_commits_as_the_cap_refusal() {
     drop(split_db);
     result.expect("holder cap unit test failed");
 }
+
+/// A host's space cap refuses a unit at its commit, counted whole: a unit of
+/// two into a space with room for one fails as the cap's own code and leaves
+/// nothing behind, and a unit that fits commits.
+#[tokio::test]
+async fn a_unit_past_the_space_cap_commits_as_the_cap_refusal() {
+    let split_db = clone_split_core_db("proxiima_uow_space_cap")
+        .await
+        .expect("PG required");
+    let (runtime_url, platform_url) = (
+        split_db.runtime_url().to_owned(),
+        split_db.platform_url().to_owned(),
+    );
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let owner = company_owner(Uuid::now_v7());
+        let built = Proxiima::<EmptyApp>::app()
+            .configure(|b| {
+                b.database_url(runtime_url.clone())
+                    .store_number(0)
+                    .platform_database_url(platform_url.clone())
+                    .owner(owner)
+                    .allow_insecure_single_owner()
+                    .served_surface(ServedSurface::All)
+            })
+            .build()
+            .await?;
+        let authz = built.single_owner_authz().expect("single owner");
+        let engine = built.host().engine();
+        engine
+            .ingest_fact(
+                &authz,
+                proxiima::FactWrite::new(owner, "space-cap-first", &note("first")),
+            )
+            .await?;
+        proxiima_storage_pg::test_fixtures::set_space_cap_for_url(&platform_url, owner, Some(2))
+            .await?;
+
+        let mut unit = engine.unit_of_work(&authz).await?;
+        for key in ["space-cap-second", "space-cap-third"] {
+            unit.ingest_fact(proxiima::FactWrite::new(owner, key, &note(key)))
+                .await?;
+        }
+        let refused = unit.commit().await.expect_err("the unit is past the cap");
+        assert_eq!(refused.code, ErrorCode::SpaceCapMemories, "{refused}");
+        let held =
+            proxiima_storage_pg::test_fixtures::holder_holdings_for_url(&platform_url, &[owner])
+                .await?;
+        assert_eq!(held[0].1.memories, 1, "the refused unit left nothing");
+
+        let mut unit = engine.unit_of_work(&authz).await?;
+        unit.ingest_fact(proxiima::FactWrite::new(
+            owner,
+            "space-cap-fits",
+            &note("fits"),
+        ))
+        .await?;
+        unit.commit().await?;
+        Ok(())
+    }
+    .await;
+    drop(split_db);
+    result.expect("space cap unit test failed");
+}

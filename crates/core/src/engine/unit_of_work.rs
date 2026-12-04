@@ -1631,7 +1631,7 @@ pub(in crate::engine) fn unit_storage_error(
 }
 
 /// A unit commits once and cannot replay its writes, so the caller re-runs
-/// the whole unit. Commit-time holder caps keep their own codes; a conflict the
+/// the whole unit. Commit-time holder and space caps keep their own codes; a conflict the
 /// database detected (a deadlock between two units that lock the same
 /// holders' cap rows in opposite orders, a serialization failure, or one a
 /// write, a lock or a host-state participant met before the commit) is
@@ -1639,7 +1639,7 @@ pub(in crate::engine) fn unit_storage_error(
 /// cap row is locked when each series reconciles at commit, in queue order,
 /// so the locks cannot be taken in holder order beforehand.
 fn commit_storage_error(err: crate::storage::StorageError) -> ProtocolError {
-    if let Some(refusal) = super::errors::holder_cap_refusal(&err) {
+    if let Some(refusal) = super::errors::cap_refusal(&err) {
         return refusal;
     }
     match err {
