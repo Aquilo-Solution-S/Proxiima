@@ -204,6 +204,21 @@ pub fn projection_artifacts(
     }))
 }
 
+/// The ordered range read by the schema's lexical candidate function. An
+/// existing spiice projection receives it when its candidates are migrated.
+pub(crate) fn recency_index(table: &str) -> Result<Artifact, StorageError> {
+    let (schema, _) = split_qualified(table)?;
+    let mut forward = SqlText::new("CREATE INDEX IF NOT EXISTS projection_owner_schema_t_idx ON ");
+    forward
+        .push_ident(&PgIdent::table(table)?)
+        .push(" (owner_id, schema_id, memory_id DESC);");
+    let mut inverse = SqlText::new("DROP INDEX IF EXISTS ");
+    inverse
+        .push_ident(&PgIdent::name(schema)?)
+        .push(".projection_owner_schema_t_idx;");
+    Ok(Artifact { forward, inverse })
+}
+
 /// The `CREATE TABLE` of a projection table and, in a spiice's schema, the
 /// installer calls for its keys into core.
 fn create_table_sql(

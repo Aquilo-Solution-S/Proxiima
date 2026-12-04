@@ -1838,31 +1838,27 @@ fn ranked_projection_sql_parts(
             ")
             ",
         )
-        .push_text(tag_pred);
-    let tail = SqlText::new(
-        "
+        .push_text(tag_pred)
+        .push(
+            "
             AND ($4::timestamptz IS NULL
                  OR proxiima_core.memory_created_at(p.memory_id) >= $4)
             AND ($5::timestamptz IS NULL
                  OR proxiima_core.memory_created_at(p.memory_id) <= $5)
             AND ($6::uuid IS NULL OR p.memory_id < $6)",
-    );
+        );
     Ok(RankedParts {
         ctes,
         select,
         filters,
-        tail,
     })
 }
 
-/// One ranked query, split where its statements place their authorization:
-/// the `WITH` entries, the `SELECT` through the projection's own predicates,
-/// and the time and cursor predicates that close its `WHERE`.
+/// One ranked query, split where its statements supply the owner/schema scope.
 struct RankedParts {
     ctes: Vec<SqlText>,
     select: SqlText,
     filters: SqlText,
-    tail: SqlText,
 }
 
 impl RankedParts {
@@ -1881,8 +1877,7 @@ impl RankedParts {
         sql.push(" WHERE ")
             .push(scope)
             .push_text(&self.filters)
-            .push_text(admit)
-            .push_text(&self.tail);
+            .push_text(admit);
         sql
     }
 

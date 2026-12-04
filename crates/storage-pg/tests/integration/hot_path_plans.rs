@@ -105,7 +105,7 @@ const CORPUS_ROWS: i32 = 4_000;
 /// the admissions need a statement of their own too. The projection rows
 /// ride along with the sidecars, because referential integrity is an AFTER
 /// trigger.
-async fn seed_projection_corpus(
+pub(super) async fn seed_projection_corpus(
     pool: &sqlx::PgPool,
     owner: OwnerId,
     term: &str,

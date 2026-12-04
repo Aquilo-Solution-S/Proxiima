@@ -223,6 +223,11 @@ fn embed_vector_xy(x: f32, y: f32) -> pgvector::Vector {
 }
 
 async fn create_docs_search_surface(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
+    create_docs_projection(pool).await?;
+    install_docs_candidates(pool).await
+}
+
+async fn create_docs_projection(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
     sqlx::query("CREATE SCHEMA proxiima_docs")
         .execute(pool)
         .await?;
@@ -257,6 +262,10 @@ async fn create_docs_search_surface(pool: &sqlx::PgPool) -> Result<(), sqlx::Err
     sqlx::query("GRANT SELECT ON ALL TABLES IN SCHEMA proxiima_docs TO proxiima_test_runtime")
         .execute(pool)
         .await?;
+    Ok(())
+}
+
+async fn install_docs_candidates(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
     let artifacts =
         proxiima_storage_pg::search_candidates::candidate_artifacts_for_tests(&[docs_projection()])
             .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;

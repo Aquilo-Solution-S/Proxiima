@@ -305,6 +305,56 @@ async fn stale_accelerator_owners_never_leak_candidate_ids_scores_or_counts() ->
     Ok(())
 }
 
+/// A composed migration installs the lookup on an already populated spiice
+/// projection. Only the neighbour holds the schema the caller asks about.
+#[tokio::test]
+async fn migrated_spiice_presence_skips_an_owners_other_schemas() -> TestResult {
+    let (pg, _database) = fresh_pg("spiice_presence").await;
+    let pool = pg.pool_for_tests();
+    let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+    let neighbour = OwnerId::from(UserId::new(Uuid::now_v7()));
+    create_docs_projection(pool).await?;
+    super::super::hot_path_plans::seed_projection_corpus(pool, owner, "needle", 4_000).await?;
+    super::super::hot_path_plans::seed_projection_corpus(pool, neighbour, "needle", 1).await?;
+    sqlx::query(
+        "INSERT INTO proxiima_docs.projection (memory_id, schema_id, owner_id, search_tsv)
+         SELECT memory_id, CASE WHEN owner_id = $1 THEN 'docs/other-v1' ELSE 'docs/section-v1' END,
+                owner_id, search_tsv FROM proxiima_core.projection",
+    )
+    .bind(owner.into_inner())
+    .execute(pool)
+    .await?;
+    install_docs_candidates(pool).await?;
+    sqlx::query("VACUUM (ANALYZE) proxiima_docs.projection")
+        .execute(pool)
+        .await?;
+    let scope = owner_scope_for_tests(&[owner]);
+    let mut tx = begin_owner_transaction(pool, &scope).await?;
+    sqlx::query("SET LOCAL ROLE proxiima_search")
+        .execute(tx.as_mut())
+        .await?;
+    let found: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM proxiima_docs.search_lexical_candidates(
+             'needle', 1, NULL, NULL, NULL, NULL, ARRAY[$1::uuid], ARRAY['docs/section-v1'],
+             true, true, true, NULL, false))",
+    )
+    .bind(owner.into_inner())
+    .fetch_one(tx.as_mut())
+    .await?;
+    assert!(!found);
+    let read: i64 = sqlx::query_scalar(
+        "SELECT seq_tup_read + idx_tup_fetch FROM pg_stat_xact_user_tables
+          WHERE schemaname = 'proxiima_docs' AND relname = 'projection'",
+    )
+    .fetch_one(tx.as_mut())
+    .await?;
+    assert_eq!(
+        read, 0,
+        "an empty owner/schema range read projection tuples"
+    );
+    Ok(())
+}
+
 /// The substring function plans only the sidecars a request names; the rows
 /// it returns are those of the named schemas whatever the ordering, and a
 /// request naming none of them (or no schema at all) returns nothing.
@@ -713,6 +763,21 @@ async fn the_staged_lexical_function_returns_the_single_pass_rows() -> TestResul
         let (rows, single_pass) = lexical_and_single_pass(&pg, &scope, projections, call).await?;
         assert_single_pass_rows(&rows, &single_pass, call);
     }
+    // A repeated owner or schema still names one range. Its newest row must
+    // take exactly one slot when the windows of two owners are merged.
+    let other = OwnerId::from(UserId::new(Uuid::now_v7()));
+    let newest = seed_note(&pg, other, "harbor lantern", "harbor lantern").await?;
+    let call = LexicalCall {
+        owners: vec![owner.into_inner(), other.into_inner(), other.into_inner()],
+        schemas: vec!["core/agent-note-v1".into(); 2],
+        recency: Some(true),
+        limit: 3,
+        ..base
+    };
+    let both = owner_scope_for_tests(&[owner, other]);
+    let (rows, reference) = lexical_and_single_pass(&pg, &both, projections, &call).await?;
+    assert_eq!(rows.first().map(|row| row.0), Some(newest));
+    assert_single_pass_rows(&rows, &reference, &call);
     Ok(())
 }
 
