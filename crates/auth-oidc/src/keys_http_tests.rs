@@ -157,18 +157,84 @@ async fn spawn_stalling_idp() -> (String, tokio::task::JoinHandle<()>) {
     (issuer, server)
 }
 
+/// How a stand-in's response ends after its head and the first byte of its body.
+#[derive(Clone, Copy)]
+enum BodyEnd {
+    /// The connection stays open and sends nothing more.
+    Stall,
+    /// The connection is closed before the declared length.
+    CutOff,
+}
+
+/// An issuer stand-in whose every response declares a long body, flushes its
+/// head and one byte of the body, signals on the returned channel and then
+/// ends as `end` says. A failure after the signal is a failure of the body
+/// read: the head was on the wire whole before it.
+async fn spawn_partial_body_idp(
+    end: BodyEnd,
+) -> (
+    String,
+    tokio::sync::mpsc::UnboundedReceiver<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind test listener");
+    let addr = listener.local_addr().expect("read listener addr");
+    let (flushed, signal) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        loop {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let flushed = flushed.clone();
+            connections.spawn(async move {
+                // Closing a socket with unread input resets it, which can
+                // discard the response: read the whole request first.
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 1024];
+                while !request.ends_with(b"\r\n\r\n") {
+                    let read = stream.read(&mut buffer).await.expect("read the request");
+                    assert_ne!(read, 0, "the client closed before its request ended");
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 1000\r\n\r\n{",
+                    )
+                    .await
+                    .expect("write the head and the first byte");
+                stream.flush().await.expect("flush the head");
+                let _ = flushed.send(());
+                match end {
+                    BodyEnd::Stall => futures::future::pending::<()>().await,
+                    BodyEnd::CutOff => stream.shutdown().await.expect("close the connection"),
+                }
+            });
+        }
+    });
+    (format!("http://{addr}"), signal, server)
+}
+
 #[tokio::test]
 async fn stalled_discovery_and_jwks_bodies_time_out() {
-    let (issuer, server) = spawn_stalling_idp().await;
-    let request_timeout = Duration::from_millis(50);
+    let (issuer, mut flushed, server) = spawn_partial_body_idp(BodyEnd::Stall).await;
+    // The timeout fires in the body read: it is far longer than the head takes.
+    let request_timeout = Duration::from_millis(500);
 
     for jwks_uri in [None, Some(format!("{issuer}/keys"))] {
-        let resolver =
+        let resolver = Arc::new(
             HttpJwksResolver::with_request_timeout(issuer.clone(), jwks_uri, request_timeout)
-                .expect("short explicit timeout is valid");
-        let result = tokio::time::timeout(Duration::from_secs(2), resolver.key_for("k1"))
-            .await
-            .expect("resolver's request timeout must fire before the test guard");
+                .expect("short explicit timeout is valid"),
+        );
+        let lookup = tokio::spawn({
+            let resolver = Arc::clone(&resolver);
+            async move { resolver.key_for("k1").await }
+        });
+        flushed.recv().await.expect("the stand-in flushed its head");
+        assert!(!lookup.is_finished(), "the lookup waits for the body");
+        let result = lookup.await.expect("lookup task");
         assert!(
             matches!(result, Err(KeyError::Fetch(_))),
             "a body read that fails is a fetch failure: {result:?}"
@@ -181,48 +247,42 @@ async fn stalled_discovery_and_jwks_bodies_time_out() {
 /// A body that ends before its declared length is a body read that fails.
 #[tokio::test]
 async fn a_body_cut_off_before_its_length_is_a_fetch_failure() {
-    use tokio::io::AsyncWriteExt as _;
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind test listener");
-    let addr = listener.local_addr().expect("read listener addr");
-    let server = tokio::spawn(async move {
-        loop {
-            let (mut stream, _) = listener.accept().await.expect("accept");
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 1000\r\n\r\n{")
-                .await
-                .expect("write a partial response");
-            // Dropping the stream closes it before the declared length.
-        }
-    });
-    let issuer = format!("http://{addr}");
+    let (issuer, mut flushed, server) = spawn_partial_body_idp(BodyEnd::CutOff).await;
     let resolver = HttpJwksResolver::new(issuer.clone(), Some(format!("{issuer}/keys")))
         .expect("loopback http allowed in tests");
 
     let result = resolver.key_for("k1").await;
 
+    assert!(flushed.try_recv().is_ok(), "the head was flushed first");
     assert!(matches!(result, Err(KeyError::Fetch(_))), "{result:?}");
     server.abort();
 }
 
-/// Serves a JWKS endpoint that never answers and counts the requests it gets.
-async fn spawn_hanging_jwks() -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+/// A JWKS endpoint that signals each request it receives and answers, with a
+/// failure status, only when `release` is notified.
+async fn spawn_gated_jwks() -> (
+    String,
+    tokio::sync::mpsc::UnboundedReceiver<()>,
+    Arc<tokio::sync::Notify>,
+    tokio::task::JoinHandle<()>,
+) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind test listener");
     let addr = listener.local_addr().expect("read listener addr");
-    let requests = Arc::new(AtomicUsize::new(0));
+    let (received, signal) = tokio::sync::mpsc::unbounded_channel();
+    let release = Arc::new(tokio::sync::Notify::new());
     let app = Router::new().route(
         "/keys",
         get({
-            let requests = Arc::clone(&requests);
+            let release = Arc::clone(&release);
             move || {
-                let requests = Arc::clone(&requests);
+                let received = received.clone();
+                let release = Arc::clone(&release);
                 async move {
-                    requests.fetch_add(1, Ordering::SeqCst);
-                    futures::future::pending::<StatusCode>().await
+                    let _ = received.send(());
+                    release.notified().await;
+                    StatusCode::SERVICE_UNAVAILABLE
                 }
             }
         }),
@@ -232,21 +292,24 @@ async fn spawn_hanging_jwks() -> (String, Arc<AtomicUsize>, tokio::task::JoinHan
             .await
             .expect("mock idp server failed");
     });
-    (format!("http://{addr}"), requests, server)
+    (format!("http://{addr}"), signal, release, server)
 }
 
 /// A fetch that is cancelled midway leaves no attempt and no outcome on
 /// record, so the cooldown does not hold back the next lookup.
 #[tokio::test]
 async fn a_cancelled_fetch_leaves_no_cooldown() {
-    let (issuer, requests, server) = spawn_hanging_jwks().await;
+    let (issuer, mut received, _release, server) = spawn_gated_jwks().await;
     let resolver = HttpJwksResolver::new(issuer.clone(), Some(format!("{issuer}/keys")))
         .expect("loopback http allowed in tests");
 
-    for expected_requests in 1..=2 {
-        let cancelled = tokio::time::timeout(Duration::from_millis(200), resolver.key_for("k1"));
-        assert!(cancelled.await.is_err(), "the fetch must still be waiting");
-        assert_eq!(requests.load(Ordering::SeqCst), expected_requests);
+    // Each round cancels the lookup once the issuer has the request. A second
+    // request means the first round left no cooldown behind.
+    for _ in 0..2 {
+        tokio::select! {
+            result = resolver.key_for("k1") => panic!("the gated fetch answered: {result:?}"),
+            request = received.recv() => request.expect("the issuer received the request"),
+        };
         let state = resolver.state.read().await;
         assert!(state.attempted_at.is_none() && state.unreachable.is_none());
     }
@@ -1161,7 +1224,10 @@ async fn a_set_past_its_trust_bound_resolves_again_after_a_successful_fetch() {
 /// cache without waiting for it.
 #[tokio::test]
 async fn hits_on_an_aging_set_do_not_wait_for_a_refresh_in_flight() {
-    let (issuer, server) = spawn_stalling_idp().await;
+    /// Only so a regression fails instead of hanging; a hit takes microseconds.
+    const HANG_GUARD: Duration = Duration::from_secs(30);
+
+    let (issuer, mut received, release, server) = spawn_gated_jwks().await;
     let resolver = Arc::new(
         HttpJwksResolver::new(issuer.clone(), Some(format!("{issuer}/keys")))
             .expect("loopback http allowed in tests"),
@@ -1173,19 +1239,25 @@ async fn hits_on_an_aging_set_do_not_wait_for_a_refresh_in_flight() {
         let resolver = Arc::clone(&resolver);
         async move { resolver.key_at("k1", now).await }
     });
-    // The refresh holds the gate while it fetches.
-    while resolver.refresh_gate.try_lock().is_ok() {
-        tokio::task::yield_now().await;
-    }
+    // The issuer holds the refresh's request, and the refresh holds the gate.
+    received
+        .recv()
+        .await
+        .expect("the refresh reached the issuer");
 
-    let returned_key = tokio::time::timeout(Duration::from_secs(2), resolver.key_at("k1", now))
+    let returned_key = tokio::time::timeout(HANG_GUARD, resolver.key_at("k1", now))
         .await
         .expect("a hit must not wait for the refresh in flight")
         .expect("the aging key is still trusted");
     assert!(Arc::ptr_eq(&returned_key, &cached));
     assert!(!refreshing.is_finished(), "the refresh is still in flight");
 
-    refreshing.abort();
+    release.notify_one();
+    let refreshed = refreshing
+        .await
+        .expect("refresh task")
+        .expect("a failed refresh serves the cached key");
+    assert!(Arc::ptr_eq(&refreshed, &cached));
     server.abort();
 }
 
