@@ -170,11 +170,86 @@ async fn stalled_discovery_and_jwks_bodies_time_out() {
             .await
             .expect("resolver's request timeout must fire before the test guard");
         assert!(
-            matches!(result, Err(KeyError::Parse(_))),
-            "stalled response body must terminate through the existing parse-error path: {result:?}"
+            matches!(result, Err(KeyError::Fetch(_))),
+            "a body read that fails is a fetch failure: {result:?}"
         );
     }
 
+    server.abort();
+}
+
+/// A body that ends before its declared length is a body read that fails.
+#[tokio::test]
+async fn a_body_cut_off_before_its_length_is_a_fetch_failure() {
+    use tokio::io::AsyncWriteExt as _;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind test listener");
+    let addr = listener.local_addr().expect("read listener addr");
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 1000\r\n\r\n{")
+                .await
+                .expect("write a partial response");
+            // Dropping the stream closes it before the declared length.
+        }
+    });
+    let issuer = format!("http://{addr}");
+    let resolver = HttpJwksResolver::new(issuer.clone(), Some(format!("{issuer}/keys")))
+        .expect("loopback http allowed in tests");
+
+    let result = resolver.key_for("k1").await;
+
+    assert!(matches!(result, Err(KeyError::Fetch(_))), "{result:?}");
+    server.abort();
+}
+
+/// Serves a JWKS endpoint that never answers and counts the requests it gets.
+async fn spawn_hanging_jwks() -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind test listener");
+    let addr = listener.local_addr().expect("read listener addr");
+    let requests = Arc::new(AtomicUsize::new(0));
+    let app = Router::new().route(
+        "/keys",
+        get({
+            let requests = Arc::clone(&requests);
+            move || {
+                let requests = Arc::clone(&requests);
+                async move {
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    futures::future::pending::<StatusCode>().await
+                }
+            }
+        }),
+    );
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .await
+            .expect("mock idp server failed");
+    });
+    (format!("http://{addr}"), requests, server)
+}
+
+/// A fetch that is cancelled midway leaves no attempt and no outcome on
+/// record, so the cooldown does not hold back the next lookup.
+#[tokio::test]
+async fn a_cancelled_fetch_leaves_no_cooldown() {
+    let (issuer, requests, server) = spawn_hanging_jwks().await;
+    let resolver = HttpJwksResolver::new(issuer.clone(), Some(format!("{issuer}/keys")))
+        .expect("loopback http allowed in tests");
+
+    for expected_requests in 1..=2 {
+        let cancelled = tokio::time::timeout(Duration::from_millis(200), resolver.key_for("k1"));
+        assert!(cancelled.await.is_err(), "the fetch must still be waiting");
+        assert_eq!(requests.load(Ordering::SeqCst), expected_requests);
+        let state = resolver.state.read().await;
+        assert!(state.attempted_at.is_none() && state.unreachable.is_none());
+    }
     server.abort();
 }
 
@@ -1057,7 +1132,7 @@ async fn a_failed_fetch_that_crosses_the_trust_bound_refuses_the_key() {
 
     assert!(matches!(
         resolver.key_at("k1", fetched_at + just_inside).await,
-        Err(KeyError::Parse(_))
+        Err(KeyError::Fetch(_))
     ));
     server.abort();
 }
@@ -1098,7 +1173,8 @@ async fn hits_on_an_aging_set_do_not_wait_for_a_refresh_in_flight() {
         let resolver = Arc::clone(&resolver);
         async move { resolver.key_at("k1", now).await }
     });
-    while resolver.state.read().await.attempted_at.is_none() {
+    // The refresh holds the gate while it fetches.
+    while resolver.refresh_gate.try_lock().is_ok() {
         tokio::task::yield_now().await;
     }
 

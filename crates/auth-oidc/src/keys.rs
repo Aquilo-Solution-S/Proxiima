@@ -323,7 +323,8 @@ pub struct HttpJwksResolver {
 #[derive(Default)]
 struct JwksState {
     set: Option<FetchedKeys>,
-    /// Last fetch attempt, successful or not; drives the refresh cooldown.
+    /// When the last completed fetch attempt, successful or not, ended; drives
+    /// the refresh cooldown.
     attempted_at: Option<Instant>,
     /// The reason the last attempt could not reach the issuer, if that is how
     /// it failed. A lookup the cooldown refuses to fetch for reports it, so
@@ -513,19 +514,20 @@ impl HttpJwksResolver {
     /// cooldown refused the attempt) and the moment the attempt ended, which
     /// is when a fetched set starts to age: `now` advanced by the time since
     /// `began`, when the lookup read `now`.
+    ///
+    /// An attempt is on record only once it has completed, with its outcome
+    /// and in one write: a fetch that is cancelled midway changes nothing, so
+    /// the next lookup fetches again.
     async fn refresh(&self, now: Instant, began: Instant) -> (Result<bool, KeyError>, Instant) {
-        {
-            let mut state = self.state.write().await;
-            if !state.attempt_due(now) {
-                return (Ok(false), now);
-            }
-            state.attempted_at = Some(now);
+        if !self.state.read().await.attempt_due(now) {
+            return (Ok(false), now);
         }
         let fetched = self.fetch_keys().await;
         let now = now + began.elapsed();
+        let mut state = self.state.write().await;
+        state.attempted_at = Some(now);
         match fetched {
             Ok(keys) => {
-                let mut state = self.state.write().await;
                 state.set = Some(FetchedKeys {
                     keys,
                     fetched_at: now,
@@ -534,7 +536,7 @@ impl HttpJwksResolver {
                 (Ok(true), now)
             }
             Err(error) => {
-                self.state.write().await.unreachable = match &error {
+                state.unreachable = match &error {
                     KeyError::Fetch(reason) => Some(reason.clone()),
                     KeyError::UnknownKid | KeyError::Parse(_) | KeyError::Config(_) => None,
                 };
@@ -620,7 +622,7 @@ impl HttpJwksResolver {
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|e| KeyError::Parse(e.to_string()))?
+            .map_err(|e| KeyError::Fetch(e.to_string()))?
         {
             if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
                 return Err(too_large());

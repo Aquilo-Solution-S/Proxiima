@@ -673,7 +673,7 @@ async fn an_unreachable_key_set_is_not_an_unknown_key() {
 
     assert!(matches!(
         unreachable.validate_with::<serde_json::Value>(&token).await,
-        Err(OidcRejection::KeySetUnavailable { reason, .. }) if reason == "connection refused"
+        Err(OidcRejection::KeySetUnavailable { reason }) if reason == "connection refused"
     ));
     assert!(matches!(
         empty.validate_with::<serde_json::Value>(&token).await,

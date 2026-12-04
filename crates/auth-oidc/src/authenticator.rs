@@ -94,8 +94,8 @@ pub enum OidcRejection {
     UnknownKey { kid: String, reason: String },
     /// The issuer's key set could not be fetched, so no key resolved. The
     /// token may be fine; a host answers "try again", not "sign in again".
-    #[error("key set unavailable for kid {kid:?}: {reason}")]
-    KeySetUnavailable { kid: String, reason: String },
+    #[error("key set unavailable: {reason}")]
+    KeySetUnavailable { reason: String },
     #[error("token algorithm is not one the verification key's type accepts")]
     DisallowedAlgorithm,
     #[error("token signature does not verify")]
@@ -269,7 +269,7 @@ impl OidcTokenValidator {
         check_token_type(header.typ.as_deref(), self.require_access_token_typ)?;
         let kid = header.kid.ok_or(OidcRejection::MissingKeyId)?;
         let key = self.keys.key_for(&kid).await.map_err(|err| match err {
-            KeyError::Fetch(reason) => OidcRejection::KeySetUnavailable { kid, reason },
+            KeyError::Fetch(reason) => OidcRejection::KeySetUnavailable { reason },
             KeyError::UnknownKid | KeyError::Parse(_) | KeyError::Config(_) => {
                 OidcRejection::UnknownKey {
                     reason: err.to_string(),
