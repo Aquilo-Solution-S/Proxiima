@@ -325,6 +325,10 @@ struct JwksState {
     set: Option<FetchedKeys>,
     /// Last fetch attempt, successful or not; drives the refresh cooldown.
     attempted_at: Option<Instant>,
+    /// The reason the last attempt could not reach the issuer, if that is how
+    /// it failed. A lookup the cooldown refuses to fetch for reports it, so
+    /// an outage stays an outage for the whole cooldown.
+    unreachable: Option<String>,
 }
 
 struct FetchedKeys {
@@ -521,13 +525,21 @@ impl HttpJwksResolver {
         let now = now + began.elapsed();
         match fetched {
             Ok(keys) => {
-                self.state.write().await.set = Some(FetchedKeys {
+                let mut state = self.state.write().await;
+                state.set = Some(FetchedKeys {
                     keys,
                     fetched_at: now,
                 });
+                state.unreachable = None;
                 (Ok(true), now)
             }
-            Err(error) => (Err(error), now),
+            Err(error) => {
+                self.state.write().await.unreachable = match &error {
+                    KeyError::Fetch(reason) => Some(reason.clone()),
+                    KeyError::UnknownKid | KeyError::Parse(_) | KeyError::Config(_) => None,
+                };
+                (Err(error), now)
+            }
         }
     }
 
@@ -567,8 +579,20 @@ impl HttpJwksResolver {
                 tracing::warn!(%error, "jwks refresh failed; using the cached key inside its trust bound");
                 Ok(key)
             }
-            (Cached::Absent, Ok(_)) => Err(KeyError::UnknownKid),
-            (Cached::Absent, Err(error)) => Err(error),
+            (Cached::Absent, Ok(true)) => Err(KeyError::UnknownKid),
+            // The cooldown refused the attempt: the set is as absent as the
+            // last attempt left it.
+            (Cached::Absent, Ok(false)) => Err(self
+                .state
+                .read()
+                .await
+                .unreachable
+                .clone()
+                .map_or(KeyError::UnknownKid, KeyError::Fetch)),
+            (Cached::Absent, Err(error)) => {
+                tracing::warn!(%error, "jwks fetch failed; the key set is unavailable");
+                Err(error)
+            }
         }
     }
 

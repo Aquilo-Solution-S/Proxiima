@@ -191,7 +191,7 @@ async fn seed_key(
             keys: HashMap::from([(kid.to_owned(), Arc::clone(&key))]),
             fetched_at,
         }),
-        attempted_at: None,
+        ..JwksState::default()
     };
     (key, fetched_at)
 }
@@ -1007,13 +1007,35 @@ async fn a_set_past_its_trust_bound_refuses_its_keys_until_a_fetch_succeeds() {
     assert_eq!(fetches.load(Ordering::SeqCst), 2);
     assert!(matches!(
         resolver.key_at("k1", past_bound).await,
-        Err(KeyError::UnknownKid)
+        Err(KeyError::Fetch(_))
     ));
     assert_eq!(
         fetches.load(Ordering::SeqCst),
         2,
         "the cooldown spaces attempts"
     );
+    server.abort();
+}
+
+/// A kid the fetched set does not hold stays an unknown kid, also while the
+/// cooldown refuses the next fetch: only a failed fetch is a fetch error.
+#[tokio::test]
+async fn an_unknown_kid_in_a_fetched_set_stays_unknown_through_the_cooldown() {
+    let jwks = serde_json::json!({
+        "keys": [{ "kid": "k1", "kty": "RSA", "n": TEST_JWK_N, "e": TEST_JWK_E }]
+    })
+    .to_string();
+    let (issuer, fetches, server) = spawn_mock_idp(jwks).await;
+    let resolver = HttpJwksResolver::new(issuer.clone(), Some(format!("{issuer}/keys")))
+        .expect("loopback http allowed in tests");
+
+    for _ in 0..2 {
+        assert!(matches!(
+            resolver.key_for("other").await,
+            Err(KeyError::UnknownKid)
+        ));
+    }
+    assert_eq!(fetches.load(Ordering::SeqCst), 1);
     server.abort();
 }
 
