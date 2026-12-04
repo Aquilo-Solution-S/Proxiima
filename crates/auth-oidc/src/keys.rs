@@ -323,8 +323,13 @@ pub struct HttpJwksResolver {
 #[derive(Default)]
 struct JwksState {
     set: Option<FetchedKeys>,
-    /// Last fetch attempt, successful or not; drives the refresh cooldown.
+    /// When the last completed fetch attempt, successful or not, ended; drives
+    /// the refresh cooldown.
     attempted_at: Option<Instant>,
+    /// The reason the last attempt could not reach the issuer, if that is how
+    /// it failed. A lookup the cooldown refuses to fetch for reports it, so
+    /// an outage stays an outage for the whole cooldown.
+    unreachable: Option<String>,
 }
 
 struct FetchedKeys {
@@ -509,25 +514,34 @@ impl HttpJwksResolver {
     /// cooldown refused the attempt) and the moment the attempt ended, which
     /// is when a fetched set starts to age: `now` advanced by the time since
     /// `began`, when the lookup read `now`.
+    ///
+    /// An attempt is on record only once it has completed, with its outcome
+    /// and in one write: a fetch that is cancelled midway changes nothing, so
+    /// the next lookup fetches again.
     async fn refresh(&self, now: Instant, began: Instant) -> (Result<bool, KeyError>, Instant) {
-        {
-            let mut state = self.state.write().await;
-            if !state.attempt_due(now) {
-                return (Ok(false), now);
-            }
-            state.attempted_at = Some(now);
+        if !self.state.read().await.attempt_due(now) {
+            return (Ok(false), now);
         }
         let fetched = self.fetch_keys().await;
         let now = now + began.elapsed();
+        let mut state = self.state.write().await;
+        state.attempted_at = Some(now);
         match fetched {
             Ok(keys) => {
-                self.state.write().await.set = Some(FetchedKeys {
+                state.set = Some(FetchedKeys {
                     keys,
                     fetched_at: now,
                 });
+                state.unreachable = None;
                 (Ok(true), now)
             }
-            Err(error) => (Err(error), now),
+            Err(error) => {
+                state.unreachable = match &error {
+                    KeyError::Fetch(reason) => Some(reason.clone()),
+                    KeyError::UnknownKid | KeyError::Parse(_) | KeyError::Config(_) => None,
+                };
+                (Err(error), now)
+            }
         }
     }
 
@@ -567,8 +581,20 @@ impl HttpJwksResolver {
                 tracing::warn!(%error, "jwks refresh failed; using the cached key inside its trust bound");
                 Ok(key)
             }
-            (Cached::Absent, Ok(_)) => Err(KeyError::UnknownKid),
-            (Cached::Absent, Err(error)) => Err(error),
+            (Cached::Absent, Ok(true)) => Err(KeyError::UnknownKid),
+            // The cooldown refused the attempt: the set is as absent as the
+            // last attempt left it.
+            (Cached::Absent, Ok(false)) => Err(self
+                .state
+                .read()
+                .await
+                .unreachable
+                .clone()
+                .map_or(KeyError::UnknownKid, KeyError::Fetch)),
+            (Cached::Absent, Err(error)) => {
+                tracing::warn!(%error, "jwks fetch failed; the key set is unavailable");
+                Err(error)
+            }
         }
     }
 
@@ -596,7 +622,7 @@ impl HttpJwksResolver {
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|e| KeyError::Parse(e.to_string()))?
+            .map_err(|e| KeyError::Fetch(e.to_string()))?
         {
             if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
                 return Err(too_large());

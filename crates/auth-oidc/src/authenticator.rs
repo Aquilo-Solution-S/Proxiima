@@ -28,7 +28,7 @@ use serde::de::DeserializeOwned;
 use crate::authorized_party::AuthorizedPartyPolicy;
 use crate::binding_set::OidcBinding;
 use crate::config::{OidcAuthConfig, OidcConfigError};
-use crate::keys::KeyResolver;
+use crate::keys::{KeyError, KeyResolver};
 use crate::subject_map::OidcSubjectMap;
 
 pub(crate) const fn verified_algorithms(family: AlgorithmFamily) -> &'static [Algorithm] {
@@ -92,6 +92,10 @@ pub enum OidcRejection {
     MissingKeyId,
     #[error("no verification key for kid {kid:?}: {reason}")]
     UnknownKey { kid: String, reason: String },
+    /// The issuer's key set could not be fetched, so no key resolved. The
+    /// token may be fine; a host answers "try again", not "sign in again".
+    #[error("key set unavailable: {reason}")]
+    KeySetUnavailable { reason: String },
     #[error("token algorithm is not one the verification key's type accepts")]
     DisallowedAlgorithm,
     #[error("token signature does not verify")]
@@ -264,14 +268,15 @@ impl OidcTokenValidator {
             .map_err(|err| OidcRejection::from_jwt(&err, &self.issuer, &self.audience))?;
         check_token_type(header.typ.as_deref(), self.require_access_token_typ)?;
         let kid = header.kid.ok_or(OidcRejection::MissingKeyId)?;
-        let key = self
-            .keys
-            .key_for(&kid)
-            .await
-            .map_err(|err| OidcRejection::UnknownKey {
-                reason: err.to_string(),
-                kid,
-            })?;
+        let key = self.keys.key_for(&kid).await.map_err(|err| match err {
+            KeyError::Fetch(reason) => OidcRejection::KeySetUnavailable { reason },
+            KeyError::UnknownKid | KeyError::Parse(_) | KeyError::Config(_) => {
+                OidcRejection::UnknownKey {
+                    reason: err.to_string(),
+                    kid,
+                }
+            }
+        })?;
 
         // The resolved key family sets the allowed algorithms for checking the token header.
         let algorithms = verified_algorithms(key.family());

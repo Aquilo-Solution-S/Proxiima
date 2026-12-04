@@ -648,3 +648,35 @@ fn subject_admission_matches_ledger_vectors() {
         assert_eq!(actual, row["out"]);
     }
 }
+
+/// A resolver whose issuer cannot be reached.
+struct UnreachableKeys;
+
+#[async_trait]
+impl KeyResolver for UnreachableKeys {
+    async fn key_for(&self, _kid: &str) -> Result<Arc<DecodingKey>, crate::KeyError> {
+        Err(crate::KeyError::Fetch("connection refused".into()))
+    }
+}
+
+/// A key set that could not be fetched is told apart from a key it does not
+/// hold: the first is a retry for the caller, the second a bad token.
+#[tokio::test]
+async fn an_unreachable_key_set_is_not_an_unknown_key() {
+    let keys = test_keys();
+    let token = token(&keys, KID, ISSUER, AUDIENCE, "subject-1", future_exp());
+    let unreachable =
+        OidcTokenValidator::new(config(), Arc::new(UnreachableKeys)).expect("valid oidc config");
+    let empty =
+        OidcTokenValidator::new(config(), Arc::new(StaticJwksResolver::new(HashMap::new())))
+            .expect("valid oidc config");
+
+    assert!(matches!(
+        unreachable.validate_with::<serde_json::Value>(&token).await,
+        Err(OidcRejection::KeySetUnavailable { reason }) if reason == "connection refused"
+    ));
+    assert!(matches!(
+        empty.validate_with::<serde_json::Value>(&token).await,
+        Err(OidcRejection::UnknownKey { .. })
+    ));
+}
