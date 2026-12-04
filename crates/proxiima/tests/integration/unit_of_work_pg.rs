@@ -472,6 +472,10 @@ async fn a_unit_past_the_space_cap_commits_as_the_cap_refusal() {
         }
         let refused = unit.commit().await.expect_err("the unit is past the cap");
         assert_eq!(refused.code, ErrorCode::SpaceCapMemories, "{refused}");
+        assert!(
+            !refused.message.chars().any(|c| c.is_ascii_digit()),
+            "the refusal names neither the space's count nor its cap: {refused}"
+        );
         let held =
             proxiima_storage_pg::test_fixtures::holder_holdings_for_url(&platform_url, &[owner])
                 .await?;

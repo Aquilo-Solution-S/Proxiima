@@ -100,9 +100,19 @@ async fn live(pg: &PgStorage, space: OwnerId) -> TestResult<i64> {
     .await?)
 }
 
+/// The rule a write was refused by. A space cap's refusal names neither the
+/// space's count nor its cap, since its writer may not read the whole space.
 fn refused(result: Result<(), StorageError>) -> StorageRule {
     match result {
-        Err(StorageError::Refused { rule, .. }) => rule,
+        Err(StorageError::Refused { rule, detail }) => {
+            if rule == StorageRule::SpaceCapMemories {
+                assert!(
+                    !detail.chars().any(|c| c.is_ascii_digit()),
+                    "the refusal names a number: {detail}"
+                );
+            }
+            rule
+        }
         other => panic!("expected a refusal, got {other:?}"),
     }
 }

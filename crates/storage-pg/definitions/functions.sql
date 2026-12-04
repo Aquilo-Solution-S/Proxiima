@@ -3708,7 +3708,6 @@ DECLARE
     cap proxiima_core.holder_cap;
     held_memories bigint;
     held_bytes numeric;
-    over_space record;
 BEGIN
     IF COALESCE(current_setting('app.proxiima_holder_spaces', true), '') = '' THEN
         RETURN NULL;
@@ -3731,17 +3730,17 @@ BEGIN
     -- A capped space this transaction added to and raised: its total row is
     -- the transaction's own since its counters changed it, so no concurrent
     -- write moves it before the commit (`Proxiima.HolderCaps.holderCapRefuses`).
-    SELECT r.space_id, t.memories AS held, c.memories AS cap INTO over_space
-      FROM (SELECT n.space_id FROM proxiima_core.holder_notes() n
-             GROUP BY n.space_id
-            HAVING bool_or(n.added) AND sum(n.memories) > 0) r
-      JOIN proxiima_core.space_cap c ON c.space_id = r.space_id
-      JOIN proxiima_core.holder_space_count t ON t.space_id = r.space_id
-     WHERE t.memories > c.memories
-     ORDER BY r.space_id
-     LIMIT 1;
-    IF FOUND THEN
-        RAISE EXCEPTION 'space holds % live memories, over its cap of %', over_space.held, over_space.cap
+    -- The refusal names no count and no cap: a writer may not read the
+    -- whole space.
+    IF EXISTS (
+        SELECT 1
+          FROM (SELECT n.space_id FROM proxiima_core.holder_notes() n
+                 GROUP BY n.space_id
+                HAVING bool_or(n.added) AND sum(n.memories) > 0) r
+          JOIN proxiima_core.space_cap c ON c.space_id = r.space_id
+          JOIN proxiima_core.holder_space_count t ON t.space_id = r.space_id
+         WHERE t.memories > c.memories) THEN
+        RAISE EXCEPTION 'the space holds the live memories its cap allows'
             USING ERRCODE = 'PX001', CONSTRAINT = 'space_cap_memories';
     END IF;
     PERFORM set_config('app.proxiima_scope', COALESCE(previous_scope, ''), true);
