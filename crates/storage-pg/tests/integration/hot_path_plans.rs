@@ -266,7 +266,7 @@ async fn hot_path_plans_use_expected_indexes() {
         let pg = PgStorage::connect_for_tests(url.clone()).await?;
         let pool = pg.pool_for_tests();
         let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
-        let leaf_id = TestNote::new("Needle title", "needle body")
+        let leaf_id = TestNote::new("Needle compass title", "needle body")
             .create(&pg, owner)
             .await?
             .memory_id;
@@ -285,7 +285,10 @@ async fn hot_path_plans_use_expected_indexes() {
         // owner-only scan through the tag GIN would visit our whole corpus.
         seed_projection_corpus(pool, owner, "haystack", CORPUS_ROWS).await?;
         let neighbour = OwnerId::from(UserId::new(Uuid::now_v7()));
-        seed_projection_corpus(pool, neighbour, "needle", CORPUS_ROWS).await?;
+        // The staged query's broader OR must also be selective: it matches
+        // a quarter of the neighbour's notes and only the caller's leaf.
+        seed_projection_corpus(pool, neighbour, "needle", CORPUS_ROWS * 3 / 4).await?;
+        seed_projection_corpus(pool, neighbour, "needle compass harbor", CORPUS_ROWS / 4).await?;
         // Flush GIN pending lists before comparing settled read paths.
         sqlx::query("VACUUM (ANALYZE) proxiima_core.projection")
             .execute(pool)
@@ -367,7 +370,7 @@ async fn hot_path_plans_use_expected_indexes() {
         let [exact, rescue, _] = staged_candidate_sql_for_tests(&projections)?;
         for stage in [exact, rescue] {
             let plan: serde_json::Value = sqlx::query_scalar(explain_json(stage))
-                .bind("needle haystack")
+                .bind("compass harbor")
                 .bind(20_i64)
                 .bind(None::<Vec<String>>)
                 .bind(None::<time::OffsetDateTime>)
@@ -379,8 +382,8 @@ async fn hot_path_plans_use_expected_indexes() {
                 .bind(true)
                 .bind(Some("fact"))
                 .bind(false)
-                .bind("needl & haystack")
-                .bind("needl | haystack")
+                .bind("compass & harbor")
+                .bind("compass | harbor")
                 .fetch_one(&mut *tx)
                 .await?;
             let index_cond = gin_index_cond(&plan, "core_projection_owner_tsv_gin")
