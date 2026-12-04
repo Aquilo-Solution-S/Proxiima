@@ -146,6 +146,11 @@ const fn protocol_status(code: ErrorCode) -> (Status, &'static str, &'static str
             "holder-cap-cited-bytes",
             "Holder cited-bytes cap reached",
         ),
+        ErrorCode::SpaceCapMemories => (
+            Status::CONFLICT,
+            "space-cap-memories",
+            "Space memory cap reached",
+        ),
         ErrorCode::Internal => (Status::INTERNAL_SERVER_ERROR, "internal", "Internal error"),
     }
 }
@@ -168,6 +173,10 @@ fn storage_status(err: &StorageError) -> (Status, &'static str, &'static str) {
             rule: StorageRule::HolderCapCitedBytes,
             ..
         } => protocol_status(ErrorCode::HolderCapCitedBytes),
+        StorageError::Refused {
+            rule: StorageRule::SpaceCapMemories,
+            ..
+        } => protocol_status(ErrorCode::SpaceCapMemories),
         StorageError::Refused { rule, .. } => match rule.class() {
             RuleClass::Invalid => (Status::BAD_REQUEST, "invalid-input", "Invalid input"),
             RuleClass::Conflict => (Status::CONFLICT, "conflict", "Conflict"),
@@ -280,6 +289,7 @@ mod tests {
             ),
             (ErrorCode::HolderCapMemories, StatusCode::CONFLICT),
             (ErrorCode::HolderCapCitedBytes, StatusCode::CONFLICT),
+            (ErrorCode::SpaceCapMemories, StatusCode::CONFLICT),
             (ErrorCode::Internal, StatusCode::INTERNAL_SERVER_ERROR),
         ] {
             assert_eq!(status_of(&protocol(code)), expected, "protocol {code:?}");
@@ -287,10 +297,11 @@ mod tests {
     }
 
     #[test]
-    fn a_raw_holder_cap_refusal_keeps_its_problem_type() {
+    fn a_raw_cap_refusal_keeps_its_problem_type() {
         for (rule, slug) in [
             (StorageRule::HolderCapMemories, "holder-cap-memories"),
             (StorageRule::HolderCapCitedBytes, "holder-cap-cited-bytes"),
+            (StorageRule::SpaceCapMemories, "space-cap-memories"),
         ] {
             let problem = problem_for(
                 &ToolInvocationError::Tool(ToolError::Storage(refused(rule))),

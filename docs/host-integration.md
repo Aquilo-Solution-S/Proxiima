@@ -750,8 +750,21 @@ otherwise); an all-`None` cap lifts it. `holder_holdings` recounts from the
 rows for each holder in one statement, with no counter, so it answers on a
 store with no cap; zeros for a holder that holds nothing.
 
-A store with no cap writes no counter. The store's first cap counts the whole
-store, and lifting its last cap drops every counter. Every cap change holds
+A host can also cap what one space holds, whoever wrote it, with
+`set_space_cap(&scope, space, Some(memories))`; `None` lifts it and leaves the
+space uncapped. A cap needs a registered owner (`StorageError::Conflict`
+otherwise; lifting one that was never set does nothing), shares the counters, the regime and the SQL guard below
+(`proxiima_core.set_space_cap(space, memories)`), and its refusal is
+`ErrorCode::SpaceCapMemories`.
+
+```rust
+use proxiima::set_space_cap;
+
+set_space_cap(&scope, team_space, Some(50_000)).await?;
+```
+
+A store with no cap writes no counter. The store's first cap, of a holder or
+a space, counts the whole store, and lifting its last cap drops every counter. Every cap change holds
 the cap regime exclusively, so it waits for every write that is committing, a
 census never runs beside a write that saw an uncapped store, and no cap
 changes between a write's counting and its check. Between them, a write costs
@@ -759,7 +772,10 @@ two counter updates, one for its space and writer and one for its space's
 total, however much its holder holds. A cap refuses nothing the holder already
 holds. A cap change made in a transaction that also writes can lose a lock
 cycle with another writer: it answers `StorageError::Retryable` and the host
-runs it again.
+runs it again. Set the store's first cap, or lift its last, before the
+transaction writes memories, or in a transaction of its own: a census counts
+the rows the transaction already wrote as held, so its check sees no raise
+for them and does not refuse them.
 
 A host that must set a cap among its own writes calls the SQL function
 `proxiima_core.set_holder_cap(person, memories, cited_bytes)` in its own
@@ -768,8 +784,8 @@ transaction, as any raw-SQL host does. The SQL functions (`set_holder_cap`,
 the holder tables' policy does: the role must be the one that owns the tables
 and the scope setting must be `platform`; under any other role or scope, unset
 included, they answer `StorageRule::PlatformScopeRequired` and write nothing.
-`set_holder_cap` and `set_group_account` also refuse a transaction that is not
-READ COMMITTED.
+`set_holder_cap`, `set_space_cap` and `set_group_account` also refuse a
+transaction that is not READ COMMITTED.
 
 The engine counts a write where it commits, in the deferred constraint
 triggers it installs, and checks the caps once, in the commit it runs for
@@ -809,13 +825,18 @@ repointed blob), the transaction's own changes raised their count, and they end
 above the cap. A transaction that only forgets or erases is never refused,
 even when a forget promotes an older version citing a larger blob, and nor is a
 schema evolution; a holder over a lowered cap, or put over it by a departure,
-can still shrink. The refusal reaches a tool caller, and a `RequestBehavior`
-that inspects the `ToolError` from `next.run(call)`, as
-`ErrorCode::HolderCapMemories` or `ErrorCode::HolderCapCitedBytes` (REST `409`,
-MCP `-32600` with `data.code` `holder_cap_memories` or
-`holder_cap_cited_bytes`; see [protocol](protocol.md)); it is never
-`Internal`, including from a unit of work's commit, a transfer and a group
-move.
+can still shrink. A capped space is refused by the same rule, read from its
+total: the transaction added to it, its own changes raised the total, and the
+total ends above the cap. Every write that changes a space's total holds that
+total's row until it commits, so concurrent writers of one space count one
+after the other and a batch is counted whole: no order and no batch leaves a
+space above its cap, and the check takes no lock of its own. The refusal
+reaches a tool caller, and a `RequestBehavior` that inspects the `ToolError`
+from `next.run(call)`, as `ErrorCode::HolderCapMemories`,
+`ErrorCode::HolderCapCitedBytes` or `ErrorCode::SpaceCapMemories` (REST `409`,
+MCP `-32600` with `data.code` `holder_cap_memories`, `holder_cap_cited_bytes`
+or `space_cap_memories`; see [protocol](protocol.md)); it is never `Internal`,
+including from a unit of work's commit, a transfer and a group move.
 
 A head repointed by itself, on a connection a host controls, is counted but
 never refused: a forget that falls back to an older version must not be, so a
@@ -920,7 +941,7 @@ in `proxiima_core` is internal. What code outside core may name:
 | Memory rows in a view or trigger function | The view `proxiima_core.memory_version`: `t`, `handle`, `kind`, `owner_id`, `schema_id`, `origins`, `refs`, `forgotten_at`, `head` |
 | Lexical text in a spiice's own query | The pure functions `lexical_scrub`, `lexical_tsv`, `lexical_config`, `lexical_join`, `lexical_text_array` and `memory_entity_kind` |
 | The owner of a sidecar row's memory, in a hand-written insert | `proxiima::spiice::insert_memory_sidecar_row::<P>(tx, memory_id, permit, table, columns, bind)`: the insert `pg_sidecar!` runs. It takes the key column and the owner stamp from `P`'s `MEMORY_KEY_COLUMN` and `OWNER`, writes the memory's owner into `owner_id` when `OWNER` stamps one, and refuses a row whose memory is absent; table, column and cast names are checked identifiers, and `bind` adds the values from `$2` |
-| A person's caps and holdings, a group's account | `proxiima::set_holder_cap(&scope, person, HolderCap)` writes `proxiima_core.holder_cap`; `proxiima::holder_holdings(&scope, &[person])` reads what each holder holds; `proxiima::set_group_account(tx, group, Some(person))` names whom a group's memories count against when their writer has no role in it. Platform scope; see [holder caps](#holder-caps) |
+| A person's caps and holdings, a space's cap, a group's account | `proxiima::set_holder_cap(&scope, person, HolderCap)` writes `proxiima_core.holder_cap`; `proxiima::set_space_cap(&scope, space, Some(memories))` writes `proxiima_core.space_cap`; `proxiima::holder_holdings(&scope, &[person])` reads what each holder holds; `proxiima::set_group_account(tx, group, Some(person))` names whom a group's memories count against when their writer has no role in it. Platform scope; see [holder caps](#holder-caps) |
 | A read on a transaction the caller holds | The functions below, in `proxiima::spiice` |
 
 ### Owner policy

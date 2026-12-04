@@ -1280,11 +1280,11 @@ fn a_blob_over_the_cap_names_the_cap_in_the_error_data() {
     );
 }
 
-/// A host's holder cap is a well-formed request refused by the holder's
+/// A host's holder or space cap is a well-formed request refused by the
 /// holdings: -32600 with `data.code` naming which cap, from either the
 /// protocol error or the raw storage rule.
 #[test]
-fn a_holder_cap_refusal_names_its_cap_in_the_error_data() {
+fn a_cap_refusal_names_its_cap_in_the_error_data() {
     use proxiima_core::StorageRule;
     use proxiima_core::error::{ErrorCode, ProtocolError};
     for (protocol, rule, code) in [
@@ -1298,9 +1298,14 @@ fn a_holder_cap_refusal_names_its_cap_in_the_error_data() {
             StorageRule::HolderCapCitedBytes,
             "holder_cap_cited_bytes",
         ),
+        (
+            ErrorCode::SpaceCapMemories,
+            StorageRule::SpaceCapMemories,
+            "space_cap_memories",
+        ),
     ] {
         let from_protocol = mcp_tool_error_to_error_data(&ToolError::Protocol(
-            ProtocolError::holder_cap(protocol, "over the cap"),
+            ProtocolError::cap_reached(protocol, "over the cap"),
         ));
         let from_storage = mcp_tool_error_to_error_data(&ToolError::Storage(
             proxiima_core::StorageError::Refused {

@@ -48,6 +48,7 @@ pub mod schema_drop_guard_pg;
 pub mod search_projection_identity;
 pub mod search_sidecar;
 pub mod semantic_vector_index;
+pub mod space_cap;
 pub mod spiice_contract_acceptance;
 pub mod store_number;
 pub mod store_wide_tables;

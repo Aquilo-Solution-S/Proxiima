@@ -3215,6 +3215,36 @@ END;
 $function$;
 REVOKE ALL ON FUNCTION proxiima_core.holder_census() FROM PUBLIC;
 
+-- Whether the store keeps the holder counters: while some holder or some
+-- space has a cap (`Proxiima.HolderCaps.counterWork`). Callers hold the cap
+-- regime, so the answer cannot change before they commit.
+CREATE OR REPLACE FUNCTION proxiima_core.holder_counted()
+ RETURNS boolean
+ LANGUAGE sql
+ STABLE
+ SET search_path TO 'pg_catalog', 'proxiima_core', 'pg_temp'
+AS $function$
+    SELECT EXISTS (SELECT 1 FROM proxiima_core.holder_cap)
+        OR EXISTS (SELECT 1 FROM proxiima_core.space_cap)
+$function$;
+
+-- Delete every counter and this transaction's notes of them: the store's
+-- last cap was lifted, under the regime held exclusively.
+CREATE OR REPLACE FUNCTION proxiima_core.holder_counters_drop()
+ RETURNS void
+ LANGUAGE plpgsql
+ SET search_path TO 'pg_catalog', 'proxiima_core', 'pg_temp'
+AS $function$
+BEGIN
+    DELETE FROM proxiima_core.holder_blob;
+    DELETE FROM proxiima_core.holder_series;
+    DELETE FROM proxiima_core.holder_count;
+    DELETE FROM proxiima_core.holder_space_count;
+    PERFORM proxiima_core.holder_notes_clear();
+END;
+$function$;
+REVOKE ALL ON FUNCTION proxiima_core.holder_counters_drop() FROM PUBLIC;
+
 -- Set a holder's caps; all-NULL lifts them. The store's first cap counts the
 -- store, and lifting its last cap drops the counters
 -- (`Proxiima.HolderCaps.counterWork`). Either holds the cap regime
@@ -3238,23 +3268,55 @@ BEGIN
         END IF;
         PERFORM pg_advisory_xact_lock(proxiima_core.holder_regime_lock_key());
         DELETE FROM proxiima_core.holder_cap WHERE holder_id = cap_holder;
-        IF NOT EXISTS (SELECT 1 FROM proxiima_core.holder_cap) THEN
-            DELETE FROM proxiima_core.holder_blob;
-            DELETE FROM proxiima_core.holder_series;
-            DELETE FROM proxiima_core.holder_count;
-            DELETE FROM proxiima_core.holder_space_count;
-            PERFORM proxiima_core.holder_notes_clear();
+        IF NOT proxiima_core.holder_counted() THEN
+            PERFORM proxiima_core.holder_counters_drop();
         END IF;
         RETURN;
     END IF;
     PERFORM pg_advisory_xact_lock(proxiima_core.holder_regime_lock_key());
-    IF NOT EXISTS (SELECT 1 FROM proxiima_core.holder_cap) THEN
+    IF NOT proxiima_core.holder_counted() THEN
         PERFORM proxiima_core.holder_census();
     END IF;
     INSERT INTO proxiima_core.holder_cap (holder_id, memories, cited_bytes)
     VALUES (cap_holder, cap_memories, cap_cited_bytes)
     ON CONFLICT (holder_id) DO UPDATE
         SET memories = EXCLUDED.memories, cited_bytes = EXCLUDED.cited_bytes;
+END;
+$function$;
+
+-- Set a space's cap on the live memories it holds; NULL lifts it. Counts and
+-- drops the counters as set_holder_cap does, under the same regime held
+-- exclusively. A cap below the space's total refuses only what raises it.
+-- Platform scope, READ COMMITTED.
+CREATE OR REPLACE FUNCTION proxiima_core.set_space_cap(cap_space uuid, cap_memories bigint)
+ RETURNS void
+ LANGUAGE plpgsql
+ SET search_path TO 'pg_catalog', 'proxiima_core', 'pg_temp'
+AS $function$
+BEGIN
+    PERFORM proxiima_core.holder_cap_require_platform();
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'setting a space cap requires a READ COMMITTED transaction'
+            USING ERRCODE = 'PX001', CONSTRAINT = 'read_committed_required';
+    END IF;
+    IF cap_memories IS NULL THEN
+        IF NOT EXISTS (SELECT 1 FROM proxiima_core.space_cap WHERE space_id = cap_space) THEN
+            RETURN;
+        END IF;
+        PERFORM pg_advisory_xact_lock(proxiima_core.holder_regime_lock_key());
+        DELETE FROM proxiima_core.space_cap WHERE space_id = cap_space;
+        IF NOT proxiima_core.holder_counted() THEN
+            PERFORM proxiima_core.holder_counters_drop();
+        END IF;
+        RETURN;
+    END IF;
+    PERFORM pg_advisory_xact_lock(proxiima_core.holder_regime_lock_key());
+    IF NOT proxiima_core.holder_counted() THEN
+        PERFORM proxiima_core.holder_census();
+    END IF;
+    INSERT INTO proxiima_core.space_cap (space_id, memories)
+    VALUES (cap_space, cap_memories)
+    ON CONFLICT (space_id) DO UPDATE SET memories = EXCLUDED.memories;
 END;
 $function$;
 
@@ -3497,7 +3559,7 @@ DECLARE
     new_db numeric := 0;
 BEGIN
     PERFORM pg_advisory_xact_lock_shared(proxiima_core.holder_regime_lock_key());
-    IF NOT EXISTS (SELECT 1 FROM proxiima_core.holder_cap) THEN
+    IF NOT proxiima_core.holder_counted() THEN
         RETURN;
     END IF;
     -- Two reconciles of one series run one after the other, on its head row:
@@ -3615,9 +3677,11 @@ REVOKE ALL ON FUNCTION proxiima_core.holder_reconcile() FROM PUBLIC;
 -- noted, holds every capped holder it raised in id order, and refuses one
 -- when the transaction added something that counts against it, its own
 -- changes raised the holder's count, and the holder ends over its cap
--- (`Proxiima.HolderCaps.holderCapRefuses`). A transaction that only forgets
--- or erases, or a schema evolution, is never refused, and a holder over a
--- lowered cap or put over it by a departure can still shrink.
+-- (`Proxiima.HolderCaps.holderCapRefuses`). It refuses a capped space by the
+-- same rule, read from the space's total (`Proxiima.HolderCaps.holderCapRefuses`).
+-- A transaction that only forgets or erases, or a schema evolution, is never
+-- refused, and a holder or space over a lowered cap, or a holder put over it
+-- by a departure, can still shrink.
 CREATE OR REPLACE FUNCTION proxiima_core.holder_cap_commit_check()
  RETURNS void
  LANGUAGE plpgsql
@@ -3644,6 +3708,7 @@ DECLARE
     cap proxiima_core.holder_cap;
     held_memories bigint;
     held_bytes numeric;
+    over_space record;
 BEGIN
     IF COALESCE(current_setting('app.proxiima_holder_spaces', true), '') = '' THEN
         RETURN NULL;
@@ -3663,6 +3728,22 @@ BEGIN
                 USING ERRCODE = 'PX001', CONSTRAINT = 'holder_cap_cited_bytes';
         END IF;
     END LOOP;
+    -- A capped space this transaction added to and raised: its total row is
+    -- the transaction's own since its counters changed it, so no concurrent
+    -- write moves it before the commit (`Proxiima.HolderCaps.holderCapRefuses`).
+    SELECT r.space_id, t.memories AS held, c.memories AS cap INTO over_space
+      FROM (SELECT n.space_id FROM proxiima_core.holder_notes() n
+             GROUP BY n.space_id
+            HAVING bool_or(n.added) AND sum(n.memories) > 0) r
+      JOIN proxiima_core.space_cap c ON c.space_id = r.space_id
+      JOIN proxiima_core.holder_space_count t ON t.space_id = r.space_id
+     WHERE t.memories > c.memories
+     ORDER BY r.space_id
+     LIMIT 1;
+    IF FOUND THEN
+        RAISE EXCEPTION 'space holds % live memories, over its cap of %', over_space.held, over_space.cap
+            USING ERRCODE = 'PX001', CONSTRAINT = 'space_cap_memories';
+    END IF;
     PERFORM set_config('app.proxiima_scope', COALESCE(previous_scope, ''), true);
     RETURN NULL;
 END;
@@ -3700,7 +3781,7 @@ DECLARE
 BEGIN
     PERFORM pg_advisory_xact_lock_shared(proxiima_core.holder_regime_lock_key());
     PERFORM set_config('app.proxiima_scope', 'platform', true);
-    IF EXISTS (SELECT 1 FROM proxiima_core.holder_cap) THEN
+    IF proxiima_core.holder_counted() THEN
         PERFORM proxiima_core.holder_lock_trees(ARRAY[space]);
     END IF;
     PERFORM set_config('app.proxiima_scope', COALESCE(previous_scope, ''), true);
@@ -3725,7 +3806,7 @@ DECLARE
 BEGIN
     PERFORM pg_advisory_xact_lock_shared(proxiima_core.holder_regime_lock_key());
     PERFORM set_config('app.proxiima_scope', 'platform', true);
-    IF EXISTS (SELECT 1 FROM proxiima_core.holder_cap) THEN
+    IF proxiima_core.holder_counted() THEN
         PERFORM proxiima_core.holder_lock_trees(ARRAY(
             SELECT DISTINCT b.space_id FROM proxiima_core.holder_blob b WHERE b.blob_id = ANY (blobs)));
         PERFORM 1 FROM proxiima_core.holder_space_count

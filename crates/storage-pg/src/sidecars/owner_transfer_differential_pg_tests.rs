@@ -693,6 +693,7 @@ pub async fn dump_database(
                 | "embedding_route_revisions"
                 | "embedding_catch_ups"
                 | "holder_cap"
+                | "space_cap"
                 | "group_account"
                 | "holder_count"
                 | "holder_space_count"

@@ -189,6 +189,10 @@ pub enum StorageRule {
     /// The write would leave a holder's live memories citing more bytes than
     /// the host's cap for that person allows.
     HolderCapCitedBytes,
+    /// The write would leave a space holding more live memories than the
+    /// host's cap for that space allows, whoever wrote them
+    /// (`Proxiima.HolderCaps.holderCapRefuses`).
+    SpaceCapMemories,
     /// A group's account is one of its direct admins: naming another person,
     /// or ending or lowering the account's admin row while it is named
     /// (`Proxiima.HolderCaps.adminRowWriteAdmitted`).
@@ -218,7 +222,7 @@ pub enum RuleClass {
 
 impl StorageRule {
     /// Every known rule; [`StorageRule::Unknown`] is not among them.
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 25] = [
         Self::SchemaEvolutionCompleted,
         Self::SidecarNotDeclared,
         Self::MigrationLaneRequired,
@@ -240,6 +244,7 @@ impl StorageRule {
         Self::PlatformScopeRequired,
         Self::HolderCapMemories,
         Self::HolderCapCitedBytes,
+        Self::SpaceCapMemories,
         Self::GroupAccountAdmin,
         Self::OwnerRemoved,
         Self::GoalChangePinned,
@@ -270,6 +275,7 @@ impl StorageRule {
             Self::PlatformScopeRequired => "platform_scope_required",
             Self::HolderCapMemories => "holder_cap_memories",
             Self::HolderCapCitedBytes => "holder_cap_cited_bytes",
+            Self::SpaceCapMemories => "space_cap_memories",
             Self::GroupAccountAdmin => "group_account_admin",
             Self::OwnerRemoved => "owner_removed",
             Self::GoalChangePinned => "goal_change_pinned",
@@ -305,6 +311,7 @@ impl StorageRule {
             | Self::ClosedHandle
             | Self::HolderCapMemories
             | Self::HolderCapCitedBytes
+            | Self::SpaceCapMemories
             | Self::GroupAccountAdmin
             | Self::OwnerRemoved => RuleClass::Conflict,
             Self::MigrationLaneRequired

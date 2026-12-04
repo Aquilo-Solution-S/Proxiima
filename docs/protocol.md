@@ -326,7 +326,7 @@ own fallback.
 | Missing or invisible entity / route; unknown or expired MCP session | 404 |
 | Invalid input or unknown schema; malformed Host or CORS preflight | 400 |
 | Tool input requires unchanged admission (`input-not-admitted`) | 400 |
-| Idempotency, storage, or suppression conflict; a host's holder cap refused the write (`holder-cap-memories`, `holder-cap-cited-bytes`) | 409 |
+| Idempotency, storage, or suppression conflict; a host's holder or space cap refused the write (`holder-cap-memories`, `holder-cap-cited-bytes`, `space-cap-memories`) | 409 |
 | Request body over the listener's limit | 413 |
 | Layering violation | 422 |
 | Tool failure (`tool-failure`, the tool's text) | 422 |
@@ -335,9 +335,11 @@ own fallback.
 | MCP session limit reached (`session-limit-reached`, retryable) | 503 |
 | Internal/deployment failure | 500 |
 
-A write a host's holder cap refuses fails over MCP with JSON-RPC `-32600` and
-`error.data` `{"code": "holder_cap_memories"}` or `{"code": "holder_cap_cited_bytes"}`
-(REST `409`, type `holder-cap-memories` or `holder-cap-cited-bytes`).
+A write a host's holder or space cap refuses fails over MCP with JSON-RPC
+`-32600` and `error.data` `{"code": "holder_cap_memories"}`,
+`{"code": "holder_cap_cited_bytes"}` or `{"code": "space_cap_memories"}`
+(REST `409`, type `holder-cap-memories`, `holder-cap-cited-bytes` or
+`space-cap-memories`).
 
 A memory on another store that the store did not answer for (it failed, timed
 out, or answered for a different memory) is never reported as missing: nothing

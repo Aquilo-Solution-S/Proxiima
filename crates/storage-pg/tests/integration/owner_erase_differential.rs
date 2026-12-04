@@ -683,6 +683,9 @@ pub const DROPPED_TABLES: &[&str] = &[
     // accounts of groups, declared `EraseRule::Never` like `owners`.
     "holder_cap",
     "group_account",
+    // Added after the baseline by 0085: the host's caps on a space, declared
+    // `EraseRule::Never` like `owners`.
+    "space_cap",
     // The counters follow the heads through the holder triggers.
     "holder_count",
     "holder_space_count",

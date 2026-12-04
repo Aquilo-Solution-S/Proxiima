@@ -43,6 +43,9 @@ pub enum ErrorCode {
     /// The host's cap on the bytes cited by the live memories of a person the
     /// write counts against refused it.
     HolderCapCitedBytes,
+    /// The host's cap on the live memories of the space the write adds to
+    /// refused it.
+    SpaceCapMemories,
     Internal,
 }
 
@@ -64,6 +67,7 @@ impl ErrorCode {
             Self::CapacityExhausted => "capacity_exhausted",
             Self::HolderCapMemories => "holder_cap_memories",
             Self::HolderCapCitedBytes => "holder_cap_cited_bytes",
+            Self::SpaceCapMemories => "space_cap_memories",
             Self::Internal => "internal",
         }
     }
@@ -159,15 +163,17 @@ impl ProtocolError {
         }
     }
 
-    /// A host's cap on a holder the write counts against refused it: `code`
-    /// says which cap. The request is legal and the holder's holdings forbid
-    /// it, so the holder or the host must act before the same write can
-    /// succeed.
+    /// A host's cap on a holder or a space the write counts against refused
+    /// it: `code` says which cap. The request is legal and the holdings forbid
+    /// it, so the holder, the space's members or the host must act before the
+    /// same write can succeed.
     #[must_use]
-    pub fn holder_cap(code: ErrorCode, message: impl Into<String>) -> Self {
+    pub fn cap_reached(code: ErrorCode, message: impl Into<String>) -> Self {
         debug_assert!(matches!(
             code,
-            ErrorCode::HolderCapMemories | ErrorCode::HolderCapCitedBytes
+            ErrorCode::HolderCapMemories
+                | ErrorCode::HolderCapCitedBytes
+                | ErrorCode::SpaceCapMemories
         ));
         Self {
             code,

@@ -53,15 +53,15 @@ def adminRowWriteAdmitted : (isAccount : Bool) → AdminRowWrite → Bool
   | true, .endOrLowerAdmin => false
   | true, .other | false, .endOrLowerAdmin | false, .other => true
 
-/-- A change of one holder's cap. -/
+/-- A change of one holder's or one space's cap. -/
 inductive CapChange where
-  /-- The store's first cap. -/
+  /-- The store's first cap, of a holder or a space. -/
   | firstCap
-  /-- A cap set while another holder has one. -/
+  /-- A cap set while another holder or space has one. -/
   | furtherCap
   /-- Lifting the store's last cap. -/
   | lastLift
-  /-- Lifting a cap while another holder keeps one. -/
+  /-- Lifting a cap while another holder or space keeps one. -/
   | furtherLift
   deriving DecidableEq
 
@@ -131,7 +131,7 @@ inductive HolderEvent where
   | settles
   deriving DecidableEq
 
-/-- The commit-time check refuses a holder only when the transaction added for it, its own changes raised the holder's count, and the holder ends over the cap; a holder over a lowered cap can still shrink, and a departure that puts an account over its cap refuses its next adding write and no forget. -/
+/-- The commit-time check refuses a holder only when the transaction added for it, its own changes raised the holder's count, and the holder ends over the cap; a holder over a lowered cap can still shrink, and a departure that puts an account over its cap refuses its next adding write and no forget. A space cap, which bounds the live memories one space holds whoever holds them, refuses a capped space by the same rule, read from the space's total. The check takes no lock for it: the transaction holds that total since its `counters` step, so concurrent writers of one space count one after the other and a batch is counted whole, and neither leaves a space over its cap. -/
 def holderCapRefuses : HolderEvent → (raised : Bool) → (overCap : Bool) → Bool
   | .adds, true, true => true
   | .adds, true, false | .adds, false, true | .adds, false, false
