@@ -5014,7 +5014,6 @@ END
 $function$;
 
 -- Generated candidate functions: search_candidates.rs and vector_index.rs.
-CREATE INDEX IF NOT EXISTS projection_owner_schema_t_idx ON proxiima_core.projection (owner_id, schema_id, memory_id DESC);
 DO $install_candidate$
 DECLARE original_role name := current_user;
 BEGIN

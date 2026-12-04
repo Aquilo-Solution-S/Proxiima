@@ -343,19 +343,19 @@ fn candidate_definitions_for_projection(
             .push("(")
             .push(ARGUMENT_TYPES)
             .push(");");
-        let mut artifact = Artifact {
-            forward: installed,
+        // A spiice may already have run its table migration. Its index
+        // belongs to the projection table and survives function replacement.
+        let forward = if matches!(kind, CandidateKind::Lexical) && schema != "proxiima_core" {
+            let mut sql = crate::projection::install_recency_index(table)?;
+            sql.push("\n").push_text(&installed);
+            sql
+        } else {
+            installed
+        };
+        let artifact = Artifact {
+            forward,
             inverse: drop_function,
         };
-        // A spiice may already have run its projection-table migration.
-        // Install the access path with the query that uses it.
-        if matches!(kind, CandidateKind::Lexical) {
-            let index = crate::projection::recency_index(table)?;
-            let mut forward = index.forward;
-            forward.push("\n").push_text(&artifact.forward);
-            artifact.forward = forward;
-            artifact.inverse.push("\n").push_text(&index.inverse);
-        }
         definitions.push(CandidateDefinition {
             signature,
             body,

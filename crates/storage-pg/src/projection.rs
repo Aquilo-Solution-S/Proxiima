@@ -204,19 +204,32 @@ pub fn projection_artifacts(
     }))
 }
 
-/// The ordered range read by the schema's lexical candidate function. An
-/// existing spiice projection receives it when its candidates are migrated.
-pub(crate) fn recency_index(table: &str) -> Result<Artifact, StorageError> {
-    let (schema, _) = split_qualified(table)?;
-    let mut forward = SqlText::new("CREATE INDEX IF NOT EXISTS projection_owner_schema_t_idx ON ");
-    forward
-        .push_ident(&PgIdent::table(table)?)
-        .push(" (owner_id, schema_id, memory_id DESC);");
-    let mut inverse = SqlText::new("DROP INDEX IF EXISTS ");
-    inverse
-        .push_ident(&PgIdent::name(schema)?)
-        .push(".projection_owner_schema_t_idx;");
-    Ok(Artifact { forward, inverse })
+/// Install the table's recency access path on a populated spiice during
+/// migration. PostgreSQL chooses an available name; the table can already
+/// have an equivalent index from its own migrations.
+pub(crate) fn install_recency_index(table: &str) -> Result<SqlText, StorageError> {
+    let table = PgIdent::table(table)?;
+    let mut relation = SqlText::new("");
+    relation.push_ident(&table);
+    Ok(SqlText::fill(
+        "DO $recency_index$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_index i
+        JOIN pg_catalog.pg_class idx ON idx.oid = i.indexrelid
+        JOIN pg_catalog.pg_class rel ON rel.oid = i.indrelid
+        JOIN pg_catalog.pg_namespace ns ON ns.oid = rel.relnamespace
+        WHERE i.indrelid = '{table}'::regclass AND i.indisvalid AND i.indpred IS NULL
+          AND starts_with(pg_catalog.pg_get_indexdef(idx.oid),
+                format('CREATE INDEX %I ON %I.%I USING btree (owner_id, schema_id, memory_id DESC)',
+                       idx.relname, ns.nspname, rel.relname))
+    ) THEN
+        CREATE INDEX ON {table} (owner_id, schema_id, memory_id DESC);
+    END IF;
+END
+$recency_index$;",
+        &[("{table}", &relation)],
+    ))
 }
 
 /// The `CREATE TABLE` of a projection table and, in a spiice's schema, the

@@ -314,6 +314,9 @@ async fn migrated_spiice_presence_skips_an_owners_other_schemas() -> TestResult 
     let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
     let neighbour = OwnerId::from(UserId::new(Uuid::now_v7()));
     create_docs_projection(pool).await?;
+    // The spiice chose this name for its own GIN before the upgrade.
+    sqlx::query("CREATE INDEX projection_owner_schema_t_idx ON proxiima_docs.projection USING gin (search_tsv)")
+        .execute(pool).await?;
     super::super::hot_path_plans::seed_projection_corpus(pool, owner, "needle", 4_000).await?;
     super::super::hot_path_plans::seed_projection_corpus(pool, neighbour, "needle", 1).await?;
     sqlx::query(
@@ -325,6 +328,24 @@ async fn migrated_spiice_presence_skips_an_owners_other_schemas() -> TestResult 
     .execute(pool)
     .await?;
     install_docs_candidates(pool).await?;
+    install_docs_candidates(pool).await?;
+    let indexes: Vec<String> = sqlx::query_scalar(
+        "SELECT indexdef FROM pg_indexes WHERE schemaname = 'proxiima_docs'
+          AND tablename = 'projection' ORDER BY indexname",
+    )
+    .fetch_all(pool)
+    .await?;
+    assert_eq!(
+        indexes.len(),
+        3,
+        "primary key, original GIN and one ordered index: {indexes:?}"
+    );
+    assert!(
+        indexes
+            .iter()
+            .any(|ddl| ddl.contains("projection_owner_schema_t_idx")
+                && ddl.ends_with("USING gin (search_tsv)"))
+    );
     sqlx::query("VACUUM (ANALYZE) proxiima_docs.projection")
         .execute(pool)
         .await?;
