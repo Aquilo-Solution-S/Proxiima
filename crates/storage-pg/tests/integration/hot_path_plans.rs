@@ -361,9 +361,8 @@ async fn hot_path_plans_use_expected_indexes() {
         );
         // Both relevance stages of the migrated function read the same
         // composite GIN with the owner in its index condition, one with the
-        // exact query and one with the rescue query. The recency statement
-        // may walk the primary key backwards instead, as a recency single
-        // pass may: which is cheaper depends on how dense the matches are.
+        // exact query and one with the rescue query. Recency can also
+        // read an owner/schema range in newest-first order.
         let projections = [projection.clone()];
         let [exact, rescue, _] = staged_candidate_sql_for_tests(&projections)?;
         for stage in [exact, rescue] {
@@ -1233,6 +1232,28 @@ async fn a_large_owner_authorizes_only_its_window() {
                      window of {LEXICAL_WINDOW} on {LARGE_OWNER_NOTES} notes"
                 );
             }
+        }
+
+        // A missing schema and an idle owner's newest match both resolve in an
+        // owner/schema index range, even when the neighbour has newer matches.
+        for schema in ["core/agent-derivation-v1", "core/agent-note-v1"] {
+            let reads = "SELECT seq_tup_read + idx_tup_fetch FROM pg_stat_xact_user_tables
+                           WHERE schemaname = 'proxiima_core' AND relname = 'projection'";
+            let before: i64 = sqlx::query_scalar(reads).fetch_one(&mut *tx).await?;
+            let found: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM proxiima_core.search_lexical_candidates(
+                    'body', 1, NULL, NULL, NULL, NULL, $1, ARRAY[$2::text], true, true, true, NULL, false))",
+            )
+            .bind(&owners)
+            .bind(schema)
+            .fetch_one(&mut *tx)
+            .await?;
+            let after: i64 = sqlx::query_scalar(reads).fetch_one(&mut *tx).await?;
+            assert_eq!(found, schema == "core/agent-note-v1");
+            assert!(
+                after - before <= 4,
+                "{schema}: read {} projection tuples", after - before
+            );
         }
 
         let [exact, _, rescue, _] = staged_probe_sql_for_tests(projections)?;

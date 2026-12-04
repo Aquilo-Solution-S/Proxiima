@@ -389,13 +389,11 @@ fn execution(candidates: &LexicalCandidates) -> SqlText {
 }
 
 fn single_pass_execution(query: &RankedCandidates) -> SqlText {
-    let mut sql = SqlText::new("RETURN QUERY EXECUTE ");
-    sql.push_sql_literal(&query.body)
-        .push(" || CASE WHEN recency THEN ' ORDER BY ")
-        .push(RankedCandidates::order_sql(SearchOrder::Recency))
-        .push("' ELSE ' ORDER BY ")
-        .push(RankedCandidates::order_sql(SearchOrder::Relevance))
-        .push("' END || ' LIMIT $2' ")
+    let mut sql = SqlText::new("RETURN QUERY EXECUTE CASE WHEN recency THEN ");
+    sql.push_sql_literal(&query.statement(SearchOrder::Recency))
+        .push(" ELSE ")
+        .push_sql_literal(&query.statement(SearchOrder::Relevance))
+        .push(" END ")
         .push_text(&using("query_text", "candidate_limit", ""));
     sql
 }
@@ -412,11 +410,6 @@ fn single_pass_execution(query: &RankedCandidates) -> SqlText {
 /// Recency order interleaves the two kinds, so one statement over both serves
 /// it. Each stage runs as [`stage_execution`] runs it, for `stage_limit` rows.
 fn staged_execution(stages: &StagedCandidates) -> SqlText {
-    let order_by = |order| {
-        let mut sql = SqlText::new("' ORDER BY ");
-        sql.push(RankedCandidates::order_sql(order)).push("'");
-        sql
-    };
     let by_recency = |recency: SqlText, relevance: SqlText| {
         SqlText::fill(
             "CASE WHEN do_recency THEN {recency} ELSE {relevance} END",
@@ -425,24 +418,21 @@ fn staged_execution(stages: &StagedCandidates) -> SqlText {
     };
     let merged = stage_execution(
         &literal(&stages.merged.probe(SearchOrder::Recency)),
-        &literal(&stages.merged.full().body),
-        &order_by(SearchOrder::Recency),
+        &literal(&stages.merged.full().statement(SearchOrder::Recency)),
     );
     let exact = stage_execution(
         &by_recency(
             literal(&stages.exact.probe(SearchOrder::Recency)),
             literal(&stages.exact.probe(SearchOrder::Relevance)),
         ),
-        &literal(&stages.exact.full().body),
         &by_recency(
-            order_by(SearchOrder::Recency),
-            order_by(SearchOrder::Relevance),
+            literal(&stages.exact.full().statement(SearchOrder::Recency)),
+            literal(&stages.exact.full().statement(SearchOrder::Relevance)),
         ),
     );
     let rescue = stage_execution(
         &literal(&stages.rescue.probe(SearchOrder::Relevance)),
-        &literal(&stages.rescue.full().body),
-        &order_by(SearchOrder::Relevance),
+        &literal(&stages.rescue.full().statement(SearchOrder::Relevance)),
     );
     SqlText::fill(
         "DECLARE
@@ -503,7 +493,7 @@ END;",
 /// rows than its budget and so every matching row, they are exactly the rows
 /// `full` returns. Otherwise rows beyond the probe may belong in the window,
 /// and the stage runs `full`.
-fn stage_execution(probe: &SqlText, full: &SqlText, order: &SqlText) -> SqlText {
+fn stage_execution(probe: &SqlText, full: &SqlText) -> SqlText {
     let bound = ", exact_tsq, rescue_tsq";
     SqlText::fill(
         "    stage_seen := 0;
@@ -525,7 +515,7 @@ fn stage_execution(probe: &SqlText, full: &SqlText, order: &SqlText) -> SqlText 
                       ORDER BY u.ord;
         stage_count := cardinality(out_t);
     ELSE
-        RETURN QUERY EXECUTE {full} || {order} || ' LIMIT $2' {using}
+        RETURN QUERY EXECUTE {full} {using}
         GET DIAGNOSTICS stage_count = ROW_COUNT;
     END IF;",
         &[
@@ -536,7 +526,6 @@ fn stage_execution(probe: &SqlText, full: &SqlText, order: &SqlText) -> SqlText 
                 &crate::verbs::query::probe_limit_sql("stage_limit"),
             ),
             ("{full}", full),
-            ("{order}", order),
             ("{using}", &using("analyzed", "stage_limit", bound)),
         ],
     )
@@ -851,7 +840,7 @@ mod tests {
             ),
             (
                 stages.exact.probe(SearchOrder::Recency),
-                "ORDER BY p.memory_id DESC",
+                "ORDER BY p.owner_id, p.schema_id, p.memory_id DESC",
             ),
             (
                 stages.rescue.probe(SearchOrder::Relevance),
@@ -859,7 +848,7 @@ mod tests {
             ),
             (
                 stages.merged.probe(SearchOrder::Recency),
-                "ORDER BY p.memory_id DESC",
+                "ORDER BY p.owner_id, p.schema_id, p.memory_id DESC",
             ),
         ] {
             let probe = probe.as_str();

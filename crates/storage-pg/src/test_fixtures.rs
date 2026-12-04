@@ -208,6 +208,7 @@ pub async fn stage_previous_head(
     .execute(&mut *transaction)
     .await?;
     for statement in [
+        "DROP INDEX proxiima_core.projection_owner_schema_t_idx",
         "DROP INDEX proxiima_core.memory_via_idx",
         "DROP INDEX proxiima_core.goal_caller_request_key,
              proxiima_core.goal_replay_declaration_caller_key,

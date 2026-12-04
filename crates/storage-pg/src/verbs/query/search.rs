@@ -1523,9 +1523,10 @@ fn ranked_projection_sql(
         .map(|parts| parts.body(&admit).statement(candidate_order(req)))
 }
 
-/// One ranked query body, before its closed ordering and limit.
+/// The unbounded matching rows and the bounded per-pair recency statement.
 pub(crate) struct RankedCandidates {
     pub(crate) body: SqlText,
+    recency: SqlText,
 }
 
 impl RankedCandidates {
@@ -1536,8 +1537,14 @@ impl RankedCandidates {
         }
     }
 
-    #[cfg(any(test, feature = "testkit"))]
-    fn statement(&self, order: SearchOrder) -> SqlText {
+    pub(crate) fn statement(&self, order: SearchOrder) -> SqlText {
+        match order {
+            SearchOrder::Relevance => self.globally_ranked(order),
+            SearchOrder::Recency => self.recency.clone(),
+        }
+    }
+
+    fn globally_ranked(&self, order: SearchOrder) -> SqlText {
         let mut sql = self.body.clone();
         sql.push("\n          ORDER BY ")
             .push(Self::order_sql(order))
@@ -1814,18 +1821,14 @@ fn ranked_projection_sql_parts(
     if per_language {
         select.push(", lang_tsq lt");
     }
-    select.push(
-        "
-          WHERE p.owner_id = ANY($7::uuid[])
-            AND p.schema_id = ANY($8::text[])",
-    );
+    let mut filters = SqlText::new("");
     if per_language {
-        select.push(
+        filters.push(
             "
             AND lt.config = p.lexical_language",
         );
     }
-    select
+    filters
         .push(
             "
             AND (",
@@ -1844,7 +1847,12 @@ fn ranked_projection_sql_parts(
                  OR proxiima_core.memory_created_at(p.memory_id) <= $5)
             AND ($6::uuid IS NULL OR p.memory_id < $6)",
     );
-    Ok(RankedParts { ctes, select, tail })
+    Ok(RankedParts {
+        ctes,
+        select,
+        filters,
+        tail,
+    })
 }
 
 /// One ranked query, split where its statements place their authorization:
@@ -1853,6 +1861,7 @@ fn ranked_projection_sql_parts(
 struct RankedParts {
     ctes: Vec<SqlText>,
     select: SqlText,
+    filters: SqlText,
     tail: SqlText,
 }
 
@@ -1867,26 +1876,69 @@ impl RankedParts {
         sql
     }
 
-    /// The statement that authorizes each matching row with `admit_pred`.
-    fn body(&self, admit_pred: &SqlText) -> RankedCandidates {
-        let mut body = self.with(None);
-        body.push_text(&self.select)
-            .push_text(admit_pred)
+    fn matches(&self, scope: &'static str, admit: &SqlText) -> SqlText {
+        let mut sql = self.select.clone();
+        sql.push(" WHERE ")
+            .push(scope)
+            .push_text(&self.filters)
+            .push_text(admit)
             .push_text(&self.tail);
-        RankedCandidates { body }
+        sql
     }
 
-    /// The first [`probe_limit_sql`] of `$2` matching rows in `order`, ranked
-    /// on the projection alone, then each one's authorization in that order.
+    /// The newest K rows of the union must be among the newest K of each
+    /// owner/schema pair. Keep the two range keys in the inner ordering.
+    /// With scalar equality PostgreSQL discards them as constant sort keys
+    /// and can walk the global primary key past every newer neighbour.
+    /// Singleton ANY keeps the range ordering visible to the planner.
+    fn newest(&self, admit: &SqlText, limit: &SqlText) -> SqlText {
+        let mut sql = SqlText::new(
+            " SELECT page.t, page.schema_id, page.lexical_score
+               FROM (SELECT DISTINCT unnest($7::uuid[]) AS owner_id) owners
+              CROSS JOIN (SELECT DISTINCT unnest($8::text[]) AS schema_id) schemas
+              CROSS JOIN LATERAL (",
+        );
+        sql.push_text(&self.matches(
+            "p.owner_id = ANY(ARRAY[owners.owner_id]) AND p.schema_id = ANY(ARRAY[schemas.schema_id])",
+            admit,
+        ))
+        .push(" ORDER BY p.owner_id, p.schema_id, p.memory_id DESC LIMIT ")
+        .push_text(limit)
+        .push(") page ORDER BY page.t DESC LIMIT ")
+        .push_text(limit);
+        sql
+    }
+
+    fn scoped_matches(&self, admit: &SqlText) -> SqlText {
+        self.matches(
+            "p.owner_id = ANY($7::uuid[]) AND p.schema_id = ANY($8::text[])",
+            admit,
+        )
+    }
+
+    /// The full statement applies authorization before taking any window.
+    fn body(&self, admit: &SqlText) -> RankedCandidates {
+        let mut body = self.with(None);
+        body.push_text(&self.scoped_matches(admit));
+        let mut recency = self.with(None);
+        recency.push_text(&self.newest(admit, &SqlText::new("$2::bigint")));
+        RankedCandidates { body, recency }
+    }
+
     fn probe(&self, order: SearchOrder) -> SqlText {
         let mut top = SqlText::new("top_proj AS MATERIALIZED (");
-        top.push_text(&self.select)
-            .push_text(&self.tail)
-            .push("\n          ORDER BY ")
-            .push(RankedCandidates::order_sql(order))
-            .push("\n          LIMIT ")
-            .push_text(&probe_limit_sql("$2::bigint"))
-            .push(")");
+        let limit = probe_limit_sql("$2::bigint");
+        let admit = SqlText::new("");
+        match order {
+            SearchOrder::Recency => top.push_text(&self.newest(&admit, &limit)),
+            SearchOrder::Relevance => top
+                .push_text(&self.scoped_matches(&admit))
+                .push(" ORDER BY ")
+                .push(RankedCandidates::order_sql(order))
+                .push(" LIMIT ")
+                .push_text(&limit),
+        };
+        top.push(")");
         let mut sql = self.with(Some(&top));
         sql.push(
             "
@@ -3412,9 +3464,8 @@ pub fn substring_candidate_sql_for_tests(
         .ok_or_else(|| StorageError::Internal("no substring leg in the projections".into()))
 }
 
-/// The single pass of `search_lexical_candidates`: what the migrated function
-/// runs for a spiice whose bands overlap, and the rows, in their order, that
-/// the staged function returns for one whose bands do not. It binds the
+/// Global-sort reference for the lexical function: the rows, order and
+/// scores its per-pair windows and staged execution must preserve. It binds the
 /// function's parameters in order, all but `recency`, which picks the
 /// ordering.
 ///
@@ -3430,7 +3481,7 @@ pub fn ranked_candidate_sql_for_tests(
     let spiice = core_band_scan(projections)
         .ok_or_else(|| StorageError::Internal("no ranked arm in the projections".into()))?;
     candidate_statement(&spiice, QuerySide::Analyzed, RankedRows::Both)
-        .map(|query| query.statement(candidate_order_of(recency)))
+        .map(|query| query.globally_ranked(candidate_order_of(recency)))
 }
 
 /// The stages of the migrated `search_lexical_candidates` function, for the
