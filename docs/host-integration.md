@@ -753,9 +753,9 @@ store with no cap; zeros for a holder that holds nothing.
 A host can also cap what one space holds, whoever wrote it, with
 `set_space_cap(&scope, space, Some(memories))`; `None` lifts it and leaves the
 space uncapped. A cap needs a registered owner (`StorageError::Conflict`
-otherwise; lifting one that was never set does nothing), shares the counters, the regime and the SQL guard below
 (`proxiima_core.set_space_cap(space, memories)`), and its refusal is
-`ErrorCode::SpaceCapMemories`.
+`ErrorCode::SpaceCapMemories`, whose message names neither the space's
+count nor its cap: a writer may not read the whole space.
 
 ```rust
 use proxiima::set_space_cap;
