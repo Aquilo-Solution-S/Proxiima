@@ -38,9 +38,11 @@ impl ToolError {
         match self {
             Self::InvalidInput(_) | Self::InputNotAdmitted => ToolErrorKind::InvalidInput,
             Self::NotFound(_) => ToolErrorKind::NotFound,
-            Self::NotAuthorized(_) | Self::LayeringViolation(_) | Self::Unavailable(_) => {
-                ToolErrorKind::InvalidRequest
-            }
+            Self::NotAuthorized(_)
+            | Self::LayeringViolation(_)
+            | Self::Unavailable(_)
+            | Self::SpacesUnsearched { .. }
+            | Self::Failure(_) => ToolErrorKind::InvalidRequest,
             Self::Protocol(e) => match e.code {
                 crate::error::ErrorCode::InvalidArgument => ToolErrorKind::InvalidInput,
                 crate::error::ErrorCode::NotFound => ToolErrorKind::NotFound,
@@ -113,7 +115,6 @@ impl ToolError {
                 | crate::StorageError::MigrationRequired { .. } => ToolErrorKind::Internal,
             },
             Self::StoreUnavailable { .. } => ToolErrorKind::StoreUnavailable,
-            Self::Failure(_) => ToolErrorKind::InvalidRequest,
             Self::Other(_) => ToolErrorKind::Internal,
         }
     }

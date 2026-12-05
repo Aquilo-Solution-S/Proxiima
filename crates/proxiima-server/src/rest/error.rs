@@ -71,6 +71,11 @@ fn tool_problem(err: &ToolError, instance: &str) -> Problem {
             "unavailable",
             "Capability unavailable",
         ),
+        ToolError::SpacesUnsearched { .. } => (
+            Status::SERVICE_UNAVAILABLE,
+            "spaces-unsearched",
+            "Spaces unsearched",
+        ),
         ToolError::StoreUnavailable { .. } => (
             Status::SERVICE_UNAVAILABLE,
             "store-unavailable",
@@ -432,10 +437,21 @@ mod tests {
         }
     }
 
-    /// Declared backpressure is a `503` with its own `type`, and its
-    /// `detail` keeps the backlog depth: a client that reads `500
-    /// internal` cannot tell a full outbox from a broken substrate, and
-    /// retries either the same way.
+    /// A semantic search that could not search its spaces is a 503 with its
+    /// own type, not the missing capability's `unavailable`.
+    #[test]
+    fn an_unsearched_refusal_is_a_503_with_its_own_type() {
+        let err = ToolInvocationError::Tool(ToolError::SpacesUnsearched {
+            unsearched_spaces: vec!["current".into()],
+        });
+        let problem = problem_for(&err, "/v1/tools/core_search_memories");
+        assert_eq!(status_of(&err), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            problem.to_json()["type"],
+            "https://proxiima.dev/errors/spaces-unsearched"
+        );
+    }
+
     /// #480: an other store that did not answer is a retryable 503 with its
     /// own type, not a 404.
     #[test]
@@ -449,6 +465,10 @@ mod tests {
         );
     }
 
+    /// Declared backpressure is a `503` with its own `type`, and its
+    /// `detail` keeps the backlog depth: a client that reads `500
+    /// internal` cannot tell a full outbox from a broken substrate, and
+    /// retries either the same way.
     #[test]
     fn an_exhausted_outbox_is_a_503_with_its_own_type() {
         let err = ToolInvocationError::Tool(ToolError::Storage(StorageError::PublicationRefused(

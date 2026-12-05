@@ -2029,23 +2029,11 @@ fn answered_owners(page: &super::SearchMemoriesOutput) -> Vec<uuid::Uuid> {
 /// `Proxiima.Search.unroutedSemanticSpace`.
 #[tokio::test]
 async fn every_space_semantic_search_leaves_out_and_names_unrouted_spaces() {
-    use crate::embedding::{BoundEmbeddingClient, QueryInstruction, QueryInstructions, QueryTask};
     let (ctx, owners, router) = twenty_readable_spaces(crate::SpiiceRegistry::new());
     let (unrouted, refused, unworded) = (owners[7], owners[8], owners[9]);
     router.set_owner(unrouted, None);
     router.refuse(refused, "no route for this space");
-    let oversized = QueryInstruction::new(format!("{}{{query}}", "x".repeat(65_536)))
-        .expect("template holds the placeholder");
-    router.set_owner(
-        unworded,
-        Some(
-            BoundEmbeddingClient::bind(Arc::new(RecordingEmbedding::default()))
-                .expect("384 is a lane")
-                .with_query_instructions(
-                    QueryInstructions::default().with_instruction(QueryTask::DEFAULT, oversized),
-                ),
-        ),
-    );
+    router.set_owner(unworded, Some(unworded_client()));
     let mut search = args(SearchMemoriesMode::Semantic);
     search.all_spaces = true;
     search.limit = 50;
@@ -2071,14 +2059,42 @@ async fn every_space_semantic_search_leaves_out_and_names_unrouted_spaces() {
     assert_eq!(unsearched, left_out);
 }
 
-/// A semantic search over every space with no routed space searches none,
-/// so it is refused.
+/// A bound client whose query instruction no query fits under the rendered
+/// cap, so its route cannot word any search.
+fn unworded_client() -> crate::embedding::BoundEmbeddingClient {
+    use crate::embedding::{BoundEmbeddingClient, QueryInstruction, QueryInstructions, QueryTask};
+    let oversized = QueryInstruction::new(format!("{}{{query}}", "x".repeat(65_536)))
+        .expect("template holds the placeholder");
+    BoundEmbeddingClient::bind(Arc::new(RecordingEmbedding::default()))
+        .expect("384 is a lane")
+        .with_query_instructions(
+            QueryInstructions::default().with_instruction(QueryTask::DEFAULT, oversized),
+        )
+}
+
+/// The spaces a refusal names, sorted.
+fn refused_spaces(err: ToolError) -> Vec<String> {
+    let ToolError::SpacesUnsearched {
+        mut unsearched_spaces,
+    } = err
+    else {
+        panic!("a refusal naming its spaces: {err:?}")
+    };
+    unsearched_spaces.sort_unstable();
+    unsearched_spaces
+}
+
+/// A semantic search over every space that can search none is refused, and
+/// the refusal names every space: those without a route, one whose route
+/// lookup is refused and one whose route cannot word the query.
 #[tokio::test]
-async fn every_space_semantic_search_without_a_routed_space_is_refused() {
+async fn every_space_semantic_search_without_a_routed_space_is_refused_naming_each() {
     let (ctx, owners, router) = twenty_readable_spaces(crate::SpiiceRegistry::new());
     for owner in &owners {
         router.set_owner(*owner, None);
     }
+    router.refuse(owners[8], "no route for this space");
+    router.set_owner(owners[9], Some(unworded_client()));
     let mut search = args(SearchMemoriesMode::Semantic);
     search.all_spaces = true;
 
@@ -2086,30 +2102,40 @@ async fn every_space_semantic_search_without_a_routed_space_is_refused() {
         .await
         .expect_err("no space can be searched");
 
-    assert!(
-        matches!(err, ToolError::Unavailable(ref message) if message.starts_with(super::SEMANTIC_SEARCH_UNAVAILABLE)),
-        "{err:?}"
-    );
+    let mut every: Vec<String> = std::iter::once("current".to_owned())
+        .chain(
+            owners[1..]
+                .iter()
+                .map(|owner| owner.into_inner().to_string()),
+        )
+        .collect();
+    every.sort_unstable();
+    assert_eq!(refused_spaces(err), every);
 }
 
-/// A named space is searched or refused: a semantic search naming a space
-/// without a route is refused, though another named space has one.
+/// A named space is searched or refused: a semantic search naming spaces
+/// without a usable route is refused naming each, here one without a route
+/// and one whose route cannot word the query, though another named space
+/// has one.
 #[tokio::test]
 async fn a_named_space_without_a_route_refuses_a_semantic_search() {
     let (ctx, owners, router) = twenty_readable_spaces(crate::SpiiceRegistry::new());
-    let unrouted = owners[7];
+    let (unrouted, unworded) = (owners[7], owners[9]);
     router.set_owner(unrouted, None);
+    router.set_owner(unworded, Some(unworded_client()));
+    let named = [unrouted, unworded].map(|owner| owner.into_inner().to_string());
     let mut search = args(SearchMemoriesMode::Semantic);
-    search.spaces = vec!["current".into(), unrouted.into_inner().to_string()];
+    search.spaces = std::iter::once("current".to_owned())
+        .chain(named.clone())
+        .collect();
 
     let err = <super::SearchMemoriesTool as Tool>::call(ctx, search)
         .await
         .expect_err("a named space is never left out");
 
-    assert!(
-        matches!(err, ToolError::Unavailable(ref message) if message.ends_with(&unrouted.into_inner().to_string())),
-        "{err:?}"
-    );
+    let mut named = named.to_vec();
+    named.sort_unstable();
+    assert_eq!(refused_spaces(err), named);
 }
 
 /// The next page of a semantic search over every space reads the spaces

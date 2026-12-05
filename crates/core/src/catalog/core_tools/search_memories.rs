@@ -22,8 +22,6 @@ use super::memory::search::{NeighborEdge, neighbor_edges_from_rows};
 use super::memory::util::MAX_TAGS;
 use super::memory_spaces::ResolvedMemorySpace;
 
-const SEMANTIC_SEARCH_UNAVAILABLE: &str =
-    "semantic search unavailable: no embedding client is configured for space";
 const EMBEDDING_PROVIDER_UNAVAILABLE: &str =
     "semantic search unavailable: embedding provider error";
 const DEFAULT_BODY_MAX_CHARS: usize = crate::MAX_TEXT_CAP_CHARS;
@@ -1452,10 +1450,11 @@ async fn owner_route(
 /// wording without calling any embedding provider yet, so continuations can
 /// validate route identity and reuse page one's query vectors directly.
 ///
-/// A pure Semantic request fails when an Owner has no current route — there
-/// is no lexical fallback to degrade to — unless the search covers every
-/// readable space (`every_space`): then that Owner is left out of the plans,
-/// and the request fails only when every Owner was left out
+/// A pure Semantic request has no lexical fallback for an Owner without a
+/// usable route (none, or one that cannot word the query). Over every
+/// readable space (`every_space`) that Owner is left out of the plans while
+/// another is searched; otherwise the request is refused with
+/// [`ToolError::SpacesUnsearched`] naming every such space
 /// (`Proxiima.Search.unroutedSemanticSpace`). On page one (`!is_continuation`),
 /// Hybrid marks unrouted or route-failed Owners `None` so they degrade to
 /// lexical (`Proxiima.Embeddings.routeFailure`). On a continuation that does
@@ -1508,7 +1507,7 @@ async fn resolve_owner_routes(
     )
     .await;
     let mut plans = Vec::with_capacity(spaces.len());
-    let mut first_refusal = None;
+    let mut unsearched = Vec::new();
     for (space, route_result) in spaces.into_iter().zip(routes) {
         let route = match route_result {
             Ok(route) => route,
@@ -1528,48 +1527,35 @@ async fn resolve_owner_routes(
                 crate::embedding::EmbeddingRoute::none()
             }
         };
-        // `Err` is a Semantic request's refusal of this space.
-        let planned = match route.current_client() {
-            Some(client) => {
-                match client.try_render_query(query, crate::embedding::QueryTask::DEFAULT) {
-                    Ok(wording) => Ok(Some(PlannedRoute {
-                        client: client.clone(),
-                        wording,
-                        revision: route.revision(),
-                    })),
-                    Err(refusal) => {
-                        tracing::warn!(
-                            space = %space.key,
-                            error = %refusal,
-                            "rendered search query exceeded expansion ceiling",
-                        );
-                        if matches!(requested, SearchMode::Semantic) {
-                            Err(ToolError::Unavailable(
-                                EMBEDDING_PROVIDER_UNAVAILABLE.to_string(),
-                            ))
-                        } else {
-                            Ok(None)
-                        }
-                    }
+        let planned = route.current_client().and_then(|client| {
+            match client.try_render_query(query, crate::embedding::QueryTask::DEFAULT) {
+                Ok(wording) => Some(PlannedRoute {
+                    client: client.clone(),
+                    wording,
+                    revision: route.revision(),
+                }),
+                Err(refusal) => {
+                    tracing::warn!(
+                        space = %space.key,
+                        error = %refusal,
+                        "rendered search query exceeded expansion ceiling",
+                    );
+                    None
                 }
             }
-            None if matches!(requested, SearchMode::Semantic) => Err(ToolError::Unavailable(
-                format!("{SEMANTIC_SEARCH_UNAVAILABLE} {}", space.key),
-            )),
-            None => Ok(None),
-        };
+        });
         match planned {
-            Ok(route) => plans.push(OwnerRoutePlan { space, route }),
-            // `Proxiima.Search.unroutedSemanticSpace`.
-            Err(refusal) if every_space => {
-                first_refusal.get_or_insert(refusal);
-            }
-            Err(refusal) => return Err(refusal),
+            None if matches!(requested, SearchMode::Semantic) => unsearched.push(space),
+            route => plans.push(OwnerRoutePlan { space, route }),
         }
     }
-    match first_refusal {
-        Some(refusal) if plans.is_empty() => Err(refusal),
-        _ => Ok(plans),
+    // `Proxiima.Search.unroutedSemanticSpace`.
+    if unsearched.is_empty() || (every_space && !plans.is_empty()) {
+        Ok(plans)
+    } else {
+        Err(ToolError::SpacesUnsearched {
+            unsearched_spaces: unsearched.into_iter().map(|space| space.key).collect(),
+        })
     }
 }
 
@@ -1626,10 +1612,14 @@ async fn embed_owner_routes(
     // another Owner's scores or `min_score` admission.
     let mut lanes = Vec::with_capacity(plans.len());
     for (plan, slot) in plans.into_iter().zip(slots) {
+        // A Semantic plan without a route was refused in routing; a Hybrid
+        // one degrades here.
         let semantic = match slot {
-            None => Err(format!("{SEMANTIC_SEARCH_UNAVAILABLE} {}", plan.space.key)),
+            None => Err(ToolError::SpacesUnsearched {
+                unsearched_spaces: vec![plan.space.key.clone()],
+            }),
             Some(at) => match &embedded[at] {
-                Err(err) => Err(err.clone()),
+                Err(err) => Err(ToolError::Unavailable(err.clone())),
                 Ok(vector) => Ok((vector.clone(), clients[at].1.clone())),
             },
         };
@@ -1645,7 +1635,7 @@ async fn embed_owner_routes(
                 );
                 LaneArm::Degraded
             }
-            (Err(err), _) => return Err(ToolError::Unavailable(err)),
+            (Err(err), _) => return Err(err),
         };
         lanes.push(OwnerLane {
             space: plan.space,
