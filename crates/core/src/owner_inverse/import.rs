@@ -71,9 +71,21 @@ pub enum OwnerImportRefusal {
     UndeclaredColumn { table: String, column: String },
     #[error("this store already holds the series {handle}")]
     SeriesHeld { handle: Uuid },
-    #[error("a pin names {target}, which this store holds or erased and the stream does not carry")]
+    /// Also what a second owner meets when its memories and those of an
+    /// owner imported before it pin each other's: one import per owner does
+    /// not take two such owners into one store.
+    #[error(
+        "a pin names {target}, which this store holds or erased and the stream does not \
+         carry; two owners whose memories pin each other's are not imported into one store \
+         one after the other"
+    )]
     PinTargetHeld { target: Uuid },
-    #[error("{target} is a version of the stream that a row here already pins as an endpoint")]
+    /// The same limit, met from the other side.
+    #[error(
+        "{target} is a version of the stream that a row here already pins as an endpoint; \
+         two owners whose memories pin each other's are not imported into one store one \
+         after the other"
+    )]
     PinnedAsEndpoint { target: Uuid },
 }
 

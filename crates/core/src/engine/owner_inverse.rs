@@ -337,6 +337,13 @@ impl Engine {
     /// unavailable endpoint, admitted only when this store holds nothing
     /// under that id. Vectors are left to the embedding reconcile pass.
     ///
+    /// One import takes one owner. Two owners whose memories pin each
+    /// other's, such as a person and a team, are not imported into one store
+    /// one after the other: whichever arrives second is refused
+    /// ([`crate::OwnerImportRefusal::PinTargetHeld`] or
+    /// [`crate::OwnerImportRefusal::PinnedAsEndpoint`]), because its rows would turn
+    /// the other's endpoints into edges neither stream carried.
+    ///
     /// Requires the authority port's import grant for the stream's owner
     /// ([`crate::storage_ports::OwnerEraseAuthorityPort::may_import_owner`]).
     ///

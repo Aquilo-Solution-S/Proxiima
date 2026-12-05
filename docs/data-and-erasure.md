@@ -295,7 +295,10 @@ the source reads as unavailable, not as erased. An import is refused by name
 when the owner was removed from this store or is registered as the other
 kind, when this store already holds one of its series or a memory one of its
 pins names, or when a row here already pins one of its versions as an
-endpoint, so no import forges an edge whichever stream arrives first. It
+endpoint, so no import forges an edge whichever stream arrives first. One
+import takes one owner: two owners whose memories pin each other's, such as
+a person and a team, are not imported into one store one after the other,
+since whichever arrives second is refused. It
 holds the owner's exclusive fence, the one an erase of that owner takes, and
 one transaction writes it, so a refused or failed import leaves nothing
 behind.
