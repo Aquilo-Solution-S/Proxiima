@@ -295,7 +295,10 @@ $function$;
 -- version to its target, that the platform transaction writing the import
 -- declared. A target this store holds is never admitted this way, so an
 -- import cannot forge an edge into a memory it does not carry, and no other
--- write's pin is admitted by it.
+-- write's pin is admitted by it. The declaration is evidence only inside the
+-- platform scope, the store's own code, which the owner import's read pass
+-- is the one writer of; an owner-scoped write can neither reach that scope
+-- nor carry the setting past its transaction.
 CREATE OR REPLACE FUNCTION proxiima_core.import_endpoint_permits(
     caller_scope text, source uuid, pin uuid
 ) RETURNS boolean
@@ -315,12 +318,14 @@ AS $function$
 $function$;
 REVOKE ALL ON FUNCTION proxiima_core.import_endpoint_permits(text, uuid, uuid) FROM PUBLIC;
 
--- An owner import reads each row through the row type of its table, with the
--- store's own input functions, before it writes any: the first row and
--- column whose value the type does not take, or no row. A whole row is tried
--- first, and only a row that fails is read again column by column.
+-- An owner import reads each row through its table's row contract before it
+-- writes any: every value through the column type's input function, no NULL
+-- in a NOT NULL column the row names, and every CHECK constraint of the table
+-- not false. The answer is the first row that fails, with its column or its
+-- constraint, or no row. A column the row does not name takes its default at
+-- the insert, so only the columns the row names are judged.
 CREATE OR REPLACE FUNCTION proxiima_core.import_row_fault(target regclass, rows jsonb)
- RETURNS TABLE(row_index bigint, column_name text)
+ RETURNS TABLE(row_index bigint, column_name text, rule_name text)
  LANGUAGE plpgsql
  STABLE
  SET search_path TO 'pg_catalog', 'proxiima_core', 'pg_temp'
@@ -328,31 +333,76 @@ AS $function$
 DECLARE
     candidate record;
     field record;
+    required name;
+    rule record;
+    failing bigint;
 BEGIN
-    FOR candidate IN
-        SELECT r.value, r.ordinality FROM jsonb_array_elements(rows) WITH ORDINALITY AS r
+    BEGIN
+        EXECUTE format('SELECT count(*) FROM jsonb_populate_recordset(NULL::%s, $1)', target)
+            USING rows;
+    EXCEPTION WHEN data_exception THEN
+        -- Some row fails: find the first, and the first of its columns that
+        -- fails alone.
+        FOR candidate IN
+            SELECT r.value, r.ordinality FROM jsonb_array_elements(rows) WITH ORDINALITY AS r
+        LOOP
+            BEGIN
+                EXECUTE format('SELECT jsonb_populate_record(NULL::%s, $1)', target)
+                    USING candidate.value;
+            EXCEPTION WHEN data_exception THEN
+                row_index := candidate.ordinality - 1;
+                column_name := NULL;
+                FOR field IN
+                    SELECT f.key, f.value FROM jsonb_each(candidate.value) AS f ORDER BY f.key
+                LOOP
+                    BEGIN
+                        EXECUTE format('SELECT jsonb_populate_record(NULL::%s, $1)', target)
+                            USING jsonb_build_object(field.key, field.value);
+                    EXCEPTION WHEN data_exception THEN
+                        column_name := field.key;
+                        EXIT;
+                    END;
+                END LOOP;
+                RETURN NEXT;
+                RETURN;
+            END;
+        END LOOP;
+    END;
+    FOR required IN
+        SELECT a.attname FROM pg_catalog.pg_attribute a
+         WHERE a.attrelid = target AND a.attnum > 0 AND NOT a.attisdropped AND a.attnotnull
+         ORDER BY a.attnum
     LOOP
-        BEGIN
-            EXECUTE format('SELECT jsonb_populate_record(NULL::%s, $1)', target)
-                USING candidate.value;
-        EXCEPTION WHEN data_exception THEN
-            FOR field IN SELECT f.key, f.value FROM jsonb_each(candidate.value) AS f ORDER BY f.key
-            LOOP
-                BEGIN
-                    EXECUTE format('SELECT jsonb_populate_record(NULL::%s, $1)', target)
-                        USING jsonb_build_object(field.key, field.value);
-                EXCEPTION WHEN data_exception THEN
-                    row_index := candidate.ordinality - 1;
-                    column_name := field.key;
-                    RETURN NEXT;
-                    RETURN;
-                END;
-            END LOOP;
-            row_index := candidate.ordinality - 1;
-            column_name := NULL;
+        SELECT r.ordinality - 1 INTO failing
+          FROM jsonb_array_elements(rows) WITH ORDINALITY AS r
+         WHERE r.value -> required::text = 'null'::jsonb
+         ORDER BY r.ordinality LIMIT 1;
+        IF FOUND THEN
+            row_index := failing;
+            column_name := required::text;
             RETURN NEXT;
             RETURN;
-        END;
+        END IF;
+    END LOOP;
+    FOR rule IN
+        SELECT k.conname, pg_catalog.pg_get_expr(k.conbin, k.conrelid) AS expression
+          FROM pg_catalog.pg_constraint k
+         WHERE k.conrelid = target AND k.contype = 'c'
+         ORDER BY k.conname
+    LOOP
+        EXECUTE format(
+            'SELECT r.import_row_ord - 1 FROM (SELECT e.ord AS import_row_ord, '
+            '(jsonb_populate_record(NULL::%s, e.v)).* '
+            'FROM jsonb_array_elements($1) WITH ORDINALITY AS e(v, ord)) r '
+            'WHERE (%s) IS FALSE ORDER BY 1 LIMIT 1',
+            target, rule.expression)
+            INTO failing USING rows;
+        IF failing IS NOT NULL THEN
+            row_index := failing;
+            rule_name := rule.conname::text;
+            RETURN NEXT;
+            RETURN;
+        END IF;
     END LOOP;
 END;
 $function$;

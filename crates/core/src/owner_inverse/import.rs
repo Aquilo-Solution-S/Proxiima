@@ -75,6 +75,8 @@ pub enum OwnerImportRefusal {
     MissingColumn { table: String, column: String },
     #[error("a row of {table} holds a value of {column} this store cannot read")]
     BadValue { table: String, column: String },
+    #[error("a row of {table} breaks the store's rule {rule}")]
+    BrokenRule { table: String, rule: String },
     #[error("a row of {table} names in {column} a row the stream does not carry")]
     UnresolvedReference { table: String, column: String },
     #[error("this store already holds the series {handle}")]
@@ -279,7 +281,7 @@ pub fn series_column(surface: &Surface) -> Option<&'static str> {
 pub struct OwnerImport {
     header: OwnerExportHeader,
     staged: Vec<StagedSurface>,
-    left: BTreeMap<&'static str, usize>,
+    left: Vec<StagedSurface>,
     pins: Vec<OwnerExportPin>,
     versions: BTreeSet<Uuid>,
     endpoints: BTreeSet<Uuid>,
@@ -318,7 +320,6 @@ impl OwnerImport {
             });
         }
         let mut staged = Vec::new();
-        let mut left = BTreeMap::new();
         for (table, rows) in streamed {
             if rows.is_empty() {
                 continue;
@@ -359,13 +360,9 @@ impl OwnerImport {
         check_version_keys(&staged, &versions)?;
         let endpoints = endpoints(&pins, &versions)?;
         let replay = replay_order(&staged, &pins, &versions)?;
-        staged.retain(|surface| match surface.surface.import {
-            ImportRule::Left { .. } => {
-                left.insert(surface.surface.table, surface.rows.len());
-                false
-            }
-            _ => true,
-        });
+        let (left, staged) = staged
+            .into_iter()
+            .partition(|surface| matches!(surface.surface.import, ImportRule::Left { .. }));
         Ok(Self {
             header,
             staged,
@@ -399,9 +396,10 @@ impl OwnerImport {
         &self.staged
     }
 
-    /// The rows checked and counted but left out, by table.
+    /// The rows read like every other but left out and counted: storage
+    /// reads them through its row contract and writes none of them.
     #[must_use]
-    pub const fn left(&self) -> &BTreeMap<&'static str, usize> {
+    pub fn left(&self) -> &[StagedSurface] {
         &self.left
     }
 

@@ -519,7 +519,9 @@ const STATE_SURFACES: &[Surface] = &[
                   bundle carries, not portable owner content",
         },
         import: ImportRule::NotWritten {
-            why: "a request is replayed only at the store it was made at; the same request sent here is a new one",
+            why: "an import carries memory, not authority: a request is replayed only at the store \
+                  that admitted it, and the imported goal keeps its key, so the same request sent \
+                  here answers a conflict",
         },
         forget: ForgetRule::Keep {
             why: "Goal replay remains exact after a referenced Memory is forgotten",
