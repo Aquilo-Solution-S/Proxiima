@@ -687,6 +687,24 @@ fn an_unanswered_store_is_a_server_error_naming_the_store() {
     );
 }
 
+/// A semantic search that could not search its spaces is a -32600 whose
+/// data names every one of them, in the shape `unsearched_spaces` has on a
+/// result.
+#[test]
+fn an_unsearched_refusal_names_every_space_in_the_error_data() {
+    let err = mcp_tool_error_to_error_data(&ToolError::SpacesUnsearched {
+        unsearched_spaces: vec!["current".into(), "space-b".into()],
+    });
+    assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_REQUEST);
+    assert_eq!(
+        err.data,
+        Some(serde_json::json!({
+            "code": "spaces_unsearched",
+            "unsearched_spaces": ["current", "space-b"],
+        }))
+    );
+}
+
 #[test]
 fn caller_self_perspective_metadata_errors_are_invalid_params() {
     let args = serde_json::json!({

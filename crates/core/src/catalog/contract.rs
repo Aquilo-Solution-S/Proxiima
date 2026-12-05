@@ -655,6 +655,17 @@ pub enum ToolError {
     /// than redacted to a generic internal-server-error (REST 503).
     #[error("{0}")]
     Unavailable(String),
+    /// A semantic search that could not search these spaces by meaning:
+    /// each has no embedding route it could use. Their keys are the ones
+    /// `core_search_memories` names in `unsearched_spaces` when it searches
+    /// the others (`Proxiima.Search.unroutedSemanticSpace`); a refusal names
+    /// every one of them. Like [`Self::Unavailable`], a permanent
+    /// precondition, not a retryable outage.
+    #[error(
+        "semantic search unavailable: no usable embedding route for {}",
+        unsearched_spaces.join(", ")
+    )]
+    SpacesUnsearched { unsearched_spaces: Vec<String> },
     /// Another store did not answer (timed out, failed, or answered for a
     /// different memory). Says nothing about whether the memory exists, and
     /// is retryable. The message names the store number only: the port's

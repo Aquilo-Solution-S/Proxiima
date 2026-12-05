@@ -332,6 +332,7 @@ own fallback.
 | Tool failure (`tool-failure`, the tool's text) | 422 |
 | Missing capability or publication capacity exhausted | 503 |
 | Another store did not answer (`store-unavailable`, retryable) | 503 |
+| Semantic search could not search its spaces (`spaces-unsearched`) | 503 |
 | MCP session limit reached (`session-limit-reached`, retryable) | 503 |
 | Internal/deployment failure | 500 |
 
@@ -340,6 +341,13 @@ A write a host's holder or space cap refuses fails over MCP with JSON-RPC
 `{"code": "holder_cap_cited_bytes"}` or `{"code": "space_cap_memories"}`
 (REST `409`, type `holder-cap-memories`, `holder-cap-cited-bytes` or
 `space-cap-memories`).
+
+A semantic `core_search_memories` that can search none of its spaces by
+meaning, or that names a space it cannot, fails over MCP with JSON-RPC `-32600`
+and `error.data` `{"code": "spaces_unsearched", "unsearched_spaces": [...]}`,
+every such space's key (REST `503`, type `spaces-unsearched`). Over
+`all_spaces` with another space searched, the result names them in
+`unsearched_spaces` instead.
 
 A memory on another store that the store did not answer for (it failed, timed
 out, or answered for a different memory) is never reported as missing: nothing

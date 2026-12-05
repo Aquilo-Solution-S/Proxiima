@@ -7584,7 +7584,7 @@ a search takes, never what it answers.
 | no | yes | refuse |
 | no | no | refuse |
 
-- unrouted semantic space: A search over every readable space leaves out, and names, a space it cannot search by vector while another space is searched; a named space is refused, and so is a search whose every covered space would be left out.
+- unrouted semantic space: A search over every readable space leaves out, and names, a space it cannot search by vector while another space is searched; a named space is refused, and so is a search whose every covered space would be left out; a refusal names every space it could not search.
 
 | search mode | supplied | keep semantic weight |
 | --- | --- | --- |

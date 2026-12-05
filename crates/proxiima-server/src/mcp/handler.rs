@@ -738,6 +738,9 @@ const CAPACITY_EXHAUSTED_CODE: &str = "capacity_exhausted";
 /// `error.data.code` for another store that did not answer: retryable, and
 /// never -32602 (a client would read that as "no such memory").
 const STORE_UNAVAILABLE_CODE: &str = "store_unavailable";
+/// `error.data.code` of a semantic search that could not search its spaces,
+/// with their keys as `data.unsearched_spaces`.
+const SPACES_UNSEARCHED_CODE: &str = "spaces_unsearched";
 const IDEMPOTENCY_CONFLICT_CODE: &str = "idempotency_conflict";
 
 /// `error.data.code` of a blob over the store's cap, with the cap in bytes as `data.max_bytes`.
@@ -745,7 +748,9 @@ const BLOB_TOO_LARGE_CODE: &str = "blob_too_large";
 
 /// Classify an [`ToolError`] by JSON-RPC code: caller-input faults —
 /// including references to missing entities — → `invalid_params` (-32602);
-/// well-formed-but-illegal requests → `invalid_request` (-32600); declared
+/// well-formed-but-illegal requests → `invalid_request` (-32600), a semantic
+/// search that could not search its spaces with `data.code`
+/// `spaces_unsearched` and their keys as `data.unsearched_spaces`; declared
 /// backpressure → server error (-32000) with `data.code`
 /// `capacity_exhausted` and the message verbatim; another store that did
 /// not answer → server error (-32000) with `data.code` `store_unavailable`
@@ -759,7 +764,10 @@ pub fn mcp_tool_error_to_error_data(err: &ToolError) -> ErrorData {
             ErrorData::invalid_params(err.client_message(), blob_too_large_data(err))
         }
         ToolErrorKind::InvalidRequest => {
-            if let Some(data) = idempotency_conflict_data(err).or_else(|| cap_data(err)) {
+            if let Some(data) = idempotency_conflict_data(err)
+                .or_else(|| cap_data(err))
+                .or_else(|| spaces_unsearched_data(err))
+            {
                 ErrorData::invalid_request(err.client_message(), Some(data))
             } else {
                 ErrorData::invalid_request(err.client_message(), None)
@@ -812,6 +820,16 @@ fn cap_data(err: &ToolError) -> Option<serde_json::Value> {
         _ => return None,
     };
     Some(serde_json::json!({ "code": code }))
+}
+
+fn spaces_unsearched_data(err: &ToolError) -> Option<serde_json::Value> {
+    match err {
+        ToolError::SpacesUnsearched { unsearched_spaces } => Some(serde_json::json!({
+            "code": SPACES_UNSEARCHED_CODE,
+            "unsearched_spaces": unsearched_spaces,
+        })),
+        _ => None,
+    }
 }
 
 fn blob_too_large_data(err: &ToolError) -> Option<serde_json::Value> {

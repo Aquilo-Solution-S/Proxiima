@@ -69,6 +69,11 @@ pub enum CoreMcpError {
         kind: ToolErrorKind,
         message: String,
     },
+    /// A semantic search that could not search these spaces, by the keys
+    /// `core_search_memories` names in `unsearched_spaces`
+    /// ([`proxiima_core::ToolError::SpacesUnsearched`]).
+    #[error("semantic search unavailable: no usable embedding route for {}", unsearched_spaces.join(", "))]
+    SpacesUnsearched { unsearched_spaces: Vec<String> },
 }
 
 impl CoreMcpError {
@@ -77,6 +82,7 @@ impl CoreMcpError {
         match self {
             Self::NotAuthorized(_) => CoreMcpErrorKind::NotAuthorized,
             Self::NotFound(_) => CoreMcpErrorKind::NotFound,
+            Self::SpacesUnsearched { .. } => CoreMcpErrorKind::InvalidRequest,
             Self::Tool { kind, .. } => match kind {
                 ToolErrorKind::InvalidInput => CoreMcpErrorKind::InvalidInput,
                 ToolErrorKind::NotFound => CoreMcpErrorKind::NotFound,
@@ -92,6 +98,9 @@ impl CoreMcpError {
         match err {
             ToolInvocationError::NotAuthorized(tool) => Self::NotAuthorized(tool),
             ToolInvocationError::ToolNotFound(tool) => Self::NotFound(tool),
+            ToolInvocationError::Tool(proxiima_core::ToolError::SpacesUnsearched {
+                unsearched_spaces,
+            }) => Self::SpacesUnsearched { unsearched_spaces },
             ToolInvocationError::Tool(err) => Self::Tool {
                 kind: err.kind(),
                 message: err.to_string(),
@@ -531,6 +540,25 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// A host calling through the facade reads the spaces a semantic search
+    /// could not search as a list, never from the message.
+    #[test]
+    fn facade_error_mapping_keeps_the_unsearched_spaces() {
+        let err = CoreMcpError::from_invocation_error(ToolInvocationError::Tool(
+            ToolError::SpacesUnsearched {
+                unsearched_spaces: vec!["current".into(), "space-b".into()],
+            },
+        ));
+
+        assert_eq!(err.kind(), CoreMcpErrorKind::InvalidRequest);
+        assert_eq!(
+            err,
+            CoreMcpError::SpacesUnsearched {
+                unsearched_spaces: vec!["current".into(), "space-b".into()],
+            }
+        );
     }
 
     #[test]
