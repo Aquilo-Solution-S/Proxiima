@@ -13,8 +13,9 @@ use super::leg_fixtures::{
     BESPOKE_TRANSFER_LEG_OVER_A_NON_MOVE, DERIVED_FROM_A_LOOP, DERIVED_FROM_MEMORY,
     DERIVED_FROM_NOWHERE, DERIVED_FROM_THE_EXCLUDED, ERASED_BUT_EXCLUDED,
     FOLLOW_WITH_NOTHING_TO_SET, HOST_MANAGED_EXPORTS, HOST_STATE_WITHOUT_OWNER_COLUMN,
-    NON_CORE_BESPOKE_ERASE_LEG, NON_CORE_BESPOKE_TRANSFER_LEG, NON_CORE_DEDUPE,
-    PER_ROW_ON_THE_WRONG_COLUMN, UNDELETABLE_SURFACE, UNFORGETTABLE_SURFACE, UNMOVABLE_SURFACE,
+    IMPORT_OF_UNCARRIED_ROWS, NON_CORE_BESPOKE_ERASE_LEG, NON_CORE_BESPOKE_TRANSFER_LEG,
+    NON_CORE_DEDUPE, PER_ROW_ON_THE_WRONG_COLUMN, SERIES_HEAD_OF_A_DERIVED_SURFACE,
+    UNDELETABLE_SURFACE, UNFORGETTABLE_SURFACE, UNMOVABLE_SURFACE,
     UNREACHABLE_ALLOWLIST_EXPORT_SURFACE, UNREACHABLE_EXPORT_SURFACE,
 };
 use super::projection_fixtures::{
@@ -734,6 +735,32 @@ fn each_contract_cross_check_rejects_its_own_shape() {
             },
         ),
         (
+            "an import takes rows the export does not carry",
+            |registry| registry.contracts.push(&IMPORT_OF_UNCARRIED_ROWS),
+            |err| {
+                matches!(
+                    err,
+                    SpiiceRegistryError::ImportDisagreesWithExport {
+                        table: "test_spiice.thing_v1",
+                        ..
+                    }
+                )
+            },
+        ),
+        (
+            "a series head is rebuilt from a surface the export derives too",
+            |registry| registry.contracts.push(&SERIES_HEAD_OF_A_DERIVED_SURFACE),
+            |err| {
+                matches!(
+                    err,
+                    SpiiceRegistryError::ImportDisagreesWithExport {
+                        table: "test_spiice.thing_v1",
+                        ..
+                    }
+                )
+            },
+        ),
+        (
             "two surfaces are derived from each other",
             |registry| registry.contracts.push(&DERIVED_FROM_A_LOOP),
             |err| matches!(err, SpiiceRegistryError::DerivedFromUnexported { .. }),
@@ -1114,5 +1141,43 @@ fn projection_language_admission_matches_ledger_vectors() {
         );
         let result = SpiiceRegistry::validate_projection_language(&contract, &schema);
         assert_eq!(result.is_ok(), out, "{declaration}: {result:?}");
+    }
+}
+
+/// The import rule a freeze admits for each export, as the ledger decides it.
+#[test]
+fn import_rules_agree_with_exports_as_the_ledger_vectors_say() {
+    use crate::spiice::{ExportRule, ImportRule, Rebuild};
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../tests/ledger_vectors.json"))
+            .expect("valid ledger vectors");
+    let rows = vectors["Proxiima.ErasureExport.importInverse"]
+        .as_array()
+        .expect("import inverse vectors");
+    assert_eq!(rows.len(), 18);
+    for row in rows {
+        let export = match row["in"][0].as_str() {
+            Some("rows") => ExportRule::Rows,
+            Some("derivedFrom") => ExportRule::DerivedFrom {
+                source: "proxiima_core.memory",
+                why: "a vector",
+            },
+            Some("excluded") => ExportRule::Excluded { why: "a vector" },
+            _ => panic!("unrecognized export input: {row}"),
+        };
+        let import = match row["in"][1].as_str() {
+            Some("taken") => ImportRule::Taken,
+            Some("left") => ImportRule::Left { why: "a vector" },
+            Some("refused") => ImportRule::Refused { why: "a vector" },
+            Some("rebuiltSeriesHead") => ImportRule::Rebuilt(Rebuild::SeriesHead),
+            Some("rebuiltLexicalProjection") => ImportRule::Rebuilt(Rebuild::LexicalProjection),
+            Some("notWritten") => ImportRule::NotWritten { why: "a vector" },
+            _ => panic!("unrecognized import input: {row}"),
+        };
+        assert_eq!(
+            Some(import.agrees_with(export)),
+            row["out"].as_bool(),
+            "{row}"
+        );
     }
 }

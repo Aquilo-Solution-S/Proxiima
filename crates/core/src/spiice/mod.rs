@@ -44,13 +44,14 @@ pub use contract::{
     BAND_NAME_EXACT, BAND_NAME_RESCUE, BAND_NAME_SUBSTRING, Band, BandComparability, CORE_ORDINAL,
     CoreBandName, CoreBandNameParseError, CounterRule, DEFAULT_RANK_WEIGHTS, DbConstraint,
     DbTrigger, EmbedUnit, EmbeddingRecipe, EmbeddingSlot, Enforcement, EraseLeg, EraseRule,
-    ExportRule, ForgetLeg, ForgetRule, HostStateEraseDisposition, KeyShape, LanguagePolicy,
-    PROJECTION_MEMORY_COLUMN, PROJECTION_MEMORY_FK, PROJECTION_TABLE_NAME, ProjectionDecl,
-    ProjectionSpec, Provenance, RankSource, ResolvedEmbedUnit, ResourceAnswer, ResourceContract,
-    RetiredFactContract, SLOT_DEFAULT, SchemaContract, SchemaRef, SearchProjectionDecl,
-    SpiiceContract, SubstringArm, Surface, TS_RANK_NORMALIZATION_LOG_LENGTH_SCALE,
-    TS_RANK_NORMALIZATION_NONE, TS_RANK_NORMALIZATION_SCALE, TSVECTOR_WEIGHT_CLASSES, ToolContract,
-    TransferLeg, TransferRule, WEIGHT_UNIFORM, WeightedField,
+    ExportRule, ForgetLeg, ForgetRule, HostStateEraseDisposition, ImportRule, KeyShape,
+    LanguagePolicy, PROJECTION_MEMORY_COLUMN, PROJECTION_MEMORY_FK, PROJECTION_TABLE_NAME,
+    ProjectionDecl, ProjectionSpec, Provenance, RankSource, Rebuild, ResolvedEmbedUnit,
+    ResourceAnswer, ResourceContract, RetiredFactContract, SLOT_DEFAULT, SchemaContract, SchemaRef,
+    SearchProjectionDecl, SpiiceContract, SubstringArm, Surface,
+    TS_RANK_NORMALIZATION_LOG_LENGTH_SCALE, TS_RANK_NORMALIZATION_NONE,
+    TS_RANK_NORMALIZATION_SCALE, TSVECTOR_WEIGHT_CLASSES, ToolContract, TransferLeg, TransferRule,
+    WEIGHT_UNIFORM, WeightedField,
 };
 pub use descriptor::{SpiiceDescriptor, SpiiceProvenance};
 pub use error::{ProjectionRenderProperty, SpiiceRegistryError};

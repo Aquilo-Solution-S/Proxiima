@@ -58,6 +58,9 @@ const COPY_SURFACE: Surface = Surface {
         source: "proxiima_core.memory",
         why: "the fixture only observes the erase callback",
     },
+    import: proxiima_core::spiice::ImportRule::NotWritten {
+        why: "a test surface no import writes",
+    },
     forget: ForgetRule::Keep {
         why: "the fixture copy follows explicit lifecycle erasure only",
     },

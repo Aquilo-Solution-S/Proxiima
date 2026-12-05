@@ -506,4 +506,52 @@ def declaredClockCandidate : DeclaredClockCandidate → (beforeCutoff : Bool) �
   | .newestWithTimestamp, false | .newestWithoutTimestamp, true | .newestWithoutTimestamp, false
   | .historicalWithTimestamp, true | .historicalWithTimestamp, false => false
 
+/-- What an owner import does with one declared surface. -/
+inductive ImportRule where
+  | taken
+  | left
+  | refused
+  | rebuiltSeriesHead
+  | rebuiltLexicalProjection
+  | notWritten
+  deriving DecidableEq
+
+/-- What a surface's export carries of its rows. -/
+inductive ExportCarries where
+  | rows
+  | derivedFrom
+  | excluded
+  deriving DecidableEq
+
+/-- An import rule agrees with its surface's export: rows are taken, left or refused only where the export carries them, a series head is rebuilt only from the surface the export derives it from, and nothing else reads the stream. -/
+def importInverse : ExportCarries → ImportRule → Bool
+  | .rows, .taken | .rows, .left | .rows, .refused => true
+  | .rows, .rebuiltSeriesHead | .rows, .rebuiltLexicalProjection | .rows, .notWritten => false
+  | .derivedFrom, .rebuiltSeriesHead | .derivedFrom, .rebuiltLexicalProjection
+  | .derivedFrom, .notWritten => true
+  | .derivedFrom, .taken | .derivedFrom, .left | .derivedFrom, .refused => false
+  | .excluded, .rebuiltLexicalProjection | .excluded, .notWritten => true
+  | .excluded, .taken | .excluded, .left | .excluded, .refused
+  | .excluded, .rebuiltSeriesHead => false
+
+/-- Where the importing store finds the target of a pin its stream carries. -/
+inductive ImportPinTarget where
+  | inStream
+  | nowhereInStore
+  | heldOutsideStream
+  deriving DecidableEq
+
+/-- What becomes of an imported pin. -/
+inductive ImportedPin where
+  | edge
+  | unavailableEndpoint
+  | refused
+  deriving DecidableEq
+
+/-- A pin to a version the stream holds is an edge, one to an id nothing in the store answers to stays an unavailable endpoint, and one to a memory the store holds outside the stream is refused, so an import forges no edge. -/
+def importEndpoint : ImportPinTarget → ImportedPin
+  | .inStream => .edge
+  | .nowhereInStore => .unavailableEndpoint
+  | .heldOutsideStream => .refused
+
 end Proxiima.ErasureExport

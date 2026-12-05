@@ -11,6 +11,14 @@
 
 use std::collections::BTreeMap;
 
+mod import;
+
+pub use import::{
+    EDGES_COUNT_KEY, ImportAuthorization, OwnerExportStream, OwnerImport, OwnerImportError,
+    OwnerImportOutcome, OwnerImportReceipt, OwnerImportRefusal, SERIES_HANDLE_COLUMN,
+    StagedSurface, series_column,
+};
+
 use crate::spiice::{
     CounterRule, EraseLeg, ExportRule, ForgetLeg, HostStateEraseDisposition, SchemaRef, Surface,
     TransferLeg, TransferRule,
@@ -40,6 +48,9 @@ pub struct OwnerSurfaces {
     /// The engine and the storage transfer both ask it, so a Spiice's
     /// declaration is refused where its `enforced_by` says.
     untransferable_schemas: BTreeMap<String, &'static str>,
+    /// Every schema the registry declares, by rendered id: the schemas an
+    /// import may take memories of.
+    schemas: std::collections::BTreeSet<String>,
     host_lifecycle: Vec<HostStateLifecycleSurface>,
 }
 
@@ -166,8 +177,10 @@ impl OwnerSurfaces {
         let mut ledger = HostLifecycleLedger::default();
         let mut state_tables = std::collections::BTreeSet::new();
         let mut untransferable_schemas = BTreeMap::new();
+        let mut schemas = std::collections::BTreeSet::new();
         for contract in registry.contracts() {
             for schema in contract.schemas {
+                schemas.insert(schema.id.render());
                 if let TransferRule::NotTransferable { why, .. } = schema.transfer {
                     untransferable_schemas.insert(schema.id.render(), why);
                 }
@@ -202,6 +215,7 @@ impl OwnerSurfaces {
             transfer_legs,
             forget_legs,
             untransferable_schemas,
+            schemas,
             host_lifecycle,
         })
     }
@@ -260,6 +274,7 @@ impl OwnerSurfaces {
             transfer_legs,
             forget_legs,
             untransferable_schemas: BTreeMap::new(),
+            schemas: std::collections::BTreeSet::new(),
             host_lifecycle,
         })
     }
@@ -268,6 +283,22 @@ impl OwnerSurfaces {
     #[must_use]
     pub fn surfaces(&self) -> &[Surface] {
         &self.surfaces
+    }
+
+    /// The surface declaring `table`, or `None` when no contract does.
+    #[must_use]
+    pub fn surface(&self, table: &str) -> Option<Surface> {
+        self.surfaces
+            .binary_search_by_key(&table, |surface| surface.table)
+            .ok()
+            .map(|index| self.surfaces[index])
+    }
+
+    /// Whether a contract declares the schema rendered as `schema_id`. A set
+    /// made with [`Self::from_surfaces`] declares none.
+    #[must_use]
+    pub fn is_registered_schema(&self, schema_id: &str) -> bool {
+        self.schemas.contains(schema_id)
     }
 
     /// Surfaces handled by generic UUID-bound inverse SQL. Explicitly
@@ -640,6 +671,10 @@ pub struct OwnerExportHeader {
     pub operation_id: uuid::Uuid,
     pub target: OwnerExportTarget,
     pub owner: OwnerId,
+    /// The store number every version id in the stream was minted under
+    /// (`crate::memory_store_number`). An import checks each id against
+    /// it, and it against the importing store's.
+    pub store_number: u16,
     pub derived_requester: Option<UserId>,
     pub derived_auth_path: String,
     pub exported_at: time::OffsetDateTime,

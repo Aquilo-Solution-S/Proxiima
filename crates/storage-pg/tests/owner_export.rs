@@ -43,6 +43,7 @@ fn citation_surfaces() -> OwnerSurfaces {
             transfer: TransferRule::StaysOnKey,
             erase: EraseRule::ByKey,
             export: ExportRule::Rows,
+            import: proxiima_core::spiice::ImportRule::Taken,
             forget: ForgetRule::Keep {
                 why: "a citation outlives the Fact that made it",
             },
@@ -1195,7 +1196,8 @@ impl tokio::io::AsyncWrite for FailingSink {
 /// stream without a trailer, which a reader refuses as cut.
 #[tokio::test]
 async fn a_sink_failing_mid_export_leaves_a_stream_without_a_trailer() {
-    use proxiima_storage_pg::test_fixtures::{OwnerExportStreamError, ParsedOwnerExport};
+    use proxiima_core::owner_inverse::OwnerImportRefusal;
+    use proxiima_storage_pg::test_fixtures::ParsedOwnerExport;
     let db_name = format!("proxiima_test_{}", Uuid::now_v7().simple());
     if let Err(e) = create_core_db(&db_name).await {
         panic!("PG required for tests but admin connect failed: {e}");
@@ -1245,7 +1247,7 @@ async fn a_sink_failing_mid_export_leaves_a_stream_without_a_trailer() {
             );
             assert_eq!(
                 ParsedOwnerExport::parse(&sink.taken),
-                Err(OwnerExportStreamError::NoTrailer)
+                Err(OwnerImportRefusal::NoTrailer)
             );
         }
         // The failed exports released their snapshot connections.

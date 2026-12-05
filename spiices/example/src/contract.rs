@@ -2,8 +2,8 @@
 
 use proxiima_spiice::{
     CounterRule, DbConstraint, EmbeddingRecipe, Enforcement, EraseRule, ExportRule, ForgetRule,
-    KeyShape, NaturalKeyDeclaration, ProjectionDecl, Provenance, SchemaContract, SchemaRef,
-    SearchProjectionDecl, SpiiceContract, Surface, ToolContract, TransferRule,
+    ImportRule, KeyShape, NaturalKeyDeclaration, ProjectionDecl, Provenance, SchemaContract,
+    SchemaRef, SearchProjectionDecl, SpiiceContract, Surface, ToolContract, TransferRule,
 };
 use proxiima_spiice::{PayloadKind, ScopeDecl};
 
@@ -34,6 +34,7 @@ const fn memory_sidecar(table: &'static str, t_fkey: &'static str) -> Surface {
         transfer: TransferRule::StaysOnKey,
         erase: EraseRule::ByKey,
         export: ExportRule::Rows,
+        import: ImportRule::Taken,
         forget: ForgetRule::DumpThenDelete,
         lexical_language_column: None,
         counter: CounterRule::Counted("sidecar_rows"),
@@ -90,6 +91,7 @@ const STAMP_SURFACE: Surface = Surface {
     transfer: TransferRule::Follow,
     erase: EraseRule::ByKey,
     export: ExportRule::Rows,
+    import: ImportRule::Taken,
     forget: ForgetRule::DumpThenDelete,
     lexical_language_column: None,
     counter: CounterRule::Counted("sidecar_rows"),
@@ -155,6 +157,7 @@ const STATE_SURFACES: &[Surface] = &[Surface {
     },
     erase: EraseRule::ByOwner,
     export: ExportRule::Rows,
+    import: ImportRule::Taken,
     forget: ForgetRule::Keep {
         why: "forgetting one note must not deregister its notebook",
     },

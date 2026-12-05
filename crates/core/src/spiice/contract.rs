@@ -1152,6 +1152,66 @@ impl ExportRule {
     }
 }
 
+/// What an owner import does with a surface, declared beside its
+/// [`ExportRule`]: the import is the export's inverse, so every surface says
+/// what becomes of it, and the importer reads this instead of a table name.
+///
+/// The first three are for a surface whose export carries rows, the last two
+/// for one whose export carries none; freeze refuses any other pairing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ImportRule {
+    /// The stream's rows are written as they are. Where the export omits the
+    /// surface's owner column, the importing owner is bound into it.
+    Taken,
+    /// The stream's rows are checked against the owner and counted, and
+    /// never written: `why` says what the receiving store decides instead.
+    Left { why: &'static str },
+    /// A stream that holds rows of this surface is refused by its name, with
+    /// nothing written: `why` says what the rows need that the stream lacks.
+    Refused { why: &'static str },
+    /// The stream holds no rows: the import derives every row from the rows
+    /// it writes, as [`Rebuild`] says.
+    Rebuilt(Rebuild),
+    /// The stream holds no rows and the import writes none: `why` names what
+    /// produces them in this store, or why none is owed.
+    NotWritten { why: &'static str },
+}
+
+impl ImportRule {
+    /// Whether this rule reads rows from the stream, which is the case
+    /// exactly when the surface's [`ExportRule`] carries them.
+    #[must_use]
+    pub const fn reads_rows(self) -> bool {
+        matches!(self, Self::Taken | Self::Left { .. } | Self::Refused { .. })
+    }
+
+    /// Whether this rule agrees with the surface's `export`; freeze refuses
+    /// a contract where it does not (`Proxiima.ErasureExport.importInverse`).
+    #[must_use]
+    pub const fn agrees_with(self, export: ExportRule) -> bool {
+        match self {
+            Self::Taken | Self::Left { .. } | Self::Refused { .. } => export.carries_rows(),
+            Self::Rebuilt(Rebuild::SeriesHead) => matches!(export, ExportRule::DerivedFrom { .. }),
+            Self::Rebuilt(Rebuild::LexicalProjection) | Self::NotWritten { .. } => {
+                !export.carries_rows()
+            }
+        }
+    }
+}
+
+/// How an import derives a surface the stream does not carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Rebuild {
+    /// One row per series of the surface the export derives this one from,
+    /// pointing at its newest live version, or at its newest version when
+    /// every one is forgotten (`Proxiima.ForgetRestore.repairHead`). Written
+    /// before that series' versions, which require it.
+    SeriesHead,
+    /// The search projection of every live imported memory, rebuilt from its
+    /// sidecars the way a restore rebuilds it.
+    LexicalProjection,
+}
+
 /// Which key on the erase receipt a surface's destroyed rows land under.
 ///
 /// A declared non-count carries its reason, because "feeds no counter" and
@@ -1300,6 +1360,8 @@ pub struct Surface {
     pub transfer: TransferRule,
     pub erase: EraseRule,
     pub export: ExportRule,
+    /// What an owner import does with this surface.
+    pub import: ImportRule,
     pub forget: ForgetRule,
     /// The `regconfig` column this surface stamps, FK-stamped against
     /// `proxiima_core.lexical_languages`. `lexical_language_forget` refuses
@@ -1440,6 +1502,7 @@ impl ProjectionSpec {
                 why: "a derived lexical index; every byte in it is a function of the \
                       sidecar rows the bundle already carries for the memory",
             },
+            import: ImportRule::Rebuilt(Rebuild::LexicalProjection),
             forget: ForgetRule::DeleteWithMemory,
             lexical_language_column: Some("lexical_language"),
             counter: CounterRule::Uncounted {
@@ -1723,6 +1786,9 @@ pub(crate) const fn retired_fact_fixture() -> RetiredFactContract {
             erase: EraseRule::ByKey,
             transfer: TransferRule::StaysOnKey,
             export: ExportRule::Excluded { why: "retired" },
+            import: crate::spiice::ImportRule::NotWritten {
+                why: "a test surface no import writes",
+            },
             forget: ForgetRule::Keep { why: "retired" },
             lexical_language_column: None,
             counter: CounterRule::Counted("sidecar_rows"),
@@ -2013,6 +2079,7 @@ mod tests {
             transfer: TransferRule::StaysOnKey,
             erase: EraseRule::Cascade { via },
             export: ExportRule::Rows,
+            import: crate::spiice::ImportRule::Taken,
             forget: ForgetRule::DumpThenCascade,
             lexical_language_column: None,
             counter: CounterRule::Uncounted { why: "detail" },

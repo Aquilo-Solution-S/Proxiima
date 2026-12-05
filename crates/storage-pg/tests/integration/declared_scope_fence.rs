@@ -142,6 +142,7 @@ const fn surface(table: &'static str, constraint: &'static str) -> Surface {
         transfer: TransferRule::StaysOnKey,
         erase: EraseRule::ByKey,
         export: ExportRule::Rows,
+        import: proxiima_core::spiice::ImportRule::Taken,
         forget: ForgetRule::DumpThenDelete,
         lexical_language_column: None,
         counter: CounterRule::Counted("sidecar_rows"),

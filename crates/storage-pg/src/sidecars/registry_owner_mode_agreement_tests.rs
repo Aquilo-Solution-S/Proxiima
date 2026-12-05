@@ -70,6 +70,7 @@ const fn surface(
         transfer,
         erase: EraseRule::ByKey,
         export: ExportRule::Rows,
+        import: proxiima_core::spiice::ImportRule::Taken,
         forget,
         lexical_language_column: None,
         counter: CounterRule::Counted("sidecar_rows"),

@@ -1401,7 +1401,7 @@ impl TestMemory {
     }
 }
 
-/// An Active `core/task-goal-v1` Goal with defaults, written through the
+/// An Active `core/task-v1` Goal with defaults, written through the
 /// Goal writer ([`crate::verbs::goal_timeseries::write_goal`]): the head and
 /// the first version land together.
 #[derive(Debug, Clone)]
@@ -1416,7 +1416,7 @@ impl TestGoal {
         Self {
             command: crate::verbs::goal_timeseries::GoalWriteCommand {
                 handle: None,
-                schema_id: "core/task-goal-v1".to_owned(),
+                schema_id: "core/task-v1".to_owned(),
                 title: "test goal".to_owned(),
                 text: None,
                 state: proxiima_core::verbs::goal_write::GoalState::Active,
@@ -1708,90 +1708,25 @@ pub struct ParsedOwnerExport {
     pub trailer: proxiima_core::owner_inverse::OwnerExportTrailer,
 }
 
-/// Why a byte stream is not a complete owner export.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum OwnerExportStreamError {
-    #[error("line {line} is not an owner export record: {reason}")]
-    NotARecord { line: usize, reason: String },
-    #[error("the stream does not end with a newline-terminated line")]
-    UnterminatedLine,
-    #[error("the stream does not start with a header")]
-    NoHeader,
-    #[error("the stream has no trailer, so it was cut")]
-    NoTrailer,
-    #[error("line {line} follows the trailer or repeats the header")]
-    OutOfPlace { line: usize },
-    #[error("surface {table} is streamed in two places")]
-    SplitSurface { table: String },
-    #[error("the trailer counts {trailer:?} differ from the stream's {streamed:?}")]
-    CountMismatch {
-        trailer: std::collections::BTreeMap<String, usize>,
-        streamed: std::collections::BTreeMap<String, usize>,
-    },
-}
-
 impl ParsedOwnerExport {
-    /// Parse and check one complete JSON Lines owner export.
+    /// Parse and check one complete JSON Lines owner export, through the
+    /// engine's own reader ([`proxiima_core::owner_inverse::OwnerExportStream`]).
     ///
     /// # Errors
     ///
     /// Returns why the bytes are not one complete stream.
-    pub fn parse(bytes: &[u8]) -> Result<Self, OwnerExportStreamError> {
-        use proxiima_core::owner_inverse::OwnerExportRecord;
-        if !bytes.is_empty() && !bytes.ends_with(b"\n") {
-            return Err(OwnerExportStreamError::UnterminatedLine);
-        }
-        let mut header = None;
-        let mut trailer = None;
-        let mut tables = std::collections::BTreeMap::<String, Vec<serde_json::Value>>::new();
-        let mut table_order: Vec<String> = Vec::new();
-        let mut edges = Vec::new();
-        for (index, line) in bytes.split_inclusive(|byte| *byte == b'\n').enumerate() {
-            let record: OwnerExportRecord =
-                serde_json::from_slice(line).map_err(|err| OwnerExportStreamError::NotARecord {
-                    line: index,
-                    reason: err.to_string(),
-                })?;
-            if trailer.is_some() {
-                return Err(OwnerExportStreamError::OutOfPlace { line: index });
-            }
-            match record {
-                OwnerExportRecord::Header(value) if index == 0 => header = Some(value),
-                OwnerExportRecord::Header(_) => {
-                    return Err(OwnerExportStreamError::OutOfPlace { line: index });
-                }
-                _ if index == 0 => return Err(OwnerExportStreamError::NoHeader),
-                OwnerExportRecord::Row { table, row } => {
-                    stream_surface(&mut tables, &mut table_order, table)?.push(row);
-                }
-                OwnerExportRecord::EmptySurface { table } => {
-                    if !stream_surface(&mut tables, &mut table_order, table.clone())?.is_empty() {
-                        return Err(OwnerExportStreamError::SplitSurface { table });
-                    }
-                }
-                OwnerExportRecord::Pin(pin) => edges.push(pin),
-                OwnerExportRecord::Trailer(value) => trailer = Some(value),
-            }
-        }
-        let header = header.ok_or(OwnerExportStreamError::NoHeader)?;
-        let trailer = trailer.ok_or(OwnerExportStreamError::NoTrailer)?;
-        let mut streamed: std::collections::BTreeMap<String, usize> = tables
-            .iter()
-            .map(|(table, rows)| (table.clone(), rows.len()))
-            .collect();
-        streamed.insert("edges".to_owned(), edges.len());
-        if streamed != trailer.counts {
-            return Err(OwnerExportStreamError::CountMismatch {
-                trailer: trailer.counts,
-                streamed,
-            });
-        }
+    pub fn parse(bytes: &[u8]) -> Result<Self, proxiima_core::owner_inverse::OwnerImportRefusal> {
+        let stream = proxiima_core::owner_inverse::OwnerExportStream::parse(bytes)?;
         Ok(Self {
-            header,
-            tables,
-            table_order,
-            edges,
-            trailer,
+            header: stream.header().clone(),
+            tables: stream.surfaces().iter().cloned().collect(),
+            table_order: stream
+                .surfaces()
+                .iter()
+                .map(|(table, _)| table.clone())
+                .collect(),
+            edges: stream.pins().to_vec(),
+            trailer: stream.trailer().clone(),
         })
     }
 
@@ -1818,22 +1753,6 @@ impl ParsedOwnerExport {
     pub fn counts(&self) -> &std::collections::BTreeMap<String, usize> {
         &self.trailer.counts
     }
-}
-
-/// The rows of `table`, which must continue the surface streamed last or
-/// start a new one.
-fn stream_surface<'t>(
-    tables: &'t mut std::collections::BTreeMap<String, Vec<serde_json::Value>>,
-    table_order: &mut Vec<String>,
-    table: String,
-) -> Result<&'t mut Vec<serde_json::Value>, OwnerExportStreamError> {
-    if table_order.last() != Some(&table) {
-        if tables.contains_key(&table) {
-            return Err(OwnerExportStreamError::SplitSurface { table });
-        }
-        table_order.push(table.clone());
-    }
-    Ok(tables.entry(table).or_default())
 }
 
 /// Export `auth`'s owner through `port` into memory and parse the stream.

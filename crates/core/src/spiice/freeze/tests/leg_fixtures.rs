@@ -65,6 +65,9 @@ pub(super) static UNMOVABLE_SURFACE: SpiiceContract = transfer_fixture(
         export: ExportRule::Excluded {
             why: "the transfer rule is what this fixture is about",
         },
+        import: crate::spiice::ImportRule::NotWritten {
+            why: "a test surface no import writes",
+        },
         forget: ForgetRule::Keep {
             why: "a fixture, not a memory",
         },
@@ -93,6 +96,9 @@ pub(super) static FOLLOW_WITH_NOTHING_TO_SET: SpiiceContract = transfer_fixture(
         export: ExportRule::Excluded {
             why: "the transfer rule is what this fixture is about",
         },
+        import: crate::spiice::ImportRule::NotWritten {
+            why: "a test surface no import writes",
+        },
         forget: ForgetRule::Keep {
             why: "a fixture, not a memory",
         },
@@ -119,6 +125,9 @@ pub(super) static UNFORGETTABLE_SURFACE: SpiiceContract = transfer_fixture(
         },
         export: ExportRule::Excluded {
             why: "the forget rule is what this fixture is about",
+        },
+        import: crate::spiice::ImportRule::NotWritten {
+            why: "a test surface no import writes",
         },
         forget: ForgetRule::DeleteWithMemory,
         lexical_language_column: None,
@@ -195,6 +204,7 @@ pub(super) static UNREACHABLE_EXPORT_SURFACE: SpiiceContract = erase_fixture(
             why: "the export rule is what this fixture is about",
         },
         export: ExportRule::Rows,
+        import: crate::spiice::ImportRule::Taken,
         forget: ForgetRule::Keep {
             why: "a fixture, not a memory",
         },
@@ -225,6 +235,7 @@ pub(super) static HOST_MANAGED_EXPORTS: SpiiceContract = erase_fixture(
                 exact_fact: crate::spiice::contract::HostStateEraseDisposition::Retain,
             },
             export: ExportRule::Rows,
+            import: crate::spiice::ImportRule::Taken,
             forget: ForgetRule::Keep {
                 why: "a fixture, not a memory",
             },
@@ -247,6 +258,7 @@ pub(super) static HOST_MANAGED_EXPORTS: SpiiceContract = erase_fixture(
                 exact_fact: crate::spiice::contract::HostStateEraseDisposition::Retain,
             },
             export: ExportRule::Allowlist(&["thing_id"]),
+            import: crate::spiice::ImportRule::Taken,
             forget: ForgetRule::Keep {
                 why: "a fixture, not a memory",
             },
@@ -276,6 +288,7 @@ pub(super) static HOST_STATE_WITHOUT_OWNER_COLUMN: SpiiceContract = erase_fixtur
             exact_fact: crate::spiice::contract::HostStateEraseDisposition::Retain,
         },
         export: ExportRule::Rows,
+        import: crate::spiice::ImportRule::Taken,
         forget: ForgetRule::Keep {
             why: "a fixture, not a memory",
         },
@@ -298,6 +311,7 @@ pub(super) static UNREACHABLE_ALLOWLIST_EXPORT_SURFACE: SpiiceContract = erase_f
             why: "the export rule is what this fixture is about",
         },
         export: ExportRule::Allowlist(&["thing_id"]),
+        import: crate::spiice::ImportRule::Taken,
         forget: ForgetRule::Keep {
             why: "a fixture, not a memory",
         },
@@ -397,6 +411,9 @@ pub(super) static NON_CORE_BESPOKE_TRANSFER_LEG: SpiiceContract = transfer_fixtu
         export: ExportRule::Excluded {
             why: "the transfer rule is what this fixture is about",
         },
+        import: crate::spiice::ImportRule::NotWritten {
+            why: "a test surface no import writes",
+        },
         forget: ForgetRule::Keep {
             why: "a fixture, not a memory",
         },
@@ -425,6 +442,9 @@ pub(super) static NON_CORE_DEDUPE: SpiiceContract = transfer_fixture(
         },
         export: ExportRule::Excluded {
             why: "the transfer rule is what this fixture is about",
+        },
+        import: crate::spiice::ImportRule::NotWritten {
+            why: "a test surface no import writes",
         },
         forget: ForgetRule::Keep {
             why: "a fixture, not a memory",
@@ -463,6 +483,55 @@ pub(super) static DERIVED_FROM_NOWHERE: SpiiceContract = erase_fixture(
             why: "the export rule is what this fixture is about",
         },
     )],
+    &[],
+);
+
+/// Imported as rows the export does not carry.
+pub(super) static IMPORT_OF_UNCARRIED_ROWS: SpiiceContract = erase_fixture(
+    &[Surface {
+        import: crate::spiice::ImportRule::Taken,
+        ..state_surface(
+            "test_spiice.thing_v1",
+            KeyShape::MemoryT { column: "t" },
+            EraseRule::ByOwner,
+            ExportRule::DerivedFrom {
+                source: "proxiima_core.memory",
+                why: "the import rule is what this fixture is about",
+            },
+        )
+    }],
+    &[],
+);
+
+/// A series head rebuilt from a surface that is itself derived: the import
+/// has no rows to rebuild it from.
+pub(super) static SERIES_HEAD_OF_A_DERIVED_SURFACE: SpiiceContract = erase_fixture(
+    &[
+        Surface {
+            import: crate::spiice::ImportRule::Rebuilt(crate::spiice::Rebuild::SeriesHead),
+            ..state_surface(
+                "test_spiice.thing_v1",
+                KeyShape::MemoryT { column: "t" },
+                EraseRule::ByOwner,
+                ExportRule::DerivedFrom {
+                    source: "test_spiice.other_v1",
+                    why: "the import rule is what this fixture is about",
+                },
+            )
+        },
+        Surface {
+            import: crate::spiice::ImportRule::Rebuilt(crate::spiice::Rebuild::SeriesHead),
+            ..state_surface(
+                "test_spiice.other_v1",
+                KeyShape::MemoryT { column: "t" },
+                EraseRule::ByOwner,
+                ExportRule::DerivedFrom {
+                    source: "proxiima_core.memory",
+                    why: "the import rule is what this fixture is about",
+                },
+            )
+        },
+    ],
     &[],
 );
 

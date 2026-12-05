@@ -150,6 +150,23 @@ impl SpiiceRegistry {
             .collect();
         for contract in &self.contracts {
             for surface in contract.all_surfaces() {
+                // A series head is rebuilt from the rows of its immediate
+                // source; one derived further up has none to read.
+                let head_source_carried = match (surface.import, surface.export) {
+                    (
+                        crate::spiice::contract::ImportRule::Rebuilt(
+                            crate::spiice::contract::Rebuild::SeriesHead,
+                        ),
+                        ExportRule::DerivedFrom { source, .. },
+                    ) => rules.get(source).is_some_and(|rule| rule.carries_rows()),
+                    _ => true,
+                };
+                if !surface.import.agrees_with(surface.export) || !head_source_carried {
+                    return Err(SpiiceRegistryError::ImportDisagreesWithExport {
+                        spiice_id: contract.spiice_id,
+                        table: surface.table,
+                    });
+                }
                 match surface.export {
                     ExportRule::Rows | ExportRule::Allowlist(_) => {}
                     ExportRule::Excluded { .. } => {

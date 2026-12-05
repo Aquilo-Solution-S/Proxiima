@@ -1,0 +1,631 @@
+//! The owner export read back into this store, in one transaction.
+//!
+//! The import's input is an [`OwnerImport`] the engine already checked
+//! against the declarations. What this module adds is what only the store
+//! can answer: whether it already holds the owner's series or a pin's
+//! target, which columns each surface has, and in which order the rows meet
+//! the store's foreign keys and pin checks. Every statement is generated
+//! from a surface's declaration and the catalog; no table is named here.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use proxiima_core::owner_inverse::{
+    ImportAuthorization, OwnerExportPin, OwnerExportPinKind, OwnerExportTarget, OwnerImport,
+    OwnerImportOutcome, OwnerImportReceipt, OwnerImportRefusal, OwnerSurfaces,
+    SERIES_HANDLE_COLUMN, StagedSurface,
+};
+use proxiima_core::spiice::{ExportRule, ImportRule, Rebuild, Surface};
+use proxiima_core::{OwnerId, PgIdent, SqlText, StorageError};
+use serde_json::{Map, Value};
+use sqlx::{Postgres, Transaction};
+use uuid::Uuid;
+
+use crate::error::map_err;
+use crate::sidecars::PgSidecarRegistryFrozen;
+
+/// The setting the pin checks read the declared endpoints from
+/// (`Proxiima.ErasureExport.importEndpoint`).
+const ENDPOINTS_SETTING: &str = "proxiima_core.import_endpoints";
+
+/// The column a memory version records its forget under, which the series
+/// head rule orders by (`Proxiima.ForgetRestore.repairHead`).
+const FORGOTTEN_COLUMN: &str = "forgotten_at";
+
+/// Write `import` for its owner, or refuse it by name with nothing written.
+///
+/// # Errors
+///
+/// A storage error when a statement or the commit fails; nothing commits.
+pub(crate) async fn import_owner(
+    platform: &crate::PgPlatformScope,
+    sidecars: &PgSidecarRegistryFrozen,
+    auth: &ImportAuthorization,
+    import: &OwnerImport,
+    surfaces: &OwnerSurfaces,
+) -> Result<OwnerImportOutcome, StorageError> {
+    if auth.target() != import.target() {
+        return Err(StorageError::ConstraintViolation(
+            "import target differs from sealed authorization".into(),
+        ));
+    }
+    let mut tx = platform.begin().await?;
+    match write(&mut tx, sidecars, import, surfaces).await? {
+        Ok(receipt) => {
+            tx.commit().await.map_err(map_err)?;
+            Ok(OwnerImportOutcome::Imported(receipt))
+        }
+        Err(refusal) => {
+            tx.rollback().await.map_err(map_err)?;
+            Ok(OwnerImportOutcome::Refused(refusal))
+        }
+    }
+}
+
+type Refusable<T> = Result<Result<T, OwnerImportRefusal>, StorageError>;
+
+macro_rules! refuse_on {
+    ($expr:expr) => {
+        match $expr {
+            Ok(value) => value,
+            Err(refusal) => return Ok(Err(refusal)),
+        }
+    };
+}
+
+async fn write(
+    tx: &mut Transaction<'static, Postgres>,
+    sidecars: &PgSidecarRegistryFrozen,
+    import: &OwnerImport,
+    surfaces: &OwnerSurfaces,
+) -> Refusable<OwnerImportReceipt> {
+    let owner = import.owner();
+    refuse_on!(not_removed(tx, owner).await?);
+    // The owner's exclusive fence, the one its erase and its writers take: a
+    // second import waits, then finds the first one's series held, and an
+    // erase that removes the owner meanwhile turns this fence into a refusal.
+    crate::access::fences::lock_owner_fences_exclusive_tx(tx, &[owner]).await?;
+    // Every column is checked before anything is written.
+    let writes = refuse_on!(planned_writes(tx, import, surfaces, owner).await?);
+    refuse_on!(register_owner(tx, import.target()).await?);
+    // The version lock every pin write takes, on each id the endpoint checks
+    // below read: an import of another owner that shares an id, the target
+    // of one stream's pin and a version of the other's, waits here and then
+    // reads what the first one committed.
+    let ids = import
+        .endpoints()
+        .union(import.versions())
+        .copied()
+        .collect::<Vec<_>>();
+    sqlx::query("SELECT proxiima_core.lock_pin_targets($1)")
+        .bind(&ids)
+        .execute(tx.as_mut())
+        .await
+        .map_err(map_err)?;
+    let series = series_homes(surfaces);
+    refuse_on!(no_series_held(tx, &series, surfaces, &import.series_handles()).await?);
+    refuse_on!(no_endpoint_arrives(tx, surfaces, import.versions()).await?);
+    let endpoints = import
+        .endpoints()
+        .iter()
+        .map(Uuid::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    sqlx::query("SELECT set_config($1, $2, true)")
+        .bind(ENDPOINTS_SETTING)
+        .bind(endpoints)
+        .execute(tx.as_mut())
+        .await
+        .map_err(map_err)?;
+    refuse_on!(no_endpoint_held(tx, import.endpoints()).await?);
+
+    let mut written: BTreeMap<String, u64> = BTreeMap::new();
+    for (table, rows) in writes {
+        let count = insert_rows(tx, &table, &rows).await?;
+        *written.entry(table.as_str().to_owned()).or_default() += count;
+    }
+    if surfaces
+        .surfaces()
+        .iter()
+        .any(|surface| surface.import == ImportRule::Rebuilt(Rebuild::LexicalProjection))
+    {
+        let versions = import.versions().iter().copied().collect::<Vec<_>>();
+        sidecars.rebuild_projections_of_live(tx, &versions).await?;
+    }
+    refuse_on!(pins_agree(tx, import, surfaces).await?);
+    sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
+        .execute(tx.as_mut())
+        .await
+        .map_err(map_err)?;
+    Ok(Ok(OwnerImportReceipt {
+        owner,
+        written,
+        left: import
+            .left()
+            .iter()
+            .map(|(table, count)| ((*table).to_owned(), *count as u64))
+            .collect(),
+        endpoints: import.endpoints().len() as u64,
+    }))
+}
+
+/// Refuse an owner this store removed.
+async fn not_removed(tx: &mut Transaction<'static, Postgres>, owner: OwnerId) -> Refusable<()> {
+    let removed: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM proxiima_core.removed_owners WHERE owner_id = $1)",
+    )
+    .bind(owner.into_inner())
+    .fetch_one(tx.as_mut())
+    .await
+    .map_err(map_err)?;
+    if removed {
+        return Ok(Err(OwnerImportRefusal::OwnerRemoved { owner }));
+    }
+    Ok(Ok(()))
+}
+
+/// Register the owner the way its first write would, or refuse an owner this
+/// store holds as the other kind.
+async fn register_owner(
+    tx: &mut Transaction<'static, Postgres>,
+    target: &OwnerExportTarget,
+) -> Refusable<()> {
+    let owner = target.owner();
+    let expected = match target {
+        OwnerExportTarget::PersonalOwner { .. } => {
+            crate::access::owner_registry::ensure_owner_row(tx.as_mut(), &owner).await?;
+            "personal"
+        }
+        OwnerExportTarget::GroupOwner { .. } => "group",
+    };
+    let kind: Option<String> =
+        sqlx::query_scalar("SELECT kind::text FROM proxiima_core.owners WHERE owner_id = $1")
+            .bind(owner.into_inner())
+            .fetch_optional(tx.as_mut())
+            .await
+            .map_err(map_err)?;
+    if kind.as_deref() != Some(expected) {
+        return Ok(Err(OwnerImportRefusal::OwnerKindDiffers { owner }));
+    }
+    Ok(Ok(()))
+}
+
+/// Every memory and goal series table this store declares, with the column
+/// its versions' `t` is stored under.
+fn series_homes(surfaces: &OwnerSurfaces) -> Vec<(PgIdent, &'static str)> {
+    surfaces
+        .surfaces()
+        .iter()
+        .filter_map(|surface| {
+            proxiima_core::owner_inverse::series_column(surface)
+                .and_then(|column| Some((PgIdent::table(surface.table).ok()?, column)))
+        })
+        .collect()
+}
+
+/// The first of `handles` a series table or a series head here already
+/// holds, refused by its handle.
+async fn no_series_held(
+    tx: &mut Transaction<'static, Postgres>,
+    series: &[(PgIdent, &'static str)],
+    surfaces: &OwnerSurfaces,
+    handles: &BTreeSet<Uuid>,
+) -> Refusable<()> {
+    let handles = handles.iter().copied().collect::<Vec<_>>();
+    let heads = surfaces
+        .surfaces()
+        .iter()
+        .filter(|surface| surface.import == ImportRule::Rebuilt(Rebuild::SeriesHead))
+        .map(|surface| PgIdent::table(surface.table))
+        .collect::<Result<Vec<_>, _>>()?;
+    let column = PgIdent::column(SERIES_HANDLE_COLUMN)?;
+    for table in series.iter().map(|(table, _)| table).chain(heads.iter()) {
+        let mut sql = SqlText::new("SELECT ");
+        sql.push_ident(&column)
+            .push(" FROM ")
+            .push_ident(table)
+            .push(" WHERE ")
+            .push_ident(&column)
+            .push(" = ANY($1) ORDER BY 1 LIMIT 1");
+        let held: Option<Uuid> = sqlx::query_scalar(sql)
+            .bind(&handles)
+            .fetch_optional(tx.as_mut())
+            .await
+            .map_err(map_err)?;
+        if let Some(handle) = held {
+            return Ok(Err(OwnerImportRefusal::SeriesHeld { handle }));
+        }
+    }
+    Ok(Ok(()))
+}
+
+/// The first endpoint the pin checks would not admit, refused: a row here,
+/// live, forgotten or erased, answers to its id, and a pin to it would be an
+/// edge into a memory the stream does not carry. Asked of the one predicate
+/// the checks read, after the endpoints are declared.
+async fn no_endpoint_held(
+    tx: &mut Transaction<'static, Postgres>,
+    endpoints: &BTreeSet<Uuid>,
+) -> Refusable<()> {
+    let endpoints = endpoints.iter().copied().collect::<Vec<_>>();
+    let held: Option<Uuid> = sqlx::query_scalar(
+        "SELECT e.id FROM unnest($1::uuid[]) AS e(id)
+          WHERE NOT proxiima_core.import_endpoint_permits(
+                    current_setting('app.proxiima_scope', true), e.id)
+          ORDER BY e.id LIMIT 1",
+    )
+    .bind(&endpoints)
+    .fetch_optional(tx.as_mut())
+    .await
+    .map_err(map_err)?;
+    if let Some(target) = held {
+        return Ok(Err(OwnerImportRefusal::PinTargetHeld { target }));
+    }
+    Ok(Ok(()))
+}
+
+/// The first version of the stream a row here already pins, refused: an
+/// earlier import left it as an endpoint, and writing it would turn that
+/// endpoint into an edge neither stream carried. With
+/// `Proxiima.ErasureExport.importEndpoint` this keeps an import from forging
+/// an edge whichever of the two streams arrives first.
+async fn no_endpoint_arrives(
+    tx: &mut Transaction<'static, Postgres>,
+    surfaces: &OwnerSurfaces,
+    versions: &BTreeSet<Uuid>,
+) -> Refusable<()> {
+    if versions.is_empty() {
+        return Ok(Ok(()));
+    }
+    let Some(sql) = crate::verbs::owner_export::pin_projection_statement(
+        surfaces,
+        crate::verbs::owner_export::PinsOf::TargetAmong,
+    )?
+    else {
+        return Ok(Ok(()));
+    };
+    let versions = versions.iter().copied().collect::<Vec<_>>();
+    let pinned: Option<(Uuid, Uuid, String)> = sqlx::query_as(sql)
+        .bind(&versions)
+        .fetch_optional(tx.as_mut())
+        .await
+        .map_err(map_err)?;
+    if let Some((_, target, _)) = pinned {
+        return Ok(Err(OwnerImportRefusal::PinnedAsEndpoint { target }));
+    }
+    Ok(Ok(()))
+}
+
+/// A table's columns, split into those an insert names and those the store
+/// generates itself.
+struct Columns {
+    insertable: BTreeSet<String>,
+    generated: BTreeSet<String>,
+}
+
+async fn columns(
+    tx: &mut Transaction<'static, Postgres>,
+    table: &str,
+) -> Result<Columns, StorageError> {
+    let all: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT attname::text, attgenerated <> '' FROM pg_catalog.pg_attribute
+          WHERE attrelid = $1::regclass AND attnum > 0 AND NOT attisdropped",
+    )
+    .bind(table)
+    .fetch_all(tx.as_mut())
+    .await
+    .map_err(map_err)?;
+    let (generated, insertable): (Vec<_>, Vec<_>) =
+        all.into_iter().partition(|(_, generated)| *generated);
+    Ok(Columns {
+        insertable: insertable.into_iter().map(|(name, _)| name).collect(),
+        generated: generated.into_iter().map(|(name, _)| name).collect(),
+    })
+}
+
+/// For each table in `tables`, the others among them its foreign keys name.
+async fn foreign_keys(
+    tx: &mut Transaction<'static, Postgres>,
+    tables: &[&'static str],
+) -> Result<BTreeMap<String, BTreeSet<String>>, StorageError> {
+    let names = tables
+        .iter()
+        .map(|table| (*table).to_owned())
+        .collect::<Vec<_>>();
+    let pairs: Vec<(String, String)> = sqlx::query_as(
+        "SELECT cn.nspname || '.' || c.relname, pn.nspname || '.' || p.relname
+           FROM pg_catalog.pg_constraint k
+           JOIN pg_catalog.pg_class c ON c.oid = k.conrelid
+           JOIN pg_catalog.pg_namespace cn ON cn.oid = c.relnamespace
+           JOIN pg_catalog.pg_class p ON p.oid = k.confrelid
+           JOIN pg_catalog.pg_namespace pn ON pn.oid = p.relnamespace
+          WHERE k.contype = 'f'
+            AND cn.nspname || '.' || c.relname = ANY($1)
+            AND pn.nspname || '.' || p.relname = ANY($1)
+            AND k.conrelid <> k.confrelid",
+    )
+    .bind(&names)
+    .fetch_all(tx.as_mut())
+    .await
+    .map_err(map_err)?;
+    let mut parents: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (child, parent) in pairs {
+        parents.entry(child).or_default().insert(parent);
+    }
+    Ok(parents)
+}
+
+/// A series' newest version so far: whether it is live, its `t`, its row.
+type Newest<'row> = (bool, Uuid, &'row Map<String, Value>);
+
+/// Where a row is written: its table's level, its version, then the order it
+/// was staged in.
+type Place = (usize, Option<Uuid>, usize);
+
+/// One run of rows bound for one table.
+type Write = (PgIdent, Vec<Map<String, Value>>);
+
+/// Every row the import writes, as runs in the order the store admits them:
+/// a table after every table its foreign keys name, the series heads before
+/// their versions, and the memory and goal versions of one owner interleaved
+/// by `t`, the order they were admitted in, so each pin meets its target.
+async fn planned_writes(
+    tx: &mut Transaction<'static, Postgres>,
+    import: &OwnerImport,
+    surfaces: &OwnerSurfaces,
+    owner: OwnerId,
+) -> Refusable<Vec<Write>> {
+    let mut tables: Vec<(Surface, Vec<Map<String, Value>>)> = Vec::new();
+    for staged in import.taken() {
+        let surface = *staged.surface();
+        let rows = refuse_on!(bound_rows(tx, staged, owner).await?);
+        tables.push((surface, rows));
+    }
+    for surface in surfaces.surfaces() {
+        let (ImportRule::Rebuilt(Rebuild::SeriesHead), ExportRule::DerivedFrom { source, .. }) =
+            (surface.import, surface.export)
+        else {
+            continue;
+        };
+        let Some(staged) = import
+            .taken()
+            .iter()
+            .find(|staged| staged.surface().table == source)
+        else {
+            continue;
+        };
+        let columns = columns(tx, surface.table).await?;
+        tables.push((*surface, series_heads(surface, staged, &columns.insertable)));
+    }
+
+    let names = tables
+        .iter()
+        .map(|(surface, _)| surface.table)
+        .collect::<Vec<_>>();
+    let parents = foreign_keys(tx, &names).await?;
+    let is_series = |table: &str| {
+        surfaces
+            .surface(table)
+            .is_some_and(|surface| proxiima_core::owner_inverse::series_column(&surface).is_some())
+    };
+    // The series tables are one node: their versions are interleaved.
+    let node = |table: &str| {
+        if is_series(table) {
+            String::new()
+        } else {
+            table.to_owned()
+        }
+    };
+    let mut level: BTreeMap<String, usize> = BTreeMap::new();
+    let mut pending = names
+        .iter()
+        .map(|table| node(table))
+        .collect::<BTreeSet<_>>();
+    let mut depth = 0;
+    while !pending.is_empty() {
+        let ready = pending
+            .iter()
+            .filter(|candidate| {
+                names
+                    .iter()
+                    .filter(|table| node(table) == **candidate)
+                    .flat_map(|table| parents.get(*table).into_iter().flatten())
+                    .map(|parent| node(parent))
+                    .all(|parent| parent == **candidate || !pending.contains(&parent))
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        if ready.is_empty() {
+            return Err(StorageError::Internal(
+                "the import's tables have a foreign-key cycle".into(),
+            ));
+        }
+        for candidate in ready {
+            pending.remove(&candidate);
+            level.insert(candidate, depth);
+        }
+        depth += 1;
+    }
+
+    let mut ordered: Vec<(Place, &'static str, Map<String, Value>)> = Vec::new();
+    for (surface, rows) in tables {
+        let at = level[&node(surface.table)];
+        let version = proxiima_core::owner_inverse::series_column(&surface);
+        for row in rows {
+            let t = version.and_then(|column| row.get(column)?.as_str()?.parse::<Uuid>().ok());
+            ordered.push(((at, t, ordered.len()), surface.table, row));
+        }
+    }
+    ordered.sort_by_key(|(place, _, _)| *place);
+    let mut runs: Vec<Write> = Vec::new();
+    for (_, table, row) in ordered {
+        match runs.last_mut() {
+            Some((last, rows)) if last.as_str() == table => rows.push(row),
+            _ => runs.push((PgIdent::table(table)?, vec![row])),
+        }
+    }
+    Ok(Ok(runs))
+}
+
+/// `staged`'s rows with the owner bound where the export omits it and the
+/// generated columns left to the store, checked to name only columns this
+/// store has.
+async fn bound_rows(
+    tx: &mut Transaction<'static, Postgres>,
+    staged: &StagedSurface,
+    owner: OwnerId,
+) -> Refusable<Vec<Map<String, Value>>> {
+    let surface = staged.surface();
+    let columns = columns(tx, surface.table).await?;
+    let mut rows = Vec::with_capacity(staged.rows().len());
+    for row in staged.rows() {
+        let mut row = row.clone();
+        // A generated column is the store's to compute from the rest.
+        row.retain(|column, _| !columns.generated.contains(column));
+        if let Some(column) = row
+            .keys()
+            .find(|column| !columns.insertable.contains(*column))
+        {
+            return Ok(Err(OwnerImportRefusal::UnknownColumn {
+                table: surface.table.to_owned(),
+                column: column.clone(),
+            }));
+        }
+        if let Some(column) = surface.owner_column {
+            row.entry(column)
+                .or_insert_with(|| Value::String(owner.into_inner().to_string()));
+        }
+        rows.push(row);
+    }
+    Ok(Ok(rows))
+}
+
+/// One head row per series of `staged`, at its newest live version, or its
+/// newest version when every one is forgotten
+/// (`Proxiima.ForgetRestore.repairHead`), carrying the head's columns.
+fn series_heads(
+    head: &Surface,
+    staged: &StagedSurface,
+    columns: &BTreeSet<String>,
+) -> Vec<Map<String, Value>> {
+    let Some(version) = proxiima_core::owner_inverse::series_column(staged.surface()) else {
+        return Vec::new();
+    };
+    let key = head.key.columns();
+    // Per series key, the newest row so far: whether it is live, its `t`.
+    let mut heads: BTreeMap<Vec<String>, Newest<'_>> = BTreeMap::new();
+    for row in staged.rows() {
+        let Some(t) = row
+            .get(version)
+            .and_then(Value::as_str)
+            .and_then(|t| t.parse::<Uuid>().ok())
+        else {
+            continue;
+        };
+        let live = row.get(FORGOTTEN_COLUMN).is_none_or(Value::is_null);
+        let id = key
+            .iter()
+            .map(|column| row.get(*column).map(Value::to_string).unwrap_or_default())
+            .collect::<Vec<_>>();
+        let candidate = (live, t, row);
+        heads
+            .entry(id)
+            .and_modify(|current| {
+                if (candidate.0, candidate.1) > (current.0, current.1) {
+                    *current = candidate;
+                }
+            })
+            .or_insert(candidate);
+    }
+    heads
+        .into_values()
+        .map(|(_, _, row)| {
+            row.iter()
+                .filter(|(column, _)| columns.contains(*column))
+                .map(|(column, value)| (column.clone(), value.clone()))
+                .collect()
+        })
+        .collect()
+}
+
+/// Insert one run of rows into `table` in their order.
+async fn insert_rows(
+    tx: &mut Transaction<'static, Postgres>,
+    table: &PgIdent,
+    rows: &[Map<String, Value>],
+) -> Result<u64, StorageError> {
+    let mut columns = rows
+        .iter()
+        .flat_map(|row| row.keys().cloned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|column| PgIdent::column(&column))
+        .collect::<Result<Vec<_>, _>>()?;
+    columns.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+    let mut sql = SqlText::new("INSERT INTO ");
+    sql.push_ident(table).push(" (");
+    for (index, column) in columns.iter().enumerate() {
+        if index > 0 {
+            sql.push(", ");
+        }
+        sql.push_ident(column);
+    }
+    sql.push(") SELECT ");
+    for (index, column) in columns.iter().enumerate() {
+        if index > 0 {
+            sql.push(", ");
+        }
+        sql.push("r.").push_ident(column);
+    }
+    sql.push(" FROM jsonb_populate_recordset(NULL::")
+        .push_ident(table)
+        .push(", $1) WITH ORDINALITY AS r ORDER BY r.ordinality");
+    let rows = Value::Array(rows.iter().cloned().map(Value::Object).collect());
+    let done = sqlx::query(sql)
+        .bind(rows)
+        .execute(tx.as_mut())
+        .await
+        .map_err(map_err)?;
+    Ok(done.rows_affected())
+}
+
+/// The pins the written rows project, as the export projects them, must be
+/// the stream's.
+async fn pins_agree(
+    tx: &mut Transaction<'static, Postgres>,
+    import: &OwnerImport,
+    surfaces: &OwnerSurfaces,
+) -> Refusable<()> {
+    let mut projected: Vec<OwnerExportPin> = Vec::new();
+    if let Some(sql) = crate::verbs::owner_export::pin_projection_statement(
+        surfaces,
+        crate::verbs::owner_export::PinsOf::Owner,
+    )? {
+        let rows: Vec<(Uuid, Uuid, String)> = sqlx::query_as(sql)
+            .bind(import.owner().into_inner())
+            .fetch_all(tx.as_mut())
+            .await
+            .map_err(map_err)?;
+        for (source_t, target_t, kind) in rows {
+            if !import.versions().contains(&source_t) {
+                continue;
+            }
+            let Some(kind) = OwnerExportPinKind::from_label(&kind) else {
+                return Err(StorageError::Internal(format!(
+                    "owner import projected an unknown pin kind {kind:?}"
+                )));
+            };
+            projected.push(OwnerExportPin {
+                source_t,
+                target_t,
+                kind,
+            });
+        }
+    }
+    let key = |pin: &OwnerExportPin| (pin.source_t, pin.target_t, pin.kind);
+    let projected = projected.iter().map(key).collect::<BTreeSet<_>>();
+    let streamed = import.pins().iter().map(key).collect::<BTreeSet<_>>();
+    if projected != streamed || streamed.len() != import.pins().len() {
+        return Ok(Err(OwnerImportRefusal::PinsDisagree));
+    }
+    Ok(Ok(()))
+}
