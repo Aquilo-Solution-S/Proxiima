@@ -337,6 +337,11 @@ impl Engine {
     /// unavailable endpoint, admitted only when this store holds nothing
     /// under that id. Vectors are left to the embedding reconcile pass.
     ///
+    /// An import carries memory, not authority: authority rows are left out
+    /// and counted in the receipt ([`OwnerImportReceipt::left`]), and a goal
+    /// keeps the request key it was created under, so resending that request
+    /// here answers a conflict, not a replay.
+    ///
     /// One import takes one owner. Two owners whose memories pin each
     /// other's, such as a person and a team, are not imported into one store
     /// one after the other: whichever arrives second is refused
