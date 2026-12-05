@@ -72,7 +72,7 @@ const SPLIT_RUNTIME_ROLE: &str = split_runtime_role!();
 const SPLIT_ROLE_PASSWORD: &str = "proxiima_test_fixture_password";
 /// The SCRAM-SHA-256 verifier of [`SPLIT_ROLE_PASSWORD`] with a fixed salt
 /// (`proxiima-fixture!`, 4096 iterations). Fixture provisioning sets the
-/// roles' password to this exact verifier on every run: a plaintext
+/// roles' password to this exact verifier: a plaintext
 /// `PASSWORD` would be re-salted each time, and a pooler that cached the
 /// previous verifier's SCRAM keys (`PgBouncer` with `auth_query`) would then
 /// fail the next server login with "password authentication failed".
@@ -441,6 +441,7 @@ pub async fn split_role_urls_for(
         database,
         spiice_schemas,
         &["vector", "btree_gin", "pg_trgm"],
+        &try_admin_url()?,
     )
     .await
 }
@@ -454,18 +455,15 @@ pub async fn split_role_urls_for(
 pub async fn split_role_urls_without_pgvector(
     database: &str,
 ) -> Result<(String, String), sqlx::Error> {
-    split_roles(database, &[], &["btree_gin", "pg_trgm"]).await
+    split_roles(database, &[], &["btree_gin", "pg_trgm"], &try_admin_url()?).await
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "isolated split-role fixture provisioning"
-)]
 // The fixture gives table ownership to the platform role and serves through owner RLS.
 async fn split_roles(
     database: &str,
     spiice_schemas: &[&str],
     extensions: &[&str],
+    admin: &str,
 ) -> Result<(String, String), sqlx::Error> {
     let database = database.trim();
     if database.is_empty() {
@@ -488,297 +486,367 @@ async fn split_roles(
             schemas.push(schema);
         }
     }
+    ensure_split_roles(admin).await?;
+    let target_url = db_url_from_admin(admin, database)
+        .map_err(|error| sqlx::Error::Configuration(Box::new(error)))?;
+    let mut conn = PgConnection::connect(target_url.as_str()).await?;
+    // The readiness read must see the previous lock holder's commit.
+    let mut target = conn
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
+    prepare_split_database(&mut target, database, &schemas, extensions).await?;
+    target.commit().await?;
+    conn.close().await?;
+    let runtime = role_url_from_admin(admin, database, SPLIT_RUNTIME_ROLE)?;
+    let platform = role_url_from_admin(admin, database, SPLIT_PLATFORM_ROLE)?;
+    Ok((runtime.to_string(), platform.to_string()))
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "isolated split-role fixture provisioning"
+)]
+async fn prepare_split_database(
+    target: &mut PgConnection,
+    database: &str,
+    schemas: &[&str],
+    extensions: &[&str],
+) -> Result<(), sqlx::Error> {
+    let platform = ident(SPLIT_PLATFORM_ROLE)?;
+    let runtime = ident(SPLIT_RUNTIME_ROLE)?;
     let schema_names = schemas.join(",");
     let spiice_names = schemas[1..].join(",");
-    let mut control = connect_admin().await?;
-    let lock_key = advisory_lock_key("_proxiima_test.split_roles");
-    sqlx::query("SELECT pg_advisory_lock($1)")
-        .bind(lock_key)
-        .execute(&mut control)
+    // Only calls preparing the same database need to serialize. A clone
+    // inherits the readiness table, but it still needs its own database ACL.
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(advisory_lock_key("_proxiima_test.prepare_split_roles"))
+        .execute(&mut *target)
         .await?;
-    let result = async {
-        let platform = ident(SPLIT_PLATFORM_ROLE)?;
-        let runtime = ident(SPLIT_RUNTIME_ROLE)?;
-        for role in [SPLIT_PLATFORM_ROLE, SPLIT_RUNTIME_ROLE] {
-            let mut statement = SqlText::new(
-                "DO $$ BEGIN
-                   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '",
-            );
-            statement
-                .push(role)
-                .push("') THEN\n                     CREATE ROLE ")
-                .push_ident(&ident(role)?)
-                .push(" LOGIN PASSWORD '")
-                .push(SPLIT_ROLE_SCRAM_VERIFIER)
-                .push(
-                    "'
-                       NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS;
-                   ELSE
-                     ALTER ROLE ",
-                )
-                .push_ident(&ident(role)?)
-                .push(" LOGIN PASSWORD '")
-                .push(SPLIT_ROLE_SCRAM_VERIFIER)
-                .push(
-                    "'
-                       NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS;
-                   END IF;
-                 END $$",
-                );
-            sqlx::raw_sql(statement).execute(&mut control).await?;
-        }
-        ensure_goal_reader_role(&mut control).await?;
-        let search_membership = SqlText::fill(
-            "GRANT proxiima_search TO {platform} WITH ADMIN FALSE, INHERIT FALSE, SET TRUE;
-             REVOKE proxiima_search FROM {runtime};
-             GRANT proxiima_goal_reader TO {platform} WITH ADMIN FALSE, INHERIT FALSE, SET TRUE;
-             REVOKE proxiima_goal_reader FROM {runtime}",
-            &[
-                ("{platform}", &SqlText::from(&platform)),
-                ("{runtime}", &SqlText::from(&runtime)),
-            ],
-        );
-        sqlx::raw_sql(search_membership)
-            .execute(&mut control)
-            .await?;
-        // Neither fixture role may inherit membership from the other.
-        for (member, role) in [(&runtime, &platform), (&platform, &runtime)] {
-            let mut statement = SqlText::new("REVOKE ");
-            statement.push_ident(role).push(" FROM ").push_ident(member);
-            sqlx::raw_sql(statement).execute(&mut control).await?;
-        }
-        let mut statement = SqlText::new("GRANT CREATE ON DATABASE ");
-        statement
-            .push_ident(&ident(database)?)
-            .push(" TO ")
-            .push_ident(&platform);
-        sqlx::raw_sql(statement).execute(&mut control).await?;
+    let mut statement = SqlText::new("GRANT CREATE ON DATABASE ");
+    statement
+        .push_ident(&ident(database)?)
+        .push(" TO ")
+        .push_ident(&platform);
+    sqlx::raw_sql(statement).execute(&mut *target).await?;
 
-        let mut target = PgConnection::connect(&db_url(database)).await?;
-        sqlx::query(
-            "SELECT set_config('proxiima_test.schemas', $1, false),
-                    set_config('proxiima_test.spiice_schemas', $2, false)",
-        )
-        .bind(&schema_names)
-        .bind(&spiice_names)
-        .execute(&mut target)
-        .await?;
-        // Several HTTP test binaries share one isolated database. Once its
-        // grants/defaults are prepared, never repeat ownership DDL alongside
-        // a host's migration transaction (SQLx's ledger lock has another order).
-        let prepared: bool = sqlx::query_scalar(
-            "SELECT to_regclass('_proxiima_test.split_roles_ready') IS NOT NULL",
-        )
-        .fetch_one(&mut target)
-        .await?;
-        if prepared {
-            // Reconcile grants on templates prepared before GoalReader was
-            // introduced. This preserves the existing template path while
-            // making the runtime EXECUTE contract deterministic.
-            sqlx::raw_sql(concat!(
-                "DO $$ DECLARE function_row record; BEGIN
-                   FOR function_row IN
-                     SELECT n.nspname, p.proname,
-                            pg_get_function_identity_arguments(p.oid) AS args
-                       FROM pg_proc p
-                       JOIN pg_namespace n ON n.oid = p.pronamespace
-                       JOIN pg_roles owner_role ON owner_role.oid = p.proowner
-                      WHERE n.nspname = ANY(",
-                prepared_schemas!(),
-                ")
-                        AND owner_role.rolname IN ('proxiima_search', 'proxiima_goal_reader')
-                        AND p.prosecdef
-                   LOOP
-                     EXECUTE format('GRANT EXECUTE ON FUNCTION %I.%I(%s) TO %I',
-                                    function_row.nspname, function_row.proname,
-                                    function_row.args, '",
-                split_runtime_role!(),
-                "');
-                   END LOOP;
-                 END $$"
-            ))
-            .execute(&mut target)
+    sqlx::query(
+        "SELECT set_config('proxiima_test.schemas', $1, true),
+                set_config('proxiima_test.spiice_schemas', $2, true)",
+    )
+    .bind(&schema_names)
+    .bind(&spiice_names)
+    .execute(&mut *target)
+    .await?;
+    // Several HTTP test binaries share one isolated database. Once its
+    // grants/defaults are prepared, never repeat ownership DDL alongside
+    // a host's migration transaction (SQLx's ledger lock has another order).
+    let prepared: bool =
+        sqlx::query_scalar("SELECT to_regclass('_proxiima_test.split_roles_ready') IS NOT NULL")
+            .fetch_one(&mut *target)
             .await?;
-            target.close().await?;
-            return Ok(());
-        }
-        for extension in extensions.iter().copied() {
-            let mut statement = SqlText::new("CREATE EXTENSION IF NOT EXISTS ");
-            statement.push_ident(&ident(extension)?);
-            sqlx::raw_sql(statement).execute(&mut target).await?;
-        }
-        let public_grants = SqlText::fill(
-            "GRANT USAGE ON SCHEMA public TO {runtime}, {platform}, proxiima_search, proxiima_goal_reader;
-             GRANT CREATE ON SCHEMA public TO {platform}",
-            &[
-                ("{runtime}", &SqlText::from(&runtime)),
-                ("{platform}", &SqlText::from(&platform)),
-            ],
-        );
-        sqlx::raw_sql(public_grants).execute(&mut target).await?;
-        let global_defaults = SqlText::fill(
-            "ALTER DEFAULT PRIVILEGES FOR ROLE {platform}
-               GRANT USAGE ON SCHEMAS TO {runtime};
-             ALTER DEFAULT PRIVILEGES FOR ROLE {platform}
-               REVOKE CREATE ON SCHEMAS FROM PUBLIC;
-             ALTER DEFAULT PRIVILEGES FOR ROLE {platform}
-               GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {runtime};
-             ALTER DEFAULT PRIVILEGES FOR ROLE {platform}
-               GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO {runtime};
-             ALTER DEFAULT PRIVILEGES FOR ROLE proxiima_search
-               GRANT EXECUTE ON FUNCTIONS TO {runtime};
-             ALTER DEFAULT PRIVILEGES FOR ROLE proxiima_goal_reader
-               GRANT EXECUTE ON FUNCTIONS TO {runtime}",
-            &[
-                ("{runtime}", &SqlText::from(&runtime)),
-                ("{platform}", &SqlText::from(&platform)),
-            ],
-        );
-        sqlx::raw_sql(global_defaults).execute(&mut target).await?;
-        sqlx::raw_sql(
-            "CREATE TABLE IF NOT EXISTS public._sqlx_migrations (
+    if prepared {
+        // Reconcile grants on templates prepared before GoalReader was
+        // introduced. This preserves the existing template path while
+        // making the runtime EXECUTE contract deterministic.
+        sqlx::raw_sql(concat!(
+            "DO $$ DECLARE function_row record; BEGIN
+               FOR function_row IN
+                 SELECT n.nspname, p.proname,
+                        pg_get_function_identity_arguments(p.oid) AS args
+                   FROM pg_proc p
+                   JOIN pg_namespace n ON n.oid = p.pronamespace
+                   JOIN pg_roles owner_role ON owner_role.oid = p.proowner
+                  WHERE n.nspname = ANY(",
+            prepared_schemas!(),
+            ")
+                    AND owner_role.rolname IN ('proxiima_search', 'proxiima_goal_reader')
+                    AND p.prosecdef
+               LOOP
+                 EXECUTE format('GRANT EXECUTE ON FUNCTION %I.%I(%s) TO %I',
+                                function_row.nspname, function_row.proname,
+                                function_row.args, '",
+            split_runtime_role!(),
+            "');
+               END LOOP;
+             END $$"
+        ))
+        .execute(&mut *target)
+        .await?;
+        return Ok(());
+    }
+    for extension in extensions.iter().copied() {
+        let mut statement = SqlText::new("CREATE EXTENSION IF NOT EXISTS ");
+        statement.push_ident(&ident(extension)?);
+        sqlx::raw_sql(statement).execute(&mut *target).await?;
+    }
+    let public_grants = SqlText::fill(
+        "GRANT USAGE ON SCHEMA public TO {runtime}, {platform}, proxiima_search, proxiima_goal_reader;
+         GRANT CREATE ON SCHEMA public TO {platform}",
+        &[
+            ("{runtime}", &SqlText::from(&runtime)),
+            ("{platform}", &SqlText::from(&platform)),
+        ],
+    );
+    sqlx::raw_sql(public_grants).execute(&mut *target).await?;
+    let global_defaults = SqlText::fill(
+        "ALTER DEFAULT PRIVILEGES FOR ROLE {platform}
+           GRANT USAGE ON SCHEMAS TO {runtime};
+         ALTER DEFAULT PRIVILEGES FOR ROLE {platform}
+           REVOKE CREATE ON SCHEMAS FROM PUBLIC;
+         ALTER DEFAULT PRIVILEGES FOR ROLE {platform}
+           GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {runtime};
+         ALTER DEFAULT PRIVILEGES FOR ROLE {platform}
+           GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO {runtime};
+         ALTER DEFAULT PRIVILEGES FOR ROLE proxiima_search
+           GRANT EXECUTE ON FUNCTIONS TO {runtime};
+         ALTER DEFAULT PRIVILEGES FOR ROLE proxiima_goal_reader
+           GRANT EXECUTE ON FUNCTIONS TO {runtime}",
+        &[
+            ("{runtime}", &SqlText::from(&runtime)),
+            ("{platform}", &SqlText::from(&platform)),
+        ],
+    );
+    sqlx::raw_sql(global_defaults).execute(&mut *target).await?;
+    sqlx::raw_sql(
+        "CREATE TABLE IF NOT EXISTS public._sqlx_migrations (
+             version bigint PRIMARY KEY,
+             description text NOT NULL,
+             installed_on timestamptz NOT NULL DEFAULT now(),
+             success boolean NOT NULL,
+             checksum bytea NOT NULL,
+             execution_time bigint NOT NULL
+         )",
+    )
+    .execute(&mut *target)
+    .await?;
+    sqlx::raw_sql(concat!(
+        "DO $$ DECLARE r record; s text; BEGIN
+           FOREACH s IN ARRAY string_to_array(current_setting('proxiima_test.spiice_schemas'), ',') LOOP
+             EXECUTE format('CREATE TABLE IF NOT EXISTS public.%I (
                  version bigint PRIMARY KEY,
                  description text NOT NULL,
                  installed_on timestamptz NOT NULL DEFAULT now(),
                  success boolean NOT NULL,
                  checksum bytea NOT NULL,
                  execution_time bigint NOT NULL
-             )",
-        )
-        .execute(&mut target)
-        .await?;
-        sqlx::raw_sql(concat!(
-            "DO $$ DECLARE r record; s text; BEGIN
-               FOREACH s IN ARRAY string_to_array(current_setting('proxiima_test.spiice_schemas'), ',') LOOP
-                 EXECUTE format('CREATE TABLE IF NOT EXISTS public.%I (
-                     version bigint PRIMARY KEY,
-                     description text NOT NULL,
-                     installed_on timestamptz NOT NULL DEFAULT now(),
-                     success boolean NOT NULL,
-                     checksum bytea NOT NULL,
-                     execution_time bigint NOT NULL
-                   )', '_sqlx_migrations_' || s);
-               END LOOP;
-               FOR r IN SELECT n.nspname FROM pg_namespace n
-                  WHERE n.nspname = ANY(", prepared_schemas!(), ") LOOP
-                 EXECUTE format('ALTER SCHEMA %I OWNER TO %I', r.nspname, '", split_platform_role!(), "');
-               END LOOP;
-               FOR r IN SELECT n.nspname, c.relname, c.relkind
-                   FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-                  WHERE n.nspname = ANY(", prepared_schemas!(), ")
-                    AND c.relkind IN ('r','p','v','S') LOOP
-                 IF r.relkind = 'S' THEN
-                   EXECUTE format('ALTER SEQUENCE %I.%I OWNER TO %I', r.nspname, r.relname, '", split_platform_role!(), "');
-                 ELSIF r.relkind = 'v' THEN
-                   EXECUTE format('ALTER VIEW %I.%I OWNER TO %I', r.nspname, r.relname, '", split_platform_role!(), "');
-                 ELSE
-                   EXECUTE format('ALTER TABLE %I.%I OWNER TO %I', r.nspname, r.relname, '", split_platform_role!(), "');
-                 END IF;
-               END LOOP;
-               FOR r IN SELECT n.nspname, t.typname
-                   FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
-                  WHERE n.nspname = ANY(", prepared_schemas!(), ") AND t.typtype IN ('e','d') LOOP
-                 EXECUTE format('ALTER TYPE %I.%I OWNER TO %I', r.nspname, r.typname, '", split_platform_role!(), "');
-               END LOOP;
-               FOR r IN SELECT n.nspname, p.proname,
-                                pg_get_function_identity_arguments(p.oid) AS args
-                   FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-                   JOIN pg_roles owner_role ON owner_role.oid = p.proowner
-                  WHERE n.nspname = ANY(", prepared_schemas!(), ")
-                    AND owner_role.rolname NOT IN ('proxiima_search', 'proxiima_goal_reader') LOOP
-                 EXECUTE format('ALTER FUNCTION %I.%I(%s) OWNER TO %I',
-                                r.nspname, r.proname, r.args, '", split_platform_role!(), "');
-               END LOOP;
-               FOR r IN SELECT n.nspname, p.proname,
-                                pg_get_function_identity_arguments(p.oid) AS args
-                   FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-                   JOIN pg_roles owner_role ON owner_role.oid = p.proowner
-                  WHERE n.nspname = ANY(", prepared_schemas!(), ")
-                    AND owner_role.rolname IN ('proxiima_search', 'proxiima_goal_reader') AND p.prosecdef LOOP
-                 EXECUTE format('GRANT EXECUTE ON FUNCTION %I.%I(%s) TO %I',
-                                r.nspname, r.proname, r.args, '", split_runtime_role!(), "');
-               END LOOP;
-               FOR r IN SELECT n.nspname, c.relname
-                   FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-                  WHERE n.nspname = 'public' AND c.relkind IN ('r','p')
-                    AND starts_with(c.relname, '_sqlx_migrations') LOOP
-                 EXECUTE format('ALTER TABLE %I.%I OWNER TO %I', r.nspname, r.relname, '", split_platform_role!(), "');
-                 EXECUTE format('REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON %I.%I FROM %I',
-                                r.nspname, r.relname, '", split_runtime_role!(), "');
-                 EXECUTE format('GRANT SELECT ON %I.%I TO %I', r.nspname, r.relname, '", split_runtime_role!(), "');
-               END LOOP;
-             END $$"
-        ))
-        .execute(&mut target)
-        .await?;
-        for schema in &schemas {
-            // The blanket grant below also covers core views, which are read-only.
-            let restrict_core_views = if *schema == "proxiima_core" {
-                "IF to_regprocedure('proxiima_core.restrict_view_grants()') IS NOT NULL THEN
-                       PERFORM proxiima_core.restrict_view_grants();
-                     END IF;"
-            } else {
-                ""
-            };
-            let schema = ident(schema)?;
-            let statement = SqlText::fill(
-                "DO $$ BEGIN
-                   IF to_regnamespace('{schema}') IS NOT NULL THEN
-                     EXECUTE 'GRANT USAGE ON SCHEMA {schema} TO {runtime}';
-                     EXECUTE 'REVOKE CREATE ON SCHEMA {schema} FROM PUBLIC';
-                     EXECUTE 'REVOKE CREATE ON SCHEMA {schema} FROM {runtime}';
-                     EXECUTE 'GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {schema} TO {runtime}';
-                     {restrict_core_views}
-                     EXECUTE 'GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA {schema} TO {runtime}';
-                     EXECUTE 'ALTER DEFAULT PRIVILEGES FOR ROLE {platform} IN SCHEMA {schema} GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {runtime}';
-                     EXECUTE 'ALTER DEFAULT PRIVILEGES FOR ROLE {platform} IN SCHEMA {schema} GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO {runtime}';
-                   END IF;
-                 END $$",
-                &[
-                    ("{restrict_core_views}", &SqlText::new(restrict_core_views)),
-                    ("{schema}", &SqlText::from(&schema)),
-                    ("{runtime}", &SqlText::from(&runtime)),
-                    ("{platform}", &SqlText::from(&platform)),
-                ],
-            );
-            sqlx::raw_sql(statement).execute(&mut target).await?;
-        }
-        for role in [SPLIT_PLATFORM_ROLE, SPLIT_RUNTIME_ROLE] {
-            let attributes: (bool, bool, bool, bool, bool) = sqlx::query_as(
-                "SELECT rolsuper, rolbypassrls, rolcreaterole, rolcreatedb, rolinherit
-                   FROM pg_roles WHERE rolname = $1",
-            )
-            .bind(role)
-            .fetch_one(&mut target)
-            .await?;
-            if attributes != (false, false, false, false, false) {
-                return Err(sqlx::Error::Protocol(format!(
-                    "split-role fixture role {role} has unsafe attributes"
-                )));
-            }
-        }
-        sqlx::raw_sql(
-            "CREATE SCHEMA IF NOT EXISTS _proxiima_test;
-             CREATE TABLE _proxiima_test.split_roles_ready (singleton boolean PRIMARY KEY);
-             INSERT INTO _proxiima_test.split_roles_ready VALUES (true)",
-        )
-        .execute(&mut target)
-        .await?;
-        target.close().await?;
-        Ok(())
+               )', '_sqlx_migrations_' || s);
+           END LOOP;
+           FOR r IN SELECT n.nspname FROM pg_namespace n
+              WHERE n.nspname = ANY(", prepared_schemas!(), ") LOOP
+             EXECUTE format('ALTER SCHEMA %I OWNER TO %I', r.nspname, '", split_platform_role!(), "');
+           END LOOP;
+           FOR r IN SELECT n.nspname, c.relname, c.relkind
+               FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE n.nspname = ANY(", prepared_schemas!(), ")
+                AND c.relkind IN ('r','p','v','S') LOOP
+             IF r.relkind = 'S' THEN
+               EXECUTE format('ALTER SEQUENCE %I.%I OWNER TO %I', r.nspname, r.relname, '", split_platform_role!(), "');
+             ELSIF r.relkind = 'v' THEN
+               EXECUTE format('ALTER VIEW %I.%I OWNER TO %I', r.nspname, r.relname, '", split_platform_role!(), "');
+             ELSE
+               EXECUTE format('ALTER TABLE %I.%I OWNER TO %I', r.nspname, r.relname, '", split_platform_role!(), "');
+             END IF;
+           END LOOP;
+           FOR r IN SELECT n.nspname, t.typname
+               FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
+              WHERE n.nspname = ANY(", prepared_schemas!(), ") AND t.typtype IN ('e','d') LOOP
+             EXECUTE format('ALTER TYPE %I.%I OWNER TO %I', r.nspname, r.typname, '", split_platform_role!(), "');
+           END LOOP;
+           FOR r IN SELECT n.nspname, p.proname,
+                            pg_get_function_identity_arguments(p.oid) AS args
+               FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+               JOIN pg_roles owner_role ON owner_role.oid = p.proowner
+              WHERE n.nspname = ANY(", prepared_schemas!(), ")
+                AND owner_role.rolname NOT IN ('proxiima_search', 'proxiima_goal_reader') LOOP
+             EXECUTE format('ALTER FUNCTION %I.%I(%s) OWNER TO %I',
+                            r.nspname, r.proname, r.args, '", split_platform_role!(), "');
+           END LOOP;
+           FOR r IN SELECT n.nspname, p.proname,
+                            pg_get_function_identity_arguments(p.oid) AS args
+               FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+               JOIN pg_roles owner_role ON owner_role.oid = p.proowner
+              WHERE n.nspname = ANY(", prepared_schemas!(), ")
+                AND owner_role.rolname IN ('proxiima_search', 'proxiima_goal_reader') AND p.prosecdef LOOP
+             EXECUTE format('GRANT EXECUTE ON FUNCTION %I.%I(%s) TO %I',
+                            r.nspname, r.proname, r.args, '", split_runtime_role!(), "');
+           END LOOP;
+           FOR r IN SELECT n.nspname, c.relname
+               FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE n.nspname = 'public' AND c.relkind IN ('r','p')
+                AND starts_with(c.relname, '_sqlx_migrations') LOOP
+             EXECUTE format('ALTER TABLE %I.%I OWNER TO %I', r.nspname, r.relname, '", split_platform_role!(), "');
+             EXECUTE format('REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON %I.%I FROM %I',
+                            r.nspname, r.relname, '", split_runtime_role!(), "');
+             EXECUTE format('GRANT SELECT ON %I.%I TO %I', r.nspname, r.relname, '", split_runtime_role!(), "');
+           END LOOP;
+         END $$"
+    ))
+    .execute(&mut *target)
+    .await?;
+    for schema in schemas {
+        // The blanket grant below also covers core views, which are read-only.
+        let restrict_core_views = if *schema == "proxiima_core" {
+            "IF to_regprocedure('proxiima_core.restrict_view_grants()') IS NOT NULL THEN
+                   PERFORM proxiima_core.restrict_view_grants();
+                 END IF;"
+        } else {
+            ""
+        };
+        let schema = ident(schema)?;
+        let statement = SqlText::fill(
+            "DO $$ BEGIN
+               IF to_regnamespace('{schema}') IS NOT NULL THEN
+                 EXECUTE 'GRANT USAGE ON SCHEMA {schema} TO {runtime}';
+                 EXECUTE 'REVOKE CREATE ON SCHEMA {schema} FROM PUBLIC';
+                 EXECUTE 'REVOKE CREATE ON SCHEMA {schema} FROM {runtime}';
+                 EXECUTE 'GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {schema} TO {runtime}';
+                 {restrict_core_views}
+                 EXECUTE 'GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA {schema} TO {runtime}';
+                 EXECUTE 'ALTER DEFAULT PRIVILEGES FOR ROLE {platform} IN SCHEMA {schema} GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {runtime}';
+                 EXECUTE 'ALTER DEFAULT PRIVILEGES FOR ROLE {platform} IN SCHEMA {schema} GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO {runtime}';
+               END IF;
+             END $$",
+            &[
+                ("{restrict_core_views}", &SqlText::new(restrict_core_views)),
+                ("{schema}", &SqlText::from(&schema)),
+                ("{runtime}", &SqlText::from(&runtime)),
+                ("{platform}", &SqlText::from(&platform)),
+            ],
+        );
+        sqlx::raw_sql(statement).execute(&mut *target).await?;
     }
-    .await;
-    let unlock = sqlx::query("SELECT pg_advisory_unlock($1)")
-        .bind(lock_key)
-        .execute(&mut control)
-        .await;
-    control.close().await?;
-    result?;
-    unlock?;
-    let admin = try_admin_url()?;
-    let runtime = role_url_from_admin(&admin, database, SPLIT_RUNTIME_ROLE)?;
-    let platform = role_url_from_admin(&admin, database, SPLIT_PLATFORM_ROLE)?;
-    Ok((runtime.to_string(), platform.to_string()))
+    sqlx::raw_sql(
+        "CREATE SCHEMA IF NOT EXISTS _proxiima_test;
+         CREATE TABLE _proxiima_test.split_roles_ready (singleton boolean PRIMARY KEY);
+         INSERT INTO _proxiima_test.split_roles_ready VALUES (true)",
+    )
+    .execute(&mut *target)
+    .await?;
+    Ok(())
+}
+
+macro_rules! goal_reader_invalid_attributes {
+    () => {
+        "(rolcanlogin OR rolsuper OR rolbypassrls OR rolcreatedb OR rolcreaterole OR rolinherit OR rolreplication)"
+    };
+}
+
+async fn split_roles_ready(conn: &mut PgConnection) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(concat!(
+        "SELECT
+           (SELECT count(*) = 2 FROM pg_authid
+              WHERE rolname IN ($1, $2) AND rolcanlogin AND rolpassword = $3
+                AND NOT (rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolinherit))
+           AND EXISTS (
+             SELECT 1 FROM pg_roles WHERE rolname = 'proxiima_goal_reader' AND NOT ",
+        goal_reader_invalid_attributes!(),
+        ")
+           AND
+           (SELECT count(DISTINCT granted.oid) = 2 FROM pg_auth_members m
+              JOIN pg_roles granted ON granted.oid = m.roleid
+              JOIN pg_roles member ON member.oid = m.member
+              WHERE member.rolname = $1
+                AND granted.rolname IN ('proxiima_search', 'proxiima_goal_reader')
+                AND NOT (m.admin_option OR m.inherit_option) AND m.set_option)
+           AND NOT EXISTS (
+             SELECT 1 FROM pg_auth_members m
+              JOIN pg_roles granted ON granted.oid = m.roleid
+              JOIN pg_roles member ON member.oid = m.member
+              WHERE (member.rolname = $2
+                      AND granted.rolname IN ($1, 'proxiima_search', 'proxiima_goal_reader'))
+                 OR (member.rolname = $1 AND granted.rolname = $2))",
+    ))
+    .bind(SPLIT_PLATFORM_ROLE)
+    .bind(SPLIT_RUNTIME_ROLE)
+    .bind(SPLIT_ROLE_SCRAM_VERIFIER)
+    .fetch_one(conn)
+    .await
+}
+
+async fn ensure_split_roles(admin: &str) -> Result<(), sqlx::Error> {
+    let mut conn = PgConnection::connect(admin).await?;
+    if split_roles_ready(&mut conn).await? {
+        return Ok(());
+    }
+
+    maybe_sweep(&mut conn).await?;
+    ensure_split_roles_locked(&mut conn).await
+}
+
+async fn lock_role_catalog(
+    conn: &mut PgConnection,
+) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, sqlx::Error> {
+    let mut transaction = conn
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
+    // Roles and this relation lock are shared across all databases in the cluster.
+    sqlx::query("LOCK TABLE pg_catalog.pg_authid IN SHARE ROW EXCLUSIVE MODE")
+        .execute(&mut *transaction)
+        .await?;
+    Ok(transaction)
+}
+
+async fn ensure_split_roles_locked(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+    let mut control = lock_role_catalog(conn).await?;
+    // A concurrent caller may have committed the complete role setup.
+    if !split_roles_ready(&mut control).await? {
+        provision_split_roles(&mut control).await?;
+    }
+    control.commit().await
+}
+
+async fn provision_split_roles(control: &mut PgConnection) -> Result<(), sqlx::Error> {
+    let platform = ident(SPLIT_PLATFORM_ROLE)?;
+    let runtime = ident(SPLIT_RUNTIME_ROLE)?;
+    for role in [SPLIT_PLATFORM_ROLE, SPLIT_RUNTIME_ROLE] {
+        let mut statement = SqlText::new(
+            "DO $$ BEGIN
+               IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '",
+        );
+        statement
+            .push(role)
+            .push("') THEN\n                     CREATE ROLE ")
+            .push_ident(&ident(role)?)
+            .push(" LOGIN PASSWORD '")
+            .push(SPLIT_ROLE_SCRAM_VERIFIER)
+            .push(
+                "'
+                   NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS;
+               ELSE
+                 ALTER ROLE ",
+            )
+            .push_ident(&ident(role)?)
+            .push(" LOGIN PASSWORD '")
+            .push(SPLIT_ROLE_SCRAM_VERIFIER)
+            .push(
+                "'
+                   NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS;
+               END IF;
+             END $$",
+            );
+        sqlx::raw_sql(statement).execute(&mut *control).await?;
+    }
+    ensure_goal_reader_role(control).await?;
+    let search_membership = SqlText::fill(
+        "GRANT proxiima_search TO {platform} WITH ADMIN FALSE, INHERIT FALSE, SET TRUE;
+         REVOKE proxiima_search FROM {runtime};
+         GRANT proxiima_goal_reader TO {platform} WITH ADMIN FALSE, INHERIT FALSE, SET TRUE;
+         REVOKE proxiima_goal_reader FROM {runtime}",
+        &[
+            ("{platform}", &SqlText::from(&platform)),
+            ("{runtime}", &SqlText::from(&runtime)),
+        ],
+    );
+    sqlx::raw_sql(search_membership)
+        .execute(&mut *control)
+        .await?;
+    // Neither fixture role may inherit membership from the other.
+    for (member, role) in [(&runtime, &platform), (&platform, &runtime)] {
+        let mut statement = SqlText::new("REVOKE ");
+        statement.push_ident(role).push(" FROM ").push_ident(member);
+        sqlx::raw_sql(statement).execute(&mut *control).await?;
+    }
+    Ok(())
 }
 
 /// `admin` retargeted at `database`, signing in as the fixture `role`.
@@ -1491,6 +1559,30 @@ async fn ensure_catalog(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
 }
 
 async fn ensure_search_role(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+    if search_roles_ready(conn).await? {
+        return Ok(());
+    }
+
+    let mut roles = lock_role_catalog(conn).await?;
+    if !search_roles_ready(&mut roles).await? {
+        provision_search_roles(&mut roles).await?;
+    }
+    roles.commit().await
+}
+
+async fn search_roles_ready(conn: &mut PgConnection) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(concat!(
+        "SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'proxiima_search'
+                   AND NOT (rolcanlogin OR rolsuper OR rolbypassrls OR rolcreatedb OR rolcreaterole OR rolinherit))
+            AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'proxiima_goal_reader' AND NOT ",
+        goal_reader_invalid_attributes!(),
+        ")"
+    ))
+    .fetch_one(conn)
+    .await
+}
+
+async fn provision_search_roles(roles: &mut PgConnection) -> Result<(), sqlx::Error> {
     sqlx::raw_sql(
         "DO $$ BEGIN
            IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'proxiima_search') THEN
@@ -1502,9 +1594,9 @@ async fn ensure_search_role(conn: &mut PgConnection) -> Result<(), sqlx::Error> 
            END IF;
          END $$",
     )
-    .execute(&mut *conn)
+    .execute(&mut *roles)
     .await?;
-    ensure_goal_reader_role(conn).await
+    ensure_goal_reader_role(roles).await
 }
 
 /// Provision the fixed, read-only role used by goal-read security-definer
@@ -1515,14 +1607,17 @@ async fn ensure_search_role(conn: &mut PgConnection) -> Result<(), sqlx::Error> 
 ///
 /// Returns the `PostgreSQL` error from role creation or normalization.
 async fn ensure_goal_reader_role(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
-    sqlx::query("DO $$ BEGIN
-        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'proxiima_goal_reader') THEN
-            CREATE ROLE proxiima_goal_reader NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION;
-        ELSIF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'proxiima_goal_reader'
-            AND (rolcanlogin OR rolsuper OR rolbypassrls OR rolcreatedb OR rolcreaterole OR rolinherit OR rolreplication)) THEN
-            ALTER ROLE proxiima_goal_reader NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION;
-        END IF;
-    END $$")
+    sqlx::query(concat!(
+        "DO $$ BEGIN
+           IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'proxiima_goal_reader') THEN
+               CREATE ROLE proxiima_goal_reader NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION;
+           ELSIF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'proxiima_goal_reader' AND ",
+        goal_reader_invalid_attributes!(),
+        ") THEN
+               ALTER ROLE proxiima_goal_reader NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION;
+           END IF;
+         END $$"
+    ))
     .execute(&mut *conn)
     .await
     .map(|_| ())
@@ -1541,29 +1636,14 @@ pub async fn provision_goal_reader(
     runtime_role: &str,
 ) -> Result<(), sqlx::Error> {
     let mut conn = connect_admin().await?;
-    let lock_key = advisory_lock_key("_proxiima_test.catalog");
-    sqlx::query("SELECT pg_advisory_lock($1)")
-        .bind(lock_key)
-        .execute(&mut conn)
-        .await?;
-    let result = async {
-        ensure_goal_reader_role(&mut conn).await?;
-        let mut statement = SqlText::new("GRANT proxiima_goal_reader TO ");
-        statement
-            .push_ident(&ident(platform_role)?)
-            .push(" WITH ADMIN FALSE, INHERIT FALSE, SET TRUE");
-        sqlx::raw_sql(statement)
-            .execute(&mut conn)
-            .await
-            .map(|_| ())
-    }
-    .await;
-    let unlock = sqlx::query("SELECT pg_advisory_unlock($1)")
-        .bind(lock_key)
-        .execute(&mut conn)
-        .await;
-    result?;
-    unlock.map(|_| ())?;
+    let mut roles = lock_role_catalog(&mut conn).await?;
+    ensure_goal_reader_role(&mut roles).await?;
+    let mut statement = SqlText::new("GRANT proxiima_goal_reader TO ");
+    statement
+        .push_ident(&ident(platform_role)?)
+        .push(" WITH ADMIN FALSE, INHERIT FALSE, SET TRUE");
+    sqlx::raw_sql(statement).execute(&mut *roles).await?;
+    roles.commit().await?;
     let mut target_connection = target.acquire().await?;
     let runtime = ident(runtime_role)?;
     let mut defaults = SqlText::new(
