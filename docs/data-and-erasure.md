@@ -275,33 +275,54 @@ stream and checks it before storage writes anything: the record sequence and
 the trailer's counts, that every row belongs to the header's owner through its
 owner column or its key and names only columns its export carries, that every
 row keyed by a version hangs on one the stream holds, that every memory's
-schema is registered here, and
-that every version id carries the store number in the header, which must be
-this store's. Each surface declares what an import does with it beside its
-export rule (`ImportRule`): its rows are taken, with the owner bound where the
-export omits it; left out and counted, as authority grants are, because the
-receiving store decides who may act or read; or refused by name, as upload
-rows are, because the stream holds no object bytes. Series heads and the
-search projection are rebuilt from the imported rows, no publication is
-replayed, and vectors follow from the embedding reconcile pass under this
-store's models. Version ids are kept, so pins keep their targets. A pin to a
-memory or goal the stream does not hold stays an unavailable endpoint,
-admitted only while nothing in this store answers to that id
+schema is registered here, and that every version id carries the store number
+in the header, which must be this store's. It then computes the order the
+versions are admitted in from what they depend on: each version after the
+versions it pins and the earlier versions of its series, since ids alone do
+not order a history minted by more than one process.
+
+Storage reads every row through the store's row contract before it writes
+one. Each column the export carries must be present, each value must be one
+its column's type takes, and each reference must resolve inside the stream:
+every foreign key between imported tables, and a goal's parent. A failure is
+refused by table and column.
+
+Each surface declares what an import does with it beside its export rule
+(`ImportRule`):
+- taken, with the owner bound where the export omits it;
+- left out and counted in the receipt, as authority rows are, because the
+  receiving store decides who may act or read;
+- refused by name, as upload rows are, because the stream holds no object
+  bytes.
+
+Series heads and the search projection are rebuilt from the imported rows, no
+publication is replayed, and vectors follow from the embedding reconcile pass
+under this store's models. A re-export therefore gives the stream's rows and
+pins again, except the rows an import leaves out. A goal keeps the request
+key it was created under as history, so sending that request to the
+receiving store again is a conflict, not a replay.
+
+Version ids are kept, so pins keep their targets. A pin to a memory or goal
+the stream does not hold stays an unavailable endpoint. It is admitted only
+for that exact pin, inside the transaction that declared it, and only while
+nothing in this store answers to that id
 ([`Proxiima.ErasureExport.importEndpoint`](ledger.md#erasure-and-export)).
 A goal's dependencies, evidence and lifecycle Facts are pins as its
-motivations are. The
-export carries no erase witness, so an endpoint whose target was erased at
-the source reads as unavailable, not as erased. An import is refused by name
-when the owner was removed from this store or is registered as the other
-kind, when this store already holds one of its series or a memory one of its
-pins names, or when a row here already pins one of its versions as an
-endpoint, so no import forges an edge whichever stream arrives first. One
-import takes one owner: two owners whose memories pin each other's, such as
-a person and a team, are not imported into one store one after the other,
-since whichever arrives second is refused. It
-holds the owner's exclusive fence, the one an erase of that owner takes, and
-one transaction writes it, so a refused or failed import leaves nothing
-behind.
+motivations are. The export carries no erase witness, so an endpoint whose
+target was erased at the source reads as unavailable, not as erased.
+
+An import is refused by name when:
+- the owner was removed from this store or is registered as the other kind;
+- this store already holds one of its series, or a memory one of its pins
+  names;
+- a row here already pins one of its versions as an endpoint.
+
+So no import forges an edge, whichever stream arrives first. One import takes
+one owner: two owners whose memories pin each other's, such as a person and a
+team, are not imported into one store one after the other, since whichever
+arrives second is refused. The import takes the core tables before the
+owner's exclusive fence, in the order an erase takes them. One transaction
+writes it, so a refused or failed import leaves nothing behind.
 
 The executable inverse and lifecycle tests cover owner/source isolation,
 transfer, rollback, object purge, shared blobs, host-state callbacks, and

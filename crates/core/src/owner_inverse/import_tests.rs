@@ -425,3 +425,30 @@ fn a_pin_from_outside_the_stream_is_refused() {
         OwnerImportRefusal::PinOutsideStream { source_t: outside }
     );
 }
+
+#[test]
+fn a_pin_target_minted_after_its_source_is_admitted_first() {
+    // Ids are minted per process: a version can pin one whose id is higher.
+    let (fixture, source) = Fixture::new().note();
+    let (fixture, target) = fixture.note();
+    assert!(source < target);
+    let import = fixture
+        .pin(source, target)
+        .stage()
+        .expect("the stream stages");
+    assert!(import.replay_rank(target) < import.replay_rank(source));
+}
+
+#[test]
+fn pins_that_form_a_cycle_are_refused() {
+    let (fixture, first) = Fixture::new().note();
+    let (fixture, second) = fixture.note();
+    assert_eq!(
+        fixture
+            .pin(first, second)
+            .pin(second, first)
+            .stage()
+            .unwrap_err(),
+        OwnerImportRefusal::NoReplayOrder
+    );
+}

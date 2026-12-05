@@ -69,6 +69,14 @@ pub enum OwnerImportRefusal {
     UnknownColumn { table: String, column: String },
     #[error("a row of {table} names {column}, a column its export does not carry")]
     UndeclaredColumn { table: String, column: String },
+    #[error("the stream's pins and series form a cycle, so no order admits its versions")]
+    NoReplayOrder,
+    #[error("a row of {table} lacks {column}, a column its export carries")]
+    MissingColumn { table: String, column: String },
+    #[error("a row of {table} holds a value of {column} this store cannot read")]
+    BadValue { table: String, column: String },
+    #[error("a row of {table} names in {column} a row the stream does not carry")]
+    UnresolvedReference { table: String, column: String },
     #[error("this store already holds the series {handle}")]
     SeriesHeld { handle: Uuid },
     /// Also what a second owner meets when its memories and those of an
@@ -275,6 +283,7 @@ pub struct OwnerImport {
     pins: Vec<OwnerExportPin>,
     versions: BTreeSet<Uuid>,
     endpoints: BTreeSet<Uuid>,
+    replay: BTreeMap<Uuid, usize>,
 }
 
 impl OwnerImport {
@@ -349,6 +358,7 @@ impl OwnerImport {
         let versions = series_versions(&staged, surfaces, header.store_number)?;
         check_version_keys(&staged, &versions)?;
         let endpoints = endpoints(&pins, &versions)?;
+        let replay = replay_order(&staged, &pins, &versions)?;
         staged.retain(|surface| match surface.surface.import {
             ImportRule::Left { .. } => {
                 left.insert(surface.surface.table, surface.rows.len());
@@ -363,6 +373,7 @@ impl OwnerImport {
             pins,
             versions,
             endpoints,
+            replay,
         })
     }
 
@@ -412,6 +423,14 @@ impl OwnerImport {
         &self.endpoints
     }
 
+    /// Where version `t` falls in the order the store admits the stream's
+    /// versions in: after every version it pins and every earlier version of
+    /// its series.
+    #[must_use]
+    pub fn replay_rank(&self, t: Uuid) -> Option<usize> {
+        self.replay.get(&t).copied()
+    }
+
     /// The series handles the stream holds versions of.
     #[must_use]
     pub fn series_handles(&self) -> BTreeSet<Uuid> {
@@ -421,6 +440,66 @@ impl OwnerImport {
             .flat_map(|surface| surface.rows.iter())
             .filter_map(|row| uuid_field(row, SERIES_HANDLE_COLUMN))
             .collect()
+    }
+}
+
+/// The versions of the stream in an order the store admits them in: each
+/// after the versions its pins name and after the earlier versions of its
+/// series, ties broken by `t`. The order the source wrote them in is one such
+/// order; `t` alone is not, since ids are minted per process.
+fn replay_order(
+    staged: &[StagedSurface],
+    pins: &[OwnerExportPin],
+    versions: &BTreeSet<Uuid>,
+) -> Result<BTreeMap<Uuid, usize>, OwnerImportRefusal> {
+    let mut series: BTreeMap<Uuid, Vec<Uuid>> = BTreeMap::new();
+    for surface in staged.iter().filter(|surface| surface.is_series()) {
+        let column = series_column(&surface.surface).unwrap_or(SERIES_HANDLE_COLUMN);
+        for row in &surface.rows {
+            if let (Some(handle), Some(t)) = (
+                uuid_field(row, SERIES_HANDLE_COLUMN),
+                uuid_field(row, column),
+            ) {
+                series.entry(handle).or_default().push(t);
+            }
+        }
+    }
+    let mut after: BTreeMap<Uuid, BTreeSet<Uuid>> = BTreeMap::new();
+    for ts in series.values_mut() {
+        ts.sort_unstable();
+        for pair in ts.windows(2) {
+            after.entry(pair[0]).or_default().insert(pair[1]);
+        }
+    }
+    for pin in pins {
+        if pin.target_t != pin.source_t && versions.contains(&pin.target_t) {
+            after.entry(pin.target_t).or_default().insert(pin.source_t);
+        }
+    }
+    let mut waiting: BTreeMap<Uuid, usize> = versions.iter().map(|t| (*t, 0)).collect();
+    for t in after.values().flatten() {
+        *waiting.entry(*t).or_default() += 1;
+    }
+    let mut ready: BTreeSet<Uuid> = waiting
+        .iter()
+        .filter(|(_, count)| **count == 0)
+        .map(|(t, _)| *t)
+        .collect();
+    let mut order = BTreeMap::new();
+    while let Some(t) = ready.pop_first() {
+        order.insert(t, order.len());
+        for next in after.get(&t).into_iter().flatten() {
+            let count = waiting.entry(*next).or_default();
+            *count -= 1;
+            if *count == 0 {
+                ready.insert(*next);
+            }
+        }
+    }
+    if order.len() == waiting.len() {
+        Ok(order)
+    } else {
+        Err(OwnerImportRefusal::NoReplayOrder)
     }
 }
 

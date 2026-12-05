@@ -80,7 +80,7 @@ async fn begin_bulk_erase_tx(
         .await
         .map_err(map_err)?;
     // `Proxiima.SchemaEvolution.eraseFenceOrder`. Wait under the transaction's lock timeout.
-    crate::access::fences::lock_evolution_tables_for_erase_tx(&mut tx).await?;
+    crate::access::fences::lock_evolution_tables_tx(&mut tx).await?;
     sqlx::query("SET LOCAL statement_timeout = 0")
         .execute(&mut *tx)
         .await

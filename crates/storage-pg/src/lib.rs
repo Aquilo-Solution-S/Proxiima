@@ -894,7 +894,7 @@ impl PgHostStateEraseContext {
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         owner: &proxiima_core::OwnerId,
     ) -> Result<(), StorageError> {
-        crate::access::fences::lock_evolution_tables_for_erase_tx(tx).await?;
+        crate::access::fences::lock_evolution_tables_tx(tx).await?;
         crate::verbs::fact_embeddings::hold_route_revision_tx(tx.as_mut(), owner).await?;
         crate::access::fences::lock_owner_fences_exclusive_tx(tx, std::slice::from_ref(owner))
             .await?;
