@@ -216,6 +216,14 @@ pub enum StorageRule {
     TerminalGoalLater,
     /// A version changes its series' kind, owner, schema or parent.
     SeriesIdentityFixed,
+    /// A memory's origin is of a kind its own kind does not take.
+    OriginKindNotAdmitted,
+    /// A sidecar row names a memory that does not stamp its table.
+    SidecarRowUnstamped,
+    /// A memory stamps a sidecar table that holds no row for it.
+    SidecarStampWithoutRow,
+    /// A row written under a schema names a blank schema id.
+    SchemaIdBlank,
     /// A rule name this release does not know, kept as raised.
     Unknown(String),
 }
@@ -235,7 +243,7 @@ pub enum RuleClass {
 
 impl StorageRule {
     /// Every known rule; [`StorageRule::Unknown`] is not among them.
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 35] = [
         Self::SchemaEvolutionCompleted,
         Self::SidecarNotDeclared,
         Self::MigrationLaneRequired,
@@ -267,6 +275,10 @@ impl StorageRule {
         Self::ReadPinMissing,
         Self::TerminalGoalLater,
         Self::SeriesIdentityFixed,
+        Self::OriginKindNotAdmitted,
+        Self::SidecarRowUnstamped,
+        Self::SidecarStampWithoutRow,
+        Self::SchemaIdBlank,
     ];
 
     /// The CONSTRAINT name SQL raises; for `Unknown`, the name as raised.
@@ -304,6 +316,10 @@ impl StorageRule {
             Self::ReadPinMissing => "read_pin_missing",
             Self::TerminalGoalLater => "terminal_goal_later",
             Self::SeriesIdentityFixed => "series_identity_fixed",
+            Self::OriginKindNotAdmitted => "origin_kind_not_admitted",
+            Self::SidecarRowUnstamped => "sidecar_row_unstamped",
+            Self::SidecarStampWithoutRow => "sidecar_stamp_without_row",
+            Self::SchemaIdBlank => "schema_id_blank",
             Self::Unknown(name) => name,
         }
     }
@@ -328,7 +344,11 @@ impl StorageRule {
             | Self::GoalChangePinned
             | Self::GoalMotivationNotPerspective
             | Self::GuidedByNotPerspective
-            | Self::SeriesIdentityFixed => RuleClass::Invalid,
+            | Self::SeriesIdentityFixed
+            | Self::OriginKindNotAdmitted
+            | Self::SidecarRowUnstamped
+            | Self::SidecarStampWithoutRow
+            | Self::SchemaIdBlank => RuleClass::Invalid,
             Self::GroupCycle
             | Self::OwnerHasPersonMemberships
             | Self::GoalMotivationOwnerDiffers

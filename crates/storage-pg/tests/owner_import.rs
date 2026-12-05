@@ -1337,3 +1337,155 @@ async fn a_store_fault_while_importing_stays_a_storage_fault() -> TestResult {
     assert_eq!(receiving.tables().await, before);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_perspective_with_a_fact_for_origin_is_refused_by_the_store() -> TestResult {
+    let source = Store::new("owner_import_origin_a").await;
+    let history = History::write(&source).await?;
+    let stream = source.export(history.target()).await?;
+    let (perspective, abstraction, fact) = (
+        history.perspective.into_inner(),
+        history.abstraction.into_inner(),
+        history.first.into_inner(),
+    );
+    // The Perspective's origin and its pin record both name a Fact the
+    // stream carries, so the stream agrees with itself and only the store's
+    // rule refuses it.
+    let tampered = restream(
+        records(&stream)
+            .into_iter()
+            .map(|record| match record {
+                OwnerExportRecord::Row { table, mut row }
+                    if table == "proxiima_core.memory"
+                        && row["t"] == serde_json::json!(perspective) =>
+                {
+                    row["origins"] = serde_json::json!([fact]);
+                    OwnerExportRecord::Row { table, row }
+                }
+                OwnerExportRecord::Pin(mut pin)
+                    if pin.source_t == perspective && pin.target_t == abstraction =>
+                {
+                    pin.target_t = fact;
+                    OwnerExportRecord::Pin(pin)
+                }
+                other => other,
+            })
+            .collect(),
+    );
+    let receiving = Store::new("owner_import_origin_b").await;
+    assert_eq!(
+        receiving.refused(&tampered).await,
+        OwnerImportRefusal::RowRefused {
+            table: "proxiima_core.memory".to_owned(),
+            by: proxiima_core::RowRefusal::Rule {
+                rule: proxiima_core::StorageRule::OriginKindNotAdmitted
+            }
+        }
+    );
+    Ok(())
+}
+
+/// The stream's rows of the note sidecar, and the stamp its memories carry.
+fn note_sidecar(stream: &[u8]) -> (String, Vec<serde_json::Value>) {
+    let mut table = None;
+    let mut rows = Vec::new();
+    for record in records(stream) {
+        if let OwnerExportRecord::Row { table: name, row } = record
+            && name.ends_with("agent_note_v1")
+        {
+            table = Some(name);
+            rows.push(row);
+        }
+    }
+    (table.expect("the stream carries note sidecar rows"), rows)
+}
+
+/// Whether a sidecar row belongs to the memory `t`.
+fn names(row: &serde_json::Value, t: Uuid) -> bool {
+    row.as_object()
+        .is_some_and(|row| row.values().any(|value| *value == serde_json::json!(t)))
+}
+
+#[tokio::test]
+async fn a_stamp_without_its_sidecar_row_is_refused_by_the_store() -> TestResult {
+    let source = Store::new("owner_import_stamp_a").await;
+    let history = History::write(&source).await?;
+    let stream = source.export(history.target()).await?;
+    let first = history.first.into_inner();
+    let (table, rows) = note_sidecar(&stream);
+    let kept = rows
+        .into_iter()
+        .filter(|row| !names(row, first))
+        .collect::<Vec<_>>();
+    let tampered = with_surface(&stream, &table, &kept);
+    let receiving = Store::new("owner_import_stamp_b").await;
+    assert_eq!(
+        receiving.refused(&tampered).await,
+        OwnerImportRefusal::RowRefused {
+            table: "proxiima_core.memory".to_owned(),
+            by: proxiima_core::RowRefusal::Rule {
+                rule: proxiima_core::StorageRule::SidecarStampWithoutRow
+            }
+        }
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_sidecar_row_without_its_stamp_is_refused_by_the_store() -> TestResult {
+    let source = Store::new("owner_import_unstamped_a").await;
+    let history = History::write(&source).await?;
+    let stream = source.export(history.target()).await?;
+    let first = history.first.into_inner();
+    let (table, _) = note_sidecar(&stream);
+    let tampered = restream(
+        records(&stream)
+            .into_iter()
+            .map(|record| match record {
+                OwnerExportRecord::Row {
+                    table: name,
+                    mut row,
+                } if name == "proxiima_core.memory" && row["t"] == serde_json::json!(first) => {
+                    row["sidecar_tables"] = serde_json::json!([]);
+                    OwnerExportRecord::Row { table: name, row }
+                }
+                other => other,
+            })
+            .collect(),
+    );
+    let receiving = Store::new("owner_import_unstamped_b").await;
+    assert_eq!(
+        receiving.refused(&tampered).await,
+        OwnerImportRefusal::RowRefused {
+            table,
+            by: proxiima_core::RowRefusal::Rule {
+                rule: proxiima_core::StorageRule::SidecarRowUnstamped
+            }
+        }
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_blob_under_a_blank_schema_is_refused_by_the_store() -> TestResult {
+    let source = Store::new("owner_import_blank_schema_a").await;
+    let history = History::write(&source).await?;
+    let stream = source.export(history.target()).await?;
+    let blob = serde_json::json!({
+        "blob_id": Uuid::now_v7(),
+        "schema_id": " ",
+        "content_hash": format!("\\x{}", "00".repeat(32)),
+    });
+    let tampered = with_surface(&stream, "proxiima_core.blob", &[blob]);
+    let receiving = Store::new("owner_import_blank_schema_b").await;
+    assert_eq!(
+        receiving.refused(&tampered).await,
+        OwnerImportRefusal::RowRefused {
+            table: "proxiima_core.blob".to_owned(),
+            by: proxiima_core::RowRefusal::Rule {
+                rule: proxiima_core::StorageRule::SchemaIdBlank
+            }
+        }
+    );
+    Ok(())
+}

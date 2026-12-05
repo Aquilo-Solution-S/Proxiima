@@ -132,8 +132,9 @@ const DECLARATION_TRIGGER_SUFFIX: &str = "declared_by_memory";
 /// baseline that states the rule once and a baseline that restates it
 /// twenty-six times.
 ///
-/// `ERRCODE PX002` marks the refusal internal: `Engine::unit_of_work` stamps
-/// before it writes, so only a core bug or direct SQL reaches it.
+/// `Engine::unit_of_work` stamps before it writes, but an owner import writes
+/// a stream's memory and sidecar rows as they come, so this is a named rule
+/// (`PX001`, `sidecar_row_unstamped`) a stream can run into.
 pub const DECLARATION_TRIGGER_FUNCTION: &str = r"CREATE OR REPLACE FUNCTION proxiima_core.assert_memory_declares_sidecar() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
@@ -150,7 +151,8 @@ BEGIN
         RAISE EXCEPTION
             'sidecar row in % for memory %, which does not declare % in memory.sidecar_tables',
             surface, memory_t, surface
-            USING ERRCODE = 'PX002',
+            USING ERRCODE = 'PX001', CONSTRAINT = 'sidecar_row_unstamped',
+                  SCHEMA = TG_TABLE_SCHEMA, TABLE = TG_TABLE_NAME,
                   HINT = 'forget, owner erase and owner export all reach a sidecar row '
                          || 'through memory.sidecar_tables and nowhere else, so an undeclared '
                          || 'row is reachable by none of them; write through '
@@ -425,7 +427,9 @@ pub fn delete_guard_trigger(
 ///
 /// `RETURN NULL` because an `AFTER` trigger's return value is discarded.
 ///
-/// `ERRCODE PX002` marks the refusal internal, like the other two directions.
+/// A stamp with no row is a named rule (`PX001`, `sidecar_stamp_without_row`)
+/// an owner import's stream can run into. A stamp the memory no longer holds
+/// at the check stays internal (`PX002`): only a later update reaches it.
 ///
 /// The body re-tests membership that the `WHEN` clause has already tested.
 /// That is deliberate and it is not redundant: `WHEN` is an optimisation —
@@ -470,7 +474,8 @@ BEGIN
         RAISE EXCEPTION
             'memory % declares % in memory.sidecar_tables with no row in that table',
             NEW.t, surface
-            USING ERRCODE = 'PX002',
+            USING ERRCODE = 'PX001', CONSTRAINT = 'sidecar_stamp_without_row',
+                  SCHEMA = TG_TABLE_SCHEMA, TABLE = TG_TABLE_NAME,
                   HINT = 'a stamp with no row leaves the Memory declaring sidecar data '
                          || 'it does not have, so its reads, export and transfer come up '
                          || 'short; write through Engine::unit_of_work, which stamps '

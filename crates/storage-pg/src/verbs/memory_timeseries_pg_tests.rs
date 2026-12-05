@@ -451,9 +451,15 @@ async fn memory_timeseries_pins_blob_and_closed_handle() {
             .await
             .expect_err("P origins Fact");
         // A fact ingest carrying a derived kind is a shape only this test
-        // builds, so the layering refusals below are the database's backstop.
+        // builds, so the layering refusals below are the database's rule.
         assert!(
-            matches!(&err, StorageError::Internal(m) if m.contains("perspective origins must be abstraction t")),
+            matches!(
+                &err,
+                StorageError::Refused {
+                    rule: proxiima_core::StorageRule::OriginKindNotAdmitted,
+                    ..
+                }
+            ),
             "got: {err}"
         );
 
@@ -479,7 +485,13 @@ async fn memory_timeseries_pins_blob_and_closed_handle() {
             .await
             .expect_err("A origins P");
         assert!(
-            matches!(&err, StorageError::Internal(m) if m.contains("abstraction origins must be fact or abstraction t")),
+            matches!(
+                &err,
+                StorageError::Refused {
+                    rule: proxiima_core::StorageRule::OriginKindNotAdmitted,
+                    ..
+                }
+            ),
             "got: {err}"
         );
 
