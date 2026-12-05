@@ -282,10 +282,15 @@ versions it pins and the earlier versions of its series, since ids alone do
 not order a history minted by more than one process.
 
 Storage reads every row through the store's row contract before it writes
-one. Each column the export carries must be present, each value must be one
-its column's type takes, and each reference must resolve inside the stream:
-every foreign key between imported tables, and a goal's parent. A failure is
-refused by table and column.
+one, the rows an import leaves out included. Each column the export carries
+must be present. Each value must be one its column's type takes, no column
+the store requires may be null, and no check rule of the table may fail.
+Each reference must resolve inside the stream, even into a surface the
+stream carries empty: every foreign key between imported tables, and a
+goal's parent. The pins the rows project are compared with the stream's pin
+records before any row is written. Every refusal comes from this reading
+pass, by table and column or rule; the writing pass only writes what it
+admitted.
 
 Each surface declares what an import does with it beside its export rule
 (`ImportRule`):

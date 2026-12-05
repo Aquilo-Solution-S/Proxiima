@@ -475,6 +475,33 @@ pub(crate) enum PinsOf {
     Owner,
     /// The pins of any owner's rows whose target is among `$1`.
     TargetAmong,
+    /// The pins of rows not yet written: memory rows as the JSON array `$1`,
+    /// goal rows as `$2`, each read through its table's row type. Both are
+    /// bound whichever arms the statement has.
+    Staged,
+}
+
+/// The relation an arm reads `table`'s rows from under `of`.
+fn pin_source(table: &'static str, of: PinsOf) -> Result<SqlText, StorageError> {
+    let (row_type, rows) = match table {
+        "proxiima_core.memory_including_forgotten" => ("proxiima_core.memory", "memory_rows"),
+        _ => (table, "goal_rows"),
+    };
+    let mut source = SqlText::new("");
+    match of {
+        PinsOf::Owner | PinsOf::TargetAmong => {
+            source.push_ident(&PgIdent::table(table)?);
+        }
+        PinsOf::Staged => {
+            source
+                .push("jsonb_populate_recordset(NULL::")
+                .push_ident(&PgIdent::table(row_type)?)
+                .push(", (SELECT ")
+                .push(rows)
+                .push(" FROM staged))");
+        }
+    }
+    Ok(source)
 }
 
 /// Whether the owner export carries `column` of `surface`.
@@ -542,7 +569,11 @@ pub(crate) fn pin_projection_statement(
     if arms.is_empty() {
         return Ok(None);
     }
-    let mut sql = SqlText::new("SELECT source_t, target_t, kind\n  FROM (");
+    let mut sql = SqlText::new(match of {
+        PinsOf::Staged => "WITH staged(memory_rows, goal_rows) AS (SELECT $1::jsonb, $2::jsonb)\n",
+        PinsOf::Owner | PinsOf::TargetAmong => "",
+    });
+    sql.push("SELECT source_t, target_t, kind\n  FROM (");
     if arms.len() == 1 {
         // `UNION` deduplicates multi-arm queries; deduplicate a single arm in
         // a subquery so the outer `ORDER BY` collation expressions stay valid
@@ -566,6 +597,24 @@ pub(crate) fn pin_projection_statement(
     Ok(Some(sql))
 }
 
+/// The pins rows not yet written project, as the export projects written
+/// ones: `rows` gives each pin table's staged rows as a JSON array.
+pub(crate) async fn staged_pins(
+    tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+    surfaces: &OwnerSurfaces,
+    rows: impl Fn(&'static str) -> serde_json::Value,
+) -> Result<Vec<(uuid::Uuid, uuid::Uuid, String)>, StorageError> {
+    let Some(sql) = pin_projection_statement(surfaces, PinsOf::Staged)? else {
+        return Ok(Vec::new());
+    };
+    sqlx::query_as(sql)
+        .bind(rows("proxiima_core.memory"))
+        .bind(rows("proxiima_core.goal"))
+        .fetch_all(tx.as_mut())
+        .await
+        .map_err(map_err)
+}
+
 /// One `UNION` arm: every non-null element of `column` on the rows of
 /// `table` that `of` selects, as a pin of `kind` from the row's `t`.
 fn array_pin_arm(
@@ -574,18 +623,19 @@ fn array_pin_arm(
     kind: OwnerExportPinKind,
     of: PinsOf,
 ) -> Result<SqlText, StorageError> {
-    let table = PgIdent::table(table)?;
+    let source = pin_source(table, of)?;
     let column = PgIdent::column(column)?;
     let mut arm = SqlText::new("SELECT r.t AS source_t, pin AS target_t, '");
     arm.push(kind.as_label())
         .push("'::text AS kind\n                  FROM ")
-        .push_ident(&table)
+        .push_text(&source)
         .push(" r\n                 CROSS JOIN LATERAL unnest(r.")
         .push_ident(&column)
         .push(") AS pin\n                 WHERE ")
         .push(match of {
             PinsOf::Owner => "r.owner_id = $1 AND pin IS NOT NULL",
             PinsOf::TargetAmong => "pin = ANY($1)",
+            PinsOf::Staged => "pin IS NOT NULL",
         });
     Ok(arm)
 }
@@ -598,14 +648,14 @@ fn scalar_pin_arm(
     kind: OwnerExportPinKind,
     of: PinsOf,
 ) -> Result<SqlText, StorageError> {
-    let table = PgIdent::table(table)?;
+    let source = pin_source(table, of)?;
     let column = PgIdent::column(column)?;
     let mut arm = SqlText::new("SELECT r.t AS source_t, r.");
     arm.push_ident(&column)
         .push(" AS target_t, '")
         .push(kind.as_label())
         .push("'::text AS kind\n                  FROM ")
-        .push_ident(&table)
+        .push_text(&source)
         .push(" r\n                 WHERE ");
     match of {
         PinsOf::Owner => arm
@@ -613,6 +663,7 @@ fn scalar_pin_arm(
             .push_ident(&column)
             .push(" IS NOT NULL"),
         PinsOf::TargetAmong => arm.push("r.").push_ident(&column).push(" = ANY($1)"),
+        PinsOf::Staged => arm.push("r.").push_ident(&column).push(" IS NOT NULL"),
     };
     Ok(arm)
 }
