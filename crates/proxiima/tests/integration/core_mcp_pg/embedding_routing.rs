@@ -1589,7 +1589,7 @@ async fn a_memory_remembered_while_the_route_names_nothing_is_embedded_once_one_
         .await
         .expect("PG required for tests");
     let db_name = split_db.name().to_owned();
-    let result: Result<(), Box<dyn std::error::Error>> = async {
+    let result: Result<(), Box<dyn std::error::Error>> = Box::pin(async {
         let fixture = TwoOwnerFixture::boot(&db_name).await?;
         let engine = Arc::clone(fixture.built.host().engine());
         let client = RecordingRouteEmbedding::new("route-a", EmbeddingDim::D768);
@@ -1670,7 +1670,7 @@ async fn a_memory_remembered_while_the_route_names_nothing_is_embedded_once_one_
         );
         fixture.shutdown().await;
         Ok(())
-    }
+    })
     .await;
     result.expect("a memory stored without a route was not embedded once one returned");
 }

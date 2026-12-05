@@ -754,14 +754,66 @@ async fn goal_evidence_naming_a_memory_this_store_holds_is_refused() -> TestResu
 }
 
 #[tokio::test]
-async fn a_platform_write_without_declared_endpoints_admits_none() -> TestResult {
-    let store = Store::new("owner_import_no_endpoints").await;
-    let permits: Option<bool> =
-        sqlx::query_scalar("SELECT proxiima_core.import_endpoint_permits('platform', $1)")
-            .bind(Uuid::now_v7())
-            .fetch_one(store.pg.pool_for_tests())
-            .await?;
-    assert_eq!(permits, Some(false));
+async fn an_endpoint_is_admitted_only_for_the_exact_pin_its_import_declared() -> TestResult {
+    let store = Store::new("owner_import_declared_pin").await;
+    let (source, other, target) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    let permits = "SELECT proxiima_core.import_endpoint_permits('platform', $1, $2)";
+    let mut tx = store.pg.pool_for_tests().begin().await?;
+    sqlx::query("SELECT set_config('proxiima_core.import_endpoints', $1, true)")
+        .bind(format!("{source}:{target}"))
+        .execute(tx.as_mut())
+        .await?;
+    let declared: bool = sqlx::query_scalar(permits)
+        .bind(source)
+        .bind(target)
+        .fetch_one(tx.as_mut())
+        .await?;
+    let from_another: bool = sqlx::query_scalar(permits)
+        .bind(other)
+        .bind(target)
+        .fetch_one(tx.as_mut())
+        .await?;
+    tx.commit().await?;
+    let afterwards: Option<bool> = sqlx::query_scalar(permits)
+        .bind(source)
+        .bind(target)
+        .fetch_one(store.pg.pool_for_tests())
+        .await?;
+    assert!(declared);
+    assert!(!from_another, "another source's pin to the same target");
+    assert_eq!(
+        afterwards,
+        Some(false),
+        "the declaration ends with its transaction"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_ordinary_write_after_an_import_pins_no_absent_target() -> TestResult {
+    let source = Store::new("owner_import_after_a").await;
+    let history = History::write(&source).await?;
+    let person = source.export(history.target()).await?;
+    let receiving = Store::new("owner_import_after_b").await;
+    receiving.import(&person).await?;
+
+    // The team Fact the person's stream left as an endpoint is still absent.
+    let writer = UserId::new(Uuid::now_v7());
+    create_user(receiving.pg.pool_for_tests(), writer).await?;
+    let pinned = TestDerived::abstraction(history.team_fact)
+        .create(&receiving.pg, OwnerId::from(writer))
+        .await;
+    assert!(
+        matches!(
+            pinned,
+            Err(proxiima_core::StorageError::Refused {
+                rule: proxiima_core::StorageRule::OriginPinMissing
+                    | proxiima_core::StorageRule::DerivedMemoryPinsNothing,
+                ..
+            })
+        ),
+        "{pinned:?}"
+    );
     Ok(())
 }
 
@@ -826,6 +878,119 @@ async fn a_row_naming_a_column_this_store_lacks_is_refused() -> TestResult {
         OwnerImportRefusal::UnknownColumn {
             table: "proxiima_core.memory".to_owned(),
             column: "colour".to_owned()
+        }
+    );
+    Ok(())
+}
+
+/// The person's stream with `edit` applied to the first row of `table` it
+/// carries that `pick` chooses.
+fn edited(
+    stream: &[u8],
+    table: &str,
+    pick: impl Fn(&serde_json::Value) -> bool,
+    edit: impl Fn(&mut serde_json::Value),
+) -> Vec<u8> {
+    let mut done = false;
+    restream(
+        records(stream)
+            .into_iter()
+            .map(|record| match record {
+                OwnerExportRecord::Row {
+                    table: name,
+                    mut row,
+                } if !done && name == table && pick(&row) => {
+                    done = true;
+                    edit(&mut row);
+                    OwnerExportRecord::Row { table: name, row }
+                }
+                other => other,
+            })
+            .collect(),
+    )
+}
+
+#[tokio::test]
+async fn a_row_without_a_column_its_export_carries_is_refused() -> TestResult {
+    let source = Store::new("owner_import_missing_a").await;
+    let history = History::write(&source).await?;
+    let stream = source.export(history.target()).await?;
+    let tampered = edited(
+        &stream,
+        "proxiima_core.memory",
+        |_| true,
+        |row| {
+            row.as_object_mut().expect("a row").remove("forgotten_at");
+        },
+    );
+    let receiving = Store::new("owner_import_missing_b").await;
+    assert_eq!(
+        receiving.refused(&tampered).await,
+        OwnerImportRefusal::MissingColumn {
+            table: "proxiima_core.memory".to_owned(),
+            column: "forgotten_at".to_owned()
+        }
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_value_its_column_does_not_take_is_refused() -> TestResult {
+    let source = Store::new("owner_import_value_a").await;
+    let history = History::write(&source).await?;
+    let stream = source.export(history.target()).await?;
+    let tampered = edited(
+        &stream,
+        "proxiima_core.memory",
+        |_| true,
+        |row| {
+            row["occurred_at"] = serde_json::json!("not a time");
+        },
+    );
+    let receiving = Store::new("owner_import_value_b").await;
+    assert_eq!(
+        receiving.refused(&tampered).await,
+        OwnerImportRefusal::BadValue {
+            table: "proxiima_core.memory".to_owned(),
+            column: "occurred_at".to_owned()
+        }
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_reference_to_a_row_the_stream_does_not_carry_is_refused() -> TestResult {
+    let source = Store::new("owner_import_reference_a").await;
+    let history = History::write(&source).await?;
+    let stream = source.export(history.target()).await?;
+    let receiving = Store::new("owner_import_reference_b").await;
+
+    let content = edited(
+        &stream,
+        "proxiima_core.memory",
+        |row| !row["content_id"].is_null(),
+        |row| row["content_id"] = serde_json::json!(Uuid::now_v7()),
+    );
+    assert_eq!(
+        receiving.refused(&content).await,
+        OwnerImportRefusal::UnresolvedReference {
+            table: "proxiima_core.memory".to_owned(),
+            column: "content_id".to_owned()
+        }
+    );
+    let parent = edited(
+        &stream,
+        "proxiima_core.goal",
+        |_| true,
+        |row| {
+            row["parent_handle"] = serde_json::json!(Uuid::now_v7());
+        },
+    );
+    assert_eq!(
+        receiving.refused(&parent).await,
+        OwnerImportRefusal::UnresolvedReference {
+            table: "proxiima_core.goal".to_owned(),
+            column: "parent_handle".to_owned()
         }
     );
     Ok(())
