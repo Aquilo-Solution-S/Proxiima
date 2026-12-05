@@ -558,6 +558,10 @@ async fn prepared_clones_finish_while_cluster_role_provisioning_is_locked() {
 async fn role_provisioning_serializes_across_admin_databases() {
     use sqlx::Connection;
 
+    if super::admin_url_or_skip().is_none() {
+        return;
+    }
+
     let first = unique_db_name("role_admin_first");
     create_db(&first)
         .await
