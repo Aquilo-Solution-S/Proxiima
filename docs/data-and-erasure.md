@@ -290,17 +290,20 @@ refused by table and column.
 Each surface declares what an import does with it beside its export rule
 (`ImportRule`):
 - taken, with the owner bound where the export omits it;
-- left out and counted in the receipt, as authority rows are, because the
-  receiving store decides who may act or read;
+- left out and counted in the receipt, as authority rows are;
 - refused by name, as upload rows are, because the stream holds no object
   bytes.
 
 Series heads and the search projection are rebuilt from the imported rows, no
 publication is replayed, and vectors follow from the embedding reconcile pass
-under this store's models. A re-export therefore gives the stream's rows and
-pins again, except the rows an import leaves out. A goal keeps the request
-key it was created under as history, so sending that request to the
-receiving store again is a conflict, not a replay.
+under this store's models.
+
+An import carries memory, not authority. Authority rows (access grants,
+publications, work bindings, delegated grants) are left out and counted in
+the receipt, because the receiving store decides who may act or read, so a
+re-export gives the stream's rows and pins again except those. A goal keeps
+the request key it was created under, so sending that request to the
+receiving store again answers a conflict, not a replay.
 
 Version ids are kept, so pins keep their targets. A pin to a memory or goal
 the stream does not hold stays an unavailable endpoint. It is admitted only
