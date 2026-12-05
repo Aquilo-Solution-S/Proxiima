@@ -2821,7 +2821,8 @@ mod pg_tests {
             if text.contains("POISON") {
                 return Err(LlmError::Retryable {
                     status: Some(502),
-                    retry_after: None,
+                    // Keep the advertised backoff active through the test's drains.
+                    retry_after: Some(std::time::Duration::from_hours(1)),
                     message: "bad gateway".into(),
                 });
             }
@@ -2907,8 +2908,8 @@ mod pg_tests {
     }
 
     /// The oldest job fails on every attempt while three Owners share its
-    /// client. Its batch partner, the jobs its backoff withheld, and every
-    /// later job still drain; the failing job waits at the back.
+    /// client. Claims withheld during backoff keep their place. Every healthy
+    /// job still drains while the failing job moves to the back.
     #[tokio::test]
     async fn a_job_the_provider_always_fails_cannot_starve_the_queue()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -2925,20 +2926,19 @@ mod pg_tests {
         let poison = queued_note(&pg, x, "POISON fails on every attempt").await?;
         let partner = queued_note(&pg, x, "shares the poison's first call").await?;
         let withheld = [
-            queued_note(&pg, y, "withheld by the backoff").await?,
-            queued_note(&pg, y, "withheld as well").await?,
+            queued_note(&pg, y, "first job behind the failing pair").await?,
+            queued_note(&pg, y, "second job behind the failing pair").await?,
         ];
-        let mut later = Vec::new();
+        let mut fresh = withheld.to_vec();
         for (index, owner) in [z, x, y, z, x, y, z, x].into_iter().enumerate() {
-            later.push(queued_note(&pg, owner, &format!("later note {index}")).await?);
+            fresh.push(queued_note(&pg, owner, &format!("later note {index}")).await?);
         }
 
-        // The first call holds the poison and its partner. The provider
-        // fails it, so the shared client backs off and withholds the call
-        // for the next Owner, whose jobs keep their place.
-        let drained = provider_engine(&pg, &provider, 4)?
-            .drain_embedding_jobs(100)
-            .await?;
+        // Wait for the failing pair to publish backoff and settle before the
+        // next Owner's jobs can reach provider admission.
+        let batch_size = 2;
+        let engine = provider_engine(&pg, &provider, batch_size)?;
+        let drained = engine.drain_embedding_jobs(batch_size).await?;
         assert_eq!(drained.processed, 0);
         let poison_first = retry_position(pool, poison)
             .await?
@@ -2950,35 +2950,47 @@ mod pg_tests {
         let (status, error, _) = job_state(pool, poison).await?;
         assert_eq!(status, "pending");
         assert!(error.is_some_and(|error| error.contains("bad gateway")));
-        for id in withheld {
+        for &id in &fresh {
             assert_eq!(
                 retry_position(pool, id).await?,
                 None,
-                "withheld, never sent"
+                "fresh job keeps its queue position"
             );
             assert_eq!(job_state(pool, id).await?.0, "pending");
         }
 
-        // Every job queued before the deferral drains ahead of the two
-        // deferred ones. The poison, sent alone, fails only itself and
-        // moves back again; its partner keeps its place.
-        let drained = provider_engine(&pg, &provider, 4)?
-            .drain_embedding_jobs(100)
+        // The next Owner's route is first observed after its jobs are claimed.
+        // Its call hits that same client's backoff, so the claims are released.
+        let drained = engine.drain_embedding_jobs(withheld.len()).await?;
+        assert_eq!((drained.processed, drained.failed), (0, 0));
+        for id in withheld {
+            let (status, error, unclaimed) = job_state(pool, id).await?;
+            assert_eq!(status, "pending");
+            assert!(unclaimed);
+            assert!(error.is_some_and(|error| error.contains("embedding client is backed off")));
+            assert_eq!(retry_position(pool, id).await?, None);
+        }
+
+        // The fresh jobs fill whole batches ahead of the deferred pair.
+        // In the last batch, the poison fails on its own and moves back
+        // again while its partner keeps its place.
+        let drained = provider_engine(&pg, &provider, batch_size)?
+            .drain_embedding_jobs(fresh.len() + batch_size)
             .await?;
-        assert_eq!(drained.processed, withheld.len() + later.len());
-        for id in withheld.iter().chain(&later) {
-            assert_eq!(count_jobs(pool, *id).await?, 0, "drained");
+        assert_eq!(drained.processed, fresh.len());
+        for &id in &fresh {
+            assert_eq!(count_jobs(pool, id).await?, 0, "drained");
         }
         let poison_second = retry_position(pool, poison).await?.expect("deferred again");
         assert!(poison_second > partner_first);
         assert_eq!(retry_position(pool, partner).await?, Some(partner_first));
 
-        let drained = provider_engine(&pg, &provider, 4)?
-            .drain_embedding_jobs(100)
+        let drained = provider_engine(&pg, &provider, batch_size)?
+            .drain_embedding_jobs(batch_size)
             .await?;
         assert_eq!((drained.processed, drained.failed), (1, 0));
         assert_eq!(count_jobs(pool, partner).await?, 0);
-        for id in withheld.iter().chain(&later).chain([&partner]) {
+        for id in fresh.iter().chain([&partner]) {
             assert_eq!(
                 count_fact_embeddings(pool, MemoryId::new(*id)).await?,
                 1,
