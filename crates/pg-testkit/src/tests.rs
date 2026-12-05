@@ -489,11 +489,10 @@ fn a_template_name_never_parses_as_a_clone_name() {
 
 #[tokio::test]
 async fn prepared_clones_finish_while_cluster_role_provisioning_is_locked() {
-    use sqlx::Connection;
-
-    if super::admin_url_or_skip().is_none() {
+    let Some(admin) = super::admin_url_or_skip() else {
         return;
-    }
+    };
+    let mut admin = url::Url::parse(&admin).expect("admin URL");
     let template = unique_db_name("prepared_split");
     create_db(&template).await.expect("create template");
     let template = super::DbGuard::adopt(template);
@@ -510,20 +509,133 @@ async fn prepared_clones_finish_while_cluster_role_provisioning_is_locked() {
     }
 
     let mut control = connect_admin().await.expect("connect lock holder");
-    sqlx::query("SELECT pg_advisory_lock($1)")
-        .bind(super::advisory_lock_key(super::SPLIT_ROLES_LOCK))
-        .execute(&mut control)
+    let holder = backend_pid(&mut control).await;
+    let mut lock = super::lock_role_catalog(&mut control)
         .await
-        .expect("hold cluster role lock");
+        .expect("hold shared role catalog lock");
+    // Also cover a regression to the original database-local advisory lock.
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(super::advisory_lock_key("_proxiima_test.split_roles"))
+        .execute(&mut *lock)
+        .await
+        .expect("hold original provisioning lock");
+    let mut observer = connect_admin().await.expect("connect lock observer");
 
+    // Distinguish these callers from other suites using the same server.
+    let application = template.name();
+    admin
+        .query_pairs_mut()
+        .append_pair("application_name", application);
     let mut calls = tokio::task::JoinSet::new();
     for clone in &clones {
         let name = clone.name().to_owned();
-        calls.spawn(async move { super::split_role_urls_for(&name, &[]).await });
+        let admin = admin.clone();
+        calls.spawn(async move {
+            super::split_roles(
+                &name,
+                &[],
+                &["vector", "btree_gin", "pg_trgm"],
+                admin.as_str(),
+            )
+            .await
+        });
     }
-    while let Some(call) = calls.join_next().await {
-        call.expect("join split-role call").expect("clone URLs");
+    tokio::select! {
+        () = wait_for_blocked_backend(&mut observer, holder, application) => {
+            panic!("a prepared clone waited for role provisioning");
+        }
+        () = async {
+            while let Some(call) = calls.join_next().await {
+                call.expect("join split-role call").expect("clone URLs");
+            }
+        } => {}
     }
 
-    control.close().await.expect("release cluster role lock");
+    lock.commit().await.expect("release provisioning locks");
+}
+
+#[tokio::test]
+async fn role_provisioning_serializes_across_admin_databases() {
+    use sqlx::Connection;
+
+    let first = unique_db_name("role_admin_first");
+    create_db(&first)
+        .await
+        .expect("create first admin database");
+    let first = super::DbGuard::adopt(first);
+    let second = unique_db_name("role_admin_second");
+    create_db(&second)
+        .await
+        .expect("create second admin database");
+    let second = super::DbGuard::adopt(second);
+    let mut first_admin = sqlx::PgConnection::connect(&db_url(first.name()))
+        .await
+        .expect("connect first admin");
+    let mut second_admin = sqlx::PgConnection::connect(&db_url(second.name()))
+        .await
+        .expect("connect second admin");
+    let holder = backend_pid(&mut first_admin).await;
+    let application = second.name();
+    sqlx::query("SELECT set_config('application_name', $1, false)")
+        .bind(application)
+        .execute(&mut second_admin)
+        .await
+        .expect("mark second admin");
+    let mut observer = connect_admin().await.expect("connect lock observer");
+    let mut lock = super::lock_role_catalog(&mut first_admin)
+        .await
+        .expect("lock from first database");
+
+    let mut second_setup =
+        tokio::spawn(async move { super::ensure_split_roles_locked(&mut second_admin).await });
+    tokio::select! {
+        () = wait_for_blocked_backend(&mut observer, holder, application) => {}
+        result = &mut second_setup => {
+            panic!("second database bypassed the provisioning lock: {result:?}");
+        }
+    }
+    if !super::split_roles_ready(&mut lock)
+        .await
+        .expect("read roles")
+    {
+        super::provision_split_roles(&mut lock)
+            .await
+            .expect("first setup");
+    }
+    lock.commit().await.expect("commit first setup");
+    second_setup
+        .await
+        .expect("join second setup")
+        .expect("second setup");
+}
+
+async fn backend_pid(conn: &mut sqlx::PgConnection) -> i32 {
+    sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(conn)
+        .await
+        .expect("backend pid")
+}
+
+async fn wait_for_blocked_backend(
+    observer: &mut sqlx::PgConnection,
+    holder: i32,
+    application: &str,
+) {
+    loop {
+        let blocked: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+               SELECT 1 FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+               WHERE NOT l.granted AND l.locktype IN ('advisory', 'relation')
+                 AND a.application_name = $2
+                 AND $1 = ANY(pg_blocking_pids(l.pid)))",
+        )
+        .bind(holder)
+        .bind(application)
+        .fetch_one(&mut *observer)
+        .await
+        .expect("observe lock waiters");
+        if blocked {
+            return;
+        }
+    }
 }

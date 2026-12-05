@@ -441,6 +441,7 @@ pub async fn split_role_urls_for(
         database,
         spiice_schemas,
         &["vector", "btree_gin", "pg_trgm"],
+        &try_admin_url()?,
     )
     .await
 }
@@ -454,7 +455,7 @@ pub async fn split_role_urls_for(
 pub async fn split_role_urls_without_pgvector(
     database: &str,
 ) -> Result<(String, String), sqlx::Error> {
-    split_roles(database, &[], &["btree_gin", "pg_trgm"]).await
+    split_roles(database, &[], &["btree_gin", "pg_trgm"], &try_admin_url()?).await
 }
 
 // The fixture gives table ownership to the platform role and serves through owner RLS.
@@ -462,6 +463,7 @@ async fn split_roles(
     database: &str,
     spiice_schemas: &[&str],
     extensions: &[&str],
+    admin: &str,
 ) -> Result<(String, String), sqlx::Error> {
     let database = database.trim();
     if database.is_empty() {
@@ -484,8 +486,10 @@ async fn split_roles(
             schemas.push(schema);
         }
     }
-    ensure_split_roles().await?;
-    let mut conn = PgConnection::connect(&db_url(database)).await?;
+    ensure_split_roles(admin).await?;
+    let target_url = db_url_from_admin(admin, database)
+        .map_err(|error| sqlx::Error::Configuration(Box::new(error)))?;
+    let mut conn = PgConnection::connect(target_url.as_str()).await?;
     // The readiness read must see the previous lock holder's commit.
     let mut target = conn
         .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
@@ -493,9 +497,8 @@ async fn split_roles(
     prepare_split_database(&mut target, database, &schemas, extensions).await?;
     target.commit().await?;
     conn.close().await?;
-    let admin = try_admin_url()?;
-    let runtime = role_url_from_admin(&admin, database, SPLIT_RUNTIME_ROLE)?;
-    let platform = role_url_from_admin(&admin, database, SPLIT_PLATFORM_ROLE)?;
+    let runtime = role_url_from_admin(admin, database, SPLIT_RUNTIME_ROLE)?;
+    let platform = role_url_from_admin(admin, database, SPLIT_PLATFORM_ROLE)?;
     Ok((runtime.to_string(), platform.to_string()))
 }
 
@@ -722,8 +725,6 @@ async fn prepare_split_database(
     Ok(())
 }
 
-const SPLIT_ROLES_LOCK: &str = "_proxiima_test.split_roles";
-
 macro_rules! goal_reader_invalid_attributes {
     () => {
         "(rolcanlogin OR rolsuper OR rolbypassrls OR rolcreatedb OR rolcreaterole OR rolinherit OR rolreplication)"
@@ -762,19 +763,31 @@ async fn split_roles_ready(conn: &mut PgConnection) -> Result<bool, sqlx::Error>
     .await
 }
 
-async fn ensure_split_roles() -> Result<(), sqlx::Error> {
-    let mut conn = connect_admin().await?;
+async fn ensure_split_roles(admin: &str) -> Result<(), sqlx::Error> {
+    let mut conn = PgConnection::connect(admin).await?;
     if split_roles_ready(&mut conn).await? {
         return Ok(());
     }
 
-    let mut control = conn
+    maybe_sweep(&mut conn).await?;
+    ensure_split_roles_locked(&mut conn).await
+}
+
+async fn lock_role_catalog(
+    conn: &mut PgConnection,
+) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, sqlx::Error> {
+    let mut transaction = conn
         .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
         .await?;
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(advisory_lock_key(SPLIT_ROLES_LOCK))
-        .execute(&mut *control)
+    // Roles and this relation lock are shared across all databases in the cluster.
+    sqlx::query("LOCK TABLE pg_catalog.pg_authid IN SHARE ROW EXCLUSIVE MODE")
+        .execute(&mut *transaction)
         .await?;
+    Ok(transaction)
+}
+
+async fn ensure_split_roles_locked(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+    let mut control = lock_role_catalog(conn).await?;
     // A concurrent caller may have committed the complete role setup.
     if !split_roles_ready(&mut control).await? {
         provision_split_roles(&mut control).await?;
@@ -1546,6 +1559,30 @@ async fn ensure_catalog(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
 }
 
 async fn ensure_search_role(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+    if search_roles_ready(conn).await? {
+        return Ok(());
+    }
+
+    let mut roles = lock_role_catalog(conn).await?;
+    if !search_roles_ready(&mut roles).await? {
+        provision_search_roles(&mut roles).await?;
+    }
+    roles.commit().await
+}
+
+async fn search_roles_ready(conn: &mut PgConnection) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(concat!(
+        "SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'proxiima_search'
+                   AND NOT (rolcanlogin OR rolsuper OR rolbypassrls OR rolcreatedb OR rolcreaterole OR rolinherit))
+            AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'proxiima_goal_reader' AND NOT ",
+        goal_reader_invalid_attributes!(),
+        ")"
+    ))
+    .fetch_one(conn)
+    .await
+}
+
+async fn provision_search_roles(roles: &mut PgConnection) -> Result<(), sqlx::Error> {
     sqlx::raw_sql(
         "DO $$ BEGIN
            IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'proxiima_search') THEN
@@ -1557,9 +1594,9 @@ async fn ensure_search_role(conn: &mut PgConnection) -> Result<(), sqlx::Error> 
            END IF;
          END $$",
     )
-    .execute(&mut *conn)
+    .execute(&mut *roles)
     .await?;
-    ensure_goal_reader_role(conn).await
+    ensure_goal_reader_role(roles).await
 }
 
 /// Provision the fixed, read-only role used by goal-read security-definer
@@ -1599,29 +1636,14 @@ pub async fn provision_goal_reader(
     runtime_role: &str,
 ) -> Result<(), sqlx::Error> {
     let mut conn = connect_admin().await?;
-    let lock_key = advisory_lock_key("_proxiima_test.catalog");
-    sqlx::query("SELECT pg_advisory_lock($1)")
-        .bind(lock_key)
-        .execute(&mut conn)
-        .await?;
-    let result = async {
-        ensure_goal_reader_role(&mut conn).await?;
-        let mut statement = SqlText::new("GRANT proxiima_goal_reader TO ");
-        statement
-            .push_ident(&ident(platform_role)?)
-            .push(" WITH ADMIN FALSE, INHERIT FALSE, SET TRUE");
-        sqlx::raw_sql(statement)
-            .execute(&mut conn)
-            .await
-            .map(|_| ())
-    }
-    .await;
-    let unlock = sqlx::query("SELECT pg_advisory_unlock($1)")
-        .bind(lock_key)
-        .execute(&mut conn)
-        .await;
-    result?;
-    unlock.map(|_| ())?;
+    let mut roles = lock_role_catalog(&mut conn).await?;
+    ensure_goal_reader_role(&mut roles).await?;
+    let mut statement = SqlText::new("GRANT proxiima_goal_reader TO ");
+    statement
+        .push_ident(&ident(platform_role)?)
+        .push(" WITH ADMIN FALSE, INHERIT FALSE, SET TRUE");
+    sqlx::raw_sql(statement).execute(&mut *roles).await?;
+    roles.commit().await?;
     let mut target_connection = target.acquire().await?;
     let runtime = ident(runtime_role)?;
     let mut defaults = SqlText::new(
