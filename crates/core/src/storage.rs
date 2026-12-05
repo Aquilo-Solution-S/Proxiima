@@ -203,6 +203,19 @@ pub enum StorageRule {
     /// The write declares a pin to a goal-change Fact, which is no pin
     /// target (`Proxiima.Goals.changeFactRead`).
     GoalChangePinned,
+    /// A Goal's motivation names a version that is not a Perspective.
+    GoalMotivationNotPerspective,
+    /// A memory other than a Perspective declares `guided_by`.
+    GuidedByNotPerspective,
+    /// A new memory or Goal version takes an id a Memory, a Goal or an erased
+    /// target already holds.
+    VersionTaken,
+    /// A read pin names a Memory that does not exist.
+    ReadPinMissing,
+    /// A Goal version follows its series' Achieved or Abandoned version.
+    TerminalGoalLater,
+    /// A version changes its series' kind, owner, schema or parent.
+    SeriesIdentityFixed,
     /// A rule name this release does not know, kept as raised.
     Unknown(String),
 }
@@ -222,7 +235,7 @@ pub enum RuleClass {
 
 impl StorageRule {
     /// Every known rule; [`StorageRule::Unknown`] is not among them.
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 31] = [
         Self::SchemaEvolutionCompleted,
         Self::SidecarNotDeclared,
         Self::MigrationLaneRequired,
@@ -248,6 +261,12 @@ impl StorageRule {
         Self::GroupAccountAdmin,
         Self::OwnerRemoved,
         Self::GoalChangePinned,
+        Self::GoalMotivationNotPerspective,
+        Self::GuidedByNotPerspective,
+        Self::VersionTaken,
+        Self::ReadPinMissing,
+        Self::TerminalGoalLater,
+        Self::SeriesIdentityFixed,
     ];
 
     /// The CONSTRAINT name SQL raises; for `Unknown`, the name as raised.
@@ -279,6 +298,12 @@ impl StorageRule {
             Self::GroupAccountAdmin => "group_account_admin",
             Self::OwnerRemoved => "owner_removed",
             Self::GoalChangePinned => "goal_change_pinned",
+            Self::GoalMotivationNotPerspective => "goal_motivation_not_perspective",
+            Self::GuidedByNotPerspective => "guided_by_not_perspective",
+            Self::VersionTaken => "version_taken",
+            Self::ReadPinMissing => "read_pin_missing",
+            Self::TerminalGoalLater => "terminal_goal_later",
+            Self::SeriesIdentityFixed => "series_identity_fixed",
             Self::Unknown(name) => name,
         }
     }
@@ -300,7 +325,10 @@ impl StorageRule {
             | Self::GroupContainsItself
             | Self::MemberIsGroup
             | Self::DerivedMemoryPinsNothing
-            | Self::GoalChangePinned => RuleClass::Invalid,
+            | Self::GoalChangePinned
+            | Self::GoalMotivationNotPerspective
+            | Self::GuidedByNotPerspective
+            | Self::SeriesIdentityFixed => RuleClass::Invalid,
             Self::GroupCycle
             | Self::OwnerHasPersonMemberships
             | Self::GoalMotivationOwnerDiffers
@@ -313,7 +341,10 @@ impl StorageRule {
             | Self::HolderCapCitedBytes
             | Self::SpaceCapMemories
             | Self::GroupAccountAdmin
-            | Self::OwnerRemoved => RuleClass::Conflict,
+            | Self::OwnerRemoved
+            | Self::VersionTaken
+            | Self::ReadPinMissing
+            | Self::TerminalGoalLater => RuleClass::Conflict,
             Self::MigrationLaneRequired
             | Self::AuthoritySubjectNotPerson
             | Self::SearchScopeNotAuthorized

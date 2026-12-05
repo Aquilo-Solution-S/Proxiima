@@ -571,7 +571,7 @@ BEGIN
         NEW.schema_id := head_schema;
     ELSIF NEW.schema_id IS DISTINCT FROM head_schema THEN
         RAISE EXCEPTION 'goal schema must equal goal_head.schema_id'
-            USING ERRCODE = 'PX002';
+            USING ERRCODE = 'PX001', CONSTRAINT = 'series_identity_fixed';
     END IF;
     RETURN NEW;
 END
@@ -1282,7 +1282,8 @@ BEGIN
            AND g.state IN ('Achieved', 'Abandoned')
            AND g.t <> NEW.t
     ) THEN
-        RAISE EXCEPTION 'terminal goal admits no later t' USING ERRCODE = 'PX002';
+        RAISE EXCEPTION 'terminal goal admits no later t'
+            USING ERRCODE = 'PX001', CONSTRAINT = 'terminal_goal_later';
     END IF;
     RETURN NEW;
 END;
@@ -1310,7 +1311,8 @@ BEGIN
          WHERE g.handle = NEW.handle
            AND g.parent_handle IS DISTINCT FROM NEW.parent_handle
     ) THEN
-        RAISE EXCEPTION 'goal series parent is fixed' USING ERRCODE = 'PX002';
+        RAISE EXCEPTION 'goal series parent is fixed'
+            USING ERRCODE = 'PX001', CONSTRAINT = 'series_identity_fixed';
     END IF;
     RETURN NEW;
 END;
@@ -1363,7 +1365,7 @@ BEGIN
        OR EXISTS (SELECT 1 FROM proxiima_core.memory_including_forgotten WHERE t = NEW.t)
     THEN
         RAISE EXCEPTION 'goal t % collides with an existing entity', NEW.t
-            USING ERRCODE = 'PX002';
+            USING ERRCODE = 'PX001', CONSTRAINT = 'version_taken';
     END IF;
     -- `Proxiima.Goals.changeFactRead`: a goal-change Fact of this store is no
     -- evidence. Another store's is refused where its answer is read. Only the
@@ -1391,7 +1393,7 @@ BEGIN
            AND NOT proxiima_core.import_endpoint_permits(previous_scope, NEW.t, p.id)
     ) THEN
         RAISE EXCEPTION 'goal motivation targets must be Perspective versions'
-            USING ERRCODE = 'PX002';
+            USING ERRCODE = 'PX001', CONSTRAINT = 'goal_motivation_not_perspective';
     END IF;
     IF EXISTS (
         SELECT 1
@@ -3024,7 +3026,7 @@ BEGIN
             RETURN NEW;
         END IF;
         RAISE EXCEPTION 'memory kind/owner/schema must equal memory_head'
-            USING ERRCODE = 'PX002';
+            USING ERRCODE = 'PX001', CONSTRAINT = 'series_identity_fixed';
     END IF;
     RETURN NEW;
 END;
@@ -4200,7 +4202,7 @@ BEGIN
        OR EXISTS (SELECT 1 FROM proxiima_core.erased_pin_target WHERE t = NEW.t)
     THEN
         RAISE EXCEPTION 'memory t % is already a Goal or erased target', NEW.t
-            USING ERRCODE = 'PX002';
+            USING ERRCODE = 'PX001', CONSTRAINT = 'version_taken';
     END IF;
 
     IF NEW.kind = 'fact' AND pin_targets = ARRAY[NEW.t] AND NEW.forked_from IS NULL THEN
@@ -4270,7 +4272,7 @@ BEGIN
      LIMIT 1;
     IF FOUND THEN
         RAISE EXCEPTION 'read pin % does not exist as a Memory', pin
-            USING ERRCODE = 'PX002';
+            USING ERRCODE = 'PX001', CONSTRAINT = 'read_pin_missing';
     END IF;
 
     -- `Proxiima.Goals.changeFactRead`: a goal-change Fact is no pin target. A
@@ -4332,7 +4334,7 @@ BEGIN
        AND cardinality(proxiima_core.memory_pin_kinds('guided_by', NEW.kind)) = 0
     THEN
         RAISE EXCEPTION 'only Perspectives may declare guided_by'
-            USING ERRCODE = 'PX002';
+            USING ERRCODE = 'PX001', CONSTRAINT = 'guided_by_not_perspective';
     END IF;
     IF EXISTS (
         SELECT 1

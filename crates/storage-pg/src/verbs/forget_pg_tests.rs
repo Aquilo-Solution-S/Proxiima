@@ -1332,8 +1332,8 @@ async fn witnessed_targets_cannot_be_reused_or_newly_pinned() {
         .await
         .expect_err("a witnessed t cannot be recycled as a new row");
         let database = err.as_database_error().expect("database refusal");
-        assert_eq!(database.code().as_deref(), Some("PX002"), "got: {err}");
-        assert!(database.message().contains("erased"), "got: {err}");
+        assert_eq!(database.code().as_deref(), Some("PX001"), "got: {err}");
+        assert_eq!(database.constraint(), Some("version_taken"), "got: {err}");
         let reused: i64 =
             sqlx::query_scalar("SELECT count(*)::bigint FROM proxiima_core.memory WHERE t = $1")
                 .bind(target_t)

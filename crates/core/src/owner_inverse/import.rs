@@ -118,8 +118,6 @@ pub enum RowRefusal {
     Required { column: String },
     #[error("the store's rule {}", .rule.name())]
     Rule { rule: crate::StorageRule },
-    #[error("a store invariant: {message}")]
-    Invariant { message: String },
 }
 
 /// One owner export stream whose record sequence is complete and whose

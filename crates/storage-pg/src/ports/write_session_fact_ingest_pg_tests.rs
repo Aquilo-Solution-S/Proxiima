@@ -372,12 +372,21 @@ async fn an_unpinned_fact_at_a_goal_or_erased_target_is_refused() -> TestResult 
         for t in [goal_t, erased_t] {
             let mut tx = pool.begin().await?;
             let refused = insert_unpinned_fact(&mut tx, owner.into_inner(), t).await;
-            let code = refused
+            let named = refused
                 .as_ref()
                 .err()
                 .and_then(|err| err.as_database_error())
-                .and_then(|err| err.code().map(std::borrow::Cow::into_owned));
-            assert_eq!(code.as_deref(), Some("PX002"), "{refused:?}");
+                .map(|err| {
+                    (
+                        err.code().map(std::borrow::Cow::into_owned),
+                        err.constraint().map(str::to_owned),
+                    )
+                });
+            assert_eq!(
+                named,
+                Some((Some("PX001".to_owned()), Some("version_taken".to_owned()))),
+                "{refused:?}"
+            );
             tx.rollback().await?;
         }
         Ok(())

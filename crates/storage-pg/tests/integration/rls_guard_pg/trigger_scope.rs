@@ -315,7 +315,7 @@ async fn trigger_bridge_restores_caller_scope_on_return_and_refusal() {
     assert_refusal_restores_scope(
         &mut tx,
         "goal_pin_target_checks",
-        Raised::Sqlstate("PX002", "collides with an existing entity"),
+        Raised::Rule(StorageRule::VersionTaken),
         outcome,
     )
     .await;

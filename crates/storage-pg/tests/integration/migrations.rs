@@ -1367,8 +1367,8 @@ async fn memory_is_append_only_and_head_t_only() {
         .await
         .expect_err("kind must match head");
         let database = err.as_database_error().expect("database refusal");
-        assert_eq!(database.code().as_deref(), Some(proxiima_core::ledger!(Proxiima.DatabaseAuthority.backstopSqlstate)), "got: {err}");
-        assert!(database.message().contains("kind/owner"), "got: {err}");
+        assert_eq!(database.code().as_deref(), Some(proxiima_core::ledger!(Proxiima.DatabaseAuthority.ruleSqlstate)), "got: {err}");
+        assert_eq!(database.constraint(), Some("series_identity_fixed"), "got: {err}");
         Ok(())
     }
     .await;

@@ -508,6 +508,13 @@ async fn a_second_import_and_two_at_once_are_refused_by_handle() -> TestResult {
     let receiving = Store::new("owner_import_twice_b").await;
     let (left, right) = tokio::join!(receiving.import(&stream), receiving.import(&stream));
     let outcomes = [left, right];
+    let alone = Store::new("owner_import_twice_c").await;
+    alone.import(&stream).await?;
+    assert_eq!(
+        receiving.tables().await,
+        alone.tables().await,
+        "the race left what the winner alone leaves"
+    );
     assert_eq!(
         outcomes.iter().filter(|outcome| outcome.is_ok()).count(),
         1,
@@ -723,7 +730,16 @@ async fn two_owners_sharing_an_endpoint_imported_at_once_forge_no_edge() -> Test
     let receiving = Store::new("owner_import_overlap_b").await;
     create_group(receiving.pg.pool_for_tests(), history.group).await?;
     let (left, right) = tokio::join!(receiving.import(&person), receiving.import(&team));
+    let winner = if left.is_ok() { &person } else { &team };
     let outcomes = [left, right];
+    let alone = Store::new("owner_import_overlap_c").await;
+    create_group(alone.pg.pool_for_tests(), history.group).await?;
+    alone.import(winner).await?;
+    assert_eq!(
+        receiving.tables().await,
+        alone.tables().await,
+        "the race left what the winner alone leaves"
+    );
     let target = history.team_fact.into_inner();
     assert_eq!(
         outcomes.iter().filter(|outcome| outcome.is_ok()).count(),
@@ -1284,16 +1300,40 @@ async fn a_goal_motivated_by_a_fact_is_refused_by_the_store() -> TestResult {
             .collect(),
     );
     let receiving = Store::new("owner_import_motive_b").await;
-    let refusal = receiving.refused(&tampered).await;
-    assert!(
-        matches!(
-            &refusal,
-            OwnerImportRefusal::RowRefused {
-                table,
-                by: proxiima_core::RowRefusal::Invariant { .. },
-            } if table == "proxiima_core.goal"
-        ),
-        "{refusal:?}"
+    assert_eq!(
+        receiving.refused(&tampered).await,
+        OwnerImportRefusal::RowRefused {
+            table: "proxiima_core.goal".to_owned(),
+            by: proxiima_core::RowRefusal::Rule {
+                rule: proxiima_core::StorageRule::GoalMotivationNotPerspective
+            }
+        }
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_store_fault_while_importing_stays_a_storage_fault() -> TestResult {
+    let source = Store::new("owner_import_fault_a").await;
+    let history = History::write(&source).await?;
+    let stream = source.export(history.target()).await?;
+    let receiving = Store::new("owner_import_fault_b").await;
+    // A backstop of the store fires on a valid stream: the internal code, not
+    // a rule a person can run into.
+    sqlx::raw_sql(
+        "CREATE FUNCTION public.import_backstop() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'backstop' USING ERRCODE = 'PX002'; END $$;
+         CREATE TRIGGER import_backstop BEFORE INSERT ON proxiima_core.content
+             FOR EACH ROW EXECUTE FUNCTION public.import_backstop();",
+    )
+    .execute(receiving.pg.pool_for_tests())
+    .await?;
+    let before = receiving.tables().await;
+    let fault = receiving.import(&stream).await;
+    assert!(
+        matches!(fault, Err(OwnerImportError::Storage(_))),
+        "{fault:?}"
+    );
+    assert_eq!(receiving.tables().await, before);
     Ok(())
 }

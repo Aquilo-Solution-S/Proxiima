@@ -623,9 +623,6 @@ pub(crate) fn import_row_refusal(
         Some(code) if code == RULE_SQLSTATE => RowRefusal::Rule {
             rule: StorageRule::parse(db.constraint().unwrap_or_default()),
         },
-        Some(code) if code == INTERNAL_SQLSTATE => RowRefusal::Invariant {
-            message: db.message().to_owned(),
-        },
         _ => return None,
     };
     let table = match pg.and_then(|pg| Some((pg.schema()?, pg.table()?))) {

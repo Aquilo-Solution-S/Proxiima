@@ -219,9 +219,15 @@ async fn goal_write_replay_terminal_and_write_act() {
         .await
         .expect_err("terminal admits no later t");
         // `write_goal` is the fixture verb and skips the transition check the
-        // Goal write verbs make, so this reaches the database's backstop.
+        // Goal write verbs make, so this reaches the database's rule.
         assert!(
-            matches!(&err, proxiima_core::StorageError::Internal(m) if m.contains("terminal goal admits no later t")),
+            matches!(
+                &err,
+                proxiima_core::StorageError::Refused {
+                    rule: proxiima_core::StorageRule::TerminalGoalLater,
+                    ..
+                }
+            ),
             "got: {err}"
         );
 
