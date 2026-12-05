@@ -292,7 +292,8 @@ records before any row is written. The reading pass refuses by table and
 column or rule. The store's own keys, constraints and triggers decide the
 rest as the rows are written: a row they refuse, such as one carried twice
 or a pin to the wrong kind of version, is refused by name, with its table and
-the key, check or rule that refused it.
+the key, check or rule that refused it. A fault of the store's own stays a
+storage failure.
 
 Each surface declares what an import does with it beside its export rule
 (`ImportRule`):
