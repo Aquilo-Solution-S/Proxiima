@@ -33,7 +33,7 @@ AS $function$
 BEGIN
     IF schema_id IS NULL OR btrim(schema_id) = '' THEN
         RAISE EXCEPTION 'schema evolution lock requires a nonblank schema id'
-            USING ERRCODE = 'PX002';
+            USING ERRCODE = 'PX001', CONSTRAINT = 'schema_id_blank';
     END IF;
     PERFORM pg_advisory_xact_lock_shared(
         proxiima_core.schema_evolution_lock_key(schema_id)
@@ -741,7 +741,8 @@ BEGIN
         RAISE EXCEPTION
             'memory % declares % in memory.sidecar_tables with no row in that table',
             NEW.t, surface
-            USING ERRCODE = 'PX002',
+            USING ERRCODE = 'PX001', CONSTRAINT = 'sidecar_stamp_without_row',
+                  SCHEMA = TG_TABLE_SCHEMA, TABLE = TG_TABLE_NAME,
                   HINT = 'a stamp with no row leaves the Memory declaring sidecar data '
                          || 'it does not have, so its reads, export and transfer come up '
                          || 'short; write through Engine::unit_of_work, which stamps '
@@ -838,7 +839,8 @@ BEGIN
         RAISE EXCEPTION
             'sidecar row in % for memory %, which does not declare % in memory.sidecar_tables',
             surface, memory_t, surface
-            USING ERRCODE = 'PX002',
+            USING ERRCODE = 'PX001', CONSTRAINT = 'sidecar_row_unstamped',
+                  SCHEMA = TG_TABLE_SCHEMA, TABLE = TG_TABLE_NAME,
                   HINT = 'forget, owner erase and owner export all reach a sidecar row '
                          || 'through memory.sidecar_tables and nowhere else, so an undeclared '
                          || 'row is reachable by none of them; write through '
@@ -4377,7 +4379,7 @@ BEGIN
         RAISE EXCEPTION '% origins must be %', NEW.kind,
             CASE WHEN origin_kinds = '{}' THEN 'absent'
                  ELSE array_to_string(origin_kinds, ' or ') || ' t' END
-            USING ERRCODE = 'PX002';
+            USING ERRCODE = 'PX001', CONSTRAINT = 'origin_kind_not_admitted';
     END IF;
     PERFORM set_config('app.proxiima_scope', COALESCE(previous_scope, ''), true);
     RETURN NEW;

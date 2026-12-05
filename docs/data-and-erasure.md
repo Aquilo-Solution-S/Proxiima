@@ -290,8 +290,9 @@ stream carries empty: every foreign key between imported tables, and a
 goal's parent. The pins the rows project are compared with the stream's pin
 records before any row is written. The reading pass refuses by table and
 column or rule. The store's own keys, constraints and triggers decide the
-rest as the rows are written: a row they refuse, such as one carried twice
-or a pin to the wrong kind of version, is refused by name, with its table and
+rest as the rows are written: a row they refuse, such as one carried twice,
+a pin to the wrong kind of version or a sidecar row its memory does not
+stamp, is refused by name, with its table and
 the key, check or rule that refused it. A fault of the store's own stays a
 storage failure.
 
