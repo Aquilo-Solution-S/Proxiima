@@ -15,7 +15,7 @@ mod import;
 
 pub use import::{
     EDGES_COUNT_KEY, ImportAuthorization, OwnerExportStream, OwnerImport, OwnerImportError,
-    OwnerImportOutcome, OwnerImportReceipt, OwnerImportRefusal, SERIES_HANDLE_COLUMN,
+    OwnerImportOutcome, OwnerImportReceipt, OwnerImportRefusal, RowRefusal, SERIES_HANDLE_COLUMN,
     StagedSurface, series_column,
 };
 

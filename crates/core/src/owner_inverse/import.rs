@@ -77,6 +77,10 @@ pub enum OwnerImportRefusal {
     BadValue { table: String, column: String },
     #[error("a row of {table} breaks the store's rule {rule}")]
     BrokenRule { table: String, rule: String },
+    /// A row the store refused as it was written, by the store's own
+    /// constraint or trigger, inside the import's one transaction.
+    #[error("the store refused a row of {table}: {by}")]
+    RowRefused { table: String, by: RowRefusal },
     #[error("a row of {table} names in {column} a row the stream does not carry")]
     UnresolvedReference { table: String, column: String },
     #[error("this store already holds the series {handle}")]
@@ -97,6 +101,25 @@ pub enum OwnerImportRefusal {
          after the other"
     )]
     PinnedAsEndpoint { target: Uuid },
+}
+
+/// What the store's own constraints and triggers said about a row an import
+/// wrote. The database is their one home; the import names which of them
+/// refused, and anything else the database raises stays a storage fault.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RowRefusal {
+    #[error("a second row under the key {constraint}")]
+    Duplicate { constraint: String },
+    #[error("a reference {constraint} to no row")]
+    Reference { constraint: String },
+    #[error("the check {constraint}")]
+    Check { constraint: String },
+    #[error("no value for the required column {column}")]
+    Required { column: String },
+    #[error("the store's rule {}", .rule.name())]
+    Rule { rule: crate::StorageRule },
+    #[error("a store invariant: {message}")]
+    Invariant { message: String },
 }
 
 /// One owner export stream whose record sequence is complete and whose
