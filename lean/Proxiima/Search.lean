@@ -229,6 +229,17 @@ def laneRoute : SearchMode → (semanticReady : Bool) → LaneRoute
   | .hybrid, true => .hybrid
   | .hybrid, false => .degradedLexical
 
+/-- What a semantic search does with a covered space that has no usable embedding route. -/
+inductive UnroutedSpace where
+  | leaveOut
+  | refuse
+  deriving DecidableEq
+
+/-- A search over every readable space leaves out, and names, a space it cannot search by vector while another space is searched; a named space is refused, and so is a search whose every covered space would be left out. -/
+def unroutedSemanticSpace : (everyReadableSpace : Bool) → (anotherSpaceSearched : Bool) → UnroutedSpace
+  | true, true => .leaveOut
+  | true, false | false, true | false, false => .refuse
+
 /-- A supplied fusion weight follows only an effective hybrid search. -/
 def keepSemanticWeight : SearchMode → (supplied : Bool) → Bool
   | .hybrid, true => true
