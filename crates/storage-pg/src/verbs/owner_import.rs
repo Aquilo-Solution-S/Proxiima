@@ -72,7 +72,9 @@ macro_rules! refuse_on {
 }
 
 /// The rows the read pass found admissible, in the order the store admits
-/// them: the only input the write pass takes. Only [`read`] builds one.
+/// them: the only input the write pass takes. Only [`read`] builds one. The
+/// database's own constraints and triggers decide the rest as the rows are
+/// written.
 struct Checked {
     runs: Vec<Write>,
 }
@@ -84,9 +86,7 @@ async fn write(
     surfaces: &OwnerSurfaces,
 ) -> Refusable<OwnerImportReceipt> {
     let checked = refuse_on!(read(tx, import, surfaces).await?);
-    Ok(Ok(
-        commit_rows(tx, sidecars, import, surfaces, checked).await?
-    ))
+    commit_rows(tx, sidecars, import, surfaces, checked).await
 }
 
 /// Every check the import makes, before it writes anything: the locks, the
@@ -157,22 +157,24 @@ async fn read(
     Ok(Ok(Checked { runs }))
 }
 
-/// Write what the read pass admitted. Nothing here refuses: what fails now is
-/// a storage fault, and the transaction rolls back whole.
+/// Write what the read pass admitted. A row the database's constraints or
+/// triggers refuse is named ([`crate::error::import_row_refusal`]); anything
+/// else that fails is a storage fault. Either way the transaction rolls back
+/// whole.
 async fn commit_rows(
     tx: &mut Transaction<'static, Postgres>,
     sidecars: &PgSidecarRegistryFrozen,
     import: &OwnerImport,
     surfaces: &OwnerSurfaces,
     checked: Checked,
-) -> Result<OwnerImportReceipt, StorageError> {
+) -> Refusable<OwnerImportReceipt> {
     let owner = import.owner();
     if let OwnerExportTarget::PersonalOwner { .. } = import.target() {
         crate::access::owner_registry::ensure_owner_row(tx.as_mut(), &owner).await?;
     }
     let mut written: BTreeMap<String, u64> = BTreeMap::new();
     for (table, rows) in checked.runs {
-        let count = insert_rows(tx, &table, &rows).await?;
+        let count = refuse_on!(insert_rows(tx, &table, &rows).await?);
         *written.entry(table.as_str().to_owned()).or_default() += count;
     }
     if surfaces
@@ -183,11 +185,16 @@ async fn commit_rows(
         let versions = import.versions().iter().copied().collect::<Vec<_>>();
         sidecars.rebuild_projections_of_live(tx, &versions).await?;
     }
-    sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
+    if let Err(e) = sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
         .execute(tx.as_mut())
         .await
-        .map_err(map_err)?;
-    Ok(OwnerImportReceipt {
+    {
+        return match crate::error::import_row_refusal(&e, "") {
+            Some(refusal) => Ok(Err(refusal)),
+            None => Err(map_err(e)),
+        };
+    }
+    Ok(Ok(OwnerImportReceipt {
         owner,
         written,
         left: import
@@ -201,7 +208,7 @@ async fn commit_rows(
             })
             .collect(),
         endpoints: import.endpoints().len() as u64,
-    })
+    }))
 }
 
 /// Whether this store can take the stream's owner: absent, for a person the
@@ -767,12 +774,13 @@ fn series_heads(
         .collect()
 }
 
-/// Insert one run of rows into `table` in their order.
+/// Insert one run of rows into `table` in their order, or name the row the
+/// database refused.
 async fn insert_rows(
     tx: &mut Transaction<'static, Postgres>,
     table: &PgIdent,
     rows: &[Map<String, Value>],
-) -> Result<u64, StorageError> {
+) -> Refusable<u64> {
     let mut columns = rows
         .iter()
         .flat_map(|row| row.keys().cloned())
@@ -800,12 +808,13 @@ async fn insert_rows(
         .push_ident(table)
         .push(", $1) WITH ORDINALITY AS r ORDER BY r.ordinality");
     let rows = Value::Array(rows.iter().cloned().map(Value::Object).collect());
-    let done = sqlx::query(sql)
-        .bind(rows)
-        .execute(tx.as_mut())
-        .await
-        .map_err(map_err)?;
-    Ok(done.rows_affected())
+    match sqlx::query(sql).bind(rows).execute(tx.as_mut()).await {
+        Ok(done) => Ok(Ok(done.rows_affected())),
+        Err(e) => match crate::error::import_row_refusal(&e, table.as_str()) {
+            Some(refusal) => Ok(Err(refusal)),
+            None => Err(map_err(e)),
+        },
+    }
 }
 
 /// The pins the staged rows project, as the export projects them, must be

@@ -592,3 +592,45 @@ mod memory_collision_tests {
         assert_eq!(attempts.get(), 2);
     }
 }
+
+/// What the store's own constraints and triggers said about a row an owner
+/// import wrote, or `None` for any other failure, which stays a storage
+/// fault. `table` is the table the statement wrote, used when the database
+/// names none.
+pub(crate) fn import_row_refusal(
+    e: &sqlx::Error,
+    table: &str,
+) -> Option<proxiima_core::OwnerImportRefusal> {
+    use proxiima_core::{OwnerImportRefusal, RowRefusal};
+    let sqlx::Error::Database(db) = e else {
+        return None;
+    };
+    let pg = db.try_downcast_ref::<sqlx::postgres::PgDatabaseError>();
+    let named = |field: Option<&str>| field.unwrap_or_default().to_owned();
+    let by = match db.code().as_deref() {
+        Some("23505") => RowRefusal::Duplicate {
+            constraint: named(db.constraint()),
+        },
+        Some("23503") => RowRefusal::Reference {
+            constraint: named(db.constraint()),
+        },
+        Some("23514") => RowRefusal::Check {
+            constraint: named(db.constraint()),
+        },
+        Some("23502") => RowRefusal::Required {
+            column: named(pg.and_then(|pg| pg.column())),
+        },
+        Some(code) if code == RULE_SQLSTATE => RowRefusal::Rule {
+            rule: StorageRule::parse(db.constraint().unwrap_or_default()),
+        },
+        Some(code) if code == INTERNAL_SQLSTATE => RowRefusal::Invariant {
+            message: db.message().to_owned(),
+        },
+        _ => return None,
+    };
+    let table = match pg.and_then(|pg| Some((pg.schema()?, pg.table()?))) {
+        Some((schema, name)) => format!("{schema}.{name}"),
+        None => table.to_owned(),
+    };
+    Some(OwnerImportRefusal::RowRefused { table, by })
+}

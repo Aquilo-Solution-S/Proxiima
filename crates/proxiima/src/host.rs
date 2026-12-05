@@ -126,7 +126,7 @@ pub use proxiima_core::owner_inverse::{
     OwnerEraseCounts, OwnerEraseOutcome, OwnerEraseRefusal, OwnerEraseRequest, OwnerEraseTarget,
     OwnerExportHeader, OwnerExportPin, OwnerExportPinKind, OwnerExportRecord, OwnerExportRequest,
     OwnerExportTarget, OwnerExportTrailer, OwnerImportError, OwnerImportReceipt,
-    OwnerImportRefusal,
+    OwnerImportRefusal, RowRefusal,
 };
 pub use proxiima_core::read_models::MemorySnapshot;
 /// The disposition inside `EraseRule::HostState { whole_owner, source,

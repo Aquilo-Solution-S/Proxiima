@@ -288,9 +288,11 @@ the store requires may be null, and no check rule of the table may fail.
 Each reference must resolve inside the stream, even into a surface the
 stream carries empty: every foreign key between imported tables, and a
 goal's parent. The pins the rows project are compared with the stream's pin
-records before any row is written. Every refusal comes from this reading
-pass, by table and column or rule; the writing pass only writes what it
-admitted.
+records before any row is written. The reading pass refuses by table and
+column or rule. The store's own keys, constraints and triggers decide the
+rest as the rows are written: a row they refuse, such as one carried twice
+or a pin to the wrong kind of version, is refused by name, with its table and
+the key, check or rule that refused it.
 
 Each surface declares what an import does with it beside its export rule
 (`ImportRule`):

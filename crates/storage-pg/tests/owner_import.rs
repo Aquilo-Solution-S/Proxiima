@@ -68,11 +68,42 @@ impl Store {
         self.engine.import_owner(&operator, &mut { stream }).await
     }
 
+    /// Import `stream`, which must be refused by name and leave every table
+    /// of this store as it was.
     async fn refused(&self, stream: &[u8]) -> OwnerImportRefusal {
-        match self.import(stream).await {
+        let before = self.tables().await;
+        let refusal = match self.import(stream).await {
             Err(OwnerImportError::Refused(refusal)) => refusal,
             other => panic!("the import is refused by name, not {other:?}"),
+        };
+        assert_eq!(self.tables().await, before, "{refusal:?} changed the store");
+        refusal
+    }
+
+    /// Every core table's row count and a digest of its rows.
+    async fn tables(&self) -> std::collections::BTreeMap<String, (i64, String)> {
+        let pool = self.pg.pool_for_tests();
+        let names: Vec<String> = sqlx::query_scalar(
+            "SELECT schemaname || '.' || tablename FROM pg_catalog.pg_tables
+              WHERE schemaname = 'proxiima_core' ORDER BY 1",
+        )
+        .fetch_all(pool)
+        .await
+        .expect("the catalog answers");
+        let mut tables = std::collections::BTreeMap::new();
+        for name in names {
+            let mut sql = proxiima_core::SqlText::new(
+                "SELECT count(*)::bigint, coalesce(md5(string_agg(r::text, '|' ORDER BY r::text)), '') FROM ",
+            );
+            sql.push_ident(&proxiima_core::PgIdent::table(&name).expect("a core table"))
+                .push(" r");
+            let digest: (i64, String) = sqlx::query_as(sql)
+                .fetch_one(pool)
+                .await
+                .expect("a core table reads");
+            tables.insert(name, digest);
         }
+        tables
     }
 }
 
@@ -838,7 +869,7 @@ async fn a_stream_whose_pins_the_rows_do_not_project_is_refused() -> TestResult 
         receiving.refused(&tampered).await,
         OwnerImportRefusal::PinsDisagree
     );
-    nothing_written(&receiving, history.owner()).await
+    Ok(())
 }
 
 #[tokio::test]
@@ -917,7 +948,7 @@ async fn a_row_without_a_column_its_export_carries_is_refused() -> TestResult {
             column: "forgotten_at".to_owned()
         }
     );
-    nothing_written(&receiving, history.owner()).await
+    Ok(())
 }
 
 #[tokio::test]
@@ -941,7 +972,7 @@ async fn a_value_its_column_does_not_take_is_refused() -> TestResult {
             column: "occurred_at".to_owned()
         }
     );
-    nothing_written(&receiving, history.owner()).await
+    Ok(())
 }
 
 #[tokio::test]
@@ -979,20 +1010,6 @@ async fn a_reference_to_a_row_the_stream_does_not_carry_is_refused() -> TestResu
             column: "parent_handle".to_owned()
         }
     );
-    nothing_written(&receiving, history.owner()).await
-}
-
-/// Nothing of the refused import is in `store`, which held nothing before.
-async fn nothing_written(store: &Store, owner: OwnerId) -> TestResult {
-    let rows: i64 = sqlx::query_scalar(
-        "SELECT (SELECT count(*) FROM proxiima_core.memory)
-              + (SELECT count(*) FROM proxiima_core.goal)
-              + (SELECT count(*) FROM proxiima_core.owners WHERE owner_id = $1)",
-    )
-    .bind(owner.into_inner())
-    .fetch_one(store.pg.pool_for_tests())
-    .await?;
-    assert_eq!(rows, 0, "a refused import writes nothing");
     Ok(())
 }
 
@@ -1041,7 +1058,7 @@ async fn a_reference_into_a_surface_the_stream_carries_empty_is_refused() -> Tes
             column: "content_id".to_owned()
         }
     );
-    nothing_written(&receiving, history.owner()).await
+    Ok(())
 }
 
 #[tokio::test]
@@ -1073,7 +1090,7 @@ async fn a_left_row_that_breaks_its_table_is_refused() -> TestResult {
             rule: "goal_work_binding_source_generation_check".to_owned()
         }
     );
-    nothing_written(&receiving, history.owner()).await
+    Ok(())
 }
 
 #[tokio::test]
@@ -1113,7 +1130,7 @@ async fn a_goal_title_its_table_refuses_is_refused_before_any_write() -> TestRes
             rule: "goal_title_nonblank_chk".to_owned()
         }
     );
-    nothing_written(&receiving, history.owner()).await
+    Ok(())
 }
 
 #[tokio::test]
@@ -1163,35 +1180,120 @@ async fn a_goal_request_resent_after_an_import_answers_a_conflict() -> TestResul
         GoalAuthorship, GoalPayloadWrite, GoalTopologyWrite, IdempotencyKey,
     };
     let source = Store::new("owner_import_request_a").await;
-    let history = History::write(&source).await?;
-    let stream = source.export(history.target()).await?;
+    let user = UserId::new(Uuid::now_v7());
+    create_user(source.pg.pool_for_tests(), user).await?;
+    let request = proxiima_core::GoalCreatePayloadWriteRequest {
+        owner: OwnerId::from(user),
+        topology: GoalTopologyWrite::new(Vec::new(), Vec::new(), Vec::new())?,
+        payload: GoalPayloadWrite::from_payload(
+            "bake the bread",
+            "Test goal",
+            proxiima_core::SimpleTextGoalV1 {},
+        )?,
+        request_id: IdempotencyKey::new("bake-the-bread")?,
+        authorship: GoalAuthorship::User,
+        author_self_perspective_id: None,
+    };
+    // The Goal verb writes the source goal, and answers its own resend.
+    let created = source
+        .engine
+        .create_goal_from_payload_write(&reader(user), &request)
+        .await?;
+    let replayed = source
+        .engine
+        .create_goal_from_payload_write(&reader(user), &request)
+        .await?;
+    assert!(replayed.idempotent_replay);
+    assert_eq!(replayed.goal_id, created.goal_id);
+    let stream = source
+        .export(OwnerExportTarget::PersonalOwner { user_id: user })
+        .await?;
+
     let receiving = Store::new("owner_import_request_b").await;
     receiving.import(&stream).await?;
-
-    // The Goal verb, with the key the imported goal was created under.
     let resent = receiving
         .engine
-        .create_goal_from_payload_write(
-            &reader(history.user),
-            &proxiima_core::GoalCreatePayloadWriteRequest {
-                owner: history.owner(),
-                topology: GoalTopologyWrite::new(Vec::new(), Vec::new(), Vec::new())?,
-                payload: GoalPayloadWrite::from_payload(
-                    "bake the bread",
-                    "Test goal",
-                    proxiima_core::SimpleTextGoalV1 {},
-                )?,
-                request_id: IdempotencyKey::new("bake-the-bread")?,
-                authorship: GoalAuthorship::User,
-                author_self_perspective_id: None,
-            },
-        )
+        .create_goal_from_payload_write(&reader(user), &request)
         .await;
     let err = resent.expect_err("the key belongs to the imported goal");
     assert_eq!(
         err.code,
         proxiima_core::ErrorCode::IdempotencyConflict,
         "{err:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_row_carried_twice_is_refused_by_its_key() -> TestResult {
+    let source = Store::new("owner_import_twice_row_a").await;
+    let history = History::write(&source).await?;
+    let stream = source.export(history.target()).await?;
+    let mut content = records(&stream)
+        .into_iter()
+        .filter_map(|record| match record {
+            OwnerExportRecord::Row { table, row } if table == "proxiima_core.content" => Some(row),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    content.push(content[0].clone());
+    let tampered = with_surface(&stream, "proxiima_core.content", &content);
+    let receiving = Store::new("owner_import_twice_row_b").await;
+    let refusal = receiving.refused(&tampered).await;
+    assert!(
+        matches!(
+            &refusal,
+            OwnerImportRefusal::RowRefused {
+                table,
+                by: proxiima_core::RowRefusal::Duplicate { .. },
+            } if table == "proxiima_core.content"
+        ),
+        "{refusal:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_goal_motivated_by_a_fact_is_refused_by_the_store() -> TestResult {
+    let source = Store::new("owner_import_motive_a").await;
+    let history = History::write(&source).await?;
+    let stream = source.export(history.target()).await?;
+    let (perspective, fact) = (history.perspective.into_inner(), history.first.into_inner());
+    // The goal's motivation and its pin record both name a Fact, so the
+    // stream agrees with itself and only the store's rule refuses it.
+    let tampered = restream(
+        records(&stream)
+            .into_iter()
+            .map(|record| match record {
+                OwnerExportRecord::Row { table, mut row } if table == "proxiima_core.goal" => {
+                    row["motivated_by"] = serde_json::json!([fact]);
+                    OwnerExportRecord::Row { table, row }
+                }
+                OwnerExportRecord::Pin(mut pin)
+                    if pin.target_t == perspective
+                        && !history
+                            .versions()
+                            .iter()
+                            .any(|v| v.into_inner() == pin.source_t) =>
+                {
+                    pin.target_t = fact;
+                    OwnerExportRecord::Pin(pin)
+                }
+                other => other,
+            })
+            .collect(),
+    );
+    let receiving = Store::new("owner_import_motive_b").await;
+    let refusal = receiving.refused(&tampered).await;
+    assert!(
+        matches!(
+            &refusal,
+            OwnerImportRefusal::RowRefused {
+                table,
+                by: proxiima_core::RowRefusal::Invariant { .. },
+            } if table == "proxiima_core.goal"
+        ),
+        "{refusal:?}"
     );
     Ok(())
 }
