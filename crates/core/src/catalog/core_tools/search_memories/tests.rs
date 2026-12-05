@@ -1876,8 +1876,15 @@ async fn spaces_dedup_by_resolved_owner_not_raw_key() {
 }
 
 /// A reader of 20 spaces (their own and 19 groups), each holding one memory,
-/// and an engine whose store answers those rows.
-fn twenty_readable_spaces(registry: crate::SpiiceRegistry) -> (crate::ToolCtx, Vec<OwnerId>) {
+/// an engine whose store answers those rows, and the router that routes
+/// every space to one client until a test rewires it.
+fn twenty_readable_spaces(
+    registry: crate::SpiiceRegistry,
+) -> (
+    crate::ToolCtx,
+    Vec<OwnerId>,
+    Arc<crate::test_fixtures::TestEmbeddingRouter>,
+) {
     use crate::embedding::BoundEmbeddingClient;
     let subject = crate::UserId::new(uuid::Uuid::now_v7());
     let own = OwnerId::from(subject);
@@ -1911,14 +1918,16 @@ fn twenty_readable_spaces(registry: crate::SpiiceRegistry) -> (crate::ToolCtx, V
         search_rows,
         ..Default::default()
     });
-    let router = crate::test_fixtures::TestEmbeddingRouter::default();
+    let router = Arc::new(crate::test_fixtures::TestEmbeddingRouter::default());
     router.set_default(
         BoundEmbeddingClient::bind(Arc::new(RecordingEmbedding::default())).expect("384 is a lane"),
     );
-    let engine = search_engine(
-        registry,
-        crate::StoragePorts::rejecting_with_memory_read(read),
-        router,
+    let engine = Arc::new(
+        crate::Engine::new_or_panic_for_tests(
+            registry.freeze_or_panic_for_tests(),
+            crate::StoragePorts::rejecting_with_memory_read(read),
+        )
+        .with_embedding_router(router.clone()),
     );
     let authz = crate::AuthzContext::for_subject_with_role(
         subject,
@@ -1934,7 +1943,7 @@ fn twenty_readable_spaces(registry: crate::SpiiceRegistry) -> (crate::ToolCtx, V
         SpiiceServices::default(),
         ToolCaller::new("test", "test", "0"),
     );
-    (ctx, owners)
+    (ctx, owners, router)
 }
 
 /// "Every space" is the engine's set: a recency listing and a lexical and a
@@ -1942,7 +1951,7 @@ fn twenty_readable_spaces(registry: crate::SpiiceRegistry) -> (crate::ToolCtx, V
 /// explicit `spaces` list stops at 16.
 #[tokio::test]
 async fn every_space_answers_from_all_twenty_readable_spaces() {
-    let (ctx, owners) = twenty_readable_spaces(crate::SpiiceRegistry::new());
+    let (ctx, owners, _router) = twenty_readable_spaces(crate::SpiiceRegistry::new());
     let every = |mut search: SearchMemoriesArgs| {
         search.all_spaces = true;
         search.limit = 50;
@@ -1989,7 +1998,7 @@ async fn every_space_omits_an_owner_a_host_vetoes() {
     let vetoed = OwnerId::from(crate::GroupId::new(uuid::Uuid::from_u128(7)));
     let mut registry = crate::SpiiceRegistry::new();
     registry.add_authorization_hook(Arc::new(VetoOwner(vetoed)));
-    let (ctx, owners) = twenty_readable_spaces(registry);
+    let (ctx, owners, _router) = twenty_readable_spaces(registry);
     let mut search = args(SearchMemoriesMode::Lexical);
     search.all_spaces = true;
     search.limit = 50;
@@ -2005,6 +2014,146 @@ async fn every_space_omits_an_owner_a_host_vetoes() {
         .collect();
     expected.sort_unstable();
     assert_eq!(answered, expected);
+}
+
+/// The owners a page answered from, sorted.
+fn answered_owners(page: &super::SearchMemoriesOutput) -> Vec<uuid::Uuid> {
+    let mut answered: Vec<_> = page.memories.iter().map(|hit| hit.owner).collect();
+    answered.sort_unstable();
+    answered
+}
+
+/// A semantic search over every space leaves out a space without a route,
+/// one whose route lookup is refused and one whose route cannot word the
+/// query, answers from the other 17, and names the three it left out.
+/// `Proxiima.Search.unroutedSemanticSpace`.
+#[tokio::test]
+async fn every_space_semantic_search_leaves_out_and_names_unrouted_spaces() {
+    use crate::embedding::{BoundEmbeddingClient, QueryInstruction, QueryInstructions, QueryTask};
+    let (ctx, owners, router) = twenty_readable_spaces(crate::SpiiceRegistry::new());
+    let (unrouted, refused, unworded) = (owners[7], owners[8], owners[9]);
+    router.set_owner(unrouted, None);
+    router.refuse(refused, "no route for this space");
+    let oversized = QueryInstruction::new(format!("{}{{query}}", "x".repeat(65_536)))
+        .expect("template holds the placeholder");
+    router.set_owner(
+        unworded,
+        Some(
+            BoundEmbeddingClient::bind(Arc::new(RecordingEmbedding::default()))
+                .expect("384 is a lane")
+                .with_query_instructions(
+                    QueryInstructions::default().with_instruction(QueryTask::DEFAULT, oversized),
+                ),
+        ),
+    );
+    let mut search = args(SearchMemoriesMode::Semantic);
+    search.all_spaces = true;
+    search.limit = 50;
+
+    let page = <super::SearchMemoriesTool as Tool>::call(ctx, search)
+        .await
+        .expect("the routed spaces are searched");
+
+    let mut expected: Vec<_> = owners
+        .iter()
+        .filter(|owner| ![unrouted, refused, unworded].contains(owner))
+        .map(|owner| owner.into_inner())
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(answered_owners(&page), expected);
+    let mut unsearched = page.unsearched_spaces.clone();
+    unsearched.sort_unstable();
+    let mut left_out: Vec<_> = [unrouted, refused, unworded]
+        .iter()
+        .map(|owner| owner.into_inner().to_string())
+        .collect();
+    left_out.sort_unstable();
+    assert_eq!(unsearched, left_out);
+}
+
+/// A semantic search over every space with no routed space searches none,
+/// so it is refused.
+#[tokio::test]
+async fn every_space_semantic_search_without_a_routed_space_is_refused() {
+    let (ctx, owners, router) = twenty_readable_spaces(crate::SpiiceRegistry::new());
+    for owner in &owners {
+        router.set_owner(*owner, None);
+    }
+    let mut search = args(SearchMemoriesMode::Semantic);
+    search.all_spaces = true;
+
+    let err = <super::SearchMemoriesTool as Tool>::call(ctx, search)
+        .await
+        .expect_err("no space can be searched");
+
+    assert!(
+        matches!(err, ToolError::Unavailable(ref message) if message.starts_with(super::SEMANTIC_SEARCH_UNAVAILABLE)),
+        "{err:?}"
+    );
+}
+
+/// A named space is searched or refused: a semantic search naming a space
+/// without a route is refused, though another named space has one.
+#[tokio::test]
+async fn a_named_space_without_a_route_refuses_a_semantic_search() {
+    let (ctx, owners, router) = twenty_readable_spaces(crate::SpiiceRegistry::new());
+    let unrouted = owners[7];
+    router.set_owner(unrouted, None);
+    let mut search = args(SearchMemoriesMode::Semantic);
+    search.spaces = vec!["current".into(), unrouted.into_inner().to_string()];
+
+    let err = <super::SearchMemoriesTool as Tool>::call(ctx, search)
+        .await
+        .expect_err("a named space is never left out");
+
+    assert!(
+        matches!(err, ToolError::Unavailable(ref message) if message.ends_with(&unrouted.into_inner().to_string())),
+        "{err:?}"
+    );
+}
+
+/// The next page of a semantic search over every space reads the spaces
+/// page one searched: a left-out space whose route comes back meanwhile
+/// stays left out and named. The store stand-in answers every row of the
+/// owners it is asked for, so a searched space's row would show on the
+/// next page.
+#[tokio::test]
+async fn every_space_semantic_pages_stay_on_the_spaces_page_one_searched() {
+    use crate::embedding::BoundEmbeddingClient;
+    let (ctx, owners, router) = twenty_readable_spaces(crate::SpiiceRegistry::new());
+    let unrouted = owners[7];
+    router.set_owner(unrouted, None);
+    let mut search = args(SearchMemoriesMode::Semantic);
+    search.all_spaces = true;
+    search.limit = 10;
+    let page1 = <super::SearchMemoriesTool as Tool>::call(ctx.clone(), search)
+        .await
+        .expect("page 1");
+    let cursor = page1.next_cursor.clone().expect("page 1 has a next page");
+
+    router.set_owner(
+        unrouted,
+        Some(
+            BoundEmbeddingClient::bind(Arc::new(RecordingEmbedding::default()))
+                .expect("384 is a lane"),
+        ),
+    );
+    let mut next = args(SearchMemoriesMode::Semantic);
+    next.all_spaces = true;
+    next.limit = 50;
+    next.cursor = Some(cursor);
+    let page2 = <super::SearchMemoriesTool as Tool>::call(ctx, next)
+        .await
+        .expect("page 2 resumes page 1's plan");
+
+    assert!(!page2.memories.is_empty());
+    assert!(
+        !answered_owners(&page2).contains(&unrouted.into_inner()),
+        "page 2 searched the space page 1 left out"
+    );
+    let left_out = vec![unrouted.into_inner().to_string()];
+    assert_eq!(page1.unsearched_spaces, left_out);
+    assert_eq!(page2.unsearched_spaces, left_out);
 }
 
 /// The route lookups of a search over 20 spaces overlap, and no more than
@@ -2224,6 +2373,7 @@ mod other_stores {
             has_more: false,
             unanswered: None,
             inventory_unanswered: None,
+            unsearched_spaces: Vec::new(),
         };
         merge_store_hits(
             &mut output,
@@ -2296,6 +2446,7 @@ mod other_stores {
             has_more: true,
             unanswered: None,
             inventory_unanswered: None,
+            unsearched_spaces: Vec::new(),
         };
         merge_store_hits(
             &mut output,
@@ -2356,6 +2507,7 @@ mod other_stores {
             has_more: true,
             unanswered: None,
             inventory_unanswered: None,
+            unsearched_spaces: Vec::new(),
         };
         merge_store_hits(
             &mut output,
@@ -2782,6 +2934,7 @@ mod other_stores {
                 has_more: false,
                 unanswered: None,
                 inventory_unanswered: None,
+                unsearched_spaces: Vec::new(),
             };
             let request = RemoteSearch {
                 include_neighbor_edges,

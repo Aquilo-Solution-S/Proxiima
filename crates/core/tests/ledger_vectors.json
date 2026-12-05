@@ -146,6 +146,11 @@
   {"out": true, "in": [true, false]},
   {"out": false, "in": [false, true]},
   {"out": false, "in": [false, false]}],
+ "Proxiima.Search.unroutedSemanticSpace":
+ [{"out": "leaveOut", "in": [true, true]},
+  {"out": "refuse", "in": [true, false]},
+  {"out": "refuse", "in": [false, true]},
+  {"out": "refuse", "in": [false, false]}],
  "Proxiima.Search.storeHitOrder":
  [{"out": "lt", "in": ["lt", "lt", "lt"]},
   {"out": "lt", "in": ["lt", "lt", "eq"]},

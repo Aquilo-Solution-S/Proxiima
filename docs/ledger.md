@@ -7167,6 +7167,11 @@ a search takes, never what it answers.
 - degradedLexical
 - refuse
 
+**Unrouted space**: What a semantic search does with a covered space that has no usable embedding route.
+
+- leaveOut
+- refuse
+
 **Candidate stage**: The order of choosing candidates and presenting their snippet on a result page.
 
 - restrictToAdmissible
@@ -7513,6 +7518,15 @@ a search takes, never what it answers.
 | hybrid | no | degradedLexical |
 
 - lane route: Hybrid falls back to lexical, while explicitly semantic search requires a ready vector leg.
+
+| every readable space | another space searched | unrouted semantic space |
+| --- | --- | --- |
+| yes | yes | leaveOut |
+| yes | no | refuse |
+| no | yes | refuse |
+| no | no | refuse |
+
+- unrouted semantic space: A search over every readable space leaves out, and names, a space it cannot search by vector while another space is searched; a named space is refused, and so is a search whose every covered space would be left out.
 
 | search mode | supplied | keep semantic weight |
 | --- | --- | --- |

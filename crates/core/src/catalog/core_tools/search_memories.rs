@@ -234,6 +234,13 @@ pub struct SearchMemoriesOutput {
     /// stores' hits are missing. Retry for a complete page. Absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inventory_unanswered: Option<bool>,
+    /// The space keys of `all_spaces` a semantic search left out, because
+    /// each has no embedding route to search it by
+    /// (`Proxiima.Search.unroutedSemanticSpace`). Their memories in this
+    /// store are missing from every page; the other spaces were searched.
+    /// Absent when none was left out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unsearched_spaces: Vec<String>,
 }
 
 /// One other store that did not answer, and the port or deadline error.
@@ -628,10 +635,12 @@ fn remote_only_output(args: &SearchMemoriesArgs, has_query: bool) -> SearchMemor
         has_more: false,
         unanswered: None,
         inventory_unanswered: None,
+        unsearched_spaces: Vec::new(),
     }
 }
 
 /// This store's page of one search: every Owner lane, merged.
+#[allow(clippy::too_many_lines)] // one page in order: plan, run, degrade, page, name the left-out spaces
 async fn search_local(
     ctx: &ToolCtx,
     args: &SearchMemoriesArgs,
@@ -651,6 +660,10 @@ async fn search_local(
     let degraded_fp = (routed_query && matches!(mode, SearchMode::Hybrid))
         .then(|| degraded_hybrid_fingerprint(query, args, since, until, &spaces));
     let base_fp = owner_set_fingerprint(query, args, since, until, mode, &spaces);
+    let covered: Vec<(crate::OwnerId, String)> = spaces
+        .iter()
+        .map(|space| (space.owner, space.key.clone()))
+        .collect();
     let (after, mut fingerprint, mut statements, resumed, revisions) =
         resolve_or_resume_local_plan(
             ctx,
@@ -666,6 +679,7 @@ async fn search_local(
             &span,
         )
         .await?;
+    let unsearched_spaces = unsearched_spaces(covered, &statements);
     let mut degraded_to_lexical = statements
         .iter()
         .any(|statement| matches!(statement.arm, LaneArm::Degraded));
@@ -744,7 +758,24 @@ async fn search_local(
         has_more,
         unanswered: None,
         inventory_unanswered: None,
+        unsearched_spaces,
     })
+}
+
+/// The keys of the covered spaces no statement reads: routing left them out
+/// on page one, or page one's frozen plan did on a continuation
+/// (`Proxiima.Search.unroutedSemanticSpace`).
+fn unsearched_spaces(
+    covered: Vec<(crate::OwnerId, String)>,
+    statements: &[Statement],
+) -> Vec<String> {
+    let searched: std::collections::HashSet<crate::OwnerId> =
+        statements.iter().flat_map(Statement::owners).collect();
+    covered
+        .into_iter()
+        .filter(|(owner, _)| !searched.contains(owner))
+        .map(|(_, key)| key)
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -827,9 +858,10 @@ async fn resolve_or_resume_local_plan(
             revisions,
         ));
     }
+    let (every_space, resuming) = (args.all_spaces, args.cursor.is_some());
     let route_plans = crate::stage_timing::timed(
         "search_routing",
-        resolve_owner_routes(ctx, mode, query, spaces, args.cursor.is_some()),
+        resolve_owner_routes(ctx, mode, query, spaces, every_space, resuming),
     )
     .instrument(span.clone())
     .await?;
@@ -1136,8 +1168,18 @@ async fn resume_routed_plan(
             live.insert(owner, (client.space().to_string(), wording));
         }
     }
+    // Under `all_spaces` page one may have left out an unrouted space
+    // (`Proxiima.Search.unroutedSemanticSpace`): the continuation binds to
+    // the Owners the plan searched, whatever their routes do meanwhile. A
+    // named space the plan lacks keeps its entry and so fails the binding.
+    let planned: std::collections::HashSet<crate::OwnerId> = frozen
+        .statements
+        .iter()
+        .flat_map(|statement| statement.owners.iter().copied())
+        .collect();
     let entries: Vec<RouteFingerprintEntry<'_>> = spaces
         .iter()
+        .filter(|space| !args.all_spaces || planned.contains(&space.owner))
         .map(|space| {
             let bound = live.get(&space.owner);
             RouteFingerprintEntry {
@@ -1410,8 +1452,11 @@ async fn owner_route(
 /// wording without calling any embedding provider yet, so continuations can
 /// validate route identity and reuse page one's query vectors directly.
 ///
-/// A pure Semantic request fails when any Owner has no current route — there
-/// is no lexical fallback to degrade to. On page one (`!is_continuation`),
+/// A pure Semantic request fails when an Owner has no current route — there
+/// is no lexical fallback to degrade to — unless the search covers every
+/// readable space (`every_space`): then that Owner is left out of the plans,
+/// and the request fails only when every Owner was left out
+/// (`Proxiima.Search.unroutedSemanticSpace`). On page one (`!is_continuation`),
 /// Hybrid marks unrouted or route-failed Owners `None` so they degrade to
 /// lexical (`Proxiima.Embeddings.routeFailure`). On a continuation that does
 /// not resume a frozen vector plan (`is_continuation`), a route lookup error
@@ -1429,6 +1474,7 @@ async fn resolve_owner_routes(
     requested: SearchMode,
     query: Option<&str>,
     spaces: Vec<ResolvedMemorySpace>,
+    every_space: bool,
     is_continuation: bool,
 ) -> Result<Vec<OwnerRoutePlan>, ToolError> {
     let Some(query) = query.filter(|_| !matches!(requested, SearchMode::Lexical)) else {
@@ -1462,6 +1508,7 @@ async fn resolve_owner_routes(
     )
     .await;
     let mut plans = Vec::with_capacity(spaces.len());
+    let mut first_refusal = None;
     for (space, route_result) in spaces.into_iter().zip(routes) {
         let route = match route_result {
             Ok(route) => route,
@@ -1481,14 +1528,15 @@ async fn resolve_owner_routes(
                 crate::embedding::EmbeddingRoute::none()
             }
         };
+        // `Err` is a Semantic request's refusal of this space.
         let planned = match route.current_client() {
             Some(client) => {
                 match client.try_render_query(query, crate::embedding::QueryTask::DEFAULT) {
-                    Ok(wording) => Some(PlannedRoute {
+                    Ok(wording) => Ok(Some(PlannedRoute {
                         client: client.clone(),
                         wording,
                         revision: route.revision(),
-                    }),
+                    })),
                     Err(refusal) => {
                         tracing::warn!(
                             space = %space.key,
@@ -1496,28 +1544,33 @@ async fn resolve_owner_routes(
                             "rendered search query exceeded expansion ceiling",
                         );
                         if matches!(requested, SearchMode::Semantic) {
-                            return Err(ToolError::Unavailable(
+                            Err(ToolError::Unavailable(
                                 EMBEDDING_PROVIDER_UNAVAILABLE.to_string(),
-                            ));
+                            ))
+                        } else {
+                            Ok(None)
                         }
-                        None
                     }
                 }
             }
-            None if matches!(requested, SearchMode::Semantic) => {
-                return Err(ToolError::Unavailable(format!(
-                    "{SEMANTIC_SEARCH_UNAVAILABLE} {}",
-                    space.key
-                )));
-            }
-            None => None,
+            None if matches!(requested, SearchMode::Semantic) => Err(ToolError::Unavailable(
+                format!("{SEMANTIC_SEARCH_UNAVAILABLE} {}", space.key),
+            )),
+            None => Ok(None),
         };
-        plans.push(OwnerRoutePlan {
-            space,
-            route: planned,
-        });
+        match planned {
+            Ok(route) => plans.push(OwnerRoutePlan { space, route }),
+            // `Proxiima.Search.unroutedSemanticSpace`.
+            Err(refusal) if every_space => {
+                first_refusal.get_or_insert(refusal);
+            }
+            Err(refusal) => return Err(refusal),
+        }
     }
-    Ok(plans)
+    match first_refusal {
+        Some(refusal) if plans.is_empty() => Err(refusal),
+        _ => Ok(plans),
+    }
 }
 
 /// Embed page one's query once per distinct `(client, space, wording)`.
@@ -1609,7 +1662,7 @@ async fn plan_owner_lanes(
     query: Option<&str>,
     spaces: Vec<ResolvedMemorySpace>,
 ) -> Result<Vec<OwnerLane>, ToolError> {
-    let plans = resolve_owner_routes(ctx, requested, query, spaces, false).await?;
+    let plans = resolve_owner_routes(ctx, requested, query, spaces, false, false).await?;
     embed_owner_routes(requested, query, plans).await
 }
 
