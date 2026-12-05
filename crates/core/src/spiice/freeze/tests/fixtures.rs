@@ -180,6 +180,13 @@ pub(super) const fn state_surface(
         transfer: TransferRule::StaysOnKey,
         erase,
         export,
+        import: if export.carries_rows() {
+            crate::spiice::ImportRule::Taken
+        } else {
+            crate::spiice::ImportRule::NotWritten {
+                why: "a fixture no import writes",
+            }
+        },
         forget: ForgetRule::Keep {
             why: "a fixture, not a memory",
         },

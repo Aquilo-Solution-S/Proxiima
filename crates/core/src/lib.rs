@@ -99,7 +99,8 @@ pub use owner::*;
 pub use owner_inverse::{
     OwnerEraseCounts, OwnerEraseOutcome, OwnerEraseRefusal, OwnerEraseRequest, OwnerEraseTarget,
     OwnerExportHeader, OwnerExportPin, OwnerExportPinKind, OwnerExportRecord, OwnerExportRequest,
-    OwnerExportTarget, OwnerExportTrailer, RemovalError, VouchedRemoval, VouchedRemovalError,
+    OwnerExportTarget, OwnerExportTrailer, OwnerImportError, OwnerImportOutcome,
+    OwnerImportReceipt, OwnerImportRefusal, RemovalError, VouchedRemoval, VouchedRemovalError,
 };
 pub use owner_scope::OwnerScope;
 pub use payload::*;

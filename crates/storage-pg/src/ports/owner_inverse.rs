@@ -120,7 +120,31 @@ impl OwnerInversePort for PgStorage {
         sink: &mut (dyn tokio::io::AsyncWrite + Send + Unpin),
     ) -> Result<OwnerExportTrailer, StorageError> {
         let lifecycle = self.host_lifecycle_for_surfaces(tables)?;
-        verbs::owner_export::export_owner(&self.platform_scope, auth, tables, lifecycle, sink).await
+        verbs::owner_export::export_owner(
+            &self.platform_scope,
+            self.store_number,
+            auth,
+            tables,
+            lifecycle,
+            sink,
+        )
+        .await
+    }
+
+    async fn import_owner(
+        &self,
+        auth: &proxiima_core::owner_inverse::ImportAuthorization,
+        import: &proxiima_core::owner_inverse::OwnerImport,
+        tables: &proxiima_core::owner_inverse::OwnerSurfaces,
+    ) -> Result<proxiima_core::owner_inverse::OwnerImportOutcome, StorageError> {
+        verbs::owner_import::import_owner(
+            &self.platform_scope,
+            &self.sidecars,
+            auth,
+            import,
+            tables,
+        )
+        .await
     }
 
     async fn cold_objects_pending(&self, owner: OwnerId) -> Result<u64, StorageError> {

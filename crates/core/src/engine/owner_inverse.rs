@@ -4,9 +4,10 @@ use super::Engine;
 use crate::authz::{AuthPath, AuthzContext};
 use crate::error::ProtocolError;
 use crate::owner_inverse::{
-    EraseAuthorization, ExportAuthorization, OwnerEraseContext, OwnerEraseOutcome,
-    OwnerEraseRefusal, OwnerEraseTarget, OwnerExportContext, OwnerExportTarget, OwnerExportTrailer,
-    OwnerSurfaces, RemovalError, VouchedRemoval,
+    EraseAuthorization, ExportAuthorization, ImportAuthorization, OwnerEraseContext,
+    OwnerEraseOutcome, OwnerEraseRefusal, OwnerEraseTarget, OwnerExportContext, OwnerExportStream,
+    OwnerExportTarget, OwnerExportTrailer, OwnerImport, OwnerImportError, OwnerImportOutcome,
+    OwnerImportReceipt, OwnerSurfaces, RemovalError, VouchedRemoval,
 };
 use crate::storage_ports::{OperatorMaintenanceProof, OwnerEraseAuthorityHandle};
 use crate::{EmbeddingAnnObservability, EmbeddingOrphanSweepOutcome};
@@ -121,6 +122,26 @@ impl Engine {
         port.may_export_owner(authz, target)
             .await
             .map_err(|e| ProtocolError::internal(format!("may_export_owner: {e}")))
+    }
+
+    /// Whether the authority port grants this import. Same seam, same rule as
+    /// [`Self::erase_authority_grants`].
+    ///
+    /// # Errors
+    ///
+    /// Returns internal when the authority port cannot answer.
+    async fn import_authority_grants(
+        &self,
+        authz: &AuthzContext,
+        target: &OwnerExportTarget,
+    ) -> Result<bool, ProtocolError> {
+        let port = match self.authority_for(authz) {
+            Authority::Settled(verdict) => return Ok(verdict),
+            Authority::Ask(port) => port,
+        };
+        port.may_import_owner(authz, target)
+            .await
+            .map_err(|e| ProtocolError::internal(format!("may_import_owner: {e}")))
     }
 
     /// Whether the authority port grants operator maintenance. Same seam, same
@@ -304,6 +325,65 @@ impl Engine {
             .export_owner(&auth, &surfaces, sink)
             .await
             .map_err(|e| ProtocolError::internal(format!("export_owner: {e}")))
+    }
+
+    /// Read one owner's export stream back into this store, history intact.
+    ///
+    /// The inverse of [`Self::export_owner`]. The whole stream is read and
+    /// checked ([`OwnerImport::stage`]) before storage runs, and storage
+    /// writes it in one transaction that commits only once every row, every
+    /// rebuilt surface and the pins the rows project agree with the stream.
+    /// Version ids are kept. A pin target the stream does not hold stays an
+    /// unavailable endpoint, admitted only when this store holds nothing
+    /// under that id. Vectors are left to the embedding reconcile pass.
+    ///
+    /// Requires the authority port's import grant for the stream's owner
+    /// ([`crate::storage_ports::OwnerEraseAuthorityPort::may_import_owner`]).
+    ///
+    /// # Errors
+    ///
+    /// [`OwnerImportError::Refused`] names why the stream or this store
+    /// refused it; [`OwnerImportError::Admission`] when the caller lacks the
+    /// grant or the source cannot be read; [`OwnerImportError::Storage`]
+    /// when storage failed. Nothing is written in any of them.
+    pub async fn import_owner<R: tokio::io::AsyncRead + Send + Unpin>(
+        &self,
+        authz: &AuthzContext,
+        source: &mut R,
+    ) -> Result<OwnerImportReceipt, OwnerImportError> {
+        use tokio::io::AsyncReadExt as _;
+        let mut bytes = Vec::new();
+        source.read_to_end(&mut bytes).await.map_err(|err| {
+            OwnerImportError::Admission(ProtocolError::invalid_argument(
+                "source",
+                format!("the owner import source could not be read: {err}"),
+            ))
+        })?;
+        let surfaces = self.owner_surfaces();
+        let import = OwnerExportStream::parse(&bytes)
+            .and_then(|stream| OwnerImport::stage(stream, &surfaces, self.store_number()))
+            .map_err(OwnerImportError::Refused)?;
+        if !self
+            .import_authority_grants(authz, import.target())
+            .await
+            .map_err(OwnerImportError::Admission)?
+        {
+            return Err(OwnerImportError::Admission(ProtocolError::forbidden(
+                "owner import requires the owner's import authority",
+            )));
+        }
+        let auth = ImportAuthorization::new(import.target().clone());
+        match self
+            .storage
+            .owner_inverse
+            .owner_erase
+            .import_owner(&auth, &import, &surfaces)
+            .await
+            .map_err(OwnerImportError::Storage)?
+        {
+            OwnerImportOutcome::Imported(receipt) => Ok(receipt),
+            OwnerImportOutcome::Refused(refusal) => Err(OwnerImportError::Refused(refusal)),
+        }
     }
 
     /// Erase an abandoned group owner and all its owned rows.

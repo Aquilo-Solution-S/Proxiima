@@ -49,6 +49,7 @@ const SIDECAR: Surface = Surface {
     transfer: TransferRule::Follow,
     erase: EraseRule::ByKey,
     export: ExportRule::Rows,
+    import: proxiima_core::spiice::ImportRule::Taken,
     forget: ForgetRule::DumpThenDelete,
     lexical_language_column: None,
     counter: CounterRule::Counted("sidecar_rows"),
@@ -66,6 +67,7 @@ const HOST_SURFACE: Surface = Surface {
         exact_fact: HostStateEraseDisposition::Erase,
     },
     export: ExportRule::Allowlist(&["fact_id", "owner_id"]),
+    import: proxiima_core::spiice::ImportRule::Taken,
     forget: ForgetRule::Keep {
         why: "the lifecycle callback owns this state",
     },

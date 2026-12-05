@@ -493,6 +493,43 @@ impl PgSidecarRegistryFrozen {
         Ok(())
     }
 
+    /// Rebuild the search projection of every live memory among `versions`
+    /// from its sidecars, as a restore rebuilds one; a forgotten version
+    /// keeps none (`Proxiima.ForgetRestore.restoreSteps`).
+    ///
+    /// # Errors
+    ///
+    /// Returns storage errors from the read or a generated statement.
+    pub(crate) async fn rebuild_projections_of_live(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        versions: &[uuid::Uuid],
+    ) -> Result<(), StorageError> {
+        let live: Vec<(uuid::Uuid, String, Vec<String>, String)> = sqlx::query_as(
+            "SELECT t, schema_id, sidecar_tables, lexical_language::text
+               FROM proxiima_core.memory_including_forgotten
+              WHERE t = ANY($1) AND forgotten_at IS NULL
+              ORDER BY t",
+        )
+        .bind(versions)
+        .fetch_all(tx.as_mut())
+        .await
+        .map_err(crate::error::map_err)?;
+        for (t, schema_id, tables, language) in live {
+            for table in &tables {
+                self.rebuild_projection_for_table(
+                    tx,
+                    MemoryId::new(t),
+                    table,
+                    &schema_id,
+                    Some(language.as_str()),
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
     /// The declaration triggers ONE spiice's registered memory sidecars
     /// need, in table order.
     ///

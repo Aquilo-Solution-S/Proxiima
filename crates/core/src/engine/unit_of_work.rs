@@ -2036,6 +2036,7 @@ pub(crate) mod tests {
         transfer: TransferRule::StaysOnKey,
         erase: EraseRule::ByOwner,
         export: ExportRule::Rows,
+        import: crate::spiice::ImportRule::Taken,
         forget: ForgetRule::Keep {
             why: "a host-state test surface is not a memory sidecar",
         },

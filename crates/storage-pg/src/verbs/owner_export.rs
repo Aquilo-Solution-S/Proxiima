@@ -30,6 +30,7 @@ const EDGES: &str = "edges";
 /// it names, ordered by the key it names.
 pub async fn export_owner(
     platform: &crate::PgPlatformScope,
+    store_number: u16,
     auth: &ExportAuthorization,
     surfaces: &OwnerSurfaces,
     lifecycle: Option<crate::RegisteredHostStateLifecycle>,
@@ -43,6 +44,7 @@ pub async fn export_owner(
         operation_id: auth.audit().operation_id(),
         target: auth.audit().target().clone(),
         owner,
+        store_number,
         derived_requester: auth.audit().derived_requester(),
         derived_auth_path: format!("{:?}", auth.audit().derived_auth_path()),
         exported_at: auth.audit().requested_at(),
@@ -102,7 +104,7 @@ pub async fn export_owner(
 
     // Pins come from the same snapshot as the exported rows.
     let mut edge_count = 0;
-    if let Some(sql) = pin_projection_statement(surfaces)? {
+    if let Some(sql) = pin_projection_statement(surfaces, PinsOf::Owner)? {
         let mut pins = sqlx::query_as::<_, (uuid::Uuid, uuid::Uuid, String)>(sql)
             .bind(owner_id)
             .fetch(&mut *tx);
@@ -446,8 +448,30 @@ const MEMORY_PIN_ARRAYS: &[(&str, OwnerExportPinKind)] = &[
 const MEMORY_PIN_SCALAR: (&str, OwnerExportPinKind) =
     ("forked_from", OwnerExportPinKind::Reference);
 
-/// The goal array column that carries a pin.
-const GOAL_PIN_ARRAY: (&str, OwnerExportPinKind) = ("motivated_by", OwnerExportPinKind::Reference);
+/// The goal array columns that carry pins, the edges a goal's surroundings
+/// read.
+const GOAL_PIN_ARRAYS: &[(&str, OwnerExportPinKind)] = &[
+    ("motivated_by", OwnerExportPinKind::Reference),
+    ("dependency_t", OwnerExportPinKind::Reference),
+    ("evidence_t", OwnerExportPinKind::Read),
+];
+
+/// The goal scalar columns that carry pins, the facts a goal's lifecycle
+/// names.
+const GOAL_PIN_SCALARS: &[(&str, OwnerExportPinKind)] = &[
+    ("close_fact_t", OwnerExportPinKind::Reference),
+    ("assignment_t", OwnerExportPinKind::Reference),
+    ("write_act_t", OwnerExportPinKind::Reference),
+];
+
+/// Which pins a pin statement selects, by its one parameter.
+#[derive(Clone, Copy)]
+pub(crate) enum PinsOf {
+    /// The pins of the owner `$1`'s rows.
+    Owner,
+    /// The pins of any owner's rows whose target is among `$1`.
+    TargetAmong,
+}
 
 /// Whether the owner export carries `column` of `surface`.
 fn exports_column(surface: &Surface, column: &str) -> bool {
@@ -466,7 +490,10 @@ fn exports_column(surface: &Surface, column: &str) -> bool {
 /// stream holds. Memory is read through the view that keeps forgotten rows,
 /// whose pins stay with them. `UNION` removes a pin two columns declare,
 /// and the order is total over `(source_t, target_t, kind)`.
-fn pin_projection_statement(surfaces: &OwnerSurfaces) -> Result<Option<SqlText>, StorageError> {
+pub(crate) fn pin_projection_statement(
+    surfaces: &OwnerSurfaces,
+    of: PinsOf,
+) -> Result<Option<SqlText>, StorageError> {
     let declared = |table: &str| {
         surfaces
             .surfaces()
@@ -482,26 +509,30 @@ fn pin_projection_statement(surfaces: &OwnerSurfaces) -> Result<Option<SqlText>,
                     "proxiima_core.memory_including_forgotten",
                     column,
                     *kind,
+                    of,
                 )?);
             }
         }
         let (column, kind) = MEMORY_PIN_SCALAR;
         if exports_column(memory, column) {
-            let column = PgIdent::column(column)?;
-            let mut arm = SqlText::new("SELECT m.t AS source_t, m.");
-            arm.push_ident(&column)
-                .push(" AS target_t, '")
-                .push(kind.as_label())
-                .push("'::text AS kind\n                  FROM proxiima_core.memory_including_forgotten m\n                 WHERE m.owner_id = $1 AND m.")
-                .push_ident(&column)
-                .push(" IS NOT NULL");
-            arms.push(arm);
+            arms.push(scalar_pin_arm(
+                "proxiima_core.memory_including_forgotten",
+                column,
+                kind,
+                of,
+            )?);
         }
     }
     if let Some(goal) = declared("proxiima_core.goal") {
-        let (column, kind) = GOAL_PIN_ARRAY;
-        if exports_column(goal, column) {
-            arms.push(array_pin_arm("proxiima_core.goal", column, kind)?);
+        for (column, kind) in GOAL_PIN_ARRAYS {
+            if exports_column(goal, column) {
+                arms.push(array_pin_arm("proxiima_core.goal", column, *kind, of)?);
+            }
+        }
+        for (column, kind) in GOAL_PIN_SCALARS {
+            if exports_column(goal, column) {
+                arms.push(scalar_pin_arm("proxiima_core.goal", column, *kind, of)?);
+            }
         }
     }
     if arms.is_empty() {
@@ -531,12 +562,13 @@ fn pin_projection_statement(surfaces: &OwnerSurfaces) -> Result<Option<SqlText>,
     Ok(Some(sql))
 }
 
-/// One `UNION` arm: every non-null element of `column` on the owner's rows
-/// of `table`, as a pin of `kind` from the row's `t`.
+/// One `UNION` arm: every non-null element of `column` on the rows of
+/// `table` that `of` selects, as a pin of `kind` from the row's `t`.
 fn array_pin_arm(
     table: &'static str,
     column: &str,
     kind: OwnerExportPinKind,
+    of: PinsOf,
 ) -> Result<SqlText, StorageError> {
     let table = PgIdent::table(table)?;
     let column = PgIdent::column(column)?;
@@ -546,13 +578,44 @@ fn array_pin_arm(
         .push_ident(&table)
         .push(" r\n                 CROSS JOIN LATERAL unnest(r.")
         .push_ident(&column)
-        .push(") AS pin\n                 WHERE r.owner_id = $1 AND pin IS NOT NULL");
+        .push(") AS pin\n                 WHERE ")
+        .push(match of {
+            PinsOf::Owner => "r.owner_id = $1 AND pin IS NOT NULL",
+            PinsOf::TargetAmong => "pin = ANY($1)",
+        });
+    Ok(arm)
+}
+
+/// One `UNION` arm: `column` on the rows of `table` that `of` selects, where
+/// it is set, as a pin of `kind` from the row's `t`.
+fn scalar_pin_arm(
+    table: &'static str,
+    column: &str,
+    kind: OwnerExportPinKind,
+    of: PinsOf,
+) -> Result<SqlText, StorageError> {
+    let table = PgIdent::table(table)?;
+    let column = PgIdent::column(column)?;
+    let mut arm = SqlText::new("SELECT r.t AS source_t, r.");
+    arm.push_ident(&column)
+        .push(" AS target_t, '")
+        .push(kind.as_label())
+        .push("'::text AS kind\n                  FROM ")
+        .push_ident(&table)
+        .push(" r\n                 WHERE ");
+    match of {
+        PinsOf::Owner => arm
+            .push("r.owner_id = $1 AND r.")
+            .push_ident(&column)
+            .push(" IS NOT NULL"),
+        PinsOf::TargetAmong => arm.push("r.").push_ident(&column).push(" = ANY($1)"),
+    };
     Ok(arm)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{export_statement, pin_projection_statement};
+    use super::{PinsOf, export_statement, pin_projection_statement};
     use proxiima_core::SPIICE_0;
     use proxiima_core::owner_inverse::OwnerSurfaces;
     use proxiima_core::spiice::{ExportRule, Surface};
@@ -648,7 +711,7 @@ mod tests {
     /// read with its forgotten rows, and the order is total and byte-wise.
     #[test]
     fn pins_project_every_declared_pin_column_in_one_ordered_union() {
-        let sql = pin_projection_statement(&spiice0_surfaces())
+        let sql = pin_projection_statement(&spiice0_surfaces(), PinsOf::Owner)
             .expect("generates")
             .expect("spiice #0 exports memory and goal");
         let sql = flat(sql.as_str());
@@ -671,9 +734,9 @@ mod tests {
         }
         assert!(
             sql.contains(
-                "SELECT m.t AS source_t, m.forked_from AS target_t, 'reference'::text AS kind \
-                 FROM proxiima_core.memory_including_forgotten m \
-                 WHERE m.owner_id = $1 AND m.forked_from IS NOT NULL"
+                "SELECT r.t AS source_t, r.forked_from AS target_t, 'reference'::text AS kind \
+                 FROM proxiima_core.memory_including_forgotten r \
+                 WHERE r.owner_id = $1 AND r.forked_from IS NOT NULL"
             ),
             "{sql}"
         );
@@ -685,7 +748,23 @@ mod tests {
             ),
             "{sql}"
         );
-        assert_eq!(sql.matches(" UNION ").count(), 6, "{sql}");
+        assert!(
+            sql.contains(
+                "SELECT r.t AS source_t, pin AS target_t, 'read'::text AS kind \
+                 FROM proxiima_core.goal r CROSS JOIN LATERAL unnest(r.evidence_t) AS pin \
+                 WHERE r.owner_id = $1 AND pin IS NOT NULL"
+            ),
+            "{sql}"
+        );
+        assert!(
+            sql.contains(
+                "SELECT r.t AS source_t, r.close_fact_t AS target_t, 'reference'::text AS kind \
+                 FROM proxiima_core.goal r \
+                 WHERE r.owner_id = $1 AND r.close_fact_t IS NOT NULL"
+            ),
+            "{sql}"
+        );
+        assert_eq!(sql.matches(" UNION ").count(), 11, "{sql}");
         assert!(!sql.contains("UNION ALL"), "duplicates collapse: {sql}");
         assert!(!sql.contains("FROM proxiima_core.memory r"), "{sql}");
         assert!(
@@ -718,10 +797,13 @@ mod tests {
             OwnerSurfaces::from_surfaces(declared)
         };
 
-        let sql = pin_projection_statement(&narrowed(
-            ExportRule::Allowlist(&["t", "refs"]),
-            ExportRule::Allowlist(&["t"]),
-        ))
+        let sql = pin_projection_statement(
+            &narrowed(
+                ExportRule::Allowlist(&["t", "refs"]),
+                ExportRule::Allowlist(&["t"]),
+            ),
+            PinsOf::Owner,
+        )
         .expect("generates")
         .expect("refs is carried");
         let sql = flat(sql.as_str());
@@ -745,10 +827,13 @@ mod tests {
         );
 
         assert!(
-            pin_projection_statement(&narrowed(
-                ExportRule::Allowlist(&["origins", "refs"]),
-                ExportRule::Excluded { why: "test" },
-            ))
+            pin_projection_statement(
+                &narrowed(
+                    ExportRule::Allowlist(&["origins", "refs"]),
+                    ExportRule::Excluded { why: "test" },
+                ),
+                PinsOf::Owner
+            )
             .expect("generates")
             .is_none(),
             "without `t` no pin has a source"

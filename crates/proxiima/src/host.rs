@@ -118,10 +118,15 @@ pub use proxiima_core::models::EmbedCaps;
 /// of an owner's rights would be reachable only by a crate depending on
 /// `proxiima-core` directly, which is the coupling the tiered facade exists
 /// to prevent.
+///
+/// The import half reads that stream back: `Engine::import_owner` takes the
+/// bytes and answers an [`OwnerImportReceipt`], or an [`OwnerImportError`]
+/// whose refusals ([`OwnerImportRefusal`]) a host can match by name.
 pub use proxiima_core::owner_inverse::{
     OwnerEraseCounts, OwnerEraseOutcome, OwnerEraseRefusal, OwnerEraseRequest, OwnerEraseTarget,
     OwnerExportHeader, OwnerExportPin, OwnerExportPinKind, OwnerExportRecord, OwnerExportRequest,
-    OwnerExportTarget, OwnerExportTrailer,
+    OwnerExportTarget, OwnerExportTrailer, OwnerImportError, OwnerImportReceipt,
+    OwnerImportRefusal,
 };
 pub use proxiima_core::read_models::MemorySnapshot;
 /// The disposition inside `EraseRule::HostState { whole_owner, source,
@@ -690,12 +695,12 @@ pub use {
         AuthorizationHook, AuthzInput, AuthzOperation, AuthzOutcome, AuthzVeto, Band,
         BandComparability, CapabilityTag, CapabilityTagError, CounterRule, DbConstraint, DbTrigger,
         EmbedUnit, EmbeddingRecipe, EmbeddingSlot, Enforcement, EraseLeg, EraseRule, ExportRule,
-        ForgetLeg, ForgetRule, KeyShape, LanguagePolicy, MembershipChange, OwnerResolver,
-        ProjectionDecl, ProjectionSpec, Provenance, RankSource, ResolvedEmbedUnit,
-        ResourceContract, SchemaContract, SchemaRef, ScopeDecl, ScopeKind, SearchProjectionDecl,
-        SpiiceContract, SpiiceDescriptor, SpiiceProvenance, SpiiceRegistry, SpiiceRegistryError,
-        SubstringArm, Surface, Tool, ToolContract, TransferLeg, TransferRule, WeightedField,
-        schema::MemoryEmbedUnit, schema::MemorySearchProjection,
+        ForgetLeg, ForgetRule, ImportRule, KeyShape, LanguagePolicy, MembershipChange,
+        OwnerResolver, ProjectionDecl, ProjectionSpec, Provenance, RankSource, Rebuild,
+        ResolvedEmbedUnit, ResourceContract, SchemaContract, SchemaRef, ScopeDecl, ScopeKind,
+        SearchProjectionDecl, SpiiceContract, SpiiceDescriptor, SpiiceProvenance, SpiiceRegistry,
+        SpiiceRegistryError, SubstringArm, Surface, Tool, ToolContract, TransferLeg, TransferRule,
+        WeightedField, schema::MemoryEmbedUnit, schema::MemorySearchProjection,
         schema::MemorySearchProjectionField, schema::ProtocolPayload, schema::RenderBands,
         schema::SchemaInfo, schema::SchemaTombstone,
     },

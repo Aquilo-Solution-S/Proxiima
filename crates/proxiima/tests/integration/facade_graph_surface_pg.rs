@@ -1059,6 +1059,7 @@ const fn facade_memory_surface(table: &'static str) -> Surface {
         transfer: TransferRule::StaysOnKey,
         erase: EraseRule::ByKey,
         export: ExportRule::Rows,
+        import: proxiima_core::spiice::ImportRule::Taken,
         forget: ForgetRule::DumpThenDelete,
         lexical_language_column: None,
         counter: CounterRule::Counted("sidecar_rows"),

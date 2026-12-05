@@ -74,6 +74,7 @@ const FACTS_SURFACE: Surface = Surface {
         exact_fact: proxiima_core::spiice::HostStateEraseDisposition::Erase,
     },
     export: ExportRule::Allowlist(FACT_EXPORT_FIELDS),
+    import: proxiima_core::spiice::ImportRule::Taken,
     forget: ForgetRule::Keep {
         why: "host state follows owner and source maintenance only",
     },
@@ -100,6 +101,9 @@ const METADATA_SURFACE: Surface = Surface {
         source: "proxiima_core.memory",
         why: "internal lifecycle metadata over memories the bundle carries",
     },
+    import: proxiima_core::spiice::ImportRule::NotWritten {
+        why: "a test surface no import writes",
+    },
     forget: ForgetRule::Keep {
         why: "host state follows owner and source maintenance only",
     },
@@ -117,6 +121,9 @@ const GENERIC_COUNT_SURFACE: Surface = Surface {
     export: ExportRule::DerivedFrom {
         source: "proxiima_core.memory",
         why: "the fixture row exists only to test shared erase counters",
+    },
+    import: proxiima_core::spiice::ImportRule::NotWritten {
+        why: "a test surface no import writes",
     },
     forget: ForgetRule::Keep {
         why: "the fixture row is unrelated to memory content",
@@ -161,6 +168,7 @@ static RETIRED_CONTRACT: SpiiceContract = SpiiceContract {
             transfer: TransferRule::Follow,
             erase: EraseRule::ByKey,
             export: ExportRule::Rows,
+            import: proxiima_core::spiice::ImportRule::Taken,
             forget: ForgetRule::DumpThenDelete,
             lexical_language_column: None,
             counter: CounterRule::Counted("sidecar_rows"),

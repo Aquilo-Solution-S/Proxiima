@@ -289,6 +289,29 @@ $function$;
 -- migration-wide waiver: an ordinary insert has no authority row, and a
 -- target cannot invent a reference to an erased identity.
 -- `Proxiima.Edges.pinAdmissionWitness`.
+-- `Proxiima.ErasureExport.importEndpoint`: a pin an owner import carries to a
+-- target its stream does not hold stays an endpoint only while nothing in
+-- this store answers to that id, and only inside the platform transaction
+-- that declared it. A target this store holds is never admitted this way, so
+-- an import cannot forge an edge into a memory it does not carry.
+CREATE OR REPLACE FUNCTION proxiima_core.import_endpoint_permits(caller_scope text, pin uuid)
+ RETURNS boolean
+ LANGUAGE sql
+ STABLE
+ SET search_path TO 'pg_catalog', 'proxiima_core', 'pg_temp'
+AS $function$
+    -- Always true or false, never NULL: the checks negate it.
+    SELECT COALESCE(
+           caller_scope = 'platform'
+       AND pin::text = ANY (string_to_array(
+               COALESCE(current_setting('proxiima_core.import_endpoints', true), ''), ','))
+       AND NOT EXISTS (SELECT 1 FROM proxiima_core.memory_including_forgotten m WHERE m.t = pin)
+       AND NOT EXISTS (SELECT 1 FROM proxiima_core.goal g WHERE g.t = pin)
+       AND NOT EXISTS (SELECT 1 FROM proxiima_core.erased_pin_target e WHERE e.t = pin),
+           false)
+$function$;
+REVOKE ALL ON FUNCTION proxiima_core.import_endpoint_permits(text, uuid) FROM PUBLIC;
+
 CREATE OR REPLACE FUNCTION proxiima_core.schema_evolution_existing_pin_permits(
     requested_kind text, target_id uuid, pin uuid
 ) RETURNS boolean
@@ -1269,6 +1292,7 @@ BEGIN
                 WHERE e.t=p.id AND e.kind='perspective'
                   AND proxiima_core.schema_evolution_existing_pin_permits('goal', NEW.t, p.id)
            ))
+           AND NOT proxiima_core.import_endpoint_permits(previous_scope, p.id)
     ) THEN
         RAISE EXCEPTION 'goal motivation targets must be Perspective versions'
             USING ERRCODE = 'PX002';
@@ -4098,6 +4122,10 @@ BEGIN
            JOIN proxiima_core.erased_pin_target e ON e.t=p.id AND e.kind<>'goal'
            WHERE proxiima_core.schema_evolution_existing_pin_permits('memory', NEW.t, p.id)
        )
+       AND NOT EXISTS (
+           SELECT 1 FROM unnest(grounding_pins) p(id)
+           WHERE proxiima_core.import_endpoint_permits(previous_scope, p.id)
+       )
     THEN
         RAISE EXCEPTION 'non-fact must pin a memory'
             USING ERRCODE = 'PX001', CONSTRAINT = 'derived_memory_pins_nothing';
@@ -4115,6 +4143,7 @@ BEGIN
       LEFT JOIN proxiima_core.memory_including_forgotten m ON m.t = p.id
      WHERE m.t IS NULL
        AND NOT proxiima_core.schema_evolution_existing_pin_permits('memory', NEW.t, p.id)
+       AND NOT proxiima_core.import_endpoint_permits(previous_scope, p.id)
      LIMIT 1;
     IF FOUND THEN
         RAISE EXCEPTION 'origin pin % does not exist as a Memory', pin
@@ -4127,6 +4156,7 @@ BEGIN
       LEFT JOIN proxiima_core.memory_including_forgotten m ON m.t = p.id
      WHERE m.t IS NULL
        AND NOT proxiima_core.schema_evolution_existing_pin_permits('memory', NEW.t, p.id)
+       AND NOT proxiima_core.import_endpoint_permits(previous_scope, p.id)
      LIMIT 1;
     IF FOUND THEN
         RAISE EXCEPTION 'reference pin % does not exist as a Memory', pin
@@ -4140,6 +4170,7 @@ BEGIN
       LEFT JOIN proxiima_core.memory_including_forgotten m ON m.t = p.id
      WHERE m.t IS NULL
        AND p.id <> ALL (kept_reads)
+       AND NOT proxiima_core.import_endpoint_permits(previous_scope, p.id)
      LIMIT 1;
     IF FOUND THEN
         RAISE EXCEPTION 'read pin % does not exist as a Memory', pin
@@ -4183,6 +4214,7 @@ BEGIN
       LEFT JOIN proxiima_core.goal g ON g.t = p.id
      WHERE g.t IS NULL
        AND NOT proxiima_core.schema_evolution_existing_pin_permits('memory', NEW.t, p.id)
+       AND NOT proxiima_core.import_endpoint_permits(previous_scope, p.id)
      LIMIT 1;
     IF FOUND THEN
         RAISE EXCEPTION 'goal reference pin % does not exist as a Goal', pin
@@ -4194,6 +4226,7 @@ BEGIN
       LEFT JOIN proxiima_core.goal g ON g.t = p.id
      WHERE g.t IS NULL
        AND NOT proxiima_core.schema_evolution_existing_pin_permits('memory', NEW.t, p.id)
+       AND NOT proxiima_core.import_endpoint_permits(previous_scope, p.id)
      LIMIT 1;
     IF FOUND THEN
         RAISE EXCEPTION 'guided_by pin % does not exist as a Goal', pin
@@ -4239,6 +4272,8 @@ BEGIN
                    SELECT 1 FROM proxiima_core.erased_pin_target e
                     WHERE e.t=o.id AND e.kind::text = ANY (origin_kinds)
                       AND proxiima_core.schema_evolution_existing_pin_permits('memory', NEW.t, o.id)
+                   UNION ALL
+                   SELECT 1 WHERE proxiima_core.import_endpoint_permits(previous_scope, o.id)
                )
     ) THEN
         RAISE EXCEPTION '% origins must be %', NEW.kind,

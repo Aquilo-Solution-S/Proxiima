@@ -1,0 +1,427 @@
+//! One test per refusal the stream itself earns, each fed its bad stream.
+//! The refusals only a store can give are tested against Postgres.
+
+use std::collections::BTreeMap;
+
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::{OwnerExportStream, OwnerImport, OwnerImportRefusal};
+use crate::owner_inverse::{
+    OwnerExportHeader, OwnerExportPin, OwnerExportPinKind, OwnerExportRecord, OwnerExportTarget,
+    OwnerExportTrailer, OwnerSurfaces,
+};
+use crate::{OwnerId, UserId};
+
+const STORE: u16 = 1;
+const MEMORY: &str = "proxiima_core.memory";
+const NOTE: &str = "proxiima_core.agent_note_v1";
+const NOTE_SCHEMA: &str = "core/agent-note-v1";
+const SKETCH: &str = "proxiima_core.sketch";
+
+fn surfaces() -> OwnerSurfaces {
+    OwnerSurfaces::for_registry(&crate::SpiiceRegistry::new().freeze_or_panic_for_tests())
+}
+
+/// One owner's stream, built record by record the way the export writes it.
+struct Fixture {
+    user: UserId,
+    store: u16,
+    surfaces: Vec<(&'static str, Vec<Value>)>,
+    pins: Vec<OwnerExportPin>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        Self {
+            user: UserId::new(Uuid::now_v7()),
+            store: STORE,
+            surfaces: Vec::new(),
+            pins: Vec::new(),
+        }
+    }
+
+    fn owner(&self) -> OwnerId {
+        OwnerId::from(self.user)
+    }
+
+    /// A note Fact version: its memory row and its sidecar row.
+    fn note(mut self) -> (Self, Uuid) {
+        let t = crate::new_memory_uuid(STORE);
+        let memory = json!({
+            "t": t, "handle": Uuid::now_v7(), "kind": "fact",
+            "owner_id": self.owner().into_inner(), "schema_id": NOTE_SCHEMA,
+        });
+        self.push(MEMORY, memory);
+        self.push(NOTE, json!({"t": t, "title": "a note"}));
+        (self, t)
+    }
+
+    fn push(&mut self, table: &'static str, row: Value) {
+        match self.surfaces.iter_mut().find(|(name, _)| *name == table) {
+            Some((_, rows)) => rows.push(row),
+            None => self.surfaces.push((table, vec![row])),
+        }
+    }
+
+    fn pin(mut self, source_t: Uuid, target_t: Uuid) -> Self {
+        self.pins.push(OwnerExportPin {
+            source_t,
+            target_t,
+            kind: OwnerExportPinKind::Origin,
+        });
+        self
+    }
+
+    fn header(&self) -> OwnerExportRecord {
+        OwnerExportRecord::Header(OwnerExportHeader {
+            operation_id: Uuid::now_v7(),
+            target: OwnerExportTarget::PersonalOwner { user_id: self.user },
+            owner: self.owner(),
+            store_number: self.store,
+            derived_requester: None,
+            derived_auth_path: "HostBearer".into(),
+            exported_at: time::OffsetDateTime::UNIX_EPOCH,
+        })
+    }
+
+    fn records(&self) -> Vec<OwnerExportRecord> {
+        let mut records = vec![self.header()];
+        let mut counts = BTreeMap::new();
+        for (table, rows) in &self.surfaces {
+            counts.insert((*table).to_owned(), rows.len());
+            if rows.is_empty() {
+                records.push(OwnerExportRecord::EmptySurface {
+                    table: (*table).to_owned(),
+                });
+            }
+            records.extend(rows.iter().map(|row| OwnerExportRecord::Row {
+                table: (*table).to_owned(),
+                row: row.clone(),
+            }));
+        }
+        records.extend(self.pins.iter().cloned().map(OwnerExportRecord::Pin));
+        counts.insert(super::EDGES_COUNT_KEY.to_owned(), self.pins.len());
+        records.push(OwnerExportRecord::Trailer(OwnerExportTrailer { counts }));
+        records
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        lines(&self.records())
+    }
+
+    fn stage(&self) -> Result<OwnerImport, OwnerImportRefusal> {
+        stage(&self.bytes())
+    }
+}
+
+fn lines(records: &[OwnerExportRecord]) -> Vec<u8> {
+    records
+        .iter()
+        .flat_map(|record| record.to_jsonl_line().expect("a record encodes"))
+        .collect()
+}
+
+fn stage(bytes: &[u8]) -> Result<OwnerImport, OwnerImportRefusal> {
+    OwnerImport::stage(OwnerExportStream::parse(bytes)?, &surfaces(), STORE)
+}
+
+#[test]
+fn a_stream_stages_with_its_pins_and_endpoints() {
+    let (fixture, source) = Fixture::new().note();
+    let outside = crate::new_memory_uuid(STORE);
+    let (fixture, target) = fixture.note();
+    let fixture = fixture.pin(source, target).pin(source, outside);
+    let import = fixture.stage().expect("the stream stages");
+    assert_eq!(import.owner(), fixture.owner());
+    assert_eq!(import.versions().len(), 2);
+    assert_eq!(
+        import.endpoints().iter().copied().collect::<Vec<_>>(),
+        [outside]
+    );
+    assert_eq!(import.taken().len(), 2);
+}
+
+#[test]
+fn an_empty_export_stages() {
+    let mut fixture = Fixture::new();
+    fixture.surfaces.push((MEMORY, Vec::new()));
+    let import = fixture.stage().expect("an empty export stages");
+    assert!(import.taken().is_empty());
+    assert!(import.versions().is_empty());
+}
+
+#[test]
+fn a_record_outside_the_closed_set_is_refused() {
+    let mut bytes = lines(&[Fixture::new().header()]);
+    bytes.extend_from_slice(b"{\"record\":\"edge\",\"table\":\"x\"}\n");
+    assert!(matches!(
+        stage(&bytes),
+        Err(OwnerImportRefusal::NotARecord { line: 1, .. })
+    ));
+}
+
+#[test]
+fn a_pin_kind_outside_the_closed_set_is_refused() {
+    let mut bytes = lines(&[Fixture::new().header()]);
+    bytes.extend_from_slice(
+        format!(
+            "{{\"kind\":\"edge\",\"record\":\"pin\",\"source_t\":\"{}\",\"target_t\":\"{}\"}}\n",
+            Uuid::nil(),
+            Uuid::nil()
+        )
+        .as_bytes(),
+    );
+    assert!(matches!(
+        stage(&bytes),
+        Err(OwnerImportRefusal::NotARecord { line: 1, .. })
+    ));
+}
+
+#[test]
+fn a_stream_cut_mid_line_is_refused() {
+    let mut bytes = Fixture::new().note().0.bytes();
+    bytes.pop();
+    assert_eq!(
+        stage(&bytes).unwrap_err(),
+        OwnerImportRefusal::UnterminatedLine
+    );
+}
+
+#[test]
+fn a_stream_without_its_header_is_refused() {
+    let records = Fixture::new().records();
+    assert_eq!(
+        stage(&lines(&records[1..])).unwrap_err(),
+        OwnerImportRefusal::NoHeader
+    );
+}
+
+#[test]
+fn a_stream_without_its_trailer_is_refused() {
+    let records = Fixture::new().note().0.records();
+    assert_eq!(
+        stage(&lines(&records[..records.len() - 1])).unwrap_err(),
+        OwnerImportRefusal::NoTrailer
+    );
+}
+
+#[test]
+fn a_record_after_the_trailer_or_a_row_after_the_pins_is_refused() {
+    let (fixture, t) = Fixture::new().note();
+    let mut records = fixture.records();
+    records.push(records[1].clone());
+    assert!(matches!(
+        stage(&lines(&records)),
+        Err(OwnerImportRefusal::OutOfPlace { .. })
+    ));
+
+    let fixture = fixture.pin(t, t);
+    let mut records = fixture.records();
+    let trailer = records.pop().expect("a trailer");
+    records.push(records[1].clone());
+    records.push(trailer);
+    assert!(matches!(
+        stage(&lines(&records)),
+        Err(OwnerImportRefusal::OutOfPlace { .. })
+    ));
+}
+
+#[test]
+fn a_surface_streamed_in_two_places_is_refused() {
+    let (fixture, _) = Fixture::new().note();
+    let (fixture, _) = fixture.note();
+    let mut records = fixture.records();
+    // memory, memory, note, note -> memory, note, memory, note
+    records.swap(2, 3);
+    assert_eq!(
+        stage(&lines(&records)).unwrap_err(),
+        OwnerImportRefusal::SplitSurface {
+            table: MEMORY.to_owned()
+        }
+    );
+}
+
+#[test]
+fn a_trailer_whose_counts_disagree_is_refused() {
+    let (fixture, _) = Fixture::new().note();
+    let mut records = fixture.records();
+    let Some(OwnerExportRecord::Trailer(trailer)) = records.last_mut() else {
+        panic!("the last record is the trailer");
+    };
+    trailer.counts.insert(MEMORY.to_owned(), 2);
+    assert!(matches!(
+        stage(&lines(&records)),
+        Err(OwnerImportRefusal::CountMismatch { .. })
+    ));
+}
+
+#[test]
+fn a_header_whose_target_names_another_owner_is_refused() {
+    let fixture = Fixture::new();
+    let mut records = fixture.records();
+    let OwnerExportRecord::Header(header) = &mut records[0] else {
+        panic!("the first record is the header");
+    };
+    header.target = OwnerExportTarget::PersonalOwner {
+        user_id: UserId::new(Uuid::now_v7()),
+    };
+    assert_eq!(
+        stage(&lines(&records)).unwrap_err(),
+        OwnerImportRefusal::HeaderOwnerMismatch {
+            owner: fixture.owner()
+        }
+    );
+}
+
+#[test]
+fn rows_of_a_surface_this_store_does_not_carry_are_refused() {
+    let mut fixture = Fixture::new();
+    fixture.push("elsewhere.thing_v1", json!({"t": Uuid::now_v7()}));
+    assert_eq!(
+        fixture.stage().unwrap_err(),
+        OwnerImportRefusal::UndeclaredSurface {
+            table: "elsewhere.thing_v1".to_owned()
+        }
+    );
+    // An empty surface of another store's has nothing to take.
+    let mut fixture = Fixture::new();
+    fixture.surfaces.push(("elsewhere.thing_v1", Vec::new()));
+    fixture
+        .stage()
+        .expect("an empty unknown surface is nothing to take");
+}
+
+#[test]
+fn rows_of_a_refused_surface_are_refused_by_its_name() {
+    let mut fixture = Fixture::new();
+    let owner = fixture.owner().into_inner();
+    fixture.push(
+        "proxiima_core.blob_uploads",
+        json!({"upload_id": Uuid::now_v7(), "owner_id": owner}),
+    );
+    assert!(matches!(
+        fixture.stage(),
+        Err(OwnerImportRefusal::RefusedSurface { table, .. })
+            if table == "proxiima_core.blob_uploads"
+    ));
+}
+
+#[test]
+fn a_memory_of_an_unregistered_schema_is_refused_by_name() {
+    let mut fixture = Fixture::new();
+    let owner = fixture.owner().into_inner();
+    fixture.push(
+        MEMORY,
+        json!({"t": crate::new_memory_uuid(STORE), "handle": Uuid::now_v7(),
+               "owner_id": owner, "schema_id": "elsewhere/task-ended-v1", "kind": "fact"}),
+    );
+    assert_eq!(
+        fixture.stage().unwrap_err(),
+        OwnerImportRefusal::UnregisteredSchema {
+            schema: "elsewhere/task-ended-v1".to_owned()
+        }
+    );
+}
+
+#[test]
+fn a_row_of_another_owner_is_refused() {
+    let mut fixture = Fixture::new();
+    fixture.push(
+        MEMORY,
+        json!({"t": crate::new_memory_uuid(STORE), "handle": Uuid::now_v7(),
+               "owner_id": Uuid::now_v7(), "schema_id": NOTE_SCHEMA, "kind": "fact"}),
+    );
+    assert_eq!(
+        fixture.stage().unwrap_err(),
+        OwnerImportRefusal::ForeignRow {
+            table: MEMORY.to_owned()
+        }
+    );
+}
+
+#[test]
+fn a_sidecar_row_reaching_no_memory_of_the_stream_is_refused() {
+    let (mut fixture, _) = Fixture::new().note();
+    fixture.push(NOTE, json!({"t": crate::new_memory_uuid(STORE)}));
+    assert_eq!(
+        fixture.stage().unwrap_err(),
+        OwnerImportRefusal::ForeignRow {
+            table: NOTE.to_owned()
+        }
+    );
+}
+
+#[test]
+fn an_owned_row_keyed_by_a_version_outside_the_stream_is_refused() {
+    let (mut fixture, _) = Fixture::new().note();
+    let owner = fixture.owner().into_inner();
+    fixture.push(
+        SKETCH,
+        json!({"t": crate::new_memory_uuid(STORE), "owner_id": owner,
+               "kind": "memory", "text": "a sketch"}),
+    );
+    assert_eq!(
+        fixture.stage().unwrap_err(),
+        OwnerImportRefusal::ForeignRow {
+            table: SKETCH.to_owned()
+        }
+    );
+}
+
+#[test]
+fn a_column_the_export_does_not_carry_is_refused() {
+    let (mut fixture, t) = Fixture::new().note();
+    let owner = fixture.owner().into_inner();
+    fixture.push(
+        SKETCH,
+        json!({"t": t, "owner_id": owner, "kind": "memory", "text": "a sketch",
+               "embed_text": "not exported"}),
+    );
+    assert_eq!(
+        fixture.stage().unwrap_err(),
+        OwnerImportRefusal::UndeclaredColumn {
+            table: SKETCH.to_owned(),
+            column: "embed_text".to_owned(),
+        }
+    );
+}
+
+#[test]
+fn a_stream_of_another_store_number_is_refused() {
+    let mut fixture = Fixture::new();
+    fixture.store = STORE + 1;
+    assert_eq!(
+        fixture.stage().unwrap_err(),
+        OwnerImportRefusal::StoreNumber {
+            stream: STORE + 1,
+            store: STORE
+        }
+    );
+}
+
+#[test]
+fn a_version_minted_under_another_store_number_is_refused() {
+    let mut fixture = Fixture::new();
+    let owner = fixture.owner().into_inner();
+    let t = crate::new_memory_uuid(STORE + 1);
+    fixture.push(
+        MEMORY,
+        json!({"t": t, "handle": Uuid::now_v7(), "owner_id": owner,
+               "schema_id": NOTE_SCHEMA, "kind": "fact"}),
+    );
+    assert_eq!(
+        fixture.stage().unwrap_err(),
+        OwnerImportRefusal::ForeignId { id: t }
+    );
+}
+
+#[test]
+fn a_pin_from_outside_the_stream_is_refused() {
+    let (fixture, t) = Fixture::new().note();
+    let outside = crate::new_memory_uuid(STORE);
+    assert_eq!(
+        fixture.pin(outside, t).stage().unwrap_err(),
+        OwnerImportRefusal::PinOutsideStream { source_t: outside }
+    );
+}

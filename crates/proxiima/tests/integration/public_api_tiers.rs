@@ -311,7 +311,23 @@ fn host_api_can_ask_for_and_hold_an_owner_export() {
         writer.write_row(row).await?;
         writer.finish().await
     }
+    // The import reads the stream back, and its refusals are matchable.
+    async fn import_from(
+        engine: &proxiima::Engine,
+        authz: &proxiima::AuthzContext,
+        source: &[u8],
+    ) -> Result<proxiima::OwnerImportReceipt, proxiima::OwnerImportError> {
+        engine.import_owner(authz, &mut { source }).await
+    }
+    fn refused_for_its_trailer(error: &proxiima::OwnerImportError) -> bool {
+        matches!(
+            error,
+            proxiima::OwnerImportError::Refused(proxiima::OwnerImportRefusal::NoTrailer)
+        )
+    }
     let _ = export_into;
+    let _ = import_from;
+    let _ = refused_for_its_trailer;
     let _ = stream_one_table;
     assert_eq!(
         read_line(b"{\"record\":\"trailer\",\"counts\":{\"edges\":7}}"),
@@ -489,6 +505,7 @@ fn spiice_sdk_constructs_contract_goal_and_session_values() {
         transfer: TransferRule::StaysOnKey,
         erase: EraseRule::ByOwner,
         export: ExportRule::Rows,
+        import: proxiima_core::spiice::ImportRule::Taken,
         forget: ForgetRule::Keep { why: "fixture" },
         lexical_language_column: None,
         counter: CounterRule::Counted("rows"),

@@ -1028,6 +1028,7 @@ mod tests {
             transfer: TransferRule::Follow,
             erase: EraseRule::ByKey,
             export: ExportRule::Rows,
+            import: proxiima_core::spiice::ImportRule::Taken,
             forget: ForgetRule::DumpThenDelete,
             lexical_language_column: None,
             counter: CounterRule::Counted("sidecar_rows"),

@@ -2759,6 +2759,33 @@ stateDiagram-v2
 - newestWithoutTimestamp
 - historicalWithTimestamp
 
+**Import rule**: What an owner import does with one declared surface.
+
+- taken
+- left
+- refused
+- rebuiltSeriesHead
+- rebuiltLexicalProjection
+- notWritten
+
+**Export carries**: What a surface's export carries of its rows.
+
+- rows
+- derivedFrom
+- excluded
+
+**Import pin target**: Where the importing store finds the target of a pin its stream carries.
+
+- inStream
+- nowhereInStore
+- heldOutsideStream
+
+**Imported pin**: What becomes of an imported pin.
+
+- edge
+- unavailableEndpoint
+- refused
+
 **min keep days** = 1: The shortest configurable retention in days.
 
 **max keep days** = 36500: The longest configurable retention in days.
@@ -2975,6 +3002,37 @@ stateDiagram-v2
 | historicalWithTimestamp | no | no |
 
 - declared clock candidate: A declared clock admits only the newest version with a timestamp before the cutoff.
+
+| export carries | import rule | import inverse |
+| --- | --- | --- |
+| rows | taken | yes |
+| rows | left | yes |
+| rows | refused | yes |
+| rows | rebuiltSeriesHead | no |
+| rows | rebuiltLexicalProjection | no |
+| rows | notWritten | no |
+| derivedFrom | taken | no |
+| derivedFrom | left | no |
+| derivedFrom | refused | no |
+| derivedFrom | rebuiltSeriesHead | yes |
+| derivedFrom | rebuiltLexicalProjection | yes |
+| derivedFrom | notWritten | yes |
+| excluded | taken | no |
+| excluded | left | no |
+| excluded | refused | no |
+| excluded | rebuiltSeriesHead | no |
+| excluded | rebuiltLexicalProjection | yes |
+| excluded | notWritten | yes |
+
+- import inverse: An import rule agrees with its surface's export: rows are taken, left or refused only where the export carries them, a series head is rebuilt only from the surface the export derives it from, and nothing else reads the stream.
+
+| import pin target | import endpoint |
+| --- | --- |
+| inStream | edge |
+| nowhereInStore | unavailableEndpoint |
+| heldOutsideStream | refused |
+
+- import endpoint: A pin to a version the stream holds is an edge, one to an id nothing in the store answers to stays an unavailable endpoint, and one to a memory the store holds outside the stream is refused, so an import forges no edge.
 
 ## Forget and restore
 

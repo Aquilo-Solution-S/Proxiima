@@ -1,0 +1,832 @@
+//! An owner's export read back into a second store: every read answers the
+//! same, history intact, and each refusal only a store can give is fed the
+//! stream that earns it. The refusals the stream earns on its own are
+//! tested beside `OwnerImport` in core.
+#![allow(clippy::doc_markdown, clippy::too_many_lines)]
+
+use std::sync::Arc;
+
+use proxiima_core::owner_inverse::{
+    EraseAuthorization, ExportAuthorization, OwnerEraseTarget, OwnerExportRecord,
+    OwnerExportTarget, OwnerImportError, OwnerImportReceipt, OwnerImportRefusal,
+};
+use proxiima_core::storage_ports::other_stores::ReadAt;
+use proxiima_core::storage_ports::{MemoryAuthoringPort, OwnerInversePort, OwnerWritePermit};
+use proxiima_core::test_fixtures::authenticated_context;
+use proxiima_core::verbs::query::{
+    MemoryLineageDirection, MemoryLineageRequest, QueryRequest, SupersessionStatus,
+};
+use proxiima_core::{
+    AuthPath, AuthzContext, Engine, EntityKind, GetMemoryReadRequest, GroupId, KeepDays, MemoryId,
+    MemoryKind, OwnerId, Relation, SchemaId, SpiiceRegistry, UserId,
+};
+use proxiima_pg_testkit::DbGuard;
+use proxiima_storage_pg::PgStorage;
+use proxiima_storage_pg::test_fixtures::{
+    ParsedOwnerExport, TestDerived, TestGoal, TestNote, add_member, create_group, create_user,
+    fresh_pg,
+};
+use uuid::Uuid;
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+/// One store and the engine over it.
+struct Store {
+    pg: PgStorage,
+    engine: Arc<Engine>,
+    _db: DbGuard,
+}
+
+impl Store {
+    async fn new(prefix: &str) -> Self {
+        let (pg, db) = fresh_pg(prefix).await;
+        let engine = Engine::new_or_panic_for_tests(
+            SpiiceRegistry::new().freeze_or_panic_for_tests(),
+            Arc::new(pg.clone()).storage_ports(),
+        );
+        Self {
+            pg,
+            engine: Arc::new(engine),
+            _db: db,
+        }
+    }
+
+    async fn export(&self, target: OwnerExportTarget) -> TestResult<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.pg
+            .export_owner(
+                &ExportAuthorization::new_for_tests(target),
+                self.pg.surfaces(),
+                &mut bytes,
+            )
+            .await?;
+        Ok(bytes)
+    }
+
+    async fn import(&self, stream: &[u8]) -> Result<OwnerImportReceipt, OwnerImportError> {
+        let operator = AuthzContext::for_subject(UserId::new(Uuid::now_v7()), AuthPath::System);
+        self.engine.import_owner(&operator, &mut { stream }).await
+    }
+
+    async fn refused(&self, stream: &[u8]) -> OwnerImportRefusal {
+        match self.import(stream).await {
+            Err(OwnerImportError::Refused(refusal)) => refusal,
+            other => panic!("the import is refused by name, not {other:?}"),
+        }
+    }
+}
+
+/// The person the fixture writes for, reading as themself.
+fn reader(user: UserId) -> AuthzContext {
+    authenticated_context(AuthzContext::for_subject(user, AuthPath::HostBearer))
+}
+
+/// A person's history in the first store: a superseded note Fact, an
+/// Abstraction on its exact first version, a Perspective over that, a goal
+/// it motivates, a forgotten Fact, a retention, and an Abstraction whose only
+/// origin is a team's Fact, which the person's stream does not hold.
+struct History {
+    user: UserId,
+    group: GroupId,
+    first: MemoryId,
+    second: MemoryId,
+    abstraction: MemoryId,
+    perspective: MemoryId,
+    forgotten: MemoryId,
+    on_the_team: MemoryId,
+    team_fact: MemoryId,
+}
+
+impl History {
+    fn owner(&self) -> OwnerId {
+        OwnerId::from(self.user)
+    }
+
+    fn target(&self) -> OwnerExportTarget {
+        OwnerExportTarget::PersonalOwner { user_id: self.user }
+    }
+
+    async fn write(store: &Store) -> TestResult<Self> {
+        let pg = &store.pg;
+        let user = UserId::new(Uuid::now_v7());
+        let owner = OwnerId::from(user);
+        let group = GroupId::new(Uuid::now_v7());
+        create_user(pg.pool_for_tests(), user).await?;
+        create_group(pg.pool_for_tests(), group).await?;
+        add_member(pg.pool_for_tests(), group, user, Relation::Viewer).await?;
+        let team_fact = TestNote::new("team kitchen", "the oven runs hot")
+            .create(pg, OwnerId::from(group))
+            .await?
+            .memory_id;
+
+        let first = TestNote::new("oven plan", "bake at two hundred")
+            .create(pg, owner)
+            .await?;
+        let second = TestNote::new("oven plan", "bake at one hundred eighty")
+            .handle(first.handle)
+            .create(pg, owner)
+            .await?
+            .memory_id;
+        let abstraction = TestDerived::abstraction(first.memory_id)
+            .create(pg, owner)
+            .await?
+            .memory_id;
+        let perspective = TestDerived::perspective(abstraction)
+            .create(pg, owner)
+            .await?
+            .memory_id;
+        TestGoal::new("bake-the-bread")
+            .title("bake the bread")
+            .motivated_by(perspective)
+            .create(pg, owner)
+            .await?;
+        let forgotten = TestNote::new("old recipe", "too salty")
+            .create(pg, owner)
+            .await?
+            .memory_id;
+        MemoryAuthoringPort::forget_memory(
+            pg,
+            &OwnerWritePermit::new_for_tests(owner, MemoryKind::Fact),
+            forgotten,
+        )
+        .await?;
+        let on_the_team = TestDerived::abstraction(team_fact)
+            .create(pg, owner)
+            .await?
+            .memory_id;
+        store
+            .engine
+            .set_retention(
+                &reader(user),
+                &owner,
+                &SchemaId::new("core/agent-note-v1".to_owned()),
+                Some(KeepDays::new(30)?),
+            )
+            .await?;
+        Ok(Self {
+            user,
+            group,
+            first: first.memory_id,
+            second,
+            abstraction,
+            perspective,
+            forgotten,
+            on_the_team,
+            team_fact,
+        })
+    }
+
+    fn versions(&self) -> [MemoryId; 6] {
+        [
+            self.first,
+            self.second,
+            self.abstraction,
+            self.perspective,
+            self.forgotten,
+            self.on_the_team,
+        ]
+    }
+}
+
+/// Every read the engine answers this person, in one comparable value.
+#[derive(Debug, PartialEq)]
+struct Reads {
+    versions: Vec<String>,
+    heads: Vec<String>,
+    listing: String,
+    counts: String,
+    sketches: String,
+    search: String,
+    goals: String,
+    retention: String,
+    lineage: Vec<String>,
+}
+
+impl Reads {
+    async fn of(store: &Store, history: &History) -> TestResult<Self> {
+        let engine = &store.engine;
+        let authz = reader(history.user);
+        let mut versions = Vec::new();
+        let mut heads = Vec::new();
+        for memory_id in history.versions() {
+            for (at, into) in [
+                (ReadAt::Version, &mut versions),
+                (ReadAt::SeriesHead, &mut heads),
+            ] {
+                // A forgotten version answers "not found" on both sides.
+                let read = engine
+                    .get_memory(
+                        &authz,
+                        &GetMemoryReadRequest {
+                            memory_id,
+                            include_neighbor_edges: true,
+                            at,
+                        },
+                    )
+                    .await;
+                into.push(format!("{read:?}"));
+            }
+        }
+        let listing = engine
+            .query(
+                &authz,
+                &QueryRequest {
+                    supersession: SupersessionStatus::IncludeSuperseded,
+                    limit: 100,
+                    ..QueryRequest::readable()
+                },
+            )
+            .await?;
+        let goals = engine
+            .query(
+                &authz,
+                &QueryRequest {
+                    entity_kind: Some(EntityKind::Goal),
+                    limit: 100,
+                    ..QueryRequest::readable()
+                },
+            )
+            .await?;
+        let counts = engine.memory_counts(&authz).await?;
+        let sketches = engine.load_sketches(&authz, &history.versions()).await?;
+        let search = engine
+            .search(&authz, &lexical(history.owner(), "bake"))
+            .await?;
+        let retention = engine.read_retention(&authz).await?;
+        let mut lineage = Vec::new();
+        for (start, direction) in [
+            (history.on_the_team, MemoryLineageDirection::Ancestors),
+            (history.perspective, MemoryLineageDirection::Ancestors),
+            (history.first, MemoryLineageDirection::Descendants),
+        ] {
+            let walk = engine
+                .walk_memory_lineage(
+                    &authz,
+                    &MemoryLineageRequest {
+                        owner: history.owner(),
+                        start_memory_id: start,
+                        direction,
+                        depth: 4,
+                        limit: 50,
+                        after: None,
+                    },
+                )
+                .await?;
+            lineage.push(format!("{walk:?}"));
+        }
+        Ok(Self {
+            versions,
+            heads,
+            listing: format!("{listing:?}"),
+            counts: format!("{counts:?}"),
+            sketches: format!("{sketches:?}"),
+            search: format!("{search:?}"),
+            goals: format!("{goals:?}"),
+            retention: format!("{retention:?}"),
+            lineage,
+        })
+    }
+}
+
+fn lexical(owner: OwnerId, query: &str) -> proxiima_core::SearchReadRequest {
+    use proxiima_core::verbs::query::{
+        MemorySearchRequest, MemorySearchScope, SearchMode, SearchOrder, TagMatch,
+    };
+    proxiima_core::SearchReadRequest {
+        search: MemorySearchRequest {
+            scope: MemorySearchScope::Owner(owner),
+            read_owners: vec![owner],
+            query: Some(query.to_owned()),
+            mode: SearchMode::Lexical,
+            supersession: SupersessionStatus::IncludeSuperseded,
+            limit: 20,
+            kind: None,
+            schema_id: None,
+            exclude_schema_ids: Vec::new(),
+            tags: Vec::new(),
+            tag_match: TagMatch::Any,
+            since: None,
+            until: None,
+            order: SearchOrder::Relevance,
+            min_score: None,
+            semantic_weight: None,
+            after: None,
+            route_revisions: Vec::new(),
+            semantic: None,
+        },
+        include_body: true,
+        include_neighbor_edges: true,
+    }
+}
+
+/// The parsed stream without the header's per-run fields.
+fn portable(stream: &[u8]) -> TestResult<ParsedOwnerExport> {
+    let mut parsed = ParsedOwnerExport::parse(stream)?;
+    parsed.header.operation_id = Uuid::nil();
+    parsed.header.exported_at = time::OffsetDateTime::UNIX_EPOCH;
+    Ok(parsed)
+}
+
+/// A stream rebuilt from records, with the trailer it then needs.
+fn restream(records: Vec<OwnerExportRecord>) -> Vec<u8> {
+    let mut counts = std::collections::BTreeMap::<String, usize>::new();
+    let mut out = Vec::new();
+    for record in records {
+        match &record {
+            OwnerExportRecord::Row { table, .. } => *counts.entry(table.clone()).or_default() += 1,
+            OwnerExportRecord::EmptySurface { table } => {
+                counts.entry(table.clone()).or_default();
+            }
+            OwnerExportRecord::Pin(_) => *counts.entry("edges".to_owned()).or_default() += 1,
+            OwnerExportRecord::Trailer(_) => continue,
+            OwnerExportRecord::Header(_) => {}
+        }
+        out.extend(record.to_jsonl_line().expect("a record encodes"));
+    }
+    counts.entry("edges".to_owned()).or_default();
+    out.extend(
+        OwnerExportRecord::Trailer(proxiima_core::owner_inverse::OwnerExportTrailer { counts })
+            .to_jsonl_line()
+            .expect("a trailer encodes"),
+    );
+    out
+}
+
+fn records(stream: &[u8]) -> Vec<OwnerExportRecord> {
+    stream
+        .split_inclusive(|byte| *byte == b'\n')
+        .map(|line| serde_json::from_slice(line).expect("a record"))
+        .collect()
+}
+
+#[tokio::test]
+async fn every_read_answers_the_same_in_both_stores() -> TestResult {
+    let source = Store::new("owner_import_source").await;
+    let history = History::write(&source).await?;
+    let stream = source.export(history.target()).await?;
+
+    let receiving = Store::new("owner_import_receiving").await;
+    let receipt = receiving.import(&stream).await?;
+    assert_eq!(receipt.owner, history.owner());
+    assert_eq!(receipt.endpoints, 1, "the team's Fact stays an endpoint");
+
+    let there = Reads::of(&source, &history).await?;
+    let here = Reads::of(&receiving, &history).await?;
+    assert_eq!(here, there);
+    // The reads answered, rather than failing alike on both sides.
+    for memory_id in [history.first, history.second, history.abstraction] {
+        let id = memory_id.into_inner().to_string();
+        assert!(here.listing.contains(&id), "the listing holds {id}");
+        assert!(
+            here.versions
+                .iter()
+                .any(|read| read.contains(&id) && read.starts_with("Ok"))
+        );
+    }
+    assert!(here.goals.contains("bake the bread"), "{}", here.goals);
+    assert!(
+        here.search
+            .contains(&history.second.into_inner().to_string()),
+        "{}",
+        here.search
+    );
+    assert!(here.retention.contains("30"), "{}", here.retention);
+    assert!(
+        here.lineage[0].contains("target: Redacted"),
+        "the team's Fact is a leaf with no content: {}",
+        here.lineage[0]
+    );
+    assert!(
+        here.lineage[0].contains(&format!("{}", history.on_the_team.into_inner())),
+        "the walk from the team-citing Abstraction answers"
+    );
+    assert!(
+        !here.lineage[0].contains(&format!("{}", history.team_fact.into_inner())),
+        "the team's Fact is an unavailable leaf, never named"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_reexport_gives_the_same_rows_and_pins() -> TestResult {
+    let source = Store::new("owner_import_reexport_a").await;
+    let history = History::write(&source).await?;
+    let stream = source.export(history.target()).await?;
+    let receiving = Store::new("owner_import_reexport_b").await;
+    receiving.import(&stream).await?;
+
+    let again = receiving.export(history.target()).await?;
+    assert_eq!(portable(&again)?, portable(&stream)?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_forgotten_memory_is_hidden_until_restored() -> TestResult {
+    let source = Store::new("owner_import_forgotten_a").await;
+    let history = History::write(&source).await?;
+    let stream = source.export(history.target()).await?;
+    let receiving = Store::new("owner_import_forgotten_b").await;
+    receiving.import(&stream).await?;
+
+    let read = |store: &Store| {
+        let engine = store.engine.clone();
+        let authz = reader(history.user);
+        let memory_id = history.forgotten;
+        async move {
+            engine
+                .get_memory(
+                    &authz,
+                    &GetMemoryReadRequest {
+                        memory_id,
+                        include_neighbor_edges: false,
+                        at: ReadAt::Version,
+                    },
+                )
+                .await
+                .is_ok_and(|read| read.memory.is_some())
+        }
+    };
+    assert!(!read(&receiving).await, "hidden after the import");
+    let restored = MemoryAuthoringPort::restore_memory(
+        &receiving.pg,
+        &OwnerWritePermit::new_for_tests(history.owner(), MemoryKind::Fact),
+        history.forgotten,
+        &proxiima_core::WriteSpaces::declined(),
+    )
+    .await?;
+    assert!(restored);
+    assert!(read(&receiving).await, "readable after a restore");
+    let found = receiving
+        .engine
+        .search(&reader(history.user), &lexical(history.owner(), "salty"))
+        .await?;
+    assert!(
+        format!("{found:?}").contains(&history.forgotten.into_inner().to_string()),
+        "the restore rebuilt its search projection"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_second_import_and_two_at_once_are_refused_by_handle() -> TestResult {
+    let source = Store::new("owner_import_twice_a").await;
+    let history = History::write(&source).await?;
+    let stream = source.export(history.target()).await?;
+
+    let receiving = Store::new("owner_import_twice_b").await;
+    let (left, right) = tokio::join!(receiving.import(&stream), receiving.import(&stream));
+    let outcomes = [left, right];
+    assert_eq!(
+        outcomes.iter().filter(|outcome| outcome.is_ok()).count(),
+        1,
+        "{outcomes:?}"
+    );
+    assert!(
+        outcomes.iter().any(|outcome| matches!(
+            outcome,
+            Err(OwnerImportError::Refused(
+                OwnerImportRefusal::SeriesHeld { .. }
+            ))
+        )),
+        "{outcomes:?}"
+    );
+    let again = receiving.refused(&stream).await;
+    assert!(
+        matches!(again, OwnerImportRefusal::SeriesHeld { .. }),
+        "{again:?}"
+    );
+    assert_eq!(
+        portable(&receiving.export(history.target()).await?)?,
+        portable(&stream)?,
+        "the history is intact"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn another_owners_reads_are_the_same_before_and_after() -> TestResult {
+    let source = Store::new("owner_import_bystander_a").await;
+    let history = History::write(&source).await?;
+    let stream = source.export(history.target()).await?;
+
+    let receiving = Store::new("owner_import_bystander_b").await;
+    let bystander = History::write(&receiving).await?;
+    let before = Reads::of(&receiving, &bystander).await?;
+    receiving.import(&stream).await?;
+    assert_eq!(Reads::of(&receiving, &bystander).await?, before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_empty_export_imports() -> TestResult {
+    let source = Store::new("owner_import_empty_a").await;
+    let user = UserId::new(Uuid::now_v7());
+    let stream = source
+        .export(OwnerExportTarget::PersonalOwner { user_id: user })
+        .await?;
+    let receiving = Store::new("owner_import_empty_b").await;
+    let receipt = receiving.import(&stream).await?;
+    assert_eq!(receipt.owner, OwnerId::from(user));
+    assert!(
+        receipt.written.values().all(|count| *count == 0),
+        "{receipt:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_owner_this_store_removed_is_refused() -> TestResult {
+    let source = Store::new("owner_import_removed_a").await;
+    let history = History::write(&source).await?;
+    let stream = source.export(history.target()).await?;
+
+    let receiving = Store::new("owner_import_removed_b").await;
+    create_user(receiving.pg.pool_for_tests(), history.user).await?;
+    receiving
+        .pg
+        .erase_personal_owner(
+            &EraseAuthorization::new_for_tests(OwnerEraseTarget::PersonalOwner {
+                user_id: history.user,
+                drop_event_id: "dropped".to_owned(),
+            }),
+            history.user,
+            receiving.pg.surfaces(),
+        )
+        .await?;
+    assert_eq!(
+        receiving.refused(&stream).await,
+        OwnerImportRefusal::OwnerRemoved {
+            owner: history.owner()
+        }
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_owner_held_as_the_other_kind_is_refused() -> TestResult {
+    let source = Store::new("owner_import_kind_a").await;
+    let history = History::write(&source).await?;
+    let stream = source.export(history.target()).await?;
+
+    let receiving = Store::new("owner_import_kind_b").await;
+    create_group(
+        receiving.pg.pool_for_tests(),
+        GroupId::new(history.user.into_inner()),
+    )
+    .await?;
+    assert_eq!(
+        receiving.refused(&stream).await,
+        OwnerImportRefusal::OwnerKindDiffers {
+            owner: history.owner()
+        }
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pin_to_a_memory_this_store_holds_is_refused() -> TestResult {
+    let source = Store::new("owner_import_held_a").await;
+    let history = History::write(&source).await?;
+    let person = source.export(history.target()).await?;
+    let team = source
+        .export(OwnerExportTarget::GroupOwner {
+            group_id: history.group,
+        })
+        .await?;
+
+    // The team's history arrives first; the person's pin to its Fact would
+    // then be an edge into a memory the person's stream does not carry.
+    let receiving = Store::new("owner_import_held_b").await;
+    create_group(receiving.pg.pool_for_tests(), history.group).await?;
+    receiving.import(&team).await?;
+    assert_eq!(
+        receiving.refused(&person).await,
+        OwnerImportRefusal::PinTargetHeld {
+            target: history.team_fact.into_inner()
+        }
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pin_to_a_memory_this_store_erased_is_refused() -> TestResult {
+    let source = Store::new("owner_import_erased_a").await;
+    let history = History::write(&source).await?;
+    let person = source.export(history.target()).await?;
+
+    // A memory this store erased while another owner's Abstraction pinned
+    // it, so only its erase witness answers to its id.
+    let receiving = Store::new("owner_import_erased_b").await;
+    let pg = &receiving.pg;
+    let (gone, keeper) = (UserId::new(Uuid::now_v7()), UserId::new(Uuid::now_v7()));
+    create_user(pg.pool_for_tests(), gone).await?;
+    create_user(pg.pool_for_tests(), keeper).await?;
+    let erased = TestNote::new("left behind", "gone")
+        .create(pg, OwnerId::from(gone))
+        .await?
+        .memory_id;
+    TestDerived::abstraction(erased)
+        .create(pg, OwnerId::from(keeper))
+        .await?;
+    pg.erase_personal_owner(
+        &EraseAuthorization::new_for_tests(OwnerEraseTarget::PersonalOwner {
+            user_id: gone,
+            drop_event_id: "dropped".to_owned(),
+        }),
+        gone,
+        pg.surfaces(),
+    )
+    .await?;
+
+    // The person's stream with its endpoint pointed at that id.
+    let pointed = String::from_utf8(person)?.replace(
+        &history.team_fact.into_inner().to_string(),
+        &erased.into_inner().to_string(),
+    );
+    assert_eq!(
+        receiving.refused(pointed.as_bytes()).await,
+        OwnerImportRefusal::PinTargetHeld {
+            target: erased.into_inner()
+        }
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_memory_an_earlier_import_left_as_an_endpoint_is_refused() -> TestResult {
+    let source = Store::new("owner_import_endpoint_a").await;
+    let history = History::write(&source).await?;
+    let person = source.export(history.target()).await?;
+    let team = source
+        .export(OwnerExportTarget::GroupOwner {
+            group_id: history.group,
+        })
+        .await?;
+
+    // The person's history arrives first and keeps its pin to the team's
+    // Fact as an endpoint; the team's Fact arriving would make it an edge.
+    let receiving = Store::new("owner_import_endpoint_b").await;
+    create_group(receiving.pg.pool_for_tests(), history.group).await?;
+    receiving.import(&person).await?;
+    assert_eq!(
+        receiving.refused(&team).await,
+        OwnerImportRefusal::PinnedAsEndpoint {
+            target: history.team_fact.into_inner()
+        }
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn two_owners_sharing_an_endpoint_imported_at_once_forge_no_edge() -> TestResult {
+    let source = Store::new("owner_import_overlap_a").await;
+    let history = History::write(&source).await?;
+    let person = source.export(history.target()).await?;
+    let team = source
+        .export(OwnerExportTarget::GroupOwner {
+            group_id: history.group,
+        })
+        .await?;
+
+    let receiving = Store::new("owner_import_overlap_b").await;
+    create_group(receiving.pg.pool_for_tests(), history.group).await?;
+    let (left, right) = tokio::join!(receiving.import(&person), receiving.import(&team));
+    let outcomes = [left, right];
+    let target = history.team_fact.into_inner();
+    assert_eq!(
+        outcomes.iter().filter(|outcome| outcome.is_ok()).count(),
+        1,
+        "{outcomes:?}"
+    );
+    assert!(
+        outcomes.iter().any(|outcome| matches!(
+            outcome,
+            Err(OwnerImportError::Refused(
+                OwnerImportRefusal::PinTargetHeld { target: held }
+                    | OwnerImportRefusal::PinnedAsEndpoint { target: held }
+            )) if *held == target
+        )),
+        "{outcomes:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn goal_evidence_naming_a_memory_this_store_holds_is_refused() -> TestResult {
+    let source = Store::new("owner_import_evidence_a").await;
+    let history = History::write(&source).await?;
+    let person = source.export(history.target()).await?;
+    let team = source
+        .export(OwnerExportTarget::GroupOwner {
+            group_id: history.group,
+        })
+        .await?;
+    let team_fact = history.team_fact.into_inner();
+    let mut goal_t = None;
+    let mut tampered = records(&person)
+        .into_iter()
+        .map(|record| match record {
+            OwnerExportRecord::Row { table, mut row } if table == "proxiima_core.goal" => {
+                goal_t = row["t"].as_str().map(str::to_owned);
+                row["evidence_t"] = serde_json::json!([team_fact]);
+                OwnerExportRecord::Row { table, row }
+            }
+            other => other,
+        })
+        .collect::<Vec<_>>();
+    let goal_t: Uuid = goal_t.expect("the person's goal is streamed").parse()?;
+    tampered.push(OwnerExportRecord::Pin(
+        proxiima_core::owner_inverse::OwnerExportPin {
+            source_t: goal_t,
+            target_t: team_fact,
+            kind: proxiima_core::owner_inverse::OwnerExportPinKind::Read,
+        },
+    ));
+
+    let receiving = Store::new("owner_import_evidence_b").await;
+    create_group(receiving.pg.pool_for_tests(), history.group).await?;
+    receiving.import(&team).await?;
+    assert_eq!(
+        receiving.refused(&restream(tampered)).await,
+        OwnerImportRefusal::PinTargetHeld { target: team_fact }
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_platform_write_without_declared_endpoints_admits_none() -> TestResult {
+    let store = Store::new("owner_import_no_endpoints").await;
+    let permits: Option<bool> =
+        sqlx::query_scalar("SELECT proxiima_core.import_endpoint_permits('platform', $1)")
+            .bind(Uuid::now_v7())
+            .fetch_one(store.pg.pool_for_tests())
+            .await?;
+    assert_eq!(permits, Some(false));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stream_whose_pins_the_rows_do_not_project_is_refused() -> TestResult {
+    let source = Store::new("owner_import_pins_a").await;
+    let history = History::write(&source).await?;
+    let stream = source.export(history.target()).await?;
+    let mut dropped = false;
+    let tampered = restream(
+        records(&stream)
+            .into_iter()
+            .filter(|record| {
+                let first_pin = matches!(record, OwnerExportRecord::Pin(_)) && !dropped;
+                dropped |= first_pin;
+                !first_pin
+            })
+            .collect(),
+    );
+    let receiving = Store::new("owner_import_pins_b").await;
+    assert_eq!(
+        receiving.refused(&tampered).await,
+        OwnerImportRefusal::PinsDisagree
+    );
+    assert!(
+        receiving
+            .engine
+            .memory_counts(&reader(history.user))
+            .await?
+            == proxiima_core::MemoryCounts::default(),
+        "nothing was written"
+    );
+    let registered: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM proxiima_core.owners WHERE owner_id = $1")
+            .bind(history.owner().into_inner())
+            .fetch_one(receiving.pg.pool_for_tests())
+            .await?;
+    assert_eq!(registered, 0, "the owner was not registered either");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_row_naming_a_column_this_store_lacks_is_refused() -> TestResult {
+    let source = Store::new("owner_import_column_a").await;
+    let history = History::write(&source).await?;
+    let stream = source.export(history.target()).await?;
+    let tampered = restream(
+        records(&stream)
+            .into_iter()
+            .map(|record| match record {
+                OwnerExportRecord::Row { table, mut row } if table == "proxiima_core.memory" => {
+                    row["colour"] = serde_json::json!("red");
+                    OwnerExportRecord::Row { table, row }
+                }
+                other => other,
+            })
+            .collect(),
+    );
+    let receiving = Store::new("owner_import_column_b").await;
+    assert_eq!(
+        receiving.refused(&tampered).await,
+        OwnerImportRefusal::UnknownColumn {
+            table: "proxiima_core.memory".to_owned(),
+            column: "colour".to_owned()
+        }
+    );
+    Ok(())
+}

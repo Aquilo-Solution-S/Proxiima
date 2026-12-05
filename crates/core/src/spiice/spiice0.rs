@@ -30,9 +30,9 @@ use crate::protocol::tool;
 use crate::spiice::contract::{
     BAND_NAME_EXACT, BAND_NAME_RESCUE, BAND_NAME_SUBSTRING, Band, BandComparability, CORE_ORDINAL,
     CounterRule, DbConstraint, DbTrigger, EmbedUnit, EmbeddingRecipe, Enforcement, EraseRule,
-    ExportRule, ForgetRule, KeyShape, LanguagePolicy, ProjectionDecl, ProjectionSpec, Provenance,
-    RankSource, ResourceAnswer, ResourceContract, SLOT_DEFAULT, SchemaContract, SchemaRef,
-    SearchProjectionDecl, SpiiceContract, SubstringArm, Surface,
+    ExportRule, ForgetRule, ImportRule, KeyShape, LanguagePolicy, ProjectionDecl, ProjectionSpec,
+    Provenance, RankSource, Rebuild, ResourceAnswer, ResourceContract, SLOT_DEFAULT,
+    SchemaContract, SchemaRef, SearchProjectionDecl, SpiiceContract, SubstringArm, Surface,
     TS_RANK_NORMALIZATION_LOG_LENGTH_SCALE, TS_RANK_NORMALIZATION_NONE,
     TS_RANK_NORMALIZATION_SCALE, ToolContract, TransferRule, WEIGHT_UNIFORM, WeightedField,
 };
@@ -129,6 +129,7 @@ pub(crate) const fn memory_sidecar(
         transfer: TransferRule::StaysOnKey,
         erase: EraseRule::ByKey,
         export: ExportRule::Rows,
+        import: ImportRule::Taken,
         forget: ForgetRule::DumpThenDelete,
         lexical_language_column,
         counter: CounterRule::Counted("sidecar_rows"),
@@ -449,6 +450,7 @@ const TASK_GOAL_V1: SchemaContract = SchemaContract {
         transfer: GOAL_NOT_TRANSFERABLE,
         erase: EraseRule::ByKey,
         export: ExportRule::Rows,
+        import: ImportRule::Taken,
         forget: ForgetRule::Keep {
             why: "no goal-forget verb exists: Abandoned is an append, not a delete. \
                   Only owner erase ever removes a goal",
@@ -495,6 +497,7 @@ const STATE_SURFACES: &[Surface] = &[
         transfer: GOAL_NOT_TRANSFERABLE,
         erase: EraseRule::ByOwner,
         export: ExportRule::Rows,
+        import: ImportRule::Taken,
         forget: ForgetRule::Keep {
             why: "no goal-forget verb exists; Abandoned is an append, not a delete",
         },
@@ -515,6 +518,9 @@ const STATE_SURFACES: &[Surface] = &[
             why: "request replay metadata is protocol bookkeeping over the goal series the \
                   bundle carries, not portable owner content",
         },
+        import: ImportRule::NotWritten {
+            why: "a request is replayed only at the store it was made at; the same request sent here is a new one",
+        },
         forget: ForgetRule::Keep {
             why: "Goal replay remains exact after a referenced Memory is forgotten",
         },
@@ -534,6 +540,7 @@ const STATE_SURFACES: &[Surface] = &[
             source: "proxiima_core.goal",
             why: "the head is derivable from the goal series",
         },
+        import: ImportRule::Rebuilt(Rebuild::SeriesHead),
         forget: ForgetRule::Keep {
             why: "see proxiima_core.goal",
         },
@@ -559,6 +566,9 @@ const STATE_SURFACES: &[Surface] = &[
             },
         },
         export: ExportRule::Rows,
+        import: ImportRule::Left {
+            why: "who may act on or read the owner's goals and memories is the receiving store's decision, so an import never grants it",
+        },
         forget: ForgetRule::Keep {
             why: "Goal authority is independent of memory forgetting",
         },
@@ -586,6 +596,9 @@ const STATE_SURFACES: &[Surface] = &[
             "published_by",
             "cited_upload_id",
         ]),
+        import: ImportRule::Left {
+            why: "who may act on or read the owner's goals and memories is the receiving store's decision, so an import never grants it",
+        },
         forget: ForgetRule::Keep {
             why: "publication consent is not memory payload and remains until its inverse erase",
         },
@@ -612,6 +625,9 @@ const STATE_SURFACES: &[Surface] = &[
             "controller_generation",
             "bound_by",
         ]),
+        import: ImportRule::Left {
+            why: "who may act on or read the owner's goals and memories is the receiving store's decision, so an import never grants it",
+        },
         forget: ForgetRule::Keep {
             why: "work authority is not memory payload and remains until its inverse erase",
         },
@@ -647,6 +663,9 @@ const KERNEL_SURFACES: &[Surface] = &[
             source: "proxiima_core.goal",
             why: "reverse lookup derived from Goal.motivated_by",
         },
+        import: ImportRule::NotWritten {
+            why: "the goal insert trigger indexes every motivation the goal carries",
+        },
         forget: ForgetRule::Keep {
             why: "the scalar lookup follows the Goal series, which has no forget verb",
         },
@@ -663,6 +682,7 @@ const KERNEL_SURFACES: &[Surface] = &[
         transfer: TransferRule::Follow,
         erase: EraseRule::ByKey,
         export: ExportRule::Rows,
+        import: ImportRule::Taken,
         forget: ForgetRule::DumpThenDelete,
         // The Memory row itself carries no text and no `lexical_language`:
         // ranking happens in the sidecars and in `sketch`.
@@ -686,6 +706,7 @@ const KERNEL_SURFACES: &[Surface] = &[
             source: "proxiima_core.memory",
             why: "the head is derivable from the memory series",
         },
+        import: ImportRule::Rebuilt(Rebuild::SeriesHead),
         forget: ForgetRule::Keep {
             why: "the head is rewound to the surviving newest t and deleted only when \
                   the series empties, which no generated leg can express; the erase \
@@ -711,6 +732,9 @@ const KERNEL_SURFACES: &[Surface] = &[
             source: "proxiima_core.memory",
             why: "a delivery position, not owner data; the exported events carry it",
         },
+        import: ImportRule::NotWritten {
+            why: "an import replays no publication: the receiving store publishes what is written to it from then on",
+        },
         forget: ForgetRule::Keep {
             why: "the position must outlive a forget so a restored series never reuses \
                   one; only owner erase removes it",
@@ -734,6 +758,9 @@ const KERNEL_SURFACES: &[Surface] = &[
         export: ExportRule::Excluded {
             why: "export must not disclose historical erasure metadata",
         },
+        import: ImportRule::NotWritten {
+            why: "an erase witness records an erase this store ran",
+        },
         forget: ForgetRule::Keep {
             why: "forget only marks the memory, restore clears the mark, and neither \
                   creates a witness",
@@ -754,6 +781,7 @@ const KERNEL_SURFACES: &[Surface] = &[
         transfer: TransferRule::Follow,
         erase: EraseRule::ByKey,
         export: ExportRule::Allowlist(&["t", "owner_id", "kind", "text"]),
+        import: ImportRule::Taken,
         forget: ForgetRule::Keep {
             why: "the sketch is the only copy of a memory's rendered text, which a \
                   restore needs back; every sketch read joins a live memory or a goal \
@@ -781,6 +809,9 @@ const KERNEL_SURFACES: &[Surface] = &[
             source: "proxiima_core.memory",
             why: "a vector is a derived index over text the bundle already carries",
         },
+        import: ImportRule::NotWritten {
+            why: "vectors are rebuilt under the receiving store's own models by the embedding reconcile pass",
+        },
         forget: ForgetRule::DeleteWithMemory,
         lexical_language_column: None,
         counter: CounterRule::Counted("embeddings"),
@@ -798,6 +829,9 @@ const KERNEL_SURFACES: &[Surface] = &[
             source: "proxiima_core.memory",
             why: "derived index bookkeeping over memory text the bundle carries",
         },
+        import: ImportRule::NotWritten {
+            why: "vectors are rebuilt under the receiving store's own models by the embedding reconcile pass",
+        },
         forget: ForgetRule::DeleteWithMemory,
         lexical_language_column: None,
         counter: CounterRule::Counted("embeddings"),
@@ -814,6 +848,9 @@ const KERNEL_SURFACES: &[Surface] = &[
         export: ExportRule::DerivedFrom {
             source: "proxiima_core.memory",
             why: "queue state for vectors the memory text rebuilds, not owner data",
+        },
+        import: ImportRule::NotWritten {
+            why: "vectors are rebuilt under the receiving store's own models by the embedding reconcile pass",
         },
         forget: ForgetRule::DeleteWithMemory,
         lexical_language_column: None,
@@ -836,6 +873,9 @@ const KERNEL_SURFACES: &[Surface] = &[
         export: ExportRule::Excluded {
             why: "routing-epoch fence bookkeeping, not owner content",
         },
+        import: ImportRule::NotWritten {
+            why: "the receiving store sets its own caps, accounts and configuration",
+        },
         forget: ForgetRule::Keep {
             why: "the floor belongs to the Owner's route, not to any one memory",
         },
@@ -856,6 +896,9 @@ const KERNEL_SURFACES: &[Surface] = &[
         export: ExportRule::DerivedFrom {
             source: "proxiima_core.memory",
             why: "embedding catch-up bookkeeping for memories the memory text rebuilds, not owner data",
+        },
+        import: ImportRule::NotWritten {
+            why: "vectors are rebuilt under the receiving store's own models by the embedding reconcile pass",
         },
         forget: ForgetRule::Keep {
             why: "a catch-up belongs to the Owner's route, not to any one memory",
@@ -881,6 +924,9 @@ const KERNEL_SURFACES: &[Surface] = &[
         export: ExportRule::Excluded {
             why: "the host's own configuration of the person, not owner content",
         },
+        import: ImportRule::NotWritten {
+            why: "the receiving store sets its own caps, accounts and configuration",
+        },
         forget: ForgetRule::Keep {
             why: "the cap belongs to the person, not to any one memory",
         },
@@ -904,6 +950,9 @@ const KERNEL_SURFACES: &[Surface] = &[
         export: ExportRule::Excluded {
             why: "the host's own configuration of the space, not owner content",
         },
+        import: ImportRule::NotWritten {
+            why: "the receiving store sets its own caps, accounts and configuration",
+        },
         forget: ForgetRule::Keep {
             why: "the cap belongs to the space, not to any one memory",
         },
@@ -926,6 +975,9 @@ const KERNEL_SURFACES: &[Surface] = &[
         export: ExportRule::Excluded {
             why: "the host's own configuration of the group, not owner content",
         },
+        import: ImportRule::NotWritten {
+            why: "the receiving store sets its own caps, accounts and configuration",
+        },
         forget: ForgetRule::Keep {
             why: "the account belongs to the group, not to any one memory",
         },
@@ -946,6 +998,7 @@ const KERNEL_SURFACES: &[Surface] = &[
         },
         erase: EraseRule::ByKey,
         export: ExportRule::Rows,
+        import: ImportRule::Taken,
         forget: ForgetRule::Keep {
             why: "forgetting a version does not un-admit it: the receipt proves this \
                   owner accepted this (source, ingest_key) and stays until the version \
@@ -970,6 +1023,7 @@ const KERNEL_SURFACES: &[Surface] = &[
         transfer: TransferRule::StaysOnKey,
         erase: EraseRule::ByKey,
         export: ExportRule::Rows,
+        import: ImportRule::Taken,
         forget: ForgetRule::Keep {
             why: "an other-store origin stays with the forgotten memory it describes, \
                   hidden with it; a restore shows it again",
@@ -1001,6 +1055,9 @@ const KERNEL_SURFACES: &[Surface] = &[
             why: "a derived delivery copy of a typed Fact the export already carries; \
                   exporting it would hand the subject the same content twice, once in a \
                   transport envelope naming this installation",
+        },
+        import: ImportRule::NotWritten {
+            why: "an import replays no publication: the receiving store publishes what is written to it from then on",
         },
         forget: ForgetRule::Keep {
             why: "the generic forget leg leaves the record alone: forget's own outbox \
@@ -1039,6 +1096,9 @@ const KERNEL_SURFACES: &[Surface] = &[
             why: "delivery state of a publication_outbox record, which the bundle derives \
                   from; it carries no content of its own",
         },
+        import: ImportRule::NotWritten {
+            why: "an import replays no publication: the receiving store publishes what is written to it from then on",
+        },
         forget: ForgetRule::Keep {
             why: "the generic forget leg leaves the lanes alone: forget's own outbox \
                   step deletes a forgotten Fact's undelivered lanes and keeps the \
@@ -1066,6 +1126,9 @@ const KERNEL_SURFACES: &[Surface] = &[
             source: "proxiima_core.memory",
             why: "payload-free capture identity mapping of the replacement memories",
         },
+        import: ImportRule::NotWritten {
+            why: "an import replays no publication: the receiving store publishes what is written to it from then on",
+        },
         forget: ForgetRule::Keep {
             why: "the publication's existing lifecycle determines capture retention",
         },
@@ -1089,6 +1152,9 @@ const KERNEL_SURFACES: &[Surface] = &[
             source: "proxiima_core.memory",
             why: "internal payload-free delivery identity of a Fact the bundle carries; not \
                   owner export content",
+        },
+        import: ImportRule::NotWritten {
+            why: "an import replays no publication: the receiving store publishes what is written to it from then on",
         },
         forget: ForgetRule::Keep {
             why: "forgetting or pruning does not change original publication identity",
@@ -1119,6 +1185,7 @@ const KERNEL_SURFACES: &[Surface] = &[
         },
         erase: EraseRule::ByOwner,
         export: ExportRule::Allowlist(&["blob_id", "schema_id", "content_hash"]),
+        import: ImportRule::Taken,
         forget: ForgetRule::Keep {
             why: "the citation outlives a forget of the Fact that names it",
         },
@@ -1148,6 +1215,9 @@ const KERNEL_SURFACES: &[Surface] = &[
             "aborted_at",
             "mounted_from_upload_id",
         ]),
+        import: ImportRule::Refused {
+            why: "an upload names the stored object holding its bytes, and the stream holds neither the bytes nor a place for them",
+        },
         forget: ForgetRule::Keep {
             why: "upload coordination outlives the Fact",
         },
@@ -1173,6 +1243,7 @@ const KERNEL_SURFACES: &[Surface] = &[
         // it — the refcount guard `owner_erase`'s leg table records.
         erase: EraseRule::ByKey,
         export: ExportRule::Allowlist(&["content_id", "schema_id", "content_hash"]),
+        import: ImportRule::Taken,
         forget: ForgetRule::Keep {
             why: "many admissions may share one ContentId",
         },
@@ -1192,6 +1263,7 @@ const KERNEL_SURFACES: &[Surface] = &[
         transfer: TransferRule::StaysOnKey,
         erase: EraseRule::ByOwner,
         export: ExportRule::Rows,
+        import: ImportRule::Taken,
         forget: ForgetRule::Keep {
             why: "external ingest cursors are owner policy, not memory content",
         },
@@ -1206,6 +1278,7 @@ const KERNEL_SURFACES: &[Surface] = &[
         transfer: TransferRule::StaysOnKey,
         erase: EraseRule::ByOwner,
         export: ExportRule::Rows,
+        import: ImportRule::Taken,
         forget: ForgetRule::Keep {
             why: "retention is owner policy, not memory content",
         },
@@ -1235,6 +1308,9 @@ const KERNEL_SURFACES: &[Surface] = &[
             "revoked_at",
             "revoked_by_user_id",
         ]),
+        import: ImportRule::Left {
+            why: "who may act on or read the owner's goals and memories is the receiving store's decision, so an import never grants it",
+        },
         forget: ForgetRule::Keep {
             why: "owner-level authority, never memory content",
         },
@@ -1260,6 +1336,9 @@ const KERNEL_SURFACES: &[Surface] = &[
         },
         export: ExportRule::Excluded {
             why: "erase bookkeeping",
+        },
+        import: ImportRule::NotWritten {
+            why: "a purge debt is owed by the store that held the object",
         },
         forget: ForgetRule::Keep {
             why: "the purge queue outlives the transaction that enqueued it",
@@ -1290,6 +1369,9 @@ const KERNEL_SURFACES: &[Surface] = &[
         export: ExportRule::Excluded {
             why: "index bookkeeping",
         },
+        import: ImportRule::NotWritten {
+            why: "vectors are rebuilt under the receiving store's own models by the embedding reconcile pass",
+        },
         forget: ForgetRule::Keep {
             why: "the debt a forget leaves outlives the transaction that recorded it",
         },
@@ -1312,6 +1394,9 @@ const KERNEL_SURFACES: &[Surface] = &[
         export: ExportRule::Excluded {
             why: "the store's record that the person is removed, not owner content",
         },
+        import: ImportRule::NotWritten {
+            why: "a removal is this store's record; an import of a removed owner is refused",
+        },
         forget: ForgetRule::Keep {
             why: "the mark belongs to the person, not to any one memory",
         },
@@ -1332,6 +1417,9 @@ const KERNEL_SURFACES: &[Surface] = &[
         },
         export: ExportRule::Excluded {
             why: "the owner is the bundle's subject, not one of its rows",
+        },
+        import: ImportRule::NotWritten {
+            why: "the import registers its owner the way a first write does",
         },
         forget: ForgetRule::Keep {
             why: "the star centre",
@@ -1364,6 +1452,9 @@ const KERNEL_SURFACES: &[Surface] = &[
                   exporting a personal owner's bundle would hand out the \
                   membership list of every group they belong to",
         },
+        import: ImportRule::NotWritten {
+            why: "membership and roles are the receiving store's; an import moves no one into a team",
+        },
         forget: ForgetRule::Keep {
             why: "an access relation, not a memory: no forget reaches it",
         },
@@ -1385,6 +1476,9 @@ const KERNEL_SURFACES: &[Surface] = &[
         export: ExportRule::Excluded {
             why: "edge rows are access topology, not owner content",
         },
+        import: ImportRule::NotWritten {
+            why: "membership and roles are the receiving store's; an import moves no one into a team",
+        },
         forget: ForgetRule::Keep {
             why: "group topology is independent of forgetting memories",
         },
@@ -1405,6 +1499,9 @@ const KERNEL_SURFACES: &[Surface] = &[
         export: ExportRule::Excluded {
             why: "derived access projection is not owner content",
         },
+        import: ImportRule::NotWritten {
+            why: "membership and roles are the receiving store's; an import moves no one into a team",
+        },
         forget: ForgetRule::Keep {
             why: "projection rows are not memories",
         },
@@ -1424,6 +1521,9 @@ const KERNEL_SURFACES: &[Surface] = &[
         },
         export: ExportRule::Excluded {
             why: "lock requests are control-plane input, not owner data",
+        },
+        import: ImportRule::NotWritten {
+            why: "membership and roles are the receiving store's; an import moves no one into a team",
         },
         forget: ForgetRule::Keep {
             why: "lock requests are not memories",

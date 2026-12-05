@@ -140,6 +140,7 @@ fn citation_surfaces() -> proxiima_core::owner_inverse::OwnerSurfaces {
             transfer: TransferRule::StaysOnKey,
             erase: EraseRule::ByKey,
             export: ExportRule::Rows,
+            import: proxiima_core::spiice::ImportRule::Taken,
             forget: ForgetRule::Keep {
                 why: "a citation outlives the Fact that made it",
             },

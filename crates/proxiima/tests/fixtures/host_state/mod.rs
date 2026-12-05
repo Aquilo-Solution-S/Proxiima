@@ -49,6 +49,7 @@ const EXECUTION_SURFACE: Surface = Surface {
     },
     erase: EraseRule::ByOwner,
     export: ExportRule::Rows,
+    import: proxiima_core::spiice::ImportRule::Taken,
     forget: ForgetRule::Keep {
         why: "forgetting one Fact must not drop the host's execution row",
     },

@@ -23,6 +23,7 @@ selects a source object within one owner, never a global content hash.
 | Source-scope erase | Destroy rows attributable to the selected source within one owner |
 | Spiice-scoped erase | Destroy whole series of the spiice's own schemas in one owner |
 | Owner export | Return the declared exportable surfaces under host authority |
+| Owner import | Read an owner export back into a store, history intact, or refuse it by name with nothing written |
 
 Forget is not hard deletion. The memory row, its sidecar rows and its sketch
 stay in Postgres marked `forgotten_at`; reads hide them, and their search
@@ -268,6 +269,36 @@ An export reads one `REPEATABLE READ` snapshot. Exports and erases exclude
 each other on one fence: an export queued behind an erase reads its result,
 and an erase waits for running exports. Writes to the exported owner are not
 blocked; the snapshot already leaves out any that commit after it.
+
+Owner import is the export's inverse. `Engine::import_owner` reads the whole
+stream and checks it before storage writes anything: the record sequence and
+the trailer's counts, that every row belongs to the header's owner through its
+owner column or its key and names only columns its export carries, that every
+row keyed by a version hangs on one the stream holds, that every memory's
+schema is registered here, and
+that every version id carries the store number in the header, which must be
+this store's. Each surface declares what an import does with it beside its
+export rule (`ImportRule`): its rows are taken, with the owner bound where the
+export omits it; left out and counted, as authority grants are, because the
+receiving store decides who may act or read; or refused by name, as upload
+rows are, because the stream holds no object bytes. Series heads and the
+search projection are rebuilt from the imported rows, no publication is
+replayed, and vectors follow from the embedding reconcile pass under this
+store's models. Version ids are kept, so pins keep their targets. A pin to a
+memory or goal the stream does not hold stays an unavailable endpoint,
+admitted only while nothing in this store answers to that id
+([`Proxiima.ErasureExport.importEndpoint`](ledger.md#erasure-and-export)).
+A goal's dependencies, evidence and lifecycle Facts are pins as its
+motivations are. The
+export carries no erase witness, so an endpoint whose target was erased at
+the source reads as unavailable, not as erased. An import is refused by name
+when the owner was removed from this store or is registered as the other
+kind, when this store already holds one of its series or a memory one of its
+pins names, or when a row here already pins one of its versions as an
+endpoint, so no import forges an edge whichever stream arrives first. It
+holds the owner's exclusive fence, the one an erase of that owner takes, and
+one transaction writes it, so a refused or failed import leaves nothing
+behind.
 
 The executable inverse and lifecycle tests cover owner/source isolation,
 transfer, rollback, object purge, shared blobs, host-state callbacks, and

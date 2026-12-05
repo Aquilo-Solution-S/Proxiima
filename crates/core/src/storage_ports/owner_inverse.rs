@@ -65,6 +65,21 @@ pub trait OwnerInversePort: Send + Sync {
         sink: &mut (dyn tokio::io::AsyncWrite + Send + Unpin),
     ) -> Result<crate::owner_inverse::OwnerExportTrailer, StorageError>;
 
+    /// Write one checked owner import in one transaction, or refuse it by
+    /// name with nothing written. `import` was staged against `tables`.
+    ///
+    /// Defaults to failing, so a backend without an import says so.
+    async fn import_owner(
+        &self,
+        _auth: &crate::owner_inverse::ImportAuthorization,
+        _import: &crate::owner_inverse::OwnerImport,
+        _tables: &crate::owner_inverse::OwnerSurfaces,
+    ) -> Result<crate::owner_inverse::OwnerImportOutcome, StorageError> {
+        Err(StorageError::Internal(
+            "storage backend does not implement owner import".into(),
+        ))
+    }
+
     /// The purge queue's rows that still name `owner`.
     async fn cold_objects_pending(&self, owner: crate::OwnerId) -> Result<u64, StorageError>;
 }
@@ -87,8 +102,8 @@ pub trait OwnerInversePort: Send + Sync {
 /// it, since a delegated worker holds a user's authority and erasing an
 /// owner is not among a user's powers.
 ///
-/// Export shares the seam through [`Self::may_export_owner`], whose default
-/// asks the erase question. Export is non-destructive, so a host that wants
+/// Export and import share the seam through [`Self::may_export_owner`] and
+/// [`Self::may_import_owner`], whose defaults ask the erase question. Export is non-destructive, so a host that wants
 /// a looser rule for portability than for erasure overrides it; the default
 /// is the conservative one.
 #[async_trait::async_trait]
@@ -100,6 +115,17 @@ pub trait OwnerEraseAuthorityPort: Send + Sync {
     ) -> Result<bool, AccessError>;
 
     async fn may_export_owner(
+        &self,
+        authz: &crate::AuthzContext,
+        target: &OwnerExportTarget,
+    ) -> Result<bool, AccessError> {
+        self.may_erase_owner(authz, &target.erase_authority_target())
+            .await
+    }
+
+    /// Whether `authz` may write `target`'s exported history into this
+    /// store. Defaults to the erase question, the conservative answer.
+    async fn may_import_owner(
         &self,
         authz: &crate::AuthzContext,
         target: &OwnerExportTarget,

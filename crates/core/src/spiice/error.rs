@@ -327,6 +327,16 @@ pub enum SpiiceRegistryError {
         source_table: &'static str,
     },
     #[error(
+        "spiice {spiice_id} declares an import rule for {table} that its export rule \
+         contradicts: rows are taken, left or refused only where the export carries \
+         them, a series head is rebuilt only from the surface its export derives it \
+         from, and anything else the export does not carry"
+    )]
+    ImportDisagreesWithExport {
+        spiice_id: &'static str,
+        table: &'static str,
+    },
+    #[error(
         "spiice {spiice_id} declares {table} DerivedFrom {source_table}, but that chain of \
          sources never reaches a surface the bundle carries rows for (it ends Excluded or \
          loops)"
