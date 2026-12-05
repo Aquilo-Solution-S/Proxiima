@@ -486,3 +486,44 @@ fn a_template_name_never_parses_as_a_clone_name() {
         assert!(name.len() <= 63, "{name}");
     }
 }
+
+#[tokio::test]
+async fn prepared_clones_finish_while_cluster_role_provisioning_is_locked() {
+    use sqlx::Connection;
+
+    if super::admin_url_or_skip().is_none() {
+        return;
+    }
+    let template = unique_db_name("prepared_split");
+    create_db(&template).await.expect("create template");
+    let template = super::DbGuard::adopt(template);
+    super::split_role_urls_for(template.name(), &[])
+        .await
+        .expect("prepare template");
+
+    let mut clones = Vec::new();
+    for _ in 0..8 {
+        let clone = super::create_db_from_template("prepared_clone", template.name())
+            .await
+            .expect("clone prepared template");
+        clones.push(super::DbGuard::adopt(clone));
+    }
+
+    let mut control = connect_admin().await.expect("connect lock holder");
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(super::advisory_lock_key(super::SPLIT_ROLES_LOCK))
+        .execute(&mut control)
+        .await
+        .expect("hold cluster role lock");
+
+    let mut calls = tokio::task::JoinSet::new();
+    for clone in &clones {
+        let name = clone.name().to_owned();
+        calls.spawn(async move { super::split_role_urls_for(&name, &[]).await });
+    }
+    while let Some(call) = calls.join_next().await {
+        call.expect("join split-role call").expect("clone URLs");
+    }
+
+    control.close().await.expect("release cluster role lock");
+}
