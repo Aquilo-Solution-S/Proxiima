@@ -97,6 +97,7 @@ pub(crate) const IMPORT_USAGE: &str = "\
 Usage: proxiima-mcp import <ARCHIVE> [OPTIONS]
 
 Import an owner export ZIP into a migrated database and print its JSON receipt.
+Exit status 2 means the import committed and the receipt could not be written.
 
 Optional:
   --database-url <URL>     Postgres URL (defaults to DATABASE_URL or proxiima_dev)

@@ -10,7 +10,7 @@ async fn main() -> ExitCode {
         }
         Err(err) => {
             eprintln!("error: {err}");
-            ExitCode::FAILURE
+            err.exit_code()
         }
     }
 }

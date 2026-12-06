@@ -52,6 +52,21 @@ fn import_takes_one_archive_path() {
 }
 
 #[test]
+fn receipt_output_failure_reports_a_committed_import_with_its_own_exit_code() {
+    let receipt = OwnerImportReceipt {
+        owner: UserId::new(uuid::Uuid::nil()).into(),
+        written: std::collections::BTreeMap::new(),
+        left: std::collections::BTreeMap::new(),
+        endpoints: 0,
+    };
+    let output = io::BufWriter::new(&mut [][..]);
+    let err = write_import_receipt(output, &receipt).expect_err("receipt flush fails");
+    assert!(matches!(err, CliError::ImportReceipt(_)));
+    assert!(err.to_string().contains("the import committed"));
+    assert_eq!(err.exit_code(), ExitCode::from(2));
+}
+
+#[test]
 fn the_purge_report_names_foreign_stores() {
     let mut outcome = ColdPurgeRetryOutcome::default();
     outcome.selected = 3;
