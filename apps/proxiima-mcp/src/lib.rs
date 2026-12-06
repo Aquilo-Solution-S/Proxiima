@@ -9,6 +9,7 @@ pub use args::{
     parse_maintain_blobs_args, parse_migrate_args, parse_storage_maintenance_args, usage,
 };
 
+use args::{IMPORT_USAGE, ImportConfig, parse_import_args};
 use proxiima_blob_s3::{BlobError, S3RuntimeConfig};
 
 use std::collections::{BTreeSet, HashSet};
@@ -17,9 +18,11 @@ use std::sync::Arc;
 
 use proxiima::spiice::SpiiceBundle;
 use proxiima::{
-    AppContext, AppInfo, ConnectedStorage, EmbeddingRuntimePolicy, Proxiima, ProxiimaError,
+    AppContext, AppInfo, AuthzContext, ConnectedStorage, EmbeddingRuntimePolicy,
+    OwnerExportArchiveError, OwnerImportError, OwnerRoles, Proxiima, ProxiimaError,
     RunningProxiima, RuntimeBuilder, Setting, SpiiceApp, SpiiceServiceError, SpiiceServices,
-    StorageProxiima, StorageUploadSweeper, embedding_runtime_policy_from_lookup,
+    StorageProxiima, StorageUploadSweeper, UserId, embedding_runtime_policy_from_lookup,
+    read_owner_export_archive,
 };
 use proxiima_core::embedding::{
     BoundEmbeddingClient, EmbeddingRouter, QueryInstruction, QueryInstructions, QueryTask,
@@ -247,6 +250,12 @@ pub async fn run<I: IntoIterator<Item = String>>(args: I) -> Result<(), CliError
         init_logging(LogSink::Stderr);
         return run_migrate(config, proxiima_core::ProcessEnv).await;
     }
+    if args.first().is_some_and(|arg| arg == "import") {
+        args.remove(0);
+        let config = parse_import_args(args).map_err(cli_error(|| IMPORT_USAGE.to_owned()))?;
+        init_logging(LogSink::Stderr);
+        return run_import(config, proxiima_core::ProcessEnv).await;
+    }
     if args.first().is_some_and(|arg| arg == "maintain-embeddings") {
         args.remove(0);
         let config = parse_maintain_args(args).map_err(cli_error(|| MAINTAIN_USAGE.to_owned()))?;
@@ -310,6 +319,36 @@ async fn run_migrate(
     println!(
         "migrate: the database is current for proxiima-mcp {}",
         env!("CARGO_PKG_VERSION")
+    );
+    Ok(())
+}
+
+async fn run_import(
+    config: ImportConfig,
+    lookup: impl EnvLookup + Send + Sync,
+) -> Result<(), CliError> {
+    let stream = tokio::task::spawn_blocking(move || {
+        let file = std::fs::File::open(config.archive).map_err(CliError::OpenArchive)?;
+        Ok::<_, CliError>(read_owner_export_archive(std::io::BufReader::new(file))?)
+    })
+    .await
+    .map_err(CliError::ArchiveTask)??;
+    let booted = maintenance_app(config.database_url, lookup)
+        .boot_engine()
+        .await?;
+    // The operator uses the engine's system authority. The engine resolves
+    // the destination owner from the validated stream.
+    let operator = AuthzContext::for_system(
+        booted.system_authority(),
+        OwnerRoles::empty_for_subject(UserId::new(uuid::Uuid::nil())),
+    );
+    let receipt = booted
+        .engine()
+        .import_owner(&operator, &mut stream.as_slice())
+        .await?;
+    println!(
+        "{}",
+        serde_json::to_string(&receipt).map_err(CliError::ImportReceipt)?
     );
     Ok(())
 }
@@ -1196,24 +1235,30 @@ pub enum CliError {
     Args(#[from] ArgsError),
     #[error(transparent)]
     Runtime(#[from] ProxiimaError),
+    #[error("could not open the owner export archive: {0}")]
+    OpenArchive(#[source] std::io::Error),
+    #[error("could not complete the archive read: {0}")]
+    ArchiveTask(#[source] tokio::task::JoinError),
+    #[error(transparent)]
+    ExportArchive(#[from] OwnerExportArchiveError),
+    #[error(transparent)]
+    Import(#[from] OwnerImportError),
+    #[error("could not encode the import receipt: {0}")]
+    ImportReceipt(#[source] serde_json::Error),
 }
 
 impl CliError {
     #[must_use]
     pub fn is_help(&self) -> bool {
-        match self {
-            Self::Help(_) => true,
-            Self::Args(args) => args.is_help(),
-            Self::Runtime(_) => false,
-        }
+        matches!(self, Self::Help(_) | Self::Args(ArgsError::Help))
     }
 
     #[must_use]
     pub fn help_text(&self) -> Option<String> {
         match self {
             Self::Help(usage) => Some(usage.clone()),
-            Self::Args(args) if args.is_help() => Some(usage()),
-            Self::Args(_) | Self::Runtime(_) => None,
+            Self::Args(ArgsError::Help) => Some(usage()),
+            _ => None,
         }
     }
 }

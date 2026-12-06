@@ -15,12 +15,14 @@ proxiima-storage-pg = { path = "../../crates/storage-pg" }
 proxiima = { path = "../../crates/proxiima" }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 time = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 opentelemetry = { workspace = true }
 opentelemetry_sdk = { workspace = true }
 opentelemetry-otlp = { workspace = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { workspace = true }
 
 [features]
 default = []
@@ -32,7 +34,6 @@ rest = ["proxiima/rest"]
 boon = { workspace = true }
 async-trait = { workspace = true }
 reqwest = { workspace = true }
-serde_json = { workspace = true }
 sqlx = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "test-util"] }
 aws-lc-rs = { workspace = true }
@@ -43,7 +44,8 @@ proxiima-pg-testkit = { path = "../../crates/pg-testkit" }
 proxiima-storage-pg = { path = "../../crates/storage-pg", features = ["testkit"] }
 proxiima-example = { path = "../../spiices/example", features = ["testkit"] }
 jsonwebtoken = { workspace = true }
-uuid = { workspace = true }
+tempfile = "3"
+zip = { version = "9.9", default-features = false }
 
 [lints]
 workspace = true

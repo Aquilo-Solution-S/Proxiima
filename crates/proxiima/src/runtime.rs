@@ -466,9 +466,37 @@ impl<'env, A: SpiiceApp + 'static> StorageProxiima<'env, A> {
     /// database [`Self::migrate`] has not brought to this binary,
     /// [`ProxiimaError::SchemaResetRequired`], and storage errors.
     pub async fn connect_storage(&self) -> Result<ConnectedStorage, ProxiimaError> {
+        let (config, parts) = self.resolve()?;
         Ok(ConnectedStorage(
-            self.connect_validated_storage().await?.storage,
+            Self::connect_validated_storage(&config, &parts)
+                .await?
+                .storage,
         ))
+    }
+
+    /// Compose an engine for an operator command using validated storage.
+    ///
+    /// Serving startup can drain retired Facts and register outbox consumers.
+    /// This path keeps database writes under the command's own transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::connect_storage`] and engine composition errors.
+    pub async fn boot_engine(&self) -> Result<BootedEngine, ProxiimaError> {
+        let builder = self.0.merged_builder()?;
+        let publication = builder.publication_config();
+        let (config, parts) = builder.resolve_storage()?;
+        let ValidatedStorage {
+            storage, registry, ..
+        } = Self::connect_validated_storage(&config, &parts).await?;
+        let (engine, authority) =
+            crate::Engine::new(registry, Arc::new(storage).storage_ports(), publication)
+                .map_err(|error| ProxiimaError::Engine(error.into()))?
+                .into_system_authority();
+        Ok(BootedEngine {
+            engine: Arc::new(engine),
+            system_authority: Arc::new(authority),
+        })
     }
 
     /// Connect validated storage and wire one S3 store for upload expiry and purge.
@@ -483,10 +511,9 @@ impl<'env, A: SpiiceApp + 'static> StorageProxiima<'env, A> {
         let builder = self.0.merged_builder()?;
         let publication = builder.publication_config();
         let (config, parts) = builder.resolve_storage()?;
-        let registry = crate::boot::compose_registry::<A>(false)?;
         let ValidatedStorage {
             storage, registry, ..
-        } = crate::boot::connect_storage::<A>(&config, &parts, registry).await?;
+        } = Self::connect_validated_storage(&config, &parts).await?;
         let (storage, blobs) = crate::boot::connect_blob_store(storage, s3)?;
         // The one-shot command owns the authority of the engine it composes.
         let (_, authority) = crate::Engine::new(
@@ -505,10 +532,12 @@ impl<'env, A: SpiiceApp + 'static> StorageProxiima<'env, A> {
         ))
     }
 
-    async fn connect_validated_storage(&self) -> Result<ValidatedStorage, ProxiimaError> {
-        let (config, parts) = self.resolve()?;
+    async fn connect_validated_storage(
+        config: &crate::StorageConfig,
+        parts: &crate::StorageParts,
+    ) -> Result<ValidatedStorage, ProxiimaError> {
         let registry = crate::boot::compose_registry::<A>(false)?;
-        crate::boot::connect_storage::<A>(&config, &parts, registry).await
+        crate::boot::connect_storage::<A>(config, parts, registry).await
     }
 }
 
@@ -778,8 +807,8 @@ macro_rules! runtime_handle_methods {
     };
 }
 
-/// An engine booted with no runtime ([`Proxiima::boot_engine`]): nothing of
-/// the app runs beside it.
+/// An engine booted without a runtime through [`Proxiima::boot_engine`] or
+/// [`StorageProxiima::boot_engine`].
 pub struct BootedEngine {
     engine: Arc<crate::Engine>,
     system_authority: Arc<SystemAuthority>,
