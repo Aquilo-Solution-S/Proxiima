@@ -140,6 +140,7 @@ mod connected_storage;
 mod core_mcp;
 #[cfg(feature = "openai-compat-embed")]
 pub mod embedding_router_http;
+mod export_archive;
 mod features;
 mod health;
 pub mod host;
@@ -162,6 +163,7 @@ pub mod testkit;
 pub mod vector_index_http;
 mod workers;
 
+pub use export_archive::{OWNER_EXPORT_ENTRY, OwnerExportArchiveError, read_owner_export_archive};
 pub use host::*;
 pub use object_maintenance::{ObjectMaintenanceOutcome, object_maintenance_pass};
 pub use proxiima_core::authz::SystemAuthority;

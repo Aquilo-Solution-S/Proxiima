@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
+use std::path::PathBuf;
 
 pub const DEFAULT_BIND: &str = proxiima_core::ledger!(Proxiima.Transport.canonicalBind);
 pub const DEFAULT_DATABASE_URL: &str =
@@ -31,6 +32,7 @@ const USAGE: &str = "\
 Usage:
   proxiima-mcp [serve] [OPTIONS]
   proxiima-mcp migrate [OPTIONS]
+  proxiima-mcp import <ARCHIVE> [OPTIONS]
   proxiima-mcp maintain-embeddings [OPTIONS]
   proxiima-mcp maintain-storage [OPTIONS]
   proxiima-mcp maintain-blobs [OPTIONS]
@@ -90,6 +92,21 @@ Optional:
   --database-url <URL>     Runtime Postgres URL (defaults to DATABASE_URL or proxiima_dev)
   -h, --help               Print this message
 ";
+
+pub(crate) const IMPORT_USAGE: &str = "\
+Usage: proxiima-mcp import <ARCHIVE> [OPTIONS]
+
+Import an owner export ZIP into a migrated database and print its JSON receipt.
+
+Optional:
+  --database-url <URL>     Postgres URL (defaults to DATABASE_URL or proxiima_dev)
+  -h, --help               Print this message
+";
+
+pub(crate) struct ImportConfig {
+    pub archive: PathBuf,
+    pub database_url: String,
+}
 
 pub const MAINTAIN_USAGE: &str = "\
 Usage: proxiima-mcp maintain-embeddings [OPTIONS]
@@ -390,6 +407,29 @@ pub fn parse_migrate_args<I: IntoIterator<Item = String>>(
     }
     let database_url = database_url.unwrap_or_else(database_url_from_env);
     Ok(MigrateConfig { database_url })
+}
+
+pub(crate) fn parse_import_args(
+    args: impl IntoIterator<Item = String>,
+) -> Result<ImportConfig, ArgsError> {
+    let mut archive = None;
+    let mut database_url = None;
+    let mut flags = Flags::new(args);
+    while let Some(arg) = flags.next_flag()? {
+        match arg.as_str() {
+            "--database-url" => database_url = Some(flags.value("--database-url")?),
+            other if other.starts_with('-') => return Err(unknown_flag(other)),
+            _ if archive.is_some() => {
+                return Err(ArgsError::Invalid("import takes one archive path".into()));
+            }
+            _ => archive = Some(PathBuf::from(arg)),
+        }
+    }
+    Ok(ImportConfig {
+        archive: archive
+            .ok_or_else(|| ArgsError::Invalid("import requires an archive path".into()))?,
+        database_url: database_url.unwrap_or_else(database_url_from_env),
+    })
 }
 
 /// # Errors

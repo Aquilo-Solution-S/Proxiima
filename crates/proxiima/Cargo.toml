@@ -54,6 +54,7 @@ tracing = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true }
 uuid = { workspace = true }
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [features]
 default = ["openai-compat-embed", "auth-oidc"]

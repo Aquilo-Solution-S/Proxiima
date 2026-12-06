@@ -35,6 +35,23 @@ fn an_argument_failure_asks_for_its_own_usage_or_is_reported() {
 }
 
 #[test]
+fn import_takes_one_archive_path() {
+    let parse = |args: &[&str]| parse_import_args(args.iter().map(|arg| (*arg).to_owned()));
+    let config = parse(&["export.zip", "--database-url", "postgresql:///fixture"]).unwrap();
+    assert_eq!(config.archive, std::path::Path::new("export.zip"));
+    assert_eq!(config.database_url, "postgresql:///fixture");
+    assert!(matches!(parse(&["--help"]), Err(ArgsError::Help)));
+    for args in [
+        &[][..],
+        &["--database-url"][..],
+        &["--unknown"][..],
+        &["one.zip", "two.zip"][..],
+    ] {
+        assert!(matches!(parse(args), Err(ArgsError::Invalid(_))));
+    }
+}
+
+#[test]
 fn the_purge_report_names_foreign_stores() {
     let mut outcome = ColdPurgeRetryOutcome::default();
     outcome.selected = 3;

@@ -270,6 +270,14 @@ each other on one fence: an export queued behind an erase reads its result,
 and an erase waits for running exports. Writes to the exported owner are not
 blocked; the snapshot already leaves out any that commit after it.
 
+Run `proxiima-mcp import <archive>` against a migrated destination with the
+archive's store number. The command uses operator database credentials and
+prints the owner receipt as JSON. It uses `read_owner_export_archive` to
+buffer the ZIP entry `export.jsonl`, which starts with the engine header.
+The reader ignores the separate `home.json` metadata and opens no other
+entries. If the stream starts with metadata, obtain a fresh export. Budget
+memory for the decompressed stream and the importer's staging data.
+
 Owner import is the export's inverse. `Engine::import_owner` reads the whole
 stream and checks it before storage writes anything: the record sequence and
 the trailer's counts, that every row belongs to the header's owner through its
