@@ -191,6 +191,9 @@ pub enum AccessError {
     DerivedOwnerOverride,
     #[error("owner access resolution failed: {0}")]
     Resolution(String),
+    /// A read needed to resolve current access could not complete.
+    #[error("owner access temporarily unavailable: {0}")]
+    Unavailable(String),
     /// A stored access row could not be decoded as a valid role.
     #[error("stored owner access is invalid: {0}")]
     InvalidRow(String),

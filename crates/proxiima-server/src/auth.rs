@@ -191,9 +191,21 @@ impl EdgeAuth {
         self
     }
 
-    pub async fn resolve(&self, raw_bearer: &str, owner: OwnerId) -> Option<AuthContext> {
-        let resolved = self.resolve_unbound(raw_bearer.to_owned()).await.ok()?;
-        self.bind_to_owner(resolved, owner).await
+    /// Authenticate a bearer and bind it to its selected owner.
+    ///
+    /// # Errors
+    ///
+    /// Returns the host authentication error, or [`AuthError::InvalidCredentials`] when
+    /// the authenticated request cannot bind to `owner`.
+    pub async fn resolve(
+        &self,
+        raw_bearer: &str,
+        owner: OwnerId,
+    ) -> Result<AuthContext, AuthError> {
+        let resolved = self.resolve_unbound(raw_bearer.to_owned()).await?;
+        self.bind_to_owner(resolved, owner)
+            .await
+            .ok_or(AuthError::InvalidCredentials)
     }
 
     /// Bind an authenticated request to its selected default owner. Verified
