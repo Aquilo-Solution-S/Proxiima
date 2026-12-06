@@ -981,6 +981,238 @@ async fn oidc_e2e_group_auth_host_resolved_editor_role_permits_tool_call()
     Ok(())
 }
 
+#[tokio::test]
+async fn imported_versions_and_historical_origin_survive_an_authenticated_mcp_restart()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (source, _source_db) = proxiima_storage_pg::test_fixtures::fresh_pg("archive_source").await;
+    let user = UserId::new(Uuid::now_v7());
+    let owner = OwnerId::from(user);
+    proxiima_storage_pg::test_fixtures::create_user(source.pool_for_tests(), user).await?;
+    let source = Arc::new(source);
+    let engine = Engine::new_or_panic_for_tests(
+        SpiiceRegistry::new().freeze_or_panic_for_tests(),
+        Arc::clone(&source).storage_ports(),
+    );
+    let versions = archive_history(&engine, user).await?;
+    let first = versions[0].memory_id;
+    let abstraction = proxiima_storage_pg::test_fixtures::TestDerived::abstraction(first)
+        .create(&source, owner)
+        .await?
+        .memory_id
+        .into_inner();
+
+    let database = proxiima_pg_testkit::SplitRoleDb::create("archive_read", &[]).await?;
+    let number = engine.store_number().to_string();
+    let files = tempfile::tempdir()?;
+    let archive = files.path().join("export.zip");
+    let mut stream = Vec::new();
+    engine
+        .export_owner(
+            &AuthzContext::for_subject(user, AuthPath::System),
+            proxiima::OwnerExportTarget::PersonalOwner { user_id: user },
+            &mut stream,
+        )
+        .await?;
+    common::write_owner_archive(&archive, &stream)?;
+    assert!(
+        common::owner_import_command(&database, &number, "migrate")
+            .status()?
+            .success()
+    );
+    let import = || {
+        common::owner_import_command(&database, &number, "import")
+            .arg(&archive)
+            .output()
+    };
+    let receipt = import()?;
+    assert!(
+        receipt.status.success(),
+        "{}",
+        String::from_utf8_lossy(&receipt.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<proxiima::OwnerImportReceipt>(&receipt.stdout)?.owner,
+        owner
+    );
+
+    let (signing, jwks) = keypair();
+    let subject = "imported-person";
+    let bearer = format!("Bearer {}", mint(&signing, subject));
+    let mut subject_map = OidcSubjectMap::new();
+    subject_map.insert(ISSUER, subject, user)?;
+    let owner_access =
+        common::migrated_owner_access(database.runtime_url(), database.platform_url()).await?;
+    let authenticator = Arc::new(OidcAuthenticator::new(
+        OidcAuthConfig {
+            issuer: ISSUER.to_owned(),
+            jwks_uri: None,
+            audience: AUDIENCE.to_owned(),
+            allowed_subjects: None,
+            leeway_secs: 60,
+        },
+        Arc::new(jwks),
+        subject_map,
+        Arc::new(owner_access),
+    )?);
+    let client = reqwest::Client::new();
+    for restart in [false, true] {
+        if restart {
+            let repeated = import()?;
+            assert!(!repeated.status.success());
+            assert!(String::from_utf8_lossy(&repeated.stderr).contains("already holds the series"));
+        }
+        let running = Proxiima::<ProxiimaMcpApp>::app()
+            .configure(|b| {
+                b.served_surface(proxiima_core::ServedSurface::All)
+                    .database_url(database.runtime_url().to_owned())
+                    .platform_database_url(database.platform_url().to_owned())
+                    .store_number(engine.store_number())
+                    .authenticator(authenticator.clone())
+                    .mcp_bind("127.0.0.1:0".parse().unwrap())
+            })
+            .run()
+            .await?;
+        let url = format!("http://{}/mcp", running.mcp_addr().ok_or("MCP listener")?);
+        let result =
+            assert_imported_history(&client, &url, &bearer, owner, &versions, abstraction).await;
+        running.shutdown().await;
+        result?;
+    }
+    Ok(())
+}
+
+async fn archive_history(
+    engine: &Engine,
+    user: UserId,
+) -> Result<[proxiima_core::read_models::MemorySnapshot; 2], Box<dyn std::error::Error>> {
+    use proxiima_core::storage_ports::other_stores::ReadAt;
+    use proxiima_core::test_fixtures::authenticated_context;
+    use proxiima_core::verbs::fact_ingest::FactWriteCommand;
+    use proxiima_core::{AgentNoteV1, GetMemoryReadRequest, SidecarPayload, WriterAttribution};
+
+    let mut handle = None;
+    let mut versions = Vec::new();
+    for (body, occurred_at) in [
+        ("sow beans after the frost", 1_709_287_200),
+        ("sow peas after the frost", 1_709_377_200),
+    ] {
+        let occurred_at = time::OffsetDateTime::from_unix_timestamp(occurred_at)?;
+        let writer = WriterAttribution {
+            by: Uuid::now_v7(),
+            via: Some(Uuid::now_v7()),
+        };
+        let authz = authenticated_context(
+            AuthzContext::for_subject(user, AuthPath::HostBearer)
+                .with_attested_writer(writer)
+                .ok_or("attest writer before sealing scope")?,
+        );
+        let note = AgentNoteV1 {
+            note_id: Uuid::now_v7(),
+            title: "garden".to_owned(),
+            body: body.to_owned(),
+            tags: Vec::new(),
+            idempotency_key: None,
+        };
+        let mut command = FactWriteCommand::from_payload("synthetic-history", &note);
+        command.handle = handle;
+        command.occurred_at = Some(occurred_at);
+        command.lexical_language =
+            Some(proxiima_core::lexical_language::LEXICAL_LANGUAGE_DEPLOYMENT_DEFAULT.to_owned());
+        let authorized = engine
+            .authorize_fact_ingest(&authz, command, &[SidecarPayload::fact(note)])
+            .await?;
+        let written = engine.ingest_authorized_fact(&authorized).await?;
+        handle = Some(written.handle);
+        let snapshot = engine
+            .get_memory(
+                &authz,
+                &GetMemoryReadRequest {
+                    memory_id: written.memory_id,
+                    include_neighbor_edges: false,
+                    at: ReadAt::Version,
+                },
+            )
+            .await?
+            .memory
+            .ok_or("source version")?;
+        assert_eq!(snapshot.writer, writer);
+        assert_eq!(snapshot.occurred_at, Some(occurred_at));
+        assert_eq!(snapshot.text.as_deref(), Some(body));
+        versions.push(snapshot);
+    }
+    let [first, second] = versions
+        .try_into()
+        .map_err(|_| "expected two source versions")?;
+    Ok([first, second])
+}
+
+async fn assert_imported_history(
+    client: &reqwest::Client,
+    url: &str,
+    bearer: &str,
+    owner: OwnerId,
+    versions: &[proxiima_core::read_models::MemorySnapshot; 2],
+    abstraction: Uuid,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use proxiima_core::catalog::core_tools::get_memory::GetMemoryOutput;
+    use proxiima_core::catalog::core_tools::walk_memory_lineage::WalkMemoryLineageOutput;
+
+    let session = initialize(client, url, bearer, &owner_header(owner)).await?;
+    initialized(client, url, &session, bearer).await?;
+    let read = |id, uri| {
+        post_rpc(
+            client,
+            url,
+            Some(&session),
+            bearer,
+            json!({
+                "jsonrpc": "2.0", "id": id, "method": "resources/read", "params": {"uri": uri}
+            }),
+        )
+    };
+    let lineage = read(
+        2,
+        format!("proxiima://memory/{abstraction}/lineage?direction=ancestors&depth=1"),
+    )
+    .await?;
+    let lineage: WalkMemoryLineageOutput = serde_json::from_str(resource_text(&lineage)?)?;
+    let [edge] = lineage.edges.as_slice() else {
+        return Err("expected one origin".into());
+    };
+    assert_eq!(edge.kind, proxiima_core::EdgeKind::Origin);
+    assert_eq!(edge.source, abstraction.to_string());
+    assert_eq!(edge.target, versions[0].memory_id.into_inner().to_string());
+
+    assert_eq!(versions[0].series, versions[1].series);
+    assert_ne!(versions[0].memory_id, versions[1].memory_id);
+    for (id, version, expected) in [
+        (3, edge.target.clone(), &versions[0]),
+        (
+            4,
+            versions[1].memory_id.into_inner().to_string(),
+            &versions[1],
+        ),
+    ] {
+        let response = read(id, format!("proxiima://memory/{version}")).await?;
+        let found: GetMemoryOutput = serde_json::from_str(resource_text(&response)?)?;
+        assert_eq!(found.memory, version);
+        assert_eq!(found.series, expected.series.into_inner().to_string());
+        assert_eq!(found.owner, owner.into_inner());
+        assert_eq!(found.created_at, expected.created_at);
+        assert_eq!(found.occurred_at, expected.occurred_at);
+        assert_eq!(found.by, expected.writer.by);
+        assert_eq!(found.via, expected.writer.via);
+        assert_eq!(found.body, expected.text);
+    }
+    Ok(())
+}
+
+fn resource_text(response: &serde_json::Value) -> Result<&str, String> {
+    response["result"]["contents"][0]["text"]
+        .as_str()
+        .ok_or_else(|| format!("MCP resource: {response}"))
+}
+
 /// A pg-testkit database of the test's own, never a shared one: a database
 /// another build migrated with a spiice is one a host that links none
 /// refuses at boot.

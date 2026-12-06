@@ -73,6 +73,7 @@ Options:
                         [default: {DEFAULT_SERVER_URL}]
   --key-file <PATH>     Signing key location [default: $HOME/{DEFAULT_KEY_PATH}]
   --ephemeral           Keep the signing key in memory; tokens die with this process
+  --connection-json     Write connection JSON to stdout instead of instructions
   -h, --help            Print this message
 
 Never deploy this binary. It issues tokens to whoever can reach it.
@@ -91,6 +92,7 @@ struct Config {
     ttl_days: u64,
     server_url: String,
     key_file: Option<PathBuf>,
+    connection_json: bool,
 }
 
 #[derive(Debug)]
@@ -121,6 +123,7 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Config, ArgError
     let mut server_url = DEFAULT_SERVER_URL.to_string();
     let mut key_file = default_key_file();
     let mut ephemeral = false;
+    let mut connection_json = false;
 
     let mut rest = argv.into_iter();
     while let Some(arg) = rest.next() {
@@ -136,6 +139,7 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Config, ArgError
             "--server-url" => server_url = value("--server-url")?,
             "--key-file" => key_file = Some(PathBuf::from(value("--key-file")?)),
             "--ephemeral" => ephemeral = true,
+            "--connection-json" => connection_json = true,
             "--user-id" => {
                 let raw = value("--user-id")?;
                 user_id =
@@ -169,12 +173,6 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Config, ArgError
             "--bind must be loopback; {bind} would expose a token-minting issuer on the network"
         )));
     }
-    if bind.port() == 0 {
-        return Err(ArgError::Message(
-            "--bind needs a fixed port: the issuer URL, the token and the discovery document name it"
-                .into(),
-        ));
-    }
     if subject.trim().is_empty() {
         return Err(ArgError::Message("--subject must not be empty".into()));
     }
@@ -191,6 +189,7 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Config, ArgError
         ttl_days,
         server_url: server_url.trim_end_matches('/').to_string(),
         key_file: if ephemeral { None } else { key_file },
+        connection_json,
     })
 }
 
@@ -373,14 +372,7 @@ fn print_instructions(config: &Config, issuer: &str, token: &str, key_file: Opti
          export PROXIIMA_PUBLIC_URL={server_url}\n\
          export PROXIIMA_TOOL_PROFILE=full\n\
          cargo run -p proxiima-mcp\n",
-        subject_map = shell_single_quote(
-            &serde_json::json!([{
-                "iss": issuer,
-                "sub": subject,
-                "user_id": user_id,
-            }])
-            .to_string()
-        ),
+        subject_map = shell_single_quote(&subject_map(config, issuer).to_string()),
     );
     println!(
         "2. Connect your coding agent:\n\
@@ -390,6 +382,14 @@ fn print_instructions(config: &Config, issuer: &str, token: &str, key_file: Opti
          \x20 --header \"X-Proxiima-Owner: <the user UUID printed after -> user above>\"\n"
     );
     println!("Serving. Ctrl-C to stop.");
+}
+
+fn subject_map(config: &Config, issuer: &str) -> serde_json::Value {
+    serde_json::json!([{
+        "iss": issuer,
+        "sub": config.subject,
+        "user_id": config.user_id,
+    }])
 }
 
 /// Quote generated values for POSIX shell copy/paste guidance.
@@ -426,7 +426,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let key = load_or_create_key(config.key_file.as_ref())?;
-    let issuer = format!("http://{}", config.bind);
+    let listener = tokio::net::TcpListener::bind(config.bind).await?;
+    let issuer = format!("http://{}", listener.local_addr()?);
     let token = mint(&key, &issuer, &config, epoch_secs(SystemTime::now())?)?;
 
     let discovery = Arc::new(
@@ -448,8 +449,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .route("/keys", axum::routing::get(json_route(keys)));
 
-    let listener = tokio::net::TcpListener::bind(config.bind).await?;
-    print_instructions(&config, &issuer, &token, config.key_file.as_ref());
+    if config.connection_json {
+        let connection = serde_json::json!({
+            "issuer": issuer,
+            "audience": config.audience,
+            "subject_map": subject_map(&config, &issuer),
+            "url": format!("{}/mcp", config.server_url),
+            "headers": {
+                "Authorization": format!("Bearer {token}"),
+                "X-Proxiima-Owner": config.user_id,
+            },
+        });
+        let mut output = std::io::stdout().lock();
+        writeln!(output, "{connection}")?;
+        output.flush()?;
+    } else {
+        print_instructions(&config, &issuer, &token, config.key_file.as_ref());
+    }
 
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
@@ -551,7 +567,7 @@ mod tests {
             3650
         );
         assert!(args(&["--bind", "not-an-address"]).is_err());
-        assert!(args(&["--bind", "127.0.0.1:0"]).is_err());
+        assert_eq!(args(&["--bind", "127.0.0.1:0"]).unwrap().bind.port(), 0);
         assert!(args(&["--nonsense"]).is_err());
         assert!(args(&["--bind"]).is_err());
     }

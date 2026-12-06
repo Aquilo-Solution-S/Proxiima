@@ -7,7 +7,9 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: proxiima
-      POSTGRES_PASSWORD: proxiima
+      POSTGRES_PASSWORD: ${PROXIIMA_DEV_PG_ADMIN_PASSWORD:-proxiima}
+      PROXIIMA_DEV_PG_RUNTIME_PASSWORD: ${PROXIIMA_DEV_PG_RUNTIME_PASSWORD:-proxiima-runtime-dev}
+      PROXIIMA_DEV_PG_PLATFORM_PASSWORD: ${PROXIIMA_DEV_PG_PLATFORM_PASSWORD:-proxiima-platform-dev}
       POSTGRES_DB: proxiima
     ports:
       # The host default is 5434 for compatibility. Override with
@@ -20,7 +22,7 @@ services:
     shm_size: 1gb
     volumes:
       - proxiima_dev_pgdata:/var/lib/postgresql
-      - ./scripts/pg-init.sql:/docker-entrypoint-initdb.d/00-pg-stat-statements.sql:ro
+      - ${PROXIIMA_DEV_PG_INIT_SQL:-./scripts/pg-init.sql}:/docker-entrypoint-initdb.d/00-pg-stat-statements.sql:ro
     command:
       - "postgres"
       # The test suite's connection budget: see .config/nextest.toml.
@@ -28,13 +30,13 @@ services:
       - "max_connections=200"
       # Disposable databases: every DROP DATABASE forces a checkpoint.
       # CI turns these off for the same reason; crash safety buys nothing
-      # here. Leave them on in production.
+      # here. The export opener enables durability for retained data.
       - "-c"
-      - "fsync=off"
+      - "fsync=${PROXIIMA_DEV_POSTGRES_DURABILITY:-off}"
       - "-c"
-      - "synchronous_commit=off"
+      - "synchronous_commit=${PROXIIMA_DEV_POSTGRES_DURABILITY:-off}"
       - "-c"
-      - "full_page_writes=off"
+      - "full_page_writes=${PROXIIMA_DEV_POSTGRES_DURABILITY:-off}"
       - "-c"
       - "shared_preload_libraries=pg_stat_statements,auto_explain"
       - "-c"
@@ -46,7 +48,7 @@ services:
       - "-c"
       - "log_destination=stderr"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U proxiima -d proxiima"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U proxiima -d proxiima"]
       interval: 2s
       timeout: 3s
       retries: 30

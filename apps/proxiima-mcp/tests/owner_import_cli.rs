@@ -1,11 +1,11 @@
-use std::io::Write;
-use std::path::Path;
-use std::process::{Command, Output};
+mod common;
+
+use std::process::Output;
 use std::sync::Arc;
 
 use proxiima::{
-    AuthPath, AuthzContext, Engine, OWNER_EXPORT_ENTRY, OwnerExportRecord, OwnerExportTarget,
-    OwnerId, OwnerImportReceipt, UserId,
+    AuthPath, AuthzContext, Engine, OwnerExportRecord, OwnerExportTarget, OwnerId,
+    OwnerImportReceipt, UserId,
 };
 use proxiima_core::SpiiceRegistry;
 use proxiima_pg_testkit::SplitRoleDb;
@@ -14,29 +14,6 @@ use serde_json::json;
 use uuid::Uuid;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
-
-fn command(database: &SplitRoleDb, store_number: &str, verb: &str) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_proxiima-mcp"));
-    command.env_clear().arg(verb).envs([
-        ("DATABASE_URL", database.runtime_url()),
-        ("PROXIIMA_PLATFORM_DATABASE_URL", database.platform_url()),
-        ("PROXIIMA_STORE_NUMBER", store_number),
-    ]);
-    command
-}
-
-fn write_archive(path: &Path, stream: &[u8]) -> TestResult {
-    let mut archive = zip::ZipWriter::new(std::fs::File::create(path)?);
-    let options = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated)
-        .large_file(true);
-    archive.start_file(OWNER_EXPORT_ENTRY, options)?;
-    archive.write_all(stream)?;
-    archive.start_file("home.json", options)?;
-    archive.write_all(b"{}")?;
-    archive.finish()?;
-    Ok(())
-}
 
 fn assert_refusal(output: &Output, cause: &str) {
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -85,7 +62,7 @@ async fn imports_a_core_archive_and_leaves_prior_rows_intact_on_refusal() -> Tes
 
     let store_number = engine.store_number().to_string();
     let database = SplitRoleDb::create("owner_import_cli_destination", &[]).await?;
-    let migrated = command(&database, &store_number, "migrate").output()?;
+    let migrated = common::owner_import_command(&database, &store_number, "migrate").output()?;
     assert!(
         migrated.status.success(),
         "{}",
@@ -97,12 +74,12 @@ async fn imports_a_core_archive_and_leaves_prior_rows_intact_on_refusal() -> Tes
     let files = tempfile::tempdir()?;
     let archive = files.path().join("export.zip");
     let import = || {
-        command(&database, &store_number, "import")
+        common::owner_import_command(&database, &store_number, "import")
             .arg(&archive)
             .output()
     };
 
-    write_archive(&archive, body)?;
+    common::write_owner_archive(&archive, body)?;
     assert_refusal(&import()?, "the stream has no trailer");
     assert_eq!(imported_rows(&pool).await?, before);
 
@@ -114,14 +91,14 @@ async fn imports_a_core_archive_and_leaves_prior_rows_intact_on_refusal() -> Tes
         ),
     ] {
         let unsupported = with_unsupported_surface(body, trailer.clone(), table)?;
-        write_archive(&archive, &unsupported)?;
+        common::write_owner_archive(&archive, &unsupported)?;
         let refused = import()?;
         assert_refusal(&refused, table);
         assert_refusal(&refused, cause);
         assert_eq!(imported_rows(&pool).await?, before);
     }
 
-    write_archive(&archive, &stream)?;
+    common::write_owner_archive(&archive, &stream)?;
     let imported = import()?;
     assert!(
         imported.status.success(),

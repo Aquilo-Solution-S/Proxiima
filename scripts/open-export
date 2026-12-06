@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+"""Open a personal export using the local development services."""
+
+import argparse
+from contextlib import ExitStack
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import selectors
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.error import URLError
+from urllib.request import ProxyHandler, Request, build_opener
+from zipfile import BadZipFile, ZipFile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+STATE = ROOT / ".local" / "open-export"
+
+
+def port(name, default):
+    value = int(os.environ.get(name, default))
+    if not 1 <= value <= 65535:
+        raise ValueError(f"{name} must be a port from 1 to 65535")
+    return value
+
+
+def store_number(archive):
+    # This is a configuration hint. The import CLI validates the ZIP, header,
+    # matching store number, and the complete stream before writing anything.
+    with ZipFile(archive) as bundle, bundle.open("export.jsonl") as stream:
+        header = json.loads(stream.readline(65536))
+    if not isinstance(header, dict) or header.get("record") != "header":
+        raise ValueError("export.jsonl must start with an engine export header")
+    number = header.get("store_number")
+    if type(number) is not int or not 0 <= number <= 65535:
+        raise ValueError("export header has an invalid store number")
+    return str(number)
+
+
+def compose_project(pg_port, passwords):
+    checkout = hashlib.sha256(os.fsencode(ROOT)).hexdigest()[:16]
+    command = ["docker", "compose", "-f", "docker-compose.dev.yml",
+               "--project-name", f"proxiima-export-{checkout}"]
+    env = dict(os.environ, PROXIIMA_DEV_POSTGRES_PORT=str(pg_port),
+               PROXIIMA_DEV_POSTGRES_DURABILITY="on",
+               PROXIIMA_DEV_PG_ADMIN_PASSWORD=passwords["admin"],
+               PROXIIMA_DEV_PG_RUNTIME_PASSWORD=passwords["runtime"],
+               PROXIIMA_DEV_PG_PLATFORM_PASSWORD=passwords["platform"])
+    # Postgres in the container has a different UID from the checkout owner.
+    # This file contains SQL only. Credentials travel through Compose's environment.
+    bootstrap = STATE / "pg-init.sql"
+    shutil.copyfile(ROOT / "scripts" / "pg-init.sql", bootstrap)
+    bootstrap.chmod(0o644)
+    env["PROXIIMA_DEV_PG_INIT_SQL"] = str(bootstrap)
+    return command, env
+
+
+def restore(binary, archive, digest, compose, compose_env, db_env):
+    postgres = [*compose, "exec", "-T", "--user", "postgres", "postgres", "sh", "-ec"]
+    stored = subprocess.check_output(
+        [*postgres, 'if [ -f "$PGDATA/open-export.json" ]; then cat "$PGDATA/open-export.json"; fi'],
+        env=compose_env,
+    )
+    if stored:
+        prior = json.loads(stored)
+        if prior["sha256"] != digest:
+            raise ValueError("this checkout's local store already holds a different export; use another checkout")
+        print("Archive already imported.", flush=True)
+        return prior["owner"]
+
+    subprocess.run([binary, "migrate"], env=db_env, check=True)
+    receipt = json.loads(subprocess.check_output([binary, "import", archive], env=db_env))
+    record = json.dumps({"sha256": digest, "owner": receipt["owner"]}).encode()
+    subprocess.run(
+        [*postgres, 'umask 077; cat > "$PGDATA/open-export.next"; '
+                    'mv "$PGDATA/open-export.next" "$PGDATA/open-export.json"; sync -f "$PGDATA"'],
+        env=compose_env, input=record, check=True,
+    )
+    return receipt["owner"]
+
+
+def start(stack, command, **kwargs):
+    proc = subprocess.Popen(command, start_new_session=True, **kwargs)
+
+    def stop():
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        if proc.stdout is not None:
+            proc.stdout.close()
+
+    stack.callback(stop)
+    return proc
+
+
+def issuer_connection(issuer):
+    with selectors.DefaultSelector() as selector:
+        selector.register(issuer.stdout, selectors.EVENT_READ)
+        if not selector.select(timeout=30):
+            raise RuntimeError("local issuer did not report its connection")
+        line = issuer.stdout.readline()
+    if not line:
+        raise RuntimeError("local issuer exited before reporting its connection")
+    try:
+        return json.loads(line)
+    except ValueError:
+        raise RuntimeError("local issuer returned invalid connection JSON") from None
+
+
+def wait_for_mcp(server, connection):
+    request = Request(connection["url"], headers={
+        **connection["headers"],
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+    }, data=json.dumps({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                   "clientInfo": {"name": "open-export", "version": "1"}},
+    }).encode())
+    opener = build_opener(ProxyHandler({}))
+    deadline = time.monotonic() + 30
+    while server.poll() is None and time.monotonic() < deadline:
+        try:
+            with opener.open(request, timeout=1) as response:
+                if response.headers.get("Mcp-Session-Id"):
+                    return
+        except (URLError, TimeoutError):
+            pass
+        time.sleep(0.1)
+    raise RuntimeError("MCP did not accept an authenticated session")
+
+
+def serve(owner, mcp, idp, mcp_port, db_env):
+    base = f"http://127.0.0.1:{mcp_port}"
+    with ExitStack() as stack:
+        issuer = start(stack, [idp, "--bind", "127.0.0.1:0", "--user-id", owner,
+                               "--key-file", STATE / "issuer.pkcs8", "--server-url", base,
+                               "--connection-json"], stdout=subprocess.PIPE)
+        connection = issuer_connection(issuer)
+        server = start(stack, [mcp, "--bind", f"127.0.0.1:{mcp_port}"], env=dict(
+            db_env, PROXIIMA_PUBLIC_URL=base, PROXIIMA_TOOL_PROFILE="full",
+            PROXIIMA_OIDC_ISSUER=connection["issuer"], PROXIIMA_OIDC_AUDIENCE=connection["audience"],
+            PROXIIMA_OIDC_SUBJECT_MAP_JSON=json.dumps(connection["subject_map"]),
+        ))
+        wait_for_mcp(server, connection)
+        path = STATE / "connection.json"
+        write_private_json(path, {key: connection[key] for key in ("url", "headers")})
+        stack.callback(path.unlink, missing_ok=True)
+        print(f"MCP ready at {connection['url']}. Read connection details from {path}.", flush=True)
+        print("Press Ctrl-C to stop the local issuer and MCP server.", flush=True)
+        raise RuntimeError(f"MCP server exited with status {server.wait()}")
+
+
+def write_private_json(path, value):
+    private = tempfile.NamedTemporaryFile(mode="w", dir=STATE, delete=False)
+    try:
+        with private:
+            json.dump(value, private)
+        os.replace(private.name, path)
+    finally:
+        Path(private.name).unlink(missing_ok=True)
+
+
+def local_passwords():
+    path = STATE / "postgres.json"
+    try:
+        return json.loads(path.read_bytes())
+    except FileNotFoundError:
+        passwords = {role: secrets.token_urlsafe(32) for role in ("admin", "platform", "runtime")}
+        write_private_json(path, passwords)
+        return passwords
+
+
+def open_export(archive):
+    os.chdir(ROOT)
+    pg_port = port("PROXIIMA_EXPORT_POSTGRES_PORT", "5435")
+    mcp_port = port("PROXIIMA_EXPORT_MCP_PORT", "31415")
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (STATE / "lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("this checkout already has an open-export process") from None
+        passwords = local_passwords()
+        compose, compose_env = compose_project(pg_port, passwords)
+        # Keep deployment settings from the surrounding shell out of this local host.
+        db_env = {key: value for key, value in os.environ.items() if not key.startswith("PROXIIMA_")}
+        for role, setting in [("runtime", "DATABASE_URL"),
+                              ("platform", "PROXIIMA_PLATFORM_DATABASE_URL")]:
+            db_env[setting] = f"postgres://proxiima_{role}:{passwords[role]}@127.0.0.1:{pg_port}/proxiima"
+        target = Path(json.loads(subprocess.check_output([
+            "cargo", "metadata", "--locked", "--format-version", "1", "--no-deps"
+        ]))["target_directory"])
+        subprocess.run(["cargo", "build", "--locked", "-p", "proxiima-mcp",
+                        "-p", "proxiima-dev-idp"], check=True)
+        mcp = target / "debug" / "proxiima-mcp"
+        idp = mcp.with_name("dev-idp")
+        with tempfile.TemporaryDirectory(dir=STATE) as staged:
+            snapshot = Path(staged) / "export.zip"
+            shutil.copyfile(archive, snapshot)
+            db_env["PROXIIMA_STORE_NUMBER"] = store_number(snapshot)
+            with snapshot.open("rb") as source:
+                digest = hashlib.file_digest(source, "sha256").hexdigest()
+            subprocess.run([*compose, "up", "-d", "--wait", "postgres"], env=compose_env, check=True)
+            owner = restore(mcp, snapshot, digest, compose, compose_env, db_env)
+        serve(owner, mcp, idp, mcp_port, db_env)
+
+
+def interrupted(_signum, _frame):
+    raise KeyboardInterrupt
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("archive", type=Path)
+    archive = parser.parse_args().archive.resolve()
+    signal.signal(signal.SIGTERM, interrupted)
+    try:
+        open_export(archive)
+    except KeyboardInterrupt:
+        return 0
+    except (OSError, ValueError, BadZipFile, KeyError, RuntimeError) as error:
+        print(f"open-export: {error}", file=sys.stderr)
+        return 1
+    except subprocess.CalledProcessError:
+        # The command already reported the error. Its arguments can include the archive path.
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
