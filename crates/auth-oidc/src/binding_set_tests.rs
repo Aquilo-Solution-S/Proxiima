@@ -231,6 +231,54 @@ fn subject_map(subject: &str, user_id: UserId) -> OidcSubjectMap {
     map
 }
 
+struct FailedOwnerAccess(AccessError);
+
+#[async_trait]
+impl OwnerAccessPort for FailedOwnerAccess {
+    async fn resolve_roles_for_subject(&self, _: UserId) -> Result<OwnerRoles, AccessError> {
+        Err(self.0.clone())
+    }
+}
+
+#[tokio::test]
+async fn verified_credentials_distinguish_unavailable_membership_from_invalid_rows() {
+    let keys = test_keys();
+    let subject_name = "subject";
+    let subject = UserId::new(Uuid::now_v7());
+    let credential = Credentials::Bearer(token(&keys, "aud", subject_name));
+
+    for (failure, expected) in [
+        (
+            AccessError::Unavailable("read failed".into()),
+            AuthError::Unavailable,
+        ),
+        (
+            AccessError::InvalidRow("invalid role".into()),
+            AuthError::InvalidCredentials,
+        ),
+    ] {
+        let port: Arc<dyn OwnerAccessPort> = Arc::new(FailedOwnerAccess(failure));
+        let one = crate::OidcAuthenticator::new(
+            config("aud"),
+            resolver(keys.decoding.clone()),
+            subject_map(subject_name, subject),
+            Arc::clone(&port),
+        )
+        .unwrap();
+        let binding = OidcBinding::new(
+            config("aud"),
+            resolver(keys.decoding.clone()),
+            subject_map(subject_name, subject),
+            port,
+        )
+        .unwrap();
+        let set = OidcBindingSet::new([binding]).unwrap();
+        for auth in [&one as &dyn Authenticator, &set] {
+            assert_eq!(auth.authenticate(&credential).await.unwrap_err(), expected);
+        }
+    }
+}
+
 fn binding_set(keys: &TestKeys) -> (OidcBindingSet, proxiima_core::GroupId) {
     let agent = UserId::new(Uuid::from_u128(0xA9E1));
     let owner = UserId::new(Uuid::from_u128(0x0E1E));

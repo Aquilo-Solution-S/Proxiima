@@ -138,7 +138,7 @@ async fn forwarded_owner_missing_claim_refuses_own_eager_and_membership_authorit
                 result: Ok(context),
             }))
             .with_owner_access(access.clone());
-        assert!(auth.resolve("host-token", selected).await.is_none());
+        assert!(auth.resolve("host-token", selected).await.is_err());
     }
     assert_eq!(access.target_probes.load(Ordering::SeqCst), 0);
     assert_eq!(access.membership_probes.load(Ordering::SeqCst), 0);
@@ -210,7 +210,7 @@ async fn forwarded_owner_selection_mismatch_refuses_before_target_probe() {
         .with_owner_access(access.clone());
 
     for selected in [OwnerId::from(subject), fake_group_owner(), fake_owner()] {
-        assert!(auth.resolve("host-token", selected).await.is_none());
+        assert!(auth.resolve("host-token", selected).await.is_err());
     }
     assert_eq!(access.target_probes.load(Ordering::SeqCst), 0);
     assert_eq!(access.membership_probes.load(Ordering::SeqCst), 0);
@@ -232,7 +232,7 @@ async fn forwarded_owner_requires_registered_owner_and_configured_port_subject()
     let without_port = EdgeAuth::headless().with_host(Arc::new(StubHostAuth {
         result: Ok(authz.clone()),
     }));
-    assert!(without_port.resolve("host-token", owner).await.is_none());
+    assert!(without_port.resolve("host-token", owner).await.is_err());
 
     for access in [
         ForwardedOwnerAccess::new(subject, fake_owner()),
@@ -243,7 +243,7 @@ async fn forwarded_owner_requires_registered_owner_and_configured_port_subject()
                 result: Ok(authz.clone()),
             }))
             .with_owner_access(Arc::new(access));
-        assert!(auth.resolve("host-token", owner).await.is_none());
+        assert!(auth.resolve("host-token", owner).await.is_err());
     }
 }
 
@@ -282,7 +282,18 @@ async fn host_material_fails_closed_without_host_authenticator() {
     assert!(
         auth.resolve("some-opaque-host-token", fake_owner())
             .await
-            .is_none()
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn resolve_preserves_temporary_host_authentication_failure() {
+    let edge = EdgeAuth::headless().with_host(Arc::new(StubHostAuth {
+        result: Err(AuthError::Unavailable),
+    }));
+    assert_eq!(
+        edge.resolve("host-token", fake_owner()).await.unwrap_err(),
+        AuthError::Unavailable
     );
 }
 
@@ -328,7 +339,7 @@ async fn host_context_without_configured_owner_role_is_rejected() {
     let authz = AuthzContext::for_subject(fake_user(), AuthPath::HostBearer);
     let auth = EdgeAuth::headless().with_host(Arc::new(StubHostAuth { result: Ok(authz) }));
 
-    assert!(auth.resolve("host-token", owner).await.is_none());
+    assert!(auth.resolve("host-token", owner).await.is_err());
 }
 
 #[tokio::test]
@@ -350,7 +361,7 @@ async fn preconfined_host_context_cannot_reexpand_through_owner_access() {
     assert!(selected.authz.can_access_owner(&owner));
     assert!(!selected.authz.can_access_owner(&other));
     assert!(
-        auth.resolve("host-token", other).await.is_none(),
+        auth.resolve("host-token", other).await.is_err(),
         "owner access must not re-expand a preconfined credential"
     );
 }
@@ -423,12 +434,12 @@ async fn host_principal_cannot_narrow_to_unauthorized_personal_or_group() {
     assert!(
         auth.resolve("host-token", unauthorized_group)
             .await
-            .is_none()
+            .is_err()
     );
     assert!(
         auth.resolve("host-token", unauthorized_personal)
             .await
-            .is_none()
+            .is_err()
     );
     let selected = auth
         .resolve("host-token", authorized)
@@ -451,7 +462,7 @@ async fn host_claiming_system_path_is_rejected() {
     let owner = fake_owner();
     let authz = AuthzContext::single_owner(&owner, AuthPath::System);
     let auth = EdgeAuth::headless().with_host(Arc::new(StubHostAuth { result: Ok(authz) }));
-    assert!(auth.resolve("host-token", owner).await.is_none());
+    assert!(auth.resolve("host-token", owner).await.is_err());
 }
 
 #[tokio::test]
@@ -460,7 +471,7 @@ async fn host_identity_without_owner_access_is_rejected() {
     let stranger = fake_owner();
     let authz = host_owner_context(stranger);
     let auth = EdgeAuth::headless().with_host(Arc::new(StubHostAuth { result: Ok(authz) }));
-    assert!(auth.resolve("host-token", owner).await.is_none());
+    assert!(auth.resolve("host-token", owner).await.is_err());
 }
 
 /// Host-resolved boundary: a subject with no role at all on the
@@ -475,7 +486,7 @@ async fn host_resolved_user_without_role_on_configured_owner_is_rejected() {
     let authz = AuthzContext::for_subject(fake_user(), AuthPath::HostBearer);
     let auth = EdgeAuth::headless().with_host(Arc::new(StubHostAuth { result: Ok(authz) }));
 
-    assert!(auth.resolve("host-token", owner).await.is_none());
+    assert!(auth.resolve("host-token", owner).await.is_err());
 }
 
 /// A host-resolved subject with only `Viewer` on the configured group

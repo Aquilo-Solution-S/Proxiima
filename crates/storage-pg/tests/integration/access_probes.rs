@@ -235,7 +235,7 @@ async fn a_probe_sees_the_callers_open_transaction_and_leaves_it_usable() {
 }
 
 #[tokio::test]
-async fn a_failing_connection_is_a_resolution_error_not_an_empty_answer() {
+async fn a_failed_membership_read_is_unavailable() {
     let (db_name, pool, _platform) = fixture().await;
     let result = async {
         let subject = user();
@@ -248,12 +248,12 @@ async fn a_failing_connection_is_a_resolution_error_not_an_empty_answer() {
 
         let roles = roles_for_subject(&mut tx, subject).await;
         assert!(
-            matches!(roles, Err(AccessError::Resolution(_))),
+            matches!(roles, Err(AccessError::Unavailable(_))),
             "an unreadable store must not read as no membership: {roles:?}"
         );
         let role = group_role(&mut tx, subject, group()).await;
         assert!(
-            matches!(role, Err(AccessError::Resolution(_))),
+            matches!(role, Err(AccessError::Unavailable(_))),
             "an unreadable store must not read as no role: {role:?}"
         );
         Ok::<(), Box<dyn std::error::Error>>(())

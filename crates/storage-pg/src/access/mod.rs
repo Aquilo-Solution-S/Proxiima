@@ -19,7 +19,7 @@ use async_trait::async_trait;
 use proxiima_core::{
     AccessError, GroupId, OwnerAccessPort, OwnerId, OwnerRoles, Role, StorageError, UserId,
 };
-use sqlx::{PgConnection, PgPool, Postgres, Transaction};
+use sqlx::{PgConnection, PgPool};
 
 /// Stable Postgres-backed [`OwnerAccessPort`] adapter for embedding hosts.
 ///
@@ -50,15 +50,6 @@ impl PgOwnerAccessResolver {
         self.pool.clone()
     }
 
-    /// The transaction one probe runs in, rolled back by the caller. Every
-    /// resolver carries the boot-validated platform authority.
-    async fn begin_probe_transaction(&self) -> Result<Transaction<'static, Postgres>, AccessError> {
-        self.platform
-            .begin()
-            .await
-            .map_err(|err| resolution_error(&err))
-    }
-
     /// Whether `owner` is registered as a Personal or Group owner.
     ///
     /// The probe uses this resolver's validated platform authority, so owner
@@ -68,7 +59,11 @@ impl PgOwnerAccessResolver {
     ///
     /// [`AccessError::Resolution`] when the probe fails.
     pub async fn is_registered_owner(&self, owner: OwnerId) -> Result<bool, AccessError> {
-        let mut tx = self.begin_probe_transaction().await?;
+        let mut tx = self
+            .platform
+            .begin()
+            .await
+            .map_err(|error| resolution_error(&error))?;
         let result = owner_registry::registered_owner_on_connection(&mut tx, owner)
             .await
             .map_err(|err| resolution_error(&err));
@@ -80,7 +75,11 @@ impl PgOwnerAccessResolver {
 #[async_trait]
 impl OwnerAccessPort for PgOwnerAccessResolver {
     async fn resolve_roles_for_subject(&self, subject: UserId) -> Result<OwnerRoles, AccessError> {
-        let mut tx = self.begin_probe_transaction().await?;
+        let mut tx = self
+            .platform
+            .begin()
+            .await
+            .map_err(|error| AccessError::Unavailable(error.to_string()))?;
         let result = roles_for_subject(&mut tx, subject).await;
         tx.rollback().await.ok();
         result
@@ -96,7 +95,11 @@ impl OwnerAccessPort for PgOwnerAccessResolver {
         subject: UserId,
         group: GroupId,
     ) -> Result<Option<Role>, AccessError> {
-        let mut tx = self.begin_probe_transaction().await?;
+        let mut tx = self
+            .platform
+            .begin()
+            .await
+            .map_err(|error| AccessError::Unavailable(error.to_string()))?;
         let result = group_role(&mut tx, subject, group).await;
         tx.rollback().await.ok();
         result
@@ -125,7 +128,7 @@ impl OwnerAccessPort for PgOwnerAccessResolver {
 ///
 /// # Errors
 ///
-/// Returns [`AccessError::Resolution`] when the query fails,
+/// Returns [`AccessError::Unavailable`] when the read cannot complete,
 /// [`AccessError::InvalidRow`] when a fetched row cannot be decoded, or
 /// [`AccessError::SubjectIsGroup`] when `subject` is registered as a group.
 pub async fn roles_for_subject(
@@ -143,7 +146,9 @@ async fn resolve_subject_roles(
     match owner_columns::resolve_subject_membership(&mut *conn, subject, group)
         .await
         .map_err(|error| match error {
-            owner_columns::SubjectMembershipError::Read(error) => resolution_error(&error),
+            owner_columns::SubjectMembershipError::Read(error) => {
+                AccessError::Unavailable(error.to_string())
+            }
             owner_columns::SubjectMembershipError::InvalidRow(error) => {
                 AccessError::InvalidRow(error.to_string())
             }
@@ -192,7 +197,7 @@ async fn resolve_subject_roles(
 ///
 /// # Errors
 ///
-/// Returns [`AccessError::Resolution`] when the query fails,
+/// Returns [`AccessError::Unavailable`] when the read cannot complete,
 /// [`AccessError::InvalidRow`] when a fetched row cannot be decoded, or
 /// [`AccessError::SubjectIsGroup`] when `subject` is registered as a group.
 pub async fn group_role(
