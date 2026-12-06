@@ -500,6 +500,85 @@ async fn a_forgotten_memory_is_hidden_until_restored() -> TestResult {
 }
 
 #[tokio::test]
+async fn an_ownerless_series_head_only_refuses_an_import_on_a_handle_collision() -> TestResult {
+    use proxiima_core::spiice::{
+        CounterRule, EraseRule, ExportRule, ForgetRule, ImportRule, KeyShape, Rebuild,
+        SpiiceContract, Surface, TransferRule,
+    };
+    use proxiima_core::test_fixtures::SCHEMALESS_PROBE_SPIICE;
+
+    static CONTRACT: SpiiceContract = SpiiceContract {
+        schemas: &[],
+        state_surfaces: &[Surface {
+            table: "proxiima_core.ownerless_head_fixture",
+            owner_column: None,
+            key: KeyShape::Custom(&["handle"]),
+            transfer: TransferRule::StaysOnKey,
+            erase: EraseRule::Never {
+                why: "synthetic handle bookkeeping",
+            },
+            export: ExportRule::DerivedFrom {
+                source: "proxiima_core.memory",
+                why: "the head is derived from the memory series",
+            },
+            import: ImportRule::Rebuilt(Rebuild::SeriesHead),
+            forget: ForgetRule::Keep {
+                why: "the fixture holds only handles",
+            },
+            lexical_language_column: None,
+            counter: CounterRule::Uncounted {
+                why: "a head counts no separate memory",
+            },
+            completeness: None,
+        }],
+        ..SCHEMALESS_PROBE_SPIICE
+    };
+    let source = Store::new("ownerless_head_source").await;
+    let user = UserId::new(Uuid::now_v7());
+    create_user(source.pg.pool_for_tests(), user).await?;
+    let note = TestNote::new("garden", "sow beans after the frost")
+        .create(&source.pg, OwnerId::from(user))
+        .await?;
+    let stream = source
+        .export(OwnerExportTarget::PersonalOwner { user_id: user })
+        .await?;
+
+    let mut receiving = Store::new("ownerless_head_destination").await;
+    let mut registry = SpiiceRegistry::new();
+    registry.try_add_contract(&CONTRACT)?;
+    receiving.engine = Arc::new(Engine::new_or_panic_for_tests(
+        registry.try_freeze()?,
+        Arc::new(receiving.pg.clone()).storage_ports(),
+    ));
+    let mut tx = receiving.pg.platform_scope_for_host().begin().await?;
+    sqlx::query("CREATE TABLE proxiima_core.ownerless_head_fixture (handle uuid PRIMARY KEY)")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("INSERT INTO proxiima_core.ownerless_head_fixture (handle) VALUES ($1)")
+        .bind(note.handle)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    assert_eq!(
+        receiving.refused(&stream).await,
+        OwnerImportRefusal::SeriesHeld {
+            handle: note.handle,
+            owner: None,
+        }
+    );
+
+    sqlx::query("UPDATE proxiima_core.ownerless_head_fixture SET handle = $1 WHERE handle = $2")
+        .bind(Uuid::now_v7())
+        .bind(note.handle)
+        .execute(receiving.pg.pool_for_tests())
+        .await?;
+    let receipt = receiving.import(&stream).await?;
+    assert_eq!(receipt.written.get("proxiima_core.memory"), Some(&1));
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_second_import_and_two_at_once_are_refused_by_handle() -> TestResult {
     let source = Store::new("owner_import_twice_a").await;
     let history = History::write(&source).await?;

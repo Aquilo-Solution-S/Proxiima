@@ -45,9 +45,14 @@ the command. To stop the database too, use the Compose project named
 `proxiima-export-…` for this checkout as listed by `docker compose ls`.
 Stopping the project preserves its volume.
 
-If the first Postgres bootstrap was interrupted, remove its incomplete development
-volume with `docker compose -f docker-compose.dev.yml -p <project> down --volumes` (use
-the checkout's `proxiima-export-…` project listed by `docker compose ls --all`) and rerun the opener.
+If the first Postgres bootstrap was interrupted, choose the checkout's
+`proxiima-export-…` project from `docker compose ls --all`, replace `<project>`
+in the commands below to remove its incomplete Postgres volume, and rerun the opener.
+
+```sh
+docker compose -f docker-compose.dev.yml -p '<project>' rm --stop --force postgres
+docker volume rm '<project>_proxiima_dev_pgdata'
+```
 
 ## 1. Boot Postgres
 
