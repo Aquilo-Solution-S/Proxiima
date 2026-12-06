@@ -22,6 +22,8 @@ pub enum OwnerExportArchiveError {
     ReadStream(#[source] io::Error),
     #[error("{OWNER_EXPORT_ENTRY} must start with an engine export header")]
     FirstRecord,
+    #[error(transparent)]
+    InvalidStream(#[from] proxiima_core::OwnerImportRefusal),
 }
 
 /// Read the engine JSON Lines stream from an owner export ZIP.
@@ -38,6 +40,36 @@ pub enum OwnerExportArchiveError {
 pub fn read_owner_export_archive(
     source: impl Read + Seek,
 ) -> Result<Vec<u8>, OwnerExportArchiveError> {
+    let bytes = unzip_owner_export(source)?;
+    let first_line = bytes
+        .split(|&byte| byte == b'\n')
+        .next()
+        .unwrap_or_default();
+    if !matches!(
+        serde_json::from_slice(first_line),
+        Ok(OwnerExportRecord::Header(_))
+    ) {
+        return Err(OwnerExportArchiveError::FirstRecord);
+    }
+    Ok(bytes)
+}
+
+/// Extract the declared stream from a ZIP and parse it once before inspecting
+/// its header or passing it to the engine's import transaction.
+///
+/// # Errors
+///
+/// Returns an archive error for an invalid ZIP or a refusal for an invalid stream.
+pub fn parse_owner_export_archive(
+    source: impl Read + Seek,
+) -> Result<proxiima_core::owner_inverse::OwnerExportStream, OwnerExportArchiveError> {
+    let bytes = unzip_owner_export(source)?;
+    Ok(proxiima_core::owner_inverse::OwnerExportStream::parse(
+        &bytes,
+    )?)
+}
+
+fn unzip_owner_export(source: impl Read + Seek) -> Result<Vec<u8>, OwnerExportArchiveError> {
     let invalid_zip = |err: zip::result::ZipError| OwnerExportArchiveError::InvalidZip(err.into());
     let mut archive = ZipArchive::new(source).map_err(invalid_zip)?;
     if archive.has_duplicate_names() {
@@ -60,16 +92,6 @@ pub fn read_owner_export_archive(
     stream
         .read_to_end(&mut bytes)
         .map_err(OwnerExportArchiveError::ReadStream)?;
-    let first_line = bytes
-        .split(|&byte| byte == b'\n')
-        .next()
-        .unwrap_or_default();
-    if !matches!(
-        serde_json::from_slice(first_line),
-        Ok(OwnerExportRecord::Header(_))
-    ) {
-        return Err(OwnerExportArchiveError::FirstRecord);
-    }
     Ok(bytes)
 }
 

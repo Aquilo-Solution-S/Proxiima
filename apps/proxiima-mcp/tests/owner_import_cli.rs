@@ -118,6 +118,85 @@ async fn imports_a_core_archive_and_leaves_prior_rows_intact_on_refusal() -> Tes
     Ok(())
 }
 
+#[tokio::test]
+async fn local_import_bootstraps_and_only_accepts_a_repeat_for_the_same_owner() -> TestResult {
+    let (stream, owner, handle, store_number) = local_archive(None).await?;
+    let (other_stream, other_owner, _, other_store_number) = local_archive(Some(handle)).await?;
+    assert_ne!(other_owner, owner);
+    assert_eq!(other_store_number, store_number);
+
+    let database = SplitRoleDb::create("local_archive_destination", &[]).await?;
+    let files = tempfile::tempdir()?;
+    let archive = files.path().join("export.zip");
+    let import = || {
+        common::owner_import_command(&database, "", "import")
+            .env_remove("PROXIIMA_STORE_NUMBER")
+            .arg("--local")
+            .arg(&archive)
+            .output()
+    };
+    common::write_owner_archive(&archive, &stream)?;
+    let first = import()?;
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let expected = json!({"owner": owner, "store_number": store_number, "already_imported": false});
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&first.stdout)?,
+        expected
+    );
+    let pool = sqlx::PgPool::connect(&database.admin_url()).await?;
+    let after = imported_rows(&pool).await?;
+
+    let repeat = import()?;
+    assert!(
+        repeat.status.success(),
+        "{}",
+        String::from_utf8_lossy(&repeat.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&repeat.stdout)?,
+        json!({"owner": owner, "store_number": store_number, "already_imported": true})
+    );
+    assert_eq!(imported_rows(&pool).await?, after);
+
+    common::write_owner_archive(&archive, &other_stream)?;
+    assert_refusal(
+        &import()?,
+        &format!("this store already holds the series {handle}"),
+    );
+    assert_eq!(imported_rows(&pool).await?, after);
+    Ok(())
+}
+
+async fn local_archive(handle: Option<Uuid>) -> TestResult<(Vec<u8>, OwnerId, Uuid, u16)> {
+    let (source, _source_db) = fresh_pg("local_archive_source").await;
+    let user = UserId::new(Uuid::now_v7());
+    let owner = OwnerId::from(user);
+    create_user(source.pool_for_tests(), user).await?;
+    let note = TestNote::new("garden", "sow beans after the frost");
+    let note = match handle {
+        Some(handle) => note.handle(handle),
+        None => note,
+    };
+    let written = note.create(&source, owner).await?;
+    let engine = Engine::new_or_panic_for_tests(
+        SpiiceRegistry::new().freeze_or_panic_for_tests(),
+        Arc::new(source).storage_ports(),
+    );
+    let mut stream = Vec::new();
+    engine
+        .export_owner(
+            &AuthzContext::for_subject(user, AuthPath::System),
+            OwnerExportTarget::PersonalOwner { user_id: user },
+            &mut stream,
+        )
+        .await?;
+    Ok((stream, owner, written.handle, engine.store_number()))
+}
+
 fn with_unsupported_surface(
     body: &[u8],
     mut trailer: proxiima::OwnerExportTrailer,

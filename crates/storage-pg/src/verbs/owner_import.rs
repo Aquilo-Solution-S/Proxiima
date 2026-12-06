@@ -131,8 +131,7 @@ async fn read(
         .execute(tx.as_mut())
         .await
         .map_err(map_err)?;
-    let series = series_homes(surfaces);
-    refuse_on!(no_series_held(tx, &series, surfaces, &import.series_handles()).await?);
+    refuse_on!(no_series_held(tx, surfaces, import).await?);
     refuse_on!(no_endpoint_arrives(tx, surfaces, import.versions()).await?);
     // The exact pins this import writes to an endpoint, each from its source
     // version: the only pins the pin checks admit to an absent target.
@@ -238,53 +237,59 @@ async fn owner_kind_admits(
     Ok(Ok(()))
 }
 
-/// Every memory and goal series table this store declares, with the column
-/// its versions' `t` is stored under.
-fn series_homes(surfaces: &OwnerSurfaces) -> Vec<(PgIdent, &'static str)> {
-    surfaces
-        .surfaces()
-        .iter()
-        .filter_map(|surface| {
-            proxiima_core::owner_inverse::series_column(surface)
-                .and_then(|column| Some((PgIdent::table(surface.table).ok()?, column)))
-        })
-        .collect()
-}
-
-/// The first of `handles` a series table or a series head here already
-/// holds, refused by its handle.
+/// Refuse a held memory or goal series. Prefer a collision with another owner so a caller
+/// recognizing a repeat import cannot overlook it.
 async fn no_series_held(
     tx: &mut Transaction<'static, Postgres>,
-    series: &[(PgIdent, &'static str)],
     surfaces: &OwnerSurfaces,
-    handles: &BTreeSet<Uuid>,
+    import: &OwnerImport,
 ) -> Refusable<()> {
-    let handles = handles.iter().copied().collect::<Vec<_>>();
-    let heads = surfaces
-        .surfaces()
-        .iter()
-        .filter(|surface| surface.import == ImportRule::Rebuilt(Rebuild::SeriesHead))
-        .map(|surface| PgIdent::table(surface.table))
-        .collect::<Result<Vec<_>, _>>()?;
+    let handles = import.series_handles().into_iter().collect::<Vec<_>>();
+    let owner = import.owner();
+    let candidates = surfaces.surfaces().iter().filter(|surface| {
+        proxiima_core::owner_inverse::series_column(surface).is_some()
+            || surface.import == ImportRule::Rebuilt(Rebuild::SeriesHead)
+    });
     let column = PgIdent::column(SERIES_HANDLE_COLUMN)?;
-    for table in series.iter().map(|(table, _)| table).chain(heads.iter()) {
+    let mut same_owner = None;
+    for surface in candidates {
+        let table = PgIdent::table(surface.table)?;
+        let owner_column = PgIdent::column(surface.owner_column.ok_or_else(|| {
+            StorageError::ConstraintViolation(format!(
+                "{} has no series owner column",
+                surface.table
+            ))
+        })?)?;
         let mut sql = SqlText::new("SELECT ");
         sql.push_ident(&column)
+            .push(", ")
+            .push_ident(&owner_column)
             .push(" FROM ")
-            .push_ident(table)
+            .push_ident(&table)
             .push(" WHERE ")
             .push_ident(&column)
-            .push(" = ANY($1) ORDER BY 1 LIMIT 1");
-        let held: Option<Uuid> = sqlx::query_scalar(sql)
+            .push(" = ANY($1) ORDER BY ")
+            .push_ident(&owner_column)
+            .push(" = $2, 1 LIMIT 1");
+        let held: Option<(Uuid, Uuid)> = sqlx::query_as(sql)
             .bind(&handles)
+            .bind(owner.into_inner())
             .fetch_optional(tx.as_mut())
             .await
             .map_err(map_err)?;
-        if let Some(handle) = held {
-            return Ok(Err(OwnerImportRefusal::SeriesHeld { handle }));
+        if let Some((handle, held_by)) = held {
+            let held_by = OwnerId::from(held_by);
+            let refusal = OwnerImportRefusal::SeriesHeld {
+                handle,
+                owner: held_by,
+            };
+            if held_by != owner {
+                return Ok(Err(refusal));
+            }
+            same_owner.get_or_insert(refusal);
         }
     }
-    Ok(Ok(()))
+    Ok(same_owner.map_or(Ok(()), Err))
 }
 
 /// The first endpoint the pin checks would not admit, refused: a row here,

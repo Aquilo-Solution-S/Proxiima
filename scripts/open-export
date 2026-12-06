@@ -18,7 +18,6 @@ import tempfile
 import time
 from urllib.error import URLError
 from urllib.request import ProxyHandler, Request, build_opener
-from zipfile import BadZipFile, ZipFile
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -30,19 +29,6 @@ def port(name, default):
     if not 1 <= value <= 65535:
         raise ValueError(f"{name} must be a port from 1 to 65535")
     return value
-
-
-def store_number(archive):
-    # This is a configuration hint. The import CLI validates the ZIP, header,
-    # matching store number, and the complete stream before writing anything.
-    with ZipFile(archive) as bundle, bundle.open("export.jsonl") as stream:
-        header = json.loads(stream.readline(65536))
-    if not isinstance(header, dict) or header.get("record") != "header":
-        raise ValueError("export.jsonl must start with an engine export header")
-    number = header.get("store_number")
-    if type(number) is not int or not 0 <= number <= 65535:
-        raise ValueError("export header has an invalid store number")
-    return str(number)
 
 
 def compose_project(pg_port, passwords):
@@ -61,30 +47,6 @@ def compose_project(pg_port, passwords):
     bootstrap.chmod(0o644)
     env["PROXIIMA_DEV_PG_INIT_SQL"] = str(bootstrap)
     return command, env
-
-
-def restore(binary, archive, digest, compose, compose_env, db_env):
-    postgres = [*compose, "exec", "-T", "--user", "postgres", "postgres", "sh", "-ec"]
-    stored = subprocess.check_output(
-        [*postgres, 'if [ -f "$PGDATA/open-export.json" ]; then cat "$PGDATA/open-export.json"; fi'],
-        env=compose_env,
-    )
-    if stored:
-        prior = json.loads(stored)
-        if prior["sha256"] != digest:
-            raise ValueError("this checkout's local store already holds a different export; use another checkout")
-        print("Archive already imported.", flush=True)
-        return prior["owner"]
-
-    subprocess.run([binary, "migrate"], env=db_env, check=True)
-    receipt = json.loads(subprocess.check_output([binary, "import", archive], env=db_env))
-    record = json.dumps({"sha256": digest, "owner": receipt["owner"]}).encode()
-    subprocess.run(
-        [*postgres, 'umask 077; cat > "$PGDATA/open-export.next"; '
-                    'mv "$PGDATA/open-export.next" "$PGDATA/open-export.json"; sync -f "$PGDATA"'],
-        env=compose_env, input=record, check=True,
-    )
-    return receipt["owner"]
 
 
 def start(stack, command, **kwargs):
@@ -149,8 +111,9 @@ def serve(owner, mcp, idp, mcp_port, db_env):
                                "--key-file", STATE / "issuer.pkcs8", "--server-url", base,
                                "--connection-json"], stdout=subprocess.PIPE)
         connection = issuer_connection(issuer)
+        no_proxy = ",".join(filter(None, (db_env.get("NO_PROXY"), db_env.get("no_proxy"), "127.0.0.1")))
         server = start(stack, [mcp, "--bind", f"127.0.0.1:{mcp_port}"], env=dict(
-            db_env, PROXIIMA_PUBLIC_URL=base, PROXIIMA_TOOL_PROFILE="full",
+            db_env, NO_PROXY=no_proxy, no_proxy=no_proxy, PROXIIMA_PUBLIC_URL=base, PROXIIMA_TOOL_PROFILE="full",
             PROXIIMA_OIDC_ISSUER=connection["issuer"], PROXIIMA_OIDC_AUDIENCE=connection["audience"],
             PROXIIMA_OIDC_SUBJECT_MAP_JSON=json.dumps(connection["subject_map"]),
         ))
@@ -158,9 +121,12 @@ def serve(owner, mcp, idp, mcp_port, db_env):
         path = STATE / "connection.json"
         write_private_json(path, {key: connection[key] for key in ("url", "headers")})
         stack.callback(path.unlink, missing_ok=True)
-        print(f"MCP ready at {connection['url']}. Read connection details from {path}.", flush=True)
-        print("Press Ctrl-C to stop the local issuer and MCP server.", flush=True)
-        raise RuntimeError(f"MCP server exited with status {server.wait()}")
+        try:
+            print(f"MCP ready at {connection['url']}. Read connection details from {path}.", flush=True)
+            print("Press Ctrl-C to stop the local issuer and MCP server.", flush=True)
+            raise RuntimeError(f"MCP server exited with status {server.wait()}")
+        except KeyboardInterrupt:
+            return
 
 
 def write_private_json(path, value):
@@ -207,15 +173,12 @@ def open_export(archive):
                         "-p", "proxiima-dev-idp"], check=True)
         mcp = target / "debug" / "proxiima-mcp"
         idp = mcp.with_name("dev-idp")
-        with tempfile.TemporaryDirectory(dir=STATE) as staged:
-            snapshot = Path(staged) / "export.zip"
-            shutil.copyfile(archive, snapshot)
-            db_env["PROXIIMA_STORE_NUMBER"] = store_number(snapshot)
-            with snapshot.open("rb") as source:
-                digest = hashlib.file_digest(source, "sha256").hexdigest()
-            subprocess.run([*compose, "up", "-d", "--wait", "postgres"], env=compose_env, check=True)
-            owner = restore(mcp, snapshot, digest, compose, compose_env, db_env)
-        serve(owner, mcp, idp, mcp_port, db_env)
+        subprocess.run([*compose, "up", "-d", "--wait", "postgres"], env=compose_env, check=True)
+        imported = json.loads(subprocess.check_output([mcp, "import", "--local", archive], env=db_env))
+        if imported["already_imported"]:
+            print("Archive already imported.", flush=True)
+        db_env["PROXIIMA_STORE_NUMBER"] = str(imported["store_number"])
+        serve(imported["owner"], mcp, idp, mcp_port, db_env)
 
 
 def interrupted(_signum, _frame):
@@ -230,8 +193,9 @@ def main():
     try:
         open_export(archive)
     except KeyboardInterrupt:
-        return 0
-    except (OSError, ValueError, BadZipFile, KeyError, RuntimeError) as error:
+        print("open-export interrupted before MCP was ready.", file=sys.stderr)
+        return 1
+    except (OSError, ValueError, KeyError, RuntimeError) as error:
         print(f"open-export: {error}", file=sys.stderr)
         return 1
     except subprocess.CalledProcessError:

@@ -21,10 +21,10 @@ use std::sync::Arc;
 use proxiima::spiice::SpiiceBundle;
 use proxiima::{
     AppContext, AppInfo, AuthzContext, ConnectedStorage, EmbeddingRuntimePolicy,
-    OwnerExportArchiveError, OwnerImportError, OwnerImportReceipt, OwnerRoles, Proxiima,
-    ProxiimaError, RunningProxiima, RuntimeBuilder, Setting, SpiiceApp, SpiiceServiceError,
-    SpiiceServices, StorageProxiima, StorageUploadSweeper, UserId,
-    embedding_runtime_policy_from_lookup, read_owner_export_archive,
+    OwnerExportArchiveError, OwnerExportTarget, OwnerImportError, OwnerImportReceipt,
+    OwnerImportRefusal, OwnerRoles, Proxiima, ProxiimaError, RunningProxiima, RuntimeBuilder,
+    Setting, SpiiceApp, SpiiceServiceError, SpiiceServices, StorageProxiima, StorageUploadSweeper,
+    UserId, embedding_runtime_policy_from_lookup, parse_owner_export_archive,
 };
 use proxiima_core::embedding::{
     BoundEmbeddingClient, EmbeddingRouter, QueryInstruction, QueryInstructions, QueryTask,
@@ -329,26 +329,65 @@ async fn run_import(
     config: ImportConfig,
     lookup: impl EnvLookup + Send + Sync,
 ) -> Result<(), CliError> {
+    let ImportConfig {
+        archive,
+        database_url,
+        local,
+    } = config;
     let stream = tokio::task::spawn_blocking(move || {
-        let file = std::fs::File::open(config.archive).map_err(CliError::OpenArchive)?;
-        Ok::<_, CliError>(read_owner_export_archive(std::io::BufReader::new(file))?)
+        let file = std::fs::File::open(archive).map_err(CliError::OpenArchive)?;
+        Ok::<_, CliError>(parse_owner_export_archive(std::io::BufReader::new(file))?)
     })
     .await
     .map_err(CliError::ArchiveTask)??;
-    let booted = maintenance_app(config.database_url, lookup)
-        .boot_engine()
-        .await?;
+    let owner = stream.header().owner;
+    let store_number = stream.header().store_number;
+    let mut app = maintenance_app(database_url, lookup);
+    if local {
+        if !matches!(
+            stream.header().target,
+            OwnerExportTarget::PersonalOwner { .. }
+        ) {
+            return Err(CliError::Args(ArgsError::Invalid(
+                "local import requires a personal export".into(),
+            )));
+        }
+        app = app.configure(|b| b.store_number(store_number));
+    }
+    let booted = match app.boot_engine().await {
+        Err(ProxiimaError::MigrationRequired { .. }) if local => {
+            app.migrate().await?;
+            app.boot_engine().await?
+        }
+        result => result?,
+    };
     // The operator uses the engine's system authority. The engine resolves
     // the destination owner from the validated stream.
     let operator = AuthzContext::for_system(
         booted.system_authority(),
         OwnerRoles::empty_for_subject(UserId::new(uuid::Uuid::nil())),
     );
-    let receipt = booted
-        .engine()
-        .import_owner(&operator, &mut stream.as_slice())
-        .await?;
-    write_import_receipt(io::stdout().lock(), &receipt)
+    let already_imported = match booted.engine().import_owner_stream(&operator, stream).await {
+        Ok(receipt) if !local => return write_import_receipt(io::stdout().lock(), &receipt),
+        Ok(_) => false,
+        Err(OwnerImportError::Refused(OwnerImportRefusal::SeriesHeld {
+            owner: held_by, ..
+        })) if local && held_by == owner => true,
+        Err(error) => return Err(error.into()),
+    };
+    let connection = serde_json::json!({
+        "owner": owner,
+        "store_number": store_number,
+        "already_imported": already_imported,
+    });
+    let mut output = io::stdout().lock();
+    writeln!(output, "{connection}")
+        .and_then(|()| output.flush())
+        .map_err(if already_imported {
+            CliError::LocalImportStatus
+        } else {
+            CliError::ImportReceipt
+        })
 }
 
 fn write_import_receipt(
@@ -1255,6 +1294,8 @@ pub enum CliError {
     Import(#[from] OwnerImportError),
     #[error("the import committed, but its receipt could not be written: {0}")]
     ImportReceipt(#[source] io::Error),
+    #[error("the local import status could not be written: {0}")]
+    LocalImportStatus(#[source] io::Error),
 }
 
 impl CliError {

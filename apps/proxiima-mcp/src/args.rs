@@ -100,6 +100,7 @@ Import an owner export ZIP into a migrated database and print its JSON receipt.
 Exit status 2 means the import committed and the receipt could not be written.
 
 Optional:
+  --local                 Prepare a local personal store and report the owner and store number\n\
   --database-url <URL>     Postgres URL (defaults to DATABASE_URL or proxiima_dev)
   -h, --help               Print this message
 ";
@@ -107,6 +108,7 @@ Optional:
 pub(crate) struct ImportConfig {
     pub archive: PathBuf,
     pub database_url: String,
+    pub local: bool,
 }
 
 pub const MAINTAIN_USAGE: &str = "\
@@ -415,9 +417,11 @@ pub(crate) fn parse_import_args(
 ) -> Result<ImportConfig, ArgsError> {
     let mut archive = None;
     let mut database_url = None;
+    let mut local = false;
     let mut flags = Flags::new(args);
     while let Some(arg) = flags.next_flag()? {
         match arg.as_str() {
+            "--local" => local = true,
             "--database-url" => database_url = Some(flags.value("--database-url")?),
             other if other.starts_with('-') => return Err(unknown_flag(other)),
             _ if archive.is_some() => {
@@ -430,6 +434,7 @@ pub(crate) fn parse_import_args(
         archive: archive
             .ok_or_else(|| ArgsError::Invalid("import requires an archive path".into()))?,
         database_url: database_url.unwrap_or_else(database_url_from_env),
+        local,
     })
 }
 

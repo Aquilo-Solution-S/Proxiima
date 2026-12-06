@@ -371,9 +371,22 @@ impl Engine {
                 format!("the owner import source could not be read: {err}"),
             ))
         })?;
+        let stream = OwnerExportStream::parse(&bytes).map_err(OwnerImportError::Refused)?;
+        self.import_owner_stream(authz, stream).await
+    }
+
+    /// Import a parsed export stream through the owner's normal import transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same admission, refusal and storage errors as [`Self::import_owner`].
+    pub async fn import_owner_stream(
+        &self,
+        authz: &AuthzContext,
+        stream: OwnerExportStream,
+    ) -> Result<OwnerImportReceipt, OwnerImportError> {
         let surfaces = self.owner_surfaces();
-        let import = OwnerExportStream::parse(&bytes)
-            .and_then(|stream| OwnerImport::stage(stream, &surfaces, self.store_number()))
+        let import = OwnerImport::stage(stream, &surfaces, self.store_number())
             .map_err(OwnerImportError::Refused)?;
         if !self
             .import_authority_grants(authz, import.target())
