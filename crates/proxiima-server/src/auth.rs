@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use proxiima_core::{
-    AuthError, AuthPath, Authenticator, AuthzContext, Credentials, ForwardedBinding, GroupId,
+    AuthError, AuthPath, Authenticator, AuthzContext, Credentials, ForwardedBinding,
     OwnerAccessPort, OwnerId, ServedSurface, authenticate,
 };
 
@@ -109,29 +109,6 @@ impl ResolvedAuth {
     pub(crate) const fn verified_forwarded_owner(&self) -> Option<OwnerId> {
         self.authz.verified_forwarded_owner()
     }
-
-    /// Whether the eager map already carries the selected owner.
-    fn carries(&self, owner: OwnerId) -> bool {
-        self.authz.role_for_owner(&owner).is_some()
-    }
-
-    /// Resolve one missing Group role through the host access port and merge it
-    /// into the authenticated map; missing answers leave the map unchanged.
-    async fn filled_from(self, port: Option<&dyn OwnerAccessPort>, group: GroupId) -> Option<Self> {
-        let Some(port) = port else {
-            return Some(self);
-        };
-        Some(Self {
-            authz: self
-                .authz
-                .with_authenticated_group_role(port, group)
-                .await
-                .or_else(|| {
-                    tracing::warn!("mcp edge: per-group access resolution failed");
-                    None
-                })?,
-        })
-    }
 }
 
 /// Edge resolver replacing the probe-by-UUID auth store. Composition
@@ -195,17 +172,14 @@ impl EdgeAuth {
     ///
     /// # Errors
     ///
-    /// Returns the host authentication error, or [`AuthError::InvalidCredentials`] when
-    /// the authenticated request cannot bind to `owner`.
+    /// Returns the host authentication error or the selected owner's binding error.
     pub async fn resolve(
         &self,
         raw_bearer: &str,
         owner: OwnerId,
     ) -> Result<AuthContext, AuthError> {
         let resolved = self.resolve_unbound(raw_bearer.to_owned()).await?;
-        self.bind_to_owner(resolved, owner)
-            .await
-            .ok_or(AuthError::InvalidCredentials)
+        self.bind_to_owner(resolved, owner).await
     }
 
     /// Bind an authenticated request to its selected default owner. Verified
@@ -216,10 +190,10 @@ impl EdgeAuth {
         &self,
         resolved: ResolvedAuth,
         owner: OwnerId,
-    ) -> Option<AuthContext> {
+    ) -> Result<AuthContext, AuthError> {
         match self.bind_erase_caller(resolved, owner).await? {
-            EraseCaller::Bound(auth) => Some(auth),
-            EraseCaller::Unregistered(_) => None,
+            EraseCaller::Bound(auth) => Ok(auth),
+            EraseCaller::Unregistered(_) => Err(AuthError::InvalidCredentials),
         }
     }
 
@@ -229,48 +203,37 @@ impl EdgeAuth {
         &self,
         resolved: ResolvedAuth,
         owner: OwnerId,
-    ) -> Option<EraseCaller> {
+    ) -> Result<EraseCaller, AuthError> {
+        let port = self.owner_access.as_deref();
         if resolved.verified_forwarded_owner().is_some() {
-            return match resolved
-                .authz
-                .bind_forwarded_owner(self.owner_access.as_deref()?, owner)
-                .await?
-            {
+            let port = port.ok_or(AuthError::InvalidCredentials)?;
+            return match resolved.authz.bind_forwarded_owner(port, owner).await? {
                 ForwardedBinding::Registered(authz) => {
-                    Some(EraseCaller::Bound(AuthContext::bound(authz, owner)))
+                    Ok(EraseCaller::Bound(AuthContext::bound(authz, owner)))
                 }
                 ForwardedBinding::Unregistered(authz) => {
-                    Some(EraseCaller::Unregistered(UnregisteredOwner {
+                    Ok(EraseCaller::Unregistered(UnregisteredOwner {
                         owner,
                         authz,
                     }))
                 }
             };
         }
-        if let Some(port) = self.owner_access.as_deref()
-            && port
-                .is_forwarder(resolved.authz.subject())
-                .inspect_err(|error| {
-                    tracing::warn!(%error, "mcp edge: forwarding policy resolution failed");
-                })
-                .ok()?
+        let mut authz = resolved.authz;
+        if let Some(port) = port
+            && port.is_forwarder(authz.subject()).inspect_err(|error| {
+                tracing::warn!(%error, "mcp edge: forwarding policy resolution failed");
+            })?
         {
-            return None;
+            return Err(AuthError::InvalidCredentials);
         }
-        let resolved = if resolved.carries(owner) {
-            resolved
-        } else {
-            resolved
-                .filled_from(self.owner_access.as_deref(), owner.as_group())
-                .await?
-        };
-        if !resolved.carries(owner) {
-            return None;
+        if authz.role_for_owner(&owner).is_none() {
+            let port = port.ok_or(AuthError::InvalidCredentials)?;
+            authz = authz
+                .with_authenticated_group_role(port, owner.as_group())
+                .await?;
         }
-        Some(EraseCaller::Bound(AuthContext::bound(
-            resolved.authz,
-            owner,
-        )))
+        Ok(EraseCaller::Bound(AuthContext::bound(authz, owner)))
     }
 
     /// Authenticate `raw_bearer` on an accepted path without narrowing to

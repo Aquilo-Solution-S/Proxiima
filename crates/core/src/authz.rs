@@ -1136,41 +1136,44 @@ impl AuthzContext {
     /// registered owner's context is sealed to that one owner with the
     /// non-managing policy ceiling, met with the claim's reach. An
     /// unregistered owner's context keeps the verified credential and holds
-    /// no role. A missing/expired credential, mismatched selection, a subject
-    /// the policy does not name or a failed policy/registry lookup returns
-    /// `None`.
+    /// no role.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuthError::InvalidCredentials`] for a missing or expired credential,
+    /// mismatched selection, or refused subject. A temporarily unavailable policy or
+    /// registry read returns [`AuthError::Unavailable`].
     pub async fn bind_forwarded_owner(
         &self,
         port: &dyn OwnerAccessPort,
         owner: OwnerId,
-    ) -> Option<ForwardedBinding> {
-        let scope = self.owner_scope()?;
+    ) -> Result<ForwardedBinding, AuthError> {
+        let scope = self.owner_scope().ok_or(AuthError::InvalidCredentials)?;
         // `Proxiima.Authentication.forwardingChecks`.
-        let claim = self.forwarded.filter(|claim| claim.owner == owner)?;
+        let claim = self
+            .forwarded
+            .filter(|claim| claim.owner == owner)
+            .ok_or(AuthError::InvalidCredentials)?;
         if scope.is_expired() {
-            return None;
+            return Err(AuthError::InvalidCredentials);
         }
         let subject = self.subject();
-        if !port
-            .is_forwarder(subject)
-            .inspect_err(|error| {
-                tracing::warn!(%error, "forwarded owner: policy resolution failed");
-            })
-            .ok()?
-        {
-            return None;
+        if !port.is_forwarder(subject).inspect_err(|error| {
+            tracing::warn!(%error, "forwarded owner: policy resolution failed");
+        })? {
+            return Err(AuthError::InvalidCredentials);
         }
         let role = match port
             .resolve_forwarded_owner_role(subject, owner)
             .await
             .inspect_err(|error| {
                 tracing::warn!(%error, "forwarded owner: registry resolution failed");
-            })
-            .ok()??
+            })?
+            .ok_or(AuthError::InvalidCredentials)?
         {
             ForwardedOwner::Registered(role) => role,
             ForwardedOwner::Unregistered => {
-                return Some(ForwardedBinding::Unregistered(self.clone()));
+                return Ok(ForwardedBinding::Unregistered(self.clone()));
             }
         };
         // Forwarded authority uses only the selected owner's capped role,
@@ -1187,6 +1190,7 @@ impl AuthzContext {
         ));
         next.narrowed_to_owner(owner)
             .map(ForwardedBinding::Registered)
+            .ok_or(AuthError::InvalidCredentials)
     }
 
     #[must_use]
@@ -1429,24 +1433,36 @@ impl AuthzContext {
 
     /// Resolve one missing group through the trusted host port while keeping
     /// the authenticated subject private to this operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuthError::Unavailable`] when the role read is temporarily unavailable,
+    /// or [`AuthError::InvalidCredentials`] if the credential cannot carry the role.
     pub async fn with_authenticated_group_role(
         &self,
         port: &dyn OwnerAccessPort,
         group: GroupId,
-    ) -> Option<Self> {
-        if self.forwarded.is_some() {
-            return None;
+    ) -> Result<Self, AuthError> {
+        if self.forwarded.is_some() || self.confined_owner().is_some() {
+            return Err(AuthError::InvalidCredentials);
         }
-        let scope = self.owner_scope()?;
+        let scope = self.owner_scope().ok_or(AuthError::InvalidCredentials)?;
         if scope.is_expired() {
-            return None;
+            return Err(AuthError::InvalidCredentials);
         }
-        let subject = self.subject();
-        let role = port.resolve_group_role(subject, group).await.ok()??;
-        let scope = scope.add_group_role(group, role)?;
+        let role = port
+            .resolve_group_role(self.subject(), group)
+            .await
+            .inspect_err(|error| {
+                tracing::warn!(%error, "group role: access resolution failed");
+            })?
+            .ok_or(AuthError::InvalidCredentials)?;
+        let scope = scope
+            .add_group_role(group, role)
+            .ok_or(AuthError::InvalidCredentials)?;
         let mut next = self.clone();
         next.owner_scope = OwnerScopeState::Sealed(scope);
-        Some(next)
+        Ok(next)
     }
 
     #[must_use]

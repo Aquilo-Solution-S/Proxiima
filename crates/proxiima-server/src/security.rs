@@ -674,8 +674,9 @@ async fn erase_auth(
             return Problem::owner_selection_refused(&path).into_response();
         }
     };
-    let Some(caller) = state.auth.bind_erase_caller(resolved, owner).await else {
-        return unauthorized(&state, &path);
+    let caller = match state.auth.bind_erase_caller(resolved, owner).await {
+        Ok(caller) => caller,
+        Err(error) => return auth_refusal(&error, &state, &path),
     };
     request.extensions_mut().insert(caller);
     next.run(request).await
@@ -720,12 +721,12 @@ async fn mcp_auth(
             return Problem::owner_selection_refused(&path).into_response();
         }
     };
-    let Some(ctx) = state.auth.bind_to_owner(resolved, selected_owner).await else {
-        return if via_session {
-            refuse_in_session(request, &path).await
-        } else {
-            unauthorized(&state, &path)
-        };
+    let ctx = match state.auth.bind_to_owner(resolved, selected_owner).await {
+        Ok(ctx) => ctx,
+        Err(AuthError::AuthRequired | AuthError::InvalidCredentials) if via_session => {
+            return refuse_in_session(request, &path).await;
+        }
+        Err(error) => return auth_refusal(&error, &state, &path),
     };
     let principal = ctx.authz.principal();
     let expires_at = ctx.authz.expires_at();

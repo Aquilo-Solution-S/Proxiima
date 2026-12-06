@@ -1053,8 +1053,8 @@ async fn forwarded(group: OwnerId, read: AccessCeiling, goals: GoalAccess) -> Op
     .bind_forwarded_owner(&port, group)
     .await
     {
-        Some(proxiima_core::ForwardedBinding::Registered(context)) => Some(context),
-        Some(proxiima_core::ForwardedBinding::Unregistered(_)) | None => None,
+        Ok(proxiima_core::ForwardedBinding::Registered(context)) => Some(context),
+        Ok(proxiima_core::ForwardedBinding::Unregistered(_)) | Err(_) => None,
     }
 }
 

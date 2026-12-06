@@ -705,7 +705,7 @@ async fn forwarded_owner_cannot_delegate_even_with_ordinary_membership() {
     )
     .with_expires_at(Some(SystemTime::now() + Duration::from_mins(1)))
     .seal_verified_scope();
-    let Some(crate::ForwardedBinding::Registered(forwarded)) =
+    let Ok(crate::ForwardedBinding::Registered(forwarded)) =
         pending.bind_forwarded_owner(&policy, owner).await
     else {
         panic!("the forwarder policy binds the registered owner");

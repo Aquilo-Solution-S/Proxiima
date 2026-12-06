@@ -23,9 +23,24 @@ pub enum AuthError {
     AuthRequired,
     #[error("invalid credentials")]
     InvalidCredentials,
-    /// A dependency needed to verify the credential is temporarily unavailable.
+    /// A dependency needed to verify the credential or bind its owner is temporarily unavailable.
     #[error("authentication temporarily unavailable")]
     Unavailable,
+}
+
+impl From<crate::AccessError> for AuthError {
+    fn from(error: crate::AccessError) -> Self {
+        use crate::AccessError;
+
+        match error {
+            AccessError::Unavailable(_) => Self::Unavailable,
+            AccessError::Resolution(_)
+            | AccessError::InvalidRow(_)
+            | AccessError::WriteExceedsRead
+            | AccessError::DerivedOwnerOverride
+            | AccessError::SubjectIsGroup(_) => Self::InvalidCredentials,
+        }
+    }
 }
 
 #[cfg(test)]
