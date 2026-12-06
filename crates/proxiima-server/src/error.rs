@@ -18,6 +18,16 @@ pub enum ServerError {
     InvalidOrigin(String),
     #[error("invalid host: {0}")]
     InvalidHost(String),
-    #[error("invalid request-header allowlist entry {0}")]
-    InvalidRequestHeader(String),
+    #[error("invalid request-header allowlist entry {position}{}: {reason}", named(.name.as_ref()))]
+    InvalidRequestHeader {
+        /// 1-based position in the supplied list, blank entries counted.
+        position: usize,
+        /// The header name (or prefix) the entry parsed to, when it parsed one.
+        name: Option<http::HeaderName>,
+        reason: &'static str,
+    },
+}
+
+fn named(name: Option<&http::HeaderName>) -> String {
+    name.map_or_else(String::new, |name| format!(" (`{name}`)"))
 }

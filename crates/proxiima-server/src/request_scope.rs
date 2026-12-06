@@ -37,26 +37,37 @@ impl RequestHeaderAllowlist {
     /// [`ServerError::InvalidRequestHeader`] for an entry that is not a
     /// valid header name, a bare `*`, or an entry that names or prefixes a
     /// credential header (`authorization`, `proxy-authorization`, `cookie`).
+    /// The error names the entry's position and, where one parsed, its
+    /// normalized (lowercase) header name.
     pub fn parse<I, S>(entries: I) -> Result<Self, ServerError>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
         let mut allowlist = Self::default();
-        for raw in entries {
+        for (index, raw) in entries.into_iter().enumerate() {
+            let position = index + 1;
             let entry = raw.as_ref().trim().to_ascii_lowercase();
             if entry.is_empty() {
                 continue;
             }
             if let Some(prefix) = entry.strip_suffix('*') {
-                if prefix.is_empty() || HeaderName::from_bytes(prefix.as_bytes()).is_err() {
-                    return Err(invalid(&entry, "a prefix must be a non-empty header name"));
-                }
+                let Ok(prefix_name) = HeaderName::from_bytes(prefix.as_bytes()) else {
+                    return Err(invalid(
+                        position,
+                        None,
+                        "a prefix must be a non-empty header name",
+                    ));
+                };
                 if CREDENTIAL_HEADERS
                     .iter()
                     .any(|credential| credential.starts_with(prefix))
                 {
-                    return Err(invalid(&entry, "the prefix matches a credential header"));
+                    return Err(invalid(
+                        position,
+                        Some(prefix_name),
+                        "the prefix matches a credential header",
+                    ));
                 }
                 if !allowlist.prefixes.contains(&prefix.to_owned()) {
                     allowlist.prefixes.push(prefix.to_owned());
@@ -64,9 +75,13 @@ impl RequestHeaderAllowlist {
                 continue;
             }
             let name = HeaderName::from_bytes(entry.as_bytes())
-                .map_err(|_| invalid(&entry, "not a header name"))?;
+                .map_err(|_| invalid(position, None, "not a header name"))?;
             if CREDENTIAL_HEADERS.contains(&name.as_str()) {
-                return Err(invalid(&entry, "credential headers never reach tools"));
+                return Err(invalid(
+                    position,
+                    Some(name),
+                    "credential headers never reach tools",
+                ));
             }
             if !allowlist.exact.contains(&name) {
                 allowlist.exact.push(name);
@@ -123,8 +138,12 @@ impl RequestHeaderAllowlist {
     }
 }
 
-fn invalid(entry: &str, reason: &str) -> ServerError {
-    ServerError::InvalidRequestHeader(format!("{entry:?}: {reason}"))
+fn invalid(position: usize, name: Option<HeaderName>, reason: &'static str) -> ServerError {
+    ServerError::InvalidRequestHeader {
+        position,
+        name,
+        reason,
+    }
 }
 
 /// The per-request service set: the host's request-extension bag plus the
@@ -224,6 +243,71 @@ mod tests {
             );
         }
         assert!(RequestHeaderAllowlist::parse(["not a header"]).is_err());
+    }
+
+    #[test]
+    fn a_refused_entry_is_named_by_position_and_normalized_header_name() {
+        use std::error::Error as _;
+
+        const NOT_A_NAME: &str = "invalid request-header allowlist entry 2: not a header name";
+        const BAD_PREFIX: &str =
+            "invalid request-header allowlist entry 2: a prefix must be a non-empty header name";
+        let cases: [(&[&str], usize, Option<&str>, &str); 8] = [
+            (&["x-ok", "ZQalpha zqbeta"], 2, None, NOT_A_NAME),
+            (&["x-ok", "zqalpha\nzqbeta"], 2, None, NOT_A_NAME),
+            (&["x-ok", "zqalpha=zqbeta*"], 2, None, BAD_PREFIX),
+            (&["x-ok", "zqalpha\u{0}*"], 2, None, BAD_PREFIX),
+            (&["x-ok", "*"], 2, None, BAD_PREFIX),
+            (
+                &["", "Cookie"],
+                2,
+                Some("cookie"),
+                "invalid request-header allowlist entry 2 (`cookie`): credential headers never reach tools",
+            ),
+            (
+                &["Auth*"],
+                1,
+                Some("auth"),
+                "invalid request-header allowlist entry 1 (`auth`): the prefix matches a credential header",
+            ),
+            (
+                &["x-ok", "Proxy-Authorization"],
+                2,
+                Some("proxy-authorization"),
+                "invalid request-header allowlist entry 2 (`proxy-authorization`): credential headers never reach tools",
+            ),
+        ];
+        for (entries, position, name, display) in cases {
+            let err = RequestHeaderAllowlist::parse(entries).expect_err("refused entry");
+            let ServerError::InvalidRequestHeader {
+                position: got_position,
+                name: got_name,
+                ..
+            } = &err
+            else {
+                panic!("{err:?}");
+            };
+            assert_eq!(*got_position, position, "{entries:?}");
+            assert_eq!(
+                got_name.as_ref().map(HeaderName::as_str),
+                name,
+                "{entries:?}"
+            );
+            assert_eq!(err.to_string(), display, "{entries:?}");
+            assert!(err.source().is_none(), "{entries:?}");
+            if name.is_none() {
+                // Neither rendering holds the entry or any piece of it.
+                let refused = entries[position - 1].to_ascii_lowercase();
+                let shown = format!("{err} {err:?}").to_ascii_lowercase();
+                let pieces = refused
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .filter(|piece| !piece.is_empty());
+                for piece in std::iter::once(refused.as_str()).chain(pieces) {
+                    assert!(!shown.contains(piece), "{piece:?} in {shown}");
+                }
+                assert!(!shown.contains('*'), "{shown}");
+            }
+        }
     }
 
     #[test]
