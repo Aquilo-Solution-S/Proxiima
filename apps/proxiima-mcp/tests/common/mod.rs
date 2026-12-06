@@ -51,6 +51,13 @@ pub async fn owner_access(
     .await?;
     migration.run_migrations().await?;
     migration.initialize_store_number(0).await?;
+    migrated_owner_access(runtime_url, platform_url).await
+}
+
+pub async fn migrated_owner_access(
+    runtime_url: &str,
+    platform_url: &str,
+) -> Result<proxiima_storage_pg::PgOwnerAccessResolver, Box<dyn std::error::Error>> {
     let scope = proxiima_storage_pg::PgPlatformScope::new(
         sqlx::PgPool::connect(platform_url).await?,
         schemas(),
@@ -60,4 +67,35 @@ pub async fn owner_access(
         sqlx::PgPool::connect(runtime_url).await?,
         scope,
     ))
+}
+
+use std::io::Write as _;
+use std::path::Path;
+use std::process::Command;
+
+pub fn owner_import_command(
+    database: &proxiima_pg_testkit::SplitRoleDb,
+    store_number: &str,
+    verb: &str,
+) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_proxiima-mcp"));
+    command.env_clear().arg(verb).envs([
+        ("DATABASE_URL", database.runtime_url()),
+        ("PROXIIMA_PLATFORM_DATABASE_URL", database.platform_url()),
+        ("PROXIIMA_STORE_NUMBER", store_number),
+    ]);
+    command
+}
+
+pub fn write_owner_archive(path: &Path, stream: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut archive = zip::ZipWriter::new(std::fs::File::create(path)?);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated)
+        .large_file(true);
+    archive.start_file(proxiima::OWNER_EXPORT_ENTRY, options)?;
+    archive.write_all(stream)?;
+    archive.start_file("home.json", options)?;
+    archive.write_all(b"{}")?;
+    archive.finish()?;
+    Ok(())
 }

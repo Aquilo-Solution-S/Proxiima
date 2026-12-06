@@ -23,11 +23,11 @@ CREATE EXTENSION IF NOT EXISTS pg_trgm;
 DO $roles$
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'proxiima_platform') THEN
-        CREATE ROLE proxiima_platform LOGIN PASSWORD 'proxiima-platform-dev'
+        CREATE ROLE proxiima_platform LOGIN
             NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT;
     END IF;
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'proxiima_runtime') THEN
-        CREATE ROLE proxiima_runtime LOGIN PASSWORD 'proxiima-runtime-dev'
+        CREATE ROLE proxiima_runtime LOGIN
             NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT;
     END IF;
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'proxiima_search') THEN
@@ -55,6 +55,10 @@ BEGIN
     EXECUTE format('GRANT CREATE ON DATABASE %I TO proxiima_platform', current_database());
 END
 $roles$;
+\getenv runtime_password PROXIIMA_DEV_PG_RUNTIME_PASSWORD
+\getenv platform_password PROXIIMA_DEV_PG_PLATFORM_PASSWORD
+ALTER ROLE proxiima_runtime PASSWORD :'runtime_password';
+ALTER ROLE proxiima_platform PASSWORD :'platform_password';
 GRANT proxiima_search TO proxiima_platform WITH ADMIN FALSE, INHERIT FALSE, SET TRUE;
 REVOKE proxiima_search FROM proxiima_runtime;
 GRANT proxiima_goal_reader TO proxiima_platform WITH ADMIN FALSE, INHERIT FALSE, SET TRUE;

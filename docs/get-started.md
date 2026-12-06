@@ -12,6 +12,44 @@ Install the Rust toolchain named by `rust-toolchain.toml`, Docker Compose, and
 an MCP-capable client. `curl` and `jq` are useful for HTTP probes. Work from
 the repository root.
 
+## Open a personal export
+
+Run the opener from a clean Linux or macOS checkout with Python 3.11 or later.
+
+```sh
+./scripts/open-export /path/to/proxiima-export.zip
+```
+
+The command starts a dedicated loopback Postgres for this checkout, migrates it,
+imports the ZIP, then serves MCP. It supports personal exports containing stock
+Proxiima memory schemas. The importer refuses archives with uploads or
+populated extension Fact schemas.
+
+When the command prints `MCP ready`, configure your MCP client with the URL
+and headers in `.local/open-export/connection.json`. This owner-readable file
+contains a bearer credential and is removed when the command stops. Read
+`proxiima://memory/{id}` with an exact version UUID. To follow an Abstraction
+to its original Fact version, read
+`proxiima://memory/{id}/lineage?direction=ancestors&depth=1` and use the target
+UUID of the `origin` edge.
+
+Ctrl-C stops the issuer and MCP server. The Compose volume retains the imported
+data. Keep `.local/open-export/postgres.json` with that volume. Run the same
+command with the same ZIP to restart the services. It reports
+`Archive already imported.` and reuses the data. Use the current connection
+file each time. Use a separate checkout to open a different ZIP.
+
+If the default ports are occupied, set `PROXIIMA_EXPORT_POSTGRES_PORT`
+(default `5435`) and `PROXIIMA_EXPORT_MCP_PORT` (default `31415`) when running
+the command. To stop the database too, use the Compose project named
+`proxiima-export-…` for this checkout as listed by `docker compose ls`.
+Stopping the project preserves its volume.
+
+If the command is interrupted during the initial import, rerun it first. If
+the importer reports that a series already exists, the import may have
+committed before the opener saved its receipt. You can open the same ZIP in
+another checkout and keep the first volume for inspection.
+
 ## 1. Boot Postgres
 
 Stop the running development hosts before replaying the bootstrap on an existing database. Use the same published PostgreSQL port in each shell. The default is `5434`. [Repository ledger](ledger.md#repository)
@@ -29,7 +67,7 @@ export PROXIIMA_STORE_NUMBER=0
 `DATABASE_URL` is the runtime connection. `PROXIIMA_PLATFORM_DATABASE_URL` is
 the migration and maintenance connection. Keep both set: owner-RLS boot and
 the migration runner require the split. The sample credentials are loopback
-development credentials from [`scripts/pg-init.sql`](https://github.com/Aquilo-Solution-S/proxiima/blob/main/scripts/pg-init.sql).
+development credentials from [`docker-compose.dev.yml`](https://github.com/Aquilo-Solution-S/proxiima/blob/main/docker-compose.dev.yml).
 
 ## 2. Start the local issuer
 
