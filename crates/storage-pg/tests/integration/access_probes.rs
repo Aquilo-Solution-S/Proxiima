@@ -264,6 +264,44 @@ async fn a_failing_connection_is_a_resolution_error_not_an_empty_answer() {
 }
 
 #[tokio::test]
+async fn a_fetched_invalid_role_is_a_row_error() {
+    let (db_name, pool, _platform) = fixture().await;
+    let result = async {
+        let subject = user();
+        let group = group();
+        let mut tx = pool.begin().await?;
+        seed_membership(&mut *tx, group, subject, Relation::Viewer).await;
+        // Give the probe a malformed stored role without changing the product schema.
+        sqlx::query("ALTER TABLE proxiima_core.group_role_projection RENAME TO valid_projection")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "CREATE VIEW proxiima_core.group_role_projection AS
+             SELECT member_user_id, group_id,
+                    'none'::proxiima_core.memory_ceiling AS read_ceiling,
+                    'fact'::proxiima_core.memory_ceiling AS write_ceiling,
+                    goal_access, administers, manage
+             FROM proxiima_core.valid_projection",
+        )
+        .execute(&mut *tx)
+        .await?;
+        assert!(matches!(
+            roles_for_subject(&mut tx, subject).await,
+            Err(AccessError::InvalidRow(_))
+        ));
+        assert!(matches!(
+            group_role(&mut tx, subject, group).await,
+            Err(AccessError::InvalidRow(_))
+        ));
+        tx.rollback().await?;
+        Ok::<(), Box<dyn std::error::Error>>(())
+    }
+    .await;
+    let _ = drop_db(&db_name).await;
+    result.expect("fetched role decode failures surface");
+}
+
+#[tokio::test]
 async fn group_registered_subject_is_refused_before_personal_role_derivation() {
     let (db_name, pool, platform) = fixture().await;
     let result = async {
