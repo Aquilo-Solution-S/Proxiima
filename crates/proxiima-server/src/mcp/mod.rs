@@ -4,7 +4,9 @@
 mod delivering_session;
 pub(crate) mod handler;
 pub(crate) mod session;
+mod session_calls;
 pub(crate) mod tool_list;
 pub(crate) mod transport;
 
-pub(crate) use delivering_session::DeliveringSessionManager;
+pub(crate) use delivering_session::{BindingRelease, DeliveringSessionManager};
+pub(crate) use session_calls::SessionCalls;
