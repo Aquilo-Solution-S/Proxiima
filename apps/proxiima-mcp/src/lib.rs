@@ -13,16 +13,18 @@ use args::{IMPORT_USAGE, ImportConfig, parse_import_args};
 use proxiima_blob_s3::{BlobError, S3RuntimeConfig};
 
 use std::collections::{BTreeSet, HashSet};
+use std::io::{self, Write};
 use std::num::NonZeroU32;
+use std::process::ExitCode;
 use std::sync::Arc;
 
 use proxiima::spiice::SpiiceBundle;
 use proxiima::{
     AppContext, AppInfo, AuthzContext, ConnectedStorage, EmbeddingRuntimePolicy,
-    OwnerExportArchiveError, OwnerImportError, OwnerRoles, Proxiima, ProxiimaError,
-    RunningProxiima, RuntimeBuilder, Setting, SpiiceApp, SpiiceServiceError, SpiiceServices,
-    StorageProxiima, StorageUploadSweeper, UserId, embedding_runtime_policy_from_lookup,
-    read_owner_export_archive,
+    OwnerExportArchiveError, OwnerImportError, OwnerImportReceipt, OwnerRoles, Proxiima,
+    ProxiimaError, RunningProxiima, RuntimeBuilder, Setting, SpiiceApp, SpiiceServiceError,
+    SpiiceServices, StorageProxiima, StorageUploadSweeper, UserId,
+    embedding_runtime_policy_from_lookup, read_owner_export_archive,
 };
 use proxiima_core::embedding::{
     BoundEmbeddingClient, EmbeddingRouter, QueryInstruction, QueryInstructions, QueryTask,
@@ -346,11 +348,19 @@ async fn run_import(
         .engine()
         .import_owner(&operator, &mut stream.as_slice())
         .await?;
-    println!(
-        "{}",
-        serde_json::to_string(&receipt).map_err(CliError::ImportReceipt)?
-    );
-    Ok(())
+    write_import_receipt(io::stdout().lock(), &receipt)
+}
+
+fn write_import_receipt(
+    mut output: impl Write,
+    receipt: &OwnerImportReceipt,
+) -> Result<(), CliError> {
+    let json = serde_json::to_string(receipt)
+        .map_err(io::Error::other)
+        .map_err(CliError::ImportReceipt)?;
+    writeln!(output, "{json}")
+        .and_then(|()| output.flush())
+        .map_err(CliError::ImportReceipt)
 }
 
 /// Reconcile the blob store against the rows that name it, and print what
@@ -1243,11 +1253,19 @@ pub enum CliError {
     ExportArchive(#[from] OwnerExportArchiveError),
     #[error(transparent)]
     Import(#[from] OwnerImportError),
-    #[error("could not encode the import receipt: {0}")]
-    ImportReceipt(#[source] serde_json::Error),
+    #[error("the import committed, but its receipt could not be written: {0}")]
+    ImportReceipt(#[source] io::Error),
 }
 
 impl CliError {
+    /// Exit status when this error is reported to the operator.
+    pub fn exit_code(&self) -> ExitCode {
+        match self {
+            Self::ImportReceipt(_) => ExitCode::from(2),
+            _ => ExitCode::FAILURE,
+        }
+    }
+
     #[must_use]
     pub fn is_help(&self) -> bool {
         matches!(self, Self::Help(_) | Self::Args(ArgsError::Help))
