@@ -1492,7 +1492,8 @@ pub trait Authenticator: Send + Sync {
     ///
     /// `AuthError::AuthRequired` when credentials are missing,
     /// `AuthError::InvalidCredentials` when they are malformed,
-    /// expired, or revoked.
+    /// expired, or revoked, and `AuthError::Unavailable` when verification
+    /// depends on a temporarily unavailable service.
     async fn authenticate(&self, creds: &Credentials) -> Result<AuthzContext, AuthError>;
 }
 

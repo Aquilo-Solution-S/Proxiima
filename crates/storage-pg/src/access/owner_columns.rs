@@ -25,7 +25,10 @@ pub(crate) async fn resolve_membership(
     conn: &mut PgConnection,
     owner: &OwnerId,
 ) -> Result<Vec<MembershipRow>, StorageError> {
-    match resolve_subject_membership(conn, owner.as_user(), None).await? {
+    match resolve_subject_membership(conn, owner.as_user(), None)
+        .await
+        .map_err(StorageError::from)?
+    {
         SubjectMemberships::Group => Err(StorageError::ConstraintViolation(
             "membership lookup subject is registered as a group".into(),
         )),
@@ -46,18 +49,33 @@ pub(crate) enum SubjectMemberships {
     Person(Vec<(GroupId, Role)>),
 }
 
+pub(crate) enum SubjectMembershipError {
+    Read(StorageError),
+    InvalidRow(StorageError),
+}
+
+impl From<SubjectMembershipError> for StorageError {
+    fn from(error: SubjectMembershipError) -> Self {
+        match error {
+            SubjectMembershipError::Read(error) | SubjectMembershipError::InvalidRow(error) => {
+                error
+            }
+        }
+    }
+}
+
 /// Resolve a subject's registered kind and projected roles in one query.
 /// `group` narrows the projection rows for the point probe used by
 /// `group_role`; `None` enumerates every group for `roles_for_subject`.
 ///
 /// # Errors
 ///
-/// Returns `Internal` on sqlx failure.
+/// Distinguishes a failed read from a fetched row that cannot be decoded.
 pub(crate) async fn resolve_subject_membership(
     conn: &mut sqlx::PgConnection,
     subject: UserId,
     group: Option<GroupId>,
-) -> Result<SubjectMemberships, StorageError> {
+) -> Result<SubjectMemberships, SubjectMembershipError> {
     let query = if let Some(group) = group {
         sqlx::query(
             "WITH subject AS (
@@ -94,8 +112,16 @@ pub(crate) async fn resolve_subject_membership(
         )
         .bind(subject.into_inner())
     };
-    let rows = query.fetch_all(&mut *conn).await.map_err(map_err)?;
+    let rows = query
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|error| SubjectMembershipError::Read(map_err(error)))?;
+    decode_subject_membership(&rows).map_err(SubjectMembershipError::InvalidRow)
+}
 
+fn decode_subject_membership(
+    rows: &[sqlx::postgres::PgRow],
+) -> Result<SubjectMemberships, StorageError> {
     let subject_is_group: bool = match rows.first() {
         Some(row) => row.try_get("subject_is_group").map_err(map_err)?,
         None => false,
@@ -104,7 +130,7 @@ pub(crate) async fn resolve_subject_membership(
         return Ok(SubjectMemberships::Group);
     }
     let mut memberships = Vec::with_capacity(rows.len());
-    for row in &rows {
+    for row in rows {
         let Some(group) = row
             .try_get::<Option<Uuid>, _>("group_id")
             .map_err(map_err)?

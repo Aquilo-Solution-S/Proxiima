@@ -1,13 +1,18 @@
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use axum::routing::any;
-use proxiima_core::{RevalidationConfig, SpiiceRegistry, SpiiceServices};
+use proxiima_core::{
+    AuthError, Authenticator, AuthzContext, Credentials, RevalidationConfig, SpiiceRegistry,
+    SpiiceServices,
+};
 use proxiima_server::{
     AuthorizationServers, EdgeAuth, HostAllowlist, MCP_PATH, ResourceServerMetadata, ToolHost,
-    auth_layer_with_metadata, default_allowlist, public_discovery_router, streamable_http_service,
+    auth_layer_with_metadata, default_allowlist, owner_erase_auth_layer, public_discovery_router,
+    streamable_http_service,
 };
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
@@ -60,7 +65,7 @@ async fn challenge(app: Router, path: &str) -> String {
         .to_owned()
 }
 
-fn auth_layer() -> proxiima_server::AuthLayer {
+fn auth_layers(auth: EdgeAuth) -> (proxiima_server::AuthLayer, proxiima_server::AuthLayer) {
     let host = ToolHost::from_engine(
         proxiima_core::test_fixtures::rejecting_engine(Arc::new(
             SpiiceRegistry::new().freeze_or_panic_for_tests(),
@@ -73,12 +78,17 @@ fn auth_layer() -> proxiima_server::AuthLayer {
         &HostAllowlist::default(),
         &CancellationToken::new(),
     );
-    auth_layer_with_metadata(
-        &service,
-        Arc::new(EdgeAuth::headless()),
-        RevalidationConfig::default(),
-        Some(&metadata()),
+    let auth = Arc::new(auth);
+    let config = RevalidationConfig::default();
+    let metadata = metadata();
+    (
+        auth_layer_with_metadata(&service, Arc::clone(&auth), config, Some(&metadata)),
+        owner_erase_auth_layer(&service, auth, config, Some(&metadata)),
     )
+}
+
+fn auth_layer() -> proxiima_server::AuthLayer {
+    auth_layers(EdgeAuth::headless()).0
 }
 
 const MCP_CHALLENGE: &str =
@@ -260,6 +270,63 @@ async fn registration_returns_shared_client_and_rejects_invalid_requests() {
             serde_json::from_str::<serde_json::Value>(&result).unwrap()["error"],
             expected,
             "{body}"
+        );
+    }
+}
+
+struct TemporarilyUnavailable;
+
+#[async_trait]
+impl Authenticator for TemporarilyUnavailable {
+    async fn authenticate(&self, creds: &Credentials) -> Result<AuthzContext, AuthError> {
+        let Credentials::Bearer(token) = creds;
+        if token == "valid-token" {
+            Err(AuthError::Unavailable)
+        } else {
+            Err(AuthError::InvalidCredentials)
+        }
+    }
+}
+
+#[tokio::test]
+async fn bearer_verification_unavailable_invites_retry_without_challenge() {
+    let (auth, erase_auth) =
+        auth_layers(EdgeAuth::headless().with_host(Arc::new(TemporarilyUnavailable)));
+    let stub = || any(|| async { StatusCode::OK });
+    let app = Router::new()
+        .route(MCP_PATH, stub().layer(auth.clone()))
+        .route("/v1/tools", stub().layer(auth))
+        .route("/v1/erase", stub().layer(erase_auth));
+    for (path, challenge) in [
+        (MCP_PATH, MCP_CHALLENGE),
+        ("/v1/tools", ORIGIN_CHALLENGE),
+        ("/v1/erase", ORIGIN_CHALLENGE),
+    ] {
+        let request = |token| {
+            Request::builder()
+                .uri(path)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let retry = app.clone().oneshot(request("valid-token")).await.unwrap();
+        assert_eq!(retry.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        assert_eq!(retry.headers()[header::RETRY_AFTER], "1", "{path}");
+        assert!(
+            !retry.headers().contains_key(header::WWW_AUTHENTICATE),
+            "{path}"
+        );
+
+        let refusal = app.clone().oneshot(request("invalid-token")).await.unwrap();
+        assert_eq!(refusal.status(), StatusCode::UNAUTHORIZED, "{path}");
+        assert_eq!(
+            refusal.headers()[header::WWW_AUTHENTICATE],
+            challenge,
+            "{path}"
+        );
+        assert!(
+            !refusal.headers().contains_key(header::RETRY_AFTER),
+            "{path}"
         );
     }
 }

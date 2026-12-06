@@ -17,16 +17,17 @@ use http::header::{
 use http::{HeaderMap, HeaderName, HeaderValue};
 use http_body::{Body as HttpBody, Frame};
 use http_body_util::{BodyStream, StreamBody};
-use proxiima_core::{OwnerId, RevalidationConfig, revalidate_stream};
+use proxiima_core::{AuthError, OwnerId, RevalidationConfig, revalidate_stream};
 
 use crate::ServerError;
-use crate::auth::EdgeAuth;
+use crate::auth::{EdgeAuth, ResolvedAuth};
 use crate::mcp::handler::unauthorized_owner_refusal;
 use crate::mcp::session::{McpSessionBindings, parse_owner_key};
 use crate::mcp::transport::{MAX_REQUEST_BODY_BYTES, McpStreamableService};
 use crate::oauth::{ResourceChallenges, ResourceServerMetadata};
 use crate::problem::Problem;
 
+const AUTH_RETRY_AFTER_SECONDS: &str = "1";
 const MCP_SESSION_ID_HEADER: &str = "Mcp-Session-Id";
 pub(crate) const PROXIIMA_OWNER_HEADER: &str =
     proxiima_core::ledger!(Proxiima.Transport.ownerHeader);
@@ -563,7 +564,8 @@ pub struct AuthLayerState {
 /// <wire-token>` via MCP edge auth and injects the resolved context into
 /// request extensions. Accepted bearer material is host-authenticated;
 /// reserved local-token prefixes fail closed.
-/// Missing or unknown tokens short-circuit with HTTP 401. Browser Origin and
+/// Missing or unknown tokens short-circuit with HTTP 401. Temporarily
+/// unavailable verification answers HTTP 503 with Retry-After. Browser Origin and
 /// preflight handling belongs to the listener-wide [`cors_layer`].
 ///
 /// Returns a [`AuthLayer`] (alias of [`FromFnLayer`]) so callers
@@ -651,11 +653,9 @@ async fn erase_auth(
     next: Next,
 ) -> Response {
     let path = request.uri().path().to_owned();
-    let Some(token) = extract_bearer(&request) else {
-        return unauthorized(&state, &path);
-    };
-    let Some(resolved) = state.auth.resolve_unbound(&token).await else {
-        return unauthorized(&state, &path);
+    let resolved = match authenticate_request(&state.auth, extract_bearer(&request)).await {
+        Ok(resolved) => resolved,
+        Err(error) => return auth_refusal(&error, &state, &path),
     };
     let owner = match selected_owner(
         &state.sessions,
@@ -688,13 +688,11 @@ async fn mcp_auth(
 ) -> Response {
     // Which document a 401 points at follows the path the client asked for.
     let path = request.uri().path().to_owned();
-    let Some(token) = extract_bearer(&request) else {
-        return unauthorized(&state, &path);
-    };
     // `Proxiima.Authentication.sessionChecks`; retain verification across owner selection.
     // Verify the bearer before any session or owner lookup so invalid credentials yield 401 regardless of headers.
-    let Some(resolved) = state.auth.resolve_unbound(&token).await else {
-        return unauthorized(&state, &path);
+    let resolved = match authenticate_request(&state.auth, extract_bearer(&request)).await {
+        Ok(resolved) => resolved,
+        Err(error) => return auth_refusal(&error, &state, &path),
     };
     let (selected_owner, bind_new_session, via_session) = match selected_owner(
         &state.sessions,
@@ -839,6 +837,25 @@ async fn selected_owner(
             via_session: false,
         },
         None => OwnerSelection::Missing,
+    }
+}
+
+async fn authenticate_request(
+    auth: &EdgeAuth,
+    token: Option<String>,
+) -> Result<ResolvedAuth, AuthError> {
+    auth.resolve_unbound(token.ok_or(AuthError::AuthRequired)?)
+        .await
+}
+
+fn auth_refusal(error: &AuthError, state: &AuthLayerState, path: &str) -> Response {
+    match error {
+        AuthError::AuthRequired | AuthError::InvalidCredentials => unauthorized(state, path),
+        AuthError::Unavailable => (
+            [(http::header::RETRY_AFTER, AUTH_RETRY_AFTER_SECONDS)],
+            Problem::auth_unavailable(path),
+        )
+            .into_response(),
     }
 }
 

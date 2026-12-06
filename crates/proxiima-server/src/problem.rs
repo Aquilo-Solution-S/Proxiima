@@ -134,6 +134,16 @@ impl Problem {
         )
     }
 
+    pub(crate) fn auth_unavailable(instance: &str) -> Self {
+        Self::new(
+            ProblemStatus::SERVICE_UNAVAILABLE,
+            "auth-unavailable",
+            "Authentication temporarily unavailable",
+            "retry with the same bearer token",
+            instance,
+        )
+    }
+
     #[cfg(feature = "rest")]
     pub(crate) fn invalid_input(detail: impl Into<String>, instance: &str) -> Self {
         Self::new(

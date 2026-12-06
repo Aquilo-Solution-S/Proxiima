@@ -23,6 +23,9 @@ pub enum AuthError {
     AuthRequired,
     #[error("invalid credentials")]
     InvalidCredentials,
+    /// A dependency needed to verify the credential is temporarily unavailable.
+    #[error("authentication temporarily unavailable")]
+    Unavailable,
 }
 
 #[cfg(test)]

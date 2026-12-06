@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use proxiima_core::{
-    AuthPath, Authenticator, AuthzContext, Credentials, ForwardedBinding, GroupId, OwnerAccessPort,
-    OwnerId, ServedSurface, authenticate,
+    AuthError, AuthPath, Authenticator, AuthzContext, Credentials, ForwardedBinding, GroupId,
+    OwnerAccessPort, OwnerId, ServedSurface, authenticate,
 };
 
 /// Per-request MCP auth context injected by the edge middleware.
@@ -192,7 +192,7 @@ impl EdgeAuth {
     }
 
     pub async fn resolve(&self, raw_bearer: &str, owner: OwnerId) -> Option<AuthContext> {
-        let resolved = self.resolve_unbound(raw_bearer).await?;
+        let resolved = self.resolve_unbound(raw_bearer.to_owned()).await.ok()?;
         self.bind_to_owner(resolved, owner).await
     }
 
@@ -264,20 +264,18 @@ impl EdgeAuth {
     /// Authenticate `raw_bearer` on an accepted path without narrowing to
     /// an owner. The edge middleware retains this result across owner/session
     /// selection so host authentication happens exactly once per request.
-    pub(crate) async fn resolve_unbound(&self, raw_bearer: &str) -> Option<ResolvedAuth> {
-        self.resolve_host(raw_bearer.to_owned()).await
-    }
-
-    async fn resolve_host(&self, material: String) -> Option<ResolvedAuth> {
-        let authenticator = self.host.as_ref()?;
-        let mut authz = authenticate(authenticator.as_ref(), &Credentials::Bearer(material))
-            .await
-            .ok()?;
+    pub(crate) async fn resolve_unbound(
+        &self,
+        raw_bearer: String,
+    ) -> Result<ResolvedAuth, AuthError> {
+        let authenticator = self.host.as_ref().ok_or(AuthError::InvalidCredentials)?;
+        let mut authz =
+            authenticate(authenticator.as_ref(), &Credentials::Bearer(raw_bearer)).await?;
         if authz.auth_path() != AuthPath::HostBearer {
-            return None;
+            return Err(AuthError::InvalidCredentials);
         }
         authz = authz.with_served_surface(self.served_surface.clone());
-        Some(ResolvedAuth { authz })
+        Ok(ResolvedAuth { authz })
     }
 }
 

@@ -191,6 +191,9 @@ pub enum AccessError {
     DerivedOwnerOverride,
     #[error("owner access resolution failed: {0}")]
     Resolution(String),
+    /// A stored access row could not be decoded as a valid role.
+    #[error("stored owner access is invalid: {0}")]
+    InvalidRow(String),
     #[error("subject {0:?} is registered as a group owner")]
     SubjectIsGroup(UserId),
 }

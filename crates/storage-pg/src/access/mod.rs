@@ -125,7 +125,8 @@ impl OwnerAccessPort for PgOwnerAccessResolver {
 ///
 /// # Errors
 ///
-/// Returns [`AccessError::Resolution`] when the query fails, or
+/// Returns [`AccessError::Resolution`] when the query fails,
+/// [`AccessError::InvalidRow`] when a fetched row cannot be decoded, or
 /// [`AccessError::SubjectIsGroup`] when `subject` is registered as a group.
 pub async fn roles_for_subject(
     conn: &mut PgConnection,
@@ -141,8 +142,12 @@ async fn resolve_subject_roles(
 ) -> Result<OwnerRoles, AccessError> {
     match owner_columns::resolve_subject_membership(&mut *conn, subject, group)
         .await
-        .map_err(|err| resolution_error(&err))?
-    {
+        .map_err(|error| match error {
+            owner_columns::SubjectMembershipError::Read(error) => resolution_error(&error),
+            owner_columns::SubjectMembershipError::InvalidRow(error) => {
+                AccessError::InvalidRow(error.to_string())
+            }
+        })? {
         owner_columns::SubjectMemberships::Group => Err(AccessError::SubjectIsGroup(subject)),
         owner_columns::SubjectMemberships::Person(memberships) => OwnerRoles::for_subject(
             subject,
@@ -187,7 +192,8 @@ async fn resolve_subject_roles(
 ///
 /// # Errors
 ///
-/// Returns [`AccessError::Resolution`] when the query fails, or
+/// Returns [`AccessError::Resolution`] when the query fails,
+/// [`AccessError::InvalidRow`] when a fetched row cannot be decoded, or
 /// [`AccessError::SubjectIsGroup`] when `subject` is registered as a group.
 pub async fn group_role(
     conn: &mut PgConnection,
