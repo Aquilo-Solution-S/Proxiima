@@ -10,8 +10,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use proxiima_core::{
-    AccessCeiling, AccessError, AuthError, AuthPath, Authenticator, AuthzContext, Credentials,
-    ForwardedReach, GoalAccess, OwnerAccessPort, OwnerId, ToolScope, UserId, WriterAttribution,
+    AccessCeiling, AuthError, AuthPath, Authenticator, AuthzContext, Credentials, ForwardedReach,
+    GoalAccess, OwnerAccessPort, OwnerId, ToolScope, UserId, WriterAttribution,
 };
 
 use crate::{
@@ -153,18 +153,6 @@ fn signed_uuid_claim(value: &serde_json::Value) -> Result<uuid::Uuid, AuthError>
         .ok_or(AuthError::InvalidCredentials)
 }
 
-fn access_auth_error(error: &AccessError) -> AuthError {
-    tracing::warn!(%error, "oidc auth: owner-access resolution failed");
-    match error {
-        AccessError::Unavailable(_) => AuthError::Unavailable,
-        AccessError::Resolution(_)
-        | AccessError::InvalidRow(_)
-        | AccessError::WriteExceedsRead
-        | AccessError::DerivedOwnerOverride
-        | AccessError::SubjectIsGroup(_) => AuthError::InvalidCredentials,
-    }
-}
-
 /// Resolve ordinary memberships, or carry a forwarder's verified owner to
 /// the edge without resolving that owner before header agreement.
 async fn context_for_verified_token(
@@ -172,9 +160,9 @@ async fn context_for_verified_token(
     subject: UserId,
     token: &ValidatedOidcToken<OidcClaimMap>,
 ) -> Result<AuthzContext, AuthError> {
-    let is_forwarder = owner_access
-        .is_forwarder(subject)
-        .map_err(|error| access_auth_error(&error))?;
+    let is_forwarder = owner_access.is_forwarder(subject).inspect_err(|error| {
+        tracing::warn!(%error, "oidc auth: forwarding policy resolution failed");
+    })?;
     // Ordinary requests use membership. Forwarders carry verified owner, reach and writer claims to the edge.
     let context = if is_forwarder {
         let owner = OwnerId::new(signed_uuid_claim(
@@ -218,7 +206,9 @@ async fn context_for_verified_token(
         let roles = owner_access
             .resolve_roles_for_subject(subject)
             .await
-            .map_err(|error| access_auth_error(&error))?;
+            .inspect_err(|error| {
+                tracing::warn!(%error, "oidc auth: owner-access resolution failed");
+            })?;
         AuthzContext::server_resolved(roles, AuthPath::HostBearer)
     };
     Ok(context.with_expires_at(Some(token.claims.expires_at)))

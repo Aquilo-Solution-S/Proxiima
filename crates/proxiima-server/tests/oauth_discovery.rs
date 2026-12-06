@@ -6,13 +6,14 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use axum::routing::any;
 use proxiima_core::{
-    AuthError, Authenticator, AuthzContext, Credentials, RevalidationConfig, SpiiceRegistry,
-    SpiiceServices,
+    AccessError, AuthError, AuthPath, Authenticator, AuthzContext, Credentials, ForwardedOwner,
+    ForwardedReach, GroupId, OwnerAccessPort, OwnerId, OwnerRoles, RevalidationConfig, Role,
+    SpiiceRegistry, SpiiceServices, UserId, WriterAttribution,
 };
 use proxiima_server::{
     AuthorizationServers, EdgeAuth, HostAllowlist, MCP_PATH, ResourceServerMetadata, ToolHost,
-    auth_layer_with_metadata, default_allowlist, owner_erase_auth_layer, public_discovery_router,
-    streamable_http_service,
+    auth_layer_with_metadata, default_allowlist, owner_erase_auth_layer, owner_key,
+    public_discovery_router, streamable_http_service,
 };
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
@@ -328,5 +329,122 @@ async fn bearer_verification_unavailable_invites_retry_without_challenge() {
             !refusal.headers().contains_key(header::RETRY_AFTER),
             "{path}"
         );
+    }
+}
+
+struct VerifiedBearer(AuthzContext);
+
+#[async_trait]
+impl Authenticator for VerifiedBearer {
+    async fn authenticate(&self, _: &Credentials) -> Result<AuthzContext, AuthError> {
+        Ok(self.0.clone())
+    }
+}
+
+struct FailedOwnerRead {
+    forwarded: bool,
+    error: AccessError,
+}
+
+#[async_trait]
+impl OwnerAccessPort for FailedOwnerRead {
+    async fn resolve_roles_for_subject(&self, subject: UserId) -> Result<OwnerRoles, AccessError> {
+        OwnerRoles::for_subject(subject, [])
+    }
+
+    fn is_forwarder(&self, _: UserId) -> Result<bool, AccessError> {
+        Ok(self.forwarded)
+    }
+
+    async fn resolve_group_role(&self, _: UserId, _: GroupId) -> Result<Option<Role>, AccessError> {
+        Err(self.error.clone())
+    }
+
+    async fn resolve_forwarded_owner_role(
+        &self,
+        _: UserId,
+        _: OwnerId,
+    ) -> Result<Option<ForwardedOwner>, AccessError> {
+        Err(self.error.clone())
+    }
+}
+
+#[tokio::test]
+async fn a_verified_bearer_preserves_owner_read_unavailability_across_the_edge() {
+    let owner = OwnerId::new(uuid::Uuid::now_v7());
+    let subject = UserId::new(uuid::Uuid::now_v7());
+    let ordinary = AuthzContext::for_subject(subject, AuthPath::HostBearer);
+    let forwarded = AuthzContext::from_verified_forwarded_owner(
+        subject,
+        owner,
+        ForwardedReach::WHOLE,
+        WriterAttribution {
+            by: owner.into_inner(),
+            via: None,
+        },
+    );
+    for context in [ordinary, forwarded] {
+        let forwarded = context.verified_forwarded_owner().is_some();
+        for (error, expected) in [
+            (
+                AccessError::Unavailable("read failed".into()),
+                AuthError::Unavailable,
+            ),
+            (
+                AccessError::InvalidRow("invalid role".into()),
+                AuthError::InvalidCredentials,
+            ),
+        ] {
+            let edge = EdgeAuth::headless()
+                .with_host(Arc::new(VerifiedBearer(context.clone())))
+                .with_owner_access(Arc::new(FailedOwnerRead { forwarded, error }));
+            assert_eq!(edge.resolve("verified", owner).await.unwrap_err(), expected);
+            let (auth, erase_auth) = auth_layers(edge);
+            let stub = || any(|| async { StatusCode::OK });
+            let app = Router::new()
+                .route(MCP_PATH, stub().layer(auth.clone()))
+                .route("/v1/tools", stub().layer(auth))
+                .route("/v1/erase", stub().layer(erase_auth));
+            for (path, challenge) in [
+                (MCP_PATH, MCP_CHALLENGE),
+                ("/v1/tools", ORIGIN_CHALLENGE),
+                ("/v1/erase", ORIGIN_CHALLENGE),
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(path)
+                            .header(header::AUTHORIZATION, "Bearer verified")
+                            .header(
+                                proxiima_core::ledger!(Proxiima.Transport.ownerHeader),
+                                owner_key(owner),
+                            )
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                if expected == AuthError::Unavailable {
+                    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+                    assert_eq!(response.headers()[header::RETRY_AFTER], "1", "{path}");
+                    assert!(
+                        !response.headers().contains_key(header::WWW_AUTHENTICATE),
+                        "{path}"
+                    );
+                } else {
+                    assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+                    assert_eq!(
+                        response.headers()[header::WWW_AUTHENTICATE],
+                        challenge,
+                        "{path}"
+                    );
+                    assert!(
+                        !response.headers().contains_key(header::RETRY_AFTER),
+                        "{path}"
+                    );
+                }
+            }
+        }
     }
 }

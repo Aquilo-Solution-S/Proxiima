@@ -314,7 +314,9 @@ problem documents, identical on `/mcp`, `/v1` and host-mounted routes; their
 [`problem.rs`](https://github.com/Aquilo-Solution-S/proxiima/blob/main/crates/proxiima-server/src/problem.rs).
 The listener refuses an over-limit declared `Content-Length` before
 authentication and bounds streamed bodies as the route reads them.
-A `401` also carries its `WWW-Authenticate` challenge. Under `/v1/`, a path
+A `401` also carries its `WWW-Authenticate` challenge. An `auth-unavailable`
+response carries `Retry-After` so clients can retry with the same bearer.
+Under `/v1/`, a path
 no route matches is a `404` problem and a method a route does not serve a
 `405` problem with `Allow`; paths outside `/v1/` and `/mcp` keep the host's
 own fallback.
@@ -322,6 +324,7 @@ own fallback.
 | Failure class | HTTP status |
 |---|---|
 | Missing or invalid bearer | 401 |
+| Bearer verification or owner binding could not finish (`auth-unavailable`, retryable) | 503 |
 | Insufficient authority; refused Host, Origin, or owner selection | 403 |
 | Missing or invisible entity / route; unknown or expired MCP session | 404 |
 | Invalid input or unknown schema; malformed Host or CORS preflight | 400 |

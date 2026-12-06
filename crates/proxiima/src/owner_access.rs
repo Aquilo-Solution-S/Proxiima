@@ -86,7 +86,7 @@ pub trait OwnerRegistry: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`AccessError::Resolution`] when the registry cannot be read.
+    /// [`AccessError::Unavailable`] when the registry cannot be read.
     async fn is_registered_owner(&self, owner: OwnerId) -> Result<bool, AccessError>;
 }
 

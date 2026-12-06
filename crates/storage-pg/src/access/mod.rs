@@ -57,16 +57,16 @@ impl PgOwnerAccessResolver {
     ///
     /// # Errors
     ///
-    /// [`AccessError::Resolution`] when the probe fails.
+    /// [`AccessError::Unavailable`] when the probe fails.
     pub async fn is_registered_owner(&self, owner: OwnerId) -> Result<bool, AccessError> {
         let mut tx = self
             .platform
             .begin()
             .await
-            .map_err(|error| resolution_error(&error))?;
+            .map_err(|error| AccessError::Unavailable(error.to_string()))?;
         let result = owner_registry::registered_owner_on_connection(&mut tx, owner)
             .await
-            .map_err(|err| resolution_error(&err));
+            .map_err(|err| AccessError::Unavailable(err.to_string()));
         tx.rollback().await.ok();
         result
     }

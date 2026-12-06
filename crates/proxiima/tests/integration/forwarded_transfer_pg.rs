@@ -65,7 +65,7 @@ async fn a_forwarded_context_cannot_borrow_the_destination_membership() {
     )
     .bind_forwarded_owner(port.as_ref(), source)
     .await;
-    let Some(proxiima_core::ForwardedBinding::Registered(forwarded_ctx)) = binding else {
+    let Ok(proxiima_core::ForwardedBinding::Registered(forwarded_ctx)) = binding else {
         panic!("the forwarder policy resolves the verified owner");
     };
     let ordinary =

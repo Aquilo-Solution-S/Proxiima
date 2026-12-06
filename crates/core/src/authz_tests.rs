@@ -370,7 +370,7 @@ async fn forwarded_owner_scope_is_exact_and_keeps_the_forwarding_identity() {
                 bound
                     .with_authenticated_group_role(&port, unrelated.as_group())
                     .await
-                    .is_none()
+                    .is_err()
             );
             let scope = bound.owner_scope().unwrap();
             assert_eq!(scope.subject(), subject);
@@ -1655,9 +1655,9 @@ async fn registered(
     port: &dyn OwnerAccessPort,
     owner: OwnerId,
 ) -> Option<AuthzContext> {
-    match context.bind_forwarded_owner(port, owner).await? {
-        ForwardedBinding::Registered(context) => Some(context),
-        ForwardedBinding::Unregistered(_) => None,
+    match context.bind_forwarded_owner(port, owner).await {
+        Ok(ForwardedBinding::Registered(context)) => Some(context),
+        Ok(ForwardedBinding::Unregistered(_)) | Err(_) => None,
     }
 }
 
