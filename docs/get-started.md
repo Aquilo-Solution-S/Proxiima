@@ -8,8 +8,8 @@ service. For the complete configuration inventory see
 
 ## Prerequisites
 
-Install the Rust toolchain named by `rust-toolchain.toml`, Docker Compose, and
-an MCP-capable client. `curl` and `jq` are useful for HTTP probes. Work from
+Install the Rust toolchain named by `rust-toolchain.toml`, a C compiler and
+native linker, CMake, pkg-config, Docker Compose, and an MCP-capable client. `curl` and `jq` are useful for HTTP probes. Work from
 the repository root.
 
 ## Open a personal export
@@ -45,10 +45,9 @@ the command. To stop the database too, use the Compose project named
 `proxiima-export-…` for this checkout as listed by `docker compose ls`.
 Stopping the project preserves its volume.
 
-If the command is interrupted during the initial import, rerun it first. If
-the importer reports that a series already exists, the import may have
-committed before the opener saved its receipt. You can open the same ZIP in
-another checkout and keep the first volume for inspection.
+If the first Postgres bootstrap was interrupted, remove its incomplete development
+volume with `docker compose -f docker-compose.dev.yml -p <project> down --volumes` (use
+the checkout's `proxiima-export-…` project listed by `docker compose ls --all`) and rerun the opener.
 
 ## 1. Boot Postgres
 

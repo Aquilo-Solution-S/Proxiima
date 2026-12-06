@@ -84,7 +84,7 @@ pub enum OwnerImportRefusal {
     #[error("a row of {table} names in {column} a row the stream does not carry")]
     UnresolvedReference { table: String, column: String },
     #[error("this store already holds the series {handle}")]
-    SeriesHeld { handle: Uuid },
+    SeriesHeld { handle: Uuid, owner: OwnerId },
     /// Also what a second owner meets when its memories and those of an
     /// owner imported before it pin each other's: one import per owner does
     /// not take two such owners into one store.
