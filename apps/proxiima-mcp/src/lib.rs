@@ -371,7 +371,8 @@ async fn run_import(
         Ok(receipt) if !local => return write_import_receipt(io::stdout().lock(), &receipt),
         Ok(_) => false,
         Err(OwnerImportError::Refused(OwnerImportRefusal::SeriesHeld {
-            owner: held_by, ..
+            owner: Some(held_by),
+            ..
         })) if local && held_by == owner => true,
         Err(error) => return Err(error.into()),
     };

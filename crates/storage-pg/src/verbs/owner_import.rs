@@ -237,8 +237,8 @@ async fn owner_kind_admits(
     Ok(Ok(()))
 }
 
-/// Refuse a held memory or goal series. Prefer a collision with another owner so a caller
-/// recognizing a repeat import cannot overlook it.
+/// Refuse a held memory or goal series. Prefer collisions whose ownership
+/// does not establish a repeat for this owner.
 async fn no_series_held(
     tx: &mut Transaction<'static, Postgres>,
     surfaces: &OwnerSurfaces,
@@ -254,36 +254,38 @@ async fn no_series_held(
     let mut same_owner = None;
     for surface in candidates {
         let table = PgIdent::table(surface.table)?;
-        let owner_column = PgIdent::column(surface.owner_column.ok_or_else(|| {
-            StorageError::ConstraintViolation(format!(
-                "{} has no series owner column",
-                surface.table
-            ))
-        })?)?;
+        let owner_value = match surface.owner_column {
+            Some(column) => {
+                let mut value = SqlText::new("");
+                value.push_ident(&PgIdent::column(column)?);
+                value
+            }
+            None => SqlText::new("NULL::uuid"),
+        };
         let mut sql = SqlText::new("SELECT ");
         sql.push_ident(&column)
             .push(", ")
-            .push_ident(&owner_column)
+            .push_text(&owner_value)
             .push(" FROM ")
             .push_ident(&table)
             .push(" WHERE ")
             .push_ident(&column)
             .push(" = ANY($1) ORDER BY ")
-            .push_ident(&owner_column)
-            .push(" = $2, 1 LIMIT 1");
-        let held: Option<(Uuid, Uuid)> = sqlx::query_as(sql)
+            .push_text(&owner_value)
+            .push(" IS NOT DISTINCT FROM $2, 1 LIMIT 1");
+        let held: Option<(Uuid, Option<Uuid>)> = sqlx::query_as(sql)
             .bind(&handles)
             .bind(owner.into_inner())
             .fetch_optional(tx.as_mut())
             .await
             .map_err(map_err)?;
         if let Some((handle, held_by)) = held {
-            let held_by = OwnerId::from(held_by);
+            let held_by = held_by.map(OwnerId::from);
             let refusal = OwnerImportRefusal::SeriesHeld {
                 handle,
                 owner: held_by,
             };
-            if held_by != owner {
+            if held_by != Some(owner) {
                 return Ok(Err(refusal));
             }
             same_owner.get_or_insert(refusal);
