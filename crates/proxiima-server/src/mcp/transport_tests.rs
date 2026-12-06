@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use axum::Router;
@@ -450,6 +451,350 @@ async fn an_evicted_binding_closes_its_rmcp_session() {
     assert!(session_answers_404(&app, owner, &oldest).await);
 }
 
+fn end_session_request(bearer: &str, owner: OwnerId, session: &http::HeaderValue) -> Request<Body> {
+    end_session_request_version(bearer, owner, session, "2025-11-25")
+}
+
+fn end_session_request_version(
+    bearer: &str,
+    owner: OwnerId,
+    session: &http::HeaderValue,
+    version: &str,
+) -> Request<Body> {
+    Request::builder()
+        .method("DELETE")
+        .uri("http://localhost/mcp")
+        .header("Host", "localhost")
+        .header("Authorization", format!("Bearer {bearer}"))
+        .header("X-Proxiima-Owner", owner.to_string())
+        .header("MCP-Protocol-Version", version)
+        .header("mcp-session-id", session.clone())
+        .body(Body::empty())
+        .unwrap()
+}
+
+const DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A transport whose binding removal waits until the test lets it proceed.
+struct GatedTransport {
+    app: Router,
+    store: Arc<DeliveringSessionManager>,
+    bindings: McpSessionBindings,
+    entered: Arc<tokio::sync::Notify>,
+    proceed: Arc<tokio::sync::Notify>,
+}
+
+fn gated_transport(owner: OwnerId) -> GatedTransport {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let proceed = Arc::new(tokio::sync::Notify::new());
+    let stash = Arc::new(std::sync::Mutex::new(None));
+    let (entered_for_gate, proceed_for_gate, stash_for_gate) = (
+        Arc::clone(&entered),
+        Arc::clone(&proceed),
+        Arc::clone(&stash),
+    );
+    let (app, store, _, _) = transport_app(owner, move |manager| {
+        let mut bindings = McpSessionBindings::new(manager);
+        bindings.arm_release_gate(entered_for_gate, proceed_for_gate);
+        *stash_for_gate.lock().expect("bindings") = Some(bindings.clone());
+        bindings
+    });
+    let bindings = stash
+        .lock()
+        .expect("bindings")
+        .take()
+        .expect("armed bindings");
+    GatedTransport {
+        app,
+        store,
+        bindings,
+        entered,
+        proceed,
+    }
+}
+
+fn app_and_bindings(owner: OwnerId) -> (Router, Arc<DeliveringSessionManager>, McpSessionBindings) {
+    let stash = Arc::new(std::sync::Mutex::new(None));
+    let stash_for_app = Arc::clone(&stash);
+    let (app, store, _, _) = transport_app(owner, move |manager| {
+        let bindings = McpSessionBindings::new(manager);
+        *stash_for_app.lock().expect("bindings") = Some(bindings.clone());
+        bindings
+    });
+    let bindings = stash.lock().expect("bindings").take().expect("bindings");
+    (app, store, bindings)
+}
+
+#[track_caller]
+fn until_deadline<T>(
+    wait: impl std::future::Future<Output = T>,
+) -> impl std::future::Future<Output = T> {
+    let caller = std::panic::Location::caller();
+    async move {
+        tokio::time::timeout(DEADLINE, wait)
+            .await
+            .unwrap_or_else(|_| panic!("deadline at {caller}"))
+    }
+}
+
+/// The principal's cap, with the oldest session first and one other session
+/// named so a test can end it.
+async fn fill_to_the_cap(app: &Router, owner: OwnerId) -> (http::HeaderValue, http::HeaderValue) {
+    let held = until_deadline(open_authenticated_session(
+        app,
+        "first-token",
+        owner,
+        "held",
+    ))
+    .await;
+    let other = until_deadline(open_authenticated_session(
+        app,
+        "first-token",
+        owner,
+        "other",
+    ))
+    .await;
+    for index in 2..crate::mcp::session::MAX_SESSIONS_PER_PRINCIPAL {
+        until_deadline(open_authenticated_session(
+            app,
+            "first-token",
+            owner,
+            &format!("fill-{index}"),
+        ))
+        .await;
+    }
+    (held, other)
+}
+
+/// Ending a session removes its binding before another session of that
+/// principal is admitted. More fresh sessions than the per-principal cap,
+/// each opened and ended, leave one earlier session usable.
+#[tokio::test]
+async fn a_deleted_session_leaves_the_other_sessions_of_its_principal() {
+    let owner = OwnerId::from(GroupId::new(uuid::Uuid::now_v7()));
+    let (app, store, bindings) = app_and_bindings(owner);
+    let held = until_deadline(open_authenticated_session(
+        &app,
+        "first-token",
+        owner,
+        "held",
+    ))
+    .await;
+    let held_id: Arc<str> = held.to_str().unwrap().into();
+    let fresh = crate::mcp::session::MAX_SESSIONS_PER_PRINCIPAL + 1;
+
+    for index in 0..fresh {
+        let session = until_deadline(open_authenticated_session(
+            &app,
+            "first-token",
+            owner,
+            &format!("fresh-{index}"),
+        ))
+        .await;
+        let status = until_deadline(app.clone().oneshot(end_session_request(
+            "first-token",
+            owner,
+            &session,
+        )))
+        .await
+        .unwrap()
+        .status();
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert!(!bindings.contains(session.to_str().unwrap()).await);
+    }
+
+    assert_eq!(store_len(&store).await, 1);
+    assert!(store.has_session(&held_id).await.unwrap());
+    assert!(!until_deadline(session_answers_404(&app, owner, &held)).await);
+    let message = until_deadline(first_router_message(
+        app,
+        transport_session_request(
+            "first-token",
+            owner,
+            Some(&held),
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/list",
+                "params": {},
+            }),
+        ),
+    ))
+    .await;
+    assert!(message.get("result").is_some(), "{message}");
+}
+
+/// A binding whose session the store no longer holds does not take a place.
+/// Admitting one more leaves the older live session.
+#[tokio::test]
+async fn a_session_gone_from_the_store_frees_its_place() {
+    let owner = OwnerId::from(GroupId::new(uuid::Uuid::now_v7()));
+    let (app, store, bindings) = app_and_bindings(owner);
+    let (held, gone) = fill_to_the_cap(&app, owner).await;
+    let held_id: Arc<str> = held.to_str().unwrap().into();
+    let gone_id: Arc<str> = gone.to_str().unwrap().into();
+    // The handle stays here. Dropping it ends the worker, and that close
+    // would drop the binding before admission counts it.
+    let kept = store.remove_session(&gone_id).await;
+
+    assert!(!store.has_session(&gone_id).await.unwrap());
+    assert!(bindings.contains(gone_id.as_ref()).await);
+    let admitted = until_deadline(open_authenticated_session(
+        &app,
+        "first-token",
+        owner,
+        "admitted",
+    ))
+    .await;
+    let admitted_id: Arc<str> = admitted.to_str().unwrap().into();
+    assert!(store.has_session(&held_id).await.unwrap());
+    assert!(store.has_session(&admitted_id).await.unwrap());
+    assert!(!until_deadline(session_answers_404(&app, owner, &held)).await);
+    assert!(!bindings.contains(gone_id.as_ref()).await);
+    drop(kept);
+}
+
+/// A delete and an admission at the cap. The older live session stays.
+#[tokio::test]
+async fn an_admission_during_delete_keeps_the_older_session() {
+    let owner = OwnerId::from(GroupId::new(uuid::Uuid::now_v7()));
+    let gated = gated_transport(owner);
+    let (held, gone) = fill_to_the_cap(&gated.app, owner).await;
+    let held_id: Arc<str> = held.to_str().unwrap().into();
+    let gone_id: Arc<str> = gone.to_str().unwrap().into();
+
+    let entered = gated.entered.notified();
+    tokio::pin!(entered);
+    entered.as_mut().enable();
+    let app = gated.app.clone();
+    let delete = tokio::spawn(async move {
+        app.oneshot(end_session_request("first-token", owner, &gone))
+            .await
+            .unwrap()
+            .status()
+    });
+    until_deadline(entered).await;
+    assert!(!gated.store.has_session(&gone_id).await.unwrap());
+    assert!(gated.bindings.binding_held_at_gate());
+
+    gated.bindings.reset_lock_taken();
+    let admission_waiting = gated.bindings.admission_waiting();
+    let waiting = admission_waiting.notified();
+    tokio::pin!(waiting);
+    waiting.as_mut().enable();
+    let app = gated.app.clone();
+    let admit = tokio::spawn(async move {
+        open_authenticated_session(&app, "first-token", owner, "admitted").await
+    });
+    until_deadline(waiting).await;
+    assert!(
+        !gated.bindings.lock_taken(),
+        "admission waits while the deleted session's binding is still held"
+    );
+    assert!(
+        !admit.is_finished(),
+        "admission waits while the deleted session's binding is still held"
+    );
+    gated.proceed.notify_one();
+    assert_eq!(until_deadline(delete).await.unwrap(), StatusCode::ACCEPTED);
+    let admitted = until_deadline(admit).await.unwrap();
+    let admitted_id: Arc<str> = admitted.to_str().unwrap().into();
+    assert!(gated.store.has_session(&held_id).await.unwrap());
+    assert!(gated.store.has_session(&admitted_id).await.unwrap());
+    assert!(!until_deadline(session_answers_404(&gated.app, owner, &held)).await);
+    assert!(!gated.bindings.contains(gone_id.as_ref()).await);
+}
+
+/// An admission finishes while a session ends during a tool call.
+#[tokio::test]
+async fn an_admission_completes_while_a_deleted_session_response_is_pending() {
+    let owner = OwnerId::from(GroupId::new(uuid::Uuid::now_v7()));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (entered_for_handler, release_for_handler) = (Arc::clone(&entered), Arc::clone(&release));
+    let (app, _, _, _) = transport_app_wrapping(owner, McpSessionBindings::new, move |handler| {
+        HoldingHandler::new(
+            handler,
+            Arc::clone(&entered_for_handler),
+            Arc::clone(&release_for_handler),
+        )
+    });
+    let session = until_deadline(open_authenticated_session(
+        &app,
+        "first-token",
+        owner,
+        "held",
+    ))
+    .await;
+    let mut call = transport_session_request(
+        "first-token",
+        owner,
+        Some(&session),
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": "pending-1",
+            "method": "tools/call",
+            "params": { "name": "proxiima-stub_ping", "arguments": {} },
+        }),
+    );
+    call.headers_mut()
+        .insert("Mcp-Name", "proxiima-stub_ping".parse().unwrap());
+    let call_app = app.clone();
+    let call_entered = entered.notified();
+    tokio::pin!(call_entered);
+    call_entered.as_mut().enable();
+    tokio::spawn(async move {
+        let _ = call_app.oneshot(call).await;
+    });
+    until_deadline(call_entered).await;
+
+    let delete_app = app.clone();
+    let delete = tokio::spawn(async move {
+        delete_app
+            .oneshot(end_session_request("first-token", owner, &session))
+            .await
+            .unwrap()
+            .status()
+    });
+    let _admitted = until_deadline(open_authenticated_session(
+        &app,
+        "first-token",
+        owner,
+        "admitted",
+    ))
+    .await;
+    assert_eq!(until_deadline(delete).await.unwrap(), StatusCode::ACCEPTED);
+    release.notify_waiters();
+}
+
+/// A DELETE the handler refuses leaves the session and its binding.
+#[tokio::test]
+async fn a_refused_delete_leaves_the_session() {
+    let owner = OwnerId::from(GroupId::new(uuid::Uuid::now_v7()));
+    let (app, store, bindings) = app_and_bindings(owner);
+    let session = until_deadline(open_authenticated_session(
+        &app,
+        "first-token",
+        owner,
+        "held",
+    ))
+    .await;
+    let session_id: Arc<str> = session.to_str().unwrap().into();
+    let status = until_deadline(app.clone().oneshot(end_session_request_version(
+        "first-token",
+        owner,
+        &session,
+        "1999-01-01",
+    )))
+    .await
+    .unwrap()
+    .status();
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(store.has_session(&session_id).await.unwrap());
+    assert!(bindings.contains(session_id.as_ref()).await);
+    assert!(!until_deadline(session_answers_404(&app, owner, &session)).await);
+}
+
 /// A refused binding closes its session: with the table full of another
 /// principal's sessions, `initialize` answers 503 and leaves no session.
 #[tokio::test]
@@ -550,11 +895,44 @@ impl rmcp::ServerHandler for RenamingHandler {
 }
 
 /// Holds `call_tool` until [`release`](Self::release) so a test can close
-/// the session while the response is still inside the handler.
+/// the session while the call is still inside the handler. `continued`
+/// becomes true only if that wait ends and the tool runs.
 struct HoldingHandler {
     inner: crate::DynamicHandler,
     entered: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
+    continued: Arc<AtomicBool>,
+}
+
+impl HoldingHandler {
+    #[must_use]
+    fn new(
+        inner: crate::DynamicHandler,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    ) -> Self {
+        Self {
+            inner,
+            entered,
+            release,
+            continued: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[must_use]
+    fn watching(
+        inner: crate::DynamicHandler,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        continued: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            inner,
+            entered,
+            release,
+            continued,
+        }
+    }
 }
 
 impl rmcp::ServerHandler for HoldingHandler {
@@ -587,6 +965,7 @@ impl rmcp::ServerHandler for HoldingHandler {
     + '_ {
         let entered = Arc::clone(&self.entered);
         let release = Arc::clone(&self.release);
+        let continued = Arc::clone(&self.continued);
         async move {
             // Subscribe before announcing entry, so the test's release cannot
             // land in the gap before this wait.
@@ -595,29 +974,38 @@ impl rmcp::ServerHandler for HoldingHandler {
             release.as_mut().enable();
             entered.notify_waiters();
             release.await;
+            continued.store(true, Ordering::SeqCst);
             self.inner.call_tool(request, context).await
         }
     }
 }
 
-/// A `tools/call` that is still running when the client deletes the session
-/// is written to that call's HTTP response.
+/// A tool call that is still running when the client deletes the session
+/// ends with the session. The tool's own result is not written.
 #[tokio::test]
-#[allow(clippy::too_many_lines)] // one call, held, then released; the waits are the proof
+#[allow(clippy::too_many_lines)] // one call, held across the delete; the waits are the proof
 async fn a_response_pending_at_session_close_is_delivered() {
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
-    let (entered_for_handler, release_for_handler) = (Arc::clone(&entered), Arc::clone(&release));
+    let continued = Arc::new(AtomicBool::new(false));
+    let (entered_for_handler, release_for_handler, continued_for_handler) = (
+        Arc::clone(&entered),
+        Arc::clone(&release),
+        Arc::clone(&continued),
+    );
     let service = super::streamable_http_service_wrapping(
         stub_host(),
         &default_allowlist(),
         &HostAllowlist::default(),
         &tokio_util::sync::CancellationToken::new(),
         &super::McpTransportConfig::default(),
-        move |handler| HoldingHandler {
-            inner: handler,
-            entered: Arc::clone(&entered_for_handler),
-            release: Arc::clone(&release_for_handler),
+        move |handler| {
+            HoldingHandler::watching(
+                handler,
+                Arc::clone(&entered_for_handler),
+                Arc::clone(&release_for_handler),
+                Arc::clone(&continued_for_handler),
+            )
         },
     );
     let owner = personal_owner();
@@ -692,25 +1080,136 @@ async fn a_response_pending_at_session_close_is_delivered() {
         .body(Body::empty())
         .unwrap();
     let delete_task = tokio::spawn(async move { service.oneshot(delete).await.unwrap().status() });
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    assert!(
-        !delete_task.is_finished(),
-        "close waits while the tool response is still pending"
-    );
-    release.notify_waiters();
-
     let message = tokio::time::timeout(std::time::Duration::from_secs(5), call_task)
         .await
         .expect("the call finished")
         .expect("the call task")
-        .expect("the pending response is delivered");
+        .expect("the call ends with the session");
     assert_eq!(message["id"], "pending-1", "{message}");
-    assert_eq!(message["result"]["isError"], false, "{message}");
+    assert_eq!(message["error"]["message"], "cancelled", "{message}");
     let status = tokio::time::timeout(std::time::Duration::from_secs(5), delete_task)
         .await
         .expect("delete finished")
         .expect("the delete task");
     assert_eq!(status, StatusCode::ACCEPTED);
+    release.notify_waiters();
+    tokio::task::yield_now().await;
+    assert!(
+        !continued.load(Ordering::SeqCst),
+        "the tool kept running after the session ended"
+    );
+}
+
+/// A `tools/call` that asks the client for a reply before it can finish.
+struct AwaitingClientHandler(crate::DynamicHandler);
+
+impl rmcp::ServerHandler for AwaitingClientHandler {
+    fn get_info(&self) -> rmcp::model::ServerConfig {
+        self.0.get_info()
+    }
+
+    fn supported_protocol_versions(
+        &self,
+    ) -> std::borrow::Cow<'static, [rmcp::model::ProtocolVersion]> {
+        self.0.supported_protocol_versions()
+    }
+
+    fn initialize(
+        &self,
+        request: rmcp::model::InitializeRequestParams,
+        context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
+    ) -> impl Future<Output = Result<rmcp::model::InitializeResult, rmcp::model::ErrorData>>
+    + rmcp::service::MaybeSendFuture
+    + '_ {
+        self.0.initialize(request, context)
+    }
+
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, rmcp::model::ErrorData> {
+        // The call is waiting on the session, so ending the session ends the call.
+        let ct = context.ct.clone();
+        let peer = context.peer.clone();
+        let asked = peer.send_request(rmcp::model::ServerRequest::PingRequest(
+            rmcp::model::PingRequest {
+                method: rmcp::model::PingRequestMethod,
+                extensions: rmcp::model::Extensions::default(),
+            },
+        ));
+        tokio::pin!(asked);
+        tokio::select! {
+            biased;
+            () = ct.cancelled() => Err(rmcp::model::ErrorData::internal_error("cancelled", None)),
+            result = &mut asked => {
+                // A reply, either way, is the client's. Only the session ends the call.
+                match result {
+                    Ok(_) | Err(_) => self.0.call_tool(request, context).await,
+                }
+            }
+        }
+    }
+}
+
+/// Ending a session while a call is waiting for the client ends that call
+/// and closes its stream. A later message for the session is not accepted.
+#[tokio::test]
+async fn delete_during_a_call_awaiting_a_client_reply_ends_the_call() {
+    let owner = OwnerId::from(GroupId::new(uuid::Uuid::now_v7()));
+    let (app, _, _, _) =
+        transport_app_wrapping(owner, McpSessionBindings::new, AwaitingClientHandler);
+    let session = until_deadline(open_authenticated_session(
+        &app,
+        "first-token",
+        owner,
+        "held",
+    ))
+    .await;
+    let mut call = transport_session_request(
+        "first-token",
+        owner,
+        Some(&session),
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": "pending-1",
+            "method": "tools/call",
+            "params": { "name": "proxiima-stub_ping", "arguments": {} },
+        }),
+    );
+    call.headers_mut()
+        .insert("Mcp-Name", "proxiima-stub_ping".parse().unwrap());
+    let response = until_deadline(app.clone().oneshot(call)).await.unwrap();
+    let mut messages = Messages::from_response(response);
+    let mut asked = None;
+    for _ in 0..4 {
+        let message = messages.next().await;
+        if message.get("method").and_then(|method| method.as_str()) == Some("ping") {
+            asked = Some(message);
+            break;
+        }
+        assert!(
+            message.get("id").and_then(|id| id.as_str()) != Some("pending-1"),
+            "the call finished before the client was asked: {message}"
+        );
+    }
+    let asked = asked.expect("the call asks the client");
+    assert!(asked.get("id").is_some(), "{asked}");
+
+    let status = until_deadline(app.clone().oneshot(end_session_request(
+        "first-token",
+        owner,
+        &session,
+    )))
+    .await
+    .unwrap()
+    .status();
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let end = until_deadline(messages.next()).await;
+    assert_eq!(end["id"], "pending-1", "{end}");
+    assert_eq!(end["error"]["message"], "cancelled", "{end}");
+    assert!(messages.ends_within(DEADLINE).await);
+    assert!(until_deadline(session_answers_404(&app, owner, &session)).await);
 }
 
 /// Opens a session and holds one `tools/call` until its release notify.
@@ -730,10 +1229,12 @@ async fn hold_tool_call(
         &HostAllowlist::default(),
         cancel,
         transport,
-        move |handler| HoldingHandler {
-            inner: handler,
-            entered: Arc::clone(&entered_for_handler),
-            release: Arc::clone(&release_for_handler),
+        move |handler| {
+            HoldingHandler::new(
+                handler,
+                Arc::clone(&entered_for_handler),
+                Arc::clone(&release_for_handler),
+            )
         },
     );
     let owner = personal_owner();
@@ -817,47 +1318,19 @@ fn delete_held_session(
     tokio::spawn(async move { service.oneshot(delete).await.unwrap().status() })
 }
 
-/// A tool that never answers does not hold session close past the session
-/// idle timeout. The timeout is the one the session already uses.
+/// A tool that is still running does not hold session close. The session's
+/// idle timeout is the one it already uses, and close returns within it.
 #[tokio::test]
 async fn a_silent_tool_does_not_hold_session_close_past_the_idle_timeout() {
-    let idle = std::time::Duration::from_secs(2);
-    let transport = super::McpTransportConfig {
-        session_idle_timeout: Some(
-            super::SessionIdleTimeout::new(idle).expect("above the progress floor"),
-        ),
-        ..Default::default()
-    };
-    let (service, session) =
-        hold_tool_call(&tokio_util::sync::CancellationToken::new(), &transport).await;
+    let (service, session) = hold_tool_call(
+        &tokio_util::sync::CancellationToken::new(),
+        &super::McpTransportConfig::default(),
+    )
+    .await;
     let delete_task = delete_held_session(service, session);
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    assert!(
-        !delete_task.is_finished(),
-        "close waits while the idle timeout is still ahead"
-    );
-    let status = tokio::time::timeout(idle + std::time::Duration::from_secs(3), delete_task)
-        .await
-        .expect("close ends at the session idle timeout")
-        .expect("the delete task");
-    assert_eq!(status, StatusCode::ACCEPTED);
-}
-
-/// Shutting down ends a close that a silent tool would otherwise hold.
-#[tokio::test]
-async fn shutdown_ends_a_close_a_silent_tool_is_holding() {
-    let shutdown = tokio_util::sync::CancellationToken::new();
-    let (service, session) = hold_tool_call(&shutdown, &super::McpTransportConfig::default()).await;
-    let delete_task = delete_held_session(service, session);
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    assert!(
-        !delete_task.is_finished(),
-        "close waits while the server is still up"
-    );
-    shutdown.cancel();
     let status = tokio::time::timeout(std::time::Duration::from_secs(5), delete_task)
         .await
-        .expect("shutdown ends the close")
+        .expect("a running tool does not hold session close")
         .expect("the delete task");
     assert_eq!(status, StatusCode::ACCEPTED);
 }

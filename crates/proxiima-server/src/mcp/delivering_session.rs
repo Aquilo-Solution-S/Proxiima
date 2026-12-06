@@ -1,11 +1,12 @@
-//! A session close waits until every request this session has received has
-//! its response written onto the HTTP stream.
+//! Ending a session ends every call that session is serving. A response that
+//! has already finished is written within the session's idle timeout, and
+//! then the worker stops.
 //!
-//! The session worker ends on close and drops that stream, so a response
-//! still inside the handler never reaches it. The wait ends earlier when
-//! the session's idle timeout, measured from when the request was received,
-//! has passed, or when the server is shutting down. Both bounds are the
-//! ones the session already runs on.
+//! The session owns that ending. The wait for a response that is still being
+//! written, and every wait that follows it in the same task, are one wait
+//! bounded by the session's idle timeout or by shutdown. The idle timeout is
+//! measured from when the request was received. Both bounds are the ones the
+//! session already runs on.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -13,10 +14,16 @@ use std::time::Duration;
 
 use futures_util::Stream;
 use rmcp::RoleServer;
-use rmcp::model::{ClientJsonRpcMessage, ClientNotification, RequestId, ServerJsonRpcMessage};
+use rmcp::model::{
+    ClientJsonRpcMessage, ClientNotification, GetExtensions, RequestId, ServerJsonRpcMessage,
+};
+
+use super::session_calls::SessionEnd;
 use rmcp::service::{RxJsonRpcMessage, TxJsonRpcMessage};
 use rmcp::transport::Transport;
-use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::transport::streamable_http_server::session::local::{
+    LocalSessionHandle, LocalSessionManager, LocalSessionManagerError, SessionError,
+};
 use rmcp::transport::streamable_http_server::session::{
     RestoreOutcome, ServerSseMessage, SessionId, SessionManager,
 };
@@ -29,8 +36,29 @@ use tokio_util::sync::CancellationToken;
 #[derive(Debug)]
 pub(crate) struct DeliveringSessionManager {
     inner: LocalSessionManager,
-    gates: Mutex<HashMap<SessionId, Arc<ResponseGate>>>,
+    gates: Arc<Mutex<HashMap<SessionId, Arc<ResponseGate>>>>,
     shutdown: CancellationToken,
+    close_entered: Arc<Notify>,
+    /// Drops the binding across the store removal. Empty until the binding
+    /// table is built around this store.
+    binding_release: Mutex<Option<Arc<dyn BindingRelease>>>,
+}
+
+/// Removes one session from the store. The worker is still running.
+pub(crate) struct RemovedSession {
+    id: SessionId,
+    handle: Option<LocalSessionHandle>,
+    gate: Option<Arc<ResponseGate>>,
+}
+
+/// The binding table's half of a close: drop its entry across the store removal.
+#[async_trait::async_trait]
+pub(crate) trait BindingRelease: std::fmt::Debug + Send + Sync {
+    async fn release(
+        &self,
+        manager: &DeliveringSessionManager,
+        id: &SessionId,
+    ) -> Result<(), LocalSessionManagerError>;
 }
 
 #[derive(Debug)]
@@ -39,11 +67,16 @@ struct ResponseGate {
     /// session idle timeout passes for that request. `None` is a session
     /// whose idle timeout is off.
     pending: Mutex<HashMap<RequestId, Option<Instant>>>,
+    /// Ends every call this session is serving. One signal, cancelled once.
+    calls: CancellationToken,
     bound: Option<Duration>,
     changed: Notify,
+    /// Fired once when a close finds a response still outstanding.
+    close_entered: Arc<Notify>,
 }
 
 /// How long a close still waits for the requests in one gate.
+#[derive(Clone, Copy)]
 enum CloseBound {
     /// Every owed response has been written, or every one of them is past
     /// its idle timeout.
@@ -56,11 +89,13 @@ enum CloseBound {
 }
 
 impl ResponseGate {
-    fn new(bound: Option<Duration>) -> Self {
+    fn new(bound: Option<Duration>, close_entered: Arc<Notify>) -> Self {
         Self {
             pending: Mutex::new(HashMap::new()),
+            calls: CancellationToken::new(),
             bound,
             changed: Notify::new(),
+            close_entered,
         }
     }
 
@@ -83,31 +118,87 @@ impl ResponseGate {
             self.changed.notify_waiters();
         }
     }
+}
 
-    async fn wait_until_idle(&self, shutdown: &CancellationToken) {
-        loop {
-            if shutdown.is_cancelled() {
-                return;
+/// Wait until every owed response has been written or is past its idle
+/// timeout. The session's deadline is the caller's, so this wait has none
+/// of its own.
+async fn deliver_outstanding(gate: &ResponseGate) -> Result<(), LocalSessionManagerError> {
+    let mut announced = false;
+    loop {
+        let changed = gate.changed.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        if matches!(close_bound(&gate.pending), CloseBound::Done) {
+            return Ok(());
+        }
+        if !announced {
+            announced = true;
+            gate.close_entered.notify_waiters();
+        }
+        changed.await;
+    }
+}
+
+async fn finish_drain(
+    removed: RemovedSession,
+    shutdown: CancellationToken,
+    gates: Arc<Mutex<HashMap<SessionId, Arc<ResponseGate>>>>,
+) -> Result<(), LocalSessionManagerError> {
+    let RemovedSession { id, handle, gate } = removed;
+    if let Some(gate) = gate.as_ref() {
+        gate.calls.cancel();
+    }
+    // One budget for every wait in this task, taken once: the response still
+    // being written, then the worker close. A budget that has already passed
+    // is ready, so neither wait can outlast it.
+    let bound = gate
+        .as_ref()
+        .map_or(CloseBound::Done, |gate| close_bound(&gate.pending));
+    let ending = async move {
+        let delivered = if let Some(gate) = gate.as_ref() {
+            deliver_outstanding(gate).await
+        } else {
+            Ok(())
+        };
+        let closed = if let Some(handle) = handle.as_ref() {
+            match handle.close().await {
+                Ok(()) | Err(SessionError::SessionServiceTerminated) => Ok(()),
+                Err(error) => Err(LocalSessionManagerError::from(error)),
             }
-            let notified = self.changed.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            let bound = close_bound(&self.pending);
-            if matches!(bound, CloseBound::Done) {
-                return;
-            }
+        } else {
+            Ok(())
+        };
+        delivered?;
+        closed
+    };
+    let outcome = {
+        let budget = drain_budget(bound, &shutdown);
+        tokio::pin!(ending);
+        tokio::pin!(budget);
+        tokio::select! {
+            biased;
+            result = &mut ending => result,
+            () = &mut budget => Ok(()),
+        }
+    };
+    gates.lock().expect("pending response gates").remove(&id);
+    outcome
+}
+
+/// The one deadline for a drain: the latest idle instant already recorded,
+/// or shutdown when a request has no idle timeout.
+async fn drain_budget(bound: CloseBound, shutdown: &CancellationToken) {
+    match bound {
+        CloseBound::After(remaining) => {
             tokio::select! {
                 biased;
-                () = &mut notified => {}
-                () = shutdown.cancelled() => return,
-                () = async {
-                    match bound {
-                        CloseBound::After(remaining) => tokio::time::sleep(remaining).await,
-                        CloseBound::Done | CloseBound::Open => std::future::pending().await,
-                    }
-                } => return,
+                () = shutdown.cancelled() => {}
+                () = tokio::time::sleep(remaining) => {}
             }
         }
+        CloseBound::Open => shutdown.cancelled().await,
+        CloseBound::Done => {}
     }
 }
 
@@ -145,9 +236,73 @@ impl DeliveringSessionManager {
     pub(crate) fn new(inner: LocalSessionManager, shutdown: CancellationToken) -> Self {
         Self {
             inner,
-            gates: Mutex::new(HashMap::new()),
+            gates: Arc::new(Mutex::new(HashMap::new())),
             shutdown,
+            close_entered: Arc::new(Notify::new()),
+            binding_release: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn install_binding_release(&self, release: Arc<dyn BindingRelease>) {
+        let mut installed = self.binding_release.lock().expect("binding release");
+        assert!(installed.is_none(), "a session store has one binding table");
+        *installed = Some(release);
+    }
+
+    /// Take the session out of the store. No response is awaited.
+    pub(crate) async fn remove_session(&self, id: &SessionId) -> RemovedSession {
+        let handle = {
+            let mut sessions = self.inner.sessions.write().await;
+            sessions.remove(id)
+        };
+        let gate = self
+            .gates
+            .lock()
+            .expect("pending response gates")
+            .get(id)
+            .cloned();
+        RemovedSession {
+            id: id.clone(),
+            handle,
+            gate,
+        }
+    }
+
+    /// End the session's calls, write a response that has already finished
+    /// within the session's idle timeout, and close the worker.
+    ///
+    /// The detached session lives in a task the server owns. This request
+    /// only waits for that task to finish, so ending the request leaves the
+    /// delivery running until the session's own deadline.
+    pub(crate) async fn drain_session(
+        &self,
+        removed: RemovedSession,
+    ) -> Result<(), LocalSessionManagerError> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let shutdown = self.shutdown.clone();
+        let gates = Arc::clone(&self.gates);
+        let task = tokio::spawn(async move {
+            let result = finish_drain(removed, shutdown, gates).await;
+            let _ = tx.send(result);
+        });
+        drop(task);
+        match rx.await {
+            Ok(result) => result,
+            Err(_) => Err(SessionError::Io(std::io::Error::other("session drain ended")).into()),
+        }
+    }
+
+    /// Remove the session from the store and deliver what it still owes.
+    /// The binding table is left as it is.
+    pub(crate) async fn close_store(&self, id: &SessionId) -> Result<(), LocalSessionManagerError> {
+        let removed = self.remove_session(id).await;
+        self.drain_session(removed).await
+    }
+
+    /// Fired when a close finds a response still outstanding.
+    #[cfg(test)]
+    pub(crate) fn close_entered(&self) -> Arc<Notify> {
+        Arc::clone(&self.close_entered)
     }
 
     /// The store the binding table's tests count sessions in.
@@ -158,7 +313,10 @@ impl DeliveringSessionManager {
     }
 
     fn open_gate(&self, id: SessionId) -> Arc<ResponseGate> {
-        let gate = Arc::new(ResponseGate::new(self.inner.session_config.keep_alive));
+        let gate = Arc::new(ResponseGate::new(
+            self.inner.session_config.keep_alive,
+            Arc::clone(&self.close_entered),
+        ));
         self.gates
             .lock()
             .expect("pending response gates")
@@ -233,7 +391,13 @@ where
     }
 
     async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleServer>> {
-        let message = self.inner.receive().await?;
+        let mut message = self.inner.receive().await?;
+        if let ClientJsonRpcMessage::Request(request) = &mut message {
+            request
+                .request
+                .extensions_mut()
+                .insert(SessionEnd::new(self.gate.calls.clone()));
+        }
         observe_inbound(&self.gate, &message);
         Some(message)
     }
@@ -268,21 +432,15 @@ impl SessionManager for DeliveringSessionManager {
     }
 
     async fn close_session(&self, id: &SessionId) -> Result<(), Self::Error> {
-        let gate = self
-            .gates
+        let release = self
+            .binding_release
             .lock()
-            .expect("pending response gates")
-            .get(id)
-            .cloned();
-        if let Some(gate) = gate {
-            gate.wait_until_idle(&self.shutdown).await;
+            .expect("binding release")
+            .clone();
+        if let Some(release) = release {
+            return release.release(self, id).await;
         }
-        self.inner.close_session(id).await?;
-        self.gates
-            .lock()
-            .expect("pending response gates")
-            .remove(id);
-        Ok(())
+        self.close_store(id).await
     }
 
     fn create_stream(
@@ -341,5 +499,205 @@ impl SessionManager for DeliveringSessionManager {
         &self,
     ) -> Option<Arc<dyn rmcp::transport::streamable_http_server::session::EventStore>> {
         self.inner.event_store()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use rmcp::model::{
+        ClientJsonRpcMessage, ClientNotification, Extensions, InitializedNotification,
+        InitializedNotificationMethod, NumberOrString,
+    };
+    use rmcp::transport::streamable_http_server::session::SessionId;
+    use rmcp::transport::streamable_http_server::session::local::{
+        LocalSessionManager, LocalSessionWorker, SessionConfig, SessionError, create_local_session,
+    };
+    use tokio::sync::Notify;
+    use tokio::time::Instant;
+    use tokio_util::sync::CancellationToken;
+
+    use super::DeliveringSessionManager;
+
+    fn initialized_notice() -> ClientJsonRpcMessage {
+        ClientJsonRpcMessage::notification(ClientNotification::InitializedNotification(
+            InitializedNotification {
+                method: InitializedNotificationMethod,
+                extensions: Extensions::default(),
+            },
+        ))
+    }
+
+    const PATIENCE: Duration = Duration::from_secs(5);
+
+    struct FullChannel {
+        manager: DeliveringSessionManager,
+        id: SessionId,
+        blocked: tokio::task::JoinHandle<Result<(), SessionError>>,
+        gate: Arc<super::ResponseGate>,
+        /// Keeps the worker's receiver open, so a full channel blocks a send.
+        worker: LocalSessionWorker,
+    }
+
+    #[must_use]
+    async fn fill_worker_channel(
+        keep_alive: Option<Duration>,
+        shutdown: CancellationToken,
+    ) -> FullChannel {
+        let mut config = SessionConfig::default();
+        config.channel_capacity = 1;
+        config.keep_alive = keep_alive;
+        let mut local = LocalSessionManager::default();
+        local.session_config = config.clone();
+        let manager = DeliveringSessionManager::new(local, shutdown);
+        let id: SessionId = Arc::<str>::from("full-channel");
+        let (handle, worker) = create_local_session(id.clone(), config);
+        {
+            let mut sessions = manager.local().sessions.write().await;
+            sessions.insert(id.clone(), handle.clone());
+        }
+        let gate = manager.open_gate(id.clone());
+        handle
+            .push_message(initialized_notice(), None)
+            .await
+            .expect("the first message fills the channel");
+
+        let sender = handle.clone();
+        let started = Arc::new(Notify::new());
+        let started_in_task = Arc::clone(&started);
+        let waiting = started.notified();
+        tokio::pin!(waiting);
+        waiting.as_mut().enable();
+        let blocked = tokio::spawn(async move {
+            started_in_task.notify_waiters();
+            sender.push_message(initialized_notice(), None).await
+        });
+        tokio::time::timeout(PATIENCE, waiting)
+            .await
+            .expect("the blocked send started");
+        tokio::task::yield_now().await;
+        assert!(
+            !blocked.is_finished(),
+            "the worker channel accepted another message"
+        );
+        FullChannel {
+            manager,
+            id,
+            blocked,
+            gate,
+            worker,
+        }
+    }
+
+    /// A worker channel that already holds its one message does not hold the
+    /// drain: the close returns, and the message waiting for a slot is still waiting.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_full_worker_channel_does_not_hold_the_drain() {
+        let FullChannel {
+            manager,
+            id,
+            blocked,
+            gate: _,
+            worker,
+        } = fill_worker_channel(Some(Duration::from_secs(300)), CancellationToken::new()).await;
+        let _worker = worker;
+        tokio::time::timeout(PATIENCE, manager.close_store(&id))
+            .await
+            .expect("session close did not return while the worker channel stayed full")
+            .expect("session close");
+        assert!(
+            !blocked.is_finished(),
+            "session close waited for the full worker channel"
+        );
+        blocked.abort();
+    }
+
+    /// A request already has its idle deadline, and the worker channel is full
+    /// before that deadline. Close reaches the worker while that deadline is
+    /// still ahead, returns once it has passed, and the send waiting for a
+    /// slot is still waiting.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_full_worker_channel_does_not_hold_the_drain_past_a_recorded_deadline() {
+        let FullChannel {
+            manager,
+            id,
+            blocked,
+            gate,
+            worker,
+        } = fill_worker_channel(Some(Duration::from_secs(30)), CancellationToken::new()).await;
+        let _worker = worker;
+        let pending = NumberOrString::String(Arc::<str>::from("pending-1"));
+        gate.pending.lock().expect("pending responses").insert(
+            pending.clone(),
+            Some(Instant::now() + Duration::from_secs(2)),
+        );
+        let entered = manager.close_entered();
+        let close_entered = entered.notified();
+        tokio::pin!(close_entered);
+        close_entered.as_mut().enable();
+        let closing = tokio::spawn(async move { manager.close_store(&id).await });
+        tokio::time::timeout(PATIENCE, close_entered)
+            .await
+            .expect("close found the outstanding response");
+        gate.finish(&pending);
+        tokio::task::yield_now().await;
+        assert!(
+            !closing.is_finished(),
+            "close returned before the worker close"
+        );
+        tokio::time::timeout(PATIENCE, closing)
+            .await
+            .expect("the recorded deadline ends the close")
+            .expect("the close task")
+            .expect("session close");
+        assert!(
+            !blocked.is_finished(),
+            "session close waited for the full worker channel"
+        );
+        blocked.abort();
+    }
+
+    /// A request with no idle deadline, and a full worker channel, ends when
+    /// the server shuts down. The send waiting for a slot is still waiting.
+    #[tokio::test(flavor = "current_thread")]
+    async fn shutdown_ends_a_drain_a_full_worker_channel_is_holding() {
+        let shutdown = CancellationToken::new();
+        let FullChannel {
+            manager,
+            id,
+            blocked,
+            gate,
+            worker,
+        } = fill_worker_channel(Some(Duration::from_secs(30)), shutdown.clone()).await;
+        let _worker = worker;
+        gate.pending
+            .lock()
+            .expect("pending responses")
+            .insert(NumberOrString::String(Arc::<str>::from("pending-1")), None);
+        let entered = manager.close_entered();
+        let close_entered = entered.notified();
+        tokio::pin!(close_entered);
+        close_entered.as_mut().enable();
+        let closing = tokio::spawn(async move { manager.close_store(&id).await });
+        tokio::time::timeout(PATIENCE, close_entered)
+            .await
+            .expect("close found the outstanding response");
+        assert!(
+            !closing.is_finished(),
+            "close waits while the server is still up"
+        );
+        shutdown.cancel();
+        tokio::time::timeout(PATIENCE, closing)
+            .await
+            .expect("shutdown ends the close")
+            .expect("the close task")
+            .expect("session close");
+        assert!(
+            !blocked.is_finished(),
+            "session close waited for the full worker channel"
+        );
+        blocked.abort();
     }
 }

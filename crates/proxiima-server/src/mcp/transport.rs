@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 use tower_http::compression::{Compression, CompressionBody, Predicate};
 
 use super::DeliveringSessionManager;
+use super::SessionCalls;
 use crate::mcp::handler::DynamicHandler;
 use crate::mcp::session::McpSessionBindings;
 use crate::problem::Problem;
@@ -34,9 +35,11 @@ use crate::server::ToolHost;
 ///
 /// `H` is the handler each session is served by: the native
 /// [`DynamicHandler`], or a host's handler around it
-/// ([`streamable_http_service_wrapping`]).
+/// ([`streamable_http_service_wrapping`]). Ending the session ends every
+/// call that handler is serving. A response that has already finished is
+/// still delivered within the session's idle timeout.
 pub struct McpStreamableService<H = DynamicHandler> {
-    inner: Compression<StreamableHttpService<H, DeliveringSessionManager>, JsonOnly>,
+    inner: Compression<StreamableHttpService<SessionCalls<H>, DeliveringSessionManager>, JsonOnly>,
     sessions: McpSessionBindings,
 }
 
@@ -104,15 +107,15 @@ where
         &mut self,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<(), Self::Error>> {
-        <Compression<StreamableHttpService<H, DeliveringSessionManager>, JsonOnly> as tower::Service<http::Request<B>>>::poll_ready(
-            &mut self.inner,
-            cx,
-        )
+        <Compression<
+            StreamableHttpService<SessionCalls<H>, DeliveringSessionManager>,
+            JsonOnly,
+        > as tower::Service<http::Request<B>>>::poll_ready(&mut self.inner, cx)
     }
 
     fn call(&mut self, request: http::Request<B>) -> Self::Future {
         Box::pin(<Compression<
-            StreamableHttpService<H, DeliveringSessionManager>,
+            StreamableHttpService<SessionCalls<H>, DeliveringSessionManager>,
             JsonOnly,
         > as tower::Service<http::Request<B>>>::call(
             &mut self.inner,
@@ -225,9 +228,9 @@ where
     let sessions = Arc::new(DeliveringSessionManager::new(local, cancel.child_token()));
     let inner = StreamableHttpService::new(
         move || {
-            Ok(wrap(
+            Ok(SessionCalls::new(wrap(
                 DynamicHandler::new(server.clone()).with_progress_heartbeat(progress_heartbeat),
-            ))
+            )))
         },
         Arc::clone(&sessions),
         config,
