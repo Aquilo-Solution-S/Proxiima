@@ -61,6 +61,9 @@ struct Surface {
     get_memories: bool,
     retracted_grounds: bool,
     lineage: bool,
+    get_goals: bool,
+    get_goal: bool,
+    goal_surroundings: bool,
     goals: bool,
     goal_set: bool,
     goal_decompose: bool,
@@ -94,6 +97,9 @@ impl Surface {
             get_memories: has_resource(protocol_resource::MEMORIES),
             retracted_grounds: has_resource(protocol_resource::MEMORY_RETRACTED_GROUNDS),
             lineage: has_resource(protocol_resource::MEMORY_LINEAGE),
+            get_goals: has_resource(protocol_resource::GOALS),
+            get_goal: has_resource(protocol_resource::GOAL),
+            goal_surroundings: has_resource(protocol_resource::GOAL_SURROUNDINGS),
             goals: has_tool(CoreGoalTool::NAME),
             goal_set: has_goal_action(protocol_action::CORE_GOAL_SET),
             goal_decompose: has_goal_action(protocol_action::CORE_GOAL_DECOMPOSE),
@@ -102,6 +108,10 @@ impl Surface {
             upload: has_tool(CoreUploadTool::NAME),
             schemas: has_resource(protocol_resource::SCHEMAS),
         }
+    }
+
+    const fn has_goal_reads(self) -> bool {
+        self.get_goals || self.get_goal || self.goal_surroundings
     }
 }
 
@@ -162,17 +172,21 @@ fn hydrate_read(s: Surface) -> Option<&'static str> {
     }
 }
 
+/// `a`, `a and b`, or `a, b, and c`.
+fn and_list(items: &[&str]) -> String {
+    match items {
+        [] => String::new(),
+        [only] => (*only).to_owned(),
+        [first, second] => format!("{first} and {second}"),
+        [init @ .., last] => format!("{}, and {last}", init.join(", ")),
+    }
+}
+
 /// `` `a` ``, `` `a` and `b` ``, or `` `a`, `b`, and `c` ``.
 fn backticked_and_list(names: &[&str]) -> String {
-    match names {
-        [] => String::new(),
-        [only] => format!("`{only}`"),
-        [first, second] => format!("`{first}` and `{second}`"),
-        [init @ .., last] => {
-            let init: Vec<String> = init.iter().map(|name| format!("`{name}`")).collect();
-            format!("{}, and `{last}`", init.join(", "))
-        }
-    }
+    let wrapped: Vec<String> = names.iter().map(|name| format!("`{name}`")).collect();
+    let refs: Vec<&str> = wrapped.iter().map(String::as_str).collect();
+    and_list(&refs)
 }
 
 /// Build the tight `initialize` instructions string for the given advertised
@@ -348,36 +362,56 @@ fn push_retrieval_instructions(out: &mut String, s: Surface) {
              episode_siblings); hydrate bodies separately. ",
         );
     }
+    if s.search {
+        out.push_str("`core_search_memories` is precision search (tags/schema/words)");
+        if s.get_memory {
+            out.push_str(
+                "; hydrate one entity from `proxiima://memory/{id}` (add \
+                 `?neighbor_edges=structural` for edges)",
+            );
+        }
+        out.push_str(". ");
+        out.push_str(
+            "Search each `kind` in its own call, so Abstractions never crowd dated Facts out of a \
+             small `limit`; read Facts in time order when time matters, the current Abstractions \
+             and Perspectives as their synthesis. ",
+        );
+        if let (true, Some(read)) = (s.lineage, hydrate_read(s)) {
+            let _ = write!(
+                out,
+                "For a multi-step or detail-sensitive question, hydrate the Facts a retrieved \
+                 Abstraction was made from that the search missed: the Fact targets of its \
+                 `origin` edges in `proxiima://memory/{{id}}/lineage?direction=ancestors&depth=1`, \
+                 through {read}, about ten at most from the top two or three Abstractions. "
+            );
+        }
+    }
+    push_goal_read_instructions(out, s);
     if !s.search {
         return;
-    }
-    out.push_str("`core_search_memories` is precision search (tags/schema/words)");
-    if s.get_memory {
-        out.push_str(
-            "; hydrate one entity from `proxiima://memory/{id}` (add \
-             `?neighbor_edges=structural` for edges)",
-        );
-    }
-    out.push_str(". ");
-    out.push_str(
-        "Search each `kind` in its own call, so Abstractions never crowd dated Facts out of a \
-         small `limit`; read Facts in time order when time matters, the current Abstractions \
-         and Perspectives as their synthesis. ",
-    );
-    if let (true, Some(read)) = (s.lineage, hydrate_read(s)) {
-        let _ = write!(
-            out,
-            "For a multi-step or detail-sensitive question, hydrate the Facts a retrieved \
-             Abstraction was made from that the search missed: the Fact targets of its `origin` \
-             edges in `proxiima://memory/{{id}}/lineage?direction=ancestors&depth=1`, \
-             through {read}, about ten at most from the top two or three Abstractions. "
-        );
     }
     out.push_str("Discover reads with `resources/list` and `resources/templates/list`. ");
     out.push_str(
         "Semantic search needs embeddings, which drain in-process when an embedding client \
          is configured. ",
     );
+}
+
+fn push_goal_read_instructions(out: &mut String, s: Surface) {
+    let mut parts = Vec::new();
+    if s.get_goals {
+        parts.push("`proxiima://goals` (optional `state`, `space`)");
+    }
+    if s.get_goal {
+        parts.push("`proxiima://goal/{id}` (full text, evidence, children, bound work)");
+    }
+    if s.goal_surroundings {
+        parts.push("`proxiima://goal/{id}/surroundings`");
+    }
+    if parts.is_empty() {
+        return;
+    }
+    let _ = write!(out, "Read goals via {}. ", and_list(&parts));
 }
 
 /// Build the fuller How-To playbook (the `proxiima://how-to` resource body),
@@ -516,6 +550,28 @@ fn push_capture_table(out: &mut String, s: Surface) {
             out.push_str(" (+ action=decompose)");
         }
         out.push_str(" |\n");
+    }
+    if s.has_goal_reads() {
+        let mut reads = Vec::new();
+        if s.get_goals {
+            reads.push("`proxiima://goals` (`?state=…&space=…`)");
+        }
+        if s.get_goal {
+            reads.push("`proxiima://goal/{id}`");
+        }
+        if s.goal_surroundings {
+            reads.push("`proxiima://goal/{id}/surroundings`");
+        }
+        let scope = if s.get_goal || s.goal_surroundings {
+            "prompt text, state, evidence, motivations, children, bound work"
+        } else {
+            "prompt text, state, evidence, motivations"
+        };
+        let _ = writeln!(
+            out,
+            "| List or read goals ({scope}) | {} |",
+            reads.join(" / ")
+        );
     }
     if s.recall {
         out.push_str(
@@ -761,30 +817,70 @@ fn goal_collaboration_guide() -> Vec<(&'static str, String)> {
 }
 
 fn push_goals(out: &mut String, s: Surface, advertised: &BTreeSet<&str>) {
-    if !s.goals {
-        return;
-    }
     let (lifecycle, collaboration) = (goal_lifecycle_guide(s), goal_collaboration_guide());
     let any =
         |guide: &[(&str, String)]| guide.iter().any(|(action, _)| advertised.contains(action));
-    if !any(&lifecycle) && !any(&collaboration) {
+    let has_writes = s.goals && (any(&lifecycle) || any(&collaboration));
+    if !has_writes && !s.has_goal_reads() {
         return;
     }
     out.push_str("## Goals\n\n");
-    out.push_str(
-        "`core_goal` writes a Goal and its lifecycle. Each `action` takes only the fields the \
-         schema lists for it, and every field's bounds are in the schema. A lifecycle action \
-         names the Goal by its latest head handle (`goal`) and returns the Goal's new head \
-         handle; a stale handle is refused. `idempotency_key` is optional unless the schema \
-         requires it for the action; see Idempotency.\n\n",
-    );
-    push_actions(out, advertised, &lifecycle);
-    if any(&collaboration) {
+    if has_writes {
         out.push_str(
-            "\nSharing, publishing and binding name a Goal by its stable series UUID, \
-             `goal_handle`, and return it:\n\n",
+            "`core_goal` writes a Goal and its lifecycle. Each `action` takes only the fields the \
+             schema lists for it, and every field's bounds are in the schema. A lifecycle action \
+             names the Goal by its latest head handle (`goal`) and returns the Goal's new head \
+             handle; a stale handle is refused. `idempotency_key` is optional unless the schema \
+             requires it for the action; see Idempotency.\n\n",
         );
-        push_actions(out, advertised, &collaboration);
+        push_actions(out, advertised, &lifecycle);
+        if any(&collaboration) {
+            out.push_str(
+                "\nSharing, publishing and binding name a Goal by its stable series UUID, \
+                 `goal_handle`, and return it:\n\n",
+            );
+            push_actions(out, advertised, &collaboration);
+        }
+    }
+    if s.has_goal_reads() {
+        if has_writes {
+            out.push_str("\nReading goals uses MCP resources, not `core_goal`:\n\n");
+        } else {
+            out.push_str("Read accessible goals through MCP resources:\n\n");
+        }
+        if s.get_goals {
+            let space_key = if s.memory_spaces {
+                "a `core_memory_spaces` key"
+            } else {
+                "a space key"
+            };
+            let _ = writeln!(
+                out,
+                "- `proxiima://goals{{?state,space,limit,cursor}}` — list readable goal heads \
+                 across accessible spaces (each item carries its `space`, head version id `goal`, \
+                 stable series `handle`, `title`, `text`, `state`, `dependencies`, \
+                 `parent_handle`, `evidence`, and `motivated_by`). Filter with comma-separated \
+                 `state` (`Active`, `Paused`, `Achieved`, `Abandoned`; omit for all states) and \
+                 optional `space` ({space_key} for a space you hold a role in; omit for all \
+                 readable goals, including shared ones)."
+            );
+        }
+        if s.get_goal {
+            out.push_str(
+                "- `proxiima://goal/{id}` — read one Goal's current head by its series `handle` \
+                 or any version UUID, together with its readable `children` (decomposed \
+                 sub-goals) and bound `work` series (each with its series `handle` and readable \
+                 `head`).\n",
+            );
+        }
+        if s.goal_surroundings {
+            out.push_str(
+                "- `proxiima://goal/{id}/surroundings{?depth,limit,cursor}` — paged bidirectional \
+                 walk of declared Goal and memory links (dependencies, evidence, motivation, \
+                 guidance, and memory pins) up to `depth` (1–8), plus `children` and bound \
+                 `work`.\n",
+            );
+        }
     }
     out.push('\n');
 }
@@ -919,7 +1015,7 @@ fn push_upload(out: &mut String, s: Surface, advertised: &BTreeSet<&str>) {
 }
 
 fn push_reading(out: &mut String, s: Surface) {
-    if !s.search && !s.recall {
+    if !s.search && !s.recall && !s.has_goal_reads() {
         return;
     }
     out.push_str("## Reading: which surface first\n\n");
@@ -955,11 +1051,9 @@ fn push_reading(out: &mut String, s: Surface) {
             "{n}. `core_think` — paged pin walk (ancestors/descendants/episode_siblings; \
              `edges=structural` by default, `edges=all` adds `read` pins)."
         );
+        n += 1;
     }
     if s.lineage {
-        if s.think {
-            n += 1;
-        }
         let _ = writeln!(
             out,
             "{n}. `proxiima://memory/{{id}}/lineage` — with `direction=ancestors&depth=1` its \
@@ -967,13 +1061,43 @@ fn push_reading(out: &mut String, s: Surface) {
              `direction=descendants` reaches what was made from a memory (add `&edges=all` to \
              include `read` pins)."
         );
+        n += 1;
+    }
+    if s.get_goals {
+        let _ = writeln!(
+            out,
+            "{n}. `proxiima://goals` — list readable goal heads across spaces or in one `space`, \
+             optionally filtered by `state` (`proxiima://goals{{?state,space,limit,cursor}}`)."
+        );
+        n += 1;
+    }
+    if s.get_goal {
+        let _ = writeln!(
+            out,
+            "{n}. `proxiima://goal/{{id}}` — read one Goal's full prompt `text`, `evidence`, \
+             `motivated_by`, `dependencies`, `children`, and bound `work` by series `handle` or \
+             version UUID."
+        );
+        n += 1;
+    }
+    if s.goal_surroundings {
+        let _ = writeln!(
+            out,
+            "{n}. `proxiima://goal/{{id}}/surroundings` — paged bidirectional walk of declared \
+             Goal and memory links around a Goal (`depth`, `limit`, `cursor`)."
+        );
     }
     out.push_str(
-        "\nDiscover available reads with `resources/list` and `resources/templates/list`. \
-         Semantic ranking needs embeddings; a space with no embedding client degrades to \
-         lexical search. When the searched spaces score on different scales the result says \
-         `ranking: \"rank\"`: compare `score` only within one `space`.\n\n",
+        "\nDiscover available reads with `resources/list` and `resources/templates/list`.",
     );
+    if s.search || s.recall {
+        out.push_str(
+            " Semantic ranking needs embeddings; a space with no embedding client degrades to \
+             lexical search. When the searched spaces score on different scales the result says \
+             `ranking: \"rank\"`: compare `score` only within one `space`.",
+        );
+    }
+    out.push_str("\n\n");
 }
 
 fn push_consolidating(out: &mut String, s: Surface) {
@@ -1197,6 +1321,9 @@ mod tests {
             protocol_resource::MEMORIES,
             protocol_resource::MEMORY_RETRACTED_GROUNDS,
             protocol_resource::MEMORY_LINEAGE,
+            protocol_resource::GOALS,
+            protocol_resource::GOAL,
+            protocol_resource::GOAL_SURROUNDINGS,
             protocol_resource::SCHEMAS,
             protocol_resource::HOW_TO,
         ]
@@ -1229,7 +1356,11 @@ mod tests {
     }
 
     fn memory_minus_goals_resource_set() -> BTreeSet<&'static str> {
-        full_resource_set()
+        let mut resources = full_resource_set();
+        resources.remove(protocol_resource::GOALS);
+        resources.remove(protocol_resource::GOAL);
+        resources.remove(protocol_resource::GOAL_SURROUNDINGS);
+        resources
     }
 
     /// Every tool id the generated texts can name.
@@ -1277,7 +1408,62 @@ mod tests {
         {
             tools.remove(action);
         }
-        assert!(!how_to_markdown(&tools, &resources).contains("## Goals"));
+        tools.remove(CoreGoalTool::NAME);
+        // Without write actions, goal read resources still populate `## Goals`
+        // without naming `core_goal`; removing those resources too drops `## Goals`.
+        let mut read_only_goal_resources = resources.clone();
+        read_only_goal_resources.remove(protocol_resource::GOAL_SURROUNDINGS);
+        let read_only_how_to = how_to_markdown(&tools, &read_only_goal_resources);
+        assert!(read_only_how_to.contains("## Goals"));
+        assert!(read_only_how_to.contains("proxiima://goals"));
+        assert!(read_only_how_to.contains("proxiima://goal/{id}"));
+        assert!(!read_only_how_to.contains("core_goal"));
+        assert!(!read_only_how_to.contains("proxiima://goal/{id}/surroundings"));
+
+        // A goals-read-only caller sees the reading guide without search-ranking prose.
+        let goals_only_how_to = how_to_markdown(&BTreeSet::new(), &read_only_goal_resources);
+        assert!(goals_only_how_to.contains("## Reading: which surface first"));
+        assert!(goals_only_how_to.contains("proxiima://goals"));
+        assert!(!goals_only_how_to.contains("Semantic ranking"));
+
+        let mut without_goal_resources = resources.clone();
+        without_goal_resources.remove(protocol_resource::GOALS);
+        without_goal_resources.remove(protocol_resource::GOAL);
+        without_goal_resources.remove(protocol_resource::GOAL_SURROUNDINGS);
+        assert!(!how_to_markdown(&tools, &without_goal_resources).contains("## Goals"));
+
+        for (hidden_key, hidden_uri, kept_uri) in [
+            (
+                protocol_resource::GOALS,
+                "proxiima://goals",
+                "proxiima://goal/{id}",
+            ),
+            (
+                protocol_resource::GOAL,
+                "`proxiima://goal/{id}`",
+                "proxiima://goals",
+            ),
+            (
+                protocol_resource::GOAL_SURROUNDINGS,
+                "proxiima://goal/{id}/surroundings",
+                "`proxiima://goal/{id}`",
+            ),
+        ] {
+            let mut trimmed = resources.clone();
+            assert!(trimmed.remove(hidden_key), "{hidden_key}");
+            let instructions = build_instructions(&whole_surface(), &trimmed);
+            let how_to = how_to_markdown(&whole_surface(), &trimmed);
+            for (what, text) in [("instructions", &instructions), ("how-to", &how_to)] {
+                assert!(
+                    !text.contains(hidden_uri),
+                    "{what} leaked {hidden_uri} when {hidden_key} was hidden"
+                );
+                assert!(
+                    text.contains(kept_uri),
+                    "{what} dropped {kept_uri} when only {hidden_key} was hidden"
+                );
+            }
+        }
 
         let mut served = resources.clone();
         assert!(how_to_markdown(&whole_surface(), &served).contains("proxiima://schemas"));

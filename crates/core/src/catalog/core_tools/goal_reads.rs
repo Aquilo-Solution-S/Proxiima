@@ -8,29 +8,36 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::GoalId;
+use crate::OwnerId;
 use crate::catalog::cursor as wire_cursor;
 use crate::verbs::goal_write::{GoalState, GoalStateParseError};
 use crate::verbs::query::{EntityKind, QueryCursor, QueryPage, QueryRequest, SupersessionStatus};
 use crate::{ToolCtx, ToolError};
 
 /// The shared `{v, fp, c}` cursor envelope carries the Goal keyset in `c`.
-/// The fingerprint binds the canonical state set and leaves out page length,
-/// which can vary for that set.
+/// The fingerprint binds the canonical state set and resolved space owner,
+/// leaving out page length, which can vary for that filter set.
 const GOAL_CURSOR: wire_cursor::FingerprintedCursor = wire_cursor::FingerprintedCursor {
     version: 2,
     source: "proxiima://goals page",
-    rebind_hint: "repeat the state filter that produced it",
+    rebind_hint: "repeat the state and space filters that produced it",
 };
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ListGoalsArgs {
     /// Comma-separated Active, Paused, Achieved or Abandoned (case-insensitive).
     /// Omit for all states. Empty members are refused.
     pub state: Option<String>,
+    /// Optional space key from `core_memory_spaces` (`current` or owner UUID
+    /// for a space where the caller holds a role). Omit to list all goals the
+    /// caller can read, including guest-shared goals.
+    pub space: Option<String>,
     /// Max goals per page; values above 200 are clamped, 0 is rejected,
     /// default 50.
     pub limit: Option<u32>,
     /// Opaque pagination cursor from a previous response's `next_cursor`.
+    /// `state` and `space` must stay unchanged between pages; `limit` may vary.
     pub cursor: Option<String>,
 }
 
@@ -49,7 +56,8 @@ pub struct GoalItem {
     /// retained for write references.
     pub handle: String,
     /// The space the goal lives in: `current` for the caller's own, otherwise
-    /// the owner's `<uuid>`; the key `core_memory_spaces` lists for it.
+    /// the owner's `<uuid>` (for spaces where the caller holds a role, the key
+    /// `core_memory_spaces` lists for it).
     pub space: String,
     pub by: uuid::Uuid,
     pub via: Option<uuid::Uuid>,
@@ -141,25 +149,42 @@ struct GoalCursorPos {
     goal_id: uuid::Uuid,
 }
 
-fn goal_fingerprint(states: &BTreeSet<GoalState>) -> String {
-    let canon = states
+fn goal_fingerprint(states: &BTreeSet<GoalState>, target_owner: Option<OwnerId>) -> String {
+    let canon_states = states
         .iter()
         .map(|state| state.list_label())
         .collect::<Vec<_>>();
-    let canon = serde_json::to_string(&canon).expect("fingerprint canon serializes");
+    // Omit the owner from the canonical form when unfiltered so cursors from
+    // `proxiima://goals` without `space` keep the exact legacy fingerprint.
+    let canon = match target_owner {
+        None => serde_json::to_string(&canon_states),
+        Some(owner) => serde_json::to_string(&(canon_states, owner.into_inner())),
+    }
+    .expect("fingerprint canon serializes");
     wire_cursor::fingerprint(&canon)
 }
 
 /// # Errors
 ///
-/// Returns invalid state/cursor arguments, authorization, or storage
+/// Returns invalid state/space/cursor arguments, authorization, or storage
 /// failures.
 pub async fn list_goals(ctx: ToolCtx, args: ListGoalsArgs) -> Result<ListGoalsOutput, ToolError> {
     let states = parse_goal_states(args.state.as_deref())?;
+    let target_owner = match args.space.as_deref() {
+        Some(raw) => Some(
+            super::memory_spaces::resolve_space_owner(
+                &ctx,
+                Some(raw),
+                super::memory_spaces::SpaceDefault::Current,
+            )?
+            .owner,
+        ),
+        None => None,
+    };
     let after = args
         .cursor
         .as_deref()
-        .map(|raw| decode_goal_cursor(raw, &states))
+        .map(|raw| decode_goal_cursor(raw, &states, target_owner))
         .transpose()?;
     let limit = super::resolve_page_limit(args.limit)?;
 
@@ -171,13 +196,19 @@ pub async fn list_goals(ctx: ToolCtx, args: ListGoalsArgs) -> Result<ListGoalsOu
     req.page = QueryPage { after };
     req.include_payloads = false;
     req.supersession = SupersessionStatus::HeadsOnly;
-    let response = engine.query(ctx.authz(), &req).await?;
+    let response = match target_owner {
+        Some(owner) => engine.query_for_owner(ctx.authz(), owner, &req).await?,
+        None => engine.query(ctx.authz(), &req).await?,
+    };
 
     let goals = project_goals(&ctx, response.goals);
     let next_cursor = response.next_cursor.and_then(|cursor| match cursor {
-        QueryCursor::Goal { handle, goal_id } => {
-            Some(encode_goal_cursor(handle, goal_id.into_inner(), &states))
-        }
+        QueryCursor::Goal { handle, goal_id } => Some(encode_goal_cursor(
+            handle,
+            goal_id.into_inner(),
+            &states,
+            target_owner,
+        )),
         QueryCursor::Memory { .. } => None,
     });
     let has_more = next_cursor.is_some();
@@ -302,15 +333,20 @@ fn encode_goal_cursor(
     handle: uuid::Uuid,
     goal_id: uuid::Uuid,
     states: &BTreeSet<GoalState>,
+    target_owner: Option<OwnerId>,
 ) -> String {
     GOAL_CURSOR.encode(
-        &goal_fingerprint(states),
+        &goal_fingerprint(states, target_owner),
         &GoalCursorPos { handle, goal_id },
     )
 }
 
-fn decode_goal_cursor(raw: &str, states: &BTreeSet<GoalState>) -> Result<QueryCursor, ToolError> {
-    let pos: GoalCursorPos = GOAL_CURSOR.decode(&goal_fingerprint(states), raw)?;
+fn decode_goal_cursor(
+    raw: &str,
+    states: &BTreeSet<GoalState>,
+    target_owner: Option<OwnerId>,
+) -> Result<QueryCursor, ToolError> {
+    let pos: GoalCursorPos = GOAL_CURSOR.decode(&goal_fingerprint(states, target_owner), raw)?;
     Ok(QueryCursor::Goal {
         handle: pos.handle,
         goal_id: GoalId::new(pos.goal_id),
@@ -430,14 +466,19 @@ mod tests {
     }
 
     #[test]
-    fn goal_cursor_round_trips_and_binds_to_state() {
+    fn goal_cursor_round_trips_and_binds_to_state_and_space() {
         let goal_id = uuid::Uuid::now_v7();
         let handle = uuid::Uuid::now_v7();
+        let owner_a = crate::OwnerId::new(uuid::Uuid::now_v7());
+        let owner_b = crate::OwnerId::new(uuid::Uuid::now_v7());
         let states = parse_goal_states(Some("paused, active,ACTIVE ")).unwrap();
-        let token = encode_goal_cursor(handle, goal_id, &states);
+        let token = encode_goal_cursor(handle, goal_id, &states, Some(owner_a));
         let reordered = parse_goal_states(Some("ACTIVE,PAUSED")).unwrap();
-        assert_eq!(token, encode_goal_cursor(handle, goal_id, &reordered));
-        match decode_goal_cursor(&token, &states).unwrap() {
+        assert_eq!(
+            token,
+            encode_goal_cursor(handle, goal_id, &reordered, Some(owner_a))
+        );
+        match decode_goal_cursor(&token, &states, Some(owner_a)).unwrap() {
             QueryCursor::Goal {
                 handle: decoded_handle,
                 goal_id: decoded_id,
@@ -448,29 +489,70 @@ mod tests {
             other @ QueryCursor::Memory { .. } => panic!("expected goal cursor, got {other:?}"),
         }
 
-        // Replay under a different (or missing) state filter fails closed.
+        // Replay under a different (or missing) state or space filter fails closed.
         assert!(matches!(
-            decode_goal_cursor(&token, &parse_goal_states(Some("Paused")).unwrap()),
+            decode_goal_cursor(
+                &token,
+                &parse_goal_states(Some("Paused")).unwrap(),
+                Some(owner_a)
+            ),
             Err(ToolError::InvalidInput(message)) if message.contains("does not match")
         ));
-        assert!(decode_goal_cursor(&token, &BTreeSet::new()).is_err());
+        assert!(decode_goal_cursor(&token, &BTreeSet::new(), Some(owner_a)).is_err());
         assert!(matches!(
-            decode_goal_cursor("garbage!!", &states),
+            decode_goal_cursor(&token, &states, None),
+            Err(ToolError::InvalidInput(message)) if message.contains("does not match")
+        ));
+        assert!(matches!(
+            decode_goal_cursor(&token, &states, Some(owner_b)),
+            Err(ToolError::InvalidInput(message)) if message.contains("does not match")
+        ));
+        assert!(matches!(
+            decode_goal_cursor("garbage!!", &states, Some(owner_a)),
             Err(ToolError::InvalidInput(message)) if message.contains("malformed cursor")
         ));
         let old = wire_cursor::FingerprintedCursor {
             version: crate::ledger!(Proxiima.Query.cursorVersion),
             source: "proxiima://goals page",
-            rebind_hint: "repeat the state filter that produced it",
+            rebind_hint: "repeat the state and space filters that produced it",
         }
         .encode(
-            &super::goal_fingerprint(&states),
+            &super::goal_fingerprint(&states, Some(owner_a)),
             &super::GoalCursorPos { handle, goal_id },
         );
         assert!(matches!(
-            decode_goal_cursor(&old, &states),
+            decode_goal_cursor(&old, &states, Some(owner_a)),
             Err(ToolError::InvalidInput(message)) if message.contains("malformed cursor")
         ));
+
+        // Unfiltered cursors keep the bare state-set fingerprint so existing
+        // `proxiima://goals` cursors without `space` stay valid.
+        let legacy_fp = wire_cursor::fingerprint(
+            &serde_json::to_string(&["Active", "Paused"]).expect("legacy canon"),
+        );
+        assert_eq!(super::goal_fingerprint(&states, None), legacy_fp);
+    }
+
+    #[test]
+    fn list_goals_args_refuse_unknown_fields() {
+        let parsed: super::ListGoalsArgs = serde_json::from_value(serde_json::json!({
+            "state": "Active",
+            "space": "current",
+            "limit": 10,
+            "cursor": "abc"
+        }))
+        .expect("known fields deserialize");
+        assert_eq!(parsed.state.as_deref(), Some("Active"));
+        assert_eq!(parsed.space.as_deref(), Some("current"));
+        assert_eq!(parsed.limit, Some(10));
+        assert_eq!(parsed.cursor.as_deref(), Some("abc"));
+
+        assert!(
+            serde_json::from_value::<super::ListGoalsArgs>(serde_json::json!({
+                "spaces": "current"
+            }))
+            .is_err()
+        );
     }
 
     #[test]

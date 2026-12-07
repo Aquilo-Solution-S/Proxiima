@@ -140,6 +140,34 @@ impl Engine {
         .await
     }
 
+    /// Like [`Self::query`], restricted to rows owned by `owner` within the
+    /// caller's authorized read set. Keeps `authz`'s full scope (including any
+    /// Goal audience principal) intact so filtering by space selects rows
+    /// without hiding guest-granted goals or published motivations belonging
+    /// to `owner`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::query`].
+    pub(crate) async fn query_for_owner(
+        &self,
+        authz: &AuthzContext,
+        owner: OwnerId,
+        req: &QueryRequest,
+    ) -> Result<QueryResponse, ProtocolError> {
+        let mut read_owners = self.authorize_row_read(authz).await?;
+        read_owners.retain(|candidate| *candidate == owner);
+        let schemas = self.memory_schema_specs();
+        query_authorized(
+            &self.storage.query,
+            authz.owner_scope(),
+            &schemas,
+            &read_owners,
+            req,
+        )
+        .await
+    }
+
     /// The read access set (`S_read`) this context resolves to, after the
     /// host read vetoes: a vetoed owner is not in it. The set can be empty
     /// when every readable owner is vetoed; a pushdown scan over an empty

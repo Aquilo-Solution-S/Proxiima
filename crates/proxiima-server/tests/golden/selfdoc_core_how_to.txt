@@ -44,6 +44,7 @@ In multi-space hosts, call `core_memory_spaces` before durable memory writes. Us
 | **Relate / connect memories** | derive an Abstraction/Perspective over them — there is no connect verb |
 | Claim what existing memories mean, with a confidence | `core_interpret` → interpretation Perspective |
 | Set an intent / objective to pursue | `core_goal` action=set (+ action=decompose) |
+| List or read goals (prompt text, state, evidence, motivations, children, bound work) | `proxiima://goals` (`?state=…&space=…`) / `proxiima://goal/{id}` / `proxiima://goal/{id}/surroundings` |
 | Retrieve Self / situation-conditioned sketches | `core_recall` (question ∪ subjects; no sidecar) |
 | Walk provenance / episode siblings | `core_think` (cursor pages, not a stream) |
 | Precision search (tags/schema/words) | `core_search_memories` → `proxiima://memory/{id}` (`?neighbor_edges=structural`) |
@@ -94,6 +95,12 @@ Sharing, publishing and binding name a Goal by its stable series UUID, `goal_han
 - **bind_work** attaches a working `series` UUID.
 - **unbind_work** removes that binding.
 
+Reading goals uses MCP resources, not `core_goal`:
+
+- `proxiima://goals{?state,space,limit,cursor}` — list readable goal heads across accessible spaces (each item carries its `space`, head version id `goal`, stable series `handle`, `title`, `text`, `state`, `dependencies`, `parent_handle`, `evidence`, and `motivated_by`). Filter with comma-separated `state` (`Active`, `Paused`, `Achieved`, `Abandoned`; omit for all states) and optional `space` (a `core_memory_spaces` key for a space you hold a role in; omit for all readable goals, including shared ones).
+- `proxiima://goal/{id}` — read one Goal's current head by its series `handle` or any version UUID, together with its readable `children` (decomposed sub-goals) and bound `work` series (each with its series `handle` and readable `head`).
+- `proxiima://goal/{id}/surroundings{?depth,limit,cursor}` — paged bidirectional walk of declared Goal and memory links (dependencies, evidence, motivation, guidance, and memory pins) up to `depth` (1–8), plus `children` and bound `work`.
+
 ## Episode commit
 
 `core_episode_commit` writes one episode in a call: Facts (`remember`), an optional Abstraction (`derive`), interpretation Perspectives (`stance`, each a `claim` over `subjects`) and Active Goals (`goal`). Items in the call name each other by 0-based keys: `remember:N`, `derive`, `stance:N`, `goal:N`. `derive`'s `source_handles` take Facts or Abstractions by UUID, or a `remember:N` key; a stance's `subjects` take memory UUIDs, `remember:N`, `derive` or an earlier `stance:N`; a goal's `evidence` takes a Fact or Abstraction `<uuid>`, `remember:N` or `derive`, and its `motivated_by` exact Perspective versions. `bind` links items to the call's write-act Fact by those keys; a bound item must be new, and one that replays an existing write fails the call.
@@ -113,6 +120,9 @@ Each item's `idempotency_key` is unique among items of its kind and follows the 
 3. `proxiima://memory/{id}` — fetch one entity after search locates it; add `?neighbor_edges=structural` for immediate authored edges (`all` adds `read` pins).
 4. `core_think` — paged pin walk (ancestors/descendants/episode_siblings; `edges=structural` by default, `edges=all` adds `read` pins).
 5. `proxiima://memory/{id}/lineage` — with `direction=ancestors&depth=1` its `origin` edges name the memories a summary was made from; `direction=descendants` reaches what was made from a memory (add `&edges=all` to include `read` pins).
+6. `proxiima://goals` — list readable goal heads across spaces or in one `space`, optionally filtered by `state` (`proxiima://goals{?state,space,limit,cursor}`).
+7. `proxiima://goal/{id}` — read one Goal's full prompt `text`, `evidence`, `motivated_by`, `dependencies`, `children`, and bound `work` by series `handle` or version UUID.
+8. `proxiima://goal/{id}/surroundings` — paged bidirectional walk of declared Goal and memory links around a Goal (`depth`, `limit`, `cursor`).
 
 Discover available reads with `resources/list` and `resources/templates/list`. Semantic ranking needs embeddings; a space with no embedding client degrades to lexical search. When the searched spaces score on different scales the result says `ranking: "rank"`: compare `score` only within one `space`.
 

@@ -211,6 +211,10 @@ or unreadable target other than one the request named
 Goal-owned motivation is read through the Goal resource. Owner export keeps
 the stored declarations, including historical assignments.
 
+`proxiima://goals{?state,space,limit,cursor}` lists readable Goal heads across
+accessible spaces (including guest-shared goals), optionally filtered by a
+comma-separated `state` union and/or a `space` key where the caller holds an
+owner role (`current` or an owner UUID from `core_memory_spaces`).
 `proxiima://goal/{id}` and `proxiima://goal/{id}/surroundings` also name the
 Goal's children and bound work, each as its series `handle` and the readable
 `head` version to read it by; their fields are in the answer schemas

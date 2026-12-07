@@ -1701,11 +1701,11 @@ const RESOURCES: &[ResourceContract] = &[
         answer: ResourceAnswer::of::<WalkMemoryLineageOutput>(),
     },
     ResourceContract {
-        uri_template: "proxiima://goals{?state,limit,cursor}",
+        uri_template: "proxiima://goals{?state,space,limit,cursor}",
         path: "goals",
         name: "proxiima-goals",
         title: "Proxiima Goals",
-        description: "Owner-scoped goal listing with an optional comma-separated state union (omit for all states), stable series handles, the `space` each goal lives in (a `core_memory_spaces` key), and keyset cursor.",
+        description: "Owner-scoped goal listing with an optional comma-separated state union (omit for all states), optional `space` filter (a space where the caller holds a role; omit for all readable goals, including guest-shared ones), stable series handles, each goal's `space`, and keyset cursor.",
         scope_key: scope::GOALS,
         is_template: true,
         read_only: true,
