@@ -1088,11 +1088,7 @@ fn parse_resource_uri(uri: &str) -> Result<ParsedResource, ResourceUriError> {
         {
             query_args_with_id(None, &query).map(ParsedResource::MemoryRetractedGrounds)
         }
-        resource_path::GOALS => Ok(ParsedResource::Goals(ListGoalsArgs {
-            state: query_value(&query, "state").map(ToOwned::to_owned),
-            limit: query_parse(&query, "limit", "a non-negative integer")?,
-            cursor: query_value(&query, "cursor").map(ToOwned::to_owned),
-        })),
+        resource_path::GOALS => query_args_with_id(None, &query).map(ParsedResource::Goals),
         path => parse_id_resource(path, &query),
     }
 }

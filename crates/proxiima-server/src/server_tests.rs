@@ -597,6 +597,41 @@ fn parse_resource_uri_serves_memory_retracted_grounds() {
     }
 }
 
+#[test]
+fn parse_resource_uri_serves_goals_and_refuses_unknown_params() {
+    let default_read = parse_resource_uri("proxiima://goals").expect("default goals resource");
+    assert_eq!(default_read.scope_key(), protocol_resource::GOALS);
+    let ParsedResource::Goals(args) = default_read else {
+        panic!("expected Goals");
+    };
+    assert_eq!(args.state, None);
+    assert_eq!(args.space, None);
+    assert_eq!(args.limit, None);
+    assert_eq!(args.cursor, None);
+
+    let filtered = parse_resource_uri(
+        "proxiima://goals?state=Active,Paused&space=current&limit=12&cursor=abc",
+    )
+    .expect("filtered goals resource");
+    let ParsedResource::Goals(args) = filtered else {
+        panic!("expected Goals");
+    };
+    assert_eq!(args.state.as_deref(), Some("Active,Paused"));
+    assert_eq!(args.space.as_deref(), Some("current"));
+    assert_eq!(args.limit, Some(12));
+    assert_eq!(args.cursor.as_deref(), Some("abc"));
+
+    for bad in [
+        "proxiima://goals?spaces=current",
+        "proxiima://goals?unknown=1",
+        "proxiima://goals?state=Active&state=Paused",
+        "proxiima://goals?limit=many",
+        "proxiima://goals?limit",
+    ] {
+        assert!(parse_resource_uri(bad).is_err(), "{bad} must be refused");
+    }
+}
+
 const MEMORY: &str = "018f0000-0000-7000-8000-000000000001";
 
 #[test]

@@ -1930,6 +1930,11 @@ async fn resource_reads_match_the_mcp_error_class() {
             "proxiima://goals?state=Active,,Paused",
             StatusCode::BAD_REQUEST,
         ),
+        (
+            "/v1/resources/goals?unknown=1",
+            "proxiima://goals?unknown=1",
+            StatusCode::BAD_REQUEST,
+        ),
     ] {
         let mcp_error = host
             .read_resource(resource_uri, author(), Some(ctx.clone()))
