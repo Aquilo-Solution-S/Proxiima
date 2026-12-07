@@ -63,6 +63,10 @@ fn default_limit() -> u32 {
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct RecallOutput {
+    /// The selected space key (`current` for the session's bound owner,
+    /// otherwise the owner key from `core_memory_spaces`) for question matches,
+    /// Perspectives, and Active Goals.
+    pub space: String,
     pub sketches: Vec<RecallSketch>,
     /// The question leg ran lexical-only: the space's Owner had no route
     /// meeting its minimum revision, the embedding call failed, or storage
@@ -107,7 +111,7 @@ impl Tool for RecallTool {
     const OPEN_WORLD: bool = false;
     const NAME: &'static str = protocol_tool::CORE_RECALL;
     const TITLE: &'static str = "Recall a memory";
-    const DESCRIPTION: &'static str = "Recall what is known about a question and/or subject handles: short sketches of the subjects, Perspectives about them, question matches, Active Goals assigned to recalled Perspectives, and the selected owner's unassigned Active Goals. No bodies; use core_search_memories for filtered search.";
+    const DESCRIPTION: &'static str = "Recall sketches for a question and/or subject handles: question matches, Perspectives, and Active Goals come from one selected space (default current); readable Fact/Abstraction subjects come from any space. No bodies; use core_search_memories for filtered or multi-space search.";
     const EFFECT: Option<ToolEffect> = Some(ToolEffect::ReadOnly);
     type Args = RecallArgs;
     type Output = RecallOutput;
@@ -167,6 +171,7 @@ async fn recall(ctx: ToolCtx, args: RecallArgs) -> Result<RecallOutput, ToolErro
     }
 
     Ok(RecallOutput {
+        space: space.key,
         sketches: packet.finish(args.kind, limit),
         degraded_to_lexical,
     })
@@ -779,6 +784,43 @@ mod wire_tests {
         assert_eq!(
             sketch["properties"]["space"]["type"],
             serde_json::json!(["string", "null"])
+        );
+    }
+
+    #[test]
+    fn recall_output_requires_non_null_space_even_when_empty() {
+        let schema =
+            crate::catalog::schema::mcp_output_schema::<RecallOutput>().expect("recall schema");
+        let required = schema["required"].as_array().expect("required fields");
+        assert!(required.contains(&serde_json::json!("space")));
+        assert_eq!(
+            schema["properties"]["space"]["type"],
+            serde_json::json!("string")
+        );
+
+        let empty = RecallOutput {
+            space: "current".into(),
+            sketches: Vec::new(),
+            degraded_to_lexical: false,
+        };
+        let wire = serde_json::to_value(&empty).expect("serializes");
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "space": "current",
+                "sketches": [],
+                "degraded_to_lexical": false,
+            })
+        );
+        let parsed: RecallOutput = serde_json::from_value(wire).expect("round-trips");
+        assert_eq!(parsed.space, "current");
+        assert!(
+            serde_json::from_value::<RecallOutput>(serde_json::json!({
+                "sketches": [],
+                "degraded_to_lexical": false,
+            }))
+            .is_err(),
+            "missing space must be refused"
         );
     }
 }

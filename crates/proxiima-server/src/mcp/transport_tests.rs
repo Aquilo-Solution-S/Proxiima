@@ -2450,10 +2450,10 @@ async fn guidance_of(
 async fn generated_guidance_never_names_a_tool_a_behavior_hides() {
     const REMEMBER: &str = "`core_remember`";
     const SPACES: &str = "Use a returned `space` key in `core_remember`, \
-            `core_record_utterance`, `core_search_memories`, `core_derive`, and \
+            `core_record_utterance`, `core_recall`, `core_search_memories`, `core_derive`, and \
             `core_interpret`; hydrate a memory by reading `proxiima://memory/{id}`.";
     const SPACES_WITHOUT_REMEMBER: &str = "Use a returned `space` key in \
-            `core_record_utterance`, `core_search_memories`, `core_derive`, and \
+            `core_record_utterance`, `core_recall`, `core_search_memories`, `core_derive`, and \
             `core_interpret`; hydrate a memory by reading `proxiima://memory/{id}`.";
     let owner = personal_owner();
 
