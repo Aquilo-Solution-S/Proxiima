@@ -477,8 +477,8 @@ fn assert_reply_matches_registered_schema(
     }
 }
 
-/// A listed tool names itself for a person twice: `title` and
-/// `annotations.title`, the one clients show.
+/// A listed tool names itself for a person twice: `title`, which MCP gives
+/// precedence, and `annotations.title`, the fallback older clients read.
 fn assert_titled(tool: &serde_json::Value) {
     let title = tool["title"].as_str().unwrap_or_default();
     assert!(!title.is_empty(), "{tool} lists no title");
@@ -492,54 +492,42 @@ fn assert_titled(tool: &serde_json::Value) {
 /// `tools/list` carries a plain JSON Schema input: no `x-` extension
 /// anywhere and no `$schema`, and every property, nested ones included,
 /// declares a `type`, as a client that validates typed schemas requires.
+///
+/// The walk enters every key but the literal-valued `enum`, `const`,
+/// `default` and `examples`, so it needs no list of the keywords that hold
+/// subschemas.
 fn assert_plain_input_schema(tool: &serde_json::Value) {
     fn visit(schema: &serde_json::Value, name: &str, path: &str) {
-        let Some(map) = schema.as_object() else {
-            return;
-        };
-        for key in map.keys() {
-            assert!(
-                !key.starts_with("x-") && key != "$schema",
-                "{name}: `{key}` at {path}"
-            );
-        }
-        for keyword in ["properties", "patternProperties", "$defs"] {
-            for (child, subschema) in map
-                .get(keyword)
-                .and_then(serde_json::Value::as_object)
-                .into_iter()
-                .flatten()
-            {
-                assert!(
-                    keyword != "properties" || subschema.get("type").is_some(),
-                    "{name}: `{child}` at {path} declares no type"
-                );
-                visit(subschema, name, &format!("{path}/{keyword}/{child}"));
+        match schema {
+            serde_json::Value::Array(items) => {
+                for (index, item) in items.iter().enumerate() {
+                    visit(item, name, &format!("{path}/{index}"));
+                }
             }
-        }
-        for keyword in ["anyOf", "oneOf", "allOf", "prefixItems"] {
-            for (index, subschema) in map
-                .get(keyword)
-                .and_then(serde_json::Value::as_array)
-                .into_iter()
-                .flatten()
-                .enumerate()
-            {
-                visit(subschema, name, &format!("{path}/{keyword}/{index}"));
+            serde_json::Value::Object(map) => {
+                for (key, child) in map {
+                    assert!(
+                        !key.starts_with("x-") && key != "$schema",
+                        "{name}: `{key}` at {path}"
+                    );
+                    if matches!(key.as_str(), "enum" | "const" | "default" | "examples") {
+                        continue;
+                    }
+                    match (key.as_str(), child.as_object()) {
+                        ("properties", Some(properties)) => {
+                            for (property, subschema) in properties {
+                                assert!(
+                                    subschema.get("type").is_some(),
+                                    "{name}: `{property}` at {path} declares no type"
+                                );
+                                visit(subschema, name, &format!("{path}/properties/{property}"));
+                            }
+                        }
+                        _ => visit(child, name, &format!("{path}/{key}")),
+                    }
+                }
             }
-        }
-        for keyword in [
-            "items",
-            "additionalProperties",
-            "not",
-            "if",
-            "then",
-            "else",
-            "contains",
-        ] {
-            if let Some(subschema) = map.get(keyword) {
-                visit(subschema, name, &format!("{path}/{keyword}"));
-            }
+            _ => {}
         }
     }
     let name = tool["name"].as_str().unwrap_or_default();
