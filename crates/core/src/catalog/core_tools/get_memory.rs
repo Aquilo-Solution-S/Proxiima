@@ -4,6 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::engine::GetMemoryReadRequest;
+use crate::read_models::{DerivedMemoryKind, RetractedGroundsCounts, RetractedGroundsSummary};
 use crate::{MemoryKind, NeighborEdges};
 use crate::{ToolCtx, ToolError};
 
@@ -92,6 +93,11 @@ pub struct GetMemoryOutput {
     pub guided_by: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub neighbor_edges: Option<Vec<NeighborEdge>>,
+    /// Present only on a local derived Memory (`Abstraction` or `Perspective`)
+    /// when at least one readable direct ground is forgotten or witnessed as
+    /// hard-erased. Absent when zero or for Facts and remote memories.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retracted_grounds: Option<RetractedGroundsCounts>,
 }
 
 /// # Errors
@@ -145,7 +151,16 @@ pub async fn get_memory(ctx: ToolCtx, args: GetMemoryArgs) -> Result<GetMemoryOu
         .neighbor_edges
         .is_enabled()
         .then(|| neighbor_edges_from_rows(&ctx, response.neighbor_edges));
-    project_memory_snapshot(&ctx, snapshot, neighbor_edges)
+    let retracted_grounds = if DerivedMemoryKind::of(snapshot.kind).is_some() {
+        engine
+            .retracted_grounds_for(ctx.authz(), &[snapshot.memory_id])
+            .await?
+            .get(&snapshot.memory_id)
+            .and_then(RetractedGroundsSummary::counts)
+    } else {
+        None
+    };
+    project_memory_snapshot(&ctx, snapshot, neighbor_edges, retracted_grounds)
 }
 
 /// A remote UUID read through the other-stores port, as the caller.
@@ -208,6 +223,7 @@ pub(super) fn project_remote_memory(
         tags: memory.tags,
         guided_by: Vec::new(),
         neighbor_edges: None,
+        retracted_grounds: None,
     }
 }
 
@@ -221,6 +237,7 @@ pub(super) fn project_memory_snapshot(
     ctx: &ToolCtx,
     snapshot: crate::read_models::MemorySnapshot,
     neighbor_edges: Option<Vec<NeighborEdge>>,
+    retracted_grounds: Option<RetractedGroundsCounts>,
 ) -> Result<GetMemoryOutput, ToolError> {
     let space = super::memory_spaces::space_key_for_owner(ctx, snapshot.owner);
     let handle = snapshot.memory_id.into_inner().to_string();
@@ -257,6 +274,7 @@ pub(super) fn project_memory_snapshot(
             .map(|id| id.into_inner().to_string())
             .collect(),
         neighbor_edges,
+        retracted_grounds,
     })
 }
 
@@ -311,6 +329,7 @@ mod tests {
                     guided_by: Vec::new(),
                 },
                 None,
+                None,
             )
             .expect("local projection");
             let remote_memory = RemoteMemory {
@@ -361,10 +380,11 @@ mod tests {
             guided_by: Vec::new(),
         };
         let observed = written - time::Duration::days(3);
-        let fact = project_memory_snapshot(&ctx, snapshot(EntityKind::Fact, Some(observed)), None)
-            .expect("fact projection");
+        let fact =
+            project_memory_snapshot(&ctx, snapshot(EntityKind::Fact, Some(observed)), None, None)
+                .expect("fact projection");
         let abstraction =
-            project_memory_snapshot(&ctx, snapshot(EntityKind::Abstraction, None), None)
+            project_memory_snapshot(&ctx, snapshot(EntityKind::Abstraction, None), None, None)
                 .expect("abstraction projection");
         let remote = project_remote_memory(RemoteMemory {
             created_at: written,

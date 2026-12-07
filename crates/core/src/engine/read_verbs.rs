@@ -3,7 +3,10 @@ use crate::SearchProjectionColumnKind;
 use crate::authz::AuthzContext;
 use crate::edge::{Edge, EdgeScope, NeighborEdges};
 use crate::error::ProtocolError;
-use crate::read_models::{MemoryCounts, MemorySchemaSpec, MemorySnapshot};
+use crate::read_models::{
+    GroundingSchemaSpec, MemoryCounts, MemorySchemaSpec, MemorySnapshot, RetractedGroundsPage,
+    RetractedGroundsRequest, RetractedGroundsSummary,
+};
 use crate::storage::{MemoryGraphIdentity, MemoryGraphPayloadRow, StorageError};
 use crate::storage_ports::ReadVerbStoragePorts;
 use crate::storage_ports::other_stores::ReadAt;
@@ -417,6 +420,70 @@ impl Engine {
             .map_err(|err| storage_error("count_memories", &err))
     }
 
+    /// Page live head Abstractions and Perspectives whose direct grounds
+    /// include at least one readable forgotten or witnessed erased Memory,
+    /// newest first. Returns an empty page when no owner is readable.
+    ///
+    /// # Errors
+    ///
+    /// `Forbidden` when read authorization fails; `Internal` on storage.
+    pub async fn list_retracted_grounds(
+        &self,
+        authz: &AuthzContext,
+        req: &RetractedGroundsRequest,
+    ) -> Result<RetractedGroundsPage, ProtocolError> {
+        let read_owners = self.authorize_row_read(authz).await?;
+        if read_owners.is_empty() {
+            return Ok(RetractedGroundsPage {
+                memories: Vec::new(),
+                next_cursor: None,
+            });
+        }
+        let grounding = self.grounding_schema_specs();
+        let schemas = self.memory_schema_specs();
+        self.storage
+            .read_verb
+            .memory_read
+            .list_retracted_grounds(authz.owner_scope(), &read_owners, req, &grounding, &schemas)
+            .await
+            .map_err(|err| storage_error("list_retracted_grounds", &err))
+    }
+
+    /// Direct-ground retraction summary for the given live derived `memory_ids`.
+    ///
+    /// Uses the same storage inspection rules as [`Self::list_retracted_grounds`].
+    /// Entries are returned only for readable derived memories with at least one
+    /// forgotten or erased direct ground. Returns an empty map when no owner is
+    /// readable or `memory_ids` is empty.
+    ///
+    /// # Errors
+    ///
+    /// `Forbidden` when read authorization fails; `Internal` on storage.
+    pub async fn retracted_grounds_for(
+        &self,
+        authz: &AuthzContext,
+        memory_ids: &[MemoryId],
+    ) -> Result<std::collections::HashMap<MemoryId, RetractedGroundsSummary>, ProtocolError> {
+        let read_owners = self.authorize_row_read(authz).await?;
+        if read_owners.is_empty() || memory_ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let grounding = self.grounding_schema_specs();
+        let schemas = self.memory_schema_specs();
+        self.storage
+            .read_verb
+            .memory_read
+            .retracted_grounds_for(
+                authz.owner_scope(),
+                &read_owners,
+                memory_ids,
+                &grounding,
+                &schemas,
+            )
+            .await
+            .map_err(|err| storage_error("retracted_grounds_for", &err))
+    }
+
     /// Owner-scoped pin carriers for the given `t`s. Missing/unreadable
     /// ids are absent.
     ///
@@ -655,6 +722,13 @@ impl Engine {
                 )
             })
             .collect()
+    }
+
+    /// Registry-derived grounding classification for every registered derived
+    /// Memory schema, shared by [`Self::list_retracted_grounds`] and
+    /// [`Self::retracted_grounds_for`].
+    pub(in crate::engine) fn grounding_schema_specs(&self) -> Vec<GroundingSchemaSpec> {
+        crate::read_models::grounding_schema_specs(&self.registry)
     }
 }
 

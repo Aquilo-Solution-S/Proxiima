@@ -9,6 +9,7 @@ mod goal_link_rows;
 mod goals;
 mod lineage;
 mod memories;
+mod retracted_grounds;
 mod rows;
 mod search;
 mod series_handle;
@@ -43,6 +44,16 @@ pub(crate) use lineage::{
 pub(crate) use memories::query_memories_on_connection;
 #[cfg(any(test, feature = "testkit"))]
 pub use memories::{memory_page_sql_for_tests, memory_page_sql_for_tests_with_schemas};
+#[cfg(any(test, feature = "testkit"))]
+pub(crate) use retracted_grounds::list_retracted_grounds_with_bounds_on_connection;
+#[cfg(any(test, feature = "testkit"))]
+pub use retracted_grounds::{
+    explain_retracted_grounds_forgotten_probe_for_tests,
+    retracted_grounds_forward_window_sql_for_tests, retracted_grounds_reverse_window_sql_for_tests,
+};
+pub(crate) use retracted_grounds::{
+    list_retracted_grounds_on_connection, retracted_grounds_for_ids_on_connection,
+};
 pub(crate) use search::{
     LexicalCandidates, RankedCandidates, StagedCandidates, SubstringCandidates, probe_limit_sql,
     projection_ranked_candidates, projection_substring_candidates,

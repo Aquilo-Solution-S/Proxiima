@@ -59,6 +59,7 @@ struct Surface {
     forget: bool,
     get_memory: bool,
     get_memories: bool,
+    retracted_grounds: bool,
     lineage: bool,
     goals: bool,
     goal_set: bool,
@@ -91,6 +92,7 @@ impl Surface {
             forget: has_tool(ForgetTool::NAME),
             get_memory: has_resource(protocol_resource::MEMORY),
             get_memories: has_resource(protocol_resource::MEMORIES),
+            retracted_grounds: has_resource(protocol_resource::MEMORY_RETRACTED_GROUNDS),
             lineage: has_resource(protocol_resource::MEMORY_LINEAGE),
             goals: has_tool(CoreGoalTool::NAME),
             goal_set: has_goal_action(protocol_action::CORE_GOAL_SET),
@@ -1106,6 +1108,17 @@ fn push_forgetting(out: &mut String, s: Surface) {
          report it apart from what you forgot.\n",
     );
     push_forget_replacement(out, s);
+    if s.retracted_grounds {
+        out.push_str(
+            "\nTo audit existing live heads whose direct grounds were already forgotten or \
+             erased (for example during consolidation or after a partial forget), read \
+             `proxiima://memories/retracted-grounds` (optional `space`, `kind`, `limit`, \
+             `cursor`). Each entry names its readable `forgotten` ground UUIDs, counts any \
+             `erased` grounds without identities, and reports total `grounds`. Detection is \
+             one hop: forgetting a stale head surfaces any downstream head that rested on it \
+             on the next pass, while superseding leaves the older version live.\n",
+        );
+    }
     out.push('\n');
 }
 
@@ -1178,6 +1191,7 @@ mod tests {
         [
             protocol_resource::MEMORY,
             protocol_resource::MEMORIES,
+            protocol_resource::MEMORY_RETRACTED_GROUNDS,
             protocol_resource::MEMORY_LINEAGE,
             protocol_resource::SCHEMAS,
             protocol_resource::HOW_TO,
@@ -1265,6 +1279,15 @@ mod tests {
         assert!(how_to_markdown(&whole_surface(), &served).contains("proxiima://schemas"));
         served.remove(protocol_resource::SCHEMAS);
         assert!(!how_to_markdown(&whole_surface(), &served).contains("proxiima://schemas"));
+        assert!(
+            how_to_markdown(&whole_surface(), &served)
+                .contains("proxiima://memories/retracted-grounds")
+        );
+        served.remove(protocol_resource::MEMORY_RETRACTED_GROUNDS);
+        assert!(
+            !how_to_markdown(&whole_surface(), &served)
+                .contains("proxiima://memories/retracted-grounds")
+        );
     }
 
     /// A tool that is not advertised is named by neither text, whichever one

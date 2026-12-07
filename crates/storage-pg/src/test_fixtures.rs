@@ -211,6 +211,7 @@ pub async fn stage_previous_head(
     for statement in [
         "DROP INDEX proxiima_core.projection_owner_id_schema_id_memory_id_idx",
         "DROP INDEX proxiima_core.memory_via_idx",
+        "DROP INDEX proxiima_core.memory_forgotten_owner_t_idx",
         "DROP INDEX proxiima_core.goal_caller_request_key,
              proxiima_core.goal_replay_declaration_caller_key,
              proxiima_core.goal_replay_declaration_edit_key",

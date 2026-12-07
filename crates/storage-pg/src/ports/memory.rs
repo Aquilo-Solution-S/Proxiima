@@ -607,6 +607,72 @@ impl MemoryReadPort for PgStorage {
         crate::owner_scope::finish_transaction(tx, result).await
     }
 
+    async fn list_retracted_grounds(
+        &self,
+        owner_scope: Option<&proxiima_core::OwnerScope>,
+        read_owners: &[OwnerId],
+        req: &proxiima_core::read_models::RetractedGroundsRequest,
+        grounding: &[proxiima_core::read_models::GroundingSchemaSpec],
+        schemas: &[MemorySchemaSpec],
+    ) -> Result<proxiima_core::read_models::RetractedGroundsPage, StorageError> {
+        let mut tx = crate::owner_scope::begin_owner_transaction(
+            &self.pool,
+            crate::owner_scope::require_owner_scope(owner_scope)?,
+        )
+        .await?;
+        let result = async {
+            verbs::query::list_retracted_grounds_on_connection(
+                &mut tx,
+                &self.sidecars,
+                read_owners,
+                req,
+                grounding,
+                schemas,
+                &self.search_projections,
+            )
+            .await
+        }
+        .await;
+        crate::owner_scope::finish_transaction(tx, result).await
+    }
+
+    async fn retracted_grounds_for(
+        &self,
+        owner_scope: Option<&proxiima_core::OwnerScope>,
+        read_owners: &[OwnerId],
+        memory_ids: &[proxiima_core::MemoryId],
+        grounding: &[proxiima_core::read_models::GroundingSchemaSpec],
+        schemas: &[MemorySchemaSpec],
+    ) -> Result<
+        std::collections::HashMap<
+            proxiima_core::MemoryId,
+            proxiima_core::read_models::RetractedGroundsSummary,
+        >,
+        StorageError,
+    > {
+        if read_owners.is_empty() || memory_ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let mut tx = crate::owner_scope::begin_owner_transaction(
+            &self.pool,
+            crate::owner_scope::require_owner_scope(owner_scope)?,
+        )
+        .await?;
+        let result = async {
+            verbs::query::retracted_grounds_for_ids_on_connection(
+                &mut tx,
+                &self.sidecars,
+                read_owners,
+                memory_ids,
+                grounding,
+                schemas,
+            )
+            .await
+        }
+        .await;
+        crate::owner_scope::finish_transaction(tx, result).await
+    }
+
     async fn sidecar_heads_by_key(
         &self,
         owner_scope: Option<&proxiima_core::OwnerScope>,

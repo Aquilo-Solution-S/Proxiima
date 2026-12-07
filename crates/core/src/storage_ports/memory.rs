@@ -50,7 +50,10 @@ pub struct InboundPinQuery<'a> {
 }
 
 use crate::edge::{EdgeKind, PinNode};
-use crate::read_models::{MemoryCounts, MemorySchemaSpec, MemorySnapshot};
+use crate::read_models::{
+    GroundingSchemaSpec, MemoryCounts, MemorySchemaSpec, MemorySnapshot, RetractedGroundsPage,
+    RetractedGroundsRequest, RetractedGroundsSummary,
+};
 use crate::storage::{
     AuthorDerivedOutcome, AuthorDerivedRequest, MemoryGraphIdentity, MemoryGraphPayloadRow,
     MemoryKindRow, StorageError,
@@ -288,6 +291,36 @@ pub trait MemoryReadPort: Send + Sync {
         read_owners: &[OwnerId],
         memory_ids: &[crate::MemoryId],
     ) -> Result<crate::verbs::query::UnreadTargets, StorageError>;
+
+    /// Page live head Abstractions and Perspectives whose direct grounds
+    /// include at least one readable forgotten or witnessed erased Memory,
+    /// newest first.
+    ///
+    /// `read_owners` is the caller's full authorized read set (so cross-space
+    /// forgotten origins in readable spaces are detected); `req.target_owner`
+    /// optionally narrows which space's derived heads are listed.
+    async fn list_retracted_grounds(
+        &self,
+        owner_scope: Option<&OwnerScope>,
+        read_owners: &[OwnerId],
+        req: &RetractedGroundsRequest,
+        grounding: &[GroundingSchemaSpec],
+        schemas: &[MemorySchemaSpec],
+    ) -> Result<RetractedGroundsPage, StorageError>;
+
+    /// Inspect direct-ground retraction for the given live derived `memory_ids`.
+    ///
+    /// Returns entries only for readable derived memories that have at least one
+    /// readable forgotten or witnessed erased direct ground, backed by the same
+    /// grounding inspection rules as [`Self::list_retracted_grounds`].
+    async fn retracted_grounds_for(
+        &self,
+        owner_scope: Option<&OwnerScope>,
+        read_owners: &[OwnerId],
+        memory_ids: &[crate::MemoryId],
+        grounding: &[GroundingSchemaSpec],
+        schemas: &[MemorySchemaSpec],
+    ) -> Result<std::collections::HashMap<crate::MemoryId, RetractedGroundsSummary>, StorageError>;
 
     /// Current owned series handle whose sidecar matches `columns`.
     /// Owner-only. A miss after an owner-to-owner transfer is expected.

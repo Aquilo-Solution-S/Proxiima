@@ -71,4 +71,32 @@ theorem localDescendantKinds_respects_scope
 #guard_msgs in
 #print axioms localDescendantKinds_respects_scope
 
+/-- Retracted-grounds reporting names a target UUID only when `TargetProjection.named` admits it. -/
+theorem retractedGround_only_names_named_targets (t : Proxiima.Edges.TargetProjection) :
+    Proxiima.Edges.retractedGround t = .forgottenId → t.named = true := by
+  cases t <;> decide
+
+/-- info: 'Causa.retractedGround_only_names_named_targets' does not depend on any axioms -/
+#guard_msgs in
+#print axioms retractedGround_only_names_named_targets
+
+/-- Hard-erased targets are counted without identities, and redacted targets report nothing. -/
+theorem retractedGround_withholds_erased_and_redacted :
+    Proxiima.Edges.retractedGround .erased = .erasedCount ∧
+    Proxiima.Edges.retractedGround .redacted = .none := by
+  decide
+
+/-- info: 'Causa.retractedGround_withholds_erased_and_redacted' does not depend on any axioms -/
+#guard_msgs in
+#print axioms retractedGround_withholds_erased_and_redacted
+
+/-- Only Abstractions and Perspectives are derived Memory kinds. -/
+theorem derivedMemoryKind_iff_derived (k : Proxiima.Memory.EntityKind) :
+    Proxiima.Edges.derivedMemoryKind k = true ↔ k = .Abstraction ∨ k = .Perspective := by
+  cases k <;> decide
+
+/-- info: 'Causa.derivedMemoryKind_iff_derived' does not depend on any axioms -/
+#guard_msgs in
+#print axioms derivedMemoryKind_iff_derived
+
 end Causa

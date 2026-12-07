@@ -285,6 +285,33 @@ impl MemoryReadPort for RejectingStorage {
         Ok(crate::verbs::query::UnreadTargets::default())
     }
 
+    async fn list_retracted_grounds(
+        &self,
+        _scope: Option<&crate::OwnerScope>,
+        _read_owners: &[OwnerId],
+        _req: &crate::read_models::RetractedGroundsRequest,
+        _grounding: &[crate::read_models::GroundingSchemaSpec],
+        _schemas: &[MemorySchemaSpec],
+    ) -> Result<crate::read_models::RetractedGroundsPage, StorageError> {
+        Err(StorageError::Internal(
+            "RejectingStorage rejects retracted grounds".into(),
+        ))
+    }
+
+    async fn retracted_grounds_for(
+        &self,
+        _scope: Option<&crate::OwnerScope>,
+        _read_owners: &[OwnerId],
+        _memory_ids: &[crate::MemoryId],
+        _grounding: &[crate::read_models::GroundingSchemaSpec],
+        _schemas: &[MemorySchemaSpec],
+    ) -> Result<
+        std::collections::HashMap<crate::MemoryId, crate::read_models::RetractedGroundsSummary>,
+        StorageError,
+    > {
+        Ok(std::collections::HashMap::new())
+    }
+
     async fn load_memory_graph_payloads(
         &self,
         _scope: Option<&crate::OwnerScope>,

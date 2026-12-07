@@ -24,6 +24,7 @@ use crate::catalog::core_tools::goal_surroundings::GoalSurroundingsOutput;
 use crate::catalog::core_tools::list_schemas::{GetSchemaOutput, ListSchemasOutput};
 use crate::catalog::core_tools::list_substrate_tools::ListSubstrateToolsOutput;
 use crate::catalog::core_tools::memory_counts::MemoryCountsOutput;
+use crate::catalog::core_tools::retracted_grounds::RetractedGroundsOutput;
 use crate::catalog::core_tools::walk_memory_lineage::WalkMemoryLineageOutput;
 use crate::protocol::resource as scope;
 use crate::protocol::tool;
@@ -1762,6 +1763,24 @@ const RESOURCES: &[ResourceContract] = &[
         read_only: true,
         reads: &["proxiima_core.memory_head", "proxiima_core.goal_head"],
         answer: ResourceAnswer::of::<MemoryCountsOutput>(),
+    },
+    ResourceContract {
+        uri_template: "proxiima://memories/retracted-grounds{?space,kind,limit,cursor}",
+        path: "memories",
+        name: "proxiima-memory-retracted-grounds",
+        title: "Proxiima Retracted Grounds",
+        description: "Live head Abstractions and Perspectives whose direct grounds include forgotten or hard-erased memories, newest first with keyset pagination.",
+        scope_key: scope::MEMORY_RETRACTED_GROUNDS,
+        is_template: true,
+        read_only: true,
+        reads: &[
+            "proxiima_core.memory",
+            "proxiima_core.memory_head",
+            "proxiima_core.erased_pin_target",
+            "proxiima_core.memory_external_origin",
+            "proxiima_core.owners",
+        ],
+        answer: ResourceAnswer::of::<RetractedGroundsOutput>(),
     },
 ];
 

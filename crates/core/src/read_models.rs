@@ -54,6 +54,280 @@ impl MemoryCounts {
     }
 }
 
+/// Derived Memory layer: `Abstraction` or `Perspective`.
+///
+/// Facts and Goals do not carry derived grounds
+/// (`Proxiima.Edges.derivedMemoryKind`), so surfaces scoped to derived memories
+/// accept only this closed pair.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
+pub enum DerivedMemoryKind {
+    Abstraction,
+    Perspective,
+}
+
+impl DerivedMemoryKind {
+    /// Narrow an [`EntityKind`] to a derived Memory kind, or `None` for Fact or Goal.
+    #[must_use]
+    pub const fn of(kind: EntityKind) -> Option<Self> {
+        // `Proxiima.Edges.derivedMemoryKind`.
+        match kind {
+            EntityKind::Abstraction => Some(Self::Abstraction),
+            EntityKind::Perspective => Some(Self::Perspective),
+            EntityKind::Fact | EntityKind::Goal => None,
+        }
+    }
+
+    /// Narrow a [`crate::MemoryKind`] to a derived Memory kind, or `None` for Fact.
+    #[must_use]
+    pub const fn of_memory_kind(kind: crate::MemoryKind) -> Option<Self> {
+        match kind {
+            crate::MemoryKind::Abstraction => Some(Self::Abstraction),
+            crate::MemoryKind::Perspective => Some(Self::Perspective),
+            crate::MemoryKind::Fact => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn memory_kind(self) -> crate::MemoryKind {
+        match self {
+            Self::Abstraction => crate::MemoryKind::Abstraction,
+            Self::Perspective => crate::MemoryKind::Perspective,
+        }
+    }
+
+    #[must_use]
+    pub const fn entity_kind(self) -> EntityKind {
+        self.memory_kind().entity_kind()
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        self.entity_kind().as_str()
+    }
+}
+
+#[derive(Debug, Clone, Copy, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename = "RetractedGroundsCounts", deny_unknown_fields)]
+struct RawRetractedGroundsCounts {
+    forgotten: u32,
+    erased: u32,
+}
+
+/// Non-empty count of direct grounds that are forgotten or hard-erased for a
+/// read memory.
+///
+/// An all-zero count cannot be constructed or deserialized; when a memory has
+/// no retracted direct grounds, callers carry `None` and omit the field on the
+/// wire.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+#[serde(try_from = "RawRetractedGroundsCounts")]
+#[schemars(with = "RawRetractedGroundsCounts")]
+pub struct RetractedGroundsCounts {
+    forgotten: u32,
+    erased: u32,
+}
+
+impl TryFrom<RawRetractedGroundsCounts> for RetractedGroundsCounts {
+    type Error = &'static str;
+
+    fn try_from(raw: RawRetractedGroundsCounts) -> Result<Self, Self::Error> {
+        Self::new(raw.forgotten, raw.erased)
+            .ok_or("retracted_grounds must report at least one forgotten or erased ground")
+    }
+}
+
+impl RetractedGroundsCounts {
+    /// Construct when at least one ground is forgotten or erased; `None` when
+    /// both are zero.
+    #[must_use]
+    pub const fn new(forgotten: u32, erased: u32) -> Option<Self> {
+        if forgotten == 0 && erased == 0 {
+            None
+        } else {
+            Some(Self { forgotten, erased })
+        }
+    }
+
+    #[must_use]
+    pub const fn forgotten(self) -> u32 {
+        self.forgotten
+    }
+
+    #[must_use]
+    pub const fn erased(self) -> u32 {
+        self.erased
+    }
+}
+
+/// How a derived schema declares its direct grounds for retracted-grounds
+/// inspection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroundingProvenance {
+    /// Grounded through `memory.origins` and external `origin` pins.
+    OriginEdges,
+    /// Grounded through declared payload reference fields (a subset of
+    /// `memory.refs`) and external `reference` pins.
+    PayloadOnly {
+        subject_columns: &'static [&'static str],
+    },
+    /// Declares no direct grounds (`Provenance::None`).
+    None,
+}
+
+/// Registry provenance classification for one derived Memory schema.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroundingSchemaSpec {
+    pub kind: DerivedMemoryKind,
+    pub schema_id: SchemaId,
+    pub provenance: GroundingProvenance,
+}
+
+/// Direct-ground retraction summary for one live derived Memory version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetractedGroundsSummary {
+    /// Total distinct direct grounds (local origins or declared subjects, plus
+    /// other-store grounds of the matching kind).
+    pub grounds: u32,
+    /// Exact version UUIDs of readable direct grounds that are forgotten,
+    /// newest first.
+    pub forgotten: Vec<MemoryId>,
+    /// Count of direct grounds witnessed as hard-erased (identities withheld).
+    pub erased: u32,
+}
+
+impl RetractedGroundsSummary {
+    /// Non-empty count badge for memory reads, or `None` when no ground is
+    /// retracted.
+    #[must_use]
+    pub fn counts(&self) -> Option<RetractedGroundsCounts> {
+        let forgotten = u32::try_from(self.forgotten.len()).unwrap_or(u32::MAX);
+        RetractedGroundsCounts::new(forgotten, self.erased)
+    }
+}
+
+/// One live head derived Memory with at least one forgotten or erased direct
+/// ground.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetractedGroundsEntry {
+    pub memory_id: MemoryId,
+    pub series: crate::SeriesHandle,
+    pub owner: OwnerId,
+    pub kind: DerivedMemoryKind,
+    pub schema_id: SchemaId,
+    pub title: Option<String>,
+    pub snippet: String,
+    pub created_at: time::OffsetDateTime,
+    pub summary: RetractedGroundsSummary,
+}
+
+/// Validated page ceiling for [`RetractedGroundsRequest`], always within
+/// `1..=maxPageLimit` (`Proxiima.Query.maxPageLimit`).
+///
+/// Constructed once at the boundary so inner engine and storage paths cannot
+/// receive a zero or unbounded page size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RetractedGroundsLimit(std::num::NonZeroU32);
+
+impl RetractedGroundsLimit {
+    /// Maximum page size (`Proxiima.Query.maxPageLimit`).
+    pub const MAX: u32 = crate::ledger!(Proxiima.Query.maxPageLimit);
+    /// Default page size (`Proxiima.Query.defaultPageLimit`).
+    pub const DEFAULT: Self = Self(
+        std::num::NonZeroU32::new(crate::ledger!(Proxiima.Query.defaultPageLimit))
+            .expect("defaultPageLimit is nonzero"),
+    );
+
+    /// Construct a page limit, clamping values above [`Self::MAX`] and refusing `0`.
+    #[must_use]
+    pub const fn clamped(value: u32) -> Option<Self> {
+        let bounded = if value > Self::MAX { Self::MAX } else { value };
+        match std::num::NonZeroU32::new(bounded) {
+            Some(nonzero) => Some(Self(nonzero)),
+            None => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0.get()
+    }
+}
+
+/// Derive the [`GroundingSchemaSpec`] table from a frozen registry's declared
+/// contracts. Shared by the engine and storage tests so provenance
+/// classification has a single source of truth.
+#[must_use]
+pub fn grounding_schema_specs(registry: &crate::SpiiceRegistryFrozen) -> Vec<GroundingSchemaSpec> {
+    let mut specs = Vec::new();
+    for contract in registry.contracts() {
+        for schema in contract.schemas {
+            let kind = match schema.kind {
+                crate::verbs::schema::PayloadKind::Abstraction => DerivedMemoryKind::Abstraction,
+                crate::verbs::schema::PayloadKind::Perspective => DerivedMemoryKind::Perspective,
+                crate::verbs::schema::PayloadKind::Fact
+                | crate::verbs::schema::PayloadKind::Goal
+                | crate::verbs::schema::PayloadKind::CitedObject => continue,
+            };
+            let schema_id = schema.id.schema_id();
+            if specs.iter().any(|existing: &GroundingSchemaSpec| {
+                existing.kind == kind && existing.schema_id == schema_id
+            }) {
+                continue;
+            }
+            let provenance = match schema.provenance {
+                crate::spiice::Provenance::OriginEdges => GroundingProvenance::OriginEdges,
+                crate::spiice::Provenance::PayloadOnly { subject_columns } => {
+                    GroundingProvenance::PayloadOnly { subject_columns }
+                }
+                crate::spiice::Provenance::None => GroundingProvenance::None,
+            };
+            specs.push(GroundingSchemaSpec {
+                kind,
+                schema_id,
+                provenance,
+            });
+        }
+    }
+    specs
+}
+
+/// Storage request for paging live head derived Memories whose direct grounds
+/// include at least one readable forgotten or witnessed erased Memory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetractedGroundsRequest {
+    /// Narrow listed heads to this space's owner; `None` lists across every
+    /// readable space.
+    pub target_owner: Option<OwnerId>,
+    /// Narrow listed heads to one derived layer; `None` includes both
+    /// Abstractions and Perspectives.
+    pub kind: Option<DerivedMemoryKind>,
+    /// Validated page ceiling in `1..=maxPageLimit`.
+    pub limit: RetractedGroundsLimit,
+    /// Exclusive keyset resume point: heads strictly older than this `t`.
+    pub after: Option<MemoryId>,
+}
+
+/// One newest-first page of live head derived Memories with retracted direct
+/// grounds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetractedGroundsPage {
+    pub memories: Vec<RetractedGroundsEntry>,
+    /// Keyset resume point when more entries follow; `None` on the last page.
+    pub next_cursor: Option<MemoryId>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemorySnapshot {
     pub memory_id: MemoryId,
@@ -188,8 +462,45 @@ pub fn resolve_memory_schema<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{MemoryCounts, MemorySchemaSpec, resolve_memory_schema};
+    use super::{
+        DerivedMemoryKind, MemoryCounts, MemorySchemaSpec, RetractedGroundsCounts,
+        RetractedGroundsLimit, resolve_memory_schema,
+    };
     use crate::{EntityKind, SchemaId, SchemaVersion, StorageError};
+
+    #[test]
+    fn retracted_grounds_counts_refuses_all_zero_in_rust_and_on_the_wire() {
+        assert_eq!(RetractedGroundsCounts::new(0, 0), None);
+        assert!(
+            serde_json::from_value::<RetractedGroundsCounts>(serde_json::json!({
+                "forgotten": 0,
+                "erased": 0
+            }))
+            .is_err()
+        );
+        for (forgotten, erased) in [(1, 0), (0, 2), (3, 4)] {
+            let counts = RetractedGroundsCounts::new(forgotten, erased).expect("non-empty");
+            assert_eq!(counts.forgotten(), forgotten);
+            assert_eq!(counts.erased(), erased);
+            let wire = serde_json::to_value(counts).expect("serializes");
+            assert_eq!(
+                wire,
+                serde_json::json!({"forgotten": forgotten, "erased": erased})
+            );
+            let back: RetractedGroundsCounts = serde_json::from_value(wire).expect("deserializes");
+            assert_eq!(back, counts);
+        }
+        assert_eq!(DerivedMemoryKind::of(EntityKind::Fact), None);
+        assert_eq!(DerivedMemoryKind::of(EntityKind::Goal), None);
+        assert_eq!(
+            DerivedMemoryKind::of(EntityKind::Abstraction),
+            Some(DerivedMemoryKind::Abstraction)
+        );
+        assert_eq!(
+            DerivedMemoryKind::of(EntityKind::Perspective),
+            Some(DerivedMemoryKind::Perspective)
+        );
+    }
 
     /// The wire keys are `EntityKind::as_str`, every one is present when
     /// zero, and `slot` reaches the field the key names.
@@ -402,6 +713,20 @@ mod tests {
                 .expect("Abstraction declaration")
                 .schema_version,
             SchemaVersion::new(2)
+        );
+    }
+
+    #[test]
+    fn retracted_grounds_limit_refuses_zero_and_clamps_above_max() {
+        assert_eq!(RetractedGroundsLimit::clamped(0), None);
+        assert_eq!(
+            RetractedGroundsLimit::clamped(1).map(RetractedGroundsLimit::get),
+            Some(1)
+        );
+        assert_eq!(
+            RetractedGroundsLimit::clamped(RetractedGroundsLimit::MAX + 50)
+                .map(RetractedGroundsLimit::get),
+            Some(RetractedGroundsLimit::MAX)
         );
     }
 }

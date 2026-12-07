@@ -43,6 +43,7 @@ pub mod query_tags;
 pub mod reconcile_pool_contention;
 pub mod removed_owner;
 pub mod retention;
+pub mod retracted_grounds;
 pub mod rls_guard_pg;
 pub mod schema_drop_guard_pg;
 pub mod search_projection_identity;
