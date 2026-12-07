@@ -45,7 +45,9 @@ const OUTPUT_SCHEMA_URL: &str = "https://proxiima.test/core-fact-output.json";
 /// moving to `proxiima://how-to`.
 /// 33,400 when every tool lists its `title` twice (`title` and
 /// `annotations.title`) and `object_payload` declares its type.
-const TOOLS_LIST_BUDGET: usize = 33_400;
+/// 33,625 when `core_search_memories` replaced `include_neighbor_edges` with
+/// the typed `neighbor_edges` enum and `core_think` added `edges`.
+const TOOLS_LIST_BUDGET: usize = 33_625;
 
 #[test]
 fn an_explicit_object_root_constrains_every_union_branch() {

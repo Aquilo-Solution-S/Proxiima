@@ -1897,11 +1897,22 @@
  [{"out": "liveReadableTarget", "in": ["fresh"]},
   {"out": "capturedSourcePin", "in": ["forkRevision"]},
   {"out": "capturedSourcePin", "in": ["schemaEvolution"]}],
+ "Proxiima.Edges.neighborEdgeScope":
+ [{"out": null, "in": ["none"]},
+  {"out": "structural", "in": ["structural"]},
+  {"out": "all", "in": ["all"]}],
+ "Proxiima.Edges.localDescendantKinds":
+ [{"out": ["origin"], "in": ["structural"]},
+  {"out": ["origin", "read"], "in": ["all"]}],
  "Proxiima.Edges.localAncestorKinds":
- [{"out": ["origin", "read"], "in": ["undeclared"]},
-  {"out": ["origin", "read"], "in": ["originEdges"]},
-  {"out": ["reference", "read"], "in": ["payloadOnly"]},
-  {"out": ["read"], "in": ["none"]}],
+ [{"out": ["origin"], "in": ["structural", "undeclared"]},
+  {"out": ["origin"], "in": ["structural", "originEdges"]},
+  {"out": ["reference"], "in": ["structural", "payloadOnly"]},
+  {"out": [], "in": ["structural", "none"]},
+  {"out": ["origin", "read"], "in": ["all", "undeclared"]},
+  {"out": ["origin", "read"], "in": ["all", "originEdges"]},
+  {"out": ["reference", "read"], "in": ["all", "payloadOnly"]},
+  {"out": ["read"], "in": ["all", "none"]}],
  "Proxiima.Edges.keepReadPin":
  [{"out": false, "in": [true, true, true]},
   {"out": false, "in": [true, true, false]},
@@ -1911,6 +1922,13 @@
   {"out": false, "in": [false, true, false]},
   {"out": false, "in": [false, false, true]},
   {"out": true, "in": [false, false, false]}],
+ "Proxiima.Edges.edgeScopeIncludes":
+ [{"out": true, "in": ["structural", "origin"]},
+  {"out": true, "in": ["structural", "reference"]},
+  {"out": false, "in": ["structural", "read"]},
+  {"out": true, "in": ["all", "origin"]},
+  {"out": true, "in": ["all", "reference"]},
+  {"out": true, "in": ["all", "read"]}],
  "Proxiima.Edges.admitLocalRead":
  [{"out": "keep", "in": ["strict", true]},
   {"out": "refuse", "in": ["strict", false]},

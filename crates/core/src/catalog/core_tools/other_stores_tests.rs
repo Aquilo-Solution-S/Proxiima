@@ -53,11 +53,11 @@ fn a_search_response_must_carry_the_requested_store_number() {
         degraded_to_lexical: true,
     };
     assert_eq!(
-        checked_remote_hits(2, reply.clone()).expect("same store"),
+        checked_remote_hits(2, crate::NeighborEdges::None, reply.clone()).expect("same store"),
         reply
     );
     assert!(matches!(
-        checked_remote_hits(3, reply.clone()),
+        checked_remote_hits(3, crate::NeighborEdges::None, reply.clone()),
         Err(OtherStoresError::Unavailable(_))
     ));
     let edge = |source| RemoteEdge {
@@ -67,11 +67,14 @@ fn a_search_response_must_carry_the_requested_store_number() {
     };
     let mut own = reply.clone();
     own.neighbor_edges = vec![edge(reply.hits[0].handle)];
-    assert_eq!(checked_remote_hits(2, own.clone()), Ok(own));
+    assert_eq!(
+        checked_remote_hits(2, crate::NeighborEdges::Structural, own.clone()),
+        Ok(own)
+    );
     let mut stray = reply;
     stray.neighbor_edges = vec![edge(crate::new_memory_uuid(2))];
     assert!(matches!(
-        checked_remote_hits(2, stray),
+        checked_remote_hits(2, crate::NeighborEdges::Structural, stray),
         Err(OtherStoresError::Unavailable(_))
     ));
 }
@@ -258,7 +261,7 @@ async fn valid_inventories_route_each_selected_remote_once_in_request_order() {
             semantic_weight: None,
             include_body: false,
             body_max_chars: crate::MAX_TEXT_CAP_CHARS,
-            include_neighbor_edges: false,
+            neighbor_edges: crate::NeighborEdges::None,
         };
         let (answered, unanswered) = search_remotes(
             &ctx,
@@ -592,6 +595,7 @@ impl OtherStores for GraphStore {
         &'a self,
         _caller: StoreCaller<'a>,
         id: uuid::Uuid,
+        _scope: crate::EdgeScope,
     ) -> BoxFuture<'a, Result<RemoteGraphRead<Vec<RemoteEdge>>, OtherStoresError>> {
         let edges = vec![RemoteEdge {
             source: self.citing,
@@ -668,7 +672,7 @@ async fn read_graph(
         ctx.clone(),
         get_memory::GetMemoryArgs {
             memory: memory.to_string(),
-            expand_neighbors: true,
+            neighbor_edges: crate::NeighborEdges::Structural,
             space: None,
             version: get_memory::VersionSelector::Exact,
         },
@@ -679,6 +683,7 @@ async fn read_graph(
         walk_memory_lineage::WalkMemoryLineageArgs {
             memory: memory.to_string(),
             direction: walk_memory_lineage::WalkMemoryLineageDirectionArg::Ancestors,
+            edges: crate::EdgeScope::Structural,
             depth: 3,
             limit: 50,
             cursor,
@@ -696,7 +701,7 @@ async fn a_remote_point_read_validates_space_and_reports_the_returned_owner() {
     let ctx = graph_ctx(&store);
     let args = |space| GetMemoryArgs {
         memory: store.memory.to_string(),
-        expand_neighbors: false,
+        neighbor_edges: crate::NeighborEdges::None,
         space,
         version: VersionSelector::Exact,
     };
@@ -719,7 +724,7 @@ async fn a_remote_point_read_validates_space_and_reports_the_returned_owner() {
     assert_eq!(output.space, owner.to_string());
 }
 
-/// A memory of another store answers `expand_neighbors` and the
+/// A memory of another store answers `neighbor_edges` and the
 /// ancestors walk through its store, as that store admits the caller:
 /// a refused viewer is not found, and a store that is down is refused
 /// as unavailable, never an empty list or page.
@@ -794,6 +799,7 @@ async fn a_remote_memory_serves_its_neighbor_edges_and_ancestors_through_its_sto
                 memory: store.memory.to_string(),
                 direction:
                     super::super::walk_memory_lineage::WalkMemoryLineageDirectionArg::Ancestors,
+                edges: crate::EdgeScope::Structural,
                 depth: 3,
                 limit: 50,
                 cursor: None,
@@ -810,4 +816,67 @@ async fn a_remote_memory_serves_its_neighbor_edges_and_ancestors_through_its_sto
             }
         );
     }
+}
+
+#[test]
+fn checked_remote_hits_refuses_edges_outside_requested_neighbor_scope() {
+    let hit_id = crate::new_memory_uuid(1);
+    let target_id = crate::new_memory_uuid(1);
+    let make_result = |kind: crate::EdgeKind| RemoteSearchResult {
+        hits: vec![RemoteHit {
+            series: hit_id,
+            is_current: true,
+            handle: hit_id,
+            owner: crate::OwnerId::new(uuid::Uuid::from_u128(1)),
+            writer: crate::WriterAttribution {
+                by: uuid::Uuid::from_u128(2),
+                via: None,
+            },
+            kind: crate::EntityKind::Fact,
+            schema_id: "remote/note".into(),
+            snippet: "s".into(),
+            created_at: time::OffsetDateTime::UNIX_EPOCH,
+            tags: Vec::new(),
+            body: None,
+            citation: None,
+        }],
+        degraded_to_lexical: false,
+        neighbor_edges: vec![RemoteEdge {
+            source: hit_id,
+            target: RemoteEdgeTarget::Visible(target_id),
+            kind,
+        }],
+    };
+    let read_err = super::checked_remote_hits(
+        1,
+        crate::NeighborEdges::Structural,
+        make_result(crate::EdgeKind::Read),
+    )
+    .expect_err("read edge under structural scope must be refused");
+    assert_eq!(
+        read_err,
+        OtherStoresError::UnexpectedEdgeKind {
+            requested: crate::EdgeScope::Structural,
+            returned: crate::EdgeKind::Read,
+        }
+    );
+    let none_err = super::checked_remote_hits(
+        1,
+        crate::NeighborEdges::None,
+        make_result(crate::EdgeKind::Origin),
+    )
+    .expect_err("any edge under none scope must be refused");
+    assert!(matches!(none_err, OtherStoresError::Unavailable(_)));
+    super::checked_remote_hits(
+        1,
+        crate::NeighborEdges::Structural,
+        make_result(crate::EdgeKind::Origin),
+    )
+    .expect("origin edge admitted under structural scope");
+    super::checked_remote_hits(
+        1,
+        crate::NeighborEdges::All,
+        make_result(crate::EdgeKind::Read),
+    )
+    .expect("read edge admitted under all scope");
 }

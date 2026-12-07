@@ -1,7 +1,7 @@
 use crate::MemoryKind;
 use crate::SearchProjectionColumnKind;
 use crate::authz::AuthzContext;
-use crate::edge::Edge;
+use crate::edge::{Edge, EdgeScope, NeighborEdges};
 use crate::error::ProtocolError;
 use crate::read_models::{MemoryCounts, MemorySchemaSpec, MemorySnapshot};
 use crate::storage::{MemoryGraphIdentity, MemoryGraphPayloadRow, StorageError};
@@ -23,7 +23,7 @@ const NEIGHBOR_EDGE_LIMIT: usize = crate::ledger!(Proxiima.Edges.maxNeighborPins
 pub struct SearchReadRequest {
     pub search: MemorySearchRequest,
     pub include_body: bool,
-    pub include_neighbor_edges: bool,
+    pub neighbor_edges: NeighborEdges,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -46,7 +46,7 @@ pub struct SearchReadResponse {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GetMemoryReadRequest {
     pub memory_id: MemoryId,
-    pub include_neighbor_edges: bool,
+    pub neighbor_edges: NeighborEdges,
     /// The version `memory_id` names, or the head of its series.
     pub at: crate::storage_ports::other_stores::ReadAt,
 }
@@ -221,6 +221,7 @@ impl Engine {
         authz: &AuthzContext,
         owner: AuthorizedSearchOwner,
         memory_ids: &[MemoryId],
+        scope: EdgeScope,
     ) -> Result<Vec<Edge>, ProtocolError> {
         if memory_ids.is_empty() {
             return Ok(Vec::new());
@@ -232,6 +233,7 @@ impl Engine {
                 authz.owner_scope(),
                 &[owner.owner()],
                 memory_ids,
+                scope,
                 NEIGHBOR_EDGE_LIMIT,
             ),
         )
@@ -800,13 +802,16 @@ pub(in crate::engine) async fn search_authorized(
         .await
         .map_err(|err| storage_error("citations_of_facts", &err))?
     };
-    let neighbor_edges = if req.include_neighbor_edges && !memories.is_empty() {
+    let neighbor_edges = if let Some(scope) = req.neighbor_edges.scope()
+        && !memories.is_empty()
+    {
         hydrate_search_neighbors(
             &ports.memory_read,
             owner_scope,
             read_owners,
             &req.search.scope,
             &memories,
+            scope,
         )
         .await?
     } else {
@@ -831,6 +836,7 @@ async fn hydrate_search_neighbors(
     read_owners: &[OwnerId],
     scope: &crate::verbs::query::MemorySearchScope,
     memories: &[crate::verbs::query::MemorySearchResult],
+    edge_scope: EdgeScope,
 ) -> Result<Vec<Edge>, ProtocolError> {
     match scope {
         crate::verbs::query::MemorySearchScope::Owners(_) => {
@@ -855,6 +861,7 @@ async fn hydrate_search_neighbors(
                             owner_scope,
                             &[owner],
                             &ids,
+                            edge_scope,
                             NEIGHBOR_EDGE_LIMIT,
                         )
                         .await
@@ -877,6 +884,7 @@ async fn hydrate_search_neighbors(
                     owner_scope,
                     read_owners,
                     &memory_ids,
+                    edge_scope,
                     NEIGHBOR_EDGE_LIMIT,
                 ),
             )
@@ -913,12 +921,13 @@ pub(in crate::engine) async fn get_memory_authorized(
     let Some(memory) = found.pop() else {
         return Err(ProtocolError::not_found("memory not found"));
     };
-    let neighbor_edges = if req.include_neighbor_edges {
+    let neighbor_edges = if let Some(scope) = req.neighbor_edges.scope() {
         super::pin_read::neighbor_edges_from_nodes(
             &ports.memory_read,
             owner_scope,
             read_owners,
             &[memory_id],
+            scope,
             NEIGHBOR_EDGE_LIMIT,
         )
         .await?

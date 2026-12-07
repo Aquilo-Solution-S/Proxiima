@@ -6,12 +6,14 @@ use crate::edge::{
     EdgeEndpoint, EdgeTargetProjection, PinNode, pin_created_at, project_listed_edge,
 };
 use crate::error::ProtocolError;
-use crate::storage_ports::{InboundPinQuery, MemoryReadHandle, PinTargetKind};
+use crate::storage_ports::{InboundPinFilter, InboundPinQuery, MemoryReadHandle, PinTargetKind};
 use crate::verbs::query::{
     EdgeExistsRequest, EdgeExistsResponse, EdgeReadCursor, EdgeReadRequest, EdgeReadResponse,
     SupersessionStatus, UnreadTargets,
 };
-use crate::{Edge, EdgeKind, EntityRef, GoalId, MemoryId, MemoryKind, OwnerId, OwnerScope};
+use crate::{
+    Edge, EdgeKind, EdgeScope, EntityRef, GoalId, MemoryId, MemoryKind, OwnerId, OwnerScope,
+};
 
 use super::errors::internal_storage_error;
 
@@ -391,7 +393,7 @@ async fn load_incoming_sources(
                     } else {
                         PinTargetKind::Memory
                     },
-                    kind: req.filter.kind,
+                    kind: InboundPinFilter::from_option(req.filter.kind),
                     supersession: SupersessionStatus::IncludeSuperseded,
                     after,
                     limit: page_limit,
@@ -416,13 +418,64 @@ async fn load_incoming_sources(
     Ok(sources)
 }
 
+async fn load_inbound_head_nodes(
+    memory_read: &MemoryReadHandle,
+    owner_scope: Option<&OwnerScope>,
+    read_owners: &[OwnerId],
+    targets: &[MemoryId],
+    kind: InboundPinFilter,
+    limit: usize,
+) -> Result<Vec<PinNode>, ProtocolError> {
+    memory_read
+        .load_inbound_pin_nodes(
+            owner_scope,
+            read_owners,
+            InboundPinQuery {
+                owner: None,
+                memory_kind: None,
+                targets,
+                target_kind: PinTargetKind::Memory,
+                kind,
+                supersession: SupersessionStatus::HeadsOnly,
+                after: None,
+                limit: u32::try_from(limit).unwrap_or(u32::MAX),
+            },
+        )
+        .await
+        .map_err(|err| internal_storage_error("load_inbound_pin_nodes", &err))
+}
+
+fn sorted_neighbor_hops<'a>(
+    nodes: impl IntoIterator<Item = &'a PinNode>,
+    requested_ids: &HashSet<MemoryId>,
+    keep_kind: impl Fn(EdgeKind) -> bool,
+    limit: usize,
+) -> Vec<PinHop> {
+    let mut hops: Vec<PinHop> = expand_hops(nodes)
+        .into_iter()
+        .filter(|hop| {
+            keep_kind(hop.kind)
+                && (requested_ids.contains(&hop.source_id)
+                    || matches!(hop.target, PinTarget::Memory(id) if requested_ids.contains(&id)))
+        })
+        .collect();
+    hops.sort_unstable_by(|left, right| hop_key(right).cmp(&hop_key(left)));
+    hops.truncate(limit);
+    hops
+}
+
 /// Requested rows plus a newest-first **current-head** inbound sample.
 /// Not a complete star — `read_edges` incoming is the complete path.
+///
+/// Structural (`origin`, `reference`) edges are loaded first and never crowded
+/// out by `read` edges. Session `read` edges are queried only when `scope` is
+/// [`EdgeScope::All`], filling any remaining slots up to `limit`.
 pub(in crate::engine) async fn neighbor_edges_from_nodes(
     memory_read: &MemoryReadHandle,
     owner_scope: Option<&OwnerScope>,
     read_owners: &[OwnerId],
     memory_ids: &[MemoryId],
+    scope: EdgeScope,
     limit: usize,
 ) -> Result<Vec<Edge>, ProtocolError> {
     if memory_ids.is_empty() || limit == 0 {
@@ -433,38 +486,58 @@ pub(in crate::engine) async fn neighbor_edges_from_nodes(
         .await
         .map_err(|err| internal_storage_error("load_pin_nodes", &err))?;
     resolve_visible_goal_refs(memory_read, owner_scope, read_owners, &mut requested).await?;
-    let inbound_limit = u32::try_from(limit).unwrap_or(u32::MAX);
-    let mut inbound = memory_read
-        .load_inbound_pin_nodes(
-            owner_scope,
-            read_owners,
-            InboundPinQuery {
-                owner: None,
-                memory_kind: None,
-                targets: memory_ids,
-                target_kind: PinTargetKind::Memory,
-                kind: None,
-                supersession: SupersessionStatus::HeadsOnly,
-                after: None,
-                limit: inbound_limit,
-            },
-        )
-        .await
-        .map_err(|err| internal_storage_error("load_inbound_pin_nodes", &err))?;
-    resolve_visible_goal_refs(memory_read, owner_scope, read_owners, &mut inbound).await?;
+    let mut structural_inbound = load_inbound_head_nodes(
+        memory_read,
+        owner_scope,
+        read_owners,
+        memory_ids,
+        InboundPinFilter::Scope(EdgeScope::Structural),
+        limit,
+    )
+    .await?;
+    resolve_visible_goal_refs(
+        memory_read,
+        owner_scope,
+        read_owners,
+        &mut structural_inbound,
+    )
+    .await?;
 
     let mut by_id: HashMap<MemoryId, PinNode> = HashMap::new();
-    for node in requested.into_iter().chain(inbound) {
+    for node in requested.iter().cloned().chain(structural_inbound) {
         by_id.entry(node.id).or_insert(node);
     }
     let requested_ids: HashSet<MemoryId> = memory_ids.iter().copied().collect();
-    let mut hops: Vec<PinHop> = expand_hops(by_id.values())
-        .into_iter()
-        .filter(|hop| {
-            requested_ids.contains(&hop.source_id)
-                || matches!(hop.target, PinTarget::Memory(id) if requested_ids.contains(&id))
-        })
-        .collect();
+    let mut hops = sorted_neighbor_hops(
+        by_id.values(),
+        &requested_ids,
+        |kind| EdgeScope::Structural.includes(kind),
+        limit,
+    );
+
+    if scope.includes_reads() && hops.len() < limit {
+        let remaining = limit - hops.len();
+        let read_inbound = load_inbound_head_nodes(
+            memory_read,
+            owner_scope,
+            read_owners,
+            memory_ids,
+            InboundPinFilter::Only(EdgeKind::Read),
+            remaining,
+        )
+        .await?;
+        let mut read_by_id: HashMap<MemoryId, PinNode> = HashMap::new();
+        for node in requested.into_iter().chain(read_inbound) {
+            by_id.entry(node.id).or_insert_with(|| node.clone());
+            read_by_id.entry(node.id).or_insert(node);
+        }
+        hops.extend(sorted_neighbor_hops(
+            read_by_id.values(),
+            &requested_ids,
+            |kind| kind == EdgeKind::Read,
+            remaining,
+        ));
+    }
 
     let missing: Vec<MemoryId> = {
         let mut ids: Vec<MemoryId> = hops
@@ -484,8 +557,6 @@ pub(in crate::engine) async fn neighbor_edges_from_nodes(
         .live
         .extend(by_id.iter().map(|(id, node)| (*id, node.kind)));
 
-    hops.sort_unstable_by(|left, right| hop_key(right).cmp(&hop_key(left)));
-    hops.truncate(limit);
     Ok(hops
         .iter()
         .map(|hop| project_hop_edge(hop, &visible))

@@ -160,7 +160,7 @@ async fn digest_can_use_core_superseding_derived_authoring() {
                 &authz,
                 &proxiima_core::GetMemoryReadRequest {
                     memory_id: old,
-                    include_neighbor_edges: false,
+                    neighbor_edges: proxiima_core::NeighborEdges::None,
                     at,
                 },
             )

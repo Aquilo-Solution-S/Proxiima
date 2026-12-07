@@ -352,7 +352,7 @@ fn push_retrieval_instructions(out: &mut String, s: Surface) {
     if s.get_memory {
         out.push_str(
             "; hydrate one entity from `proxiima://memory/{id}` (add \
-             `?expand_neighbors=true` for edges)",
+             `?neighbor_edges=structural` for edges)",
         );
     }
     out.push_str(". ");
@@ -366,7 +366,7 @@ fn push_retrieval_instructions(out: &mut String, s: Surface) {
             out,
             "For a multi-step or detail-sensitive question, hydrate the Facts a retrieved \
              Abstraction was made from that the search missed: the Fact targets of its `origin` \
-             edges, not `read`, in `proxiima://memory/{{id}}/lineage?direction=ancestors&depth=1`, \
+             edges in `proxiima://memory/{{id}}/lineage?direction=ancestors&depth=1`, \
              through {read}, about ten at most from the top two or three Abstractions. "
         );
     }
@@ -528,7 +528,7 @@ fn push_capture_table(out: &mut String, s: Surface) {
     if s.search {
         out.push_str("| Precision search (tags/schema/words) | `core_search_memories`");
         if s.get_memory {
-            out.push_str(" → `proxiima://memory/{id}` (`?expand_neighbors=true`)");
+            out.push_str(" → `proxiima://memory/{id}` (`?neighbor_edges=structural`)");
         }
         out.push_str(" |\n");
     }
@@ -844,9 +844,11 @@ fn push_search_arguments(out: &mut String, s: Surface) {
     );
     let _ = write!(
         out,
-        "`include_neighbor_edges` adds one-hop pins (source, target, kind) touching the exact \
-         result versions. `include_body` adds each body, cut at `body_max_chars` (default {}, \
-         larger values clamped): a cut body sets `body_truncated=true`",
+        "`neighbor_edges` adds one-hop pins (source, target, kind) touching the exact \
+         result versions: `none` (default), `structural` (`origin` and `reference` pins), or \
+         `all` (structural first, then session `read` pins). `include_body` adds each body, \
+         cut at `body_max_chars` (default {}, larger values clamped): a cut body sets \
+         `body_truncated=true`",
         proxiima_core::MAX_TEXT_CAP_CHARS
     );
     if let Some(read) = hydrate_read(s) {
@@ -864,7 +866,7 @@ fn push_search_arguments(out: &mut String, s: Surface) {
          you may read, with `spaces` left empty. `cursor` is the previous response's \
          `next_cursor` and returns the page after it: the query, mode, filters, order, spaces \
          and score arguments must stay unchanged, while `limit`, `include_body` and \
-         `include_neighbor_edges` may vary.\n\n",
+         `neighbor_edges` may vary.\n\n",
     );
 }
 
@@ -937,14 +939,15 @@ fn push_reading(out: &mut String, s: Surface) {
         let _ = writeln!(
             out,
             "{n}. `proxiima://memory/{{id}}` — fetch one entity after search locates it; add \
-             `?expand_neighbors=true` for immediate edges."
+             `?neighbor_edges=structural` for immediate authored edges (`all` adds `read` pins)."
         );
         n += 1;
     }
     if s.think {
         let _ = writeln!(
             out,
-            "{n}. `core_think` — paged pin walk (ancestors/descendants/episode_siblings)."
+            "{n}. `core_think` — paged pin walk (ancestors/descendants/episode_siblings; \
+             `edges=structural` by default, `edges=all` adds `read` pins)."
         );
     }
     if s.lineage {
@@ -955,7 +958,8 @@ fn push_reading(out: &mut String, s: Surface) {
             out,
             "{n}. `proxiima://memory/{{id}}/lineage` — with `direction=ancestors&depth=1` its \
              `origin` edges name the memories a summary was made from; \
-             `direction=descendants` reaches what was made from or after a memory."
+             `direction=descendants` reaches what was made from a memory (add `&edges=all` to \
+             include `read` pins)."
         );
     }
     out.push_str(
@@ -1015,8 +1019,7 @@ fn push_tiered_recall(out: &mut String, s: Surface) {
              a multi-step or detail-sensitive question, read \
              `proxiima://memory/{{id}}/lineage?direction=ancestors&depth=1` and take the targets \
              of the `origin` edges whose source is that Abstraction: the memories it was made \
-             from. The walk lists `read` pins too, the memories its writer had read, which \
-             ground nothing. Hydrate the readable Fact targets (no `status`) the search did not \
+             from. Hydrate the readable Fact targets (no `status`) the search did not \
              return, through {read}. Keep it bounded: the top two or three Abstractions, \
              about five to ten extra Facts. Example: \"the team moved deploys to Thursdays\" \
              says when; its Facts say which release moved and who decided.\n\n"
@@ -1056,10 +1059,12 @@ fn push_forgetting(out: &mut String, s: Surface) {
     out.push_str(".\n");
     out.push_str(
         "2. **Walk what grew from them.** For each memory from step 1 read \
-         `proxiima://memory/{id}/lineage?direction=descendants` and follow `next_cursor` until \
+         `proxiima://memory/{id}/lineage?direction=descendants&edges=all` and follow \
+         `next_cursor` until \
          it is absent. The walk goes three hops unless `depth` asks for more, at most eight, so \
          walk again from each memory at the last depth reached, skipping memories already \
-         seen. It reaches what was made from a memory (`origin`) and what was written after \
+         seen. With `edges=all`, it reaches what was made from a memory (`origin`) and what was \
+         written after \
          reading it (`read`), across every readable space: keep only memories in the requested \
          spaces whose content carries the subject, and note any match outside those spaces to \
          report apart. It does not follow `reference` pins, so an interpretation whose text \
@@ -1067,11 +1072,12 @@ fn push_forgetting(out: &mut String, s: Surface) {
     );
     if s.get_memory {
         out.push_str(
-            "`proxiima://memory/{id}?expand_neighbors=true` lists a memory's inbound `reference` \
+            "`proxiima://memory/{id}?neighbor_edges=structural` lists a memory's inbound \
+             `reference` \
              edges, but only as a newest-first sample; for complete coverage enumerate every \
              Perspective version in the requested spaces (`kind: \"Perspective\"`, \
              `supersession: \"all\"`, `order: \"recency\"`) and read each one with \
-             `?expand_neighbors=true`, as its own `reference` edges name every subject it has",
+             `?neighbor_edges=structural`, as its own `reference` edges name every subject it has",
         );
     } else {
         out.push_str(
@@ -1090,7 +1096,7 @@ fn push_forgetting(out: &mut String, s: Surface) {
          from the same paged walk",
     );
     if s.get_memory {
-        out.push_str(" or `?expand_neighbors=true`");
+        out.push_str(" or `?neighbor_edges=structural`");
     }
     out.push_str(").\n");
     out.push_str(
@@ -1345,7 +1351,7 @@ mod tests {
         assert!(with_batch_only.contains("`proxiima://memories?ids=…`"));
         assert!(with_batch_only.contains("enumerate every Perspective version"));
         assert!(!with_batch_only.contains("`proxiima://memory/{id}`"));
-        assert!(!with_batch_only.contains("?expand_neighbors=true"));
+        assert!(!with_batch_only.contains("?neighbor_edges=structural"));
 
         // Batch-read hidden, single-read advertised: never names batch URI, uses single URI
         // in space guidance directly.
@@ -1372,7 +1378,7 @@ mod tests {
         assert!(without_reads.contains("enumerate every Perspective version"));
         assert!(!without_reads.contains("`proxiima://memory/{id}`"));
         assert!(!without_reads.contains("`proxiima://memories?ids=…`"));
-        assert!(!without_reads.contains("?expand_neighbors=true"));
+        assert!(!without_reads.contains("?neighbor_edges=structural"));
         assert!(!without_reads.contains("hydrate a memory by reading"));
         assert!(!without_reads.contains("hydrate memories by reading"));
         for step in hydrate_steps {

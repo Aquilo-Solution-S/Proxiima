@@ -1,9 +1,13 @@
-use super::{INBOUND_SOURCE_PAGE_MIN, PinHop, PinTarget, page_hops, read_edges_from_nodes};
+use super::{
+    INBOUND_SOURCE_PAGE_MIN, PinHop, PinTarget, neighbor_edges_from_nodes, page_hops,
+    read_edges_from_nodes,
+};
 use crate::edge::PinNode;
-use crate::storage_ports::{InboundPinQuery, MemoryReadPort};
+use crate::storage_ports::{InboundPinFilter, InboundPinQuery, MemoryReadPort};
 use crate::verbs::query::{EdgeFilter, EdgeReadRequest};
 use crate::{
-    EdgeKind, EdgeTargetProjection, EntityRef, MemoryId, MemoryKind, OwnerId, StorageError,
+    EdgeKind, EdgeScope, EdgeTargetProjection, EntityRef, MemoryId, MemoryKind, OwnerId,
+    StorageError,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -152,6 +156,8 @@ struct FakePins {
     /// One entry per `load_visible_goal_ids` round trip. The point of
     /// the split is that a page with no Goal reference makes none.
     goal_probes: Arc<std::sync::Mutex<Vec<Vec<crate::GoalId>>>>,
+    /// Inbound pin filters requested from storage.
+    inbound_filters: Arc<std::sync::Mutex<Vec<InboundPinFilter>>>,
     /// Ids the reader could read but which are forgotten.
     forgotten: Vec<MemoryId>,
 }
@@ -162,11 +168,16 @@ impl FakePins {
             nodes,
             visible_goals,
             goal_probes: Arc::new(std::sync::Mutex::new(Vec::new())),
+            inbound_filters: Arc::new(std::sync::Mutex::new(Vec::new())),
             forgotten: Vec::new(),
         }
     }
 
     fn inbound(&self, query: InboundPinQuery<'_>) -> Vec<PinNode> {
+        self.inbound_filters
+            .lock()
+            .expect("inbound filter log")
+            .push(query.kind);
         let mut rows: Vec<PinNode> = self
             .nodes
             .iter()
@@ -186,10 +197,13 @@ impl FakePins {
                     }
                 };
                 query.targets.iter().any(|t| match query.kind {
-                    Some(EdgeKind::Origin) => node.origins.contains(t),
-                    Some(EdgeKind::Reference) => references(node, t),
-                    Some(EdgeKind::Read) => node.reads.contains(t),
-                    None => {
+                    InboundPinFilter::Only(EdgeKind::Origin) => node.origins.contains(t),
+                    InboundPinFilter::Only(EdgeKind::Reference) => references(node, t),
+                    InboundPinFilter::Only(EdgeKind::Read) => node.reads.contains(t),
+                    InboundPinFilter::Scope(EdgeScope::Structural) => {
+                        node.origins.contains(t) || references(node, t)
+                    }
+                    InboundPinFilter::Scope(EdgeScope::All) => {
                         node.origins.contains(t) || references(node, t) || node.reads.contains(t)
                     }
                 })
@@ -491,4 +505,112 @@ async fn incoming_read_edges_resumes_between_pin_kinds_and_redacts_targets() {
         }
         assert_eq!(seen.len(), 4);
     }
+}
+
+/// Structural neighbor reads skip the `reads` inbound query completely and
+/// omit both outbound and inbound `read` pins; `EdgeScope::All` keeps all
+/// structural edges ahead of `read` edges under the cap so newer reads never
+/// drown out older `origin` or `reference` edges.
+#[tokio::test]
+async fn neighbor_edges_exclude_reads_by_default_and_prioritize_structural_when_all() {
+    let owner = OwnerId::from(crate::UserId::new(uuid::Uuid::now_v7()));
+    let outbound_read = MemoryId::new(crate::new_memory_uuid(0));
+    let hub = MemoryId::new(
+        crate::new_memory_uuid_after(0, outbound_read.into_inner()).expect("hub uuid"),
+    );
+    let origin_child =
+        MemoryId::new(crate::new_memory_uuid_after(0, hub.into_inner()).expect("origin uuid"));
+    let ref_child = MemoryId::new(
+        crate::new_memory_uuid_after(0, origin_child.into_inner()).expect("ref uuid"),
+    );
+    let mut prev = ref_child.into_inner();
+    let mut readers = Vec::new();
+    for _ in 0..5 {
+        let next = crate::new_memory_uuid_after(0, prev).expect("reader uuid");
+        prev = next;
+        readers.push(MemoryId::new(next));
+    }
+
+    let make_node = |id, kind| PinNode {
+        id,
+        kind,
+        schema_id: crate::SchemaId::new("test/pin-v1".into()),
+        origins: Vec::new(),
+        refs: Vec::new(),
+        goal_refs: Vec::new(),
+        guided_by: Vec::new(),
+        reads: Vec::new(),
+        forked_from: None,
+    };
+    let mut hub_node = make_node(hub, MemoryKind::Fact);
+    hub_node.reads.push(outbound_read);
+    let mut origin_node = make_node(origin_child, MemoryKind::Abstraction);
+    origin_node.origins.push(hub);
+    let mut ref_node = make_node(ref_child, MemoryKind::Perspective);
+    ref_node.refs.push(hub);
+
+    let mut nodes = vec![
+        make_node(outbound_read, MemoryKind::Fact),
+        hub_node,
+        origin_node,
+        ref_node,
+    ];
+    for &reader in &readers {
+        let mut node = make_node(reader, MemoryKind::Fact);
+        node.reads.push(hub);
+        nodes.push(node);
+    }
+
+    // 1. Structural scope: no `read` query issued, zero `read` edges returned.
+    let fake_structural = Arc::new(FakePins::new(nodes.clone(), Vec::new()));
+    let filters = fake_structural.inbound_filters.clone();
+    let handle: crate::storage_ports::MemoryReadHandle = fake_structural;
+    let structural =
+        neighbor_edges_from_nodes(&handle, None, &[owner], &[hub], EdgeScope::Structural, 4)
+            .await
+            .expect("structural neighbors");
+    assert_eq!(
+        *filters.lock().expect("filters"),
+        vec![InboundPinFilter::Scope(EdgeScope::Structural)]
+    );
+    let structural_pairs: Vec<_> = structural
+        .iter()
+        .map(|edge| (edge.source.memory_id(), edge.kind))
+        .collect();
+    assert_eq!(
+        structural_pairs,
+        vec![
+            (Some(ref_child), EdgeKind::Reference),
+            (Some(origin_child), EdgeKind::Origin),
+        ]
+    );
+
+    // 2. All scope with cap 4: both older structural edges survive first, and
+    //    only the 2 newest reads fill the remaining slots.
+    let fake_all = Arc::new(FakePins::new(nodes, Vec::new()));
+    let filters_all = fake_all.inbound_filters.clone();
+    let handle_all: crate::storage_ports::MemoryReadHandle = fake_all;
+    let all = neighbor_edges_from_nodes(&handle_all, None, &[owner], &[hub], EdgeScope::All, 4)
+        .await
+        .expect("all neighbors");
+    assert_eq!(
+        *filters_all.lock().expect("filters"),
+        vec![
+            InboundPinFilter::Scope(EdgeScope::Structural),
+            InboundPinFilter::Only(EdgeKind::Read),
+        ]
+    );
+    let all_pairs: Vec<_> = all
+        .iter()
+        .map(|edge| (edge.source.memory_id(), edge.kind))
+        .collect();
+    assert_eq!(
+        all_pairs,
+        vec![
+            (Some(ref_child), EdgeKind::Reference),
+            (Some(origin_child), EdgeKind::Origin),
+            (Some(readers[4]), EdgeKind::Read),
+            (Some(readers[3]), EdgeKind::Read),
+        ]
+    );
 }

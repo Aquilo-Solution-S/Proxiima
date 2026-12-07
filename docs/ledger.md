@@ -1649,6 +1649,17 @@ stateDiagram-v2
 - payloadOnly
 - none
 
+**Edge scope**: Which pin kinds a graph read includes.
+
+- structural: Authored provenance and references (`origin`, `reference`), excluding session `read` pins.
+- all: Structural pins plus session `read` pins (`origin`, `reference`, `read`).
+
+**Neighbor edges**: Whether and which one-hop pins a memory read or search returns.
+
+- none: Return no neighbor edges.
+- structural: Return authored `origin` and `reference` pins, excluding `read` pins.
+- all: Return structural pins first, filling any remaining cap with `read` pins.
+
 **Page key**: The components of a pin-page continuation key.
 
 - sourceTime
@@ -1681,8 +1692,6 @@ stateDiagram-v2
 **grounding fields** = \[origins, refs]: Local storage fields that can ground a derived Memory, per `Causa.GroundsInFact`.
 
 **pin order** = \[origin, reference, read]: The order of pin kinds in a projection.
-
-**local descendant kinds** = \[origin, read]: Local descendant traversal follows origins and read context.
 
 **page key** = \[sourceTime, sourceId, targetId, kind]: The pin page key in comparison order.
 
@@ -1753,14 +1762,44 @@ stateDiagram-v2
 
 - named: A page cursor names a target only where its reader reads it, or would were it not forgotten, or where the request named it: an erased or redacted target ends no page that leaves edges for the next.
 
-| provenance | local ancestor kinds |
+| neighbor edges | neighbor edge scope |
 | --- | --- |
-| undeclared | \[origin, read] |
-| originEdges | \[origin, read] |
-| payloadOnly | \[reference, read] |
-| none | \[read] |
+| none | — |
+| structural | structural |
+| all | all |
 
-- local ancestor kinds: Local ancestor pin kinds by schema provenance.
+- neighbor edge scope: The edge scope a neighbor-edges setting requests, or none when disabled.
+
+| edge scope | pin kind | edge scope includes |
+| --- | --- | --- |
+| structural | origin | yes |
+| structural | reference | yes |
+| structural | read | no |
+| all | origin | yes |
+| all | reference | yes |
+| all | read | yes |
+
+- edge scope includes: Whether an edge scope includes a pin kind.
+
+| edge scope | provenance | local ancestor kinds |
+| --- | --- | --- |
+| structural | undeclared | \[origin] |
+| structural | originEdges | \[origin] |
+| structural | payloadOnly | \[reference] |
+| structural | none | \[] |
+| all | undeclared | \[origin, read] |
+| all | originEdges | \[origin, read] |
+| all | payloadOnly | \[reference, read] |
+| all | none | \[read] |
+
+- local ancestor kinds: Local ancestor pin kinds by edge scope and schema provenance.
+
+| edge scope | local descendant kinds |
+| --- | --- |
+| structural | \[origin] |
+| all | \[origin, read] |
+
+- local descendant kinds: Local descendant pin kinds by edge scope.
 
 | origin | reference | fork anchor | keep read pin |
 | --- | --- | --- | --- |
@@ -1791,6 +1830,12 @@ stateDiagram-v2
 | replay | no | omit |
 
 - admit local read: A write keeps live readable local pins. Replay alone can omit an unavailable local pin.
+
+✓ **structural excludes read**: A structural graph read excludes session read pins.
+
+✓ **structural ancestors exclude read**: Structural ancestor traversal follows only authored origin or reference pins.
+
+✓ **structural descendants exclude read**: Structural descendant traversal follows only authored origin pins.
 
 ## Embeddings
 
@@ -8545,6 +8590,10 @@ Causa — Pins
 - Definition **resolve visible goal refs**: Read projection of Goal references under the requester's visibility.
 
 ✓ **unreadable goal reference resolves like a memory reference** (axioms: `propext`): Indistinguishability of unreadable Goal and Memory references after projection.
+
+✓ **local ancestor kinds respects scope** (axioms: `propext`): Every pin kind followed by a local ancestor walk is admitted by its edge scope.
+
+✓ **local descendant kinds respects scope** (axioms: `propext`): Every pin kind followed by a local descendant walk is admitted by its edge scope.
 
 Causa — Goals
 

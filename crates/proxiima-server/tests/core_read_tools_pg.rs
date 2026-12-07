@@ -122,7 +122,7 @@ async fn core_read_resources_return_bare_uuids_and_author() -> Result<(), Box<dy
     assert_eq!(fetched["body"], "derived lineage memory");
     assert!(
         fetched.get("neighbor_edges").is_none(),
-        "neighbor_edges should be omitted unless expand_neighbors is true"
+        "neighbor_edges should be omitted when neighbor_edges defaults to none"
     );
 
     let prefixed_uuid_err = server
@@ -140,7 +140,7 @@ async fn core_read_resources_return_bare_uuids_and_author() -> Result<(), Box<dy
 
     let expanded = server
         .read_resource(
-            &format!("proxiima://memory/{derived}?expand_neighbors=true"),
+            &format!("proxiima://memory/{derived}?neighbor_edges=structural"),
             author_ctx(),
             Some(auth.clone()),
         )
@@ -547,7 +547,7 @@ async fn edge_resources_read_back_interpretation_references()
 
     let listed = server
         .read_resource(
-            &format!("proxiima://memory/{handle}?expand_neighbors=true"),
+            &format!("proxiima://memory/{handle}?neighbor_edges=structural"),
             author_ctx(),
             Some(auth.clone()),
         )

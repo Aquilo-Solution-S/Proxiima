@@ -286,6 +286,7 @@ impl OtherStores for FakeStores {
         &'a self,
         _caller: StoreCaller<'a>,
         _id: Uuid,
+        _scope: proxiima_core::EdgeScope,
     ) -> BoxFuture<'a, Result<RemoteGraphRead<Vec<RemoteEdge>>, OtherStoresError>> {
         Box::pin(async move {
             *self.graph_reads.lock().expect("graph reads") += 1;
@@ -1111,7 +1112,7 @@ async fn assert_remote_search_intent(
         semantic_weight: Some(0.7),
         include_body: true,
         body_max_chars: 64,
-        include_neighbor_edges: false,
+        neighbor_edges: proxiima_core::NeighborEdges::None,
     };
     let requests = fake.searches();
     assert_eq!(requests.len() - before, 2);
@@ -2413,11 +2414,23 @@ async fn a_read_in_another_store_is_recorded_as_a_read() {
             external_edge_kind(&platform_url, &fact_handle, seen).await,
             "read"
         );
-        let lineage = read_test_model_resource(
+        let default_lineage = read_test_model_resource(
             &tools,
             authz.clone(),
             owner,
             &format!("proxiima://memory/{fact_handle}/lineage?direction=ancestors"),
+        )
+        .await?;
+        assert_eq!(
+            edge_kind(&default_lineage, &fact_handle, seen).as_deref(),
+            None,
+            "default structural lineage omits other-store read pins: {default_lineage}"
+        );
+        let lineage = read_test_model_resource(
+            &tools,
+            authz.clone(),
+            owner,
+            &format!("proxiima://memory/{fact_handle}/lineage?direction=ancestors&edges=all"),
         )
         .await?;
         assert_eq!(

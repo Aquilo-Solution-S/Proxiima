@@ -171,7 +171,7 @@ fn search_req(owner: &OwnerId) -> SearchReadRequest {
             semantic: None,
         },
         include_body: false,
-        include_neighbor_edges: false,
+        neighbor_edges: crate::NeighborEdges::None,
     }
 }
 
@@ -385,7 +385,7 @@ async fn search_body_or_neighbor_hydration_requires_viewer_relation() {
     let caller = owner();
     let space = group_owner();
     let mut req = search_req(&space);
-    req.include_neighbor_edges = true;
+    req.neighbor_edges = crate::NeighborEdges::Structural;
     let err = engine()
         .search(&granted_authz(&caller), &req)
         .await
@@ -470,7 +470,7 @@ async fn readable_search_preserves_authorized_cross_owner_inbound_pins() {
     );
     let mut readable_req = search_req(&owner_a);
     readable_req.search.scope = crate::verbs::query::MemorySearchScope::Readable;
-    readable_req.include_neighbor_edges = true;
+    readable_req.neighbor_edges = crate::NeighborEdges::Structural;
     let readable_out = readable_engine
         .search(&authz, &readable_req)
         .await
@@ -506,7 +506,7 @@ async fn readable_search_preserves_authorized_cross_owner_inbound_pins() {
     let mut owners_req = search_req(&owner_a);
     owners_req.search.scope =
         crate::verbs::query::MemorySearchScope::Owners(vec![owner_a, owner_b]);
-    owners_req.include_neighbor_edges = true;
+    owners_req.neighbor_edges = crate::NeighborEdges::Structural;
     let owners_out = owners_engine
         .search(&authz, &owners_req)
         .await
@@ -534,7 +534,7 @@ async fn readable_search_preserves_authorized_cross_owner_inbound_pins() {
 async fn get_memory_denies_a_context_without_access() {
     let req = GetMemoryReadRequest {
         memory_id: MemoryId::new(uuid::Uuid::now_v7()),
-        include_neighbor_edges: false,
+        neighbor_edges: crate::NeighborEdges::None,
         at: crate::storage_ports::other_stores::ReadAt::Version,
     };
     let err = engine()
@@ -549,7 +549,7 @@ async fn get_memory_absent_or_invisible_is_not_found() {
     let owner = owner();
     let req = GetMemoryReadRequest {
         memory_id: MemoryId::new(uuid::Uuid::now_v7()),
-        include_neighbor_edges: false,
+        neighbor_edges: crate::NeighborEdges::None,
         at: crate::storage_ports::other_stores::ReadAt::Version,
     };
     let err = engine()

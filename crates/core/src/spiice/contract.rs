@@ -1610,7 +1610,7 @@ pub struct ToolContract {
 /// list from any other ordinal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ResourceContract {
-    /// RFC 6570 template, e.g. `proxiima://memory/{id}{?expand_neighbors,version,space}`.
+    /// RFC 6570 template, e.g. `proxiima://memory/{id}{?neighbor_edges,version,space}`.
     pub uri_template: &'static str,
     /// First path segment after `proxiima://` — what dispatch matches on.
     pub path: &'static str,

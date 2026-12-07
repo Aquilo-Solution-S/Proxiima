@@ -2570,7 +2570,7 @@ async fn assert_queryless_listing_pages(
     expected.reverse();
     let mut listing_args = serde_json::json!({
         "order": "recency", "kind": "Fact", "schema_id": "core/agent-note-v1",
-        "limit": 1, "include_body": true, "include_neighbor_edges": true
+        "limit": 1, "include_body": true, "neighbor_edges": "structural"
     });
     let mut actual = Vec::new();
     let mut pages = 0;

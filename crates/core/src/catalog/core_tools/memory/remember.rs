@@ -270,7 +270,7 @@ async fn resolve_note_identity(
             authz,
             &crate::GetMemoryReadRequest {
                 memory_id: prior_id,
-                include_neighbor_edges: false,
+                neighbor_edges: crate::NeighborEdges::None,
                 at: crate::storage_ports::other_stores::ReadAt::Version,
             },
         )

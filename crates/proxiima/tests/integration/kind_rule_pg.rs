@@ -352,7 +352,7 @@ async fn assert_reads_as(
             group,
             "core_search_memories",
             json!({"query": "kindrule", "mode": mode, "limit": 50,
-                   "include_neighbor_edges": true}),
+                   "neighbor_edges": "structural"}),
         )
         .await?;
         assert_eq!(out["degraded_to_lexical"], false, "{name} {mode}");
@@ -385,7 +385,7 @@ async fn assert_reads_as(
                 &authz,
                 &GetMemoryReadRequest {
                     memory_id: MemoryId::new(t),
-                    include_neighbor_edges: true,
+                    neighbor_edges: proxiima::NeighborEdges::Structural,
                     at: proxiima::host::ReadAt::Version,
                 },
             )
@@ -415,7 +415,7 @@ async fn assert_reads_as(
             &authz,
             &GetMemoryReadRequest {
                 memory_id: fact,
-                include_neighbor_edges: true,
+                neighbor_edges: proxiima::NeighborEdges::Structural,
                 at: proxiima::host::ReadAt::Version,
             },
         )
@@ -453,6 +453,7 @@ async fn assert_reads_as(
                 owner: group,
                 start_memory_id: fact,
                 direction: MemoryLineageDirection::Descendants,
+                edges: proxiima::EdgeScope::Structural,
                 depth: 4,
                 limit: 100,
                 after: None,
@@ -479,6 +480,7 @@ async fn assert_reads_as(
                 owner: group,
                 start_memory_id: MemoryId::new(ids[2].1),
                 direction: MemoryLineageDirection::Ancestors,
+                edges: proxiima::EdgeScope::Structural,
                 depth: 4,
                 limit: 100,
                 after: None,
@@ -1117,7 +1119,7 @@ async fn a_forwarded_read_ceiling_reads_exactly_up_to_its_limit() -> TestResult 
         &facts,
         group,
         "core_search_memories",
-        json!({"limit": 1, "order": "recency", "include_neighbor_edges": true}),
+        json!({"limit": 1, "order": "recency", "neighbor_edges": "structural"}),
     )
     .await?;
     assert_eq!(newest["memories"][0]["memory_id"], json!(fact.to_string()));
@@ -1133,6 +1135,7 @@ async fn a_forwarded_read_ceiling_reads_exactly_up_to_its_limit() -> TestResult 
                     owner: group,
                     start_memory_id: MemoryId::new(fact),
                     direction: MemoryLineageDirection::Descendants,
+                    edges: proxiima::EdgeScope::Structural,
                     depth: 4,
                     limit: 1,
                     after,
@@ -1212,6 +1215,7 @@ async fn a_forwarded_read_ceiling_pages_no_hidden_target_into_a_cursor() -> Test
                     owner: group,
                     start_memory_id: MemoryId::new(reader),
                     direction: MemoryLineageDirection::Ancestors,
+                    edges: proxiima::EdgeScope::All,
                     depth: 4,
                     limit: 1,
                     after,
@@ -1288,7 +1292,7 @@ async fn a_forwarded_goal_access_names_no_goal_beyond_it() -> TestResult {
                 authz.clone(),
                 group,
                 Some("test-model".to_string()),
-                &format!("proxiima://memory/{guided}?expand_neighbors=true"),
+                &format!("proxiima://memory/{guided}?neighbor_edges=structural"),
             )
             .await?;
         let search = call(
@@ -1296,7 +1300,7 @@ async fn a_forwarded_goal_access_names_no_goal_beyond_it() -> TestResult {
             &authz,
             group,
             "core_search_memories",
-            json!({"limit": 10, "order": "recency", "include_neighbor_edges": true}),
+            json!({"limit": 10, "order": "recency", "neighbor_edges": "structural"}),
         )
         .await?;
         let reads_goals = goals != GoalAccess::None;
@@ -1409,7 +1413,7 @@ async fn served_walk_redacted(
                 authz.clone(),
                 group,
                 Some("test-model".to_string()),
-                &format!("proxiima://memory/{start}/lineage?limit=1{query}"),
+                &format!("proxiima://memory/{start}/lineage?limit=1&edges=all{query}"),
             )
             .await?;
         let edges = page["edges"].as_array().ok_or("a page lists edges")?;
@@ -2263,7 +2267,7 @@ async fn a_goal_change_fact_is_read_only_by_a_reader_of_its_goal() -> TestResult
                 &authz,
                 &GetMemoryReadRequest {
                     memory_id: MemoryId::new(fact),
-                    include_neighbor_edges: true,
+                    neighbor_edges: proxiima::NeighborEdges::Structural,
                     at: proxiima::host::ReadAt::Version,
                 },
             )
@@ -2447,7 +2451,7 @@ async fn a_goal_change_fact_is_no_pin_target() -> TestResult {
             &admin,
             &GetMemoryReadRequest {
                 memory_id: MemoryId::new(fact),
-                include_neighbor_edges: false,
+                neighbor_edges: proxiima::NeighborEdges::None,
                 at: proxiima::host::ReadAt::Version,
             },
         )

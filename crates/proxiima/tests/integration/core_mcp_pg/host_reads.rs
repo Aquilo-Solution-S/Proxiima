@@ -121,10 +121,14 @@ async fn memory_count(
 }
 
 /// A Fact and an Abstraction written under a host read set keep it as
-/// `read` pins: neighbours name the read memories with kind `read`, a
-/// descendants walk from a read memory reaches the writer, and the Fact's
-/// origins stay empty.
+/// `read` pins: structural reads omit them by default, explicit `all`
+/// neighbour reads and walks expose them as `read`, and the Fact's origins
+/// stay empty.
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "checks both structural default and explicit all opt-in on one fixture"
+)]
 async fn a_host_read_set_is_kept_returned_and_walked() {
     let split_db = clone_split_core_db("proxiima_host_reads")
         .await
@@ -165,19 +169,36 @@ async fn a_host_read_set_is_kept_returned_and_walked() {
             .await?,
         );
 
-        // (a) neighbours of the writer name what it read, as `read`.
+        // (a) structural neighbour reads omit `read` pins; `neighbor_edges=all`
+        // exposes what the writer read, as `read`.
         let read = |uri: String| {
             let (tools, authz) = (&tools, authz.clone());
             async move { read_test_model_resource(tools, authz, owner, &uri).await }
         };
-        let fact_read = read(format!("proxiima://memory/{fact}?expand_neighbors=true")).await?;
+        let fact_structural = read(format!(
+            "proxiima://memory/{fact}?neighbor_edges=structural"
+        ))
+        .await?;
+        assert!(
+            edges_from(&fact_structural["neighbor_edges"], &fact).is_empty(),
+            "structural neighbours omit read pins: {fact_structural}"
+        );
+        let derived_structural = read(format!(
+            "proxiima://memory/{derived}?neighbor_edges=structural"
+        ))
+        .await?;
+        assert_eq!(
+            edges_from(&derived_structural["neighbor_edges"], &derived),
+            [(other.as_str(), "origin")],
+            "structural neighbours keep origin and omit read: {derived_structural}"
+        );
+        let fact_read = read(format!("proxiima://memory/{fact}?neighbor_edges=all")).await?;
         assert_eq!(
             edges_from(&fact_read["neighbor_edges"], &fact),
             [(seen.as_str(), "read")],
             "{fact_read}"
         );
-        let derived_read =
-            read(format!("proxiima://memory/{derived}?expand_neighbors=true")).await?;
+        let derived_read = read(format!("proxiima://memory/{derived}?neighbor_edges=all")).await?;
         let mut derived_edges = edges_from(&derived_read["neighbor_edges"], &derived);
         derived_edges.sort_unstable();
         let mut expected = vec![(other.as_str(), "origin"), (fact.as_str(), "read")];
@@ -190,10 +211,40 @@ async fn a_host_read_set_is_kept_returned_and_walked() {
         assert!(origins.is_empty(), "a Fact has no origins: {origins:?}");
         assert_eq!(stored_reads, [Uuid::parse_str(&seen)?]);
 
-        // (b) descendants of a read memory reach its writer, in the lineage
-        // walk and in core_think; ancestors of the writer reach the read.
-        let lineage = read(format!(
+        // (b) default walks (`edges=structural`) omit read pins; opting into
+        // `edges=all` lets descendants of a read memory reach its writer in
+        // both the lineage walk and `core_think`, and ancestors reach the read.
+        let default_lineage = read(format!(
             "proxiima://memory/{seen}/lineage?direction=descendants&depth=2"
+        ))
+        .await?;
+        assert!(
+            edge_triples(&default_lineage["edges"]).is_empty(),
+            "default descendant lineage excludes read pins: {default_lineage}"
+        );
+        let default_think = call_test_model_tool(
+            &tools,
+            authz.clone(),
+            owner,
+            "core_think",
+            serde_json::json!({"seeds": [seen], "direction": "descendants", "depth": 2}),
+        )
+        .await?;
+        assert!(
+            visit_edges(&default_think).is_empty(),
+            "default core_think excludes read pins: {default_think}"
+        );
+        let default_ancestors = read(format!(
+            "proxiima://memory/{fact}/lineage?direction=ancestors&depth=1"
+        ))
+        .await?;
+        assert!(
+            edges_from(&default_ancestors["edges"], &fact).is_empty(),
+            "default ancestor lineage excludes read pins: {default_ancestors}"
+        );
+
+        let lineage = read(format!(
+            "proxiima://memory/{seen}/lineage?direction=descendants&depth=2&edges=all"
         ))
         .await?;
         let lineage_edges = edge_triples(&lineage["edges"]);
@@ -210,14 +261,19 @@ async fn a_host_read_set_is_kept_returned_and_walked() {
             authz.clone(),
             owner,
             "core_think",
-            serde_json::json!({"seeds": [seen], "direction": "descendants", "depth": 2}),
+            serde_json::json!({
+                "seeds": [seen],
+                "direction": "descendants",
+                "depth": 2,
+                "edges": "all"
+            }),
         )
         .await?;
         let visits = visit_edges(&think);
         assert!(visits.contains(&(fact.as_str(), "read")), "{think}");
         assert!(visits.contains(&(derived.as_str(), "read")), "{think}");
         let ancestors = read(format!(
-            "proxiima://memory/{fact}/lineage?direction=ancestors&depth=1"
+            "proxiima://memory/{fact}/lineage?direction=ancestors&depth=1&edges=all"
         ))
         .await?;
         assert_eq!(
@@ -294,7 +350,7 @@ async fn a_declared_origin_wins_over_a_read_of_the_same_memory() {
             expected,
             "{descendants}"
         );
-        let neighbours = read(format!("proxiima://memory/{derived}?expand_neighbors=true")).await?;
+        let neighbours = read(format!("proxiima://memory/{derived}?neighbor_edges=all")).await?;
         assert_eq!(
             edge_triples(&neighbours["neighbor_edges"]),
             expected,
@@ -470,19 +526,19 @@ async fn erase_of_a_read_target_or_its_writer_leaves_no_dangling_pin() {
             async move { read_test_model_resource(tools, authz, personal, &uri).await }
         };
         let before = read(format!(
-            "proxiima://memory/{personal_seen}?expand_neighbors=true"
+            "proxiima://memory/{personal_seen}?neighbor_edges=all"
         ))
         .await?;
         assert_eq!(
             edges_from(&before["neighbor_edges"], &group_writer),
             [(personal_seen.as_str(), "read")],
-            "control: the group writer's read pin is visible before the erase: {before}"
+            "control: the group writer's read pin is visible under neighbor_edges=all before the erase: {before}"
         );
 
         super::erased_targets::erase_group(built.host().engine(), group_id).await?;
 
         let writer = read(format!(
-            "proxiima://memory/{personal_writer}?expand_neighbors=true"
+            "proxiima://memory/{personal_writer}?neighbor_edges=all"
         ))
         .await?;
         assert_eq!(
@@ -491,7 +547,7 @@ async fn erase_of_a_read_target_or_its_writer_leaves_no_dangling_pin() {
             "{writer}"
         );
         let seen = read(format!(
-            "proxiima://memory/{personal_seen}?expand_neighbors=true"
+            "proxiima://memory/{personal_seen}?neighbor_edges=all"
         ))
         .await?;
         assert!(

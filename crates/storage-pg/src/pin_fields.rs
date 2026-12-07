@@ -7,7 +7,10 @@
 //! collapsed), so a new pin column cannot be added to the table and left out
 //! of the database.
 
-use proxiima_core::{EdgeKind, EntityKind, MemoryPinField, PinShape, PinTargetKind, SqlText};
+use proxiima_core::{
+    EdgeKind, EdgeScope, EntityKind, InboundPinFilter, MemoryPinField, PinShape, PinTargetKind,
+    SqlText,
+};
 
 const ARRAY_BOUND: &str = "$1::uuid[]";
 
@@ -66,19 +69,17 @@ pub fn pin_carrier_columns(row: &'static str) -> SqlText {
     sql
 }
 
-/// Whether `row` pins any of `$1` as a target of `kind` (every kind when
-/// `None`) and `target`: the overlap of each matching column, or `false`
-/// when no column can hold such a pin.
+/// Whether `row` pins any of `$1` as a target matching `kind` and `target`:
+/// the overlap of each matching column, or `false` when no column can hold
+/// such a pin.
 #[must_use]
 pub fn inbound_overlap(
     row: &'static str,
     target: PinTargetKind,
-    kind: Option<EdgeKind>,
+    kind: InboundPinFilter,
 ) -> SqlText {
     let terms = fields()
-        .filter(|field| {
-            field.target() == target && kind.is_none_or(|wanted| field.spec().kind == wanted)
-        })
+        .filter(|field| field.target() == target && kind.matches(field.spec().kind))
         .map(|field| {
             let spec = field.spec();
             let mut term = SqlText::new(row);
@@ -105,13 +106,13 @@ pub fn inbound_overlap(
     sql
 }
 
-/// The Memory-target pin columns of kind Origin or Read that a lineage walk
-/// follows, concatenated into one array.
+/// The Memory-target pin columns that a lineage walk follows under `scope`,
+/// concatenated into one array (`EdgeScope::local_descendant_kinds`).
 #[must_use]
-pub fn lineage_pins(row: &'static str) -> SqlText {
+pub fn lineage_pins(row: &'static str, scope: EdgeScope) -> SqlText {
+    let kinds = scope.local_descendant_kinds();
     join_columns(
-        memory_array_fields()
-            .filter(|field| matches!(field.spec().kind, EdgeKind::Origin | EdgeKind::Read)),
+        memory_array_fields().filter(|field| kinds.contains(&field.spec().kind)),
         row,
         " || ",
     )
@@ -128,12 +129,13 @@ pub fn lineage_origin_pins(row: &'static str) -> SqlText {
     )
 }
 
-/// Whether `row` lists any of `$1` in a lineage pin column.
+/// Whether `row` lists any of `$1` in a lineage pin column admitted by `scope`.
 #[must_use]
-pub fn lineage_overlap(row: &'static str) -> SqlText {
+pub fn lineage_overlap(row: &'static str, scope: EdgeScope) -> SqlText {
+    let kinds = scope.local_descendant_kinds();
     join_terms(
         memory_array_fields()
-            .filter(|field| matches!(field.spec().kind, EdgeKind::Origin | EdgeKind::Read))
+            .filter(|field| kinds.contains(&field.spec().kind))
             .map(|field| {
                 let mut term = SqlText::new(row);
                 term.push(field.spec().column)

@@ -442,7 +442,7 @@ fn host_api_can_build_a_search_read_request() {
             semantic: None::<proxiima::embedding::SpaceVector>,
         },
         include_body: false,
-        include_neighbor_edges: false,
+        neighbor_edges: proxiima::NeighborEdges::None,
     };
     assert!(request.search.limit <= proxiima::MAX_SEARCH_PAGE_LIMIT);
 

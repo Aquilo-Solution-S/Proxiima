@@ -3,6 +3,7 @@ import Causa.Owner
 import Causa.Identity
 import Causa.Memory
 import Causa.Goals
+import Proxiima.Edges
 
 /-! Causa — Pins -/
 
@@ -49,5 +50,25 @@ theorem unreadable_goal_reference_resolves_like_a_memory_reference
 /-- info: 'Causa.unreadable_goal_reference_resolves_like_a_memory_reference' depends on axioms: [propext] -/
 #guard_msgs in
 #print axioms unreadable_goal_reference_resolves_like_a_memory_reference
+
+/-- Every pin kind followed by a local ancestor walk is admitted by its edge scope. -/
+theorem localAncestorKinds_respects_scope
+    (s : Proxiima.Edges.EdgeScope) (p : Proxiima.Edges.Provenance) (k : Proxiima.Edges.PinKind) :
+    k ∈ Proxiima.Edges.localAncestorKinds s p → Proxiima.Edges.edgeScopeIncludes s k = true := by
+  cases s <;> cases p <;> cases k <;> decide
+
+/-- info: 'Causa.localAncestorKinds_respects_scope' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms localAncestorKinds_respects_scope
+
+/-- Every pin kind followed by a local descendant walk is admitted by its edge scope. -/
+theorem localDescendantKinds_respects_scope
+    (s : Proxiima.Edges.EdgeScope) (k : Proxiima.Edges.PinKind) :
+    k ∈ Proxiima.Edges.localDescendantKinds s → Proxiima.Edges.edgeScopeIncludes s k = true := by
+  cases s <;> cases k <;> decide
+
+/-- info: 'Causa.localDescendantKinds_respects_scope' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms localDescendantKinds_respects_scope
 
 end Causa

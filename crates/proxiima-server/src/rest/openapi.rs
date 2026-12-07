@@ -416,8 +416,8 @@ fn collect_resource_path(resource: &ResourceContract, paths: &mut BTreeMap<Strin
 }
 
 /// Split a `proxiima://` URI template into a REST path and its RFC 6570 query
-/// variable names: `proxiima://memory/{id}{?expand_neighbors}` becomes
-/// `/v1/resources/memory/{id}` and `["expand_neighbors"]`.
+/// variable names: `proxiima://memory/{id}{?neighbor_edges}` becomes
+/// `/v1/resources/memory/{id}` and `["neighbor_edges"]`.
 fn resource_route(uri_template: &str) -> Option<(String, Vec<String>)> {
     let rest = uri_template.strip_prefix("proxiima://")?;
     let (path, query) = match rest.split_once("{?") {

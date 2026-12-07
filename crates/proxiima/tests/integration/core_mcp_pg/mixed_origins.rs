@@ -31,7 +31,7 @@ async fn an_abstraction_derives_from_a_fact_and_an_abstraction_in_one_call() {
         let read = env
             .read_as(
                 env.owner,
-                &format!("proxiima://memory/{mixed}?expand_neighbors=true"),
+                &format!("proxiima://memory/{mixed}?neighbor_edges=structural"),
             )
             .await?;
         let mut origins: Vec<&str> = read["neighbor_edges"]

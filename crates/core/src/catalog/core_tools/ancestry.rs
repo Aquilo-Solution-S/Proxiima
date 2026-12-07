@@ -9,7 +9,7 @@ use crate::storage_ports::other_stores::{
     DEFAULT_REMOTE_BATCH_DEADLINE, MAX_LINEAGE_REMOTE_ORIGINS, NodeStatus, OtherStoresError,
     RemoteEdgeTarget, RemoteOriginRead, UnavailableReason,
 };
-use crate::{EdgeKind, GetMemoriesReadRequest, MemoryId};
+use crate::{EdgeKind, EdgeScope, GetMemoriesReadRequest, MemoryId};
 use crate::{ToolCtx, ToolError};
 
 /// Where an ancestor edge lands.
@@ -48,6 +48,7 @@ pub(crate) async fn ancestor_edges(
     engine: &crate::Engine,
     ctx: &ToolCtx,
     frontier: &[MemoryId],
+    scope: EdgeScope,
 ) -> Result<Vec<AncestorEdge>, ToolError> {
     if frontier.is_empty() {
         return Ok(Vec::new());
@@ -57,14 +58,17 @@ pub(crate) async fn ancestor_edges(
     let mut grounded: Vec<(MemoryId, &'static [&'static str])> = Vec::new();
     let mut visible = Vec::with_capacity(pins.len());
     let mut reads = Vec::new();
-    // `Proxiima.Edges.localAncestorKinds`. Payload references use only declared subject fields.
+    // `Proxiima.Edges.localAncestorKinds` and `Proxiima.Edges.structural_ancestors_exclude_read`.
+    // Payload references use only declared subject fields.
     for node in pins {
         visible.push(node.id);
-        reads.extend(node.reads.iter().map(|read| AncestorEdge {
-            source: node.id,
-            target: AncestorTarget::Local(*read),
-            kind: EdgeKind::Read,
-        }));
+        if scope.includes_reads() {
+            reads.extend(node.reads.iter().map(|read| AncestorEdge {
+                source: node.id,
+                target: AncestorTarget::Local(*read),
+                kind: EdgeKind::Read,
+            }));
+        }
         match ctx
             .registry()
             .provenance_of(&node.schema_id, node.kind.entity_kind())
@@ -88,6 +92,7 @@ pub(crate) async fn ancestor_edges(
             .external_edges(ctx.authz(), &visible)
             .await?
             .into_iter()
+            .filter(|(_, _, kind)| scope.includes(*kind))
             .map(|(source, target, kind)| AncestorEdge {
                 source,
                 target: AncestorTarget::Remote(target),

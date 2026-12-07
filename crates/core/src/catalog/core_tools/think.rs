@@ -11,23 +11,19 @@ use super::ancestry::{AncestorTarget, RemoteLeaves, Unread};
 use crate::catalog::cursor as wire_cursor;
 use crate::protocol::tool as protocol_tool;
 use crate::storage_ports::other_stores::{NodeStatus, RemoteEdgeTarget, UnavailableReason};
-use crate::{EdgeKind, InboundPinQuery, MemoryId};
+use crate::{EdgeKind, EdgeScope, InboundPinFilter, InboundPinQuery, MemoryId};
 use crate::{Tool, ToolCtx, ToolError};
 
 const MAX_SEEDS: usize = crate::ledger!(Proxiima.Edges.maxThinkSeeds);
 const MAX_DEPTH: u8 = crate::ledger!(Proxiima.Edges.maxWalkDepth);
 const DEFAULT_DEPTH: u32 = crate::ledger!(Proxiima.Edges.defaultWalkDepth);
-// `Proxiima.Edges.localDescendantKinds`.
-const DESCENDANT_KINDS: [EdgeKind; 2] = [EdgeKind::Origin, EdgeKind::Read];
 
 fn think_direction_description() -> String {
-    use EdgeKind::{Origin, Read, Reference};
-    let descendants = DESCENDANT_KINDS.map(EdgeKind::as_str).join(" and ");
+    use EdgeKind::{Origin, Reference};
     format!(
-        "ancestors (default): recursively follow {origin}, subject {reference}, and {read} pins. descendants: recursively follow local {descendants} pins inbound. episode_siblings: other memories that reference what a seed references, such as items bound in one core_episode_commit.",
+        "ancestors (default): recursively follow {origin} and subject {reference} pins. descendants: recursively follow local {origin} pins inbound. episode_siblings: other memories that reference what a seed references, such as items bound in one core_episode_commit.",
         origin = Origin.as_str(),
         reference = Reference.as_str(),
-        read = Read.as_str(),
     )
 }
 
@@ -46,6 +42,11 @@ pub struct ThinkArgs {
         description = think_direction_description()
     )]
     pub direction: ThinkDirection,
+    #[serde(default)]
+    #[schemars(
+        description = "Edge scope: structural (default) or all (adds read pins). Ignored for episode_siblings."
+    )]
+    pub edges: EdgeScope,
     #[serde(default = "default_depth")]
     #[schemars(
         range(min = 1),
@@ -60,7 +61,7 @@ pub struct ThinkArgs {
     pub limit: u32,
     #[serde(default)]
     #[schemars(
-        description = "next_cursor from the previous page; keep seeds, direction and depth unchanged."
+        description = "next_cursor from the previous page; keep seeds, direction, depth and edges unchanged."
     )]
     pub cursor: Option<String>,
 }
@@ -167,6 +168,7 @@ async fn think(ctx: ToolCtx, args: ThinkArgs) -> Result<ThinkOutput, ToolError> 
                     raw_seeds: &args.seeds,
                     seeds: &seeds,
                     direction: args.direction,
+                    edges: args.edges,
                     depth: u8::try_from(args.depth)
                         .unwrap_or(MAX_DEPTH)
                         .clamp(1, MAX_DEPTH),
@@ -193,7 +195,7 @@ async fn think(ctx: ToolCtx, args: ThinkArgs) -> Result<ThinkOutput, ToolError> 
 const THINK_CURSOR: wire_cursor::FingerprintedCursor = wire_cursor::FingerprintedCursor {
     version: crate::ledger!(Proxiima.Query.cursorVersion),
     source: "core_think page",
-    rebind_hint: "repeat the seed, direction, and depth that produced it",
+    rebind_hint: "repeat the seed, direction, depth, and edges that produced it",
 };
 
 #[derive(serde::Serialize, Deserialize)]
@@ -208,6 +210,7 @@ struct WalkInput<'a> {
     raw_seeds: &'a [String],
     seeds: &'a [MemoryId],
     direction: ThinkDirection,
+    edges: EdgeScope,
     depth: u8,
     cursor: Option<&'a str>,
     limit: u32,
@@ -234,7 +237,12 @@ async fn pin_bfs(
     engine: &crate::Engine,
     walk: WalkInput<'_>,
 ) -> Result<ThinkOutput, ToolError> {
-    let fingerprint = think_fingerprint(walk.raw_seeds, walk.direction, Some(walk.depth));
+    let fingerprint = think_fingerprint(
+        walk.raw_seeds,
+        walk.direction,
+        Some(walk.depth),
+        Some(walk.edges),
+    );
     let after = walk
         .cursor
         .map(|raw| THINK_CURSOR.decode::<ThinkPageCursor>(&fingerprint, raw))
@@ -339,7 +347,9 @@ async fn collect_visits(
         }
         // First edge (in deterministic edge order) to reach a target wins.
         let mut next: Vec<(MemoryId, bool, EdgeKind)> = Vec::new();
-        for (target, remote, kind) in next_hop(engine, ctx, walk.direction, &frontier).await? {
+        for (target, remote, kind) in
+            next_hop(engine, ctx, walk.direction, walk.edges, &frontier).await?
+        {
             if seen.insert(target) {
                 next.push((target, remote, kind));
             }
@@ -495,20 +505,23 @@ async fn next_hop(
     engine: &crate::Engine,
     ctx: &ToolCtx,
     direction: ThinkDirection,
+    edges: EdgeScope,
     frontier: &[MemoryId],
 ) -> Result<Vec<(MemoryId, bool, EdgeKind)>, ToolError> {
     match direction {
-        ThinkDirection::Ancestors => Ok(super::ancestry::ancestor_edges(engine, ctx, frontier)
-            .await?
-            .into_iter()
-            .map(|edge| match edge.target {
-                AncestorTarget::Local(id) => (id, false, edge.kind),
-                AncestorTarget::Remote(id) => (MemoryId::new(id), true, edge.kind),
-            })
-            .collect()),
+        ThinkDirection::Ancestors => Ok(super::ancestry::ancestor_edges(
+            engine, ctx, frontier, edges,
+        )
+        .await?
+        .into_iter()
+        .map(|edge| match edge.target {
+            AncestorTarget::Local(id) => (id, false, edge.kind),
+            AncestorTarget::Remote(id) => (MemoryId::new(id), true, edge.kind),
+        })
+        .collect()),
         ThinkDirection::Descendants => {
             let mut next = Vec::new();
-            for kind in DESCENDANT_KINDS {
+            for &kind in edges.local_descendant_kinds() {
                 let inbound = engine
                     .inbound_pin_nodes(
                         ctx.authz(),
@@ -517,7 +530,7 @@ async fn next_hop(
                             memory_kind: None,
                             targets: frontier,
                             target_kind: PinTargetKind::Memory,
-                            kind: Some(kind),
+                            kind: InboundPinFilter::Only(kind),
                             supersession: SupersessionStatus::IncludeSuperseded,
                             after: None,
                             limit: HOP_PAGE,
@@ -551,7 +564,7 @@ async fn episode_siblings(
     cursor: Option<&str>,
     limit: u32,
 ) -> Result<ThinkOutput, ToolError> {
-    let fingerprint = think_fingerprint(raw_seeds, ThinkDirection::EpisodeSiblings, None);
+    let fingerprint = think_fingerprint(raw_seeds, ThinkDirection::EpisodeSiblings, None, None);
     let after = cursor
         .map(|raw| THINK_CURSOR.decode::<MemoryId>(&fingerprint, raw))
         .transpose()?;
@@ -578,7 +591,7 @@ async fn episode_siblings(
                 memory_kind: None,
                 targets: &targets,
                 target_kind: PinTargetKind::Memory,
-                kind: Some(crate::EdgeKind::Reference),
+                kind: InboundPinFilter::Only(crate::EdgeKind::Reference),
                 supersession: SupersessionStatus::IncludeSuperseded,
                 after,
                 limit: limit.saturating_add(u32::try_from(seeds.len()).unwrap_or(u32::MAX) + 1),
@@ -624,9 +637,14 @@ async fn episode_siblings(
     })
 }
 
-fn think_fingerprint(seeds: &[String], direction: ThinkDirection, depth: Option<u8>) -> String {
-    let canon =
-        serde_json::to_string(&(seeds, direction, depth)).expect("fingerprint canon serializes");
+fn think_fingerprint(
+    seeds: &[String],
+    direction: ThinkDirection,
+    depth: Option<u8>,
+    edges: Option<EdgeScope>,
+) -> String {
+    let canon = serde_json::to_string(&(seeds, direction, depth, edges.map(EdgeScope::as_str)))
+        .expect("fingerprint canon serializes");
     wire_cursor::fingerprint(&canon)
 }
 

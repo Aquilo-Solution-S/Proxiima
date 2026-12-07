@@ -408,6 +408,7 @@ pub struct MemoryLineageRequest {
     pub owner: OwnerId,
     pub start_memory_id: MemoryId,
     pub direction: MemoryLineageDirection,
+    pub edges: crate::EdgeScope,
     pub depth: u8,
     /// Edges per page, cut by [`crate::page_end`]: past it only over edges
     /// whose target is erased or redacted.

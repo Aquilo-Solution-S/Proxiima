@@ -417,7 +417,7 @@ async fn every_set_read_answers_an_all_vetoed_set_with_nothing() {
             &authz,
             &super::super::GetMemoryReadRequest {
                 memory_id: id,
-                include_neighbor_edges: true,
+                neighbor_edges: crate::NeighborEdges::Structural,
                 at: crate::storage_ports::other_stores::ReadAt::Version,
             },
         )
@@ -495,6 +495,7 @@ async fn every_set_read_answers_an_all_vetoed_set_with_nothing() {
                 owner: p,
                 start_memory_id: id,
                 direction: MemoryLineageDirection::Ancestors,
+                edges: crate::EdgeScope::Structural,
                 depth: 3,
                 limit: 10,
                 after: None,

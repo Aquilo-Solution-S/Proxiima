@@ -71,7 +71,7 @@ async fn the_owner_sees_a_forgotten_source_as_forgotten_and_lineage_stops_there(
             &tools,
             authz.clone(),
             owner,
-            &format!("proxiima://memory/{top}?expand_neighbors=true"),
+            &format!("proxiima://memory/{top}?neighbor_edges=structural"),
         )
         .await?;
         let targets: Vec<&str> = read["neighbor_edges"]

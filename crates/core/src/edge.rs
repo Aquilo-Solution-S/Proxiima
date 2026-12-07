@@ -57,6 +57,157 @@ impl EdgeKind {
     }
 }
 
+/// Which pin kinds a graph read includes: `structural` (`origin` and
+/// `reference` pins) or `all` (structural plus session `read` pins).
+// `Proxiima.Edges.EdgeScope`.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum EdgeScope {
+    #[default]
+    Structural,
+    All,
+}
+
+impl EdgeScope {
+    /// Every scope, in declaration order.
+    pub const ALL: [Self; 2] = [Self::Structural, Self::All];
+
+    /// Wire label (`"structural"` or `"all"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Structural => "structural",
+            Self::All => "all",
+        }
+    }
+
+    /// Whether this scope includes `kind` (`Proxiima.Edges.edgeScopeIncludes`).
+    #[must_use]
+    pub const fn includes(self, kind: EdgeKind) -> bool {
+        match (self, kind) {
+            (Self::Structural, EdgeKind::Origin | EdgeKind::Reference)
+            | (Self::All, EdgeKind::Origin | EdgeKind::Reference | EdgeKind::Read) => true,
+            (Self::Structural, EdgeKind::Read) => false,
+        }
+    }
+
+    /// Whether this scope includes session `read` pins.
+    #[must_use]
+    pub const fn includes_reads(self) -> bool {
+        self.includes(EdgeKind::Read)
+    }
+
+    /// Local descendant pin kinds followed under this scope
+    /// (`Proxiima.Edges.localDescendantKinds`,
+    /// `Proxiima.Edges.structural_descendants_exclude_read`).
+    #[must_use]
+    pub const fn local_descendant_kinds(self) -> &'static [EdgeKind] {
+        match self {
+            Self::Structural => &[EdgeKind::Origin],
+            Self::All => &[EdgeKind::Origin, EdgeKind::Read],
+        }
+    }
+
+    /// Local ancestor pin kinds followed under this scope for a schema's
+    /// declared provenance (`Proxiima.Edges.localAncestorKinds`,
+    /// `Proxiima.Edges.structural_ancestors_exclude_read`).
+    #[must_use]
+    pub const fn local_ancestor_kinds(
+        self,
+        provenance: Option<crate::spiice::Provenance>,
+    ) -> &'static [EdgeKind] {
+        use crate::spiice::Provenance;
+        match (self, provenance) {
+            (Self::Structural, None | Some(Provenance::OriginEdges)) => &[EdgeKind::Origin],
+            (Self::Structural, Some(Provenance::PayloadOnly { .. })) => &[EdgeKind::Reference],
+            (Self::Structural, Some(Provenance::None)) => &[],
+            (Self::All, None | Some(Provenance::OriginEdges)) => {
+                &[EdgeKind::Origin, EdgeKind::Read]
+            }
+            (Self::All, Some(Provenance::PayloadOnly { .. })) => {
+                &[EdgeKind::Reference, EdgeKind::Read]
+            }
+            (Self::All, Some(Provenance::None)) => &[EdgeKind::Read],
+        }
+    }
+}
+
+/// Which one-hop pins a memory read or search returns: `none`,
+/// `structural` (`origin` and `reference`), or `all` (structural first,
+/// then `read` up to the cap).
+// `Proxiima.Edges.NeighborEdges`.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum NeighborEdges {
+    #[default]
+    None,
+    Structural,
+    All,
+}
+
+impl NeighborEdges {
+    /// Every setting, in declaration order.
+    pub const ALL: [Self; 3] = [Self::None, Self::Structural, Self::All];
+
+    /// Wire label (`"none"`, `"structural"`, or `"all"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Structural => "structural",
+            Self::All => "all",
+        }
+    }
+
+    /// The edge scope requested, or `None` when neighbor edges are disabled
+    /// (`Proxiima.Edges.neighborEdgeScope`).
+    #[must_use]
+    pub const fn scope(self) -> Option<EdgeScope> {
+        match self {
+            Self::None => None,
+            Self::Structural => Some(EdgeScope::Structural),
+            Self::All => Some(EdgeScope::All),
+        }
+    }
+
+    /// Whether neighbor edges are requested.
+    #[must_use]
+    pub const fn is_enabled(self) -> bool {
+        self.scope().is_some()
+    }
+
+    /// Whether this setting admits an edge of `kind`.
+    #[must_use]
+    pub const fn includes(self, kind: EdgeKind) -> bool {
+        match self.scope() {
+            Some(scope) => scope.includes(kind),
+            None => false,
+        }
+    }
+}
+
 /// One memory the host certifies the writing session read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ReadPin {
