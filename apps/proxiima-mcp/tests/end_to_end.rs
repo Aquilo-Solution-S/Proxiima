@@ -493,10 +493,20 @@ fn assert_titled(tool: &serde_json::Value) {
 /// anywhere and no `$schema`, and every property, nested ones included,
 /// declares a `type`, as a client that validates typed schemas requires.
 ///
-/// The walk enters every key but the literal-valued `enum`, `const`,
-/// `default` and `examples`, so it needs no list of the keywords that hold
-/// subschemas.
+/// The walk has two states. In a schema, every key is a keyword and its value
+/// is entered, except the literal-valued `enum`, `const`, `default` and
+/// `examples`. In a map of names (`properties`, `patternProperties`,
+/// `dependentSchemas`, `dependencies`, `$defs`, `definitions`) every key is a
+/// name, whatever it spells, and every value is a schema.
 fn assert_plain_input_schema(tool: &serde_json::Value) {
+    const NAME_MAPS: [&str; 6] = [
+        "properties",
+        "patternProperties",
+        "dependentSchemas",
+        "dependencies",
+        "$defs",
+        "definitions",
+    ];
     fn visit(schema: &serde_json::Value, name: &str, path: &str) {
         match schema {
             serde_json::Value::Array(items) => {
@@ -505,25 +515,25 @@ fn assert_plain_input_schema(tool: &serde_json::Value) {
                 }
             }
             serde_json::Value::Object(map) => {
-                for (key, child) in map {
+                for (keyword, child) in map {
                     assert!(
-                        !key.starts_with("x-") && key != "$schema",
-                        "{name}: `{key}` at {path}"
+                        !keyword.starts_with("x-") && keyword != "$schema",
+                        "{name}: `{keyword}` at {path}"
                     );
-                    if matches!(key.as_str(), "enum" | "const" | "default" | "examples") {
+                    if matches!(keyword.as_str(), "enum" | "const" | "default" | "examples") {
                         continue;
                     }
-                    match (key.as_str(), child.as_object()) {
-                        ("properties", Some(properties)) => {
-                            for (property, subschema) in properties {
+                    match child.as_object() {
+                        Some(names) if NAME_MAPS.contains(&keyword.as_str()) => {
+                            for (property, subschema) in names {
                                 assert!(
-                                    subschema.get("type").is_some(),
+                                    keyword != "properties" || subschema.get("type").is_some(),
                                     "{name}: `{property}` at {path} declares no type"
                                 );
-                                visit(subschema, name, &format!("{path}/properties/{property}"));
+                                visit(subschema, name, &format!("{path}/{keyword}/{property}"));
                             }
                         }
-                        _ => visit(child, name, &format!("{path}/{key}")),
+                        _ => visit(child, name, &format!("{path}/{keyword}")),
                     }
                 }
             }
@@ -532,6 +542,24 @@ fn assert_plain_input_schema(tool: &serde_json::Value) {
     }
     let name = tool["name"].as_str().unwrap_or_default();
     visit(&tool["inputSchema"], name, "inputSchema");
+}
+
+#[test]
+fn the_input_schema_walk_reads_property_names_as_names() {
+    let typed = json!({"name": "t", "inputSchema": {"type": "object", "properties": {
+        "default": {"type": "string"},
+        "x-key": {"type": "string", "default": {"properties": {"untyped": {}}}},
+    }}});
+    assert_plain_input_schema(&typed);
+    let untyped = json!({"name": "t", "inputSchema": {"type": "object", "properties": {
+        "default": {"type": "string"},
+        "nested": {"type": "object", "dependentSchemas": {"enum": {"properties": {"default": {}}}}},
+    }}});
+    let refused = std::panic::catch_unwind(|| assert_plain_input_schema(&untyped));
+    assert!(
+        refused.is_err(),
+        "an untyped property named `default` passed"
+    );
 }
 
 async fn assert_union_reply_matches_schema(
