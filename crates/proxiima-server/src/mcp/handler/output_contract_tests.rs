@@ -75,6 +75,17 @@ fn host_object_union_metadata_lists_the_object_root_alone() {
 }
 
 #[test]
+fn a_host_tool_lists_its_title_and_defaults_to_its_name() {
+    let listed = |tool| serde_json::to_value(host_tool_metadata(tool).expect("listed")).unwrap();
+    let named = listed(host_tool(json!({"type": "object"})));
+    assert_eq!(named["title"], "host_shapes");
+    assert_eq!(named["annotations"]["title"], "host_shapes");
+    let titled = listed(host_tool(json!({"type": "object"})).with_title("Host shapes"));
+    assert_eq!(titled["title"], "Host shapes");
+    assert_eq!(titled["annotations"]["title"], "Host shapes");
+}
+
+#[test]
 fn invalid_host_output_schemas_are_not_listed_and_warn_with_the_tool_name() {
     for schema in [
         json!(true),

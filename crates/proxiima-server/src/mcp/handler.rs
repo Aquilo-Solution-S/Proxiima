@@ -520,16 +520,16 @@ impl ServerHandler for DynamicHandler {
                         }
                         _ => project_dispatcher_actions_for_auth(caller, descriptor),
                     };
-                    let tool = Tool::new(
-                        Cow::Owned(provider_safe_tool_name(descriptor.name)),
-                        Cow::Borrowed(descriptor.description),
-                        Arc::new(rmcp::model::object(schema)),
+                    titled(
+                        Tool::new(
+                            Cow::Owned(provider_safe_tool_name(descriptor.name)),
+                            Cow::Borrowed(descriptor.description),
+                            Arc::new(rmcp::model::object(schema)),
+                        )
+                        .with_raw_output_schema(Arc::new(wire_output_schema())),
+                        descriptor.title,
+                        annotations_for_auth(caller, descriptor),
                     )
-                    .with_raw_output_schema(Arc::new(wire_output_schema()));
-                    match annotations_for_auth(caller, descriptor) {
-                        Some(annotations) => tool.annotate(to_rmcp_annotations(annotations)),
-                        None => tool,
-                    }
                 })
                 .collect();
             if let Some(auth) = &auth {
@@ -558,16 +558,16 @@ impl ServerHandler for DynamicHandler {
             .iter()
             .find(|descriptor| tool_name_matches(descriptor.name, name))
             .map(|descriptor| {
-                let tool = Tool::new(
-                    Cow::Owned(provider_safe_tool_name(descriptor.name)),
-                    Cow::Borrowed(descriptor.description),
-                    Arc::new(rmcp::model::object(descriptor.args_schema.clone())),
+                titled(
+                    Tool::new(
+                        Cow::Owned(provider_safe_tool_name(descriptor.name)),
+                        Cow::Borrowed(descriptor.description),
+                        Arc::new(rmcp::model::object(descriptor.args_schema.clone())),
+                    )
+                    .with_raw_output_schema(Arc::new(wire_output_schema())),
+                    descriptor.title,
+                    annotations_for_auth(Caller::new(None), descriptor),
                 )
-                .with_raw_output_schema(Arc::new(wire_output_schema()));
-                match annotations_for_auth(Caller::new(None), descriptor) {
-                    Some(annotations) => tool.annotate(to_rmcp_annotations(annotations)),
-                    None => tool,
-                }
             })
     }
 
@@ -1059,6 +1059,15 @@ async fn caller_search_input_schema(
         .map_err(generic_internal_error)
 }
 
+/// `tool` served with `title` as its `title` and its `annotations.title`,
+/// beside the hints of `annotations` when the caller sees any action.
+fn titled(tool: Tool, title: &str, annotations: Option<ToolAnnotations>) -> Tool {
+    let mut served =
+        annotations.map_or_else(rmcp::model::ToolAnnotations::new, to_rmcp_annotations);
+    served.title = Some(title.to_owned());
+    tool.with_title(title).annotate(served)
+}
+
 fn to_rmcp_annotations(annotations: ToolAnnotations) -> rmcp::model::ToolAnnotations {
     let mut hints = rmcp::model::ToolAnnotations::new();
     if let Some(read_only) = annotations.read_only {
@@ -1508,7 +1517,8 @@ fn host_tool_allowed_for_auth(caller: Caller<'_>, tool: &HostTool) -> bool {
 /// input schema is not a JSON object or its output schema admits non-objects.
 /// Its output schema goes out as registered tools' do: validation only.
 /// Its hints are [`ToolAnnotations::host`] of its effect, plus the
-/// `openWorldHint` it set; its `_meta` goes out as given.
+/// `openWorldHint` it set; its `title` goes out as the tool's and the
+/// annotations' title, and its `_meta` as given.
 fn host_tool_metadata(mut tool: HostTool) -> Option<Tool> {
     let output = match host_wire_output_schema(tool.output_schema.as_mut()) {
         Ok(output) => output,
@@ -1521,15 +1531,18 @@ fn host_tool_metadata(mut tool: HostTool) -> Option<Tool> {
         tracing::warn!(tool = %tool.name, "host tool input schema must be a JSON object; not listed");
         return None;
     };
-    let mut listed = Tool::new(
-        Cow::Owned(provider_safe_tool_name(&tool.name)),
-        Cow::Owned(tool.description),
-        Arc::new(args),
-    )
-    .annotate(to_rmcp_annotations(ToolAnnotations {
-        open_world: tool.open_world,
-        ..ToolAnnotations::host(tool.effect)
-    }));
+    let mut listed = titled(
+        Tool::new(
+            Cow::Owned(provider_safe_tool_name(&tool.name)),
+            Cow::Owned(tool.description),
+            Arc::new(args),
+        ),
+        &tool.title,
+        Some(ToolAnnotations {
+            open_world: tool.open_world,
+            ..ToolAnnotations::host(tool.effect)
+        }),
+    );
     if let Some(output) = output {
         listed = listed.with_raw_output_schema(Arc::new(output));
     }

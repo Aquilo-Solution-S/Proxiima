@@ -83,9 +83,18 @@ pub struct RememberCitation {
     pub object_schema_version: Option<u32>,
     #[serde(default)]
     #[schemars(
+        schema_with = "any_json_value",
         description = "The cited object payload as JSON, conforming to its schema (inline citation only)."
     )]
     pub object_payload: Option<serde_json::Value>,
+}
+
+/// The schema of a payload any JSON value may fill: every JSON type, so a
+/// client that validates property types accepts what the field accepts.
+fn any_json_value(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": ["array", "boolean", "null", "number", "object", "string"]
+    })
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
