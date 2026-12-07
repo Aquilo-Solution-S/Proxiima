@@ -22,6 +22,7 @@ pub const MAX_HOST_INSTRUCTIONS_CHARS: usize =
 /// ```compile_fail
 /// let _tool = proxiima_server::HostTool {
 ///     name: "host_tool".into(),
+///     title: "Host tool".into(),
 ///     description: "a tool".into(),
 ///     args_schema: serde_json::json!({"type": "object"}),
 ///     output_schema: None,
@@ -42,6 +43,9 @@ pub struct HostTool {
     ///
     /// [`MAX_HOST_TOOL_NAME_CHARS`]: crate::MAX_HOST_TOOL_NAME_CHARS
     pub name: String,
+    /// The short name a person reads for the tool, served as its `title`
+    /// and `annotations.title`; the name until [`Self::with_title`] sets one.
+    pub title: String,
     pub description: String,
     pub args_schema: serde_json::Value,
     /// Object schema; unions of object branches are normalized on `tools/list`.
@@ -84,8 +88,10 @@ impl HostTool {
         args_schema: serde_json::Value,
         effect: ToolEffect,
     ) -> Self {
+        let name = name.into();
         Self {
-            name: name.into(),
+            title: name.clone(),
+            name,
             description: description.into(),
             args_schema,
             output_schema: None,
@@ -95,6 +101,13 @@ impl HostTool {
             services: SpiiceServices::default(),
             need: OwnerNeed::Memory,
         }
+    }
+
+    /// Set the tool's title (see [`Self::title`]).
+    #[must_use]
+    pub fn with_title(mut self, title: impl Into<String>) -> Self {
+        self.title = title.into();
+        self
     }
 
     /// Declare an output schema (see [`Self::output_schema`]).

@@ -1970,6 +1970,7 @@ async fn host_tool_meta_and_open_world_hint_reach_tools_list() {
     assert_eq!(
         rich["annotations"],
         serde_json::json!({
+            "title": "host_rich",
             "readOnlyHint": false,
             "destructiveHint": true,
             "idempotentHint": true,
@@ -1982,7 +1983,7 @@ async fn host_tool_meta_and_open_world_hint_reach_tools_list() {
     assert!(plain.get("_meta").is_none(), "{plain}");
     assert_eq!(
         plain["annotations"],
-        serde_json::json!({"readOnlyHint": true})
+        serde_json::json!({"title": "host_plain", "readOnlyHint": true})
     );
     assert_eq!(plain["outputSchema"]["type"], "object");
 }

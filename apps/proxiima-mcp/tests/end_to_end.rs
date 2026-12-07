@@ -43,7 +43,9 @@ const OUTPUT_SCHEMA_URL: &str = "https://proxiima.test/core-fact-output.json";
 /// 32,443 when `core_goal`, `core_episode_commit`, `core_search_memories` and
 /// `core_upload` kept one constraint line per input field, the teaching
 /// moving to `proxiima://how-to`.
-const TOOLS_LIST_BUDGET: usize = 32_443;
+/// 33,400 when every tool lists its `title` twice (`title` and
+/// `annotations.title`) and `object_payload` declares its type.
+const TOOLS_LIST_BUDGET: usize = 33_400;
 
 #[test]
 fn an_explicit_object_root_constrains_every_union_branch() {
@@ -385,6 +387,7 @@ async fn oidc_host_auth_serves_tools_list() -> Result<(), Box<dyn std::error::Er
             "tools/list carries the object root alone: {tool}"
         );
         assert_plain_input_schema(tool);
+        assert_titled(tool);
     }
     assert_search_listing_schemas(listed, running.host().registry());
     let size = serde_json::to_string(&body["result"])?.len();
@@ -474,8 +477,21 @@ fn assert_reply_matches_registered_schema(
     }
 }
 
+/// A listed tool names itself for a person twice: `title` and
+/// `annotations.title`, the one clients show.
+fn assert_titled(tool: &serde_json::Value) {
+    let title = tool["title"].as_str().unwrap_or_default();
+    assert!(!title.is_empty(), "{tool} lists no title");
+    assert_eq!(
+        tool["annotations"]["title"].as_str(),
+        Some(title),
+        "{tool} lists no matching annotations.title"
+    );
+}
+
 /// `tools/list` carries a plain JSON Schema input: no `x-` extension
-/// anywhere and no `$schema`.
+/// anywhere and no `$schema`, and every property, nested ones included,
+/// declares a `type`, as a client that validates typed schemas requires.
 fn assert_plain_input_schema(tool: &serde_json::Value) {
     fn visit(schema: &serde_json::Value, name: &str, path: &str) {
         let Some(map) = schema.as_object() else {
@@ -494,6 +510,10 @@ fn assert_plain_input_schema(tool: &serde_json::Value) {
                 .into_iter()
                 .flatten()
             {
+                assert!(
+                    keyword != "properties" || subschema.get("type").is_some(),
+                    "{name}: `{child}` at {path} declares no type"
+                );
                 visit(subschema, name, &format!("{path}/{keyword}/{child}"));
             }
         }
