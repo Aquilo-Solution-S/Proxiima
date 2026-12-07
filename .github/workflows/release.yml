@@ -69,7 +69,7 @@ jobs:
       - name: install git-cliff
         if: ${{ steps.target.outputs.skip == 'false' }}
         # taiki-e/install-action@v2
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83
         with:
           tool: git-cliff@2.13.1
       - name: generate release notes
