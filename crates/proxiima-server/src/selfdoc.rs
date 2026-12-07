@@ -112,6 +112,7 @@ fn space_key_guidance(s: Surface) -> String {
     let accepting: Vec<&str> = [
         (s.remember, RememberTool::NAME),
         (s.record_utterance, RecordUtteranceTool::NAME),
+        (s.recall, RecallTool::NAME),
         (s.search, SearchMemoriesTool::NAME),
         (s.derive, DeriveTool::NAME),
         (s.interpret, InterpretTool::NAME),
@@ -926,7 +927,10 @@ fn push_reading(out: &mut String, s: Surface) {
     if s.recall {
         let _ = writeln!(
             out,
-            "{n}. `core_recall` — cue packet (question ∪ subjects). This is how Self is retrieved."
+            "{n}. `core_recall` — cue packet (question ∪ subjects): question matches, \
+             Perspectives, and Active Goals come from the selected space (default `current`, \
+             echoed in `space`), while each sketch's `space` names its own home. This is how \
+             Self is retrieved."
         );
         n += 1;
     }
@@ -1410,7 +1414,7 @@ mod tests {
     }
 
     const SPACES_CLAUSE_FULL: &str = "Use a returned `space` key in `core_remember`, \
-        `core_record_utterance`, `core_search_memories`, `core_derive`, and \
+        `core_record_utterance`, `core_recall`, `core_search_memories`, `core_derive`, and \
         `core_interpret`; hydrate a memory by reading `proxiima://memory/{id}`.";
 
     /// With the whole surface the memory-spaces clause is the one the docs
@@ -1465,6 +1469,10 @@ mod tests {
             ),
             (
                 vec!["core_memory_spaces", "core_recall", "core_think"],
+                "Use a returned `space` key in `core_recall`; hydrate",
+            ),
+            (
+                vec!["core_memory_spaces", "core_think"],
                 "durable memory writes. Hydrate a memory by reading `proxiima://memory/{id}`. \
                  Omitted",
             ),

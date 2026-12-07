@@ -318,6 +318,7 @@ async fn lineage_think_and_recall_name_each_memorys_own_space() {
             serde_json::json!({"subjects":[m_p.clone(), m_g.clone(), derived.clone()]}),
         )
         .await?;
+        assert_eq!(recall["space"], "current", "{recall}");
         for (memory, space) in &expected {
             assert_eq!(
                 &space_of(&recall, "sketches", "handle", memory),

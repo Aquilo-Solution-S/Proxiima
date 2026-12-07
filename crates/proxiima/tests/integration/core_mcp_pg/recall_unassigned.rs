@@ -82,6 +82,7 @@ async fn recall_unassigned_goals_keeps_space_scope_pages_and_dedupes_subjects() 
             }),
         )
         .await?;
+        assert_eq!(selected["space"], shared_space, "{selected}");
         let selected_rows = selected["sketches"].as_array().ok_or("sketches")?;
         assert_eq!(selected_rows.len(), 1, "{selected}");
         assert_eq!(selected_rows[0]["handle"], shared_goal, "{selected}");
@@ -93,6 +94,7 @@ async fn recall_unassigned_goals_keeps_space_scope_pages_and_dedupes_subjects() 
             serde_json::json!({"question":"unmatchedcue", "kind":"Goal", "limit":1}),
         )
         .await?;
+        assert_eq!(current["space"], "current", "{current}");
         let current_rows = current["sketches"].as_array().ok_or("sketches")?;
         assert_eq!(current_rows.len(), 1, "{current}");
         assert_eq!(current_rows[0]["handle"], personal_goal, "{current}");
@@ -106,6 +108,7 @@ async fn recall_unassigned_goals_keeps_space_scope_pages_and_dedupes_subjects() 
             }),
         )
         .await?;
+        assert_eq!(subject["space"], shared_space, "{subject}");
         let subject_rows = subject["sketches"].as_array().ok_or("sketches")?;
         assert_eq!(subject_rows.len(), 1, "{subject}");
         assert_eq!(subject_rows[0]["handle"], shared_goal, "{subject}");

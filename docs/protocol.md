@@ -111,7 +111,11 @@ store, which admits them to the caller as it admits the read.
 A lineage node, a `core_think` visit and a `core_recall` sketch carry the same
 `space` label, always present, and every memory answer type parses back from
 its JSON. It is `null` only when the owner is unknown: a node or visit with a
-`status`, or a memory no longer readable.
+`status`, or a memory no longer readable. `core_recall` also returns a top-level
+`space` naming the selected space for its question, Perspective, and Goal legs
+(`current` or the owner UUID, while each sketch's `space` names its own home),
+and preserves each leg's order (request order for `subject`, relevance for
+`question`, newest-first for `cue_touch` and Goals).
 
 Pagination uses an opaque cursor bound to the read's filters. Memory recency
 uses `(created_at, t)`; Goal pages use `(handle, t)`, so changing an Active Goal
