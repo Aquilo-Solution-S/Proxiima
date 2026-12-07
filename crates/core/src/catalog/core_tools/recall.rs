@@ -2,7 +2,7 @@
 
 use crate::PinTargetKind;
 use crate::catalog::ToolEffect;
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 use futures::future::BoxFuture;
 use schemars::JsonSchema;
@@ -182,7 +182,7 @@ async fn collect_subjects(
     if subjects.is_empty() {
         return Ok(());
     }
-    let sketches = engine.load_sketches(ctx.authz(), subjects).await?;
+    let sketches = load_sketches_in_order(engine, ctx.authz(), subjects).await?;
     for sketch in sketches {
         if sketch.kind == EntityKind::Perspective && sketch.owner != owner {
             continue;
@@ -226,7 +226,7 @@ async fn collect_cue_touch(
     if touch_ids.is_empty() {
         return Ok(());
     }
-    let sketches = engine.load_sketches(ctx.authz(), &touch_ids).await?;
+    let sketches = load_sketches_in_order(engine, ctx.authz(), &touch_ids).await?;
     for sketch in sketches {
         packet.insert(ctx, &sketch, RecallReason::CueTouch);
         packet.set_head(sketch.id, true);
@@ -322,7 +322,7 @@ async fn collect_question(
             .map_err(crate::ProtocolError::from)?,
     };
     let ids: Vec<MemoryId> = page.memories.iter().map(|row| row.memory_id).collect();
-    let sketches = engine.load_sketches(ctx.authz(), &ids).await?;
+    let sketches = load_sketches_in_order(engine, ctx.authz(), &ids).await?;
     for sketch in sketches {
         packet.insert(ctx, &sketch, RecallReason::Question);
         packet.set_head(sketch.id, true);
@@ -379,7 +379,7 @@ async fn collect_assigned_goals(
         .iter()
         .map(|goal| MemoryId::new(goal.id.into_inner()))
         .collect();
-    let sketches = engine.load_sketches(ctx.authz(), &goal_ids).await?;
+    let sketches = load_sketches_in_order(engine, ctx.authz(), &goal_ids).await?;
     for sketch in sketches {
         packet.insert_goal(ctx, &sketch, RecallReason::AssignedGoal);
     }
@@ -414,7 +414,7 @@ async fn collect_unassigned_goals(
             .map(|goal| MemoryId::new(goal.id.into_inner()))
             .filter(|id| !packet.contains(*id))
             .collect();
-        let sketches = engine.load_sketches(&authz, &goal_ids).await?;
+        let sketches = load_sketches_in_order(engine, &authz, &goal_ids).await?;
         collected += sketches.len();
         for sketch in sketches {
             packet.insert_goal(ctx, &sketch, RecallReason::UnassignedGoal);
@@ -430,6 +430,31 @@ async fn collect_unassigned_goals(
     Ok(())
 }
 
+/// Load batch sketches and reorder them into `ids` order. Storage returns
+/// batch sketch rows in scan order; every recall leg reads through this helper
+/// so `Packet` receives sketches in each leg's authoritative order (request
+/// order for subjects, newest-first for cue-touch and goals, and search
+/// relevance order for question hits).
+async fn load_sketches_in_order(
+    engine: &crate::Engine,
+    authz: &crate::AuthzContext,
+    ids: &[MemoryId],
+) -> Result<Vec<crate::read_models::MemorySketch>, ToolError> {
+    let sketches = engine.load_sketches(authz, ids).await?;
+    Ok(ordered_sketches(ids, sketches))
+}
+
+fn ordered_sketches(
+    ids: &[MemoryId],
+    sketches: Vec<crate::read_models::MemorySketch>,
+) -> Vec<crate::read_models::MemorySketch> {
+    let mut by_id: HashMap<MemoryId, crate::read_models::MemorySketch> = sketches
+        .into_iter()
+        .map(|sketch| (sketch.id, sketch))
+        .collect();
+    ids.iter().filter_map(|id| by_id.remove(id)).collect()
+}
+
 struct Entry {
     handle: Uuid,
     kind: EntityKind,
@@ -442,13 +467,15 @@ struct Entry {
 }
 
 struct Packet {
-    by_id: BTreeMap<Uuid, Entry>,
+    entries: Vec<Entry>,
+    by_id: HashMap<Uuid, usize>,
 }
 
 impl Packet {
     fn new() -> Self {
         Self {
-            by_id: BTreeMap::new(),
+            entries: Vec::new(),
+            by_id: HashMap::new(),
         }
     }
 
@@ -486,64 +513,61 @@ impl Packet {
         if self.by_id.contains_key(&key) {
             return;
         }
-        self.by_id.insert(
-            key,
-            Entry {
-                handle: key,
-                kind,
-                reason,
-                sketch: truncate_sketch(&sketch.text),
-                owner: sketch.owner,
-                space: super::memory_spaces::space_key_for_owner(ctx, sketch.owner),
-                is_head,
-            },
-        );
+        let idx = self.entries.len();
+        self.entries.push(Entry {
+            handle: key,
+            kind,
+            reason,
+            sketch: truncate_sketch(&sketch.text),
+            owner: sketch.owner,
+            space: super::memory_spaces::space_key_for_owner(ctx, sketch.owner),
+            is_head,
+        });
+        self.by_id.insert(key, idx);
     }
 
     fn set_head(&mut self, id: MemoryId, is_head: bool) {
-        if let Some(entry) = self.by_id.get_mut(&id.into_inner()) {
-            entry.is_head = is_head;
+        if let Some(&idx) = self.by_id.get(&id.into_inner()) {
+            self.entries[idx].is_head = is_head;
         }
     }
 
     fn unverified_perspective_ids(&self) -> Vec<MemoryId> {
-        self.by_id
+        self.entries
             .iter()
-            .filter(|(_, entry)| entry.kind == EntityKind::Perspective && !entry.is_head)
-            .map(|(id, _)| MemoryId::new(*id))
+            .filter(|entry| entry.kind == EntityKind::Perspective && !entry.is_head)
+            .map(|entry| MemoryId::new(entry.handle))
             .collect()
     }
 
     fn mark_heads(&mut self, heads: &std::collections::HashSet<Uuid>) {
-        for (id, entry) in &mut self.by_id {
-            if entry.kind == EntityKind::Perspective && heads.contains(id) {
+        for entry in &mut self.entries {
+            if entry.kind == EntityKind::Perspective && heads.contains(&entry.handle) {
                 entry.is_head = true;
             }
         }
     }
 
     fn head_perspective_ids(&self, owner: crate::OwnerId) -> Vec<MemoryId> {
-        self.by_id
+        self.entries
             .iter()
-            .filter(|(_, entry)| {
+            .filter(|entry| {
                 entry.kind == EntityKind::Perspective && entry.is_head && entry.owner == owner
             })
-            .map(|(id, _)| MemoryId::new(*id))
+            .map(|entry| MemoryId::new(entry.handle))
             .collect()
     }
 
-    fn finish(self, filter: Option<EntityKind>, limit: u32) -> Vec<RecallSketch> {
-        let mut rows: Vec<Entry> = self.by_id.into_values().collect();
-        rows.retain(|entry| {
+    fn finish(mut self, filter: Option<EntityKind>, limit: u32) -> Vec<RecallSketch> {
+        self.entries.retain(|entry| {
             (entry.kind != EntityKind::Perspective || entry.is_head)
                 && filter.is_none_or(|filter| kind_matches(filter, entry.kind))
         });
-        rows.sort_by(|a, b| {
-            a.reason
-                .cmp(&b.reason)
-                .then_with(|| a.handle.cmp(&b.handle))
-        });
-        rows.into_iter()
+        // Stable sort groups entries by `RecallReason` while preserving each
+        // leg's insertion order inside `self.entries`.
+        self.entries.sort_by_key(|entry| entry.reason);
+        self.entries
+            .into_iter()
             .take(limit as usize)
             .map(|entry| RecallSketch {
                 handle: entry.handle.to_string(),
@@ -663,6 +687,48 @@ mod tests {
     fn question_or_subject_is_enough() {
         assert!(require_cue(Some("what do I believe"), &[]).is_ok());
         assert!(require_cue(None, &["00000000-0000-8000-8000-000000000001".into()]).is_ok());
+    }
+
+    #[test]
+    fn packet_preserves_question_rank_order_under_cap() {
+        let subject = crate::UserId::new(Uuid::from_u128(1));
+        let owner = crate::OwnerId::from(subject);
+        let ctx = super::super::memory_spaces::test_ctx::ctx_for(subject, vec![]);
+        let sketch = |n: u128, text: &str| crate::read_models::MemorySketch {
+            id: MemoryId::new(Uuid::from_u128(n)),
+            owner,
+            kind: EntityKind::Fact,
+            text: text.into(),
+        };
+        // UUIDs satisfy a < b < c < s; search ranks c > a > b while storage
+        // returns batch rows in scan order, here [a, b, c].
+        let a = sketch(10, "a");
+        let b = sketch(20, "b");
+        let c = sketch(30, "c");
+        let s = sketch(40, "s");
+
+        let ranked_ids = [c.id, a.id, b.id];
+        let mut packet = Packet::new();
+        packet.insert(&ctx, &s, RecallReason::Subject);
+        packet.set_head(s.id, true);
+        for hit in ordered_sketches(&ranked_ids, vec![a.clone(), b.clone(), c.clone()]) {
+            packet.insert(&ctx, &hit, RecallReason::Question);
+            packet.set_head(hit.id, true);
+        }
+
+        let kept: Vec<(String, RecallReason)> = packet
+            .finish(None, 3)
+            .into_iter()
+            .map(|row| (row.handle, row.reason))
+            .collect();
+        assert_eq!(
+            kept,
+            vec![
+                (s.id.into_inner().to_string(), RecallReason::Subject),
+                (c.id.into_inner().to_string(), RecallReason::Question),
+                (a.id.into_inner().to_string(), RecallReason::Question),
+            ]
+        );
     }
 }
 

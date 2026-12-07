@@ -86,6 +86,9 @@ mod recall_unassigned;
 #[path = "core_mcp_pg/recall_assigned.rs"]
 mod recall_assigned;
 
+#[path = "core_mcp_pg/recall_packet.rs"]
+mod recall_packet;
+
 #[path = "core_mcp_pg/memory_reads_alike.rs"]
 mod memory_reads_alike;
 
