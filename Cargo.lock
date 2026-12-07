@@ -2313,7 +2313,7 @@ dependencies = [
 
 [[package]]
 name = "proxiima"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -2358,7 +2358,7 @@ dependencies = [
 
 [[package]]
 name = "proxiima-auth-oidc"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -2378,7 +2378,7 @@ dependencies = [
 
 [[package]]
 name = "proxiima-blob-s3"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "aws-sdk-s3",
@@ -2401,7 +2401,7 @@ dependencies = [
 
 [[package]]
 name = "proxiima-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2427,7 +2427,7 @@ dependencies = [
 
 [[package]]
 name = "proxiima-dev-idp"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "aws-lc-rs",
  "axum",
@@ -2439,7 +2439,7 @@ dependencies = [
 
 [[package]]
 name = "proxiima-dev-migrate"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "proxiima",
  "proxiima-core",
@@ -2452,7 +2452,7 @@ dependencies = [
 
 [[package]]
 name = "proxiima-example"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "proxiima",
  "proxiima-example",
@@ -2469,7 +2469,7 @@ dependencies = [
 
 [[package]]
 name = "proxiima-llm-openai-compat"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -2483,7 +2483,7 @@ dependencies = [
 
 [[package]]
 name = "proxiima-mcp"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -2516,7 +2516,7 @@ dependencies = [
 
 [[package]]
 name = "proxiima-pg-testkit"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "proxiima-core",
  "sqlx",
@@ -2529,7 +2529,7 @@ dependencies = [
 
 [[package]]
 name = "proxiima-server"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2561,7 +2561,7 @@ dependencies = [
 
 [[package]]
 name = "proxiima-spiice"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "proxiima-core",
  "proxiima-storage-pg",
@@ -2573,7 +2573,7 @@ dependencies = [
 
 [[package]]
 name = "proxiima-storage-pg"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -2595,7 +2595,7 @@ dependencies = [
 
 [[package]]
 name = "proxiima-vector-qdrant"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "blake3",
