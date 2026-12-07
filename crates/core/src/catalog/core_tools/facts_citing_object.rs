@@ -99,7 +99,7 @@ pub(super) async fn facts_citing_object(
     let facts = page
         .facts
         .into_iter()
-        .map(|snapshot| project_memory_snapshot(&ctx, snapshot, None))
+        .map(|snapshot| project_memory_snapshot(&ctx, snapshot, None, None))
         .collect::<Result<Vec<_>, ToolError>>()?;
     Ok(FactsCitingObjectOutput {
         cited_object_id: cited_object_id.to_string(),

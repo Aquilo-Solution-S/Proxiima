@@ -82,6 +82,32 @@ def TargetProjection.named : TargetProjection → Bool
   | .visible | .forgotten => true
   | .erased | .redacted => false
 
+/-- How a direct ground's target projection is reported in retracted-grounds views. -/
+inductive RetractedGround where
+  /-- Not retracted, or unreadable to the caller. -/
+  | none
+  /-- Readable forgotten ground, named by its exact version UUID. -/
+  | forgottenId
+  /-- Witnessed hard-erased ground, counted without naming a UUID. -/
+  | erasedCount
+  deriving DecidableEq
+
+/-- Classify a direct ground target projection for retracted-grounds reporting: forgotten grounds are named, erased grounds are counted without identities, and live or redacted grounds are omitted. -/
+def retractedGround : TargetProjection → RetractedGround
+  | .visible | .redacted => .none
+  | .forgotten => .forgottenId
+  | .erased => .erasedCount
+
+/-- Live and redacted grounds carry no retraction report. -/
+theorem retractedGround_omits_live_and_redacted :
+    retractedGround .visible = .none ∧ retractedGround .redacted = .none := by
+  decide
+
+/-- Only derived Memory layers (Abstractions and Perspectives) carry direct grounding debt; Facts and Goals do not. -/
+def derivedMemoryKind : EntityKind → Bool
+  | .Abstraction | .Perspective => true
+  | .Fact | .Goal => false
+
 /-- The origin or subject declaration a schema contributes to ancestor traversal. -/
 inductive Provenance where
   | undeclared

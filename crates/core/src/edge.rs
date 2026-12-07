@@ -436,6 +436,18 @@ pub enum EdgeTargetProjection {
     Erased,
 }
 
+/// How a direct ground's target projection reports in retracted-grounds views
+/// (`Proxiima.Edges.RetractedGround`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetractedGroundClassification {
+    /// Live or unreadable to the caller: omitted.
+    None,
+    /// Readable forgotten ground: reported by exact version UUID.
+    ForgottenId,
+    /// Witnessed hard-erased ground: counted without naming a UUID.
+    ErasedCount,
+}
+
 impl EdgeTargetProjection {
     #[must_use]
     pub const fn visible(target: EdgeEndpoint) -> Self {
@@ -458,6 +470,18 @@ impl EdgeTargetProjection {
         match self {
             Self::Visible { .. } | Self::Forgotten => true,
             Self::Erased | Self::Redacted => false,
+        }
+    }
+
+    /// Classify a direct ground target projection for retracted-grounds
+    /// reporting (`Proxiima.Edges.retractedGround`,
+    /// `Proxiima.Edges.retractedGround_omits_live_and_redacted`).
+    #[must_use]
+    pub const fn retracted_ground(self) -> RetractedGroundClassification {
+        match self {
+            Self::Visible { .. } | Self::Redacted => RetractedGroundClassification::None,
+            Self::Forgotten => RetractedGroundClassification::ForgottenId,
+            Self::Erased => RetractedGroundClassification::ErasedCount,
         }
     }
 }

@@ -1831,6 +1831,11 @@
   {"out": true, "in": ["backingOff", "query"]},
   {"out": false, "in": ["paused", "indexing"]},
   {"out": false, "in": ["paused", "query"]}],
+ "Proxiima.Edges.retractedGround":
+ [{"out": "none", "in": ["visible"]},
+  {"out": "forgottenId", "in": ["forgotten"]},
+  {"out": "erasedCount", "in": ["erased"]},
+  {"out": "none", "in": ["redacted"]}],
  "Proxiima.Edges.projectTarget":
  [{"out": "visible", "in": [true, true, true]},
   {"out": "visible", "in": [true, true, false]},
@@ -1929,6 +1934,11 @@
   {"out": true, "in": ["all", "origin"]},
   {"out": true, "in": ["all", "reference"]},
   {"out": true, "in": ["all", "read"]}],
+ "Proxiima.Edges.derivedMemoryKind":
+ [{"out": false, "in": ["Fact"]},
+  {"out": true, "in": ["Abstraction"]},
+  {"out": true, "in": ["Perspective"]},
+  {"out": false, "in": ["Goal"]}],
  "Proxiima.Edges.admitLocalRead":
  [{"out": "keep", "in": ["strict", true]},
   {"out": "refuse", "in": ["strict", false]},

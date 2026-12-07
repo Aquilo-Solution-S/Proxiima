@@ -26,6 +26,7 @@ pub mod memory_counts;
 pub mod memory_spaces;
 pub(crate) mod other_stores;
 pub mod retention;
+pub mod retracted_grounds;
 pub mod transfer;
 pub mod upload;
 pub mod walk_memory_lineage;

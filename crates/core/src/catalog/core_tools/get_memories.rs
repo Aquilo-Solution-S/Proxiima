@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::MemoryId;
 use crate::engine::GetMemoriesReadRequest;
-use crate::read_models::MemorySnapshot;
+use crate::read_models::{DerivedMemoryKind, MemorySnapshot, RetractedGroundsSummary};
 use crate::storage_ports::other_stores::{OtherStoresError, RemoteMemory, RemoteRead};
 use crate::{ToolCtx, ToolError};
 
@@ -95,6 +95,18 @@ pub async fn get_memories(
         .into_iter()
         .map(|snapshot| (snapshot.memory_id, snapshot))
         .collect();
+    let derived_ids: Vec<MemoryId> = by_id
+        .values()
+        .filter(|snapshot| DerivedMemoryKind::of(snapshot.kind).is_some())
+        .map(|snapshot| snapshot.memory_id)
+        .collect();
+    let retracted = if derived_ids.is_empty() {
+        HashMap::new()
+    } else {
+        engine
+            .retracted_grounds_for(ctx.authz(), &derived_ids)
+            .await?
+    };
     let mut remote = read_remote_memories(&ctx, &requested, engine.store_number()).await;
 
     let mut memories = Vec::with_capacity(requested.len());
@@ -114,7 +126,8 @@ pub async fn get_memories(
         match by_id.remove(&id) {
             Some(snapshot) => {
                 // Each row reports its own memory's space.
-                memories.push(project_memory_snapshot(&ctx, snapshot, None)?);
+                let badge = retracted.get(&id).and_then(RetractedGroundsSummary::counts);
+                memories.push(project_memory_snapshot(&ctx, snapshot, None, badge)?);
             }
             None => missing.push(raw.to_string()),
         }

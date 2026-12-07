@@ -126,6 +126,14 @@ read policy admits no other reader. A pin or lineage edge to a memory the reader
 renders as `forgotten target` (lineage node status `forgotten`), and lineage
 stops there; a reader without the owner or kind permit still sees a redacted
 target. Other stores' forgotten memories stay `unavailable`.
+Live head Abstractions and Perspectives whose direct local grounds include
+readable forgotten or witnessed erased memories can be enumerated through
+`proxiima://memories/retracted-grounds` (naming readable forgotten ground UUIDs
+and counting erased grounds without identities), and single/batch reads
+(`proxiima://memory/{id}`, `proxiima://memories`) carry a non-empty
+`retracted_grounds` count badge for derived memories when such grounds exist.
+Other-store forgotten grounds are not reported locally because remote stores do
+not distinguish forgotten from unreadable targets.
 New writes must resolve live targets and cannot use these witnesses to recreate
 erased identities.
 

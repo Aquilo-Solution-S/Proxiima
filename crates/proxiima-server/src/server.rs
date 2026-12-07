@@ -11,6 +11,7 @@ use proxiima_core::catalog::core_tools::{
     list_schemas::{ListSchemasArgs, get_schema, list_schemas},
     list_substrate_tools::{ListSubstrateToolsArgs, list_substrate_tools},
     memory_counts::memory_counts,
+    retracted_grounds::{RetractedGroundsArgs, retracted_grounds},
     walk_memory_lineage::{WalkMemoryLineageArgs, walk_memory_lineage},
 };
 use proxiima_core::catalog::{
@@ -854,6 +855,9 @@ async fn dispatch_resource(
         ParsedResource::Memory(args) => resource_output_value(get_memory(ctx, args).await?),
         ParsedResource::Memories(args) => resource_output_value(get_memories(ctx, args).await?),
         ParsedResource::MemoryCounts => resource_output_value(memory_counts(ctx).await?),
+        ParsedResource::MemoryRetractedGrounds(args) => {
+            resource_output_value(retracted_grounds(ctx, args).await?)
+        }
         ParsedResource::MemoryLineage(args) => {
             resource_output_value(walk_memory_lineage(ctx, args).await?)
         }
@@ -972,6 +976,7 @@ enum ParsedResource {
     Memory(GetMemoryArgs),
     Memories(GetMemoriesArgs),
     MemoryCounts,
+    MemoryRetractedGrounds(RetractedGroundsArgs),
     MemoryLineage(WalkMemoryLineageArgs),
     Goals(ListGoalsArgs),
     Goal(String),
@@ -988,6 +993,7 @@ impl ParsedResource {
             Self::Memory(_) => protocol_resource::MEMORY,
             Self::Memories(_) => protocol_resource::MEMORIES,
             Self::MemoryCounts => protocol_resource::MEMORY_COUNTS,
+            Self::MemoryRetractedGrounds(_) => protocol_resource::MEMORY_RETRACTED_GROUNDS,
             Self::MemoryLineage(_) => protocol_resource::MEMORY_LINEAGE,
             Self::Goals(_) => protocol_resource::GOALS,
             Self::Goal(_) => protocol_resource::GOAL,
@@ -1014,6 +1020,10 @@ mod resource_path {
     /// shares its path key; pinned to the contract's template by
     /// `memory_counts_tail_is_the_contract_template`.
     pub const MEMORY_COUNTS_TAIL: &str = "counts";
+    /// The segment after [`MEMORIES`] that names the retracted-grounds
+    /// resource; pinned to the contract's template by
+    /// `memory_retracted_grounds_tail_is_the_contract_template`.
+    pub const MEMORY_RETRACTED_GROUNDS_TAIL: &str = "retracted-grounds";
     pub const MEMORY: &str = core_resource(protocol_resource::MEMORY).path;
     pub const GOALS: &str = core_resource(protocol_resource::GOALS).path;
     pub const GOAL: &str = core_resource(protocol_resource::GOAL).path;
@@ -1072,6 +1082,11 @@ fn parse_resource_uri(uri: &str) -> Result<ParsedResource, ResourceUriError> {
             == Some(resource_path::MEMORY_COUNTS_TAIL) =>
         {
             Ok(ParsedResource::MemoryCounts)
+        }
+        path if resource_path::tail(path, resource_path::MEMORIES)
+            == Some(resource_path::MEMORY_RETRACTED_GROUNDS_TAIL) =>
+        {
+            query_args_with_id(None, &query).map(ParsedResource::MemoryRetractedGrounds)
         }
         resource_path::GOALS => Ok(ParsedResource::Goals(ListGoalsArgs {
             state: query_value(&query, "state").map(ToOwned::to_owned),
@@ -1200,7 +1215,18 @@ fn query_args<T: serde::de::DeserializeOwned>(
     id: &str,
     query: &[(&str, &str)],
 ) -> Result<T, ResourceUriError> {
-    let pairs = std::iter::once((id_key, id))
+    query_args_with_id(Some((id_key, id)), query)
+}
+
+/// Deserialize a resource's optional path id plus query pairs directly into
+/// core's own argument type so unknown fields and enum spellings share one
+/// boundary.
+fn query_args_with_id<T: serde::de::DeserializeOwned>(
+    id: Option<(&'static str, &str)>,
+    query: &[(&str, &str)],
+) -> Result<T, ResourceUriError> {
+    let pairs = id
+        .into_iter()
         .chain(query.iter().copied())
         .map(|(key, value)| (key, QueryValue { key, value }));
     T::deserialize(serde::de::value::MapDeserializer::new(pairs))

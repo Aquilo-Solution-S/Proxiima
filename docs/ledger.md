@@ -1642,6 +1642,12 @@ stateDiagram-v2
 - erased
 - redacted
 
+**Retracted ground**: How a direct ground's target projection is reported in retracted-grounds views.
+
+- none: Not retracted, or unreadable to the caller.
+- forgottenId: Readable forgotten ground, named by its exact version UUID.
+- erasedCount: Witnessed hard-erased ground, counted without naming a UUID.
+
 **Provenance**: The origin or subject declaration a schema contributes to ancestor traversal.
 
 - undeclared
@@ -1753,14 +1759,24 @@ stateDiagram-v2
 
 - project target: Live wins over readable forgotten or erased witnesses, and other targets are redacted.
 
-| target projection | named |
-| --- | --- |
-| visible | yes |
-| forgotten | yes |
-| erased | no |
-| redacted | no |
+| target projection | named | retracted ground |
+| --- | --- | --- |
+| visible | yes | none |
+| forgotten | yes | forgottenId |
+| erased | no | erasedCount |
+| redacted | no | none |
 
 - named: A page cursor names a target only where its reader reads it, or would were it not forgotten, or where the request named it: an erased or redacted target ends no page that leaves edges for the next.
+- retracted ground: Classify a direct ground target projection for retracted-grounds reporting: forgotten grounds are named, erased grounds are counted without identities, and live or redacted grounds are omitted.
+
+| entity kind | derived memory kind |
+| --- | --- |
+| Fact | no |
+| Abstraction | yes |
+| Perspective | yes |
+| Goal | no |
+
+- derived memory kind: Only derived Memory layers (Abstractions and Perspectives) carry direct grounding debt; Facts and Goals do not.
 
 | neighbor edges | neighbor edge scope |
 | --- | --- |
@@ -1830,6 +1846,8 @@ stateDiagram-v2
 | replay | no | omit |
 
 - admit local read: A write keeps live readable local pins. Replay alone can omit an unavailable local pin.
+
+✓ **retracted ground omits live and redacted**: Live and redacted grounds carry no retraction report.
 
 ✓ **structural excludes read**: A structural graph read excludes session read pins.
 
@@ -8594,6 +8612,12 @@ Causa — Pins
 ✓ **local ancestor kinds respects scope** (axioms: `propext`): Every pin kind followed by a local ancestor walk is admitted by its edge scope.
 
 ✓ **local descendant kinds respects scope** (axioms: `propext`): Every pin kind followed by a local descendant walk is admitted by its edge scope.
+
+✓ **retracted ground only names named targets** (axioms: none): Retracted-grounds reporting names a target UUID only when `TargetProjection.named` admits it.
+
+✓ **retracted ground withholds erased and redacted** (axioms: none): Hard-erased targets are counted without identities, and redacted targets report nothing.
+
+✓ **derived memory kind iff derived** (axioms: none): Only Abstractions and Perspectives are derived Memory kinds.
 
 Causa — Goals
 

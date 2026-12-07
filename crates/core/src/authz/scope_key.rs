@@ -389,6 +389,7 @@ mod tests {
             resource::MEMORY,
             resource::MEMORIES,
             resource::MEMORY_COUNTS,
+            resource::MEMORY_RETRACTED_GROUNDS,
             resource::MEMORY_LINEAGE,
             resource::TOOLS,
             resource::GRAPH,

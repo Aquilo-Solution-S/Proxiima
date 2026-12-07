@@ -389,6 +389,31 @@ impl MemoryReadPort for FakePins {
         })
     }
 
+    async fn list_retracted_grounds(
+        &self,
+        _scope: Option<&crate::OwnerScope>,
+        _read_owners: &[OwnerId],
+        _req: &crate::read_models::RetractedGroundsRequest,
+        _grounding: &[crate::read_models::GroundingSchemaSpec],
+        _schemas: &[crate::read_models::MemorySchemaSpec],
+    ) -> Result<crate::read_models::RetractedGroundsPage, StorageError> {
+        Err(StorageError::Internal("unused".into()))
+    }
+
+    async fn retracted_grounds_for(
+        &self,
+        _scope: Option<&crate::OwnerScope>,
+        _read_owners: &[OwnerId],
+        _memory_ids: &[crate::MemoryId],
+        _grounding: &[crate::read_models::GroundingSchemaSpec],
+        _schemas: &[crate::read_models::MemorySchemaSpec],
+    ) -> Result<
+        std::collections::HashMap<crate::MemoryId, crate::read_models::RetractedGroundsSummary>,
+        StorageError,
+    > {
+        Ok(std::collections::HashMap::new())
+    }
+
     async fn owned_series_handle(
         &self,
         _scope: Option<&crate::OwnerScope>,

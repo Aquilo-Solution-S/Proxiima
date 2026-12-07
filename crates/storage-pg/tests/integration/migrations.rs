@@ -604,6 +604,7 @@ async fn migrations_apply_to_fresh_db() {
             "memory_owner_handle_t_idx",
             "memory_owner_t_handle_idx",
             "memory_owner_schema_t_idx",
+            "memory_forgotten_owner_t_idx",
             "memory_blob_id_idx",
             "memory_origins_gin",
             "memory_refs_gin",

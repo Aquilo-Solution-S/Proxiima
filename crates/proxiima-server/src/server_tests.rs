@@ -542,6 +542,61 @@ fn memory_counts_tail_is_the_contract_template() {
     );
 }
 
+#[test]
+fn memory_retracted_grounds_tail_is_the_contract_template() {
+    assert!(
+        core_resource(protocol_resource::MEMORY_RETRACTED_GROUNDS)
+            .uri_template
+            .starts_with(&format!(
+                "proxiima://{}/{}{{?",
+                resource_path::MEMORIES,
+                resource_path::MEMORY_RETRACTED_GROUNDS_TAIL
+            ))
+    );
+}
+
+#[test]
+fn parse_resource_uri_serves_memory_retracted_grounds() {
+    let default_read = parse_resource_uri("proxiima://memories/retracted-grounds")
+        .expect("default retracted-grounds resource");
+    assert_eq!(
+        default_read.scope_key(),
+        protocol_resource::MEMORY_RETRACTED_GROUNDS
+    );
+    let ParsedResource::MemoryRetractedGrounds(args) = default_read else {
+        panic!("expected MemoryRetractedGrounds");
+    };
+    assert_eq!(args.space, None);
+    assert_eq!(args.kind, None);
+    assert_eq!(args.limit, None);
+    assert_eq!(args.cursor, None);
+
+    let filtered = parse_resource_uri(
+        "proxiima://memories/retracted-grounds?space=current&kind=Abstraction&limit=12&cursor=abc",
+    )
+    .expect("filtered retracted-grounds resource");
+    let ParsedResource::MemoryRetractedGrounds(args) = filtered else {
+        panic!("expected MemoryRetractedGrounds");
+    };
+    assert_eq!(args.space.as_deref(), Some("current"));
+    assert_eq!(
+        args.kind,
+        Some(proxiima_core::read_models::DerivedMemoryKind::Abstraction)
+    );
+    assert_eq!(args.limit, Some(12));
+    assert_eq!(args.cursor.as_deref(), Some("abc"));
+
+    for bad in [
+        "proxiima://memories/retracted-grounds?kind=Fact",
+        "proxiima://memories/retracted-grounds?kind=Goal",
+        "proxiima://memories/retracted-grounds?query=oops",
+        "proxiima://memories/retracted-grounds?limit=many",
+        "proxiima://memories/retracted-grounds?limit",
+    ] {
+        assert!(parse_resource_uri(bad).is_err(), "{bad} must be refused");
+    }
+}
+
 const MEMORY: &str = "018f0000-0000-7000-8000-000000000001";
 
 #[test]

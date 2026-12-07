@@ -503,16 +503,19 @@ pub use proxiima_core::{
 /// `list_members`, `move_group_to_personal`, `drain_embedding_jobs`, `reconcile_embeddings`,
 /// `embedding_coverage`, `purge_embedding_spaces`, `complete_upload_as_fact`,
 /// `inbound_pin_nodes`, `load_sketches`, `memory_counts`,
+/// `list_retracted_grounds`, `retracted_grounds_for`,
 /// `try_compose`. Without them a host can call each verb and cannot
 /// write its argument or result in a signature.
 pub use proxiima_core::{
-    AtRevision, EmbeddingDrainOutcome, EmbeddingJobDiagnostic, EmbeddingJobState,
-    EmbeddingPurgeBatch, EmbeddingPurgeOutcome, EmbeddingReconcileOptions,
+    AtRevision, DerivedMemoryKind, EmbeddingDrainOutcome, EmbeddingJobDiagnostic,
+    EmbeddingJobState, EmbeddingPurgeBatch, EmbeddingPurgeOutcome, EmbeddingReconcileOptions,
     EmbeddingReconcileOutcome, EmbeddingReconcileScope, EmbeddingSpaceCounts,
     EmbeddingSpaceCoverage, EmbeddingSpaceRole, FactCitationReadRequest,
-    FactsCitingObjectReadRequest, GetGraphReadRequest, GetGraphReadResponse, GroupMemberPage,
-    GroupMoveCounts, InboundPinFilter, InboundPinQuery, MAX_EMBEDDING_DIAGNOSTIC_UNITS,
-    MemoryCounts, MemoryGraphPayloadRow, MemorySketch, PinNode, StoragePorts, UploadCompleted,
+    FactsCitingObjectReadRequest, GetGraphReadRequest, GetGraphReadResponse, GroundingProvenance,
+    GroundingSchemaSpec, GroupMemberPage, GroupMoveCounts, InboundPinFilter, InboundPinQuery,
+    MAX_EMBEDDING_DIAGNOSTIC_UNITS, MemoryCounts, MemoryGraphPayloadRow, MemorySketch, PinNode,
+    RetractedGroundsCounts, RetractedGroundsEntry, RetractedGroundsLimit, RetractedGroundsPage,
+    RetractedGroundsRequest, RetractedGroundsSummary, StoragePorts, UploadCompleted,
     UploadCompletionExpectation, query::FactCitationPage, storage_ports::StoragePortsBuilder,
 };
 /// Host authentication: the argument and error types of

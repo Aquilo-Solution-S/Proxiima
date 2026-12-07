@@ -483,6 +483,47 @@ fn edge_scope_and_neighbor_edges_match_ledger_vectors() {
 }
 
 #[test]
+fn retracted_ground_and_derived_kind_match_ledger_vectors() {
+    use super::RetractedGroundClassification;
+    use crate::read_models::DerivedMemoryKind;
+
+    // `Proxiima.Edges.retractedGround` and `Proxiima.Edges.retractedGround_omits_live_and_redacted`.
+    for row in ledger_rows::<[String; 1], String>("Proxiima.Edges.retractedGround", 4) {
+        let projection = match row.input[0].as_str() {
+            "visible" => EdgeTargetProjection::visible(memory(EntityKind::Fact)),
+            "forgotten" => EdgeTargetProjection::Forgotten,
+            "erased" => EdgeTargetProjection::Erased,
+            "redacted" => EdgeTargetProjection::Redacted,
+            other => panic!("unknown target projection {other}"),
+        };
+        let expected = match row.out.as_str() {
+            "none" => RetractedGroundClassification::None,
+            "forgottenId" => RetractedGroundClassification::ForgottenId,
+            "erasedCount" => RetractedGroundClassification::ErasedCount,
+            other => panic!("unknown retracted ground classification {other}"),
+        };
+        assert_eq!(projection.retracted_ground(), expected, "{:?}", row.input);
+    }
+
+    // `Proxiima.Edges.derivedMemoryKind`.
+    for row in ledger_rows::<[String; 1], bool>("Proxiima.Edges.derivedMemoryKind", 4) {
+        let kind = match row.input[0].as_str() {
+            "Fact" => EntityKind::Fact,
+            "Abstraction" => EntityKind::Abstraction,
+            "Perspective" => EntityKind::Perspective,
+            "Goal" => EntityKind::Goal,
+            other => panic!("unknown entity kind {other}"),
+        };
+        assert_eq!(
+            DerivedMemoryKind::of(kind).is_some(),
+            row.out,
+            "{:?}",
+            row.input
+        );
+    }
+}
+
+#[test]
 fn a_page_that_leaves_edges_ends_on_one_its_reader_may_name() {
     // `n` names a target; `r` is redacted.
     let cut = |edges: &str, limit| page_end(edges.len(), limit, |at| &edges[at..=at] == "n");

@@ -1467,6 +1467,46 @@ impl PgStorage {
         self.pool.clone()
     }
 
+    /// Test-only retracted-grounds query with explicit reverse-overlap cap and
+    /// optional head-window size override so tests can verify exact parity
+    /// between reverse overlap, forward fallback, and multi-window continuation
+    /// over the same data.
+    #[cfg(any(test, feature = "testkit"))]
+    #[doc(hidden)]
+    #[allow(clippy::missing_errors_doc, clippy::too_many_arguments)]
+    pub async fn list_retracted_grounds_with_bounds_for_tests(
+        &self,
+        owner_scope: Option<&proxiima_core::OwnerScope>,
+        read_owners: &[proxiima_core::OwnerId],
+        req: &proxiima_core::read_models::RetractedGroundsRequest,
+        grounding: &[proxiima_core::read_models::GroundingSchemaSpec],
+        schemas: &[proxiima_core::read_models::MemorySchemaSpec],
+        reverse_cap: usize,
+        window_cap: Option<usize>,
+    ) -> Result<proxiima_core::read_models::RetractedGroundsPage, proxiima_core::StorageError> {
+        let mut tx = crate::owner_scope::begin_owner_transaction(
+            &self.pool,
+            crate::owner_scope::require_owner_scope(owner_scope)?,
+        )
+        .await?;
+        let result = async {
+            verbs::query::list_retracted_grounds_with_bounds_on_connection(
+                &mut tx,
+                &self.sidecars,
+                read_owners,
+                req,
+                grounding,
+                schemas,
+                &self.search_projections,
+                reverse_cap,
+                window_cap,
+            )
+            .await
+        }
+        .await;
+        crate::owner_scope::finish_transaction(tx, result).await
+    }
+
     #[must_use]
     pub fn sidecars(&self) -> &PgSidecarRegistryFrozen {
         &self.sidecars
