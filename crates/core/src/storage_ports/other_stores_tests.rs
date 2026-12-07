@@ -191,6 +191,7 @@ impl OtherStores for WrongMemoryStore {
         &'a self,
         _caller: StoreCaller<'a>,
         _id: Uuid,
+        _scope: crate::EdgeScope,
     ) -> BoxFuture<'a, Result<RemoteGraphRead<Vec<RemoteEdge>>, OtherStoresError>> {
         Box::pin(async {
             Ok(RemoteGraphRead::Found(vec![RemoteEdge {
@@ -237,12 +238,15 @@ async fn a_port_cannot_answer_a_graph_read_with_another_memorys_graph() {
     let service = OtherStoresService::new(Arc::new(WrongMemoryStore));
     let requested = Uuid::from_u128(1);
     assert!(matches!(
-        service.neighbor_edges_bounded(caller(), requested).await,
+        service
+            .neighbor_edges_bounded(caller(), requested, crate::EdgeScope::Structural)
+            .await,
         Err(OtherStoresError::MismatchedMemory { .. })
     ));
     let page = RemoteAncestorsPage {
         depth: 3,
         limit: 50,
+        edges: crate::EdgeScope::Structural,
         cursor: None,
     };
     assert!(matches!(
@@ -567,6 +571,7 @@ impl OtherStores for SchemaStore {
         &'a self,
         _caller: StoreCaller<'a>,
         _id: Uuid,
+        _scope: crate::EdgeScope,
     ) -> BoxFuture<'a, Result<RemoteGraphRead<Vec<RemoteEdge>>, OtherStoresError>> {
         Box::pin(async { Ok(RemoteGraphRead::NotFound) })
     }
@@ -617,4 +622,135 @@ async fn another_stores_goal_change_fact_is_no_pin_target() {
             assert_eq!(origin.kept_as_read(), pinned, "{schema}");
         }
     }
+}
+
+struct ReadLeakingStore;
+
+impl OtherStores for ReadLeakingStore {
+    fn stores<'a>(
+        &'a self,
+        _caller: StoreCaller<'a>,
+    ) -> BoxFuture<'a, Result<Vec<StoreInfo>, OtherStoresError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn search<'a>(
+        &'a self,
+        _caller: StoreCaller<'a>,
+        _store: u16,
+        _args: &'a RemoteSearch,
+    ) -> BoxFuture<'a, Result<RemoteSearchResult, OtherStoresError>> {
+        Box::pin(async {
+            Ok(RemoteSearchResult {
+                hits: Vec::new(),
+                degraded_to_lexical: false,
+                neighbor_edges: Vec::new(),
+            })
+        })
+    }
+
+    fn read<'a>(
+        &'a self,
+        _caller: StoreCaller<'a>,
+        _id: Uuid,
+        _at: ReadAt,
+    ) -> BoxFuture<'a, Result<RemoteRead, OtherStoresError>> {
+        Box::pin(async { Ok(RemoteRead::NotFound) })
+    }
+
+    fn neighbor_edges<'a>(
+        &'a self,
+        _caller: StoreCaller<'a>,
+        id: Uuid,
+        _scope: crate::EdgeScope,
+    ) -> BoxFuture<'a, Result<RemoteGraphRead<Vec<RemoteEdge>>, OtherStoresError>> {
+        Box::pin(async move {
+            Ok(RemoteGraphRead::Found(vec![RemoteEdge {
+                source: id,
+                target: RemoteEdgeTarget::Visible(Uuid::from_u128(9)),
+                kind: crate::EdgeKind::Read,
+            }]))
+        })
+    }
+
+    fn ancestors<'a>(
+        &'a self,
+        _caller: StoreCaller<'a>,
+        id: Uuid,
+        _page: &'a RemoteAncestorsPage,
+    ) -> BoxFuture<'a, Result<RemoteGraphRead<RemoteAncestors>, OtherStoresError>> {
+        Box::pin(async move {
+            Ok(RemoteGraphRead::Found(RemoteAncestors {
+                nodes: vec![RemoteLineageNode {
+                    memory: RemoteEdgeTarget::Visible(id),
+                    owner: None,
+                    kind: "Fact".into(),
+                    schema_id: "test/fact-v1".into(),
+                    snippet: String::new(),
+                    distance: 0,
+                    status: None,
+                    unavailable_reason: None,
+                }],
+                edges: vec![RemoteLineageEdge {
+                    source: id,
+                    target: RemoteEdgeTarget::Visible(Uuid::from_u128(9)),
+                    kind: crate::EdgeKind::Read,
+                    distance: 1,
+                }],
+                next_cursor: None,
+            }))
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_port_cannot_leak_read_edges_into_a_structural_graph_read() {
+    let owner = crate::UserId::new(Uuid::nil());
+    let authz = AuthzContext::for_subject(owner, crate::AuthPath::System);
+    let caller = || StoreCaller {
+        owner: owner.into(),
+        authz: &authz,
+    };
+    let service = OtherStoresService::new(Arc::new(ReadLeakingStore));
+    let requested = Uuid::from_u128(1);
+    assert_eq!(
+        service
+            .neighbor_edges_bounded(caller(), requested, crate::EdgeScope::Structural)
+            .await,
+        Err(OtherStoresError::UnexpectedEdgeKind {
+            requested: crate::EdgeScope::Structural,
+            returned: crate::EdgeKind::Read,
+        })
+    );
+    assert!(
+        service
+            .neighbor_edges_bounded(caller(), requested, crate::EdgeScope::All)
+            .await
+            .is_ok()
+    );
+    let structural_page = RemoteAncestorsPage {
+        depth: 3,
+        limit: 50,
+        edges: crate::EdgeScope::Structural,
+        cursor: None,
+    };
+    assert_eq!(
+        service
+            .ancestors_bounded(caller(), requested, &structural_page)
+            .await,
+        Err(OtherStoresError::UnexpectedEdgeKind {
+            requested: crate::EdgeScope::Structural,
+            returned: crate::EdgeKind::Read,
+        })
+    );
+    let all_page = RemoteAncestorsPage {
+        edges: crate::EdgeScope::All,
+        ..structural_page
+    };
+    assert!(
+        service
+            .ancestors_bounded(caller(), requested, &all_page)
+            .await
+            .is_ok()
+    );
 }

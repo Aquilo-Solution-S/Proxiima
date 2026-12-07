@@ -423,13 +423,13 @@ fn ctx_for_keeps_the_callers_label_without_a_binding() {
 #[test]
 fn parse_resource_uri_projects_known_resources() {
     let memory = parse_resource_uri(
-        "proxiima://memory/018f0000-0000-7000-8000-000000000001?expand_neighbors=true",
+        "proxiima://memory/018f0000-0000-7000-8000-000000000001?neighbor_edges=structural",
     )
     .expect("memory resource");
     assert!(matches!(
         memory,
         ParsedResource::Memory(GetMemoryArgs {
-            expand_neighbors: true,
+            neighbor_edges: proxiima_core::NeighborEdges::Structural,
             ..
         })
     ));
@@ -448,6 +448,18 @@ fn parse_resource_uri_projects_known_resources() {
         parse_resource_uri("proxiima://memory/018f0000-0000-7000-8000-000000000001?version=newest")
             .is_err()
     );
+    assert!(matches!(
+        parse_resource_uri(
+            "proxiima://memory/018f0000-0000-7000-8000-000000000001?expand_neighbors=true"
+        ),
+        Err(ResourceUriError::InvalidQuery { .. })
+    ));
+    assert!(matches!(
+        parse_resource_uri(
+            "proxiima://memory/018f0000-0000-7000-8000-000000000001/lineage?unknown_param=1"
+        ),
+        Err(ResourceUriError::InvalidQuery { .. })
+    ));
 
     let lineage =
         parse_resource_uri("proxiima://memory/018f0000-0000-7000-8000-000000000001/lineage?direction=descendants&depth=2&limit=7")
@@ -612,24 +624,57 @@ fn a_memory_resource_without_a_query_takes_the_tools_defaults() {
 }
 
 #[test]
-fn expand_neighbors_is_true_or_false_and_nothing_else() {
-    for (value, expected) in [("true", true), ("false", false)] {
+fn neighbor_edges_is_none_structural_or_all_and_nothing_else() {
+    use proxiima_core::NeighborEdges;
+    for (value, expected) in [
+        ("none", NeighborEdges::None),
+        ("structural", NeighborEdges::Structural),
+        ("all", NeighborEdges::All),
+    ] {
         let parsed = parse_resource_uri(&format!(
-            "proxiima://memory/{MEMORY}?expand_neighbors={value}"
+            "proxiima://memory/{MEMORY}?neighbor_edges={value}"
         ))
         .expect("memory resource");
         assert!(
-            matches!(&parsed, ParsedResource::Memory(args) if args.expand_neighbors == expected),
+            matches!(&parsed, ParsedResource::Memory(args) if args.neighbor_edges == expected),
             "{value}: {parsed:?}"
         );
     }
-    for value in ["1", "True", "yes", ""] {
+    for value in ["true", "false", "1", "Structural", "reads", ""] {
         assert!(
             matches!(
                 parse_resource_uri(&format!(
-                    "proxiima://memory/{MEMORY}?expand_neighbors={value}"
+                    "proxiima://memory/{MEMORY}?neighbor_edges={value}"
                 )),
-                Err(ResourceUriError::InvalidParam { param, .. }) if param == "expand_neighbors"
+                Err(ResourceUriError::InvalidParam { param, .. }) if param == "neighbor_edges"
+            ),
+            "{value:?} must name the parameter"
+        );
+    }
+}
+
+#[test]
+fn lineage_edges_is_structural_or_all_and_nothing_else() {
+    use proxiima_core::EdgeScope;
+    for (value, expected) in [
+        ("structural", EdgeScope::Structural),
+        ("all", EdgeScope::All),
+    ] {
+        let parsed =
+            parse_resource_uri(&format!("proxiima://memory/{MEMORY}/lineage?edges={value}"))
+                .expect("lineage resource");
+        assert!(
+            matches!(&parsed, ParsedResource::MemoryLineage(args) if args.edges == expected),
+            "{value}: {parsed:?}"
+        );
+    }
+    for value in ["none", "true", "read", "All", ""] {
+        assert!(
+            matches!(
+                parse_resource_uri(&format!(
+                    "proxiima://memory/{MEMORY}/lineage?edges={value}"
+                )),
+                Err(ResourceUriError::InvalidParam { param, .. }) if param == "edges"
             ),
             "{value:?} must name the parameter"
         );

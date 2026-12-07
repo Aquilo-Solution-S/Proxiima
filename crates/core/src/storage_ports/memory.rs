@@ -2,11 +2,40 @@ pub use super::proof::{OperatorWriteProof, OwnerWritePermit};
 
 pub use crate::edge::PinTargetKind;
 
-/// Newest-first inbound pin page over the requested edge kind and pin target type.
+/// Which pin kinds an inbound pin page matches in storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InboundPinFilter {
+    /// Every pin column admitted by an [`crate::EdgeScope`].
+    Scope(crate::EdgeScope),
+    /// Only columns of one exact edge kind.
+    Only(EdgeKind),
+}
+
+impl InboundPinFilter {
+    /// Convert an optional exact-kind filter into an inbound filter.
+    #[must_use]
+    pub const fn from_option(kind: Option<EdgeKind>) -> Self {
+        match kind {
+            None => Self::Scope(crate::EdgeScope::All),
+            Some(kind) => Self::Only(kind),
+        }
+    }
+
+    /// Whether a pin column of `kind` matches this filter.
+    #[must_use]
+    pub fn matches(self, kind: EdgeKind) -> bool {
+        match self {
+            Self::Scope(scope) => scope.includes(kind),
+            Self::Only(wanted) => wanted == kind,
+        }
+    }
+}
+
+/// Newest-first inbound pin page over the requested edge kind filter and pin target type.
 #[derive(Debug, Clone, Copy)]
 pub struct InboundPinQuery<'a> {
     pub targets: &'a [MemoryId],
-    pub kind: Option<EdgeKind>,
+    pub kind: InboundPinFilter,
     /// Restrict the pin carriers to this owner within the readable owners.
     pub owner: Option<OwnerId>,
     /// Restrict the pin carriers to this Memory kind before applying the limit.

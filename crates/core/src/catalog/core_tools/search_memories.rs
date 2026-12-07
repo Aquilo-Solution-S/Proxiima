@@ -167,8 +167,8 @@ pub struct SearchMemoriesArgs {
     #[schemars(description = "Needs a hybrid query: semantic weight, 0..=1.")]
     pub semantic_weight: Option<f32>,
     #[serde(default)]
-    #[schemars(description = "Also return one-hop pins of each result.")]
-    pub include_neighbor_edges: bool,
+    #[schemars(description = "One-hop pins: none (default), structural, or all (adds read pins).")]
+    pub neighbor_edges: crate::NeighborEdges,
     #[serde(default)]
     #[schemars(description = "Include each result's body.")]
     pub include_body: bool,
@@ -409,7 +409,7 @@ impl Tool for SearchMemoriesTool {
                     semantic_weight: args.semantic_weight,
                     include_body: args.include_body,
                     body_max_chars: effective_body_max_chars(args.body_max_chars),
-                    include_neighbor_edges: args.include_neighbor_edges,
+                    neighbor_edges: args.neighbor_edges,
                 };
                 let (answered, unanswered) = super::other_stores::search_remotes(
                     &ctx,
@@ -526,7 +526,7 @@ fn merge_store_hits(
     let mut remote_edges = Vec::new();
     for (store, result) in answered {
         output.degraded_to_lexical |= result.degraded_to_lexical;
-        if request.include_neighbor_edges {
+        if request.neighbor_edges.is_enabled() {
             remote_edges.extend(result.neighbor_edges.into_iter().map(|edge| (store, edge)));
         }
         lists.push(
@@ -740,8 +740,10 @@ async fn search_local(
         &statements,
     )
     .await?;
-    let all_neighbor_edges = if args.include_neighbor_edges && !memories.is_empty() {
-        hydrate_neighbor_edges(ctx, &authorized, &memories).await?
+    let all_neighbor_edges = if let Some(scope) = args.neighbor_edges.scope()
+        && !memories.is_empty()
+    {
+        hydrate_neighbor_edges(ctx, &authorized, &memories, scope).await?
     } else {
         Vec::new()
     };
@@ -1275,6 +1277,7 @@ async fn hydrate_neighbor_edges(
     ctx: &ToolCtx,
     authorized: &std::collections::HashMap<crate::OwnerId, crate::engine::AuthorizedSearchOwner>,
     memories: &[SearchMemoryOutput],
+    scope: crate::EdgeScope,
 ) -> Result<Vec<NeighborEdge>, ToolError> {
     let mut by_owner: std::collections::BTreeMap<crate::OwnerId, Vec<MemoryId>> =
         std::collections::BTreeMap::new();
@@ -1291,7 +1294,7 @@ async fn hydrate_neighbor_edges(
                 .expect("every surviving hit came from an authorized search owner");
             async move {
                 ctx.engine()
-                    .neighbor_edges_for_authorized_owner(ctx.authz(), proof, &memory_ids)
+                    .neighbor_edges_for_authorized_owner(ctx.authz(), proof, &memory_ids, scope)
                     .await
             }
         }))
@@ -2097,7 +2100,7 @@ async fn search_statement(
             &SearchReadRequest {
                 search: req,
                 include_body: args.include_body,
-                include_neighbor_edges: false,
+                neighbor_edges: crate::NeighborEdges::None,
             },
         )
         .await

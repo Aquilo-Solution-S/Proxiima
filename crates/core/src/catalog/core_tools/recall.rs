@@ -209,7 +209,7 @@ async fn collect_cue_touch(
             crate::InboundPinQuery {
                 targets: subjects,
                 target_kind: PinTargetKind::Memory,
-                kind: None,
+                kind: crate::InboundPinFilter::Scope(crate::EdgeScope::All),
                 owner: Some(owner),
                 memory_kind: Some(crate::MemoryKind::Perspective),
                 supersession: SupersessionStatus::HeadsOnly,
@@ -296,7 +296,7 @@ async fn collect_question(
                 semantic,
             },
             include_body: false,
-            include_neighbor_edges: false,
+            neighbor_edges: crate::NeighborEdges::None,
         }
     };
     let hybrid = match semantic {

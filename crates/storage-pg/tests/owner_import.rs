@@ -251,7 +251,7 @@ impl Reads {
                         &authz,
                         &GetMemoryReadRequest {
                             memory_id,
-                            include_neighbor_edges: true,
+                            neighbor_edges: proxiima_core::NeighborEdges::All,
                             at,
                         },
                     )
@@ -298,6 +298,7 @@ impl Reads {
                         owner: history.owner(),
                         start_memory_id: start,
                         direction,
+                        edges: proxiima_core::EdgeScope::All,
                         depth: 4,
                         limit: 50,
                         after: None,
@@ -347,7 +348,7 @@ fn lexical(owner: OwnerId, query: &str) -> proxiima_core::SearchReadRequest {
             semantic: None,
         },
         include_body: true,
-        include_neighbor_edges: true,
+        neighbor_edges: proxiima_core::NeighborEdges::All,
     }
 }
 
@@ -470,7 +471,7 @@ async fn a_forgotten_memory_is_hidden_until_restored() -> TestResult {
                     &authz,
                     &GetMemoryReadRequest {
                         memory_id,
-                        include_neighbor_edges: false,
+                        neighbor_edges: proxiima_core::NeighborEdges::None,
                         at: ReadAt::Version,
                     },
                 )

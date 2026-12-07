@@ -9,7 +9,7 @@ use super::ancestry::{AncestorEdge, AncestorTarget, RemoteLeaves};
 use crate::catalog::cursor as wire_cursor;
 use crate::storage_ports::other_stores::{NodeStatus, RemoteEdgeTarget, UnavailableReason};
 use crate::verbs::query::{MemoryLineageCursor, MemoryLineageDirection, MemoryLineageRequest};
-use crate::{MemoryId, MemoryKind};
+use crate::{EdgeScope, MemoryId, MemoryKind};
 use crate::{ToolCtx, ToolError};
 
 const MAX_DEPTH: u8 = crate::ledger!(Proxiima.Edges.maxWalkDepth);
@@ -18,7 +18,7 @@ const DEFAULT_DEPTH: u32 = crate::ledger!(Proxiima.Edges.defaultWalkDepth);
 fn lineage_direction_description() -> String {
     use crate::EdgeKind::{Origin, Read, Reference};
     format!(
-        "ancestors (default): follow {origin} pins, declared subjects as {reference} pins, and {read} pins. Other-store targets are leaves; one its store does not show the caller is a redacted target. descendants: follow local {origin} and {read} pins inbound.",
+        "ancestors (default): follow {origin} pins and declared subjects as {reference} pins (plus {read} pins when edges=all). Other-store targets are leaves; one its store does not show the caller is a redacted target. descendants: follow local {origin} pins inbound (plus {read} pins when edges=all).",
         origin = Origin.as_str(),
         reference = Reference.as_str(),
         read = Read.as_str(),
@@ -26,12 +26,17 @@ fn lineage_direction_description() -> String {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct WalkMemoryLineageArgs {
     /// Memory UUID.
     pub memory: String,
     #[schemars(description = lineage_direction_description())]
     #[serde(default = "default_direction")]
     pub direction: WalkMemoryLineageDirectionArg,
+    /// Which edge kinds to walk: `structural` (default: authored `origin` and
+    /// declared `reference` pins) or `all` (also includes session `read` pins).
+    #[serde(default)]
+    pub edges: EdgeScope,
     #[schemars(description = lineage_depth_description())]
     #[serde(default = "default_depth")]
     pub depth: u32,
@@ -41,7 +46,7 @@ pub struct WalkMemoryLineageArgs {
     #[serde(default = "default_limit")]
     pub limit: u32,
     /// Opaque pagination cursor from a previous response's `next_cursor`.
-    /// The memory, direction, and depth must stay unchanged between
+    /// The memory, direction, depth, and edges must stay unchanged between
     /// pages; `limit` may vary.
     #[serde(default)]
     pub cursor: Option<String>,
@@ -162,11 +167,16 @@ fn default_limit() -> u32 {
 const LINEAGE_CURSOR: wire_cursor::FingerprintedCursor = wire_cursor::FingerprintedCursor {
     version: crate::ledger!(Proxiima.Query.cursorVersion),
     source: "proxiima://memory/{id}/lineage page",
-    rebind_hint: "repeat the memory, direction, and depth that produced it",
+    rebind_hint: "repeat the memory, direction, depth, and edges that produced it",
 };
 
-fn lineage_fingerprint(memory: &str, direction: MemoryLineageDirection, depth: u8) -> String {
-    let canon = serde_json::to_string(&(memory, format!("{direction:?}"), depth))
+fn lineage_fingerprint(
+    memory: &str,
+    direction: MemoryLineageDirection,
+    depth: u8,
+    edges: EdgeScope,
+) -> String {
+    let canon = serde_json::to_string(&(memory, format!("{direction:?}"), depth, edges.as_str()))
         .expect("fingerprint canon serializes");
     wire_cursor::fingerprint(&canon)
 }
@@ -181,10 +191,11 @@ pub async fn walk_memory_lineage(
     let start = ctx.resolve_memory(&args.memory)?;
     let limit = super::resolve_page_limit(Some(args.limit))?;
     let direction = MemoryLineageDirection::from(args.direction);
+    let edges = args.edges;
     let depth = u8::try_from(args.depth)
         .unwrap_or(MAX_DEPTH)
         .clamp(1, MAX_DEPTH);
-    let fingerprint = lineage_fingerprint(&args.memory, direction, depth);
+    let fingerprint = lineage_fingerprint(&args.memory, direction, depth, edges);
     let engine = ctx.engine();
     if matches!(direction, MemoryLineageDirection::Ancestors)
         && crate::memory_store_number(start.into_inner()) != engine.store_number()
@@ -197,7 +208,7 @@ pub async fn walk_memory_lineage(
         .map(|raw| LINEAGE_CURSOR.decode(&fingerprint, raw))
         .transpose()?;
     if matches!(direction, MemoryLineageDirection::Ancestors) {
-        let page = walk_ancestors(&ctx, engine, start, depth, limit, after).await?;
+        let page = walk_ancestors(&ctx, engine, start, edges, depth, limit, after).await?;
         let Some(page) = page else {
             return Err(ToolError::memory_not_found(&args.memory));
         };
@@ -221,6 +232,7 @@ pub async fn walk_memory_lineage(
                 owner: ctx.owner(),
                 start_memory_id: start,
                 direction,
+                edges,
                 depth,
                 limit,
                 after,
@@ -305,6 +317,7 @@ async fn remote_ancestors(
     let page = crate::storage_ports::other_stores::RemoteAncestorsPage {
         depth,
         limit,
+        edges: args.edges,
         cursor: args
             .cursor
             .as_deref()
@@ -421,6 +434,7 @@ async fn walk_ancestors(
     ctx: &ToolCtx,
     engine: &crate::Engine,
     start: MemoryId,
+    edges: EdgeScope,
     depth: u8,
     limit: u32,
     after: Option<MemoryLineageCursor>,
@@ -440,7 +454,7 @@ async fn walk_ancestors(
     // Each other-store leaf is read once per page, however often it widens.
     let mut leaves = RemoteLeaves::new();
     loop {
-        let walk = collect_ancestor_hops(ctx, engine, start, depth, resume, bound).await?;
+        let walk = collect_ancestor_hops(ctx, engine, start, edges, depth, resume, bound).await?;
         let seen = AncestorSeen::read(ctx, engine, start, &walk.hops, leaves).await?;
         let capped = walk.hops.iter().position(
             |hop| matches!(hop.edge.target, AncestorTarget::Remote(id) if seen.remote.capped(id)),
@@ -491,6 +505,7 @@ async fn collect_ancestor_hops(
     ctx: &ToolCtx,
     engine: &crate::Engine,
     start: MemoryId,
+    edges: EdgeScope,
     depth: u8,
     (start_distance, keyset): (u8, Option<(uuid::Uuid, uuid::Uuid)>),
     bound: usize,
@@ -503,7 +518,7 @@ async fn collect_ancestor_hops(
         if frontier.is_empty() {
             break;
         }
-        let level = super::ancestry::ancestor_edges(engine, ctx, &frontier).await?;
+        let level = super::ancestry::ancestor_edges(engine, ctx, &frontier, edges).await?;
         let mut next: Vec<MemoryId> = Vec::new();
         for edge in &level {
             if let AncestorTarget::Local(id) = edge.target
@@ -786,7 +801,7 @@ mod tests {
         StoreCaller, StoreInfo,
     };
     use crate::verbs::query::{MemoryLineageCursor, MemoryLineageDirection};
-    use crate::{MemoryId, UserId};
+    use crate::{EdgeScope, MemoryId, UserId};
     use futures::future::BoxFuture;
 
     /// The cursor binds memory, direction, and depth; any of the three
@@ -887,9 +902,14 @@ mod tests {
     }
 
     #[test]
-    fn lineage_cursor_binds_memory_direction_and_depth() {
+    fn lineage_cursor_binds_memory_direction_depth_and_edges() {
         let memory = "018f0000-0000-7000-8000-000000000001";
-        let fingerprint = lineage_fingerprint(memory, MemoryLineageDirection::Ancestors, 3);
+        let fingerprint = lineage_fingerprint(
+            memory,
+            MemoryLineageDirection::Ancestors,
+            3,
+            EdgeScope::Structural,
+        );
         let cursor = MemoryLineageCursor {
             distance: 2,
             source: crate::EntityRef::Memory(crate::MemoryId::new(uuid::Uuid::now_v7())),
@@ -902,12 +922,24 @@ mod tests {
         assert_eq!(decoded, cursor);
 
         for other in [
-            lineage_fingerprint(memory, MemoryLineageDirection::Descendants, 3),
-            lineage_fingerprint(memory, MemoryLineageDirection::Ancestors, 4),
+            lineage_fingerprint(
+                memory,
+                MemoryLineageDirection::Descendants,
+                3,
+                EdgeScope::Structural,
+            ),
+            lineage_fingerprint(
+                memory,
+                MemoryLineageDirection::Ancestors,
+                4,
+                EdgeScope::Structural,
+            ),
+            lineage_fingerprint(memory, MemoryLineageDirection::Ancestors, 3, EdgeScope::All),
             lineage_fingerprint(
                 "018f0000-0000-7000-8000-000000000002",
                 MemoryLineageDirection::Ancestors,
                 3,
+                EdgeScope::Structural,
             ),
         ] {
             let err = LINEAGE_CURSOR

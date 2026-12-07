@@ -33,7 +33,7 @@ fn args(mode: SearchMemoriesMode) -> SearchMemoriesArgs {
         order: SearchOrder::Relevance,
         min_score: None,
         semantic_weight: None,
-        include_neighbor_edges: false,
+        neighbor_edges: crate::NeighborEdges::None,
         include_body: false,
         body_max_chars: None,
         spaces: Vec::new(),
@@ -2374,7 +2374,7 @@ mod other_stores {
             semantic_weight: None,
             include_body: false,
             body_max_chars: crate::MAX_TEXT_CAP_CHARS,
-            include_neighbor_edges: false,
+            neighbor_edges: crate::NeighborEdges::None,
         }
     }
 
@@ -2687,7 +2687,11 @@ mod other_stores {
             request.min_score = Some(0.4);
             request.semantic_weight = matches!(mode, SearchMemoriesMode::Hybrid).then_some(0.7);
             request.include_body = matches!(mode, SearchMemoriesMode::Hybrid);
-            request.include_neighbor_edges = request.include_body;
+            request.neighbor_edges = if request.include_body {
+                crate::NeighborEdges::Structural
+            } else {
+                crate::NeighborEdges::None
+            };
             request.body_max_chars = request.include_body.then_some(3);
             let semantic_weight = request.semantic_weight;
             let ctx = remote_ctx(&port);
@@ -2721,7 +2725,11 @@ mod other_stores {
                     } else {
                         crate::MAX_TEXT_CAP_CHARS
                     },
-                    include_neighbor_edges: matches!(mode, SearchMemoriesMode::Hybrid),
+                    neighbor_edges: if matches!(mode, SearchMemoriesMode::Hybrid) {
+                        crate::NeighborEdges::Structural
+                    } else {
+                        crate::NeighborEdges::None
+                    },
                 }]
             );
         }
@@ -2940,7 +2948,7 @@ mod other_stores {
 
     #[test]
     fn a_stores_edges_follow_its_own_surviving_hits() {
-        for include_neighbor_edges in [true, false] {
+        for neighbor_edges in [crate::NeighborEdges::Structural, crate::NeighborEdges::None] {
             let local = local_hit();
             let local_id = local.memory_id;
             let (first, second) = (remote_hit(1), remote_hit(1));
@@ -2963,7 +2971,7 @@ mod other_stores {
                 unsearched_spaces: Vec::new(),
             };
             let request = RemoteSearch {
-                include_neighbor_edges,
+                neighbor_edges,
                 ..remote_request(2, SearchOrder::Relevance)
             };
             merge_store_hits(
@@ -2995,7 +3003,7 @@ mod other_stores {
                 .iter()
                 .map(|edge| (edge.source.clone(), edge.target.clone(), edge.kind))
                 .collect();
-            let expected = if include_neighbor_edges {
+            let expected = if neighbor_edges.is_enabled() {
                 // Out of and into a kept hit of store 1 stay; an edge of the
                 // cut hit, and store 1's edge onto store 0's hit, go.
                 vec![
@@ -3106,7 +3114,7 @@ mod other_stores {
         let mut request = remote_args(SearchMemoriesMode::Lexical);
         request.stores = Some(vec![1, 2]);
         request.include_body = true;
-        request.include_neighbor_edges = true;
+        request.neighbor_edges = crate::NeighborEdges::Structural;
         let output = SearchMemoriesTool::call(ctx, request).await.unwrap();
         assert_eq!(output.memories.len(), 1);
         assert_eq!(output.memories[0].store, Some(2));
@@ -3385,7 +3393,7 @@ async fn neighbor_edges_are_invariant_to_statement_grouping() {
     let make_search = || {
         let mut search = args(SearchMemoriesMode::Semantic);
         search.spaces = vec!["current".into(), owner_b.into_inner().to_string()];
-        search.include_neighbor_edges = true;
+        search.neighbor_edges = crate::NeighborEdges::Structural;
         search
     };
 

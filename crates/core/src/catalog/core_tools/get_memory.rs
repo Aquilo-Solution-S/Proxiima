@@ -3,8 +3,8 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::MemoryKind;
 use crate::engine::GetMemoryReadRequest;
+use crate::{MemoryKind, NeighborEdges};
 use crate::{ToolCtx, ToolError};
 
 use super::memory::search::{NeighborEdge, neighbor_edges_from_rows};
@@ -31,12 +31,15 @@ impl VersionSelector {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct GetMemoryArgs {
     /// Memory reference: Memory UUID.
     pub memory: String,
-    /// Include edges touching the memory. Default: false.
+    /// One-hop edges touching the memory: `none` (default), `structural`
+    /// (`origin` and `reference` pins), or `all` (structural pins first, then
+    /// session `read` pins).
     #[serde(default)]
-    pub expand_neighbors: bool,
+    pub neighbor_edges: NeighborEdges,
     /// Optional space key from `core_memory_spaces`. Local and remote reads
     /// reject a supplied key that is unknown or unreadable. The output
     /// reports the memory's own space.
@@ -111,7 +114,7 @@ pub async fn get_memory(ctx: ToolCtx, args: GetMemoryArgs) -> Result<GetMemoryOu
             &ctx,
             memory_id.into_inner(),
             args.version,
-            args.expand_neighbors,
+            args.neighbor_edges,
         )
         .await;
     }
@@ -120,7 +123,7 @@ pub async fn get_memory(ctx: ToolCtx, args: GetMemoryArgs) -> Result<GetMemoryOu
             ctx.authz(),
             &GetMemoryReadRequest {
                 memory_id,
-                include_neighbor_edges: args.expand_neighbors,
+                neighbor_edges: args.neighbor_edges,
                 at: args.version.read_at(),
             },
         )
@@ -138,29 +141,28 @@ pub async fn get_memory(ctx: ToolCtx, args: GetMemoryArgs) -> Result<GetMemoryOu
     let snapshot = response
         .memory
         .ok_or_else(|| ToolError::memory_not_found(&args.memory))?;
-    let neighbor_edges = if args.expand_neighbors {
-        Some(neighbor_edges_from_rows(&ctx, response.neighbor_edges))
-    } else {
-        None
-    };
+    let neighbor_edges = args
+        .neighbor_edges
+        .is_enabled()
+        .then(|| neighbor_edges_from_rows(&ctx, response.neighbor_edges));
     project_memory_snapshot(&ctx, snapshot, neighbor_edges)
 }
 
 /// A remote UUID read through the other-stores port, as the caller.
 /// The port supplies the memory's owner, payload and occurrence time, and
-/// with `expand_neighbors` the returned version's one-hop edges.
+/// when `neighbor_edges` is enabled, the returned version's one-hop edges.
 pub(super) async fn remote_memory_output(
     ctx: &ToolCtx,
     origin: uuid::Uuid,
     version: VersionSelector,
-    expand_neighbors: bool,
+    neighbor_edges: NeighborEdges,
 ) -> Result<GetMemoryOutput, ToolError> {
     let memory = match version {
         VersionSelector::Exact => super::other_stores::read_origin(ctx, origin).await?.1,
         VersionSelector::Head => super::other_stores::read_head(ctx, origin).await?,
     };
-    let neighbor_edges = if expand_neighbors {
-        let edges = super::other_stores::read_neighbor_edges(ctx, memory.handle).await?;
+    let neighbor_edges = if let Some(scope) = neighbor_edges.scope() {
+        let edges = super::other_stores::read_neighbor_edges(ctx, memory.handle, scope).await?;
         Some(
             edges
                 .into_iter()

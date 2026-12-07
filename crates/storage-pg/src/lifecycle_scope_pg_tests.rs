@@ -122,6 +122,7 @@ async fn walk_from(
                 owner,
                 start_memory_id: proxiima_core::MemoryId::new(start),
                 direction: MemoryLineageDirection::Descendants,
+                edges: proxiima_core::EdgeScope::Structural,
                 depth: 2,
                 limit: 50,
                 after: None,

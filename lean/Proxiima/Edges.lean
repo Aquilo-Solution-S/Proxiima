@@ -90,14 +90,67 @@ inductive Provenance where
   | none
   deriving DecidableEq
 
-/-- Local ancestor pin kinds by schema provenance. -/
-def localAncestorKinds : Provenance → List PinKind
-  | .undeclared | .originEdges => [.origin, .read]
-  | .payloadOnly => [.reference, .read]
-  | .none => [.read]
+/-- Which pin kinds a graph read includes. -/
+inductive EdgeScope where
+  /-- Authored provenance and references (`origin`, `reference`), excluding session `read` pins. -/
+  | structural
+  /-- Structural pins plus session `read` pins (`origin`, `reference`, `read`). -/
+  | all
+  deriving DecidableEq
 
-/-- Local descendant traversal follows origins and read context. -/
-def localDescendantKinds : List PinKind := [.origin, .read]
+/-- Whether and which one-hop pins a memory read or search returns. -/
+inductive NeighborEdges where
+  /-- Return no neighbor edges. -/
+  | none
+  /-- Return authored `origin` and `reference` pins, excluding `read` pins. -/
+  | structural
+  /-- Return structural pins first, filling any remaining cap with `read` pins. -/
+  | all
+  deriving DecidableEq
+
+/-- The edge scope a neighbor-edges setting requests, or none when disabled. -/
+def neighborEdgeScope : NeighborEdges → Option EdgeScope
+  | .none => .none
+  | .structural => .some .structural
+  | .all => .some .all
+
+/-- Whether an edge scope includes a pin kind. -/
+def edgeScopeIncludes : EdgeScope → PinKind → Bool
+  | .structural, .origin => true
+  | .structural, .reference => true
+  | .structural, .read => false
+  | .all, .origin => true
+  | .all, .reference => true
+  | .all, .read => true
+
+/-- A structural graph read excludes session read pins. -/
+theorem structural_excludes_read : edgeScopeIncludes .structural .read = false := by
+  decide
+
+/-- Local ancestor pin kinds by edge scope and schema provenance. -/
+def localAncestorKinds : EdgeScope → Provenance → List PinKind
+  | .structural, .undeclared | .structural, .originEdges => [.origin]
+  | .structural, .payloadOnly => [.reference]
+  | .structural, .none => []
+  | .all, .undeclared | .all, .originEdges => [.origin, .read]
+  | .all, .payloadOnly => [.reference, .read]
+  | .all, .none => [.read]
+
+/-- Structural ancestor traversal follows only authored origin or reference pins. -/
+theorem structural_ancestors_exclude_read (p : Provenance) :
+    localAncestorKinds .structural p = [.origin] ∨
+    localAncestorKinds .structural p = [.reference] ∨
+    localAncestorKinds .structural p = [] := by
+  cases p <;> decide
+
+/-- Local descendant pin kinds by edge scope. -/
+def localDescendantKinds : EdgeScope → List PinKind
+  | .structural => [.origin]
+  | .all => [.origin, .read]
+
+/-- Structural descendant traversal follows only authored origin pins. -/
+theorem structural_descendants_exclude_read :
+    localDescendantKinds .structural = [.origin] := rfl
 
 /-- Read pins yield to an origin, reference or fork anchor to the same target. -/
 def keepReadPin : (origin reference forkAnchor : Bool) → Bool

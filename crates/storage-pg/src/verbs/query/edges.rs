@@ -1,8 +1,8 @@
 use proxiima_core::SqlText;
-use proxiima_core::storage_ports::{InboundPinQuery, PinTargetKind};
+use proxiima_core::storage_ports::{InboundPinFilter, InboundPinQuery, PinTargetKind};
 use proxiima_core::verbs::query::{MemoryRow, SupersessionStatus};
 use proxiima_core::{
-    Edge, EdgeKind, GoalId, MemoryId, MemoryKind, MemoryPinField, OwnerId, PinNode, StorageError,
+    Edge, GoalId, MemoryId, MemoryKind, MemoryPinField, OwnerId, PinNode, StorageError,
     project_window_edges,
 };
 use sqlx::postgres::PgRow;
@@ -155,18 +155,18 @@ pub(crate) async fn load_inbound_pin_nodes_on_connection(
 #[must_use]
 pub fn inbound_pin_sql_for_tests(
     supersession: SupersessionStatus,
-    kind: Option<EdgeKind>,
+    kind: InboundPinFilter,
     target_kind: PinTargetKind,
 ) -> SqlText {
     inbound_pin_sql(supersession, kind, target_kind, false)
 }
 
 /// The page of pin carriers that pin any of `$1` through a column holding
-/// `target_kind` targets of `kind`: the columns come from the pin-column
+/// `target_kind` targets matching `kind`: the columns come from the pin-column
 /// table, so a Goal target scans only the Goal columns.
 fn inbound_pin_sql(
     supersession: SupersessionStatus,
-    kind: Option<EdgeKind>,
+    kind: InboundPinFilter,
     target_kind: PinTargetKind,
     filter_memory_kind: bool,
 ) -> SqlText {

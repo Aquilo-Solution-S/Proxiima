@@ -96,8 +96,8 @@ pub use host_state_lifecycle::{
     HostStateFactCopyLocator,
 };
 pub use memory::{
-    CitationPort, InboundPinQuery, MemoryAuthoringPort, MemoryInspectPort, MemoryReadPort,
-    OperatorWriteProof, PinTargetKind,
+    CitationPort, InboundPinFilter, InboundPinQuery, MemoryAuthoringPort, MemoryInspectPort,
+    MemoryReadPort, OperatorWriteProof, PinTargetKind,
 };
 pub use owner_inverse::{OwnerDropProofPort, OwnerEraseAuthorityPort, OwnerInversePort};
 pub use proof::{

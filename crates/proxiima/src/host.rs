@@ -511,8 +511,8 @@ pub use proxiima_core::{
     EmbeddingReconcileOutcome, EmbeddingReconcileScope, EmbeddingSpaceCounts,
     EmbeddingSpaceCoverage, EmbeddingSpaceRole, FactCitationReadRequest,
     FactsCitingObjectReadRequest, GetGraphReadRequest, GetGraphReadResponse, GroupMemberPage,
-    GroupMoveCounts, InboundPinQuery, MAX_EMBEDDING_DIAGNOSTIC_UNITS, MemoryCounts,
-    MemoryGraphPayloadRow, MemorySketch, PinNode, StoragePorts, UploadCompleted,
+    GroupMoveCounts, InboundPinFilter, InboundPinQuery, MAX_EMBEDDING_DIAGNOSTIC_UNITS,
+    MemoryCounts, MemoryGraphPayloadRow, MemorySketch, PinNode, StoragePorts, UploadCompleted,
     UploadCompletionExpectation, query::FactCitationPage, storage_ports::StoragePortsBuilder,
 };
 /// Host authentication: the argument and error types of
@@ -575,8 +575,9 @@ pub use proxiima_core::{
 /// [`FactCitationReadback`], [`EdgeFilter`], [`FactWriteCommand`]): a host that
 /// pages a query, reads the change history or follows an edge names them.
 pub use proxiima_core::{
-    Edge, EdgeEndpoint, EdgeKind, EdgeTargetProjection, EntityRef, query::FactCitationCursor,
-    query::GoalRow, query::MemoryLineageCursor, query::QueryCursor, query::QueryPage,
+    Edge, EdgeEndpoint, EdgeKind, EdgeScope, EdgeTargetProjection, EntityRef, NeighborEdges,
+    query::FactCitationCursor, query::GoalRow, query::MemoryLineageCursor, query::QueryCursor,
+    query::QueryPage,
 };
 /// What [`AuthzContext`] reports about its caller: the invoking tool
 /// [`AuthzContext::invoking_tool`] returns, and the refusal

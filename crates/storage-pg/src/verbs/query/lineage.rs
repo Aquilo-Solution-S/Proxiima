@@ -7,7 +7,8 @@ use proxiima_core::verbs::query::{
 };
 use proxiima_core::verbs::schema::MemorySearchProjection;
 use proxiima_core::{
-    Edge, EdgeEndpoint, EdgeKind, EntityRef, MemoryId, MemoryKind, OwnerId, SchemaId, StorageError,
+    Edge, EdgeEndpoint, EdgeKind, EdgeScope, EntityRef, MemoryId, MemoryKind, OwnerId, SchemaId,
+    StorageError,
 };
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -18,12 +19,10 @@ use crate::pin_fields;
 use crate::projection::{projection_key_ident, snippet_sql};
 use proxiima_core::{PgIdent, SqlText};
 
-/// Outbound origin and read pins of the frontier, newest `(src, tgt)` first.
-/// A target that is both an origin and a read of one source is its origin.
-/// The columns walked are the Memory-target Origin and Read ones of the pin
-/// table.
-///
-static ANCESTOR_HOP_SQL: LazyLock<SqlText> = LazyLock::new(|| {
+/// Storage-level ancestor hops over memory pin columns (`origins`, plus `reads`
+/// under [`EdgeScope::All`]). Wire-facing ancestor walks resolve schema-declared
+/// `PayloadOnly` references through `proxiima_core::catalog::core_tools::ancestry`.
+fn build_ancestor_hop_sql(scope: EdgeScope) -> SqlText {
     let mut sql = SqlText::new(
         "SELECT DISTINCT ON (m.t, pin)
        m.t AS src, m.kind AS src_kind, pin AS tgt,
@@ -36,7 +35,7 @@ static ANCESTOR_HOP_SQL: LazyLock<SqlText> = LazyLock::new(|| {
   FROM proxiima_core.live_memory m
   JOIN unnest(",
         )
-        .push_text(&pin_fields::lineage_pins("m."))
+        .push_text(&pin_fields::lineage_pins("m.", scope))
         .push(
             ") AS pin ON true
  WHERE m.t = ANY($1::uuid[])
@@ -46,12 +45,9 @@ static ANCESTOR_HOP_SQL: LazyLock<SqlText> = LazyLock::new(|| {
  LIMIT $5",
         );
     sql
-});
+}
 
-/// Children whose lineage pin columns overlap the frontier; `tgt` is only a
-/// parent in that frontier (not the child's other pins).
-///
-static DESCENDANT_HOP_SQL: LazyLock<SqlText> = LazyLock::new(|| {
+fn build_descendant_hop_sql(scope: EdgeScope) -> SqlText {
     let mut sql = SqlText::new(
         "SELECT DISTINCT ON (child.t, pin)
        child.t AS src, child.kind AS src_kind, pin AS tgt,
@@ -64,13 +60,13 @@ static DESCENDANT_HOP_SQL: LazyLock<SqlText> = LazyLock::new(|| {
   FROM proxiima_core.live_memory child
   JOIN unnest(",
         )
-        .push_text(&pin_fields::lineage_pins("child."))
+        .push_text(&pin_fields::lineage_pins("child.", scope))
         .push(
             ") AS pin ON true
  WHERE child.owner_id = ANY($2::uuid[])
    AND (",
         )
-        .push_text(&pin_fields::lineage_overlap("child."))
+        .push_text(&pin_fields::lineage_overlap("child.", scope))
         .push(
             ")
    AND pin = ANY($1::uuid[])
@@ -79,46 +75,91 @@ static DESCENDANT_HOP_SQL: LazyLock<SqlText> = LazyLock::new(|| {
  LIMIT $5",
         );
     sql
-});
+}
 
-static ANCESTOR_FRONTIER_SQL: LazyLock<SqlText> = LazyLock::new(|| {
+fn build_ancestor_frontier_sql(scope: EdgeScope) -> SqlText {
     let mut sql = SqlText::new(
         "SELECT DISTINCT pin
   FROM proxiima_core.live_memory m
   JOIN unnest(",
     );
-    sql.push_text(&pin_fields::lineage_pins("m.")).push(
+    sql.push_text(&pin_fields::lineage_pins("m.", scope)).push(
         ") AS pin ON true
  WHERE m.t = ANY($1::uuid[])
    AND m.owner_id = ANY($2::uuid[])",
     );
     sql
-});
+}
 
-static DESCENDANT_FRONTIER_SQL: LazyLock<SqlText> = LazyLock::new(|| {
+fn build_descendant_frontier_sql(scope: EdgeScope) -> SqlText {
     let mut sql = SqlText::new(
         "SELECT DISTINCT child.t
   FROM proxiima_core.live_memory child
  WHERE child.owner_id = ANY($2::uuid[])
    AND (",
     );
-    sql.push_text(&pin_fields::lineage_overlap("child."))
+    sql.push_text(&pin_fields::lineage_overlap("child.", scope))
         .push(")");
     sql
-});
+}
 
-#[cfg(any(test, feature = "testkit"))]
-#[doc(hidden)]
-#[must_use]
-pub fn ancestor_hop_sql_for_tests() -> &'static str {
-    ANCESTOR_HOP_SQL.as_str()
+static ANCESTOR_HOP_STRUCTURAL_SQL: LazyLock<SqlText> =
+    LazyLock::new(|| build_ancestor_hop_sql(EdgeScope::Structural));
+static ANCESTOR_HOP_ALL_SQL: LazyLock<SqlText> =
+    LazyLock::new(|| build_ancestor_hop_sql(EdgeScope::All));
+static DESCENDANT_HOP_STRUCTURAL_SQL: LazyLock<SqlText> =
+    LazyLock::new(|| build_descendant_hop_sql(EdgeScope::Structural));
+static DESCENDANT_HOP_ALL_SQL: LazyLock<SqlText> =
+    LazyLock::new(|| build_descendant_hop_sql(EdgeScope::All));
+static ANCESTOR_FRONTIER_STRUCTURAL_SQL: LazyLock<SqlText> =
+    LazyLock::new(|| build_ancestor_frontier_sql(EdgeScope::Structural));
+static ANCESTOR_FRONTIER_ALL_SQL: LazyLock<SqlText> =
+    LazyLock::new(|| build_ancestor_frontier_sql(EdgeScope::All));
+static DESCENDANT_FRONTIER_STRUCTURAL_SQL: LazyLock<SqlText> =
+    LazyLock::new(|| build_descendant_frontier_sql(EdgeScope::Structural));
+static DESCENDANT_FRONTIER_ALL_SQL: LazyLock<SqlText> =
+    LazyLock::new(|| build_descendant_frontier_sql(EdgeScope::All));
+
+fn hop_sql(direction: MemoryLineageDirection, scope: EdgeScope) -> &'static str {
+    match (direction, scope) {
+        (MemoryLineageDirection::Ancestors, EdgeScope::Structural) => {
+            ANCESTOR_HOP_STRUCTURAL_SQL.as_str()
+        }
+        (MemoryLineageDirection::Ancestors, EdgeScope::All) => ANCESTOR_HOP_ALL_SQL.as_str(),
+        (MemoryLineageDirection::Descendants, EdgeScope::Structural) => {
+            DESCENDANT_HOP_STRUCTURAL_SQL.as_str()
+        }
+        (MemoryLineageDirection::Descendants, EdgeScope::All) => DESCENDANT_HOP_ALL_SQL.as_str(),
+    }
+}
+
+fn frontier_sql(direction: MemoryLineageDirection, scope: EdgeScope) -> &'static str {
+    match (direction, scope) {
+        (MemoryLineageDirection::Ancestors, EdgeScope::Structural) => {
+            ANCESTOR_FRONTIER_STRUCTURAL_SQL.as_str()
+        }
+        (MemoryLineageDirection::Ancestors, EdgeScope::All) => ANCESTOR_FRONTIER_ALL_SQL.as_str(),
+        (MemoryLineageDirection::Descendants, EdgeScope::Structural) => {
+            DESCENDANT_FRONTIER_STRUCTURAL_SQL.as_str()
+        }
+        (MemoryLineageDirection::Descendants, EdgeScope::All) => {
+            DESCENDANT_FRONTIER_ALL_SQL.as_str()
+        }
+    }
 }
 
 #[cfg(any(test, feature = "testkit"))]
 #[doc(hidden)]
 #[must_use]
-pub fn descendant_hop_sql_for_tests() -> &'static str {
-    DESCENDANT_HOP_SQL.as_str()
+pub fn ancestor_hop_sql_for_tests(scope: EdgeScope) -> &'static str {
+    hop_sql(MemoryLineageDirection::Ancestors, scope)
+}
+
+#[cfg(any(test, feature = "testkit"))]
+#[doc(hidden)]
+#[must_use]
+pub fn descendant_hop_sql_for_tests(scope: EdgeScope) -> &'static str {
+    hop_sql(MemoryLineageDirection::Descendants, scope)
 }
 
 pub(crate) async fn walk_memory_lineage_on_connection(
@@ -149,16 +190,8 @@ pub(crate) async fn walk_memory_lineage_on_connection(
     // they are all redacted, so that the page can end on a named one.
     let mut fetch = page_len.saturating_add(1);
     loop {
-        let hops = walk_lineage_hops_on_connection(
-            connection,
-            req.direction,
-            start,
-            &owner_ids,
-            depth,
-            fetch,
-            req.after,
-        )
-        .await?;
+        let hops =
+            walk_lineage_hops_on_connection(connection, req, &owner_ids, depth, fetch).await?;
         let exhausted = hops.len() < fetch;
         if let Some(page) = assemble_lineage_page_on_connection(
             connection,
@@ -506,14 +539,15 @@ fn resume_point(after: Option<MemoryLineageCursor>) -> (u8, Option<(Uuid, Uuid)>
 
 async fn walk_lineage_hops_on_connection(
     connection: &mut PgConnection,
-    direction: MemoryLineageDirection,
-    start: Uuid,
+    req: &MemoryLineageRequest,
     owner_ids: &[Uuid],
     depth: u8,
     page_limit: usize,
-    after: Option<MemoryLineageCursor>,
 ) -> Result<Vec<WalkHop>, StorageError> {
-    let (start_d, mut keyset) = resume_point(after);
+    let direction = req.direction;
+    let scope = req.edges;
+    let start = req.start_memory_id.into_inner();
+    let (start_d, mut keyset) = resume_point(req.after);
     if start_d > depth {
         return Ok(Vec::new());
     }
@@ -524,7 +558,7 @@ async fn walk_lineage_hops_on_connection(
             return Ok(Vec::new());
         }
         frontier = take_unseen_frontier(
-            next_frontier_on_connection(connection, direction, &frontier, owner_ids).await?,
+            next_frontier_on_connection(connection, direction, scope, &frontier, owner_ids).await?,
             &mut seen,
         );
     }
@@ -535,6 +569,7 @@ async fn walk_lineage_hops_on_connection(
         let rows = hop_edges_on_connection(
             connection,
             direction,
+            scope,
             &frontier,
             owner_ids,
             keyset.take(),
@@ -557,7 +592,7 @@ async fn walk_lineage_hops_on_connection(
             break;
         }
         frontier = take_unseen_frontier(
-            next_frontier_on_connection(connection, direction, &frontier, owner_ids).await?,
+            next_frontier_on_connection(connection, direction, scope, &frontier, owner_ids).await?,
             &mut seen,
         );
         dist = dist.saturating_add(1);
@@ -572,6 +607,7 @@ fn take_unseen_frontier(next: Vec<Uuid>, seen: &mut HashSet<Uuid>) -> Vec<Uuid> 
 async fn hop_edges_on_connection(
     connection: &mut PgConnection,
     direction: MemoryLineageDirection,
+    scope: EdgeScope,
     frontier: &[Uuid],
     owner_ids: &[Uuid],
     after: Option<(Uuid, Uuid)>,
@@ -581,11 +617,7 @@ async fn hop_edges_on_connection(
         return Ok(Vec::new());
     }
     let (a, b) = after.map_or((None, None), |(a, b)| (Some(a), Some(b)));
-    let query = match direction {
-        MemoryLineageDirection::Ancestors => sqlx::query_as(ANCESTOR_HOP_SQL.as_str()),
-        MemoryLineageDirection::Descendants => sqlx::query_as(DESCENDANT_HOP_SQL.as_str()),
-    };
-    query
+    sqlx::query_as(hop_sql(direction, scope))
         .bind(frontier)
         .bind(owner_ids)
         .bind(a)
@@ -599,17 +631,14 @@ async fn hop_edges_on_connection(
 async fn next_frontier_on_connection(
     connection: &mut PgConnection,
     direction: MemoryLineageDirection,
+    scope: EdgeScope,
     frontier: &[Uuid],
     owner_ids: &[Uuid],
 ) -> Result<Vec<Uuid>, StorageError> {
     if frontier.is_empty() {
         return Ok(Vec::new());
     }
-    let query = match direction {
-        MemoryLineageDirection::Ancestors => sqlx::query_scalar(ANCESTOR_FRONTIER_SQL.as_str()),
-        MemoryLineageDirection::Descendants => sqlx::query_scalar(DESCENDANT_FRONTIER_SQL.as_str()),
-    };
-    query
+    sqlx::query_scalar(frontier_sql(direction, scope))
         .bind(frontier)
         .bind(owner_ids)
         .fetch_all(&mut *connection)
@@ -684,14 +713,20 @@ pub(super) async fn load_one_schema_snippets_on_connection(
 #[cfg(test)]
 mod tests {
 
-    use super::{ANCESTOR_HOP_SQL, DESCENDANT_HOP_SQL};
+    use super::{EdgeScope, MemoryLineageDirection, hop_sql};
 
     #[test]
     fn each_lineage_hop_pages_in_sql() {
-        assert!(
-            ANCESTOR_HOP_SQL.as_str().contains("LIMIT")
-                && DESCENDANT_HOP_SQL.as_str().contains("LIMIT"),
-            "each hop query must page in SQL"
-        );
+        for direction in [
+            MemoryLineageDirection::Ancestors,
+            MemoryLineageDirection::Descendants,
+        ] {
+            for scope in EdgeScope::ALL {
+                assert!(
+                    hop_sql(direction, scope).contains("LIMIT"),
+                    "each hop query must page in SQL ({direction:?}, {scope:?})"
+                );
+            }
+        }
     }
 }

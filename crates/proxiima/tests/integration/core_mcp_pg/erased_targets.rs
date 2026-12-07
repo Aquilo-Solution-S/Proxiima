@@ -77,7 +77,7 @@ async fn a_pin_to_an_erased_memory_reads_erased_target() {
             &tools,
             authz.clone(),
             personal,
-            &format!("proxiima://memory/{derived}?expand_neighbors=true"),
+            &format!("proxiima://memory/{derived}?neighbor_edges=structural"),
         )
         .await?;
         let targets = edge_targets(&read["neighbor_edges"]);
@@ -218,6 +218,7 @@ async fn a_page_cursor_names_no_erased_target() {
                         owner: personal,
                         start_memory_id: derived_id,
                         direction: proxiima::MemoryLineageDirection::Ancestors,
+                        edges: proxiima::EdgeScope::Structural,
                         depth: 2,
                         limit: 1,
                         after,

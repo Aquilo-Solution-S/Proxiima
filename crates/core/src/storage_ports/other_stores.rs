@@ -142,8 +142,8 @@ pub struct RemoteSearch {
     /// Effective cap for requested bodies in Unicode scalar values (Rust
     /// `char`s), resolved by core.
     pub body_max_chars: usize,
-    /// Return one-hop edges touching this store's hits when requested.
-    pub include_neighbor_edges: bool,
+    /// Which one-hop edges touching this store's hits to return.
+    pub neighbor_edges: crate::NeighborEdges,
 }
 
 /// One store's answer, including lexical fallback even when it found no hits.
@@ -374,7 +374,7 @@ pub enum RemoteEdgeTarget {
 }
 
 /// One edge touching a remote memory, as the owning store admits it to
-/// the caller for a search or a read with `expand_neighbors`.
+/// the caller for a search or a read with `neighbor_edges`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RemoteEdge {
     pub source: Uuid,
@@ -395,6 +395,7 @@ impl RemoteEdge {
 pub struct RemoteAncestorsPage {
     pub depth: u8,
     pub limit: u32,
+    pub edges: crate::EdgeScope,
     pub cursor: Option<String>,
 }
 
@@ -475,6 +476,15 @@ pub enum OtherStoresError {
     DuplicateStoreInInventory(u16),
     #[error("store returned memory {returned} for requested memory {requested}")]
     MismatchedMemory { requested: Uuid, returned: Uuid },
+    #[error(
+        "store returned edge kind '{}' outside requested edge scope '{}'",
+        returned.as_str(),
+        requested.as_str()
+    )]
+    UnexpectedEdgeKind {
+        requested: crate::EdgeScope,
+        returned: EdgeKind,
+    },
     #[error("store unavailable: {0}")]
     Unavailable(String),
     #[error("store cannot honor search: {0}")]
@@ -504,7 +514,7 @@ pub trait OtherStores: Send + Sync {
     /// Search one store as `caller`, in the requested order. Every supplied
     /// filter, score and output option, including an optional `query`,
     /// `exclude_schema_ids`, `include_body`, `body_max_chars` and
-    /// `include_neighbor_edges`, must be honored or refused with
+    /// `neighbor_edges`, must be honored or refused with
     /// [`OtherStoresError::UnsupportedSearch`]; never retry a weaker request.
     fn search<'a>(
         &'a self,
@@ -531,6 +541,7 @@ pub trait OtherStores: Send + Sync {
         &'a self,
         _caller: StoreCaller<'a>,
         _id: Uuid,
+        _scope: crate::EdgeScope,
     ) -> BoxFuture<'a, Result<RemoteGraphRead<Vec<RemoteEdge>>, OtherStoresError>> {
         Box::pin(async {
             Err(OtherStoresError::Unavailable(
@@ -659,23 +670,31 @@ impl OtherStoresService {
         &self,
         caller: StoreCaller<'_>,
         id: Uuid,
+        scope: crate::EdgeScope,
     ) -> Result<RemoteGraphRead<Vec<RemoteEdge>>, OtherStoresError> {
-        let read = tokio::time::timeout(self.timeout, self.port.neighbor_edges(caller, id))
+        let read = tokio::time::timeout(self.timeout, self.port.neighbor_edges(caller, id, scope))
             .await
             .unwrap_or_else(|_| Err(OtherStoresError::Unavailable("timed out".into())))?;
-        if let RemoteGraphRead::Found(edges) = &read
-            && let Some(stray) = edges.iter().find(|edge| !edge.touches(id))
-        {
-            return Err(OtherStoresError::MismatchedMemory {
-                requested: id,
-                returned: stray.source,
-            });
+        if let RemoteGraphRead::Found(edges) = &read {
+            if let Some(stray) = edges.iter().find(|edge| !edge.touches(id)) {
+                return Err(OtherStoresError::MismatchedMemory {
+                    requested: id,
+                    returned: stray.source,
+                });
+            }
+            if let Some(disallowed) = edges.iter().find(|edge| !scope.includes(edge.kind)) {
+                return Err(OtherStoresError::UnexpectedEdgeKind {
+                    requested: scope,
+                    returned: disallowed.kind,
+                });
+            }
         }
         Ok(read)
     }
 
     /// One remote ancestors page under the time bound. The page must hold
-    /// its start as the node at distance 0.
+    /// its start as the node at distance 0 and contain only edges admitted by
+    /// `page.edges`.
     ///
     /// # Errors
     ///
@@ -705,6 +724,16 @@ impl OtherStoresService {
                 return Err(OtherStoresError::MismatchedMemory {
                     requested: id,
                     returned,
+                });
+            }
+            if let Some(disallowed) = ancestors
+                .edges
+                .iter()
+                .find(|edge| !page.edges.includes(edge.kind))
+            {
+                return Err(OtherStoresError::UnexpectedEdgeKind {
+                    requested: page.edges,
+                    returned: disallowed.kind,
                 });
             }
         }

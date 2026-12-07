@@ -423,6 +423,66 @@ fn a_named_target_matches_ledger_vectors() {
 }
 
 #[test]
+fn edge_scope_and_neighbor_edges_match_ledger_vectors() {
+    use super::{EdgeScope, NeighborEdges};
+
+    // `Proxiima.Edges.edgeScopeIncludes` and `Proxiima.Edges.structural_excludes_read`.
+    for row in ledger_rows::<(EdgeScope, EdgeKind), bool>(
+        "Proxiima.Edges.edgeScopeIncludes",
+        EdgeScope::ALL.len() * EdgeKind::ALL.len(),
+    ) {
+        let (scope, kind) = row.input;
+        assert_eq!(scope.includes(kind), row.out, "{scope:?} {kind:?}");
+    }
+    assert!(!EdgeScope::Structural.includes(EdgeKind::Read));
+
+    // `Proxiima.Edges.neighborEdgeScope`.
+    for row in ledger_rows::<[NeighborEdges; 1], Option<EdgeScope>>(
+        "Proxiima.Edges.neighborEdgeScope",
+        NeighborEdges::ALL.len(),
+    ) {
+        let [setting] = row.input;
+        assert_eq!(setting.scope(), row.out, "{setting:?}");
+        assert_eq!(setting.is_enabled(), row.out.is_some(), "{setting:?}");
+    }
+
+    // `Proxiima.Edges.localDescendantKinds` and `Proxiima.Edges.structural_descendants_exclude_read`.
+    for row in ledger_rows::<[EdgeScope; 1], Vec<EdgeKind>>(
+        "Proxiima.Edges.localDescendantKinds",
+        EdgeScope::ALL.len(),
+    ) {
+        let [scope] = row.input;
+        assert_eq!(
+            scope.local_descendant_kinds(),
+            row.out.as_slice(),
+            "{scope:?}"
+        );
+    }
+
+    // `Proxiima.Edges.localAncestorKinds` and `Proxiima.Edges.structural_ancestors_exclude_read`.
+    for row in ledger_rows::<(EdgeScope, String), Vec<EdgeKind>>(
+        "Proxiima.Edges.localAncestorKinds",
+        EdgeScope::ALL.len() * 4,
+    ) {
+        let (scope, provenance_name) = row.input;
+        let provenance = match provenance_name.as_str() {
+            "undeclared" => None,
+            "originEdges" => Some(crate::spiice::Provenance::OriginEdges),
+            "payloadOnly" => Some(crate::spiice::Provenance::PayloadOnly {
+                subject_columns: &[],
+            }),
+            "none" => Some(crate::spiice::Provenance::None),
+            other => panic!("unknown provenance {other}"),
+        };
+        assert_eq!(
+            scope.local_ancestor_kinds(provenance),
+            row.out.as_slice(),
+            "{scope:?} {provenance_name}"
+        );
+    }
+}
+
+#[test]
 fn a_page_that_leaves_edges_ends_on_one_its_reader_may_name() {
     // `n` names a target; `r` is redacted.
     let cut = |edges: &str, limit| page_end(edges.len(), limit, |at| &edges[at..=at] == "n");

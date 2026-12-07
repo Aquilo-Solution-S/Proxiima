@@ -1654,7 +1654,7 @@ const RESOURCES: &[ResourceContract] = &[
         answer: ResourceAnswer::of::<GetGraphOutput>(),
     },
     ResourceContract {
-        uri_template: "proxiima://memory/{id}{?expand_neighbors,version,space}",
+        uri_template: "proxiima://memory/{id}{?neighbor_edges,version,space}",
         path: "memory",
         name: "proxiima-memory",
         title: "Proxiima Memory",
@@ -1687,7 +1687,7 @@ const RESOURCES: &[ResourceContract] = &[
         answer: ResourceAnswer::of::<GetMemoriesOutput>(),
     },
     ResourceContract {
-        uri_template: "proxiima://memory/{id}/lineage{?direction,depth,limit,cursor}",
+        uri_template: "proxiima://memory/{id}/lineage{?direction,depth,limit,cursor,edges}",
         path: "memory",
         name: "proxiima-memory-lineage",
         title: "Proxiima Memory Lineage",

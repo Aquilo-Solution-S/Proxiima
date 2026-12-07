@@ -226,7 +226,7 @@ async fn goal_route_counts_latest_visible_series_once() {
             semantic: None,
         },
         include_body: false,
-        include_neighbor_edges: false,
+        neighbor_edges: proxiima::NeighborEdges::None,
     };
     let mut listing_request = search_request.clone();
     listing_request.search.query = None;
@@ -244,7 +244,7 @@ async fn goal_route_counts_latest_visible_series_once() {
             &guest_auth,
             &GetMemoryReadRequest {
                 memory_id: first,
-                include_neighbor_edges: false,
+                neighbor_edges: proxiima::NeighborEdges::None,
                 at: proxiima::host::ReadAt::SeriesHead,
             },
         )
@@ -257,7 +257,7 @@ async fn goal_route_counts_latest_visible_series_once() {
             &guest_auth,
             &GetMemoryReadRequest {
                 memory_id: published_note,
-                include_neighbor_edges: true,
+                neighbor_edges: proxiima::NeighborEdges::Structural,
                 at: proxiima::host::ReadAt::Version,
             },
         )
@@ -296,7 +296,7 @@ async fn goal_route_counts_latest_visible_series_once() {
     search_request.search.query = None;
     search_request.search.order = SearchOrder::Recency;
     search_request.include_body = true;
-    search_request.include_neighbor_edges = true;
+    search_request.neighbor_edges = proxiima::NeighborEdges::Structural;
     let listing = host
         .engine
         .search(&guest_auth, &search_request)
@@ -333,7 +333,7 @@ async fn goal_route_counts_latest_visible_series_once() {
                     semantic: None,
                 },
                 include_body: false,
-                include_neighbor_edges: false,
+                neighbor_edges: proxiima::NeighborEdges::None,
             },
         )
         .await;
@@ -363,7 +363,7 @@ async fn goal_route_counts_latest_visible_series_once() {
             &guest_auth,
             &GetMemoryReadRequest {
                 memory_id: first,
-                include_neighbor_edges: false,
+                neighbor_edges: proxiima::NeighborEdges::None,
                 at: proxiima::host::ReadAt::Version,
             },
         )
@@ -442,7 +442,7 @@ async fn goal_route_counts_latest_visible_series_once() {
             &guest_auth,
             &GetMemoryReadRequest {
                 memory_id: stamp,
-                include_neighbor_edges: false,
+                neighbor_edges: proxiima::NeighborEdges::None,
                 at: proxiima::host::ReadAt::Version,
             },
         )
@@ -466,7 +466,7 @@ async fn goal_route_counts_latest_visible_series_once() {
             &guest_auth,
             &GetMemoryReadRequest {
                 memory_id: hidden_stamp,
-                include_neighbor_edges: false,
+                neighbor_edges: proxiima::NeighborEdges::None,
                 at: proxiima::host::ReadAt::Version,
             },
         )

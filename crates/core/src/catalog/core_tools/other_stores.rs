@@ -43,6 +43,7 @@ pub(crate) fn remote_read_error(id: uuid::Uuid, error: &OtherStoresError) -> Too
         OtherStoresError::Unavailable(_)
         | OtherStoresError::DeadlineExceeded
         | OtherStoresError::MismatchedMemory { .. }
+        | OtherStoresError::UnexpectedEdgeKind { .. }
         | OtherStoresError::LocalStoreInInventory(_)
         | OtherStoresError::DuplicateStoreInInventory(_)
         | OtherStoresError::UnsupportedSearch(_) => ToolError::StoreUnavailable {
@@ -83,9 +84,10 @@ pub(crate) async fn read_head(ctx: &ToolCtx, id: uuid::Uuid) -> Result<RemoteMem
 pub(crate) async fn read_neighbor_edges(
     ctx: &ToolCtx,
     id: uuid::Uuid,
+    scope: crate::EdgeScope,
 ) -> Result<Vec<RemoteEdge>, ToolError> {
     let service = service(ctx).ok_or_else(|| not_found(id))?;
-    match service.neighbor_edges_bounded(caller(ctx), id).await {
+    match service.neighbor_edges_bounded(caller(ctx), id, scope).await {
         Ok(RemoteGraphRead::Found(edges)) => Ok(edges),
         Ok(RemoteGraphRead::NotFound | RemoteGraphRead::Erased) => Err(not_found(id)),
         Err(error) => Err(remote_read_error(id, &error)),
@@ -286,7 +288,9 @@ pub(crate) async fn search_remotes(
             service.port().search(caller, *store, args),
         )
         .await
-        .map(|result| result.and_then(|result| checked_remote_hits(*store, result)));
+        .map(|result| {
+            result.and_then(|result| checked_remote_hits(*store, args.neighbor_edges, result))
+        });
         (*store, result)
     });
     let mut answered = Vec::new();
@@ -307,9 +311,10 @@ pub(crate) async fn search_remotes(
 }
 
 /// A port response belongs to the requested numbered store and its edges to
-/// its own hits, or the store did not answer safely.
+/// its own hits and requested edge scope, or the store did not answer safely.
 fn checked_remote_hits(
     store: u16,
+    neighbor_edges: crate::NeighborEdges,
     result: RemoteSearchResult,
 ) -> Result<RemoteSearchResult, OtherStoresError> {
     if result
@@ -320,6 +325,26 @@ fn checked_remote_hits(
         return Err(OtherStoresError::Unavailable(
             "search returned a memory from another store".into(),
         ));
+    }
+    match neighbor_edges.scope() {
+        Some(scope) => {
+            if let Some(disallowed) = result
+                .neighbor_edges
+                .iter()
+                .find(|edge| !scope.includes(edge.kind))
+            {
+                return Err(OtherStoresError::UnexpectedEdgeKind {
+                    requested: scope,
+                    returned: disallowed.kind,
+                });
+            }
+        }
+        None if !result.neighbor_edges.is_empty() => {
+            return Err(OtherStoresError::Unavailable(
+                "search returned neighbor edges when none were requested".into(),
+            ));
+        }
+        None => {}
     }
     if result
         .neighbor_edges

@@ -161,16 +161,17 @@ async fn host_bearer_lists_all_tools_without_origin() -> Result<(), Box<dyn std:
                 .and_then(serde_json::Value::as_str)
         })
         .collect();
-    assert!(template_uris.contains(&"proxiima://memory/{id}{?expand_neighbors,version,space}"));
+    assert!(template_uris.contains(&"proxiima://memory/{id}{?neighbor_edges,version,space}"));
     assert!(template_uris.contains(&"proxiima://memories{?ids}"));
     assert!(
-        template_uris.contains(&"proxiima://memory/{id}/lineage{?direction,depth,limit,cursor}")
+        template_uris
+            .contains(&"proxiima://memory/{id}/lineage{?direction,depth,limit,cursor,edges}")
     );
     assert!(
         !template_uris
             .iter()
             .any(|uri| uri.contains("proxiima://edges")),
-        "proxiima://edges is not a resource; catalog is expand_neighbors/lineage: {template_uris:?}"
+        "proxiima://edges is not a resource; catalog is neighbor_edges/lineage: {template_uris:?}"
     );
 
     common::stop_server(handle, &db_name).await?;

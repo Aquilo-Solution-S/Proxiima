@@ -581,34 +581,42 @@ async fn hot_path_plans_use_expected_indexes() {
             "heads page must index memory_head; plan:\n{heads_plan}"
         );
 
-        let ancestor_explain = explain_json(ancestor_hop_sql_for_tests());
-        let plan: serde_json::Value = sqlx::query_scalar(ancestor_explain)
-            .bind(vec![child])
-            .bind(&owner_ids)
-            .bind(None::<Uuid>)
-            .bind(None::<Uuid>)
-            .bind(20_i64)
-            .fetch_one(&mut *tx)
-            .await?;
-        assert!(
-            plan.to_string().contains("memory_t_key") || plan.to_string().contains("Index Scan"),
-            "ancestor hop must use memory.t; plan:\n{plan}"
-        );
+        for scope in proxiima_core::EdgeScope::ALL {
+            let ancestor_explain = explain_json(ancestor_hop_sql_for_tests(scope));
+            let plan: serde_json::Value = sqlx::query_scalar(ancestor_explain)
+                .bind(vec![child])
+                .bind(&owner_ids)
+                .bind(None::<Uuid>)
+                .bind(None::<Uuid>)
+                .bind(20_i64)
+                .fetch_one(&mut *tx)
+                .await?;
+            assert!(
+                plan.to_string().contains("memory_t_key") || plan.to_string().contains("Index Scan"),
+                "ancestor hop ({scope:?}) must use memory.t; plan:\n{plan}"
+            );
 
-        let descendant_explain = explain_json(descendant_hop_sql_for_tests());
-        let plan: serde_json::Value = sqlx::query_scalar(descendant_explain)
-            .bind(vec![leaf])
-            .bind(&owner_ids)
-            .bind(None::<Uuid>)
-            .bind(None::<Uuid>)
-            .bind(20_i64)
-            .fetch_one(&mut *tx)
-            .await?;
-        assert_origin_overlap_index(&plan, "descendant hop");
+            let descendant_explain = explain_json(descendant_hop_sql_for_tests(scope));
+            let plan: serde_json::Value = sqlx::query_scalar(descendant_explain)
+                .bind(vec![leaf])
+                .bind(&owner_ids)
+                .bind(None::<Uuid>)
+                .bind(None::<Uuid>)
+                .bind(20_i64)
+                .fetch_one(&mut *tx)
+                .await?;
+            assert_origin_overlap_index(&plan, &format!("descendant hop ({scope:?})"));
+            if scope == proxiima_core::EdgeScope::Structural {
+                assert!(
+                    !plan.to_string().contains("reads"),
+                    "structural descendant hop must not touch reads index; plan:\n{plan}"
+                );
+            }
+        }
 
         let inbound = inbound_pin_sql_for_tests(
             SupersessionStatus::HeadsOnly,
-            Some(EdgeKind::Origin),
+            proxiima_core::InboundPinFilter::Only(EdgeKind::Origin),
             PinTargetKind::Memory,
         );
         let inbound_explain = explain_json(inbound);
@@ -620,6 +628,25 @@ async fn hot_path_plans_use_expected_indexes() {
             .fetch_one(&mut *tx)
             .await?;
         assert_origin_overlap_index(&plan, "inbound origin");
+
+        let inbound_structural = inbound_pin_sql_for_tests(
+            SupersessionStatus::HeadsOnly,
+            proxiima_core::InboundPinFilter::Scope(proxiima_core::EdgeScope::Structural),
+            PinTargetKind::Memory,
+        );
+        let inbound_structural_explain = explain_json(inbound_structural);
+        let plan: serde_json::Value = sqlx::query_scalar(inbound_structural_explain)
+            .bind(vec![leaf])
+            .bind(&owner_ids)
+            .bind(None::<Uuid>)
+            .bind(20_i64)
+            .fetch_one(&mut *tx)
+            .await?;
+        assert_origin_overlap_index(&plan, "inbound structural");
+        assert!(
+            !plan.to_string().contains("reads"),
+            "structural inbound must not touch reads index; plan:\n{plan}"
+        );
 
         let claim_explain = explain_json(claim_embedding_jobs_sql_for_tests());
         let plan: serde_json::Value = sqlx::query_scalar(claim_explain)

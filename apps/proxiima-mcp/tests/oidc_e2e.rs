@@ -1128,7 +1128,7 @@ async fn archive_history(
                 &authz,
                 &GetMemoryReadRequest {
                     memory_id: written.memory_id,
-                    include_neighbor_edges: false,
+                    neighbor_edges: proxiima_core::NeighborEdges::None,
                     at: ReadAt::Version,
                 },
             )
