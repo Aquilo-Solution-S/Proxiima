@@ -1558,18 +1558,15 @@ async fn query_on_a_write_action_is_405_with_allow_post() {
     assert_eq!(answer.header(header::ALLOW), Some("POST"));
 }
 
-/// Read/write is resolved per action, never inherited from the parent tool.
-/// `core_membership` is a write-annotated dispatcher with one read-only leaf;
-/// gating on the tool would strip `QUERY` from a genuine read, and — the
-/// direction that actually bites — would hand `QUERY` to a write the day one
-/// is added under a read-only parent.
+/// Listing members is its own read, so QUERY reaches that tool and not the
+/// membership writes.
 #[tokio::test]
-async fn a_read_only_action_under_a_write_parent_keeps_query() {
+async fn the_member_list_keeps_query_and_the_writes_refuse_it() {
     let router = app(host());
     let ctx = auth(ToolScope::All);
 
     for (uri, sibling) in [(
-        "/v1/tools/core_membership/list_members",
+        "/v1/tools/core_list_members",
         "/v1/tools/core_membership/add_member",
     )] {
         let read = call(

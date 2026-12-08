@@ -231,7 +231,7 @@ mod effect_tests {
         }
         for text in [
             crate::protocol::tool::CORE_SEARCH_MEMORIES,
-            "core_membership:list_members",
+            "core_list_members",
             crate::protocol::resource::MEMORY,
             crate::protocol::resource::HOW_TO,
         ] {
@@ -428,14 +428,14 @@ mod scope_key_tests {
     #[test]
     fn excluding_an_exact_action_key_keeps_its_siblings() {
         let registry = default_registry();
-        let excluded = "core_membership:list_members";
+        let excluded = "core_membership:remove_member";
         let sibling = "core_membership:add_member";
         let all = canonical_scope_keys(&registry);
-        let excluded = ScopeKey::parse(excluded).expect("read action key");
+        let excluded = ScopeKey::parse(excluded).expect("write action key");
         let sibling = ScopeKey::parse(sibling).expect("sibling action key");
         assert!(all.contains(&excluded));
         assert!(all.contains(&sibling));
-        let without = canonical_scope_keys_excluding(&registry, &["core_membership:list_members"]);
+        let without = canonical_scope_keys_excluding(&registry, &["core_membership:remove_member"]);
         assert!(!without.contains(&excluded));
         assert!(without.contains(&sibling));
         assert_eq!(without.len() + 1, all.len());

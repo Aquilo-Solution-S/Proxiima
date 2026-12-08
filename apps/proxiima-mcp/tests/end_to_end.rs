@@ -50,7 +50,9 @@ const OUTPUT_SCHEMA_URL: &str = "https://proxiima.test/core-fact-output.json";
 /// 33,760 when `core_search_memories` added a listing's `skip`.
 /// 33,904 when every tool declares readOnly, destructive and openWorld
 /// hints; `core_membership` names each action's authority, prose trimmed.
-const TOOLS_LIST_BUDGET: usize = 33_904;
+/// 34,143 when `list_members` left `core_membership` for its own
+/// `core_list_members`.
+const TOOLS_LIST_BUDGET: usize = 34_143;
 
 #[test]
 fn an_explicit_object_root_constrains_every_union_branch() {

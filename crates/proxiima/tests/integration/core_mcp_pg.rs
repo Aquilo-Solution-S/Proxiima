@@ -1033,9 +1033,10 @@ async fn facade_lists_and_dispatches_core_mcp_tools() {
         let palette_names: HashSet<_> = palette.into_iter().map(|tool| tool.name).collect();
         assert!(palette_names.contains("core_search_memories"));
         assert!(!palette_names.contains("core_remember"));
+        assert!(!palette_names.contains("core_membership"));
         assert!(
-            !palette_names.contains("core_membership"),
-            "an owner-audience read stays with the palette"
+            !palette_names.contains("core_list_members"),
+            "an owner-audience read stays with the palette that names it"
         );
         assert!(!palette_names.contains(retired_personality.as_str()));
 

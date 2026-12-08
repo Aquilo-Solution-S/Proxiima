@@ -36,7 +36,7 @@ pub use crate::storage_ports::other_stores::{NodeStatus, UnavailableReason};
 pub use episode::EpisodeCommitTool;
 pub use fact::CoreFactTool;
 pub use goal::CoreGoalTool;
-pub use membership::CoreMembershipTool;
+pub use membership::{CoreListMembersTool, CoreMembershipTool};
 pub use memory::{
     DeriveTool, ForgetTool, ForkTool, InterpretTool, RecordUtteranceTool, RememberTool, RestoreTool,
 };
@@ -109,6 +109,7 @@ fn install_substrate_tools(
     registry.try_add_tool::<CoreGoalTool>("core")?;
     registry.try_add_tool::<CoreFactTool>("core")?;
     registry.try_add_tool::<CoreMembershipTool>("core")?;
+    registry.try_add_tool::<CoreListMembersTool>("core")?;
     registry.try_add_tool::<CoreTransferTool>("core")?;
     registry.try_add_tool::<CoreUploadTool>("core")?;
     registry.try_add_tool::<RetentionTool>("core")?;
@@ -140,6 +141,7 @@ mod substrate_build_tests {
         assert!(names(&first).contains(&"core_fork"));
         assert!(names(&first).contains(&"core_goal"));
         assert!(names(&first).contains(&"core_set_retention"));
+        assert!(names(&first).contains(&"core_list_members"));
     }
 }
 

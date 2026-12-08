@@ -15,6 +15,7 @@ pub mod tool {
     pub const CORE_FORK: &str = "core_fork";
     pub const CORE_FACT: &str = "core_fact";
     pub const CORE_MEMBERSHIP: &str = "core_membership";
+    pub const CORE_LIST_MEMBERS: &str = "core_list_members";
     pub const CORE_TRANSFER: &str = "core_transfer";
     pub const CORE_UPLOAD: &str = "core_upload";
     pub const CORE_FORGET: &str = "core_forget";
@@ -43,7 +44,6 @@ pub mod action {
 
     pub const CORE_MEMBERSHIP_ADD_MEMBER: &str = "core_membership:add_member";
     pub const CORE_MEMBERSHIP_REMOVE_MEMBER: &str = "core_membership:remove_member";
-    pub const CORE_MEMBERSHIP_LIST_MEMBERS: &str = "core_membership:list_members";
 
     pub const CORE_TRANSFER_TO_OWNER: &str = "core_transfer:transfer_to_owner";
 

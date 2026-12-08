@@ -377,10 +377,11 @@ fn an_empty_served_palette_admits_reads_and_refuses_writes() {
     assert!(matches!(err, ToolError::NotAuthorized(ref t) if t == protocol_tool::CORE_REMEMBER));
 }
 
-/// #462: a dispatcher is judged per action, never by its tool-level
-/// join. `core_membership:list_members` reads, `core_membership:add_member` writes.
+/// A declared read is admitted when the deployment palette is empty; a
+/// membership write is not. The read is its own tool, so the write tool
+/// has no read action to admit.
 #[test]
-fn a_mixed_dispatcher_admits_only_its_read_action_outside_the_palette() {
+fn an_owner_read_is_admitted_outside_the_palette_and_a_membership_write_is_not() {
     let mut ctx = test_ctx(ToolScope::All);
     let authz = ctx
         .authz()
@@ -388,35 +389,42 @@ fn a_mixed_dispatcher_admits_only_its_read_action_outside_the_palette() {
         .with_served_surface(crate::ServedSurface::Palette(Vec::new()));
     ctx = ctx.with_authz(authz);
     ScopeGateBehavior::enforce_scope(
-        protocol_tool::CORE_MEMBERSHIP,
-        &serde_json::json!({ "action": "list_members" }),
+        protocol_tool::CORE_LIST_MEMBERS,
+        &serde_json::json!({}),
         &ctx,
     )
-    .expect("the read-only action is admitted");
+    .expect("the read-only tool is admitted");
     let err = ScopeGateBehavior::enforce_scope(
         protocol_tool::CORE_MEMBERSHIP,
         &serde_json::json!({ "action": "add_member" }),
         &ctx,
     )
-    .expect_err("the additive action is refused");
+    .expect_err("the write is refused");
+    assert!(matches!(err, ToolError::NotAuthorized(_)), "got {err:?}");
+    let err = ScopeGateBehavior::enforce_scope(
+        protocol_tool::CORE_MEMBERSHIP,
+        &serde_json::json!({ "action": "list_members" }),
+        &ctx,
+    )
+    .expect_err("list_members is not an action of the write tool");
     assert!(matches!(err, ToolError::NotAuthorized(_)), "got {err:?}");
 }
 
 /// An owner-audience read still needs its exact caller key.
 #[test]
 fn an_owner_audience_read_needs_the_palette() {
-    let args = serde_json::json!({ "action": "list_members" });
+    let args = serde_json::json!({});
     let err = ScopeGateBehavior::enforce_scope(
-        protocol_tool::CORE_MEMBERSHIP,
+        protocol_tool::CORE_LIST_MEMBERS,
         &args,
         &test_ctx(ToolScope::Palette(Vec::new())),
     )
     .expect_err("an owner-audience read omitted by the caller is refused");
     assert!(matches!(err, ToolError::NotAuthorized(_)), "got {err:?}");
     ScopeGateBehavior::enforce_scope(
-        protocol_tool::CORE_MEMBERSHIP,
+        protocol_tool::CORE_LIST_MEMBERS,
         &args,
-        &test_ctx(palette(&["core_membership:list_members"])),
+        &test_ctx(palette(&[protocol_tool::CORE_LIST_MEMBERS])),
     )
     .expect("the palette holds it");
 }
@@ -449,15 +457,15 @@ fn an_exact_caller_omits_reads_resources_and_the_guide() {
 
 #[test]
 fn deployment_serves_an_owner_read_when_the_caller_holds_it() {
-    let mut ctx = test_ctx(palette(&["core_membership:list_members"]));
+    let mut ctx = test_ctx(palette(&[protocol_tool::CORE_LIST_MEMBERS]));
     let authz = ctx
         .authz()
         .clone()
         .with_served_surface(crate::ServedSurface::Palette(Vec::new()));
     ctx = ctx.with_authz(authz);
     ScopeGateBehavior::enforce_scope(
-        protocol_tool::CORE_MEMBERSHIP,
-        &serde_json::json!({"action":"list_members"}),
+        protocol_tool::CORE_LIST_MEMBERS,
+        &serde_json::json!({}),
         &ctx,
     )
     .expect("a declared owner read is mandatory deployment surface");

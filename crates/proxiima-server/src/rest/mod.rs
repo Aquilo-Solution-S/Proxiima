@@ -741,9 +741,9 @@ mod tests {
     }
 
     /// Read/write for an action route is resolved per action, never from the
-    /// parent tool. `core_membership` and `core_upload` are write-annotated
-    /// parents with a read-only leaf each; `core_fact` is the mirror case, a
-    /// read-only parent whose leaves must be re-checked rather than assumed.
+    /// parent tool. `core_upload` is a write-annotated parent; `core_fact` is
+    /// a read-only parent whose leaves must be re-checked rather than assumed.
+    /// Listing members is its own tool, so the membership writes have no read leaf.
     #[test]
     fn action_read_only_is_resolved_per_action_not_per_tool() {
         let registry = proxiima_core::SpiiceRegistry::new().freeze_or_panic_for_tests();
@@ -756,13 +756,14 @@ mod tests {
         };
 
         let membership = descriptor(protocol_tool::CORE_MEMBERSHIP);
-        assert!(!membership.is_read_only(), "parent is a write tool");
         assert!(
-            membership.action_is_read_only("list_members"),
-            "a read-only leaf must keep QUERY under a write parent"
+            !membership.is_read_only(),
+            "the membership writes are a write tool"
         );
+        assert!(!membership.action_is_read_only("list_members"));
         assert!(!membership.action_is_read_only("add_member"));
         assert!(!membership.action_is_read_only("remove_member"));
+        assert!(descriptor(protocol_tool::CORE_LIST_MEMBERS).is_read_only());
 
         let upload = descriptor(protocol_tool::CORE_UPLOAD);
         assert!(!upload.is_read_only(), "parent is a write tool");

@@ -853,12 +853,12 @@ mod tests {
     #[test]
     fn excluding_an_owner_read_keeps_it_served_without_granting_the_caller_its_key() {
         let registry = registry();
-        let name = "core_membership:list_members";
+        let name = "core_list_members";
         let scope = served_surface_excluding(&registry, &[name]);
         let declared = registry
-            .mcp_tool("core_membership")
-            .expect("the membership dispatcher")
-            .declaration(Some("list_members"));
+            .mcp_tool("core_list_members")
+            .expect("the member list")
+            .declaration(None);
         assert!(!configured(&scope, &key(name)));
         assert!(scope.admits(&key(name), declared));
         let capabilities = CapabilitySet {

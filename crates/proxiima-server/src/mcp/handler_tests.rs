@@ -954,16 +954,24 @@ fn a_viewer_sees_only_the_read_leaf_of_a_mixed_dispatcher() {
 }
 
 #[test]
-fn scoped_dispatcher_projection_preserves_allowed_argument_schema_metadata() {
+fn the_member_list_is_its_own_read_only_tool() {
     use proxiima_core::access::Role;
     use proxiima_core::{AuthPath, AuthzContext, GroupId, OwnerId, SpiiceRegistry, UserId};
 
     let registry = SpiiceRegistry::default().freeze_or_panic_for_tests();
-    let descriptor = registry
-        .list_mcp_tools()
-        .iter()
-        .find(|tool| tool.name == protocol_tool::CORE_MEMBERSHIP)
+    let membership = registry
+        .mcp_tool(protocol_tool::CORE_MEMBERSHIP)
         .expect("core membership dispatcher");
+    let listed = registry
+        .mcp_tool(protocol_tool::CORE_LIST_MEMBERS)
+        .expect("member list");
+    assert!(
+        membership
+            .action_arg_specs
+            .iter()
+            .all(|spec| spec.action != "list_members"),
+        "list_members is not an action of the write tool"
+    );
     let owner = OwnerId::from(GroupId::new(uuid::Uuid::now_v7()));
     let viewer = AuthContext {
         owner,
@@ -973,34 +981,27 @@ fn scoped_dispatcher_projection_preserves_allowed_argument_schema_metadata() {
             AuthPath::HostBearer,
         ),
     };
-    let projected = project_dispatcher_actions_for_auth(Caller::new(Some(&viewer)), descriptor);
-    assert_eq!(
-        projected["properties"]["action"]["enum"],
-        serde_json::json!(["list_members"])
+    let caller = Caller::new(Some(&viewer));
+    assert!(
+        !tool_allowed_for_auth(caller, membership),
+        "a viewer is not offered the membership writes"
     );
-    // The viewer's schema is `list_members`' own: its field, as declared,
-    // and nothing `add_member` / `remove_member` alone take.
-    let list_members = descriptor
-        .action_argument_schema("list_members")
-        .expect("list_members argument schema");
-    let fields: Vec<&String> = projected["properties"]
-        .as_object()
-        .expect("properties")
-        .keys()
-        .filter(|field| *field != "action")
-        .collect();
-    assert_eq!(
-        fields,
-        list_members["properties"]
-            .as_object()
-            .expect("list_members properties")
-            .keys()
-            .collect::<Vec<_>>()
+    assert!(tool_allowed_for_auth(caller, listed));
+    let hints = annotations_for_auth(caller, listed).expect("the read is listed");
+    assert_eq!(hints.read_only, Some(true));
+    assert_eq!(hints.destructive, Some(false));
+    assert_eq!(hints.open_world, Some(false));
+    // The listed schema is the read's own: its fields, and no action tag.
+    assert!(
+        listed
+            .args_schema
+            .get("properties")
+            .and_then(|props| props.get("action"))
+            .is_none()
     );
-    assert_eq!(
-        projected["properties"]["group"],
-        list_members["properties"]["group"]
-    );
+    assert!(listed.args_schema["properties"]["group"].is_object());
+    assert!(listed.args_schema["properties"]["limit"].is_object());
+    assert!(listed.args_schema["properties"]["cursor"].is_object());
 }
 
 /// The argv vocabulary classifies per command too, and an unannotated
@@ -1123,8 +1124,7 @@ fn denial_hints_exclude_actions_forbidden_by_the_owner_role() {
 
     assert_eq!(
         err.message,
-        "tool core_membership:add_member not authorized for this MCP token; allowed \
-             core_membership actions: list_members",
+        "tool core_membership:add_member not authorized for this MCP token",
     );
 }
 
@@ -1193,11 +1193,18 @@ fn core_tool_effects_encode_expected_semantics() {
     assert_eq!(goal.destructive, Some(true));
     assert_eq!(goal.idempotent, Some(false));
 
-    // One destructive action (`remove_member`) makes the dispatcher
+    // One destructive action (`remove_member`) makes the write tool
     // destructive, so a client asks before auto-approving any of it.
+    // The read is its own tool and says so.
     let membership = hints(protocol_tool::CORE_MEMBERSHIP);
     assert_eq!(membership.read_only, Some(false));
     assert_eq!(membership.destructive, Some(true));
+    assert_eq!(membership.open_world, Some(false));
+    let listed = hints(protocol_tool::CORE_LIST_MEMBERS);
+    assert_eq!(listed.read_only, Some(true));
+    assert_eq!(listed.destructive, Some(false));
+    assert_eq!(listed.open_world, Some(false));
+    assert_eq!(listed.idempotent, None);
 
     // Spiice-shipped / unknown tools are not in the substrate registry.
     assert!(registry.mcp_tool("company/upsert").is_none());
