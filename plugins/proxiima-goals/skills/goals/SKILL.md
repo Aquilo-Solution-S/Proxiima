@@ -8,11 +8,16 @@ description: Work with Goals in Proxiima. Frame a goal so its end can be checked
 The server's `proxiima://how-to` resource documents `core_goal`'s actions and
 fields, and the handles they take. This skill only puts them in order.
 
-1. **Look before you set.** Recall the Active Goals first (`core_recall`
-   returns the goals assigned to the Perspectives it finds, and the owner's
-   unassigned ones). Judgment: continue an existing goal when one already
-   names the objective. Why: a second goal for the same objective splits the
-   evidence and the children between two parents.
+1. **Look before you set.** List Active Goals through
+   `proxiima://goals{?state,space,limit,cursor}` (omit `space` to list every
+   readable goal, shared ones included; pass a `core_memory_spaces` key to
+   narrow to one space) or recall them through `core_recall` (which returns the
+   goals assigned to the Perspectives it finds, and the owner's unassigned
+   ones). Read one goal, with its evidence, motivations, children and bound
+   work, through `proxiima://goal/{id}`; walk its wider links through
+   `proxiima://goal/{id}/surroundings`. Judgment: continue an existing goal
+   when one already names the objective. Why: a second goal for the same
+   objective splits the evidence and the children between two parents.
 2. **Frame the goal so its end can be checked.** The title names the outcome;
    the text says how anyone would know it is done. Judgment: a goal is an
    intent that outlives a session, not a task log, so what happens along the
@@ -23,9 +28,12 @@ fields, and the handles they take. This skill only puts them in order.
    Abstractions) and pass its exact version in `motivated_by`. What supports
    the goal is observation: pass those Facts or Abstractions as `evidence`.
    Judgment: leave both out when nothing supports them yet, since both are
-   optional and a goal can take them later by `modify`. Why: a motivation
-   written into the goal's text cannot be recalled as a Perspective, and
-   evidence that is not cited cannot be walked to.
+   optional and a goal can take them later by `modify`; when a later
+   Perspective is shaped by an active goal, pass the goal's exact version in
+   `guided_by` on `core_interpret` or on `core_derive` with
+   `kind: "Perspective"`. Why: a motivation written into the goal's text cannot
+   be recalled as a Perspective, and evidence that is not cited cannot be walked
+   to.
 4. **Decompose only what has independently checkable parts.** Split into child
    goals when the parts can each be finished and verified on their own; do it
    in one `decompose` call with one `idempotency_key`, so a retry replays
@@ -38,16 +46,20 @@ fields, and the handles they take. This skill only puts them in order.
    a stale one. Granting, publishing and binding return the stable
    `goal_handle`, which does not change. `decompose` leaves the parent's head
    as it is and returns one head per child. Take the handle from the last
-   reply or from a fresh read, never from earlier in the conversation. Pause
-   (`pending=keep` unless the queued work no longer makes sense) when the goal
-   is blocked, and `abandon` one that no longer matters rather than leaving it
-   Active.
-6. **Ask before you disclose.** Granting access and publishing hand a goal or
-   a memory to someone else. Confirm with the user who gets it, how much they
-   may read and write, and which exact memory version is published; start
-   with the narrowest ceilings that serve the purpose, and revoke or
-   unpublish when the need ends. Why: a grant or a publication is outward
-   facing, and the server treats both as disclosure.
+   reply or from a fresh read (`proxiima://goal/{id}`), never from earlier in
+   the conversation. Pause (`pending=keep` unless the queued work no longer
+   makes sense) when the goal is blocked, and `abandon` one that no longer
+   matters rather than leaving it Active.
+6. **Ask before you disclose.** Granting access, publishing and binding work
+   open a goal or memory to collaborators. Confirm with the user who gets
+   access, how much they may read and write, and which exact memory version is
+   published; start with the narrowest ceilings that serve the purpose, and
+   revoke or unpublish when the need ends. Binding a memory `series` (the
+   `series` field of a `proxiima://memory/{id}` read) with `core_goal`
+   `bind_work` (`goal_handle` and `series`) lets the goal's collaborators read
+   and edit that series; confirm it like a grant, and `unbind_work` when the
+   shared editing ends. Why: granting, publishing and binding are outward
+   facing, and the server treats all three as disclosure.
 7. **Close with evidence.** When the check from step 2 holds, `mark_achieved`
    and cite the Facts or Abstractions that show it. Judgment: close a goal
    only when its check holds, not when the work merely stopped. Example: cite
