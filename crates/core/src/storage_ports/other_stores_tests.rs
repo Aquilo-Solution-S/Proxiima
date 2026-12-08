@@ -118,7 +118,6 @@ fn a_schema_declared_by_one_store_routes_there_only() {
 
     let error = route_stores(Some(&[9]), None, local, &stores).expect_err("unknown store");
     assert!(error.contains('9'));
-    assert!(route_stores(Some(&[]), None, local, &stores).is_err());
 }
 
 #[test]

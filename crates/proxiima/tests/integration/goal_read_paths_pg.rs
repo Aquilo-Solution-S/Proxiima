@@ -205,6 +205,7 @@ async fn goal_route_counts_latest_visible_series_once() {
         .expect("grant");
     let mut search_request = SearchReadRequest {
         search: MemorySearchRequest {
+            skip: 0,
             scope: MemorySearchScope::Readable,
             read_owners: Vec::new(),
             query: Some("private successor".into()),
@@ -312,6 +313,7 @@ async fn goal_route_counts_latest_visible_series_once() {
             &guest_auth,
             &SearchReadRequest {
                 search: MemorySearchRequest {
+                    skip: 0,
                     scope: MemorySearchScope::Owner(owner_id),
                     read_owners: Vec::new(),
                     query: Some("published".into()),
@@ -596,6 +598,7 @@ async fn a_goal_reader_searches_a_fenced_owner_at_its_minimum_revision_only() {
     let mut values = vec![0.0; EmbeddingDim::D384.width()];
     values[0] = 1.0;
     let search = |revision| MemorySearchRequest {
+        skip: 0,
         scope: MemorySearchScope::Readable,
         read_owners: vec![owner_id],
         query: Some("published stamp".into()),

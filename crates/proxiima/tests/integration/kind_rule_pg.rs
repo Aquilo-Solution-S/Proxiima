@@ -379,6 +379,40 @@ async fn assert_reads_as(
         }
     }
 
+    // A listing's window counts only rows the role reads: the kinds above
+    // its limit, newer than the Fact, move nothing. The window asks one row
+    // less, so it ends where the unskipped page does even when more rows exist.
+    let listed = |out: &Value| -> TestResult<Vec<Value>> {
+        Ok(out["memories"]
+            .as_array()
+            .ok_or("memories")?
+            .iter()
+            .map(|hit| hit["memory_id"].clone())
+            .collect())
+    };
+    let whole = call(
+        tools,
+        &authz,
+        group,
+        "core_search_memories",
+        json!({"order": "recency", "limit": 50}),
+    )
+    .await?;
+    let whole = listed(&whole)?;
+    let window = call(
+        tools,
+        &authz,
+        group,
+        "core_search_memories",
+        json!({"order": "recency", "limit": 49, "skip": 1}),
+    )
+    .await?;
+    assert_eq!(
+        listed(&window)?,
+        whole.get(1..).unwrap_or_default(),
+        "{name} window"
+    );
+
     for (kind, t) in ids {
         let read = engine
             .get_memory(

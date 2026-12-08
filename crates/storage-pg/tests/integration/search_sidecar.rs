@@ -81,6 +81,7 @@ fn test_semantic(vector: Vec<f32>) -> proxiima_core::SpaceVector {
 
 fn search_req(owner: OwnerId, query: &str) -> MemorySearchRequest {
     MemorySearchRequest {
+        skip: 0,
         scope: proxiima_core::verbs::query::MemorySearchScope::Owner(owner),
         read_owners: vec![owner],
         query: Some(query.into()),

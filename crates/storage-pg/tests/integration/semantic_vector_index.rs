@@ -178,6 +178,7 @@ fn vector(score: f32) -> SpaceVector {
 
 fn request(owner: OwnerId) -> MemorySearchRequest {
     MemorySearchRequest {
+        skip: 0,
         scope: proxiima_core::verbs::query::MemorySearchScope::Owner(owner),
         read_owners: vec![owner],
         query: Some("unrelated lexical text".into()),
@@ -202,6 +203,7 @@ fn request(owner: OwnerId) -> MemorySearchRequest {
 
 fn readable_request(source_owner: OwnerId) -> MemorySearchRequest {
     MemorySearchRequest {
+        skip: 0,
         scope: proxiima_core::verbs::query::MemorySearchScope::Readable,
         read_owners: vec![source_owner],
         query: Some("unrelated lexical text".into()),
@@ -226,6 +228,7 @@ fn readable_request(source_owner: OwnerId) -> MemorySearchRequest {
 
 fn readable_perspective_request(source_owner: OwnerId) -> MemorySearchRequest {
     MemorySearchRequest {
+        skip: 0,
         scope: proxiima_core::verbs::query::MemorySearchScope::Readable,
         read_owners: vec![source_owner],
         query: Some("unrelated lexical text".into()),
@@ -468,6 +471,7 @@ async fn a_vector_read_admits_every_owner_it_reads() -> TestResult {
         .await?;
         let scope = owner_scope_for_tests(&[fenced, unfenced]);
         let both = MemorySearchRequest {
+            skip: 0,
             scope: proxiima_core::verbs::query::MemorySearchScope::Owners(vec![fenced, unfenced]),
             read_owners: vec![fenced, unfenced],
             ..request(fenced)
@@ -477,6 +481,7 @@ async fn a_vector_read_admits_every_owner_it_reads() -> TestResult {
                 .search_memories(
                     Some(&scope),
                     &MemorySearchRequest {
+                        skip: 0,
                         route_revisions,
                         ..both.clone()
                     },
@@ -491,6 +496,7 @@ async fn a_vector_read_admits_every_owner_it_reads() -> TestResult {
         pg.search_memories(
             Some(&scope),
             &MemorySearchRequest {
+                skip: 0,
                 route_revisions: vec![(fenced, Some(2))],
                 ..both.clone()
             },

@@ -327,6 +327,7 @@ fn lexical(owner: OwnerId, query: &str) -> proxiima_core::SearchReadRequest {
     };
     proxiima_core::SearchReadRequest {
         search: MemorySearchRequest {
+            skip: 0,
             scope: MemorySearchScope::Owner(owner),
             read_owners: vec![owner],
             query: Some(query.to_owned()),

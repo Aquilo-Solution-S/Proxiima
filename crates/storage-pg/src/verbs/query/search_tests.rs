@@ -562,6 +562,7 @@ fn every_admit_filter_is_mirrored_on_the_candidate_side() {
 /// A request the builders can render every clause of.
 pub(super) fn request_with_tags() -> MemorySearchRequest {
     MemorySearchRequest {
+        skip: 0,
         read_owners: vec![OwnerId::from(proxiima_core::UserId::new(uuid::Uuid::nil()))],
         scope: proxiima_core::verbs::query::MemorySearchScope::Owner(OwnerId::from(
             proxiima_core::UserId::new(uuid::Uuid::nil()),

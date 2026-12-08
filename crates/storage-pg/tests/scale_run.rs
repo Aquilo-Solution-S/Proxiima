@@ -393,6 +393,7 @@ async fn handle_with(
 fn search_request(owner: OwnerId, query: &[f32]) -> MemorySearchRequest {
     let space = EmbeddingSpace::new(MODEL, EmbeddingDim::D384);
     MemorySearchRequest {
+        skip: 0,
         scope: MemorySearchScope::Owner(owner),
         read_owners: vec![owner],
         query: Some("unused: semantic mode ranks by the vector".into()),

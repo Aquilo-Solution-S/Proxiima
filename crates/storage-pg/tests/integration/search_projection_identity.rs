@@ -448,6 +448,7 @@ async fn seed(
 
 fn request(read_owners: Vec<OwnerId>, query: &str, order: SearchOrder) -> MemorySearchRequest {
     MemorySearchRequest {
+        skip: 0,
         scope: proxiima_core::verbs::query::MemorySearchScope::Owner(read_owners[0]),
         read_owners,
         query: Some(query.into()),

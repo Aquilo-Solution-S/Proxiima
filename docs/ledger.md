@@ -6743,7 +6743,7 @@ stateDiagram-v2
 | no | yes | no |
 | no | no | no |
 
-- asks remote stores: A continuation reuses the local cursor and therefore only the first page asks remote stores for hits.
+- asks remote stores: A page past the newest row, a continuation that reuses the local cursor or a listing that skips its newest rows, asks no remote store; only the first page asks them for hits.
 
 | cursor input | cursor binding |
 | --- | --- |

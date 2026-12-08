@@ -172,7 +172,8 @@ reported in `unanswered` as `{store, why}`, where `why` is that error,
 without a retry that drops filters. A store that does not answer in time
 carries the deadline error the same way. Recency orders the
 combined candidates newest first before the result limit. Other stores answer
-on the first page; the local page retains its own cursor.
+on the first page; the local page retains its own cursor. A listing that skips
+its newest memories asks this store only.
 
 When other stores are wired but their list does not answer (it failed or timed
 out), a search that names no store returns this store's hits with
