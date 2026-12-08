@@ -704,8 +704,8 @@ mod tests {
         );
     }
 
-    /// Method selection is per-action, not per-tool. `core_membership` mixes
-    /// read and write actions, while retired blob downloads are absent.
+    /// Method selection is per tool and per action. Listing members is its own
+    /// read; the membership writes stay POST, and retired blob downloads are absent.
     #[test]
     fn action_paths_gate_methods_per_action_not_per_tool() {
         let registry = frozen_registry();
@@ -730,11 +730,17 @@ mod tests {
 
         let membership_read = path_item(
             &document,
-            &format!("/v1/tools/{}/list_members", protocol_tool::CORE_MEMBERSHIP),
+            &format!("/v1/tools/{}", protocol_tool::CORE_LIST_MEMBERS),
         );
         assert!(
             membership_read.get("query").is_some(),
-            "a read action must advertise QUERY under a write parent: {membership_read:#}",
+            "the member list must advertise QUERY: {membership_read:#}",
+        );
+        assert!(
+            document
+                .pointer("/paths/~1v1~1tools~1core_membership~1list_members")
+                .is_none(),
+            "list_members is not an action of the write tool"
         );
         assert!(
             document

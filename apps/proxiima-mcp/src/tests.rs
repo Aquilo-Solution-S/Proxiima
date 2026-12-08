@@ -895,7 +895,7 @@ fn tool_profile_resolver_builds_deployment_scope() {
         protocol_tool::CORE_TRANSFER,
         protocol_action::CORE_MEMBERSHIP_ADD_MEMBER,
         protocol_action::CORE_MEMBERSHIP_REMOVE_MEMBER,
-        protocol_action::CORE_MEMBERSHIP_LIST_MEMBERS,
+        protocol_tool::CORE_LIST_MEMBERS,
         protocol_action::CORE_TRANSFER_TO_OWNER,
         protocol_action::CORE_FACT_CITATION_OF_FACT,
         protocol_action::CORE_FACT_FACTS_CITING_OBJECT,
@@ -943,7 +943,7 @@ fn tool_profile_resolver_builds_deployment_scope() {
         (protocol_tool::CORE_TRANSFER, false),
         (protocol_action::CORE_MEMBERSHIP_ADD_MEMBER, false),
         (protocol_action::CORE_MEMBERSHIP_REMOVE_MEMBER, false),
-        (protocol_action::CORE_MEMBERSHIP_LIST_MEMBERS, false),
+        (protocol_tool::CORE_LIST_MEMBERS, false),
         (protocol_action::CORE_TRANSFER_TO_OWNER, false),
     ] {
         assert_eq!(configured(&memory, &key(name)), expected, "memory: {name}");
@@ -1044,7 +1044,7 @@ fn a_denied_read_fails_closed() {
         protocol_tool::CORE_SEARCH_MEMORIES,
         protocol_resource::MEMORY,
         protocol_resource::HOW_TO,
-        protocol_action::CORE_MEMBERSHIP_LIST_MEMBERS,
+        protocol_tool::CORE_LIST_MEMBERS,
     ] {
         let err = resolve_served_surface(None, None, Some(read), &registered)
             .expect_err("a denied read is refused");
@@ -1057,7 +1057,7 @@ fn a_denied_read_fails_closed() {
     assert!(
         registered
             .served_reads
-            .contains(&key(protocol_action::CORE_MEMBERSHIP_LIST_MEMBERS))
+            .contains(&key(protocol_tool::CORE_LIST_MEMBERS))
     );
 }
 
@@ -1165,8 +1165,8 @@ fn known_deny_entry_still_narrows_scope() {
     assert!(!configured(&scope, &key(protocol_tool::CORE_FORGET)));
 }
 
-/// Grouped write denials narrow invocation and listing; the membership
-/// read remains served independently of the configured command keys.
+/// Grouped write denials narrow invocation and listing. The member list is
+/// its own tool, so denying the membership writes leaves that read served.
 #[test]
 fn grouped_action_deny_narrows_scope_and_advertisement() {
     let frozen = frozen_registry();
@@ -1185,26 +1185,23 @@ fn grouped_action_deny_narrows_scope_and_advertisement() {
     };
     for tool in [protocol_tool::CORE_MEMBERSHIP, protocol_tool::CORE_TRANSFER] {
         let descriptor = frozen.mcp_tool(tool).expect("registered");
-        let has_read = tool == protocol_tool::CORE_MEMBERSHIP;
-        assert_eq!(
-            descriptor.advertised_by(&capabilities),
-            has_read,
-            "{tool} listing"
-        );
+        assert!(!descriptor.advertised_by(&capabilities), "{tool} listing");
         for (action, _) in descriptor.actions() {
-            let read = format!("{tool}:{action}") == protocol_action::CORE_MEMBERSHIP_LIST_MEMBERS;
-            assert_eq!(
-                descriptor.action_advertised_by(&capabilities, action),
-                read,
+            assert!(
+                !descriptor.action_advertised_by(&capabilities, action),
                 "{tool}:{action} listing"
             );
-            assert_eq!(
-                admitted.contains(&format!("{tool}:{action}")),
-                read,
+            assert!(
+                !admitted.contains(&format!("{tool}:{action}")),
                 "{tool}:{action} admission"
             );
         }
     }
+    let listed = frozen
+        .mcp_tool(protocol_tool::CORE_LIST_MEMBERS)
+        .expect("member list");
+    assert!(listed.advertised_by(&capabilities));
+    assert!(admitted.contains(protocol_tool::CORE_LIST_MEMBERS));
 }
 
 #[test]

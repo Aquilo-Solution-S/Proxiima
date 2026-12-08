@@ -1588,6 +1588,9 @@ const TOOLS: &[ToolContract] = &[
         wire_name: tool::CORE_MEMBERSHIP,
     },
     ToolContract {
+        wire_name: tool::CORE_LIST_MEMBERS,
+    },
+    ToolContract {
         wire_name: tool::CORE_TRANSFER,
     },
     ToolContract {

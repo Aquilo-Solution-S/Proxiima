@@ -500,6 +500,11 @@ mod action_vocabulary_tests {
             .mcp_tool(crate::protocol::tool::CORE_MEMBERSHIP)
             .expect("core_membership is registered");
         assert_eq!(membership.audience, ToolAudience::Owner);
+        let listed = frozen
+            .mcp_tool(crate::protocol::tool::CORE_LIST_MEMBERS)
+            .expect("core_list_members is registered");
+        assert_eq!(listed.audience, ToolAudience::Owner);
+        assert_eq!(listed.effect, Some(crate::catalog::ToolEffect::ReadOnly));
     }
 
     pub(super) fn test_ctx() -> ToolCtx {

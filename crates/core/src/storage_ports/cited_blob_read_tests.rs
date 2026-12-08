@@ -295,7 +295,7 @@ fn delivery_binding_refuses_absent_write_and_dispatcher_keys() {
             "{key}"
         );
     }
-    let _ = bound_delivery(read, "core_membership:list_members", &authority);
+    let _ = bound_delivery(read, "core_list_members", &authority);
 }
 
 #[tokio::test]

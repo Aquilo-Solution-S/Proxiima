@@ -2052,6 +2052,12 @@ async fn registered_tool_reach_reaches_mcp_tool_list() {
             true,
             false,
         ),
+        (
+            proxiima_core::protocol::tool::CORE_LIST_MEMBERS,
+            true,
+            false,
+        ),
+        (proxiima_core::protocol::tool::CORE_MEMBERSHIP, false, false),
     ] {
         let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
         assert_eq!(tool["annotations"]["readOnlyHint"], read_only);

@@ -17,7 +17,7 @@ use crate::{Tool, ToolCtx, ToolError};
 /// `(member, relation)` pair under `c`. The fingerprint binds the group.
 const MEMBER_CURSOR: wire_cursor::FingerprintedCursor = wire_cursor::FingerprintedCursor {
     version: crate::ledger!(Proxiima.Query.cursorVersion),
-    source: "core_membership list_members response",
+    source: "core_list_members response",
     rebind_hint: "repeat the group that produced it",
 };
 
@@ -36,16 +36,15 @@ pub const CORE_MEMBERSHIP_ACTIONS: &[CoreActionMeta] = &[
         scope_key: protocol_action::CORE_MEMBERSHIP_REMOVE_MEMBER,
         produces_schema_ids: &[],
     },
-    CoreActionMeta {
-        tool: CoreMembershipTool::NAME,
-        action: "list_members",
-        scope_key: protocol_action::CORE_MEMBERSHIP_LIST_MEMBERS,
-        produces_schema_ids: &[],
-    },
 ];
 
 #[derive(Debug, Default)]
 pub struct CoreMembershipTool;
+
+/// The read, served alone so a caller granted every membership action is not
+/// offered a read beside the writes.
+#[derive(Debug, Default)]
+pub struct CoreListMembersTool;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -54,8 +53,6 @@ pub enum CoreMembershipArgs {
     AddMember(AddMemberArgs),
     /// Remove every relation of a member; needs management of the group or of the member.
     RemoveMember(RemoveMemberArgs),
-    /// List members and how each belongs; needs administration of the group.
-    ListMembers(ListMembersArgs),
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -97,7 +94,6 @@ pub struct ListMembersArgs {
 pub enum CoreMembershipOutput {
     AddMember(MutationOutput),
     RemoveMember(MutationOutput),
-    ListMembers(ListMembersOutput),
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -130,15 +126,35 @@ fn member_fingerprint(group: GroupId) -> String {
     wire_cursor::fingerprint(&canon)
 }
 
+impl Tool for CoreListMembersTool {
+    const OPEN_WORLD: bool = false;
+    const NAME: &'static str = protocol_tool::CORE_LIST_MEMBERS;
+    const TITLE: &'static str = "List members";
+    const DESCRIPTION: &'static str =
+        "Members of a group, and how each belongs; needs administration of the group.";
+    const EFFECT: Option<ToolEffect> = Some(ToolEffect::ReadOnly);
+    /// Who belongs to a group governs who can reach its memory, so this key
+    /// belongs to the owner alone, as the membership writes do.
+    const AUDIENCE: ToolAudience = ToolAudience::Owner;
+    type Args = ListMembersArgs;
+    type Output = ListMembersOutput;
+
+    fn call(
+        ctx: ToolCtx,
+        args: ListMembersArgs,
+    ) -> BoxFuture<'static, Result<ListMembersOutput, ToolError>> {
+        Box::pin(async move { list_members(ctx.engine().as_ref(), &ctx, args).await })
+    }
+}
+
 impl Tool for CoreMembershipTool {
     const OPEN_WORLD: bool = false;
     const NAME: &'static str = protocol_tool::CORE_MEMBERSHIP;
     const TITLE: &'static str = "Memberships";
-    /// Each action's line in the schema names the authority its call checks
-    /// (`Engine::add_member`, `Engine::remove_member`,
-    /// `Engine::list_members`), and the schema shows only the actions the
-    /// caller is offered.
-    const DESCRIPTION: &'static str = "Group membership, through the actions this schema shows; each names the authority it needs.";
+    /// Each action's line names the authority its call checks
+    /// (`Engine::add_member`, `Engine::remove_member`).
+    const DESCRIPTION: &'static str =
+        "Add or remove a group member; each action names the authority it needs.";
     /// Membership governs who can reach the owner's memory at all, so every
     /// key of this tool belongs to the owner alone. Declared on the
     /// descriptor rather than hardcoded by name in each host that computes
@@ -160,15 +176,6 @@ impl Tool for CoreMembershipTool {
             allowed_fields: &["group", "member"],
             required_fields: &["group", "member"],
             effect: ToolEffect::Destructive(Replay::NonIdempotent),
-            audience: ToolAudience::Shared,
-            need: OwnerNeed::Memory,
-        },
-        ActionArgSpec {
-            action: "list_members",
-            title: "List members",
-            allowed_fields: &["group", "limit", "cursor"],
-            required_fields: &["group"],
-            effect: ToolEffect::ReadOnly,
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
         },
@@ -266,46 +273,51 @@ async fn execute_membership(
                 ok: true,
             }))
         }
-        CoreMembershipArgs::ListMembers(args) => {
-            let group = resolve_group(ctx, &args.group)?;
-            let limit = super::resolve_page_limit(args.limit)?;
-            let fingerprint = member_fingerprint(group);
-            let after = args
-                .cursor
-                .as_deref()
-                .map(|raw| {
-                    let pos: MemberCursorPos = MEMBER_CURSOR.decode(&fingerprint, raw)?;
-                    Ok::<_, ToolError>((OwnerId::new(pos.member), pos.relation))
-                })
-                .transpose()?;
-            let page = engine
-                .list_members(ctx.authz(), group, limit, after)
-                .await?;
-            let next_cursor = (page.has_more && !page.members.is_empty()).then(|| {
-                let (member, relation) = page.members.last().expect("non-empty page");
-                MEMBER_CURSOR.encode(
-                    &fingerprint,
-                    &MemberCursorPos {
-                        member: member.into_inner(),
-                        relation: *relation,
-                    },
-                )
-            });
-            let members = page
-                .members
-                .into_iter()
-                .map(|(member, relation)| MemberOutput {
-                    member: member.into_inner().to_string(),
-                    relation,
-                })
-                .collect();
-            Ok(CoreMembershipOutput::ListMembers(ListMembersOutput {
-                members,
-                next_cursor,
-                has_more: page.has_more,
-            }))
-        }
     }
+}
+
+async fn list_members(
+    engine: &dyn MembershipEngine,
+    ctx: &ToolCtx,
+    args: ListMembersArgs,
+) -> Result<ListMembersOutput, ToolError> {
+    let group = resolve_group(ctx, &args.group)?;
+    let limit = super::resolve_page_limit(args.limit)?;
+    let fingerprint = member_fingerprint(group);
+    let after = args
+        .cursor
+        .as_deref()
+        .map(|raw| {
+            let pos: MemberCursorPos = MEMBER_CURSOR.decode(&fingerprint, raw)?;
+            Ok::<_, ToolError>((OwnerId::new(pos.member), pos.relation))
+        })
+        .transpose()?;
+    let page = engine
+        .list_members(ctx.authz(), group, limit, after)
+        .await?;
+    let next_cursor = (page.has_more && !page.members.is_empty()).then(|| {
+        let (member, relation) = page.members.last().expect("non-empty page");
+        MEMBER_CURSOR.encode(
+            &fingerprint,
+            &MemberCursorPos {
+                member: member.into_inner(),
+                relation: *relation,
+            },
+        )
+    });
+    let members = page
+        .members
+        .into_iter()
+        .map(|(member, relation)| MemberOutput {
+            member: member.into_inner().to_string(),
+            relation,
+        })
+        .collect();
+    Ok(ListMembersOutput {
+        members,
+        next_cursor,
+        has_more: page.has_more,
+    })
 }
 
 /// Parse a group-space key into a bare `GroupId`, structurally only.
@@ -437,6 +449,16 @@ mod tests {
     }
 
     #[test]
+    fn the_read_is_its_own_tool() {
+        assert_eq!(CoreListMembersTool::EFFECT, Some(ToolEffect::ReadOnly));
+        assert!(
+            !CoreMembershipTool::ACTION_ARG_SPECS
+                .iter()
+                .any(|spec| spec.action == "list_members" || spec.effect.is_read_only())
+        );
+    }
+
+    #[test]
     fn unknown_action_is_invalid_input() {
         let err = validate_action_args(
             CoreMembershipTool::NAME,
@@ -444,6 +466,19 @@ mod tests {
             &serde_json::json!({"action": "bogus"}),
         )
         .expect_err("unknown action rejected");
+
+        assert!(matches!(err, ToolError::InvalidInput(_)));
+    }
+
+    /// No alias: `list_members` is not an action of the write tool.
+    #[test]
+    fn list_members_is_not_a_membership_action() {
+        let err = validate_action_args(
+            CoreMembershipTool::NAME,
+            CoreMembershipTool::ACTION_ARG_SPECS,
+            &serde_json::json!({"action": "list_members", "group": "current"}),
+        )
+        .expect_err("list_members is its own tool");
 
         assert!(matches!(err, ToolError::InvalidInput(_)));
     }
@@ -532,38 +567,32 @@ mod tests {
         *engine.members.lock().expect("members lock") = all.clone();
 
         let group_key = MemorySpaceKey::owner(group_owner).to_wire();
-        let first = execute_membership(
+        let first = list_members(
             &engine,
             &ctx,
-            CoreMembershipArgs::ListMembers(ListMembersArgs {
+            ListMembersArgs {
                 group: group_key.clone(),
                 limit: Some(2),
                 cursor: None,
-            }),
+            },
         )
         .await
         .expect("first page");
-        let CoreMembershipOutput::ListMembers(first) = first else {
-            panic!("expected list output");
-        };
         assert_eq!(first.members.len(), 2);
         assert!(first.has_more);
         let token = first.next_cursor.expect("cursor on truncated page");
 
-        let second = execute_membership(
+        let second = list_members(
             &engine,
             &ctx,
-            CoreMembershipArgs::ListMembers(ListMembersArgs {
+            ListMembersArgs {
                 group: group_key,
                 limit: Some(2),
                 cursor: Some(token.clone()),
-            }),
+            },
         )
         .await
         .expect("second page");
-        let CoreMembershipOutput::ListMembers(second) = second else {
-            panic!("expected list output");
-        };
         assert_eq!(second.members.len(), 1);
         assert!(!second.has_more);
         assert!(second.next_cursor.is_none());
@@ -585,14 +614,14 @@ mod tests {
         // A cursor minted for one group must fail closed on another.
         let other_group = OwnerId::from(GroupId::new(uuid::Uuid::now_v7()));
         let ctx = ctx_with_principals(owner, vec![group_owner, other_group]);
-        let err = execute_membership(
+        let err = list_members(
             &engine,
             &ctx,
-            CoreMembershipArgs::ListMembers(ListMembersArgs {
+            ListMembersArgs {
                 group: MemorySpaceKey::owner(other_group).to_wire(),
                 limit: Some(2),
                 cursor: Some(token),
-            }),
+            },
         )
         .await
         .expect_err("foreign-group cursor must fail closed");

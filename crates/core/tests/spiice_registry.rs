@@ -2,7 +2,7 @@ use proxiima_core::catalog::core_tools::goal::CORE_GOAL_ACTIONS;
 use proxiima_core::spiice::SpiiceRegistry;
 
 const CORE_FACT_ACTION_NAMES: &[&str] = &["citation_of_fact", "facts_citing_object"];
-const CORE_MEMBERSHIP_ACTION_NAMES: &[&str] = &["add_member", "remove_member", "list_members"];
+const CORE_MEMBERSHIP_ACTION_NAMES: &[&str] = &["add_member", "remove_member"];
 const CORE_TRANSFER_ACTION_NAMES: &[&str] = &["transfer_to_owner"];
 const DISPATCHER_TOOL_ACTIONS: &[(&str, &[&str])] = &[
     ("core_fact", CORE_FACT_ACTION_NAMES),
