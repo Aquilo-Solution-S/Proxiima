@@ -189,9 +189,14 @@ pub struct SearchMemoriesArgs {
     pub all_spaces: bool,
     #[serde(default)]
     #[schemars(
-        description = "Previous page's `next_cursor`; keep query, filters, order and score arguments unchanged."
+        description = "Previous page's `next_cursor`; keep query, filters, order, scores and skip unchanged."
     )]
     pub cursor: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Listing only: start after the newest `skip` it lists; other stores are not asked."
+    )]
+    pub skip: u32,
     /// Stores to search. Left out of the static schema: a deployment with
     /// an other-stores port renders it per caller
     /// ([`caller_input_schema`]); without one only this store's number is accepted.
@@ -344,6 +349,7 @@ impl Tool for SearchMemoriesTool {
                 .map(crate::validate_search_query)
                 .transpose()?;
             validate_listing_args(&args, query.is_some())?;
+            validate_skip(&args, query.is_some())?;
             validate_score_args(&args)?;
             validate_body_max_chars(args.body_max_chars)?;
             crate::reject_zero_limit(Some(args.limit))?;
@@ -356,12 +362,16 @@ impl Tool for SearchMemoriesTool {
             // the same query whichever spelling the caller sent.
             fold_tag_filter(&mut args.tags);
 
-            let stores = super::other_stores::route_search(
-                &ctx,
-                args.stores.as_deref(),
-                args.schema_id.as_deref(),
-            )
-            .await?;
+            let stores = if args.skip > 0 {
+                super::other_stores::local_window(&ctx, args.stores.as_deref())?
+            } else {
+                super::other_stores::route_search(
+                    &ctx,
+                    args.stores.as_deref(),
+                    args.schema_id.as_deref(),
+                )
+                .await?
+            };
             if !stores.route.local && args.cursor.is_some() {
                 return Err(ToolError::InvalidInput(
                     "cursor: a search of other stores only has no next page".into(),
@@ -1896,6 +1906,17 @@ fn validate_listing_args(args: &SearchMemoriesArgs, has_query: bool) -> Result<(
     Ok(())
 }
 
+/// `skip` windows a recency listing; any other search refuses it rather
+/// than ignoring it.
+fn validate_skip(args: &SearchMemoriesArgs, has_query: bool) -> Result<(), ToolError> {
+    if args.skip > 0 && (has_query || !matches!(args.order, SearchOrder::Recency)) {
+        return Err(ToolError::InvalidInput(
+            "skip applies only to a listing: omit query and use order=recency".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Every searched space with the Owner the read gate resolves its key to:
 /// a host's owner resolver may answer another Owner than the key names.
 /// Routing, statements, the storage search and each row's `owner` all
@@ -2032,6 +2053,10 @@ fn build_statement_request(
         min_score: args.min_score,
         // Degraded hybrid requests remain valid, but the verb rejects weights on lexical searches.
         semantic_weight: weight_for_effective_mode(args.semantic_weight, mode),
+        // A listing is one lexical statement (`Proxiima.Search.statementKeys`),
+        // so its skip windows the whole merge. A continuation's keyset already
+        // starts past the window, which the cursor's fingerprint binds.
+        skip: if after.is_none() { args.skip } else { 0 },
         after,
         semantic: statement.arm.semantic().cloned(),
         route_revisions,
@@ -2596,18 +2621,21 @@ fn fingerprint_from_routes(
     entries: &[RouteFingerprintEntry<'_>],
     has_hybrid_route: bool,
 ) -> String {
-    bind_stores(
-        bind_routes(
-            bind_hybrid_window_flag(
-                query_fingerprint_from_entries(query, args, since, until, entries),
-                has_hybrid_route,
-                crate::ledger!(Proxiima.Search.hybridWindow),
-                crate::ledger!(Proxiima.Search.rankOffset),
+    bind_skip(
+        bind_stores(
+            bind_routes(
+                bind_hybrid_window_flag(
+                    query_fingerprint_from_entries(query, args, since, until, entries),
+                    has_hybrid_route,
+                    crate::ledger!(Proxiima.Search.hybridWindow),
+                    crate::ledger!(Proxiima.Search.rankOffset),
+                ),
+                mode,
+                entries,
             ),
-            mode,
-            entries,
+            args.stores.as_deref(),
         ),
-        args.stores.as_deref(),
+        args.skip,
     )
 }
 
@@ -2749,6 +2777,18 @@ fn bind_stores(fingerprint: String, stores: Option<&[u16]>) -> String {
     }
 }
 
+/// A listing's `skip` is part of the query: a cursor of one window does not
+/// continue another. Without a skip, the fingerprint is the one every
+/// earlier release minted.
+fn bind_skip(fingerprint: String, skip: u32) -> String {
+    if skip == 0 {
+        return fingerprint;
+    }
+    let canon =
+        serde_json::to_string(&(fingerprint, "skip", skip)).expect("fingerprint canon serializes");
+    crate::catalog::cursor::fingerprint(&canon)
+}
+
 /// Cut `body` to at most `max_chars` characters, returning the (possibly
 /// shortened) text and whether anything was dropped. The truncated string
 /// is a char-boundary prefix, so comparing byte lengths is an O(1) exact
@@ -2784,6 +2824,12 @@ fn fold_tag_filter(tags: &mut Vec<String>) {
 }
 
 fn validate_list_caps(args: &SearchMemoriesArgs) -> Result<(), ToolError> {
+    // Omitted `stores` takes the default route; an empty list names none.
+    if args.stores.as_ref().is_some_and(Vec::is_empty) {
+        return Err(ToolError::InvalidInput(
+            "stores must name at least one store when given".into(),
+        ));
+    }
     if args.all_spaces && !args.spaces.is_empty() {
         return Err(ToolError::InvalidInput(
             "all_spaces searches every readable space: leave spaces empty".into(),

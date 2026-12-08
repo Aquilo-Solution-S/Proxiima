@@ -275,6 +275,34 @@ pub(crate) async fn route_search(
     })
 }
 
+/// The route of a listing that skips its newest rows: this store alone,
+/// chosen without asking for the other stores' inventory, since a window is
+/// over this store as a continuation page is and no other store skips for it.
+/// A named other store is refused, never dropped in silence.
+pub(crate) fn local_window(
+    ctx: &ToolCtx,
+    requested: Option<&[u16]>,
+) -> Result<SearchStores, ToolError> {
+    let local_number = ctx.engine().store_number();
+    if requested
+        .into_iter()
+        .flatten()
+        .any(|number| *number != local_number)
+    {
+        return Err(ToolError::InvalidInput(format!(
+            "skip: a skipped window lists this store only; pass stores: [{local_number}] or omit stores"
+        )));
+    }
+    Ok(SearchStores {
+        route: StoreRoute {
+            local: true,
+            remotes: Vec::new(),
+        },
+        service: None,
+        inventory_unanswered: false,
+    })
+}
+
 pub(crate) async fn search_remotes(
     ctx: &ToolCtx,
     service: &OtherStoresService,

@@ -233,6 +233,11 @@ pub struct MemorySearchRequest {
     /// `order`.
     #[serde(default)]
     pub after: Option<SearchCursor>,
+    /// How many of the newest rows a recency listing passes over before its
+    /// page, counted among the rows this request would list. Only a
+    /// listing's first page (no `query`, no `after`) takes one; `0` skips none.
+    #[serde(default)]
+    pub skip: u32,
     /// The embedded query, for the semantic arm, which reads only its
     /// space's vectors through its width's index. Set by the engine/tool
     /// layer; `None` runs lexical only.

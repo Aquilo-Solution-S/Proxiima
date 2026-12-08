@@ -40,6 +40,7 @@ fn args(mode: SearchMemoriesMode) -> SearchMemoriesArgs {
         all_spaces: false,
         cursor: None,
         stores: None,
+        skip: 0,
     }
 }
 
@@ -59,6 +60,63 @@ fn listing_requires_recency_and_rejects_query_only_knobs() {
     listing.semantic_weight = None;
     listing.mode = Some(SearchMemoriesMode::Lexical);
     assert!(validate_listing_args(&listing, false).is_err());
+}
+
+#[test]
+fn skip_windows_only_a_recency_listing() {
+    let mut search = args(SearchMemoriesMode::Lexical);
+    search.skip = 3;
+    for order in [SearchOrder::Relevance, SearchOrder::Recency] {
+        search.order = order;
+        assert!(matches!(
+            super::validate_skip(&search, true),
+            Err(ToolError::InvalidInput(message)) if message.starts_with("skip applies only to a listing")
+        ));
+    }
+    let mut listing = search;
+    listing.query = None;
+    listing.mode = None;
+    listing.order = SearchOrder::Relevance;
+    assert!(super::validate_skip(&listing, false).is_err());
+    listing.order = SearchOrder::Recency;
+    assert!(super::validate_skip(&listing, false).is_ok());
+}
+
+/// `skip` is part of the listing's fingerprint: a cursor continues only the
+/// window that minted it, with the same `skip` beside it.
+#[test]
+fn a_cursor_continues_only_the_window_that_minted_it() {
+    let mut listing = args(SearchMemoriesMode::Lexical);
+    listing.query = None;
+    listing.mode = None;
+    listing.order = SearchOrder::Recency;
+    let fingerprint = |skip: u32| {
+        let mut window = args(SearchMemoriesMode::Lexical);
+        window.query = None;
+        window.mode = None;
+        window.order = SearchOrder::Recency;
+        window.skip = skip;
+        super::search_fingerprint(None, &window, None, None, &[])
+    };
+    let cursor = PageCursor::Keyset(SearchCursor::Recency {
+        created_at: time::OffsetDateTime::UNIX_EPOCH,
+        memory_id: MemoryId::new(crate::new_memory_uuid(0)),
+        seen: 2,
+    });
+    assert_eq!(
+        fingerprint(0),
+        super::search_fingerprint(None, &listing, None, None, &[]),
+        "without a skip the fingerprint is unchanged"
+    );
+    let skipped = encode_cursor(&cursor, &fingerprint(200));
+    assert_eq!(decode_cursor(&skipped, &fingerprint(200)).unwrap(), cursor);
+    let unskipped = encode_cursor(&cursor, &fingerprint(0));
+    for (token, other) in [(&skipped, 0), (&skipped, 300), (&unskipped, 200)] {
+        assert!(matches!(
+            decode_cursor(token, &fingerprint(other)),
+            Err(ToolError::InvalidInput(message)) if message.contains("does not match this query")
+        ));
+    }
 }
 
 #[test]
@@ -2832,6 +2890,87 @@ mod other_stores {
             matches!(&refused, Err(ToolError::InvalidInput(message)) if message.starts_with("cursor:")),
             "{refused:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_skipped_listing_of_other_stores_only_is_refused() {
+        let port = Arc::new(CapturingStore::new(Ok(RemoteSearchResult {
+            hits: Vec::new(),
+            degraded_to_lexical: false,
+            neighbor_edges: Vec::new(),
+        })));
+        let mut request = remote_args(SearchMemoriesMode::Lexical);
+        request.query = None;
+        request.mode = None;
+        request.order = SearchOrder::Recency;
+        request.skip = 1;
+        let refused = SearchMemoriesTool::call(remote_ctx(&port), request).await;
+        assert!(
+            matches!(&refused, Err(ToolError::InvalidInput(message)) if message.starts_with("skip:")),
+            "{refused:?}"
+        );
+        assert!(port.requests.lock().unwrap().is_empty());
+    }
+
+    /// A skipped window lists this store only, so a selection that names
+    /// another store beside it is refused, never narrowed in silence.
+    #[tokio::test]
+    async fn a_skipped_listing_that_names_another_store_is_refused() {
+        let port = Arc::new(CapturingStore::new(Ok(RemoteSearchResult {
+            hits: Vec::new(),
+            degraded_to_lexical: false,
+            neighbor_edges: Vec::new(),
+        })));
+        let ctx = remote_ctx(&port);
+        let local = ctx.engine().store_number();
+        let mut request = remote_args(SearchMemoriesMode::Lexical);
+        request.query = None;
+        request.mode = None;
+        request.order = SearchOrder::Recency;
+        request.stores = Some(vec![local, 1]);
+        request.skip = 1;
+        let refused = SearchMemoriesTool::call(ctx, request).await;
+        assert!(
+            matches!(&refused, Err(ToolError::InvalidInput(message))
+                if message.contains(&format!("pass stores: [{local}]"))),
+            "{refused:?}"
+        );
+        assert!(port.requests.lock().unwrap().is_empty());
+        assert_eq!(
+            port.listings.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a skipped window reads no inventory"
+        );
+    }
+
+    /// An empty `stores` is refused alike with and without a skip: omitted
+    /// selects the default route, empty selects nothing.
+    #[tokio::test]
+    async fn an_empty_store_selection_is_refused_with_or_without_a_skip() {
+        for skip in [0, 1] {
+            let port = Arc::new(CapturingStore::new(Ok(RemoteSearchResult {
+                hits: Vec::new(),
+                degraded_to_lexical: false,
+                neighbor_edges: Vec::new(),
+            })));
+            let mut request = remote_args(SearchMemoriesMode::Lexical);
+            request.query = None;
+            request.mode = None;
+            request.order = SearchOrder::Recency;
+            request.stores = Some(Vec::new());
+            request.skip = skip;
+            let refused = SearchMemoriesTool::call(remote_ctx(&port), request).await;
+            assert!(
+                matches!(&refused, Err(ToolError::InvalidInput(message))
+                    if message == "stores must name at least one store when given"),
+                "skip {skip}: {refused:?}"
+            );
+            assert_eq!(
+                port.listings.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "refused before any route reads the store list"
+            );
+        }
     }
 
     #[tokio::test]

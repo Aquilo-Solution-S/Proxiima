@@ -769,6 +769,20 @@ fn validate_search_request(search: &MemorySearchRequest) -> Result<(), ProtocolE
             ));
         }
     }
+    if search.skip > 0 {
+        if search.query.is_some() {
+            return Err(ProtocolError::invalid_argument(
+                "skip",
+                "skip applies only to a listing: omit the query and use order=recency",
+            ));
+        }
+        if search.after.is_some() {
+            return Err(ProtocolError::invalid_argument(
+                "skip",
+                "skip applies only to a listing's first page, not after a cursor",
+            ));
+        }
+    }
     if let Some(floor) = search.min_score
         && !crate::verbs::query::valid_search_score(floor)
     {

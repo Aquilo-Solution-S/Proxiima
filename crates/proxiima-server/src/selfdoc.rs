@@ -919,7 +919,8 @@ fn push_search_arguments(out: &mut String, s: Surface) {
     out.push_str("## Searching and listing\n\n");
     out.push_str(
         "`core_search_memories` searches by `query` or lists: omit `query` and pass \
-         `order: \"recency\"`, which a listing requires and which takes no `mode`. `mode` \
+         `order: \"recency\"`, which a listing requires and which takes no `mode`. A \
+         listing's `skip` starts it after the newest `skip` memories it would list. `mode` \
          defaults to hybrid, which falls back to lexical search without embeddings; `semantic` \
          requires them. A `limit` above the page maximum is clamped. `supersession` is \
          `heads_only` (the default, the latest version of each memory) or `all` (older versions \
@@ -963,8 +964,8 @@ fn push_search_arguments(out: &mut String, s: Surface) {
     out.push_str(
         "empty or omitted searches the current owner. `all_spaces: true` searches every space \
          you may read, with `spaces` left empty. `cursor` is the previous response's \
-         `next_cursor` and returns the page after it: the query, mode, filters, order, spaces \
-         and score arguments must stay unchanged, while `limit`, `include_body` and \
+         `next_cursor` and returns the page after it: the query, mode, filters, order, spaces, \
+         score arguments and `skip` must stay unchanged, while `limit`, `include_body` and \
          `neighbor_edges` may vary.\n\n",
     );
 }

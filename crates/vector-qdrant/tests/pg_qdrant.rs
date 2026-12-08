@@ -55,6 +55,7 @@ fn search(
     supersession: SupersessionStatus,
 ) -> MemorySearchRequest {
     MemorySearchRequest {
+        skip: 0,
         scope: MemorySearchScope::Owner(owner),
         read_owners: vec![owner],
         query: Some("lighthouse".into()),

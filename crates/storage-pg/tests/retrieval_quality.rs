@@ -171,6 +171,7 @@ fn request(
     tags: Vec<String>,
 ) -> MemorySearchRequest {
     MemorySearchRequest {
+        skip: 0,
         scope: MemorySearchScope::Owner(owner),
         read_owners: vec![owner],
         query: Some(query.into()),

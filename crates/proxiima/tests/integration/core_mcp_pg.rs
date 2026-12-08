@@ -2616,6 +2616,81 @@ async fn assert_queryless_listing_pages(
         "the last row's page ends the listing"
     );
 
+    assert_skipped_listing_window(tools, authz, owner, &expected).await
+}
+
+/// A window past the newest listed row: a newer forgotten note stays in its
+/// owner's head stream but is not counted, the window's cursor continues it
+/// with the same skip across a page boundary, and continues no other window.
+async fn assert_skipped_listing_window(
+    tools: &CoreMcpTools,
+    authz: AuthzContext,
+    owner: OwnerId,
+    expected: &[String],
+) -> Result<(), Box<dyn std::error::Error>> {
+    // A newer forgotten note stays in its owner's head stream but is not
+    // listed, so a window does not count it.
+    let forgotten = call_test_model_tool(
+        tools,
+        authz.clone(),
+        owner,
+        "core_remember",
+        serde_json::json!({"title": "Forgotten", "body": "listing body", "tags": []}),
+    )
+    .await?;
+    call_test_model_tool(
+        tools,
+        authz.clone(),
+        owner,
+        "core_forget",
+        serde_json::json!({"memory": forgotten["handle"]}),
+    )
+    .await?;
+    // A window past the newest row: its cursor continues it with the same
+    // skip, across a page boundary, and continues no other window.
+    let mut window_args = serde_json::json!({
+        "order": "recency", "kind": "Fact", "schema_id": "core/agent-note-v1",
+        "limit": 2, "skip": 1
+    });
+    let mut windowed = Vec::new();
+    let mut first_cursor = None;
+    for _ in 0..expected.len() {
+        let page = call_test_model_tool(
+            tools,
+            authz.clone(),
+            owner,
+            "core_search_memories",
+            window_args.clone(),
+        )
+        .await?;
+        for hit in page["memories"].as_array().expect("window memories") {
+            windowed.push(hit["memory"].as_str().expect("listed id").to_owned());
+        }
+        if page["has_more"] == false {
+            break;
+        }
+        first_cursor.get_or_insert_with(|| page["next_cursor"].clone());
+        window_args["cursor"] = page["next_cursor"].clone();
+    }
+    assert_eq!(
+        windowed,
+        expected[1..],
+        "the window is the listing from row 1 on"
+    );
+    let mut unskipped = window_args;
+    unskipped["cursor"] = first_cursor.expect("the window has a second page");
+    unskipped
+        .as_object_mut()
+        .expect("listing arguments")
+        .remove("skip");
+    let refused = call_test_model_tool(tools, authz, owner, "core_search_memories", unskipped)
+        .await
+        .expect_err("a window's cursor continues no other window");
+    assert!(
+        refused.to_string().contains("does not match this query"),
+        "{refused}"
+    );
+
     Ok(())
 }
 

@@ -850,6 +850,7 @@ fn semantic_request_for(owner: OwnerId) -> proxiima_core::verbs::query::MemorySe
         TagMatch,
     };
     MemorySearchRequest {
+        skip: 0,
         scope: MemorySearchScope::Owner(owner),
         read_owners: vec![owner],
         query: Some("index result".into()),
@@ -1028,6 +1029,7 @@ async fn search_refuses_an_out_of_range_score_from_the_http_index() {
     let scope = owner_scope_for_tests(&[owner]);
     let registry = proxiima_core::SpiiceRegistry::new().freeze_or_panic_for_tests();
     let request = MemorySearchRequest {
+        skip: 0,
         scope: MemorySearchScope::Owner(owner),
         read_owners: vec![owner],
         query: Some("index result".into()),

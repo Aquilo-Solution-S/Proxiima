@@ -47,7 +47,8 @@ const OUTPUT_SCHEMA_URL: &str = "https://proxiima.test/core-fact-output.json";
 /// `annotations.title`) and `object_payload` declares its type.
 /// 33,625 when `core_search_memories` replaced `include_neighbor_edges` with
 /// the typed `neighbor_edges` enum and `core_think` added `edges`.
-const TOOLS_LIST_BUDGET: usize = 33_625;
+/// 33,760 when `core_search_memories` added a listing's `skip`.
+const TOOLS_LIST_BUDGET: usize = 33_760;
 
 #[test]
 fn an_explicit_object_root_constrains_every_union_branch() {

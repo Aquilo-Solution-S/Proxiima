@@ -63,6 +63,7 @@ fn note_projection() -> MemorySearchProjection {
 
 fn search_req(owner: OwnerId) -> MemorySearchRequest {
     MemorySearchRequest {
+        skip: 0,
         scope: proxiima_core::verbs::query::MemorySearchScope::Owner(owner),
         read_owners: vec![owner],
         query: Some("needle".into()),

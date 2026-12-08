@@ -877,7 +877,7 @@ pub struct StoreRoute {
 /// # Errors
 ///
 /// Returns a message naming the first requested store that is not
-/// readable, or an empty request.
+/// readable. The tool refuses an empty `requested` before routing.
 pub fn route_stores(
     requested: Option<&[u16]>,
     schema_id: Option<&str>,
@@ -887,9 +887,6 @@ pub fn route_stores(
     let local_number = inventory.local_number;
     let readable = &inventory.remotes;
     if let Some(requested) = requested {
-        if requested.is_empty() {
-            return Err("stores must name at least one store when given".into());
-        }
         let mut route = StoreRoute {
             local: false,
             remotes: Vec::new(),

@@ -279,6 +279,7 @@ async fn collect_question(
         };
         SearchReadRequest {
             search: MemorySearchRequest {
+                skip: 0,
                 // Keep question matches in the selected memory space.
                 scope: crate::verbs::query::MemorySearchScope::Owners(vec![owner]),
                 read_owners: Vec::new(),

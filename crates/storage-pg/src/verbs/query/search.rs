@@ -387,9 +387,12 @@ struct ListingNarrowing<'a> {
 
 impl ListingNarrowing<'_> {
     /// The listing statement: each readable owner's newest rows through its
-    /// `(owner_id, t DESC)` index, and the Goal-visible stream, merged and
-    /// cut to `fetch_limit`.
-    fn statement(&self, heads_only: bool, fetch_limit: u64) -> SqlText {
+    /// `(owner_id, t DESC)` index, and the Goal-visible stream, merged,
+    /// past the newest `skip` and cut to `fetch_limit`. Each stream reads
+    /// `skip + fetch_limit` rows, enough for any window of the merge, so the
+    /// skipped rows are rows this statement lists.
+    fn statement(&self, heads_only: bool, skip: u64, fetch_limit: u64) -> SqlText {
+        let stream_limit = skip.saturating_add(fetch_limit);
         // Heads come from `memory_head`, which carries no forgotten mark, so
         // the live check stays; every version comes from `live_memory` itself.
         let (source, alias, live_check, goal_source) = if heads_only {
@@ -425,15 +428,18 @@ impl ListingNarrowing<'_> {
             .push(" ORDER BY ")
             .push(alias)
             .push(".t DESC LIMIT ")
-            .push_u64(fetch_limit)
+            .push_u64(stream_limit)
             .push(") page WHERE o.owner_id = ANY($1::uuid[])) UNION (SELECT m.t FROM ")
             .push(goal_source)
             .push(" v JOIN proxiima_core.live_memory m ON m.t = v.memory_t WHERE NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL AND v.owner_id = ANY($1::uuid[])")
             .push_text(&self.predicates("m"))
             .push(" ORDER BY m.t DESC LIMIT ")
-            .push_u64(fetch_limit)
-            .push(")) candidates ORDER BY t DESC LIMIT ")
-            .push_u64(fetch_limit);
+            .push_u64(stream_limit)
+            .push(")) candidates ORDER BY t DESC");
+        if skip > 0 {
+            sql.push(" OFFSET ").push_u64(skip);
+        }
+        sql.push(" LIMIT ").push_u64(fetch_limit);
         sql
     }
 
@@ -531,6 +537,7 @@ async fn listing_on_connection(
     };
     let sql = narrowing.statement(
         matches!(req.supersession, SupersessionStatus::HeadsOnly),
+        u64::from(req.skip),
         u64::from(limit) + 1,
     );
     let mut query = sqlx::query_scalar::<_, uuid::Uuid>(sql)

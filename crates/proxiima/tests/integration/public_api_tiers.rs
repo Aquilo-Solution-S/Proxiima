@@ -421,6 +421,7 @@ fn host_api_can_build_a_search_read_request() {
     let owner: proxiima::OwnerId = proxiima::company_owner(uuid::Uuid::nil());
     let request = proxiima::SearchReadRequest {
         search: proxiima::MemorySearchRequest {
+            skip: 0,
             scope: proxiima::MemorySearchScope::Owner(owner),
             read_owners: vec![owner],
             query: Some("Schnittzeichnung Getriebe".to_owned()),

@@ -129,7 +129,7 @@ def inventoryFallback : StoreSelection → InventoryFallback
   | .explicitLocal => .validateLocalSelection
   | .explicitRemote => .retryableRefusal
 
-/-- A continuation reuses the local cursor and therefore only the first page asks remote stores for hits. -/
+/-- A page past the newest row, a continuation that reuses the local cursor or a listing that skips its newest rows, asks no remote store; only the first page asks them for hits. -/
 def asksRemoteStores : (selectedRemote : Bool) → (continuation : Bool) → Bool
   | true, false => true
   | true, true | false, true | false, false => false

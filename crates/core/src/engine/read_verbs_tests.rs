@@ -150,6 +150,7 @@ fn group_owner() -> OwnerId {
 fn search_req(owner: &OwnerId) -> SearchReadRequest {
     SearchReadRequest {
         search: MemorySearchRequest {
+            skip: 0,
             scope: crate::verbs::query::MemorySearchScope::Owner(*owner),
             read_owners: vec![*owner],
             query: Some("needle".into()),
@@ -272,6 +273,18 @@ async fn listing_rejects_semantic_and_score_knobs_at_engine_boundary() {
         |req: &mut SearchReadRequest| req.search.mode = SearchMode::Hybrid,
         |req: &mut SearchReadRequest| req.search.min_score = Some(0.1),
         |req: &mut SearchReadRequest| req.search.semantic_weight = Some(0.5),
+        |req: &mut SearchReadRequest| {
+            req.search.skip = 1;
+            req.search.query = Some("needle".into());
+        },
+        |req: &mut SearchReadRequest| {
+            req.search.skip = 1;
+            req.search.after = Some(crate::verbs::query::SearchCursor::Recency {
+                created_at: time::OffsetDateTime::UNIX_EPOCH,
+                memory_id: crate::MemoryId::new(crate::new_memory_uuid(0)),
+                seen: 1,
+            });
+        },
         |req: &mut SearchReadRequest| {
             req.search.semantic = Some(
                 crate::SpaceVector::new(

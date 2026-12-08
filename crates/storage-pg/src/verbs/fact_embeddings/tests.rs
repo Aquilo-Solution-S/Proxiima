@@ -8460,6 +8460,7 @@ mod pg_tests {
                         destination,
                     ])),
                     &MemorySearchRequest {
+                        skip: 0,
                         scope: MemorySearchScope::Owner(destination),
                         read_owners: vec![destination],
                         query: Some("unrelated lexical text".into()),

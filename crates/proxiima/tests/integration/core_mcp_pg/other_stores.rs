@@ -111,6 +111,17 @@ impl FakeStores {
         self
     }
 
+    fn declares(self, store: u16, schema_id: &str) -> Self {
+        self.stores
+            .lock()
+            .expect("lock")
+            .entry(store)
+            .or_default()
+            .schema_ids
+            .push(schema_id.into());
+        self
+    }
+
     fn slow(self, store: u16, delay: Duration) -> Self {
         self.stores
             .lock()
@@ -1059,6 +1070,89 @@ async fn search_fans_out_tags_stores_and_reports_the_slow_one_unanswered() {
     }
     .await;
     result.expect("search fan-out test failed");
+}
+
+/// A listing that skips its newest rows is a window over this store, as a
+/// continuation page is: with no store named, a readable other store is not
+/// asked and the window is this store's own; naming one beside it is refused.
+#[tokio::test]
+async fn a_skipped_listing_is_this_stores_own_window() {
+    let split_db = clone_split_core_db("proxiima_other_stores_skip")
+        .await
+        .expect("PG required for tests");
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+        let fake = Arc::new(
+            FakeStores::default()
+                .with(
+                    1,
+                    remote_id(1, "w1"),
+                    Entry::Readable(fact(remote_id(1, "w1"), "a wiki row")),
+                )
+                .declares(1, "remote/note"),
+        );
+        let built = Proxiima::<AgentMemoryApp>::app()
+            .configure(|b| {
+                b.database_url(split_db.runtime_url())
+                    .store_number(0)
+                    .platform_database_url(split_db.platform_url())
+                    .owner(owner)
+                    .served_surface(proxiima_core::ServedSurface::All)
+                    .services(SpiiceServices::with(OtherStoresService::new(fake.clone())))
+            })
+            .build()
+            .await?;
+        let tools = built.host().core_mcp_tools();
+        let authz = space_authz(owner, vec![owner], Role::admin());
+        for index in 0..3 {
+            call_test_model_tool(
+                &tools,
+                authz.clone(),
+                owner,
+                "core_remember",
+                serde_json::json!({"title": format!("local {index}"), "body": "a local row", "tags": []}),
+            )
+            .await?;
+        }
+        let list = |args: serde_json::Value| {
+            call_test_model_tool(&tools, authz.clone(), owner, "core_search_memories", args)
+        };
+        let ids = |page: &serde_json::Value| -> Vec<String> {
+            page["memories"]
+                .as_array()
+                .expect("memories")
+                .iter()
+                .map(|hit| hit["memory"].as_str().expect("id").to_owned())
+                .collect()
+        };
+        let own = list(serde_json::json!({"order": "recency", "limit": 50, "stores": [0]})).await?;
+        let own = ids(&own);
+        assert_eq!(own.len(), 3, "{own:?}");
+        let asked = fake.searches().len();
+
+        let window = list(serde_json::json!({"order": "recency", "limit": 50, "skip": 1})).await?;
+        assert_eq!(ids(&window), own[1..], "{window}");
+        assert_eq!(fake.searches().len(), asked, "no other store is asked");
+
+        // A schema only another store declares is still this store's window,
+        // which holds none of it.
+        let remote_schema = list(serde_json::json!({
+            "order": "recency", "skip": 1, "schema_id": "remote/note"
+        }))
+        .await?;
+        assert_eq!(ids(&remote_schema), Vec::<String>::new(), "{remote_schema}");
+        assert_eq!(fake.searches().len(), asked, "no other store is asked");
+
+        let refused = list(serde_json::json!({"order": "recency", "skip": 1, "stores": [0, 1]}))
+            .await
+            .expect_err("a named other store is not dropped in silence");
+        assert!(refused.to_string().contains("pass stores: [0]"), "{refused}");
+
+        built.shutdown().await;
+        Ok(())
+    }
+    .await;
+    result.expect("skipped listing test failed");
 }
 
 async fn assert_remote_search_intent(
@@ -2059,6 +2153,29 @@ async fn a_failed_store_list_is_reported_on_search_and_refuses_named_stores() {
             proxiima::CoreMcpErrorKind::StoreUnavailable,
             "{named:?}"
         );
+
+        // A skipped window is this store's own and reads no inventory: it
+        // answers without the list, and a named other store is refused with
+        // how to ask for this store's window.
+        let window = call_test_model_tool(
+            &tools,
+            authz.clone(),
+            owner,
+            "core_search_memories",
+            serde_json::json!({"order":"recency","skip":1}),
+        )
+        .await?;
+        assert!(window.get("inventory_unanswered").is_none(), "{window}");
+        let mixed = call_test_model_tool(
+            &tools,
+            authz.clone(),
+            owner,
+            "core_search_memories",
+            serde_json::json!({"order":"recency","skip":1,"stores":[0, 1]}),
+        )
+        .await
+        .expect_err("a named other store beside a skip");
+        assert!(mixed.to_string().contains("pass stores: [0]"), "{mixed}");
 
         built.shutdown().await;
         Ok(())

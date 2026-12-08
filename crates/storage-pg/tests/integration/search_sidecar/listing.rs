@@ -200,3 +200,73 @@ async fn listing_and_query_exclude_schemas_before_limit_and_share_tag_filters()
     drop_db(&db_name).await?;
     result
 }
+
+/// A listing that skips the newest `k` answers what the unskipped listing
+/// answers from position `k` on, across a page boundary, and counts only
+/// rows it would list: a newer memory of an Owner the caller cannot read
+/// moves nothing.
+#[tokio::test]
+async fn a_skipped_listing_starts_at_the_kth_row_it_would_list()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (pg, _guard) = proxiima_storage_pg::test_fixtures::fresh_pg("listing_skip").await;
+    let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+    let other = OwnerId::from(UserId::new(Uuid::now_v7()));
+    let mut unreadable = Vec::new();
+    for index in 0..6 {
+        seed_note(&pg, owner, &format!("Note {index}"), "listing body").await?;
+        if index >= 3 {
+            unreadable.push(seed_note(&pg, other, "Foreign", "listing body").await?);
+        }
+    }
+    let scope = owner_scope_for_tests(&[owner]);
+    let mut req = search_req(owner, "unused");
+    req.query = None;
+    req.order = SearchOrder::Recency;
+    req.read_owners.push(other);
+    req.limit = 50;
+    let whole: Vec<_> = pg
+        .search_memories(Some(&scope), &req, &[note_projection()])
+        .await?
+        .results
+        .iter()
+        .map(|hit| hit.memory_id.into_inner())
+        .collect();
+    assert_eq!(whole.len(), 6, "the listing reads the owner's notes only");
+    assert!(!whole.iter().any(|id| unreadable.contains(id)));
+
+    req.limit = 2;
+    req.skip = 3;
+    let mut actual = Vec::new();
+    let mut continued = Vec::new();
+    loop {
+        let page = pg
+            .search_memories(Some(&scope), &req, &[note_projection()])
+            .await?;
+        actual.extend(page.results.iter().map(|hit| hit.memory_id.into_inner()));
+        continued.push(page.has_more);
+        if !page.has_more {
+            break;
+        }
+        let last = page.results.last().expect("a continued page has a row");
+        req.skip = 0;
+        req.after = Some(SearchCursor::Recency {
+            created_at: last.created_at,
+            memory_id: last.memory_id,
+            seen: u32::try_from(actual.len())?,
+        });
+    }
+    assert_eq!(
+        actual,
+        whole[3..],
+        "the window is the listing from row 3 on"
+    );
+    assert_eq!(continued, [true, false], "three rows fill two pages of two");
+
+    req.after = None;
+    req.skip = 6;
+    let past_end = pg
+        .search_memories(Some(&scope), &req, &[note_projection()])
+        .await?;
+    assert!(past_end.results.is_empty() && !past_end.has_more);
+    Ok(())
+}
