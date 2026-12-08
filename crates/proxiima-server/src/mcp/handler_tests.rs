@@ -157,6 +157,7 @@ fn an_empty_caller_palette_hides_every_read_resource_and_guide() {
         "read",
         serde_json::json!({}),
         ToolEffect::ReadOnly,
+        false,
     );
     assert!(!host_tool_allowed_for_auth(caller, &host_read));
 }
@@ -218,7 +219,7 @@ fn a_declared_goal_work_host_tool_is_listed_to_a_viewer_member() {
         ),
     };
     let write = ToolEffect::Additive(proxiima_core::Replay::NonIdempotent);
-    let host_write = HostTool::new("host_write", "write", serde_json::json!({}), write);
+    let host_write = HostTool::new("host_write", "write", serde_json::json!({}), write, false);
     let host_goal = host_write.clone().with_goal_work();
     let caller = Caller::new(Some(&viewer));
     assert!(host_tool_allowed_for_auth(caller, &host_goal));
@@ -1157,6 +1158,7 @@ fn core_tool_effects_encode_expected_semantics() {
     // Federated search reads across deployments.
     let read = hints(protocol_tool::CORE_SEARCH_MEMORIES);
     assert_eq!(read.read_only, Some(true));
+    assert_eq!(read.destructive, Some(false));
     assert_eq!(read.open_world, Some(true));
 
     // Convergent additive write (required idempotency key).

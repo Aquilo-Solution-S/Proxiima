@@ -8064,7 +8064,7 @@ a search takes, never what it answers.
 
 | effect | replay of | strength | effect hints |
 | --- | --- | --- | --- |
-| readOnly | idempotent | 0 | read only: yes, destructive: —, idempotent: — |
+| readOnly | idempotent | 0 | read only: yes, destructive: no, idempotent: — |
 | additive (idempotent) | idempotent | 1 | read only: no, destructive: no, idempotent: yes |
 | additive (nonIdempotent) | nonIdempotent | 1 | read only: no, destructive: no, idempotent: no |
 | disclose (idempotent) | idempotent | 2 | read only: no, destructive: yes, idempotent: yes |
@@ -8074,7 +8074,7 @@ a search takes, never what it answers.
 
 - replay of: Reads replay idempotently; writes use their declared replay behavior.
 - strength: Effect kinds in total order: a read, an additive write, a disclosure, a destructive write. A dispatcher declares the strongest of its actions.
-- effect hints: Read annotations omit both write hints; write annotations carry destructive and replay hints, and a disclosure is marked destructive because a reader it admits cannot be made to forget.
+- effect hints: A read says it destroys nothing and omits the replay hint; write annotations carry destructive and replay hints, and a disclosure is marked destructive because a reader it admits cannot be made to forget.
 
 | reply | json reply | reply with output schema |
 | --- | --- | --- |

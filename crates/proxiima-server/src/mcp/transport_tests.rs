@@ -1527,6 +1527,7 @@ fn host_tool(name: &str) -> crate::HostTool {
         "Host fixture",
         serde_json::json!({"type": "object"}),
         proxiima_core::ToolEffect::ReadOnly,
+        false,
     )
     .with_output_schema(serde_json::json!({"type": "object"}))
 }
@@ -1538,6 +1539,7 @@ fn write_host_tool(name: &str) -> crate::HostTool {
         "Host fixture",
         serde_json::json!({"type": "object"}),
         proxiima_core::ToolEffect::Additive(proxiima_core::catalog::Replay::NonIdempotent),
+        false,
     )
     .with_output_schema(serde_json::json!({"type": "object"}))
 }
@@ -1549,6 +1551,7 @@ fn content_tool(name: &str) -> crate::HostTool {
         "Host fixture",
         serde_json::json!({"type": "object"}),
         proxiima_core::ToolEffect::ReadOnly,
+        false,
     )
 }
 
@@ -1933,9 +1936,8 @@ async fn a_typed_tool_failure_goes_out_as_is_error_with_its_text() {
     assert_eq!(error.client_message(), SEND_FAILURE);
 }
 
-/// A host tool's `_meta` and `openWorldHint` reach `tools/list`; the
-/// other hints are the effect's, and a tool that sets neither shows
-/// neither.
+/// A host tool's `_meta` and declared `openWorldHint` reach `tools/list`;
+/// the other hints are the effect's, and a tool without `_meta` shows none.
 #[tokio::test]
 async fn host_tool_meta_and_open_world_hint_reach_tools_list() {
     let meta: serde_json::Map<String, serde_json::Value> =
@@ -1945,9 +1947,9 @@ async fn host_tool_meta_and_open_world_hint_reach_tools_list() {
         "Host fixture",
         serde_json::json!({"type": "object"}),
         proxiima_core::ToolEffect::Destructive(proxiima_core::Replay::Idempotent),
+        true,
     )
-    .with_meta(meta)
-    .with_open_world(true);
+    .with_meta(meta);
     let plain = host_tool("host_plain");
     let host = stub_host().with_host_tools(Arc::new(HostFixture::new(
         vec![write, plain],
@@ -1983,9 +1985,47 @@ async fn host_tool_meta_and_open_world_hint_reach_tools_list() {
     assert!(plain.get("_meta").is_none(), "{plain}");
     assert_eq!(
         plain["annotations"],
-        serde_json::json!({"title": "host_plain", "readOnlyHint": true})
+        serde_json::json!({
+            "title": "host_plain",
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "openWorldHint": false,
+        })
     );
     assert_eq!(plain["outputSchema"]["type"], "object");
+}
+
+/// A client that asks every hint as an explicit boolean finds all three on
+/// every listed tool, registered and host alike, and a read destroys
+/// nothing: `Proxiima.ToolSurface.effectHints`.
+#[tokio::test]
+async fn every_listed_tool_states_its_three_hints() {
+    let host = stub_host().with_host_tools(Arc::new(HostFixture::new(
+        vec![host_tool("host_read"), write_host_tool("host_write")],
+        proxiima_core::ToolReply::Structured(serde_json::json!({})),
+    )));
+    let response = first_message(
+        mcp_service_for(host),
+        authed_rpc("tools/list", auth_for(personal_owner())),
+    )
+    .await;
+    let tools = response["result"]["tools"].as_array().unwrap();
+    for name in [
+        proxiima_core::protocol::tool::CORE_RECALL,
+        "host_read",
+        "host_write",
+    ] {
+        assert!(tools.iter().any(|tool| tool["name"] == name), "{name}");
+    }
+    for tool in tools {
+        let hints = &tool["annotations"];
+        for hint in ["readOnlyHint", "destructiveHint", "openWorldHint"] {
+            assert!(hints[hint].is_boolean(), "{hint}: {tool}");
+        }
+        if hints["readOnlyHint"] == true {
+            assert_eq!(hints["destructiveHint"], false, "{tool}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -3065,6 +3105,7 @@ impl crate::HostTools for LinkedToolAndResources {
                 "Returns a compact summary with follow-up links",
                 serde_json::json!({"type": "object", "properties": {}}),
                 proxiima_core::ToolEffect::ReadOnly,
+                false,
             )
             .with_output_schema(serde_json::json!({
                 "type": "object",
@@ -3332,6 +3373,7 @@ async fn structured_with_links_validates_link_uris_and_allows_substrate_links_ov
             "Returns a malformed link",
             serde_json::json!({"type": "object", "properties": {}}),
             proxiima_core::ToolEffect::ReadOnly,
+            false,
         )],
         proxiima_core::ToolReply::structured_with_links(
             serde_json::json!({"ok": true}),
@@ -3353,6 +3395,7 @@ async fn structured_with_links_validates_link_uris_and_allows_substrate_links_ov
             "Returns a substrate resource link",
             serde_json::json!({"type": "object", "properties": {}}),
             proxiima_core::ToolEffect::ReadOnly,
+            false,
         )],
         proxiima_core::ToolReply::structured_with_links(
             serde_json::json!({"ok": true}),

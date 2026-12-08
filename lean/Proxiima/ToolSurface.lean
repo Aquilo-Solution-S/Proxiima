@@ -176,9 +176,9 @@ structure EffectHints where
   destructive : Option Bool
   idempotent : Option Bool
 
-/-- Read annotations omit both write hints; write annotations carry destructive and replay hints, and a disclosure is marked destructive because a reader it admits cannot be made to forget. -/
+/-- A read says it destroys nothing and omits the replay hint; write annotations carry destructive and replay hints, and a disclosure is marked destructive because a reader it admits cannot be made to forget. -/
 def effectHints : Effect → EffectHints
-  | .readOnly => ⟨true, none, none⟩
+  | .readOnly => ⟨true, some false, none⟩
   | .additive .idempotent => ⟨false, some false, some true⟩
   | .additive .nonIdempotent => ⟨false, some false, some false⟩
   | .disclose .idempotent => ⟨false, some true, some true⟩

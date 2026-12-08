@@ -33,8 +33,8 @@ impl EffectKind {
 /// effect's kind, which MCP has no hint for.
 ///
 /// A projection of a [`ToolEffect`], never a declaration: nothing reads it
-/// back. `destructive` and `idempotent` are `None` for a read, where MCP
-/// gives them no meaning.
+/// back. A read is not destructive; its `idempotent` is `None`, where MCP
+/// gives it no meaning.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 pub struct ToolAnnotations {
     /// `None` for a tool that declares no effect, which every gate reads as a write.
@@ -52,7 +52,7 @@ impl ToolAnnotations {
     pub const fn host(effect: ToolEffect) -> Self {
         // `Proxiima.ToolSurface.effectHints`.
         let (destructive, idempotent) = match effect {
-            ToolEffect::ReadOnly => (None, None),
+            ToolEffect::ReadOnly => (Some(false), None),
             ToolEffect::Additive(replay) => {
                 (Some(false), Some(matches!(replay, Replay::Idempotent)))
             }
@@ -331,7 +331,8 @@ mod effect_tests {
     }
 
     /// The projection never emits a combination MCP gives no meaning:
-    /// a read carries no destructive/idempotent hint, a write carries both.
+    /// a read destroys nothing and carries no idempotent hint, a write
+    /// carries both.
     #[test]
     fn every_effect_projects_to_one_wire_shape() {
         let vectors: serde_json::Value =

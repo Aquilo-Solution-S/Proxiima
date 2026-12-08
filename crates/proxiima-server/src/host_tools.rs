@@ -28,7 +28,7 @@ pub const MAX_HOST_INSTRUCTIONS_CHARS: usize =
 ///     output_schema: None,
 ///     effect: proxiima_core::ToolEffect::ReadOnly,
 ///     meta: None,
-///     open_world: None,
+///     open_world: false,
 ///     services: proxiima_core::SpiiceServices::default(),
 /// };
 /// ```
@@ -62,11 +62,10 @@ pub struct HostTool {
     pub effect: ToolEffect,
     /// The tool's `_meta` on `tools/list`.
     pub meta: Option<serde_json::Map<String, serde_json::Value>>,
-    /// `openWorldHint`, which [`ToolAnnotations::host`] leaves unset
-    /// because [`ToolEffect`] says nothing about it.
-    ///
-    /// [`ToolAnnotations::host`]: proxiima_core::ToolAnnotations::host
-    pub open_world: Option<bool>,
+    /// `openWorldHint`: whether the tool can reach outside the deployment,
+    /// which [`ToolEffect`] says nothing about. Required at
+    /// [`Self::new`], so every host tool states all three hints.
+    pub open_world: bool,
     /// Values a call resolved to this entry carries: they join the call's
     /// request services beside
     /// [`HostToolCall`](proxiima_core::HostToolCall), taken from the list
@@ -87,6 +86,7 @@ impl HostTool {
         description: impl Into<String>,
         args_schema: serde_json::Value,
         effect: ToolEffect,
+        open_world: bool,
     ) -> Self {
         let name = name.into();
         Self {
@@ -97,7 +97,7 @@ impl HostTool {
             output_schema: None,
             effect,
             meta: None,
-            open_world: None,
+            open_world,
             services: SpiiceServices::default(),
             need: OwnerNeed::Memory,
         }
@@ -121,13 +121,6 @@ impl HostTool {
     #[must_use]
     pub fn with_meta(mut self, meta: serde_json::Map<String, serde_json::Value>) -> Self {
         self.meta = Some(meta);
-        self
-    }
-
-    /// Set `openWorldHint`.
-    #[must_use]
-    pub const fn with_open_world(mut self, open_world: bool) -> Self {
-        self.open_world = Some(open_world);
         self
     }
 

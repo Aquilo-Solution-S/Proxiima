@@ -54,6 +54,7 @@ fn host_tool(output_schema: Value) -> HostTool {
         "Output contract fixture",
         json!({"type": "object"}),
         proxiima_core::ToolEffect::ReadOnly,
+        false,
     )
     .with_output_schema(output_schema)
 }

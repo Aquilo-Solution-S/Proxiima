@@ -50,11 +50,11 @@ pub struct CoreMembershipTool;
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum CoreMembershipArgs {
-    /// Add one person or subgroup relation to a Group space.
+    /// Add a person or subgroup; needs administration and management of the group.
     AddMember(AddMemberArgs),
-    /// Remove all membership relations for one user in a Group space.
+    /// Remove every relation of a member; needs management of the group or of the member.
     RemoveMember(RemoveMemberArgs),
-    /// List users and relations for one Group space.
+    /// List members and how each belongs; needs administration of the group.
     ListMembers(ListMembersArgs),
 }
 
@@ -74,8 +74,7 @@ pub struct AddMemberArgs {
 pub struct RemoveMemberArgs {
     /// Group space key from `core_memory_spaces`: the group's bare `<uuid>`.
     pub group: String,
-    /// The person's or subgroup's bare owner UUID. Every relation they hold in
-    /// the group goes.
+    /// The person's or subgroup's bare owner UUID.
     pub member: String,
 }
 
@@ -135,8 +134,11 @@ impl Tool for CoreMembershipTool {
     const OPEN_WORLD: bool = false;
     const NAME: &'static str = protocol_tool::CORE_MEMBERSHIP;
     const TITLE: &'static str = "Memberships";
-    const DESCRIPTION: &'static str =
-        "Manage a group tree: add a person or subgroup, remove one, or list members.";
+    /// Each action's line in the schema names the authority its call checks
+    /// (`Engine::add_member`, `Engine::remove_member`,
+    /// `Engine::list_members`), and the schema shows only the actions the
+    /// caller is offered.
+    const DESCRIPTION: &'static str = "Group membership, through the actions this schema shows; each names the authority it needs.";
     /// Membership governs who can reach the owner's memory at all, so every
     /// key of this tool belongs to the owner alone. Declared on the
     /// descriptor rather than hardcoded by name in each host that computes

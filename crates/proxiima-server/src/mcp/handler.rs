@@ -1517,7 +1517,7 @@ fn host_tool_allowed_for_auth(caller: Caller<'_>, tool: &HostTool) -> bool {
 /// input schema is not a JSON object or its output schema admits non-objects.
 /// Its output schema goes out as registered tools' do: validation only.
 /// Its hints are [`ToolAnnotations::host`] of its effect, plus the
-/// `openWorldHint` it set; its `title` goes out as the tool's and the
+/// `openWorldHint` it declares; its `title` goes out as the tool's and the
 /// annotations' title, and its `_meta` as given.
 fn host_tool_metadata(mut tool: HostTool) -> Option<Tool> {
     let output = match host_wire_output_schema(tool.output_schema.as_mut()) {
@@ -1539,7 +1539,7 @@ fn host_tool_metadata(mut tool: HostTool) -> Option<Tool> {
         ),
         &tool.title,
         Some(ToolAnnotations {
-            open_world: tool.open_world,
+            open_world: Some(tool.open_world),
             ..ToolAnnotations::host(tool.effect)
         }),
     );

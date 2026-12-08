@@ -148,6 +148,7 @@ fn host_tool(name: &str, effect: proxiima_core::ToolEffect) -> HostTool {
         format!("{name} fixture"),
         serde_json::json!({"type": "object"}),
         effect,
+        false,
     )
     .with_output_schema(serde_json::json!({"type": "object"}))
 }
@@ -1355,6 +1356,7 @@ fn without_output_schema() -> HostTool {
         "no output schema",
         serde_json::json!({"type": "object"}),
         READ,
+        false,
     )
 }
 

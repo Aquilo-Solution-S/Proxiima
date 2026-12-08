@@ -106,7 +106,7 @@
   {"out": "selectedAction", "in": ["taggedAction"]},
   {"out": "selectedAction", "in": ["argv"]}],
  "Proxiima.ToolSurface.effectHints":
- [{"out": {"readOnly": true, "idempotent": null, "destructive": null},
+ [{"out": {"readOnly": true, "idempotent": null, "destructive": false},
    "in": ["readOnly"]},
   {"out": {"readOnly": false, "idempotent": true, "destructive": false},
    "in": [{"additive": ["idempotent"]}]},
