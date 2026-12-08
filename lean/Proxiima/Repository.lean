@@ -101,10 +101,11 @@ def versionAccepted : VersionStep → Bool
   | .initial | .unchanged | .nextPatch | .nextMinor | .nextMajor => true
   | .invalid => false
 
-/-- Breaking commits in the candidate range require one nonempty Upgrade footer whose continuation is retained in the rendered notes. -/
-def renderUpgrade : (breaking : Bool) → (oneNonemptyFooter : Bool) → Bool
-  | true, true => true
-  | true, false | false, true | false, false => false
+/-- A breaking commit in the candidate range requires at least one Upgrade footer, and every Upgrade footer is nonempty. Continuations stay in the rendered notes. -/
+def renderUpgrade : (breaking : Bool) → (hasFooter : Bool) → (everyNonempty : Bool) → Bool
+  | true, true, true => true
+  | true, true, false | true, false, true | true, false, false
+  | false, true, true | false, true, false | false, false, true | false, false, false => false
 
 /-- Dependency input selected for the repository's allow or refuse decision. -/
 inductive DependencyInput where
