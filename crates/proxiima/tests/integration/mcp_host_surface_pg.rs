@@ -73,6 +73,7 @@ impl HostTools for GateTools {
                 "Run until released, then answer.",
                 json!({"type": "object"}),
                 ToolEffect::ReadOnly,
+                false,
             )
             .with_output_schema(json!({"type": "object"})),
         ])
