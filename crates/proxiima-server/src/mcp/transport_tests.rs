@@ -2062,6 +2062,11 @@ async fn registered_tool_reach_reaches_mcp_tool_list() {
         let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
         assert_eq!(tool["annotations"]["readOnlyHint"], read_only);
         assert_eq!(tool["annotations"]["openWorldHint"], open_world);
+        // The whole catalog offers `remove_member`, so the hint is true,
+        // not merely present as a boolean.
+        if name == proxiima_core::protocol::tool::CORE_MEMBERSHIP {
+            assert_eq!(tool["annotations"]["destructiveHint"], true);
+        }
     }
 }
 
