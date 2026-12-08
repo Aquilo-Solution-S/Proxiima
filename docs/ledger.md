@@ -7068,14 +7068,18 @@ stateDiagram-v2
 
 - version accepted: Stable versions use canonical ASCII components and stay at the latest release or take one valid SemVer step.
 
-| breaking | one nonempty footer | render upgrade |
-| --- | --- | --- |
-| yes | yes | yes |
-| yes | no | no |
-| no | yes | no |
-| no | no | no |
+| breaking | has footer | every nonempty | render upgrade |
+| --- | --- | --- | --- |
+| yes | yes | yes | yes |
+| yes | yes | no | no |
+| yes | no | yes | no |
+| yes | no | no | no |
+| no | yes | yes | no |
+| no | yes | no | no |
+| no | no | yes | no |
+| no | no | no | no |
 
-- render upgrade: Breaking commits in the candidate range require one nonempty Upgrade footer whose continuation is retained in the rendered notes.
+- render upgrade: A breaking commit in the candidate range requires at least one Upgrade footer, and every Upgrade footer is nonempty. Continuations stay in the rendered notes.
 
 | dependency input | dependency policy |
 | --- | --- |

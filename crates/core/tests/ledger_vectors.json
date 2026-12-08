@@ -336,10 +336,14 @@
   {"out": false, "in": [false, true]},
   {"out": false, "in": [false, false]}],
  "Proxiima.Repository.renderUpgrade":
- [{"out": true, "in": [true, true]},
-  {"out": false, "in": [true, false]},
-  {"out": false, "in": [false, true]},
-  {"out": false, "in": [false, false]}],
+ [{"out": true, "in": [true, true, true]},
+  {"out": false, "in": [true, true, false]},
+  {"out": false, "in": [true, false, true]},
+  {"out": false, "in": [true, false, false]},
+  {"out": false, "in": [false, true, true]},
+  {"out": false, "in": [false, true, false]},
+  {"out": false, "in": [false, false, true]},
+  {"out": false, "in": [false, false, false]}],
  "Proxiima.Repository.recoverRelease":
  [{"out": true, "in": [true, true]},
   {"out": false, "in": [true, false]},
