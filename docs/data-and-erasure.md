@@ -280,11 +280,16 @@ blocked; the snapshot already leaves out any that commit after it.
 
 Run `proxiima-mcp import <archive>` against a migrated destination with the
 archive's store number. The command uses operator database credentials and
-prints the owner receipt as JSON. It uses `read_owner_export_archive` to
-buffer the ZIP entry `export.jsonl`, which starts with the engine header.
-The reader ignores the separate `home.json` metadata and opens no other
-entries. If the stream starts with metadata, obtain a fresh export. Budget
-memory for the decompressed stream and the importer's staging data.
+prints the owner receipt as JSON. It reads the archive through
+`parse_owner_export_archive`, which opens the ZIP entry `export.jsonl` by its
+exact name and extracts no archive path. The reader ignores the separate
+`home.json` metadata and every other entry. It refuses a malformed ZIP,
+duplicate entry names and an entry whose first line is no readable engine
+header, such as home metadata from an older archive layout; export such an
+archive again. The import holds the whole stream in memory. While the entry
+is parsed, the decompressed bytes and the parsed records coexist. Staging
+consumes the parsed records, so through the transaction the staged rows and
+their validation data remain. Budget memory for the larger of the two.
 
 Owner import is the export's inverse. `Engine::import_owner` reads the whole
 stream and checks it before storage writes anything: the record sequence and

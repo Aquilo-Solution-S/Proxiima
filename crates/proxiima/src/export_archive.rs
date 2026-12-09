@@ -1,8 +1,8 @@
 use std::io::{self, Read, Seek};
 
+use proxiima_core::OwnerImportRefusal;
+use proxiima_core::owner_inverse::OwnerExportStream;
 use zip::{ZipArchive, read::ZipReadOptions};
-
-use crate::OwnerExportRecord;
 
 /// Declared name of the engine stream inside an owner export archive.
 pub const OWNER_EXPORT_ENTRY: &str = "export.jsonl";
@@ -20,53 +20,39 @@ pub enum OwnerExportArchiveError {
     StreamNotAFile,
     #[error("could not read {OWNER_EXPORT_ENTRY}: {0}")]
     ReadStream(#[source] io::Error),
-    #[error("{OWNER_EXPORT_ENTRY} must start with an engine export header")]
-    FirstRecord,
+    /// The entry's first line is no readable engine header: home metadata
+    /// from an older archive layout, a record of another kind, a damaged
+    /// header or an empty entry. The stream's own refusal says which.
+    #[error("{OWNER_EXPORT_ENTRY} does not start with a readable engine export header: {0}")]
+    FirstRecord(#[source] OwnerImportRefusal),
     #[error(transparent)]
-    InvalidStream(#[from] proxiima_core::OwnerImportRefusal),
+    InvalidStream(OwnerImportRefusal),
 }
 
-/// Read the engine JSON Lines stream from an owner export ZIP.
+/// Read the engine JSON Lines stream from an owner export ZIP and parse it.
 ///
-/// Only the declared engine entry is opened. Other entries, including
-/// descriptive metadata, are ignored. The stream is buffered in memory.
-/// Pass the bytes to [`crate::Engine::import_owner`] for full validation and
-/// transactional import.
+/// Only the entry named [`OWNER_EXPORT_ENTRY`] is opened, by its exact name;
+/// no archive path is extracted, and other entries, the descriptive
+/// metadata included, are ignored. The decompressed entry is held in memory
+/// while it is parsed. Pass the stream to
+/// [`crate::Engine::import_owner_stream`] for staging and the transactional
+/// import.
 ///
 /// # Errors
 ///
 /// Returns [`OwnerExportArchiveError`] for an invalid ZIP, duplicate entry
-/// names, an absent or unreadable engine entry, or a missing engine header.
-pub fn read_owner_export_archive(
-    source: impl Read + Seek,
-) -> Result<Vec<u8>, OwnerExportArchiveError> {
-    let bytes = unzip_owner_export(source)?;
-    let first_line = bytes
-        .split(|&byte| byte == b'\n')
-        .next()
-        .unwrap_or_default();
-    if !matches!(
-        serde_json::from_slice(first_line),
-        Ok(OwnerExportRecord::Header(_))
-    ) {
-        return Err(OwnerExportArchiveError::FirstRecord);
-    }
-    Ok(bytes)
-}
-
-/// Extract the declared stream from a ZIP and parse it once before inspecting
-/// its header or passing it to the engine's import transaction.
-///
-/// # Errors
-///
-/// Returns an archive error for an invalid ZIP or a refusal for an invalid stream.
+/// names, an absent or unreadable engine entry, an entry that does not start
+/// with the engine header, or an invalid stream.
 pub fn parse_owner_export_archive(
     source: impl Read + Seek,
-) -> Result<proxiima_core::owner_inverse::OwnerExportStream, OwnerExportArchiveError> {
+) -> Result<OwnerExportStream, OwnerExportArchiveError> {
     let bytes = unzip_owner_export(source)?;
-    Ok(proxiima_core::owner_inverse::OwnerExportStream::parse(
-        &bytes,
-    )?)
+    OwnerExportStream::parse(&bytes).map_err(|refusal| match refusal {
+        OwnerImportRefusal::NoHeader | OwnerImportRefusal::NotARecord { line: 0, .. } => {
+            OwnerExportArchiveError::FirstRecord(refusal)
+        }
+        refusal => OwnerExportArchiveError::InvalidStream(refusal),
+    })
 }
 
 fn unzip_owner_export(source: impl Read + Seek) -> Result<Vec<u8>, OwnerExportArchiveError> {
@@ -97,10 +83,14 @@ fn unzip_owner_export(source: impl Read + Seek) -> Result<Vec<u8>, OwnerExportAr
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::io::{Cursor, Write};
 
     use super::*;
-    use crate::{OwnerExportHeader, OwnerExportTarget, OwnerId, UserId};
+    use crate::{
+        OwnerExportHeader, OwnerExportRecord, OwnerExportTarget, OwnerExportTrailer, OwnerId,
+        UserId,
+    };
 
     fn zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
@@ -114,36 +104,44 @@ mod tests {
         writer.finish().unwrap().into_inner()
     }
 
-    #[test]
-    fn reads_only_the_exact_engine_entry_in_a_deflated_zip64() {
+    /// The smallest complete engine stream: a header and a trailer that
+    /// counts no pins.
+    fn engine_stream() -> (Vec<u8>, OwnerId) {
         let person = UserId::new(uuid::Uuid::now_v7());
-        let target = OwnerExportTarget::PersonalOwner { user_id: person };
-        let stream = OwnerExportRecord::Header(OwnerExportHeader {
+        let owner = OwnerId::from(person);
+        let header = OwnerExportRecord::Header(OwnerExportHeader {
             operation_id: uuid::Uuid::now_v7(),
-            target,
-            owner: OwnerId::from(person),
+            target: OwnerExportTarget::PersonalOwner { user_id: person },
+            owner,
             store_number: 0,
             derived_requester: None,
             derived_auth_path: "system".to_owned(),
             exported_at: time::OffsetDateTime::UNIX_EPOCH,
-        })
-        .to_jsonl_line()
-        .unwrap();
+        });
+        let trailer = OwnerExportRecord::Trailer(OwnerExportTrailer {
+            counts: BTreeMap::from([(proxiima_core::owner_inverse::EDGES_COUNT_KEY.to_owned(), 0)]),
+        });
+        let mut stream = header.to_jsonl_line().unwrap();
+        stream.extend(trailer.to_jsonl_line().unwrap());
+        (stream, owner)
+    }
+
+    #[test]
+    fn reads_only_the_exact_engine_entry_in_a_deflated_zip64() {
+        let (stream, owner) = engine_stream();
         let archive = zip(&[
             ("home.json", b"ignored"),
             ("../export.jsonl", b"ignored"),
             (OWNER_EXPORT_ENTRY, &stream),
         ]);
-        assert_eq!(
-            read_owner_export_archive(Cursor::new(archive)).unwrap(),
-            stream
-        );
+        let parsed = parse_owner_export_archive(Cursor::new(archive)).unwrap();
+        assert_eq!(parsed.header().owner, owner);
     }
 
     #[test]
     fn rejects_a_malformed_zip() {
         assert!(matches!(
-            read_owner_export_archive(Cursor::new(b"not a zip")),
+            parse_owner_export_archive(Cursor::new(b"not a zip")),
             Err(OwnerExportArchiveError::InvalidZip(_))
         ));
     }
@@ -152,7 +150,7 @@ mod tests {
     fn requires_the_exact_entry_name() {
         let archive = zip(&[("folder/export.jsonl", b"ignored")]);
         assert!(matches!(
-            read_owner_export_archive(Cursor::new(archive)),
+            parse_owner_export_archive(Cursor::new(archive)),
             Err(OwnerExportArchiveError::MissingStream)
         ));
     }
@@ -173,7 +171,7 @@ mod tests {
                 .copy_from_slice(OWNER_EXPORT_ENTRY.as_bytes());
         }
         assert!(matches!(
-            read_owner_export_archive(Cursor::new(archive)),
+            parse_owner_export_archive(Cursor::new(archive)),
             Err(OwnerExportArchiveError::DuplicateEntry)
         ));
     }
@@ -190,7 +188,7 @@ mod tests {
             .unwrap();
         let archive = writer.finish().unwrap();
         assert!(matches!(
-            read_owner_export_archive(archive),
+            parse_owner_export_archive(archive),
             Err(OwnerExportArchiveError::StreamNotAFile)
         ));
     }
@@ -214,17 +212,43 @@ mod tests {
             .unwrap();
         archive[offset] ^= 1;
         assert!(matches!(
-            read_owner_export_archive(Cursor::new(archive)),
+            parse_owner_export_archive(Cursor::new(archive)),
             Err(OwnerExportArchiveError::ReadStream(_))
         ));
     }
 
     #[test]
-    fn rejects_metadata_as_the_first_record() {
-        let archive = zip(&[(OWNER_EXPORT_ENTRY, b"{\"record\":\"home\"}\n")]);
+    fn names_home_metadata_ahead_of_the_header_as_an_old_first_record() {
+        let (stream, _) = engine_stream();
+        let mut old = b"{\"record\":\"home\",\"name\":\"Ada\"}\n".to_vec();
+        old.extend(stream);
+        for (entry, cause) in [
+            (old.as_slice(), "line 0 is not an owner export record"),
+            (b"".as_slice(), "the stream does not start with a header"),
+        ] {
+            let archive = zip(&[(OWNER_EXPORT_ENTRY, entry)]);
+            let error = parse_owner_export_archive(Cursor::new(archive)).unwrap_err();
+            assert!(matches!(error, OwnerExportArchiveError::FirstRecord(_)));
+            let source = std::error::Error::source(&error)
+                .and_then(|source| source.downcast_ref::<OwnerImportRefusal>())
+                .expect("the typed refusal is the error's source");
+            assert!(source.to_string().starts_with(cause), "{source}");
+        }
+    }
+
+    #[test]
+    fn names_a_cut_stream_by_its_refusal() {
+        let (stream, _) = engine_stream();
+        let header_only = stream
+            .split_inclusive(|&byte| byte == b'\n')
+            .next()
+            .unwrap();
+        let archive = zip(&[(OWNER_EXPORT_ENTRY, header_only)]);
         assert!(matches!(
-            read_owner_export_archive(Cursor::new(archive)),
-            Err(OwnerExportArchiveError::FirstRecord)
+            parse_owner_export_archive(Cursor::new(archive)),
+            Err(OwnerExportArchiveError::InvalidStream(
+                OwnerImportRefusal::NoTrailer
+            ))
         ));
     }
 }

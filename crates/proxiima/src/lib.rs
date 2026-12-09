@@ -163,10 +163,7 @@ pub mod testkit;
 pub mod vector_index_http;
 mod workers;
 
-pub use export_archive::{
-    OWNER_EXPORT_ENTRY, OwnerExportArchiveError, parse_owner_export_archive,
-    read_owner_export_archive,
-};
+pub use export_archive::{OWNER_EXPORT_ENTRY, OwnerExportArchiveError, parse_owner_export_archive};
 pub use host::*;
 pub use object_maintenance::{ObjectMaintenanceOutcome, object_maintenance_pass};
 pub use proxiima_core::authz::SystemAuthority;

@@ -83,6 +83,15 @@ async fn imports_a_core_archive_and_leaves_prior_rows_intact_on_refusal() -> Tes
     assert_refusal(&import()?, "the stream has no trailer");
     assert_eq!(imported_rows(&pool).await?, before);
 
+    let mut home_first = b"{\"record\":\"home\",\"name\":\"Ada\"}\n".to_vec();
+    home_first.extend_from_slice(&stream);
+    common::write_owner_archive(&archive, &home_first)?;
+    assert_refusal(
+        &import()?,
+        "export.jsonl does not start with a readable engine export header",
+    );
+    assert_eq!(imported_rows(&pool).await?, before);
+
     for (table, cause) in [
         ("proxiima_core.blob_uploads", "which an import refuses"),
         (
