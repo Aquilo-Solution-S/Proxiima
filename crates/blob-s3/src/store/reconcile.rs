@@ -483,7 +483,7 @@ impl CitedBlobStore {
     /// with owner-free keys the owner-scoped pass knows precisely which
     /// keys to ask about, and asking costs one request per row instead of a
     /// walk of the whole bucket.
-    async fn object_exists(&self, key: &str) -> Result<bool, StorageError> {
+    pub(super) async fn object_exists(&self, key: &str) -> Result<bool, StorageError> {
         let client = self.client();
         match client
             .head_object()

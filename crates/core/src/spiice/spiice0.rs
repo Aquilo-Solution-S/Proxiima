@@ -490,6 +490,10 @@ const UPLOADED_BLOB_V1: SchemaContract = citation_schema(
 
 // ── Spiice-#0 state surfaces (not memory sidecars) ──────────────────────
 
+/// The cited blobs, and the upload receipts that hold their bytes.
+pub(crate) const BLOBS_TABLE: &str = "proxiima_core.blob";
+pub(crate) const UPLOADS_TABLE: &str = "proxiima_core.blob_uploads";
+
 const STATE_SURFACES: &[Surface] = &[
     Surface {
         table: "proxiima_core.goal",
@@ -1170,7 +1174,7 @@ const KERNEL_SURFACES: &[Surface] = &[
         }),
     },
     Surface {
-        table: "proxiima_core.blob",
+        table: BLOBS_TABLE,
         key: KeyShape::BlobId { column: "blob_id" },
         owner_column: Some("owner_id"),
         // The dedupe arm: a blob shared across owners gives the destination
@@ -1197,7 +1201,7 @@ const KERNEL_SURFACES: &[Surface] = &[
         completeness: None,
     },
     Surface {
-        table: "proxiima_core.blob_uploads",
+        table: UPLOADS_TABLE,
         key: KeyShape::Custom(&["upload_id"]),
         owner_column: Some("owner_id"),
         // Moves with the blob row it describes: the read path requires both
@@ -1218,9 +1222,11 @@ const KERNEL_SURFACES: &[Surface] = &[
             "aborted_at",
             "mounted_from_upload_id",
         ]),
-        import: ImportRule::Refused {
-            why: "an upload names the stored object holding its bytes, and the stream holds neither the bytes nor a place for them",
-        },
+        // The export leaves out where the source store held the bytes. An
+        // import writes a completed receipt at the place its own object
+        // store gives the archive's file, and leaves the rest out
+        // (`crate::owner_inverse::ImportFile`).
+        import: ImportRule::Taken,
         forget: ForgetRule::Keep {
             why: "upload coordination outlives the Fact",
         },

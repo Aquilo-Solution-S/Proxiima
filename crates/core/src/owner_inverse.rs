@@ -11,8 +11,15 @@
 
 use std::collections::BTreeMap;
 
+mod files;
 mod import;
 
+pub(crate) use files::FilePlacements;
+pub use files::{
+    ArchiveFileDigest, ArchiveFileError, ArchiveFiles, ArchiveImportError, ImportFile,
+    ImportObjectStore, PlacedObjects,
+};
+pub(crate) use import::StagedOwnerImport;
 pub use import::{
     EDGES_COUNT_KEY, ImportAuthorization, OwnerExportStream, OwnerImport, OwnerImportError,
     OwnerImportOutcome, OwnerImportReceipt, OwnerImportRefusal, RowRefusal, SERIES_HANDLE_COLUMN,

@@ -135,6 +135,7 @@ impl OwnerInversePort for PgStorage {
         &self,
         auth: &proxiima_core::owner_inverse::ImportAuthorization,
         import: &proxiima_core::owner_inverse::OwnerImport,
+        objects: &proxiima_core::owner_inverse::PlacedObjects<'_>,
         tables: &proxiima_core::owner_inverse::OwnerSurfaces,
     ) -> Result<proxiima_core::owner_inverse::OwnerImportOutcome, StorageError> {
         verbs::owner_import::import_owner(
@@ -142,6 +143,7 @@ impl OwnerInversePort for PgStorage {
             &self.sidecars,
             auth,
             import,
+            objects,
             tables,
         )
         .await

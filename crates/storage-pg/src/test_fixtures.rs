@@ -1276,6 +1276,7 @@ pub struct TestNote {
     note: proxiima_core::AgentNoteV1,
     language: String,
     handle: Option<Uuid>,
+    blob_id: Option<Uuid>,
 }
 
 impl TestNote {
@@ -1293,6 +1294,7 @@ impl TestNote {
             language: proxiima_core::lexical_language::LEXICAL_LANGUAGE_DEPLOYMENT_DEFAULT
                 .to_owned(),
             handle: None,
+            blob_id: None,
         }
     }
 
@@ -1300,6 +1302,13 @@ impl TestNote {
     #[must_use]
     pub fn handle(mut self, handle: Uuid) -> Self {
         self.handle = Some(handle);
+        self
+    }
+
+    /// Cite the blob `blob_id`, a row the test wrote itself.
+    #[must_use]
+    pub fn blob(mut self, blob_id: Uuid) -> Self {
+        self.blob_id = Some(blob_id);
         self
     }
 
@@ -1332,6 +1341,7 @@ impl TestNote {
         // `agent-note-v1` is a per-row language policy: the write names one.
         command.lexical_language = Some(self.language);
         command.handle = self.handle;
+        command.blob_id = self.blob_id;
         let authorized = proxiima_core::verbs::fact_ingest::AuthorizedFactWrite::new_for_tests(
             OwnerWritePermit::new_for_tests(owner, MemoryKind::Fact),
             command,

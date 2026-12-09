@@ -41,10 +41,6 @@ mod verified_read;
 #[cfg(test)]
 mod testkit;
 
-pub use archive::{
-    ArchiveFileDigest, ArchiveFileError, ArchiveFilePlacement, ArchiveStaging,
-    CompletedBlobDigests, StagedCommitError,
-};
 pub use cold::S3ColdStore;
 pub use dto::{
     CitedBlobUploadAbortOutcomeTs, CitedBlobUploadAbortTs, CitedBlobUploadCompleteTs,
@@ -164,12 +160,21 @@ impl CitedBlobStore {
         authority: &SystemAuthority,
         operation: &str,
     ) -> Result<(), proxiima_core::StorageError> {
+        self.require_boot(&authority.binding(), operation)
+    }
+
+    /// Refuse unless `boot` is the boot this store was bound to.
+    pub(super) fn require_boot(
+        &self,
+        boot: &SystemAuthorityBinding,
+        operation: &str,
+    ) -> Result<(), proxiima_core::StorageError> {
         let binding = self.system_authority.get().ok_or_else(|| {
             proxiima_core::StorageError::ConstraintViolation(format!(
                 "{operation} requires a boot-bound store"
             ))
         })?;
-        if !authority.authorizes(binding) {
+        if binding != boot {
             return Err(proxiima_core::StorageError::ConstraintViolation(
                 "SystemAuthority belongs to a different cited-blob store boot".into(),
             ));

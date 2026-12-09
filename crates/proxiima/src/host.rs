@@ -123,10 +123,10 @@ pub use proxiima_core::models::EmbedCaps;
 /// bytes and answers an [`OwnerImportReceipt`], or an [`OwnerImportError`]
 /// whose refusals ([`OwnerImportRefusal`]) a host can match by name.
 pub use proxiima_core::owner_inverse::{
-    OwnerEraseCounts, OwnerEraseOutcome, OwnerEraseRefusal, OwnerEraseRequest, OwnerEraseTarget,
-    OwnerExportHeader, OwnerExportPin, OwnerExportPinKind, OwnerExportRecord, OwnerExportRequest,
-    OwnerExportTarget, OwnerExportTrailer, OwnerImportError, OwnerImportReceipt,
-    OwnerImportRefusal, RowRefusal,
+    ImportFile, OwnerEraseCounts, OwnerEraseOutcome, OwnerEraseRefusal, OwnerEraseRequest,
+    OwnerEraseTarget, OwnerExportHeader, OwnerExportPin, OwnerExportPinKind, OwnerExportRecord,
+    OwnerExportRequest, OwnerExportTarget, OwnerExportTrailer, OwnerImportError,
+    OwnerImportReceipt, OwnerImportRefusal, RowRefusal,
 };
 pub use proxiima_core::read_models::MemorySnapshot;
 /// The disposition inside `EraseRule::HostState { whole_owner, source,
@@ -417,13 +417,6 @@ pub fn served_surface_excluding(
     ))
 }
 
-/// An owner archive's files, checked against their receipts and staged into
-/// the destination store before the import that cites them commits:
-/// [`CitedBlobStore::archive_staging`] returns the [`ArchiveStaging`].
-pub use proxiima_blob_s3::{
-    ArchiveFileDigest, ArchiveFileError, ArchiveFilePlacement, ArchiveStaging,
-    CompletedBlobDigests, StagedCommitError,
-};
 /// The S3 lane's upload and abort DTOs, its cold store and the
 /// expiry sweep's outcome, which [`CitedBlobStore`]'s `prepare_upload`,
 /// `stage_upload`, `abort_upload`, `cold_store` and
@@ -472,6 +465,13 @@ pub use proxiima_core::catalog::{
 /// own chain names. Host API only; spiices register behaviors, they do not
 /// build the chain.
 pub use proxiima_core::catalog::{ScopeGateBehavior, TerminalDispatch};
+/// An owner archive's files, which [`proxiima_core::Engine::import_owner_archive`] places
+/// in the engine's object store ([`CitedBlobStore`] is one) before the import
+/// that names them commits.
+pub use proxiima_core::owner_inverse::{
+    ArchiveFileDigest, ArchiveFileError, ArchiveFiles, ArchiveImportError, ImportObjectStore,
+    PlacedObjects,
+};
 /// Host-bound `CloudEvents` extension attributes
 /// ([`AuthzContext::with_publication_extensions`]); the error and value
 /// types are what binding returns and `get` reads.
@@ -580,6 +580,9 @@ pub use proxiima_core::{
     storage_ports::WriteSession, storage_ports::WriteSessionFactory,
     storage_ports::WriteSessionFactoryHandle,
 };
+/// What a completed upload records about its bytes, and where a store holds
+/// them.
+pub use proxiima_core::{CompletedBlobDigests, FileLocator};
 /// Rows, cursors and edges the read responses carry ([`QueryRequest`],
 /// [`QueryResponse`], [`MemoryLineageRequest`],
 /// [`FactCitationReadback`], [`EdgeFilter`], [`FactWriteCommand`]): a host that

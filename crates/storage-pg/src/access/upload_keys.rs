@@ -186,3 +186,35 @@ pub(crate) async fn blob_upload_object_keys(
         .await
         .map_err(map_err)
 }
+
+/// The first of `locators` whose key the purge queue owes, so a purge would
+/// remove it.
+///
+/// # Errors
+///
+/// A storage error when the read fails.
+pub(crate) async fn first_owed_key(
+    tx: &mut Transaction<'_, Postgres>,
+    locators: &[proxiima_core::FileLocator],
+) -> Result<Option<String>, StorageError> {
+    if locators.is_empty() {
+        return Ok(None);
+    }
+    let (stores, keys): (Vec<&str>, Vec<&str>) = locators
+        .iter()
+        .map(|locator| (locator.object_store().as_str(), locator.object_key()))
+        .unzip();
+    sqlx::query_scalar(
+        "SELECT p.object_key
+           FROM proxiima_core.cold_purge_pending p
+           JOIN unnest($1::text[], $2::text[]) AS placed(object_store, object_key)
+             USING (object_store, object_key)
+          ORDER BY p.object_key
+          LIMIT 1",
+    )
+    .bind(&stores)
+    .bind(&keys)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(map_err)
+}

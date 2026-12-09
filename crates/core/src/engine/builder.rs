@@ -29,6 +29,7 @@ impl Engine {
             delegation_runtime_binding: DelegationRuntimeBinding::fresh(),
             storage: EngineStoragePorts::from(storage),
             embedding_router: None,
+            import_objects: None,
             embedding_runtime_policy: crate::embedding::EmbeddingRuntimePolicy::default(),
             embedding_control: Arc::new(super::embeddings::EmbeddingControl::default()),
             refresh_shutdown: tokio::sync::watch::channel(()).0,
@@ -131,6 +132,18 @@ impl Engine {
         router: Arc<dyn crate::embedding::EmbeddingRouter>,
     ) -> Self {
         self.embedding_router = Some(router);
+        self
+    }
+
+    /// Install the object store this engine's boot assembled, which places
+    /// the files of an owner archive [`Self::import_owner_archive`] imports.
+    /// It answers only to this engine's boot once the boot binds it.
+    #[must_use]
+    pub fn with_import_object_store(
+        mut self,
+        store: Arc<dyn crate::owner_inverse::ImportObjectStore>,
+    ) -> Self {
+        self.import_objects = Some(store);
         self
     }
 

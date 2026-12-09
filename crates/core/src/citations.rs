@@ -25,6 +25,57 @@ pub fn upload_transfer_key(upload_id: uuid::Uuid) -> String {
     format!("{PREFIX}{upload_id}")
 }
 
+/// What a completed upload's receipt records about its bytes, which a read
+/// and an archive's staging check them against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompletedBlobDigests {
+    pub byte_len: u64,
+    pub sha256: [u8; 32],
+    /// The BLAKE3 digest, the blob's content hash.
+    pub content_hash: [u8; 32],
+}
+
+/// Where a store holds an uploaded object: the locator an upload row
+/// records (`Proxiima.Citations.locatorFields`). A read admits only a
+/// locator its own store minted, so one built anywhere else reads as absent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileLocator {
+    object_store: crate::ObjectStoreId,
+    bucket: String,
+    object_key: String,
+}
+
+impl FileLocator {
+    #[must_use]
+    pub const fn new(
+        object_store: crate::ObjectStoreId,
+        bucket: String,
+        object_key: String,
+    ) -> Self {
+        Self {
+            object_store,
+            bucket,
+            object_key,
+        }
+    }
+
+    #[must_use]
+    pub const fn object_store(&self) -> &crate::ObjectStoreId {
+        &self.object_store
+    }
+
+    #[must_use]
+    pub fn bucket(&self) -> &str {
+        &self.bucket
+    }
+
+    /// The canonical key of the upload that minted the object.
+    #[must_use]
+    pub fn object_key(&self) -> &str {
+        &self.object_key
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct UploadedBlobPayload {
     pub content_hash: [u8; 32],

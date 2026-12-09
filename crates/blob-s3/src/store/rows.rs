@@ -14,9 +14,9 @@ use uuid::Uuid;
 
 use crate::error::BlobError;
 
-use super::archive::CompletedBlobDigests;
 use super::guards::lock_fence_and_keys;
 use super::live_upload::with_live_blob_upload;
+use proxiima_core::CompletedBlobDigests;
 
 #[derive(Debug, Clone)]
 pub(super) struct UploadRow {

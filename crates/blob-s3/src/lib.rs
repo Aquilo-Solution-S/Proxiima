@@ -12,8 +12,7 @@ mod store;
 pub use config::{S3KeyPair, S3RuntimeConfig};
 pub use error::BlobError;
 pub use store::{
-    ArchiveFileDigest, ArchiveFileError, ArchiveFilePlacement, ArchiveStaging, CitedBlobStore,
-    CitedBlobUploadAbortOutcomeTs, CitedBlobUploadAbortTs, CitedBlobUploadCompleteTs,
-    CitedBlobUploadPrepareOutcomeTs, CitedBlobUploadPrepareTs, CompletedBlobDigests,
-    PresignedHeaderTs, S3ColdStore, StagedCommitError, UploadExpirySweepOutcome,
+    CitedBlobStore, CitedBlobUploadAbortOutcomeTs, CitedBlobUploadAbortTs,
+    CitedBlobUploadCompleteTs, CitedBlobUploadPrepareOutcomeTs, CitedBlobUploadPrepareTs,
+    PresignedHeaderTs, S3ColdStore, UploadExpirySweepOutcome,
 };

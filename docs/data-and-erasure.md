@@ -280,13 +280,15 @@ blocked; the snapshot already leaves out any that commit after it.
 
 Run `proxiima-mcp import <archive>` against a migrated destination with the
 archive's store number. The command uses operator database credentials and
-prints the owner receipt as JSON. It reads the archive through
-`parse_owner_export_archive`, which opens the ZIP entry `export.jsonl` by its
-exact name and extracts no archive path. The reader ignores the separate
-`home.json` metadata and every other entry. It refuses a malformed ZIP,
-duplicate entry names and an entry whose first line is no readable engine
-header, such as home metadata from an older archive layout; export such an
-archive again. The import holds the whole stream in memory. While the entry
+prints the owner receipt as JSON. An archive whose stream names files needs
+the `PROXIIMA_S3_*` block, the object store they are placed in; without it the
+command refuses before it opens the database. It reads the archive through
+`open_owner_export_archive`, which opens the ZIP entry `export.jsonl` and each
+`files/<blob_id>` by its exact name and extracts no archive path. The reader
+ignores the separate `home.json` metadata and every other entry. It refuses a
+malformed ZIP, duplicate entry names and an entry whose first line is no
+readable engine header, such as home metadata from an older archive layout;
+export such an archive again. The import holds the whole stream in memory. While the entry
 is parsed, the decompressed bytes and the parsed records coexist. Staging
 consumes the parsed records, so through the transaction the staged rows and
 their validation data remain. Budget memory for the larger of the two.
@@ -321,8 +323,28 @@ Each surface declares what an import does with it beside its export rule
 (`ImportRule`):
 - taken, with the owner bound where the export omits it;
 - left out and counted in the receipt, as authority rows are;
-- refused by name, as upload rows are, because the stream holds no object
-  bytes.
+- refused by name, when the stream holds rows the import cannot write.
+
+Upload receipts are taken with their files. A completed receipt names an
+object whose bytes travel beside the stream, as the archive entry
+`files/<blob_id>`; the stream carries no object coordinates, since they are
+the source store's. `Engine::import_owner_archive` places them through the
+object store the boot wired into the engine. It looks up every file and
+holds its receipt's length against the object store's bound before it reads
+any. The object store then checks each file against its receipt's length,
+SHA-256 and BLAKE3 and places it at the canonical key of the upload that
+minted it, once per object however many receipts name it. The import
+commits with every receipt at its object's place, under each key's lock,
+and refuses an object the purge queue owes or the store no longer holds. An
+archive that lacks a file, names one over the bound, or carries one that
+differs from its receipt publishes no metadata. An object placed before the
+refusal stays in the store, named by no receipt of this import; one it
+adopted stays named by the receipts that already named it. Receipts of
+uploads that never completed carry no bytes: the import reads them through
+the row contract, leaves them out and counts them, and nothing in the
+receiving store can resume them. A kept row citing an uploaded file needs a
+completed receipt of it in the stream. Without an object store, an import
+refuses a stream that names a file.
 
 Series heads and the search projection are rebuilt from the imported rows, no
 publication is replayed, and vectors follow from the embedding reconcile pass
@@ -331,7 +353,8 @@ under this store's models.
 An import carries memory, not authority. Authority rows (access grants,
 publications, work bindings, delegated grants) are left out and counted in
 the receipt, because the receiving store decides who may act or read, so a
-re-export gives the stream's rows and pins again except those. A goal keeps
+re-export gives the stream's rows and pins again except those and the
+receipts of uploads that never completed. A goal keeps
 the request key it was created under, so sending that request to the
 receiving store again answers a conflict, not a replay.
 

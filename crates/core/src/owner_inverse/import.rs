@@ -3,7 +3,7 @@
 //!
 //! The stream is the spring. Everything here is the one parse of it:
 //! [`OwnerExportStream::parse`] checks the record sequence, and
-//! [`OwnerImport::stage`] checks it against the declared surfaces. What a
+//! `OwnerImport::stage` checks it against the declared surfaces. What a
 //! surface's rows become is its [`ImportRule`]; nothing here names a table.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+use super::files::{FilePlacements, ImportFile, StreamUploads};
 use super::{
     OwnerExportHeader, OwnerExportPin, OwnerExportRecord, OwnerExportTarget, OwnerExportTrailer,
     OwnerSurfaces,
@@ -83,6 +84,18 @@ pub enum OwnerImportRefusal {
     RowRefused { table: String, by: RowRefusal },
     #[error("a row of {table} names in {column} a row the stream does not carry")]
     UnresolvedReference { table: String, column: String },
+    /// A completed upload names an object no object store placed: the
+    /// stream came without its archive's files.
+    #[error("the stream names the file {blob_id}, and no object store here placed it")]
+    UnplacedFile { blob_id: Uuid },
+    /// A placed object's key waits in the purge queue
+    /// (`Proxiima.ObjectMaintenance.purgeOrder`): the purge would remove
+    /// the bytes the import's receipts name.
+    #[error("the object {object_key} this import placed is owed for purge")]
+    ObjectOwed { object_key: String },
+    /// A placed object was gone when the import committed.
+    #[error("the object {object_key} this import placed is no longer in the object store")]
+    ObjectAbsent { object_key: String },
     #[error("this store already holds the series {handle}")]
     SeriesHeld {
         handle: Uuid,
@@ -240,6 +253,15 @@ impl OwnerExportStream {
     pub const fn trailer(&self) -> &OwnerExportTrailer {
         &self.trailer
     }
+
+    /// Whether a completed upload receipt of the stream names a file, whose
+    /// bytes an import places in an object store.
+    #[must_use]
+    pub fn names_files(&self) -> bool {
+        self.rows(crate::spiice::spiice0::UPLOADS_TABLE)
+            .iter()
+            .any(super::files::is_completed)
+    }
 }
 
 /// The rows of `table`, which must continue the surface streamed last or
@@ -278,6 +300,10 @@ impl StagedSurface {
         &self.rows
     }
 
+    pub(super) fn rows_mut(&mut self) -> &mut Vec<Map<String, Value>> {
+        &mut self.rows
+    }
+
     /// Whether each row is a version of a memory or goal series: the
     /// surface is its own key's home.
     #[must_use]
@@ -300,10 +326,10 @@ pub fn series_column(surface: &Surface) -> Option<&'static str> {
     }
 }
 
-/// One owner's stream, checked whole against this store's declarations: the
-/// only input [`crate::storage_ports::OwnerInversePort::import_owner`] takes.
+/// What a staged import and the import it becomes share: the stream's
+/// checked rows and what was read off them.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OwnerImport {
+struct ImportRows {
     header: OwnerExportHeader,
     staged: Vec<StagedSurface>,
     left: Vec<StagedSurface>,
@@ -311,6 +337,68 @@ pub struct OwnerImport {
     versions: BTreeSet<Uuid>,
     endpoints: BTreeSet<Uuid>,
     replay: BTreeMap<Uuid, usize>,
+}
+
+/// One owner's stream, checked whole against this store's declarations,
+/// whose files no object store has placed yet. [`Self::place`] gives the
+/// [`OwnerImport`] storage writes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StagedOwnerImport {
+    rows: ImportRows,
+    uploads: Option<StreamUploads>,
+}
+
+impl StagedOwnerImport {
+    pub(crate) const fn target(&self) -> &OwnerExportTarget {
+        &self.rows.header.target
+    }
+
+    /// The objects the stream's completed uploads name, one per object,
+    /// each to be placed in the engine's object store from the archive's
+    /// `files/<blob_id>` entry.
+    pub(crate) fn files(&self) -> &[ImportFile] {
+        self.uploads.as_ref().map_or(&[], StreamUploads::files)
+    }
+
+    /// The import with each completed upload written at its object's place
+    /// and the receipts that never completed left out.
+    ///
+    /// # Errors
+    ///
+    /// [`OwnerImportRefusal::UnplacedFile`] for an object of [`Self::files`]
+    /// that `placements` does not place.
+    pub(crate) fn place(
+        self,
+        placements: &FilePlacements,
+    ) -> Result<OwnerImport, OwnerImportRefusal> {
+        let Self { mut rows, uploads } = self;
+        if let Some(uploads) = uploads {
+            let (completed, never_completed) = uploads.placed(placements)?;
+            if !completed.rows.is_empty() {
+                rows.staged.push(completed);
+            }
+            if !never_completed.rows.is_empty() {
+                rows.left.push(never_completed);
+            }
+        }
+        Ok(OwnerImport { rows })
+    }
+}
+
+/// One owner's stream, checked whole against this store's declarations and
+/// with its files placed: the only input
+/// [`crate::storage_ports::OwnerInversePort::import_owner`] takes. Only the
+/// engine builds one, from the objects its object store placed:
+///
+/// ```compile_fail
+/// # use proxiima_core::owner_inverse::{OwnerExportStream, OwnerImport, OwnerSurfaces};
+/// # fn forge(stream: OwnerExportStream, surfaces: &OwnerSurfaces) {
+/// let _ = OwnerImport::stage(stream, surfaces, 1);
+/// # }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnerImport {
+    rows: ImportRows,
 }
 
 impl OwnerImport {
@@ -327,11 +415,11 @@ impl OwnerImport {
     /// # Errors
     ///
     /// The first [`OwnerImportRefusal`] the stream meets.
-    pub fn stage(
+    pub(crate) fn stage(
         stream: OwnerExportStream,
         surfaces: &OwnerSurfaces,
         store_number: u16,
-    ) -> Result<Self, OwnerImportRefusal> {
+    ) -> Result<StagedOwnerImport, OwnerImportRefusal> {
         let OwnerExportStream {
             header,
             surfaces: streamed,
@@ -385,65 +473,70 @@ impl OwnerImport {
         check_version_keys(&staged, &versions)?;
         let endpoints = endpoints(&pins, &versions)?;
         let replay = replay_order(&staged, &pins, &versions)?;
+        let uploads = super::files::split_uploads(&mut staged)?;
         let (left, staged) = staged
             .into_iter()
             .partition(|surface| matches!(surface.surface.import, ImportRule::Left { .. }));
-        Ok(Self {
-            header,
-            staged,
-            left,
-            pins,
-            versions,
-            endpoints,
-            replay,
+        Ok(StagedOwnerImport {
+            rows: ImportRows {
+                header,
+                staged,
+                left,
+                pins,
+                versions,
+                endpoints,
+                replay,
+            },
+            uploads,
         })
     }
 
     #[must_use]
     pub const fn header(&self) -> &OwnerExportHeader {
-        &self.header
+        &self.rows.header
     }
 
     /// The owner the stream is of, and the import writes for.
     #[must_use]
     pub fn owner(&self) -> OwnerId {
-        self.header.owner
+        self.rows.header.owner
     }
 
     #[must_use]
     pub const fn target(&self) -> &OwnerExportTarget {
-        &self.header.target
+        &self.rows.header.target
     }
 
     /// The surfaces whose rows are written, in stream order.
     #[must_use]
     pub fn taken(&self) -> &[StagedSurface] {
-        &self.staged
+        &self.rows.staged
     }
 
     /// The rows read like every other but left out and counted: storage
-    /// reads them through its row contract and writes none of them.
+    /// reads them through its row contract and writes none of them. The
+    /// upload receipts that never completed are among them.
     #[must_use]
     pub fn left(&self) -> &[StagedSurface] {
-        &self.left
+        &self.rows.left
     }
 
     /// The stream's pins.
     #[must_use]
     pub fn pins(&self) -> &[OwnerExportPin] {
-        &self.pins
+        &self.rows.pins
     }
 
     /// Every memory and goal version `t` the stream holds.
     #[must_use]
     pub const fn versions(&self) -> &BTreeSet<Uuid> {
-        &self.versions
+        &self.rows.versions
     }
 
     /// The pin targets the stream does not hold.
     #[must_use]
     pub const fn endpoints(&self) -> &BTreeSet<Uuid> {
-        &self.endpoints
+        &self.rows.endpoints
     }
 
     /// Where version `t` falls in the order the store admits the stream's
@@ -451,13 +544,14 @@ impl OwnerImport {
     /// its series.
     #[must_use]
     pub fn replay_rank(&self, t: Uuid) -> Option<usize> {
-        self.replay.get(&t).copied()
+        self.rows.replay.get(&t).copied()
     }
 
     /// The series handles the stream holds versions of.
     #[must_use]
     pub fn series_handles(&self) -> BTreeSet<Uuid> {
-        self.staged
+        self.rows
+            .staged
             .iter()
             .filter(|surface| surface.is_series())
             .flat_map(|surface| surface.rows.iter())

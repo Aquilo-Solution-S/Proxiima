@@ -1191,6 +1191,32 @@ async fn a_left_row_that_breaks_its_table_is_refused() -> TestResult {
 }
 
 #[tokio::test]
+async fn an_upload_receipt_that_never_completed_is_read_through_its_table() -> TestResult {
+    let source = Store::new("owner_import_aborted_a").await;
+    let history = History::write(&source).await?;
+    let stream = source.export(history.target()).await?;
+    // An aborted receipt carries no bytes and is left out, but it is read
+    // like every other row.
+    let aborted = serde_json::json!({
+        "upload_id": Uuid::now_v7(), "blob_id": null, "filename": "oven.pdf",
+        "mime": "application/pdf", "expected_byte_len": 7, "status": "aborted",
+        "sha256": null, "content_hash": null, "expires_at": "not a time",
+        "completed_at": null, "aborted_at": "2026-12-09T00:00:00Z",
+        "mounted_from_upload_id": null,
+    });
+    let tampered = with_surface(&stream, "proxiima_core.blob_uploads", &[aborted]);
+    let receiving = Store::new("owner_import_aborted_b").await;
+    assert_eq!(
+        receiving.refused(&tampered).await,
+        OwnerImportRefusal::BadValue {
+            table: "proxiima_core.blob_uploads".to_owned(),
+            column: "expires_at".to_owned()
+        }
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_goal_title_its_table_refuses_is_refused_before_any_write() -> TestResult {
     let source = Store::new("owner_import_title_a").await;
     let history = History::write(&source).await?;

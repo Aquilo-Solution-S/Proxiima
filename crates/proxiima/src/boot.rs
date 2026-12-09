@@ -218,13 +218,16 @@ pub(crate) async fn boot<A: SpiiceBundle>(
             .map_err(|error| ProxiimaError::Config(error.to_string()))?;
     }
 
-    let engine = compose_engine(
+    let mut engine = compose_engine(
         registry,
         &pg,
         config,
         embedding_router,
         parts.owner_drop_proof.clone(),
     )?;
+    if let Some(store) = &blobs {
+        engine = engine.with_import_object_store(Arc::new(store.clone()));
+    }
     // `Proxiima.Publication.hostOutboxOperations`.
     let outbox: Arc<dyn proxiima_core::storage_ports::publication::PublicationOutboxPort> =
         Arc::new(pg.clone());

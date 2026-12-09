@@ -97,11 +97,12 @@ pub use net::*;
 pub use operator_proofs::*;
 pub use owner::*;
 pub use owner_inverse::{
-    OwnerEraseCounts, OwnerEraseOutcome, OwnerEraseRefusal, OwnerEraseRequest, OwnerEraseTarget,
-    OwnerExportHeader, OwnerExportPin, OwnerExportPinKind, OwnerExportRecord, OwnerExportRequest,
-    OwnerExportTarget, OwnerExportTrailer, OwnerImportError, OwnerImportOutcome,
-    OwnerImportReceipt, OwnerImportRefusal, RemovalError, RowRefusal, VouchedRemoval,
-    VouchedRemovalError,
+    ArchiveFileDigest, ArchiveFileError, ArchiveFiles, ArchiveImportError, ImportFile,
+    ImportObjectStore, OwnerEraseCounts, OwnerEraseOutcome, OwnerEraseRefusal, OwnerEraseRequest,
+    OwnerEraseTarget, OwnerExportHeader, OwnerExportPin, OwnerExportPinKind, OwnerExportRecord,
+    OwnerExportRequest, OwnerExportTarget, OwnerExportTrailer, OwnerImportError,
+    OwnerImportOutcome, OwnerImportReceipt, OwnerImportRefusal, RemovalError, RowRefusal,
+    VouchedRemoval, VouchedRemovalError,
 };
 pub use owner_scope::OwnerScope;
 pub use payload::*;

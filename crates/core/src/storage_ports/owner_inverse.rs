@@ -66,13 +66,18 @@ pub trait OwnerInversePort: Send + Sync {
     ) -> Result<crate::owner_inverse::OwnerExportTrailer, StorageError>;
 
     /// Write one checked owner import in one transaction, or refuse it by
-    /// name with nothing written. `import` was staged against `tables`.
+    /// name with nothing written. `import` was staged against `tables`, and
+    /// its completed receipts name `objects`. The transaction takes each
+    /// object's key lock after the owner's fence, and refuses an object the
+    /// purge queue owes or `objects` finds gone
+    /// (`Proxiima.ObjectMaintenance.purgeOrder`).
     ///
     /// Defaults to failing, so a backend without an import says so.
     async fn import_owner(
         &self,
         _auth: &crate::owner_inverse::ImportAuthorization,
         _import: &crate::owner_inverse::OwnerImport,
+        _objects: &crate::owner_inverse::PlacedObjects<'_>,
         _tables: &crate::owner_inverse::OwnerSurfaces,
     ) -> Result<crate::owner_inverse::OwnerImportOutcome, StorageError> {
         Err(StorageError::Internal(

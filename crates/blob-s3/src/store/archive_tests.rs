@@ -1,12 +1,11 @@
-//! An archive file reaches the store only after its check, and a failed
-//! commit leaves what was staged and names it, through the real SDK against
-//! an in-memory object store.
+//! An archive file reaches the store only after its check, at its minting
+//! upload's key, through the real SDK against an in-memory object store.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use proxiima_core::authz::SystemAuthority;
-use proxiima_core::{Engine, SpiiceRegistry, StoragePorts};
+use proxiima_core::{CompletedBlobDigests, Engine, SpiiceRegistry, StoragePorts};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -15,10 +14,10 @@ use uuid::Uuid;
 use super::super::testkit::{lazy_test_pool, store_config};
 use super::*;
 
-const FILE: &[u8] = b"the bytes of an archived file";
+pub(super) const FILE: &[u8] = b"the bytes of an archived file";
 const BUCKET: &str = "test-bucket";
 
-fn receipt(bytes: &[u8]) -> CompletedBlobDigests {
+pub(super) fn receipt(bytes: &[u8]) -> CompletedBlobDigests {
     CompletedBlobDigests {
         byte_len: u64::try_from(bytes.len()).unwrap(),
         sha256: Sha256::digest(bytes).into(),
@@ -33,9 +32,19 @@ struct Bucket {
     requests: Vec<String>,
 }
 
-/// An object store that answers the two calls staging makes, a conditional
-/// PUT and a GET, and refuses every other request.
-struct FakeS3 {
+/// The objects of a [`FakeS3`].
+pub(super) struct ObjectsHandle(Arc<Mutex<Bucket>>);
+
+impl ObjectsHandle {
+    /// Remove the object at `key`, as a purge would.
+    pub(super) fn remove(&self, key: &str) {
+        self.0.lock().unwrap().objects.remove(key);
+    }
+}
+
+/// An object store that answers the calls placement makes, a conditional
+/// PUT, a GET and a HEAD, and refuses every other request.
+pub(super) struct FakeS3 {
     endpoint: String,
     bucket: Arc<Mutex<Bucket>>,
     task: tokio::task::JoinHandle<()>,
@@ -48,7 +57,7 @@ impl Drop for FakeS3 {
 }
 
 impl FakeS3 {
-    async fn start() -> Self {
+    pub(super) async fn start() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let endpoint = format!("http://{}", listener.local_addr().expect("address"));
         let bucket = Arc::new(Mutex::new(Bucket::default()));
@@ -91,19 +100,46 @@ impl FakeS3 {
         (store, authority)
     }
 
+    /// A store over `pg`'s database, holding objects of at most
+    /// `max_blob_bytes` when given, for its boot to bind.
+    pub(super) fn store_over(
+        &self,
+        pg: &proxiima_storage_pg::PgStorage,
+        max_blob_bytes: Option<u64>,
+    ) -> CitedBlobStore {
+        let mut config = store_config(Some(&self.endpoint), max_blob_bytes);
+        config.force_path_style = true;
+        CitedBlobStore::new(
+            pg.clone_pool_for_backend(),
+            config,
+            pg.platform_scope_for_host(),
+        )
+        .expect("store")
+    }
+
+    pub(super) fn objects(&self) -> BTreeMap<String, Vec<u8>> {
+        self.bucket.lock().unwrap().objects.clone()
+    }
+
     fn object(&self, key: &str) -> Option<Vec<u8>> {
         self.bucket.lock().unwrap().objects.get(key).cloned()
     }
 
-    fn requests(&self) -> Vec<String> {
+    pub(super) fn requests(&self) -> Vec<String> {
         self.bucket.lock().unwrap().requests.clone()
     }
 
-    /// Whether every request was an object PUT or GET: nothing was removed.
-    fn only_put_and_get(&self) -> bool {
-        self.requests()
-            .iter()
-            .all(|line| line.starts_with("PUT ") || line.starts_with("GET "))
+    /// Whether every request was an object PUT, GET or HEAD: nothing was
+    /// removed.
+    pub(super) fn only_put_get_and_head(&self) -> bool {
+        self.requests().iter().all(|line| {
+            line.starts_with("PUT ") || line.starts_with("GET ") || line.starts_with("HEAD ")
+        })
+    }
+
+    /// A handle on the objects, for a test store that outlives this borrow.
+    pub(super) fn handle(&self) -> ObjectsHandle {
+        ObjectsHandle(Arc::clone(&self.bucket))
     }
 }
 
@@ -164,6 +200,9 @@ fn answer(state: &Mutex<Bucket>, line: &str, body: Vec<u8>) -> (&'static str, Ve
             .objects
             .get(&key)
             .map_or_else(not_found, |bytes| ("200 OK", bytes.clone())),
+        // A HEAD answer carries no body.
+        (Some("HEAD"), Some(key)) if bucket.objects.contains_key(&key) => ("200 OK", Vec::new()),
+        (Some("HEAD"), Some(_)) => ("404 Not Found", Vec::new()),
         _ => (
             "501 Not Implemented",
             b"<Error><Code>NotImplemented</Code></Error>".to_vec(),
@@ -171,17 +210,24 @@ fn answer(state: &Mutex<Bucket>, line: &str, body: Vec<u8>) -> (&'static str, Ve
     }
 }
 
+fn file(upload_id: Uuid, digests: CompletedBlobDigests) -> ImportFile {
+    ImportFile::new_for_tests(Uuid::now_v7(), upload_id, digests)
+}
+
 #[tokio::test]
 async fn altered_bytes_and_a_wrong_length_are_refused_before_any_write() {
     let s3 = FakeS3::start().await;
     let (store, authority) = s3.store();
-    let mut staging = store.archive_staging(&authority).expect("staging");
     let upload_id = Uuid::now_v7();
 
     let mut altered = FILE.to_vec();
     altered[0] ^= 1;
-    let error = staging
-        .stage(upload_id, receipt(FILE), altered)
+    let error = store
+        .place(
+            &authority.binding(),
+            &file(upload_id, receipt(FILE)),
+            altered,
+        )
         .await
         .expect_err("altered bytes");
     assert!(
@@ -196,8 +242,12 @@ async fn altered_bytes_and_a_wrong_length_are_refused_before_any_write() {
         sha256: [0; 32],
         ..receipt(FILE)
     };
-    let error = staging
-        .stage(upload_id, wrong_sha256, FILE.to_vec())
+    let error = store
+        .place(
+            &authority.binding(),
+            &file(upload_id, wrong_sha256),
+            FILE.to_vec(),
+        )
         .await
         .expect_err("a receipt the bytes do not match");
     assert!(
@@ -206,18 +256,16 @@ async fn altered_bytes_and_a_wrong_length_are_refused_before_any_write() {
     );
 
     for bytes in [&FILE[..FILE.len() - 1], &[FILE, b"!"].concat()[..]] {
-        let error = staging
-            .stage(upload_id, receipt(FILE), bytes.to_vec())
+        let error = store
+            .place(
+                &authority.binding(),
+                &file(upload_id, receipt(FILE)),
+                bytes.to_vec(),
+            )
             .await
             .expect_err("a length the receipt does not declare");
         assert!(matches!(error, ArchiveFileError::WrongLength), "{error:?}");
     }
-
-    let published = staging
-        .commit(async |placements: &[ArchiveFilePlacement]| Ok::<_, &str>(placements.to_vec()))
-        .await
-        .expect("commit");
-    assert!(published.is_empty(), "nothing was staged: {published:?}");
     assert!(s3.requests().is_empty(), "{:?}", s3.requests());
 }
 
@@ -226,79 +274,62 @@ async fn a_checked_file_is_placed_at_its_minting_upload_key() {
     let s3 = FakeS3::start().await;
     let (store, authority) = s3.store();
     let upload_id = Uuid::now_v7();
-    let mut staging = store.archive_staging(&authority).expect("staging");
 
-    let placement = staging
-        .stage(upload_id, receipt(FILE), FILE.to_vec())
+    let placement = store
+        .place(
+            &authority.binding(),
+            &file(upload_id, receipt(FILE)),
+            FILE.to_vec(),
+        )
         .await
-        .expect("stage");
+        .expect("place");
 
     assert_eq!(placement.object_key(), format!("objects/{upload_id}"));
     assert_eq!(placement.bucket(), BUCKET);
     assert_eq!(placement.object_store(), store.store_id());
     assert_eq!(s3.object(placement.object_key()).as_deref(), Some(FILE));
-    let published = staging
-        .commit(async |placements: &[ArchiveFilePlacement]| Ok::<_, &str>(placements.to_vec()))
-        .await
-        .expect("commit");
-    assert_eq!(published, std::slice::from_ref(&placement));
-    assert_eq!(s3.object(placement.object_key()).as_deref(), Some(FILE));
+    assert!(store.holds(&placement).await.expect("a HEAD"));
 }
 
 #[tokio::test]
-async fn a_failed_commit_leaves_the_staged_object_and_names_it() {
+async fn an_identical_object_at_the_key_is_adopted() {
     let s3 = FakeS3::start().await;
     let (store, authority) = s3.store();
     let upload_id = Uuid::now_v7();
-    let mut staging = store.archive_staging(&authority).expect("staging");
-    let placement = staging
-        .stage(upload_id, receipt(FILE), FILE.to_vec())
+    let written = store
+        .place(
+            &authority.binding(),
+            &file(upload_id, receipt(FILE)),
+            FILE.to_vec(),
+        )
         .await
-        .expect("stage");
-    // A second receipt of the same blob places the same key again.
-    staging
-        .stage(upload_id, receipt(FILE), FILE.to_vec())
-        .await
-        .expect("stage again");
-
-    let error = staging
-        .commit(async |_: &[ArchiveFilePlacement]| Err::<(), _>("the import was refused"))
-        .await
-        .expect_err("the commit fails");
-
-    assert_eq!(error.commit, "the import was refused");
-    assert_eq!(error.staged, [placement.object_key()]);
-    assert_eq!(s3.object(placement.object_key()).as_deref(), Some(FILE));
-    assert!(s3.only_put_and_get(), "{:?}", s3.requests());
-}
-
-#[tokio::test]
-async fn a_failed_commit_keeps_the_object_another_staging_committed() {
-    let s3 = FakeS3::start().await;
-    let (store, authority) = s3.store();
-    let upload_id = Uuid::now_v7();
-    let mut writer = store.archive_staging(&authority).expect("staging");
-    let mut adopter = store.archive_staging(&authority).expect("staging");
-    let written = writer
-        .stage(upload_id, receipt(FILE), FILE.to_vec())
-        .await
-        .expect("the first staging writes the object");
-    let shared = adopter
-        .stage(upload_id, receipt(FILE), FILE.to_vec())
+        .expect("the first placement writes the object");
+    let adopted = store
+        .place(
+            &authority.binding(),
+            &file(upload_id, receipt(FILE)),
+            FILE.to_vec(),
+        )
         .await
         .expect("the second adopts the identical object");
-    assert_eq!(written, shared);
-    adopter
-        .commit(async |_: &[ArchiveFilePlacement]| Ok::<_, &str>(()))
-        .await
-        .expect("the adopter's rows now name the object");
-
-    let error = writer
-        .commit(async |_: &[ArchiveFilePlacement]| Err::<(), _>("the import was refused"))
-        .await
-        .expect_err("the writer's commit fails");
-
-    assert_eq!(error.staged, [written.object_key()]);
+    assert_eq!(written, adopted);
     assert_eq!(s3.object(written.object_key()).as_deref(), Some(FILE));
-    assert!(s3.only_put_and_get(), "{:?}", s3.requests());
+    assert!(s3.only_put_get_and_head(), "{:?}", s3.requests());
+}
+
+#[tokio::test]
+async fn another_boot_places_nothing() {
+    let s3 = FakeS3::start().await;
+    let (store, _) = s3.store();
+    let (_, stranger) = s3.store();
+    let error = store
+        .place(
+            &stranger.binding(),
+            &file(Uuid::now_v7(), receipt(FILE)),
+            FILE.to_vec(),
+        )
+        .await
+        .expect_err("the store is not the stranger's");
+    assert!(matches!(error, ArchiveFileError::Store(_)), "{error:?}");
+    assert!(s3.requests().is_empty(), "{:?}", s3.requests());
 }

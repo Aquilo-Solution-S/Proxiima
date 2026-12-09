@@ -499,6 +499,40 @@ impl<'env, A: SpiiceApp + 'static> StorageProxiima<'env, A> {
         })
     }
 
+    /// [`Self::boot_engine`] with the S3 cited-blob store wired in and bound
+    /// to the engine's authority, for a one-shot command that writes
+    /// objects, such as an owner import with files
+    /// ([`crate::Engine::import_owner_archive`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::boot_engine`], and config errors for
+    /// the S3 block.
+    pub async fn boot_engine_with_s3(
+        &self,
+        s3: crate::S3RuntimeConfig,
+    ) -> Result<BootedEngine, ProxiimaError> {
+        let builder = self.0.merged_builder()?;
+        let publication = builder.publication_config();
+        let (config, parts) = builder.resolve_storage()?;
+        let ValidatedStorage {
+            storage, registry, ..
+        } = Self::connect_validated_storage(&config, &parts).await?;
+        let (storage, blobs) = crate::boot::connect_blob_store(storage, s3)?;
+        let (engine, authority) =
+            crate::Engine::new(registry, Arc::new(storage).storage_ports(), publication)
+                .map_err(|error| ProxiimaError::Engine(error.into()))?
+                .with_import_object_store(Arc::new(blobs.clone()))
+                .into_system_authority();
+        blobs
+            .bind_system_authority(&authority)
+            .map_err(|error| ProxiimaError::Config(error.to_string()))?;
+        Ok(BootedEngine {
+            engine: Arc::new(engine),
+            system_authority: Arc::new(authority),
+        })
+    }
+
     /// Connect validated storage and wire one S3 store for upload expiry and purge.
     ///
     /// # Errors

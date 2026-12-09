@@ -4,10 +4,11 @@ use super::Engine;
 use crate::authz::{AuthPath, AuthzContext};
 use crate::error::ProtocolError;
 use crate::owner_inverse::{
-    EraseAuthorization, ExportAuthorization, ImportAuthorization, OwnerEraseContext,
-    OwnerEraseOutcome, OwnerEraseRefusal, OwnerEraseTarget, OwnerExportContext, OwnerExportStream,
-    OwnerExportTarget, OwnerExportTrailer, OwnerImport, OwnerImportError, OwnerImportOutcome,
-    OwnerImportReceipt, OwnerSurfaces, RemovalError, VouchedRemoval,
+    ArchiveFileError, ArchiveFiles, ArchiveImportError, EraseAuthorization, ExportAuthorization,
+    FilePlacements, ImportAuthorization, OwnerEraseContext, OwnerEraseOutcome, OwnerEraseRefusal,
+    OwnerEraseTarget, OwnerExportContext, OwnerExportStream, OwnerExportTarget, OwnerExportTrailer,
+    OwnerImport, OwnerImportError, OwnerImportOutcome, OwnerImportReceipt, OwnerSurfaces,
+    PlacedObjects, RemovalError, StagedOwnerImport, VouchedRemoval,
 };
 use crate::storage_ports::{OperatorMaintenanceProof, OwnerEraseAuthorityHandle};
 use crate::{EmbeddingAnnObservability, EmbeddingOrphanSweepOutcome};
@@ -375,21 +376,126 @@ impl Engine {
         self.import_owner_stream(authz, stream).await
     }
 
-    /// Import a parsed export stream through the owner's normal import transaction.
+    /// Import a parsed export stream that names no file, in one transaction.
     ///
     /// # Errors
     ///
-    /// Returns the same admission, refusal and storage errors as [`Self::import_owner`].
+    /// Returns the same admission, refusal and storage errors as
+    /// [`Self::import_owner`], and
+    /// [`crate::OwnerImportRefusal::UnplacedFile`] for a stream that names a
+    /// file ([`OwnerExportStream::names_files`]), which
+    /// [`Self::import_owner_archive`] imports.
     pub async fn import_owner_stream(
         &self,
         authz: &AuthzContext,
         stream: OwnerExportStream,
     ) -> Result<OwnerImportReceipt, OwnerImportError> {
+        let (staged, auth) = self.admit_owner_import(authz, stream).await?;
+        self.commit_owner_import(
+            staged,
+            &auth,
+            &FilePlacements::default(),
+            PlacedObjects::none(),
+        )
+        .await
+    }
+
+    /// Import an owner archive: its stream, and each file its completed
+    /// uploads name from `files`, placed in the object store this engine's
+    /// boot assembled ([`Self::with_import_object_store`]) before the one
+    /// transaction that writes the receipts naming them. Without such a
+    /// store this is [`Self::import_owner_stream`].
+    ///
+    /// Every file is looked up and its receipt's length held against the
+    /// store's bound before any is read, so an archive that lacks one, or
+    /// names one this store cannot hold, writes nothing. The transaction
+    /// refuses an object the purge queue owes or the store no longer holds.
+    ///
+    /// The object store is the boot's, never the caller's. A caller that
+    /// hands in its own store, as the API once took it, does not compile:
+    ///
+    /// ```compile_fail
+    /// # use proxiima_core::owner_inverse::OwnerExportStream;
+    /// # use proxiima_core::{ArchiveFiles, AuthzContext, Engine, ImportObjectStore};
+    /// # async fn own_store(
+    /// #     engine: &Engine,
+    /// #     authz: &AuthzContext,
+    /// #     stream: OwnerExportStream,
+    /// #     files: &mut impl ArchiveFiles,
+    /// #     store: &dyn ImportObjectStore,
+    /// # ) {
+    /// let _ = engine.import_owner_archive(authz, stream, store, files).await;
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`ArchiveImportError::FileAbsent`] for a file the archive lacks,
+    /// [`ArchiveImportError::ReadFile`] for one it could not read,
+    /// [`ArchiveImportError::File`] for one the store refused or did not
+    /// take, a store another boot assembled among them, and
+    /// [`ArchiveImportError::Import`] with the errors of
+    /// [`Self::import_owner`]. An object placed before the refusal stays
+    /// in the store, named by no receipt this import wrote; one it adopted
+    /// stays named by the receipts that already named it.
+    pub async fn import_owner_archive(
+        &self,
+        authz: &AuthzContext,
+        stream: OwnerExportStream,
+        files: &mut impl ArchiveFiles,
+    ) -> Result<OwnerImportReceipt, ArchiveImportError> {
+        let Some(store) = self.import_objects.as_deref() else {
+            return Ok(self.import_owner_stream(authz, stream).await?);
+        };
+        let (staged, auth) = self.admit_owner_import(authz, stream).await?;
+        let max_bytes = store.max_object_bytes();
+        for file in staged.files() {
+            let blob_id = file.blob_id();
+            if !files.holds(blob_id) {
+                return Err(ArchiveImportError::FileAbsent { blob_id });
+            }
+            let byte_len = file.digests().byte_len;
+            if byte_len > max_bytes {
+                return Err(ArchiveImportError::File {
+                    blob_id,
+                    source: ArchiveFileError::TooLarge {
+                        byte_len,
+                        max_bytes,
+                    },
+                });
+            }
+        }
+        let mut placements = FilePlacements::default();
+        for file in staged.files() {
+            let blob_id = file.blob_id();
+            let bytes = files
+                .read(blob_id, file.digests().byte_len.saturating_add(1))
+                .await
+                .map_err(|source| ArchiveImportError::ReadFile { blob_id, source })?;
+            let locator = store
+                .place(&self.system_authority_binding, file, bytes)
+                .await
+                .map_err(|source| ArchiveImportError::File { blob_id, source })?;
+            placements.place(file, locator);
+        }
+        let objects = PlacedObjects::placed(store, &placements);
+        Ok(self
+            .commit_owner_import(staged, &auth, &placements, objects)
+            .await?)
+    }
+
+    /// Check `stream` against this store and admit the caller for its
+    /// owner, writing nothing.
+    async fn admit_owner_import(
+        &self,
+        authz: &AuthzContext,
+        stream: OwnerExportStream,
+    ) -> Result<(StagedOwnerImport, ImportAuthorization), OwnerImportError> {
         let surfaces = self.owner_surfaces();
-        let import = OwnerImport::stage(stream, &surfaces, self.store_number())
+        let staged = OwnerImport::stage(stream, &surfaces, self.store_number())
             .map_err(OwnerImportError::Refused)?;
         if !self
-            .import_authority_grants(authz, import.target())
+            .import_authority_grants(authz, staged.target())
             .await
             .map_err(OwnerImportError::Admission)?
         {
@@ -397,12 +503,28 @@ impl Engine {
                 "owner import requires the owner's import authority",
             )));
         }
-        let auth = ImportAuthorization::new(import.target().clone());
+        let auth = ImportAuthorization::new(staged.target().clone());
+        Ok((staged, auth))
+    }
+
+    /// Write an admitted import in one transaction, each completed upload at
+    /// the place its object was given.
+    async fn commit_owner_import(
+        &self,
+        staged: StagedOwnerImport,
+        auth: &ImportAuthorization,
+        placements: &FilePlacements,
+        objects: PlacedObjects<'_>,
+    ) -> Result<OwnerImportReceipt, OwnerImportError> {
+        let surfaces = self.owner_surfaces();
+        let import = staged
+            .place(placements)
+            .map_err(OwnerImportError::Refused)?;
         match self
             .storage
             .owner_inverse
             .owner_erase
-            .import_owner(&auth, &import, &surfaces)
+            .import_owner(auth, &import, &objects, &surfaces)
             .await
             .map_err(OwnerImportError::Storage)?
         {

@@ -11,7 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use proxiima_core::owner_inverse::{
     ImportAuthorization, OwnerExportPinKind, OwnerExportTarget, OwnerImport, OwnerImportOutcome,
-    OwnerImportReceipt, OwnerImportRefusal, OwnerSurfaces, SERIES_HANDLE_COLUMN, StagedSurface,
+    OwnerImportReceipt, OwnerImportRefusal, OwnerSurfaces, PlacedObjects, SERIES_HANDLE_COLUMN,
+    StagedSurface,
 };
 use proxiima_core::spiice::{ExportRule, ImportRule, Rebuild, Surface};
 use proxiima_core::{OwnerId, PgIdent, SqlText, StorageError, StorageRule};
@@ -40,6 +41,7 @@ pub(crate) async fn import_owner(
     sidecars: &PgSidecarRegistryFrozen,
     auth: &ImportAuthorization,
     import: &OwnerImport,
+    objects: &PlacedObjects<'_>,
     surfaces: &OwnerSurfaces,
 ) -> Result<OwnerImportOutcome, StorageError> {
     if auth.target() != import.target() {
@@ -48,7 +50,7 @@ pub(crate) async fn import_owner(
         ));
     }
     let mut tx = platform.begin().await?;
-    match write(&mut tx, sidecars, import, surfaces).await? {
+    match write(&mut tx, sidecars, import, objects, surfaces).await? {
         Ok(receipt) => {
             tx.commit().await.map_err(map_err)?;
             Ok(OwnerImportOutcome::Imported(receipt))
@@ -83,9 +85,10 @@ async fn write(
     tx: &mut Transaction<'static, Postgres>,
     sidecars: &PgSidecarRegistryFrozen,
     import: &OwnerImport,
+    objects: &PlacedObjects<'_>,
     surfaces: &OwnerSurfaces,
 ) -> Refusable<OwnerImportReceipt> {
-    let checked = refuse_on!(read(tx, import, surfaces).await?);
+    let checked = refuse_on!(read(tx, import, objects, surfaces).await?);
     commit_rows(tx, sidecars, import, surfaces, checked).await
 }
 
@@ -95,6 +98,7 @@ async fn write(
 async fn read(
     tx: &mut Transaction<'static, Postgres>,
     import: &OwnerImport,
+    objects: &PlacedObjects<'_>,
     surfaces: &OwnerSurfaces,
 ) -> Refusable<Checked> {
     let owner = import.owner();
@@ -112,6 +116,7 @@ async fn read(
         fenced => fenced?,
     }
     refuse_on!(owner_kind_admits(tx, import.target()).await?);
+    refuse_on!(objects_kept(tx, objects).await?);
     // The rows left out are read like every other, and none is written.
     for staged in import.left() {
         refuse_on!(bound_rows(tx, staged, owner).await?);
@@ -649,6 +654,31 @@ fn table_levels(
 /// export carries present, none this store lacks, each value taken by its
 /// column's type, the owner bound where the export omits it and the
 /// generated columns left to the store.
+/// Every placed object stays: under its key lock, taken after the owner's
+/// fence as every writer of the key takes it, no purge debt names it and
+/// the object store still holds it. A debt queued later sees this import's
+/// receipts and is not queued (`Proxiima.ObjectMaintenance.purgeOrder`).
+async fn objects_kept(
+    tx: &mut Transaction<'static, Postgres>,
+    objects: &PlacedObjects<'_>,
+) -> Refusable<()> {
+    let locators = objects.locators();
+    let keys: Vec<String> = locators
+        .iter()
+        .map(|locator| locator.object_key().to_owned())
+        .collect();
+    crate::access::fences::lock_object_keys_tx(tx, &keys).await?;
+    if let Some(object_key) = crate::access::upload_keys::first_owed_key(tx, locators).await? {
+        return Ok(Err(OwnerImportRefusal::ObjectOwed { object_key }));
+    }
+    if let Some(locator) = objects.first_absent().await? {
+        return Ok(Err(OwnerImportRefusal::ObjectAbsent {
+            object_key: locator.object_key().to_owned(),
+        }));
+    }
+    Ok(Ok(()))
+}
+
 async fn bound_rows(
     tx: &mut Transaction<'static, Postgres>,
     staged: &StagedSurface,

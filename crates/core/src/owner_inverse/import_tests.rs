@@ -6,18 +6,21 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{OwnerExportStream, OwnerImport, OwnerImportRefusal};
+use super::{OwnerExportStream, OwnerImport, OwnerImportRefusal, StagedOwnerImport};
+use crate::owner_inverse::FilePlacements;
 use crate::owner_inverse::{
     OwnerExportHeader, OwnerExportPin, OwnerExportPinKind, OwnerExportRecord, OwnerExportTarget,
     OwnerExportTrailer, OwnerSurfaces,
 };
-use crate::{OwnerId, UserId};
+use crate::{FileLocator, ObjectStoreId, OwnerId, UserId};
 
 const STORE: u16 = 1;
 const MEMORY: &str = "proxiima_core.memory";
 const NOTE: &str = "proxiima_core.agent_note_v1";
 const NOTE_SCHEMA: &str = "core/agent-note-v1";
 const SKETCH: &str = "proxiima_core.sketch";
+const BLOB: &str = "proxiima_core.blob";
+const UPLOADS: &str = "proxiima_core.blob_uploads";
 
 fn surfaces() -> OwnerSurfaces {
     OwnerSurfaces::for_registry(&crate::SpiiceRegistry::new().freeze_or_panic_for_tests())
@@ -113,6 +116,22 @@ impl Fixture {
     fn stage(&self) -> Result<OwnerImport, OwnerImportRefusal> {
         stage(&self.bytes())
     }
+
+    /// A blob and one upload receipt of it, in `status`.
+    fn upload(mut self, status: &str, mounted_from: Option<Uuid>) -> (Self, Uuid, Uuid) {
+        let blob_id = Uuid::now_v7();
+        let upload_id = Uuid::now_v7();
+        self.push(
+            BLOB,
+            json!({"blob_id": blob_id, "schema_id": "core/uploaded-blob-v1", "content_hash": hex(1)}),
+        );
+        self.push(UPLOADS, receipt(upload_id, blob_id, status, mounted_from));
+        (self, blob_id, upload_id)
+    }
+
+    fn staged(&self) -> Result<StagedOwnerImport, OwnerImportRefusal> {
+        OwnerImport::stage(OwnerExportStream::parse(&self.bytes())?, &surfaces(), STORE)
+    }
 }
 
 fn lines(records: &[OwnerExportRecord]) -> Vec<u8> {
@@ -123,7 +142,30 @@ fn lines(records: &[OwnerExportRecord]) -> Vec<u8> {
 }
 
 fn stage(bytes: &[u8]) -> Result<OwnerImport, OwnerImportRefusal> {
-    OwnerImport::stage(OwnerExportStream::parse(bytes)?, &surfaces(), STORE)
+    OwnerImport::stage(OwnerExportStream::parse(bytes)?, &surfaces(), STORE)?
+        .place(&FilePlacements::default())
+}
+
+/// A 32-byte digest as the export writes a `bytea`.
+fn hex(byte: u8) -> String {
+    format!("\\x{}", format!("{byte:02x}").repeat(32))
+}
+
+/// An upload receipt as the export writes it.
+fn receipt(upload_id: Uuid, blob_id: Uuid, status: &str, mounted_from: Option<Uuid>) -> Value {
+    let completed = status == "completed";
+    json!({
+        "upload_id": upload_id, "blob_id": completed.then_some(blob_id),
+        "filename": "oven.pdf", "mime": "application/pdf", "expected_byte_len": 7,
+        "status": status, "sha256": completed.then(|| hex(2)),
+        "content_hash": completed.then(|| hex(1)), "expires_at": "2026-12-09T00:00:00Z",
+        "completed_at": completed.then_some("2026-12-09T00:00:00Z"), "aborted_at": null,
+        "mounted_from_upload_id": mounted_from,
+    })
+}
+
+fn locator(key: &str) -> FileLocator {
+    FileLocator::new(ObjectStoreId::memory(), "bucket".to_owned(), key.to_owned())
 }
 
 #[test]
@@ -293,18 +335,135 @@ fn rows_of_a_surface_this_store_does_not_carry_are_refused() {
 }
 
 #[test]
-fn rows_of_a_refused_surface_are_refused_by_its_name() {
-    let mut fixture = Fixture::new();
-    let owner = fixture.owner().into_inner();
-    fixture.push(
-        "proxiima_core.blob_uploads",
-        json!({"upload_id": Uuid::now_v7(), "owner_id": owner}),
+fn a_completed_upload_is_written_where_its_object_was_placed() {
+    let (fixture, blob_id, upload_id) = Fixture::new().upload("completed", None);
+    let (fixture, _, _) = fixture.upload("aborted", None);
+    let (fixture, _, _) = fixture.upload("pending", None);
+    let staged = fixture.staged().expect("the stream stages");
+    let [file] = staged.files() else {
+        panic!("one object: {:?}", staged.files());
+    };
+    assert_eq!(
+        (file.blob_id(), file.minting_upload_id()),
+        (blob_id, upload_id)
     );
+    assert_eq!(file.digests().byte_len, 7);
+    assert_eq!(file.digests().sha256, [2; 32]);
+    assert_eq!(file.digests().content_hash, [1; 32]);
+
+    let mut placements = FilePlacements::default();
+    placements.place(file, locator("objects/one"));
+    let import = staged.place(&placements).expect("every object is placed");
+    let written = import
+        .taken()
+        .iter()
+        .find(|surface| surface.surface().table == UPLOADS)
+        .expect("the completed receipt is written");
+    let [row] = written.rows() else {
+        panic!("only the completed receipt: {:?}", written.rows());
+    };
+    assert_eq!(row["object_key"], "objects/one");
+    assert_eq!(row["bucket"], "bucket");
+    assert_eq!(row["object_store"], ObjectStoreId::memory().as_str());
+    // The receipts of uploads that never completed carry no bytes: storage
+    // reads them through the row contract and writes none.
+    let left = import
+        .left()
+        .iter()
+        .find(|surface| surface.surface().table == UPLOADS)
+        .expect("the other receipts are left out");
+    assert_eq!(left.rows().len(), 2);
+}
+
+#[test]
+fn a_fact_citing_an_upload_that_never_completed_is_refused() {
+    let (fixture, blob_id, _) = Fixture::new().upload("aborted", None);
+    let (mut fixture, _) = fixture.note();
+    let (_, memories) = fixture
+        .surfaces
+        .iter_mut()
+        .find(|(table, _)| *table == MEMORY)
+        .expect("the memory");
+    memories[0]["blob_id"] = json!(blob_id);
+    assert_eq!(
+        fixture.staged().unwrap_err(),
+        OwnerImportRefusal::BrokenRule {
+            table: UPLOADS.to_owned(),
+            rule: "a cited uploaded file has a completed upload".to_owned(),
+        }
+    );
+}
+
+#[test]
+fn a_file_no_store_placed_is_refused_by_its_blob() {
+    let (fixture, blob_id, _) = Fixture::new().upload("completed", None);
+    assert_eq!(
+        fixture.stage().unwrap_err(),
+        OwnerImportRefusal::UnplacedFile { blob_id }
+    );
+}
+
+#[test]
+fn two_receipts_of_one_object_name_one_file() {
+    let (mut fixture, blob_id, upload_id) = Fixture::new().upload("completed", None);
+    fixture.push(
+        UPLOADS,
+        receipt(Uuid::now_v7(), blob_id, "completed", Some(upload_id)),
+    );
+    let staged = fixture.staged().expect("the stream stages");
+    let [file] = staged.files() else {
+        panic!("one object: {:?}", staged.files());
+    };
+    let mut placements = FilePlacements::default();
+    placements.place(file, locator("objects/shared"));
+    let import = staged
+        .place(&placements)
+        .expect("one placement serves both");
+    let written = import
+        .taken()
+        .iter()
+        .find(|surface| surface.surface().table == UPLOADS)
+        .expect("written");
+    assert_eq!(written.rows().len(), 2);
+    assert!(
+        written
+            .rows()
+            .iter()
+            .all(|row| row["object_key"] == "objects/shared")
+    );
+}
+
+#[test]
+fn a_receipt_whose_content_its_blob_does_not_hold_is_refused() {
+    let (mut fixture, _, _) = Fixture::new().upload("completed", None);
+    let (_, rows) = fixture
+        .surfaces
+        .iter_mut()
+        .find(|(table, _)| *table == UPLOADS)
+        .expect("receipts");
+    rows[0]["content_hash"] = json!(hex(9));
     assert!(matches!(
-        fixture.stage(),
-        Err(OwnerImportRefusal::RefusedSurface { table, .. })
-            if table == "proxiima_core.blob_uploads"
+        fixture.staged(),
+        Err(OwnerImportRefusal::BrokenRule { table, .. }) if table == UPLOADS
     ));
+}
+
+#[test]
+fn a_completed_receipt_without_its_digest_is_refused() {
+    let (mut fixture, _, _) = Fixture::new().upload("completed", None);
+    let (_, rows) = fixture
+        .surfaces
+        .iter_mut()
+        .find(|(table, _)| *table == UPLOADS)
+        .expect("receipts");
+    rows[0]["sha256"] = Value::Null;
+    assert_eq!(
+        fixture.staged().unwrap_err(),
+        OwnerImportRefusal::BadValue {
+            table: UPLOADS.to_owned(),
+            column: "sha256".to_owned(),
+        }
+    );
 }
 
 #[test]

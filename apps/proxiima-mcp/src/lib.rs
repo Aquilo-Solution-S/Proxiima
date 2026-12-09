@@ -20,11 +20,11 @@ use std::sync::Arc;
 
 use proxiima::spiice::SpiiceBundle;
 use proxiima::{
-    AppContext, AppInfo, AuthzContext, ConnectedStorage, EmbeddingRuntimePolicy,
-    OwnerExportArchiveError, OwnerExportTarget, OwnerImportError, OwnerImportReceipt,
-    OwnerImportRefusal, OwnerRoles, Proxiima, ProxiimaError, RunningProxiima, RuntimeBuilder,
-    Setting, SpiiceApp, SpiiceServiceError, SpiiceServices, StorageProxiima, StorageUploadSweeper,
-    UserId, embedding_runtime_policy_from_lookup, parse_owner_export_archive,
+    AppContext, AppInfo, ArchiveImportError, AuthzContext, BootedEngine, ConnectedStorage,
+    EmbeddingRuntimePolicy, OwnerExportArchiveError, OwnerExportTarget, OwnerImportError,
+    OwnerImportReceipt, OwnerImportRefusal, OwnerRoles, Proxiima, ProxiimaError, RunningProxiima,
+    RuntimeBuilder, Setting, SpiiceApp, SpiiceServiceError, SpiiceServices, StorageProxiima,
+    StorageUploadSweeper, UserId, embedding_runtime_policy_from_lookup, open_owner_export_archive,
 };
 use proxiima_core::embedding::{
     BoundEmbeddingClient, EmbeddingRouter, QueryInstruction, QueryInstructions, QueryTask,
@@ -334,18 +334,28 @@ async fn run_import(
         database_url,
         local,
     } = config;
-    let stream = tokio::task::spawn_blocking(move || {
+    let archive = tokio::task::spawn_blocking(move || {
         let file = std::fs::File::open(archive).map_err(CliError::OpenArchive)?;
-        Ok::<_, CliError>(parse_owner_export_archive(std::io::BufReader::new(file))?)
+        Ok::<_, CliError>(open_owner_export_archive(std::io::BufReader::new(file))?)
     })
     .await
     .map_err(CliError::ArchiveTask)??;
-    let owner = stream.header().owner;
-    let store_number = stream.header().store_number;
+    let owner = archive.stream().header().owner;
+    let store_number = archive.stream().header().store_number;
+    // The object store the archive's files are placed in, settled before
+    // anything touches the database.
+    let s3 = if archive.stream().names_files() {
+        let s3 = S3RuntimeConfig::from_lookup_source(&lookup).map_err(|err| {
+            ProxiimaError::Config(format!("import reads the PROXIIMA_S3_* block: {err}"))
+        })?;
+        Some(s3.ok_or(CliError::FilesNeedAStore)?)
+    } else {
+        None
+    };
     let mut app = maintenance_app(database_url, lookup);
     if local {
         if !matches!(
-            stream.header().target,
+            archive.stream().header().target,
             OwnerExportTarget::PersonalOwner { .. }
         ) {
             return Err(CliError::Args(ArgsError::Invalid(
@@ -354,10 +364,10 @@ async fn run_import(
         }
         app = app.configure(|b| b.store_number(store_number));
     }
-    let booted = match app.boot_engine().await {
+    let booted = match boot_import_engine(&app, s3.clone()).await {
         Err(ProxiimaError::MigrationRequired { .. }) if local => {
             app.migrate().await?;
-            app.boot_engine().await?
+            boot_import_engine(&app, s3).await?
         }
         result => result?,
     };
@@ -367,14 +377,20 @@ async fn run_import(
         booted.system_authority(),
         OwnerRoles::empty_for_subject(UserId::new(uuid::Uuid::nil())),
     );
-    let already_imported = match booted.engine().import_owner_stream(&operator, stream).await {
+    let (stream, mut files) = archive.into_parts();
+    let imported = booted
+        .engine()
+        .import_owner_archive(&operator, stream, &mut files)
+        .await
+        .map_err(CliError::from);
+    let already_imported = match imported {
         Ok(receipt) if !local => return write_import_receipt(io::stdout().lock(), &receipt),
         Ok(_) => false,
-        Err(OwnerImportError::Refused(OwnerImportRefusal::SeriesHeld {
+        Err(CliError::Import(OwnerImportError::Refused(OwnerImportRefusal::SeriesHeld {
             owner: Some(held_by),
             ..
-        })) if local && held_by == owner => true,
-        Err(error) => return Err(error.into()),
+        }))) if local && held_by == owner => true,
+        Err(error) => return Err(error),
     };
     let connection = serde_json::json!({
         "owner": owner,
@@ -389,6 +405,18 @@ async fn run_import(
         } else {
             CliError::ImportReceipt
         })
+}
+
+/// The engine an import writes through, with the object store its files
+/// are placed in when the archive carries files.
+async fn boot_import_engine(
+    app: &StorageProxiima<'_, MaintenanceApp>,
+    s3: Option<S3RuntimeConfig>,
+) -> Result<BootedEngine, ProxiimaError> {
+    match s3 {
+        Some(s3) => app.boot_engine_with_s3(s3).await,
+        None => app.boot_engine().await,
+    }
 }
 
 fn write_import_receipt(
@@ -1293,10 +1321,23 @@ pub enum CliError {
     ExportArchive(#[from] OwnerExportArchiveError),
     #[error(transparent)]
     Import(#[from] OwnerImportError),
+    #[error(transparent)]
+    ArchiveImport(ArchiveImportError),
+    #[error("the archive carries files; set the PROXIIMA_S3_* block to import them")]
+    FilesNeedAStore,
     #[error("the import committed, but its receipt could not be written: {0}")]
     ImportReceipt(#[source] io::Error),
     #[error("the local import status could not be written: {0}")]
     LocalImportStatus(#[source] io::Error),
+}
+
+impl From<ArchiveImportError> for CliError {
+    fn from(error: ArchiveImportError) -> Self {
+        match error {
+            ArchiveImportError::Import(error) => Self::Import(error),
+            error => Self::ArchiveImport(error),
+        }
+    }
 }
 
 impl CliError {

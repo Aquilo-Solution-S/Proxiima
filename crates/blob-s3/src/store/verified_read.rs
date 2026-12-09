@@ -13,8 +13,8 @@ use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
 use super::CitedBlobStore;
-use super::archive::CompletedBlobDigests;
 use super::rows::BlobReadRecord;
+use proxiima_core::CompletedBlobDigests;
 
 fn within_ceiling(byte_len: u64, max_bytes: NonZeroU64) -> Result<(), CitedBlobReadError> {
     if byte_len > max_bytes.get() {

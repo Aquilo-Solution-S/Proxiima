@@ -93,13 +93,16 @@ async fn imports_a_core_archive_and_leaves_prior_rows_intact_on_refusal() -> Tes
     assert_eq!(imported_rows(&pool).await?, before);
 
     for (table, cause) in [
-        ("proxiima_core.blob_uploads", "which an import refuses"),
+        (
+            "proxiima_core.blob_uploads",
+            "holds a value of status this store cannot read",
+        ),
         (
             "example_extension.note",
             "a surface this store does not carry",
         ),
     ] {
-        let unsupported = with_unsupported_surface(body, trailer.clone(), table)?;
+        let unsupported = with_surface_row(body, trailer.clone(), table, json!({}))?;
         common::write_owner_archive(&archive, &unsupported)?;
         let refused = import()?;
         assert_refusal(&refused, table);
@@ -124,6 +127,47 @@ async fn imports_a_core_archive_and_leaves_prior_rows_intact_on_refusal() -> Tes
         &format!("this store already holds the series {}", note.handle),
     );
     assert_eq!(imported_rows(&pool).await?, after);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_archive_naming_files_without_an_object_store_reaches_no_database() -> TestResult {
+    let (stream, _, _, store_number) = local_archive(None).await?;
+    // The trailer is the last line.
+    let cut = stream[..stream.len() - 1]
+        .iter()
+        .rposition(|&byte| byte == b'\n')
+        .ok_or("a trailer line")?;
+    let (body, trailer) = stream.split_at(cut + 1);
+    let OwnerExportRecord::Trailer(trailer) = serde_json::from_slice(trailer)? else {
+        return Err("the last line is the trailer".into());
+    };
+    // A completed receipt names a file.
+    let names_a_file = with_surface_row(
+        body,
+        trailer,
+        "proxiima_core.blob_uploads",
+        json!({ "status": "completed" }),
+    )?;
+    let files = tempfile::tempdir()?;
+    let archive = files.path().join("export.zip");
+    common::write_owner_archive(&archive, &names_a_file)?;
+    // No database answers here: the refusal comes before any is reached.
+    let nowhere = "postgres://proxiima@127.0.0.1:1/none";
+    let refused = std::process::Command::new(env!("CARGO_BIN_EXE_proxiima-mcp"))
+        .env_clear()
+        .arg("import")
+        .arg(&archive)
+        .envs([
+            ("DATABASE_URL", nowhere),
+            ("PROXIIMA_PLATFORM_DATABASE_URL", nowhere),
+            ("PROXIIMA_STORE_NUMBER", &store_number.to_string()),
+        ])
+        .output()?;
+    assert_refusal(
+        &refused,
+        "the archive carries files; set the PROXIIMA_S3_* block",
+    );
     Ok(())
 }
 
@@ -206,10 +250,12 @@ async fn local_archive(handle: Option<Uuid>) -> TestResult<(Vec<u8>, OwnerId, Uu
     Ok((stream, owner, written.handle, engine.store_number()))
 }
 
-fn with_unsupported_surface(
+/// The stream `body` with `row` as the one row of `table`.
+fn with_surface_row(
     body: &[u8],
     mut trailer: proxiima::OwnerExportTrailer,
     table: &str,
+    row: serde_json::Value,
 ) -> TestResult<Vec<u8>> {
     let mut records: Vec<OwnerExportRecord> = body
         .split_inclusive(|&byte| byte == b'\n')
@@ -220,7 +266,7 @@ fn with_unsupported_surface(
     });
     records.push(OwnerExportRecord::Row {
         table: table.to_owned(),
-        row: json!({}),
+        row,
     });
     trailer.counts.insert(table.to_owned(), 1);
     records.push(OwnerExportRecord::Trailer(trailer));

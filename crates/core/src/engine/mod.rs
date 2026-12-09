@@ -65,6 +65,9 @@ pub struct Engine {
     delegation_runtime_binding: crate::authz::DelegationRuntimeBinding,
     storage: EngineStoragePorts,
     embedding_router: Option<Arc<dyn EmbeddingRouter>>,
+    /// The object store the boot assembled beside this engine, which places
+    /// an owner archive's files. Without one, an import takes no file.
+    import_objects: Option<Arc<dyn crate::owner_inverse::ImportObjectStore>>,
     embedding_runtime_policy: crate::embedding::EmbeddingRuntimePolicy,
     /// Shared original-client pause/retry state and observed owner routes.
     embedding_control: Arc<embeddings::EmbeddingControl>,
