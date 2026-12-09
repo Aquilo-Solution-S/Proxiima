@@ -585,6 +585,9 @@ async fn load_live_upload_page(
            JOIN",
         "WHERE b.schema_id = $1
             AND ($2::uuid IS NULL OR b.owner_id = $2)
+            -- A receipt whose import declared its bytes not carried owes no
+            -- object: a read answers it unavailable, with its reason.
+            AND u.not_carried IS NULL
             AND (
                 $4::uuid IS NULL
                 OR ($3::timestamptz IS NOT NULL AND (

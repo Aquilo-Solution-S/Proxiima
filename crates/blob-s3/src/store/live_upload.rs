@@ -12,8 +12,9 @@ macro_rules! with_live_blob_upload {
                  WHERE candidate.blob_id = b.blob_id
                    AND candidate.owner_id = b.owner_id
                    AND candidate.status = 'completed'
-                 ORDER BY candidate.completed_at DESC NULLS LAST,
-                          candidate.upload_id DESC
+                 ORDER BY ",
+            proxiima_storage_pg::completed_upload_order_sql!("candidate"),
+            "
                  LIMIT 1
               ) u ON true ",
             $suffix

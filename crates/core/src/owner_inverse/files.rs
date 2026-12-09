@@ -19,6 +19,11 @@ use crate::authz::SystemAuthorityBinding;
 use crate::spiice::spiice0::{BLOBS_TABLE, UPLOADS_TABLE};
 use crate::{CompletedBlobDigests, FileLocator, StorageError, UPLOADED_BLOB_SCHEMA_ID};
 
+/// A completed receipt's disposition: why its bytes are not in this store,
+/// when the archive it was imported from declared them not carried, and
+/// empty for a receipt whose bytes the store holds.
+pub const NOT_CARRIED_COLUMN: &str = "not_carried";
+
 /// The status of a receipt whose bytes the upload published.
 pub(super) const COMPLETED: &str = "completed";
 
@@ -71,6 +76,61 @@ impl ImportFile {
     }
 }
 
+/// Why an archive did not carry a file it names, as the archive declares
+/// it: a short lowercase word such as `not_held` or `altered`. The writer of
+/// the archive owns the set, so any such word is kept as it was written.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NotCarriedReason(String);
+
+/// The longest [`NotCarriedReason`], in bytes.
+pub const NOT_CARRIED_REASON_MAX_BYTES: usize = 64;
+
+/// Why a text is not a [`NotCarriedReason`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("a reason is 1 to {NOT_CARRIED_REASON_MAX_BYTES} of [a-z0-9_], starting with a letter")]
+pub struct NotCarriedReasonError;
+
+impl NotCarriedReason {
+    /// # Errors
+    ///
+    /// [`NotCarriedReasonError`] for text that is not one short lowercase
+    /// word.
+    pub fn parse(text: &str) -> Result<Self, NotCarriedReasonError> {
+        let word = text.len() <= NOT_CARRIED_REASON_MAX_BYTES
+            && text.starts_with(|c: char| c.is_ascii_lowercase())
+            && text
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+        if word {
+            Ok(Self(text.to_owned()))
+        } else {
+            Err(NotCarriedReasonError)
+        }
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for NotCarriedReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// What an owner archive holds for one blob its receipts name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArchiveEntry {
+    /// The archive carries the file's bytes.
+    Carried,
+    /// The archive declares it did not carry the file, and why.
+    NotCarried(NotCarriedReason),
+    /// The archive neither carries the file nor declares it missing.
+    Absent,
+}
+
 /// Which digest of an archive file differs from its receipt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArchiveFileDigest {
@@ -96,8 +156,8 @@ pub enum ArchiveFileError {
 
 /// The files of one owner archive, each named by the blob it carries.
 pub trait ArchiveFiles: Send {
-    /// Whether the archive carries `blob_id`'s file.
-    fn holds(&self, blob_id: Uuid) -> bool;
+    /// What the archive holds for `blob_id`.
+    fn entry(&self, blob_id: Uuid) -> ArchiveEntry;
 
     /// The bytes of `blob_id`'s file, at most `max_bytes` of them, so a
     /// file longer than its receipt costs no more than one byte over it.
@@ -132,6 +192,18 @@ pub trait ImportObjectStore: Send + Sync {
         bytes: Vec<u8>,
     ) -> Result<FileLocator, ArchiveFileError>;
 
+    /// The place `file`'s object has in this store, placed or not.
+    ///
+    /// # Errors
+    ///
+    /// [`ArchiveFileError::Store`] unless `boot` is the boot this store was
+    /// bound to.
+    fn locate(
+        &self,
+        boot: &SystemAuthorityBinding,
+        file: &ImportFile,
+    ) -> Result<FileLocator, ArchiveFileError>;
+
     /// Whether an object is at `locator` now.
     ///
     /// # Errors
@@ -145,7 +217,7 @@ pub trait ImportObjectStore: Send + Sync {
 /// import wrote.
 #[derive(Debug, thiserror::Error)]
 pub enum ArchiveImportError {
-    #[error("the archive carries no file for blob {blob_id}")]
+    #[error("the archive carries no file for blob {blob_id} and does not declare it missing")]
     FileAbsent { blob_id: Uuid },
     #[error("the archive's file for blob {blob_id} could not be read: {source}")]
     ReadFile {
@@ -163,18 +235,51 @@ pub enum ArchiveImportError {
     Import(#[from] super::OwnerImportError),
 }
 
+/// Where an object of an import lives in the engine's object store, and why
+/// its bytes are not there when the archive declared them not carried.
+#[derive(Debug)]
+struct Placement {
+    locator: FileLocator,
+    not_carried: Option<NotCarriedReason>,
+}
+
 /// Where the engine's object store placed each object of an import, by the
 /// upload that minted it. Only the engine fills it, from
-/// [`ImportObjectStore::place`].
+/// [`ImportObjectStore::place`] and [`ImportObjectStore::locate`].
 #[derive(Debug, Default)]
 pub(crate) struct FilePlacements {
-    by_minting_upload: BTreeMap<Uuid, FileLocator>,
+    by_minting_upload: BTreeMap<Uuid, Placement>,
 }
 
 impl FilePlacements {
+    /// Record where `file`'s object was placed.
     pub(crate) fn place(&mut self, file: &ImportFile, locator: FileLocator) {
-        self.by_minting_upload
-            .insert(file.minting_upload_id, locator);
+        self.by_minting_upload.insert(
+            file.minting_upload_id,
+            Placement {
+                locator,
+                not_carried: None,
+            },
+        );
+    }
+
+    /// Record that the archive declared `file` not carried, for `reason`:
+    /// its receipts are written at `locator`, the place its object would
+    /// have, and a read of it answers that it was not carried, with the
+    /// reason.
+    pub(crate) fn declare_not_carried(
+        &mut self,
+        file: &ImportFile,
+        locator: FileLocator,
+        reason: NotCarriedReason,
+    ) {
+        self.by_minting_upload.insert(
+            file.minting_upload_id,
+            Placement {
+                locator,
+                not_carried: Some(reason),
+            },
+        );
     }
 }
 
@@ -201,7 +306,12 @@ impl<'store> PlacedObjects<'store> {
     ) -> Self {
         Self {
             store: Some(store),
-            locators: placements.by_minting_upload.values().cloned().collect(),
+            locators: placements
+                .by_minting_upload
+                .values()
+                .filter(|placement| placement.not_carried.is_none())
+                .map(|placement| placement.locator.clone())
+                .collect(),
         }
     }
 
@@ -274,7 +384,11 @@ impl StreamUploads {
         } = self;
         for row in completed.rows_mut() {
             let minting = minting_upload_id(row)?;
-            let Some(locator) = placements.by_minting_upload.get(&minting) else {
+            let Some(Placement {
+                locator,
+                not_carried,
+            }) = placements.by_minting_upload.get(&minting)
+            else {
                 let blob_id = files
                     .iter()
                     .find(|file| file.minting_upload_id == minting)
@@ -287,6 +401,12 @@ impl StreamUploads {
                 ("object_key", locator.object_key()),
             ] {
                 row.insert(column.to_owned(), Value::String(value.to_owned()));
+            }
+            if let Some(reason) = not_carried {
+                row.insert(
+                    NOT_CARRIED_COLUMN.to_owned(),
+                    Value::String(reason.as_str().to_owned()),
+                );
             }
         }
         Ok((completed, never_completed))

@@ -1,8 +1,8 @@
 //! Moving a memory series to another owner.
 
 use super::cited_blobs::{
-    BlobMountSource, CitedBlobUploads, find_destination_blob, mount_blob_for_destination,
-    move_blob_rows_in_place, read_cited_blob_source,
+    BlobMountSource, CitedBlobUploads, MountedRows, find_destination_blob,
+    mount_blob_for_destination, mount_upload_rows, move_blob_rows_in_place, read_cited_blob_source,
 };
 use super::fences::{lock_object_keys_tx, lock_owner_fences_exclusive_tx};
 use super::owner_registry::ensure_owner_row;
@@ -930,9 +930,17 @@ async fn transfer_one_cited_blob(
     // Case 1: the destination already owns an identical row. The three
     // columns compared are `blob`'s declared `dedupe_key`, read off the
     // contract rather than restated here.
+    let source = BlobMountSource {
+        owner_id: from_id,
+        blob_id,
+        schema_id: &schema_id,
+        content_hash: &content_hash,
+        selected_upload_id: None,
+    };
     let existing = find_destination_blob(tx, dedupe_key, to_id, &schema_id, &content_hash).await?;
     if let Some(dest_blob_id) = existing {
         if dest_blob_id != blob_id {
+            mount_upload_rows(tx, to_id, dest_blob_id, source, MountedRows::BytesItLacks).await?;
             remap_handle_refs(tx, remaps, handles, blob_id, dest_blob_id).await?;
         }
         return Ok(());
@@ -943,18 +951,7 @@ async fn transfer_one_cited_blob(
             .await;
     }
 
-    let dest_blob_id = mount_blob_for_destination(
-        tx,
-        to_id,
-        BlobMountSource {
-            owner_id: from_id,
-            blob_id,
-            schema_id: &schema_id,
-            content_hash: &content_hash,
-            selected_upload_id: None,
-        },
-    )
-    .await?;
+    let dest_blob_id = mount_blob_for_destination(tx, to_id, source).await?;
     remap_handle_refs(tx, remaps, handles, blob_id, dest_blob_id).await
 }
 

@@ -40,6 +40,15 @@ impl ObjectsHandle {
     pub(super) fn remove(&self, key: &str) {
         self.0.lock().unwrap().objects.remove(key);
     }
+
+    /// Hold `bytes` at `key`, as an upload would.
+    pub(super) fn put(&self, key: &str, bytes: &[u8]) {
+        self.0
+            .lock()
+            .unwrap()
+            .objects
+            .insert(key.to_owned(), bytes.to_vec());
+    }
 }
 
 /// An object store that answers the calls placement makes, a conditional

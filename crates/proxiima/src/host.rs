@@ -123,10 +123,10 @@ pub use proxiima_core::models::EmbedCaps;
 /// bytes and answers an [`OwnerImportReceipt`], or an [`OwnerImportError`]
 /// whose refusals ([`OwnerImportRefusal`]) a host can match by name.
 pub use proxiima_core::owner_inverse::{
-    ImportFile, OwnerEraseCounts, OwnerEraseOutcome, OwnerEraseRefusal, OwnerEraseRequest,
-    OwnerEraseTarget, OwnerExportHeader, OwnerExportPin, OwnerExportPinKind, OwnerExportRecord,
-    OwnerExportRequest, OwnerExportTarget, OwnerExportTrailer, OwnerImportError,
-    OwnerImportReceipt, OwnerImportRefusal, RowRefusal,
+    ImportFile, NotCarriedReason, NotCarriedReasonError, OwnerEraseCounts, OwnerEraseOutcome,
+    OwnerEraseRefusal, OwnerEraseRequest, OwnerEraseTarget, OwnerExportHeader, OwnerExportPin,
+    OwnerExportPinKind, OwnerExportRecord, OwnerExportRequest, OwnerExportTarget,
+    OwnerExportTrailer, OwnerImportError, OwnerImportReceipt, OwnerImportRefusal, RowRefusal,
 };
 pub use proxiima_core::read_models::MemorySnapshot;
 /// The disposition inside `EraseRule::HostState { whole_owner, source,
@@ -469,8 +469,8 @@ pub use proxiima_core::catalog::{ScopeGateBehavior, TerminalDispatch};
 /// in the engine's object store ([`CitedBlobStore`] is one) before the import
 /// that names them commits.
 pub use proxiima_core::owner_inverse::{
-    ArchiveFileDigest, ArchiveFileError, ArchiveFiles, ArchiveImportError, ImportObjectStore,
-    PlacedObjects,
+    ArchiveEntry, ArchiveFileDigest, ArchiveFileError, ArchiveFiles, ArchiveImportError,
+    ImportObjectStore, PlacedObjects,
 };
 /// Host-bound `CloudEvents` extension attributes
 /// ([`AuthzContext::with_publication_extensions`]); the error and value

@@ -16,8 +16,9 @@ mod import;
 
 pub(crate) use files::FilePlacements;
 pub use files::{
-    ArchiveFileDigest, ArchiveFileError, ArchiveFiles, ArchiveImportError, ImportFile,
-    ImportObjectStore, PlacedObjects,
+    ArchiveEntry, ArchiveFileDigest, ArchiveFileError, ArchiveFiles, ArchiveImportError,
+    ImportFile, ImportObjectStore, NOT_CARRIED_COLUMN, NOT_CARRIED_REASON_MAX_BYTES,
+    NotCarriedReason, NotCarriedReasonError, PlacedObjects,
 };
 pub(crate) use import::StagedOwnerImport;
 pub use import::{

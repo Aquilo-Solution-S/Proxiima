@@ -4,11 +4,11 @@ use super::Engine;
 use crate::authz::{AuthPath, AuthzContext};
 use crate::error::ProtocolError;
 use crate::owner_inverse::{
-    ArchiveFileError, ArchiveFiles, ArchiveImportError, EraseAuthorization, ExportAuthorization,
-    FilePlacements, ImportAuthorization, OwnerEraseContext, OwnerEraseOutcome, OwnerEraseRefusal,
-    OwnerEraseTarget, OwnerExportContext, OwnerExportStream, OwnerExportTarget, OwnerExportTrailer,
-    OwnerImport, OwnerImportError, OwnerImportOutcome, OwnerImportReceipt, OwnerSurfaces,
-    PlacedObjects, RemovalError, StagedOwnerImport, VouchedRemoval,
+    ArchiveEntry, ArchiveFileError, ArchiveFiles, ArchiveImportError, EraseAuthorization,
+    ExportAuthorization, FilePlacements, ImportAuthorization, OwnerEraseContext, OwnerEraseOutcome,
+    OwnerEraseRefusal, OwnerEraseTarget, OwnerExportContext, OwnerExportStream, OwnerExportTarget,
+    OwnerExportTrailer, OwnerImport, OwnerImportError, OwnerImportOutcome, OwnerImportReceipt,
+    OwnerSurfaces, PlacedObjects, RemovalError, StagedOwnerImport, VouchedRemoval,
 };
 use crate::storage_ports::{OperatorMaintenanceProof, OwnerEraseAuthorityHandle};
 use crate::{EmbeddingAnnObservability, EmbeddingOrphanSweepOutcome};
@@ -408,8 +408,12 @@ impl Engine {
     ///
     /// Every file is looked up and its receipt's length held against the
     /// store's bound before any is read, so an archive that lacks one, or
-    /// names one this store cannot hold, writes nothing. The transaction
-    /// refuses an object the purge queue owes or the store no longer holds.
+    /// names one this store cannot hold, writes nothing. A file the archive
+    /// declares not carried is not placed: its receipts are written at the
+    /// place its object would have, and a read answers
+    /// [`crate::storage_ports::CitedBlobReadError::NotCarried`] with the
+    /// archive's reason. The transaction refuses an object the purge queue
+    /// owes or the store no longer holds.
     ///
     /// The object store is the boot's, never the caller's. A caller that
     /// hands in its own store, as the API once took it, does not compile:
@@ -430,7 +434,8 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// [`ArchiveImportError::FileAbsent`] for a file the archive lacks,
+    /// [`ArchiveImportError::FileAbsent`] for a file the archive lacks
+    /// without declaring it not carried,
     /// [`ArchiveImportError::ReadFile`] for one it could not read,
     /// [`ArchiveImportError::File`] for one the store refused or did not
     /// take, a store another boot assembled among them, and
@@ -449,24 +454,31 @@ impl Engine {
         };
         let (staged, auth) = self.admit_owner_import(authz, stream).await?;
         let max_bytes = store.max_object_bytes();
+        let mut placements = FilePlacements::default();
+        let mut carried = Vec::new();
         for file in staged.files() {
             let blob_id = file.blob_id();
-            if !files.holds(blob_id) {
-                return Err(ArchiveImportError::FileAbsent { blob_id });
-            }
-            let byte_len = file.digests().byte_len;
-            if byte_len > max_bytes {
-                return Err(ArchiveImportError::File {
-                    blob_id,
-                    source: ArchiveFileError::TooLarge {
-                        byte_len,
-                        max_bytes,
-                    },
-                });
+            match files.entry(blob_id) {
+                ArchiveEntry::Carried if file.digests().byte_len > max_bytes => {
+                    return Err(ArchiveImportError::File {
+                        blob_id,
+                        source: ArchiveFileError::TooLarge {
+                            byte_len: file.digests().byte_len,
+                            max_bytes,
+                        },
+                    });
+                }
+                ArchiveEntry::Carried => carried.push(file),
+                ArchiveEntry::NotCarried(reason) => {
+                    let locator = store
+                        .locate(&self.system_authority_binding, file)
+                        .map_err(|source| ArchiveImportError::File { blob_id, source })?;
+                    placements.declare_not_carried(file, locator, reason);
+                }
+                ArchiveEntry::Absent => return Err(ArchiveImportError::FileAbsent { blob_id }),
             }
         }
-        let mut placements = FilePlacements::default();
-        for file in staged.files() {
+        for file in carried {
             let blob_id = file.blob_id();
             let bytes = files
                 .read(blob_id, file.digests().byte_len.saturating_add(1))

@@ -41,6 +41,11 @@ pub enum CitedBlobReadError {
     Unavailable(String),
     #[error("cited blob integrity mismatch: {0:?}")]
     IntegrityMismatch(CitedBlobIntegrityMismatch),
+    /// The receipt stands but its bytes never reached this store: the owner
+    /// archive it was imported from declared the file not carried, for
+    /// `reason`.
+    #[error("cited blob unavailable: the archive it was imported from did not carry it ({reason})")]
+    NotCarried { reason: crate::NotCarriedReason },
 }
 
 /// Completed cited-blob metadata plus bytes verified against it.
@@ -91,7 +96,9 @@ pub trait CitedBlobReadPort: Send + Sync {
     /// Returns [`CitedBlobReadError::AccessDenied`] before backend access,
     /// [`CitedBlobReadError::NotFound`] for an absent or non-canonical owner
     /// row, [`CitedBlobReadError::TooLarge`] before streaming when stored
-    /// metadata exceeds `max_bytes`, [`CitedBlobReadError::Unavailable`] for
+    /// metadata exceeds `max_bytes`, [`CitedBlobReadError::NotCarried`] for
+    /// a file its import declared unavailable,
+    /// [`CitedBlobReadError::Unavailable`] for
     /// backend faults, and [`CitedBlobReadError::IntegrityMismatch`] when the
     /// complete bytes disagree with immutable metadata.
     async fn collect_verified(

@@ -965,6 +965,7 @@ stateDiagram-v2
 
 **Completed upload sort key**: Ordering keys for completed uploads on the owner route.
 
+- bytesHeldFirst
 - completionDescendingNullsLast
 - uploadIdDescending
 
@@ -1014,7 +1015,7 @@ stateDiagram-v2
 
 **settlement lock order** = \[owner, canonicalKey, uploadRow]: Upload settlements take the owner fence, canonical key fence and any needed upload row lock in that order.
 
-**completed upload order** = \[completionDescendingNullsLast, uploadIdDescending]: Ordinary reads break completion-time ties by descending upload identity.
+**completed upload order** = \[bytesHeldFirst, completionDescendingNullsLast, uploadIdDescending]: Reads prefer a receipt holding bytes, then the latest completion, then the highest upload id.
 
 **stored metadata checks** = \[nonnegativeLength, fullDigests, storedTimestampWhenRequired]: Reads require stored length, full digests and the timestamp required by the row's state.
 

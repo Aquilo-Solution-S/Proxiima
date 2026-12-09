@@ -78,6 +78,9 @@ pub(super) struct BlobReadRecord {
     pub(super) byte_len: u64,
     pub(super) mime: String,
     pub(super) filename: String,
+    /// Why the bytes are absent, when the owner archive this receipt was
+    /// imported from declared them not carried.
+    pub(super) not_carried: Option<proxiima_core::NotCarriedReason>,
 }
 
 impl BlobReadRecord {
@@ -215,7 +218,7 @@ pub(super) async fn load_staged_payload_on_connection(
     let row = sqlx::query(
         "SELECT b.content_hash, u.bucket, u.object_key, u.sha256, \
                 u.expected_byte_len AS byte_len, u.mime, u.filename, u.etag, \
-                u.completed_at AS uploaded_at \
+                u.completed_at AS uploaded_at, u.not_carried \
            FROM proxiima_core.blob b \
            JOIN proxiima_core.blob_uploads u ON u.blob_id = b.blob_id \
           WHERE b.blob_id = $1 \
@@ -235,6 +238,13 @@ pub(super) async fn load_staged_payload_on_connection(
     .map_err(BlobError::Db)?
     .ok_or_else(|| BlobError::State("cited object not found for Owner".into()))?;
 
+    // A completion replayed on a receipt an import wrote without its bytes
+    // has no object to hand back: the file is uploaded again.
+    if row.get::<Option<String>, _>("not_carried").is_some() {
+        return Err(BlobError::State(
+            "the upload was imported without its bytes; upload the file again".into(),
+        ));
+    }
     let sha256 = completed_sha256(&row)?;
     let uploaded_at = row
         .get::<Option<OffsetDateTime>, _>("uploaded_at")
@@ -272,7 +282,10 @@ pub(super) async fn find_held_blobs_on_connection(
            JOIN",
         "WHERE b.owner_id = $1
             AND b.schema_id = $2
-            AND b.content_hash = ANY($3::bytea[])"
+            AND b.content_hash = ANY($3::bytea[])
+            -- Held only through a receipt whose bytes reached this store:
+            -- a declared one asks for the file again.
+            AND u.not_carried IS NULL"
     );
     let owner_id = owner.into_inner();
     let digests: Vec<Vec<u8>> = content_hashes.iter().map(|hash| hash.to_vec()).collect();
@@ -305,7 +318,8 @@ pub(super) async fn load_blob_read_record_on_connection(
     const SQL: &str = with_live_blob_upload!(
         "SELECT b.blob_id, b.content_hash, u.bucket, u.object_store, u.object_key, u.upload_id,
                 u.mounted_from_upload_id,
-                u.sha256, u.expected_byte_len AS byte_len, u.mime, u.filename
+                u.sha256, u.expected_byte_len AS byte_len, u.mime, u.filename,
+                u.not_carried
            FROM proxiima_core.blob b
            JOIN",
         "WHERE b.blob_id = $1
@@ -339,6 +353,13 @@ fn decode_blob_read_record(row: &sqlx::postgres::PgRow) -> Result<BlobReadRecord
         byte_len: byte_len_from_column(row.get("byte_len"))?,
         mime: row.get("mime"),
         filename: row.get("filename"),
+        not_carried: row
+            .get::<Option<String>, _>(proxiima_core::owner_inverse::NOT_CARRIED_COLUMN)
+            .map(|reason| proxiima_core::NotCarriedReason::parse(&reason))
+            .transpose()
+            .map_err(|_| {
+                BlobError::State("a not-carried receipt holds a malformed reason".into())
+            })?,
     })
 }
 
@@ -355,7 +376,7 @@ pub(super) async fn load_goal_blob_read_record_on_connection(
 ) -> Result<Option<BlobReadRecord>, BlobError> {
     const SQL: &str = "SELECT b.blob_id, b.content_hash, u.bucket, u.object_store, u.object_key,
                 u.upload_id, u.mounted_from_upload_id, u.sha256,
-                u.expected_byte_len AS byte_len, u.mime, u.filename
+                u.expected_byte_len AS byte_len, u.mime, u.filename, u.not_carried
            FROM proxiima_core.blob b
            JOIN proxiima_core.live_memory m ON m.blob_id = b.blob_id
            JOIN proxiima_core.goal_memory_publication p
@@ -401,7 +422,8 @@ mod tests {
     }
 
     /// A completed row that lost its digest or its completion time is a corrupt row: a replay must
-    /// refuse it, not return zeros or the current time as if they had been stored.
+    /// refuse it, not return zeros or the current time as if they had been stored. A row an
+    /// import declared without its bytes has none to hand back: its replay is refused too.
     #[tokio::test]
     async fn a_completed_row_without_its_digest_or_time_is_refused_not_invented() {
         let db_name = unique_db_name("proxiima_blob_rows_test");
@@ -478,6 +500,23 @@ mod tests {
             .await
             .expect_err("no completion time, no payload");
         assert!(error.to_string().contains("no completion time"), "{error}");
+
+        sqlx::query(
+            "UPDATE proxiima_core.blob_uploads
+                SET completed_at = now(), not_carried = 'not_held'
+              WHERE upload_id = $1",
+        )
+        .bind(upload_id)
+        .execute(&pool)
+        .await
+        .expect("declare the bytes not carried");
+        let error = load_staged_payload_on_connection(&mut connection, &owner, upload_id, blob_id)
+            .await
+            .expect_err("an imported receipt without its bytes is no staged upload");
+        assert!(
+            error.to_string().contains("upload the file again"),
+            "{error}"
+        );
 
         drop(connection);
         drop_db(&db_name).await.expect("drop db");

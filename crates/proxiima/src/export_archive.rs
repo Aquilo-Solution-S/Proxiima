@@ -1,8 +1,10 @@
 use std::io::{self, Read, Seek};
 
-use proxiima_core::ArchiveFiles;
-use proxiima_core::OwnerImportRefusal;
+use std::collections::BTreeMap;
+
 use proxiima_core::owner_inverse::OwnerExportStream;
+use proxiima_core::{ArchiveEntry, ArchiveFiles};
+use proxiima_core::{NotCarriedReason, OwnerImportRefusal};
 use zip::{ZipArchive, read::ZipReadOptions};
 
 /// Declared name of the engine stream inside an owner export archive.
@@ -28,6 +30,27 @@ pub enum OwnerExportArchiveError {
     FirstRecord(#[source] OwnerImportRefusal),
     #[error(transparent)]
     InvalidStream(OwnerImportRefusal),
+    #[error("could not read {MISSING_ENTRY}: {0}")]
+    ReadMissing(#[source] io::Error),
+    /// The list of files the archive declares it did not carry is no list
+    /// of `name`, `file` and `reason`, or gives one file two reasons.
+    #[error("{MISSING_ENTRY} is not a list of the files the archive did not carry: {0}")]
+    InvalidMissing(String),
+    #[error("the archive both carries file {0} and declares it missing")]
+    CarriedAndMissing(uuid::Uuid),
+}
+
+/// The entry listing the files an archive names and did not carry, each
+/// with `name`, `file` (the blob id) and `reason`.
+pub const MISSING_ENTRY: &str = "missing.json";
+
+/// One line of [`MISSING_ENTRY`].
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MissingFile {
+    name: String,
+    file: uuid::Uuid,
+    reason: String,
 }
 
 /// One owner export archive: its engine stream, parsed, and its files.
@@ -80,13 +103,79 @@ pub fn open_owner_export_archive<R: Read + Seek>(
         }
         refusal => OwnerExportArchiveError::InvalidStream(refusal),
     })?;
-    Ok(OwnerExportArchive {
-        stream,
-        files: ArchiveFileEntries {
-            archive: Some(archive),
-        },
-    })
+    let missing = read_missing(&mut archive)?;
+    let files = ArchiveFileEntries {
+        archive: Some(archive),
+        missing,
+    };
+    if let Some(carried) = files
+        .missing
+        .keys()
+        .find(|blob_id| files.index(**blob_id).is_some())
+    {
+        return Err(OwnerExportArchiveError::CarriedAndMissing(*carried));
+    }
+    Ok(OwnerExportArchive { stream, files })
 }
+
+/// The files [`MISSING_ENTRY`] declares not carried, each with its reason.
+fn read_missing<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+) -> Result<BTreeMap<uuid::Uuid, NotCarriedReason>, OwnerExportArchiveError> {
+    let Some(index) = archive.index_for_name_raw(MISSING_ENTRY.as_bytes()) else {
+        return Ok(BTreeMap::new());
+    };
+    let entry = archive
+        .by_index_with_options(
+            index,
+            ZipReadOptions::new().enforce_header_consistency(true),
+        )
+        .map_err(|err| OwnerExportArchiveError::ReadMissing(err.into()))?;
+    if !entry.is_file() {
+        return Err(OwnerExportArchiveError::InvalidMissing(
+            "the entry is not a regular file".into(),
+        ));
+    }
+    let mut bytes = Vec::new();
+    entry
+        .take(MISSING_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(OwnerExportArchiveError::ReadMissing)?;
+    if bytes.len() as u64 > MISSING_MAX_BYTES {
+        return Err(OwnerExportArchiveError::InvalidMissing(format!(
+            "the entry is over {MISSING_MAX_BYTES} bytes"
+        )));
+    }
+    let listed: Vec<MissingFile> = serde_json::from_slice(&bytes)
+        .map_err(|err| OwnerExportArchiveError::InvalidMissing(err.to_string()))?;
+    let mut missing = BTreeMap::new();
+    // One file may be listed under several names; one name of it, once.
+    let mut names = std::collections::BTreeSet::new();
+    for line in listed {
+        if !names.insert((line.file, line.name)) {
+            return Err(OwnerExportArchiveError::InvalidMissing(format!(
+                "file {} is listed twice under one name",
+                line.file
+            )));
+        }
+        let reason = NotCarriedReason::parse(&line.reason)
+            .map_err(|err| OwnerExportArchiveError::InvalidMissing(err.to_string()))?;
+        if missing
+            .insert(line.file, reason.clone())
+            .is_some_and(|other| other != reason)
+        {
+            return Err(OwnerExportArchiveError::InvalidMissing(format!(
+                "file {} has two reasons",
+                line.file
+            )));
+        }
+    }
+    Ok(missing)
+}
+
+/// The largest [`MISSING_ENTRY`] read, in bytes: a line per name of each
+/// file the archive did not carry.
+const MISSING_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 fn read_stream<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
@@ -121,6 +210,8 @@ pub const FILES_PREFIX: &str = "files/";
 pub struct ArchiveFileEntries<R> {
     /// Taken while a read runs off the async runtime.
     archive: Option<ZipArchive<R>>,
+    /// The files [`MISSING_ENTRY`] declares not carried.
+    missing: BTreeMap<uuid::Uuid, NotCarriedReason>,
 }
 
 impl<R: Read + Seek> ArchiveFileEntries<R> {
@@ -132,8 +223,14 @@ impl<R: Read + Seek> ArchiveFileEntries<R> {
 }
 
 impl<R: Read + Seek + Send + 'static> ArchiveFiles for ArchiveFileEntries<R> {
-    fn holds(&self, blob_id: uuid::Uuid) -> bool {
-        self.index(blob_id).is_some()
+    fn entry(&self, blob_id: uuid::Uuid) -> ArchiveEntry {
+        if self.index(blob_id).is_some() {
+            ArchiveEntry::Carried
+        } else if let Some(reason) = self.missing.get(&blob_id) {
+            ArchiveEntry::NotCarried(reason.clone())
+        } else {
+            ArchiveEntry::Absent
+        }
     }
 
     async fn read(&mut self, blob_id: uuid::Uuid, max_bytes: u64) -> io::Result<Vec<u8>> {
@@ -247,10 +344,90 @@ mod tests {
         let (_, mut files) = open_owner_export_archive(Cursor::new(archive))
             .unwrap()
             .into_parts();
-        assert!(files.holds(blob_id));
-        assert!(!files.holds(uuid::Uuid::now_v7()));
+        assert_eq!(files.entry(blob_id), ArchiveEntry::Carried);
+        assert_eq!(files.entry(uuid::Uuid::now_v7()), ArchiveEntry::Absent);
         assert_eq!(files.read(blob_id, 100).await.unwrap(), b"the oven plan");
         assert_eq!(files.read(blob_id, 4).await.unwrap(), b"the ");
+    }
+
+    fn missing(lines: &serde_json::Value) -> Vec<u8> {
+        serde_json::to_vec(lines).unwrap()
+    }
+
+    #[test]
+    fn a_file_the_archive_declares_missing_is_unavailable_with_its_reason() {
+        let (stream, _) = engine_stream();
+        let blob_id = uuid::Uuid::now_v7();
+        let listed = missing(&serde_json::json!([
+            {"name": "oven.pdf", "file": blob_id, "reason": "not_held"},
+            {"name": "copy of oven.pdf", "file": blob_id, "reason": "not_held"},
+        ]));
+        let archive = zip(&[(OWNER_EXPORT_ENTRY, &stream), (MISSING_ENTRY, &listed)]);
+        let (_, files) = open_owner_export_archive(Cursor::new(archive))
+            .unwrap()
+            .into_parts();
+        assert_eq!(
+            files.entry(blob_id),
+            ArchiveEntry::NotCarried(NotCarriedReason::parse("not_held").unwrap())
+        );
+    }
+
+    #[test]
+    fn a_list_of_missing_files_that_does_not_read_is_refused() {
+        let (stream, _) = engine_stream();
+        let blob_id = uuid::Uuid::now_v7();
+        let carried = format!("{FILES_PREFIX}{blob_id}");
+        for (listed, also_carried) in [
+            (b"not json".to_vec(), false),
+            (
+                missing(&serde_json::json!([{"file": blob_id, "reason": "not_held"}])),
+                false,
+            ),
+            (
+                missing(&serde_json::json!([{"name": "a", "file": blob_id, "reason": "Not Held"}])),
+                false,
+            ),
+            (
+                missing(&serde_json::json!([
+                    {"name": "a", "file": blob_id, "reason": "not_held"},
+                    {"name": "b", "file": blob_id, "reason": "altered"},
+                ])),
+                false,
+            ),
+            (
+                missing(&serde_json::json!([
+                    {"name": "a", "file": blob_id, "reason": "not_held"},
+                    {"name": "a", "file": blob_id, "reason": "not_held"},
+                ])),
+                false,
+            ),
+            (
+                missing(&serde_json::json!([{"name": "a", "file": blob_id, "reason": "altered"}])),
+                true,
+            ),
+        ] {
+            let mut entries = vec![
+                (OWNER_EXPORT_ENTRY, stream.as_slice()),
+                (MISSING_ENTRY, &listed),
+            ];
+            if also_carried {
+                entries.push((carried.as_str(), b"bytes"));
+            }
+            let error = open_owner_export_archive(Cursor::new(zip(&entries))).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    OwnerExportArchiveError::InvalidMissing(_)
+                        | OwnerExportArchiveError::CarriedAndMissing(_)
+                ),
+                "{error}"
+            );
+            assert_eq!(
+                matches!(error, OwnerExportArchiveError::CarriedAndMissing(_)),
+                also_carried,
+                "{error}"
+            );
+        }
     }
 
     #[test]

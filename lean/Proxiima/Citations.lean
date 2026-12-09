@@ -257,13 +257,14 @@ def selectUpload : ReadRoute → UploadStatus → Option ReadSelection
 
 /-- Ordering keys for completed uploads on the owner route. -/
 inductive CompletedUploadSortKey where
+  | bytesHeldFirst
   | completionDescendingNullsLast
   | uploadIdDescending
   deriving DecidableEq
 
-/-- Ordinary reads break completion-time ties by descending upload identity. -/
+/-- Reads prefer a receipt holding bytes, then the latest completion, then the highest upload id. -/
 def completedUploadOrder : List CompletedUploadSortKey :=
-  [.completionDescendingNullsLast, .uploadIdDescending]
+  [.bytesHeldFirst, .completionDescendingNullsLast, .uploadIdDescending]
 
 /-- The integrity checks for stored read and staged metadata. -/
 inductive MetadataCheck where

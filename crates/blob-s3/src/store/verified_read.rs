@@ -228,6 +228,7 @@ mod tests {
             byte_len: u64::try_from(bytes.len()).unwrap(),
             mime: "application/octet-stream".into(),
             filename: "blob.bin".into(),
+            not_carried: None,
         }
     }
 

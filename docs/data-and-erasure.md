@@ -283,12 +283,17 @@ archive's store number. The command uses operator database credentials and
 prints the owner receipt as JSON. An archive whose stream names files needs
 the `PROXIIMA_S3_*` block, the object store they are placed in; without it the
 command refuses before it opens the database. It reads the archive through
-`open_owner_export_archive`, which opens the ZIP entry `export.jsonl` and each
-`files/<blob_id>` by its exact name and extracts no archive path. The reader
-ignores the separate `home.json` metadata and every other entry. It refuses a
-malformed ZIP, duplicate entry names and an entry whose first line is no
-readable engine header, such as home metadata from an older archive layout;
-export such an archive again. The import holds the whole stream in memory. While the entry
+`open_owner_export_archive`, which opens the ZIP entries `export.jsonl` and
+`missing.json` and each `files/<blob_id>` by its exact name and extracts no
+archive path. The reader ignores the separate `home.json` metadata and every
+other entry. It refuses a malformed ZIP, duplicate entry names, an entry
+whose first line is no readable engine header, such as home metadata from an
+older archive layout, and a `missing.json` that does not read: a record
+repeated exactly, one file given two reasons, or a file the archive also
+carries. One file listed under several names with one reason is one
+declaration. Export such an archive again.
+
+The import holds the whole stream in memory. While the entry
 is parsed, the decompressed bytes and the parsed records coexist. Staging
 consumes the parsed records, so through the transaction the staged rows and
 their validation data remain. Budget memory for the larger of the two.
@@ -329,19 +334,31 @@ Upload receipts are taken with their files. A completed receipt names an
 object whose bytes travel beside the stream, as the archive entry
 `files/<blob_id>`; the stream carries no object coordinates, since they are
 the source store's. `Engine::import_owner_archive` places them through the
-object store the boot wired into the engine. It looks up every file and
-holds its receipt's length against the object store's bound before it reads
-any. The object store then checks each file against its receipt's length,
-SHA-256 and BLAKE3 and places it at the canonical key of the upload that
-minted it, once per object however many receipts name it. The import
-commits with every receipt at its object's place, under each key's lock,
-and refuses an object the purge queue owes or the store no longer holds. An
-archive that lacks a file, names one over the bound, or carries one that
-differs from its receipt publishes no metadata. An object placed before the
-refusal stays in the store, named by no receipt of this import; one it
-adopted stays named by the receipts that already named it. Receipts of
-uploads that never completed carry no bytes: the import reads them through
-the row contract, leaves them out and counts them, and nothing in the
+object store the boot wired into the engine. It looks up every file and holds
+its receipt's length against the object store's bound before it reads any. The
+object store then checks each file against its receipt's length, SHA-256 and
+BLAKE3 and places it at the canonical key of the upload that minted it, once
+per object however many receipts name it. The import commits with every
+receipt at its object's place, under each key's lock, and refuses an object
+the purge queue owes or the store no longer holds. A file the archive lists in
+`missing.json` (`name`, `file`, `reason`) is declared not carried: it is not
+read or placed, so the length bound does not apply to it, though the object
+store must still answer to this boot, and its receipts are written at the
+place its object would have with the reason as their `not_carried`
+disposition. A read of such a file answers `CitedBlobReadError::NotCarried`
+with that reason, but only while no receipt whose bytes reached the store
+holds the same file: a later upload of it is read, and captured by a new Goal
+publication, instead. A held-file lookup does not count a declared receipt as
+held, so the client uploads the file again, a transfer carries the disposition
+to the receipts it mounts and gives a destination that holds the file only by
+declaration the source's bytes, a replayed completion of a declared upload is
+refused, and reconciliation counts it as no missing object. An archive that
+lacks a file without declaring it, names a carried one over the bound, or
+carries one that differs from its receipt publishes no metadata. An object
+placed before the refusal stays in the store, named by no receipt of this
+import; one it adopted stays named by the receipts that already named it.
+Receipts of uploads that never completed carry no bytes: the import reads them
+through the row contract, leaves them out and counts them, and nothing in the
 receiving store can resume them. A kept row citing an uploaded file needs a
 completed receipt of it in the stream. Without an object store, an import
 refuses a stream that names a file.

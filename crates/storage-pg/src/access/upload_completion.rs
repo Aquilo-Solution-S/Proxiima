@@ -91,20 +91,32 @@ pub async fn complete_upload_in_tx(
     let key = proxiima_core::citations::uploaded_blob_object_key(upload_id);
     crate::access::fences::lock_owner_fence_shared_tx(tx, owner).await?;
     crate::access::fences::lock_object_keys_tx(tx, std::slice::from_ref(&key)).await?;
-    let (bucket, status, blob_id, hash): (String, UploadStatus, Option<Uuid>, Option<Vec<u8>>) =
-        sqlx::query_as(
-            "SELECT bucket, status, blob_id, content_hash
+    let (bucket, status, blob_id, hash, not_carried): (
+        String,
+        UploadStatus,
+        Option<Uuid>,
+        Option<Vec<u8>>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT bucket, status, blob_id, content_hash, not_carried
                FROM proxiima_core.blob_uploads
               WHERE owner_id = $1 AND upload_id = $2
               FOR UPDATE",
-        )
-        .bind(owner.into_inner())
-        .bind(upload_id)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(map_err)?
-        .ok_or_else(|| StorageError::ConstraintViolation("upload not found for Owner".into()))?;
+    )
+    .bind(owner.into_inner())
+    .bind(upload_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(map_err)?
+    .ok_or_else(|| StorageError::ConstraintViolation("upload not found for Owner".into()))?;
 
+    // A receipt an owner import wrote without its bytes completes nothing:
+    // the file is uploaded again.
+    if not_carried.is_some() {
+        return Err(StorageError::Conflict(
+            "the upload was imported without its bytes; upload the file again".into(),
+        ));
+    }
     if status != UploadStatus::Pending {
         // Completed replays the same object; aborted and expired are final.
         finish_transition_decision(status, blob_id, cited_object_id, 0)?;

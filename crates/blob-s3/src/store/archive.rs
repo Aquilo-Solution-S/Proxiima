@@ -46,6 +46,7 @@ fn refusing(error: CitedBlobReadError) -> ArchiveFileError {
         },
         error @ (CitedBlobReadError::AccessDenied
         | CitedBlobReadError::NotFound
+        | CitedBlobReadError::NotCarried { .. }
         | CitedBlobReadError::Unavailable(_)) => {
             ArchiveFileError::Store(StorageError::Unavailable(error.to_string()))
         }
@@ -112,6 +113,19 @@ impl ImportObjectStore for CitedBlobStore {
             self.store_id.clone(),
             self.bucket().to_owned(),
             object_key,
+        ))
+    }
+
+    fn locate(
+        &self,
+        boot: &SystemAuthorityBinding,
+        file: &ImportFile,
+    ) -> Result<FileLocator, ArchiveFileError> {
+        self.require_boot(boot, "archive file location")?;
+        Ok(FileLocator::new(
+            self.store_id.clone(),
+            self.bucket().to_owned(),
+            canonical_object_key(file.minting_upload_id()),
         ))
     }
 

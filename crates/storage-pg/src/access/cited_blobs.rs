@@ -32,21 +32,18 @@ pub(crate) async fn copy_cited_blob_for_owner(
     }
     let existing =
         find_destination_blob(tx, leg.dedupe_key, to_id, &schema_id, &content_hash).await?;
+    let source = BlobMountSource {
+        owner_id: from_id,
+        blob_id,
+        schema_id: &schema_id,
+        content_hash: &content_hash,
+        selected_upload_id,
+    };
     if let Some(dest_blob_id) = existing {
+        mount_upload_rows(tx, to_id, dest_blob_id, source, MountedRows::BytesItLacks).await?;
         return Ok(dest_blob_id);
     }
-    mount_blob_for_destination(
-        tx,
-        to_id,
-        BlobMountSource {
-            owner_id: from_id,
-            blob_id,
-            schema_id: &schema_id,
-            content_hash: &content_hash,
-            selected_upload_id,
-        },
-    )
-    .await
+    mount_blob_for_destination(tx, to_id, source).await
 }
 
 pub(super) async fn load_cited_blob_source(
@@ -299,11 +296,9 @@ pub(super) async fn mount_blob_for_destination(
     source: BlobMountSource<'_>,
 ) -> Result<uuid::Uuid, StorageError> {
     let BlobMountSource {
-        owner_id: from_id,
-        blob_id,
         schema_id,
         content_hash,
-        selected_upload_id,
+        ..
     } = source;
     let dest_blob_id: uuid::Uuid = sqlx::query_scalar(
         "INSERT INTO proxiima_core.blob (owner_id, schema_id, content_hash)
@@ -322,25 +317,62 @@ pub(super) async fn mount_blob_for_destination(
         ),
         _ => map_err(err),
     })?;
+    let mounted_uploads =
+        mount_upload_rows(tx, to_id, dest_blob_id, source, MountedRows::Every).await?;
+    if schema_id == proxiima_core::UPLOADED_BLOB_SCHEMA_ID && mounted_uploads == 0 {
+        return Err(StorageError::ConstraintViolation(
+            "uploaded blob has no source-owner publication row to mount".into(),
+        ));
+    }
+    Ok(dest_blob_id)
+}
+
+/// Which of the source's receipts a mount gives the destination blob.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum MountedRows {
+    /// Every exact receipt, each with its disposition: a new destination
+    /// blob.
+    Every,
+    /// The receipts whose bytes reached this store, and only while the
+    /// destination blob has none: a destination blob an import declared
+    /// without its bytes reads the bytes the source holds.
+    BytesItLacks,
+}
+
+/// Mount the source's completed receipts onto `dest_blob_id`.
+pub(super) async fn mount_upload_rows(
+    tx: &mut Transaction<'_, Postgres>,
+    to_id: uuid::Uuid,
+    dest_blob_id: uuid::Uuid,
+    source: BlobMountSource<'_>,
+    rows: MountedRows,
+) -> Result<u64, StorageError> {
+    let BlobMountSource {
+        owner_id: from_id,
+        blob_id,
+        content_hash,
+        selected_upload_id,
+        ..
+    } = source;
     // One mounted upload row per completed source upload row, naming the
     // same object. `COALESCE(u.mounted_from_upload_id, u.upload_id)` rather
     // than `u.upload_id`: mounting a mount must still resolve to the row
     // that actually uploaded bytes, because an intermediate row never had
     // an object of its own.
     //
-    // `status`, `object_store`, `sha256`, `etag` and the byte length are
-    // copied because they describe the OBJECT, which is the thing being shared; the expiry
-    // and completion timestamps are copied for the same reason. Only the
-    // identity columns differ.
-    let mounted_uploads = sqlx::query(
+    // `status`, `object_store`, `sha256`, `etag`, the byte length and the
+    // disposition are copied because they describe the OBJECT, which is the
+    // thing being shared; the expiry and completion timestamps are copied for
+    // the same reason. Only the identity columns differ.
+    sqlx::query(
         "INSERT INTO proxiima_core.blob_uploads
              (owner_id, bucket, object_store, object_key, filename, mime, expected_byte_len,
               status, blob_id, sha256, content_hash, etag, expires_at, completed_at,
-              mounted_from_upload_id)
+              mounted_from_upload_id, not_carried)
          SELECT $2, u.bucket, u.object_store, u.object_key, u.filename, u.mime,
                 u.expected_byte_len,
                 u.status, $3, u.sha256, u.content_hash, u.etag, u.expires_at, u.completed_at,
-                COALESCE(u.mounted_from_upload_id, u.upload_id)
+                COALESCE(u.mounted_from_upload_id, u.upload_id), u.not_carried
           FROM proxiima_core.blob_uploads u
           WHERE u.blob_id = $1
             AND u.owner_id = $4
@@ -354,7 +386,18 @@ pub(super) async fn mount_blob_for_destination(
             AND btrim(u.mime) <> ''
             AND u.object_key =
                 $7::text || COALESCE(u.mounted_from_upload_id, u.upload_id)::text
-            AND ($6::uuid IS NULL OR u.upload_id = $6)",
+            AND ($6::uuid IS NULL OR u.upload_id = $6)
+            AND (NOT $8 OR (
+                u.not_carried IS NULL
+                AND NOT EXISTS (
+                    SELECT 1
+                      FROM proxiima_core.blob_uploads d
+                     WHERE d.blob_id = $3
+                       AND d.owner_id = $2
+                       AND d.status = 'completed'
+                       AND d.not_carried IS NULL
+                )
+            ))",
     )
     .bind(blob_id)
     .bind(to_id)
@@ -363,16 +406,11 @@ pub(super) async fn mount_blob_for_destination(
     .bind(content_hash)
     .bind(selected_upload_id)
     .bind(super::upload_keys::CANONICAL_PREFIX)
+    .bind(matches!(rows, MountedRows::BytesItLacks))
     .execute(&mut **tx)
     .await
-    .map_err(map_err)?
-    .rows_affected();
-    if schema_id == proxiima_core::UPLOADED_BLOB_SCHEMA_ID && mounted_uploads == 0 {
-        return Err(StorageError::ConstraintViolation(
-            "uploaded blob has no source-owner publication row to mount".into(),
-        ));
-    }
-    Ok(dest_blob_id)
+    .map(|done| done.rows_affected())
+    .map_err(map_err)
 }
 
 #[cfg(test)]

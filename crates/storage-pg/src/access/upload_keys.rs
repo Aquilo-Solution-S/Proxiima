@@ -9,6 +9,23 @@ pub(crate) const CANONICAL_PREFIX: &str =
     proxiima_core::ledger!(Proxiima.Citations.canonicalPrefix);
 pub(crate) const TRANSFER_PREFIX: &str = proxiima_core::ledger!(Proxiima.Citations.transferPrefix);
 
+/// The `ORDER BY` terms that pick one completed upload of a blob from alias
+/// `$u`: `Proxiima.Citations.completedUploadOrder`. Every read and every
+/// capture of a blob's upload orders by these terms.
+#[macro_export]
+macro_rules! completed_upload_order_sql {
+    ($u:literal) => {
+        concat!(
+            $u,
+            ".not_carried IS NULL DESC, ",
+            $u,
+            ".completed_at DESC NULLS LAST, ",
+            $u,
+            ".upload_id DESC"
+        )
+    };
+}
+
 /// Every object key the upload row `u` implies, as rows of
 /// `k(object_key, key_kind, key_id)`; filter on `k.object_key IS NOT NULL`.
 ///

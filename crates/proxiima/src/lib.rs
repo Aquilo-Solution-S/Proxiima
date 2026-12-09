@@ -164,7 +164,7 @@ pub mod vector_index_http;
 mod workers;
 
 pub use export_archive::{
-    ArchiveFileEntries, FILES_PREFIX, OWNER_EXPORT_ENTRY, OwnerExportArchive,
+    ArchiveFileEntries, FILES_PREFIX, MISSING_ENTRY, OWNER_EXPORT_ENTRY, OwnerExportArchive,
     OwnerExportArchiveError, open_owner_export_archive,
 };
 pub use host::*;

@@ -804,6 +804,11 @@ pub async fn dump_database(
                 // baseline compare the same logical objects without retaining
                 // its pre-locator-integrity fixture bug.
                 object.remove("content_hash");
+                // 0087 records a receipt declared not carried; the corpus
+                // declares none, and
+                // `cited_blobs_pg_tests::a_mounted_receipt_keeps_its_declared_reason`
+                // asserts that a transfer carries the column.
+                object.remove("not_carried");
             }
             lines.push(canonical(&row));
         }

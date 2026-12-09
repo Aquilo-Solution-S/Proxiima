@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{OwnerExportStream, OwnerImport, OwnerImportRefusal, StagedOwnerImport};
-use crate::owner_inverse::FilePlacements;
+use crate::owner_inverse::{FilePlacements, NOT_CARRIED_COLUMN, NotCarriedReason};
 use crate::owner_inverse::{
     OwnerExportHeader, OwnerExportPin, OwnerExportPinKind, OwnerExportRecord, OwnerExportTarget,
     OwnerExportTrailer, OwnerSurfaces,
@@ -373,6 +373,38 @@ fn a_completed_upload_is_written_where_its_object_was_placed() {
         .find(|surface| surface.surface().table == UPLOADS)
         .expect("the other receipts are left out");
     assert_eq!(left.rows().len(), 2);
+}
+
+#[test]
+fn a_file_declared_not_carried_is_written_with_its_reason() {
+    let (fixture, _, _) = Fixture::new().upload("completed", None);
+    let staged = fixture.staged().expect("the stream stages");
+    let [file] = staged.files() else {
+        panic!("one object: {:?}", staged.files());
+    };
+    let mut placements = FilePlacements::default();
+    let reason = NotCarriedReason::parse("not_held").expect("a reason");
+    placements.declare_not_carried(file, locator("objects/absent"), reason);
+    let import = staged
+        .place(&placements)
+        .expect("declared counts as placed");
+    let written = import
+        .taken()
+        .iter()
+        .find(|surface| surface.surface().table == UPLOADS)
+        .expect("the receipt is written");
+    assert_eq!(written.rows()[0]["object_key"], "objects/absent");
+    assert_eq!(written.rows()[0][NOT_CARRIED_COLUMN], "not_held");
+}
+
+#[test]
+fn a_reason_is_one_short_lowercase_word() {
+    for good in ["not_held", "over_its_bound", "a1"] {
+        assert_eq!(NotCarriedReason::parse(good).expect(good).as_str(), good);
+    }
+    for bad in ["", "Not_held", "not held", "_x", "1x", &"x".repeat(65)] {
+        assert!(NotCarriedReason::parse(bad).is_err(), "{bad:?}");
+    }
 }
 
 #[test]

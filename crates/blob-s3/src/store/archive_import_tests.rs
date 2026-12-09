@@ -10,11 +10,16 @@ use std::sync::Arc;
 
 use proxiima_core::authz::SystemAuthorityBinding;
 use proxiima_core::owner_inverse::{ExportAuthorization, OwnerExportStream, OwnerExportTarget};
-use proxiima_core::storage_ports::{CitedBlobReadPort, OwnerInversePort};
+use proxiima_core::storage_ports::{CitedBlobReadError, CitedBlobReadPort, OwnerInversePort};
 use proxiima_core::test_fixtures::authenticated_context;
+use proxiima_core::verbs::goal_write::{
+    GoalAuthorship, GoalCreateRequest, GoalTopologyWrite, IdempotencyKey,
+};
 use proxiima_core::{
-    ArchiveFiles, ArchiveImportError, AuthPath, AuthzContext, Engine, OwnerId, OwnerImportError,
-    OwnerImportRefusal, SpiiceRegistry, UPLOADED_BLOB_SCHEMA_ID, UserId,
+    ArchiveEntry, ArchiveFiles, ArchiveImportError, AuthPath, AuthzContext, Engine, GoalHandle,
+    GoalPublicationInput, MemoryId, NotCarriedReason, OwnerId, OwnerImportError,
+    OwnerImportRefusal, PublicationUse, SimpleTextGoalV1, SpiiceRegistry, UPLOADED_BLOB_SCHEMA_ID,
+    UserId,
 };
 use proxiima_pg_testkit::DbGuard;
 use proxiima_storage_pg::PgStorage;
@@ -26,9 +31,11 @@ use super::*;
 
 const UPLOADS: &str = "proxiima_core.blob_uploads";
 
-/// An archive's files, by blob, and how many reads it answered.
+/// An archive's files, by blob, the ones it declares not carried, and how
+/// many reads it answered.
 struct Files {
     by_blob: BTreeMap<Uuid, Vec<u8>>,
+    not_carried: BTreeMap<Uuid, NotCarriedReason>,
     reads: usize,
 }
 
@@ -37,14 +44,32 @@ impl Files {
         Self::new(BTreeMap::from([(source.blob_id, bytes.to_vec())]))
     }
 
+    /// An archive that carries no file and declares `source`'s not carried.
+    fn declaring(source: &Source, reason: &NotCarriedReason) -> Self {
+        let mut files = Self::new(BTreeMap::new());
+        files.not_carried.insert(source.blob_id, reason.clone());
+        files
+    }
+
     const fn new(by_blob: BTreeMap<Uuid, Vec<u8>>) -> Self {
-        Self { by_blob, reads: 0 }
+        Self {
+            by_blob,
+            not_carried: BTreeMap::new(),
+            reads: 0,
+        }
     }
 }
 
 impl ArchiveFiles for Files {
-    fn holds(&self, blob_id: Uuid) -> bool {
-        self.by_blob.contains_key(&blob_id)
+    fn entry(&self, blob_id: Uuid) -> ArchiveEntry {
+        if self.by_blob.contains_key(&blob_id) {
+            ArchiveEntry::Carried
+        } else {
+            self.not_carried
+                .get(&blob_id)
+                .cloned()
+                .map_or(ArchiveEntry::Absent, ArchiveEntry::NotCarried)
+        }
     }
 
     fn read(
@@ -229,6 +254,35 @@ impl Destination {
     /// Queue a purge of `key` in this store's object store.
     async fn owe(&self, key: &str) {
         owe(&self.pg, &self.store, key).await;
+    }
+
+    /// `source`'s file is uploaded again. Its receipt completed before the
+    /// imported ones, so only the disposition puts it first.
+    async fn upload_again(&self, source: &Source) -> Uuid {
+        let upload_id = Uuid::now_v7();
+        let key = format!("objects/{upload_id}");
+        // Raw INSERT: the upload lane needs a presigned transfer the test
+        // server does not answer; the receipt it completes is this row.
+        sqlx::query(
+            "INSERT INTO proxiima_core.blob_uploads
+                (upload_id, owner_id, bucket, object_store, object_key, filename, mime,
+                 expected_byte_len, status, blob_id, sha256, content_hash, expires_at,
+                 completed_at)
+             SELECT $1, owner_id, bucket, object_store, $2, filename, mime,
+                    expected_byte_len, status, blob_id, sha256, content_hash, expires_at,
+                    completed_at - interval '1 day'
+               FROM proxiima_core.blob_uploads
+              WHERE blob_id = $3
+              LIMIT 1",
+        )
+        .bind(upload_id)
+        .bind(&key)
+        .bind(source.blob_id)
+        .execute(self.pg.pool_for_tests())
+        .await
+        .expect("a receipt of the upload");
+        self.s3.handle().put(&key, FILE);
+        upload_id
     }
 
     /// The object keys this store's upload receipts name.
@@ -472,6 +526,14 @@ impl ImportObjectStore for Racing {
         Ok(locator)
     }
 
+    fn locate(
+        &self,
+        boot: &SystemAuthorityBinding,
+        file: &ImportFile,
+    ) -> Result<FileLocator, ArchiveFileError> {
+        self.store.locate(boot, file)
+    }
+
     async fn holds(&self, locator: &FileLocator) -> Result<bool, StorageError> {
         self.store.holds(locator).await
     }
@@ -497,4 +559,228 @@ async fn an_object_owed_or_gone_by_the_commit_publishes_nothing() {
         );
         destination.published_nothing().await;
     }
+}
+
+#[tokio::test]
+async fn a_file_the_archive_declares_not_carried_reads_back_with_its_reason() {
+    let source = Source::export().await;
+    let destination = Destination::new().await;
+    let reason = NotCarriedReason::parse("not_held").expect("a reason");
+    let mut files = Files::declaring(&source, &reason);
+    let imported = destination
+        .import(&source, &mut files)
+        .await
+        .expect("the archive imports without the file");
+    assert_eq!(imported.written.get(UPLOADS), Some(&2));
+    assert_eq!(
+        destination.receipt_keys().await,
+        [source.key(), source.key()]
+    );
+    // Nothing was read, and nothing was asked of the object store.
+    assert_eq!(files.reads, 0);
+    assert!(destination.s3.requests().is_empty());
+
+    let reader = authenticated_context(AuthzContext::single_owner(
+        &source.owner,
+        AuthPath::HostBearer,
+    ));
+    let read = destination
+        .store
+        .collect_verified(
+            &reader,
+            source.owner,
+            source.blob_id,
+            NonZeroU64::new(1024).expect("a bound"),
+        )
+        .await
+        .expect_err("the file was not carried");
+    assert_eq!(read, CitedBlobReadError::NotCarried { reason });
+
+    // A declared absence is no missing object, and no object is probed.
+    let report = destination
+        .store
+        .reconcile_owner(&reader, source.owner)
+        .await
+        .expect("reconcile");
+    assert_eq!(report.missing_objects, 0);
+    assert!(destination.s3.requests().is_empty());
+}
+
+#[tokio::test]
+async fn an_archive_carrying_no_file_names_no_store_of_another_boot() {
+    let source = Source::export().await;
+    let destination = Destination::wired(Wiring {
+        stranger: true,
+        ..Wiring::default()
+    })
+    .await;
+    let reason = NotCarriedReason::parse("not_held").expect("a reason");
+    let error = destination
+        .import(&source, &mut Files::declaring(&source, &reason))
+        .await
+        .expect_err("the store is not this engine's");
+    assert!(
+        matches!(
+            error,
+            ArchiveImportError::File {
+                source: ArchiveFileError::Store(_),
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    destination.published_nothing().await;
+}
+
+#[tokio::test]
+async fn a_file_uploaded_again_is_held_and_read_over_the_declared_reason() {
+    let source = Source::export().await;
+    let destination = Destination::new().await;
+    let reason = NotCarriedReason::parse("not_held").expect("a reason");
+    destination
+        .import(&source, &mut Files::declaring(&source, &reason))
+        .await
+        .expect("the archive imports without the file");
+    let reader = authenticated_context(AuthzContext::single_owner(
+        &source.owner,
+        AuthPath::HostBearer,
+    ));
+    let content_hash = receipt(FILE).content_hash;
+    // A declared receipt holds no bytes: the client is asked for the file.
+    let held = destination
+        .store
+        .find_held_blobs(&reader, source.owner, &[content_hash])
+        .await
+        .expect("held lookup");
+    assert!(held.is_empty(), "{held:?}");
+
+    destination.upload_again(&source).await;
+    let held = destination
+        .store
+        .find_held_blobs(&reader, source.owner, &[content_hash])
+        .await
+        .expect("held lookup");
+    assert_eq!(
+        held.iter()
+            .map(|held| held.cited_object_id)
+            .collect::<Vec<_>>(),
+        [source.blob_id]
+    );
+    let read = destination
+        .store
+        .collect_verified(
+            &reader,
+            source.owner,
+            source.blob_id,
+            NonZeroU64::new(1024).expect("a bound"),
+        )
+        .await
+        .expect("the uploaded bytes read back");
+    assert_eq!(read.bytes, FILE);
+}
+
+#[tokio::test]
+async fn a_goal_publication_captures_the_file_uploaded_again() {
+    let source = Source::export().await;
+    let destination = Destination::new().await;
+    let reason = NotCarriedReason::parse("not_held").expect("a reason");
+    destination
+        .import(&source, &mut Files::declaring(&source, &reason))
+        .await
+        .expect("the archive imports without the file");
+    let uploaded = destination.upload_again(&source).await;
+
+    let owner = authenticated_context(AuthzContext::for_subject(
+        source.owner.as_user(),
+        AuthPath::HostBearer,
+    ));
+    let mut unit = destination
+        .engine
+        .unit_of_work(&owner)
+        .await
+        .expect("a unit");
+    let goal = unit
+        .create_goal(GoalCreateRequest {
+            owner: source.owner,
+            topology: GoalTopologyWrite::new(Vec::new(), Vec::new(), Vec::new())
+                .expect("an unmotivated Goal"),
+            title: "oven".into(),
+            text: "share the oven plan".into(),
+            payload: SimpleTextGoalV1 {},
+            request_id: IdempotencyKey::new("oven goal").expect("a request key"),
+            authorship: GoalAuthorship::User,
+            author_self_perspective_id: None,
+        })
+        .await
+        .expect("a Goal");
+    unit.commit().await.expect("commit");
+    let pool = destination.pg.pool_for_tests();
+    let goal = GoalHandle::new(
+        sqlx::query_scalar("SELECT handle FROM proxiima_core.goal WHERE t = $1")
+            .bind(goal.goal_id.into_inner())
+            .fetch_one(pool)
+            .await
+            .expect("the Goal's handle"),
+    );
+    let fact = MemoryId::new(
+        sqlx::query_scalar("SELECT t FROM proxiima_core.memory WHERE blob_id = $1")
+            .bind(source.blob_id)
+            .fetch_one(pool)
+            .await
+            .expect("the Fact citing the file"),
+    );
+    destination
+        .engine
+        .publish_to_goal(
+            &owner,
+            &GoalPublicationInput {
+                goal,
+                memory: fact,
+                permitted_use: PublicationUse::Read,
+            },
+        )
+        .await
+        .expect("publish");
+
+    // The publication captures the receipt holding bytes, though the
+    // imported ones completed later.
+    let captured: Option<Uuid> = sqlx::query_scalar(
+        "SELECT cited_upload_id FROM proxiima_core.goal_memory_publication
+          WHERE goal_handle = $1 AND memory_t = $2",
+    )
+    .bind(goal.into_inner())
+    .bind(fact.into_inner())
+    .fetch_one(pool)
+    .await
+    .expect("the publication");
+    assert_eq!(captured, Some(uploaded));
+}
+
+#[tokio::test]
+async fn a_finish_replayed_on_a_declared_upload_is_refused() {
+    let source = Source::export().await;
+    let destination = Destination::new().await;
+    let reason = NotCarriedReason::parse("not_held").expect("a reason");
+    destination
+        .import(&source, &mut Files::declaring(&source, &reason))
+        .await
+        .expect("the archive imports without the file");
+    let writer = authenticated_context(AuthzContext::single_owner(
+        &source.owner,
+        AuthPath::HostBearer,
+    ));
+    let error = destination
+        .store
+        .finish_upload(
+            &writer,
+            source.owner,
+            &source.minting.to_string(),
+            source.blob_id,
+        )
+        .await
+        .expect_err("no bytes to finish");
+    assert!(
+        error.to_string().contains("upload the file again"),
+        "{error}"
+    );
 }

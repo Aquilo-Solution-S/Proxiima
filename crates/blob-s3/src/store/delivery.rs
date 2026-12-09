@@ -73,6 +73,11 @@ impl CitedBlobStore {
         ) {
             return Err(CitedBlobReadError::NotFound);
         }
+        if let Some(reason) = &row.not_carried {
+            return Err(CitedBlobReadError::NotCarried {
+                reason: reason.clone(),
+            });
+        }
         Ok((owner, row))
     }
 
