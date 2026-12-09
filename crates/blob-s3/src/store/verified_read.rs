@@ -13,6 +13,7 @@ use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
 use super::CitedBlobStore;
+use super::archive::CompletedBlobDigests;
 use super::rows::BlobReadRecord;
 
 fn within_ceiling(byte_len: u64, max_bytes: NonZeroU64) -> Result<(), CitedBlobReadError> {
@@ -26,16 +27,17 @@ fn within_ceiling(byte_len: u64, max_bytes: NonZeroU64) -> Result<(), CitedBlobR
     }
 }
 
-async fn verify_body(
+pub(super) async fn verify_body(
     body: aws_sdk_s3::primitives::ByteStream,
-    row: &BlobReadRecord,
+    expected: &CompletedBlobDigests,
     max_bytes: NonZeroU64,
 ) -> Result<Vec<u8>, CitedBlobReadError> {
-    within_ceiling(row.byte_len, max_bytes)?;
-    let capacity = usize::try_from(row.byte_len).map_err(|_| CitedBlobReadError::TooLarge {
-        byte_len: row.byte_len,
-        max_bytes: max_bytes.get(),
-    })?;
+    within_ceiling(expected.byte_len, max_bytes)?;
+    let capacity =
+        usize::try_from(expected.byte_len).map_err(|_| CitedBlobReadError::TooLarge {
+            byte_len: expected.byte_len,
+            max_bytes: max_bytes.get(),
+        })?;
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(capacity)
@@ -50,7 +52,7 @@ async fn verify_body(
         // Read at most the remaining declared bytes plus one sentinel byte.
         // A forged/changed object therefore cannot make a small caller cap
         // consume a whole 64 KiB chunk before the mismatch is detected.
-        let remaining = row.byte_len.saturating_sub(byte_len);
+        let remaining = expected.byte_len.saturating_sub(byte_len);
         let read_limit = usize::try_from(remaining.saturating_add(1))
             .unwrap_or(usize::MAX)
             .min(buffer.len());
@@ -67,7 +69,7 @@ async fn verify_body(
                 byte_len: u64::MAX,
                 max_bytes: max_bytes.get(),
             })?;
-        if byte_len > row.byte_len {
+        if byte_len > expected.byte_len {
             return Err(CitedBlobReadError::IntegrityMismatch(
                 CitedBlobIntegrityMismatch::ByteLength,
             ));
@@ -79,18 +81,18 @@ async fn verify_body(
         bytes.extend_from_slice(chunk);
     }
 
-    if byte_len != row.byte_len {
+    if byte_len != expected.byte_len {
         return Err(CitedBlobReadError::IntegrityMismatch(
             CitedBlobIntegrityMismatch::ByteLength,
         ));
     }
-    if blake3_hasher.finalize().as_bytes() != &row.content_hash {
+    if blake3_hasher.finalize().as_bytes() != &expected.content_hash {
         return Err(CitedBlobReadError::IntegrityMismatch(
             CitedBlobIntegrityMismatch::ContentHash,
         ));
     }
     let sha256: [u8; 32] = sha256_hasher.finalize().into();
-    if sha256 != row.sha256 {
+    if sha256 != expected.sha256 {
         return Err(CitedBlobReadError::IntegrityMismatch(
             CitedBlobIntegrityMismatch::Sha256,
         ));
@@ -129,7 +131,7 @@ async fn collect_record_bytes(
             CitedBlobIntegrityMismatch::ByteLength,
         ));
     }
-    verify_body(object.body, row, max_bytes).await
+    verify_body(object.body, &row.digests(), max_bytes).await
 }
 
 #[async_trait::async_trait]
@@ -254,7 +256,7 @@ mod tests {
         let row = record(b"four");
         let error = verify_body(
             aws_sdk_s3::primitives::ByteStream::from_static(b"four"),
-            &row,
+            &row.digests(),
             NonZeroU64::new(3).unwrap(),
         )
         .await
@@ -274,7 +276,7 @@ mod tests {
         let row = record(b"complete");
         let error = verify_body(
             aws_sdk_s3::primitives::ByteStream::from_static(b"short"),
-            &row,
+            &row.digests(),
             NonZeroU64::new(64).unwrap(),
         )
         .await
@@ -291,7 +293,7 @@ mod tests {
         let row = record(b"four");
         let error = verify_body(
             aws_sdk_s3::primitives::ByteStream::from_static(b"five!"),
-            &row,
+            &row.digests(),
             NonZeroU64::new(64).unwrap(),
         )
         .await
@@ -309,7 +311,7 @@ mod tests {
         row.content_hash = [7; 32];
         let error = verify_body(
             aws_sdk_s3::primitives::ByteStream::from_static(b"same-len"),
-            &row,
+            &row.digests(),
             NonZeroU64::new(64).unwrap(),
         )
         .await
@@ -323,7 +325,7 @@ mod tests {
         row.sha256 = [9; 32];
         let error = verify_body(
             aws_sdk_s3::primitives::ByteStream::from_static(b"same-len"),
-            &row,
+            &row.digests(),
             NonZeroU64::new(64).unwrap(),
         )
         .await
@@ -339,7 +341,7 @@ mod tests {
         let row = record(b"verified");
         let bytes = verify_body(
             aws_sdk_s3::primitives::ByteStream::from_static(b"verified"),
-            &row,
+            &row.digests(),
             NonZeroU64::new(64).unwrap(),
         )
         .await

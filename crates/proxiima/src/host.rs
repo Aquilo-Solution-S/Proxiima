@@ -417,6 +417,13 @@ pub fn served_surface_excluding(
     ))
 }
 
+/// An owner archive's files, checked against their receipts and staged into
+/// the destination store before the import that cites them commits:
+/// [`CitedBlobStore::archive_staging`] returns the [`ArchiveStaging`].
+pub use proxiima_blob_s3::{
+    ArchiveFileDigest, ArchiveFileError, ArchiveFilePlacement, ArchiveStaging,
+    CompletedBlobDigests, StagedCommitError,
+};
 /// The S3 lane's upload and abort DTOs, its cold store and the
 /// expiry sweep's outcome, which [`CitedBlobStore`]'s `prepare_upload`,
 /// `stage_upload`, `abort_upload`, `cold_store` and

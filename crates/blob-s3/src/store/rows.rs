@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 use crate::error::BlobError;
 
+use super::archive::CompletedBlobDigests;
 use super::guards::lock_fence_and_keys;
 use super::live_upload::with_live_blob_upload;
 
@@ -77,6 +78,17 @@ pub(super) struct BlobReadRecord {
     pub(super) byte_len: u64,
     pub(super) mime: String,
     pub(super) filename: String,
+}
+
+impl BlobReadRecord {
+    /// What the row records about its bytes, which a read checks them against.
+    pub(super) const fn digests(&self) -> CompletedBlobDigests {
+        CompletedBlobDigests {
+            byte_len: self.byte_len,
+            sha256: self.sha256,
+            content_hash: self.content_hash,
+        }
+    }
 }
 
 pub(super) async fn load_upload_optional_on_connection(

@@ -9,6 +9,8 @@
 //! - [`verified_read`] — bounded in-process bytes, verified before release
 //! - [`port`] — the [`CitedBlobPort`](proxiima_core::storage_ports::CitedBlobPort)
 //!   adapter, translation only
+//! - [`archive`] — an owner archive's files, checked and placed before the
+//!   import that cites them commits
 //! - [`erase`] — destroy an owner's bytes; the object-store half of an
 //!   owner erase
 //! - [`rows`] / [`digest`] / [`keys`] / [`guards`] / [`transitions`] — the
@@ -18,6 +20,7 @@
 //! can be read on its own, and the verbs that share an ordering contract
 //! stay together.
 
+mod archive;
 mod cold;
 mod delivery;
 mod digest;
@@ -38,6 +41,10 @@ mod verified_read;
 #[cfg(test)]
 mod testkit;
 
+pub use archive::{
+    ArchiveFileDigest, ArchiveFileError, ArchiveFilePlacement, ArchiveStaging,
+    CompletedBlobDigests, StagedCommitError,
+};
 pub use cold::S3ColdStore;
 pub use dto::{
     CitedBlobUploadAbortOutcomeTs, CitedBlobUploadAbortTs, CitedBlobUploadCompleteTs,

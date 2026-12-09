@@ -187,7 +187,7 @@ fn is_conditional_publication_conflict(status: Option<u16>, code: Option<&str>) 
 /// conditional PUT closes the race between concurrent stages. Recognized
 /// precondition/conditional-conflict responses enter canonical verification;
 /// no provider error falls back to an unconditional write.
-async fn publish_canonical(
+pub(super) async fn publish_canonical(
     client: &aws_sdk_s3::Client,
     bucket: &str,
     canonical_key: &str,
