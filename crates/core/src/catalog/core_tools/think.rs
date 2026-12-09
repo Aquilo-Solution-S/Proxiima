@@ -139,8 +139,8 @@ pub struct ThinkVisit {
 impl Tool for ThinkTool {
     const OPEN_WORLD: bool = true;
     const NAME: &'static str = protocol_tool::CORE_THINK;
-    const TITLE: &'static str = "Think";
-    const DESCRIPTION: &'static str = "Walk provenance links from seed memories and return sketches, page by page. Not a search. Read full bodies via proxiima://memory/{id}.";
+    const TITLE: &'static str = "Explore related memories";
+    const DESCRIPTION: &'static str = "Explore related memories: walk provenance links from seed memories and return sketches, page by page. Not a search. Read full bodies via proxiima://memory/{id}.";
     const EFFECT: Option<ToolEffect> = Some(ToolEffect::ReadOnly);
     type Args = ThinkArgs;
     type Output = ThinkOutput;

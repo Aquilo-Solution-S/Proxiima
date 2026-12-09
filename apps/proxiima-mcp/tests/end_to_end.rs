@@ -52,7 +52,9 @@ const OUTPUT_SCHEMA_URL: &str = "https://proxiima.test/core-fact-output.json";
 /// hints; `core_membership` names each action's authority, prose trimmed.
 /// 34,143 when `list_members` left `core_membership` for its own
 /// `core_list_members`.
-const TOOLS_LIST_BUDGET: usize = 34_143;
+/// 34,207 when `core_think`'s title and description say it explores related
+/// memories.
+const TOOLS_LIST_BUDGET: usize = 34_207;
 
 #[test]
 fn an_explicit_object_root_constrains_every_union_branch() {
