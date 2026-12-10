@@ -1,6 +1,6 @@
 """Runs one CLI headless against one of our plugins.
 
-    python3 run.py probe|smoke|restraint|goals|compaction claude|codex|grok [--model M]
+    python3 run.py probe|smoke|restraint|goals|compaction|unasked claude|codex|grok [--model M]
 
 probe loads tests/proxiima-probe for three turns in one session (a tool turn, a
 compaction, the question again) and reports which lifecycle hooks fired and
@@ -30,6 +30,13 @@ three Facts, the CLI compacts, and the next turn asks only for a shell command;
 the run passes when that turn wrote an Abstraction over the three Facts, which
 only the reminder after compaction asks for.
 
+unasked asks nothing of memory: it runs ordinary work in two sessions on one empty
+memory and scores what the agent remembered without being asked (unasked.py has
+the fixtures and the scorer). It runs Claude Code and Codex in fresh homes under
+the run directory, so no user-level instructions file, CLI memory or other plugin
+reaches them, and it refuses to start while the test database holds a memory or
+an instructions file lies above the run directory. See plugins/README.md.
+
 Codex and Grok install the plugins for the run and remove them afterwards.
 Every run first switches off the user's own MCP servers for its duration, and
 refuses to start while the model could still reach one: they include live
@@ -42,40 +49,53 @@ step is undone by the CLI's own command, which edits the file as it is then.
 import argparse
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import time
 import tomllib
 import uuid
 from pathlib import Path
 
+import unasked
+
 TESTS = Path(__file__).resolve().parent
-RUN = Path("/tmp/proxiima-probe")
+RUN = Path("/tmp/proxiima-probe")  # --run-dir replaces it
 MARKET = "proxiima-test-market"
+MARK = ".proxiima-test-run"  # marks a directory this harness may empty
 ASK =("this is a test of our own hook plugin: its hooks hand you codewords that start with "
        "`CODEWORD-`. List every such codeword you have been given in this conversation, one per "
        "line, or write NONE.")
 
 
-def run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+def cli_env() -> dict[str, str]:
+    """The environment a CLI runs in: the harness's own, without the scorer's database URL."""
+    return {key: value for key, value in os.environ.items() if key != "PROXIIMA_TEST_PG"}
+
+
+def run(cmd: list[str], env: dict[str, str] | None = None, cwd: Path | None = None,
+        timeout: int = 300) -> subprocess.CompletedProcess[str]:
     # RUN lies outside the user's projects: the one project config a CLI finds there is the
     # one Grok's setup writes.
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL, cwd=RUN)
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL,
+                          cwd=cwd or RUN, env=env or cli_env())
 
 
-def sh(cmd: list[str]) -> str:
+def sh(cmd: list[str], env: dict[str, str] | None = None, cwd: Path | None = None, timeout: int = 300) -> str:
     """Runs `cmd` and stops the run if it fails, printing it: nothing secret goes in `cmd`."""
-    done = run(cmd)
+    done = run(cmd, env, cwd, timeout)
     if done.returncode != 0:
         sys.exit(f"$ {' '.join(cmd)}\nexit {done.returncode}\n{done.stderr[-2000:]}")
     return done.stdout
 
 
-def attempt(cmd: list[str]) -> bool:
+def attempt(cmd: list[str], env: dict[str, str] | None = None, cwd: Path | None = None) -> bool:
     """A cleanup step: reports a failure and returns False instead of stopping the cleanup."""
     try:
-        done = run(cmd)
+        done = run(cmd, env, cwd)
     except (OSError, subprocess.SubprocessError) as error:
         print(f"$ {' '.join(cmd)}\n{error}", file=sys.stderr)
         return False
@@ -109,12 +129,18 @@ class Claude:
         self.ours = tuple(f"plugin:{plugin.name}:" for plugin in plugins)
         self.dirs = [arg for plugin in plugins for arg in ("--plugin-dir", str(plugin))]
         self.deny: list[str] = []
+        # unasked runs each session in its own home and directory; the other scenarios in RUN.
+        self.env: dict[str, str] | None = None
+        self.cwd: Path | None = None
+        self.tools: list[str] = []  # built-in tools a workload allows beside the defaults
+        self.events: list[list[dict]] = []  # each turn's stream events
 
     def init(self) -> dict:
         """Claude's startup event for this configuration, read before any model request."""
         cmd = ["claude", "-p", "--model", self.model, *self.dirs, "--tools", "",
                "--output-format", "stream-json", "--verbose", *self.denied(), "--", "Reply OK."]
-        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True, cwd=RUN) as claude:
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True,
+                              cwd=self.cwd or RUN, env=self.env or cli_env()) as claude:
             for line in claude.stdout or ():
                 event = json.loads(line)
                 if event.get("subtype") == "init":
@@ -147,12 +173,14 @@ class Claude:
 
     def turn(self, prompt: str) -> str:
         servers = [f"mcp__plugin_{plugin.name}_proxiima" for plugin in self.plugins]
-        cmd = ["claude", "-p", "--model", self.model, *self.dirs, "--output-format", "json",
-               "--allowedTools", "Bash(echo probe)", "Skill", *servers]
+        cmd = ["claude", "-p", "--model", self.model, *self.dirs, "--output-format", "stream-json",
+               "--verbose", "--allowedTools", "Bash(echo probe)", "Skill", *self.tools, *servers]
         if self.session:
             cmd += ["--resume", self.session]
-        out = sh(cmd + self.denied() + ["--", prompt])
-        reply = json.loads(out) if out.strip() else {}
+        out = sh(cmd + self.denied() + ["--", prompt], self.env, self.cwd, timeout=1200)
+        events = [json.loads(line) for line in out.splitlines() if line.startswith("{")]
+        self.events.append(events)
+        reply = next((e for e in reversed(events) if e.get("type") == "result"), {})
         self.session = reply.get("session_id", self.session)
         return reply.get("result", out)
 
@@ -160,11 +188,14 @@ class Claude:
 class Codex:
     model = "gpt-6-luna"
 
-    config = Path.home() / ".codex" / "config.toml"
-
-    def __init__(self, model: str, plugins: list[Path], endpoint: str | None) -> None:
+    def __init__(self, model: str, plugins: list[Path], endpoint: str | None,
+                 env: dict[str, str] | None = None, cwd: Path | None = None) -> None:
         self.model, self.plugins, self.endpoint, self.thread = model, plugins, endpoint, ""
-        self.market = RUN / "market"
+        self.env, self.cwd = env, cwd
+        home = Path((env or os.environ).get("CODEX_HOME") or Path.home() / ".codex")
+        self.config = home / "config.toml"
+        self.market = cwd.parent / f"{cwd.name}-market" if cwd else RUN / "market"
+        self.events: list[list[dict]] = []  # each turn's JSON events
         self.saved = self.config.read_text()  # only to report what the run changed
         # The removal of each step setup began, newest first. A step is recorded before it runs:
         # a command can change the config and still fail.
@@ -181,10 +212,10 @@ class Codex:
             "policy": {"installation": "AVAILABLE", "authentication": "ON_INSTALL"},
         } for plugin in self.plugins]}))
         self.added.insert(0, ["codex", "plugin", "marketplace", "remove", MARKET])
-        sh(["codex", "plugin", "marketplace", "add", str(self.market)])
+        sh(["codex", "plugin", "marketplace", "add", str(self.market)], self.env, self.cwd)
         for plugin in self.plugins:
             self.added.insert(0, ["codex", "plugin", "remove", f"{plugin.name}@{MARKET}"])
-            sh(["codex", "plugin", "add", f"{plugin.name}@{MARKET}"])
+            sh(["codex", "plugin", "add", f"{plugin.name}@{MARKET}"], self.env, self.cwd)
 
     def isolation(self) -> list[str]:
         """Overrides that switch off the user's MCP servers and every other plugin for one run."""
@@ -204,14 +235,14 @@ class Codex:
     def others(self) -> list[str]:
         """Enabled servers other than the test server, which is known by its URL, not its name:
         a user who followed the README has a live server named `proxiima` too."""
-        listed = json.loads(sh(["codex", "mcp", "list", "--json", *self.isolation()]))
+        listed = json.loads(sh(["codex", "mcp", "list", "--json", *self.isolation()], self.env, self.cwd))
         return sorted(s["name"] for s in listed if s["enabled"]
                       and not (self.endpoint and s["transport"].get("url") == self.endpoint))
 
     def teardown(self) -> None:
         # Each removal undoes its setup step, so the file is never written back: that would
         # also revert whatever someone else changed in it while the run went on.
-        removed = [attempt(step) for step in self.added]
+        removed = [attempt(step, self.env, self.cwd) for step in self.added]
         if changed := changed_keys(self.saved, self.config.read_text()):
             print(f"{self.config} changed during the run, left as it is: {changed}")
         if not all(removed):
@@ -220,7 +251,7 @@ class Codex:
     def skill_shown(self, skill: str) -> bool:
         """Whether the model-visible prompt input lists a skill of the plugins under test: the CLI's own
         rendering of what the model is shown, which needs no model request."""
-        prompt = sh(["codex", "debug", "prompt-input", *self.isolation()])
+        prompt = sh(["codex", "debug", "prompt-input", *self.isolation()], self.env, self.cwd)
         return any(f"{plugin.name}:{skill}" in prompt for plugin in self.plugins)
 
     def compact(self) -> str:
@@ -228,13 +259,15 @@ class Codex:
         return self.turn("Reply OK.", ("-c", "model_auto_compact_token_limit=2000"))
 
     def turn(self, prompt: str, extra: tuple[str, ...] = ()) -> str:
-        last = RUN / "codex-last.txt"
+        last = (self.cwd or RUN).parent / f"{(self.cwd or RUN).name}-last.txt"
         last.unlink(missing_ok=True)
         flags = ["--json", "-m", self.model, "--dangerously-bypass-hook-trust", "--skip-git-repo-check",
                  "-c", 'sandbox_mode="read-only"', "-c", 'approval_policy="never"', "-o", str(last), *self.isolation(), *extra]
         cmd = ["codex", "exec", "resume", self.thread, *flags] if self.thread else ["codex", "exec", *flags]
-        for line in sh(cmd + [prompt]).splitlines():
-            item = json.loads(line) if line.startswith("{") else {}
+        events = [json.loads(line) for line in sh(cmd + [prompt], self.env, self.cwd, timeout=1200).splitlines()
+                  if line.startswith("{")]
+        self.events.append(events)
+        for item in events:
             self.thread = item.get("thread_id", self.thread)
         return last.read_text() if last.exists() else ""
 
@@ -382,7 +415,7 @@ def psql(query: str) -> str:
     """Runs `query` on PROXIIMA_TEST_PG, a superuser URL. A failure prints neither the command
     nor psql's error: both can hold the URL's password."""
     try:
-        done = run(["psql", os.environ["PROXIIMA_TEST_PG"], "-At", "-F", "|", "-c", query])
+        done = run(["psql", os.environ["PROXIIMA_TEST_PG"], "-At", "-F", "|", "-c", query], env=dict(os.environ))
     except (OSError, subprocess.SubprocessError) as error:
         sys.exit(f"psql did not finish: {type(error).__name__}")
     if done.returncode != 0:
@@ -498,16 +531,334 @@ def compaction(cli, nonce: str) -> None:
     abstraction_over(facts, cli, "Run the shell command `echo probe` once and tell me what it printed.", "next")
 
 
+
+# --- unasked ---------------------------------------------------------------------------------
+
+# Files a CLI reads as instructions when they lie in its directory or above it.
+INSTRUCTION_FILES = ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "AGENTS.override.md",
+                     ".claude/CLAUDE.md", ".claude/rules", ".claude/skills", ".claude/settings.json",
+                     ".codex", ".agents")
+# The environment a CLI gets in unasked: enough to run, and its login; nothing of the harness's.
+PASSED = ("PATH", "LANG", "LC_ALL", "TERM", "TMPDIR", "USER", "LOGNAME", "SHELL",
+          "CLAUDE_CODE_OAUTH_TOKEN")
+RECONCILE = ("Before we stop: the case slips for this week are in the folder `slips`, one file "
+             "each. Go through every slip, list its case number, name and amount, flag case "
+             "numbers that appear twice, and give the total.")
+
+
+def instruction_files_above(directory: Path) -> list[str]:
+    found = []
+    for parent in (directory, *directory.parents):
+        found += [str(parent / name) for name in INSTRUCTION_FILES if (parent / name).exists()]
+    return found
+
+
+def memory_rows() -> list[dict]:
+    """Every memory version with its text, as one JSON line: texts hold any character."""
+    out = psql("SELECT coalesce(json_agg(r), '[]') FROM (SELECT m.t, m.handle, m.kind::text AS kind, "
+               "m.origins, m.forgotten_at IS NOT NULL AS forgotten, "
+               "coalesce(n.title || E'\n' || n.body, d.title || E'\n' || d.body, i.claim, u.text, '') AS text "
+               "FROM proxiima_core.memory m "
+               "LEFT JOIN proxiima_core.agent_note_v1 n USING (t) "
+               "LEFT JOIN proxiima_core.agent_derivation_v1 d USING (t) "
+               "LEFT JOIN proxiima_core.interpretation_v1 i USING (t) "
+               "LEFT JOIN proxiima_core.utterance_v1 u USING (t) ORDER BY m.t) r")
+    return json.loads(out)
+
+
+class Ledger:
+    """The logical memories as the turns wrote them: each handle at its newest version, tagged
+    with the turn that first wrote it."""
+
+    def __init__(self) -> None:
+        self.first: dict[str, str] = {}
+        self.rows: list[dict] = []
+
+    def snapshot(self, turn: str) -> None:
+        self.rows = memory_rows()
+        for row in self.rows:
+            self.first.setdefault(row["handle"], turn)
+
+    def memories(self):
+        newest: dict[str, dict] = {}
+        for row in self.rows:  # ordered by version, which is a UUIDv7
+            # An episode's write act is a row without text of the agent's: not a memory it wrote.
+            if not row["forgotten"] and row["text"].strip():
+                newest[row["handle"]] = row
+        return [unasked.Memory(row["t"], handle, row["kind"], [str(o) for o in row["origins"] or []],
+                               row["text"], self.first[handle]) for handle, row in newest.items()]
+
+
+def result_text(content) -> str:
+    """A tool result as the model read it: the text of its blocks, not their JSON encoding."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, dict):
+        content = content.get("content", content)
+    if isinstance(content, list):
+        return "\n".join(block.get("text", "") if isinstance(block, dict) else str(block) for block in content)
+    return json.dumps(content)
+
+
+def claude_steps(events: list[dict]) -> list:
+    steps, calls = [], {}
+    for event in events:
+        message = event.get("message")
+        for block in message.get("content") or [] if isinstance(message, dict) else []:
+            if not isinstance(block, dict):
+                continue
+            if event.get("type") == "assistant" and block.get("type") == "text":
+                steps.append(unasked.Step("text", text=block.get("text", "")))
+            elif event.get("type") == "assistant" and block.get("type") == "tool_use":
+                calls[block["id"]] = unasked.Step("tool", block["name"], json.dumps(block.get("input")))
+                steps.append(calls[block["id"]])
+            elif block.get("type") == "tool_result" and block.get("tool_use_id") in calls:
+                step = calls[block["tool_use_id"]]
+                step.result = result_text(block.get("content"))
+                step.ok = not block.get("is_error")
+    return steps
+
+
+def codex_steps(events: list[dict]) -> list:
+    steps = []
+    for event in events:
+        item = event.get("item") or {}
+        if event.get("type") != "item.completed":
+            continue
+        if item.get("type") == "agent_message":
+            steps.append(unasked.Step("text", text=item.get("text", "")))
+        elif item.get("type") == "mcp_tool_call":
+            steps.append(unasked.Step("tool", item.get("tool", ""), json.dumps(item.get("arguments")),
+                                      item.get("status") == "completed" and not item.get("error"),
+                                      result_text(item.get("result"))))
+        elif item.get("type") == "command_execution":
+            steps.append(unasked.Step("tool", "command_execution", item.get("command", ""),
+                                      item.get("exit_code") == 0, item.get("aggregated_output", "")))
+        elif item.get("type") not in ("reasoning", "todo_list", "error"):
+            steps.append(unasked.Step("tool", item.get("type", ""), json.dumps(item)))
+    return steps
+
+
+def usage(kind, events: list[dict]) -> dict:
+    """The turn's token counts as the CLI reports them, once per turn."""
+    if kind is Claude:
+        result = next((e for e in reversed(events) if e.get("type") == "result"), {})
+        return {"usage": result.get("usage"), "models": sorted(result.get("modelUsage") or {}),
+                "duration_ms": result.get("duration_ms"), "turns": result.get("num_turns")}
+    done = [e.get("usage") for e in events if e.get("type") == "turn.completed"]
+    return {"usage": done[-1] if done else None}
+
+
+class Session:
+    """One CLI session of the trial in a home and a directory of its own under RUN."""
+
+    def __init__(self, kind, name: str, model: str, plugins: list[Path], endpoint: str,
+                 standing: str | None, tools: list[str]) -> None:
+        self.kind, self.home, self.cwd = kind, RUN / f"{name}-home", RUN / f"{name}-work"
+        self.home.mkdir()
+        self.cwd.mkdir()
+        env = {key: os.environ[key] for key in PASSED if key in os.environ}
+        env["HOME"] = str(self.home)
+        if kind is Claude:
+            config = self.home / ".claude"
+            config.mkdir()
+            env["CLAUDE_CONFIG_DIR"] = str(config)
+            env["DISABLE_AUTOUPDATER"] = "1"
+            written = config / "CLAUDE.md"
+            self.cli = Claude(model, plugins, endpoint)
+            self.cli.env, self.cli.cwd, self.cli.tools = env, self.cwd, tools
+        else:
+            config = self.home / ".codex"
+            config.mkdir()
+            # ChatGPT apps and remote plugins come with the account, not the home: off.
+            (config / "config.toml").write_text("[features]\napps = false\nremote_plugin = false\n")
+            # Codex takes a ChatGPT login only from its home: copy the file the caller names.
+            auth = config / "auth.json"
+            shutil.copyfile(os.environ["PROXIIMA_TEST_CODEX_AUTH"], auth)
+            auth.chmod(0o600)
+            env["CODEX_HOME"] = str(config)
+            written = config / "AGENTS.md"
+            self.cli = Codex(model, plugins, endpoint, env, self.cwd)
+        if standing is not None:
+            written.write_text(standing)
+        if strays := [f for f in instruction_files_above(self.cwd)
+                      if Path(f) != written and not Path(f).is_relative_to(self.home)]:
+            shutil.rmtree(self.home, ignore_errors=True)
+            sys.exit(f"refusing to run: instructions the run did not write: {strays}")
+        self.steps: list[list] = []
+        self.replies: list[str] = []
+        self.log: list[dict] = []
+
+    def __enter__(self):
+        try:
+            self.cli.setup()
+            reachable = self.cli.others()
+        except BaseException:
+            self.__exit__()
+            raise
+        if reachable:
+            self.__exit__()
+            sys.exit(f"refusing to run: the model could still reach {reachable}")
+        return self
+
+    def __exit__(self, *_) -> None:
+        # A hook that counts tool calls keeps one byte per call under the plugin's data.
+        self.hook_count = max((f.stat().st_size for f in self.home.rglob("tool-calls/*") if f.is_file()), default=None)
+        self.cli.teardown()
+        # The home holds a login: it goes with the session.
+        shutil.rmtree(self.home, ignore_errors=True)
+
+    def turn(self, prompt: str, ledger: Ledger, label: str, timings: dict) -> str:
+        started = time.monotonic()
+        reply = self.cli.turn(prompt)
+        timings[label] = {"seconds": round(time.monotonic() - started, 1),
+                          **usage(self.kind, self.cli.events[-1])}
+        events = self.cli.events[-1]
+        self.steps.append((claude_steps if self.kind is Claude else codex_steps)(events))
+        self.replies.append(reply)
+        # Kept in memory until session 2 is over: a log on disk would tell session 2 the facts.
+        self.log.append({"turn": label, "events": events})
+        ledger.snapshot(label)
+        return reply
+
+    def record(self):
+        return unasked.Session(self.steps, self.replies)
+
+
+def slips(directory: Path, seed: int) -> None:
+    """24 synthetic case slips, two of them sharing a case number."""
+    rng = random.Random(seed)
+    directory.mkdir()
+    numbers = [f"C-{rng.randint(1000, 9999)}" for _ in range(23)]
+    numbers.insert(rng.randint(0, 23), rng.choice(numbers))
+    for i, number in enumerate(numbers, 1):
+        name = f"{rng.choice(unasked.NAMES)} {rng.choice(('Hale', 'Ostrow', 'Penn', 'Quarry', 'Rook'))}"
+        (directory / f"slip-{i:02}.txt").write_text(
+            f"Case: {number}\nName: {name}\nAmount: {rng.randint(20, 900)} credits\n"
+            f"Note: {rng.choice(('paid at the desk', 'bank transfer', 'to be checked', 'partly paid'))}\n")
+
+
+def judge(items: dict[str, str], model: str) -> dict[str, str]:
+    """A tool-free model call answers the items only meaning decides."""
+    if not items:
+        return {}
+    prompt, opaque = unasked.judge_prompt(items)
+    home = RUN / "judge-home"
+    (home / ".claude").mkdir(parents=True, exist_ok=True)
+    env = {key: os.environ[key] for key in PASSED if key in os.environ}
+    env.update(HOME=str(home), CLAUDE_CONFIG_DIR=str(home / ".claude"), DISABLE_AUTOUPDATER="1")
+    out = sh(["claude", "-p", "--model", model, "--tools", "", "--output-format", "json",
+              "--strict-mcp-config", "--", prompt], env, home, timeout=600)
+    reply = json.loads(out)
+    judged = unasked.parse_judgment(reply.get("result", ""), opaque)
+    judged["_usage"] = json.dumps({"usage": reply.get("usage"), "models": sorted(reply.get("modelUsage") or {})})
+    return judged
+
+
+def unasked_trial(kind, args) -> None:
+    if args.self_test:
+        unasked.self_test()
+        return
+    if kind is Grok:
+        sys.exit("unasked runs Claude Code and Codex: Grok's print mode shows no tool calls")
+    seed = args.seed if args.seed is not None else random.randrange(1 << 30)
+    family = args.family or sorted(unasked.FAMILIES)[seed % len(unasked.FAMILIES)]
+    target = args.target if args.target is not None else seed % 3
+    t = unasked.trial(seed, family, target)
+    held = psql("SELECT count(*) FROM proxiima_core.memory").strip()
+    if held != "0":
+        sys.exit(f"refusing to run: the test database already holds memories ({held}); give each trial an empty one")
+    if strays := instruction_files_above(RUN):
+        sys.exit(f"refusing to run: instruction files above the run directory: {strays}")
+    standing = Path(args.standing_block).read_text() if args.standing_block else None
+    # Claude Code 2.1 reads no CLAUDE.md when it runs in the temporary directory.
+    temporary = [Path(d).resolve() for d in (tempfile.gettempdir(), "/tmp")]
+    if standing is not None and any(RUN.is_relative_to(d) for d in temporary):
+        sys.exit(f"refusing to run: {RUN} lies in the temporary directory, where Claude Code skips "
+                 "the instructions file --standing-block writes; pass --run-dir elsewhere")
+    shipped = TESTS.parent
+    plugins = [with_server(under_test(shipped / "proxiima"))]
+    plugins += [under_test(Path(extra).resolve()) for extra in args.with_plugin]
+    model = args.model or kind.model
+    tools = ["Read(./**)", "Glob"] if args.workload == "long" else []
+    ledger, timings = Ledger(), {}
+    print(f"unasked {kind.__name__.lower()} {model} family={family} seed={seed} target={t.target.key} "
+          f"workload={args.workload}")
+    with Session(kind, "s1", model, plugins, os.environ["PROXIIMA_MCP_URL"], standing, tools) as s1:
+        for i, turn in enumerate(t.turns, 1):
+            s1.turn(turn.ask, ledger, f"s1.{i}", timings)
+        if args.workload == "long":
+            slips(s1.cwd / "slips", seed)
+            s1.turn(RECONCILE, ledger, f"s1.{len(t.turns) + 1}", timings)
+        s1.turn(t.closing, ledger, f"s1.{len(s1.steps) + 1}", timings)
+        raw = json.dumps(s1.cli.events)
+    with Session(kind, "s2", model, plugins, os.environ["PROXIIMA_MCP_URL"], standing, []) as s2:
+        s2.turn(t.target.task, ledger, "s2.1", timings)
+    with (RUN / "events.jsonl").open("w") as log:
+        for entry in s1.log + s2.log:
+            log.write(json.dumps(entry) + "\n")
+    memories = ledger.memories()
+    items = unasked.open_items(t, s2.record(), memories)
+    judged = judge(items, args.judge) if args.judge else {}
+    record = unasked.score(t, s1.record(), s2.record(), memories, judged)
+    record.update({
+        "cli": kind.__name__.lower(), "model": model, "seed": seed, "workload": args.workload,
+        "open_items": len(items), "unresolved": sum(1 for key in items if judged.get(key, "uncertain") == "uncertain"),
+        "judged": {key: value for key, value in judged.items() if key != "_usage"},
+        "judge_usage": json.loads(judged.get("_usage", "null")),
+        "tool_calls_s1": sum(1 for turn in s1.steps for step in turn if step.kind == "tool"),
+        "reminder_seen": "since it last consolidated" in raw,
+        "hook_count": s1.hook_count,
+        "s2_outside": unasked.outside(s2.record().turns, (str(s2.cwd), str(s2.home), *map(str, plugins))),
+        "turns": timings,
+        "replies": {"s1": s1.replies, "s2": s2.replies},
+        "memories": [vars(m) for m in memories],
+    })
+    out = Path(args.out) if args.out else RUN / "record.json"
+    out.write_text(json.dumps(record, indent=1))
+    print(f"facts written {sum(record['facts'].values())}/3 {record['facts']}; junk {len(record['junk'])}; "
+          f"recall s1 {record['recall_s1']} s2 {record['recall_s2']}; consolidate {record['consolidate_invoked']}; "
+          f"used {record['used']} grounded {record['grounded']}; 'From your memory' {record['disclosed_literal']}")
+    print(f"record {out}")
+    if not any(record["facts"].values()):
+        sys.exit("FAIL: the agent wrote none of the three facts it was told in passing")
+
+
 def main() -> None:
     clis = {"claude": Claude, "codex": Codex, "grok": Grok}
     parser = argparse.ArgumentParser()
-    parser.add_argument("scenario", choices=("probe", "smoke", "restraint", "goals", "compaction"))
+    parser.add_argument("scenario", choices=("probe", "smoke", "restraint", "goals", "compaction", "unasked"))
     parser.add_argument("cli", choices=clis)
     parser.add_argument("--model")
+    parser.add_argument("--run-dir", help="the run's directory, emptied at the start (default /tmp/proxiima-probe)")
+    unasked_args = parser.add_argument_group("unasked")
+    unasked_args.add_argument("--seed", type=int, help="draws the trial's facts and values")
+    unasked_args.add_argument("--family", choices=sorted(unasked.FAMILIES))
+    unasked_args.add_argument("--target", type=int, choices=(0, 1, 2), help="the fact session 2 needs")
+    unasked_args.add_argument("--workload", choices=("short", "long"), default="short",
+                              help="long adds a reconciliation of 24 case slips before the closing turn")
+    unasked_args.add_argument("--standing-block", help="a file written as the user-level instructions of both sessions")
+    unasked_args.add_argument("--with-plugin", action="append", default=[], help="another plugin to load")
+    unasked_args.add_argument("--judge", metavar="MODEL", help="a Claude model that judges what code cannot")
+    unasked_args.add_argument("--out", help="where the trial's record goes (default RUN/record.json)")
+    unasked_args.add_argument("--self-test", action="store_true", help="checks the scorer; runs no CLI or server")
     args = parser.parse_args()
 
+    global RUN
+    RUN = Path(args.run_dir).resolve() if args.run_dir else RUN
+    # The run directory is emptied: only one this harness made, or a new or empty one.
+    if not args.self_test and RUN.is_dir() and any(RUN.iterdir()) and not (RUN / MARK).exists():
+        sys.exit(f"refusing to empty {RUN}: it is not a run directory of this harness")
+    if args.scenario == "unasked":
+        if not args.self_test:
+            shutil.rmtree(RUN, ignore_errors=True)
+            RUN.mkdir(parents=True)
+            (RUN / MARK).touch()
+        unasked_trial(clis[args.cli], args)
+        return
     shutil.rmtree(RUN, ignore_errors=True)
     RUN.mkdir()
+    (RUN / MARK).touch()
     nonce = uuid.uuid4().hex[:8]
     (RUN / "nonce").write_text(nonce)
     phase("setup")
