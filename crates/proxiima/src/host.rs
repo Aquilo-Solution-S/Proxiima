@@ -159,16 +159,16 @@ pub use proxiima_core::storage_ports::other_stores::{
 /// owner-authorized service with a required byte ceiling and locator-free DTO.
 /// Host delivery admission resolves private storage metadata without fetching bytes.
 pub use proxiima_core::storage_ports::{
-    AdmittedCitedBlobDelivery, CitedBlobDeliveryBindingError, CitedBlobDeliveryPermit,
-    CitedBlobDeliveryRequest, CitedBlobDeliveryService, CitedBlobDeliveryTarget,
-    CitedBlobIntegrityMismatch, CitedBlobMissingObject, CitedBlobOwnerMissingObject,
-    CitedBlobOwnerReconcileOutcome, CitedBlobOwnerReconcilePort, CitedBlobOwnerReconcileService,
-    CitedBlobReadError, CitedBlobReadPort, CitedBlobReadService, CitedBlobReconcileOutcome,
-    HostStateEraseReceipt, HostStateEraseRequest, HostStateEraseScope, HostStateEraseTableCount,
-    HostStateExportReceipt, HostStateExportRequest, HostStateParticipantDescriptor,
-    HostStateParticipantId, HostStateReply, HostStateReplyKind, HostStateRequest,
-    HostStateWriteOrigin, HostStateWritePermit, MAX_RECONCILE_SAMPLE, StateSurfaceName,
-    UnnamedObjects, VerifiedCitedBlob,
+    AdmittedBlobRead, AdmittedCitedBlobDelivery, CitedBlobDeliveryBindingError,
+    CitedBlobDeliveryPermit, CitedBlobDeliveryRequest, CitedBlobDeliveryService,
+    CitedBlobDeliveryTarget, CitedBlobIntegrityMismatch, CitedBlobMissingObject,
+    CitedBlobOwnerMissingObject, CitedBlobOwnerReconcileOutcome, CitedBlobOwnerReconcilePort,
+    CitedBlobOwnerReconcileService, CitedBlobReadError, CitedBlobReadPort, CitedBlobReadService,
+    CitedBlobReconcileOutcome, HostStateEraseReceipt, HostStateEraseRequest, HostStateEraseScope,
+    HostStateEraseTableCount, HostStateExportReceipt, HostStateExportRequest,
+    HostStateParticipantDescriptor, HostStateParticipantId, HostStateReply, HostStateReplyKind,
+    HostStateRequest, HostStateWriteOrigin, HostStateWritePermit, MAX_RECONCILE_SAMPLE,
+    StateSurfaceName, UnnamedObjects, VerifiedBlobRead, VerifiedCitedBlob, VerifiedCitedBlobRead,
 };
 pub use proxiima_core::storage_ports::{
     CandidateBound, VectorCandidate, VectorCandidateFilter, VectorCandidatePage, VectorEntry,

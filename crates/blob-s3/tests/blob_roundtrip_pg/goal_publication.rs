@@ -51,7 +51,7 @@ async fn goal_publication_reads_only_the_exact_cited_upload_route() {
     let bob_auth = authenticated_context(AuthzContext::for_subject(bob, AuthPath::HostBearer));
     let read = NonZeroU64::new(4).expect("nonzero ceiling");
     let missing_route = store
-        .collect_verified_for_goal(&bob_auth, owner, goal, fact_memory, cited_object_id, read)
+        .open_verified_for_goal(&bob_auth, owner, goal, fact_memory, cited_object_id, read)
         .await
         .expect_err("unpublished route");
     assert!(matches!(
@@ -71,7 +71,10 @@ async fn goal_publication_reads_only_the_exact_cited_upload_route() {
         .await
         .expect("publish exact fact");
     let verified = store
-        .collect_verified_for_goal(&bob_auth, owner, goal, fact_memory, cited_object_id, read)
+        .open_verified_for_goal(&bob_auth, owner, goal, fact_memory, cited_object_id, read)
+        .await
+        .expect("the read opens")
+        .collect()
         .await
         .expect("published cited upload");
     assert_eq!(verified.bytes, b"real");
@@ -111,7 +114,10 @@ async fn goal_publication_reads_only_the_exact_cited_upload_route() {
         upload_goal_fixture(&pg, &store, &config, &source, owner, "later.pdf", b"real").await;
     assert_eq!(later.blob.cited_object_id, cited_object_id.to_string());
     let snapshot = store
-        .collect_verified_for_goal(&bob_auth, owner, goal, fact_memory, cited_object_id, read)
+        .open_verified_for_goal(&bob_auth, owner, goal, fact_memory, cited_object_id, read)
+        .await
+        .expect("the read opens")
+        .collect()
         .await
         .expect("published metadata snapshot");
     assert_eq!(snapshot.filename, "genuine.pdf");
@@ -137,7 +143,7 @@ async fn goal_publication_reads_only_the_exact_cited_upload_route() {
     let unrelated_id =
         Uuid::parse_str(&unrelated.blob.cited_object_id).expect("unrelated object id");
     let unrelated_err = store
-        .collect_verified_for_goal(&bob_auth, owner, goal, fact_memory, unrelated_id, read)
+        .open_verified_for_goal(&bob_auth, owner, goal, fact_memory, unrelated_id, read)
         .await
         .expect_err("unrelated blob route");
     assert!(matches!(
@@ -186,7 +192,7 @@ async fn goal_publication_reads_only_the_exact_cited_upload_route() {
         .await
         .expect("revoke publication");
     let revoked = store
-        .collect_verified_for_goal(&bob_auth, owner, goal, fact_memory, cited_object_id, read)
+        .open_verified_for_goal(&bob_auth, owner, goal, fact_memory, cited_object_id, read)
         .await
         .expect_err("revoked route");
     assert!(matches!(

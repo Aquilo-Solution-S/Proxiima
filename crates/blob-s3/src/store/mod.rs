@@ -6,7 +6,7 @@
 //!
 //! - [`dto`] — the wire types, the whole public surface
 //! - [`upload`] / [`read`] — the presigned request-path verbs
-//! - [`verified_read`] — bounded in-process bytes, verified before release
+//! - [`verified_read`] — the stored object streamed, verified as it passes
 //! - [`port`] — the [`CitedBlobPort`](proxiima_core::storage_ports::CitedBlobPort)
 //!   adapter, translation only
 //! - [`archive`] — an owner archive's files, checked and placed before the

@@ -290,15 +290,15 @@ def storedMetadataChecks : List MetadataCheck :=
 inductive VerifiedReadStep where
   | authorizeAndResolveExactRecord
   | checkDeclaredLengthAgainstCeiling
-  | enforceStreamingBound
+  | streamWithinDeclaredLength
   | verifyLengthAndDigests
-  | releaseBytes
+  | endOnVerdict
   deriving DecidableEq
 
-/-- Verified reads admit before provider access and release only complete, digest-verified bytes. -/
+/-- Verified reads admit before provider access, stream no byte past the declared length, and end only on the length and digest verdict: a chunk is unverified until the stream ends, and a collecting read returns bytes only then. -/
 def verifiedReadOrder : List VerifiedReadStep :=
-  [.authorizeAndResolveExactRecord, .checkDeclaredLengthAgainstCeiling, .enforceStreamingBound,
-   .verifyLengthAndDigests, .releaseBytes]
+  [.authorizeAndResolveExactRecord, .checkDeclaredLengthAgainstCeiling, .streamWithinDeclaredLength,
+   .verifyLengthAndDigests, .endOnVerdict]
 
 /-- Exact locator checks required before honoring a stored record. -/
 inductive LocatorField where

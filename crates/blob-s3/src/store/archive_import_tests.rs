@@ -351,12 +351,15 @@ impl Destination {
         ));
         let read = self
             .store
-            .collect_verified(
+            .open_verified(
                 &reader,
                 source.owner,
                 source.blob_id,
                 NonZeroU64::new(1024).expect("a bound"),
             )
+            .await
+            .expect("the read opens")
+            .collect()
             .await
             .expect("the file reads back");
         assert_eq!(read.bytes, FILE);
@@ -502,12 +505,15 @@ async fn an_archived_file_reads_back_from_the_destination_store() {
     ));
     let read = destination
         .store
-        .collect_verified(
+        .open_verified(
             &reader,
             source.owner,
             source.blob_id,
             NonZeroU64::new(1024).expect("a bound"),
         )
+        .await
+        .expect("the read opens")
+        .collect()
         .await
         .expect("the file reads back");
     assert_eq!(read.bytes, FILE);
@@ -909,7 +915,7 @@ async fn a_file_the_archive_declares_not_carried_reads_back_with_its_reason() {
     ));
     let read = destination
         .store
-        .collect_verified(
+        .open_verified(
             &reader,
             source.owner,
             source.blob_id,
@@ -991,12 +997,15 @@ async fn a_file_uploaded_again_is_held_and_read_over_the_declared_reason() {
     );
     let read = destination
         .store
-        .collect_verified(
+        .open_verified(
             &reader,
             source.owner,
             source.blob_id,
             NonZeroU64::new(1024).expect("a bound"),
         )
+        .await
+        .expect("the read opens")
+        .collect()
         .await
         .expect("the uploaded bytes read back");
     assert_eq!(read.bytes, FILE);

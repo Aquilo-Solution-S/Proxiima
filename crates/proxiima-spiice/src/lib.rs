@@ -119,11 +119,12 @@ pub use proxiima_core::spiice0::{BAND_EXACT, BAND_RESCUE, BAND_SUBSTRING};
 /// The admission, request, and target types are intentionally absent here;
 /// hosts obtain them through `proxiima::BuiltProxiima::blob_delivery`.
 pub use proxiima_core::storage_ports::{
-    CitedBlobHeld, CitedBlobIntegrityMismatch, CitedBlobOwnerMissingObject,
+    AdmittedBlobRead, CitedBlobHeld, CitedBlobIntegrityMismatch, CitedBlobOwnerMissingObject,
     CitedBlobOwnerReconcileOutcome, CitedBlobOwnerReconcilePort, CitedBlobOwnerReconcileService,
     CitedBlobPort, CitedBlobReadError, CitedBlobReadPort, CitedBlobReadService, CitedBlobService,
     CitedBlobStaged, CitedBlobUploadAborted, CitedBlobUploadCompleted, CitedBlobUploadHeader,
-    CitedBlobUploadPrepared, MAX_HELD_BLOB_DIGESTS, VerifiedCitedBlob,
+    CitedBlobUploadPrepared, MAX_HELD_BLOB_DIGESTS, VerifiedBlobRead, VerifiedCitedBlob,
+    VerifiedCitedBlobRead,
 };
 /// Transaction-scoped, owner-stamped sidecar precondition reads.
 pub use proxiima_core::storage_ports::{SIDECAR_SESSION_READ_MAX_ROWS, SidecarSessionRead};
