@@ -115,7 +115,6 @@ async fn seed_cited_source(
                     body: "source body".into(),
                     tags: Vec::new(),
                     idempotency_key: None,
-                    source_memory_ids: vec![fact],
                     model_id: "fork-s3".into(),
                     client_name: "fork-s3".into(),
                     client_version: "1".into(),

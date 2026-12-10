@@ -67,7 +67,6 @@ async fn write_derived(
         body: format!("{title} body"),
         tags: Vec::new(),
         idempotency_key: None,
-        source_memory_ids: origins.iter().map(|(_, id)| id.into_inner()).collect(),
         model_id: "test".to_owned(),
         client_name: "test".to_owned(),
         client_version: "1".to_owned(),

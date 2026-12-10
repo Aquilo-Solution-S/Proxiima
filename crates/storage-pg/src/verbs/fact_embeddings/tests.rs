@@ -2575,7 +2575,6 @@ mod pg_tests {
                 body: text,
                 tags: Vec::new(),
                 idempotency_key: None,
-                source_memory_ids: origins.iter().copied().map(MemoryId::into_inner).collect(),
                 model_id: "test".into(),
                 client_name: "test".into(),
                 client_version: "1".into(),

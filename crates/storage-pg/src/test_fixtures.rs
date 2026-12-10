@@ -227,6 +227,8 @@ pub async fn stage_previous_head(
              DROP COLUMN import_lease,
              DROP COLUMN lease_until,
              DROP COLUMN purge_claimed_until",
+        "ALTER TABLE proxiima_core.agent_derivation_v1
+             ADD COLUMN source_memory_ids uuid[] DEFAULT '{}'::uuid[] NOT NULL",
     ] {
         sqlx::query(statement).execute(&mut *transaction).await?;
     }
@@ -540,9 +542,9 @@ pub async fn cited_abstraction_from_template(
     .await?;
     sqlx::query(
         "INSERT INTO proxiima_core.agent_derivation_v1
-             (t, title, body, tags, idempotency_key, source_memory_ids,
+             (t, title, body, tags, idempotency_key,
               model_id, client_name, client_version)
-         SELECT $1, title, body, tags, NULL, source_memory_ids,
+         SELECT $1, title, body, tags, NULL,
                 model_id, client_name, client_version
            FROM proxiima_core.agent_derivation_v1
           WHERE t = $2",
@@ -1524,7 +1526,6 @@ impl TestDerived {
                 body: "test derivation".to_owned(),
                 tags: Vec::new(),
                 idempotency_key: None,
-                source_memory_ids: Vec::new(),
                 model_id: "test".to_owned(),
                 client_name: "test".to_owned(),
                 client_version: "1".to_owned(),

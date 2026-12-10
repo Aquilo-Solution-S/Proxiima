@@ -5,13 +5,15 @@ use crate::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+/// An agent's derived statement: an Abstraction or a Perspective.
+///
+/// Its sources are the memory's origins; the payload holds no copy of them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AgentDerivationV1 {
     pub title: String,
     pub body: String,
     pub tags: Vec<String>,
     pub idempotency_key: Option<String>,
-    pub source_memory_ids: Vec<uuid::Uuid>,
     pub model_id: String,
     pub client_name: String,
     pub client_version: String,
@@ -66,7 +68,6 @@ impl PayloadProjection for AgentDerivationV1 {
             .field("body", &self.body)?
             .field("tags", &self.tags)?
             .field("idempotency_key", &self.idempotency_key)?
-            .field("source_memory_ids", &self.source_memory_ids)?
             .field("model_id", &self.model_id)?
             .field("client_name", &self.client_name)?
             .field("client_version", &self.client_version)?;
@@ -84,7 +85,6 @@ mod projection_tests {
             body: "body".into(),
             tags: vec!["tag".into()],
             idempotency_key: Some("request".into()),
-            source_memory_ids: vec![uuid::Uuid::nil()],
             model_id: "model".into(),
             client_name: "client".into(),
             client_version: "1".into(),

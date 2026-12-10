@@ -11,7 +11,6 @@ type DerivationPayload = (
     String,
     Vec<String>,
     Option<String>,
-    Vec<Uuid>,
     String,
     String,
     String,
@@ -22,7 +21,7 @@ async fn derivation_payload(
     id: Uuid,
 ) -> Result<DerivationPayload, sqlx::Error> {
     sqlx::query_as(
-        "SELECT title, body, tags, idempotency_key, source_memory_ids, model_id, client_name, client_version
+        "SELECT title, body, tags, idempotency_key, model_id, client_name, client_version
            FROM proxiima_core.agent_derivation_v1 WHERE t = $1",
     )
     .bind(id)

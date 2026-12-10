@@ -510,7 +510,7 @@ pub(crate) fn plan_derivation(
         kind.as_str(),
         request.key().as_str(),
     ));
-    let sidecar = derivation_sidecar(ctx, &authored, sources);
+    let sidecar = derivation_sidecar(ctx, &authored);
     Ok(DerivationPlan {
         memory_id,
         sidecar,
@@ -518,11 +518,11 @@ pub(crate) fn plan_derivation(
     })
 }
 
-/// The typed sidecar this write stores beside the memory row.
+/// The typed sidecar this write stores beside the memory row. The sources
+/// are the row's origins and nowhere else.
 pub(crate) fn derivation_sidecar(
     ctx: &ToolCtx,
     authored: &AuthoredDerivation,
-    sources: &[(MemoryId, MemoryKind)],
 ) -> AgentDerivationV1 {
     AgentDerivationV1 {
         title: authored.title.clone(),
@@ -532,10 +532,6 @@ pub(crate) fn derivation_sidecar(
             .idempotency_key
             .as_ref()
             .map(|key| key.as_str().to_owned()),
-        source_memory_ids: sources
-            .iter()
-            .map(|(memory_id, _class)| memory_id.into_inner())
-            .collect(),
         model_id: authored.model_id.clone(),
         client_name: ctx.caller().client_name.clone(),
         client_version: ctx.caller().client_version.clone(),
@@ -682,8 +678,7 @@ pub(crate) fn goal_planning_namespace(ctx: &ToolCtx, goal: crate::GoalHandle) ->
 mod tests {
     use super::super::super::memory_spaces::test_ctx::ctx_for;
     use super::{AuthoredDerivation, DeriveArgs, DerivedKind, derivation_sidecar};
-    use crate::MemoryKind;
-    use crate::{AgentDerivationV1, MemoryId, UserId};
+    use crate::{AgentDerivationV1, UserId};
     use uuid::Uuid;
 
     fn golden_authored(idempotency_key: Option<&str>) -> AuthoredDerivation {
@@ -734,27 +729,20 @@ mod tests {
             UserId::new(Uuid::parse_str("00000000-0000-0000-0000-000000000001").expect("uuid")),
             Vec::new(),
         );
-        let source = MemoryId::new(
-            Uuid::parse_str("00000000-0000-0000-0000-0000000000aa").expect("uuid literal"),
-        );
-        let sources = [(source, MemoryKind::Fact)];
-
         assert_eq!(
-            derivation_sidecar(&ctx, &golden_authored(None), &sources),
+            derivation_sidecar(&ctx, &golden_authored(None)),
             AgentDerivationV1 {
                 title: "Golden title".into(),
                 body: "Golden body".into(),
                 tags: vec!["alpha".into(), "beta".into()],
                 idempotency_key: None,
-                source_memory_ids: vec![source.into_inner()],
                 model_id: "example-model".into(),
                 client_name: "test".into(),
                 client_version: "0".into(),
             },
         );
         assert_eq!(
-            derivation_sidecar(&ctx, &golden_authored(Some("explicit-key")), &sources)
-                .idempotency_key,
+            derivation_sidecar(&ctx, &golden_authored(Some("explicit-key"))).idempotency_key,
             Some("explicit-key".to_string()),
         );
     }

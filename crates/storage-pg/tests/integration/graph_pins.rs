@@ -118,7 +118,6 @@ async fn query_neighbors_edges_and_lineage_use_pins() {
             body: "made from leaf".into(),
             tags: Vec::new(),
             idempotency_key: None,
-            source_memory_ids: vec![leaf.memory_id.into_inner()],
             model_id: "test".into(),
             client_name: "test".into(),
             client_version: "1".into(),

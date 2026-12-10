@@ -85,7 +85,6 @@ crate::pg_sidecar! {
         body => body: (text),
         tags => tags: (text_array),
         idempotency_key => idempotency_key: (opt_text),
-        source_memory_ids => source_memory_ids: (uuid_array),
         model_id => model_id: (text),
         client_name => client_name: (text),
         client_version => client_version: (text),
