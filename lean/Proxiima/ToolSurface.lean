@@ -10,8 +10,11 @@ def maxTitleChars : Nat := 60
 /-- The longest host tool name in characters. -/
 def maxHostToolNameChars : Nat := 128
 
+/-- The server instructions length Claude Code shows whole, in characters. -/
+def clientInstructionsChars : Nat := 4096
+
 /-- The longest host instructions contribution in characters. -/
-def maxHostInstructionsChars : Nat := 4096
+def maxHostInstructionsChars : Nat := 2560
 
 /-- The recorded label when neither the authenticated caller nor the call names a model. -/
 def unknownOperator : String := "unknown"

@@ -8011,7 +8011,9 @@ a search takes, never what it answers.
 
 **max host tool name chars** = 128: The longest host tool name in characters.
 
-**max host instructions chars** = 4096: The longest host instructions contribution in characters.
+**client instructions chars** = 4096: The server instructions length Claude Code shows whole, in characters.
+
+**max host instructions chars** = 2560: The longest host instructions contribution in characters.
 
 **unknown operator** = "unknown": The recorded label when neither the authenticated caller nor the call names a model.
 
