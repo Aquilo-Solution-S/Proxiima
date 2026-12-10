@@ -805,7 +805,7 @@ async fn a_route_failure_stays_with_its_owner() {
         assert_eq!(hybrid["memories"].as_array().map(Vec::len), Some(2));
         let semantic = fixture.search("semantic", 10, None).await;
         assert!(
-            matches!(&semantic, Err(CoreMcpError::SpacesUnsearched { unsearched_spaces })
+            matches!(&semantic, Err(CoreMcpError::SpacesUnsearched { unsearched_spaces, .. })
                 if unsearched_spaces == &["current"]),
             "{semantic:?}"
         );

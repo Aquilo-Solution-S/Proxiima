@@ -359,7 +359,10 @@ meaning, or that names a space it cannot, fails over MCP with JSON-RPC `-32600`
 and `error.data` `{"code": "spaces_unsearched", "unsearched_spaces": [...]}`,
 every such space's key (REST `503`, type `spaces-unsearched`). Over
 `all_spaces` with another space searched, the result names them in
-`unsearched_spaces` instead.
+`unsearched_spaces` instead. When the provider of the spaces it kept then
+fails on the query, the refusal still names the spaces it left out and adds
+the provider's failure as `error.data.provider_failure`; that failure may
+clear on a retry.
 
 A memory on another store that the store did not answer for (it failed, timed
 out, or answered for a different memory) is never reported as missing: nothing

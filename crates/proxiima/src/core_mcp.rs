@@ -71,9 +71,20 @@ pub enum CoreMcpError {
     },
     /// A semantic search that could not search these spaces, by the keys
     /// `core_search_memories` names in `unsearched_spaces`
-    /// ([`proxiima_core::ToolError::SpacesUnsearched`]).
-    #[error("semantic search unavailable: no usable embedding route for {}", unsearched_spaces.join(", "))]
-    SpacesUnsearched { unsearched_spaces: Vec<String> },
+    /// ([`proxiima_core::ToolError::SpacesUnsearched`]), with the embedding
+    /// provider's failure when the provider of the spaces it kept failed.
+    #[error(
+        "semantic search unavailable: no usable embedding route for {}{}",
+        unsearched_spaces.join(", "),
+        provider_failure
+            .as_deref()
+            .map(|failure| format!("; the embedding provider failed: {failure}"))
+            .unwrap_or_default()
+    )]
+    SpacesUnsearched {
+        unsearched_spaces: Vec<String>,
+        provider_failure: Option<String>,
+    },
 }
 
 impl CoreMcpError {
@@ -100,7 +111,11 @@ impl CoreMcpError {
             ToolInvocationError::ToolNotFound(tool) => Self::NotFound(tool),
             ToolInvocationError::Tool(proxiima_core::ToolError::SpacesUnsearched {
                 unsearched_spaces,
-            }) => Self::SpacesUnsearched { unsearched_spaces },
+                provider_failure,
+            }) => Self::SpacesUnsearched {
+                unsearched_spaces,
+                provider_failure,
+            },
             ToolInvocationError::Tool(err) => Self::Tool {
                 kind: err.kind(),
                 message: err.to_string(),
@@ -549,6 +564,7 @@ mod tests {
         let err = CoreMcpError::from_invocation_error(ToolInvocationError::Tool(
             ToolError::SpacesUnsearched {
                 unsearched_spaces: vec!["current".into(), "space-b".into()],
+                provider_failure: Some("provider answered 503".into()),
             },
         ));
 
@@ -557,6 +573,7 @@ mod tests {
             err,
             CoreMcpError::SpacesUnsearched {
                 unsearched_spaces: vec!["current".into(), "space-b".into()],
+                provider_failure: Some("provider answered 503".into()),
             }
         );
     }

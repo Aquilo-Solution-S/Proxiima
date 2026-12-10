@@ -739,7 +739,8 @@ const CAPACITY_EXHAUSTED_CODE: &str = "capacity_exhausted";
 /// never -32602 (a client would read that as "no such memory").
 const STORE_UNAVAILABLE_CODE: &str = "store_unavailable";
 /// `error.data.code` of a semantic search that could not search its spaces,
-/// with their keys as `data.unsearched_spaces`.
+/// with their keys as `data.unsearched_spaces`, and, when the provider of the
+/// spaces it kept failed on the query, the failure as `data.provider_failure`.
 const SPACES_UNSEARCHED_CODE: &str = "spaces_unsearched";
 const IDEMPOTENCY_CONFLICT_CODE: &str = "idempotency_conflict";
 
@@ -824,10 +825,19 @@ fn cap_data(err: &ToolError) -> Option<serde_json::Value> {
 
 fn spaces_unsearched_data(err: &ToolError) -> Option<serde_json::Value> {
     match err {
-        ToolError::SpacesUnsearched { unsearched_spaces } => Some(serde_json::json!({
-            "code": SPACES_UNSEARCHED_CODE,
-            "unsearched_spaces": unsearched_spaces,
-        })),
+        ToolError::SpacesUnsearched {
+            unsearched_spaces,
+            provider_failure,
+        } => {
+            let mut data = serde_json::json!({
+                "code": SPACES_UNSEARCHED_CODE,
+                "unsearched_spaces": unsearched_spaces,
+            });
+            if let Some(failure) = provider_failure {
+                data["provider_failure"] = failure.as_str().into();
+            }
+            Some(data)
+        }
         _ => None,
     }
 }

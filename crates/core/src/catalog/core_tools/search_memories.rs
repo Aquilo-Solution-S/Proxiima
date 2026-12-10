@@ -869,27 +869,20 @@ async fn resolve_or_resume_local_plan(
         ));
     }
     let (every_space, resuming) = (args.all_spaces, args.cursor.is_some());
-    let route_plans = crate::stage_timing::timed(
+    let routed = crate::stage_timing::timed(
         "search_routing",
         resolve_owner_routes(ctx, mode, query, spaces, every_space, resuming),
     )
     .instrument(span.clone())
     .await?;
-    let revisions: RouteRevisions = route_plans
-        .iter()
-        .filter_map(|plan| {
-            plan.route
-                .as_ref()
-                .map(|route| (plan.space.owner, route.revision))
-        })
-        .collect();
+    let revisions = route_revisions(&routed.plans);
     let after = args
         .cursor
         .as_deref()
         .map(|raw| {
             decode_cursor(
                 raw,
-                &route_fingerprint(query, args, since, until, mode, &route_plans),
+                &route_fingerprint(query, args, since, until, mode, &routed.plans),
             )
         })
         .transpose()?;
@@ -904,7 +897,7 @@ async fn resolve_or_resume_local_plan(
         (None, _) | (Some(_), false) => {
             let lanes = crate::stage_timing::timed(
                 "search_planning",
-                embed_owner_routes(mode, query, route_plans),
+                embed_owner_routes(mode, query, routed),
             )
             .instrument(span.clone())
             .await?;
@@ -1042,6 +1035,18 @@ fn refuse_purged_cursor(
 /// which storage checks again in the read's own transaction
 /// ([`MemorySearchRequest::route_revisions`]).
 type RouteRevisions = std::collections::HashMap<crate::OwnerId, Option<u64>>;
+
+/// The revision of each planned route, by its Owner.
+fn route_revisions(plans: &[OwnerRoutePlan]) -> RouteRevisions {
+    plans
+        .iter()
+        .filter_map(|plan| {
+            plan.route
+                .as_ref()
+                .map(|route| (plan.space.owner, route.revision))
+        })
+        .collect()
+}
 
 /// A vector read storage refused as unavailable after routing.
 const VECTOR_READ_UNAVAILABLE: &str =
@@ -1459,6 +1464,13 @@ async fn owner_route(
         .map_err(|err| err.to_string())
 }
 
+/// Plans for the spaces a search reads, and the keys of the spaces it left out
+/// for want of a usable route (`Proxiima.Search.unroutedSemanticSpace`).
+struct RoutedSpaces {
+    plans: Vec<OwnerRoutePlan>,
+    left_out: Vec<String>,
+}
+
 /// Resolve each searched Owner's current embedding route and rendered query
 /// wording without calling any embedding provider yet, so continuations can
 /// validate route identity and reuse page one's query vectors directly.
@@ -1488,12 +1500,15 @@ async fn resolve_owner_routes(
     spaces: Vec<ResolvedMemorySpace>,
     every_space: bool,
     is_continuation: bool,
-) -> Result<Vec<OwnerRoutePlan>, ToolError> {
+) -> Result<RoutedSpaces, ToolError> {
     let Some(query) = query.filter(|_| !matches!(requested, SearchMode::Lexical)) else {
-        return Ok(spaces
-            .into_iter()
-            .map(|space| OwnerRoutePlan { space, route: None })
-            .collect());
+        return Ok(RoutedSpaces {
+            plans: spaces
+                .into_iter()
+                .map(|space| OwnerRoutePlan { space, route: None })
+                .collect(),
+            left_out: Vec::new(),
+        });
     };
     let engine = ctx.engine();
     let owners: Vec<crate::OwnerId> = spaces.iter().map(|space| space.owner).collect();
@@ -1563,11 +1578,13 @@ async fn resolve_owner_routes(
         }
     }
     // `Proxiima.Search.unroutedSemanticSpace`.
-    if unsearched.is_empty() || (every_space && !plans.is_empty()) {
-        Ok(plans)
+    let left_out: Vec<String> = unsearched.into_iter().map(|space| space.key).collect();
+    if left_out.is_empty() || (every_space && !plans.is_empty()) {
+        Ok(RoutedSpaces { plans, left_out })
     } else {
         Err(ToolError::SpacesUnsearched {
-            unsearched_spaces: unsearched.into_iter().map(|space| space.key).collect(),
+            unsearched_spaces: left_out,
+            provider_failure: None,
         })
     }
 }
@@ -1575,12 +1592,14 @@ async fn resolve_owner_routes(
 /// Embed page one's query once per distinct `(client, space, wording)`.
 /// Each Owner's query goes only to its own route's endpoint.
 ///
-/// A pure Semantic request fails when any provider errors; Hybrid degrades
-/// just that Owner.
+/// A pure Semantic request fails when any provider errors, as
+/// [`ToolError::SpacesUnsearched`] with the provider's failure when routing
+/// left spaces out (`left_out`), so the person still learns which spaces
+/// were not covered; Hybrid degrades just that Owner.
 async fn embed_owner_routes(
     requested: SearchMode,
     query: Option<&str>,
-    plans: Vec<OwnerRoutePlan>,
+    RoutedSpaces { plans, left_out }: RoutedSpaces,
 ) -> Result<Vec<OwnerLane>, ToolError> {
     let Some(query) = query.filter(|_| !matches!(requested, SearchMode::Lexical)) else {
         return Ok(plans
@@ -1630,9 +1649,14 @@ async fn embed_owner_routes(
         let semantic = match slot {
             None => Err(ToolError::SpacesUnsearched {
                 unsearched_spaces: vec![plan.space.key.clone()],
+                provider_failure: None,
             }),
             Some(at) => match &embedded[at] {
-                Err(err) => Err(ToolError::Unavailable(err.clone())),
+                Err(err) if left_out.is_empty() => Err(ToolError::Unavailable(err.clone())),
+                Err(err) => Err(ToolError::SpacesUnsearched {
+                    unsearched_spaces: left_out.clone(),
+                    provider_failure: Some(err.clone()),
+                }),
                 Ok(vector) => Ok((vector.clone(), clients[at].1.clone())),
             },
         };
@@ -1665,8 +1689,8 @@ async fn plan_owner_lanes(
     query: Option<&str>,
     spaces: Vec<ResolvedMemorySpace>,
 ) -> Result<Vec<OwnerLane>, ToolError> {
-    let plans = resolve_owner_routes(ctx, requested, query, spaces, false, false).await?;
-    embed_owner_routes(requested, query, plans).await
+    let routed = resolve_owner_routes(ctx, requested, query, spaces, false, false).await?;
+    embed_owner_routes(requested, query, routed).await
 }
 
 /// Freeze page one's statements into a continuation plan's body.

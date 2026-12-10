@@ -2134,12 +2134,67 @@ fn unworded_client() -> crate::embedding::BoundEmbeddingClient {
 fn refused_spaces(err: ToolError) -> Vec<String> {
     let ToolError::SpacesUnsearched {
         mut unsearched_spaces,
+        provider_failure: None,
     } = err
     else {
         panic!("a refusal naming its spaces: {err:?}")
     };
     unsearched_spaces.sort_unstable();
     unsearched_spaces
+}
+
+/// A bound client whose provider fails every query embedding.
+fn failing_client() -> crate::embedding::BoundEmbeddingClient {
+    #[derive(Debug)]
+    struct Failing;
+
+    #[async_trait::async_trait]
+    impl crate::embedding::EmbeddingClient for Failing {
+        async fn embed(&self, _text: &str) -> Result<Vec<f32>, crate::embedding::LlmError> {
+            Err(crate::embedding::LlmError::retryable("provider outage"))
+        }
+        fn model_id(&self) -> &'static str {
+            "failing"
+        }
+        fn dim(&self) -> usize {
+            384
+        }
+    }
+    crate::embedding::BoundEmbeddingClient::bind(Arc::new(Failing)).expect("384 is a lane")
+}
+
+/// A semantic search over every space that left one space out for want of a
+/// route and then met its provider's failure on the query for the others
+/// still names the space it left out, beside the provider's failure.
+/// `Proxiima.Search.unroutedSemanticSpace`.
+#[tokio::test]
+async fn every_space_semantic_search_whose_provider_fails_still_names_the_spaces_it_left_out() {
+    let (ctx, owners, router) = twenty_readable_spaces(crate::SpiiceRegistry::new());
+    let unrouted = owners[7];
+    router.set_owner(unrouted, None);
+    for owner in owners.iter().filter(|owner| **owner != unrouted) {
+        router.set_owner(*owner, Some(failing_client()));
+    }
+    let mut search = args(SearchMemoriesMode::Semantic);
+    search.all_spaces = true;
+
+    let err = <super::SearchMemoriesTool as Tool>::call(ctx, search)
+        .await
+        .expect_err("the provider of the searched spaces fails");
+
+    let ToolError::SpacesUnsearched {
+        unsearched_spaces,
+        provider_failure,
+    } = err
+    else {
+        panic!("a refusal naming the left-out space: {err:?}")
+    };
+    assert_eq!(unsearched_spaces, [unrouted.into_inner().to_string()]);
+    assert_eq!(
+        provider_failure.as_deref(),
+        Some(super::EMBEDDING_PROVIDER_UNAVAILABLE),
+        "the refusal reports the provider's failure"
+    );
 }
 
 /// A semantic search over every space that can search none is refused, and

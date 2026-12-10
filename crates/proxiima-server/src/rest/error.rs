@@ -443,6 +443,7 @@ mod tests {
     fn an_unsearched_refusal_is_a_503_with_its_own_type() {
         let err = ToolInvocationError::Tool(ToolError::SpacesUnsearched {
             unsearched_spaces: vec!["current".into()],
+            provider_failure: None,
         });
         let problem = problem_for(&err, "/v1/tools/core_search_memories");
         assert_eq!(status_of(&err), StatusCode::SERVICE_UNAVAILABLE);

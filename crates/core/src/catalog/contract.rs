@@ -659,13 +659,23 @@ pub enum ToolError {
     /// each has no embedding route it could use. Their keys are the ones
     /// `core_search_memories` names in `unsearched_spaces` when it searches
     /// the others (`Proxiima.Search.unroutedSemanticSpace`); a refusal names
-    /// every one of them. Like [`Self::Unavailable`], a permanent
-    /// precondition, not a retryable outage.
+    /// every one of them. With no `provider_failure` it is, like
+    /// [`Self::Unavailable`], a permanent precondition, not a retryable
+    /// outage. With one, the search left these spaces out and then the
+    /// embedding provider of the spaces it kept failed on the query: the
+    /// search's provider-unavailable text, and a retry may succeed.
     #[error(
-        "semantic search unavailable: no usable embedding route for {}",
-        unsearched_spaces.join(", ")
+        "semantic search unavailable: no usable embedding route for {}{}",
+        unsearched_spaces.join(", "),
+        provider_failure
+            .as_deref()
+            .map(|failure| format!("; the embedding provider failed: {failure}"))
+            .unwrap_or_default()
     )]
-    SpacesUnsearched { unsearched_spaces: Vec<String> },
+    SpacesUnsearched {
+        unsearched_spaces: Vec<String>,
+        provider_failure: Option<String>,
+    },
     /// Another store did not answer (timed out, failed, or answered for a
     /// different memory). Says nothing about whether the memory exists, and
     /// is retryable. The message names the store number only: the port's

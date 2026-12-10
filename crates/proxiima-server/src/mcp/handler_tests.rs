@@ -695,6 +695,7 @@ fn an_unanswered_store_is_a_server_error_naming_the_store() {
 fn an_unsearched_refusal_names_every_space_in_the_error_data() {
     let err = mcp_tool_error_to_error_data(&ToolError::SpacesUnsearched {
         unsearched_spaces: vec!["current".into(), "space-b".into()],
+        provider_failure: None,
     });
     assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_REQUEST);
     assert_eq!(
@@ -702,6 +703,25 @@ fn an_unsearched_refusal_names_every_space_in_the_error_data() {
         Some(serde_json::json!({
             "code": "spaces_unsearched",
             "unsearched_spaces": ["current", "space-b"],
+        }))
+    );
+}
+
+/// The spaces a search left out stay named when the provider of the others
+/// fails, and the data carries the provider's failure beside them.
+#[test]
+fn an_unsearched_refusal_after_a_provider_failure_carries_the_failure() {
+    let err = mcp_tool_error_to_error_data(&ToolError::SpacesUnsearched {
+        unsearched_spaces: vec!["space-b".into()],
+        provider_failure: Some("provider answered 503".into()),
+    });
+    assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_REQUEST);
+    assert_eq!(
+        err.data,
+        Some(serde_json::json!({
+            "code": "spaces_unsearched",
+            "unsearched_spaces": ["space-b"],
+            "provider_failure": "provider answered 503",
         }))
     );
 }

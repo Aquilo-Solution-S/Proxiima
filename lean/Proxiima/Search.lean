@@ -235,7 +235,7 @@ inductive UnroutedSpace where
   | refuse
   deriving DecidableEq
 
-/-- A search over every readable space leaves out, and names, a space it cannot search by vector while another space is searched; a named space is refused, and so is a search whose every covered space would be left out; a refusal names every space it could not search. -/
+/-- A search over every readable space leaves out, and names, a space it cannot search by vector while another space is searched; a named space is refused, and so is a search whose every covered space would be left out; a refusal names every space it could not search, and so does the refusal of a search that left spaces out and then met its provider's failure on the query. -/
 def unroutedSemanticSpace : (everyReadableSpace : Bool) → (anotherSpaceSearched : Bool) → UnroutedSpace
   | true, true => .leaveOut
   | true, false | false, true | false, false => .refuse
