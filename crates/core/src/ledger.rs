@@ -1249,9 +1249,13 @@ macro_rules! ledger {
     (Proxiima.ToolSurface.maxHostToolNameChars) => {
         128
     };
+    // The server instructions length Claude Code shows whole, in characters.
+    (Proxiima.ToolSurface.clientInstructionsChars) => {
+        4096
+    };
     // The longest host instructions contribution in characters.
     (Proxiima.ToolSurface.maxHostInstructionsChars) => {
-        4096
+        2560
     };
     // The recorded label when neither the authenticated caller nor the call names a model.
     (Proxiima.ToolSurface.unknownOperator) => {

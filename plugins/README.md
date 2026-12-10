@@ -30,6 +30,13 @@ server, see [get started](../docs/get-started.md#4-connect-an-agent).
 | Codex | `codex mcp add proxiima --url <url>` | `codex plugin marketplace add Aquilo-Solution-S/proxiima`, then `codex plugin add <plugin>@proxiima`; trust a plugin's hooks in `/hooks` |
 | Grok | `grok mcp add --transport http proxiima <url>` | `grok plugin marketplace add Aquilo-Solution-S/proxiima`, then `grok plugin install <plugin> --trust` |
 
+Then add [`standing-instruction.md`](standing-instruction.md) to the
+instructions file the CLI reads in every session: `~/.claude/CLAUDE.md` for
+Claude Code, `~/.codex/AGENTS.md` (under `CODEX_HOME` if set) for Codex. The
+server's instructions say when to use memory too, but Codex shows a server's
+instructions only as a short tool description, so only this file reaches it
+whole.
+
 Codex asks before each `core_derive`, which the server marks open-world. To
 let the skill derive without asking, set `approval_mode = "approve"` under
 `[mcp_servers.proxiima.tools.core_derive]` in `~/.codex/config.toml`.
