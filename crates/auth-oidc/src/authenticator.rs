@@ -80,9 +80,11 @@ pub struct ValidatedOidcToken<C> {
     pub custom: C,
 }
 
-/// Why [`OidcTokenValidator::validate_with`] refused a token. Every variant
-/// becomes [`AuthError::InvalidCredentials`] at the authenticator boundary;
-/// the reason is for the host's logs and metrics, never for the caller.
+/// Why [`OidcTokenValidator::validate_with`] refused a token. At the
+/// authenticator boundary [`Self::KeySetUnavailable`] becomes
+/// [`AuthError::Unavailable`] and every other variant becomes
+/// [`AuthError::InvalidCredentials`]; the reason is for the host's logs and
+/// metrics, never for the caller.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum OidcRejection {
@@ -132,9 +134,29 @@ pub enum OidcRejection {
 }
 
 impl From<OidcRejection> for AuthError {
-    fn from(_: OidcRejection) -> Self {
-        // Detailed token refusals stay internal to the host.
-        Self::InvalidCredentials
+    fn from(rejection: OidcRejection) -> Self {
+        // Only a key fetch that did not happen is the issuer's outage, not
+        // the token's fault; each other refusal is about the token itself.
+        match rejection {
+            OidcRejection::KeySetUnavailable { .. } => Self::Unavailable,
+            OidcRejection::Malformed(_)
+            | OidcRejection::MissingKeyId
+            | OidcRejection::UnknownKey { .. }
+            | OidcRejection::DisallowedAlgorithm
+            | OidcRejection::BadSignature
+            | OidcRejection::Expired
+            | OidcRejection::NotYetValid
+            | OidcRejection::WrongIssuer { .. }
+            | OidcRejection::WrongAudience { .. }
+            | OidcRejection::MissingClaim(_)
+            | OidcRejection::InvalidClaim(_)
+            | OidcRejection::ExpiryOutOfRange
+            | OidcRejection::UnauthorizedSubject
+            | OidcRejection::CustomClaims(_)
+            | OidcRejection::WrongTokenType
+            | OidcRejection::MissingAuthorizedParty
+            | OidcRejection::UnauthorizedParty { .. } => Self::InvalidCredentials,
+        }
     }
 }
 
@@ -229,8 +251,10 @@ impl OidcTokenValidator {
     /// # Errors
     ///
     /// `AuthError::InvalidCredentials` for malformed or unsigned tokens, a
-    /// wrong issuer or audience, expiry, a disallowed subject, or an
-    /// unresolvable key id. [`Self::validate_with`] gives the specific reason.
+    /// wrong issuer or audience, expiry, a disallowed subject, or a key id the
+    /// key set does not hold. `AuthError::Unavailable` when the issuer's key
+    /// set could not be fetched: the token may be good, so the caller retries.
+    /// [`Self::validate_with`] gives the specific reason.
     pub async fn validate(&self, token: &str) -> Result<ValidatedOidcClaims, AuthError> {
         self.validate_with::<serde::de::IgnoredAny>(token)
             .await

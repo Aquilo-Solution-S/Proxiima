@@ -915,3 +915,45 @@ async fn a_signed_issuer_array_is_still_accepted_by_the_binding_it_names() {
         .expect("the binding for ISSUER accepts an iss array that names it");
     assert_eq!(lookups(&counters), [1, 1]);
 }
+
+/// A binding that could not fetch its keys may be the one the token is for:
+/// with no other binding verifying it, the caller retries instead of being
+/// refused, and a binding that did verify it still decides.
+#[tokio::test]
+async fn a_binding_set_with_an_unreachable_key_source_is_unavailable_unless_another_binding_verifies()
+ {
+    let keys = test_keys();
+    let subject = UserId::new(Uuid::from_u128(0x0E1E));
+    let owner_access: Arc<dyn OwnerAccessPort> = Arc::new(StaticOwnerAccess {
+        agent: UserId::new(Uuid::from_u128(0xA9E1)),
+        owner: subject,
+        agent_group: proxiima_core::GroupId::new(Uuid::now_v7()),
+        owner_group: proxiima_core::GroupId::new(Uuid::now_v7()),
+    });
+    let binding = |audience: &str, key_source: Arc<dyn KeyResolver>| {
+        OidcBinding::new(
+            config(audience),
+            key_source,
+            subject_map("owner-sub", subject),
+            Arc::clone(&owner_access),
+        )
+        .expect("binding")
+    };
+    let down = OidcBindingSet::new([
+        binding(AGENT_AUD, Arc::new(crate::keys::UnreachableKeys)),
+        binding(OWNER_AUD, resolver(keys.decoding.clone())),
+    ])
+    .expect("binding set");
+
+    assert_eq!(
+        down.authenticate(&Credentials::Bearer(token(&keys, AGENT_AUD, "owner-sub")))
+            .await
+            .err(),
+        Some(AuthError::Unavailable)
+    );
+    let verified = down
+        .authenticate(&Credentials::Bearer(token(&keys, OWNER_AUD, "owner-sub")))
+        .await
+        .expect("the reachable binding verifies its own token");
+    assert_eq!(verified.subject(), subject);
+}

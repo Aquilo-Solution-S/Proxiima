@@ -671,6 +671,19 @@ impl KeyResolver for HttpJwksResolver {
     }
 }
 
+/// A resolver whose issuer cannot be reached, for tests of what a failed key
+/// fetch becomes.
+#[cfg(test)]
+pub(crate) struct UnreachableKeys;
+
+#[cfg(test)]
+#[async_trait]
+impl KeyResolver for UnreachableKeys {
+    async fn key_for(&self, _kid: &str) -> Result<Arc<DecodingKey>, KeyError> {
+        Err(KeyError::Fetch("connection refused".into()))
+    }
+}
+
 #[cfg(test)]
 mod fixtures {
     //! JWK entries shared by both resolvers' tests, so "the pinned set
