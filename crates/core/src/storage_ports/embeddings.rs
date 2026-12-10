@@ -947,14 +947,26 @@ impl UnsettledBackends {
 /// [`Self::wait`] clones its own receiver so concurrent waiters never strand
 /// one another, and [`Self::remaining`] / [`Self::deadline`] expose the
 /// attached deadline budget so storage can bound transaction-local
-/// `transaction_timeout` and unconfirmed commit waits. Drive an arbitrary stop
-/// future with [`Self::drive`] or [`Self::drive_with_deadline`] so one owner
-/// polls the trigger and flips the latch.
+/// `transaction_timeout` and unconfirmed commit waits. A deadline from
+/// [`Self::with_deadline_from_arm`] is shared by every clone and stays unset
+/// until [`Self::arm_deadline_from_arm`], so time spent opening the
+/// transaction does not spend it. Drive an arbitrary stop future with
+/// [`Self::drive`] or [`Self::drive_with_deadline`] so one owner polls the
+/// trigger and flips the latch.
 #[derive(Debug, Clone)]
 pub struct ReconcileStop {
     rx: Option<tokio::sync::watch::Receiver<bool>>,
     deadline: Option<tokio::time::Instant>,
+    /// `budget` measured at [`Self::arm_deadline_from_arm`], `None` until then
+    /// and after [`Self::suspend_deadline_from_arm`].
+    from_arm: Option<std::sync::Arc<std::sync::Mutex<FromArmDeadline>>>,
     unsettled: Option<UnsettledBackends>,
+}
+
+#[derive(Debug)]
+struct FromArmDeadline {
+    budget: std::time::Duration,
+    at: Option<tokio::time::Instant>,
 }
 
 /// The trigger side of a [`ReconcileStop`].
@@ -978,6 +990,7 @@ impl ReconcileStop {
         Self {
             rx: None,
             deadline: None,
+            from_arm: None,
             unsettled: None,
         }
     }
@@ -991,21 +1004,71 @@ impl ReconcileStop {
             Self {
                 rx: Some(rx),
                 deadline: None,
+                from_arm: None,
                 unsettled: None,
             },
         )
     }
 
     /// Attach a wall-clock deadline to this stop handle.
+    ///
+    /// Replaces a budget from [`Self::with_deadline_from_arm`]. Not `const`:
+    /// clearing that budget drops a mutex, which constant evaluation cannot.
     #[must_use]
-    pub const fn with_deadline(mut self, deadline: tokio::time::Instant) -> Self {
+    pub fn with_deadline(mut self, deadline: tokio::time::Instant) -> Self {
         self.deadline = Some(deadline);
+        self.from_arm = None;
         self
+    }
+
+    /// A deadline of `budget` measured when the transaction arms, shared with
+    /// every clone. It is unset until [`Self::arm_deadline_from_arm`], and
+    /// [`Self::suspend_deadline_from_arm`] clears it until the next arm, so
+    /// opening the connection does not spend it. Replaces a deadline from
+    /// [`Self::with_deadline`].
+    #[must_use]
+    pub fn with_deadline_from_arm(mut self, budget: std::time::Duration) -> Self {
+        self.deadline = None;
+        self.from_arm = Some(std::sync::Arc::new(std::sync::Mutex::new(
+            FromArmDeadline { budget, at: None },
+        )));
+        self
+    }
+
+    /// Clear a from-arm deadline until the next [`Self::arm_deadline_from_arm`].
+    /// A handle with no from-arm budget is unchanged.
+    pub fn suspend_deadline_from_arm(&self) {
+        let Some(from_arm) = &self.from_arm else {
+            return;
+        };
+        from_arm
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .at = None;
+    }
+
+    /// Set the from-arm deadline to `budget` from now. A handle with no
+    /// from-arm budget is unchanged. [`Self::wait`] reads the deadline when
+    /// it starts, so arm before the statement that must honor it.
+    pub fn arm_deadline_from_arm(&self) {
+        let Some(from_arm) = &self.from_arm else {
+            return;
+        };
+        let mut slot = from_arm
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.at = Some(tokio::time::Instant::now() + slot.budget);
     }
 
     /// The attached wall-clock deadline, if any.
     #[must_use]
-    pub const fn deadline(&self) -> Option<tokio::time::Instant> {
+    pub fn deadline(&self) -> Option<tokio::time::Instant> {
+        if let Some(from_arm) = &self.from_arm {
+            return from_arm
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .at;
+        }
         self.deadline
     }
 
@@ -1027,7 +1090,7 @@ impl ReconcileStop {
     /// when no deadline is set.
     #[must_use]
     pub fn remaining(&self) -> Option<std::time::Duration> {
-        self.deadline
+        self.deadline()
             .map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()))
     }
 
@@ -1035,7 +1098,7 @@ impl ReconcileStop {
     /// no deadline is attached.
     #[must_use]
     pub fn deadline_expired(&self) -> bool {
-        self.deadline
+        self.deadline()
             .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
     }
 
@@ -1099,10 +1162,7 @@ impl ReconcileStop {
     /// has expired. Never touches any waiter's waker.
     #[must_use]
     pub fn is_stopped(&self) -> bool {
-        self.rx.as_ref().is_some_and(|rx| *rx.borrow())
-            || self
-                .deadline
-                .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+        self.rx.as_ref().is_some_and(|rx| *rx.borrow()) || self.deadline_expired()
     }
 
     /// Await the stop latch or deadline on an independent receiver clone so
@@ -1129,7 +1189,7 @@ impl ReconcileStop {
                 }
             }
         };
-        match self.deadline {
+        match self.deadline() {
             Some(deadline) => {
                 tokio::select! {
                     biased;
@@ -1399,6 +1459,22 @@ mod reconcile_stop_tests {
         })
         .await;
         assert_eq!(settled, 42);
+    }
+
+    /// Clones share one from-arm deadline, and it stays unset until armed.
+    #[test]
+    fn a_deadline_from_arm_is_shared_until_the_transaction_arms() {
+        let (_sender, stop) = ReconcileStop::channel();
+        let stop = stop.with_deadline_from_arm(Duration::from_secs(1));
+        let clone = stop.clone();
+        assert_eq!(stop.deadline(), None);
+        assert_eq!(clone.deadline(), None);
+        stop.arm_deadline_from_arm();
+        let armed = stop.deadline().expect("armed");
+        assert_eq!(clone.deadline(), Some(armed));
+        stop.suspend_deadline_from_arm();
+        assert_eq!(stop.deadline(), None);
+        assert_eq!(clone.deadline(), None);
     }
 }
 

@@ -503,6 +503,25 @@ fn reserved_tx_budget(remaining: std::time::Duration) -> std::time::Duration {
         .max(std::time::Duration::from_millis(1))
 }
 
+/// The shortest from-arm deadline that still leaves [`CLEANUP_RESERVE`]
+/// between PostgreSQL's `transaction_timeout` and the client.
+/// [`reserved_tx_budget`] keeps a quarter of what remains, and at most the
+/// reserve, so four reserves is the shortest budget that leaves the whole one.
+#[cfg(test)]
+pub(super) fn deadline_budget_from_arm() -> std::time::Duration {
+    CLEANUP_RESERVE * 4
+}
+
+#[cfg(test)]
+#[test]
+fn deadline_budget_from_arm_leaves_the_whole_cleanup_reserve() {
+    let budget = deadline_budget_from_arm();
+    assert_eq!(
+        budget.saturating_sub(reserved_tx_budget(budget)),
+        CLEANUP_RESERVE
+    );
+}
+
 /// One explicit platform transaction owned by its raw `PoolConnection`.
 ///
 /// Borrowing `&mut PgConnection` for every statement (`BEGIN`, platform scope
@@ -995,6 +1014,11 @@ async fn begin_platform_tx_until(
     platform: &crate::PgPlatformScope,
     stop: Option<&proxiima_core::storage_ports::ReconcileStop>,
 ) -> Result<BeginTxOutcome, StorageError> {
+    // A from-arm deadline starts when the transaction is open, not while the
+    // connection is still being acquired.
+    if let Some(stop) = stop {
+        stop.suspend_deadline_from_arm();
+    }
     let deadline = stop.and_then(proxiima_core::storage_ports::ReconcileStop::deadline);
     if stop.is_some_and(|s| s.is_stopped() || s.deadline_expired()) {
         return Ok(BeginTxOutcome::Stopped);
@@ -1107,6 +1131,9 @@ async fn arm_deadline_timeout_in_tx(
     stop: Option<&proxiima_core::storage_ports::ReconcileStop>,
     deadline: Option<tokio::time::Instant>,
 ) -> Result<BeginTxOutcome, StorageError> {
+    if let Some(stop) = stop {
+        stop.arm_deadline_from_arm();
+    }
     let Some(remaining) = stop.and_then(proxiima_core::storage_ports::ReconcileStop::remaining)
     else {
         return Ok(BeginTxOutcome::Started(tx, DeadlineTimeoutCap::default()));

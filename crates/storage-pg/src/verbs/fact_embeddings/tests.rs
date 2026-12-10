@@ -7981,15 +7981,16 @@ mod pg_tests {
         result
     }
 
-    /// Startup reconcile waits on an Owner's route revision lock, which a
-    /// purge holds past the reconcile's deadline: PostgreSQL ends the wait
-    /// with its `FATAL` transaction timeout, and the reconcile confirms the
-    /// backend exited and stops, settled, rather than reporting an
-    /// unconfirmed transaction.
+    /// A purge holds an Owner's route revision lock past the reconcile's
+    /// deadline. The deadline is injected when that transaction arms, so
+    /// opening the connection does not spend it, and the outcome is read
+    /// only once a backend is waiting on the lock. PostgreSQL ends the wait
+    /// with its `FATAL` transaction timeout; the reconcile confirms the
+    /// backend exited and stops, rather than reporting an unconfirmed
+    /// transaction.
     #[tokio::test]
     async fn a_route_lock_wait_past_the_deadline_stops_the_reconcile()
     -> Result<(), Box<dyn std::error::Error>> {
-        use std::time::Duration;
         let (pg, db_name) = fresh_pg("proxiima_spg_route_lock_deadline").await;
         let platform = pg.platform_scope_for_host();
         let result: Result<(), Box<dyn std::error::Error>> = async {
@@ -8005,21 +8006,24 @@ mod pg_tests {
             .execute(&mut *purge)
             .await?;
 
-            let (_tx, stop) = proxiima_core::storage_ports::ReconcileStop::channel();
-            let stop = stop.with_deadline(tokio::time::Instant::now() + Duration::from_millis(300));
-            let outcome = tokio::time::timeout(
-                Duration::from_secs(5),
+            let (_sender, stop) = proxiima_core::storage_ports::ReconcileStop::channel();
+            let stop =
+                stop.with_deadline_from_arm(super::super::reconcile::deadline_budget_from_arm());
+            let pool_c = pool.clone();
+            let platform_c = platform.clone();
+            let task = tokio::spawn(async move {
                 super::super::reconcile_embeddings_with_platform_until(
-                    pool,
-                    &platform,
+                    &pool_c,
+                    &platform_c,
                     missing_only(100),
                     stale_claim_seconds(),
                     &stop,
                     &proxiima_core::storage_ports::ReconcileCursor::default(),
-                ),
-            )
-            .await
-            .map_err(|_| "the route lock wait ends at the deadline")??;
+                )
+                .await
+            });
+            crate::test_fixtures::wait_for_route_lock_waiter(pool, owner).await;
+            let outcome = task.await.expect("the reconcile task answers")?;
             assert_eq!(
                 outcome,
                 proxiima_core::ReconcileUntilOutcome::Stopped(
