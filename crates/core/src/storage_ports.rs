@@ -49,7 +49,8 @@ pub use cited_blob_delivery::{
 };
 pub use cited_blob_read::{
     AdmittedBlobRead, CitedBlobIntegrityMismatch, CitedBlobReadError, CitedBlobReadPort,
-    CitedBlobReadService, VerifiedBlobRead, VerifiedCitedBlob, VerifiedCitedBlobRead,
+    CitedBlobReadService, VerifiedBlobRead, VerifiedBlobStream, VerifiedCitedBlob,
+    VerifiedCitedBlobRead,
 };
 pub use cited_blob_reconcile::{
     CitedBlobMissingObject, CitedBlobOwnerMissingObject, CitedBlobOwnerReconcileOutcome,

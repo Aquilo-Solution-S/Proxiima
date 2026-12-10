@@ -66,7 +66,7 @@ pub struct VerifiedCitedBlob {
     pub bytes: Vec<u8>,
 }
 
-/// How much one [`VerifiedBlobRead::next_chunk`] answers at most.
+/// How much one [`VerifiedBlobStream::next_chunk`] answers at most.
 const CHUNK_BYTES: usize = 64 * 1024;
 
 /// A read of a completed blob whose recorded length is within the caller's
@@ -104,36 +104,20 @@ impl AdmittedBlobRead {
         VerifiedBlobRead {
             expected: self.expected,
             body: Box::pin(body),
-            blake3: blake3::Hasher::new(),
-            sha256: Sha256::new(),
-            byte_len: 0,
-            chunk: vec![0; CHUNK_BYTES].into_boxed_slice(),
-            verdict: None,
         }
     }
 }
 
-/// A blob's bytes streamed out of its store and checked as they pass against
-/// its recorded length, BLAKE3 content hash and SHA-256
-/// (`Proxiima.Citations.verifiedReadOrder`). No byte past the recorded length
-/// is answered, and the stream ends only with its verdict: a chunk is
-/// unverified until [`Self::next_chunk`] answers `Ok(None)`.
+/// A fresh, admitted read of a completed blob.
 pub struct VerifiedBlobRead {
     expected: CompletedBlobDigests,
     body: Pin<Box<dyn AsyncRead + Send>>,
-    blake3: blake3::Hasher,
-    sha256: Sha256,
-    byte_len: u64,
-    chunk: Box<[u8]>,
-    verdict: Option<Result<(), CitedBlobReadError>>,
 }
 
 impl std::fmt::Debug for VerifiedBlobRead {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VerifiedBlobRead")
             .field("expected", &self.expected)
-            .field("byte_len", &self.byte_len)
-            .field("verdict", &self.verdict)
             .finish_non_exhaustive()
     }
 }
@@ -145,6 +129,78 @@ impl VerifiedBlobRead {
         &self.expected
     }
 
+    /// Consume the fresh read to stream its chunks.
+    ///
+    /// ```compile_fail
+    /// # use proxiima_core::storage_ports::{CitedBlobReadError, VerifiedBlobRead};
+    /// # async fn read_blob(read: VerifiedBlobRead) -> Result<Vec<u8>, CitedBlobReadError> {
+    /// let mut stream = read.into_stream();
+    /// let _chunk = stream.next_chunk().await?;
+    /// stream.collect().await
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn into_stream(self) -> VerifiedBlobStream {
+        VerifiedBlobStream {
+            expected: self.expected,
+            body: self.body,
+            blake3: blake3::Hasher::new(),
+            sha256: Sha256::new(),
+            byte_len: 0,
+            chunk: vec![0; CHUNK_BYTES].into_boxed_slice(),
+            verdict: None,
+        }
+    }
+
+    /// Read the whole body into memory, answering it only once its verdict
+    /// passed.
+    ///
+    /// # Errors
+    ///
+    /// As [`VerifiedBlobStream::next_chunk`], and [`CitedBlobReadError::Unavailable`] when
+    /// the buffer for the recorded length cannot be reserved.
+    pub async fn collect(self) -> Result<Vec<u8>, CitedBlobReadError> {
+        let capacity = usize::try_from(self.expected.byte_len).map_err(|err| {
+            CitedBlobReadError::Unavailable(format!("reserve read buffer: {err}"))
+        })?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(capacity).map_err(|err| {
+            CitedBlobReadError::Unavailable(format!("reserve read buffer: {err}"))
+        })?;
+        let mut stream = self.into_stream();
+        while let Some(chunk) = stream.next_chunk().await? {
+            bytes.extend_from_slice(chunk);
+        }
+        Ok(bytes)
+    }
+}
+
+/// A blob's bytes streamed out of its store and checked as they pass against
+/// its recorded length, BLAKE3 content hash and SHA-256
+/// (`Proxiima.Citations.verifiedReadOrder`). No byte past the recorded length
+/// is answered, and the stream ends only with its verdict: a chunk is
+/// unverified until [`Self::next_chunk`] answers `Ok(None)`.
+pub struct VerifiedBlobStream {
+    expected: CompletedBlobDigests,
+    body: Pin<Box<dyn AsyncRead + Send>>,
+    blake3: blake3::Hasher,
+    sha256: Sha256,
+    byte_len: u64,
+    chunk: Box<[u8]>,
+    verdict: Option<Result<(), CitedBlobReadError>>,
+}
+
+impl std::fmt::Debug for VerifiedBlobStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifiedBlobStream")
+            .field("expected", &self.expected)
+            .field("byte_len", &self.byte_len)
+            .field("verdict", &self.verdict)
+            .finish_non_exhaustive()
+    }
+}
+
+impl VerifiedBlobStream {
     /// The next chunk of at most 64 KiB, or `None` once the whole body was
     /// read and its length and both digests matched. Once it answered `None`
     /// or an error, it answers that again.
@@ -171,27 +227,6 @@ impl VerifiedBlobRead {
                 Err(error)
             }
         }
-    }
-
-    /// Read the whole body into memory, answering it only once its verdict
-    /// passed.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::next_chunk`], and [`CitedBlobReadError::Unavailable`] when
-    /// the buffer for the recorded length cannot be reserved.
-    pub async fn collect(mut self) -> Result<Vec<u8>, CitedBlobReadError> {
-        let capacity = usize::try_from(self.expected.byte_len).map_err(|err| {
-            CitedBlobReadError::Unavailable(format!("reserve read buffer: {err}"))
-        })?;
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(capacity).map_err(|err| {
-            CitedBlobReadError::Unavailable(format!("reserve read buffer: {err}"))
-        })?;
-        while let Some(chunk) = self.next_chunk().await? {
-            bytes.extend_from_slice(chunk);
-        }
-        Ok(bytes)
     }
 
     /// Read the next chunk into the buffer and hash it, answering its length.
@@ -237,9 +272,8 @@ impl VerifiedBlobRead {
     }
 }
 
-/// A completed cited blob's metadata and its bytes on their way out of the
-/// store, verified as they pass ([`VerifiedBlobRead`]). No storage coordinate
-/// or presigned locator crosses this boundary.
+/// A completed cited blob's metadata and its fresh [`VerifiedBlobRead`].
+/// No storage coordinate or presigned locator crosses this boundary.
 #[derive(Debug)]
 pub struct VerifiedCitedBlobRead {
     pub cited_object_id: Uuid,

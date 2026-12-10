@@ -168,7 +168,8 @@ pub use proxiima_core::storage_ports::{
     HostStateEraseTableCount, HostStateExportReceipt, HostStateExportRequest,
     HostStateParticipantDescriptor, HostStateParticipantId, HostStateReply, HostStateReplyKind,
     HostStateRequest, HostStateWriteOrigin, HostStateWritePermit, MAX_RECONCILE_SAMPLE,
-    StateSurfaceName, UnnamedObjects, VerifiedBlobRead, VerifiedCitedBlob, VerifiedCitedBlobRead,
+    StateSurfaceName, UnnamedObjects, VerifiedBlobRead, VerifiedBlobStream, VerifiedCitedBlob,
+    VerifiedCitedBlobRead,
 };
 pub use proxiima_core::storage_ports::{
     CandidateBound, VectorCandidate, VectorCandidateFilter, VectorCandidatePage, VectorEntry,

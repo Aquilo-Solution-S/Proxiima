@@ -177,9 +177,9 @@ object-I/O endpoint or the store's identity.
 reads for workers that need integrity-checked bytes. They share authorization
 with delivery admission and verify the complete body before returning it. A
 host that writes a large file onward without holding it whole opens the read
-through `CitedBlobReadPort::open_verified` and takes its chunks; the stream
-ends only with its verdict, so the host keeps what it wrote unpublished until
-the last chunk answered it.
+through `CitedBlobReadPort::open_verified` and calls `read.bytes.into_stream()`.
+The host keeps what it wrote unpublished until `next_chunk()` returns
+`Ok(None)`, the stream's successful verdict.
 
 ## Boot a composed host
 
