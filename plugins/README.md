@@ -49,10 +49,32 @@ Its docstring describes the scenarios:
   and checks the database for a Goal of this run with two children.
 - `compaction` adds `proxiima-compaction`, compacts, and checks that the next
   turn consolidates without being asked.
+- `unasked` asks nothing of memory. Session 1 is ordinary work that mentions
+  three lasting facts in passing; a fresh session 2 gets a task that needs one
+  of them. It reports which facts were written, junk writes, recall, the
+  consolidate skill, whether session 2 used the fact from a read, and the
+  "From your memory" line. [`tests/unasked.py`](tests/unasked.py) holds the
+  synthetic fixtures and the scorer; `--self-test` checks the scorer without a
+  CLI or server. Claude Code and Codex only.
+
+`unasked` runs each session in a fresh home under the run directory, so no
+user-level instructions file, CLI memory or other plugin reaches the model,
+and it starts each CLI without `PROXIIMA_TEST_PG`. The login therefore comes
+from the environment: `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`)
+for Claude Code, and `PROXIIMA_TEST_CODEX_AUTH`, the path of a Codex
+`auth.json` that each home gets a copy of. It refuses to start while the test
+database holds a memory, so give each run an empty one, or while an
+instructions file lies above the run directory. `--standing-block FILE`
+writes FILE as both sessions' user-level instructions; Claude Code skips that
+file in the temporary directory, so pass a `--run-dir` outside it, and outside
+your home, whose `.claude` and `.codex` would count as instructions above it.
+`--with-plugin DIR` loads another plugin, such as a hook under test, and
+`--judge MODEL` has a tool-free Claude call decide what only meaning decides.
 
 ```sh
 python3 plugins/tests/run.py probe claude
 python3 plugins/tests/run.py compaction codex
+python3 plugins/tests/run.py unasked claude --run-dir /srv/unasked-run
 ```
 
 Every scenario switches off your own MCP servers for the run and refuses to
