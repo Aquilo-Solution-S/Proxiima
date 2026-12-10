@@ -170,9 +170,10 @@ impl Fixture {
             .with_cold(Arc::new(DeferPurge(Arc::new(self.store.cold_store()))))
     }
 
-    /// Make every debt due and drain it through the real store.
+    /// Make every debt due, end the claim a refused deletion kept, and drain
+    /// it through the real store.
     pub(super) async fn drain(&self) -> ColdPurgeRetryOutcome {
-        sqlx::query("UPDATE proxiima_core.cold_purge_pending SET next_attempt_at = now()")
+        sqlx::query("UPDATE proxiima_core.cold_purge_pending SET next_attempt_at = now(), purge_claimed_until = NULL")
             .execute(&self.pool)
             .await
             .expect("make debts due");

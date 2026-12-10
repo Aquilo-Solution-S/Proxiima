@@ -295,9 +295,9 @@ async fn run_race(database: &str) -> TestResult<Observation> {
         .send()
         .await
         .is_ok();
-    // A deferred post-commit attempt backed the debt off; a later drain
-    // finds it due.
-    sqlx::query("UPDATE proxiima_core.cold_purge_pending SET next_attempt_at = now()")
+    // A deferred post-commit attempt backed the debt off and kept its claim
+    // to the claim's end; a later drain finds it due and unclaimed.
+    sqlx::query("UPDATE proxiima_core.cold_purge_pending SET next_attempt_at = now(), purge_claimed_until = NULL")
         .execute(pool)
         .await?;
     let drained = pg

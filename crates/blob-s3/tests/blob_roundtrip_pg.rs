@@ -817,6 +817,16 @@ async fn stage_rechecks_terminal_upload_before_publishing_locator()
             .is_none(),
         "the canonical bytes a lost stage published are purged"
     );
+    // Abort and stage each purge after their commit. One drain at a time
+    // holds a key's deletion: the other defers, and a debt renewed while the
+    // deletion was in flight stays owed. A later drain settles it.
+    sqlx::query("UPDATE proxiima_core.cold_purge_pending SET next_attempt_at = now(), purge_claimed_until = NULL")
+        .execute(&pool)
+        .await?;
+    pg.clone()
+        .with_cold(Arc::new(store.cold_store()))
+        .retry_cold_object_purges(proxiima_storage_pg::ColdPurgeRetryOptions::default())
+        .await?;
     assert_eq!(cold_purge_debt_count(&pool).await, 0);
     assert_s3_key_versions_absent(&config, &format!("pending/{upload_id}")).await;
     let corpus_counts: (i64, i64) = sqlx::query_as(
