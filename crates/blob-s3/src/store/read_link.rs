@@ -12,7 +12,7 @@ use super::CitedBlobStore;
 use crate::BlobError;
 
 /// How long a signed read link stays valid, and so a bearer.
-pub const SIGNED_LINK_LIFETIME: Duration =
+const SIGNED_LINK_LIFETIME: Duration =
     Duration::from_secs(proxiima_core::ledger!(Proxiima.Citations.signedLinkSeconds));
 
 /// Signs read links for the store's public endpoint with its key pair. It
@@ -54,7 +54,7 @@ impl CitedBlobStore {
 
 impl ReadLinkSigner {
     /// Sign one GET of the admitted object at `now`, valid for
-    /// [`SIGNED_LINK_LIFETIME`], answered as an attachment of a
+    /// `Proxiima.Citations.signedLinkSeconds`, answered as an attachment of a
     /// non-renderable type. Each admission signs one link.
     ///
     /// # Errors
