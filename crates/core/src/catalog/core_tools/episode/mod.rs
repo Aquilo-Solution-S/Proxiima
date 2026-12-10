@@ -35,7 +35,8 @@ use crate::{
 };
 use crate::{Tool, ToolCtx, ToolError};
 
-use bind::{BindSet, EpisodeKey, EpisodeKeyParseError, parse_bind, parse_unique_keys};
+use bind::{BindSet, parse_bind, parse_unique_keys};
+pub use bind::{EpisodeKey, EpisodeKeyParseError};
 
 const MAX_REMEMBER: usize = crate::ledger!(Proxiima.Admission.episodeRememberMax);
 const MAX_STANCE: usize = crate::ledger!(Proxiima.Admission.episodeStanceMax);

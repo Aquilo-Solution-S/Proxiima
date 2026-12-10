@@ -10,16 +10,20 @@ use crate::{IdempotencyKey, ToolError};
 /// One produced-node key on the episode wire: `remember:N`, `derive`,
 /// `stance:N`, or `goal:N`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum EpisodeKey {
+pub enum EpisodeKey {
+    /// `remember:N`: the call's `remember` item `N`.
     Remember(usize),
+    /// `derive`: the call's derived Abstraction.
     Derive,
+    /// `stance:N`: the call's `stance` item `N`.
     Stance(usize),
+    /// `goal:N`: the call's `goal` item `N`; it names no memory.
     Goal(usize),
 }
 
 /// Why a string is not an [`EpisodeKey`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum EpisodeKeyParseError {
+pub enum EpisodeKeyParseError {
     /// A known prefix whose index is not a `usize`.
     NotIndex,
     /// Not `remember:N`, `derive`, `stance:N`, or `goal:N`.
