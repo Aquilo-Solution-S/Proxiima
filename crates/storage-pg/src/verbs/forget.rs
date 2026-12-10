@@ -16,7 +16,7 @@ use crate::access::upload_keys::{
     CANONICAL_PREFIX, TRANSFER_PREFIX, other_upload_implies_key_sql, upload_implied_keys_sql,
 };
 use crate::verbs::maintenance::PurgeBackoff;
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::error::map_err;
@@ -566,7 +566,7 @@ async fn clear_cold_purge_pending(
 /// just pay a network round-trip for each one, and these sets are as large as
 /// an admission's pin count or a series erase's version count.
 async fn lock_advisory_ids_tx(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut PgConnection,
     namespace: &str,
     ids: &[Uuid],
 ) -> Result<(), StorageError> {
@@ -582,7 +582,7 @@ async fn lock_advisory_ids_tx(
     )
     .bind(namespace)
     .bind(&sorted)
-    .execute(tx.as_mut())
+    .execute(&mut *tx)
     .await
     .map_err(map_err)?;
     Ok(())
@@ -596,7 +596,7 @@ async fn lock_advisory_ids_tx(
 /// serialize. Memory admission, per-entity lifecycle, and series erase acquire
 /// their complete handle set in sorted order before any lifecycle `t` lock.
 pub(crate) async fn lock_memory_handles_tx(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut PgConnection,
     handles: &[Uuid],
 ) -> Result<(), StorageError> {
     lock_advisory_ids_tx(tx, "proxiima-memory-handle:", handles).await
@@ -612,12 +612,12 @@ pub(crate) async fn lock_memory_handles_tx(
 /// also holds the shared owner fence of every owner of a target row, so a
 /// whole-owner erase, which holds that fence exclusively, needs no version lock.
 pub(crate) async fn lock_lifecycle_targets_tx(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut PgConnection,
     targets: &[Uuid],
 ) -> Result<(), StorageError> {
     sqlx::query("SELECT proxiima_core.lock_pin_targets($1)")
         .bind(targets)
-        .execute(tx.as_mut())
+        .execute(&mut *tx)
         .await
         .map_err(map_err)?;
     Ok(())
@@ -626,7 +626,7 @@ pub(crate) async fn lock_lifecycle_targets_tx(
 /// `Proxiima.ForgetRestore.footprintOrder`.
 /// The SQL trigger takes the live set as a backstop. Growth retries to preserve lock order.
 async fn lock_forget_footprint_tx(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut PgConnection,
     source_t: Uuid,
     source_handle: Uuid,
 ) -> Result<(), StorageError> {
@@ -642,7 +642,7 @@ async fn lock_forget_footprint_tx(
           ORDER BY handle",
     )
     .bind(source_t)
-    .fetch_all(tx.as_mut())
+    .fetch_all(&mut *tx)
     .await
     .map_err(map_err)?;
     let mut handles = Vec::with_capacity(1 + dependent_handles.len());
@@ -658,7 +658,7 @@ async fn lock_forget_footprint_tx(
           ORDER BY t",
     )
     .bind(source_t)
-    .fetch_all(tx.as_mut())
+    .fetch_all(&mut *tx)
     .await
     .map_err(map_err)?;
     // Recheck that every depender handle is locked before taking version locks.
@@ -688,7 +688,7 @@ async fn lock_forget_footprint_tx(
           ORDER BY t",
     )
     .bind(source_t)
-    .fetch_all(tx.as_mut())
+    .fetch_all(&mut *tx)
     .await
     .map_err(map_err)?;
     // Both queries `ORDER BY t` and exclude `source_t`, so target membership is
@@ -710,7 +710,7 @@ async fn lock_forget_footprint_tx(
 /// paths cannot form an advisory-lock cycle — a forget on a locked `t`
 /// simply queues behind the transfer (and vice versa).
 pub(crate) async fn lock_forget_memories_tx(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut PgConnection,
     ts: &[Uuid],
 ) -> Result<(), StorageError> {
     lock_lifecycle_targets_tx(tx, ts).await
@@ -719,7 +719,7 @@ pub(crate) async fn lock_forget_memories_tx(
 /// Hard erase walks stamped sidecars, then declared derived and retained legs.
 /// The stamp selects the sidecars this version wrote, including retired tables.
 async fn delete_memory_dependents(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut PgConnection,
     sidecars: &PgSidecarRegistryFrozen,
     surfaces: &OwnerSurfaces,
     sidecar_tables: &[String],
@@ -797,7 +797,7 @@ async fn delete_memory_dependents(
 
 // `Proxiima.ForgetRestore.derivedDeleteOrder`.
 async fn delete_derived_dependents(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut PgConnection,
     sidecars: &PgSidecarRegistryFrozen,
     surfaces: &OwnerSurfaces,
     t: Uuid,
@@ -817,7 +817,7 @@ async fn delete_derived_dependents(
 }
 
 async fn run_forget_legs(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut PgConnection,
     legs: Vec<(&str, &str)>,
     t: Uuid,
 ) -> Result<(), StorageError> {
@@ -825,7 +825,7 @@ async fn run_forget_legs(
         let sql = forget_leg_sql(table, key_column)?;
         sqlx::query(sql)
             .bind(t)
-            .execute(tx.as_mut())
+            .execute(&mut *tx)
             .await
             .map_err(map_err)?;
     }
@@ -881,14 +881,14 @@ fn forget_leg_sql(table: &str, key_column: &str) -> Result<SqlText, StorageError
 /// The `memory.handle` FK keeps the head on the newest forgotten version when none are live.
 /// The caller must hold the complete advisory lock for this handle.
 pub(crate) async fn sync_memory_head(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut PgConnection,
     handle: Uuid,
 ) -> Result<(), StorageError> {
     let remaining: Option<Uuid> = sqlx::query_scalar(
         "SELECT t FROM proxiima_core.memory_including_forgotten WHERE handle = $1 ORDER BY (forgotten_at IS NULL) DESC, t DESC LIMIT 1",
     )
     .bind(handle)
-    .fetch_optional(tx.as_mut())
+    .fetch_optional(&mut *tx)
     .await
     .map_err(map_err)?;
     match remaining {
@@ -896,14 +896,14 @@ pub(crate) async fn sync_memory_head(
             sqlx::query("UPDATE proxiima_core.memory_head SET t = $2 WHERE handle = $1")
                 .bind(handle)
                 .bind(t)
-                .execute(tx.as_mut())
+                .execute(&mut *tx)
                 .await
                 .map_err(map_err)?;
         }
         None => {
             sqlx::query("DELETE FROM proxiima_core.memory_head WHERE handle = $1")
                 .bind(handle)
-                .execute(tx.as_mut())
+                .execute(&mut *tx)
                 .await
                 .map_err(map_err)?;
         }
@@ -912,7 +912,7 @@ pub(crate) async fn sync_memory_head(
 }
 
 async fn probe_memory_handle_for_owner(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut PgConnection,
     t: Uuid,
     owner_id: Uuid,
 ) -> Result<Option<Uuid>, StorageError> {
@@ -922,7 +922,7 @@ async fn probe_memory_handle_for_owner(
     )
     .bind(t)
     .bind(owner_id)
-    .fetch_optional(tx.as_mut())
+    .fetch_optional(&mut *tx)
     .await
     .map_err(map_err)
 }
@@ -934,13 +934,13 @@ const LOCK_LIVE_OWNED_SQL: &str = "SELECT handle, kind FROM proxiima_core.memory
 
 /// Runs in the caller's transaction and leaves lifecycle scope before returning.
 pub(crate) async fn forget_memory(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut PgConnection,
     sidecars: &PgSidecarRegistryFrozen,
     surfaces: &OwnerSurfaces,
     t: Uuid,
     expected_owner_id: Uuid,
 ) -> Result<(), StorageError> {
-    forget_marked(tx, sidecars, surfaces, t, expected_owner_id, None).await
+    found(forget_marked(tx, sidecars, surfaces, t, expected_owner_id, None).await?)
 }
 
 pub(crate) async fn forget_memory_oneshot_in_transaction(
@@ -959,55 +959,136 @@ pub(crate) async fn forget_memory_oneshot_in_transaction(
         &OwnerId::from(reach.owner_id),
     )
     .await?;
-    forget_marked(
-        &mut tx,
-        sidecars,
-        surfaces,
-        t,
-        reach.owner_id,
-        Some(&reach.kinds),
-    )
-    .await?;
+    found(
+        forget_marked(
+            &mut tx,
+            sidecars,
+            surfaces,
+            t,
+            reach.owner_id,
+            Some(&reach.kinds),
+        )
+        .await?,
+    )?;
     crate::write_wake::commit(tx).await
 }
 
+/// A forget verb answers a `t` it found nothing live to forget at as absent.
+fn found(forgot: bool) -> Result<(), StorageError> {
+    if forgot {
+        Ok(())
+    } else {
+        Err(StorageError::NotFound)
+    }
+}
+
+/// The memory forget a host runs on its own platform transaction, with the
+/// sidecar registry and surfaces this storage booted with. It grants nothing
+/// by itself: only a host holds a platform connection to call it on.
+#[derive(Clone)]
+pub struct HostMemoryForget(std::sync::Arc<(PgSidecarRegistryFrozen, OwnerSurfaces)>);
+
+impl std::fmt::Debug for HostMemoryForget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostMemoryForget").finish_non_exhaustive()
+    }
+}
+
+impl HostMemoryForget {
+    pub(crate) fn new(sidecars: PgSidecarRegistryFrozen, surfaces: OwnerSurfaces) -> Self {
+        Self(std::sync::Arc::new((sidecars, surfaces)))
+    }
+
+    /// The forget of a storage that registers no spiice: the core sidecars
+    /// and spiice #0's surfaces, for a host's tests that run without a boot.
+    #[cfg(feature = "testkit")]
+    #[must_use]
+    pub fn for_tests() -> Self {
+        Self::new(crate::core_pg_sidecars(), crate::spiice_0_surfaces())
+    }
+
+    /// Forget each memory of `ts` that `owner` holds live, on the caller's
+    /// platform transaction, by the steps every forget takes
+    /// (`Proxiima.ForgetRestore.retainedOnForget`): the owner's route
+    /// revision lock, then for each `t` in ascending order its lifecycle
+    /// scope, the owner's shared fence and the forget footprint locks, the
+    /// `forgotten_at` mark, its derived dependents, its undelivered
+    /// publications, and its series head. A `t` the owner does not hold, or
+    /// holds forgotten already, is skipped. Answers the forgotten `t`s.
+    ///
+    /// No authorization runs: the host vouches for this forget as for its
+    /// own rows. This function never begins, commits, rolls back, retries or
+    /// sets a scope; on a retryable error, the caller retries its whole
+    /// transaction. Every effect is a row of that transaction, and a forget
+    /// enqueues nothing a drain claims, so no call follows the commit.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Retryable`] when a dependent footprint grew while its
+    /// locks were taken, and the database's error otherwise.
+    pub async fn forget_memories_on_connection(
+        &self,
+        conn: &mut PgConnection,
+        owner: OwnerId,
+        ts: &[Uuid],
+    ) -> Result<Vec<Uuid>, StorageError> {
+        let mut ts = ts.to_vec();
+        ts.sort_unstable();
+        ts.dedup();
+        crate::verbs::fact_embeddings::hold_route_revision_tx(conn, &owner).await?;
+        let (sidecars, surfaces) = self.0.as_ref();
+        let mut forgotten = Vec::with_capacity(ts.len());
+        for t in ts {
+            if forget_marked(conn, sidecars, surfaces, t, owner.into_inner(), None).await? {
+                forgotten.push(t);
+            }
+        }
+        Ok(forgotten)
+    }
+}
+
+/// Forget `t` when `expected_owner_id` holds it live and, under `kinds`, of
+/// one of them; answers whether it did.
 async fn forget_marked(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut PgConnection,
     sidecars: &PgSidecarRegistryFrozen,
     surfaces: &OwnerSurfaces,
     t: Uuid,
     expected_owner_id: Uuid,
     kinds: Option<&[PgMemoryKind]>,
-) -> Result<(), StorageError> {
-    let lifecycle = crate::lifecycle_scope::PgLifecycleScope::enter(tx.as_mut()).await?;
+) -> Result<bool, StorageError> {
+    let lifecycle = crate::lifecycle_scope::PgLifecycleScope::enter(&mut *tx).await?;
     let result = forget_in_lifecycle(tx, sidecars, surfaces, t, expected_owner_id, kinds).await;
-    lifecycle.finish(tx.as_mut(), result).await
+    lifecycle.finish(&mut *tx, result).await
 }
 
 async fn forget_in_lifecycle(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut PgConnection,
     sidecars: &PgSidecarRegistryFrozen,
     surfaces: &OwnerSurfaces,
     t: Uuid,
     expected_owner_id: Uuid,
     kinds: Option<&[PgMemoryKind]>,
-) -> Result<(), StorageError> {
+) -> Result<bool, StorageError> {
     lock_owner_fence_shared_tx(tx, &OwnerId::from(expected_owner_id)).await?;
-    let handle = probe_memory_handle_for_owner(tx, t, expected_owner_id)
-        .await?
-        .ok_or(StorageError::NotFound)?;
+    let Some(handle) = probe_memory_handle_for_owner(tx, t, expected_owner_id).await? else {
+        return Ok(false);
+    };
     lock_forget_footprint_tx(tx, t, handle).await?;
-    let (locked_handle, kind): (Uuid, PgMemoryKind) = sqlx::query_as(LOCK_LIVE_OWNED_SQL)
-        .bind(t)
-        .bind(expected_owner_id)
-        .fetch_optional(tx.as_mut())
-        .await
-        .map_err(map_err)?
-        .ok_or(StorageError::NotFound)?;
+    let Some((locked_handle, kind)): Option<(Uuid, PgMemoryKind)> =
+        sqlx::query_as(LOCK_LIVE_OWNED_SQL)
+            .bind(t)
+            .bind(expected_owner_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_err)?
+    else {
+        return Ok(false);
+    };
     // Recheck the series after taking its locks.
-    // Absent, foreign or above-ceiling rows answer `NotFound` (`Proxiima.OwnerAuthority.covers`).
+    // Absent, foreign or above-ceiling rows are not forgotten (`Proxiima.OwnerAuthority.covers`).
     if locked_handle != handle || kinds.is_some_and(|kinds| !kinds.contains(&kind)) {
-        return Err(StorageError::NotFound);
+        return Ok(false);
     }
     // `Proxiima.ForgetRestore.retainedOnForget`.
     sqlx::query(
@@ -1017,12 +1098,13 @@ async fn forget_in_lifecycle(
     )
     .bind(t)
     .bind(expected_owner_id)
-    .execute(tx.as_mut())
+    .execute(&mut *tx)
     .await
     .map_err(map_err)?;
     delete_derived_dependents(tx, sidecars, surfaces, t).await?;
     crate::verbs::publication_outbox::cancel_undelivered_for_forget(tx, t).await?;
-    sync_memory_head(tx, handle).await
+    sync_memory_head(tx, handle).await?;
+    Ok(true)
 }
 
 /// The owner's row for `t`, locked, in either state.

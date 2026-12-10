@@ -5,7 +5,7 @@ use std::sync::Arc;
 use proxiima_blob_s3::CitedBlobStore;
 use proxiima_core::storage_ports::publication::{OriginScope, PublicationOriginEligibilityPort};
 use proxiima_core::{Engine, OwnerId, SpiiceRegistryFrozen, SpiiceServiceError, SpiiceServices};
-pub use proxiima_storage_pg::HostOwnerTransactions;
+pub use proxiima_storage_pg::{HostMemoryForget, HostOwnerTransactions};
 use proxiima_storage_pg::{PgHostStateEraseContext, PgPlatformScope, PgSidecarRegistryFrozen};
 use sqlx::PgPool;
 
@@ -28,6 +28,7 @@ pub struct ProxiimaHost {
     pub(crate) platform_scope: PgPlatformScope,
     pub(crate) pg_sidecars: Arc<PgSidecarRegistryFrozen>,
     pub(crate) erase_context: PgHostStateEraseContext,
+    pub(crate) memory_forget: HostMemoryForget,
     pub(crate) origin_scope: OriginScope,
     pub(crate) publication_origin_eligibility: Arc<dyn PublicationOriginEligibilityPort>,
     pub(crate) blobs: Option<CitedBlobStore>,
@@ -113,6 +114,14 @@ impl ProxiimaHost {
         self.erase_context.clone()
     }
 
+    /// The memory forget a host runs on its own platform transaction, with
+    /// the boot-frozen sidecar registry and surfaces. It grants nothing by
+    /// itself: the caller supplies the platform connection.
+    #[must_use]
+    pub fn memory_forget_for_host(&self) -> HostMemoryForget {
+        self.memory_forget.clone()
+    }
+
     /// This installation's minted identity, for a host that forwards the
     /// outbox to its own broker: it stamps this on its copies, and its cleaner
     /// ignores any message that does not carry it (docs/host-integration.md).
@@ -175,6 +184,7 @@ impl ProxiimaHost {
                 proxiima_core::owner_inverse::OwnerSurfaces::from_surfaces(Vec::new()),
             )
             .expect("empty fixture registry has no host lifecycle tables"),
+            memory_forget: HostMemoryForget::for_tests(),
             origin_scope: OriginScope::new(uuid::Uuid::nil()),
             publication_origin_eligibility: Arc::new(IneligibleForTests),
             blobs: None,

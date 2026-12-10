@@ -1763,6 +1763,13 @@ existing idempotency boundary, and describe a retry as a new attempt rather
 than replaying the lost receipt. For hard deletion rules see [data and
 erasure](data-and-erasure.md).
 
+A host that forgets memories as part of a write of its own, so that both
+commit or neither does, calls
+`host.memory_forget_for_host().forget_memories_on_connection(&mut *tx, owner, &ts)`
+on its platform transaction. It takes the forget verb's steps without its
+authorization, skips what it cannot forget, and leaves commit and retry to the
+host; its rustdoc states the contract.
+
 ## Verify an embedded host
 
 ```sh

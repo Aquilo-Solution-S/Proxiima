@@ -167,3 +167,112 @@ async fn forgetting_the_series_head_makes_the_previous_version_head() {
         "the forgotten head stays as a row"
     );
 }
+
+/// `forgotten_at` of `t`, read past every policy.
+async fn forgotten_at(pool: &sqlx::PgPool, t: Uuid) -> Option<time::OffsetDateTime> {
+    sqlx::query_scalar("SELECT forgotten_at FROM proxiima_core.memory WHERE t = $1")
+        .bind(t)
+        .fetch_one(pool)
+        .await
+        .expect("forgotten_at")
+}
+
+/// A host's forget on its own transaction takes every step the forget verb
+/// takes, skips what it cannot forget, and leaves the commit to the host.
+#[tokio::test]
+async fn a_host_forget_on_its_transaction_forgets_as_the_verb_does() {
+    let (pg, _db) = fresh_pg("forget_host_connection").await;
+    let pool = pg.pool_for_tests().clone();
+    let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+    let permit = OwnerWritePermit::new_for_tests(owner, MemoryKind::Fact);
+    let first = pg
+        .ingest_fact_atomic(&permit, &draft(None), None)
+        .await
+        .expect("first");
+    let mut later = draft(None);
+    later.handle = Some(first.handle);
+    let head = pg
+        .ingest_fact_atomic(&permit, &later, None)
+        .await
+        .expect("head")
+        .memory_id
+        .into_inner();
+    sqlx::query("DELETE FROM proxiima_core.embedding_jobs WHERE entity_id = $1")
+        .bind(head)
+        .execute(&pool)
+        .await
+        .expect("clear jobs");
+    create_embedding(
+        &pg,
+        owner,
+        proxiima_core::MemoryId::new(head),
+        "test-embed",
+        1,
+    )
+    .await
+    .expect("embedding and head");
+    let earlier = pg
+        .ingest_fact_atomic(&permit, &draft(None), None)
+        .await
+        .expect("earlier")
+        .memory_id;
+    MemoryAuthoringPort::forget_memory(&pg, &permit, earlier)
+        .await
+        .expect("forget earlier");
+    let earlier = earlier.into_inner();
+    let earlier_at = forgotten_at(&pool, earlier).await;
+    let stranger = OwnerId::from(UserId::new(Uuid::now_v7()));
+    let foreign = pg
+        .ingest_fact_atomic(
+            &OwnerWritePermit::new_for_tests(stranger, MemoryKind::Fact),
+            &draft(None),
+            None,
+        )
+        .await
+        .expect("foreign")
+        .memory_id
+        .into_inner();
+    let absent = Uuid::now_v7();
+
+    let forget = pg.memory_forget_for_host();
+    let mut tx = pool.begin().await.expect("begin");
+    let forgotten = forget
+        .forget_memories_on_connection(&mut tx, owner, &[absent, foreign, earlier, head, head])
+        .await
+        .expect("host forget");
+    assert_eq!(
+        forgotten,
+        vec![head],
+        "only the live memory the owner holds is forgotten, once"
+    );
+    assert_eq!(
+        forgotten_at(&pool, head).await,
+        None,
+        "the forget has not committed the caller's transaction"
+    );
+    tx.commit().await.expect("commit");
+
+    assert!(forgotten_at(&pool, head).await.is_some());
+    assert_eq!(
+        forgotten_at(&pool, earlier).await,
+        earlier_at,
+        "a forgotten memory keeps when it was forgotten"
+    );
+    assert_eq!(forgotten_at(&pool, foreign).await, None);
+    let (vectors, heads): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM proxiima_core.embeddings WHERE entity_id = $1),
+                (SELECT count(*) FROM proxiima_core.embedding_heads WHERE entity_id = $1)",
+    )
+    .bind(head)
+    .fetch_one(&pool)
+    .await
+    .expect("count");
+    assert_eq!((vectors, heads), (0, 0), "its derived rows are deleted");
+    let series_head: Uuid =
+        sqlx::query_scalar("SELECT t FROM proxiima_core.memory_head WHERE handle = $1")
+            .bind(first.handle)
+            .fetch_one(&pool)
+            .await
+            .expect("series head");
+    assert_eq!(series_head, first.memory_id.into_inner());
+}

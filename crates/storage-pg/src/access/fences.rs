@@ -3,7 +3,7 @@
 use crate::error::map_err;
 use proxiima_core::scope::ScopeKind;
 use proxiima_core::{OwnerId, StorageError};
-use sqlx::{Postgres, Transaction};
+use sqlx::{PgConnection, Postgres, Transaction};
 
 /// Take the tables a schema evolution locks, in its order, before an erase or
 /// an owner import takes its first fence.
@@ -51,7 +51,7 @@ pub(crate) async fn lock_evolution_tables_tx(
 /// Returns [`StorageError`] when Postgres cannot acquire the transaction
 /// advisory lock.
 pub async fn lock_owner_fence_shared_tx(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut PgConnection,
     owner: &OwnerId,
 ) -> Result<(), StorageError> {
     lock_owner_fences(tx, std::slice::from_ref(owner), false).await
@@ -149,7 +149,7 @@ pub(crate) async fn lock_owner_fences_exclusive_tx(
 /// the exclusive-owner record and the refusal of a removed owner live in
 /// `proxiima_core.lock_owner_fences`.
 async fn lock_owner_fences(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut PgConnection,
     owners: &[OwnerId],
     exclusive: bool,
 ) -> Result<(), StorageError> {
@@ -157,7 +157,7 @@ async fn lock_owner_fences(
     sqlx::query("SELECT proxiima_core.lock_owner_fences($1, $2)")
         .bind(&ids)
         .bind(exclusive)
-        .execute(&mut **tx)
+        .execute(tx)
         .await
         .map_err(map_err)?;
     Ok(())

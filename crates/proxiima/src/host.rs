@@ -25,7 +25,7 @@ pub use crate::migrations::{
     run_core_and_spiice_migrations, run_core_and_spiice_migrations_with_policy,
 };
 pub use crate::owner_access::{ForwarderPolicy, OwnerRegistry};
-pub use crate::proxiima_host::{HostOwnerTransactions, ProxiimaHost};
+pub use crate::proxiima_host::{HostMemoryForget, HostOwnerTransactions, ProxiimaHost};
 /// Retention rows ([`crate::RunningProxiima::retention`]) and the stock
 /// host's route that erases what a row's cutoff ages out.
 pub use crate::retention_http::{OWNER_ERASE_PATH, RETENTION_ERASE_PATH};
