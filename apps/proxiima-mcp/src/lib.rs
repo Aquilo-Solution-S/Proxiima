@@ -434,7 +434,8 @@ fn write_import_receipt(
 /// Reconcile the blob store against the rows that name it, and print what
 /// disagrees.
 ///
-/// Reconciliation can record purge debt for a late canonical object.
+/// Reconciliation can record purge debt for a late canonical object, and
+/// for an old one no row names when the operator asks for that sweep.
 /// The owner and key fences protect that write.
 ///
 /// Alert on the `missing=` count to detect missing objects.
@@ -455,7 +456,7 @@ async fn run_maintain_blobs(
         .await?;
     let outcome = match built.blobs() {
         Some(store) => store
-            .reconcile_all(built.system_authority())
+            .reconcile_all(built.system_authority(), config.unnamed)
             .await
             .map_err(|err| ProxiimaError::Storage(err.into())),
         None => Err(ProxiimaError::Config(

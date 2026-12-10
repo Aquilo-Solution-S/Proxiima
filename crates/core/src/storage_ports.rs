@@ -54,7 +54,7 @@ pub use cited_blob_read::{
 pub use cited_blob_reconcile::{
     CitedBlobMissingObject, CitedBlobOwnerMissingObject, CitedBlobOwnerReconcileOutcome,
     CitedBlobOwnerReconcilePort, CitedBlobOwnerReconcileService, CitedBlobReconcileOutcome,
-    CitedBlobReconcilePort, MAX_RECONCILE_SAMPLE,
+    CitedBlobReconcilePort, MAX_RECONCILE_SAMPLE, UnnamedObjects,
 };
 pub use cursors::SourceCursorPort;
 pub use delegated_authority::{

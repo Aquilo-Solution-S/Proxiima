@@ -1,7 +1,7 @@
 use aws_sdk_s3::Client;
 use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
 use proxiima_core::{
-    EndpointUrlError, EndpointUrlPolicy, PlaintextHosts, ProcessEnv, Setting,
+    EndpointUrlError, EndpointUrlPolicy, ObjectCallDeadline, PlaintextHosts, ProcessEnv, Setting,
     validate_endpoint_url_for_hosts,
 };
 
@@ -224,14 +224,23 @@ impl S3RuntimeConfig {
         }
     }
 
-    /// Build the internal object-I/O client solely from configured values.
+    /// Build the internal object-I/O client solely from configured values,
+    /// each operation abandoned after [`ObjectCallDeadline::DEFAULT`].
     #[must_use]
     pub fn client(&self) -> Client {
-        self.client_for_endpoint(self.endpoint_url.as_deref())
+        self.bounded_client(ObjectCallDeadline::DEFAULT)
     }
 
-    fn client_for_endpoint(&self, endpoint_url: Option<&str>) -> Client {
+    /// Build the internal object-I/O client solely from configured values,
+    /// each operation, every retry included, abandoned after `deadline`.
+    #[must_use]
+    pub fn bounded_client(&self, deadline: ObjectCallDeadline) -> Client {
         let mut builder = aws_sdk_s3::Config::builder()
+            .timeout_config(
+                aws_sdk_s3::config::timeout::TimeoutConfig::builder()
+                    .operation_timeout(deadline.get())
+                    .build(),
+            )
             .behavior_version(BehaviorVersion::latest())
             .region(Region::new(self.region.clone()))
             .force_path_style(self.force_path_style)
@@ -243,7 +252,7 @@ impl S3RuntimeConfig {
                 "proxiima-s3-config",
             ));
         // Object I/O and upload signing use the configured endpoint or the AWS resolver.
-        if let Some(endpoint_url) = endpoint_url {
+        if let Some(endpoint_url) = self.endpoint_url.as_deref() {
             builder = builder.endpoint_url(endpoint_url);
         }
         Client::from_conf(builder.build())

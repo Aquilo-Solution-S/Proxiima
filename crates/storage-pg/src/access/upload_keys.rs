@@ -204,33 +204,53 @@ pub(crate) async fn blob_upload_object_keys(
         .map_err(map_err)
 }
 
-/// The first of `locators` whose key the purge queue owes, so a purge would
-/// remove it.
+/// The first of `locators` whose key `lease` no longer holds: its lease
+/// ended, passed to another import, or another debt owes the key. Every
+/// queue row on the keys is locked for the transaction first, and the lease
+/// read after: a drain or an erase that reaches a row then waits for the
+/// commit, and sees the receipts it wrote.
 ///
 /// # Errors
 ///
 /// A storage error when the read fails.
-pub(crate) async fn first_owed_key(
+pub(crate) async fn first_unleased_key(
     tx: &mut Transaction<'_, Postgres>,
     locators: &[proxiima_core::FileLocator],
+    lease: proxiima_core::ImportLease,
 ) -> Result<Option<String>, StorageError> {
-    if locators.is_empty() {
-        return Ok(None);
-    }
     let (stores, keys): (Vec<&str>, Vec<&str>) = locators
         .iter()
         .map(|locator| (locator.object_store().as_str(), locator.object_key()))
         .unzip();
-    sqlx::query_scalar(
-        "SELECT p.object_key
+    sqlx::query(
+        "SELECT 1
            FROM proxiima_core.cold_purge_pending p
            JOIN unnest($1::text[], $2::text[]) AS placed(object_store, object_key)
              USING (object_store, object_key)
-          ORDER BY p.object_key
+          ORDER BY p.object_store, p.object_key
+            FOR UPDATE OF p",
+    )
+    .bind(&stores)
+    .bind(&keys)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_err)?;
+    sqlx::query_scalar(
+        "SELECT placed.object_key
+           FROM unnest($1::text[], $2::text[]) AS placed(object_store, object_key)
+          WHERE NOT EXISTS (
+                    SELECT 1 FROM proxiima_core.cold_purge_pending p
+                     WHERE p.object_store = placed.object_store
+                       AND p.object_key = placed.object_key
+                       AND p.import_lease = $3
+                       AND p.lease_until > clock_timestamp()
+                )
+          ORDER BY placed.object_key
           LIMIT 1",
     )
     .bind(&stores)
     .bind(&keys)
+    .bind(lease.id())
     .fetch_optional(&mut **tx)
     .await
     .map_err(map_err)

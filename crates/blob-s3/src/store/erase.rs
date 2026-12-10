@@ -40,6 +40,27 @@ pub(super) async fn purge_exact_key(
     purge_versions(client, bucket, key).await
 }
 
+/// [`purge_exact_key`], and for a key that lists nothing, a delete of its
+/// `null` version all the same: the answer that nothing was there is then a
+/// deletion the provider acknowledged, not a listing a write still in flight
+/// could overtake. On a versioned bucket that delete leaves no marker.
+pub(super) async fn delete_exact_key(
+    client: &aws_sdk_s3::Client,
+    bucket: &str,
+    key: &str,
+) -> Result<u64, StorageError> {
+    let versions = purge_versions(client, bucket, key).await?;
+    if versions == 0 {
+        let null = ObjectIdentifier::builder()
+            .key(key)
+            .version_id("null")
+            .build()
+            .map_err(|e| StorageError::Internal(format!("delete identifier: {e}")))?;
+        delete_batch(client, bucket, vec![null], key).await?;
+    }
+    Ok(versions)
+}
+
 async fn purge_versions(
     client: &aws_sdk_s3::Client,
     bucket: &str,
@@ -93,32 +114,8 @@ async fn purge_versions(
         // `delete_objects`' 1000-identifier limit, so one batch per page fits.
         let identifiers = version_identifiers(&page, listing_prefix)?;
         if !identifiers.is_empty() {
-            let batch = Delete::builder()
-                .set_objects(Some(identifiers.clone()))
-                .build()
-                .map_err(|e| StorageError::Internal(format!("delete batch: {e}")))?;
-            let response = client
-                .delete_objects()
-                .bucket(bucket)
-                .delete(batch)
-                .send()
-                .await
-                .map_err(|e| {
-                    StorageError::Unavailable(format!("delete objects under {listing_prefix}: {e}"))
-                })?;
-            let errors = response.errors();
-            if !errors.is_empty() {
-                let first = errors
-                    .first()
-                    .and_then(aws_sdk_s3::types::Error::message)
-                    .unwrap_or("unknown");
-                return Err(StorageError::Unavailable(format!(
-                    "delete objects under {listing_prefix} reported {} error(s): {first}",
-                    errors.len()
-                )));
-            }
-            validate_delete_acknowledgements(&identifiers, response.deleted(), listing_prefix)?;
-            deleted = deleted.saturating_add(count_u64(response.deleted().len()));
+            let acknowledged = delete_batch(client, bucket, identifiers, listing_prefix).await?;
+            deleted = deleted.saturating_add(acknowledged);
         }
 
         if page.is_truncated() != Some(true) {
@@ -126,6 +123,42 @@ async fn purge_versions(
         }
     }
     Ok(deleted)
+}
+
+/// Delete exactly `identifiers`, and count the acknowledged deletions once
+/// every one of them is acknowledged.
+async fn delete_batch(
+    client: &aws_sdk_s3::Client,
+    bucket: &str,
+    identifiers: Vec<ObjectIdentifier>,
+    listing_prefix: &str,
+) -> Result<u64, StorageError> {
+    let batch = Delete::builder()
+        .set_objects(Some(identifiers.clone()))
+        .build()
+        .map_err(|e| StorageError::Internal(format!("delete batch: {e}")))?;
+    let response = client
+        .delete_objects()
+        .bucket(bucket)
+        .delete(batch)
+        .send()
+        .await
+        .map_err(|e| {
+            StorageError::Unavailable(format!("delete objects under {listing_prefix}: {e}"))
+        })?;
+    let errors = response.errors();
+    if !errors.is_empty() {
+        let first = errors
+            .first()
+            .and_then(aws_sdk_s3::types::Error::message)
+            .unwrap_or("unknown");
+        return Err(StorageError::Unavailable(format!(
+            "delete objects under {listing_prefix} reported {} error(s): {first}",
+            errors.len()
+        )));
+    }
+    validate_delete_acknowledgements(&identifiers, response.deleted(), listing_prefix)?;
+    Ok(count_u64(response.deleted().len()))
 }
 
 fn validate_delete_acknowledgements(

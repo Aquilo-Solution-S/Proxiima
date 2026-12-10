@@ -1391,7 +1391,9 @@ async fn failed_cold_purge_is_attributed_and_bounded_retry_clears_audit() {
         for (count, error) in &attempts {
             assert_eq!(*count, 1, "each failure is recorded once");
             assert!(
-                error.as_deref().is_some_and(|e| e.contains("delete refused")),
+                error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("delete refused")),
                 "{error:?}"
             );
         }
@@ -1407,8 +1409,13 @@ async fn failed_cold_purge_is_attributed_and_bounded_retry_clears_audit() {
             (0, 4),
             "a backed-off debt is not retried early"
         );
+        // A refused deletion settles nothing, so its claim holds to its end
+        // (`docs/data-and-erasure.md`): the backoffs and the claims run out.
         sqlx::query(
-            "UPDATE proxiima_core.cold_purge_pending SET next_attempt_at = now() - interval '1 second'",
+            "UPDATE proxiima_core.cold_purge_pending
+                SET next_attempt_at = now() - interval '1 second',
+                    purge_claimed_until = CASE WHEN purge_claimed_until IS NULL THEN NULL
+                                               ELSE now() - interval '1 second' END",
         )
         .execute(pool)
         .await?;

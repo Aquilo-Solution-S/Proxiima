@@ -338,6 +338,7 @@ async fn assert_each_maintenance_command_requires_migrate(
             run_maintain_blobs(
                 MaintainBlobsConfig {
                     database_url: runtime_url.to_owned(),
+                    unnamed: proxiima::UnnamedObjects::Keep,
                 },
                 &lookup,
             )

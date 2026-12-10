@@ -810,6 +810,16 @@ pub async fn dump_database(
                 // asserts that a transfer carries the column.
                 object.remove("not_carried");
             }
+            if table == "cold_purge_pending"
+                && let Some(object) = row.as_object_mut()
+            {
+                // 0088 adds an import's lease and a drain's claim; the corpus
+                // places no import and drains nothing, and `purge_backoff`
+                // and the blob store's archive import tests assert them.
+                object.remove("import_lease");
+                object.remove("lease_until");
+                object.remove("purge_claimed_until");
+            }
             lines.push(canonical(&row));
         }
         // `normalize` numbers ids by first appearance, so the order rows are

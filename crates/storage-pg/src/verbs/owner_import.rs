@@ -650,35 +650,43 @@ fn table_levels(
     Ok(level)
 }
 
-/// `staged`'s rows read through the store's row contract: every column the
-/// export carries present, none this store lacks, each value taken by its
-/// column's type, the owner bound where the export omits it and the
-/// generated columns left to the store.
 /// Every placed object stays: under its key lock, taken after the owner's
-/// fence as every writer of the key takes it, no purge debt names it and
-/// the object store still holds it. A debt queued later sees this import's
-/// receipts and is not queued (`Proxiima.ObjectMaintenance.purgeOrder`).
+/// fence as every writer of the key takes it, the object store still holds
+/// it, and the import's lease on it still runs, held under its row lock
+/// until the receipts this transaction writes name the object. A debt
+/// queued meanwhile, such as an erase's, makes the lease due and is refused
+/// here, or waits for the commit, after which the drain keeps what a
+/// receipt names (`Proxiima.ObjectMaintenance.purgeOrder`).
 async fn objects_kept(
     tx: &mut Transaction<'static, Postgres>,
     objects: &PlacedObjects<'_>,
 ) -> Refusable<()> {
+    let Some(lease) = objects.lease() else {
+        return Ok(Ok(()));
+    };
     let locators = objects.locators();
     let keys: Vec<String> = locators
         .iter()
         .map(|locator| locator.object_key().to_owned())
         .collect();
     crate::access::fences::lock_object_keys_tx(tx, &keys).await?;
-    if let Some(object_key) = crate::access::upload_keys::first_owed_key(tx, locators).await? {
-        return Ok(Err(OwnerImportRefusal::ObjectOwed { object_key }));
-    }
     if let Some(locator) = objects.first_absent().await? {
         return Ok(Err(OwnerImportRefusal::ObjectAbsent {
             object_key: locator.object_key().to_owned(),
         }));
     }
+    if let Some(object_key) =
+        crate::access::upload_keys::first_unleased_key(tx, locators, lease).await?
+    {
+        return Ok(Err(OwnerImportRefusal::ObjectOwed { object_key }));
+    }
     Ok(Ok(()))
 }
 
+/// `staged`'s rows read through the store's row contract: every column the
+/// export carries present, none this store lacks, each value taken by its
+/// column's type, the owner bound where the export omits it and the
+/// generated columns left to the store.
 async fn bound_rows(
     tx: &mut Transaction<'static, Postgres>,
     staged: &StagedSurface,

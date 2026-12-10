@@ -2,6 +2,8 @@ use std::net::SocketAddr;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 
+use proxiima::UnnamedObjects;
+
 pub const DEFAULT_BIND: &str = proxiima_core::ledger!(Proxiima.Transport.canonicalBind);
 pub const DEFAULT_DATABASE_URL: &str =
     proxiima_core::ledger!(Proxiima.Repository.mcpDefaultDatabaseUrl);
@@ -65,7 +67,9 @@ Maintenance:
                            artefacts whose object is gone, objects no row
                            claims, and rows naming another store. Deletes
                            and repairs nothing directly; owes a canonical
-                           object only an aborted or expired upload implies
+                           object only an aborted or expired upload implies,
+                           and with --sweep-unnamed-objects an old one no
+                           row names
 
 Endpoint:
   http://127.0.0.1:31415/mcp
@@ -142,6 +146,11 @@ version or a backup still has them. One exception: it records purge debt for
 a canonical object only an aborted or expired upload implies (counted as
 newly-owed), and the drain removes it.
 
+With --sweep-unnamed-objects it also owes a canonical object that no row and
+no purge debt names once it is older than a day (an owner import's lease).
+After restoring PostgreSQL alone, that deletes every object uploaded since
+the restored point: restore the object store to the same point first.
+
 Reports three separate numbers, which are three different problems:
   missing   an artefact the corpus claims to hold whose object is absent.
             A CITATION THAT CANNOT BE RESOLVED. This is the one to alert on
@@ -150,7 +159,8 @@ Reports three separate numbers, which are three different problems:
   owed      objects with purge debt: the drain removes them
   newly-owed
             canonical objects only an aborted or expired upload implies,
-            put after it ended: owed now, so the drain removes them
+            put after it ended, and with --sweep-unnamed-objects the old
+            ones no row names: owed now, so the drain removes them
   stale-transfers
             pending/ transfer keys no in-flight upload claims
   foreign   rows naming another bucket, or any key other than the one
@@ -163,6 +173,7 @@ the database has no relation to.
 
 Optional:
   --database-url <URL>     Postgres URL (defaults to DATABASE_URL or proxiima_dev)
+  --sweep-unnamed-objects  Also owe old canonical objects no row names
   -h, --help               Print this help
 ";
 
@@ -498,12 +509,15 @@ pub fn parse_maintain_args<I: IntoIterator<Item = String>>(
 /// to and be told, truthfully and uselessly, that every artefact is missing.
 pub struct MaintainBlobsConfig {
     pub database_url: String,
+    /// Kept unless `--sweep-unnamed-objects` asks for the sweep.
+    pub unnamed: UnnamedObjects,
 }
 
 impl std::fmt::Debug for MaintainBlobsConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MaintainBlobsConfig")
             .field("database_url", &"<redacted>")
+            .field("unnamed", &self.unnamed)
             .finish()
     }
 }
@@ -515,15 +529,20 @@ pub fn parse_maintain_blobs_args<I: IntoIterator<Item = String>>(
     args: I,
 ) -> Result<MaintainBlobsConfig, ArgsError> {
     let mut database_url: Option<String> = None;
+    let mut unnamed = UnnamedObjects::Keep;
     let mut flags = Flags::new(args);
     while let Some(flag) = flags.next_flag()? {
         match flag.as_str() {
             "--database-url" => database_url = Some(flags.value("--database-url")?),
+            "--sweep-unnamed-objects" => unnamed = UnnamedObjects::Owe,
             other => return Err(unknown_flag(other)),
         }
     }
     let database_url = database_url.unwrap_or_else(database_url_from_env);
-    Ok(MaintainBlobsConfig { database_url })
+    Ok(MaintainBlobsConfig {
+        database_url,
+        unnamed,
+    })
 }
 
 /// # Errors
@@ -672,6 +691,10 @@ mod tests {
         let cfg = parse_maintain_blobs_args(["--database-url".into(), "postgres://x/y".into()])
             .expect("valid args");
         assert_eq!(cfg.database_url, "postgres://x/y");
+        assert_eq!(cfg.unnamed, UnnamedObjects::Keep);
+        let cfg =
+            parse_maintain_blobs_args(["--sweep-unnamed-objects".into()]).expect("valid args");
+        assert_eq!(cfg.unnamed, UnnamedObjects::Owe);
 
         // The bucket is deliberately NOT a flag: it must be the one the host
         // writes to, and a mismatched pair would report total loss with a

@@ -30,7 +30,8 @@
 //! ended, so no upload can still commit a row for it. The global reconcile
 //! records purge debt for it (`newly_owed_objects`), under the owner and key
 //! fences and after checking that no live row implies it, and the drain
-//! removes it.
+//! removes it. A canonical object no row names at all is owed the same way
+//! only when the caller asks for that sweep ([`UnnamedObjects::Owe`]).
 
 use std::sync::Arc;
 
@@ -46,6 +47,24 @@ use crate::storage::StorageError;
 /// the number and enough keys to recognise the cause.
 pub const MAX_RECONCILE_SAMPLE: usize =
     crate::ledger!(Proxiima.ObjectMaintenance.reconcileSampleMax);
+
+/// What a global reconcile does with a canonical object that no upload row
+/// and no purge debt names and that is older than an owner import's lease
+/// (`Proxiima.ObjectMaintenance.reconcileCanonical`).
+///
+/// Such an object is a placement the store applied after its import's lease
+/// was drained, bytes whose rows were erased from the database alone, or an
+/// object uploaded after the point a PostgreSQL-only restore went back to.
+/// The reconcile cannot tell these apart, so owing them is the caller's
+/// explicit choice: after a PostgreSQL-only restore, [`Self::Owe`] deletes
+/// every object uploaded since.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnnamedObjects {
+    /// Report them as orphans and leave them in place.
+    Keep,
+    /// Owe them as purge debt, so the drain deletes them.
+    Owe,
+}
 
 /// An artefact the corpus claims to hold whose object is not in the store.
 ///
@@ -73,20 +92,22 @@ pub struct CitedBlobReconcileOutcome {
     pub missing_objects: u64,
     /// Newest completed losses first, bounded by [`MAX_RECONCILE_SAMPLE`].
     pub missing_sample: Vec<CitedBlobMissingObject>,
-    /// Canonical objects no upload row claims and no purge debt owes: cost
-    /// and retention, not correctness. A dropped database, an owner erased
-    /// from Postgres alone. Every pending or completed row of this store
-    /// claims the canonical object its id implies, whatever key it records,
-    /// so a staged upload's object is never reported here.
+    /// Canonical objects no upload row claims and no purge debt owes: younger
+    /// than an owner import's lease, which a running import may still lease,
+    /// or older and kept by [`UnnamedObjects::Keep`]. Every pending or completed row of this store claims the canonical
+    /// object its id implies, whatever key it records, so a staged upload's
+    /// object is never reported here.
     pub orphan_objects: u64,
     pub orphan_sample: Vec<String>,
     /// Listed objects, canonical or transfer, that this store owes purge
     /// debt for. Not orphans: the drain removes them. Includes
     /// `newly_owed_objects`.
     pub owed_objects: u64,
-    /// Canonical objects only an aborted or expired upload implies, listed
-    /// with no debt: bytes a stage put after the upload ended. This pass
-    /// enqueued purge debt for each, so the drain removes them.
+    /// Canonical objects listed with no debt that only an aborted or expired
+    /// upload implies (bytes a stage put after the upload ended), and, under
+    /// [`UnnamedObjects::Owe`], those no row names that are older than an
+    /// owner import's lease. This pass enqueued purge debt for each, so the
+    /// drain removes them.
     pub newly_owed_objects: u64,
     /// Transfer keys (`pending/<id>`) no in-flight upload claims: the upload
     /// completed, ended or was erased and the bytes stayed. Erasing the row
@@ -183,6 +204,7 @@ pub trait CitedBlobReconcilePort: Send + Sync {
     async fn reconcile_all(
         &self,
         authority: &SystemAuthority,
+        unnamed: UnnamedObjects,
     ) -> Result<CitedBlobReconcileOutcome, StorageError>;
 }
 

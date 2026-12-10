@@ -1,6 +1,8 @@
 //! S3 adapter for cold Memory objects.
 
-use proxiima_core::{ColdObjectStore, ObjectStoreId, PurgeDeleted, StorageError};
+use proxiima_core::{
+    ColdObjectStore, ObjectCallDeadline, ObjectStoreId, PurgeDeleted, StorageError,
+};
 
 use super::CitedBlobStore;
 
@@ -29,7 +31,11 @@ impl ColdObjectStore for S3ColdStore {
 
     async fn delete(&self, key: &str) -> Result<PurgeDeleted, StorageError> {
         let versions =
-            super::erase::purge_exact_key(self.store.client(), self.store.bucket(), key).await?;
+            super::erase::delete_exact_key(self.store.client(), self.store.bucket(), key).await?;
         Ok(PurgeDeleted::from_versions(versions))
+    }
+
+    fn deadline(&self) -> ObjectCallDeadline {
+        self.store.call_deadline()
     }
 }

@@ -7,7 +7,8 @@ use std::collections::BTreeSet;
 use proxiima_core::owner_inverse::OwnerSurfaces;
 use proxiima_core::spiice::{EraseLeg, ForgetLeg, KeyShape};
 use proxiima_core::{
-    ColdObjectStore, ObjectStoreId, OwnerId, PgIdent, PurgeDeleted, SqlText, StorageError,
+    ColdObjectStore, ObjectCallDeadline, ObjectStoreId, OwnerId, PgIdent, PurgeDeleted, SqlText,
+    StorageError,
 };
 
 use crate::access::fences::lock_owner_fence_shared_tx;
@@ -176,6 +177,12 @@ enum Discharged {
     Absent,
     /// Another drain cleared it before this one looked.
     Retired,
+    /// An owner import's lease ended on an object a receipt names: the
+    /// debt is cleared and the object stays.
+    Kept,
+    /// Not this drain's to take yet: an import's lease still runs, another
+    /// drain's deletion is in flight, or the debt is not due.
+    Deferred,
 }
 
 pub(crate) async fn purge_cold_objects_with_backoff(
@@ -203,10 +210,11 @@ pub(crate) async fn purge_cold_objects_with_backoff(
             continue;
         }
         match purge_current_cold_debt(pool, platform, cold, key, backoff).await {
-            Ok(Discharged::Removed | Discharged::Retired) => {
+            Ok(Discharged::Removed | Discharged::Retired | Discharged::Kept) => {
                 outcome.purged = outcome.purged.saturating_add(1);
             }
             Ok(Discharged::Absent) => outcome.absent = outcome.absent.saturating_add(1),
+            Ok(Discharged::Deferred) => {}
             Err(error) => {
                 outcome.failed = outcome.failed.saturating_add(1);
                 tracing::warn!(
@@ -230,6 +238,158 @@ pub(crate) async fn purge_cold_objects_with_backoff(
 struct ColdPurgeVersion {
     row_xmin: String,
     row_ctid: String,
+    /// This drain's claim on the deletion, as it was written.
+    claim: String,
+}
+
+/// How many of the store's call deadlines one drain's claim on a deletion
+/// lasts. The drain sends the deletion only while a whole deadline of its
+/// claim is left, and abandons it after that deadline, so the claim outlives
+/// every call it made; a drain that stopped mid-deletion leaves the claim to
+/// end, and the next drain deletes again.
+const PURGE_CLAIM_DEADLINES: u32 = 3;
+
+/// What a drain finds on a debt's row, under its lock.
+enum DebtClaim {
+    Settled(Discharged),
+    /// The row this drain claimed, and the instant its claim ends at the
+    /// latest, on this process's clock: the clock was read before the
+    /// database stamped the claim.
+    Claimed {
+        version: ColdPurgeVersion,
+        ends: tokio::time::Instant,
+    },
+}
+
+/// Take the debt on `object_key` for one deletion. The row is locked first
+/// and read after, on the database's clock: an owner import's commit holds
+/// its leases' rows until the receipts it writes are visible, and another
+/// drain's claim is on the row this one reads. An import's lease that ended
+/// on a key a receipt names is cleared and its object kept.
+async fn claim_cold_debt(
+    pool: &PgPool,
+    platform: &crate::PgPlatformScope,
+    store: &ObjectStoreId,
+    object_key: &str,
+    deadline: ObjectCallDeadline,
+) -> Result<DebtClaim, StorageError> {
+    let claim = deadline.get() * PURGE_CLAIM_DEADLINES;
+    let ends = tokio::time::Instant::now() + claim;
+    let mut tx = crate::platform_scope::begin_platform_transaction(pool, platform).await?;
+    let locked: Option<i32> = sqlx::query_scalar(
+        "SELECT 1
+           FROM proxiima_core.cold_purge_pending
+          WHERE object_store = $1 AND object_key = $2
+            FOR UPDATE",
+    )
+    .bind(store.as_str())
+    .bind(object_key)
+    .fetch_optional(tx.as_mut())
+    .await
+    .map_err(map_err)?;
+    if locked.is_none() {
+        // Another drain already retired this entry. A stale plan no longer
+        // authorizes deleting whatever may now occupy the same object key,
+        // and a debt that arrived since is not locked here: its own drain
+        // takes it.
+        tx.commit().await.map_err(map_err)?;
+        return Ok(DebtClaim::Settled(Discharged::Retired));
+    }
+    // Due and free of any other drain's claim; under a running lease; kept
+    // by a receipt that names the key.
+    let state: Option<(bool, bool, bool)> = sqlx::query_as(
+        "SELECT p.next_attempt_at <= clock_timestamp()
+                    AND (p.purge_claimed_until IS NULL
+                         OR p.purge_claimed_until <= clock_timestamp()),
+                COALESCE(p.lease_until > clock_timestamp(), false),
+                p.import_lease IS NOT NULL AND EXISTS (
+                    SELECT 1 FROM proxiima_core.blob_uploads u
+                     WHERE u.object_store = p.object_store
+                       AND u.object_key = p.object_key
+                )
+           FROM proxiima_core.cold_purge_pending p
+          WHERE p.object_store = $1 AND p.object_key = $2",
+    )
+    .bind(store.as_str())
+    .bind(object_key)
+    .fetch_optional(tx.as_mut())
+    .await
+    .map_err(map_err)?;
+    let settled = match state {
+        // The locked row cannot have gone; read as retired all the same.
+        None => Discharged::Retired,
+        Some((false, _, _)) => Discharged::Deferred,
+        // A running lease is waited for: its writes may still land.
+        Some((true, true, _)) => {
+            sqlx::query(
+                "UPDATE proxiima_core.cold_purge_pending
+                    SET next_attempt_at = lease_until
+                  WHERE object_store = $1 AND object_key = $2",
+            )
+            .bind(store.as_str())
+            .bind(object_key)
+            .execute(tx.as_mut())
+            .await
+            .map_err(map_err)?;
+            Discharged::Deferred
+        }
+        Some((true, false, true)) => {
+            sqlx::query(
+                "DELETE FROM proxiima_core.cold_purge_pending
+                  WHERE object_store = $1 AND object_key = $2",
+            )
+            .bind(store.as_str())
+            .bind(object_key)
+            .execute(tx.as_mut())
+            .await
+            .map_err(map_err)?;
+            Discharged::Kept
+        }
+        Some((true, false, false)) => {
+            let version: ColdPurgeVersion = sqlx::query_as(
+                "UPDATE proxiima_core.cold_purge_pending
+                    SET purge_claimed_until = clock_timestamp() + make_interval(secs => $3),
+                        next_attempt_at = clock_timestamp() + make_interval(secs => $3)
+                  WHERE object_store = $1 AND object_key = $2
+              RETURNING xmin::text AS row_xmin, ctid::text AS row_ctid,
+                        purge_claimed_until::text AS claim",
+            )
+            .bind(store.as_str())
+            .bind(object_key)
+            .bind(claim.as_secs_f64())
+            .fetch_one(tx.as_mut())
+            .await
+            .map_err(map_err)?;
+            tx.commit().await.map_err(map_err)?;
+            return Ok(DebtClaim::Claimed { version, ends });
+        }
+    };
+    tx.commit().await.map_err(map_err)?;
+    Ok(DebtClaim::Settled(settled))
+}
+
+/// End this drain's claim on `object_key`, if it still holds it.
+async fn release_cold_claim(
+    pool: &PgPool,
+    platform: &crate::PgPlatformScope,
+    store: &ObjectStoreId,
+    object_key: &str,
+    version: &ColdPurgeVersion,
+) -> Result<(), StorageError> {
+    let mut tx = crate::platform_scope::begin_platform_transaction(pool, platform).await?;
+    sqlx::query(
+        "UPDATE proxiima_core.cold_purge_pending
+            SET purge_claimed_until = NULL
+          WHERE object_store = $1 AND object_key = $2
+            AND purge_claimed_until::text = $3",
+    )
+    .bind(store.as_str())
+    .bind(object_key)
+    .bind(&version.claim)
+    .execute(tx.as_mut())
+    .await
+    .map_err(map_err)?;
+    tx.commit().await.map_err(map_err)
 }
 
 async fn purge_current_cold_debt(
@@ -239,33 +399,42 @@ async fn purge_current_cold_debt(
     object_key: &str,
     backoff: PurgeBackoff,
 ) -> Result<Discharged, StorageError> {
-    let mut tx = crate::platform_scope::begin_platform_transaction(pool, platform).await?;
-    let version = sqlx::query_as::<_, ColdPurgeVersion>(
-        "SELECT xmin::text AS row_xmin, ctid::text AS row_ctid
-           FROM proxiima_core.cold_purge_pending
-          WHERE object_store = $1 AND object_key = $2",
-    )
-    .bind(cold.store_id().as_str())
-    .bind(object_key)
-    .fetch_optional(tx.as_mut())
-    .await
-    .map_err(map_err)?;
-    tx.commit().await.map_err(map_err)?;
-    let Some(version) = version else {
-        // Another drain already retired this entry. A stale plan no longer
-        // authorizes deleting whatever may now occupy the same object key.
-        return Ok(Discharged::Retired);
-    };
+    let deadline = cold.deadline();
+    let (version, ends) =
+        match claim_cold_debt(pool, platform, cold.store_id(), object_key, deadline).await? {
+            DebtClaim::Settled(discharged) => return Ok(discharged),
+            DebtClaim::Claimed { version, ends } => (version, ends),
+        };
     // No database transaction or connection remains held during provider I/O.
-    // A producer may publish bytes and renew this debt while delete is in
-    // flight; its new row version must survive our earlier acknowledgement.
-    // `Proxiima.ObjectMaintenance.settlePurge`.
-    let discharged = match cold.delete(object_key).await {
+    // The claim keeps every other drain and every import's lease off the key
+    // until it is settled. A producer may publish bytes and renew this debt
+    // while delete is in flight; its new row version must survive our earlier
+    // acknowledgement. `Proxiima.ObjectMaintenance.settlePurge`.
+    // The deletion is sent only while its whole deadline fits in the claim,
+    // so any answer it gets arrives while the claim holds.
+    if tokio::time::Instant::now() + deadline.get() > ends {
+        return Err(StorageError::Unavailable(format!(
+            "the claim on deleting {object_key} ran out before the deletion was sent; \
+             the next drain sends it"
+        )));
+    }
+    let deleted = tokio::time::timeout(deadline.get(), cold.delete(object_key))
+        .await
+        .unwrap_or_else(|_| {
+            Err(StorageError::Unavailable(format!(
+                "deleting {object_key} outlasted its deadline of {:?}",
+                deadline.get()
+            )))
+        });
+    let discharged = match deleted {
         Ok(PurgeDeleted::Absent) | Err(StorageError::NotFound) => Discharged::Absent,
         Ok(_) => Discharged::Removed,
         Err(error) => {
-            // The same version guard as the clear: a debt renewed while the
-            // delete was in flight is due now and keeps its fresh schedule.
+            // A deletion that failed, timed out or lost its answer may still
+            // land, so the claim is kept to its end and the debt stays owed:
+            // only a definite success settles it. The same version guard as
+            // the clear: a debt renewed while the delete was in flight keeps
+            // its fresh schedule.
             if let Err(record) = record_purge_failure(
                 pool,
                 platform,
@@ -283,6 +452,7 @@ async fn purge_current_cold_debt(
         }
     };
     if !clear_cold_purge_pending(pool, platform, cold.store_id(), object_key, &version).await? {
+        release_cold_claim(pool, platform, cold.store_id(), object_key, &version).await?;
         return Err(StorageError::Unavailable(format!(
             "cold purge debt for {object_key} changed during deletion; leaving it for retry"
         )));
@@ -321,12 +491,12 @@ async fn record_purge_failure(
     version: &ColdPurgeVersion,
     backoff: PurgeBackoff,
     error: &StorageError,
-) -> Result<bool, StorageError> {
+) -> Result<(), StorageError> {
     const EXPONENT_MAX: i32 =
         proxiima_core::ledger!(Proxiima.ObjectMaintenance.purgeBackoffExponentMax);
     let mut tx = crate::platform_scope::begin_platform_transaction(pool, platform).await?;
     // `Causa.purgeRetryDelay`. Postgres uses fractional seconds and counts prior failures.
-    let updated = sqlx::query(
+    sqlx::query(
         "UPDATE proxiima_core.cold_purge_pending
             SET attempts = attempts + 1,
                 last_attempt_at = now(),
@@ -348,8 +518,7 @@ async fn record_purge_failure(
     .execute(tx.as_mut())
     .await
     .map_err(map_err)?;
-    tx.commit().await.map_err(map_err)?;
-    Ok(updated.rows_affected() == 1)
+    tx.commit().await.map_err(map_err)
 }
 
 /// A deletion retires the queue version it observed.

@@ -8,7 +8,7 @@ use proxiima_core::StorageError;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use super::purge_exact_key;
+use super::{delete_exact_key, purge_exact_key};
 
 struct VersionFixture {
     client: aws_sdk_s3::Client,
@@ -335,5 +335,44 @@ async fn per_object_delete_errors_remain_failures() {
         error
             .to_string()
             .contains("Access denied for fixture version")
+    );
+}
+
+/// A purge that lists nothing for its key still sends a delete, and answers
+/// only once the provider acknowledged it: a key that merely looks absent
+/// settles nothing.
+#[tokio::test]
+async fn a_key_that_lists_nothing_is_deleted_all_the_same() {
+    let fixture =
+        version_fixture("<Version><Key>target-suffix</Key><VersionId>v1</VersionId></Version>")
+            .await;
+    let deleted = tokio::time::timeout(
+        Duration::from_secs(3),
+        delete_exact_key(&fixture.client, "fixture-bucket", "target"),
+    )
+    .await
+    .expect("purge must terminate")
+    .expect("an acknowledged delete");
+    assert_eq!(deleted, 0, "nothing was listed");
+    let requests = fixture.requests.lock().expect("request lock").clone();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert!(requests[0].starts_with("GET "));
+    assert!(requests[1].starts_with("POST "), "{requests:?}");
+    assert!(
+        requests[1].contains("<Key>target</Key><VersionId>null</VersionId>"),
+        "{requests:?}"
+    );
+
+    // A delete the provider answers without acknowledging it settles nothing.
+    let unacknowledged = version_fixture_with_response("", Some(delete_result(""))).await;
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        delete_exact_key(&unacknowledged.client, "fixture-bucket", "target"),
+    )
+    .await
+    .expect("purge must terminate");
+    assert!(
+        matches!(result, Err(StorageError::Unavailable(_))),
+        "{result:?}"
     );
 }

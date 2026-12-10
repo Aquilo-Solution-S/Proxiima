@@ -22,7 +22,10 @@ fn bound_authority(store: &CitedBlobStore) -> proxiima_core::authz::SystemAuthor
 
 async fn reconcile(store: &CitedBlobStore) -> CitedBlobReconcileOutcome {
     let authority = bound_authority(store);
-    store.reconcile_all(&authority).await.expect("reconcile")
+    store
+        .reconcile_all(&authority, UnnamedObjects::Keep)
+        .await
+        .expect("reconcile")
 }
 
 /// Acceptance: a staged pending row and a crash-window row each claim their
@@ -232,7 +235,11 @@ async fn an_ended_uploads_late_canonical_object_is_owed_and_drained() {
     .await
     .expect("upload");
 
-    let outcome = f.store.reconcile_all(&authority).await.expect("reconcile");
+    let outcome = f
+        .store
+        .reconcile_all(&authority, UnnamedObjects::Keep)
+        .await
+        .expect("reconcile");
     assert_eq!(
         (
             outcome.newly_owed_objects,
@@ -259,7 +266,11 @@ async fn an_ended_uploads_late_canonical_object_is_owed_and_drained() {
         1,
         "a completed upload's object is claimed, never owed"
     );
-    let again = f.store.reconcile_all(&authority).await.expect("reconcile");
+    let again = f
+        .store
+        .reconcile_all(&authority, UnnamedObjects::Keep)
+        .await
+        .expect("reconcile");
     assert_eq!(
         (again.newly_owed_objects, again.orphan_objects),
         (0, 0),

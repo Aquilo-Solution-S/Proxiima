@@ -713,6 +713,9 @@ pub const UNPAIRED_COLUMNS: &[(&str, &str)] = &[
     // 0007 added staged BLAKE3 identity after this frozen baseline;
     // migration and transfer differentials assert the live value directly.
     ("blob_uploads", "content_hash"),
+    // 0087 added each receipt's disposition after this frozen baseline; the
+    // owner import and read-back tests pin its values directly.
+    ("blob_uploads", "not_carried"),
     ("cold_purge_pending", "compliance_operation_id"),
     // 0025 added the Goal prompt text after this frozen baseline; the
     // export and erase of it are asserted directly in `goal_text.rs`.

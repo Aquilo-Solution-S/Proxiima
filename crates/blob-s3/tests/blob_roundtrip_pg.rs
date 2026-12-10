@@ -10,7 +10,7 @@ use proxiima_core::storage_ports::{
     CitedBlobDeliveryRequest, CitedBlobDeliveryService, CitedBlobHeld, CitedBlobIntegrityMismatch,
     CitedBlobPort, CitedBlobReadError, CitedBlobReadPort, CitedBlobReadService,
     CitedBlobReconcileOutcome, CitedBlobService, CitedBlobStaged, CitedBlobUploadAborted,
-    CitedBlobUploadPrepared, MAX_HELD_BLOB_DIGESTS, OwnerInversePort,
+    CitedBlobUploadPrepared, MAX_HELD_BLOB_DIGESTS, OwnerInversePort, UnnamedObjects,
 };
 use proxiima_core::test_fixtures::owner_fixture;
 use proxiima_core::{
@@ -2443,7 +2443,7 @@ async fn reconcile_with_bound_authority(store: &CitedBlobStore) -> CitedBlobReco
     )
     .into_system_authority();
     let foreign_error = store
-        .reconcile_all(&foreign_authority)
+        .reconcile_all(&foreign_authority, UnnamedObjects::Keep)
         .await
         .expect_err("an unrelated Engine witness must not authorize this store");
     assert!(
@@ -2452,7 +2452,7 @@ async fn reconcile_with_bound_authority(store: &CitedBlobStore) -> CitedBlobReco
     );
 
     store
-        .reconcile_all(&authority)
+        .reconcile_all(&authority, UnnamedObjects::Keep)
         .await
         .expect("global reconcile runs with host authority")
 }

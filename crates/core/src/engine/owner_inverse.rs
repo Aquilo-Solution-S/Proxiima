@@ -5,10 +5,11 @@ use crate::authz::{AuthPath, AuthzContext};
 use crate::error::ProtocolError;
 use crate::owner_inverse::{
     ArchiveEntry, ArchiveFileError, ArchiveFiles, ArchiveImportError, EraseAuthorization,
-    ExportAuthorization, FilePlacements, ImportAuthorization, OwnerEraseContext, OwnerEraseOutcome,
-    OwnerEraseRefusal, OwnerEraseTarget, OwnerExportContext, OwnerExportStream, OwnerExportTarget,
-    OwnerExportTrailer, OwnerImport, OwnerImportError, OwnerImportOutcome, OwnerImportReceipt,
-    OwnerSurfaces, PlacedObjects, RemovalError, StagedOwnerImport, VouchedRemoval,
+    ExportAuthorization, FilePlacements, ImportAuthorization, ImportLease, OwnerEraseContext,
+    OwnerEraseOutcome, OwnerEraseRefusal, OwnerEraseTarget, OwnerExportContext, OwnerExportStream,
+    OwnerExportTarget, OwnerExportTrailer, OwnerImport, OwnerImportError, OwnerImportOutcome,
+    OwnerImportReceipt, OwnerSurfaces, PlacedObjects, RemovalError, StagedOwnerImport,
+    VouchedRemoval,
 };
 use crate::storage_ports::{OperatorMaintenanceProof, OwnerEraseAuthorityHandle};
 use crate::{EmbeddingAnnObservability, EmbeddingOrphanSweepOutcome};
@@ -331,7 +332,7 @@ impl Engine {
     /// Read one owner's export stream back into this store, history intact.
     ///
     /// The inverse of [`Self::export_owner`]. The whole stream is read and
-    /// checked ([`OwnerImport::stage`]) before storage runs, and storage
+    /// checked (`OwnerImport::stage`) before storage runs, and storage
     /// writes it in one transaction that commits only once every row, every
     /// rebuilt surface and the pins the rows project agree with the stream.
     /// Version ids are kept. A pin target the stream does not hold stays an
@@ -440,9 +441,9 @@ impl Engine {
     /// [`ArchiveImportError::File`] for one the store refused or did not
     /// take, a store another boot assembled among them, and
     /// [`ArchiveImportError::Import`] with the errors of
-    /// [`Self::import_owner`]. An object placed before the refusal stays
-    /// in the store, named by no receipt this import wrote; one it adopted
-    /// stays named by the receipts that already named it.
+    /// [`Self::import_owner`]. An object placed before the refusal, or by
+    /// an import whose process stopped, stays under the import's lease until
+    /// the lease ends; the drain then removes it unless a receipt names it.
     pub async fn import_owner_archive(
         &self,
         authz: &AuthzContext,
@@ -468,7 +469,7 @@ impl Engine {
                         },
                     });
                 }
-                ArchiveEntry::Carried => carried.push(file),
+                ArchiveEntry::Carried => carried.push(*file),
                 ArchiveEntry::NotCarried(reason) => {
                     let locator = store
                         .locate(&self.system_authority_binding, file)
@@ -478,19 +479,20 @@ impl Engine {
                 ArchiveEntry::Absent => return Err(ArchiveImportError::FileAbsent { blob_id }),
             }
         }
-        for file in carried {
+        let lease = ImportLease::mint();
+        for file in &carried {
             let blob_id = file.blob_id();
             let bytes = files
                 .read(blob_id, file.digests().byte_len.saturating_add(1))
                 .await
                 .map_err(|source| ArchiveImportError::ReadFile { blob_id, source })?;
             let locator = store
-                .place(&self.system_authority_binding, file, bytes)
+                .place(&self.system_authority_binding, lease, file, bytes)
                 .await
                 .map_err(|source| ArchiveImportError::File { blob_id, source })?;
             placements.place(file, locator);
         }
-        let objects = PlacedObjects::placed(store, &placements);
+        let objects = PlacedObjects::placed(store, lease, &placements);
         Ok(self
             .commit_owner_import(staged, &auth, &placements, objects)
             .await?)

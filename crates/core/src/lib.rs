@@ -73,8 +73,8 @@ pub use catalog::{
 };
 pub use citations::*;
 pub use cold::{
-    ColdObjectStore, MAX_OBJECT_STORE_ID_BYTES, MAX_OPERATOR_STORE_ID_BYTES, ObjectStoreId,
-    ObjectStoreIdError, PurgeDeleted,
+    ColdObjectStore, MAX_OBJECT_STORE_ID_BYTES, MAX_OPERATOR_STORE_ID_BYTES, ObjectCallDeadline,
+    ObjectCallDeadlineError, ObjectStoreId, ObjectStoreIdError, PurgeDeleted,
 };
 pub use count::count_u64;
 pub use cursor::*;
@@ -98,9 +98,9 @@ pub use operator_proofs::*;
 pub use owner::*;
 pub use owner_inverse::{
     ArchiveEntry, ArchiveFileDigest, ArchiveFileError, ArchiveFiles, ArchiveImportError,
-    ImportFile, ImportObjectStore, NotCarriedReason, OwnerEraseCounts, OwnerEraseOutcome,
-    OwnerEraseRefusal, OwnerEraseRequest, OwnerEraseTarget, OwnerExportHeader, OwnerExportPin,
-    OwnerExportPinKind, OwnerExportRecord, OwnerExportRequest, OwnerExportTarget,
+    ImportFile, ImportLease, ImportObjectStore, NotCarriedReason, OwnerEraseCounts,
+    OwnerEraseOutcome, OwnerEraseRefusal, OwnerEraseRequest, OwnerEraseTarget, OwnerExportHeader,
+    OwnerExportPin, OwnerExportPinKind, OwnerExportRecord, OwnerExportRequest, OwnerExportTarget,
     OwnerExportTrailer, OwnerImportError, OwnerImportOutcome, OwnerImportReceipt,
     OwnerImportRefusal, RemovalError, RowRefusal, VouchedRemoval, VouchedRemovalError,
 };

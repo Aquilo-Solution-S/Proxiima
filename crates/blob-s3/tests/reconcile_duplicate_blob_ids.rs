@@ -11,7 +11,7 @@ use aws_sdk_s3::types::{
 };
 use proxiima_blob_s3::{CitedBlobStore, CitedBlobUploadPrepareTs, S3RuntimeConfig};
 use proxiima_core::storage_ports::{
-    CitedBlobOwnerReconcileOutcome, CitedBlobReconcileOutcome, CitedBlobService,
+    CitedBlobOwnerReconcileOutcome, CitedBlobReconcileOutcome, CitedBlobService, UnnamedObjects,
 };
 use proxiima_core::test_fixtures::owner_fixture;
 use proxiima_core::{AuthPath, AuthzContext, ColdObjectStore, Engine, OwnerId, SpiiceRegistry};
@@ -218,7 +218,9 @@ async fn observe_reports(
         }
         let (_, authority) = engine.into_system_authority();
         store.bind_system_authority(&authority)?;
-        let healthy_global = store.reconcile_all(&authority).await?;
+        let healthy_global = store
+            .reconcile_all(&authority, UnnamedObjects::Keep)
+            .await?;
 
         // Physical absence is intentional in this phase; retain the distinct
         // control object to prove scanning continues after the shared group.
@@ -249,7 +251,9 @@ async fn observe_reports(
         .execute(pg.pool_for_tests())
         .await?;
         let foreign_owner = store.reconcile_owner(&authz, owner).await?;
-        let foreign_global = store.reconcile_all(&authority).await?;
+        let foreign_global = store
+            .reconcile_all(&authority, UnnamedObjects::Keep)
+            .await?;
         Ok(Observed {
             healthy_global,
             missing_owner,

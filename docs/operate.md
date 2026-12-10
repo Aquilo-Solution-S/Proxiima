@@ -530,6 +530,10 @@ cited blobs. Forgotten memories stay in PostgreSQL with their payloads, so a
 backup holds them until they are erased. Use PostgreSQL WAL/PITR or standard dumps and
 object-store versioning with compatible retention.
 
+Restore the object store first, then PostgreSQL to the same point. A
+restored database names only the objects uploaded up to its point; an object
+uploaded since stays in the store with no row naming it.
+
 Restore a logical dump with `pg_restore --single-transaction`, so deferred
 memory/sidecar constraints see both halves at commit. If a controlled restore
 disables triggers, run `PgSidecarRegistryFrozen::integrity_check` afterwards;
@@ -542,7 +546,14 @@ them, with one exception. Every pending or completed upload row claims the
 canonical object its id implies, whatever key it records, so a staged upload's
 object is never an orphan. A canonical object that only an aborted or expired
 upload implies was put after that upload ended. The command owes it as purge
-debt and counts it as `newly-owed`, and the drain removes it. Objects with purge
+debt and counts it as `newly-owed`, and the drain removes it. A canonical
+object that no row and no debt names is reported as an orphan and left in
+place. `maintain-blobs --sweep-unnamed-objects` also owes each such object
+once it is older than a day (an owner import's lease), and the drain removes
+it: a placement the store applied after its import's lease was drained, or
+bytes whose rows were erased from PostgreSQL alone. Do not run the sweep
+after restoring PostgreSQL alone: it deletes every object uploaded since the
+restored point that is older than a day. Objects with purge
 debt are reported as `owed` (the drain removes them), and transfer keys under
 `pending/` that no in-flight upload claims as `stale-transfers`. Restore
 missing objects from the backup, rerun reconciliation, and keep the restored

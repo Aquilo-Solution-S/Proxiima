@@ -1,7 +1,9 @@
-//! An archive file reaches the store only after its check, at its minting
-//! upload's key, through the real SDK against an in-memory object store.
+//! An archive file reaches the store only after its check, and only from
+//! this store's boot, through the real SDK against an in-memory object
+//! store.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 
 use proxiima_core::authz::SystemAuthority;
@@ -30,6 +32,9 @@ pub(super) fn receipt(bytes: &[u8]) -> CompletedBlobDigests {
 struct Bucket {
     objects: BTreeMap<String, Vec<u8>>,
     requests: Vec<String>,
+    /// While set, a PUT is applied only once this is notified, and answered
+    /// then.
+    held_puts: Option<Arc<tokio::sync::Notify>>,
 }
 
 /// The objects of a [`FakeS3`].
@@ -39,6 +44,15 @@ impl ObjectsHandle {
     /// Remove the object at `key`, as a purge would.
     pub(super) fn remove(&self, key: &str) {
         self.0.lock().unwrap().objects.remove(key);
+    }
+
+    /// Hold every PUT from now on until the returned notice releases the
+    /// ones waiting: a write the store applies however late, whether or not
+    /// its caller still waits.
+    pub(super) fn hold_puts(&self) -> Arc<tokio::sync::Notify> {
+        let release = Arc::new(tokio::sync::Notify::new());
+        self.0.lock().unwrap().held_puts = Some(Arc::clone(&release));
+        release
     }
 
     /// Hold `bytes` at `key`, as an upload would.
@@ -52,7 +66,9 @@ impl ObjectsHandle {
 }
 
 /// An object store that answers the calls placement makes, a conditional
-/// PUT, a GET and a HEAD, and refuses every other request.
+/// PUT, a GET and a HEAD, and a listing that dates every object long before
+/// any lease; it refuses every other request. Each connection is served on
+/// its own, so a held PUT holds up nothing else.
 pub(super) struct FakeS3 {
     endpoint: String,
     bucket: Arc<Mutex<Bucket>>,
@@ -72,16 +88,12 @@ impl FakeS3 {
         let bucket = Arc::new(Mutex::new(Bucket::default()));
         let state = Arc::clone(&bucket);
         let task = tokio::spawn(async move {
+            // Dropped with this task, which aborts every connection's.
+            let mut connections = tokio::task::JoinSet::new();
             loop {
-                let (mut socket, _) = listener.accept().await.expect("accept");
-                let (line, body) = read_request(&mut socket).await;
-                let (status, response) = answer(&state, &line, body);
-                let head = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nETag: \"etag\"\r\nConnection: close\r\n\r\n",
-                    response.len()
-                );
-                socket.write_all(head.as_bytes()).await.expect("write");
-                socket.write_all(&response).await.expect("write");
+                let (socket, _) = listener.accept().await.expect("accept");
+                while connections.try_join_next().is_some() {}
+                connections.spawn(serve(socket, Arc::clone(&state)));
             }
         });
         Self {
@@ -130,10 +142,6 @@ impl FakeS3 {
         self.bucket.lock().unwrap().objects.clone()
     }
 
-    fn object(&self, key: &str) -> Option<Vec<u8>> {
-        self.bucket.lock().unwrap().objects.get(key).cloned()
-    }
-
     pub(super) fn requests(&self) -> Vec<String> {
         self.bucket.lock().unwrap().requests.clone()
     }
@@ -149,6 +157,26 @@ impl FakeS3 {
     /// A handle on the objects, for a test store that outlives this borrow.
     pub(super) fn handle(&self) -> ObjectsHandle {
         ObjectsHandle(Arc::clone(&self.bucket))
+    }
+}
+
+async fn serve(mut socket: TcpStream, state: Arc<Mutex<Bucket>>) {
+    let (line, body) = read_request(&mut socket).await;
+    let hold = line
+        .starts_with("PUT ")
+        .then(|| state.lock().unwrap().held_puts.clone())
+        .flatten();
+    if let Some(release) = hold {
+        release.notified().await;
+    }
+    let (status, response) = answer(&state, &line, body);
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nETag: \"etag\"\r\nConnection: close\r\n\r\n",
+        response.len()
+    );
+    // A caller that gave up has closed the connection; the write stays applied.
+    if socket.write_all(head.as_bytes()).await.is_ok() {
+        let _ = socket.write_all(&response).await;
     }
 }
 
@@ -212,11 +240,40 @@ fn answer(state: &Mutex<Bucket>, line: &str, body: Vec<u8>) -> (&'static str, Ve
         // A HEAD answer carries no body.
         (Some("HEAD"), Some(key)) if bucket.objects.contains_key(&key) => ("200 OK", Vec::new()),
         (Some("HEAD"), Some(_)) => ("404 Not Found", Vec::new()),
+        (Some("GET"), None) if target.contains("list-type=2") => {
+            ("200 OK", listing(&bucket, target))
+        }
         _ => (
             "501 Not Implemented",
             b"<Error><Code>NotImplemented</Code></Error>".to_vec(),
         ),
     }
+}
+
+/// One page listing every object under the target's prefix, each written
+/// long ago.
+fn listing(bucket: &Bucket, target: &str) -> Vec<u8> {
+    let prefix = target
+        .split(['?', '&'])
+        .find_map(|pair| pair.strip_prefix("prefix="))
+        .unwrap_or("")
+        .replace("%2F", "/");
+    let mut contents = String::new();
+    for (key, bytes) in bucket
+        .objects
+        .iter()
+        .filter(|(key, _)| key.starts_with(&prefix))
+    {
+        let _ = write!(
+            contents,
+            "<Contents><Key>{key}</Key><LastModified>2020-01-01T00:00:00.000Z</LastModified><Size>{}</Size></Contents>",
+            bytes.len()
+        );
+    }
+    format!(
+        "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>{BUCKET}</Name><Prefix>{prefix}</Prefix><IsTruncated>false</IsTruncated>{contents}</ListBucketResult>"
+    )
+    .into_bytes()
 }
 
 fn file(upload_id: Uuid, digests: CompletedBlobDigests) -> ImportFile {
@@ -234,6 +291,7 @@ async fn altered_bytes_and_a_wrong_length_are_refused_before_any_write() {
     let error = store
         .place(
             &authority.binding(),
+            ImportLease::new_for_tests(),
             &file(upload_id, receipt(FILE)),
             altered,
         )
@@ -254,6 +312,7 @@ async fn altered_bytes_and_a_wrong_length_are_refused_before_any_write() {
     let error = store
         .place(
             &authority.binding(),
+            ImportLease::new_for_tests(),
             &file(upload_id, wrong_sha256),
             FILE.to_vec(),
         )
@@ -268,6 +327,7 @@ async fn altered_bytes_and_a_wrong_length_are_refused_before_any_write() {
         let error = store
             .place(
                 &authority.binding(),
+                ImportLease::new_for_tests(),
                 &file(upload_id, receipt(FILE)),
                 bytes.to_vec(),
             )
@@ -279,54 +339,6 @@ async fn altered_bytes_and_a_wrong_length_are_refused_before_any_write() {
 }
 
 #[tokio::test]
-async fn a_checked_file_is_placed_at_its_minting_upload_key() {
-    let s3 = FakeS3::start().await;
-    let (store, authority) = s3.store();
-    let upload_id = Uuid::now_v7();
-
-    let placement = store
-        .place(
-            &authority.binding(),
-            &file(upload_id, receipt(FILE)),
-            FILE.to_vec(),
-        )
-        .await
-        .expect("place");
-
-    assert_eq!(placement.object_key(), format!("objects/{upload_id}"));
-    assert_eq!(placement.bucket(), BUCKET);
-    assert_eq!(placement.object_store(), store.store_id());
-    assert_eq!(s3.object(placement.object_key()).as_deref(), Some(FILE));
-    assert!(store.holds(&placement).await.expect("a HEAD"));
-}
-
-#[tokio::test]
-async fn an_identical_object_at_the_key_is_adopted() {
-    let s3 = FakeS3::start().await;
-    let (store, authority) = s3.store();
-    let upload_id = Uuid::now_v7();
-    let written = store
-        .place(
-            &authority.binding(),
-            &file(upload_id, receipt(FILE)),
-            FILE.to_vec(),
-        )
-        .await
-        .expect("the first placement writes the object");
-    let adopted = store
-        .place(
-            &authority.binding(),
-            &file(upload_id, receipt(FILE)),
-            FILE.to_vec(),
-        )
-        .await
-        .expect("the second adopts the identical object");
-    assert_eq!(written, adopted);
-    assert_eq!(s3.object(written.object_key()).as_deref(), Some(FILE));
-    assert!(s3.only_put_get_and_head(), "{:?}", s3.requests());
-}
-
-#[tokio::test]
 async fn another_boot_places_nothing() {
     let s3 = FakeS3::start().await;
     let (store, _) = s3.store();
@@ -334,6 +346,7 @@ async fn another_boot_places_nothing() {
     let error = store
         .place(
             &stranger.binding(),
+            ImportLease::new_for_tests(),
             &file(Uuid::now_v7(), receipt(FILE)),
             FILE.to_vec(),
         )

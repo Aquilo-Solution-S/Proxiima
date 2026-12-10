@@ -2,28 +2,36 @@
 //! imported into another: the file reads back from the destination's object
 //! store, and an archive whose file is altered, absent, too large, placed by
 //! another boot's store, owed for purge or gone by the commit publishes
-//! nothing.
+//! nothing. What an import places is leased until the drain finds it named
+//! or removes it, and an erase during the import's transaction refuses it.
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use proxiima_core::authz::SystemAuthorityBinding;
-use proxiima_core::owner_inverse::{ExportAuthorization, OwnerExportStream, OwnerExportTarget};
-use proxiima_core::storage_ports::{CitedBlobReadError, CitedBlobReadPort, OwnerInversePort};
+use proxiima_core::authz::{SystemAuthority, SystemAuthorityBinding};
+use proxiima_core::owner_inverse::{
+    EraseAuthorization, ExportAuthorization, OwnerEraseTarget, OwnerExportStream,
+    OwnerExportTarget, OwnerSurfaces,
+};
+use proxiima_core::storage_ports::{
+    CitedBlobReadError, CitedBlobReadPort, OwnerInversePort, UnnamedObjects,
+};
 use proxiima_core::test_fixtures::authenticated_context;
 use proxiima_core::verbs::goal_write::{
     GoalAuthorship, GoalCreateRequest, GoalTopologyWrite, IdempotencyKey,
 };
 use proxiima_core::{
-    ArchiveEntry, ArchiveFiles, ArchiveImportError, AuthPath, AuthzContext, Engine, GoalHandle,
-    GoalPublicationInput, MemoryId, NotCarriedReason, OwnerId, OwnerImportError,
-    OwnerImportRefusal, PublicationUse, SimpleTextGoalV1, SpiiceRegistry, UPLOADED_BLOB_SCHEMA_ID,
+    ArchiveEntry, ArchiveFiles, ArchiveImportError, AuthPath, AuthzContext, ColdObjectStore,
+    Engine, GoalHandle, GoalPublicationInput, ImportLease, MemoryId, NotCarriedReason,
+    ObjectCallDeadline, ObjectStoreId, OwnerId, OwnerImportError, OwnerImportRefusal,
+    PublicationUse, PurgeDeleted, SimpleTextGoalV1, SpiiceRegistry, UPLOADED_BLOB_SCHEMA_ID,
     UserId,
 };
 use proxiima_pg_testkit::DbGuard;
-use proxiima_storage_pg::PgStorage;
 use proxiima_storage_pg::test_fixtures::{TestNote, create_user, fresh_pg};
+use proxiima_storage_pg::{ColdPurgeRetryOptions, PgStorage};
 use uuid::Uuid;
 
 use super::tests::{FILE, FakeS3, ObjectsHandle, receipt};
@@ -184,12 +192,18 @@ struct Wiring {
     stranger: bool,
     /// What befalls each placed object before the import commits.
     meanwhile: Option<Meanwhile>,
+    /// The store's call deadline, when not the default.
+    call_deadline: Option<ObjectCallDeadline>,
 }
 
 /// A second store, its engine and the object store its boot wired in.
 struct Destination {
     pg: PgStorage,
     engine: Engine,
+    /// The boot the store answers to, for placing outside an import.
+    boot: SystemAuthorityBinding,
+    /// That boot's authority, for reconciling the store.
+    authority: SystemAuthority,
     s3: FakeS3,
     store: CitedBlobStore,
     _db: DbGuard,
@@ -203,7 +217,10 @@ impl Destination {
     async fn wired(wiring: Wiring) -> Self {
         let (pg, db) = fresh_pg("archive_import_destination").await;
         let s3 = FakeS3::start().await;
-        let store = s3.store_over(&pg, wiring.max_blob_bytes);
+        let mut store = s3.store_over(&pg, wiring.max_blob_bytes);
+        if let Some(deadline) = wiring.call_deadline {
+            store = store.with_call_deadline(deadline);
+        }
         let objects: Arc<dyn ImportObjectStore> = match wiring.meanwhile {
             None => Arc::new(store.clone()),
             Some(meanwhile) => Arc::new(Racing {
@@ -233,6 +250,8 @@ impl Destination {
         Self {
             pg,
             engine,
+            boot: authority.binding(),
+            authority,
             s3,
             store,
             _db: db,
@@ -251,7 +270,8 @@ impl Destination {
             .await
     }
 
-    /// Queue a purge of `key` in this store's object store.
+    /// Queue a purge of `key` in this store's object store, as an erase
+    /// does: a debt already there comes due now.
     async fn owe(&self, key: &str) {
         owe(&self.pg, &self.store, key).await;
     }
@@ -285,6 +305,108 @@ impl Destination {
         upload_id
     }
 
+    /// `person` holds `source`'s file in this store: a completed receipt
+    /// mounted from the same upload names its object.
+    async fn shares(&self, source: &Source, person: UserId) {
+        let pool = self.pg.pool_for_tests();
+        create_user(pool, person).await.expect("person");
+        let digests = receipt(FILE);
+        // Raw rows: the person's own upload lane wrote these in production.
+        let blob_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO proxiima_core.blob (schema_id, owner_id, content_hash)
+             VALUES ($1, $2, $3) RETURNING blob_id",
+        )
+        .bind(UPLOADED_BLOB_SCHEMA_ID)
+        .bind(person.into_inner())
+        .bind(digests.content_hash.to_vec())
+        .fetch_one(pool)
+        .await
+        .expect("blob");
+        sqlx::query(
+            "INSERT INTO proxiima_core.blob_uploads
+                (owner_id, bucket, object_store, object_key, filename, mime,
+                 expected_byte_len, status, blob_id, sha256, content_hash,
+                 expires_at, completed_at, mounted_from_upload_id)
+             VALUES ($1, 'test-bucket', $2, $3, 'oven.pdf', 'application/pdf', $4,
+                     'completed', $5, $6, $7, now() + interval '1 hour', now(), $8)",
+        )
+        .bind(person.into_inner())
+        .bind(self.store.store_id().as_str())
+        .bind(source.key())
+        .bind(i64::try_from(digests.byte_len).expect("length"))
+        .bind(blob_id)
+        .bind(digests.sha256.to_vec())
+        .bind(digests.content_hash.to_vec())
+        .bind(source.minting)
+        .execute(pool)
+        .await
+        .expect("receipt");
+    }
+
+    /// The file of `source` reads back from this store.
+    async fn reads_back(&self, source: &Source) {
+        let reader = authenticated_context(AuthzContext::single_owner(
+            &source.owner,
+            AuthPath::HostBearer,
+        ));
+        let read = self
+            .store
+            .collect_verified(
+                &reader,
+                source.owner,
+                source.blob_id,
+                NonZeroU64::new(1024).expect("a bound"),
+            )
+            .await
+            .expect("the file reads back");
+        assert_eq!(read.bytes, FILE);
+    }
+
+    /// End every import lease now.
+    async fn end_leases(&self) {
+        sqlx::query(
+            "UPDATE proxiima_core.cold_purge_pending
+                SET lease_until = clock_timestamp() - interval '1 second',
+                    next_attempt_at = clock_timestamp() - interval '1 second'
+              WHERE import_lease IS NOT NULL",
+        )
+        .execute(self.pg.pool_for_tests())
+        .await
+        .expect("the leases end");
+    }
+
+    /// Run the purge drain over this store's objects, each deletion
+    /// failing when `failing`; how many deletions it made.
+    async fn drain(&self, failing: bool) -> usize {
+        let objects = Arc::new(DrainedObjects {
+            id: self.store.store_id().clone(),
+            objects: self.s3.handle(),
+            failing,
+            deletions: AtomicUsize::new(0),
+        });
+        self.pg
+            .clone()
+            .with_cold(objects.clone())
+            .retry_cold_object_purges(ColdPurgeRetryOptions::default())
+            .await
+            .expect("drain");
+        objects.deletions.load(Ordering::SeqCst)
+    }
+
+    /// The purge debts on `key`: each one's lease, and whether the lease,
+    /// or the debt without one, has come due.
+    async fn debts(&self, key: &str) -> Vec<(Option<Uuid>, bool)> {
+        sqlx::query_as(
+            "SELECT import_lease, coalesce(lease_until, next_attempt_at) <= clock_timestamp()
+               FROM proxiima_core.cold_purge_pending
+              WHERE object_key = $1",
+        )
+        .bind(key)
+        .fetch_all(self.pg.pool_for_tests())
+        .await
+        .expect("debts")
+    }
+
     /// The object keys this store's upload receipts name.
     async fn receipt_keys(&self) -> Vec<String> {
         sqlx::query_scalar("SELECT object_key FROM proxiima_core.blob_uploads ORDER BY 1")
@@ -308,11 +430,37 @@ impl Destination {
     }
 }
 
+/// A destination's objects as the purge drain deletes them.
+struct DrainedObjects {
+    id: ObjectStoreId,
+    objects: ObjectsHandle,
+    failing: bool,
+    deletions: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl ColdObjectStore for DrainedObjects {
+    fn store_id(&self) -> &ObjectStoreId {
+        &self.id
+    }
+
+    async fn delete(&self, key: &str) -> Result<PurgeDeleted, StorageError> {
+        self.deletions.fetch_add(1, Ordering::SeqCst);
+        if self.failing {
+            return Err(StorageError::Unavailable("the object store refused".into()));
+        }
+        self.objects.remove(key);
+        Ok(PurgeDeleted::from_versions(1))
+    }
+}
+
 /// Queue a purge of `key` in `store`.
 async fn owe(pg: &PgStorage, store: &CitedBlobStore, key: &str) {
     sqlx::query(
         "INSERT INTO proxiima_core.cold_purge_pending (object_key, owner_id, object_store)
-         VALUES ($1, NULL, $2)",
+         VALUES ($1, NULL, $2)
+         ON CONFLICT (object_store, object_key) DO UPDATE
+            SET enqueued_at = now(), next_attempt_at = now()",
     )
     .bind(key)
     .bind(store.store_id().as_str())
@@ -468,30 +616,39 @@ async fn a_key_owed_for_purge_publishes_nothing() {
         .import(&source, &mut Files::of(&source, FILE))
         .await
         .expect_err("a purge would remove the object");
-    assert_eq!(
-        refused(&error),
-        Some(&OwnerImportRefusal::ObjectOwed {
-            object_key: source.key()
-        }),
+    assert!(
+        matches!(
+            error,
+            ArchiveImportError::File {
+                source: ArchiveFileError::Owed,
+                ..
+            }
+        ),
         "{error:?}"
     );
+    // Nothing was written to the key, and the debt stands as it was.
+    assert!(destination.s3.requests().is_empty());
+    assert_eq!(destination.debts(&source.key()).await, [(None, true)]);
     destination.published_nothing().await;
 }
 
 /// What befalls a placed object before the import commits.
 #[derive(Clone, Copy)]
 enum Meanwhile {
-    /// Another owner's erase queues its purge.
-    Owed,
+    /// The import's lease on it ends.
+    Lapsed,
     /// A purge already removed it.
     Removed,
+    /// While the import's transaction checks it, another person whose
+    /// receipt names the same object is erased whole.
+    Erased(OwnerId),
 }
 
 impl Meanwhile {
     /// What the commit answers.
     fn refusal(self, object_key: String) -> OwnerImportRefusal {
         match self {
-            Self::Owed => OwnerImportRefusal::ObjectOwed { object_key },
+            Self::Lapsed | Self::Erased(_) => OwnerImportRefusal::ObjectOwed { object_key },
             Self::Removed => OwnerImportRefusal::ObjectAbsent { object_key },
         }
     }
@@ -515,13 +672,26 @@ impl ImportObjectStore for Racing {
     async fn place(
         &self,
         boot: &SystemAuthorityBinding,
+        lease: ImportLease,
         file: &ImportFile,
         bytes: Vec<u8>,
     ) -> Result<FileLocator, ArchiveFileError> {
-        let locator = self.store.place(boot, file, bytes).await?;
+        let locator = self.store.place(boot, lease, file, bytes).await?;
+        let key = locator.object_key();
         match self.meanwhile {
-            Meanwhile::Owed => owe(&self.pg, &self.store, locator.object_key()).await,
-            Meanwhile::Removed => self.objects.remove(locator.object_key()),
+            Meanwhile::Lapsed => {
+                sqlx::query(
+                    "UPDATE proxiima_core.cold_purge_pending
+                        SET lease_until = clock_timestamp() - interval '1 second'
+                      WHERE object_key = $1",
+                )
+                .bind(key)
+                .execute(self.pg.pool_for_tests())
+                .await
+                .expect("the lease ends");
+            }
+            Meanwhile::Removed => self.objects.remove(key),
+            Meanwhile::Erased(_) => {}
         }
         Ok(locator)
     }
@@ -535,13 +705,29 @@ impl ImportObjectStore for Racing {
     }
 
     async fn holds(&self, locator: &FileLocator) -> Result<bool, StorageError> {
+        if let Meanwhile::Erased(owner) = self.meanwhile {
+            erase(&self.pg, owner).await;
+        }
         self.store.holds(locator).await
     }
 }
 
+/// Erase `owner` whole, through the owner erase verb.
+async fn erase(pg: &PgStorage, owner: OwnerId) {
+    let user_id = owner.as_user();
+    let auth = EraseAuthorization::new_for_tests(OwnerEraseTarget::PersonalOwner {
+        user_id,
+        drop_event_id: "archive-import-test".into(),
+    });
+    let surfaces = OwnerSurfaces::for_registry(&SpiiceRegistry::new().freeze_or_panic_for_tests());
+    OwnerInversePort::erase_personal_owner(pg, &auth, user_id, &surfaces)
+        .await
+        .expect("owner erase");
+}
+
 #[tokio::test]
-async fn an_object_owed_or_gone_by_the_commit_publishes_nothing() {
-    for meanwhile in [Meanwhile::Owed, Meanwhile::Removed] {
+async fn an_object_whose_lease_ended_or_that_is_gone_by_the_commit_publishes_nothing() {
+    for meanwhile in [Meanwhile::Lapsed, Meanwhile::Removed] {
         let source = Source::export().await;
         let destination = Destination::wired(Wiring {
             meanwhile: Some(meanwhile),
@@ -558,7 +744,144 @@ async fn an_object_owed_or_gone_by_the_commit_publishes_nothing() {
             "{error:?}"
         );
         destination.published_nothing().await;
+        // What the import placed stays leased until the drain takes it.
+        let debts = destination.debts(&source.key()).await;
+        assert!(matches!(debts.as_slice(), [(Some(_), _)]), "{debts:?}");
     }
+}
+
+#[tokio::test]
+async fn a_placed_file_is_leased_and_its_lease_passes_to_the_next_import() {
+    let source = Source::export().await;
+    let destination = Destination::new().await;
+    let stopped = ImportLease::new_for_tests();
+    let file = ImportFile::new_for_tests(source.blob_id, source.minting, receipt(FILE));
+
+    // An import that stops after placing leaves its lease, not yet due.
+    let placed = destination
+        .store
+        .place(&destination.boot, stopped, &file, FILE.to_vec())
+        .await
+        .expect("placed");
+    assert_eq!(placed.object_key(), source.key());
+    assert_eq!(placed.bucket(), "test-bucket");
+    assert_eq!(placed.object_store(), destination.store.store_id());
+    assert_eq!(
+        destination.debts(&source.key()).await,
+        [(Some(stopped.id()), false)]
+    );
+
+    // The next import adopts the object and takes the lease over; its
+    // commit leaves the lease to run.
+    destination
+        .import(&source, &mut Files::of(&source, FILE))
+        .await
+        .expect("the archive imports");
+    let debts = destination.debts(&source.key()).await;
+    assert!(
+        matches!(debts.as_slice(), [(Some(lease), false)] if *lease != stopped.id()),
+        "{debts:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_committed_imports_object_outlives_its_lease() {
+    let source = Source::export().await;
+    let destination = Destination::new().await;
+    destination
+        .import(&source, &mut Files::of(&source, FILE))
+        .await
+        .expect("the archive imports");
+    destination.end_leases().await;
+
+    // The drain keeps what a receipt names: the debt goes, the object
+    // stays, and nothing is deleted.
+    assert_eq!(destination.drain(false).await, 0);
+    assert!(destination.debts(&source.key()).await.is_empty());
+    destination.reads_back(&source).await;
+}
+
+#[tokio::test]
+async fn an_erase_during_the_import_transaction_leaves_the_committed_file() {
+    let source = Source::export().await;
+    let sharer = UserId::new(Uuid::now_v7());
+    let destination = Destination::wired(Wiring {
+        meanwhile: Some(Meanwhile::Erased(OwnerId::from(sharer))),
+        ..Wiring::default()
+    })
+    .await;
+    destination.shares(&source, sharer).await;
+
+    // The sharer's erase owes the key while no receipt of the import is
+    // visible to it. The debt joins the import's lease, which still runs,
+    // and the import commits.
+    destination
+        .import(&source, &mut Files::of(&source, FILE))
+        .await
+        .expect("the archive imports");
+    destination.end_leases().await;
+
+    // The drain finds the import's receipts on the key and keeps the file.
+    assert_eq!(destination.drain(false).await, 0);
+    assert!(destination.debts(&source.key()).await.is_empty());
+    destination.reads_back(&source).await;
+}
+
+#[tokio::test]
+async fn a_lease_whose_purge_failed_is_not_taken_over() {
+    let source = Source::export().await;
+    let destination = Destination::new().await;
+    let file = ImportFile::new_for_tests(source.blob_id, source.minting, receipt(FILE));
+    destination
+        .store
+        .place(
+            &destination.boot,
+            ImportLease::new_for_tests(),
+            &file,
+            FILE.to_vec(),
+        )
+        .await
+        .expect("placed");
+    // The lease ends, and the drain's deletion fails: the debt backs off.
+    destination.end_leases().await;
+    assert_eq!(destination.drain(true).await, 1);
+
+    let error = destination
+        .store
+        .place(
+            &destination.boot,
+            ImportLease::new_for_tests(),
+            &file,
+            FILE.to_vec(),
+        )
+        .await
+        .expect_err("an ended lease is the drain's");
+    assert!(matches!(error, ArchiveFileError::Owed), "{error:?}");
+}
+
+#[tokio::test]
+async fn a_write_still_in_flight_lands_under_its_lease() {
+    let source = Source::export().await;
+    let destination = Destination::new().await;
+    let file = ImportFile::new_for_tests(source.blob_id, source.minting, receipt(FILE));
+    destination
+        .store
+        .place(
+            &destination.boot,
+            ImportLease::new_for_tests(),
+            &file,
+            FILE.to_vec(),
+        )
+        .await
+        .expect("placed");
+    // An erase owes the key while the placement's write is still in
+    // flight, and the drain runs: it leaves the running lease alone.
+    destination.owe(&source.key()).await;
+    assert_eq!(destination.drain(false).await, 0);
+    // The write lands. The key is still owed, under the running lease.
+    destination.s3.handle().put(&source.key(), FILE);
+    let debts = destination.debts(&source.key()).await;
+    assert!(matches!(debts.as_slice(), [(Some(_), false)]), "{debts:?}");
 }
 
 #[tokio::test]
@@ -783,4 +1106,133 @@ async fn a_finish_replayed_on_a_declared_upload_is_refused() {
         error.to_string().contains("upload the file again"),
         "{error}"
     );
+}
+
+#[tokio::test]
+async fn a_placement_past_its_deadline_is_abandoned_under_its_lease() {
+    let source = Source::export().await;
+    let destination = Destination::wired(Wiring {
+        call_deadline: Some(
+            ObjectCallDeadline::new(std::time::Duration::from_secs(1)).expect("a deadline"),
+        ),
+        ..Wiring::default()
+    })
+    .await;
+    let _never = destination.s3.handle().hold_puts();
+    let file = ImportFile::new_for_tests(source.blob_id, source.minting, receipt(FILE));
+
+    let placed = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        destination.store.place(
+            &destination.boot,
+            ImportLease::new_for_tests(),
+            &file,
+            FILE.to_vec(),
+        ),
+    )
+    .await
+    .expect("the write is abandoned at its deadline");
+    assert!(
+        matches!(placed, Err(ArchiveFileError::Store(_))),
+        "{placed:?}"
+    );
+    // The abandoned write still lands under the lease it was placed under.
+    let debts = destination.debts(&source.key()).await;
+    assert!(matches!(debts.as_slice(), [(Some(_), false)]), "{debts:?}");
+}
+
+/// A placement's write the store applies after its caller gave up, and after
+/// the drain settled the ended lease, is bytes nothing tracks: the explicit
+/// sweep of unnamed objects owes them once they are older than a lease, and
+/// the drain removes them.
+#[tokio::test]
+async fn a_write_applied_after_its_lease_was_drained_is_owed_and_removed() {
+    let source = Source::export().await;
+    let destination = Destination::wired(Wiring {
+        call_deadline: Some(
+            ObjectCallDeadline::new(std::time::Duration::from_secs(1)).expect("a deadline"),
+        ),
+        ..Wiring::default()
+    })
+    .await;
+    let release = destination.s3.handle().hold_puts();
+    let file = ImportFile::new_for_tests(source.blob_id, source.minting, receipt(FILE));
+    let placed = destination
+        .store
+        .place(
+            &destination.boot,
+            ImportLease::new_for_tests(),
+            &file,
+            FILE.to_vec(),
+        )
+        .await;
+    assert!(
+        matches!(placed, Err(ArchiveFileError::Store(_))),
+        "{placed:?}"
+    );
+
+    // The lease ends and the drain settles it while the write is still held.
+    destination.end_leases().await;
+    assert_eq!(destination.drain(false).await, 1);
+    assert!(destination.debts(&source.key()).await.is_empty());
+
+    // The store applies the write now.
+    release.notify_one();
+    let patience = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !destination.s3.objects().contains_key(&source.key()) {
+        assert!(std::time::Instant::now() < patience, "the held write lands");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let found = destination
+        .store
+        .reconcile_all(&destination.authority, UnnamedObjects::Owe)
+        .await
+        .expect("reconciled");
+    assert_eq!(
+        (found.newly_owed_objects, found.orphan_objects),
+        (1, 0),
+        "{found:?}"
+    );
+    assert_eq!(destination.drain(false).await, 1);
+    assert!(!destination.s3.objects().contains_key(&source.key()));
+}
+
+/// An old canonical object that no row and no debt names, such as one
+/// uploaded after the point a PostgreSQL-only restore went back to, stays in
+/// place and is reported as an orphan unless the caller asks for the sweep,
+/// which owes it so the drain removes it
+/// (`Proxiima.ObjectMaintenance.reconcileCanonical`).
+#[tokio::test]
+async fn an_old_unnamed_object_is_removed_only_by_the_explicit_sweep() {
+    let destination = Destination::wired(Wiring::default()).await;
+    let key = format!("objects/{}", Uuid::now_v7());
+    destination.s3.handle().put(&key, FILE);
+
+    let found = destination
+        .store
+        .reconcile_all(&destination.authority, UnnamedObjects::Keep)
+        .await
+        .expect("reconciled");
+    assert_eq!(
+        (found.newly_owed_objects, found.orphan_objects),
+        (0, 1),
+        "{found:?}"
+    );
+    assert!(destination.debts(&key).await.is_empty());
+    assert_eq!(destination.drain(false).await, 0);
+    assert!(destination.s3.objects().contains_key(&key));
+
+    let swept = destination
+        .store
+        .reconcile_all(&destination.authority, UnnamedObjects::Owe)
+        .await
+        .expect("swept");
+    assert_eq!(
+        (swept.newly_owed_objects, swept.orphan_objects),
+        (1, 0),
+        "{swept:?}"
+    );
+    assert_eq!(destination.drain(false).await, 1);
+    assert!(!destination.s3.objects().contains_key(&key));
 }

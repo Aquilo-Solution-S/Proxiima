@@ -78,6 +78,9 @@ pub struct CitedBlobStore {
     /// its object in memory until it is published, so the slots bound the
     /// memory staging can hold at [`MAX_CONCURRENT_STAGES`] objects.
     stage_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    /// How long one object-store operation may run: the client abandons it
+    /// then, and placement and deletion are fenced for longer.
+    call_deadline: proxiima_core::ObjectCallDeadline,
 }
 
 /// How many uploads one store stages at once; later stages wait for a slot.
@@ -122,7 +125,22 @@ impl CitedBlobStore {
             system_authority: std::sync::Arc::new(std::sync::OnceLock::new()),
             platform_scope,
             stage_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_STAGES)),
+            call_deadline: proxiima_core::ObjectCallDeadline::DEFAULT,
         })
+    }
+
+    /// This store with every object-store operation abandoned after
+    /// `deadline`, in place of [`proxiima_core::ObjectCallDeadline::DEFAULT`].
+    /// Set it before the store's first operation.
+    #[must_use]
+    pub fn with_call_deadline(mut self, deadline: proxiima_core::ObjectCallDeadline) -> Self {
+        self.call_deadline = deadline;
+        self.client = std::sync::OnceLock::new();
+        self
+    }
+
+    pub(super) const fn call_deadline(&self) -> proxiima_core::ObjectCallDeadline {
+        self.call_deadline
     }
 
     /// Internal facade boot seam. Bind host-wide operations to the same boot
@@ -184,7 +202,8 @@ impl CitedBlobStore {
 
     /// The memoized S3 client, built on first use from the runtime config.
     pub(super) fn client(&self) -> &aws_sdk_s3::Client {
-        self.client.get_or_init(|| self.config.client())
+        self.client
+            .get_or_init(|| self.config.bounded_client(self.call_deadline))
     }
 
     pub(super) fn bucket(&self) -> &str {

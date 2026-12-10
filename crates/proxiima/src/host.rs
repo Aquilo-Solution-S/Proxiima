@@ -151,8 +151,9 @@ pub use proxiima_core::storage_ports::other_stores::{
 /// Cited-blob delivery admission, verified reads and reconciliation.
 ///
 /// Global [`CitedBlobStore::reconcile_all`] requires the booted runtime's
-/// [`crate::SystemAuthority`] and returns the operator DTO, including raw
-/// locator samples needed for restore work. Spiice tools use the separately
+/// [`crate::SystemAuthority`] and the caller's [`UnnamedObjects`] choice, and
+/// returns the operator DTO, including raw locator samples needed for
+/// restore work. Spiice tools use the separately
 /// authorized owner port/service; its DTO carries cited-object ids and counts
 /// but never bucket names or object keys. Verified reads are a separate
 /// owner-authorized service with a required byte ceiling and locator-free DTO.
@@ -167,7 +168,7 @@ pub use proxiima_core::storage_ports::{
     HostStateExportReceipt, HostStateExportRequest, HostStateParticipantDescriptor,
     HostStateParticipantId, HostStateReply, HostStateReplyKind, HostStateRequest,
     HostStateWriteOrigin, HostStateWritePermit, MAX_RECONCILE_SAMPLE, StateSurfaceName,
-    VerifiedCitedBlob,
+    UnnamedObjects, VerifiedCitedBlob,
 };
 pub use proxiima_core::storage_ports::{
     CandidateBound, VectorCandidate, VectorCandidateFilter, VectorCandidatePage, VectorEntry,
@@ -470,7 +471,7 @@ pub use proxiima_core::catalog::{ScopeGateBehavior, TerminalDispatch};
 /// that names them commits.
 pub use proxiima_core::owner_inverse::{
     ArchiveEntry, ArchiveFileDigest, ArchiveFileError, ArchiveFiles, ArchiveImportError,
-    ImportObjectStore, PlacedObjects,
+    ImportLease, ImportObjectStore, PlacedObjects,
 };
 /// Host-bound `CloudEvents` extension attributes
 /// ([`AuthzContext::with_publication_extensions`]); the error and value

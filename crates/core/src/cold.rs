@@ -1,6 +1,56 @@
 //! The object store a purge deletes from.
 
+use std::time::Duration;
+
 use crate::StorageError;
+
+/// How long one object-store operation may run before its caller abandons
+/// it. Every fence that has to outlast a provider call, an import's lease or
+/// a drain's claim on a deletion, is a multiple of it, so an abandoned call
+/// cannot land after its fence ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ObjectCallDeadline(Duration);
+
+impl ObjectCallDeadline {
+    /// Ten minutes: a large object's write fits, and a stalled call is
+    /// abandoned long before any fence ends.
+    pub const DEFAULT: Self = Self(Duration::from_mins(10));
+    /// The shortest deadline a store takes: a fence is stored in whole
+    /// database time, and a shorter one could round to nothing there.
+    pub const MIN: Duration = Duration::from_secs(1);
+    /// The longest deadline a store takes. A fence sized to this outlasts
+    /// every call.
+    pub const MAX: Duration = Duration::from_hours(1);
+
+    /// # Errors
+    ///
+    /// [`ObjectCallDeadlineError`] for less than [`Self::MIN`] or more than
+    /// [`Self::MAX`].
+    pub fn new(deadline: Duration) -> Result<Self, ObjectCallDeadlineError> {
+        if !(Self::MIN..=Self::MAX).contains(&deadline) {
+            return Err(ObjectCallDeadlineError {
+                given: deadline,
+                min: Self::MIN,
+                max: Self::MAX,
+            });
+        }
+        Ok(Self(deadline))
+    }
+
+    #[must_use]
+    pub const fn get(self) -> Duration {
+        self.0
+    }
+}
+
+/// An object-store deadline out of range.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("an object-store call deadline is from {min:?} to {max:?}, not {given:?}")]
+pub struct ObjectCallDeadlineError {
+    given: Duration,
+    min: Duration,
+    max: Duration,
+}
 
 /// What one exact-key delete found.
 ///
@@ -42,6 +92,12 @@ pub trait ColdObjectStore: Send + Sync {
     /// backs off. Return [`PurgeDeleted::Absent`], not an error, for a key
     /// that holds nothing.
     async fn delete(&self, key: &str) -> Result<PurgeDeleted, StorageError>;
+
+    /// How long one [`Self::delete`] may run: the drain abandons it then,
+    /// and claims its key for several times as long.
+    fn deadline(&self) -> ObjectCallDeadline {
+        ObjectCallDeadline::DEFAULT
+    }
 
     /// The identity of the object store this adapter deletes from.
     ///
@@ -238,6 +294,26 @@ mod tests {
         ObjectStoreId::derive_s3(endpoint, bucket)
             .expect("valid S3 identity")
             .to_string()
+    }
+
+    #[test]
+    fn a_deadline_under_a_second_or_over_an_hour_is_refused() {
+        for refused in [
+            Duration::ZERO,
+            Duration::from_nanos(1),
+            Duration::from_millis(999),
+            ObjectCallDeadline::MAX + Duration::from_nanos(1),
+        ] {
+            assert!(ObjectCallDeadline::new(refused).is_err(), "{refused:?}");
+        }
+        for taken in [ObjectCallDeadline::MIN, ObjectCallDeadline::MAX] {
+            assert_eq!(
+                ObjectCallDeadline::new(taken)
+                    .map(ObjectCallDeadline::get)
+                    .ok(),
+                Some(taken)
+            );
+        }
     }
 
     #[test]

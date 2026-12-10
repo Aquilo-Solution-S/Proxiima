@@ -169,11 +169,12 @@ inductive VersionDeleteStep where
 def exactVersionDeletion : List VersionDeleteStep :=
   [.checkCursor, .collectExactVersionIds, .deleteVersions, .checkAcknowledgements]
 
-/-- Whether a listed key is owed, unclaimed or still claimed by a live upload. -/
+/-- Whether a listed key is owed, unclaimed (within or past an import's lease) or still claimed by a live upload. -/
 inductive CanonicalClaim where
   | existingDebt
   | endedOnly
   | unclaimed
+  | unclaimedPastLease
   | live
   deriving DecidableEq
 
@@ -185,12 +186,18 @@ inductive CanonicalFinding where
   | retained
   deriving DecidableEq
 
-/-- Only a key implied solely by an ended upload acquires new debt. -/
-def reconcileCanonical : CanonicalClaim → CanonicalFinding
-  | .existingDebt => .owed
-  | .endedOnly => .recordDebt
-  | .unclaimed => .orphan
-  | .live => .retained
+/-- What the caller asks reconciliation to do with a key named by nothing for longer than an import's lease. -/
+inductive UnnamedObjects where
+  | keep
+  | owe
+  deriving DecidableEq
+
+/-- A key implied solely by an ended upload acquires new debt, and one named by nothing for longer than an import's lease only when the caller asks for that sweep: after a PostgreSQL-only restore it would delete every object uploaded since. -/
+def reconcileCanonical : UnnamedObjects → CanonicalClaim → CanonicalFinding
+  | .keep, .existingDebt | .owe, .existingDebt => .owed
+  | .keep, .endedOnly | .owe, .endedOnly | .owe, .unclaimedPastLease => .recordDebt
+  | .keep, .unclaimed | .owe, .unclaimed | .keep, .unclaimedPastLease => .orphan
+  | .keep, .live | .owe, .live => .retained
 
 /-- Steps taken by a leased debt drain. -/
 inductive DrainStep where

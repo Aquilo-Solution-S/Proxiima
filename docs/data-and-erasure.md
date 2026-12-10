@@ -354,9 +354,43 @@ to the receipts it mounts and gives a destination that holds the file only by
 declaration the source's bytes, a replayed completion of a declared upload is
 refused, and reconciliation counts it as no missing object. An archive that
 lacks a file without declaring it, names a carried one over the bound, or
-carries one that differs from its receipt publishes no metadata. An object
-placed before the refusal stays in the store, named by no receipt of this
-import; one it adopted stays named by the receipts that already named it.
+carries one that differs from its receipt publishes no metadata.
+
+Each object the import places or adopts is held under the import's lease, a
+purge debt marked with the import that no drain takes before the lease ends, a
+day after the key's latest placement. Nothing ends a lease sooner, and the
+object store abandons each request whose response has not begun by its call
+deadline, from one second to an hour, so a write still in flight lands while
+the lease runs, and an erase that owes the key meanwhile joins the lease
+rather than ending it. The deadline does not bound a read's body, which
+streams after its response begins. A later import of the
+same file takes a running lease over; a key whose lease has ended, or that the
+purge queue owes otherwise, is refused at placement until the drain has
+settled it, so import again once the drain has run. The commit locks each of
+its leases' rows, then refuses a key whose lease has ended or passed to
+another import, and writes the receipts under that lock. Once a lease ends,
+the drain locks its row, so it waits for an import still committing, and keeps
+the object when a receipt names the key and removes it otherwise: it removes
+what a refused or stopped import placed and never what a committed one names.
+One drain at a time holds a deletion: it claims the debt under the row's lock
+for three of the store's call deadlines, sends the deletion only while a whole
+deadline of the claim is left, and abandons it after one. Only a deletion the
+object store acknowledged settles the debt; a key that lists nothing is
+deleted all the same, so its absence is an answer to a deletion. A failure, a
+timeout or a lost answer keeps the claim to its end and the debt owed, so no
+other drain, and no import's lease, takes the key while the call may still
+land, and a later drain sends the deletion again. A placement the store
+applied after its import's lease was drained is named by no receipt and no
+debt: reconciliation reports it as an orphan and leaves it in place, and only
+the sweep its caller asks for explicitly (`maintain-blobs
+--sweep-unnamed-objects`) owes such an object once it is older than a lease,
+so the drain removes it. The sweep cannot tell that object from one uploaded
+after the point a PostgreSQL-only restore went back to: after such a restore
+it deletes every object uploaded since that is older than a lease. Restore the
+object store first, then PostgreSQL to the same point
+([backup and restore](operate.md#backup-and-restore)). What the store cannot
+bound is a provider that applies a request more than one call deadline after
+its caller gave up.
 Receipts of uploads that never completed carry no bytes: the import reads them
 through the row contract, leaves them out and counts them, and nothing in the
 receiving store can resume them. A kept row citing an uploaded file needs a

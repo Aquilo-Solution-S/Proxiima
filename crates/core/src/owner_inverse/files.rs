@@ -131,6 +131,30 @@ pub enum ArchiveEntry {
     Absent,
 }
 
+/// One import's hold on the objects it places before its receipts name
+/// them. The engine mints one per import.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImportLease(Uuid);
+
+impl ImportLease {
+    pub(crate) fn mint() -> Self {
+        Self(Uuid::now_v7())
+    }
+
+    /// Test-only constructor. The engine is the production mint.
+    #[cfg(any(test, feature = "testkit"))]
+    #[must_use]
+    pub fn new_for_tests() -> Self {
+        Self::mint()
+    }
+
+    /// The id the purge queue marks the lease's debts with.
+    #[must_use]
+    pub const fn id(self) -> Uuid {
+        self.0
+    }
+}
+
 /// Which digest of an archive file differs from its receipt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArchiveFileDigest {
@@ -148,6 +172,11 @@ pub enum ArchiveFileError {
     Altered(ArchiveFileDigest),
     #[error("the archive file is {byte_len} bytes; this store holds at most {max_bytes}")]
     TooLarge { byte_len: u64, max_bytes: u64 },
+    /// The purge queue owes the file's key, or an import's lease on it has
+    /// ended and the drain has yet to settle it: import again once the drain
+    /// has run.
+    #[error("the archive file's key is owed for purge")]
+    Owed,
     /// The file was not placed: the store is not the one this engine's boot
     /// assembled, or it failed.
     #[error(transparent)]
@@ -180,14 +209,23 @@ pub trait ImportObjectStore: Send + Sync {
     /// canonical key of the upload that minted it, adopting an identical
     /// object already there.
     ///
+    /// Every key is placed under `lease`: a purge debt that no drain takes
+    /// before the lease ends, a day after its latest placement, whatever
+    /// becomes of the import; the drain then removes the object unless a
+    /// receipt names it. So what a refused or stopped import placed is
+    /// purged, a write still in flight lands while the lease runs, and what a
+    /// committed import names stays.
+    ///
     /// # Errors
     ///
+    /// [`ArchiveFileError::Owed`] for a key the purge queue owes, and
     /// [`ArchiveFileError::Store`] unless `boot` is the boot this store was
     /// bound to, and when the store failed or holds other bytes at the
     /// key; the other variants refuse the bytes.
     async fn place(
         &self,
         boot: &SystemAuthorityBinding,
+        lease: ImportLease,
         file: &ImportFile,
         bytes: Vec<u8>,
     ) -> Result<FileLocator, ArchiveFileError>;
@@ -213,8 +251,7 @@ pub trait ImportObjectStore: Send + Sync {
 }
 
 /// Why an owner archive was not imported. No row was published; an object
-/// placed before the refusal stays in the store, named by no receipt this
-/// import wrote.
+/// placed under the import's lease before the refusal comes due for purge.
 #[derive(Debug, thiserror::Error)]
 pub enum ArchiveImportError {
     #[error("the archive carries no file for blob {blob_id} and does not declare it missing")]
@@ -267,6 +304,15 @@ impl FilePlacements {
     /// its receipts are written at `locator`, the place its object would
     /// have, and a read of it answers that it was not carried, with the
     /// reason.
+    /// Each object placed in the store, once: not the declared ones.
+    pub(crate) fn placed(&self) -> Vec<FileLocator> {
+        self.by_minting_upload
+            .values()
+            .filter(|placement| placement.not_carried.is_none())
+            .map(|placement| placement.locator.clone())
+            .collect()
+    }
+
     pub(crate) fn declare_not_carried(
         &mut self,
         file: &ImportFile,
@@ -287,7 +333,9 @@ impl FilePlacements {
 /// engine's object store: what storage locks, checks against the purge
 /// queue and asks the store about inside the import's transaction.
 pub struct PlacedObjects<'store> {
-    store: Option<&'store dyn ImportObjectStore>,
+    /// The store the objects were placed in, and the lease they were
+    /// placed under; none for an import whose stream names no file.
+    placed: Option<(&'store dyn ImportObjectStore, ImportLease)>,
     locators: Vec<FileLocator>,
 }
 
@@ -295,24 +343,27 @@ impl<'store> PlacedObjects<'store> {
     /// No object: an import whose stream names no file.
     pub(crate) const fn none() -> Self {
         Self {
-            store: None,
+            placed: None,
             locators: Vec::new(),
         }
     }
 
     pub(crate) fn placed(
         store: &'store dyn ImportObjectStore,
+        lease: ImportLease,
         placements: &FilePlacements,
     ) -> Self {
         Self {
-            store: Some(store),
-            locators: placements
-                .by_minting_upload
-                .values()
-                .filter(|placement| placement.not_carried.is_none())
-                .map(|placement| placement.locator.clone())
-                .collect(),
+            placed: Some((store, lease)),
+            locators: placements.placed(),
         }
+    }
+
+    /// The lease the objects were placed under: the import's own debts,
+    /// which its commit holds while they run rather than refuses.
+    #[must_use]
+    pub fn lease(&self) -> Option<ImportLease> {
+        self.placed.map(|(_, lease)| lease)
     }
 
     /// Each placed object, once.
@@ -327,7 +378,7 @@ impl<'store> PlacedObjects<'store> {
     ///
     /// A storage error when the store could not answer.
     pub async fn first_absent(&self) -> Result<Option<&FileLocator>, StorageError> {
-        let Some(store) = self.store else {
+        let Some((store, _)) = self.placed else {
             return Ok(None);
         };
         for locator in &self.locators {
@@ -343,6 +394,7 @@ impl std::fmt::Debug for PlacedObjects<'_> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("PlacedObjects")
+            .field("lease", &self.lease())
             .field("locators", &self.locators)
             .finish_non_exhaustive()
     }

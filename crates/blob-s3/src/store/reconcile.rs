@@ -6,7 +6,7 @@ use proxiima_core::authz::SystemAuthority;
 use proxiima_core::storage_ports::{
     CitedBlobMissingObject, CitedBlobOwnerMissingObject, CitedBlobOwnerReconcileOutcome,
     CitedBlobOwnerReconcilePort, CitedBlobReconcileOutcome, CitedBlobReconcilePort,
-    MAX_RECONCILE_SAMPLE,
+    MAX_RECONCILE_SAMPLE, UnnamedObjects,
 };
 use proxiima_core::{AuthzContext, OwnerId, StorageError, UPLOADED_BLOB_SCHEMA_ID};
 use proxiima_storage_pg::begin_owner_transaction;
@@ -82,8 +82,9 @@ impl CitedBlobReconcilePort for CitedBlobStore {
     async fn reconcile_all(
         &self,
         authority: &SystemAuthority,
+        unnamed: UnnamedObjects,
     ) -> Result<CitedBlobReconcileOutcome, StorageError> {
-        CitedBlobStore::reconcile_all(self, authority).await
+        CitedBlobStore::reconcile_all(self, authority, unnamed).await
     }
 }
 
@@ -113,6 +114,7 @@ impl CitedBlobStore {
     pub async fn reconcile_all(
         &self,
         authority: &SystemAuthority,
+        unnamed: UnnamedObjects,
     ) -> Result<CitedBlobReconcileOutcome, StorageError> {
         // Only boot authority permits bucket-wide findings and locator samples.
         self.require_system_authority(authority, "global cited-blob reconciliation")?;
@@ -126,8 +128,13 @@ impl CitedBlobStore {
         // bytes each, so a shelf of 52,000 artefacts is about 6 MB.
         // `pending/` is listed too: a transfer key no in-flight upload
         // claims is stale, reported apart from canonical orphans.
-        let mut objects = self.list_keys(CANONICAL_OBJECT_PREFIX).await?;
-        let mut transfers = self.list_keys(PENDING_OBJECT_PREFIX).await?;
+        let listed = self.list_keys(CANONICAL_OBJECT_PREFIX).await?;
+        let mut objects: BTreeSet<String> = listed.keys().cloned().collect();
+        let mut transfers: BTreeSet<String> = self
+            .list_keys(PENDING_OBJECT_PREFIX)
+            .await?
+            .into_keys()
+            .collect();
         let objects_scanned = objects.len() as u64;
 
         let mut outcome = CitedBlobReconcileOutcome::default();
@@ -218,6 +225,12 @@ impl CitedBlobStore {
             }
         }
 
+        let lapsed = match unnamed {
+            UnnamedObjects::Keep => 0,
+            UnnamedObjects::Owe => self.owe_lapsed_orphans(&mut objects, &listed).await?,
+        };
+        outcome.newly_owed_objects = outcome.newly_owed_objects.saturating_add(lapsed);
+        outcome.owed_objects = outcome.owed_objects.saturating_add(lapsed);
         outcome.orphan_objects = objects.len() as u64;
         outcome.orphan_sample = objects.into_iter().take(MAX_RECONCILE_SAMPLE).collect();
         outcome.stale_transfer_objects = transfers.len() as u64;
@@ -438,6 +451,59 @@ impl CitedBlobStore {
         Ok(owed)
     }
 
+    /// Owe each canonical object no upload row names and no debt holds once
+    /// it is older than an import lease, under [`UnnamedObjects::Owe`]. A
+    /// younger one stays an orphan, since a running import may still lease
+    /// it. Rechecked in one transaction per key under its key fence.
+    async fn owe_lapsed_orphans(
+        &self,
+        objects: &mut BTreeSet<String>,
+        listed: &BTreeMap<String, Option<OffsetDateTime>>,
+    ) -> Result<u64, StorageError> {
+        use proxiima_storage_pg::access::fences;
+
+        let mut owed = 0_u64;
+        let orphans: Vec<(String, OffsetDateTime)> = objects
+            .iter()
+            .filter_map(|key| Some((key.clone(), listed.get(key).copied().flatten()?)))
+            .collect();
+        for (key, last_modified) in orphans {
+            let implied = key
+                .strip_prefix(CANONICAL_OBJECT_PREFIX)
+                .and_then(|id| Uuid::parse_str(id).ok());
+            let mut tx = self.begin_reconcile_transaction().await?;
+            fences::lock_object_keys_tx(&mut tx, std::slice::from_ref(&key)).await?;
+            let inserted = sqlx::query(
+                "INSERT INTO proxiima_core.cold_purge_pending (object_key, owner_id, object_store)
+                 SELECT $1, NULL, $2
+                  WHERE $3 < clock_timestamp() - make_interval(secs => $4)
+                    AND NOT EXISTS (
+                        SELECT 1 FROM proxiima_core.blob_uploads
+                         WHERE object_store = $2
+                           AND (object_key = $1 OR upload_id = $5
+                                OR mounted_from_upload_id = $5))
+                 ON CONFLICT (object_store, object_key) DO NOTHING",
+            )
+            .bind(&key)
+            .bind(self.store_id.as_str())
+            .bind(last_modified)
+            .bind(super::archive::IMPORT_LEASE.as_secs_f64())
+            .bind(implied)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| StorageError::Unavailable(format!("owe a lapsed orphan: {err}")))?
+            .rows_affected();
+            tx.commit()
+                .await
+                .map_err(|err| StorageError::Unavailable(err.to_string()))?;
+            if inserted == 1 {
+                objects.remove(&key);
+                owed += 1;
+            }
+        }
+        Ok(owed)
+    }
+
     /// Remove every listed key this store owes purge debt for, and count
     /// them.
     async fn drop_owed_keys(
@@ -511,9 +577,14 @@ impl CitedBlobStore {
     /// key — so counting versions would inflate both sides of the
     /// comparison. The erase path pages versions because it must delete
     /// them; this one must only know whether the key resolves.
-    async fn list_keys(&self, prefix: &str) -> Result<BTreeSet<String>, StorageError> {
+    /// Every key under `prefix`, with the time the store last wrote it when
+    /// the listing says.
+    async fn list_keys(
+        &self,
+        prefix: &str,
+    ) -> Result<BTreeMap<String, Option<OffsetDateTime>>, StorageError> {
         let client = self.client();
-        let mut keys = BTreeSet::new();
+        let mut keys = BTreeMap::new();
         let mut token: Option<String> = None;
         let mut seen_tokens = BTreeSet::new();
         loop {
@@ -529,7 +600,10 @@ impl CitedBlobStore {
             })?;
             for object in page.contents() {
                 if let Some(key) = object.key() {
-                    keys.insert(key.to_owned());
+                    let written = object
+                        .last_modified()
+                        .and_then(|at| OffsetDateTime::from_unix_timestamp(at.secs()).ok());
+                    keys.insert(key.to_owned(), written);
                 }
             }
             let Some(next) = next_list_token(
@@ -676,7 +750,7 @@ mod tests {
         .into_system_authority();
 
         let error = store
-            .reconcile_all(&authority)
+            .reconcile_all(&authority, UnnamedObjects::Keep)
             .await
             .expect_err("an unbound store cannot run a global operation");
 
@@ -709,7 +783,7 @@ mod tests {
             .expect("store binds to the first boot");
 
         let error = store
-            .reconcile_all(&foreign)
+            .reconcile_all(&foreign, UnnamedObjects::Keep)
             .await
             .expect_err("another boot cannot run a global operation");
 

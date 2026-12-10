@@ -4511,11 +4511,12 @@ stateDiagram-v2
 - deleteVersions
 - checkAcknowledgements
 
-**Canonical claim**: Whether a listed key is owed, unclaimed or still claimed by a live upload.
+**Canonical claim**: Whether a listed key is owed, unclaimed (within or past an import's lease) or still claimed by a live upload.
 
 - existingDebt
 - endedOnly
 - unclaimed
+- unclaimedPastLease
 - live
 
 **Canonical finding**: How reconciliation classifies a listed canonical key.
@@ -4524,6 +4525,11 @@ stateDiagram-v2
 - recordDebt
 - orphan
 - retained
+
+**Unnamed objects**: What the caller asks reconciliation to do with a key named by nothing for longer than an import's lease.
+
+- keep
+- owe
 
 **Drain step**: Steps taken by a leased debt drain.
 
@@ -4697,14 +4703,20 @@ stateDiagram-v2
 
 - settle purge: Absence discharges debt like deletion, and failure retains it with backoff.
 
-| canonical claim | reconcile canonical |
-| --- | --- |
-| existingDebt | owed |
-| endedOnly | recordDebt |
-| unclaimed | orphan |
-| live | retained |
+| unnamed objects | canonical claim | reconcile canonical |
+| --- | --- | --- |
+| keep | existingDebt | owed |
+| keep | endedOnly | recordDebt |
+| keep | unclaimed | orphan |
+| keep | unclaimedPastLease | orphan |
+| keep | live | retained |
+| owe | existingDebt | owed |
+| owe | endedOnly | recordDebt |
+| owe | unclaimed | orphan |
+| owe | unclaimedPastLease | recordDebt |
+| owe | live | retained |
 
-- reconcile canonical: Only a key implied solely by an ended upload acquires new debt.
+- reconcile canonical: A key implied solely by an ended upload acquires new debt, and one named by nothing for longer than an import's lease only when the caller asks for that sweep: after a PostgreSQL-only restore it would delete every object uploaded since.
 
 | claim phase | upload key | claims key |
 | --- | --- | --- |

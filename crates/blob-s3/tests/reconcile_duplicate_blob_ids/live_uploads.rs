@@ -192,7 +192,7 @@ async fn reports(
     owner: OwnerId,
 ) -> TestResult<Reports> {
     Ok(Reports {
-        global: store.reconcile_all(authority).await?,
+        global: store.reconcile_all(authority, UnnamedObjects::Keep).await?,
         owner: store.reconcile_owner(authz, owner).await?,
     })
 }
