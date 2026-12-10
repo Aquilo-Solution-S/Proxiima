@@ -100,7 +100,8 @@ async fn truncated_body_returns_no_bytes() {
 async fn overlong_body_stops_at_the_first_extra_byte() {
     let mut read = AdmittedBlobRead::admit(digests(b"four"), NonZeroU64::new(64).unwrap())
         .unwrap()
-        .read(&b"five!"[..]);
+        .read(&b"five!"[..])
+        .into_stream();
     let mismatch = Err(CitedBlobReadError::IntegrityMismatch(
         CitedBlobIntegrityMismatch::ByteLength,
     ));
@@ -155,7 +156,8 @@ async fn a_body_of_several_chunks_streams_and_ends_on_its_verdict() {
     );
     let mut read = AdmittedBlobRead::admit(digests(body), NonZeroU64::new(1 << 20).unwrap())
         .unwrap()
-        .read(body);
+        .read(body)
+        .into_stream();
     let mut streamed = Vec::new();
     let mut chunks = 0;
     while let Some(chunk) = read.next_chunk().await.expect("a matching body") {
@@ -171,7 +173,8 @@ async fn a_body_of_several_chunks_streams_and_ends_on_its_verdict() {
     recorded.sha256 = [0; 32];
     let mut read = AdmittedBlobRead::admit(recorded, NonZeroU64::new(1 << 20).unwrap())
         .unwrap()
-        .read(body);
+        .read(body)
+        .into_stream();
     let verdict = loop {
         match read.next_chunk().await {
             Ok(Some(_)) => {}

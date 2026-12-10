@@ -123,8 +123,8 @@ pub use proxiima_core::storage_ports::{
     CitedBlobOwnerReconcileOutcome, CitedBlobOwnerReconcilePort, CitedBlobOwnerReconcileService,
     CitedBlobPort, CitedBlobReadError, CitedBlobReadPort, CitedBlobReadService, CitedBlobService,
     CitedBlobStaged, CitedBlobUploadAborted, CitedBlobUploadCompleted, CitedBlobUploadHeader,
-    CitedBlobUploadPrepared, MAX_HELD_BLOB_DIGESTS, VerifiedBlobRead, VerifiedCitedBlob,
-    VerifiedCitedBlobRead,
+    CitedBlobUploadPrepared, MAX_HELD_BLOB_DIGESTS, VerifiedBlobRead, VerifiedBlobStream,
+    VerifiedCitedBlob, VerifiedCitedBlobRead,
 };
 /// Transaction-scoped, owner-stamped sidecar precondition reads.
 pub use proxiima_core::storage_ports::{SIDECAR_SESSION_READ_MAX_ROWS, SidecarSessionRead};
