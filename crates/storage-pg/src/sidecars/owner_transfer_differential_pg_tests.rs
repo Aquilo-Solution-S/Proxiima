@@ -700,6 +700,7 @@ pub async fn dump_database(
                 | "holder_series"
                 | "holder_blob"
                 | "removed_owners"
+                | "memory_owner_move_count"
                 | "vector_index_debt"
                 | "publication_backlog"
                 | "retention"

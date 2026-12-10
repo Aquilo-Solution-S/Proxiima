@@ -2819,6 +2819,18 @@ BEGIN
 END;
 $function$;
 
+-- The number of memory series whose owner a committed transaction moved,
+-- since the store began (proxiima_core.memory_owner_move_count). The
+-- platform role reads it in platform scope, as every ownerless table; any
+-- other caller sees no row and gets NULL.
+CREATE OR REPLACE FUNCTION proxiima_core.memory_owner_moves()
+ RETURNS bigint
+ LANGUAGE sql STABLE
+ SET search_path TO 'pg_catalog', 'proxiima_core'
+AS $function$
+    SELECT moves FROM proxiima_core.memory_owner_move_count
+$function$;
+
 -- The taker of the owner fence key for every caller but the erase, which
 -- takes its owner's fence through lock_owner_fence_for_erase, or
 -- lock_owner_fence_shared_for_erase for one source. Fences are

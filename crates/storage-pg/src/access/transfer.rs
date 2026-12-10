@@ -122,6 +122,7 @@ pub(crate) async fn transfer_to_owner(
             return Ok(false);
         }
         route.persist(tx.as_mut()).await?;
+        count_owner_moves(&mut tx, 1).await?;
         crate::write_wake::commit(tx).await?;
         Ok(transferred)
     })
@@ -203,10 +204,47 @@ pub(crate) async fn move_group_to_personal(
         .map_err(map_err)?;
         counts.goals = crate::sidecars::int_to_u64(goals, "group goal count")?;
         route.persist(tx.as_mut()).await?;
+        count_owner_moves(&mut tx, counts.moved).await?;
         crate::write_wake::commit(tx).await?;
         Ok(counts)
     })
     .await
+}
+
+/// Add `moved` series to the store's count of owner moves, in the
+/// transaction that moved their heads, just before it commits. The count
+/// therefore never falls, and a move that rolls back adds nothing: a host
+/// that remembers the count knows no memory changed owner while it stands
+/// still. It is one row every move updates, taken after the move's own rows,
+/// so concurrent moves pass their commits one at a time but cannot deadlock:
+/// each holds both its owner fences exclusively, so two moves share no
+/// owner, and the commit's holder checks are deferred, so a move waiting on
+/// the count holds none of them. A move of no series takes no lock.
+async fn count_owner_moves(
+    tx: &mut Transaction<'_, Postgres>,
+    moved: u64,
+) -> Result<(), StorageError> {
+    if moved == 0 {
+        return Ok(());
+    }
+    let moved = i64::try_from(moved)
+        .map_err(|_| StorageError::ConstraintViolation("owner move count overflows".into()))?;
+    let counted = sqlx::query(
+        "UPDATE proxiima_core.memory_owner_move_count
+            SET moves = moves + $1",
+    )
+    .bind(moved)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_err)?;
+    // Row security hides the row from any role but its owner's in platform
+    // scope, and a hidden row is an update of nothing, not an error.
+    if counted.rows_affected() != 1 {
+        return Err(StorageError::Unavailable(
+            "the owner move count is not visible to this transaction".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// One series of a group, as the census read it under the group's fence.

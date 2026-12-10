@@ -698,6 +698,9 @@ pub const DROPPED_TABLES: &[&str] = &[
     // search rather than an owner. `core_mcp_pg::embedding_routing` and the
     // store's own tests pin them.
     "search_continuation_plans",
+    // Added after the baseline by 0090: the store's count of owner moves,
+    // about no owner. `owner_transfer.rs` pins it.
+    "memory_owner_move_count",
     // Added after the baseline by 0062: an owner's retention per schema.
     // `tests/integration/retention.rs` pins its export and erase.
     "retention",
