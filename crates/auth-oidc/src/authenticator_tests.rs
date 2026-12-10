@@ -11,7 +11,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use super::*;
-use crate::keys::StaticJwksResolver;
+use crate::keys::{StaticJwksResolver, UnreachableKeys};
 
 const ISSUER: &str = "https://issuer.example";
 const AUDIENCE: &str = "proxiima-api";
@@ -649,16 +649,6 @@ fn subject_admission_matches_ledger_vectors() {
     }
 }
 
-/// A resolver whose issuer cannot be reached.
-struct UnreachableKeys;
-
-#[async_trait]
-impl KeyResolver for UnreachableKeys {
-    async fn key_for(&self, _kid: &str) -> Result<Arc<DecodingKey>, crate::KeyError> {
-        Err(crate::KeyError::Fetch("connection refused".into()))
-    }
-}
-
 /// A key set that could not be fetched is told apart from a key it does not
 /// hold: the first is a retry for the caller, the second a bad token.
 #[tokio::test]
@@ -679,4 +669,74 @@ async fn an_unreachable_key_set_is_not_an_unknown_key() {
         empty.validate_with::<serde_json::Value>(&token).await,
         Err(OidcRejection::UnknownKey { .. })
     ));
+}
+
+fn authenticator_over(keys: Arc<dyn KeyResolver>) -> OidcAuthenticator {
+    let subject = UserId::new(Uuid::now_v7());
+    let mut map = OidcSubjectMap::new();
+    map.insert(ISSUER, "subject-1", subject).expect("insert");
+    let owner_access: Arc<dyn OwnerAccessPort> = Arc::new(StaticOwnerAccess {
+        subject,
+        roles: Vec::new(),
+    });
+    OidcAuthenticator::new(config(), keys, map, owner_access).expect("valid oidc config")
+}
+
+/// A key fetch that did not happen says nothing about the token: the caller
+/// is told to try again, by the authenticator and by the validator alone.
+#[tokio::test]
+async fn a_key_fetch_that_did_not_happen_is_unavailable() {
+    let keys = test_keys();
+    let token = token(&keys, KID, ISSUER, AUDIENCE, "subject-1", future_exp());
+    let auth = authenticator_over(Arc::new(UnreachableKeys));
+    let validator =
+        OidcTokenValidator::new(config(), Arc::new(UnreachableKeys)).expect("valid oidc config");
+
+    assert_eq!(
+        auth.authenticate(&Credentials::Bearer(token.clone())).await,
+        Err(AuthError::Unavailable)
+    );
+    assert_eq!(
+        validator.validate(&token).await,
+        Err(AuthError::Unavailable)
+    );
+}
+
+/// A key set that was fetched and does not verify the token refuses it,
+/// whether the signature fails or the claims do.
+#[tokio::test]
+async fn a_token_that_fails_against_fetched_keys_is_invalid_credentials() {
+    let signer = test_keys();
+    let other = test_keys();
+    let auth = authenticator_over(resolver(KID, other.decoding.clone()));
+    let signed_by_another_key = token(&signer, KID, ISSUER, AUDIENCE, "subject-1", future_exp());
+    let wrong_audience = token(
+        &other,
+        KID,
+        ISSUER,
+        "another-api",
+        "subject-1",
+        future_exp(),
+    );
+
+    for token in [signed_by_another_key, wrong_audience] {
+        assert_eq!(
+            auth.authenticate(&Credentials::Bearer(token)).await,
+            Err(AuthError::InvalidCredentials)
+        );
+    }
+}
+
+/// A fetched set that does not hold the token's key id is a refusal of the
+/// token, not an outage.
+#[tokio::test]
+async fn a_kid_the_fetched_set_does_not_hold_is_invalid_credentials() {
+    let keys = test_keys();
+    let auth = authenticator_over(resolver("another-kid", keys.decoding.clone()));
+    let token = token(&keys, KID, ISSUER, AUDIENCE, "subject-1", future_exp());
+
+    assert_eq!(
+        auth.authenticate(&Credentials::Bearer(token)).await,
+        Err(AuthError::InvalidCredentials)
+    );
 }

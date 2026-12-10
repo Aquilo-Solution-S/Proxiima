@@ -415,6 +415,7 @@ impl Authenticator for OidcBindingSet {
     async fn authenticate(&self, creds: &Credentials) -> Result<AuthzContext, AuthError> {
         let Credentials::Bearer(token) = creds;
         let mut matches = Vec::new();
+        let mut unavailable = false;
         let claimed = ClaimedIssuer::read(token);
         // A readable, unsigned issuer avoids key lookups on other routes; every candidate still verifies in full.
         let candidates = self.bindings.iter().filter(|binding| {
@@ -425,16 +426,22 @@ impl Authenticator for OidcBindingSet {
         for binding in candidates {
             match binding.validator.verify_with::<OidcClaimMap>(token).await {
                 Ok(validated) => matches.push((binding, validated)),
-                Err(reason) => tracing::debug!(
-                    iss = %binding.route.issuer,
-                    aud = %binding.route.audience,
-                    %reason,
-                    "oidc binding set: binding refused the token"
-                ),
+                Err(reason) => {
+                    tracing::debug!(
+                        iss = %binding.route.issuer,
+                        aud = %binding.route.audience,
+                        %reason,
+                        "oidc binding set: binding refused the token"
+                    );
+                    unavailable |= AuthError::from(reason) == AuthError::Unavailable;
+                }
             }
         }
 
         match matches.len() {
+            // No binding verified the token and one could not fetch its keys:
+            // that binding may be the one that would have, so the caller retries.
+            0 if unavailable => Err(AuthError::Unavailable),
             0 => Err(AuthError::InvalidCredentials),
             1 => {
                 let (binding, validated) = matches.pop().expect("one match");
