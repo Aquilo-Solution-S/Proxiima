@@ -1621,6 +1621,7 @@ const TABLES: &[(&str, Rows)] = &[
     ("memory", Rows::Kind),
     ("memory_external_origin", Rows::Memory("t")),
     ("memory_head", Rows::Kind),
+    ("memory_owner_move_count", Rows::NoKind),
     ("owner_follows", Rows::NoKind),
     ("owner_rls_installed", Rows::NoKind),
     ("owner_rls_table", Rows::NoKind),

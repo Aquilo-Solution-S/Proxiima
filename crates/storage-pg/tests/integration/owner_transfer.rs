@@ -306,6 +306,23 @@ impl ColdObjectStore for CountingColdStore {
     }
 }
 
+/// The store's count of owner moves, read as a host's control plane reads
+/// it: the platform role in platform scope, under row security.
+async fn owner_moves(db_name: &str) -> Result<i64, Box<dyn std::error::Error>> {
+    let (_, platform_url) = split_role_urls(db_name).await?;
+    let pool = sqlx::PgPool::connect(&platform_url).await?;
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT set_config('app.proxiima_scope', 'platform', true)")
+        .execute(&mut *tx)
+        .await?;
+    let moves: Option<i64> = sqlx::query_scalar("SELECT proxiima_core.memory_owner_moves()")
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    pool.close().await;
+    Ok(moves.ok_or("platform scope reads no owner move count")?)
+}
+
 async fn fresh_pg_with_counting_cold() -> (String, PgStorage, Arc<CountingColdStore>) {
     let db_name = format!("proxiima_test_{}", Uuid::now_v7().simple());
     if let Err(e) = create_core_db(&db_name).await {
@@ -377,6 +394,7 @@ async fn transfer_moves_same_memory_t_and_sidecar() {
         );
         let content_id = create_content(pool, owner, "core/test-fact-v1", [7_u8; 32]).await?;
         repoint_content(pool, "t = ANY($1)", &[t], Some(content_id)).await?;
+        assert_eq!(owner_moves(&db_name).await?, 0, "a fresh store moved no owner");
 
         let first = pg
             .transfer_to_owner(
@@ -477,6 +495,11 @@ async fn transfer_moves_same_memory_t_and_sidecar() {
         assert!(
             !replay,
             "a series that already left this owner is a clean false"
+        );
+        assert_eq!(
+            owner_moves(&db_name).await?,
+            1,
+            "the committed transfer counts its one series; the false one rolls back and adds nothing"
         );
         Ok(())
     }
@@ -2377,6 +2400,11 @@ async fn transfer_is_unchanged_when_the_head_owner_is_already_lost() {
         assert!(
             !transferred,
             "a lost head is the clean not-transferred false, not an error"
+        );
+        assert_eq!(
+            owner_moves(&db_name).await?,
+            0,
+            "a transfer rolled back after its legs wrote counts no move"
         );
 
         let (forgotten_owner, still_forgotten): (Uuid, bool) = sqlx::query_as(
@@ -4742,6 +4770,20 @@ async fn a_group_move_takes_every_transferable_series_into_its_callers_space() {
             linked_to_goal: 1,
             goals: 1,
         };
+        let vetoed = pg
+            .move_group_to_personal(&permit, &contract_sidecar_tables(), &route, &|_| {
+                Err(proxiima_core::authz::AuthzVeto("not this one".into()))
+            })
+            .await;
+        assert!(
+            matches!(vetoed, Err(StorageError::Forbidden(_))),
+            "a vetoed version moves nothing: {vetoed:?}"
+        );
+        assert_eq!(
+            owner_moves(&db_name).await?,
+            0,
+            "a vetoed move counts nothing"
+        );
         let counts = pg
             .move_group_to_personal(&permit, &contract_sidecar_tables(), &route, &|_| Ok(()))
             .await?;
@@ -4749,6 +4791,11 @@ async fn a_group_move_takes_every_transferable_series_into_its_callers_space() {
             counts,
             proxiima_core::GroupMoveCounts { moved: 4, ..stays },
             "four series move; the Goal and the Perspective it is motivated by stay"
+        );
+        assert_eq!(
+            owner_moves(&db_name).await?,
+            4,
+            "a group move counts each series it moved"
         );
 
         assert_eq!(
@@ -4832,6 +4879,11 @@ async fn a_group_move_takes_every_transferable_series_into_its_callers_space() {
         assert_eq!(
             again, stays,
             "a second move moves nothing and counts the rest"
+        );
+        assert_eq!(
+            owner_moves(&db_name).await?,
+            4,
+            "a move of no series adds nothing"
         );
 
         let auth = EraseAuthorization::new_for_tests(OwnerEraseTarget::GroupOwner { group_id });

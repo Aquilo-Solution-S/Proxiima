@@ -670,6 +670,12 @@ SELECT proxiima_core.owner_rls_apply_class(
 
 ALTER POLICY proxiima_owner_read ON proxiima_core.removed_owners USING ((current_setting('app.proxiima_scope'::text, true) = 'owner'::text));
 
+-- memory_owner_move_count: the store's count of owner moves, about no one
+-- owner. The moving transaction adds to it and hosts read it, both in
+-- platform scope.
+SELECT proxiima_core.owner_rls_apply_class(
+    'policies.sql', 'class ownerless', 'proxiima_core', 'memory_owner_move_count', 'ownerless', NULL);
+
 -- vector_index_debt: read and written at its entity's kind, as its head is;
 -- the platform scope drains it.
 SELECT proxiima_core.owner_rls_apply_class('policies.sql', 'class owner_id', 'proxiima_core', 'vector_index_debt', 'owner_id', 'owner_id');

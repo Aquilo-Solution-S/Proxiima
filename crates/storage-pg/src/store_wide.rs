@@ -57,6 +57,12 @@ pub const STORE_WIDE_TABLES: &[(&str, &str)] = &[
          beside them, so no verb sweeps it.",
     ),
     (
+        "proxiima_core.memory_owner_move_count",
+        "The store's count of memory owner moves (0090): one row a transfer or group move adds \
+         to in the transaction that moves the heads, and hosts read. A count over every owner, \
+         not an owner's content.",
+    ),
+    (
         "proxiima_core.store_identity",
         "The deployment's immutable numeric routing identity. This singleton is platform \
          configuration shared by every owner, with no owner data to export, transfer or erase.",
