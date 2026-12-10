@@ -204,90 +204,67 @@ pub fn build_instructions(
     }
 
     let mut out = String::new();
-    out.push_str(
-        "Proxiima is a shared-memory substrate, not an agent. It stores memory in three layers \
-         — Facts (immutable observations) → Abstractions (conclusions over Facts or Abstractions) \
-         → Perspectives \
-         (stances / self-models) — and YOU are the cognition that moves between them: nothing \
-         derives or reflects for you. ",
-    );
-
+    // The usage loop opens the text: a client that cuts long instructions keeps it.
+    out.push_str("Proxiima is the user's memory, shared by all their agents. Use it without being asked:");
+    let recall = if s.recall {
+        Some("`core_recall`")
+    } else if s.search {
+        Some("`core_search_memories`")
+    } else {
+        None
+    };
+    if let Some(tool) = recall {
+        let _ = write!(
+            out,
+            " before you start a task, recall what it holds about the task ({tool});"
+        );
+    }
+    if s.remember {
+        out.push_str(
+            " when the user states a preference, a decision, or a fact about a person, customer, \
+             project or process, remember it right away with `core_remember`;",
+        );
+    }
     if s.derive {
         out.push_str(
-            "HARD LAW — NO TOOL WRITES A CONNECTION. Every edge follows from what a node says — \
-             an `origin` entry from the handles a write declares it was made from, a `reference` \
-             entry from a schema-declared payload field. ",
-        );
-        out.push_str(
-            "Use `core_derive` with kind=Abstraction over Facts or Abstractions, in any mix, as \
-             `source_handles`. The new conclusion has its own \
-             `origin` entries; deriving from an Abstraction does not retire that premise. ",
-        );
-        if s.interpret {
-            out.push_str(
-                "When the claim is a judgment about memories that already exist — a reason and a \
-                 confidence — `core_interpret` authors an interpretation Perspective over its \
-                 `subjects` and returns a Perspective UUID. Subjects may be Facts, Abstractions, or \
-                 Perspectives; the new Perspective declares references, not derivation origins. ",
-            );
-        }
-        out.push_str(
-            "A Fact never interprets: it is an observation, and an interpretation is a \
-             Perspective. The urge to connect two Facts is the signal to abstract. ",
+            " when a piece of work is done, consolidate what it established: `core_derive` an \
+             Abstraction over the Facts it rests on;",
         );
     }
+    out.push_str(" when a memory shaped your answer, say so in one line. ");
 
+    out.push_str(
+        "Memory has three layers: Facts (observations), Abstractions (conclusions over Facts or \
+         Abstractions) and Perspectives (stances). ",
+    );
+    if s.remember {
+        out.push_str("`core_remember` writes one Fact per observation, with a short title and a body that stands on its own. ");
+    }
+    if s.derive {
+        out.push_str(
+            "Store a conclusion with `core_derive` kind=Abstraction and the handles it rests on as \
+             `source_handles`, never as a Fact. ",
+        );
+    }
+    if (s.remember || s.derive) && s.memory_spaces {
+        out.push_str("In multi-space hosts, call `core_memory_spaces` before the first write. ");
+        let guidance = space_key_guidance(s);
+        if !guidance.is_empty() {
+            out.push_str(&guidance);
+            out.push(' ');
+        }
+    }
     if s.remember || s.derive {
-        if s.memory_spaces {
-            out.push_str(
-                "In multi-space hosts, call `core_memory_spaces` before durable memory writes. ",
-            );
-            let guidance = space_key_guidance(s);
-            if !guidance.is_empty() {
-                out.push_str(&guidance);
-                out.push(' ');
-            }
-            out.push_str("Omitted `space` preserves the current bound owner. A cross-space derivation or interpretation may ground in readable handles outside the selected write space. ");
-        }
-        if s.remember {
-            out.push_str("`core_remember` appends a Fact (an observation). ");
-        }
-        if s.derive {
-            out.push_str(
-                "`core_derive` with kind=Perspective requires Abstraction origins. An Abstraction \
-                 captures a conclusion over Facts or Abstractions; storing the conclusion as a \
-                 Fact loses its grounding. ",
-            );
-        }
-        if s.goal_set {
-            out.push_str("Set intent that drives memory with `core_goal` action=set");
-            if s.goal_decompose {
-                out.push_str(" (decompose with action=decompose)");
-            }
-            out.push_str(". ");
-        }
-        out.push_str(
-            "Pass `idempotency_key` on any write you might replay (imports, re-runs): an \
-             `idempotency_key` names one request — the same key with the same content \
-             replays and returns the same handle; with changed content it fails with \
-             `idempotency_conflict` naming that handle; write a new version with a new \
-             key and `supersedes`. Tag consistently (domain + kind). `model_id` is an \
-             optional operator label; when your token already binds a model identity that \
-             identity is recorded, so omit `model_id` or send exactly the bound value — a \
-             different one is refused. ",
-        );
+        out.push_str("Pass `idempotency_key` on a write you might replay. ");
     }
-    push_forget_instructions(&mut out, s);
-    push_retrieval_instructions(&mut out, s);
-
-    out.push_str("Recall before you act, and consolidate at natural breaks.");
     if s.how_to {
         out.push_str(
-            " Full playbook with worked \
-         examples, the edge-kind table, and the read-resource decision guide: read the \
-         `proxiima://how-to` resource.",
+            "Everything else (edges, forgetting, search, goals and worked examples): read the \
+             `proxiima://how-to` resource.",
         );
     }
+    let trimmed = out.trim_end().len();
+    out.truncate(trimmed);
 
     out
 }
@@ -321,97 +298,6 @@ pub(crate) fn compose_instructions(generated: &str, host: Option<&str>) -> Optio
         (false, None) => Some(generated.to_owned()),
         (false, Some(host)) => Some(format!("{generated}\n\n{host}")),
     }
-}
-
-fn push_forget_instructions(out: &mut String, s: Surface) {
-    if !s.forget {
-        return;
-    }
-    out.push_str(
-        "`core_forget` hides one memory version, not its other versions or what was made from it",
-    );
-    if s.search && s.lineage {
-        out.push_str(
-            ": to forget a subject, find every version that holds it and walk their descendants \
-             first, then forget each matching memory in the requested spaces",
-        );
-        match (s.derive, s.interpret) {
-            (true, true) => {
-                out.push_str(" and derive or interpret replacements from what remains");
-            }
-            (true, false) => out.push_str(" and derive replacements from what remains"),
-            (false, true) => {
-                out.push_str(" and interpret replacements over surviving subjects");
-            }
-            (false, false) => {}
-        }
-    }
-    out.push_str(". ");
-}
-
-fn push_retrieval_instructions(out: &mut String, s: Surface) {
-    if s.recall {
-        out.push_str(
-            "`core_recall` is the cue packet (question and/or subject handles). Self is this \
-             query, not a dump of Perspective heads. ",
-        );
-    }
-    if s.think {
-        out.push_str(
-            "`core_think` pages a pin walk from seeds (ancestors, descendants, \
-             episode_siblings); hydrate bodies separately. ",
-        );
-    }
-    if s.search {
-        out.push_str("`core_search_memories` is precision search (tags/schema/words)");
-        if s.get_memory {
-            out.push_str(
-                "; hydrate one entity from `proxiima://memory/{id}` (add \
-                 `?neighbor_edges=structural` for edges)",
-            );
-        }
-        out.push_str(". ");
-        out.push_str(
-            "Search each `kind` in its own call, so Abstractions never crowd dated Facts out of a \
-             small `limit`; read Facts in time order when time matters, the current Abstractions \
-             and Perspectives as their synthesis. ",
-        );
-        if let (true, Some(read)) = (s.lineage, hydrate_read(s)) {
-            let _ = write!(
-                out,
-                "For a multi-step or detail-sensitive question, hydrate the Facts a retrieved \
-                 Abstraction was made from that the search missed: the Fact targets of its \
-                 `origin` edges in `proxiima://memory/{{id}}/lineage?direction=ancestors&depth=1`, \
-                 through {read}, about ten at most from the top two or three Abstractions. "
-            );
-        }
-    }
-    push_goal_read_instructions(out, s);
-    if !s.search {
-        return;
-    }
-    out.push_str("Discover reads with `resources/list` and `resources/templates/list`. ");
-    out.push_str(
-        "Semantic search needs embeddings, which drain in-process when an embedding client \
-         is configured. ",
-    );
-}
-
-fn push_goal_read_instructions(out: &mut String, s: Surface) {
-    let mut parts = Vec::new();
-    if s.get_goals {
-        parts.push("`proxiima://goals` (optional `state`, `space`)");
-    }
-    if s.get_goal {
-        parts.push("`proxiima://goal/{id}` (full text, evidence, children, bound work)");
-    }
-    if s.goal_surroundings {
-        parts.push("`proxiima://goal/{id}/surroundings`");
-    }
-    if parts.is_empty() {
-        return;
-    }
-    let _ = write!(out, "Read goals via {}. ", and_list(&parts));
 }
 
 /// Build the fuller How-To playbook (the `proxiima://how-to` resource body),
