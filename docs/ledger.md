@@ -1015,6 +1015,12 @@ stateDiagram-v2
 
 **settlement lock order** = \[owner, canonicalKey, uploadRow]: Upload settlements take the owner fence, canonical key fence and any needed upload row lock in that order.
 
+**signed link seconds** = 300: Seconds a signed read link lives: a bearer for its one object, unlike per-request host delivery.
+
+**read url tool** = "core\_read\_url": The tool the stock host answers with a signed read link.
+
+**read url operation** = "core\_fact:citation\_of\_fact": The registered read the stock host binds delivery to: a link needs the Fact's citation, which names the file.
+
 **completed upload order** = \[bytesHeldFirst, completionDescendingNullsLast, uploadIdDescending]: Reads prefer a receipt holding bytes, then the latest completion, then the highest upload id.
 
 **stored metadata checks** = \[nonnegativeLength, fullDigests, storedTimestampWhenRequired]: Reads require stored length, full digests and the timestamp required by the row's state.

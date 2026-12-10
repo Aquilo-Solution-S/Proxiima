@@ -26,6 +26,10 @@ When S3 is configured, set `PROXIIMA_OBJECT_PURGE_INTERVAL_SECS` at or below
 maintenance. With the default interval of 60 seconds, a shorter upload TTL
 causes startup to fail. See [`Proxiima.ObjectMaintenance`](ledger.md#objectmaintenance).
 
+With `PROXIIMA_S3_PUBLIC_ENDPOINT_URL` set, the stock host answers
+`core_read_url` with signed download links
+([the stock host's signed link](host-integration.md#the-stock-hosts-signed-link)).
+
 See [`Proxiima.Transport`](ledger.md#transport) for listener and MCP defaults.
 
 <!-- settings:begin -->
@@ -90,6 +94,7 @@ See [`Proxiima.Transport`](ledger.md#transport) for listener and MCP defaults.
 | PROXIIMA_S3_ACCESS_KEY_ID | S3 access key | S3 storage | text |  |
 | PROXIIMA_S3_SECRET_ACCESS_KEY | S3 secret key | S3 storage | secret |  |
 | PROXIIMA_S3_ENDPOINT_URL | object I/O endpoint, also signed into upload URLs; AWS endpoint resolution when unset | non-AWS S3 storage | URL |  |
+| PROXIIMA_S3_PUBLIC_ENDPOINT_URL | endpoint readers fetch the stock host's signed `core_read_url` links from, path-style under the bucket; no link is signed without it | the stock host answers `core_read_url` | URL |  |
 | PROXIIMA_S3_STORE_ID | object store identity, 1 to 64 of `[A-Za-z0-9._-]`; derived from the endpoint and bucket when unset | processes reach one store by different endpoints, or stores share an endpoint and bucket | text |  |
 | PROXIIMA_S3_FORCE_PATH_STYLE | S3 path-style switch | path-style endpoint | boolean | `false` |
 | PROXIIMA_S3_UPLOAD_TTL_SECONDS | upload URL lifetime, at most 604800 seconds (7 days) | cited blob uploads | seconds | `900` |

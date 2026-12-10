@@ -236,6 +236,15 @@ def bindDelivery : (runtimeMatches registeredRead : Bool) → BindingOutcome
   | true, false => .operationNotRegisteredRead
   | true, true => .bound
 
+/-- Seconds a signed read link lives: a bearer for its one object, unlike per-request host delivery. -/
+def signedLinkSeconds : Nat := 300
+
+/-- The tool the stock host answers with a signed read link. -/
+def readUrlTool : String := "core_read_url"
+
+/-- The registered read the stock host binds delivery to: a link needs the Fact's citation, which names the file. -/
+def readUrlOperation : String := "core_fact:citation_of_fact"
+
 /-- The common authority routes of verified collection and host delivery. -/
 inductive ReadRoute where
   | owner

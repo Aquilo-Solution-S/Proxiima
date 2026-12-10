@@ -125,16 +125,19 @@ The returned `AdmittedCitedBlobDelivery` has no public constructor, `Clone`,
 or serialization. Consume it with `into_parts()` to hand the bound request
 and `CitedBlobDeliveryTarget` to the host's trusted delivery adapter. The target
 names the private object store, bucket, key, upload and immutable content
-metadata. These coordinates are host-only and must not enter client responses
-or logs. Hosts supply storage credentials and transfer the admitted object;
-Proxiima supplies neither a download URL nor a gateway implementation.
-The backend delivery port requires a private `CitedBlobDeliveryPermit` binding
+metadata. A host that carries the bytes keeps these coordinates to itself:
+they must not enter its client responses or logs. It supplies storage
+credentials and transfers the admitted object; Proxiima supplies no gateway
+implementation.
+The stock host's one other transport is the
+[signed link](#the-stock-hosts-signed-link). The backend delivery port requires a private `CitedBlobDeliveryPermit` binding
 the checked caller and request. Only the service can mint it after admission;
 the concrete store and boot witness stay on `BuiltProxiima` and
 `RunningProxiima`, outside `AppContext` and shared spiice services.
 
-Every GET, HEAD, range, retry and cache-hit request needs a new admission using
-the authenticated caller's existing authority model. Refuse delivery if
+A host that carries the bytes admits every GET, HEAD, range, retry and
+cache-hit request anew using the authenticated caller's existing authority
+model. Refuse delivery if
 admission fails; do not cache successful authorization decisions. A transfer
 already admitted may finish. Preserve the exact admitted object and upload;
 never replace a Goal publication's captured upload with a later same-content
@@ -142,6 +145,33 @@ upload. Serve untrusted files as attachments with a non-renderable content
 type and `X-Content-Type-Options: nosniff`. Client-side cached or downloaded
 bytes cannot be recalled. The [decision](decisions.md#blob-downloads-separate-authorization-from-delivery)
 records this authority and delivery boundary.
+
+### The stock host's signed link
+
+`Proxiima::run` serves the host tool `core_read_url` when its object store has
+`PROXIIMA_S3_PUBLIC_ENDPOINT_URL`; without it the tool is neither listed nor
+answered. `Proxiima::build` serves no such tool: an embedding host answers
+that name itself. The tool takes exactly `cited_object_id` and `space`, both
+hyphenated UUIDs, `space` naming the owner the file belongs to. Each call is
+one `Owner` admission through delivery bound to
+[`Proxiima.Citations.readUrlOperation`](ledger.md#citations); an object that
+does not exist and one the caller may not read get the same refusal.
+
+An admitted call answers `read_url`, `expires_at` (RFC 3339), `filename`,
+`mime` and `byte_len`. The link is a SigV4 query-signed GET on the public
+endpoint, path-style under the bucket, signed with the store's key pair for
+[`Proxiima.Citations.signedLinkSeconds`](ledger.md#citations) and answered as
+an attachment of type `application/octet-stream`. It is a bearer for its one
+object until it expires: the object store checks the signature, not the
+reader. A reader revoked after issuance is refused the next link and keeps
+the one it holds until it expires; removing the store's key pair ends every
+link at once.
+
+A signed link shows its reader what it signs: the public endpoint, the
+bucket, the object key (`objects/<upload_id>`) and the access key ID in its
+credential scope. The key ID names the key pair and grants nothing; the
+secret key never leaves the host. Neither link nor answer names the private
+object-I/O endpoint or the store's identity.
 
 `collect_verified` and `collect_verified_for_goal` remain bounded in-process
 reads for workers that need integrity-checked bytes. They share authorization

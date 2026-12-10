@@ -31,6 +31,7 @@ mod keys;
 mod live_upload;
 mod port;
 mod read;
+mod read_link;
 mod reconcile;
 mod rows;
 mod sweep;
@@ -46,6 +47,7 @@ pub use dto::{
     CitedBlobUploadAbortOutcomeTs, CitedBlobUploadAbortTs, CitedBlobUploadCompleteTs,
     CitedBlobUploadPrepareOutcomeTs, CitedBlobUploadPrepareTs, PresignedHeaderTs,
 };
+pub use read_link::{ReadLinkSigner, SignedReadLink};
 pub use sweep::UploadExpirySweepOutcome;
 
 use crate::config::{
@@ -103,6 +105,13 @@ impl CitedBlobStore {
             validate_endpoint_url(
                 &crate::settings::PROXIIMA_S3_ENDPOINT_URL,
                 endpoint_url,
+                &config.plaintext_hosts,
+            )?;
+        }
+        if let Some(public_endpoint_url) = &config.public_endpoint_url {
+            validate_endpoint_url(
+                &crate::settings::PROXIIMA_S3_PUBLIC_ENDPOINT_URL,
+                public_endpoint_url,
                 &config.plaintext_hosts,
             )?;
         }

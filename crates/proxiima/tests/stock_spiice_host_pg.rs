@@ -47,6 +47,9 @@ use uuid::Uuid;
 #[path = "fixtures/migrated_app.rs"]
 mod migrated_app;
 
+#[path = "stock_spiice_host_pg/read_url.rs"]
+mod read_url;
+
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const KID: &str = "spiice-host-key";

@@ -8,8 +8,9 @@ use proxiima_core::{
 use crate::BlobError;
 use crate::settings::{
     PROXIIMA_S3_ACCESS_KEY_ID, PROXIIMA_S3_BUCKET, PROXIIMA_S3_ENDPOINT_URL,
-    PROXIIMA_S3_FORCE_PATH_STYLE, PROXIIMA_S3_MAX_BLOB_BYTES, PROXIIMA_S3_REGION,
-    PROXIIMA_S3_SECRET_ACCESS_KEY, PROXIIMA_S3_STORE_ID, PROXIIMA_S3_UPLOAD_TTL_SECONDS,
+    PROXIIMA_S3_FORCE_PATH_STYLE, PROXIIMA_S3_MAX_BLOB_BYTES, PROXIIMA_S3_PUBLIC_ENDPOINT_URL,
+    PROXIIMA_S3_REGION, PROXIIMA_S3_SECRET_ACCESS_KEY, PROXIIMA_S3_STORE_ID,
+    PROXIIMA_S3_UPLOAD_TTL_SECONDS,
 };
 
 pub(crate) const DEFAULT_UPLOAD_TTL_SECONDS: u64 =
@@ -87,7 +88,11 @@ pub struct S3RuntimeConfig {
     /// Endpoint for internal object I/O and for presigned upload links.
     /// `None` uses AWS endpoint resolution.
     pub endpoint_url: Option<String>,
-    /// Hosts, besides loopback, that may be named in the endpoint over
+    /// Endpoint the stock host signs `core_read_url` links for, path-style
+    /// under the bucket (`Proxiima.Citations.signedLinkSeconds`). `None`
+    /// signs no link. Object I/O and upload links never use it.
+    pub public_endpoint_url: Option<String>,
+    /// Hosts, besides loopback, that may be named in either endpoint over
     /// plaintext `http://`. Empty by default ([`PlaintextHosts::none`]).
     /// `from_lookup` reads it from `PROXIIMA_PLAINTEXT_HOSTS`.
     pub plaintext_hosts: PlaintextHosts,
@@ -169,6 +174,14 @@ impl S3RuntimeConfig {
         if let Some(endpoint_url) = &endpoint_url {
             validate_endpoint_url(&PROXIIMA_S3_ENDPOINT_URL, endpoint_url, &plaintext_hosts)?;
         }
+        let public_endpoint_url = PROXIIMA_S3_PUBLIC_ENDPOINT_URL.read_source(lookup);
+        if let Some(public_endpoint_url) = &public_endpoint_url {
+            validate_endpoint_url(
+                &PROXIIMA_S3_PUBLIC_ENDPOINT_URL,
+                public_endpoint_url,
+                &plaintext_hosts,
+            )?;
+        }
         let store_id = PROXIIMA_S3_STORE_ID.read_source(lookup);
         if let Some(store_id) = &store_id {
             proxiima_core::ObjectStoreId::operator(store_id)
@@ -179,6 +192,7 @@ impl S3RuntimeConfig {
             region,
             key_pair,
             endpoint_url,
+            public_endpoint_url,
             plaintext_hosts,
             force_path_style: parse_bool_env(lookup, &PROXIIMA_S3_FORCE_PATH_STYLE)?,
             upload_ttl_seconds: parse_presign_ttl_env(
@@ -235,6 +249,28 @@ impl S3RuntimeConfig {
     /// each operation, every retry included, abandoned after `deadline`.
     #[must_use]
     pub fn bounded_client(&self, deadline: ObjectCallDeadline) -> Client {
+        self.client_for(
+            deadline,
+            self.endpoint_url.as_deref(),
+            self.force_path_style,
+        )
+    }
+
+    /// The client that signs read links for the public endpoint, path-style
+    /// so the bucket stays in the path and the link on the endpoint's
+    /// origin; `None` without a public endpoint. It signs only: no request
+    /// leaves through it.
+    pub(crate) fn public_signing_client(&self) -> Option<Client> {
+        let endpoint = self.public_endpoint_url.as_deref()?;
+        Some(self.client_for(ObjectCallDeadline::DEFAULT, Some(endpoint), true))
+    }
+
+    fn client_for(
+        &self,
+        deadline: ObjectCallDeadline,
+        endpoint_url: Option<&str>,
+        force_path_style: bool,
+    ) -> Client {
         let mut builder = aws_sdk_s3::Config::builder()
             .timeout_config(
                 aws_sdk_s3::config::timeout::TimeoutConfig::builder()
@@ -243,7 +279,7 @@ impl S3RuntimeConfig {
             )
             .behavior_version(BehaviorVersion::latest())
             .region(Region::new(self.region.clone()))
-            .force_path_style(self.force_path_style)
+            .force_path_style(force_path_style)
             .credentials_provider(Credentials::new(
                 self.key_pair.access_key_id.clone(),
                 self.key_pair.secret_access_key.clone(),
@@ -252,7 +288,7 @@ impl S3RuntimeConfig {
                 "proxiima-s3-config",
             ));
         // Object I/O and upload signing use the configured endpoint or the AWS resolver.
-        if let Some(endpoint_url) = self.endpoint_url.as_deref() {
+        if let Some(endpoint_url) = endpoint_url {
             builder = builder.endpoint_url(endpoint_url);
         }
         Client::from_conf(builder.build())

@@ -402,3 +402,37 @@ fn unset_setting_leaves_s3_config_as_before() {
         "PROXIIMA_S3_ENDPOINT_URL must use https (plaintext http allowed only for loopback): http://s3.example.com"
     );
 }
+
+/// The public endpoint is parsed where it enters, under the store
+/// endpoint's transport policy, and names its setting when refused.
+#[test]
+fn a_public_endpoint_outside_the_transport_policy_is_refused() {
+    for endpoint in [
+        "http://files.example",
+        "files.example",
+        "ftp://files.example",
+    ] {
+        let extra = [("PROXIIMA_S3_PUBLIC_ENDPOINT_URL", endpoint)];
+        let pairs = bucketed(&extra);
+        let BlobError::Config(message) = S3RuntimeConfig::from_lookup(&env(&pairs)).unwrap_err()
+        else {
+            panic!("wrong variant for {endpoint}");
+        };
+        assert!(
+            message.contains("PROXIIMA_S3_PUBLIC_ENDPOINT_URL"),
+            "{message}"
+        );
+    }
+    for endpoint in ["https://files.example", "http://127.0.0.1:9000"] {
+        let extra = [("PROXIIMA_S3_PUBLIC_ENDPOINT_URL", endpoint)];
+        let pairs = bucketed(&extra);
+        let config = S3RuntimeConfig::from_lookup(&env(&pairs))
+            .unwrap()
+            .expect("a bucket");
+        assert_eq!(config.public_endpoint_url.as_deref(), Some(endpoint));
+        assert_eq!(
+            config.endpoint_url, None,
+            "object I/O keeps its own endpoint"
+        );
+    }
+}

@@ -177,6 +177,18 @@ macro_rules! ledger {
     (Proxiima.Citations.transferPrefix) => {
         "pending/"
     };
+    // Seconds a signed read link lives: a bearer for its one object, unlike per-request host delivery.
+    (Proxiima.Citations.signedLinkSeconds) => {
+        300
+    };
+    // The tool the stock host answers with a signed read link.
+    (Proxiima.Citations.readUrlTool) => {
+        "core_read_url"
+    };
+    // The registered read the stock host binds delivery to: a link needs the Fact's citation, which names the file.
+    (Proxiima.Citations.readUrlOperation) => {
+        "core_fact:citation_of_fact"
+    };
     // The case-insensitive boolean words that read as true after trimming.
     (Proxiima.Configuration.trueWords) => {
         ["1", "true", "yes", "on"]

@@ -14,5 +14,5 @@ pub use error::BlobError;
 pub use store::{
     CitedBlobStore, CitedBlobUploadAbortOutcomeTs, CitedBlobUploadAbortTs,
     CitedBlobUploadCompleteTs, CitedBlobUploadPrepareOutcomeTs, CitedBlobUploadPrepareTs,
-    PresignedHeaderTs, S3ColdStore, UploadExpirySweepOutcome,
+    PresignedHeaderTs, ReadLinkSigner, S3ColdStore, SignedReadLink, UploadExpirySweepOutcome,
 };

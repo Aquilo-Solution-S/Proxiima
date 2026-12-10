@@ -124,6 +124,7 @@ async fn extension_assembly_publishes_owner_blob_reconcile_separately() {
             region: "eu-central-1".to_string(),
             key_pair: S3KeyPair::new("test-access-key".into(), "test-secret-key".into()),
             endpoint_url: None,
+            public_endpoint_url: None,
             plaintext_hosts: proxiima_core::PlaintextHosts::none(),
             force_path_style: false,
             upload_ttl_seconds: 900,

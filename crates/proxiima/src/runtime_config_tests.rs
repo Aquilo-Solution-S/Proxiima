@@ -1494,6 +1494,7 @@ fn object_maintenance_cadence_is_validated_before_startup() {
         region: "region".into(),
         key_pair: proxiima_blob_s3::S3KeyPair::new(String::new(), String::new()),
         endpoint_url: None,
+        public_endpoint_url: None,
         plaintext_hosts: proxiima_core::PlaintextHosts::none(),
         force_path_style: false,
         upload_ttl_seconds: 60,

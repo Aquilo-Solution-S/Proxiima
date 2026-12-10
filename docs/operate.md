@@ -225,12 +225,21 @@ request headers.
 
 ## Object storage
 
-Consuming hosts own download delivery. Use the
+A host that carries downloads itself uses the
 [download authorization interface](host-integration.md#blob-download-delivery)
 before serving any new request, including a CDN cache hit or range retry.
-Keep the object origin private; give storage coordinates only to the trusted
-delivery adapter. Proxiima authorizes the exact object without fetching its
+Keep its object origin private and give storage coordinates only to its
+trusted delivery adapter. Proxiima authorizes the exact object without fetching its
 bytes. Delivery infrastructure and data transfer still incur their own costs.
+
+The stock host signs download links instead when
+`PROXIIMA_S3_PUBLIC_ENDPOINT_URL` names an endpoint readers reach
+([the stock host's signed link](host-integration.md#the-stock-hosts-signed-link)).
+That endpoint is reachable by readers by design: it must serve the bucket
+path-style and check SigV4 signatures, and each link shows its reader the
+bucket, the object key and the access key ID. A link is a bearer for its
+object until it expires; to end every outstanding link at once, rotate the
+store's key pair.
 
 When replacing a deployment that issued presigned GET URLs, stop old issuers
 and account for outstanding links before claiming per-request authorization.
@@ -240,7 +249,8 @@ those URLs expire or revoke their signing authority. Their validity follows
 
 Presigned upload links, staging, verified reads, reconciliation and object
 purge use `PROXIIMA_S3_ENDPOINT_URL` with the configured credentials, region,
-bucket and path style.
+bucket and path style. Only the stock host's read links name
+`PROXIIMA_S3_PUBLIC_ENDPOINT_URL`.
 
 The upload `PUT` signs the declared `byte_len` as its `Content-Length`, so the
 store refuses a body of any other length before it lands; a proxy in front of

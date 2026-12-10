@@ -165,8 +165,16 @@ impl<'env, A: SpiiceApp + 'static> Proxiima<'env, A> {
         // `Proxiima.Operations.featureRequirements`
         let (service, mcp_edge, mcp) = match (config.mcp, allowlist) {
             (Some(mcp), Some(allowlist)) => {
-                let edge =
-                    resolve_mcp_edge(&app_ctx, &parts, owner_access, allowlist, &cancel, &config);
+                // An embedding host answers `core_read_url` itself.
+                let edge = resolve_mcp_edge(
+                    &app_ctx,
+                    &parts,
+                    owner_access,
+                    allowlist,
+                    &cancel,
+                    &config,
+                    None,
+                );
                 let service = build_router::<A>(
                     app_ctx.clone(),
                     &edge,
@@ -234,8 +242,20 @@ impl<'env, A: SpiiceApp + 'static> Proxiima<'env, A> {
                 assert_loopback(&mcp.bind)
                     .map_err(|err| ProxiimaError::Security(err.to_string()))?;
             }
-            let edge =
-                resolve_mcp_edge(&app_ctx, &parts, owner_access, allowlist, &cancel, &config);
+            // The stock host answers `core_read_url` (`Proxiima.Citations.readUrlTool`).
+            let read_url = crate::read_url::ReadUrl::bind(
+                &app_ctx.host,
+                &booted.delegation_runtime_authority,
+            )?;
+            let edge = resolve_mcp_edge(
+                &app_ctx,
+                &parts,
+                owner_access,
+                allowlist,
+                &cancel,
+                &config,
+                read_url,
+            );
             let app = build_router::<A>(
                 app_ctx.clone(),
                 &edge,
@@ -1305,6 +1325,7 @@ async fn boot_app<A: SpiiceApp + 'static>(
 /// Resolve the MCP edge both entry points serve: bearer auth over the
 /// runtime's owner-access port, the tool host (engine, request headers,
 /// host tools, call recording), the Host allowlist and the REST routes.
+/// `read_url`, the stock host's, is served beside the app's host tools.
 fn resolve_mcp_edge(
     app_ctx: &AppContext,
     parts: &crate::RuntimeParts,
@@ -1312,6 +1333,7 @@ fn resolve_mcp_edge(
     allowlist: ListenerAllowlists,
     cancel: &CancellationToken,
     config: &crate::RuntimeConfig,
+    read_url: Option<crate::read_url::ReadUrl>,
 ) -> crate::McpEdge {
     let engine = app_ctx.host().engine.clone();
     let services = app_ctx.host().services.clone();
@@ -1326,7 +1348,14 @@ fn resolve_mcp_edge(
     }
     let mut tool_host = ToolHost::from_engine(engine, services)
         .with_request_headers(config.request_headers.clone());
-    if let Some(host_tools) = parts.host_tools.clone() {
+    let host_tools = match read_url {
+        Some(read_url) => Some(Arc::new(crate::read_url::StockHostTools::new(
+            read_url,
+            parts.host_tools.clone(),
+        )) as Arc<dyn proxiima_server::HostTools>),
+        None => parts.host_tools.clone(),
+    };
+    if let Some(host_tools) = host_tools {
         tool_host = tool_host.with_host_tools(host_tools);
     }
     if let Some(host_resources) = parts.host_resources.clone() {

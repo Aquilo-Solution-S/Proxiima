@@ -21,6 +21,10 @@ proxiima_core::settings! {
         purpose: "object I/O endpoint, also signed into upload URLs; AWS endpoint resolution when unset",
         when_needed: "non-AWS S3 storage",
     }
+    PROXIIMA_S3_PUBLIC_ENDPOINT_URL: Url {
+        purpose: "endpoint readers fetch the stock host's signed `core_read_url` links from, path-style under the bucket; no link is signed without it",
+        when_needed: "the stock host answers `core_read_url`",
+    }
     PROXIIMA_S3_STORE_ID: Text {
         purpose: "object store identity, 1 to 64 of `[A-Za-z0-9._-]`; derived from the endpoint and bucket when unset",
         when_needed: "processes reach one store by different endpoints, or stores share an endpoint and bucket",

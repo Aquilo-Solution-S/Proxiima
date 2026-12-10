@@ -72,17 +72,24 @@ authority through
 routes through [`goal_publication_read_admitted`](https://github.com/Aquilo-Solution-S/proxiima/blob/main/lean/Causa/EdgeAuthorization.lean).
 HTTP admission, caching, and transfer lifetime remain runtime contracts.
 
-The trusted host supplies the byte transport for cited downloads. See
-[`Proxiima.Citations`](ledger.md#citations) and the
+Admission is Proxiima's; the transport has two forms. A host that carries the
+bytes itself admits every request, and its transport tests exercise fresh
+admission on cache hits, retries and ranges because that transport runs in the
+host. The stock host (`Proxiima::run`) answers `core_read_url` with one signed
+GET of one object on its public endpoint: one admission, after which the link
+is a bearer for that object for
+[`Proxiima.Citations.signedLinkSeconds`](ledger.md#citations). A reader revoked
+after issuance gets no new link, and a link already issued works until it
+expires. The object store checks the signature, never the reader. See the
 [host integration contract](host-integration.md#blob-download-delivery).
-Host transport tests exercise fresh admission on cache hits, retries and ranges
-because the byte transport runs in the consuming host.
 
 Prior art: NGINX [`auth_request`](https://nginx.org/en/docs/http/ngx_http_auth_request_module.html)
 gates delivery on an authorization subrequest. CloudFront's
 [external authorization pattern](https://aws.amazon.com/blogs/networking-and-content-delivery/external-server-authorization-with-lambdaedge/)
 uses a viewer-request function before cached or origin delivery. These are
-delivery options, not required Proxiima dependencies.
+delivery options, not required Proxiima dependencies. The signed link is the
+S3 [presigned URL](https://docs.aws.amazon.com/AmazonS3/latest/userguide/ShareObjectPreSignedURL.html),
+bounded short because it is a bearer.
 
 ### Attribution survives authority changes
 
