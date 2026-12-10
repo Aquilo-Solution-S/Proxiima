@@ -181,7 +181,7 @@ pub async fn set_group_account(
 /// account with [`set_group_account`] does, in one call that holds each lock
 /// those removals take before the first row leaves, a kind at a time and each
 /// kind in id order (`Proxiima.HolderCaps.emptyLockOrder`). A group with no
-/// member is left as it is.
+/// member still has its account cleared.
 ///
 /// # Errors
 ///
