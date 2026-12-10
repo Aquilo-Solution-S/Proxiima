@@ -979,9 +979,9 @@ stateDiagram-v2
 
 - authorizeAndResolveExactRecord
 - checkDeclaredLengthAgainstCeiling
-- enforceStreamingBound
+- streamWithinDeclaredLength
 - verifyLengthAndDigests
-- releaseBytes
+- endOnVerdict
 
 **Locator field**: Exact locator checks required before honoring a stored record.
 
@@ -1025,7 +1025,7 @@ stateDiagram-v2
 
 **stored metadata checks** = \[nonnegativeLength, fullDigests, storedTimestampWhenRequired]: Reads require stored length, full digests and the timestamp required by the row's state.
 
-**verified read order** = \[authorizeAndResolveExactRecord, checkDeclaredLengthAgainstCeiling, enforceStreamingBound, verifyLengthAndDigests, releaseBytes]: Verified reads admit before provider access and release only complete, digest-verified bytes.
+**verified read order** = \[authorizeAndResolveExactRecord, checkDeclaredLengthAgainstCeiling, streamWithinDeclaredLength, verifyLengthAndDigests, endOnVerdict]: Verified reads admit before provider access, stream no byte past the declared length, and end only on the length and digest verdict: a chunk is unverified until the stream ends, and a collecting read returns bytes only then.
 
 **locator fields** = \[store, bucket, canonicalMintingKey]: Require the configured store and bucket and the canonical key of the upload that minted the bytes.
 

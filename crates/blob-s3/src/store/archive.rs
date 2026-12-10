@@ -4,9 +4,10 @@
 use std::num::NonZeroU64;
 use std::time::Duration;
 
-use aws_sdk_s3::primitives::ByteStream;
 use proxiima_core::authz::SystemAuthorityBinding;
-use proxiima_core::storage_ports::{CitedBlobIntegrityMismatch, CitedBlobReadError};
+use proxiima_core::storage_ports::{
+    AdmittedBlobRead, CitedBlobIntegrityMismatch, CitedBlobReadError,
+};
 use proxiima_core::{
     ArchiveFileDigest, ArchiveFileError, FileLocator, ImportFile, ImportLease, ImportObjectStore,
     ObjectCallDeadline, StorageError,
@@ -16,7 +17,6 @@ use super::CitedBlobStore;
 use super::digest::StreamedObject;
 use super::keys::canonical_object_key;
 use super::upload::publish_canonical;
-use super::verified_read::verify_body;
 use crate::error::BlobError;
 
 #[cfg(test)]
@@ -101,7 +101,10 @@ impl ImportObjectStore for CitedBlobStore {
         let _slot = self.stage_slots.acquire().await.map_err(|_| {
             ArchiveFileError::Store(StorageError::Unavailable("stage slots closed".into()))
         })?;
-        let bytes = verify_body(ByteStream::from(bytes), &receipt, max_bytes)
+        let bytes = AdmittedBlobRead::admit(receipt, max_bytes)
+            .map_err(refusing)?
+            .read(std::io::Cursor::new(bytes))
+            .collect()
             .await
             .map_err(refusing)?;
         let candidate = StreamedObject {

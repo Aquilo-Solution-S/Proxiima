@@ -48,8 +48,8 @@ pub use cited_blob_delivery::{
     CitedBlobDeliveryRequest, CitedBlobDeliveryService, CitedBlobDeliveryTarget,
 };
 pub use cited_blob_read::{
-    CitedBlobIntegrityMismatch, CitedBlobReadError, CitedBlobReadPort, CitedBlobReadService,
-    VerifiedCitedBlob,
+    AdmittedBlobRead, CitedBlobIntegrityMismatch, CitedBlobReadError, CitedBlobReadPort,
+    CitedBlobReadService, VerifiedBlobRead, VerifiedCitedBlob, VerifiedCitedBlobRead,
 };
 pub use cited_blob_reconcile::{
     CitedBlobMissingObject, CitedBlobOwnerMissingObject, CitedBlobOwnerReconcileOutcome,

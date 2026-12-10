@@ -38,24 +38,153 @@ impl CitedBlobReadPort for RecordingRead {
         Ok(target())
     }
 
-    async fn collect_verified(
+    async fn open_verified(
         &self,
         _authz: &AuthzContext,
         _owner: OwnerId,
         cited_object_id: Uuid,
-        _max_bytes: NonZeroU64,
-    ) -> Result<VerifiedCitedBlob, CitedBlobReadError> {
+        max_bytes: NonZeroU64,
+    ) -> Result<VerifiedCitedBlobRead, CitedBlobReadError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        Ok(VerifiedCitedBlob {
+        Ok(VerifiedCitedBlobRead {
             cited_object_id,
-            content_hash: [0; 32],
-            sha256: [0; 32],
-            byte_len: 1,
             mime: "application/octet-stream".into(),
             filename: "one.bin".into(),
-            bytes: vec![0],
+            bytes: AdmittedBlobRead::admit(digests(b"1"), max_bytes)?.read(&b"1"[..]),
         })
     }
+}
+
+fn digests(bytes: &[u8]) -> CompletedBlobDigests {
+    CompletedBlobDigests {
+        byte_len: count_u64(bytes.len()),
+        sha256: Sha256::digest(bytes).into(),
+        content_hash: *blake3::hash(bytes).as_bytes(),
+    }
+}
+
+/// The verified read of `stored` checked against `recorded`, within `max_bytes`.
+async fn read(
+    recorded: CompletedBlobDigests,
+    stored: &'static [u8],
+    max_bytes: u64,
+) -> Result<Vec<u8>, CitedBlobReadError> {
+    AdmittedBlobRead::admit(recorded, NonZeroU64::new(max_bytes).unwrap())?
+        .read(stored)
+        .collect()
+        .await
+}
+
+#[tokio::test]
+async fn ceiling_rejects_from_metadata_before_streaming() {
+    assert_eq!(
+        AdmittedBlobRead::admit(digests(b"four"), NonZeroU64::new(3).unwrap()),
+        Err(CitedBlobReadError::TooLarge {
+            byte_len: 4,
+            max_bytes: 3,
+        })
+    );
+}
+
+#[tokio::test]
+async fn truncated_body_returns_no_bytes() {
+    assert_eq!(
+        read(digests(b"complete"), b"short", 64).await,
+        Err(CitedBlobReadError::IntegrityMismatch(
+            CitedBlobIntegrityMismatch::ByteLength
+        ))
+    );
+}
+
+#[tokio::test]
+async fn overlong_body_stops_at_the_first_extra_byte() {
+    let mut read = AdmittedBlobRead::admit(digests(b"four"), NonZeroU64::new(64).unwrap())
+        .unwrap()
+        .read(&b"five!"[..]);
+    let mismatch = Err(CitedBlobReadError::IntegrityMismatch(
+        CitedBlobIntegrityMismatch::ByteLength,
+    ));
+    assert_eq!(
+        read.next_chunk().await.map(|c| c.map(<[u8]>::to_vec)),
+        mismatch
+    );
+    assert_eq!(
+        read.next_chunk().await.map(|c| c.map(<[u8]>::to_vec)),
+        mismatch,
+        "the verdict stands"
+    );
+}
+
+#[tokio::test]
+async fn digest_mismatch_returns_no_bytes() {
+    let mut recorded = digests(b"same-len");
+    recorded.content_hash = [7; 32];
+    assert_eq!(
+        read(recorded, b"same-len", 64).await,
+        Err(CitedBlobReadError::IntegrityMismatch(
+            CitedBlobIntegrityMismatch::ContentHash
+        ))
+    );
+
+    let mut recorded = digests(b"same-len");
+    recorded.sha256 = [9; 32];
+    assert_eq!(
+        read(recorded, b"same-len", 64).await,
+        Err(CitedBlobReadError::IntegrityMismatch(
+            CitedBlobIntegrityMismatch::Sha256
+        ))
+    );
+}
+
+#[tokio::test]
+async fn valid_body_is_returned_only_after_all_checks() {
+    assert_eq!(
+        read(digests(b"verified"), b"verified", 64).await,
+        Ok(b"verified".to_vec())
+    );
+}
+
+/// A body of several chunks streams in chunks of at most 64 KiB, whose
+/// concatenation is the body, and ends with its verdict.
+#[tokio::test]
+async fn a_body_of_several_chunks_streams_and_ends_on_its_verdict() {
+    let body: &'static [u8] = Vec::leak(
+        (0..3 * CHUNK_BYTES + 17)
+            .map(|i| u8::try_from(i % 251).unwrap())
+            .collect(),
+    );
+    let mut read = AdmittedBlobRead::admit(digests(body), NonZeroU64::new(1 << 20).unwrap())
+        .unwrap()
+        .read(body);
+    let mut streamed = Vec::new();
+    let mut chunks = 0;
+    while let Some(chunk) = read.next_chunk().await.expect("a matching body") {
+        assert!(chunk.len() <= CHUNK_BYTES);
+        streamed.extend_from_slice(chunk);
+        chunks += 1;
+    }
+    assert!(chunks >= 4);
+    assert_eq!(streamed, body);
+    assert_eq!(read.next_chunk().await, Ok(None), "the verdict stands");
+
+    let mut recorded = digests(body);
+    recorded.sha256 = [0; 32];
+    let mut read = AdmittedBlobRead::admit(recorded, NonZeroU64::new(1 << 20).unwrap())
+        .unwrap()
+        .read(body);
+    let verdict = loop {
+        match read.next_chunk().await {
+            Ok(Some(_)) => {}
+            other => break other.map(|c| c.map(<[u8]>::to_vec)),
+        }
+    };
+    assert_eq!(
+        verdict,
+        Err(CitedBlobReadError::IntegrityMismatch(
+            CitedBlobIntegrityMismatch::Sha256
+        )),
+        "a digest that does not match fails only at the end"
+    );
 }
 
 #[tokio::test]

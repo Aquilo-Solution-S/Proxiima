@@ -272,12 +272,15 @@ async fn assert_mounted_citation(
     assert_eq!(mounted, Some(source.upload));
     assert_eq!(filename, "genuine.pdf");
     let bytes = store
-        .collect_verified(
+        .open_verified(
             auth,
             destination,
             blob,
             NonZeroU64::new(1024).expect("limit"),
         )
+        .await
+        .expect("the read opens")
+        .collect()
         .await
         .expect("read mounted citation");
     assert_eq!(bytes.bytes, b"real");
@@ -291,12 +294,15 @@ async fn assert_destination_readable(
     auth: &AuthzContext,
 ) {
     let bytes = store
-        .collect_verified(
+        .open_verified(
             auth,
             destination,
             blob,
             NonZeroU64::new(1024).expect("limit"),
         )
+        .await
+        .expect("the read opens")
+        .collect()
         .await
         .expect("destination mount remains readable after source erase");
     assert_eq!(bytes.bytes, b"real");

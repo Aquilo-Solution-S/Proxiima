@@ -873,12 +873,15 @@ async fn verified_read_is_owner_exact_bounded_and_integrity_checked() {
     let cited_object_id = Uuid::parse_str(&cited_object_id).expect("cited object id");
 
     let verified = store
-        .collect_verified(
+        .open_verified(
             &ctx,
             owner,
             cited_object_id,
             NonZeroU64::new(u64::try_from(body.len()).unwrap()).unwrap(),
         )
+        .await
+        .expect("the read opens")
+        .collect()
         .await
         .expect("exact-owner verified read");
     assert_eq!(verified.bytes, body);
@@ -886,7 +889,7 @@ async fn verified_read_is_owner_exact_bounded_and_integrity_checked() {
     assert_eq!(verified.filename, "genuine.pdf");
 
     let error = store
-        .collect_verified(
+        .open_verified(
             &ctx,
             owner,
             cited_object_id,
@@ -901,7 +904,7 @@ async fn verified_read_is_owner_exact_bounded_and_integrity_checked() {
         AuthzContext::single_owner(&other, AuthPath::HostBearer),
     );
     let error = store
-        .collect_verified(
+        .open_verified(
             &other_ctx,
             other,
             cited_object_id,
@@ -911,7 +914,7 @@ async fn verified_read_is_owner_exact_bounded_and_integrity_checked() {
         .expect_err("foreign owner's row is not visible");
     assert_eq!(error, CitedBlobReadError::NotFound);
     let error = store
-        .collect_verified(
+        .open_verified(
             &other_ctx,
             owner,
             cited_object_id,
@@ -923,7 +926,7 @@ async fn verified_read_is_owner_exact_bounded_and_integrity_checked() {
 
     put_object_via_sdk(&config, &canonical_key, b"x").await;
     let error = store
-        .collect_verified(&ctx, owner, cited_object_id, NonZeroU64::new(1024).unwrap())
+        .open_verified(&ctx, owner, cited_object_id, NonZeroU64::new(1024).unwrap())
         .await
         .expect_err("truncated canonical object rejected");
     assert_eq!(
@@ -933,7 +936,10 @@ async fn verified_read_is_owner_exact_bounded_and_integrity_checked() {
 
     put_object_via_sdk(&config, &canonical_key, b"evil").await;
     let error = store
-        .collect_verified(&ctx, owner, cited_object_id, NonZeroU64::new(1024).unwrap())
+        .open_verified(&ctx, owner, cited_object_id, NonZeroU64::new(1024).unwrap())
+        .await
+        .expect("the read opens")
+        .collect()
         .await
         .expect_err("same-length content tamper rejected");
     assert_eq!(
@@ -1134,13 +1140,16 @@ async fn a_completion_racing_an_abort_never_reports_a_committed_write_as_failed(
             let cited_object_id = Uuid::parse_str(&outcome.blob.cited_object_id)
                 .expect("the caller was handed a valid cited-object id");
             let verified = store
-                .collect_verified(
+                .open_verified(
                     &ctx,
                     owner,
                     cited_object_id,
                     NonZeroU64::new(u64::try_from(body.len()).expect("body length fits"))
                         .expect("non-empty race fixture"),
                 )
+                .await
+                .expect("the read opens")
+                .collect()
                 .await
                 .expect("a successful completion retains the original bytes");
             assert_eq!(verified.bytes, body, "the successful race kept exact bytes");
