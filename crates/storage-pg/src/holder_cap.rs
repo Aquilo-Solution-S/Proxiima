@@ -12,7 +12,7 @@
 //! [`proxiima_core::StorageRule::HolderCapCitedBytes`], and a write past a
 //! space's cap with [`proxiima_core::StorageRule::SpaceCapMemories`].
 
-use proxiima_core::{GroupId, OwnerId, StorageError};
+use proxiima_core::{GroupId, OwnerId, Relation, StorageError};
 use sqlx::{PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
@@ -180,7 +180,7 @@ pub async fn set_group_account(
 /// [`remove_group_member`](crate::remove_group_member) and clearing the
 /// account with [`set_group_account`] does, in one call that holds each lock
 /// those removals take before the first row leaves, a kind at a time and each
-/// kind in id order (`Proxiima.HolderCaps.emptyLockOrder`). A group with no
+/// kind in id order (`Proxiima.HolderCaps.batchLockOrder`). A group with no
 /// member still has its account cleared.
 ///
 /// # Errors
@@ -190,6 +190,36 @@ pub async fn set_group_account(
 pub async fn empty_group(conn: &mut PgConnection, group: GroupId) -> Result<(), StorageError> {
     sqlx::query("SELECT proxiima_core.empty_group($1)")
         .bind(group.into_inner())
+        .execute(conn)
+        .await
+        .map_err(map_err)?;
+    Ok(())
+}
+
+/// Move the group `moved` out of the group that holds it, if one does, into
+/// `entered` as `relation`, on the host's own platform-scoped READ COMMITTED
+/// transaction (pass `&mut *tx`): what removing the old edge with
+/// [`remove_group_member`](crate::remove_group_member) and adding the new one
+/// with [`add_group_member`](crate::add_group_member) does, in one call that
+/// holds each lock both take before either edge changes, a kind at a time and
+/// each kind in id order (`Proxiima.HolderCaps.batchLockOrder`). Both groups
+/// must be registered.
+///
+/// # Errors
+///
+/// [`StorageError::Refused`] outside platform scope or READ COMMITTED, for a
+/// group moved into itself or below itself, and the database's refusal
+/// otherwise.
+pub async fn move_group(
+    conn: &mut PgConnection,
+    moved: GroupId,
+    entered: GroupId,
+    relation: Relation,
+) -> Result<(), StorageError> {
+    sqlx::query("SELECT proxiima_core.move_group($1, $2, $3)")
+        .bind(moved.into_inner())
+        .bind(entered.into_inner())
+        .bind(relation)
         .execute(conn)
         .await
         .map_err(map_err)?;

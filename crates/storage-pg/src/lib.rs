@@ -113,7 +113,7 @@ pub use delegated_authority::PgDelegationStore;
 /// contract).
 pub use holder_cap::{
     HolderCap, HolderHoldings, commit_with_holder_caps, empty_group, holder_holdings, holder_of,
-    set_group_account, set_holder_cap, set_space_cap,
+    move_group, set_group_account, set_holder_cap, set_space_cap,
 };
 pub use ledger_name::{is_core_ledger, parse_ledger_name, parse_name_parts};
 pub use owner_scope::begin_owner_transaction;

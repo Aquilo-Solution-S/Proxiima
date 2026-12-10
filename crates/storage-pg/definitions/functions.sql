@@ -3480,7 +3480,7 @@ $function$;
 
 -- Take every member and every subgroup out of `emptied` and clear its account,
 -- holding each lock the removals take before the first row leaves, every kind
--- in one ordered batch (`Proxiima.HolderCaps.emptyLockOrder`): the group's
+-- in one ordered batch (`Proxiima.HolderCaps.batchLockOrder`): the group's
 -- tree, the owner kind of each direct member and subgroup, the projection key
 -- of everyone with a role in the group, then their holders and the account of
 -- every group they hold a role in. One removal after another would take each
@@ -3515,6 +3515,50 @@ BEGIN
     DELETE FROM proxiima_core.group_account WHERE group_id = emptied;
     DELETE FROM proxiima_core.group_edges WHERE parent_group_id = emptied;
     DELETE FROM proxiima_core.group_memberships WHERE group_id = emptied;
+END;
+$function$;
+
+-- Move `moved` out of the group that holds it, if one does, into `entered` as
+-- `moved_relation`, holding each lock the old edge's removal and the new
+-- edge's insert take before either changes, every kind in one ordered batch
+-- (`Proxiima.HolderCaps.batchLockOrder`): the trees of both groups, the owner
+-- kind of both, the projection key of everyone with a role in `moved`, then
+-- their holders and the account of every group they hold a role in now or
+-- will in `entered` and above it. The moved group's own tree, which it roots
+-- once out of the old one, no other writer reaches while the old one is held.
+-- Removing the edge and then adding the new one would hold the people while
+-- it waits for the entered groups' accounts, and a writer taking one of each
+-- in the other order would wait on this one while it waits on the writer.
+-- Platform scope, READ COMMITTED.
+CREATE OR REPLACE FUNCTION proxiima_core.move_group(moved uuid, entered uuid, moved_relation proxiima_core.membership_relation)
+ RETURNS void
+ LANGUAGE plpgsql
+ SET search_path TO 'pg_catalog', 'proxiima_core', 'pg_temp'
+AS $function$
+DECLARE
+    users uuid[];
+BEGIN
+    PERFORM proxiima_core.holder_cap_require_platform();
+    PERFORM proxiima_core.lock_group_trees(moved, entered);
+    SELECT ARRAY(
+        SELECT DISTINCT p.member_user_id FROM proxiima_core.group_role_projection p
+         WHERE p.group_id = moved)
+      INTO users;
+    PERFORM proxiima_core.lock_authority_targets(ARRAY[moved, entered], users);
+    PERFORM proxiima_core.holder_lock(users || ARRAY(
+        SELECT a.account_id
+          FROM proxiima_core.group_role_projection p
+          JOIN proxiima_core.group_account a ON a.group_id = p.group_id
+         WHERE p.member_user_id = ANY (users)) || ARRAY(
+        WITH RECURSIVE above(group_id) AS (
+            SELECT entered
+          UNION SELECT e.parent_group_id FROM above u
+            JOIN proxiima_core.group_edges e ON e.child_group_id = u.group_id)
+        SELECT a.account_id FROM above u
+          JOIN proxiima_core.group_account a ON a.group_id = u.group_id));
+    DELETE FROM proxiima_core.group_edges WHERE child_group_id = moved;
+    INSERT INTO proxiima_core.group_edges (child_group_id, parent_group_id, relation)
+    VALUES (moved, entered, moved_relation);
 END;
 $function$;
 

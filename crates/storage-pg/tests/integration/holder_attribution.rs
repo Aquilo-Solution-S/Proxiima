@@ -19,7 +19,8 @@ use proxiima_storage_pg::verbs::forget::{MemoryColdStore, erase_memory_series};
 use proxiima_storage_pg::{
     HolderCap, PgHostStateEraseContext, PgStorage, add_group_member, bootstrap_group_admin,
     commit_with_holder_caps, core_pg_sidecars, empty_group, holder_holdings, holder_of, map_err,
-    remove_group_member, replace_group_member_relation, set_group_account, set_holder_cap,
+    move_group, remove_group_member, replace_group_member_relation, set_group_account,
+    set_holder_cap,
 };
 use sqlx::{PgConnection, Postgres, Transaction};
 use uuid::Uuid;
@@ -1061,7 +1062,7 @@ async fn a_revision_and_a_write_by_the_reviser_in_one_space_both_commit() -> Tes
 }
 
 /// Emptying a group holds every holder its removals move counts between before
-/// the first row leaves (`Proxiima.HolderCaps.emptyLockOrder`). Team holds
+/// the first row leaves (`Proxiima.HolderCaps.batchLockOrder`). Team holds
 /// First, with Pia, and Quinn, whose id sorts before Pia's; each is the account
 /// of a group of their own. A writer naming Quinn's group's account holds Quinn
 /// as a holder: while the emptying waits for Quinn, it holds nothing of Pia's,
@@ -1182,6 +1183,64 @@ async fn an_emptied_group_holds_the_accounts_of_its_peoples_groups_before_its_fi
     .expect("the emptying held Xena while it waited for Yuri")?;
     naming.commit().await?;
     emptying.await??;
+    Ok(())
+}
+
+/// Moving a group holds every holder both its edges move counts between before
+/// the old edge leaves (`Proxiima.HolderCaps.batchLockOrder`). First, with
+/// Pia, sits in Old and moves into Team, whose account is Quinn, whose id
+/// sorts before Pia's. A writer naming Quinn's own group's account holds Quinn
+/// as a holder: while the move waits for Quinn, it holds nothing of Pia's, so a
+/// writer naming Pia's own group's account commits beside it. Removing the old
+/// edge and then adding the new one would hold Pia while waiting for Quinn.
+/// Once the first writer ends, First sits in Team alone.
+#[tokio::test]
+async fn a_moved_group_holds_the_accounts_it_enters_before_its_old_edge_leaves() -> TestResult {
+    let (pg, _guard) = fixture().await;
+    let (one, other) = (person(&pg).await?, person(&pg).await?);
+    let (quinn, pia) = if one.into_inner() < other.into_inner() {
+        (one, other)
+    } else {
+        (other, one)
+    };
+    let lead = person(&pg).await?;
+    let old = group_without_account(&pg, lead).await?;
+    let first = group_without_account(&pg, lead).await?;
+    join(&pg, first, pia, Relation::Editor).await?;
+    join(&pg, old, first.into(), Relation::Editor).await?;
+    let team = group_with_account(&pg, quinn).await?;
+    let quinns = group_without_account(&pg, quinn).await?;
+    let pias = group_without_account(&pg, pia).await?;
+
+    let mut naming = platform_tx(&pg).await?;
+    set_group_account(&mut naming, quinns, Some(quinn)).await?;
+    let moving = tokio::spawn({
+        let pg = pg.clone();
+        async move {
+            let mut tx = platform_tx(&pg).await?;
+            move_group(&mut tx, first, team, Relation::Viewer).await?;
+            tx.commit().await.map_err(map_err)
+        }
+    });
+    wait_for_lock_waiters(&pg, 1).await?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        name_account(&pg, pias, pia),
+    )
+    .await
+    .expect("the move held Pia while it waited for Quinn")?;
+    naming.commit().await?;
+    moving.await??;
+
+    let mut tx = platform_tx(&pg).await?;
+    let parents: Vec<(Uuid, Relation)> = sqlx::query_as(
+        "SELECT parent_group_id, relation FROM proxiima_core.group_edges WHERE child_group_id = $1",
+    )
+    .bind(first.into_inner())
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.rollback().await?;
+    assert_eq!(parents, vec![(team.into_inner(), Relation::Viewer)]);
     Ok(())
 }
 

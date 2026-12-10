@@ -99,22 +99,22 @@ inductive WriteLock where
 /-- Every memory write takes its locks in this order. -/
 def writeLockOrder : List WriteLock := [.capRegime, .series, .spaceTree, .counters, .holders, .check]
 
-/-- The locks a host's emptying of a group takes before its first row leaves: every member, subgroup and the account go in one call. -/
-inductive EmptyLock where
-  /-- The group's tree. -/
+/-- The locks a host's call that changes several membership rows at once takes before its first row changes: an emptying of a group, whose members, subgroups and account go in one call, and a move of a group from its parent to another. -/
+inductive BatchLock where
+  /-- The trees the rows sit in, and the tree a move enters, in id order. -/
   | tree
-  /-- The owner kind of each direct member and subgroup, in id order. -/
+  /-- The owner kind of each direct member and subgroup an emptying ends, or of the moved group and the group it enters, in id order. -/
   | ownerKinds
-  /-- The role projection key of each person with a role in the group, in id order. -/
+  /-- The role projection key of each person with a role in the emptied or moved group, in id order. -/
   | projections
-  /-- In one batch in id order: each of those people as a holder, and the account of every group they hold a role in, which their removals move counts between. -/
+  /-- In one batch in id order: each of those people as a holder, and the account of every group they hold a role in before or after the change, which it moves counts between. -/
   | holders
   /-- The member rows, the subgroup edges and the account, which take no new key. -/
   | rows
   deriving DecidableEq
 
-/-- An emptying takes every key its removals need, a kind at a time in this order, before the first removal. One removal after another would take each one's keys a batch at a time: holding one person as a holder, it would wait for the next, while a writer whose one edge names both in the other order holds the next and waits for the first. -/
-def emptyLockOrder : List EmptyLock := [.tree, .ownerKinds, .projections, .holders, .rows]
+/-- A batch takes every key its row changes need, a kind at a time in this order, before the first row changes. One row change after another would take each one's keys a batch at a time: holding one person as a holder, it would wait for the next, while a writer whose one edge names both in the other order holds the next and waits for the first. A move would hold its people while it waits for the accounts of the groups it enters. -/
+def batchLockOrder : List BatchLock := [.tree, .ownerKinds, .projections, .holders, .rows]
 
 /-- The index ranges a holder's holdings are read from; none grows with memories or with departed writers. -/
 inductive HoldingRange where

@@ -752,10 +752,16 @@ A host that takes every member out of a group in one transaction, as deleting
 it does, calls `proxiima::empty_group(&mut *tx, group)`: it ends every member
 row and subgroup edge and clears the account, holding every lock those
 removals take before the first row leaves
-([`emptyLockOrder`](ledger.md#holder-caps)). Ending the memberships one after
+([`batchLockOrder`](ledger.md#holder-caps)). Ending the memberships one after
 another takes each one's holders a batch at a time, and a membership write
 elsewhere that names two of them can wait on the host's transaction while it
 waits on that write.
+
+A host that moves a group from its parent into another calls
+`proxiima::move_group(&mut *tx, moved, entered, relation)` instead of removing
+the old edge and adding the new one: it holds every lock both edges take
+before the first changes, the accounts of the groups `moved` enters among
+them ([`batchLockOrder`](ledger.md#holder-caps)).
 
 Cited bytes are counted per space and writer: the distinct blobs a pair's live
 memories cite, so a file cited by two writers in one space counts for each.
@@ -980,7 +986,7 @@ in `proxiima_core` is internal. What code outside core may name:
 | Memory rows in a view or trigger function | The view `proxiima_core.memory_version`: `t`, `handle`, `kind`, `owner_id`, `schema_id`, `origins`, `refs`, `forgotten_at`, `head` |
 | Lexical text in a spiice's own query | The pure functions `lexical_scrub`, `lexical_tsv`, `lexical_config`, `lexical_join`, `lexical_text_array` and `memory_entity_kind` |
 | The owner of a sidecar row's memory, in a hand-written insert | `proxiima::spiice::insert_memory_sidecar_row::<P>(tx, memory_id, permit, table, columns, bind)`: the insert `pg_sidecar!` runs. It takes the key column and the owner stamp from `P`'s `MEMORY_KEY_COLUMN` and `OWNER`, writes the memory's owner into `owner_id` when `OWNER` stamps one, and refuses a row whose memory is absent; table, column and cast names are checked identifiers, and `bind` adds the values from `$2` |
-| A person's caps and holdings, a space's cap, a group's account | `proxiima::set_holder_cap(&scope, person, HolderCap)` writes `proxiima_core.holder_cap`; `proxiima::set_space_cap(&scope, space, Some(memories))` writes `proxiima_core.space_cap`; `proxiima::holder_holdings(&scope, &[person])` reads what each holder holds; `proxiima::set_group_account(tx, group, Some(person))` names whom a group's memories count against when their writer has no role in it. `proxiima::empty_group(tx, group)` takes every member out of a group. Platform scope; see [holder caps](#holder-caps) |
+| A person's caps and holdings, a space's cap, a group's account | `proxiima::set_holder_cap(&scope, person, HolderCap)` writes `proxiima_core.holder_cap`; `proxiima::set_space_cap(&scope, space, Some(memories))` writes `proxiima_core.space_cap`; `proxiima::holder_holdings(&scope, &[person])` reads what each holder holds; `proxiima::set_group_account(tx, group, Some(person))` names whom a group's memories count against when their writer has no role in it. `proxiima::empty_group(tx, group)` takes every member out of a group. `proxiima::move_group(tx, moved, entered, relation)` moves a group into another. Platform scope; see [holder caps](#holder-caps) |
 | A read on a transaction the caller holds | The functions below, in `proxiima::spiice` |
 
 ### Owner policy

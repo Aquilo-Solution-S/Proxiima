@@ -356,7 +356,7 @@ pub use proxiima_storage_pg::{
 /// [`ErrorCode::SpaceCapMemories`].
 pub use proxiima_storage_pg::{
     HolderCap, HolderHoldings, commit_with_holder_caps, empty_group, holder_holdings, holder_of,
-    set_group_account, set_holder_cap, set_space_cap,
+    move_group, set_group_account, set_holder_cap, set_space_cap,
 };
 /// Owner-registry and membership writes on a host's own transaction.
 ///
