@@ -3692,6 +3692,14 @@ stateDiagram-v2
 - holders: At the check, once for the transaction: each capped holder it raised, resolved then, exclusively and in id order. A change of roles and the naming of an account hold the holders they move counts between, so what the check reads of a holder cannot change before the commit.
 - check: The commit-time check of each holder the transaction raised.
 
+**Empty lock**: The locks a host's emptying of a group takes before its first row leaves: every member, subgroup and the account go in one call.
+
+- tree: The group's tree.
+- ownerKinds: The owner kind of each direct member and subgroup, in id order.
+- projections: The role projection key of each person with a role in the group, in id order.
+- holders: In one batch in id order: each of those people as a holder, and the account of every group they hold a role in, which their removals move counts between.
+- rows: The member rows, the subgroup edges and the account, which take no new key.
+
 **Holding range**: The index ranges a holder's holdings are read from; none grows with memories or with departed writers.
 
 - ownSpace: The total of the holder's own space.
@@ -3709,6 +3717,8 @@ stateDiagram-v2
 - settles: A forget, an erase, a handle move, a repointed head, or anything a schema evolution writes.
 
 **write lock order** = \[capRegime, series, spaceTree, counters, holders, check]: Every memory write takes its locks in this order.
+
+**empty lock order** = \[tree, ownerKinds, projections, holders, rows]: An emptying takes every key its removals need, a kind at a time in this order, before the first removal. One removal after another would take each one's keys a batch at a time: holding one person as a holder, it would wait for the next, while a writer whose one edge names both in the other order holds the next and waits for the first.
 
 **holding ranges** = \[ownSpace, asMember, asAccount]: A holder's holdings are the sum of the three ranges.
 

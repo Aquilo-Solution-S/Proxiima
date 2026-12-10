@@ -112,7 +112,7 @@ pub use delegated_authority::PgDelegationStore;
 /// account a group's memories count against (docs/host-integration.md, SQL
 /// contract).
 pub use holder_cap::{
-    HolderCap, HolderHoldings, commit_with_holder_caps, holder_holdings, holder_of,
+    HolderCap, HolderHoldings, commit_with_holder_caps, empty_group, holder_holdings, holder_of,
     set_group_account, set_holder_cap, set_space_cap,
 };
 pub use ledger_name::{is_core_ledger, parse_ledger_name, parse_name_parts};

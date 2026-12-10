@@ -3478,6 +3478,46 @@ BEGIN
 END;
 $function$;
 
+-- Take every member and every subgroup out of `emptied` and clear its account,
+-- holding each lock the removals take before the first row leaves, every kind
+-- in one ordered batch (`Proxiima.HolderCaps.emptyLockOrder`): the group's
+-- tree, the owner kind of each direct member and subgroup, the projection key
+-- of everyone with a role in the group, then their holders and the account of
+-- every group they hold a role in. One removal after another would take each
+-- one's keys a batch at a time, and a writer taking two of them in the other
+-- order would wait on this one while it waits on the writer. Platform scope,
+-- READ COMMITTED.
+CREATE OR REPLACE FUNCTION proxiima_core.empty_group(emptied uuid)
+ RETURNS void
+ LANGUAGE plpgsql
+ SET search_path TO 'pg_catalog', 'proxiima_core', 'pg_temp'
+AS $function$
+DECLARE
+    members uuid[];
+    users uuid[];
+BEGIN
+    PERFORM proxiima_core.holder_cap_require_platform();
+    PERFORM proxiima_core.lock_group_tree(emptied);
+    SELECT ARRAY(
+        SELECT m.member_user_id FROM proxiima_core.group_memberships m WHERE m.group_id = emptied
+        UNION SELECT e.child_group_id FROM proxiima_core.group_edges e WHERE e.parent_group_id = emptied)
+      INTO members;
+    SELECT ARRAY(
+        SELECT DISTINCT p.member_user_id FROM proxiima_core.group_role_projection p
+         WHERE p.group_id = emptied)
+      INTO users;
+    PERFORM proxiima_core.lock_authority_targets(members, users);
+    PERFORM proxiima_core.holder_lock(users || ARRAY(
+        SELECT a.account_id
+          FROM proxiima_core.group_role_projection p
+          JOIN proxiima_core.group_account a ON a.group_id = p.group_id
+         WHERE p.member_user_id = ANY (users)));
+    DELETE FROM proxiima_core.group_account WHERE group_id = emptied;
+    DELETE FROM proxiima_core.group_edges WHERE parent_group_id = emptied;
+    DELETE FROM proxiima_core.group_memberships WHERE group_id = emptied;
+END;
+$function$;
+
 -- The name of a transaction-local setting about one space and writer whose
 -- counter this transaction changed: `delta` (what its own changes did to the
 -- counter, as memories and bytes) and `added` (it added a version, a restore,

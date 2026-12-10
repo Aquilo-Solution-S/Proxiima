@@ -174,6 +174,28 @@ pub async fn set_group_account(
     Ok(())
 }
 
+/// Take every member and every subgroup out of `group` and clear its account,
+/// on the host's own platform-scoped READ COMMITTED transaction (pass
+/// `&mut *tx`): what ending each membership with
+/// [`remove_group_member`](crate::remove_group_member) and clearing the
+/// account with [`set_group_account`] does, in one call that holds each lock
+/// those removals take before the first row leaves, a kind at a time and each
+/// kind in id order (`Proxiima.HolderCaps.emptyLockOrder`). A group with no
+/// member is left as it is.
+///
+/// # Errors
+///
+/// [`StorageError::Refused`] outside platform scope or READ COMMITTED, and the
+/// database's refusal otherwise.
+pub async fn empty_group(conn: &mut PgConnection, group: GroupId) -> Result<(), StorageError> {
+    sqlx::query("SELECT proxiima_core.empty_group($1)")
+        .bind(group.into_inner())
+        .execute(conn)
+        .await
+        .map_err(map_err)?;
+    Ok(())
+}
+
 /// Whom a live memory of `space` written by `writer` counts against
 /// (`Proxiima.HolderCaps.holderOf`), on the host's own platform-scoped
 /// transaction: `None` in a group that names no account, for a writer with
