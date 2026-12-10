@@ -10,7 +10,7 @@ import os
 import sys
 from pathlib import Path
 
-RUN = Path("/tmp/proxiima-probe")
+RUN = Path(os.environ["PROXIIMA_PROBE_RUN_DIR"])
 # Events whose hook output a CLI may add to the model's context.
 OFFERS_CONTEXT = {"SessionStart", "UserPromptSubmit", "PostToolUse"}
 

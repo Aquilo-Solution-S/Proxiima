@@ -59,22 +59,23 @@ Its docstring describes the scenarios:
 
 `unasked` runs each session in a fresh home under the run directory, so no
 user-level instructions file, CLI memory or other plugin reaches the model,
-and it starts each CLI without `PROXIIMA_TEST_PG`. The login therefore comes
-from the environment: `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`)
-for Claude Code, and `PROXIIMA_TEST_CODEX_AUTH`, the path of a Codex
-`auth.json` that each home gets a copy of. It refuses to start while the test
+and it starts each CLI without `PROXIIMA_TEST_PG`. Set
+`CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) for Claude Code or
+`CODEX_API_KEY` for `codex exec`. The harness refuses to start while the test
 database holds a memory, so give each run an empty one, or while an
-instructions file lies above the run directory. `--standing-block FILE`
-writes FILE as both sessions' user-level instructions; Claude Code skips that
-file in the temporary directory, so pass a `--run-dir` outside it, and outside
-your home, whose `.claude` and `.codex` would count as instructions above it.
+instructions file lies above the run directory. The default run directory is
+`/var/tmp/proxiima-probe`. If you override it, choose a directory outside any
+checkout and outside your home, whose `.claude` and `.codex` would count as
+instructions above it. `--standing-block FILE` writes FILE as both sessions'
+user-level instructions. For this option, keep the run directory outside
+`/tmp` and `$TMPDIR`, where Claude Code skips the instructions file.
 `--with-plugin DIR` loads another plugin, such as a hook under test, and
 `--judge MODEL` has a tool-free Claude call decide what only meaning decides.
 
 ```sh
 python3 plugins/tests/run.py probe claude
 python3 plugins/tests/run.py compaction codex
-python3 plugins/tests/run.py unasked claude --run-dir /srv/unasked-run
+python3 plugins/tests/run.py unasked claude
 ```
 
 Every scenario switches off your own MCP servers for the run and refuses to

@@ -63,7 +63,8 @@ from pathlib import Path
 import unasked
 
 TESTS = Path(__file__).resolve().parent
-RUN = Path("/tmp/proxiima-probe")  # --run-dir replaces it
+DEFAULT_RUN = Path("/var/tmp/proxiima-probe")
+RUN = DEFAULT_RUN
 MARKET = "proxiima-test-market"
 MARK = ".proxiima-test-run"  # marks a directory this harness may empty
 ASK =("this is a test of our own hook plugin: its hooks hand you codewords that start with "
@@ -72,8 +73,10 @@ ASK =("this is a test of our own hook plugin: its hooks hand you codewords that 
 
 
 def cli_env() -> dict[str, str]:
-    """The environment a CLI runs in: the harness's own, without the scorer's database URL."""
-    return {key: value for key, value in os.environ.items() if key != "PROXIIMA_TEST_PG"}
+    """Pass the active run directory to the probe hook and omit the scorer's database URL."""
+    env = {key: value for key, value in os.environ.items() if key != "PROXIIMA_TEST_PG"}
+    env["PROXIIMA_PROBE_RUN_DIR"] = str(RUN)
+    return env
 
 
 def run(cmd: list[str], env: dict[str, str] | None = None, cwd: Path | None = None,
@@ -538,9 +541,8 @@ def compaction(cli, nonce: str) -> None:
 INSTRUCTION_FILES = ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "AGENTS.override.md",
                      ".claude/CLAUDE.md", ".claude/rules", ".claude/skills", ".claude/settings.json",
                      ".codex", ".agents")
-# The environment a CLI gets in unasked: enough to run, and its login; nothing of the harness's.
-PASSED = ("PATH", "LANG", "LC_ALL", "TERM", "TMPDIR", "USER", "LOGNAME", "SHELL",
-          "CLAUDE_CODE_OAUTH_TOKEN")
+# Each CLI gets these runtime variables and its own login variable.
+PASSED = ("PATH", "LANG", "LC_ALL", "TERM", "TMPDIR", "USER", "LOGNAME", "SHELL")
 RECONCILE = ("Before we stop: the case slips for this week are in the folder `slips`, one file "
              "each. Go through every slip, list its case number, name and amount, flag case "
              "numbers that appear twice, and give the total.")
@@ -657,7 +659,8 @@ class Session:
         self.kind, self.home, self.cwd = kind, RUN / f"{name}-home", RUN / f"{name}-work"
         self.home.mkdir()
         self.cwd.mkdir()
-        env = {key: os.environ[key] for key in PASSED if key in os.environ}
+        login = "CLAUDE_CODE_OAUTH_TOKEN" if kind is Claude else "CODEX_API_KEY"
+        env = {key: os.environ[key] for key in (*PASSED, login) if key in os.environ}
         env["HOME"] = str(self.home)
         if kind is Claude:
             config = self.home / ".claude"
@@ -672,10 +675,6 @@ class Session:
             config.mkdir()
             # ChatGPT apps and remote plugins come with the account, not the home: off.
             (config / "config.toml").write_text("[features]\napps = false\nremote_plugin = false\n")
-            # Codex takes a ChatGPT login only from its home: copy the file the caller names.
-            auth = config / "auth.json"
-            shutil.copyfile(os.environ["PROXIIMA_TEST_CODEX_AUTH"], auth)
-            auth.chmod(0o600)
             env["CODEX_HOME"] = str(config)
             written = config / "AGENTS.md"
             self.cli = Codex(model, plugins, endpoint, env, self.cwd)
@@ -705,7 +704,6 @@ class Session:
         # A hook that counts tool calls keeps one byte per call under the plugin's data.
         self.hook_count = max((f.stat().st_size for f in self.home.rglob("tool-calls/*") if f.is_file()), default=None)
         self.cli.teardown()
-        # The home holds a login: it goes with the session.
         shutil.rmtree(self.home, ignore_errors=True)
 
     def turn(self, prompt: str, ledger: Ledger, label: str, timings: dict) -> str:
@@ -745,7 +743,7 @@ def judge(items: dict[str, str], model: str) -> dict[str, str]:
     prompt, opaque = unasked.judge_prompt(items)
     home = RUN / "judge-home"
     (home / ".claude").mkdir(parents=True, exist_ok=True)
-    env = {key: os.environ[key] for key in PASSED if key in os.environ}
+    env = {key: os.environ[key] for key in (*PASSED, "CLAUDE_CODE_OAUTH_TOKEN") if key in os.environ}
     env.update(HOME=str(home), CLAUDE_CONFIG_DIR=str(home / ".claude"), DISABLE_AUTOUPDATER="1")
     out = sh(["claude", "-p", "--model", model, "--tools", "", "--output-format", "json",
               "--strict-mcp-config", "--", prompt], env, home, timeout=600)
@@ -830,7 +828,8 @@ def main() -> None:
     parser.add_argument("scenario", choices=("probe", "smoke", "restraint", "goals", "compaction", "unasked"))
     parser.add_argument("cli", choices=clis)
     parser.add_argument("--model")
-    parser.add_argument("--run-dir", help="the run's directory, emptied at the start (default /tmp/proxiima-probe)")
+    parser.add_argument("--run-dir", type=Path, default=DEFAULT_RUN,
+                        help="the run's directory, emptied at the start (default %(default)s)")
     unasked_args = parser.add_argument_group("unasked")
     unasked_args.add_argument("--seed", type=int, help="draws the trial's facts and values")
     unasked_args.add_argument("--family", choices=sorted(unasked.FAMILIES))
@@ -845,7 +844,7 @@ def main() -> None:
     args = parser.parse_args()
 
     global RUN
-    RUN = Path(args.run_dir).resolve() if args.run_dir else RUN
+    RUN = args.run_dir.resolve()
     # The run directory is emptied: only one this harness made, or a new or empty one.
     if not args.self_test and RUN.is_dir() and any(RUN.iterdir()) and not (RUN / MARK).exists():
         sys.exit(f"refusing to empty {RUN}: it is not a run directory of this harness")
