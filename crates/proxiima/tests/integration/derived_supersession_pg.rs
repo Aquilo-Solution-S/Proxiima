@@ -209,7 +209,6 @@ async fn revision_validation_preserves_caller_error_classes() {
         body: "source".into(),
         tags: Vec::new(),
         idempotency_key: None,
-        source_memory_ids: vec![source.into_inner()],
         model_id: "fixture".into(),
         client_name: "fixture".into(),
         client_version: "1".into(),

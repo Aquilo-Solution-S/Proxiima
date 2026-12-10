@@ -1021,7 +1021,6 @@ async fn uow_rejects_session_visible_target_kind_mismatch() {
                     body: "session-visible abstraction".to_owned(),
                     tags: Vec::new(),
                     idempotency_key: None,
-                    source_memory_ids: vec![anchor.into_inner()],
                     model_id: "test".to_owned(),
                     client_name: "test".to_owned(),
                     client_version: "1".to_owned(),

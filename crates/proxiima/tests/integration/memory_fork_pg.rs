@@ -122,7 +122,6 @@ async fn cited_abstraction_source(
                     body: "source body".into(),
                     tags: Vec::new(),
                     idempotency_key: None,
-                    source_memory_ids: vec![fact.into_inner()],
                     model_id: "fork-test".into(),
                     client_name: "fork-test".into(),
                     client_version: "1".into(),

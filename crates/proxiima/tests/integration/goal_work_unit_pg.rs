@@ -555,7 +555,6 @@ async fn units_route_their_writes_on_the_one_connection_they_hold() -> TestResul
                 body: "an Abstraction over a Fact of the same unit".into(),
                 tags: Vec::new(),
                 idempotency_key: None,
-                source_memory_ids: vec![fact.into_inner()],
                 model_id: "one-connection".into(),
                 client_name: "one-connection".into(),
                 client_version: "1".into(),
