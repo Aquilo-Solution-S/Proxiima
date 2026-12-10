@@ -134,6 +134,8 @@ pub use sidecars::{
     PgSidecarRegistryFrozen, core_pg_sidecars, register_core_pg_sidecars,
 };
 pub use tuning::{HnswIterativeScan, PgTuning};
+/// A memory forget on a caller's platform transaction, by the same rules.
+pub use verbs::forget::HostMemoryForget;
 pub use verbs::ingest_receipt::ingest_receipt;
 #[cfg(any(test, feature = "testkit"))]
 #[doc(hidden)]
@@ -1136,6 +1138,13 @@ impl PgStorage {
     #[must_use]
     pub fn owner_transactions_for_host(&self) -> HostOwnerTransactions {
         HostOwnerTransactions::new(self.pool.clone())
+    }
+
+    /// The memory forget a host runs on its own platform transaction, with
+    /// this storage's sidecar registry and surfaces.
+    #[must_use]
+    pub fn memory_forget_for_host(&self) -> HostMemoryForget {
+        HostMemoryForget::new(self.sidecars.clone(), self.surfaces.clone())
     }
 
     /// The immutable number validated against this database at boot.

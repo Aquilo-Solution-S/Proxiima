@@ -1891,6 +1891,48 @@ async fn forgetting_a_fact_cancels_its_undelivered_records() {
     let _ = drop_db(&db).await;
 }
 
+#[tokio::test]
+async fn a_host_forget_on_its_transaction_cancels_undelivered_records() {
+    let (pg, db) = fresh_pg("pub_host_forget_cancels").await;
+    let pool = pg.pool_for_tests().clone();
+    let owner = owner_fixture();
+    register_owner(&pool, &owner).await;
+    let outcome = ingest_listenable(&pg, &owner, &probe("forgotten"), None)
+        .await
+        .expect("capture");
+    let t = outcome.memory_id.into_inner();
+    ingest_listenable(&pg, &owner, &probe("kept"), None)
+        .await
+        .expect("capture");
+
+    let mut tx = pool.begin().await.expect("begin");
+    pg.memory_forget_for_host()
+        .forget_memories_on_connection(&mut tx, owner, &[t])
+        .await
+        .expect("host forget");
+    tx.commit().await.expect("commit");
+
+    assert_eq!(
+        outbox_rows(&pool).await,
+        1,
+        "forgetting the Fact cancels its pending record and no other"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM proxiima_core.publication_delivery WHERE t = $1",
+        )
+        .bind(t)
+        .fetch_one(&pool)
+        .await
+        .expect("lanes"),
+        0,
+        "no undelivered lane survives the forget"
+    );
+
+    drop(pg);
+    let _ = drop_db(&db).await;
+}
+
 /// A record one consumer already delivered keeps that lane and loses the
 /// pending one, and is then settled: every lane left is delivered.
 #[tokio::test]

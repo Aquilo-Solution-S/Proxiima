@@ -330,6 +330,7 @@ impl<'env, A: SpiiceApp + 'static> Proxiima<'env, A> {
                 platform_scope: booted.platform_scope.clone(),
                 pg_sidecars: booted.pg_sidecars.clone(),
                 erase_context: booted.erase_context.clone(),
+                memory_forget: booted.storage.memory_forget_for_host(),
                 origin_scope: booted.origin_scope,
                 publication_origin_eligibility: booted.publication_origin_eligibility.clone(),
                 blobs: booted.blobs.clone(),

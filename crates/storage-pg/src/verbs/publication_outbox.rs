@@ -15,7 +15,7 @@ use proxiima_core::storage_ports::publication::{
     PublisherId, ReleaseOutcome, RetireOutcome,
 };
 use proxiima_core::{SealedPublication, StorageError};
-use sqlx::{Postgres, Row, Transaction};
+use sqlx::{PgConnection, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::PgStorage;
@@ -608,7 +608,7 @@ impl PublicationOutboxPort for PgStorage {
 /// publisher had claimed is simply gone: its mark finds no claim and answers
 /// `StaleClaim`.
 pub(crate) async fn cancel_undelivered_for_forget(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut PgConnection,
     t: Uuid,
 ) -> Result<(), StorageError> {
     sqlx::query(
@@ -618,14 +618,14 @@ pub(crate) async fn cancel_undelivered_for_forget(
             FOR UPDATE",
     )
     .bind(t)
-    .execute(tx.as_mut())
+    .execute(&mut *tx)
     .await
     .map_err(map_err)?;
     let record = sqlx::query_scalar::<_, Uuid>(
         "SELECT t FROM proxiima_core.publication_outbox WHERE t = $1 FOR UPDATE",
     )
     .bind(t)
-    .fetch_optional(tx.as_mut())
+    .fetch_optional(&mut *tx)
     .await
     .map_err(map_err)?;
     if record.is_none() {
@@ -636,7 +636,7 @@ pub(crate) async fn cancel_undelivered_for_forget(
           WHERE t = $1 AND state <> 'published'",
     )
     .bind(t)
-    .execute(tx.as_mut())
+    .execute(&mut *tx)
     .await
     .map_err(map_err)?;
     // `Proxiima.Publication.laneLifecycle`.
@@ -649,7 +649,7 @@ pub(crate) async fn cancel_undelivered_for_forget(
             )",
     )
     .bind(t)
-    .execute(tx.as_mut())
+    .execute(&mut *tx)
     .await
     .map_err(map_err)?
     .rows_affected();
@@ -666,10 +666,7 @@ pub(crate) async fn cancel_undelivered_for_forget(
 /// after the lock is held, so two consumers marking the last two lanes of one
 /// record serialize on it and the second sees the first's lane: one of them
 /// settles the record, never neither.
-async fn settle_records(
-    tx: &mut Transaction<'_, Postgres>,
-    records: &[Uuid],
-) -> Result<(), StorageError> {
+async fn settle_records(tx: &mut PgConnection, records: &[Uuid]) -> Result<(), StorageError> {
     sqlx::query(
         "SELECT 1 FROM proxiima_core.publication_outbox
           WHERE t = ANY($1) AND state <> 'published'
@@ -677,7 +674,7 @@ async fn settle_records(
             FOR UPDATE",
     )
     .bind(records)
-    .execute(tx.as_mut())
+    .execute(&mut *tx)
     .await
     .map_err(map_err)?;
     sqlx::query(
@@ -691,7 +688,7 @@ async fn settle_records(
             )",
     )
     .bind(records)
-    .execute(tx.as_mut())
+    .execute(&mut *tx)
     .await
     .map_err(map_err)?;
     Ok(())
