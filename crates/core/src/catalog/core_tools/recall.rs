@@ -272,7 +272,7 @@ async fn collect_question(
             None
         }
     };
-    // `Proxiima.Query.recallReadsSchema`: the schemas left out come from
+    // `Proxiima.Query.questionReadsSchema`: the schemas left out come from
     // their contracts, so a schema written in bulk states it once.
     let left_out = ctx.registry().recall_left_out_schema_ids();
     let request = |semantic: Option<(crate::SpaceVector, Option<u64>)>| {
@@ -292,7 +292,7 @@ async fn collect_question(
                 limit,
                 kind,
                 schema_id: None,
-                exclude_schema_ids: left_out.clone(),
+                exclude_schema_ids: left_out.to_vec(),
                 tags: Vec::new(),
                 tag_match: TagMatch::Any,
                 since: None,
@@ -650,6 +650,44 @@ fn recall_cue_admission_matches_ledger_vectors() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn question_reads_schema_matches_ledger_vectors() {
+    use crate::spiice::{LanguagePolicy, RecallSearch, SearchProjectionDecl, SubstringArm};
+    let projected = |recall| SearchProjectionDecl::Projected {
+        fields: &[],
+        tag_column: None,
+        language: LanguagePolicy::Pinned("simple"),
+        bands: &[],
+        substring: SubstringArm::Off,
+        recall,
+    };
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("../../../tests/ledger_vectors.json"))
+            .expect("generated ledger vectors");
+    let rows = vectors["Proxiima.Query.questionReadsSchema"]
+        .as_array()
+        .expect("question-read vectors");
+    for row in rows {
+        let declaration = match row["in"][0].as_str().expect("declaration") {
+            "noSurface" => SearchProjectionDecl::None {
+                why: "a vector row",
+                tag_column: None,
+            },
+            "searched" => projected(RecallSearch::Searched),
+            "leftOut" => projected(RecallSearch::LeftOut {
+                why: "a vector row",
+            }),
+            other => panic!("unknown recall declaration {other}"),
+        };
+        assert_eq!(
+            declaration.recall_question_reads(),
+            row["out"].as_bool().expect("reads"),
+            "{row}"
+        );
+    }
+}
+
 async fn embed_query(
     embed: &crate::embedding::BoundEmbeddingClient,
     query: &str,
@@ -692,17 +730,6 @@ mod tests {
         for bad in ["fact", "goal", "PERSPECTIVE", "Note"] {
             assert!(parse(bad).is_err(), "{bad} must be refused");
         }
-    }
-
-    /// #805: the question search's exclusions come from the contracts; of
-    /// core's schemas, raw conversation turns alone are left out.
-    #[test]
-    fn the_question_search_leaves_out_what_the_contracts_declare() {
-        let registry = crate::test_fixtures::probe_registry();
-        assert_eq!(
-            registry.recall_left_out_schema_ids(),
-            vec!["core/utterance-v1".to_owned()]
-        );
     }
 
     #[test]

@@ -112,6 +112,27 @@ impl SpiiceRegistry {
         Ok(())
     }
 
+    /// Every registration of one projected schema id makes the same recall
+    /// choice: recall's question search excludes by id
+    /// (`crate::verbs::schema::recall_left_out_schema_ids`), so an id one
+    /// registration leaves out is left out for all of them.
+    pub(super) fn validate_recall_choices_agree(&self) -> Result<(), SpiiceRegistryError> {
+        let mut reads = std::collections::HashMap::new();
+        for contract in &self.contracts {
+            for schema in contract.schemas.iter().filter(|s| s.search.is_projected()) {
+                let schema_id = schema.schema_id();
+                let read = schema.search.recall_question_reads();
+                if *reads.entry(schema_id.clone()).or_insert(read) != read {
+                    return Err(SpiiceRegistryError::RecallSearchDisagreement {
+                        spiice_id: contract.spiice_id,
+                        schema_id,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn validate_schema_capability_tags_resolve(
         &self,
     ) -> Result<(), SpiiceRegistryError> {

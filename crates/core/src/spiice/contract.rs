@@ -340,7 +340,7 @@ pub enum SearchProjectionDecl {
 }
 
 /// Whether `core_recall`'s question search reads a projected schema, and,
-/// when it does not, why (`Proxiima.Query.recallReadsSchema`).
+/// when it does not, why (`Proxiima.Query.questionReadsSchema`).
 ///
 /// Required on every [`SearchProjectionDecl::Projected`], so a projected
 /// schema that does not state it does not compile:
@@ -484,14 +484,18 @@ impl SearchProjectionDecl {
         }
     }
 
-    /// Whether recall's question search reads this schema. A non-surface
-    /// has no answer: no search finds it.
+    /// Whether recall's question search reads this schema: only a search
+    /// surface declared [`RecallSearch::Searched`]
+    /// (`Proxiima.Query.questionReadsSchema`).
     #[must_use]
-    pub const fn recall(&self) -> Option<RecallSearch> {
-        match self {
-            Self::None { .. } => None,
-            Self::Projected { recall, .. } => Some(*recall),
-        }
+    pub const fn recall_question_reads(&self) -> bool {
+        matches!(
+            self,
+            Self::Projected {
+                recall: RecallSearch::Searched,
+                ..
+            }
+        )
     }
 
     #[must_use]

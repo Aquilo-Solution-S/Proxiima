@@ -189,7 +189,7 @@ async fn recall_output_reports_resolved_space_including_when_empty() {
 }
 
 /// #805: recall's question search leaves out the schemas their contracts
-/// declare out of recall (`Proxiima.Query.recallReadsSchema`), raw
+/// declare out of recall (`Proxiima.Query.questionReadsSchema`), raw
 /// conversation turns among them. A search naming the schema id still finds
 /// the turns, and recall by subjects still reads one.
 #[tokio::test]

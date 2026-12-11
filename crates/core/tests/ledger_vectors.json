@@ -398,11 +398,6 @@
   {"out": "ownerUuid", "in": ["otherLocal"]},
   {"out": "ownerUuid", "in": ["remote"]},
   {"out": null, "in": ["unknown"]}],
- "Proxiima.Query.recallReadsSchema":
- [{"out": false, "in": [true, true]},
-  {"out": true, "in": [true, false]},
-  {"out": true, "in": [false, true]},
-  {"out": true, "in": [false, false]}],
  "Proxiima.Query.recallHasCue":
  [{"out": true, "in": [true, true]},
   {"out": true, "in": [true, false]},
@@ -413,6 +408,10 @@
   {"out": true, "in": [true, false]},
   {"out": true, "in": [false, true]},
   {"out": false, "in": [false, false]}],
+ "Proxiima.Query.questionReadsSchema":
+ [{"out": false, "in": ["noSurface"]},
+  {"out": true, "in": ["searched"]},
+  {"out": false, "in": ["leftOut"]}],
  "Proxiima.Query.permitsReadSurface":
  [{"out": true, "in": ["rows", true, true]},
   {"out": true, "in": ["rows", true, false]},

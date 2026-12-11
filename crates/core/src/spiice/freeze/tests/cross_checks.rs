@@ -23,8 +23,8 @@ use super::projection_fixtures::{
     EMBEDDED_SIDECAR_WRONG_KEY, EMBEDDING_DISAGREEMENT, EMBEDDING_NEVER_ON_AN_EMBEDDED_ID,
     EMPTY_EMBEDDING_UNITS, LANGUAGE_NOT_UNIFORM, NATURAL_KEY_DISAGREEMENT,
     PROJECTED_SIDECAR_UNDECLARED, PROJECTED_SIDECAR_WRONG_KEY, PROJECTION_A_QUERY_REACHES,
-    PROJECTION_OUTSIDE_THE_MERGE, PROJECTION_WITHOUT_TAGS, TOO_MANY_WEIGHT_LEVELS,
-    WEIGHTS_NOT_UNIFORM,
+    PROJECTION_OUTSIDE_THE_MERGE, PROJECTION_WITHOUT_TAGS, RECALL_SIBLINGS_AGREE,
+    RECALL_SIBLINGS_DISAGREE, TOO_MANY_WEIGHT_LEVELS, WEIGHTS_NOT_UNIFORM,
 };
 use crate::catalog::ToolEffect;
 use crate::verbs::schema::PayloadKind;
@@ -542,6 +542,28 @@ fn each_contract_cross_check_rejects_its_own_shape() {
                         machinery_embeds: true,
                         ..
                     }
+                )
+            },
+        ),
+        (
+            "two registrations of one id disagree about recall's question search",
+            |registry| {
+                register_fixture_schema_of_kind(
+                    registry,
+                    "thing",
+                    "test_spiice.thing_v1",
+                    PayloadKind::Abstraction,
+                );
+                register_fixture_schema(registry, "thing", "test_spiice.thing_v1");
+                registry.contracts.push(&RECALL_SIBLINGS_DISAGREE);
+            },
+            |err| {
+                matches!(
+                    err,
+                    SpiiceRegistryError::RecallSearchDisagreement {
+                        spiice_id: FIXTURE_SPIICE,
+                        schema_id,
+                    } if *schema_id == crate::spiice::SchemaRef::new(FIXTURE_SPIICE, "thing", 1).schema_id()
                 )
             },
         ),
@@ -1180,4 +1202,32 @@ fn import_rules_agree_with_exports_as_the_ledger_vectors_say() {
             "{row}"
         );
     }
+}
+
+/// #805: recall's question search excludes exactly the ids the contracts
+/// leave out, once per id, and keeps the searched ones.
+#[test]
+fn recall_leaves_out_the_ids_their_contracts_leave_out() {
+    let mut registry = SpiiceRegistry::new();
+    register_fixture_schema_of_kind(
+        &mut registry,
+        "thing",
+        "test_spiice.thing_v1",
+        PayloadKind::Abstraction,
+    );
+    register_fixture_schema(&mut registry, "thing", "test_spiice.thing_v1");
+    register_fixture_schema(&mut registry, "other", "test_spiice.other_v1");
+    registry.contracts.push(&RECALL_SIBLINGS_AGREE);
+    let frozen = registry
+        .try_freeze()
+        .unwrap_or_else(|err| panic!("agreeing siblings and a searched schema freeze: {err}"));
+    let prefix = format!("{FIXTURE_SPIICE}/");
+    let fixture_ids: Vec<&str> = frozen
+        .recall_left_out_schema_ids()
+        .iter()
+        .map(String::as_str)
+        .filter(|id| id.starts_with(&prefix))
+        .collect();
+    let thing = crate::spiice::SchemaRef::new(FIXTURE_SPIICE, "thing", 1).render();
+    assert_eq!(fixture_ids, [thing.as_str()]);
 }

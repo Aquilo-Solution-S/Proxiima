@@ -431,6 +431,9 @@ struct FrozenIndex {
     /// and deduplicated so the bound array is stable across processes —
     /// a query plan should not depend on registration order.
     non_embeddable_schema_ids: Vec<String>,
+    /// Schema ids `core_recall`'s question search excludes, precomputed for
+    /// the same reason: every recall binds them.
+    recall_left_out_schema_ids: Vec<String>,
 }
 
 impl FrozenIndex {
@@ -463,8 +466,27 @@ impl FrozenIndex {
                 .or_insert(position);
         }
         index.non_embeddable_schema_ids = non_embeddable_schema_ids(contracts, embed_units);
+        index.recall_left_out_schema_ids = recall_left_out_schema_ids(contracts);
         index
     }
+}
+
+/// The search surfaces recall's question search does not read
+/// (`Proxiima.Query.questionReadsSchema`), sorted and deduplicated.
+///
+/// Keyed by schema id because the search excludes by id; freeze refuses
+/// sibling registrations of one id that disagree
+/// (`SpiiceRegistryError::RecallSearchDisagreement`), so an id here leaves
+/// out no registration that declared itself searched.
+pub(crate) fn recall_left_out_schema_ids(contracts: &[&'static SpiiceContract]) -> Vec<String> {
+    contracts
+        .iter()
+        .flat_map(|contract| contract.schemas.iter())
+        .filter(|schema| schema.search.is_projected() && !schema.search.recall_question_reads())
+        .map(|schema| schema.schema_id().into_inner())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 /// The ids the drain can produce no text for: every registration of the id
@@ -561,7 +583,7 @@ pub fn contract_search_projections(
                 language,
                 bands,
                 substring,
-                // Read by `SpiiceRegistryFrozen::recall_left_out_schema_ids`:
+                // Read by `recall_left_out_schema_ids`:
                 // a request input of recall, not a property of the renderer.
                 recall: _,
             } = &schema.search
@@ -881,27 +903,10 @@ impl SpiiceRegistryFrozen {
         &self.search_projections
     }
 
-    /// The schema ids `core_recall`'s question search leaves out: every
-    /// projected schema whose contract declares
-    /// [`crate::spiice::RecallSearch::LeftOut`]
-    /// (`Proxiima.Query.recallReadsSchema`), sorted and deduplicated.
+    /// The schema ids `core_recall`'s question search excludes, sorted.
     #[must_use]
-    pub fn recall_left_out_schema_ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self
-            .contracts
-            .iter()
-            .flat_map(|contract| contract.schemas.iter())
-            .filter(|schema| {
-                matches!(
-                    schema.search.recall(),
-                    Some(crate::spiice::RecallSearch::LeftOut { .. })
-                )
-            })
-            .map(|schema| schema.schema_id().into_inner())
-            .collect();
-        ids.sort_unstable();
-        ids.dedup();
-        ids
+    pub fn recall_left_out_schema_ids(&self) -> &[String] {
+        &self.index.recall_left_out_schema_ids
     }
 
     /// The `(table, column)` pairs the embedding drain reads text from.

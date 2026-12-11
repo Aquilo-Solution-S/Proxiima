@@ -441,6 +441,18 @@ pub enum SpiiceRegistryError {
         spiice_id: &'static str,
         table: &'static str,
     },
+    /// Two registrations of one schema id disagree about whether recall's
+    /// question search reads them. The search excludes by id, so the one
+    /// declared searched would be left out too.
+    #[error(
+        "spiice {spiice_id} declares {schema_id} both RecallSearch::Searched and \
+         RecallSearch::LeftOut across its registrations; recall's question search \
+         excludes by schema id, so declare one choice for every registration of the id"
+    )]
+    RecallSearchDisagreement {
+        spiice_id: &'static str,
+        schema_id: SchemaId,
+    },
     /// A schema's `EmbeddingRecipe` and the units the drain resolves for it
     /// disagree about whether it embeds. The recipe is the claim; the units
     /// are what the machinery will actually be handed.
