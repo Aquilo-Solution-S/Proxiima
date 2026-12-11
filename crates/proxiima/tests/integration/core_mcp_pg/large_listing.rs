@@ -9,6 +9,10 @@ use super::{
     server_issued_group_space_selector, space_authz,
 };
 use proxiima::MAX_SEARCH_PAGE_LIMIT;
+use proxiima_core::engine::SearchReadRequest;
+use proxiima_core::verbs::query::{
+    MemorySearchRequest, MemorySearchScope, SearchMode, SearchOrder, SupersessionStatus, TagMatch,
+};
 
 /// Facts under each Abstraction: every episode adds this many origin edges.
 const SOURCES: usize = 4;
@@ -151,6 +155,42 @@ async fn a_group_listing_pages_past_the_search_page_size() {
             EPISODES * SOURCES,
             "every origin edge on the page is hydrated"
         );
+        // The engine's own search reads the same edges for the same page.
+        let engine_page = built
+            .host()
+            .engine()
+            .search(
+                &authz,
+                &SearchReadRequest {
+                    search: MemorySearchRequest {
+                        skip: 0,
+                        scope: MemorySearchScope::Owners(vec![group]),
+                        read_owners: Vec::new(),
+                        query: None,
+                        mode: SearchMode::Lexical,
+                        supersession: SupersessionStatus::HeadsOnly,
+                        limit: u32::try_from(rows)?,
+                        kind: None,
+                        schema_id: None,
+                        exclude_schema_ids: Vec::new(),
+                        tags: Vec::new(),
+                        tag_match: TagMatch::default(),
+                        since: None,
+                        until: None,
+                        order: SearchOrder::Recency,
+                        min_score: None,
+                        semantic_weight: None,
+                        after: None,
+                        route_revisions: Vec::new(),
+                        semantic: None,
+                    },
+                    include_body: false,
+                    neighbor_edges: proxiima::NeighborEdges::Structural,
+                },
+            )
+            .await?;
+        assert_eq!(engine_page.memories.len(), rows);
+        assert_eq!(engine_page.neighbor_edges.len(), EPISODES * SOURCES);
 
         let mut window_args = serde_json::json!({
             "order": "recency", "spaces": [group_key], "limit": WINDOW_PAGE, "skip": SKIP,
