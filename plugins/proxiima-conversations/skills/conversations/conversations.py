@@ -741,7 +741,7 @@ def state_dir() -> Path:
 def save(path: Path, value: dict) -> None:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     scratch = path.with_suffix(".new")
-    with open(os.open(scratch, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as file:
+    with open(scratch, "w", opener=lambda name, flags: os.open(name, flags, 0o600)) as file:
         json.dump(value, file)
     os.replace(scratch, path)
 
@@ -1203,6 +1203,15 @@ def run(since: float | None, server: Server | None, limit: int | None, rate: flo
     return 75 if later else 0
 
 
+def _onto(opened: int, *streams: int) -> None:
+    """Makes each of the process's `streams` the file `opened`, which is then closed."""
+    try:
+        for stream in streams:
+            os.dup2(opened, stream)
+    finally:
+        os.close(opened)
+
+
 def send(since: float | None, limit: int | None, rate: float, files: list[str] | None, space: str | None,
          background: bool, seconds: float | None = None) -> int:
     """Sends: what was written since a day, the turn files named, or, with neither, what the
@@ -1216,22 +1225,22 @@ def send(since: float | None, limit: int | None, rate: float, files: list[str] |
         if os.fork():
             return 0
         os.setsid()
-        nothing = os.open(os.devnull, os.O_RDWR)
-        for stream in (0, 1, 2):
-            os.dup2(nothing, stream)
+        _onto(os.open(os.devnull, os.O_RDWR), 0, 1, 2)
     elif streams and not on:
         raise Refused("the stream is off: `on` sends what is said from now on, `send --since DAY` what is there")
-    if only_sender() is None:
+    sender = only_sender()
+    if sender is None:
         print("Another send is running.")
         return 0
-    if background:
-        log = os.open(state_dir() / "last-send.log", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        os.dup2(log, 1)
-        os.dup2(log, 2)
-        print(stamp(time.time()) + "Z")
-    server = Server()
-    server.space = space
-    return run(since, server, limit, rate, files, seconds)
+    try:
+        if background:
+            _onto(os.open(state_dir() / "last-send.log", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 1, 2)
+            print(stamp(time.time()) + "Z")
+        server = Server()
+        server.space = space
+        return run(since, server, limit, rate, files, seconds)
+    finally:
+        os.close(sender)
 
 
 def turn_on() -> int:

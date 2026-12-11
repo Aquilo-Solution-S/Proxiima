@@ -15,8 +15,8 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
-from unittest import mock
 
 PROCESSOR = Path(__file__).resolve().parent.parent / "skills" / "conversations" / "conversations.py"
 sys.path.insert(0, str(PROCESSOR.parent))
@@ -163,6 +163,7 @@ class Readers(unittest.TestCase):
             def turn(self, line, at):
                 return Skip.NOT_A_TURN
         try:
+            self.assertIs(conversations.Reader.known["notes-app"], Notes)
             self.assertIn(("notes-app", "~/notes/*.jsonl"), conversations.usual_places())
             named = conversations.read_settings({"sources": [{"reader": "notes-app", "files": "~/elsewhere/*.jsonl"}]})
             self.assertEqual(named.sources, (("notes-app", "~/elsewhere/*.jsonl"),))
@@ -526,15 +527,15 @@ class Starting(unittest.TestCase):
     def start(self, resource=SigningIn.RESOURCE, described=SigningIn.DOCUMENT, registered=(201, {"client_id": "c-1"}), grant=(200, GRANT)):
         with contextlib.ExitStack() as held:
             folder = Path(held.enter_context(tempfile.TemporaryDirectory()))
-            held.enter_context(mock.patch.object(conversations, "state_dir", lambda: folder))
+            held.enter_context(unittest.mock.patch.object(conversations, "state_dir", lambda: folder))
             pointer = {"www-authenticate": 'Bearer resource_metadata="https://memory.example/.well-known/oauth-protected-resource/mcp"'}
             posts = iter([(401, pointer, b""), (registered[0], {}, json.dumps(registered[1]).encode())])
             documents = {"https://memory.example/.well-known/oauth-protected-resource/mcp": resource,
                          "https://auth.example/.well-known/oauth-authorization-server": described}
             self.asked = {}
-            held.enter_context(mock.patch.object(conversations, "post", lambda url, body, headers: next(posts)))
-            held.enter_context(mock.patch.object(conversations, "document", documents.get))
-            held.enter_context(mock.patch.object(conversations, "form", lambda url, fields: (self.asked.update(fields), grant)[1]))
+            held.enter_context(unittest.mock.patch.object(conversations, "post", lambda url, body, headers: next(posts)))
+            held.enter_context(unittest.mock.patch.object(conversations, "document", documents.get))
+            held.enter_context(unittest.mock.patch.object(conversations, "form", lambda url, fields: (self.asked.update(fields), grant)[1]))
             said = held.enter_context(contextlib.redirect_stdout(io.StringIO()))
             conversations.connect(SigningIn.MCP)
             return said.getvalue(), conversations.load(folder / "pending.json")
@@ -572,12 +573,12 @@ class Finishing(unittest.TestCase):
         held = contextlib.ExitStack()
         self.addCleanup(held.close)
         self.state = Path(held.enter_context(tempfile.TemporaryDirectory()))
-        held.enter_context(mock.patch.object(conversations, "state_dir", lambda: self.state))
+        held.enter_context(unittest.mock.patch.object(conversations, "state_dir", lambda: self.state))
         held.enter_context(contextlib.redirect_stdout(io.StringIO()))
         conversations.save(self.state / "pending.json", self.PENDING)
 
     def finish(self, status, answer):
-        with mock.patch.object(conversations, "form", lambda url, fields: (status, answer)):
+        with unittest.mock.patch.object(conversations, "form", lambda url, fields: (status, answer)):
             return conversations.finish(0)
 
     def test_a_sign_in_that_was_not_started_cannot_be_finished(self):
@@ -644,12 +645,12 @@ class Calls(unittest.TestCase):
         held = contextlib.ExitStack()
         self.addCleanup(held.close)
         self.state = Path(held.enter_context(tempfile.TemporaryDirectory()))
-        held.enter_context(mock.patch.object(conversations, "state_dir", lambda: self.state))
+        held.enter_context(unittest.mock.patch.object(conversations, "state_dir", lambda: self.state))
         conversations.save(self.state / "credentials.json", {
             "mcp": SigningIn.MCP, "token_endpoint": "https://auth.example/token", "client_id": "c-1",
             "access_token": "t-1", "refresh_token": "r-1", "expires_at": None, **credentials})
         self.wire = Wire(*answers)
-        held.enter_context(mock.patch.object(conversations, "post", self.wire.post))
+        held.enter_context(unittest.mock.patch.object(conversations, "post", self.wire.post))
         return conversations.Server()
 
     def test_a_reply_is_read_from_json_or_from_an_event_stream(self):
@@ -782,7 +783,7 @@ class Sending(unittest.TestCase):
         self.state, self.sessions = self.folder / "state", self.folder / "sessions"
         self.state.mkdir()
         self.read_from(self.sessions)
-        held.enter_context(mock.patch.object(conversations, "state_dir", lambda: self.state))
+        held.enter_context(unittest.mock.patch.object(conversations, "state_dir", lambda: self.state))
         self.said = held.enter_context(contextlib.redirect_stdout(io.StringIO()))
         self.server = Taking()
 
@@ -841,7 +842,7 @@ class Sending(unittest.TestCase):
     def test_a_file_removed_since_it_was_listed_is_passed(self):
         self.say("first")
         gone = str(self.sessions / "gone.jsonl")
-        with mock.patch.object(conversations.glob, "glob", lambda pattern: [gone, str(self.sessions / "s-1.jsonl")]):
+        with unittest.mock.patch.object(conversations.glob, "glob", lambda pattern: [gone, str(self.sessions / "s-1.jsonl")]):
             self.assertEqual(self.send(), ["first"])
         self.assertEqual(list(conversations.complete_lines(gone, 0)), [])
 
