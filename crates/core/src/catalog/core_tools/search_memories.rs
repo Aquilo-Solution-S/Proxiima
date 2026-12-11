@@ -13,7 +13,7 @@ use crate::engine::SearchReadRequest;
 use crate::protocol::tool as protocol_tool;
 use crate::verbs::query::{
     EntityKind, MemorySearchRequest, SearchCursor, SearchMode, SearchOrder, SupersessionStatus,
-    TagMatch,
+    TagMatch, search_page_limit,
 };
 use crate::{MemoryId, MemoryKind, SchemaId, Tool};
 use crate::{ToolCtx, ToolError};
@@ -129,7 +129,7 @@ pub struct SearchMemoriesArgs {
     #[schemars(description = "Default hybrid; not allowed in a listing.")]
     pub mode: Option<SearchMemoriesMode>,
     #[serde(default = "default_limit")]
-    #[schemars(range(min = 1), description = "Page size; above 50 is clamped.")]
+    #[schemars(range(min = 1), description = "Page size; clamped.")]
     pub limit: u32,
     #[serde(default = "default_supersession")]
     #[schemars(description = "heads_only (default) or all versions.")]
@@ -337,7 +337,13 @@ impl Tool for SearchMemoriesTool {
     const NAME: &'static str = protocol_tool::CORE_SEARCH_MEMORIES;
     const OPEN_WORLD: bool = true;
     const TITLE: &'static str = "Search memories";
-    const DESCRIPTION: &'static str = "Search memories by text, or omit query with order=recency to list; filter by kind/schema/tag/time/space. Latest versions only unless supersession=all; pages of at most 50. Hybrid score uses weighted RRF (k=20) over fixed candidate windows, comparable within its result list.";
+    const DESCRIPTION: &'static str = concat!(
+        "Search memories by text, or omit query with order=recency to list; filter by kind/schema/tag/time/space. Latest versions only unless supersession=all; pages of at most ",
+        crate::ledger!(Proxiima.Search.pageSizeMax),
+        ", or ",
+        crate::ledger!(Proxiima.Search.listingPageSizeMax),
+        " in a listing. Hybrid score uses weighted RRF (k=20) over fixed candidate windows, comparable within its result list."
+    );
     const EFFECT: Option<ToolEffect> = Some(ToolEffect::ReadOnly);
     // `stores` is rendered per caller (see `caller_input_schema`).
     const CALLER_RENDERED_FIELDS: &'static [&'static str] = &["stores"];
@@ -408,7 +414,7 @@ impl Tool for SearchMemoriesTool {
                 let remote = crate::storage_ports::other_stores::RemoteSearch {
                     query: query.map(str::to_owned),
                     spaces,
-                    limit: args.limit.min(50),
+                    limit: search_page_limit(args.limit, query),
                     kind: args.kind.map(EntityKind::from),
                     schema_id: args.schema_id.clone(),
                     exclude_schema_ids: args.exclude_schema_ids.clone(),
@@ -706,7 +712,7 @@ async fn search_local(
         since,
         until,
         body_max_chars: effective_body_max_chars(args.body_max_chars),
-        limit: args.limit.min(50),
+        limit: search_page_limit(args.limit, query),
     };
     // The statements read independent lanes, each in its own store
     // transaction: they run together, `LANE_CONCURRENCY` at a time, and the

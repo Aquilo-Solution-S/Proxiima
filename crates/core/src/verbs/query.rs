@@ -116,6 +116,20 @@ pub enum SearchOrder {
 /// with [`MemorySearchRequest::after`] / the MCP-level cursor.
 pub const MAX_SEARCH_PAGE_LIMIT: u32 = crate::ledger!(Proxiima.Search.pageSizeMax);
 
+/// Hard per-page cap on a queryless recency listing.
+pub const MAX_LISTING_PAGE_LIMIT: u32 = crate::ledger!(Proxiima.Search.listingPageSizeMax);
+
+/// The page a search of `query` returns for a requested `limit`: a listing
+/// (no query) is capped at [`MAX_LISTING_PAGE_LIMIT`], a search at
+/// [`MAX_SEARCH_PAGE_LIMIT`].
+#[must_use]
+pub fn search_page_limit(limit: u32, query: Option<&str>) -> u32 {
+    limit.min(match query {
+        None => MAX_LISTING_PAGE_LIMIT,
+        Some(_) => MAX_SEARCH_PAGE_LIMIT,
+    })
+}
+
 /// Hybrid fusion weight on the semantic component when the request
 /// does not override it; the lexical component gets the complement.
 pub const DEFAULT_HYBRID_SEMANTIC_WEIGHT: f32 = {

@@ -22,6 +22,13 @@ use super::pipeline::ENTRY_NOT_FOUND_MESSAGE;
 
 const NEIGHBOR_EDGE_LIMIT: usize = crate::ledger!(Proxiima.Edges.maxNeighborPins);
 
+/// The neighbour edges a search page of `hits` rows reads: each
+/// `Proxiima.Search.pageSizeMax` hits keep `Proxiima.Edges.maxNeighborPins`,
+/// so a large listing page reads as many edges per hit as a search page does.
+fn search_neighbor_edge_limit(hits: usize) -> usize {
+    NEIGHBOR_EDGE_LIMIT * hits.div_ceil(crate::verbs::query::MAX_SEARCH_PAGE_LIMIT as usize)
+}
+
 #[derive(Debug, Clone)]
 pub struct SearchReadRequest {
     pub search: MemorySearchRequest,
@@ -240,7 +247,7 @@ impl Engine {
                 &[owner.owner()],
                 memory_ids,
                 scope,
-                NEIGHBOR_EDGE_LIMIT,
+                search_neighbor_edge_limit(memory_ids.len()),
             ),
         )
         .await
@@ -953,7 +960,7 @@ async fn hydrate_search_neighbors(
                             &[owner],
                             &ids,
                             edge_scope,
-                            NEIGHBOR_EDGE_LIMIT,
+                            search_neighbor_edge_limit(ids.len()),
                         )
                         .await
                     },
@@ -976,7 +983,7 @@ async fn hydrate_search_neighbors(
                     read_owners,
                     &memory_ids,
                     edge_scope,
-                    NEIGHBOR_EDGE_LIMIT,
+                    search_neighbor_edge_limit(memory_ids.len()),
                 ),
             )
             .await
