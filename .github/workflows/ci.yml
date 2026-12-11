@@ -289,9 +289,28 @@ jobs:
       - name: build
         run: cargo build --workspace --all-targets --all-features --locked
       - name: test
-        run: cargo nextest run --workspace --all-targets --all-features --locked --run-ignored all
+        id: nextest
+        run: cargo nextest run --profile ci --workspace --all-targets --all-features --locked --run-ignored all
       - name: test shipped host defaults
-        run: cargo nextest run -p proxiima-mcp --all-targets --locked --run-ignored all
+        id: nextest-defaults
+        run: cargo nextest run --profile ci -p proxiima-mcp --all-targets --locked --run-ignored all
+      - name: annotate failed tests
+        if: ${{ failure() && (steps.nextest.outcome == 'failure' || steps.nextest-defaults.outcome == 'failure') }}
+        run: |
+          report=target/nextest/ci/junit.xml
+          if [[ -f "$report" ]]; then
+            python3 - "$report" <<'PYTHON'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          for suite in ET.parse(sys.argv[1]).iter("testsuite"):
+              for case in suite.findall("testcase"):
+                  if case.find("failure") is not None or case.find("error") is not None:
+                      name = f"{suite.attrib['name']} {case.attrib['name']}"
+                      message = name.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+                      print(f"::error::{message}")
+          PYTHON
+          fi
 
   # `Proxiima.Repository.usesTestPooler`.
   pgbouncer:
