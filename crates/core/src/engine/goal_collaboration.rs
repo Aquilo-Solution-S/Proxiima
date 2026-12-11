@@ -103,8 +103,10 @@ impl Engine {
             .goal_collaboration
             .controller_owner(scope, goal)
             .await
-            .map_err(super::goal_write::map_goal_storage_error)?
-            .ok_or_else(|| ProtocolError::not_found("Goal not found"))?;
+            .map_err(super::goal_write::map_goal_storage_error)?;
+        let Some(controller) = controller else {
+            return Err(self.goal_not_found(authz, goal).await?);
+        };
         let input = AuthzInput {
             authz,
             requested: &controller,
@@ -119,6 +121,31 @@ impl Engine {
         self.registry
             .run_authorization_observers(&input, AuthzOutcome::Allowed);
         Ok(GoalCommandPermit::new(scope.clone(), goal, controller))
+    }
+
+    /// The refusal for a handle that names no Goal: when the caller can read a
+    /// Goal revision under it, it is that revision's handle, and the answer
+    /// names the field that carries the Goal's own handle.
+    async fn goal_not_found(
+        &self,
+        authz: &AuthzContext,
+        goal: GoalHandle,
+    ) -> Result<ProtocolError, ProtocolError> {
+        let mut request = crate::verbs::query::QueryRequest::readable();
+        request.entity_kind = Some(crate::EntityKind::Goal);
+        request.goal_ids = vec![crate::GoalId::new(goal.into_inner())];
+        request.supersession = crate::verbs::query::SupersessionStatus::IncludeSuperseded;
+        request.include_payloads = false;
+        request.limit = 1;
+        let is_revision = !self.query(authz, &request).await?.goals.is_empty();
+        Ok(if is_revision {
+            ProtocolError::invalid_argument(
+                "working_goal",
+                "this is a Goal revision's handle (`handle`); pass the Goal's own `goal_handle`",
+            )
+        } else {
+            ProtocolError::not_found("Goal not found")
+        })
     }
 
     /// Grant a person or a group bounded access to one Goal's publications and work.
