@@ -22,15 +22,25 @@ kind of rule. Read them before you answer a question about it.
 2. **Show what there is.** Run `scan --since <a day about a week back>`. Tell
    the user in two or three lines how many turns it found per app, what it
    replaced as a credential and what it left out. Nothing is sent yet.
-3. **Ask one question:** only what is said from now on, or also what is there
+3. **Ask how long turns are kept.** Say first what the choice means: the
+   server erases conversation turns older than the number, also ones it
+   already holds and ones another app sent to the same space, and every turn
+   it keeps is one of the memories the server may limit. Then ask: for
+   example 30 days, 90 days, or for good? Run `keep <days>` or `keep forever`
+   only after they chose. If it answers "Not set yet", the server waits for
+   the user's own yes on its pages; `keep` without a number says what holds.
+   A server whose host runs no retention keeps every turn, whatever the
+   number.
+4. **Ask one question:** only what is said from now on, or also what is there
    since some day? For the second, run `send --since <that day> --seconds 90`.
    It goes on where it stopped, so run the same command again until it says
    "Everything written since that day is sent." If it says another send is
-   running, wait a moment and run it again.
-4. **Turn it on:** `on`. From then a send starts by itself whenever a turn
+   running, wait a moment and run it again. A day further back than the days
+   kept is sent and then erased again.
+5. **Turn it on:** `on`. From then a send starts by itself whenever a turn
    ends in an app that has this plugin, and takes along what other agent apps
    on this machine wrote meanwhile.
-5. Run `status` and tell the user in one line where it stands.
+6. Run `status` and tell the user in one line where it stands.
 
 ## Change what is sent
 
@@ -50,6 +60,13 @@ and says why, and its line "rules and blocks applied" shows whether the rule
 matched. A rule acts on what is sent from then on. It changes nothing the
 server already holds.
 
+## How long turns stay
+
+`keep` says for how many days the server keeps turns. `keep <days>` and
+`keep forever` change it, as in the set-up. A note the `learn` skill made
+from turns stays when its turns are erased, but its sources can then no
+longer be read: run `learn` before turns grow older than the days kept.
+
 ## Stop
 
 - `off` stops the sends; one that is running ends first. What the stream had
@@ -65,5 +82,9 @@ Run `status`. It says whether this machine is signed in, whether the stream
 is on, and what the last send in the background did. `send` sends now what
 the stream has not sent yet and shows what happened. A turn the server did
 not take is sent again by the next run, and the reason is in that output.
-"The sign-in is no longer valid" or "ran out" means `connect` again. In Codex, a plugin's hooks
-run only after the user trusted them in `/hooks`.
+"The sign-in is no longer valid" or "ran out" means `connect` again. "May keep no more
+memories" or "may hold no more memories" means the server takes no memory there, a turn or any
+other, until some are gone or the server gives more room. Fewer days in `keep` make room at the
+next run of the server's retention, where its host runs one. "Names no stored turn (held)"
+means the server holds the write until the user allows it on its pages; the stream waits at
+that turn. In Codex, a plugin's hooks run only after the user trusted them in `/hooks`.

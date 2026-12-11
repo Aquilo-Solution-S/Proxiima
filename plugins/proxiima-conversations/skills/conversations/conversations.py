@@ -6,7 +6,10 @@ what the agent answered: no tool input or output, no thinking, nothing an agent 
 to a tool call. It replaces credentials by their kind and writes each turn once through
 `core_record_utterance`. An answer that shows up again in another conversation is stored once
 and pointed to from there. A turn's key is the app's own id for it, so the server stores no
-turn twice: the places this keeps are a saving, not what makes it correct.
+turn twice: the places this keeps are a saving, not what makes it correct. Each turn is one
+memory of the person's space. `keep` sets the server's retention for the conversation turns of
+that space, whoever sent them, and for no other schema. A turn ages from when it was said, or
+from when it was sent where an app's file gives no time, as Grok's does not.
 
     conversations.py connect ADDRESS       start a sign-in at the server's MCP address
     conversations.py connect               finish it, once the person allowed it on the server's page
@@ -15,6 +18,8 @@ turn twice: the places this keeps are a saving, not what makes it correct.
     conversations.py send                  send now what the stream has not sent yet
     conversations.py send --since DAY      send what was written since a day; run again to go on
                                            (`--seconds N` or `--limit N` ends a run early)
+    conversations.py keep                  say for how many days the server keeps turns
+    conversations.py keep DAYS | forever   ask it to keep them that long
     conversations.py status                signed in or not, on or off, the last background send
     conversations.py disconnect            forget the sign-in on this machine
 
@@ -66,6 +71,9 @@ from pathlib import Path
 from typing import Iterator
 
 DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
+TURNS = "core/utterance-v1"  # the schema `core_record_utterance` writes
+FULL = {"holder_cap_memories": "this person may keep no more memories on the server",
+        "space_cap_memories": "this space may hold no more memories"}  # the server's words for it
 PROTOCOL = "2025-06-18"
 
 
@@ -689,6 +697,14 @@ class TryLater(Exception):
     """A call got no answer to go by; what it was for stays undone and is tried again."""
 
 
+class Declined(Exception):
+    """The server refused what a call asked for, in its words; asking again changes nothing."""
+
+
+class Conflict(Declined):
+    """It holds the call's key with other content."""
+
+
 class LimitReached(Exception):
     """`--limit` writes were sent, or `--seconds` have passed."""
 
@@ -697,22 +713,30 @@ def _words(value: object) -> str:
     return re.sub(r"[^a-z0-9_ ]", "", value.lower())[:60].strip() if isinstance(value, str) else ""
 
 
-def outcome_of(reply: dict) -> tuple[Outcome, str]:
-    """What the reply to a `core_record_utterance` call says of its turn: written, already there,
-    or refused for what the turn is. Every other answer is `TryLater`, since it is not about
-    this turn: the store is busy or down, the sign-in may not write, the person's space is full.
+def _later(said: str) -> TryLater:
+    """Why the server took nothing now. Its word for a store that is full is put in plain words."""
+    for code, plain in FULL.items():
+        if code in said.lower():
+            return TryLater(f"{plain} ({code})")
+    return TryLater(_words(said))
 
-    A server says so in one of two shapes. A reply that is an error names its kind in
-    `error.data.code` or by the JSON-RPC code, of which invalid params is the refusal of a
-    turn. A result marked `isError` begins with a word, of which `malformed` is."""
+
+def answer_of(reply: dict) -> dict:
+    """What a tool call answered. A server refuses in one of two shapes. A reply that is an error
+    names its kind in `error.data.code` or by the JSON-RPC code, of which invalid params is the
+    refusal of what was asked. A result marked `isError` begins with a word, of which
+    `malformed` is. Every other answer that is none is `TryLater`, since it is not about what
+    was asked: the store is busy or down, the sign-in may not do it, the person's space is full."""
     if "error" in reply:
         error = reply["error"] if isinstance(reply["error"], dict) else {}
         data = error.get("data") if isinstance(error.get("data"), dict) else {}
         if data.get("code") == "idempotency_conflict":
-            return Outcome.CONFLICT, ""
+            raise Conflict(_words(error.get("message")))
         if error.get("code") == -32602:
-            return Outcome.REFUSED, _words(error.get("message"))
-        raise TryLater(_words(data.get("code")) or f"error {_words(str(error.get('code')))}: {_words(error.get('message'))}")
+            raise Declined(_words(error.get("message")))
+        if _words(data.get("code")):
+            raise _later(data["code"])
+        raise TryLater(f"error {_words(str(error.get('code')))}: {_words(error.get('message'))}")
     result = reply.get("result")
     if not isinstance(result, dict):
         raise TryLater("a reply without a result")
@@ -721,17 +745,34 @@ def outcome_of(reply: dict) -> tuple[Outcome, str]:
     if result.get("isError"):
         word = re.match(r"[A-Za-z_]*", text).group(0).lower()
         if word == "conflict" or "idempotency_conflict" in text:
-            return Outcome.CONFLICT, ""
+            raise Conflict(_words(text))
         if word in ("malformed", "invalid_input", "invalid_params"):
-            return Outcome.REFUSED, _words(text)
-        raise TryLater(_words(text) or "a refusal without a reason")
+            raise Declined(_words(text))
+        raise _later(text) if _words(text) else TryLater("a refusal without a reason")
     answer = result.get("structuredContent")
     if not isinstance(answer, dict):
         try:
             answer = json.loads(text)
         except ValueError:
-            answer = {}
-    return (Outcome.REPLAYED if isinstance(answer, dict) and answer.get("idempotent_replay") else Outcome.WRITTEN), ""
+            answer = None
+    if not isinstance(answer, dict):
+        raise TryLater("an answer that is no object")
+    return answer
+
+
+def outcome_of(reply: dict) -> tuple[Outcome, str]:
+    """What the reply to a `core_record_utterance` call says of its turn: written, already there,
+    or refused for what the turn is. A stored turn has a handle. An answer without one, such as
+    a write the server holds until its person allows it, stored nothing and is tried later."""
+    try:
+        answer = answer_of(reply)
+    except Conflict:
+        return Outcome.CONFLICT, ""
+    except Declined as why:
+        return Outcome.REFUSED, str(why)
+    if not isinstance(answer.get("handle"), str):
+        raise TryLater(f"an answer that names no stored turn ({_words(answer.get('status')) or 'no handle'})")
+    return (Outcome.REPLAYED if answer.get("idempotent_replay") else Outcome.WRITTEN), ""
 
 
 def state_dir() -> Path:
@@ -881,7 +922,7 @@ def sign_in_of(meta: object, issuer: str) -> SignIn:
     return SignIn(*(address(value) for value in found))
 
 
-def _seconds(value: object) -> int | None:
+def _positive(value: object) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
 
 
@@ -911,7 +952,7 @@ def connect(mcp: str) -> None:
     page = address(_str(grant.get("verification_uri_complete")) or page)
     save(state_dir() / "pending.json", {
         "mcp": mcp, "token_endpoint": sign_in.token, "client_id": client, "device_code": device,
-        "interval": _seconds(grant.get("interval")) or 5})
+        "interval": _positive(grant.get("interval")) or 5})
     print(f"Open {page} and enter the code {code}.")
     print("When that is done, run `connect` again without an address.")
 
@@ -928,7 +969,7 @@ def finish(wait: int) -> int:
         status, token = form(pending["token_endpoint"], {
             "grant_type": DEVICE_GRANT, "device_code": pending["device_code"], "client_id": pending["client_id"]})
         if status == 200 and _str(token.get("access_token")):
-            lasts = _seconds(token.get("expires_in"))
+            lasts = _positive(token.get("expires_in"))
             save(state_dir() / "credentials.json", {
                 "mcp": pending["mcp"], "token_endpoint": pending["token_endpoint"], "client_id": pending["client_id"],
                 "access_token": token["access_token"], "refresh_token": _str(token.get("refresh_token")),
@@ -980,7 +1021,7 @@ class Server:
         kept = load(self.path)
         if (kept.get("mcp"), kept.get("client_id")) != (c["mcp"], c["client_id"]):
             raise Refused("the sign-in on this machine changed while this was running")
-        lasts = _seconds(token.get("expires_in"))
+        lasts = _positive(token.get("expires_in"))
         c.update(access_token=token["access_token"], expires_at=time.time() + lasts if lasts else None)
         if _str(token.get("refresh_token")):
             c["refresh_token"] = token["refresh_token"]
@@ -1066,6 +1107,27 @@ class Server:
         if self.space:
             arguments["space"] = self.space
         return outcome_of(self.rpc("tools/call", {"name": "core_record_utterance", "arguments": arguments}))
+
+    def kept(self) -> list[tuple[str, int]]:
+        """The retention this sign-in reads for turns: each space that has one, and its days. An
+        answer that is no list of rows says nothing about it, so it is `TryLater`."""
+        self.open()
+        rows = answer_of(self.rpc("tools/call", {"name": "core_retention", "arguments": {}})).get("retention")
+        if not isinstance(rows, list) or not all(
+                isinstance(row, dict) and isinstance(row.get("schema_id"), str) and isinstance(row.get("space"), str)
+                and _positive(row.get("keep_days")) for row in rows):
+            raise TryLater("an answer that names no retention")
+        return [(row["space"], row["keep_days"]) for row in rows if row["schema_id"] == TURNS]
+
+    def keep(self, days: int | None) -> dict:
+        """Asks the server to keep turns `days` days, or for good. Its answer says whether it did."""
+        self.open()
+        arguments = {"schema_id": TURNS}
+        if days is not None:
+            arguments["keep_days"] = days
+        if self.space:
+            arguments["space"] = self.space
+        return answer_of(self.rpc("tools/call", {"name": "core_set_retention", "arguments": arguments}))
 
 
 # ---- commands ---------------------------------------------------------------------------------
@@ -1287,6 +1349,52 @@ def disconnect() -> int:
     return 0
 
 
+@dataclasses.dataclass(frozen=True)
+class Keep:
+    """How long turns are kept: a number of days, or for good when there is none."""
+    days: int | None
+
+
+def keep_of(text: str) -> Keep:
+    if text == "forever":
+        return Keep(None)
+    if text.isascii() and text.isdigit() and int(text) > 0:
+        return Keep(int(text))
+    raise argparse.ArgumentTypeError(f"{text!r} is neither a number of days nor `forever`")
+
+
+def keep(asked: Keep | None, space: str | None) -> int:
+    """Says how long the server keeps turns, or asks it to keep them as long as `asked`."""
+    if asked is None and space:
+        raise Refused("`--space` goes with a number of days or `forever`; `keep` alone lists every space")
+    server = Server()
+    server.space = space
+    try:
+        if asked is None:
+            rows = server.kept()
+            for where, days in rows:
+                print(f"The server's retention for turns in space {where} is {days} days.")
+            if not rows:
+                print("This sign-in reads no retention for turns. Where none is set, turns are kept for good.")
+            return 0
+        answer = server.keep(asked.days)
+    except Declined as why:
+        raise Refused(f"the server refused that ({why})") from None
+    except TryLater as why:
+        raise Refused(f"the server did not take that ({why})") from None
+    if answer.get("ok") is not True:
+        print(f"Not set yet: the server answered `{_words(answer.get('status')) or 'without saying it did'}`. A server"
+              " that asks its person to allow this shows the question on its own pages; `keep` says what holds.")
+        return 0
+    if asked.days is None:
+        print("The server's retention for turns is removed: they are kept for good.")
+    else:
+        print(f"The server's retention for turns is now {asked.days} days. It covers every conversation turn of that"
+              " space, whoever sent it. The server's host erases older turns at its next run, those it already holds"
+              " too; a host that runs no retention keeps them. Notes made from turns stay, without their sources.")
+    return 0
+
+
 def status() -> int:
     """Says where this stands, without calling the server."""
     credentials, stream = load(state_dir() / "credentials.json"), load(state_dir() / "stream.json")
@@ -1327,6 +1435,9 @@ def main() -> int:
     command = commands.add_parser("connect")
     command.add_argument("address", nargs="?", help="the server's MCP address, as the agent app has it")
     command.add_argument("--wait", type=int, default=100, help="seconds to wait for the person (default 100)")
+    command = commands.add_parser("keep")
+    command.add_argument("asked", nargs="?", type=keep_of, metavar="DAYS|forever", help="omit to see what holds")
+    command.add_argument("--space", help="the space to set it for (default: the person's own)")
     for name in ("disconnect", "on", "off", "status"):
         commands.add_parser(name)
     args = parser.parse_args()
@@ -1338,6 +1449,8 @@ def main() -> int:
             return finish(args.wait)
         if args.command == "scan":
             return run(args.since, None, None, 1.0, args.file)
+        if args.command == "keep":
+            return keep(args.asked, args.space)
         if args.command == "send":
             return send(args.since, args.limit, args.rate, args.file, args.space, args.background, args.seconds)
         return {"disconnect": disconnect, "on": turn_on, "off": turn_off, "status": status}[args.command]()

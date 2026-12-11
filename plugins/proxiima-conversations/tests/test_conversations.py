@@ -1,6 +1,7 @@
 """What the processor reads from a session file, what it replaces, how it keys a write, where it
 signs in and what a send sends."""
 
+import argparse
 import collections
 import contextlib
 import dataclasses
@@ -433,7 +434,7 @@ class Writes(unittest.TestCase):
         failed = lambda number, message, **data: {"error": {"code": number, "message": message, **({"data": data} if data else {})}}
         self.assertEqual(conversations.outcome_of(said('{"handle":"h","idempotent_replay":false}')), (Outcome.WRITTEN, ""))
         self.assertEqual(conversations.outcome_of(said('{"handle":"h","idempotent_replay":true}')), (Outcome.REPLAYED, ""))
-        self.assertEqual(conversations.outcome_of({"result": {"structuredContent": {"idempotent_replay": True}}}), (Outcome.REPLAYED, ""))
+        self.assertEqual(conversations.outcome_of({"result": {"structuredContent": {"handle": "h", "idempotent_replay": True}}}), (Outcome.REPLAYED, ""))
         for conflict in (failed(-32600, "IdempotencyConflict: the key names other content", code="idempotency_conflict"),
                          said("conflict: the key names other content", True), said("idempotency_conflict: other content", True)):
             self.assertEqual(conversations.outcome_of(conflict), (Outcome.CONFLICT, ""))
@@ -447,10 +448,23 @@ class Writes(unittest.TestCase):
                             (failed(-32000, "down", code="store_unavailable", store=2), "store_unavailable"),
                             (failed(-32603, "Internal error"), "error 32603: internal error"),
                             (failed(-32600, "not authorized"), "error 32600: not authorized"),
-                            (failed(-32600, "full", code="holder_cap_memories"), "holder_cap_memories"),
+                            (failed(-32600, "full", code="holder_cap_memories"), r"this person may keep no more memories on the server \(holder_cap_memories\)"),
+                            (failed(-32600, "full", code="space_cap_memories"), r"this space may hold no more memories \(space_cap_memories\)"),
+                            (failed(-32600, "full", code="holder_cap_cited_bytes"), "holder_cap_cited_bytes"),
+                            (said("refused: " + "the write was not taken " * 4 + "holder_cap_memories"), "this person may keep no more memories"),
                             ({"error": "odd"}, "error none"), (said("unavailable: the store is down"), "unavailable the store is down"),
                             (said("refused: this way may not write"), "refused this way may not write"), (said(""), "without a reason"),
                             ({"result": None}, "without a result"), ({}, "without a result")):
+            with self.assertRaisesRegex(TryLater, why, msg=answer):
+                conversations.outcome_of(answer)
+
+    def test_an_answer_that_names_no_stored_turn_is_no_write(self):
+        answered = lambda **fields: {"result": {"structuredContent": fields}}
+        for answer, why in ((answered(status="held", question="q-1"), r"names no stored turn \(held\)"),
+                            (answered(idempotent_replay=True), r"names no stored turn \(no handle\)"),
+                            (answered(handle=7), "names no stored turn"),
+                            ({"result": {"content": [{"type": "text", "text": "done"}]}}, "no object"),
+                            ({"result": {"structuredContent": ["h"], "content": []}}, "no object")):
             with self.assertRaisesRegex(TryLater, why, msg=answer):
                 conversations.outcome_of(answer)
 
@@ -707,11 +721,83 @@ class Calls(unittest.TestCase):
         opened = lambda number, session: (200, {"Mcp-Session-Id": session, "content-type": "application/json"},
                                           {"jsonrpc": "2.0", "id": number, "result": {}})
         server = self.signed_in(opened(1, "s-1"), (202, {}, b""), reply(3, tools=[{"name": "core_record_utterance"}]),
-                                (404, {}, b""), opened(5, "s-2"), (202, {}, b""), reply(7, isError=False, content=[]))
+                                (404, {}, b""), opened(5, "s-2"), (202, {}, b""), reply(7, structuredContent={"handle": "h"}))
         self.assertEqual(server.bounds, conversations.Bounds(None, None))
         self.assertEqual(server.record("k", said("hello"), "hello"), (Outcome.WRITTEN, ""))
         self.assertEqual(self.wire.sent[-1][2]["mcp-session-id"], "s-2")
         self.assertEqual(self.wire.answers, [])
+
+    def keeping(self, *answers):
+        """What `keep` printed and what it asked, on a machine whose session opens and then gets `answers`."""
+        self.signed_in(reply(1), (202, {}, b""), *answers)
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            yield said
+        self.asked = [json.loads(body)["params"] for _, body, _ in self.wire.sent[2:]]
+
+    keeping = contextlib.contextmanager(keeping)
+
+    def test_keep_asks_the_server_to_keep_turns_for_days_or_for_good(self):
+        with self.keeping(reply(3, structuredContent={"ok": True})) as said:
+            self.assertEqual(conversations.keep(conversations.Keep(30), None), 0)
+        self.assertEqual(self.asked, [{"name": "core_set_retention", "arguments": {"schema_id": "core/utterance-v1", "keep_days": 30}}])
+        self.assertIn("is now 30 days", said.getvalue())
+        with self.keeping(reply(3, content=[{"type": "text", "text": '{"ok":true}'}])) as said:
+            self.assertEqual(conversations.keep(conversations.Keep(None), "s-9"), 0)
+        self.assertEqual(self.asked, [{"name": "core_set_retention", "arguments": {"schema_id": "core/utterance-v1", "space": "s-9"}}])
+        self.assertEqual(said.getvalue(), "The server's retention for turns is removed: they are kept for good.\n")
+
+    def test_keep_says_so_when_the_server_has_not_set_it(self):
+        for answer in ({"status": "held", "question": "q-1"}, {"ok": False}, {}):
+            with self.keeping(reply(3, structuredContent=answer)) as said:
+                self.assertEqual(conversations.keep(conversations.Keep(30), None), 0)
+            self.assertTrue(said.getvalue().startswith("Not set yet"), said.getvalue())
+            self.assertNotIn("is now 30 days", said.getvalue())
+        with self.keeping(reply(3, structuredContent={"status": "held"})) as said:
+            conversations.keep(conversations.Keep(30), None)
+        self.assertIn("`held`", said.getvalue())
+
+    def test_keep_gives_the_servers_refusal_in_its_words(self):
+        failed = lambda number, message: (200, {}, {"jsonrpc": "2.0", "id": 3, "error": {"code": number, "message": message}})
+        for answer, why in ((failed(-32602, "keep_days must be between 1 and 36500"), r"refused that \(keep_days must be between 1 and 36500\)"),
+                            (reply(3, isError=True, content=[{"type": "text", "text": "forbidden: only an admin sets it"}]),
+                             r"did not take that \(forbidden only an admin sets it\)"),
+                            (reply(3, isError=True, content=[{"type": "text", "text": "conflict: another change is under way"}]),
+                             r"refused that \(conflict another change is under way\)"),
+                            ((503, {}, b""), r"did not take that \(http 503\)")):
+            with self.assertRaisesRegex(Refused, why, msg=answer), self.keeping(answer):
+                conversations.keep(conversations.Keep(40000), None)
+
+    def test_keep_without_a_number_says_what_the_server_holds_for_turns(self):
+        rows = [{"space": "s-1", "schema_id": "core/utterance-v1", "keep_days": 30},
+                {"space": "s-1", "schema_id": "core/agent-note-v1", "keep_days": 7}]
+        with self.keeping(reply(3, structuredContent={"retention": rows})) as said:
+            self.assertEqual(conversations.keep(None, None), 0)
+        self.assertEqual(self.asked, [{"name": "core_retention", "arguments": {}}])
+        self.assertEqual(said.getvalue(), "The server's retention for turns in space s-1 is 30 days.\n")
+        with self.keeping(reply(3, structuredContent={"retention": rows[1:]})) as said:
+            conversations.keep(None, None)
+        self.assertIn("reads no retention for turns", said.getvalue())
+
+    def test_an_answer_that_is_no_list_of_retention_rows_says_nothing_about_what_holds(self):
+        row = {"space": "s-1", "schema_id": "core/utterance-v1", "keep_days": 30}
+        for odd in ({}, {"status": "held"}, {"retention": "odd"}, {"retention": [row, "odd"]},
+                    {"retention": [{**row, "keep_days": "many"}]}, {"retention": [{**row, "keep_days": 0}]},
+                    {"retention": [{**row, "space": 5}]}, {"retention": [{"space": "s-1", "keep_days": 30}]}):
+            with self.assertRaisesRegex(Refused, r"did not take that \(an answer that names no retention\)", msg=odd), \
+                    self.keeping(reply(3, structuredContent=odd)):
+                conversations.keep(None, None)
+
+    def test_a_space_goes_with_a_number_of_days(self):
+        with self.assertRaisesRegex(Refused, "`--space` goes with a number"):
+            conversations.keep(None, "s-9")
+
+    def test_days_are_a_positive_number_or_forever(self):
+        self.assertEqual(conversations.keep_of("30"), conversations.Keep(30))
+        self.assertEqual(conversations.keep_of("forever"), conversations.Keep(None))
+        for odd in ("0", "-3", "3.5", "soon", "", "\u0663"):
+            with self.assertRaises(argparse.ArgumentTypeError, msg=odd):
+                conversations.keep_of(odd)
 
     def test_a_write_the_server_cannot_take_now_is_tried_later(self):
         busy = {"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "busy", "data": {"code": "capacity_exhausted"}}}
