@@ -4,7 +4,9 @@ use proxiima::spiice::SpiiceBundle;
 use proxiima_core::payload::SearchProjectionColumnKind;
 use proxiima_core::spiice::{BandComparability, ProjectionSpec, RankSource};
 use proxiima_core::spiice::{EmbedUnit, EmbeddingRecipe, SLOT_DEFAULT};
-use proxiima_core::spiice::{LanguagePolicy, SubstringArm, WEIGHT_UNIFORM, WeightedField};
+use proxiima_core::spiice::{
+    LanguagePolicy, RecallSearch, SubstringArm, WEIGHT_UNIFORM, WeightedField,
+};
 use sqlx::migrate::{Migration, MigrationType, Migrator};
 use std::borrow::Cow;
 
@@ -35,6 +37,7 @@ static V2_EMBEDDED: SchemaContract = SchemaContract {
             proxiima_core::spiice0::BAND_SUBSTRING,
         ],
         substring: SubstringArm::MemoryFirstNestedLoop,
+        recall: RecallSearch::Searched,
     },
     embedding: EmbeddingRecipe::Units(&[EmbedUnit::stored("text", SLOT_DEFAULT)]),
     transfer: TransferRule::StaysOnKey,

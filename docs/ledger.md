@@ -6951,6 +6951,15 @@ stateDiagram-v2
 
 - recall has cue: Recall requires a nonblank question or at least one subject.
 
+| by question | left out | recall reads schema |
+| --- | --- | --- |
+| yes | yes | no |
+| yes | no | yes |
+| no | yes | yes |
+| no | no | yes |
+
+- recall reads schema: Recall by subjects reads a memory of any schema. Recall's question search reads a projected schema unless its declaration leaves it out of recall; a search naming the schema id still reads it.
+
 ## Repository
 
 **Changed paths**: Evidence used to decide which validation lanes run.

@@ -924,12 +924,19 @@ fn push_reading(out: &mut String, s: Surface) {
     out.push_str("## Reading: which surface first\n\n");
     let mut n = 1u8;
     if s.recall {
+        let turns = if s.search {
+            " Its question search leaves out schemas declared out of recall, among them raw \
+             conversation turns: `core_search_memories` with their `schema_id` finds those."
+        } else {
+            " Its question search leaves out schemas declared out of recall, among them raw \
+             conversation turns."
+        };
         let _ = writeln!(
             out,
             "{n}. `core_recall` — cue packet (question ∪ subjects): question matches, \
              Perspectives, and Active or InProgress Goals come from the selected space (default `current`, \
              echoed in `space`), while each sketch's `space` names its own home. This is how \
-             Self is retrieved."
+             Self is retrieved.{turns}"
         );
         n += 1;
     }

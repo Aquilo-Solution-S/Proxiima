@@ -117,7 +117,7 @@ Each item's `idempotency_key` is unique among items of its kind and follows the 
 
 ## Reading: which surface first
 
-1. `core_recall` — cue packet (question ∪ subjects): question matches, Perspectives, and Active or InProgress Goals come from the selected space (default `current`, echoed in `space`), while each sketch's `space` names its own home. This is how Self is retrieved.
+1. `core_recall` — cue packet (question ∪ subjects): question matches, Perspectives, and Active or InProgress Goals come from the selected space (default `current`, echoed in `space`), while each sketch's `space` names its own home. This is how Self is retrieved. Its question search leaves out schemas declared out of recall, among them raw conversation turns: `core_search_memories` with their `schema_id` finds those.
 2. `core_search_memories` — precision search (tags/schema/words); neighbors default off.
 3. `proxiima://memory/{id}` — fetch one entity after search locates it; add `?neighbor_edges=structural` for immediate authored edges (`all` adds `read` pins).
 4. `core_think` — paged pin walk (ancestors/descendants/episode_siblings; `edges=structural` by default, `edges=all` adds `read` pins).

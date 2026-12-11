@@ -83,7 +83,7 @@ pub use proxiima_core::spiice::{
     CoreBandName, CounterRule, DbConstraint, DbTrigger, EmbedUnit, EmbeddingRecipe, EmbeddingSlot,
     Enforcement, EraseLeg, EraseRule, ExportRule, ForgetLeg, ForgetRule, HostStateEraseDisposition,
     ImportRule, KeyShape, LanguagePolicy, ProjectionDecl, ProjectionSpec, Provenance, RankSource,
-    Rebuild, ResolvedEmbedUnit, ResourceContract, RetiredFactContract, SLOT_DEFAULT,
+    Rebuild, RecallSearch, ResolvedEmbedUnit, ResourceContract, RetiredFactContract, SLOT_DEFAULT,
     SchemaContract, SchemaRef, SearchProjectionDecl, SpiiceContract, SubstringArm, Surface,
     TS_RANK_NORMALIZATION_LOG_LENGTH_SCALE, TS_RANK_NORMALIZATION_NONE,
     TS_RANK_NORMALIZATION_SCALE, ToolContract, TransferLeg, TransferRule, WEIGHT_UNIFORM,

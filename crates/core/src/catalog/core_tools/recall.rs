@@ -111,7 +111,7 @@ impl Tool for RecallTool {
     const OPEN_WORLD: bool = false;
     const NAME: &'static str = protocol_tool::CORE_RECALL;
     const TITLE: &'static str = "Recall a memory";
-    const DESCRIPTION: &'static str = "Recall sketches for a question and/or subject handles: question matches, Perspectives, and Active/InProgress Goals come from one selected space (default current); readable Fact/Abstraction subjects come from any space. No bodies; use core_search_memories for filtered or multi-space search.";
+    const DESCRIPTION: &'static str = "Recall sketches for a question and/or subject handles: question matches, Perspectives, and Active/InProgress Goals come from one selected space (default current); readable Fact/Abstraction subjects from any space. No bodies. The question skips schemas declared out of recall, such as conversation turns: use core_search_memories with their schema_id for those, as for filters or several spaces.";
     const EFFECT: Option<ToolEffect> = Some(ToolEffect::ReadOnly);
     type Args = RecallArgs;
     type Output = RecallOutput;
@@ -272,6 +272,9 @@ async fn collect_question(
             None
         }
     };
+    // `Proxiima.Query.recallReadsSchema`: the schemas left out come from
+    // their contracts, so a schema written in bulk states it once.
+    let left_out = ctx.registry().recall_left_out_schema_ids();
     let request = |semantic: Option<(crate::SpaceVector, Option<u64>)>| {
         let (mode, route_revisions, semantic) = match semantic {
             Some((vector, revision)) => (SearchMode::Hybrid, vec![(owner, revision)], Some(vector)),
@@ -289,7 +292,7 @@ async fn collect_question(
                 limit,
                 kind,
                 schema_id: None,
-                exclude_schema_ids: Vec::new(),
+                exclude_schema_ids: left_out.clone(),
                 tags: Vec::new(),
                 tag_match: TagMatch::Any,
                 since: None,
@@ -689,6 +692,17 @@ mod tests {
         for bad in ["fact", "goal", "PERSPECTIVE", "Note"] {
             assert!(parse(bad).is_err(), "{bad} must be refused");
         }
+    }
+
+    /// #805: the question search's exclusions come from the contracts; of
+    /// core's schemas, raw conversation turns alone are left out.
+    #[test]
+    fn the_question_search_leaves_out_what_the_contracts_declare() {
+        let registry = crate::test_fixtures::probe_registry();
+        assert_eq!(
+            registry.recall_left_out_schema_ids(),
+            vec!["core/utterance-v1".to_owned()]
+        );
     }
 
     #[test]

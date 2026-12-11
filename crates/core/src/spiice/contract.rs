@@ -334,7 +334,40 @@ pub enum SearchProjectionDecl {
         /// [`BAND_NAME_SUBSTRING`]).
         bands: &'static [Band],
         substring: SubstringArm,
+        /// Whether `core_recall`'s question search reads this schema.
+        recall: RecallSearch,
     },
+}
+
+/// Whether `core_recall`'s question search reads a projected schema, and,
+/// when it does not, why (`Proxiima.Query.recallReadsSchema`).
+///
+/// Required on every [`SearchProjectionDecl::Projected`], so a projected
+/// schema that does not state it does not compile:
+///
+/// ```compile_fail,E0063
+/// use proxiima_core::spiice::{LanguagePolicy, SearchProjectionDecl, SubstringArm};
+///
+/// const UNSTATED: SearchProjectionDecl = SearchProjectionDecl::Projected {
+///     fields: &[],
+///     tag_column: None,
+///     language: LanguagePolicy::Pinned("simple"),
+///     bands: &[],
+///     substring: SubstringArm::Off,
+/// };
+/// ```
+///
+/// A schema left out is still a search surface: `core_search_memories`
+/// finds it, and naming its `schema_id` reads it alone. Recall by
+/// `subjects` reads a memory of any schema.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecallSearch {
+    /// Recall's question search reads the schema.
+    Searched,
+    /// Recall's question search leaves the schema out. Example: raw
+    /// conversation turns, written in bulk, would push the notes and
+    /// conclusions out of recall's few places.
+    LeftOut { why: &'static str },
 }
 
 /// The three band names the core renderer resolves. [`Band::name`] stays
@@ -448,6 +481,16 @@ impl SearchProjectionDecl {
         match self {
             Self::None { .. } => None,
             Self::Projected { substring, .. } => Some(*substring),
+        }
+    }
+
+    /// Whether recall's question search reads this schema. A non-surface
+    /// has no answer: no search finds it.
+    #[must_use]
+    pub const fn recall(&self) -> Option<RecallSearch> {
+        match self {
+            Self::None { .. } => None,
+            Self::Projected { recall, .. } => Some(*recall),
         }
     }
 
@@ -2039,8 +2082,8 @@ impl SpiiceContract {
 mod tests {
     use super::{
         CoreBandName, CounterRule, DbConstraint, EraseRule, ExportRule, ForgetLeg, ForgetRule,
-        KeyShape, LanguagePolicy, SearchProjectionDecl, SubstringArm, Surface, TransferRule,
-        WeightedField,
+        KeyShape, LanguagePolicy, RecallSearch, SearchProjectionDecl, SubstringArm, Surface,
+        TransferRule, WeightedField,
     };
 
     #[test]
@@ -2195,6 +2238,7 @@ mod tests {
             language: LanguagePolicy::Pinned("simple"),
             bands: &[],
             substring: SubstringArm::Off,
+            recall: RecallSearch::Searched,
         }
     }
 

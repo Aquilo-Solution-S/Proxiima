@@ -398,6 +398,11 @@
   {"out": "ownerUuid", "in": ["otherLocal"]},
   {"out": "ownerUuid", "in": ["remote"]},
   {"out": null, "in": ["unknown"]}],
+ "Proxiima.Query.recallReadsSchema":
+ [{"out": false, "in": [true, true]},
+  {"out": true, "in": [true, false]},
+  {"out": true, "in": [false, true]},
+  {"out": true, "in": [false, false]}],
  "Proxiima.Query.recallHasCue":
  [{"out": true, "in": [true, true]},
   {"out": true, "in": [true, false]},

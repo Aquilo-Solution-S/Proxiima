@@ -9,8 +9,8 @@ use super::fixtures::{FIXTURE_SPIICE, contract, state_surface};
 use crate::SearchProjectionColumnKind;
 use crate::spiice::contract::{
     EmbeddingRecipe, EraseRule, ExportRule, KeyShape, LanguagePolicy, ProjectionDecl, Provenance,
-    SchemaContract, SchemaRef, SearchProjectionDecl, SpiiceContract, SubstringArm, Surface,
-    TransferRule, WeightedField,
+    RecallSearch, SchemaContract, SchemaRef, SearchProjectionDecl, SpiiceContract, SubstringArm,
+    Surface, TransferRule, WeightedField,
 };
 use crate::verbs::schema::PayloadKind;
 
@@ -39,6 +39,7 @@ pub(super) const fn uniformity_schema(
             language,
             bands,
             substring: SubstringArm::Off,
+            recall: RecallSearch::Searched,
         },
         embedding: EmbeddingRecipe::Never {
             why: "a fixture, not a memory",
@@ -248,6 +249,7 @@ pub(super) const fn reachability_schema(
             language: LanguagePolicy::Pinned("simple"),
             bands: FIXTURE_BANDS,
             substring: SubstringArm::Off,
+            recall: RecallSearch::Searched,
         },
         embedding: EmbeddingRecipe::Never {
             why: "a fixture, not a memory",
@@ -530,6 +532,7 @@ pub(super) static TOO_MANY_WEIGHT_LEVELS: SpiiceContract = contract(
             language: LanguagePolicy::Pinned("simple"),
             bands: &[],
             substring: SubstringArm::Off,
+            recall: RecallSearch::Searched,
         },
         embedding: EmbeddingRecipe::Never {
             why: "a fixture, not a memory",

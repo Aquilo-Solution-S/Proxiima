@@ -379,4 +379,9 @@ def recallHasCue : (hasQuestion : Bool) → (hasSubjects : Bool) → Bool
   | true, true | true, false | false, true => true
   | false, false => false
 
+/-- Recall by subjects reads a memory of any schema. Recall's question search reads a projected schema unless its declaration leaves it out of recall; a search naming the schema id still reads it. -/
+def recallReadsSchema : (byQuestion : Bool) → (leftOut : Bool) → Bool
+  | true, false | false, false | false, true => true
+  | true, true => false
+
 end Proxiima.Query

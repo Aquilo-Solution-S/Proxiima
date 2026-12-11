@@ -18,11 +18,13 @@ order.
    - A question or a situation, and no handle yet: `core_recall`. It returns
      short sketches (no bodies) of what the situation is about, the
      Perspectives about it and the Active or InProgress Goals, and it is how your own
-     stance comes back.
+     stance comes back. Its question search leaves out raw conversation
+     turns.
    - Words, a tag, a schema or a time range: `core_search_memories`, one
      call per `kind`. Why: Abstractions and Perspectives match a question's
      words more broadly than the dated Facts under them, so in one small
-     `limit` they push those Facts out.
+     `limit` they push those Facts out. Search what was said in a
+     conversation with the turns' `schema_id` from `proxiima://schemas`.
    - A memory you already hold: `core_think` walks its provenance (ancestors,
      descendants, episode siblings) page by page. It is not a search.
 

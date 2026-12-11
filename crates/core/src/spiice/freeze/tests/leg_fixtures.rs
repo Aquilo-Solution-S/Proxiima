@@ -13,8 +13,8 @@ use crate::SearchProjectionColumnKind;
 use crate::spiice::contract::CORE_ORDINAL;
 use crate::spiice::contract::{
     CounterRule, DbConstraint, EmbeddingRecipe, EraseRule, ExportRule, ForgetRule, KeyShape,
-    LanguagePolicy, ProjectionDecl, Provenance, SchemaContract, SchemaRef, SearchProjectionDecl,
-    SpiiceContract, SubstringArm, Surface, TransferRule, WeightedField,
+    LanguagePolicy, ProjectionDecl, Provenance, RecallSearch, SchemaContract, SchemaRef,
+    SearchProjectionDecl, SpiiceContract, SubstringArm, Surface, TransferRule, WeightedField,
 };
 use crate::verbs::schema::PayloadKind;
 
@@ -351,6 +351,7 @@ pub(super) static PER_ROW_ON_THE_WRONG_COLUMN: SpiiceContract = SpiiceContract {
             },
             bands: &[],
             substring: SubstringArm::Off,
+            recall: RecallSearch::Searched,
         },
         embedding: EmbeddingRecipe::Never {
             why: "a fixture, not a memory",

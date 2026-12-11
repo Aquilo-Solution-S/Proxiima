@@ -57,8 +57,8 @@ decides on:
   token or key, are replaced by their kind before a turn leaves the machine;
   a password written in prose is not found.
 - **Where it goes:** the person's own space, as Facts of `core/utterance-v1`.
-  They are Facts like any other, so `core_recall` and `core_search_memories`
-  find them.
+  `core_recall`'s question search leaves them out; `core_search_memories`
+  with `schema_id: "core/utterance-v1"` finds them.
 - **When:** nothing until the person turns it on through the `conversations`
   skill. From then the end of a turn (`Stop`) and the next prompt
   (`UserPromptSubmit`) start a send in a process of its own. The hook returns

@@ -561,6 +561,9 @@ pub fn contract_search_projections(
                 language,
                 bands,
                 substring,
+                // Read by `SpiiceRegistryFrozen::recall_left_out_schema_ids`:
+                // a request input of recall, not a property of the renderer.
+                recall: _,
             } = &schema.search
             else {
                 continue;
@@ -876,6 +879,29 @@ impl SpiiceRegistryFrozen {
     #[must_use]
     pub fn search_projections(&self) -> &[MemorySearchProjection] {
         &self.search_projections
+    }
+
+    /// The schema ids `core_recall`'s question search leaves out: every
+    /// projected schema whose contract declares
+    /// [`crate::spiice::RecallSearch::LeftOut`]
+    /// (`Proxiima.Query.recallReadsSchema`), sorted and deduplicated.
+    #[must_use]
+    pub fn recall_left_out_schema_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .contracts
+            .iter()
+            .flat_map(|contract| contract.schemas.iter())
+            .filter(|schema| {
+                matches!(
+                    schema.search.recall(),
+                    Some(crate::spiice::RecallSearch::LeftOut { .. })
+                )
+            })
+            .map(|schema| schema.schema_id().into_inner())
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
     }
 
     /// The `(table, column)` pairs the embedding drain reads text from.
