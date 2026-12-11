@@ -13,7 +13,7 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use proxiima_core::catalog::{
     ActionArgSpec, Next, OwnerNeed, Replay, RequestBehavior, ScopeGateBehavior, TerminalDispatch,
-    ToolAudience, ToolCall, ToolEffect, ToolOrigin, ToolReply,
+    ToolAnswer, ToolAudience, ToolCall, ToolEffect, ToolOrigin, ToolReply,
 };
 use proxiima_core::spiice::{ProjectionDecl, SpiiceContract, ToolContract};
 use proxiima_core::{
@@ -67,6 +67,7 @@ impl Tool for DispatchTool {
             effect: ToolEffect::ReadOnly,
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
+            answer: ToolAnswer::Value,
             title: "Test action",
         },
         ActionArgSpec {
@@ -76,6 +77,7 @@ impl Tool for DispatchTool {
             effect: ToolEffect::Destructive(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
+            answer: ToolAnswer::Value,
             title: "Test action",
         },
     ];

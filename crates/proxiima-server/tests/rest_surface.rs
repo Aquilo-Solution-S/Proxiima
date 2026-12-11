@@ -131,6 +131,7 @@ impl proxiima_core::Tool for StubDispatchTool {
             effect: ToolEffect::ReadOnly,
             audience: proxiima_core::catalog::ToolAudience::Shared,
             need: proxiima_core::catalog::OwnerNeed::Memory,
+            answer: proxiima_core::catalog::ToolAnswer::Value,
             title: "Test action",
         },
         proxiima_core::catalog::ActionArgSpec {
@@ -140,6 +141,7 @@ impl proxiima_core::Tool for StubDispatchTool {
             effect: ToolEffect::Additive(Replay::NonIdempotent),
             audience: proxiima_core::catalog::ToolAudience::Shared,
             need: proxiima_core::catalog::OwnerNeed::Memory,
+            answer: proxiima_core::catalog::ToolAnswer::Value,
             title: "Test action",
         },
     ];
@@ -185,6 +187,7 @@ impl proxiima_core::Tool for StubArgvTool {
             effect: ToolEffect::ReadOnly,
             audience: proxiima_core::catalog::ToolAudience::Shared,
             need: proxiima_core::catalog::OwnerNeed::Memory,
+            answer: proxiima_core::catalog::ToolAnswer::Value,
             title: "Test action",
         },
         proxiima_core::catalog::ArgvActionSpec {
@@ -193,6 +196,7 @@ impl proxiima_core::Tool for StubArgvTool {
             effect: ToolEffect::Additive(Replay::NonIdempotent),
             audience: proxiima_core::catalog::ToolAudience::Shared,
             need: proxiima_core::catalog::OwnerNeed::Memory,
+            answer: proxiima_core::catalog::ToolAnswer::Value,
             title: "Test action",
         },
     ];

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::access::Relation;
 use crate::authz::AuthzContext;
 use crate::catalog::cursor as wire_cursor;
-use crate::catalog::{ActionArgSpec, CoreActionMeta, OwnerNeed, ToolAudience};
+use crate::catalog::{ActionArgSpec, CoreActionMeta, OwnerNeed, ToolAnswer, ToolAudience};
 use crate::engine::GroupMemberPage;
 use crate::error::ProtocolError;
 use crate::protocol::{action as protocol_action, tool as protocol_tool};
@@ -169,6 +169,7 @@ impl Tool for CoreMembershipTool {
             effect: ToolEffect::Disclose(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
+            answer: ToolAnswer::Value,
         },
         ActionArgSpec {
             action: "remove_member",
@@ -178,6 +179,7 @@ impl Tool for CoreMembershipTool {
             effect: ToolEffect::Destructive(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
+            answer: ToolAnswer::Value,
         },
     ];
     type Args = CoreMembershipArgs;

@@ -761,6 +761,12 @@ pub trait Tool: Send + Sync + 'static {
     /// gating does not read it. See
     /// [`crate::catalog::ToolDescriptor::audience`].
     const AUDIENCE: crate::catalog::ToolAudience = crate::catalog::ToolAudience::Shared;
+    /// Tool-level answer: [`crate::catalog::ToolAnswer::Credential`] marks
+    /// the answer of every key of this tool a credential, as a signed link
+    /// that opens a file by itself. A dispatcher whose actions differ marks
+    /// each in its spec's `answer`. See
+    /// [`crate::catalog::ToolDescriptor::answers_a_credential`].
+    const ANSWER: crate::catalog::ToolAnswer = crate::catalog::ToolAnswer::Value;
     /// Where a call that omits `space` acts; see
     /// [`crate::catalog::OmittedSpace`].
     const OMITTED_SPACE: crate::catalog::OmittedSpace = crate::catalog::OmittedSpace::Session;

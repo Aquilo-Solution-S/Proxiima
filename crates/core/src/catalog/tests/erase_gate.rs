@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures::future::BoxFuture;
 
-use crate::catalog::{ActionArgSpec, OwnerNeed, Replay, ToolAudience, ToolEffect};
+use crate::catalog::{ActionArgSpec, OwnerNeed, Replay, ToolAnswer, ToolAudience, ToolEffect};
 use crate::engine::unit_of_work::tests::BeginSpyFactory;
 use crate::spiice::contract::{ProjectionDecl, SpiiceContract, ToolContract};
 use crate::storage_ports::StoragePorts;
@@ -106,6 +106,7 @@ impl Tool for MixedTool {
             effect: ToolEffect::Destructive(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
+            answer: ToolAnswer::Value,
             title: "Test action",
         },
         ActionArgSpec {
@@ -115,6 +116,7 @@ impl Tool for MixedTool {
             effect: ToolEffect::Additive(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
+            answer: ToolAnswer::Value,
             title: "Test action",
         },
     ];

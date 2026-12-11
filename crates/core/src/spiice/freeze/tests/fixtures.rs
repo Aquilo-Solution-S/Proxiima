@@ -295,6 +295,7 @@ pub(super) const FIXTURE_ACTIONS: &[crate::catalog::ActionArgSpec] =
         effect: crate::catalog::ToolEffect::ReadOnly,
         audience: crate::catalog::ToolAudience::Shared,
         need: crate::catalog::OwnerNeed::Memory,
+        answer: crate::catalog::ToolAnswer::Value,
         title: "Test action",
     }];
 
@@ -331,6 +332,7 @@ pub(super) fn register_fixture_tool(
         open_world: false,
         effect,
         audience: crate::catalog::ToolAudience::Shared,
+        answer: crate::catalog::ToolAnswer::Value,
         omitted_space: crate::catalog::OmittedSpace::Session,
         call,
         title: "Test tool",

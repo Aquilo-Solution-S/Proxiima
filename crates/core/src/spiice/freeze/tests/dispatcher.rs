@@ -182,7 +182,7 @@ fn the_descriptor_titles_a_tool_and_each_of_its_actions() {
 /// Each action name of an argv-keyed dispatcher is declared once.
 #[test]
 fn an_argv_action_name_declared_twice_is_refused_at_freeze() {
-    use crate::catalog::{ArgvActionSpec, OwnerNeed, ToolAudience, ToolEffect};
+    use crate::catalog::{ArgvActionSpec, OwnerNeed, ToolAnswer, ToolAudience, ToolEffect};
 
     let spec = |prefix: &'static [&'static str]| ArgvActionSpec {
         action: "approval",
@@ -190,6 +190,7 @@ fn an_argv_action_name_declared_twice_is_refused_at_freeze() {
         effect: ToolEffect::ReadOnly,
         audience: ToolAudience::Shared,
         need: OwnerNeed::Memory,
+        answer: ToolAnswer::Value,
         title: "Approve",
     };
     let mut registry = SpiiceRegistry::default();

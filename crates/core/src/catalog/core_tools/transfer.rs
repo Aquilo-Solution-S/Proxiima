@@ -4,7 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::access::EntityId;
-use crate::catalog::{ActionArgSpec, CoreActionMeta, OwnerNeed, ToolAudience};
+use crate::catalog::{ActionArgSpec, CoreActionMeta, OwnerNeed, ToolAnswer, ToolAudience};
 use crate::protocol::{action as protocol_action, tool as protocol_tool};
 use crate::{Tool, ToolCtx, ToolError};
 
@@ -53,6 +53,7 @@ impl Tool for CoreTransferTool {
         effect: ToolEffect::Destructive(Replay::NonIdempotent),
         audience: ToolAudience::Shared,
         need: OwnerNeed::Memory,
+        answer: ToolAnswer::Value,
     }];
     type Args = CoreTransferArgs;
     type Output = TransferOutput;

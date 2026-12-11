@@ -4,7 +4,8 @@ use futures::future::BoxFuture;
 
 use super::{Next, RequestBehavior, ScopeGateBehavior, ToolCall};
 use crate::catalog::{
-    ArgvActionSpec, OwnerNeed, Replay, ToolAudience, ToolEffect, ToolErrorKind, ToolReply,
+    ArgvActionSpec, OwnerNeed, Replay, ToolAnswer, ToolAudience, ToolEffect, ToolErrorKind,
+    ToolReply,
 };
 use crate::{AuthPath, AuthzContext, OwnerId, ScopeKey, SpiiceRegistry, ToolScope, UserId};
 use crate::{Tool, ToolCtx, ToolError};
@@ -52,6 +53,7 @@ impl Tool for ArgvTool {
             effect: ToolEffect::ReadOnly,
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
+            answer: ToolAnswer::Value,
             title: "Test action",
         },
         ArgvActionSpec {
@@ -60,6 +62,7 @@ impl Tool for ArgvTool {
             effect: ToolEffect::Additive(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
+            answer: ToolAnswer::Value,
             title: "Test action",
         },
         ArgvActionSpec {
@@ -68,6 +71,7 @@ impl Tool for ArgvTool {
             effect: ToolEffect::Additive(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::GoalWork,
+            answer: ToolAnswer::Value,
             title: "Test action",
         },
     ];

@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
 use proxiima_core::authz::OwnerResolver;
-use proxiima_core::catalog::{ActionArgSpec, OwnerNeed, Replay, ToolAudience, ToolEffect};
+use proxiima_core::catalog::{
+    ActionArgSpec, OwnerNeed, Replay, ToolAnswer, ToolAudience, ToolEffect,
+};
 use proxiima_core::error::ProtocolError;
 use proxiima_core::verbs::schema::PayloadKind;
 use proxiima_core::{
@@ -324,6 +326,7 @@ stub_tool!(
         effect: ToolEffect::Additive(Replay::NonIdempotent),
         audience: ToolAudience::Shared,
         need: OwnerNeed::Memory,
+        answer: ToolAnswer::Value,
         title: "Test action",
     }]
 );
@@ -339,6 +342,7 @@ stub_tool!(
         effect: ToolEffect::Additive(Replay::NonIdempotent),
         audience: ToolAudience::Shared,
         need: OwnerNeed::Memory,
+        answer: ToolAnswer::Value,
         title: "Test action",
     }]
 );
@@ -353,6 +357,7 @@ stub_tool!(
         effect: ToolEffect::Additive(Replay::NonIdempotent),
         audience: ToolAudience::Shared,
         need: OwnerNeed::Memory,
+        answer: ToolAnswer::Value,
         title: "Test action",
     }]
 );
@@ -368,6 +373,7 @@ stub_tool!(
         effect: ToolEffect::Additive(Replay::NonIdempotent),
         audience: ToolAudience::Shared,
         need: OwnerNeed::Memory,
+        answer: ToolAnswer::Value,
         title: "Test action",
     }]
 );
@@ -382,6 +388,7 @@ stub_tool!(
         effect: ToolEffect::Additive(Replay::NonIdempotent),
         audience: ToolAudience::Shared,
         need: OwnerNeed::Memory,
+        answer: ToolAnswer::Value,
         title: "Test action",
     }]
 );
@@ -396,6 +403,7 @@ stub_tool!(
         effect: ToolEffect::Additive(Replay::NonIdempotent),
         audience: ToolAudience::Shared,
         need: OwnerNeed::Memory,
+        answer: ToolAnswer::Value,
         title: "Test action",
     }]
 );
@@ -411,6 +419,7 @@ stub_tool!(
             effect: ToolEffect::Additive(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
+            answer: ToolAnswer::Value,
             title: "Test action",
         },
         ActionArgSpec {
@@ -420,6 +429,7 @@ stub_tool!(
             effect: ToolEffect::Additive(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
+            answer: ToolAnswer::Value,
             title: "Test action",
         },
     ]
@@ -435,6 +445,7 @@ stub_tool!(
         effect: ToolEffect::ReadOnly,
         audience: ToolAudience::Shared,
         need: OwnerNeed::Memory,
+        answer: ToolAnswer::Value,
         title: "Test action",
     }]
 );
@@ -452,6 +463,7 @@ stub_tool!(
             effect: ToolEffect::Additive(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
+            answer: ToolAnswer::Value,
             title: "Test action",
         },
         ActionArgSpec {
@@ -461,6 +473,7 @@ stub_tool!(
             effect: ToolEffect::Additive(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
+            answer: ToolAnswer::Value,
             title: "Test action",
         },
     ]

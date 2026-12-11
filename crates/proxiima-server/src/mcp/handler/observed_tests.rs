@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use futures_util::future::BoxFuture;
-use proxiima_core::catalog::{ActionArgSpec, OwnerNeed, ToolAudience};
+use proxiima_core::catalog::{ActionArgSpec, OwnerNeed, ToolAnswer, ToolAudience};
 use proxiima_core::{AuthPath, AuthzContext, ScopeKey, SpiiceRegistry, SpiiceServices, ToolScope};
 use proxiima_core::{Tool, ToolCtx, ToolError};
 use rmcp::service::{RunningService, serve_directly};
@@ -71,6 +71,7 @@ impl Tool for Dispatch {
             effect: ToolEffect::ReadOnly,
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
+            answer: ToolAnswer::Value,
             title: "Look",
         },
         ActionArgSpec {
@@ -80,6 +81,7 @@ impl Tool for Dispatch {
             effect: ToolEffect::ReadOnly,
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
+            answer: ToolAnswer::Value,
             title: "Touch",
         },
     ];

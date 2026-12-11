@@ -152,9 +152,23 @@ pub enum OwnerNeed {
     GoalWork,
 }
 
-/// What one scope key declares: what it does, who it is for and what it
-/// asks of the owner. The scope gate, the owner-role gate and every listing
-/// judge a key by this one value ([`CapabilitySet::admits`](crate::CapabilitySet::admits),
+/// What a key's answer is to whoever holds it, beside what the call does.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ToolAnswer {
+    /// Data, which opens nothing by itself. The default: a tool marks the
+    /// keys whose answer is a credential.
+    #[default]
+    Value,
+    /// A credential: it opens something by itself to whoever holds it, as a
+    /// signed link that reads or writes one object until it expires. A host
+    /// that passes answers on to other code reads this mark to choose which
+    /// answers it passes.
+    Credential,
+}
+
+/// What one scope key declares: what it does, who it is for, what it
+/// asks of the owner and what its answer is. The scope gate, the owner-role
+/// gate and every listing judge a key by this one value ([`CapabilitySet::admits`](crate::CapabilitySet::admits),
 /// [`Self::owner_access`], `ToolDescriptor::declaration`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyDeclaration {
@@ -162,6 +176,7 @@ pub struct KeyDeclaration {
     pub effect: Option<ToolEffect>,
     pub audience: ToolAudience,
     pub need: OwnerNeed,
+    pub answer: ToolAnswer,
 }
 
 impl KeyDeclaration {
@@ -175,6 +190,7 @@ impl KeyDeclaration {
             effect,
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
+            answer: ToolAnswer::Value,
         }
     }
 

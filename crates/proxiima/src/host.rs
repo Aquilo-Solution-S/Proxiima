@@ -439,9 +439,12 @@ pub use proxiima_core::authz::RevalidationConfig;
 /// Field types of [`ToolDescriptor`] and consts of [`Tool`]; a host
 /// partitioning tool surfaces by audience reads them. [`ToolEffect`] is also
 /// what an [`HostTool`] declares, and [`ToolAnnotations`] the MCP hints
-/// it projects to.
+/// it projects to. [`ToolAnswer`] marks a key whose answer is a credential,
+/// and [`READ_URL_TOOL`], [`READ_URL_EFFECT`] and [`READ_URL_ANSWER`] declare
+/// the read link a host that answers it itself serves.
 pub use proxiima_core::catalog::{
-    ArgvActionSpec, KeyDeclaration, OwnerNeed, Replay, ToolAnnotations, ToolAudience, ToolEffect,
+    ArgvActionSpec, KeyDeclaration, OwnerNeed, READ_URL_ANSWER, READ_URL_EFFECT, READ_URL_TOOL,
+    Replay, ToolAnnotations, ToolAnswer, ToolAudience, ToolEffect,
 };
 /// Tool names and core-tool metadata for a host that gates or presents its
 /// own surface. [`tool_name_matches`] compares a requested name with the

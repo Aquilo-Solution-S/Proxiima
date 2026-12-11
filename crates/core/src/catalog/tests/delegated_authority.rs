@@ -6,7 +6,7 @@ use futures::future::BoxFuture;
 use serde::Deserialize;
 
 use crate::MemoryKind;
-use crate::catalog::{ActionArgSpec, OwnerNeed, Replay, ToolAudience, ToolEffect};
+use crate::catalog::{ActionArgSpec, OwnerNeed, Replay, ToolAnswer, ToolAudience, ToolEffect};
 use crate::error::ErrorCode;
 use crate::query::QueryRequest;
 use crate::storage_ports::delegated_authority::MAX_TOOL_ID_CHARS;
@@ -76,6 +76,7 @@ impl Tool for DispatcherTool {
             effect: ToolEffect::Additive(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
+            answer: ToolAnswer::Value,
             title: "Test action",
         },
         ActionArgSpec {
@@ -85,6 +86,7 @@ impl Tool for DispatcherTool {
             effect: ToolEffect::Additive(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
+            answer: ToolAnswer::Value,
             title: "Test action",
         },
     ];

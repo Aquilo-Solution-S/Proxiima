@@ -1,4 +1,4 @@
-use crate::authz::{KeyDeclaration, Replay, ToolEffect};
+use crate::authz::{KeyDeclaration, Replay, ToolAnswer, ToolEffect};
 use crate::spiice::SPIICE_0;
 use crate::spiice::contract::ResourceContract;
 use crate::{ResourceKey, ScopeKey, ToolName};
@@ -107,6 +107,18 @@ pub fn how_to_resource_key() -> ResourceKey {
 pub const fn how_to_resource_declaration() -> KeyDeclaration {
     KeyDeclaration::shared(Some(ToolEffect::ReadOnly))
 }
+
+/// The tool the stock host answers with a signed read link
+/// (`Proxiima.Citations.readUrlTool`). A host that answers it itself serves
+/// it under this name, with [`READ_URL_EFFECT`] and [`READ_URL_ANSWER`].
+pub const READ_URL_TOOL: &str = crate::ledger!(Proxiima.Citations.readUrlTool);
+
+/// What [`READ_URL_TOOL`] does: it reads.
+pub const READ_URL_EFFECT: ToolEffect = ToolEffect::ReadOnly;
+
+/// What [`READ_URL_TOOL`] answers: a link that fetches its one file by itself
+/// until it expires.
+pub const READ_URL_ANSWER: ToolAnswer = ToolAnswer::Credential;
 
 #[must_use = "iterators are lazy and must be consumed"]
 pub fn all_core_actions() -> impl Iterator<Item = &'static CoreActionMeta> {

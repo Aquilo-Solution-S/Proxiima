@@ -151,7 +151,8 @@ records this authority and delivery boundary.
 `Proxiima::run` serves the host tool `core_read_url` when its object store has
 `PROXIIMA_S3_PUBLIC_ENDPOINT_URL`; without it the tool is neither listed nor
 answered. `Proxiima::build` serves no such tool: an embedding host answers
-that name itself. The tool takes exactly `cited_object_id` and `space`, both
+that name itself and declares it with `READ_URL_EFFECT` and `READ_URL_ANSWER`,
+which mark its answer a credential. The tool takes exactly `cited_object_id` and `space`, both
 hyphenated UUIDs, `space` naming the owner the file belongs to. Each call is
 one `Owner` admission through delivery bound to
 [`Proxiima.Citations.readUrlOperation`](ledger.md#citations); an object that

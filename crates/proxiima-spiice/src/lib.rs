@@ -315,8 +315,8 @@ pub use sidecar_heads::sidecar_heads_by_key;
 pub use space::resolve_space_for_read;
 
 /// Types of the [`Tool::ARGV_ACTION_SPECS`] and [`Tool::AUDIENCE`] consts,
-/// and of an action spec's `need`.
-pub use proxiima_core::catalog::{ArgvActionSpec, OwnerNeed, ToolAudience};
+/// and of an action spec's `need` and `answer` ([`Tool::ANSWER`]).
+pub use proxiima_core::catalog::{ArgvActionSpec, OwnerNeed, ToolAnswer, ToolAudience};
 /// The request-behavior onion [`SpiiceRegistry::add_request_behavior`] takes,
 /// with the reply it passes along ([`ToolReply`]) and the view
 /// [`RequestBehavior::visible`] reads ([`ToolDescriptorView`]).

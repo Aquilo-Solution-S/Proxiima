@@ -1,6 +1,6 @@
 use futures::future::BoxFuture;
 
-use crate::authz::{KeyDeclaration, OwnerNeed, ToolAudience, ToolEffect};
+use crate::authz::{KeyDeclaration, OwnerNeed, ToolAnswer, ToolAudience, ToolEffect};
 use crate::{
     ActionName, CapabilitySet, OwnerId, ScopeKey, ScopeKeyError, ToolCtx, ToolError, ToolName,
 };
@@ -96,6 +96,11 @@ pub struct ToolDescriptor {
     /// the owner alone. See [`ToolAudience`] for what the declaration is
     /// and is not.
     pub audience: ToolAudience,
+    /// Tool-level answer ([`crate::Tool::ANSWER`]): [`ToolAnswer::Credential`]
+    /// marks the answer of every key of this tool a credential, else each
+    /// action's own marks it. See [`Self::declaration`] and
+    /// [`Self::answers_a_credential`].
+    pub answer: ToolAnswer,
     /// Where a call that omits `space` acts ([`crate::Tool::OMITTED_SPACE`]).
     pub omitted_space: crate::catalog::OmittedSpace,
     /// Whether any operation of this tool can reach outside the deployment.
@@ -135,6 +140,20 @@ impl ToolDescriptor {
             return self.effect;
         }
         crate::catalog::ToolEffect::strongest(self.actions().map(|(_, effect)| effect))
+    }
+
+    /// Whether some key of this tool answers a credential: the tool's own
+    /// mark, or any action's.
+    #[must_use]
+    pub fn answers_a_credential(&self) -> bool {
+        let action_answers = self
+            .action_arg_specs
+            .iter()
+            .map(|spec| spec.answer)
+            .chain(self.argv_action_specs.iter().map(|spec| spec.answer));
+        std::iter::once(self.answer)
+            .chain(action_answers)
+            .any(|answer| answer == ToolAnswer::Credential)
     }
 
     /// The MCP hints this tool's [`Self::effect`] projects to.
@@ -233,8 +252,9 @@ impl ToolDescriptor {
     }
 
     /// What one key of this tool declares: its effect as
-    /// [`Self::action_effect`] reads it, and its audience — the tool's when
-    /// the tool is [`ToolAudience::Owner`], else the action's.
+    /// [`Self::action_effect`] reads it, its audience — the tool's when
+    /// the tool is [`ToolAudience::Owner`], else the action's — and its
+    /// answer — a credential when the tool marks one, else the action's.
     ///
     /// - flat tool: the tool's own declaration, whatever `action` says.
     /// - dispatcher: the declaration of `action`; `None`, or an action the
@@ -247,32 +267,50 @@ impl ToolDescriptor {
                 effect: self.effect,
                 audience: self.audience,
                 need: OwnerNeed::Memory,
+                answer: self.answer,
             };
         }
         let declared = action.and_then(|action| {
             self.action_arg_specs
                 .iter()
-                .map(|spec| (spec.action, spec.effect, spec.audience, spec.need))
-                .chain(
-                    self.argv_action_specs
-                        .iter()
-                        .map(|spec| (spec.action, spec.effect, spec.audience, spec.need)),
-                )
+                .map(|spec| {
+                    (
+                        spec.action,
+                        spec.effect,
+                        spec.audience,
+                        spec.need,
+                        spec.answer,
+                    )
+                })
+                .chain(self.argv_action_specs.iter().map(|spec| {
+                    (
+                        spec.action,
+                        spec.effect,
+                        spec.audience,
+                        spec.need,
+                        spec.answer,
+                    )
+                }))
                 .find(|(declared, ..)| *declared == action)
         });
         match declared {
-            Some((_, effect, audience, need)) => KeyDeclaration {
+            Some((_, effect, audience, need, answer)) => KeyDeclaration {
                 effect: Some(effect),
                 audience: match self.audience {
                     ToolAudience::Owner => ToolAudience::Owner,
                     ToolAudience::Shared => audience,
                 },
                 need,
+                answer: match self.answer {
+                    ToolAnswer::Credential => ToolAnswer::Credential,
+                    ToolAnswer::Value => answer,
+                },
             },
             None => KeyDeclaration {
                 effect: None,
                 audience: self.audience,
                 need: OwnerNeed::Memory,
+                answer: self.answer,
             },
         }
     }
@@ -502,6 +540,7 @@ impl std::fmt::Debug for ToolDescriptor {
             .field("effect", &self.effect)
             .field("open_world", &self.open_world)
             .field("audience", &self.audience)
+            .field("answer", &self.answer)
             .field("omitted_space", &self.omitted_space)
             .field("call", &"<callable>")
             .finish()
@@ -523,6 +562,8 @@ pub struct ActionArgSpec {
     pub audience: ToolAudience,
     /// What this action asks of the owner. See [`OwnerNeed`].
     pub need: OwnerNeed,
+    /// What this action's answer is. See [`ToolAnswer`].
+    pub answer: ToolAnswer,
 }
 
 /// One action of an argv-keyed dispatcher: a tool whose arguments are a CLI
@@ -554,6 +595,8 @@ pub struct ArgvActionSpec {
     pub audience: ToolAudience,
     /// What this action asks of the owner. See [`OwnerNeed`].
     pub need: OwnerNeed,
+    /// What this action's answer is. See [`ToolAnswer`].
+    pub answer: ToolAnswer,
 }
 
 /// Derive the action key of an argv-keyed dispatcher from `args["argv"]` by
@@ -897,7 +940,7 @@ pub type CallFn = &'static Call;
 
 #[cfg(test)]
 mod argv_action_tests {
-    use super::{ArgvActionSpec, OwnerNeed, ToolAudience, resolve_argv_action};
+    use super::{ArgvActionSpec, OwnerNeed, ToolAnswer, ToolAudience, resolve_argv_action};
     use crate::catalog::{Replay, ToolEffect};
     use crate::{ToolError, ToolErrorKind};
 
@@ -910,6 +953,7 @@ mod argv_action_tests {
             effect: ToolEffect::Additive(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
+            answer: ToolAnswer::Value,
             title: "Test action",
         },
         ArgvActionSpec {
@@ -918,6 +962,7 @@ mod argv_action_tests {
             effect: ToolEffect::Additive(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
+            answer: ToolAnswer::Value,
             title: "Test action",
         },
     ];

@@ -4,7 +4,9 @@ use super::*;
 use crate::auth::AuthContext;
 use proxiima_core::catalog::core_tools::get_memory::VersionSelector;
 use proxiima_core::catalog::core_tools::walk_memory_lineage::WalkMemoryLineageDirectionArg;
-use proxiima_core::catalog::{ActionArgSpec, HostToolCall, OwnerNeed, ToolAudience, ToolContent};
+use proxiima_core::catalog::{
+    ActionArgSpec, HostToolCall, OwnerNeed, ToolAnswer, ToolAudience, ToolContent,
+};
 use proxiima_core::{
     AuthzContext, OwnerId, ScopeKey, ServedSurface, SpiiceRegistry, ToolScope, UserId,
 };
@@ -1218,6 +1220,7 @@ impl Tool for Board {
             effect: WRITE,
             audience: ToolAudience::Shared,
             need: OwnerNeed::GoalWork,
+            answer: ToolAnswer::Value,
         },
         ActionArgSpec {
             action: "note",
@@ -1227,6 +1230,7 @@ impl Tool for Board {
             effect: WRITE,
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
+            answer: ToolAnswer::Value,
         },
     ];
     type Args = BoardArgs;
