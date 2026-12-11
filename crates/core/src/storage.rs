@@ -415,6 +415,9 @@ pub struct MemoryGraphPayloadRow {
     /// Display title of the loaded sidecar. `None` when that payload has no title.
     pub title: Option<String>,
     pub body: Option<String>,
+    /// The named values the payload's display offers a search hit; empty
+    /// when it offers none or no payload was loaded.
+    pub fields: Vec<(&'static str, String)>,
 }
 
 /// Identity already admitted by a prior owner-scoped read (`t`, kind, schema).

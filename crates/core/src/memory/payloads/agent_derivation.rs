@@ -59,6 +59,7 @@ impl PayloadProjection for AgentDerivationV1 {
             body: Some(self.body.clone()),
             sketch: Some(self.title.clone()),
             tags: self.tags.clone(),
+            fields: Vec::new(),
         }
     }
     fn durable(&self) -> Result<crate::DurablePayload, String> {

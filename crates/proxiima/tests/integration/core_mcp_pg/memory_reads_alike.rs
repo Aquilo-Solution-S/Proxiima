@@ -17,7 +17,7 @@ fn find<'a>(rows: &'a serde_json::Value, list: &str, handle: &str) -> &'a serde_
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)] // one fixture: spaces, follow-up write, body and tag parity
+#[allow(clippy::too_many_lines)] // one fixture: spaces, follow-up write, body, tag and field parity
 async fn a_memory_reads_the_same_from_search_and_by_id() {
     let split_db = clone_split_core_db("proxiima_core_memory_reads_alike")
         .await
@@ -173,6 +173,14 @@ async fn a_memory_reads_the_same_from_search_and_by_id() {
         )?;
         let utterance_hit = find(&facts_for("alikequestion").await?, "memories", &m_u).clone();
         assert_eq!(utterance_hit["title"], question, "{utterance_hit}");
+        // #806: a turn's hit shows who spoke and in which conversation, as
+        // stored; a note, whose schema offers no fields, has no `fields`.
+        assert_eq!(
+            utterance_hit["fields"],
+            serde_json::json!({"speaker": "user", "conversation_id": "alike"}),
+            "{utterance_hit}"
+        );
+        assert_eq!(note_hit.get("fields"), None, "{note_hit}");
         let utterance_read = read(format!("proxiima://memory/{m_u}")).await?;
         assert_eq!(utterance_read["title"], question, "{utterance_read}");
 

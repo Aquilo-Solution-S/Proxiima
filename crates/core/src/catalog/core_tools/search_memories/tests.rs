@@ -321,21 +321,16 @@ fn a_citing_hit_names_its_cited_object_and_an_uncited_hit_has_no_citation() {
     }
 }
 
-#[test]
-fn a_hit_whose_snippet_differs_from_its_title_carries_the_title() {
+/// A local hit of an agent note whose search matched `snippet`, ranked
+/// over the payload row its storage loaded.
+fn ranked_note_hit(
+    payload: &crate::MemoryGraphPayloadRow,
+    snippet: &str,
+) -> super::RankedMemoryOutput {
     use crate::SchemaId;
     use crate::verbs::query::{EntityKind, MemorySearchResult};
 
-    let title = "Saturday problem";
-    let snippet = "The week decides the year";
-    let memory_id = MemoryId::new(crate::new_memory_uuid(0));
-    let payload = crate::MemoryGraphPayloadRow {
-        memory_id,
-        tags: Some(Vec::new()),
-        title: Some(title.into()),
-        body: None,
-    };
-    let hit = super::ranked_hit(
+    super::ranked_hit(
         &crate::catalog::core_tools::memory_spaces::ResolvedMemorySpace {
             key: "current".into(),
             label: "Current owner".into(),
@@ -344,7 +339,7 @@ fn a_hit_whose_snippet_differs_from_its_title_carries_the_title() {
         MemorySearchResult {
             series: uuid::Uuid::nil(),
             is_current: true,
-            memory_id,
+            memory_id: payload.memory_id,
             owner_id: crate::OwnerId::new(uuid::Uuid::from_u128(4)),
             writer: crate::WriterAttribution {
                 by: uuid::Uuid::from_u128(2),
@@ -359,14 +354,67 @@ fn a_hit_whose_snippet_differs_from_its_title_carries_the_title() {
             lexical_score: 1.0,
             similarity_score: 0.0,
         },
-        Some(&payload),
+        Some(payload),
         false,
         crate::MAX_TEXT_CAP_CHARS,
         None,
-    );
+    )
+}
+
+/// The payload row of a loaded agent note: a title and no offered fields.
+fn note_payload(title: &str) -> crate::MemoryGraphPayloadRow {
+    crate::MemoryGraphPayloadRow {
+        memory_id: MemoryId::new(crate::new_memory_uuid(0)),
+        tags: Some(Vec::new()),
+        title: Some(title.into()),
+        body: None,
+        fields: Vec::new(),
+    }
+}
+
+#[test]
+fn a_hit_whose_snippet_differs_from_its_title_carries_the_title() {
+    let title = "Saturday problem";
+    let snippet = "The week decides the year";
+    let hit = ranked_note_hit(&note_payload(title), snippet);
     assert_eq!(hit.output.title.as_deref(), Some(title));
     assert_eq!(hit.output.snippet, snippet);
     assert_ne!(hit.output.snippet, title);
+}
+
+#[test]
+fn a_hit_shows_the_fields_its_payload_offers() {
+    let payload = crate::MemoryGraphPayloadRow {
+        fields: vec![
+            ("speaker", "user".into()),
+            ("conversation_id", "conversation".into()),
+        ],
+        ..note_payload("what the person said")
+    };
+    let wire = serde_json::to_value(ranked_note_hit(&payload, "said").output).expect("wire");
+    assert_eq!(
+        wire["fields"],
+        serde_json::json!({"speaker": "user", "conversation_id": "conversation"}),
+        "{wire}"
+    );
+}
+
+#[test]
+fn a_hit_of_a_schema_that_offers_no_fields_has_no_fields_member() {
+    let wire =
+        serde_json::to_value(ranked_note_hit(&note_payload("note"), "note").output).expect("wire");
+    assert_eq!(wire.get("fields"), None, "{wire}");
+}
+
+#[test]
+fn search_output_schema_documents_the_optional_fields() {
+    let schema = crate::catalog::schema::mcp_output_schema::<super::SearchMemoryOutput>()
+        .expect("search output schema");
+    let fields = &schema["properties"]["fields"];
+    assert_eq!(fields["type"], "object", "{schema}");
+    assert_eq!(fields["additionalProperties"]["type"], "string", "{schema}");
+    let required = schema["required"].as_array().expect("required fields");
+    assert!(!required.contains(&serde_json::json!("fields")), "{schema}");
 }
 
 #[test]
@@ -2437,6 +2485,7 @@ mod other_stores {
             occurred_at: Some(time::OffsetDateTime::UNIX_EPOCH),
             snippet: String::new(),
             title: None,
+            fields: std::collections::BTreeMap::new(),
             score: 1.0,
             lexical_score: 1.0,
             similarity_score: 0.0,
@@ -3138,6 +3187,24 @@ mod other_stores {
             .expect("remote body can be omitted");
         assert_eq!(output.memories[0].body, None);
         assert_eq!(output.memories[0].body_truncated, None);
+    }
+
+    /// Another store reports no payload display, so its hit has no `fields`,
+    /// as it has no `title`, and the search still answers it.
+    #[tokio::test]
+    async fn another_stores_hit_has_no_fields() {
+        let port = Arc::new(CapturingStore::new(Ok(RemoteSearchResult {
+            hits: vec![remote_hit(1)],
+            degraded_to_lexical: false,
+            neighbor_edges: Vec::new(),
+        })));
+        let output =
+            SearchMemoriesTool::call(remote_ctx(&port), remote_args(SearchMemoriesMode::Lexical))
+                .await
+                .expect("another store's hit is answered");
+        let wire = serde_json::to_value(&output.memories[0]).expect("wire output");
+        assert_eq!(wire["store"], serde_json::json!(1), "{wire}");
+        assert_eq!(wire.get("fields"), None, "{wire}");
     }
 
     #[test]

@@ -1338,6 +1338,29 @@ fn the_spiice_sdk_names_the_host_state_erase_disposition() {
     assert_eq!(host_tier, proxiima::HostStateEraseDisposition::Retain);
 }
 
+/// A host names a projected search declaration through the facade alone,
+/// every field's type included.
+#[test]
+fn host_api_names_a_projected_search_declaration() {
+    use proxiima::{LanguagePolicy, RecallSearch, SearchProjectionDecl, SubstringArm};
+
+    const DECL: SearchProjectionDecl = SearchProjectionDecl::Projected {
+        fields: &[],
+        tag_column: None,
+        language: LanguagePolicy::Pinned("simple"),
+        bands: &[],
+        substring: SubstringArm::Off,
+        recall: RecallSearch::LeftOut { why: "fixture" },
+    };
+    assert!(matches!(
+        DECL,
+        SearchProjectionDecl::Projected {
+            recall: RecallSearch::LeftOut { .. },
+            ..
+        }
+    ));
+}
+
 /// Host-state participation is host API. The names are nameable from the host
 /// tier; the SDK's refusal to name `PgHostStateParticipant` and
 /// `HostStateCommand` is held by the `compile_fail` doctests in the crate docs.
