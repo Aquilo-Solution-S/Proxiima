@@ -58,6 +58,9 @@ pub struct GetMemoryReadRequest {
 pub struct GetMemoryReadResponse {
     pub memory: Option<MemorySnapshot>,
     pub neighbor_edges: Vec<Edge>,
+    /// Whether the local neighbor sample omitted edges in the requested scope.
+    /// Absent when neighbor edges were not requested.
+    pub neighbor_edges_truncated: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1009,22 +1012,27 @@ pub(in crate::engine) async fn get_memory_authorized(
     let Some(memory) = found.pop() else {
         return Err(ProtocolError::not_found("memory not found"));
     };
-    let neighbor_edges = if let Some(scope) = req.neighbor_edges.scope() {
-        super::pin_read::neighbor_edges_from_nodes(
+    let (neighbor_edges, neighbor_edges_truncated) = if let Some(scope) = req.neighbor_edges.scope()
+    {
+        let mut edges = super::pin_read::neighbor_edges_from_nodes(
             &ports.memory_read,
             owner_scope,
             read_owners,
             &[memory_id],
             scope,
-            NEIGHBOR_EDGE_LIMIT,
+            NEIGHBOR_EDGE_LIMIT + 1,
         )
-        .await?
+        .await?;
+        let truncated = edges.len() > NEIGHBOR_EDGE_LIMIT;
+        edges.truncate(NEIGHBOR_EDGE_LIMIT);
+        (edges, Some(truncated))
     } else {
-        Vec::new()
+        (Vec::new(), None)
     };
     Ok(GetMemoryReadResponse {
         memory: Some(memory),
         neighbor_edges,
+        neighbor_edges_truncated,
     })
 }
 
