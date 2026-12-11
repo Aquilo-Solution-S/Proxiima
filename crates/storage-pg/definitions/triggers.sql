@@ -366,6 +366,15 @@ CREATE CONSTRAINT TRIGGER memory_head_holder_evolution
     WHEN (NEW.owner_id IS DISTINCT FROM OLD.owner_id
           AND proxiima_core.schema_evolution_lane_open())
     EXECUTE FUNCTION proxiima_core.holder_reconcile('settles');
+-- The store's count of owner moves (`proxiima_core.memory_owner_moves()`): any
+-- write that moves a series to another owner counts it once the transaction
+-- commits, a rolled-back one counts nothing.
+DROP TRIGGER IF EXISTS memory_head_owner_moves ON proxiima_core.memory_head;
+CREATE CONSTRAINT TRIGGER memory_head_owner_moves
+    AFTER UPDATE OF owner_id ON proxiima_core.memory_head
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+    WHEN (NEW.owner_id IS DISTINCT FROM OLD.owner_id)
+    EXECUTE FUNCTION proxiima_core.count_memory_owner_move();
 CREATE OR REPLACE TRIGGER memory_head_changed_index_debt
     AFTER UPDATE OF t ON proxiima_core.memory_head
     FOR EACH ROW WHEN (OLD.t IS DISTINCT FROM NEW.t)

@@ -2831,6 +2831,33 @@ AS $function$
     SELECT moves FROM proxiima_core.memory_owner_move_count
 $function$;
 
+-- The deferred trigger memory_head_owner_moves adds one for each series whose
+-- head changed owner, so no path that moves a series can skip the count. A
+-- row hidden by row security would be an update of nothing, so it is refused.
+-- Moves hold their owners' fences exclusively, so two moves share no space and
+-- no holder counter row; only a move takes this row, so one that waits for it
+-- holds no lock the move holding it waits for.
+CREATE OR REPLACE FUNCTION proxiima_core.count_memory_owner_move()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'pg_catalog', 'proxiima_core', 'pg_temp'
+AS $function$
+DECLARE
+    previous_scope text := current_setting('app.proxiima_scope', true);
+BEGIN
+    PERFORM set_config('app.proxiima_scope', 'platform', true);
+    UPDATE proxiima_core.memory_owner_move_count SET moves = moves + 1;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'the owner move count is not visible to this transaction'
+            USING ERRCODE = 'PX002';
+    END IF;
+    PERFORM set_config('app.proxiima_scope', COALESCE(previous_scope, ''), true);
+    RETURN NULL;
+END;
+$function$;
+REVOKE ALL ON FUNCTION proxiima_core.count_memory_owner_move() FROM PUBLIC;
+
 -- The taker of the owner fence key for every caller but the erase, which
 -- takes its owner's fence through lock_owner_fence_for_erase, or
 -- lock_owner_fence_shared_for_erase for one source. Fences are

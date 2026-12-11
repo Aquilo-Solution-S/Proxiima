@@ -2352,6 +2352,64 @@ async fn transfer_does_not_move_a_handle_reused_after_complete_erase() {
     result.expect("handle reuse after complete erase was not fenced");
 }
 
+/// A write that changes a head's owner without the transfer helpers is
+/// counted too: the count is forced by the database, not called by each path.
+/// A rolled-back change adds nothing.
+#[tokio::test]
+async fn an_owner_change_outside_the_transfer_helpers_adds_one_move() {
+    let (db_name, pg) = fresh_pg().await;
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+        let permit = OwnerWritePermit::new_for_tests(owner, MemoryKind::Fact);
+        let pool = pg.pool_for_tests();
+        let written = pg.ingest_fact_atomic(&permit, &draft(), None).await?;
+        let taker = OwnerId::from(UserId::new(Uuid::now_v7()));
+        create_user(pool, taker.as_user()).await?;
+        assert_eq!(
+            owner_moves(&db_name).await?,
+            0,
+            "a fresh store moved no owner"
+        );
+
+        let mut rolled_back = pool.begin().await?;
+        sqlx::query("UPDATE proxiima_core.memory_head SET owner_id = $2 WHERE handle = $1")
+            .bind(written.handle)
+            .bind(taker.into_inner())
+            .execute(&mut *rolled_back)
+            .await?;
+        rolled_back.rollback().await?;
+        assert_eq!(
+            owner_moves(&db_name).await?,
+            0,
+            "a rolled-back owner change counts nothing"
+        );
+
+        sqlx::query("UPDATE proxiima_core.memory_head SET owner_id = $2 WHERE handle = $1")
+            .bind(written.handle)
+            .bind(taker.into_inner())
+            .execute(pool)
+            .await?;
+        assert_eq!(
+            owner_moves(&db_name).await?,
+            1,
+            "a committed owner change counts its series"
+        );
+        sqlx::query("UPDATE proxiima_core.memory_head SET t = t WHERE handle = $1")
+            .bind(written.handle)
+            .execute(pool)
+            .await?;
+        assert_eq!(
+            owner_moves(&db_name).await?,
+            1,
+            "a write that leaves the owner alone counts nothing"
+        );
+        Ok(())
+    }
+    .await;
+    let _ = drop_db(&db_name).await;
+    result.expect("an owner change outside the transfer helpers was not counted");
+}
+
 /// A caller can resolve a forgotten Memory under its prior owner after the
 /// series head has already moved elsewhere. Transfer must return clean
 /// `false` and leave every row untouched. The head DELETE
@@ -2381,6 +2439,7 @@ async fn transfer_is_unchanged_when_the_head_owner_is_already_lost() {
             .bind(usurper.into_inner())
             .execute(pool)
             .await?;
+        let moves_before = owner_moves(&db_name).await?;
         let destination_owner_before: i64 = sqlx::query_scalar(
             "SELECT count(*)::bigint FROM proxiima_core.owners WHERE owner_id = $1",
         )
@@ -2403,7 +2462,7 @@ async fn transfer_is_unchanged_when_the_head_owner_is_already_lost() {
         );
         assert_eq!(
             owner_moves(&db_name).await?,
-            0,
+            moves_before,
             "a transfer rolled back after its legs wrote counts no move"
         );
 
