@@ -29,14 +29,16 @@ inductive UnitKind where
 inductive Admission where
   | factWrite
   | fixedOwner
+  | erasedOwner
   | refuse
   deriving DecidableEq
 
-/-- Ordinary commands require Fact-write authority, maintenance commands require the fixed owner, and other units use their own verbs. -/
+/-- Ordinary commands require Fact-write authority, maintenance commands require the fixed owner, and goal work uses its own verbs. A system unit admits commands only after its series erase kept its transaction, and only of the owner it erased, so a host deletes its own rows about the erased series in the erase's transaction. -/
 def commandAdmission : UnitKind → Admission
   | .ordinary => .factWrite
   | .maintenance => .fixedOwner
-  | .goalWork | .system => .refuse
+  | .system => .erasedOwner
+  | .goalWork => .refuse
 
 /-- Results of dispatch after the write session has opened. -/
 inductive DispatchResult where

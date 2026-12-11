@@ -1253,7 +1253,7 @@
  [{"out": "factWrite", "in": ["ordinary"]},
   {"out": "fixedOwner", "in": ["maintenance"]},
   {"out": "refuse", "in": ["goalWork"]},
-  {"out": "refuse", "in": ["system"]}],
+  {"out": "erasedOwner", "in": ["system"]}],
  "Proxiima.HolderCaps.holderOf":
  [{"out": "spaceOwner", "in": ["personal", "member", "named"]},
   {"out": "spaceOwner", "in": ["personal", "member", "unnamed"]},

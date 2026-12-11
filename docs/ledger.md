@@ -3790,6 +3790,7 @@ stateDiagram-v2
 
 - factWrite
 - fixedOwner
+- erasedOwner
 - refuse
 
 **Dispatch result**: Results of dispatch after the write session has opened.
@@ -3830,9 +3831,9 @@ stateDiagram-v2
 | ordinary | factWrite |
 | maintenance | fixedOwner |
 | goalWork | refuse |
-| system | refuse |
+| system | erasedOwner |
 
-- command admission: Ordinary commands require Fact-write authority, maintenance commands require the fixed owner, and other units use their own verbs.
+- command admission: Ordinary commands require Fact-write authority, maintenance commands require the fixed owner, and goal work uses its own verbs. A system unit admits commands only after its series erase kept its transaction, and only of the owner it erased, so a host deletes its own rows about the erased series in the erase's transaction.
 
 | dispatch result | dispatch leaves unit usable |
 | --- | --- |
