@@ -752,6 +752,11 @@ pub const UNPAIRED_COLUMNS: &[(&str, &str)] = &[
     // and `goal_replay_identity.rs` pin it directly.
     ("goal", "edit_request"),
     ("goal_replay_declaration", "edit_request"),
+    // 0091 holds an edit's declaration to its predecessor in two typed
+    // columns; `migrations::an_edit_declaration_is_held_to_its_predecessor_and_series`
+    // pins them.
+    ("goal_replay_declaration", "prior_goal_t"),
+    ("goal_replay_declaration", "prior_handle"),
 ];
 
 fn names_relation(table: &str, relation: &str) -> bool {

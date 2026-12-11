@@ -803,3 +803,88 @@ async fn a_retained_result_holds_no_key_of_the_edit_that_wrote_it() {
         .expect("a fresh edit of the retained Goal under the same caller key");
     assert!(!resumed.idempotent_replay, "{resumed:?}");
 }
+
+/// A restore of an earlier release's data: the owner's edit declarations
+/// stored with a version no verb has anymore, written with the declaration
+/// guard off.
+async fn stored_by_an_earlier_release(goals: &PausedGoals) {
+    let mut tx = goals.admin.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let restored = sqlx::query(
+        "UPDATE proxiima_core.goal_replay_declaration
+            SET declaration = jsonb_set(declaration, '{version}', '0')
+          WHERE owner_id = $1 AND edit_request",
+    )
+    .bind(goals.owner.into_inner())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(restored.rows_affected(), 1, "the pause");
+}
+
+/// The exact retry of the owner's pause of `prior` finds its declaration and
+/// is refused as stored by an earlier release: it neither pauses again nor
+/// misses the key.
+async fn assert_retry_refused_as_an_earlier_releases(
+    goals: &PausedGoals,
+    engine: &proxiima_core::Engine,
+    prior: Uuid,
+) {
+    let versions = |admin: &sqlx::PgPool| {
+        let admin = admin.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM proxiima_core.goal")
+                .fetch_one(&admin)
+                .await
+                .unwrap()
+        }
+    };
+    let before = versions(&goals.admin).await;
+    let refused = engine
+        .transition_goal(&goals.authz, &owner_pause(goals.owner, GoalId::new(prior)))
+        .await
+        .expect_err("an earlier release's declaration answers only a refusal");
+    assert!(refused.to_string().contains("earlier release"), "{refused}");
+    assert_eq!(versions(&goals.admin).await, before, "no second pause");
+}
+
+/// `Proxiima.Goals.requestReplay`: an edit an earlier release declared moves
+/// with its predecessor, whose columns say where it hangs, so its key is found
+/// after a cutover that moves the predecessor and its pause apart.
+#[tokio::test]
+async fn an_earlier_releases_edit_is_found_after_its_goal_moves_to_a_new_series() {
+    let goals = paused_goals("proxiima_goal_earlier_release_new_series", 1).await;
+    stored_by_an_earlier_release(&goals).await;
+    let engine = cut_over(&goals, to_v2(evolve_into_new_series::<true>))
+        .await
+        .expect("cutover into new series");
+    let migrated_created: Uuid =
+        sqlx::query_scalar("SELECT t FROM proxiima_core.goal WHERE owner_id=$1 AND state='Active'")
+            .bind(goals.owner.into_inner())
+            .fetch_one(&goals.admin)
+            .await
+            .unwrap();
+    assert_retry_refused_as_an_earlier_releases(&goals, &engine, migrated_created).await;
+}
+
+/// The same when a later step moves the predecessor alone, which the old body
+/// of an earlier release's declaration could not follow.
+#[tokio::test]
+async fn an_earlier_releases_edit_is_found_after_a_later_step_moves_its_predecessor_alone() {
+    let goals = paused_goals("proxiima_goal_earlier_release_predecessor_alone", 1).await;
+    stored_by_an_earlier_release(&goals).await;
+    drop(
+        cut_over(&goals, split_by_state())
+            .await
+            .expect("split by state"),
+    );
+    let engine = cut_over(&goals, active_again())
+        .await
+        .expect("the active version moves alone");
+    let ((migrated_active, _), _) = active_and_paused(&goals).await;
+    assert_retry_refused_as_an_earlier_releases(&goals, &engine, migrated_active).await;
+}

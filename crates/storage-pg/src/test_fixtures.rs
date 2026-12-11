@@ -213,9 +213,12 @@ pub async fn stage_previous_head(
         "DROP INDEX proxiima_core.projection_owner_id_schema_id_memory_id_idx",
         "DROP INDEX proxiima_core.memory_via_idx",
         "DROP INDEX proxiima_core.memory_forgotten_owner_t_idx",
+        "ALTER TABLE proxiima_core.goal_replay_declaration
+             DROP COLUMN prior_goal_t,
+             DROP COLUMN prior_handle",
+        "ALTER TABLE proxiima_core.goal DROP CONSTRAINT goal_t_handle_owner_key",
         "DROP INDEX proxiima_core.goal_caller_request_key,
-             proxiima_core.goal_replay_declaration_caller_key,
-             proxiima_core.goal_replay_declaration_edit_key",
+             proxiima_core.goal_replay_declaration_caller_key",
         "ALTER TABLE proxiima_core.goal
              DROP COLUMN edit_request,
              ADD CONSTRAINT goal_owner_id_request_id_key UNIQUE (owner_id, request_id)",
@@ -1803,20 +1806,4 @@ pub fn goal_request_key(key: &str) -> crate::verbs::goal_timeseries::GoalRequest
         proxiima_core::verbs::goal_write::IdempotencyKey::new(key.to_owned())
             .expect("a fixture names a valid key"),
     )
-}
-
-/// The `request_id` an edit of the Goal series `goal` under the caller's
-/// `key` is declared with in the edits' key space (`edit_request`), for
-/// fixtures that insert a declaration an earlier binary wrote.
-///
-/// # Panics
-///
-/// When `key` is not a valid idempotency key.
-#[must_use]
-pub fn goal_edit_request_key(goal: uuid::Uuid, key: &str) -> String {
-    let key = goal_request_key(key).caller_key().clone();
-    crate::verbs::goal_timeseries::GoalRequestKey::Edit(
-        crate::verbs::goal_timeseries::GoalEditKey::new(goal, key),
-    )
-    .stored()
 }

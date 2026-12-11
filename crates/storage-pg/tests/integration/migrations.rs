@@ -2194,6 +2194,124 @@ async fn goal_replay_declaration_enforces_identity_and_cascade() {
     result.expect("Goal replay declaration constraint test failed");
 }
 
+/// An edit's declaration names its predecessor and series, and the database
+/// holds both to the Goal rows: `Proxiima.Goals.requestReplay`.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one fixture exercises each constraint an edit declaration is held to"
+)]
+async fn an_edit_declaration_is_held_to_its_predecessor_and_series() {
+    let db_name = format!("proxiima_test_{}", Uuid::now_v7().simple());
+    create_db(&db_name)
+        .await
+        .expect("PG is required for migrations tests");
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let pg = PgStorage::connect_for_tests(db_url(&db_name)).await?;
+        apply_current_migrations(&pg).await?;
+        let pool = pg.pool_for_tests();
+        let user = UserId::new(Uuid::now_v7());
+        let owner = user.into_inner();
+        create_user(pool, user).await?;
+        let predecessor = TestGoal::new("edit-predecessor")
+            .create(&pg, OwnerId::from(user))
+            .await?;
+        let other = TestGoal::new("edit-other-series")
+            .create(&pg, OwnerId::from(user))
+            .await?;
+        let result = TestGoal::new("edit-result")
+            .create(&pg, OwnerId::from(user))
+            .await?;
+        // Raw INSERT on purpose: each declaration breaks one constraint the edit writer's
+        // own columns would satisfy.
+        let insert = |edit: bool, key: &'static str, prior: Option<(Uuid, Uuid)>, owner: Uuid| {
+            sqlx::query(
+                "INSERT INTO proxiima_core.goal_replay_declaration
+                     (goal_t, owner_id, edit_request, request_id, prior_goal_t, prior_handle,
+                      declaration, edge_count)
+                 VALUES ($1, $2, $3, $4, $5, $6, '{}'::jsonb, 0)",
+            )
+            .bind(result.t)
+            .bind(owner)
+            .bind(edit)
+            .bind(key)
+            .bind(prior.map(|(t, _)| t))
+            .bind(prior.map(|(_, handle)| handle))
+            .execute(pool)
+        };
+        let constraint = |error: sqlx::Error| {
+            error
+                .as_database_error()
+                .and_then(|database| database.constraint().map(str::to_owned))
+        };
+        let own = Some((predecessor.t, predecessor.handle));
+        let refused = insert(true, "no-predecessor", None, owner).await.err();
+        assert_eq!(
+            refused.and_then(constraint).as_deref(),
+            Some("goal_replay_declaration_edit_prior_chk"),
+            "an edit names its predecessor"
+        );
+        let refused = insert(false, "caller-with-predecessor", own, owner)
+            .await
+            .err();
+        assert_eq!(
+            refused.and_then(constraint).as_deref(),
+            Some("goal_replay_declaration_edit_prior_chk"),
+            "a caller's key names none"
+        );
+        let refused = insert(
+            true,
+            "wrong-series",
+            Some((predecessor.t, other.handle)),
+            owner,
+        )
+        .await
+        .err();
+        assert_eq!(
+            refused.and_then(constraint).as_deref(),
+            Some("goal_replay_declaration_prior_fkey"),
+            "the predecessor is of the series the key is scoped to"
+        );
+        let refused = insert(true, "wrong-owner", own, Uuid::now_v7()).await.err();
+        assert!(refused.is_some(), "the predecessor is the owner's");
+        insert(true, "once-per-series", own, owner).await?;
+        let refused = insert(true, "once-per-series", own, owner).await.err();
+        assert_eq!(
+            refused.and_then(constraint).as_deref(),
+            Some("goal_replay_declaration_edit_key"),
+            "one edit per key and series"
+        );
+        // The same key in another series is another edit.
+        let other_edit = sqlx::query(
+            "INSERT INTO proxiima_core.goal_replay_declaration
+                 (goal_t, owner_id, edit_request, request_id, prior_goal_t, prior_handle,
+                  declaration, edge_count)
+             VALUES ($1, $2, true, 'once-per-series', $3, $4, '{}'::jsonb, 0)",
+        )
+        .bind(other.t)
+        .bind(owner)
+        .bind(other.t)
+        .bind(other.handle)
+        .execute(pool)
+        .await;
+        assert!(other_edit.is_ok(), "{other_edit:?}");
+        let refused = sqlx::query("DELETE FROM proxiima_core.goal WHERE t = $1")
+            .bind(predecessor.t)
+            .execute(pool)
+            .await
+            .err();
+        assert_eq!(
+            refused.and_then(constraint).as_deref(),
+            Some("goal_replay_declaration_prior_fkey"),
+            "a predecessor an edit names is not deleted from under it"
+        );
+        Ok(())
+    }
+    .await;
+    let _ = drop_db(&db_name).await;
+    result.expect("Goal edit declaration constraint test failed");
+}
+
 /// The checks of `goal_change_v1` refuse the rows they name.
 #[tokio::test]
 async fn goal_change_checks_refuse_the_rows_they_name() {

@@ -834,16 +834,10 @@ goal_test!(
             .create("replay-source-two", "replayable two", "also me")
             .await?;
         let recorded = Uuid::now_v7();
-        // The declaration sits under the key this release derives for an edit
-        // of the Goal and the row under its own id, as this release stores
+        // The declaration sits under the caller's key, scoped to the edited
+        // Goal's series, and the row under its own id, as this release stores
         // them; what an older binary wrote differently is the row's text and
         // the declaration's body.
-        let edit_key = |key: &str| {
-            proxiima_storage_pg::test_fixtures::goal_edit_request_key(
-                source_two.goal_handle.into_inner(),
-                key,
-            )
-        };
         // Raw INSERT on purpose: a transition row and declaration as an older binary recorded them, which the writer no longer produces
         sqlx::query(
             "INSERT INTO proxiima_core.goal
@@ -866,8 +860,9 @@ goal_test!(
         .await?;
         // Raw INSERT on purpose: a transition row and declaration as an older binary recorded them, which the writer no longer produces
         sqlx::query(
-            "INSERT INTO proxiima_core.goal_replay_declaration (goal_t, owner_id, edit_request, request_id, declaration, edge_count)
-         VALUES ($1, $2, true, $4, $3, 1)",
+            "INSERT INTO proxiima_core.goal_replay_declaration
+                 (goal_t, owner_id, edit_request, request_id, declaration, edge_count, prior_goal_t, prior_handle)
+         VALUES ($1, $2, true, $4, $3, 1, $5, $6)",
         )
         .bind(recorded)
         .bind(h.owner.into_inner())
@@ -878,7 +873,9 @@ goal_test!(
             "next_state": "Active",
             "authorship": "user",
         }))
-        .bind(edit_key("recorded-before"))
+        .bind("recorded-before")
+        .bind(source_two.goal_id.into_inner())
+        .bind(source_two.goal_handle.into_inner())
         .execute(pool)
         .await?;
         let before: i64 = sqlx::query_scalar("SELECT count(*)::bigint FROM proxiima_core.goal")
@@ -953,8 +950,9 @@ goal_test!(
         .await?;
         // Raw INSERT on purpose: a transition row and declaration as an older binary recorded them, which the writer no longer produces
         sqlx::query(
-            "INSERT INTO proxiima_core.goal_replay_declaration (goal_t, owner_id, edit_request, request_id, declaration, edge_count)
-         VALUES ($1, $2, true, $4, $3, 1)",
+            "INSERT INTO proxiima_core.goal_replay_declaration
+                 (goal_t, owner_id, edit_request, request_id, declaration, edge_count, prior_goal_t, prior_handle)
+         VALUES ($1, $2, true, $4, $3, 1, $5, $6)",
         )
         .bind(legacy)
         .bind(h.owner.into_inner())
@@ -965,7 +963,9 @@ goal_test!(
             "next_state": "Paused",
             "authorship": "user",
         }))
-        .bind(edit_key("recorded-pause"))
+        .bind("recorded-pause")
+        .bind(source_two.goal_id.into_inner())
+        .bind(source_two.goal_handle.into_inner())
         .execute(pool)
         .await?;
         let legacy_pause = h
@@ -984,18 +984,14 @@ goal_test!(
 
 // `Proxiima.Goals.requestReplay`: an edit's key has a key space of its own.
 goal_test!(
-    a_stored_create_key_spelled_like_an_edit_key_meets_no_edit,
+    a_stored_create_key_equal_to_an_edit_key_meets_no_edit,
     |h| async {
         // An earlier release stored a create's key unvalidated, so an owner may
-        // hold one of any length spelled like an edit's stored key. A pause
-        // under the key it scopes neither replays nor conflicts with that row.
+        // hold one of any length. A pause under that key neither replays nor
+        // conflicts with that row.
         let source = h.create("raw-alias-source", "aliased", "alias me").await?;
         let pool = h.pg.pool_for_tests();
         let key = "p".repeat(proxiima_core::verbs::goal_write::IdempotencyKey::MAX_CHARS);
-        let spelled = proxiima_storage_pg::test_fixtures::goal_edit_request_key(
-            source.goal_handle.into_inner(),
-            &key,
-        );
         let stored = Uuid::now_v7();
         // Raw INSERT on purpose: a create row an earlier binary recorded under
         // a key this release would not admit.
@@ -1007,7 +1003,7 @@ goal_test!(
         )
         .bind(stored)
         .bind(source.goal_id.into_inner())
-        .bind(&spelled)
+        .bind(&key)
         .execute(pool)
         .await?;
         sqlx::query(
@@ -1016,7 +1012,7 @@ goal_test!(
         )
         .bind(stored)
         .bind(h.owner.into_inner())
-        .bind(&spelled)
+        .bind(&key)
         .bind(serde_json::json!({
             "version": 1,
             "verb": "create",

@@ -598,26 +598,28 @@ CREATE OR REPLACE FUNCTION proxiima_core.schema_evolution_replay_guard()
 AS $function$
 BEGIN
     -- A declaration moves with its result, and an edit's also with its
-    -- predecessor alone.
-    IF NOT (
-        proxiima_core.schema_evolution_target_matches(
-            'goal', OLD.goal_t, NEW.goal_t,
-            (SELECT schema_id FROM proxiima_core.goal WHERE t = NEW.goal_t),
-            OLD.owner_id
-        )
-        OR (OLD.edit_request AND NEW.goal_t = OLD.goal_t
-            AND proxiima_core.schema_evolution_target_matches(
-                'goal', (OLD.declaration->>'prior_goal_id')::uuid,
-                (NEW.declaration->>'prior_goal_id')::uuid,
-                (SELECT schema_id FROM proxiima_core.goal
-                  WHERE t = (NEW.declaration->>'prior_goal_id')::uuid),
-                OLD.owner_id
-            ))
-    )
-       OR NEW.owner_id IS DISTINCT FROM OLD.owner_id
+    -- predecessor, each by the evolution that moved it: a later step can move
+    -- the predecessor alone. The predecessor's series follows it, and the key
+    -- never changes.
+    IF NEW.owner_id IS DISTINCT FROM OLD.owner_id
        OR NEW.edit_request IS DISTINCT FROM OLD.edit_request
-       -- An edit's key moves with its Goal's series; a caller's key never moves.
-       OR (NEW.request_id IS DISTINCT FROM OLD.request_id AND NOT OLD.edit_request)
+       OR NEW.request_id IS DISTINCT FROM OLD.request_id
+       OR (NEW.prior_goal_t IS DISTINCT FROM OLD.prior_goal_t AND NOT COALESCE(
+            proxiima_core.schema_evolution_target_matches(
+                'goal', OLD.prior_goal_t, NEW.prior_goal_t,
+                (SELECT schema_id FROM proxiima_core.goal WHERE t = NEW.prior_goal_t),
+                OLD.owner_id
+            ), false))
+       OR (NEW.prior_goal_t IS NOT DISTINCT FROM OLD.prior_goal_t
+           AND NEW.prior_handle IS DISTINCT FROM OLD.prior_handle)
+       OR NOT (
+            COALESCE(proxiima_core.schema_evolution_target_matches(
+                'goal', OLD.goal_t, NEW.goal_t,
+                (SELECT schema_id FROM proxiima_core.goal WHERE t = NEW.goal_t),
+                OLD.owner_id
+            ), false)
+            OR (NEW.goal_t = OLD.goal_t AND NEW.prior_goal_t IS DISTINCT FROM OLD.prior_goal_t)
+       )
     THEN
         RAISE EXCEPTION 'append-only: goal replay identity does not accept UPDATE'
             USING ERRCODE = 'PX002';
