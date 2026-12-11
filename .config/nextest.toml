@@ -16,3 +16,7 @@ failure-output = "immediate-final"
 success-output = "never"
 status-level = "fail"
 final-status-level = "fail"
+
+[profile.ci.junit]
+path = "junit.xml"
+store-failure-output = false
