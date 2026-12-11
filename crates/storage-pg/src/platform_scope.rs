@@ -424,29 +424,139 @@ pub async fn begin_migration_transaction(
     Ok(tx)
 }
 
+/// Open the platform transaction of one owner lifecycle write on `permit`'s
+/// owner, refused unless its sealed scope admits the write.
 pub(crate) async fn begin_owner_lifecycle_transaction(
     pool: &PgPool,
     platform: &PgPlatformScope,
     permit: &proxiima_core::storage_ports::OwnerWritePermit,
-) -> Result<Transaction<'static, Postgres>, StorageError> {
-    if let Some(scope) = permit.owner_scope() {
-        use proxiima_core::storage_ports::WriteAuthority;
-        let admitted = match permit.authority() {
-            WriteAuthority::Memory(kind) => scope.may_write(permit.owner(), kind),
-            WriteAuthority::Administration => scope.administers(permit.owner()),
-            WriteAuthority::GoalWork => false,
-        };
-        if !admitted {
-            return Err(refused(
-                "lifecycle owner is outside authenticated authority",
-            ));
-        }
-    } else {
+) -> Result<OwnerLifecycleTransaction, StorageError> {
+    use proxiima_core::storage_ports::WriteAuthority;
+    let Some(scope) = permit.owner_scope() else {
         return Err(refused(
             "authenticated OwnerScope is required for owner lifecycle maintenance",
         ));
+    };
+    let admitted = match permit.authority() {
+        WriteAuthority::Memory(kind) => scope.may_write(permit.owner(), kind),
+        WriteAuthority::Administration => scope.administers(permit.owner()),
+        WriteAuthority::GoalWork => false,
+    };
+    if !admitted {
+        return Err(refused(
+            "lifecycle owner is outside authenticated authority",
+        ));
     }
-    begin_platform_transaction(pool, platform).await
+    Ok(OwnerLifecycleTransaction {
+        tx: begin_platform_transaction(pool, platform).await?,
+        membership: permit.held_through_membership().then(|| MembershipRole {
+            platform: platform.clone(),
+            scope: scope.clone(),
+            owner: *permit.owner(),
+            authority: permit.authority(),
+        }),
+    })
+}
+
+/// The platform transaction of one owner lifecycle write. Its commit
+/// checks the role the caller holds then, not the one sealed when it
+/// authenticated: a Group role ([`MembershipRole`]) is read again under the
+/// membership fence before the transaction commits.
+pub(crate) struct OwnerLifecycleTransaction {
+    tx: Transaction<'static, Postgres>,
+    membership: Option<MembershipRole>,
+}
+
+impl OwnerLifecycleTransaction {
+    /// Commit after the caller's current role admits the write.
+    ///
+    /// # Errors
+    ///
+    /// `Forbidden` when the caller no longer holds a Group role that admits
+    /// the write; nothing is committed. Database errors as on any commit.
+    pub(crate) async fn commit(mut self) -> Result<(), StorageError> {
+        if let Some(membership) = &self.membership {
+            membership.admit(&mut self.tx).await?;
+        }
+        crate::write_wake::commit(self.tx).await
+    }
+
+    /// Roll back: the write changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Database errors of the rollback.
+    pub(crate) async fn rollback(self) -> Result<(), StorageError> {
+        self.tx.rollback().await.map_err(map_err)
+    }
+
+    /// The transaction and the Group role its commit must still admit, for
+    /// a write session that commits the transaction itself.
+    pub(crate) fn into_parts(self) -> (Transaction<'static, Postgres>, Option<MembershipRole>) {
+        (self.tx, self.membership)
+    }
+}
+
+impl std::ops::Deref for OwnerLifecycleTransaction {
+    type Target = Transaction<'static, Postgres>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.tx
+    }
+}
+
+impl std::ops::DerefMut for OwnerLifecycleTransaction {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.tx
+    }
+}
+
+/// A lifecycle write's caller role held through Group membership
+/// ([`proxiima_core::storage_ports::OwnerWritePermit::held_through_membership`]).
+pub(crate) struct MembershipRole {
+    platform: PgPlatformScope,
+    scope: proxiima_core::OwnerScope,
+    owner: proxiima_core::OwnerId,
+    authority: proxiima_core::storage_ports::WriteAuthority,
+}
+
+impl MembershipRole {
+    /// Read the caller's membership again on `tx`, holding the owner and
+    /// membership fences through its commit, and refuse the write unless
+    /// the sealed role met with the current one still admits it. Call it
+    /// after every other lock the write takes on the owner.
+    ///
+    /// # Errors
+    ///
+    /// `Forbidden` when the current role does not admit the write;
+    /// `Retryable` when a membership change moved the footprint.
+    pub(crate) async fn admit(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+    ) -> Result<(), StorageError> {
+        use proxiima_core::storage_ports::WriteAuthority;
+        let roles = crate::ports::goal_collaboration::membership_roles(
+            &self.platform,
+            tx,
+            &self.scope,
+            &[self.owner],
+            &[],
+        )
+        .await?;
+        let role = crate::ports::goal_collaboration::current_role(&self.scope, &roles, self.owner);
+        let admitted = role.is_some_and(|role| match self.authority {
+            WriteAuthority::Memory(kind) => role.may_write(kind),
+            WriteAuthority::Administration => role.administers(),
+            WriteAuthority::GoalWork => false,
+        });
+        if admitted {
+            Ok(())
+        } else {
+            Err(StorageError::Forbidden(
+                "the caller's current role on the owner does not admit this write".into(),
+            ))
+        }
+    }
 }
 
 #[cfg(test)]

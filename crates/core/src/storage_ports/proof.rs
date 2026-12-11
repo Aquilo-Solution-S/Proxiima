@@ -49,6 +49,9 @@ pub struct OwnerWritePermit {
     delegated: Option<DelegatedWriteGuard>,
     /// The host's read set, minted from the authorizing context (#677).
     reads: crate::authz::BoundReadSet,
+    /// Whether the role on `owner` is held through the subject's stored
+    /// Group membership ([`Self::held_through_membership`]).
+    held_through_membership: bool,
     _private: (),
 }
 
@@ -348,6 +351,7 @@ impl OwnerWritePermit {
             transfer_destination: None,
             delegated: None,
             reads: crate::authz::BoundReadSet::default(),
+            held_through_membership: false,
             _private: (),
         }
     }
@@ -379,7 +383,33 @@ impl OwnerWritePermit {
             transfer_destination: Some(destination),
             delegated: None,
             reads: crate::authz::BoundReadSet::default(),
+            held_through_membership: false,
             _private: (),
+        }
+    }
+
+    /// The permit `authz` was admitted on for `authority` on `owner`.
+    ///
+    /// A direct bearer's role on an owner other than its own personal space
+    /// comes from its stored Group membership; a forwarded, delegated or
+    /// system context's role does not.
+    #[must_use]
+    pub(crate) fn authorized(
+        owner: OwnerId,
+        authority: WriteAuthority,
+        authz: &crate::AuthzContext,
+    ) -> Self {
+        let held_through_membership = authz.auth_path() == crate::AuthPath::HostBearer
+            && authz.verified_forwarded_owner().is_none()
+            && owner != OwnerId::from(authz.subject());
+        Self {
+            held_through_membership,
+            ..Self::new(
+                owner,
+                authority,
+                authz.owner_scope().cloned(),
+                authz.bound_reads(),
+            )
         }
     }
 
@@ -399,6 +429,7 @@ impl OwnerWritePermit {
             transfer_destination: None,
             delegated: None,
             reads,
+            held_through_membership: false,
             _private: (),
         }
     }
@@ -432,6 +463,7 @@ impl OwnerWritePermit {
                 expires_at,
             }),
             reads,
+            held_through_membership: false,
             _private: (),
         }
     }
@@ -498,6 +530,15 @@ impl OwnerWritePermit {
     pub fn owner_scope(&self) -> Option<&OwnerScope> {
         self.owner_scope.as_ref()
     }
+
+    /// Whether the role this permit was admitted on is held through the
+    /// subject's stored Group membership, which a membership change can
+    /// remove while the write runs. A backend re-reads that role in the
+    /// transaction that commits an owner lifecycle write.
+    #[must_use]
+    pub const fn held_through_membership(&self) -> bool {
+        self.held_through_membership
+    }
 }
 
 /// Sealed carrier of an admitted group move: administration and management
@@ -556,6 +597,7 @@ impl GroupMovePermit {
             transfer_destination: None,
             delegated: None,
             reads: crate::authz::BoundReadSet::default(),
+            held_through_membership: false,
             _private: (),
         };
         Self::new(admin, caller).expect("a group move leaves the caller's personal space")

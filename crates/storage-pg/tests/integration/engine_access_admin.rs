@@ -277,7 +277,9 @@ async fn access_admin_membership_and_transfer_require_manage_not_just_write() ->
     );
     assert_eq!(w.owner_of(entity).await?, group_owner, "nothing moved");
 
-    // manage == true (Role::admin) passes both gates and the writes land.
+    // manage == true (Role::admin) passes both gates and the writes land;
+    // the source role is stored membership, re-read as the transfer commits.
+    add_member(w.pg.pool_for_tests(), group, caller, Relation::Admin).await?;
     let admin_authz = holding(
         caller,
         [
@@ -309,6 +311,13 @@ async fn access_admin_transfer_resolves_a_narrowed_destination_out_of_band() -> 
     let w = World::new("engine_access_narrowed").await;
     let caller = user();
     let source = OwnerId::from(w.group().await?);
+    add_member(
+        w.pg.pool_for_tests(),
+        GroupId::new(source.into_inner()),
+        caller,
+        Relation::Admin,
+    )
+    .await?;
     let narrowed = holding(caller, [(source, Role::admin())]);
     assert!(
         narrowed
@@ -359,6 +368,14 @@ async fn access_admin_transfer_refuses_a_delegated_context_before_the_membership
     // Admin on the destination in storage: the authority the grant must NOT be
     // able to borrow.
     add_member(w.pg.pool_for_tests(), destination, caller, Relation::Admin).await?;
+    // The source role is stored membership, re-read as a transfer commits.
+    add_member(
+        w.pg.pool_for_tests(),
+        GroupId::new(source.into_inner()),
+        caller,
+        Relation::Admin,
+    )
+    .await?;
     let narrowed = |path| {
         authenticated_context(AuthzContext::for_subject_with_role(
             caller,
@@ -478,6 +495,7 @@ async fn a_group_move_needs_management_of_the_group() -> TestResult {
     assert_eq!(w.owner_of(memory).await?, group_owner, "nothing moved");
     assert_eq!(w.owner_of(own_memory).await?, OwnerId::from(caller));
 
+    add_member(w.pg.pool_for_tests(), group, caller, Relation::Admin).await?;
     let counts = w
         .engine
         .move_group_to_personal(&manager(AuthPath::HostBearer), group)

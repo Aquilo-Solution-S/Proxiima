@@ -26,13 +26,13 @@ pub(crate) async fn fenced_roles(
     if scope.goal_principal().is_none() {
         return Err(StorageError::NotFound);
     }
-    membership_roles(storage, tx, scope, owners, subjects).await
+    membership_roles(&storage.platform_scope, tx, scope, owners, subjects).await
 }
 
 /// The subject's current membership roles, with the owner fences of
 /// `owners` and the membership fences held on `tx` through commit.
 pub(crate) async fn membership_roles(
-    storage: &PgStorage,
+    platform: &crate::PgPlatformScope,
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     scope: &proxiima_core::OwnerScope,
     owners: &[OwnerId],
@@ -43,8 +43,7 @@ pub(crate) async fn membership_roles(
     }
     crate::access::fences::lock_owner_fences_shared_tx(tx, owners).await?;
     let people = vec![scope.subject()];
-    let mut authority = storage
-        .platform_scope
+    let mut authority = platform
         .authority_on_subjects(
             tx,
             crate::AuthorityTargets {

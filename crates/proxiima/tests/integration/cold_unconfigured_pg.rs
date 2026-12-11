@@ -96,9 +96,19 @@ async fn forget_without_s3_marks_the_row_and_hides_it_across_restart() -> TestRe
 
 async fn observe_forget(database: &str) -> TestResult<ForgetObservation> {
     let admin_pool = sqlx::PgPool::connect(&db_url(database)).await?;
-    let owner = OwnerId::from(GroupId::new(Uuid::now_v7()));
+    let group = GroupId::new(Uuid::now_v7());
+    let owner = OwnerId::from(group);
     let authz = host_context(owner, AuthPath::HostBearer);
     let initial = boot(database, owner).await?;
+    // The bearer's admin role is stored membership; the lifecycle writes
+    // re-read it at commit.
+    proxiima_storage_pg::test_fixtures::add_member(
+        &admin_pool,
+        group,
+        authz.subject(),
+        proxiima_core::Relation::Admin,
+    )
+    .await?;
     let expected = note("cold durability");
     let written = initial
         .host()

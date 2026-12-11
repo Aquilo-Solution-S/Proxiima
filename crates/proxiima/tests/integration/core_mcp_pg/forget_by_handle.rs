@@ -5,7 +5,6 @@
 
 use super::*;
 use proxiima::spiice::{AuthorizationHook, AuthzInput, AuthzOperation, AuthzVeto};
-use proxiima::testkit::SplitRoleDb;
 use std::sync::Mutex;
 
 /// Owners the hook vetoes every write on. Each test uses fresh owners.
@@ -48,21 +47,6 @@ impl SpiiceApp for WriteVetoApp {
             version: "1",
         }
     }
-}
-
-async fn storage(db: &SplitRoleDb) -> Result<PgStorage, Box<dyn std::error::Error>> {
-    Ok(PgStorage::connect_with_config(
-        db.runtime_url(),
-        proxiima_storage_pg::PgPoolConfig::from_env()?,
-        proxiima_storage_pg::PgTuning::from_env()?,
-        proxiima_storage_pg::PgPlatformScope::new(
-            sqlx::PgPool::connect(db.platform_url()).await?,
-            &["proxiima_core"],
-        )
-        .await?,
-        0,
-    )
-    .await?)
 }
 
 /// What a caller observes of a refused call, with the id it named replaced,

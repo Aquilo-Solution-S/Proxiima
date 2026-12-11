@@ -280,7 +280,12 @@ async fn note_head_owner_and_readable_scopes_enforce_personal_and_group_access()
 async fn pages_skip_forgotten_heads_and_reject_invalid_prefixes() -> TestResult {
     let fixture = ExampleEngine::new("sidecar_heads_pages", |_| {}).await;
     let owner = owner();
-    let authz = authz(&[owner]);
+    // The caller is the owner itself, which holds the personal role; a
+    // forget by anyone else re-reads a stored Group membership at commit.
+    let authz = proxiima_core::test_fixtures::authenticated_context(AuthzContext::for_subject(
+        UserId::new(owner.into_inner()),
+        AuthPath::HostBearer,
+    ));
     let notebook = fixture.notebook(&owner).await;
     let mut expected = Vec::new();
     for key in ["first", "second", "third", "fourth"] {

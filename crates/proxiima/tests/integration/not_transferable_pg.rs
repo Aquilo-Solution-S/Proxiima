@@ -233,6 +233,15 @@ async fn a_group_move_leaves_a_sealed_stamp_in_the_group_and_counts_it() {
         [(group_owner, Role::admin())],
         AuthPath::HostBearer,
     ));
+    // The manager's admin role is stored membership, re-read at commit.
+    proxiima_storage_pg::test_fixtures::add_member(
+        &harness.pool,
+        group,
+        caller,
+        proxiima_core::Relation::Admin,
+    )
+    .await
+    .expect("the caller is stored as the group's admin");
     let sealed = remember_sealed_as(&harness, &manager, group_owner).await;
     let plain = StampV1 {
         mark: "plain-mark".to_owned(),

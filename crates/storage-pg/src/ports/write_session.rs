@@ -258,6 +258,9 @@ struct SeriesEraseState {
     owner: proxiima_core::OwnerId,
     pool: sqlx::PgPool,
     platform: crate::PgPlatformScope,
+    /// The caller's Group role the erase was admitted on, which `commit`
+    /// reads again before the transaction commits.
+    membership: Option<crate::platform_scope::MembershipRole>,
     /// Where the erased vectors live; `commit` pays their debt first.
     vectors: crate::vector_index::StoreVectors,
     ran: bool,
@@ -380,7 +383,10 @@ impl WriteSessionFactory for PgStorage {
         // Platform scope: the erase reaches captured publication records by
         // `t` across original owners, which owner RLS would filter out
         // silently. The owner still comes from the sealed permit.
-        let mut tx = self.owner_maintenance_transaction(permit).await?;
+        let (mut tx, membership) = self
+            .owner_maintenance_transaction(permit)
+            .await?
+            .into_parts();
         // Bounded waits from the first lock on, as the owner erase does: a
         // lock this erase cannot get is a 55P03 in five seconds, which the
         // caller retries, not a five-minute stall behind a writer.
@@ -410,6 +416,7 @@ impl WriteSessionFactory for PgStorage {
                 owner: *permit.owner(),
                 pool: self.pool.clone(),
                 platform: self.platform_scope.clone(),
+                membership,
                 vectors: self.vectors.clone(),
                 ran: false,
                 cold_purge: verbs::forget::ColdPurgePlan::default(),
@@ -869,6 +876,9 @@ impl WriteSession for PgWriteSession {
                     ));
                 }
                 Err(crate::vector_index::SettleDebtError::Storage(error)) => return Err(error),
+            }
+            if let Some(membership) = &state.membership {
+                membership.admit(&mut tx).await?;
             }
         }
         crate::write_wake::commit(tx).await?;

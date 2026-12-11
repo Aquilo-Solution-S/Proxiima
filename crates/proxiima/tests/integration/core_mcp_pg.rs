@@ -552,6 +552,24 @@ fn space_authz(subject: OwnerId, owners: Vec<OwnerId>, group_role: Role) -> Reso
     ))
 }
 
+/// A storage handle on `db`'s runtime role, for seeding rows the engine writes.
+async fn storage(
+    db: &proxiima::testkit::SplitRoleDb,
+) -> Result<PgStorage, Box<dyn std::error::Error>> {
+    Ok(PgStorage::connect_with_config(
+        db.runtime_url(),
+        proxiima_storage_pg::PgPoolConfig::from_env()?,
+        proxiima_storage_pg::PgTuning::from_env()?,
+        proxiima_storage_pg::PgPlatformScope::new(
+            sqlx::PgPool::connect(db.platform_url()).await?,
+            &["proxiima_core"],
+        )
+        .await?,
+        0,
+    )
+    .await?)
+}
+
 async fn seed_group_membership(
     pg: &PgStorage,
     space_owner: &OwnerId,

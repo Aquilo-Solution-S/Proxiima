@@ -487,7 +487,10 @@ impl Engine {
                 &embedding_spaces,
             )
             .await
-            .map_err(|err| storage_error("transfer_to_owner", &err))?;
+            .map_err(|err| match err {
+                StorageError::Forbidden(reason) => ProtocolError::forbidden(reason),
+                other => storage_error("transfer_to_owner", &other),
+            })?;
 
         if !transferred {
             return Err(ProtocolError::not_found(

@@ -226,12 +226,7 @@ impl Engine {
                 authz.bound_reads(),
             )
         } else {
-            OwnerWritePermit::new(
-                resolved,
-                need,
-                authz.owner_scope().cloned(),
-                authz.bound_reads(),
-            )
+            OwnerWritePermit::authorized(resolved, need, authz)
         };
         // `Proxiima.Authentication.enginePermits`.
         Ok(WritePermit { owner_write })
