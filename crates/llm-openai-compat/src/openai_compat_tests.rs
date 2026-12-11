@@ -551,7 +551,7 @@ fn retry_after(value: Option<&str>, now: std::time::SystemTime) -> Option<std::t
     if let Some(value) = value {
         headers.insert(
             reqwest::header::RETRY_AFTER,
-            value.parse().expect("test header"),
+            reqwest::header::HeaderValue::from_bytes(value.as_bytes()).expect("test header bytes"),
         );
     }
     super::retry_after_delay(&headers, now)

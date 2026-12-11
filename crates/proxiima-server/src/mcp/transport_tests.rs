@@ -2785,19 +2785,29 @@ async fn initialize_requesting_2026_07_28_is_answered_with_2025_11_25() {
     );
 }
 
-/// Issue AQS/aquilo#9484: Claude Code on `2026-07-28` rejected
-/// `tools/list` for missing SEP-2549 cache hints. Every list carries
-/// them, on that revision and on the ones before it; each list is
-/// projected from the caller's token, so it is private and never fresh.
+/// SEP-2549 list hints first appear in `2026-07-28`. The catalog is
+/// projected from the caller's token, so that revision advertises a
+/// private scope and zero freshness.
 #[tokio::test]
-async fn list_results_carry_private_zero_ttl_cache_hints() {
-    for version in ["2026-07-28", "2025-11-25"] {
-        for method in ["tools/list", "resources/list", "resources/templates/list"] {
+async fn list_results_carry_private_zero_ttl_cache_hints_on_sep_2549() {
+    for (version, supports_hints) in [("2026-07-28", true), ("2025-11-25", false)] {
+        for (method, key) in [
+            ("tools/list", "tools"),
+            ("resources/list", "resources"),
+            ("resources/templates/list", "resourceTemplates"),
+        ] {
             let request = per_request_rpc(version, method, serde_json::json!({}));
             let message = first_message(mcp_service(), request).await;
             let context = format!("{version} {method}: {message}");
-            assert_eq!(message["result"]["ttlMs"], 0, "{context}");
-            assert_eq!(message["result"]["cacheScope"], "private", "{context}");
+            let result = &message["result"];
+            assert!(result[key].is_array(), "{context}");
+            if supports_hints {
+                assert_eq!(result["ttlMs"], 0, "{context}");
+                assert_eq!(result["cacheScope"], "private", "{context}");
+            } else {
+                assert!(result.get("ttlMs").is_none(), "{context}");
+                assert!(result.get("cacheScope").is_none(), "{context}");
+            }
         }
     }
 }
