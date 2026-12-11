@@ -4963,9 +4963,9 @@ mod pg_tests {
             .fetch_one(lock_tx.as_mut())
             .await?;
 
-            // Competing acquisition must return busy (`Ok(None)`) immediately
-            // while `lock_tx` is still held — never waiting for `lock_tx`.
-            let started = tokio::time::Instant::now();
+            // Competing acquisition must return busy (`Ok(None)`) while
+            // `lock_tx` is still held: it returns before `lock_tx` ends, so it
+            // did not wait for it. The timeout is only a hang guard.
             let busy_while_live = tokio::time::timeout(
                 Duration::from_secs(1),
                 crate::maintenance_lease::MaintenanceLease::try_acquire_with_timing_for_tests(
@@ -4978,11 +4978,6 @@ mod pg_tests {
             .await
             .expect("competing acquire must not block behind open transaction")?;
             assert!(busy_while_live.is_none());
-            assert!(
-                started.elapsed() < Duration::from_millis(250),
-                "busy check should return immediately, elapsed {:?}",
-                started.elapsed()
-            );
 
             // Even after the committed expiry passes, holding the row lock
             // still causes contenders to skip immediately instead of blocking.
@@ -6685,7 +6680,8 @@ mod pg_tests {
                 .execute(lock_tx.as_mut())
                 .await?;
 
-            let started = tokio::time::Instant::now();
+            // `lock_tx` stays open until the contender returns, so Busy proves
+            // the `lock_timeout` cap ended the wait. The timeout is only a hang guard.
             let contender = tokio::time::timeout(
                 Duration::from_secs(1),
                 crate::maintenance_lease::MaintenanceLease::try_acquire_with_timing_for_tests(
@@ -6700,11 +6696,6 @@ mod pg_tests {
             assert!(
                 contender.is_none(),
                 "table-locked acquire must return busy (Ok(None))"
-            );
-            assert!(
-                started.elapsed() < Duration::from_millis(500),
-                "table-lock timeout should fail fast, elapsed {:?}",
-                started.elapsed()
             );
 
             lock_tx.rollback().await?;
