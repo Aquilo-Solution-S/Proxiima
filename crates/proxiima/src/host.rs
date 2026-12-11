@@ -84,7 +84,7 @@ pub use proxiima_core::engine::{
 pub use proxiima_core::engine::{
     GetMemoriesReadRequest, GetMemoriesReadResponse, GetMemoryReadRequest, GetMemoryReadResponse,
     GoalCreatePayloadWriteRequest, GoalDecomposeRequest, GoalMarkAchievedRequest,
-    GoalModifyRequest, GoalTransitionRequest,
+    GoalModifyRequest, GoalTransitionRequest, PreparedGroupMove,
 };
 pub use proxiima_core::error::{ErrorCode, ProtocolError};
 /// Typed derived-memory writes; handles identify series and outcomes identify rows.

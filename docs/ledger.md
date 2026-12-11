@@ -5411,6 +5411,7 @@ stateDiagram-v2
 - resolveDestinationEmbeddings
 - vetoEachTransfer: Under both fences, the host's veto on each version's transfer, as a transfer of that memory asks it, for every series `transferAdmitted` admits; one refusal moves nothing.
 - moveAdmittedSeries: In the same transaction, move every series `transferAdmitted` admits, and count the rest and the group's Goals, which stay.
+- recheckCurrentRole: Re-read a caller's stored Group role for administration and management under the membership fences before commit.
 
 **current space key** = "current": The key selecting the session's current memory space.
 
@@ -5432,7 +5433,9 @@ stateDiagram-v2
 
 **captured transfer** = \[lockBothOwners, lockSeriesVersions, requireSelectedVersion, compareHeadOwner]: A stale capture cannot transfer a replacement series at the same handle.
 
-**group move order** = \[authorizeSource, applyVetoes, resolveDestinationEmbeddings, vetoEachTransfer, moveAdmittedSeries]: Group move admission steps, in order.
+**group move order** = \[authorizeSource, applyVetoes, resolveDestinationEmbeddings, vetoEachTransfer, moveAdmittedSeries, recheckCurrentRole]: Group move admission steps, in order.
+
+**host group move order** = \[authorizeSource, applyVetoes, resolveDestinationEmbeddings, recheckCurrentRole, vetoEachTransfer, moveAdmittedSeries]: A host-owned complete move checks the current Group role under the membership fences before it reads the census. It refuses records that cannot transfer. The host may end membership after the move in that same transaction.
 
 **group move fences** = \[lockBothOwners, compareHeadOwner]: Both owner fences, held exclusively, keep every writer off both owners' rows, so a group move takes no series lock and each head still moves by compare-and-set.
 

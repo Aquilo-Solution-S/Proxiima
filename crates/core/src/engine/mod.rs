@@ -34,7 +34,7 @@ use crate::storage_ports::{EngineStoragePorts, OwnerWritePermit};
 use crate::verbs::schema::SpiiceRegistryFrozen;
 
 pub use crate::storage_ports::{GoalWorkCommand, HostStateCommand, HostStateOutcome};
-pub use access_admin::GroupMemberPage;
+pub use access_admin::{GroupMemberPage, PreparedGroupMove};
 pub use embeddings::{
     EmbeddingDrainOutcome, reconcile_routed_owners, reconcile_routed_owners_until,
 };

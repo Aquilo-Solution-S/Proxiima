@@ -11,6 +11,7 @@ use super::upload_keys::{
     CANONICAL_PREFIX, TRANSFER_PREFIX, other_upload_implies_key_sql, upload_implied_keys_sql,
 };
 use crate::error::{map_err, with_bounded_retry};
+use crate::platform_scope::{MembershipRole, PgPlatformScope};
 use crate::verbs::fact_embeddings::{
     RouteSpaces, enqueue_series_head_in_tx, purge_series_embedding_spaces_in_tx,
 };
@@ -19,9 +20,10 @@ use proxiima_core::owner_inverse::OwnerSurfaces;
 use proxiima_core::spiice::{TransferLeg, TransferRule};
 use proxiima_core::storage_ports::{GroupMovePermit, MemoryTransferVeto};
 use proxiima_core::{
-    EntityId, EntityKind, GroupMoveCounts, MemoryId, OwnerId, PgIdent, SqlText, StorageError,
+    EntityId, EntityKind, GroupMoveCounts, MemoryId, OwnerId, PgIdent, PreparedGroupMove, SqlText,
+    StorageError,
 };
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{Acquire, PgPool, Postgres, Transaction};
 use std::collections::BTreeSet;
 
 pub(super) fn entity_kind(stored: &str) -> Result<EntityKind, StorageError> {
@@ -153,60 +155,154 @@ pub(crate) async fn move_group_to_personal(
     embeddings: RouteSpaces<'_>,
     veto: &MemoryTransferVeto<'_>,
 ) -> Result<GroupMoveCounts, StorageError> {
-    let (from_owner, to_owner) = (*permit.group(), permit.destination());
-    if let TransferLeg::Refused { .. } = surfaces.transfer_leg(MEMORY_SPINE) {
-        return Err(refuse_untransferable_entity(surfaces, MEMORY_SPINE));
-    }
-    let (from_id, to_id) = (from_owner.into_inner(), to_owner.into_inner());
     with_bounded_retry(move || async move {
-        let mut tx = crate::platform_scope::begin_owner_lifecycle_transaction(
+        let (mut tx, membership) = crate::platform_scope::begin_owner_lifecycle_transaction(
             pool,
             platform,
             permit.group_permit(),
         )
-        .await?;
-        // As for a transfer: the destination's route revision lock, then
-        // both fences, then the destination's owner row.
-        let route = crate::verbs::fact_embeddings::admit_route_revision_tx(
-            tx.as_mut(),
-            &to_owner,
-            embeddings.spaces,
+        .await?
+        .into_parts();
+        let counts = move_group_rows(
+            &mut tx,
+            *permit.group(),
+            permit.destination(),
+            surfaces,
+            embeddings,
+            veto,
+            MoveExtent::Eligible,
         )
         .await?;
-        lock_owner_fences_exclusive_tx(&mut tx, &[from_owner, to_owner]).await?;
-        ensure_owner_row(tx.as_mut(), &to_owner).await?;
-        let (moving, mut counts) = group_series(&mut tx, surfaces, from_id).await?;
-        for t in moving.iter().flat_map(|series| &series.ts) {
-            veto(MemoryId::new(*t)).map_err(|AuthzVeto(reason)| StorageError::Forbidden(reason))?;
+        if let Some(role) = membership {
+            role.admit_group_move(&mut tx).await?;
         }
-        let handles: Vec<uuid::Uuid> = moving.iter().map(|series| series.handle).collect();
-        move_cited_objects(&mut tx, surfaces, &handles, from_id, to_id).await?;
-        for series in &moving {
-            let locked = LockedSeries {
-                handle: series.handle,
-                ts: &series.ts,
-                head_t: series.head_t,
-            };
-            if !move_series_rows(&mut tx, surfaces, locked, from_id, to_id, embeddings).await? {
-                return Err(StorageError::Retryable(
-                    "a series left the group while the move held its owner fence".into(),
-                ));
-            }
-            counts.moved += 1;
-        }
-        let goals: i64 = sqlx::query_scalar(
-            "SELECT count(*)::bigint FROM proxiima_core.goal_head WHERE owner_id = $1",
-        )
-        .bind(from_id)
-        .fetch_one(tx.as_mut())
-        .await
-        .map_err(map_err)?;
-        counts.goals = crate::sidecars::int_to_u64(goals, "group goal count")?;
-        route.persist(tx.as_mut()).await?;
-        tx.commit().await?;
+        crate::write_wake::commit(tx).await?;
         Ok(counts)
     })
     .await
+}
+
+impl PgPlatformScope {
+    /// Move the group's entire memory space into the caller's own space on
+    /// the host's read-committed platform transaction. Recheck the caller's
+    /// current Group role under fences held until the enclosing transaction
+    /// ends. This lets the host end the membership as part of the same write.
+    ///
+    /// Commit the enclosing transaction through
+    /// [`crate::commit_with_holder_caps`] so the destination's holdings are
+    /// checked. A failure rolls back the move's savepoint. Retryable errors
+    /// require the host to retry the whole transaction.
+    ///
+    /// # Errors
+    /// The caller lost administration or management, a transfer veto was
+    /// raised, any memory or Goal must stay, or storage refused the move.
+    pub async fn move_whole_group_to_personal_on(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        movement: &PreparedGroupMove<'_>,
+    ) -> Result<u64, StorageError> {
+        let membership = MembershipRole::for_group_move(self, movement)?;
+        let mut move_tx = tx.begin().await.map_err(map_err)?;
+        let result = async {
+            self.bind_transaction(&mut move_tx).await?;
+            let counts = move_group_rows(
+                &mut move_tx,
+                movement.group(),
+                movement.destination(),
+                movement.surfaces(),
+                RouteSpaces {
+                    spaces: movement.embedding_spaces(),
+                    non_embeddable_schemas: movement.non_embeddable_schemas(),
+                },
+                &|memory| movement.check_transfer(memory),
+                MoveExtent::Whole(&membership),
+            )
+            .await?;
+            Ok::<_, StorageError>(counts)
+        }
+        .await;
+        let counts = match result {
+            Ok(counts) => counts,
+            Err(error) => {
+                move_tx.rollback().await.map_err(map_err)?;
+                return Err(error);
+            }
+        };
+        move_tx.commit().await.map_err(map_err)?;
+        Ok(counts.moved)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MoveExtent<'a> {
+    Eligible,
+    Whole(&'a MembershipRole),
+}
+
+async fn move_group_rows(
+    tx: &mut Transaction<'_, Postgres>,
+    from_owner: OwnerId,
+    to_owner: OwnerId,
+    surfaces: &OwnerSurfaces,
+    embeddings: RouteSpaces<'_>,
+    veto: &MemoryTransferVeto<'_>,
+    extent: MoveExtent<'_>,
+) -> Result<GroupMoveCounts, StorageError> {
+    if let TransferLeg::Refused { .. } = surfaces.transfer_leg(MEMORY_SPINE) {
+        return Err(refuse_untransferable_entity(surfaces, MEMORY_SPINE));
+    }
+    let (from_id, to_id) = (from_owner.into_inner(), to_owner.into_inner());
+    // As for a transfer: the destination's route revision, then both fences.
+    let route = crate::verbs::fact_embeddings::admit_route_revision_tx(
+        tx.as_mut(),
+        &to_owner,
+        embeddings.spaces,
+    )
+    .await?;
+    lock_owner_fences_exclusive_tx(tx, &[from_owner, to_owner]).await?;
+    // `Proxiima.OwnerAuthority.hostGroupMoveOrder`: an attached move checks the
+    // role before exposing its census or invoking per-memory hooks. The
+    // membership fences hold through the enclosing transaction's commit.
+    if let MoveExtent::Whole(membership) = extent {
+        membership.admit_group_move(tx).await?;
+    }
+    let (moving, mut counts) = group_series(tx, surfaces, from_id).await?;
+    let goals: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM proxiima_core.goal_head WHERE owner_id = $1",
+    )
+    .bind(from_id)
+    .fetch_one(tx.as_mut())
+    .await
+    .map_err(map_err)?;
+    counts.goals = crate::sidecars::int_to_u64(goals, "group goal count")?;
+    if matches!(extent, MoveExtent::Whole(_))
+        && (counts.not_transferable != 0 || counts.linked_to_goal != 0 || counts.goals != 0)
+    {
+        return Err(StorageError::Conflict(
+            "some group records cannot transfer".into(),
+        ));
+    }
+    for t in moving.iter().flat_map(|series| &series.ts) {
+        veto(MemoryId::new(*t)).map_err(|AuthzVeto(reason)| StorageError::Forbidden(reason))?;
+    }
+    ensure_owner_row(tx.as_mut(), &to_owner).await?;
+    let handles: Vec<uuid::Uuid> = moving.iter().map(|series| series.handle).collect();
+    move_cited_objects(tx, surfaces, &handles, from_id, to_id).await?;
+    for series in &moving {
+        let locked = LockedSeries {
+            handle: series.handle,
+            ts: &series.ts,
+            head_t: series.head_t,
+        };
+        if !move_series_rows(tx, surfaces, locked, from_id, to_id, embeddings).await? {
+            return Err(StorageError::Retryable(
+                "a series left the group while the move held its owner fence".into(),
+            ));
+        }
+        counts.moved += 1;
+    }
+    route.persist(tx.as_mut()).await?;
+    Ok(counts)
 }
 
 /// One series of a group, as the census read it under the group's fence.
