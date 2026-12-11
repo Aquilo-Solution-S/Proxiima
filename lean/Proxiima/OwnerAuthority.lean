@@ -374,12 +374,19 @@ inductive GroupMoveStep where
   | vetoEachTransfer
   /-- In the same transaction, move every series `transferAdmitted` admits, and count the rest and the group's Goals, which stay. -/
   | moveAdmittedSeries
+  /-- Re-read a caller's stored Group role for administration and management under the membership fences before commit. -/
+  | recheckCurrentRole
   deriving DecidableEq
 
 /-- Group move admission steps, in order. -/
 def groupMoveOrder : List GroupMoveStep :=
   [.authorizeSource, .applyVetoes, .resolveDestinationEmbeddings, .vetoEachTransfer,
-    .moveAdmittedSeries]
+    .moveAdmittedSeries, .recheckCurrentRole]
+
+/-- A host-owned complete move checks the current Group role under the membership fences before it reads the census. It refuses records that cannot transfer. The host may end membership after the move in that same transaction. -/
+def hostGroupMoveOrder : List GroupMoveStep :=
+  [.authorizeSource, .applyVetoes, .resolveDestinationEmbeddings, .recheckCurrentRole,
+    .vetoEachTransfer, .moveAdmittedSeries]
 
 /-- Both owner fences, held exclusively, keep every writer off both owners' rows, so a group move takes no series lock and each head still moves by compare-and-set. -/
 def groupMoveFences : List TransferFence := [.lockBothOwners, .compareHeadOwner]

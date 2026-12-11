@@ -13,7 +13,91 @@ use crate::storage_ports::{
 };
 use crate::{GroupId, MemoryId, OwnerId, UserId};
 
-use super::Engine;
+use super::{Engine, embeddings::WriteRouteGuard};
+
+/// The engine's admitted group move for a host-owned transaction.
+///
+/// ```compile_fail
+/// fn extract(movement: &proxiima_core::PreparedGroupMove<'_>) {
+///     let _ = &movement.permit;
+/// }
+/// ```
+pub struct PreparedGroupMove<'a> {
+    permit: GroupMovePermit,
+    surfaces: crate::owner_inverse::OwnerSurfaces,
+    spaces: crate::WriteSpaces,
+    engine: &'a Engine,
+    authz: &'a AuthzContext,
+    _route_guard: WriteRouteGuard,
+}
+
+impl std::fmt::Debug for PreparedGroupMove<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PreparedGroupMove")
+            .finish_non_exhaustive()
+    }
+}
+
+impl PreparedGroupMove<'_> {
+    /// The Group whose memories move.
+    #[must_use]
+    pub const fn group(&self) -> OwnerId {
+        *self.permit.group()
+    }
+
+    /// The authenticated caller's personal space.
+    #[must_use]
+    pub const fn destination(&self) -> OwnerId {
+        self.permit.destination()
+    }
+
+    /// The scope to meet with the current role for a stored membership.
+    #[must_use]
+    pub fn stored_group_scope(&self) -> Option<&crate::OwnerScope> {
+        let permit = self.permit.group_permit();
+        permit
+            .held_through_membership()
+            .then_some(permit.owner_scope())
+            .flatten()
+    }
+
+    /// The frozen registry's transfer rules.
+    #[must_use]
+    pub const fn surfaces(&self) -> &crate::owner_inverse::OwnerSurfaces {
+        &self.surfaces
+    }
+
+    /// The destination's embedding write route.
+    #[must_use]
+    pub const fn embedding_spaces(&self) -> &crate::WriteSpaces {
+        &self.spaces
+    }
+
+    /// Schemas the frozen registry excludes from embedding.
+    #[must_use]
+    pub fn non_embeddable_schemas(&self) -> &[String] {
+        self.engine.registry.non_embeddable_schema_ids()
+    }
+
+    /// Apply the host's transfer veto to a version selected under the fences.
+    ///
+    /// # Errors
+    /// The host refused the version's transfer.
+    pub fn check_transfer(&self, memory: MemoryId) -> Result<(), AuthzVeto> {
+        self.engine
+            .veto_and_observe_access_admin(
+                self.authz,
+                self.permit.group(),
+                self.permit.group(),
+                AuthzOperation::EntityTransfer {
+                    entity: EntityId::Memory(memory),
+                    to_owner: self.permit.destination(),
+                },
+            )
+            .map_err(|refused| AuthzVeto(refused.message))
+    }
+}
 
 /// One page of group members from [`Engine::list_members`], in the
 /// keyset total order `(member_user_id, relation)`.
@@ -525,6 +609,34 @@ impl Engine {
         authz: &AuthzContext,
         group: GroupId,
     ) -> Result<GroupMoveCounts, ProtocolError> {
+        let movement = self.prepare_group_move(authz, group).await?;
+        self.storage()
+            .access_admin
+            .owner_transfer
+            .move_group_to_personal(
+                &movement.permit,
+                movement.surfaces(),
+                movement.embedding_spaces(),
+                &|memory| movement.check_transfer(memory),
+            )
+            .await
+            .map_err(|err| match err {
+                StorageError::Forbidden(reason) => ProtocolError::forbidden(reason),
+                other => storage_error("move_group_to_personal", &other),
+            })
+    }
+
+    /// Admit a group move for execution inside a host-owned transaction.
+    /// Keep the preparation alive until that transaction completes.
+    ///
+    /// # Errors
+    /// As [`Self::move_group_to_personal`] for the sealed role, move veto,
+    /// and destination's embedding route.
+    pub async fn prepare_group_move<'a>(
+        &'a self,
+        authz: &'a AuthzContext,
+        group: GroupId,
+    ) -> Result<PreparedGroupMove<'a>, ProtocolError> {
         let group_owner = OwnerId::from(group);
         let admin = self.authorize_owner_admin(authz, &group_owner).await?;
         require_group_manage(authz, admin.owner())?;
@@ -536,29 +648,15 @@ impl Engine {
         )?;
         let permit = GroupMovePermit::new(admin.into_owner_write(), authz.subject())
             .ok_or_else(|| ProtocolError::forbidden("requires manage on this owner"))?;
-        let to_owner = permit.destination();
-        let (embedding_spaces, _write_guard) = self.write_route(&to_owner).await?;
-        let veto = |memory: MemoryId| {
-            self.veto_and_observe_access_admin(
-                authz,
-                permit.group(),
-                permit.group(),
-                AuthzOperation::EntityTransfer {
-                    entity: EntityId::Memory(memory),
-                    to_owner,
-                },
-            )
-            .map_err(|refused| AuthzVeto(refused.message))
-        };
-        self.storage()
-            .access_admin
-            .owner_transfer
-            .move_group_to_personal(&permit, &self.owner_surfaces(), &embedding_spaces, &veto)
-            .await
-            .map_err(|err| match err {
-                StorageError::Forbidden(reason) => ProtocolError::forbidden(reason),
-                other => storage_error("move_group_to_personal", &other),
-            })
+        let (spaces, route_guard) = self.write_route(&permit.destination()).await?;
+        Ok(PreparedGroupMove {
+            permit,
+            surfaces: self.owner_surfaces(),
+            spaces,
+            engine: self,
+            authz,
+            _route_guard: route_guard,
+        })
     }
 
     /// Receiving-side role precedence follows `Proxiima.OwnerAuthority.destinationRoute`.

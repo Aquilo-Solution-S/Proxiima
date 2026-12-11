@@ -431,30 +431,10 @@ pub(crate) async fn begin_owner_lifecycle_transaction(
     platform: &PgPlatformScope,
     permit: &proxiima_core::storage_ports::OwnerWritePermit,
 ) -> Result<OwnerLifecycleTransaction, StorageError> {
-    use proxiima_core::storage_ports::WriteAuthority;
-    let Some(scope) = permit.owner_scope() else {
-        return Err(refused(
-            "authenticated OwnerScope is required for owner lifecycle maintenance",
-        ));
-    };
-    let admitted = match permit.authority() {
-        WriteAuthority::Memory(kind) => scope.may_write(permit.owner(), kind),
-        WriteAuthority::Administration => scope.administers(permit.owner()),
-        WriteAuthority::GoalWork => false,
-    };
-    if !admitted {
-        return Err(refused(
-            "lifecycle owner is outside authenticated authority",
-        ));
-    }
+    let membership = MembershipRole::for_permit(platform, permit)?;
     Ok(OwnerLifecycleTransaction {
         tx: begin_platform_transaction(pool, platform).await?,
-        membership: permit.held_through_membership().then(|| MembershipRole {
-            platform: platform.clone(),
-            scope: scope.clone(),
-            owner: *permit.owner(),
-            authority: permit.authority(),
-        }),
+        membership,
     })
 }
 
@@ -521,6 +501,56 @@ pub(crate) struct MembershipRole {
 }
 
 impl MembershipRole {
+    pub(crate) fn for_permit(
+        platform: &PgPlatformScope,
+        permit: &proxiima_core::storage_ports::OwnerWritePermit,
+    ) -> Result<Option<Self>, StorageError> {
+        use proxiima_core::storage_ports::WriteAuthority;
+        let scope = permit.owner_scope().ok_or_else(|| {
+            refused("authenticated OwnerScope is required for owner lifecycle maintenance")
+        })?;
+        let admitted = match permit.authority() {
+            WriteAuthority::Memory(kind) => scope.may_write(permit.owner(), kind),
+            WriteAuthority::Administration => scope.administers(permit.owner()),
+            WriteAuthority::GoalWork => false,
+        };
+        if !admitted {
+            return Err(refused(
+                "lifecycle owner is outside authenticated authority",
+            ));
+        }
+        Ok(permit.held_through_membership().then(|| Self {
+            platform: platform.clone(),
+            scope: scope.clone(),
+            owner: *permit.owner(),
+            authority: permit.authority(),
+        }))
+    }
+
+    pub(crate) fn for_group_move(
+        platform: &PgPlatformScope,
+        movement: &proxiima_core::PreparedGroupMove<'_>,
+    ) -> Result<Self, StorageError> {
+        let scope = movement
+            .stored_group_scope()
+            .ok_or_else(|| StorageError::Forbidden("requires a current Group role".into()))?;
+        Ok(Self {
+            platform: platform.clone(),
+            scope: scope.clone(),
+            owner: movement.group(),
+            authority: proxiima_core::storage_ports::WriteAuthority::Administration,
+        })
+    }
+
+    /// Check the current administration and management required to move a group.
+    pub(crate) async fn admit_group_move(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+    ) -> Result<(), StorageError> {
+        self.admit_role(tx, |role| role.administers() && role.manages())
+            .await
+    }
+
     /// Read the caller's membership again on `tx`, holding the owner and
     /// membership fences through its commit, and refuse the write unless
     /// the sealed role met with the current one still admits it. Call it
@@ -535,6 +565,19 @@ impl MembershipRole {
         tx: &mut Transaction<'_, Postgres>,
     ) -> Result<(), StorageError> {
         use proxiima_core::storage_ports::WriteAuthority;
+        self.admit_role(tx, |role| match self.authority {
+            WriteAuthority::Memory(kind) => role.may_write(kind),
+            WriteAuthority::Administration => role.administers(),
+            WriteAuthority::GoalWork => false,
+        })
+        .await
+    }
+
+    async fn admit_role(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        admits: impl FnOnce(proxiima_core::Role) -> bool,
+    ) -> Result<(), StorageError> {
         let roles = crate::ports::goal_collaboration::membership_roles(
             &self.platform,
             tx,
@@ -544,12 +587,7 @@ impl MembershipRole {
         )
         .await?;
         let role = crate::ports::goal_collaboration::current_role(&self.scope, &roles, self.owner);
-        let admitted = role.is_some_and(|role| match self.authority {
-            WriteAuthority::Memory(kind) => role.may_write(kind),
-            WriteAuthority::Administration => role.administers(),
-            WriteAuthority::GoalWork => false,
-        });
-        if admitted {
+        if role.is_some_and(admits) {
             Ok(())
         } else {
             Err(StorageError::Forbidden(

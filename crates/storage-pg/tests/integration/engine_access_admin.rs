@@ -15,7 +15,7 @@ use proxiima_core::{
 use proxiima_pg_testkit::DbGuard;
 use proxiima_storage_pg::PgStorage;
 use proxiima_storage_pg::test_fixtures::{
-    TestMemory, add_member, create_group, create_user, fresh_pg, memory_owner,
+    TestGoal, TestMemory, add_member, create_group, create_user, fresh_pg, memory_owner,
 };
 use uuid::Uuid;
 
@@ -575,5 +575,99 @@ async fn a_veto_on_one_memorys_transfer_keeps_the_whole_group() -> TestResult {
     for memory in [free, kept] {
         assert_eq!(w.owner_of(memory).await?, group_owner, "nothing moved");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_complete_group_move_commits_or_rolls_back_with_host_membership_edits() -> TestResult {
+    let w = World::new("complete_group_move").await;
+    let group = w.group().await?;
+    let group_owner = OwnerId::from(group);
+    let caller = user();
+    let authz = holding(caller, [(group_owner, Role::admin())]);
+    add_member(w.pg.pool_for_tests(), group, caller, Relation::Admin).await?;
+    let memory = w.memory_of(group_owner).await?;
+    let movement = w.engine.prepare_group_move(&authz, group).await?;
+    let platform = w.pg.platform_scope_for_host();
+
+    let mut rolled_back = platform.begin().await?;
+    assert_eq!(
+        platform
+            .move_whole_group_to_personal_on(&mut rolled_back, &movement)
+            .await?,
+        1
+    );
+    proxiima_storage_pg::empty_group(&mut rolled_back, group).await?;
+    rolled_back.rollback().await?;
+    assert_eq!(w.owner_of(memory).await?, group_owner);
+
+    let mut committed = platform.begin().await?;
+    assert_eq!(
+        platform
+            .move_whole_group_to_personal_on(&mut committed, &movement)
+            .await?,
+        1
+    );
+    proxiima_storage_pg::empty_group(&mut committed, group).await?;
+    proxiima_storage_pg::commit_with_holder_caps(committed).await?;
+    assert_eq!(w.owner_of(memory).await?, OwnerId::from(caller));
+    let holdings =
+        proxiima_storage_pg::holder_holdings(&platform, &[OwnerId::from(caller)]).await?;
+    assert_eq!(holdings[0].1.memories, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_prepared_complete_group_move_refuses_a_former_admin() -> TestResult {
+    let w = World::new("complete_group_move_role").await;
+    let group = w.group().await?;
+    let owner = OwnerId::from(group);
+    let caller = user();
+    let authz = holding(caller, [(owner, Role::admin())]);
+    add_member(w.pg.pool_for_tests(), group, caller, Relation::Admin).await?;
+    let memory = w.memory_of(owner).await?;
+    let movement = w.engine.prepare_group_move(&authz, group).await?;
+    let platform = w.pg.platform_scope_for_host();
+
+    let mut removed = platform.begin().await?;
+    proxiima_storage_pg::empty_group(&mut removed, group).await?;
+    removed.commit().await?;
+
+    let mut tx = platform.begin().await?;
+    let result = platform
+        .move_whole_group_to_personal_on(&mut tx, &movement)
+        .await;
+    assert!(
+        matches!(result, Err(proxiima_core::StorageError::Forbidden(_))),
+        "{result:?}"
+    );
+    proxiima_storage_pg::commit_with_holder_caps(tx).await?;
+    assert_eq!(w.owner_of(memory).await?, owner);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_complete_group_move_refuses_if_a_goal_must_stay() -> TestResult {
+    let w = World::new("complete_group_move_goal").await;
+    let group = w.group().await?;
+    let owner = OwnerId::from(group);
+    let caller = user();
+    let authz = holding(caller, [(owner, Role::admin())]);
+    add_member(w.pg.pool_for_tests(), group, caller, Relation::Admin).await?;
+    let memory = w.memory_of(owner).await?;
+    TestGoal::new("a group goal").create(&w.pg, owner).await?;
+    let movement = w.engine.prepare_group_move(&authz, group).await?;
+    let platform = w.pg.platform_scope_for_host();
+
+    let mut tx = platform.begin().await?;
+    let result = platform
+        .move_whole_group_to_personal_on(&mut tx, &movement)
+        .await;
+    assert!(
+        matches!(result, Err(proxiima_core::StorageError::Conflict(_))),
+        "{result:?}"
+    );
+    proxiima_storage_pg::commit_with_holder_caps(tx).await?;
+    assert_eq!(w.owner_of(memory).await?, owner);
     Ok(())
 }
