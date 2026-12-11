@@ -114,6 +114,21 @@ fn roles() -> [(&'static str, Role); 10] {
     ]
 }
 
+/// A fresh member of `group` holding its widest relation. Goal work and a
+/// lifecycle write are judged again against the member's stored membership,
+/// so the role a test seals with [`context_of`] stays the limit.
+async fn stored_member(admin: &PgPool, group: OwnerId) -> TestResult<UserId> {
+    let member = UserId::new(Uuid::now_v7());
+    test_fixtures::add_member(
+        admin,
+        group.as_group(),
+        member,
+        proxiima_core::Relation::Admin,
+    )
+    .await?;
+    Ok(member)
+}
+
 fn context(group: OwnerId, role: Role) -> AuthzContext {
     context_of(UserId::new(Uuid::now_v7()), group, role)
 }
@@ -596,18 +611,7 @@ async fn assert_writes(
     role: Role,
     seeded: &Seeded,
 ) -> TestResult {
-    // Goal work by membership is judged again against the member's current
-    // membership; the host's word for the role is the limit, so the member
-    // holds the widest relation.
-    let subject = UserId::new(Uuid::now_v7());
-    test_fixtures::add_member(
-        admin,
-        group.as_group(),
-        subject,
-        proxiima_core::Relation::Admin,
-    )
-    .await?;
-    let authz = context_of(subject, group, role);
+    let authz = context_of(stored_member(admin, group).await?, group, role);
     let writes = |kind: EntityKind| writes(role, kind);
 
     let fact = remember(tools, &authz, group, &format!("{name} fact")).await;
@@ -791,6 +795,7 @@ async fn assert_upload(
 async fn assert_s3_writes(
     built: &BuiltProxiima,
     tools: &CoreMcpTools,
+    admin_pool: &PgPool,
     group: OwnerId,
     name: &str,
     role: Role,
@@ -874,6 +879,7 @@ async fn assert_s3_writes(
         &grounding,
     )
     .await?;
+    let forgetter = stored_member(admin_pool, group).await?;
     for (kind, target) in [
         (EntityKind::Perspective, perspective),
         (EntityKind::Abstraction, abstraction),
@@ -881,7 +887,7 @@ async fn assert_s3_writes(
     ] {
         let forgot = call(
             tools,
-            &context(group, role),
+            &context_of(forgetter, group, role),
             group,
             "core_forget",
             json!({"memory": target["handle"]}),
@@ -1018,7 +1024,7 @@ async fn every_role_acts_exactly_up_to_its_limit(
             assert_writes(&tools, &admin, group, name, role, &seeded).await?;
             assert_upload(&built, &admin, group, name, role).await;
             if with_s3 {
-                assert_s3_writes(&built, &tools, group, name, role).await?;
+                assert_s3_writes(&built, &tools, &admin, group, name, role).await?;
             }
         }
 
