@@ -85,11 +85,13 @@ async fn lock_goal_request(
 ) -> Result<(), StorageError> {
     sqlx::query(
         "SELECT pg_advisory_xact_lock(hashtextextended(
-                    'proxiima-goal-request:' || $1::text || ':' || $2::text || ':' || $3, 0))",
+                    'proxiima-goal-request:' || $1::text || ':' || $2::text || ':'
+                    || COALESCE($3::text, '') || ':' || $4, 0))",
     )
     .bind(owner.into_inner())
     .bind(request_id.edit_request())
-    .bind(request_id.stored())
+    .bind(request_id.series())
+    .bind(request_id.caller_key().as_str())
     .execute(&mut **tx)
     .await
     .map_err(crate::error::map_err)?;

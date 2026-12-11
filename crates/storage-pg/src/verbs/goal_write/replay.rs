@@ -555,22 +555,6 @@ pub(crate) fn rewrite_goal_replay(
     })
 }
 
-/// The Goal version a stored edit declaration names as its predecessor: the
-/// version an exact retry names, whose series scopes the edit's key.
-pub(crate) fn edit_predecessor(raw: &Value) -> Result<uuid::Uuid, StorageError> {
-    #[derive(Deserialize)]
-    struct Prior {
-        prior_goal_id: uuid::Uuid,
-    }
-    serde_json::from_value::<Prior>(raw.clone())
-        .map(|prior| prior.prior_goal_id)
-        .map_err(|error| {
-            internal(format!(
-                "Goal edit declaration names no predecessor: {error}"
-            ))
-        })
-}
-
 fn replay_declaration(command: ReplayCommand) -> ReplayDeclaration {
     ReplayDeclaration {
         version: command.verb().version(),
@@ -855,6 +839,7 @@ pub(super) async fn edit_request_key(
         .ok_or(StorageError::NotFound)?,
     };
     Ok(GoalRequestKey::Edit(GoalEditKey::new(
+        prior.into_inner(),
         goal,
         original.clone(),
     )))
@@ -925,7 +910,7 @@ pub(super) async fn resolve_goal_replay(
     macro_rules! probe {
         ($space:tt) => {
             concat!(
-                "SELECT g.t, g.handle, d.edge_count, d.declaration = $3::jsonb,
+                "SELECT g.t, g.handle, d.edge_count, d.declaration = $4::jsonb,
                         CASE WHEN d.declaration IS NOT NULL THEN
                           jsonb_build_object('version', d.declaration->'version', 'verb', d.declaration->'verb')
                         END",
@@ -939,7 +924,8 @@ pub(super) async fn resolve_goal_replay(
     };
     let row: Option<Probe> = sqlx::query_as(sql)
         .bind(owner.into_inner())
-        .bind(request_id.stored())
+        .bind(request_id.caller_key().as_str())
+        .bind(request_id.series())
         .bind(sqlx::types::Json(declaration))
         .fetch_optional(&mut *conn)
         .await
@@ -999,12 +985,15 @@ pub(super) async fn record_goal_replay_declaration(
         .map_err(|_| internal("Goal replay edge_count exceeds PostgreSQL integer"))?;
     sqlx::query(
         "INSERT INTO proxiima_core.goal_replay_declaration
-             (owner_id, edit_request, request_id, goal_t, declaration, edge_count)
-         VALUES ($1, $2, $3, $4, $5, $6)",
+             (owner_id, edit_request, request_id, prior_goal_t, prior_handle,
+              goal_t, declaration, edge_count)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
     )
     .bind(owner_id)
     .bind(key.edit_request())
-    .bind(key.stored())
+    .bind(key.caller_key().as_str())
+    .bind(key.prior())
+    .bind(key.series())
     .bind(outcome.goal_id.into_inner())
     .bind(sqlx::types::Json(declaration))
     .bind(edge_count)

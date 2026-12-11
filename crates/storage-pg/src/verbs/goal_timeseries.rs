@@ -18,11 +18,12 @@ use crate::verbs::memory_timeseries::ingest_unpinned_fact_at;
 
 pub const WRITE_ACT_SCHEMA: &str = "core/write-act-v1";
 
-/// The join from a stored request key (`$1` owner, `$2` key) to the Goal
-/// version it admitted, in one key space. A caller's key is found through its
-/// declaration or else its row; an edit's key lives only in its declaration.
-/// The space is SQL text, not a bound value, so even a generic plan reads that
-/// space's partial unique index.
+/// The join from a stored request key (`$1` owner, `$2` key, `$3` the series
+/// an edit's key is scoped to, none for a caller's) to the Goal version it
+/// admitted, in one key space. A caller's key is found through its declaration
+/// or else its row; an edit's key lives only in its declaration. The space is
+/// SQL text, not a bound value, so even a generic plan reads that space's
+/// partial unique index.
 macro_rules! goal_request_join {
     (caller) => {
         "
@@ -33,23 +34,25 @@ macro_rules! goal_request_join {
            LEFT JOIN proxiima_core.goal admitted
              ON admitted.owner_id = request.owner_id AND admitted.request_id = request.request_id
             AND NOT admitted.edit_request
-           JOIN proxiima_core.goal g ON g.t = COALESCE(d.goal_t, admitted.t)"
+           JOIN proxiima_core.goal g ON g.t = COALESCE(d.goal_t, admitted.t)
+          WHERE $3::uuid IS NULL"
     };
     (edit) => {
         "
            FROM proxiima_core.goal_replay_declaration d
            JOIN proxiima_core.goal g ON g.t = d.goal_t
-          WHERE d.owner_id = $1 AND d.request_id = $2 AND d.edit_request"
+          WHERE d.owner_id = $1 AND d.request_id = $2 AND d.edit_request AND d.prior_handle = $3"
     };
 }
 pub(crate) use goal_request_join;
 
 /// The key a Goal write is admitted under. An edit's key is the caller's key
-/// scoped to the Goal it edits, in a key space of its own (the `edit_request`
-/// column), so no caller's key meets it (`Proxiima.Goals.requestReplay`). It
-/// lives only in the edit's replay declaration: the version an edit writes
-/// stores its own id as its `request_id`, so no second copy of the key can go
-/// stale.
+/// scoped to the series of the Goal it edits, in a key space of its own (the
+/// `edit_request` column), so no caller's key meets it
+/// (`Proxiima.Goals.requestReplay`). It lives only in the edit's replay
+/// declaration, beside the predecessor and series the database holds it to:
+/// the version an edit writes stores its own id as its `request_id`, so no
+/// second copy of the key can go stale.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GoalRequestKey {
     Caller(IdempotencyKey),
@@ -59,30 +62,18 @@ pub enum GoalRequestKey {
 /// The key of an edit of one Goal; only this crate's edit verbs build it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GoalEditKey {
-    goal: Uuid,
+    /// The version the edit is made from.
+    prior: Uuid,
+    /// That version's series: the scope of the key.
+    series: Uuid,
     key: IdempotencyKey,
 }
 
 impl GoalEditKey {
-    /// The edit of the Goal series `goal` under the caller's `key`.
-    pub(crate) fn new(goal: Uuid, key: IdempotencyKey) -> Self {
-        Self { goal, key }
-    }
-
-    fn spelling(goal: Uuid, key: &str) -> String {
-        format!("{goal}:{key}")
-    }
-
-    /// The stored `request_id` of an edit once its Goal's series is `goal`:
-    /// schema evolution moves an edit's key with its series, so its exact
-    /// retry against the migrated version finds it.
-    pub(crate) fn rehomed(stored: &str, goal: Uuid) -> Result<String, StorageError> {
-        let key = stored
-            .split_once(':')
-            .filter(|(handle, _)| Uuid::parse_str(handle).is_ok())
-            .map(|(_, key)| key)
-            .ok_or_else(|| StorageError::Internal("a stored Goal edit key names no Goal".into()))?;
-        Ok(Self::spelling(goal, key))
+    /// The edit of version `prior`, of the Goal series `series`, under the
+    /// caller's `key`.
+    pub(crate) fn new(prior: Uuid, series: Uuid, key: IdempotencyKey) -> Self {
+        Self { prior, series, key }
     }
 }
 
@@ -92,11 +83,19 @@ impl GoalRequestKey {
         matches!(self, Self::Edit(_))
     }
 
-    /// The stored `request_id` within its key space.
-    pub(crate) fn stored(&self) -> String {
+    /// The series an edit's key is scoped to; a caller's key has none.
+    pub(crate) fn series(&self) -> Option<Uuid> {
         match self {
-            Self::Caller(key) => key.as_str().to_owned(),
-            Self::Edit(edit) => GoalEditKey::spelling(edit.goal, edit.key.as_str()),
+            Self::Caller(_) => None,
+            Self::Edit(edit) => Some(edit.series),
+        }
+    }
+
+    /// The version an edit is made from; a caller's key names none.
+    pub(crate) fn prior(&self) -> Option<Uuid> {
+        match self {
+            Self::Caller(_) => None,
+            Self::Edit(edit) => Some(edit.prior),
         }
     }
 
@@ -240,7 +239,8 @@ pub(crate) async fn load_goal_by_request_id(
     };
     let row = sqlx::query_as::<_, (Uuid, Uuid, Option<Uuid>)>(sql)
         .bind(owner.into_inner())
-        .bind(request_id.stored())
+        .bind(request_id.caller_key().as_str())
+        .bind(request_id.series())
         .fetch_optional(tx.as_mut())
         .await
         .map_err(map_err)?;
