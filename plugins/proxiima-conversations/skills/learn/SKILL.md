@@ -11,6 +11,10 @@ user's own space (`current`). Later sessions do not read turns first. They
 read notes. This skill turns new turns into notes. The server's
 `proxiima://how-to` resource documents the tools named here.
 
+Turns may be kept for a number of days only (the `conversations` skill's
+`keep`). A note stays when its turns are erased, without its sources, so run
+this skill before turns grow that old.
+
 1. **Find the marker** of earlier runs: `core_search_memories` with
    `tags: ["learn-marker"]`, `order: "recency"`, `limit: 1`,
    `spaces: ["current"]`, `include_body: true`. Its body holds up to three
