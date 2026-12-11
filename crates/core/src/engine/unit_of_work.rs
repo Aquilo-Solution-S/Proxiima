@@ -236,9 +236,11 @@ pub struct UnitOfWork<'a> {
     replayed_forgotten: Vec<(MemoryId, EntityKind)>,
     /// Resolved destinations, for owner-constrained pending Goal motivations.
     written_owners: Vec<(MemoryId, OwnerId)>,
-    /// [`Self::erase_own_series`] ran. The unit then accepts only
-    /// [`Self::commit`]: its session is the erase's, not a cognitive one.
-    erased: bool,
+    /// The owner [`Self::erase_own_series`] ran for. Its session is the
+    /// erase's, not a cognitive one: the unit then accepts only
+    /// [`Self::commit`] and, on a system unit, that owner's host-state
+    /// commands ([`Self::apply_host_state`]).
+    erased: Option<OwnerId>,
     /// One per write queued in this transaction, released after the
     /// session commits or rolls back (`Engine::write_route`).
     write_route_guards: Vec<WriteRouteGuard>,
@@ -449,7 +451,7 @@ impl Engine {
             written_goals: Vec::new(),
             replayed_forgotten: Vec::new(),
             written_owners: Vec::new(),
-            erased: false,
+            erased: None,
             write_route_guards: Vec::new(),
         })
     }
@@ -484,7 +486,7 @@ impl Engine {
             written_goals: Vec::new(),
             replayed_forgotten: Vec::new(),
             written_owners: Vec::new(),
-            erased: false,
+            erased: None,
             write_route_guards: Vec::new(),
         })
     }
@@ -558,7 +560,7 @@ impl Engine {
                 written_goals: Vec::new(),
                 replayed_forgotten: Vec::new(),
                 written_owners: Vec::new(),
-                erased: false,
+                erased: None,
                 write_route_guards: Vec::new(),
             },
         })
@@ -585,7 +587,7 @@ impl Engine {
                 written_goals: Vec::new(),
                 replayed_forgotten: Vec::new(),
                 written_owners: Vec::new(),
-                erased: false,
+                erased: None,
                 write_route_guards: Vec::new(),
             },
             incomplete: false,
@@ -691,7 +693,7 @@ impl<'a> UnitOfWork<'a> {
     }
 
     async fn ensure_session(&mut self) -> Result<&mut Box<dyn WriteSession>, ProtocolError> {
-        if self.erased {
+        if self.erased.is_some() {
             return Err(ProtocolError::internal(
                 "unit of work ran erase_own_series; commit it and open another unit",
             ));
@@ -744,6 +746,26 @@ impl<'a> UnitOfWork<'a> {
         self.session
             .as_mut()
             .ok_or_else(|| ProtocolError::internal("unit of work session missing after begin"))
+    }
+
+    /// The session a system unit's erase kept, for the erased owner's
+    /// host-state commands (`Proxiima.HostState.commandAdmission`), the unit
+    /// poisoned until the returned latch settles. Nothing else reaches it:
+    /// [`Self::ensure_session`] refuses every unit that erased.
+    fn erase_session(
+        &mut self,
+    ) -> Result<(&mut Box<dyn WriteSession>, MutationLatch<'_>), ProtocolError> {
+        if self.poisoned {
+            return Err(ProtocolError::internal(
+                "unit of work failed or was interrupted mid-write; drop it or call commit to abort",
+            ));
+        }
+        let session = self
+            .session
+            .as_mut()
+            .ok_or_else(|| ProtocolError::internal("the unit's erase kept no transaction"))?;
+        self.poisoned = true;
+        Ok((session, MutationLatch(&mut self.poisoned)))
     }
 
     /// The session for one storage mutation, the unit poisoned until the
@@ -974,6 +996,11 @@ impl<'a> UnitOfWork<'a> {
     /// live transaction — host ops may run before or after a Fact write and
     /// see this unit's uncommitted rows. Other connections do not.
     ///
+    /// A system unit admits commands only after
+    /// [`Self::erase_own_series`] kept its transaction, and only of the owner
+    /// it erased, so the host deletes its own rows about the erased series
+    /// ([`SeriesEraseReceipt::series`]) atomically with the erase.
+    ///
     /// # Errors
     ///
     /// Authorization, undeclared state-surface bindings, unregistered
@@ -1013,9 +1040,36 @@ impl<'a> UnitOfWork<'a> {
                 )
             }
             UnitAuthorization::System(_) => {
-                return Err(ProtocolError::forbidden(
-                    "a system unit authorizes only erase_own_series",
-                ));
+                let Some(erased) = self.erased.filter(|_| self.session.is_some()) else {
+                    return Err(ProtocolError::forbidden(
+                        "a system unit admits host-state commands only on the transaction \
+                         its erase kept",
+                    ));
+                };
+                if command.owner() != erased {
+                    return Err(ProtocolError::invalid_argument(
+                        "host_state",
+                        "host-state command owner is not the owner this unit erased",
+                    ));
+                }
+                let descriptor = self
+                    .engine
+                    .storage()
+                    .write_session
+                    .host_state_descriptor()
+                    .ok_or_else(|| {
+                        ProtocolError::invalid_argument(
+                            "host_state",
+                            "no host-state participant is registered",
+                        )
+                    })?;
+                validate_host_state_command::<C>(self.engine, descriptor)?;
+                HostStateWritePermit::new(
+                    erased,
+                    C::PARTICIPANT_ID,
+                    C::TABLES,
+                    HostStateWriteOrigin::Maintenance,
+                )
             }
             UnitAuthorization::GoalWork { .. } => {
                 return Err(ProtocolError::forbidden(GOAL_WORK_ONLY));
@@ -1052,7 +1106,10 @@ impl<'a> UnitOfWork<'a> {
         // `Proxiima.HostState.dispatchLeavesUnitUsable`.
         // Poisoned after the session is live, before dispatch, so a cancelled
         // await after participant SQL cannot be followed by a silent commit.
-        let (session, latch) = self.mutation_session().await?;
+        let (session, latch) = match self.authorization {
+            UnitAuthorization::System(_) => self.erase_session()?,
+            _ => self.mutation_session().await?,
+        };
         let dispatched = session.apply_host_state(host_permit, request).await;
         let reply = match dispatched {
             Ok(reply) => {
@@ -1511,7 +1568,7 @@ impl<'a> UnitOfWork<'a> {
         mode: EraseMode,
     ) -> Result<SeriesEraseReceipt, SeriesEraseError> {
         // `Proxiima.ErasureExport.seriesTransaction`.
-        if self.poisoned || self.erased || self.session.is_some() {
+        if self.poisoned || self.erased.is_some() || self.session.is_some() {
             return Err(ProtocolError::invalid_argument(
                 "unit_of_work",
                 "erase_own_series must be the first and only operation of its unit",
@@ -1551,7 +1608,7 @@ impl<'a> UnitOfWork<'a> {
         };
         // Spent from here on, whatever the outcome: the session below is the
         // erase's, and nothing else may run on it.
-        self.erased = true;
+        self.erased = Some(*permit.owner());
         // An empty id list is authorized and answered here. It erases
         // nothing, so it takes no lock: a caller paging through a scope asks
         // with an empty page to learn it may erase at all.
@@ -1586,7 +1643,8 @@ impl<'a> UnitOfWork<'a> {
             spiice_id,
             owner: *permit.owner(),
             mode,
-            series_erased: report.series_erased,
+            series_erased: count_u64(report.series.len()),
+            series: report.series,
             versions_erased: count_u64(report.versions.len()),
             versions: report.versions,
             referencing_series: report.referencing_series,

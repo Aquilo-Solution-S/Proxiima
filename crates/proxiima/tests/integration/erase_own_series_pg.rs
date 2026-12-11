@@ -9,10 +9,15 @@
 use crate::example_engine;
 
 use example_engine::{ExampleEngine, next_millisecond};
+use proxiima::host::{
+    AgreedCommand, HostStateCommand, HostStateHandler, HostStatePayloadOwners,
+    HostStateWritePermit, PgCommandDispatcher, StateSurfaceName,
+};
 use proxiima::spiice::{
     EraseMode, MAX_ERASE_SERIES_PER_CALL, MAX_ERASE_VERSIONS_PER_CALL, SeriesEraseError,
     SeriesEraseReceipt, SeriesEraseRefusalKind, SeriesSelection, SidecarAtom,
 };
+use proxiima::{HostStateOutcome, HostStateParticipantId, PgHostStateSession};
 use proxiima_core::{
     AbstractionPayload, AgentNoteV1, AuthPath, AuthzContext, DerivationIdentity, DerivedMemory,
     Engine, ErrorCode, FactPayload, FactWrite, GroupId, InputContractId, MemoryId, MemoryTarget,
@@ -1055,6 +1060,202 @@ async fn the_host_erases_under_system_authority_with_the_same_scope_rules() {
     }
     .await;
     result.expect("the host erase");
+    pool.close().await;
+    drop(db);
+}
+
+/// The host's own rows about one series: its notebooks' names, here.
+const HOST_ROWS: &[StateSurfaceName] = &[StateSurfaceName::new("proxiima_example.notebooks")];
+const HOST: HostStateParticipantId = HostStateParticipantId::new("erase_host_rows");
+
+/// Name `notebook` after the series an erase names.
+struct NameNotebook {
+    owner: OwnerId,
+    notebook_id: Uuid,
+    series: Vec<SeriesHandle>,
+}
+
+impl HostStateCommand for NameNotebook {
+    const PARTICIPANT_ID: HostStateParticipantId = HOST;
+    const TABLES: &'static [StateSurfaceName] = HOST_ROWS;
+    type Outcome = ();
+
+    fn owner(&self) -> OwnerId {
+        self.owner
+    }
+}
+
+impl HostStatePayloadOwners for NameNotebook {
+    fn payload_owners(&self) -> Vec<OwnerId> {
+        Vec::new()
+    }
+}
+
+struct NameNotebookHandler;
+
+#[async_trait::async_trait]
+impl HostStateHandler<NameNotebook> for NameNotebookHandler {
+    async fn handle(
+        &self,
+        session: &mut PgHostStateSession<'_, '_>,
+        permit: &HostStateWritePermit,
+        command: AgreedCommand<NameNotebook>,
+    ) -> Result<HostStateOutcome<()>, proxiima_core::StorageError> {
+        let command = command.into_inner();
+        let name: Vec<String> = command
+            .series
+            .iter()
+            .map(|handle| handle.into_inner().to_string())
+            .collect();
+        sqlx::query(
+            "UPDATE proxiima_example.notebooks SET name = $3 WHERE notebook_id = $1 AND owner_id = $2",
+        )
+        .bind(command.notebook_id)
+        .bind(permit.owner().into_inner())
+        .bind(name.join(","))
+        .execute(&mut **session.transaction())
+        .await
+        .map_err(proxiima_storage_pg::map_err)?;
+        Ok(HostStateOutcome::Permitted(()))
+    }
+}
+
+/// A system unit's erase names every series it erased, and on that unit the
+/// host writes its own rows about them before the erase commits: both commit
+/// together or neither does. Before the erase, or for another owner, the
+/// host's command is refused.
+#[tokio::test]
+async fn the_host_writes_its_rows_about_the_erased_series_in_the_erase() {
+    let db = example_engine::migrated_db("proxiima_erase_host_rows").await;
+    example_engine::initialize_store_number(&db)
+        .await
+        .unwrap_or_else(|why| panic!("{why}"));
+    let mut registry = proxiima_core::SpiiceRegistry::new();
+    <proxiima_example::ExampleSpiice as proxiima::spiice::SpiiceBundle>::register(&mut registry)
+        .expect("the example spiice registers");
+    let registry = registry.freeze_or_panic_for_tests();
+    let participant = PgCommandDispatcher::new(HOST, HOST_ROWS)
+        .register::<NameNotebook, _>(NameNotebookHandler)
+        .expect("the command declares this participant");
+    let storage = example_engine::storage_over(db.runtime_url(), db.platform_url(), &registry)
+        .await
+        .with_host_state_participant(std::sync::Arc::new(participant));
+    let (engine, system) =
+        Engine::new_or_panic_for_tests(registry, std::sync::Arc::new(storage).storage_ports())
+            .into_system_authority();
+    let pool = example_engine::fixture_pool(&db.admin_url(), 2)
+        .await
+        .expect("admin connection");
+    let (owner, authz) = personal();
+    let (stranger, _) = personal();
+    let notebook_id = proxiima_example::testkit::register_notebook(
+        &pool,
+        &proxiima_core::test_fixtures::owner_scope_for_tests(&[owner]),
+        owner,
+        "unnamed",
+    )
+    .await
+    .expect("the notebook registers");
+    let name = async || -> String {
+        sqlx::query_scalar("SELECT name FROM proxiima_example.notebooks WHERE notebook_id = $1")
+            .bind(notebook_id)
+            .fetch_one(&pool)
+            .await
+            .expect("the notebook stands")
+    };
+    let first = ingest(&engine, &authz, owner, &note(notebook_id, "r1"), None).await;
+    let second = ingest(&engine, &authz, owner, &note(notebook_id, "r2"), None).await;
+    let mut series = vec![
+        handle_of(&pool, first).await,
+        handle_of(&pool, second).await,
+    ];
+    series.sort_by_key(|handle| handle.into_inner());
+    let name_after = |owner, series| NameNotebook {
+        owner,
+        notebook_id,
+        series,
+    };
+
+    let mut early = engine.system_unit_of_work(&system).expect("a system unit");
+    let refused = early
+        .apply_host_state(name_after(owner, Vec::new()))
+        .await
+        .expect_err("a system unit admits no host-state command before its erase");
+    assert_eq!(refused.code, ErrorCode::Forbidden);
+    drop(early);
+
+    let mut dry = engine.system_unit_of_work(&system).expect("a system unit");
+    dry.erase_own_series(
+        EXAMPLE,
+        owner,
+        SeriesSelection::Ids(vec![first]),
+        EraseMode::DryRun,
+    )
+    .await
+    .expect("the dry run");
+    let refused = dry
+        .apply_host_state(name_after(owner, Vec::new()))
+        .await
+        .expect_err("a dry run keeps no transaction to run on");
+    assert_eq!(refused.code, ErrorCode::Forbidden);
+    drop(dry);
+
+    let mut dropped = engine.system_unit_of_work(&system).expect("a system unit");
+    let receipt = dropped
+        .erase_own_series(
+            EXAMPLE,
+            owner,
+            SeriesSelection::Ids(vec![first, second]),
+            EraseMode::Erase,
+        )
+        .await
+        .expect("the erase");
+    assert_eq!(
+        receipt.series, series,
+        "the receipt names every series erased"
+    );
+    assert_eq!(receipt.series_erased, 2);
+    let foreign = dropped
+        .apply_host_state(name_after(stranger, receipt.series.clone()))
+        .await
+        .expect_err("only the erased owner's command");
+    assert_eq!(foreign.code, ErrorCode::InvalidArgument);
+    dropped
+        .advisory_xact_lock(1)
+        .await
+        .expect_err("only the erased owner's host-state commands follow the erase");
+    dropped
+        .apply_host_state(name_after(owner, receipt.series.clone()))
+        .await
+        .expect("the erased owner's command runs on the erase's transaction");
+    drop(dropped);
+    assert_eq!(
+        name().await,
+        "unnamed",
+        "an uncommitted erase takes the host's write back"
+    );
+    assert_eq!(footprint(&pool, &[first, second]).await[0], 2);
+
+    let mut unit = engine.system_unit_of_work(&system).expect("a system unit");
+    let receipt = unit
+        .erase_own_series(
+            EXAMPLE,
+            owner,
+            SeriesSelection::Ids(vec![first, second]),
+            EraseMode::Erase,
+        )
+        .await
+        .expect("the erase");
+    unit.apply_host_state(name_after(owner, receipt.series.clone()))
+        .await
+        .expect("the host's command");
+    unit.commit().await.expect("the erase commits");
+    let expected: Vec<String> = series
+        .iter()
+        .map(|handle| handle.into_inner().to_string())
+        .collect();
+    assert_eq!(name().await, expected.join(","));
+    assert_eq!(footprint(&pool, &[first, second]).await[0], 0);
     pool.close().await;
     drop(db);
 }

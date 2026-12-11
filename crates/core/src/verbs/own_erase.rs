@@ -123,6 +123,10 @@ pub struct SeriesEraseReceipt {
     pub mode: EraseMode,
     /// Every version erased, ascending by `t`.
     pub versions: Vec<MemoryId>,
+    /// Every series erased, ascending by handle: what a host keys its own
+    /// rows about a series by, so it can delete them on this unit's
+    /// transaction before it commits ([`crate::UnitOfWork::apply_host_state`]).
+    pub series: Vec<crate::SeriesHandle>,
     pub series_erased: u64,
     pub versions_erased: u64,
     /// Of `series_erased`, the series that joined because one of their rows
@@ -271,7 +275,8 @@ pub struct SeriesEraseRequest<'a> {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SeriesEraseReport {
     pub versions: Vec<MemoryId>,
-    pub series_erased: u64,
+    /// Ascending by handle.
+    pub series: Vec<crate::SeriesHandle>,
     pub referencing_series: u64,
     pub blobs_removed: u64,
     pub cold_objects_pending: u64,

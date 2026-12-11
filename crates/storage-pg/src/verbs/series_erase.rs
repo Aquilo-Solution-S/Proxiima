@@ -931,7 +931,11 @@ pub(crate) async fn erase_series(
 
     let report = SeriesEraseReport {
         versions: ts.iter().copied().map(MemoryId::new).collect(),
-        series_erased: count(footprint.handles().len()),
+        series: footprint
+            .handles()
+            .into_iter()
+            .map(proxiima_core::SeriesHandle::new)
+            .collect(),
         referencing_series: count(footprint.referencing_series()),
         blobs_removed: int_to_u64(blobs_removed, "blobs removed")?,
         cold_objects_pending: count(cold_purge.entries().len()),
