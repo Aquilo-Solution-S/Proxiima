@@ -1,5 +1,5 @@
 use crate::catalog::ToolEffect;
-use crate::catalog::{ActionArgSpec, CoreActionMeta, OwnerNeed, ToolAudience};
+use crate::catalog::{ActionArgSpec, CoreActionMeta, OwnerNeed, ToolAnswer, ToolAudience};
 use crate::protocol::{action as protocol_action, tool as protocol_tool};
 use crate::{Tool, ToolCtx, ToolError};
 use futures::future::BoxFuture;
@@ -60,6 +60,7 @@ impl Tool for CoreFactTool {
             effect: ToolEffect::ReadOnly,
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
+            answer: ToolAnswer::Value,
         },
         ActionArgSpec {
             action: "facts_citing_object",
@@ -69,6 +70,7 @@ impl Tool for CoreFactTool {
             effect: ToolEffect::ReadOnly,
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
+            answer: ToolAnswer::Value,
         },
     ];
     type Args = CoreFactArgs;

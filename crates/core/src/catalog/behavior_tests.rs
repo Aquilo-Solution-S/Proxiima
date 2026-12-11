@@ -581,6 +581,20 @@ fn a_host_goal_work_declaration_classifies_writes_only() {
     );
 }
 
+/// A host tool's answer mark reaches the declaration every listing reads;
+/// saying nothing marks a value.
+#[test]
+fn a_host_answer_mark_reaches_its_declaration() {
+    let read = HostToolCall::new("host", ToolEffect::ReadOnly);
+    assert_eq!(read.declaration().answer, ToolAnswer::Value);
+    assert_eq!(
+        read.with_answer(ToolAnswer::Credential)
+            .declaration()
+            .answer,
+        ToolAnswer::Credential
+    );
+}
+
 #[test]
 fn host_tool_eligibility_matches_ledger_vectors() {
     let vectors: serde_json::Value =

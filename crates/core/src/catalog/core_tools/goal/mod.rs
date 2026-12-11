@@ -1,5 +1,5 @@
 use crate::catalog::validate_trimmed_len;
-use crate::catalog::{ActionArgSpec, CoreActionMeta, OwnerNeed, ToolAudience};
+use crate::catalog::{ActionArgSpec, CoreActionMeta, OwnerNeed, ToolAnswer, ToolAudience};
 use crate::catalog::{Replay, ToolEffect};
 use crate::engine::{
     GoalCreatePayloadWriteRequest, GoalDecomposeRequest, GoalMarkAchievedRequest,
@@ -307,6 +307,7 @@ impl Tool for CoreGoalTool {
             effect: ToolEffect::Additive(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::GoalWork,
+            answer: ToolAnswer::Value,
         },
         ActionArgSpec {
             action: "grant_access",
@@ -324,6 +325,7 @@ impl Tool for CoreGoalTool {
             effect: ToolEffect::Disclose(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
+            answer: ToolAnswer::Value,
         },
         ActionArgSpec {
             action: "revoke_access",
@@ -333,6 +335,7 @@ impl Tool for CoreGoalTool {
             effect: ToolEffect::Destructive(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
+            answer: ToolAnswer::Value,
         },
         ActionArgSpec {
             action: "publish",
@@ -342,6 +345,7 @@ impl Tool for CoreGoalTool {
             effect: ToolEffect::Disclose(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
+            answer: ToolAnswer::Value,
         },
         ActionArgSpec {
             action: "unpublish",
@@ -351,6 +355,7 @@ impl Tool for CoreGoalTool {
             effect: ToolEffect::Destructive(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
+            answer: ToolAnswer::Value,
         },
         ActionArgSpec {
             action: "bind_work",
@@ -360,6 +365,7 @@ impl Tool for CoreGoalTool {
             effect: ToolEffect::Disclose(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
+            answer: ToolAnswer::Value,
         },
         ActionArgSpec {
             action: "unbind_work",
@@ -369,6 +375,7 @@ impl Tool for CoreGoalTool {
             effect: ToolEffect::Destructive(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
+            answer: ToolAnswer::Value,
         },
         ActionArgSpec {
             action: "pause",
@@ -378,6 +385,7 @@ impl Tool for CoreGoalTool {
             effect: ToolEffect::Destructive(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::GoalWork,
+            answer: ToolAnswer::Value,
         },
         ActionArgSpec {
             action: "resume",
@@ -387,6 +395,7 @@ impl Tool for CoreGoalTool {
             effect: ToolEffect::Additive(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::GoalWork,
+            answer: ToolAnswer::Value,
         },
         ActionArgSpec {
             action: "abandon",
@@ -396,6 +405,7 @@ impl Tool for CoreGoalTool {
             effect: ToolEffect::Destructive(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::GoalWork,
+            answer: ToolAnswer::Value,
         },
         ActionArgSpec {
             action: "modify",
@@ -416,6 +426,7 @@ impl Tool for CoreGoalTool {
             effect: ToolEffect::Additive(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::GoalWork,
+            answer: ToolAnswer::Value,
         },
         ActionArgSpec {
             action: "mark_achieved",
@@ -425,6 +436,7 @@ impl Tool for CoreGoalTool {
             effect: ToolEffect::Additive(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
+            answer: ToolAnswer::Value,
         },
         ActionArgSpec {
             action: "decompose",
@@ -440,6 +452,7 @@ impl Tool for CoreGoalTool {
             effect: ToolEffect::Additive(Replay::Idempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
+            answer: ToolAnswer::Value,
         },
     ];
     type Args = CoreGoalArgs;

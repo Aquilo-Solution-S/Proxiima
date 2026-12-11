@@ -14,7 +14,7 @@ use futures::future::BoxFuture;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::catalog::{ActionArgSpec, CoreActionMeta, OwnerNeed, ToolAudience};
+use crate::catalog::{ActionArgSpec, CoreActionMeta, OwnerNeed, ToolAnswer, ToolAudience};
 use crate::error::ProtocolError;
 use crate::protocol::{action as protocol_action, tool as protocol_tool};
 use crate::storage_ports::CitedBlobService;
@@ -178,6 +178,8 @@ impl Tool for CoreUploadTool {
             effect: ToolEffect::Additive(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
+            // The presigned `upload_url` writes the upload by itself.
+            answer: ToolAnswer::Credential,
         },
         ActionArgSpec {
             action: "complete",
@@ -187,6 +189,7 @@ impl Tool for CoreUploadTool {
             effect: ToolEffect::Additive(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
+            answer: ToolAnswer::Value,
         },
         ActionArgSpec {
             action: "abort",
@@ -196,6 +199,7 @@ impl Tool for CoreUploadTool {
             effect: ToolEffect::Additive(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
+            answer: ToolAnswer::Value,
         },
     ];
     type Args = CoreUploadArgs;
@@ -527,6 +531,21 @@ mod tests {
         assert_eq!(err.kind(), remember_denial.kind());
         assert_eq!(err.client_message(), remember_denial.client_message());
         assert!(port.calls.lock().expect("lock").is_empty());
+    }
+
+    /// `prepare` answers a presigned link, a credential; `complete` and
+    /// `abort` answer values, and the tool as a whole is marked.
+    #[test]
+    fn only_prepare_answers_a_credential() {
+        let registry = crate::SpiiceRegistry::new().freeze_or_panic_for_tests();
+        let upload = registry
+            .mcp_tool(CoreUploadTool::NAME)
+            .expect("core_upload is a core tool");
+        let answer = |action| upload.declaration(Some(action)).answer;
+        assert_eq!(answer("prepare"), ToolAnswer::Credential);
+        assert_eq!(answer("complete"), ToolAnswer::Value);
+        assert_eq!(answer("abort"), ToolAnswer::Value);
+        assert!(upload.answers_a_credential());
     }
 
     #[test]

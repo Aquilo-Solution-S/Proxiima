@@ -185,6 +185,7 @@ impl SpiiceRegistry {
             argv_action_specs: T::ARGV_ACTION_SPECS,
             effect: <T as Tool>::EFFECT,
             audience: <T as Tool>::AUDIENCE,
+            answer: <T as Tool>::ANSWER,
             omitted_space: <T as Tool>::OMITTED_SPACE,
             open_world: T::OPEN_WORLD,
             call,
@@ -309,7 +310,8 @@ mod action_vocabulary_tests {
     use futures::future::BoxFuture;
 
     use crate::catalog::{
-        ActionArgSpec, ArgvActionSpec, OwnerNeed, Replay, ToolAudience, ToolEffect, ToolErrorKind,
+        ActionArgSpec, ArgvActionSpec, OwnerNeed, Replay, ToolAnswer, ToolAudience, ToolEffect,
+        ToolErrorKind,
     };
     use crate::{AuthPath, AuthzContext, OwnerId, SpiiceRegistry, SpiiceRegistryError, UserId};
     use crate::{Tool, ToolCtx, ToolError};
@@ -335,6 +337,7 @@ mod action_vocabulary_tests {
             effect: ToolEffect::ReadOnly,
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
+            answer: ToolAnswer::Value,
             title: "Test action",
         },
         ArgvActionSpec {
@@ -343,6 +346,7 @@ mod action_vocabulary_tests {
             effect: ToolEffect::Additive(Replay::NonIdempotent),
             audience: ToolAudience::Owner,
             need: OwnerNeed::Memory,
+            answer: ToolAnswer::Value,
             title: "Test action",
         },
     ];
@@ -382,6 +386,7 @@ mod action_vocabulary_tests {
             effect: ToolEffect::ReadOnly,
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
+            answer: ToolAnswer::Value,
             title: "Test action",
         }];
         const ARGV_ACTION_SPECS: &'static [ArgvActionSpec] = &[ArgvActionSpec {
@@ -390,8 +395,26 @@ mod action_vocabulary_tests {
             effect: ToolEffect::Additive(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::Memory,
+            answer: ToolAnswer::Value,
             title: "Test action",
         }];
+        type Args = ArgvArgs;
+        type Output = EmptyOutput;
+        fn call(_: ToolCtx, _: Self::Args) -> BoxFuture<'static, Result<Self::Output, ToolError>> {
+            Box::pin(async { Ok(EmptyOutput {}) })
+        }
+    }
+
+    /// [`ArgvTool`]'s actions under a tool-level credential mark.
+    struct CredentialArgvTool;
+
+    impl Tool for CredentialArgvTool {
+        const OPEN_WORLD: bool = false;
+        const TITLE: &'static str = "Test tool";
+        const NAME: &'static str = "proxiima-stub_link";
+        const DESCRIPTION: &'static str = "An argv-keyed fixture whose every answer is a link.";
+        const ARGV_ACTION_SPECS: &'static [ArgvActionSpec] = ARGV_SPECS;
+        const ANSWER: ToolAnswer = ToolAnswer::Credential;
         type Args = ArgvArgs;
         type Output = EmptyOutput;
         fn call(_: ToolCtx, _: Self::Args) -> BoxFuture<'static, Result<Self::Output, ToolError>> {
@@ -416,6 +439,30 @@ mod action_vocabulary_tests {
             _: Self::Args,
         ) -> BoxFuture<'static, Result<Self::Output, crate::ToolError>> {
             Box::pin(async { Ok(EmptyOutput {}) })
+        }
+    }
+
+    /// A tool-level credential mark covers every key of the tool, however
+    /// its actions are marked; an unmarked tool answers what its actions do.
+    #[test]
+    fn a_tool_level_credential_mark_covers_every_key() {
+        let mut registry = SpiiceRegistry::new();
+        registry.add_tool_or_panic_for_tests::<ArgvTool>("proxiima-stub");
+        registry.add_tool_or_panic_for_tests::<CredentialArgvTool>("proxiima-stub");
+        let frozen = registry.freeze_or_panic_for_tests();
+        for (name, answer) in [
+            (ArgvTool::NAME, ToolAnswer::Value),
+            (CredentialArgvTool::NAME, ToolAnswer::Credential),
+        ] {
+            let tool = frozen.mcp_tool(name).expect("registered");
+            assert_eq!(
+                tool.answers_a_credential(),
+                answer == ToolAnswer::Credential,
+                "{name}"
+            );
+            for action in [None, Some("approval"), Some("approval-decide")] {
+                assert_eq!(tool.declaration(action).answer, answer, "{name} {action:?}");
+            }
         }
     }
 

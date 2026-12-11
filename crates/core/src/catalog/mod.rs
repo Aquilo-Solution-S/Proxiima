@@ -33,15 +33,15 @@ pub use behavior::{
 // the same way the core authoring tools do — the transport edges only see a
 // top-level field, so re-implementing this is how a nested one gets through.
 pub use crate::authz::{
-    KeyDeclaration, OmittedSpace, OwnerNeed, Replay, ToolAudience, ToolEffect,
+    KeyDeclaration, OmittedSpace, OwnerNeed, Replay, ToolAnswer, ToolAudience, ToolEffect,
     provider_safe_tool_name, tool_name_matches,
 };
 pub use error::ToolErrorKind;
 pub use ids::parse_wire_uuid;
 pub use manifest::{
-    CoreActionMeta, EffectKind, ToolAnnotations, all_core_actions, all_core_resources,
-    canonical_scope_keys, canonical_scope_keys_excluding, canonical_served_read_keys,
-    core_action_meta, how_to_resource_declaration, how_to_resource_key,
+    CoreActionMeta, EffectKind, READ_URL_ANSWER, READ_URL_EFFECT, READ_URL_TOOL, ToolAnnotations,
+    all_core_actions, all_core_resources, canonical_scope_keys, canonical_scope_keys_excluding,
+    canonical_served_read_keys, core_action_meta, how_to_resource_declaration, how_to_resource_key,
 };
 pub use reply::{ResourceLink, ToolContent, ToolReply};
 pub use schema::{

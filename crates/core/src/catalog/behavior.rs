@@ -5,7 +5,7 @@ use futures::future::BoxFuture;
 
 use super::core_tools::memory_spaces::{SpaceDefault, resolve_space_owner};
 use super::tool::{AdmittedToolInput, RegisteredInput, ResolvedToolInput};
-use super::{KeyDeclaration, OwnerNeed, Replay, ToolDescriptor, ToolEffect, ToolReply};
+use super::{KeyDeclaration, OwnerNeed, Replay, ToolAnswer, ToolDescriptor, ToolEffect, ToolReply};
 use crate::{ActionName, OwnerAccess, ScopeKey, ToolCtx, ToolError};
 
 #[derive(Debug)]
@@ -212,6 +212,7 @@ pub struct HostToolCall {
     name: String,
     effect: ToolEffect,
     need: OwnerNeed,
+    answer: ToolAnswer,
 }
 
 impl HostToolCall {
@@ -221,6 +222,7 @@ impl HostToolCall {
             name: name.into(),
             effect,
             need: OwnerNeed::Memory,
+            answer: ToolAnswer::Value,
         }
     }
 
@@ -231,12 +233,20 @@ impl HostToolCall {
         self
     }
 
+    /// Declare what the tool's answer is (see [`ToolAnswer`]).
+    #[must_use]
+    pub const fn with_answer(mut self, answer: ToolAnswer) -> Self {
+        self.answer = answer;
+        self
+    }
+
     /// What the host declared, for every audience: the host lists its tools
     /// per caller.
     #[must_use]
     pub const fn declaration(&self) -> KeyDeclaration {
         KeyDeclaration {
             need: self.need,
+            answer: self.answer,
             ..KeyDeclaration::shared(Some(self.effect))
         }
     }

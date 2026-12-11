@@ -33,6 +33,7 @@ fn spiice_descriptor(name: &'static str, effect: Option<ToolEffect>) -> ToolDesc
         open_world: false,
         effect,
         audience: proxiima_core::catalog::ToolAudience::Shared,
+        answer: proxiima_core::catalog::ToolAnswer::Value,
         omitted_space: proxiima_core::catalog::OmittedSpace::Session,
         call: &|_, _| Box::pin(async { Ok(serde_json::json!({})) }),
         title: "Test tool",
@@ -47,6 +48,7 @@ const MIXED_ACTIONS: &[proxiima_core::catalog::ActionArgSpec] = &[
         effect: ToolEffect::ReadOnly,
         audience: proxiima_core::catalog::ToolAudience::Shared,
         need: proxiima_core::catalog::OwnerNeed::Memory,
+        answer: proxiima_core::catalog::ToolAnswer::Value,
         title: "Test action",
     },
     proxiima_core::catalog::ActionArgSpec {
@@ -56,6 +58,7 @@ const MIXED_ACTIONS: &[proxiima_core::catalog::ActionArgSpec] = &[
         effect: ToolEffect::Additive(Replay::NonIdempotent),
         audience: proxiima_core::catalog::ToolAudience::Shared,
         need: proxiima_core::catalog::OwnerNeed::Memory,
+        answer: proxiima_core::catalog::ToolAnswer::Value,
         title: "Test action",
     },
 ];
@@ -69,6 +72,7 @@ const MIXED_ARGV_ACTIONS: &[proxiima_core::catalog::ArgvActionSpec] = &[
         effect: ToolEffect::ReadOnly,
         audience: proxiima_core::catalog::ToolAudience::Shared,
         need: proxiima_core::catalog::OwnerNeed::Memory,
+        answer: proxiima_core::catalog::ToolAnswer::Value,
         title: "Test action",
     },
     proxiima_core::catalog::ArgvActionSpec {
@@ -77,6 +81,7 @@ const MIXED_ARGV_ACTIONS: &[proxiima_core::catalog::ArgvActionSpec] = &[
         effect: ToolEffect::Additive(Replay::NonIdempotent),
         audience: proxiima_core::catalog::ToolAudience::Shared,
         need: proxiima_core::catalog::OwnerNeed::Memory,
+        answer: proxiima_core::catalog::ToolAnswer::Value,
         title: "Test action",
     },
 ];
@@ -621,6 +626,7 @@ fn not_authorized_lists_a_spiice_dispatchers_allowed_actions() {
                 effect: ToolEffect::Additive(Replay::NonIdempotent),
                 audience: proxiima_core::catalog::ToolAudience::Shared,
                 need: proxiima_core::catalog::OwnerNeed::Memory,
+                answer: proxiima_core::catalog::ToolAnswer::Value,
                 title: "Test action",
             },
             ActionArgSpec {
@@ -630,6 +636,7 @@ fn not_authorized_lists_a_spiice_dispatchers_allowed_actions() {
                 effect: ToolEffect::Additive(Replay::NonIdempotent),
                 audience: proxiima_core::catalog::ToolAudience::Shared,
                 need: proxiima_core::catalog::OwnerNeed::Memory,
+                answer: proxiima_core::catalog::ToolAnswer::Value,
                 title: "Test action",
             },
         ];
@@ -1102,6 +1109,7 @@ fn an_argv_command_classifies_from_its_own_effect_never_the_tools() {
             effect: ToolEffect::Additive(Replay::NonIdempotent),
             audience: proxiima_core::catalog::ToolAudience::Shared,
             need: proxiima_core::catalog::OwnerNeed::Memory,
+            answer: proxiima_core::catalog::ToolAnswer::Value,
             title: "Test action",
         }];
 

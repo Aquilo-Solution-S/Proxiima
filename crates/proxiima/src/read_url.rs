@@ -12,7 +12,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use proxiima_blob_s3::ReadLinkSigner;
-use proxiima_core::catalog::{ToolCall, ToolEffect, ToolReply, parse_wire_uuid};
+use proxiima_core::catalog::{
+    READ_URL_ANSWER, READ_URL_EFFECT, READ_URL_TOOL, ToolCall, ToolReply, parse_wire_uuid,
+};
 use proxiima_core::storage_ports::{
     CitedBlobDeliveryRequest, CitedBlobDeliveryService, CitedBlobReadError, CitedBlobReadService,
 };
@@ -24,9 +26,6 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::{ProxiimaError, ProxiimaHost};
-
-/// The tool's name.
-const READ_URL_TOOL: &str = proxiima_core::ledger!(Proxiima.Citations.readUrlTool);
 
 /// The one answer for a file this reader does not read: an object that does
 /// not exist and one the reader may not read are indistinguishable.
@@ -109,10 +108,11 @@ impl ReadUrl {
                 "required": ["cited_object_id", "space"],
                 "additionalProperties": false,
             }),
-            ToolEffect::ReadOnly,
+            READ_URL_EFFECT,
             false,
         )
         .with_title("File download link")
+        .with_answer(READ_URL_ANSWER)
         .with_output_schema(json!({
             "type": "object",
             "properties": {

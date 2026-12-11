@@ -3,7 +3,7 @@
 
 use async_trait::async_trait;
 use proxiima_core::ToolError;
-use proxiima_core::catalog::{ToolCall, ToolEffect, ToolReply};
+use proxiima_core::catalog::{ToolAnswer, ToolCall, ToolEffect, ToolReply};
 use proxiima_core::{HostToolCall, OwnerNeed, SpiiceServices};
 
 use crate::auth::AuthContext;
@@ -77,6 +77,8 @@ pub struct HostTool {
     pub services: SpiiceServices,
     /// What the tool asks of the owner (see [`Self::with_goal_work`]).
     pub need: OwnerNeed,
+    /// What the tool's answer is (see [`Self::with_answer`]).
+    pub answer: ToolAnswer,
 }
 
 impl HostTool {
@@ -100,6 +102,7 @@ impl HostTool {
             open_world,
             services: SpiiceServices::default(),
             need: OwnerNeed::Memory,
+            answer: ToolAnswer::Value,
         }
     }
 
@@ -139,10 +142,17 @@ impl HostTool {
         self
     }
 
+    /// Declare what the tool's answer is (see [`ToolAnswer`]).
+    #[must_use]
+    pub const fn with_answer(mut self, answer: ToolAnswer) -> Self {
+        self.answer = answer;
+        self
+    }
+
     /// The marker a call resolved to this entry carries; the scope gate and
     /// every listing read the tool's declaration from it.
     pub(crate) fn call_marker(&self) -> HostToolCall {
-        let marker = HostToolCall::new(self.name.clone(), self.effect);
+        let marker = HostToolCall::new(self.name.clone(), self.effect).with_answer(self.answer);
         match self.need {
             OwnerNeed::Memory => marker,
             OwnerNeed::GoalWork => marker.with_goal_work(),
