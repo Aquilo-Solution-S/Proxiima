@@ -179,19 +179,26 @@ async fn core_read_resources_return_bare_uuids_and_author() -> Result<(), Box<dy
     assert_eq!(lineage["edges"][0]["source"], format!("{derived}"));
     assert_eq!(lineage["edges"][0]["target"], format!("{source}"));
 
+    assert_memory_neighbor_sample_reports_cut(&server, &pg, &auth, derived).await?;
+
+    drop(server);
+    drop(pg);
+    drop_db(&db_name).await?;
+    Ok(())
+}
+
+async fn assert_memory_neighbor_sample_reports_cut(
+    server: &ToolHost,
+    pg: &PgStorage,
+    auth: &AuthContext,
+    derived: uuid::Uuid,
+) -> Result<(), Box<dyn std::error::Error>> {
     let limit = proxiima_core::ledger!(Proxiima.Edges.maxNeighborPins);
     let resource = format!("proxiima://memory/{derived}?neighbor_edges=structural");
     for (count, truncated) in [(limit, false), (limit + 1, true)] {
         let already_present = if truncated { limit } else { 1 };
         for inbound in already_present..count {
-            insert_memory(
-                &server,
-                &pg,
-                &auth,
-                &format!("inbound {inbound}"),
-                &[derived],
-            )
-            .await?;
+            insert_memory(server, pg, auth, &format!("inbound {inbound}"), &[derived]).await?;
         }
         let sampled = server
             .read_resource(&resource, author_ctx(), Some(auth.clone()))
@@ -203,9 +210,6 @@ async fn core_read_resources_return_bare_uuids_and_author() -> Result<(), Box<dy
         );
     }
 
-    drop(server);
-    drop(pg);
-    drop_db(&db_name).await?;
     Ok(())
 }
 
