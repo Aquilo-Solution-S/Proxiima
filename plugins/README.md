@@ -10,6 +10,7 @@ capability, so each CLI's own plugin enable/disable is the opt-in.
 | [`proxiima`](proxiima/) | The [`recall`](proxiima/skills/recall/SKILL.md) skill: find the spaces to read, choose between `core_recall`, `core_search_memories` and `core_think`, read the hits whole, and walk down to the Facts under a conclusion. The [`consolidate`](proxiima/skills/consolidate/SKILL.md) skill: decide what the session established, remember the observations no Fact holds yet, then derive an Abstraction per conclusion. The [`forget`](proxiima/skills/forget/SKILL.md) skill: follow the server's how-to to forget every version of a subject's memories and what was made from them, then derive replacements from what remains |
 | [`proxiima-goals`](proxiima-goals/) | The [`goals`](proxiima-goals/skills/goals/SKILL.md) skill, for agents that work with Goals: frame a goal so its end can be checked, record its motivations and evidence, decompose it, share or publish it only after asking, and mark it achieved with evidence. Opt-in: a separate plugin, so an agent that sets no goals carries none of it |
 | [`proxiima-compaction`](proxiima-compaction/) | After the agent's context is compacted, its next tool call carries a reminder to run `consolidate`. Needs `proxiima` and `python3` |
+| [`proxiima-conversations`](proxiima-conversations/) | Sends what the user typed and what agents answered to Proxiima as conversation turns when a turn ends. The [`conversations`](proxiima-conversations/skills/conversations/SKILL.md) skill sets it up with the user and changes what is sent; the [`learn`](proxiima-conversations/skills/learn/SKILL.md) skill turns stored turns into notes. Opt-in, with a sign-in of its own; see [Conversations](#conversations). Needs `python3` 3.9 or newer on macOS or Linux |
 
 The compaction reminder arrives with a tool result because that is the one
 place all three CLIs let a hook speak to the model: Grok's hooks cannot add
@@ -40,6 +41,48 @@ whole.
 Codex asks before each `core_derive`, which the server marks open-world. To
 let the skill derive without asking, set `approval_mode = "approve"` under
 `[mcp_servers.proxiima.tools.core_derive]` in `~/.codex/config.toml`.
+
+## Conversations
+
+[`proxiima-conversations`](proxiima-conversations/) carries a processor,
+[`conversations.py`](proxiima-conversations/skills/conversations/conversations.py).
+It reads the session files Claude Code, Codex and Grok keep on the machine
+and writes each turn once through `core_record_utterance`. Its docstring says
+what it reads, sends and keeps, and shows every kind of rule. What a person
+decides on:
+
+- **What is sent:** what the person typed and each agent's answer. Tool input
+  and output, thinking, and what an agent said on its way to a tool call are
+  not. Credentials in known formats, and values named as a password, secret,
+  token or key, are replaced by their kind before a turn leaves the machine;
+  a password written in prose is not found.
+- **Where it goes:** the person's own space, as Facts of `core/utterance-v1`.
+  They are Facts like any other, so `core_recall` and `core_search_memories`
+  find them.
+- **When:** nothing until the person turns it on through the `conversations`
+  skill. From then the end of a turn (`Stop`) and the next prompt
+  (`UserPromptSubmit`) start a send in a process of its own. The hook returns
+  at once and adds nothing to the model's context. What was said before it
+  was turned on, or while it was off, is sent only when the person asks for
+  what was written since a day.
+- **Sign-in:** its own, by OAuth device grant (RFC 8628), found through the
+  server's [OAuth discovery](../docs/host-integration.md#oauth-discovery).
+  The issuer must offer a device authorization endpoint and dynamic client
+  registration; the processor refuses any other and says what is missing. It
+  follows no redirect, and refuses a description that is about another
+  address than the one the person gave. The sign-in is kept in a file only
+  its owner can read.
+- **Rules:** a `settings.json` of regular expressions says which turns are
+  left out, which count as an agent's, what else is replaced and where
+  session files are. None is built in.
+- **Another agent app** is a `Reader` subclass in the processor: its name,
+  where the app keeps its files, and how one line becomes a turn.
+
+Its tests need no CLI and no server:
+
+```sh
+python3 -m unittest discover -s plugins/proxiima-conversations/tests
+```
 
 ## Tests
 
