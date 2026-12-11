@@ -222,6 +222,9 @@ impl Engine {
     /// Hydrate one-hop neighbor edges for one already-authorized Owner's
     /// surviving search hits, scoped strictly to that Owner so neighbor
     /// visibility never depends on how search statements grouped Owners.
+    /// Each `Proxiima.Search.pageSizeMax` hits keep
+    /// `Proxiima.Edges.maxNeighborPins` edges, so a large listing page reads
+    /// as many edges per hit as a search page does.
     pub(crate) async fn neighbor_edges_for_authorized_owner(
         &self,
         authz: &AuthzContext,
@@ -240,7 +243,10 @@ impl Engine {
                 &[owner.owner()],
                 memory_ids,
                 scope,
-                NEIGHBOR_EDGE_LIMIT,
+                NEIGHBOR_EDGE_LIMIT
+                    * memory_ids
+                        .len()
+                        .div_ceil(crate::verbs::query::MAX_SEARCH_PAGE_LIMIT as usize),
             ),
         )
         .await

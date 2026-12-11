@@ -55,8 +55,8 @@ use proxiima_core::spiice::{
 };
 use proxiima_core::storage_ports::{CandidateBound, VectorCandidatePage};
 use proxiima_core::verbs::query::{
-    EntityKind, MAX_SEARCH_PAGE_LIMIT, MemorySearchPage, MemorySearchRequest, MemorySearchResult,
-    SearchCursor, SearchMode, SearchOrder, SupersessionStatus, TagMatch, like_pattern,
+    EntityKind, MemorySearchPage, MemorySearchRequest, MemorySearchResult, SearchCursor,
+    SearchMode, SearchOrder, SupersessionStatus, TagMatch, like_pattern, search_page_limit,
 };
 use proxiima_core::verbs::schema::{MemorySearchProjection, PayloadKind, RenderBands};
 use proxiima_core::{MemoryId, OwnerId, SchemaId, StorageError};
@@ -177,7 +177,7 @@ pub(crate) async fn search_memories_on_connection(
             "search cursor order does not match request order".into(),
         ));
     }
-    let limit = req.limit.min(MAX_SEARCH_PAGE_LIMIT);
+    let limit = search_page_limit(req.limit, req.query.as_deref());
     let spiices = core_search_spiices(req, projections);
     if req.query.is_none() {
         let mut page = listing_on_connection(connection.as_mut(), req, &spiices, limit).await?;

@@ -1089,6 +1089,10 @@ macro_rules! ledger {
     (Proxiima.Search.pageSizeMax) => {
         50
     };
+    // The maximum number of memories in one page of a queryless recency listing.
+    (Proxiima.Search.listingPageSizeMax) => {
+        1000
+    };
     // The maximum number of search space selectors before deduplication.
     (Proxiima.Search.spacesMax) => {
         16

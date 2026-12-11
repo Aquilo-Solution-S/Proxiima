@@ -7326,6 +7326,12 @@ stateDiagram-v2
 
 ## Search
 
+### Why a listing has its own page size
+
+A queryless recency listing pages by keyset and ranks nothing, so its page is
+bounded by the response it builds, not by a candidate horizon. A client that
+lists a whole window takes a few pages, not one per `pageSizeMax` rows.
+
 ### Why `spacesMax` bounds a list and not a reader
 
 An explicit `spaces` list is a client's own enumeration, so it is bounded: the
@@ -7538,6 +7544,8 @@ a search takes, never what it answers.
 **default page size** = 8: The default requested search page size.
 
 **page size max** = 50: The maximum number of hits in a Memory search page.
+
+**listing page size max** = 1000: The maximum number of memories in one page of a queryless recency listing.
 
 **spaces max** = 16: The maximum number of search space selectors before deduplication.
 
