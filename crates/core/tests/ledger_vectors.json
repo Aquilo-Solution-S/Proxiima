@@ -408,6 +408,10 @@
   {"out": true, "in": [true, false]},
   {"out": true, "in": [false, true]},
   {"out": false, "in": [false, false]}],
+ "Proxiima.Query.questionReadsSchema":
+ [{"out": false, "in": ["noSurface"]},
+  {"out": true, "in": ["searched"]},
+  {"out": false, "in": ["leftOut"]}],
  "Proxiima.Query.permitsReadSurface":
  [{"out": true, "in": ["rows", true, true]},
   {"out": true, "in": ["rows", true, false]},

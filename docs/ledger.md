@@ -6678,6 +6678,12 @@ stateDiagram-v2
 - blank
 - tooLong
 
+**Recall declaration**: What a schema's search declaration says about recall's question search.
+
+- noSurface: No search surface: no search reads it.
+- searched: A search surface recall's question search reads.
+- leftOut: A search surface recall's question search leaves out.
+
 **remote timeout seconds** = 2: The default per-store request timeout in seconds.
 
 **remote batch deadline seconds** = 10: The shared deadline in seconds for an origin batch.
@@ -6950,6 +6956,14 @@ stateDiagram-v2
 | no | no | no |
 
 - recall has cue: Recall requires a nonblank question or at least one subject.
+
+| recall declaration | question reads schema |
+| --- | --- |
+| noSurface | no |
+| searched | yes |
+| leftOut | no |
+
+- question reads schema: Recall's question search reads a schema only when it is a search surface declared searched.
 
 ## Repository
 

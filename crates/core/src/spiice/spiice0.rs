@@ -32,7 +32,7 @@ use crate::spiice::contract::{
     BAND_NAME_EXACT, BAND_NAME_RESCUE, BAND_NAME_SUBSTRING, Band, BandComparability, CORE_ORDINAL,
     CounterRule, DbConstraint, DbTrigger, EmbedUnit, EmbeddingRecipe, Enforcement, EraseRule,
     ExportRule, ForgetRule, ImportRule, KeyShape, LanguagePolicy, ProjectionDecl, ProjectionSpec,
-    Provenance, RankSource, Rebuild, ResourceAnswer, ResourceContract, SLOT_DEFAULT,
+    Provenance, RankSource, Rebuild, RecallSearch, ResourceAnswer, ResourceContract, SLOT_DEFAULT,
     SchemaContract, SchemaRef, SearchProjectionDecl, SpiiceContract, SubstringArm, Surface,
     TS_RANK_NORMALIZATION_LOG_LENGTH_SCALE, TS_RANK_NORMALIZATION_NONE,
     TS_RANK_NORMALIZATION_SCALE, ToolContract, TransferRule, WEIGHT_UNIFORM, WeightedField,
@@ -231,6 +231,7 @@ const AGENT_NOTE_V1: SchemaContract = SchemaContract {
         },
         bands: BANDS,
         substring: SubstringArm::MemoryFirstNestedLoop,
+        recall: RecallSearch::Searched,
     },
     embedding: EmbeddingRecipe::Units(&[EmbedUnit::stored("embed_text", SLOT_DEFAULT)]),
     transfer: TransferRule::StaysOnKey,
@@ -246,9 +247,9 @@ const AGENT_NOTE_V1: SchemaContract = SchemaContract {
     natural_key_columns: crate::NaturalKeyDeclaration::of::<crate::AgentNoteV1>(),
 };
 
-/// Utterances ARE searchable in this tree, with their own band set. What is
-/// testable here is that [`SearchProjectionDecl::None`] is a *value* — see
-/// `WRITE_ACT_V1`, which declares it.
+/// Utterances are a search surface with core's band set, and recall's
+/// question search leaves them out: a search naming their `schema_id`
+/// reads them.
 const UTTERANCE_V1: SchemaContract = SchemaContract {
     id: SchemaRef::new(SPIICE_ID, "utterance", 1),
     kind: PayloadKind::Fact,
@@ -265,6 +266,11 @@ const UTTERANCE_V1: SchemaContract = SchemaContract {
         },
         bands: BANDS,
         substring: SubstringArm::MemoryFirstNestedLoop,
+        recall: RecallSearch::LeftOut {
+            why: "raw conversation turns are written in bulk and would fill recall's few \
+                  places before the notes and conclusions; core_search_memories with \
+                  this schema_id finds them",
+        },
     },
     embedding: EmbeddingRecipe::Units(&[EmbedUnit::stored("embed_text", SLOT_DEFAULT)]),
     transfer: TransferRule::StaysOnKey,
@@ -295,6 +301,7 @@ const UPLOAD_V1: SchemaContract = SchemaContract {
         },
         bands: BANDS,
         substring: SubstringArm::MemoryFirstNestedLoop,
+        recall: RecallSearch::Searched,
     },
     embedding: EmbeddingRecipe::Never {
         why: "the Fact is a receipt; the bytes are the blob. Tens of thousands of \
@@ -335,6 +342,7 @@ const AGENT_DERIVATION_SEARCH: SearchProjectionDecl = SearchProjectionDecl::Proj
     },
     bands: BANDS,
     substring: SubstringArm::MemoryFirstNestedLoop,
+    recall: RecallSearch::Searched,
 };
 
 const AGENT_DERIVATION_SURFACE: Surface = memory_sidecar(
@@ -395,6 +403,7 @@ const INTERPRETATION_V1: SchemaContract = SchemaContract {
         },
         bands: BANDS,
         substring: SubstringArm::MemoryFirstNestedLoop,
+        recall: RecallSearch::Searched,
     },
     embedding: EmbeddingRecipe::Units(&[EmbedUnit::stored("embed_text", SLOT_DEFAULT)]),
     transfer: TransferRule::StaysOnKey,

@@ -111,7 +111,7 @@ impl Tool for RecallTool {
     const OPEN_WORLD: bool = false;
     const NAME: &'static str = protocol_tool::CORE_RECALL;
     const TITLE: &'static str = "Recall a memory";
-    const DESCRIPTION: &'static str = "Recall sketches for a question and/or subject handles: question matches, Perspectives, and Active/InProgress Goals come from one selected space (default current); readable Fact/Abstraction subjects come from any space. No bodies; use core_search_memories for filtered or multi-space search.";
+    const DESCRIPTION: &'static str = "Recall sketches for a question and/or subject handles: question matches, Perspectives, and Active/InProgress Goals come from one selected space (default current); readable Fact/Abstraction subjects from any space. No bodies. The question skips schemas declared out of recall, such as conversation turns: use core_search_memories with their schema_id for those, as for filters or several spaces.";
     const EFFECT: Option<ToolEffect> = Some(ToolEffect::ReadOnly);
     type Args = RecallArgs;
     type Output = RecallOutput;
@@ -272,6 +272,9 @@ async fn collect_question(
             None
         }
     };
+    // `Proxiima.Query.questionReadsSchema`: the schemas left out come from
+    // their contracts, so a schema written in bulk states it once.
+    let left_out = ctx.registry().recall_left_out_schema_ids();
     let request = |semantic: Option<(crate::SpaceVector, Option<u64>)>| {
         let (mode, route_revisions, semantic) = match semantic {
             Some((vector, revision)) => (SearchMode::Hybrid, vec![(owner, revision)], Some(vector)),
@@ -289,7 +292,7 @@ async fn collect_question(
                 limit,
                 kind,
                 schema_id: None,
-                exclude_schema_ids: Vec::new(),
+                exclude_schema_ids: left_out.to_vec(),
                 tags: Vec::new(),
                 tag_match: TagMatch::Any,
                 since: None,
@@ -643,6 +646,44 @@ fn recall_cue_admission_matches_ledger_vectors() {
         assert_eq!(
             require_cue(question, &subjects).is_ok(),
             row["out"].as_bool().expect("cue admission")
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn question_reads_schema_matches_ledger_vectors() {
+    use crate::spiice::{LanguagePolicy, RecallSearch, SearchProjectionDecl, SubstringArm};
+    let projected = |recall| SearchProjectionDecl::Projected {
+        fields: &[],
+        tag_column: None,
+        language: LanguagePolicy::Pinned("simple"),
+        bands: &[],
+        substring: SubstringArm::Off,
+        recall,
+    };
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("../../../tests/ledger_vectors.json"))
+            .expect("generated ledger vectors");
+    let rows = vectors["Proxiima.Query.questionReadsSchema"]
+        .as_array()
+        .expect("question-read vectors");
+    for row in rows {
+        let declaration = match row["in"][0].as_str().expect("declaration") {
+            "noSurface" => SearchProjectionDecl::None {
+                why: "a vector row",
+                tag_column: None,
+            },
+            "searched" => projected(RecallSearch::Searched),
+            "leftOut" => projected(RecallSearch::LeftOut {
+                why: "a vector row",
+            }),
+            other => panic!("unknown recall declaration {other}"),
+        };
+        assert_eq!(
+            declaration.recall_question_reads(),
+            row["out"].as_bool().expect("reads"),
+            "{row}"
         );
     }
 }

@@ -9,8 +9,8 @@ use super::fixtures::{FIXTURE_SPIICE, contract, state_surface};
 use crate::SearchProjectionColumnKind;
 use crate::spiice::contract::{
     EmbeddingRecipe, EraseRule, ExportRule, KeyShape, LanguagePolicy, ProjectionDecl, Provenance,
-    SchemaContract, SchemaRef, SearchProjectionDecl, SpiiceContract, SubstringArm, Surface,
-    TransferRule, WeightedField,
+    RecallSearch, SchemaContract, SchemaRef, SearchProjectionDecl, SpiiceContract, SubstringArm,
+    Surface, TransferRule, WeightedField,
 };
 use crate::verbs::schema::PayloadKind;
 
@@ -39,6 +39,7 @@ pub(super) const fn uniformity_schema(
             language,
             bands,
             substring: SubstringArm::Off,
+            recall: RecallSearch::Searched,
         },
         embedding: EmbeddingRecipe::Never {
             why: "a fixture, not a memory",
@@ -248,6 +249,7 @@ pub(super) const fn reachability_schema(
             language: LanguagePolicy::Pinned("simple"),
             bands: FIXTURE_BANDS,
             substring: SubstringArm::Off,
+            recall: RecallSearch::Searched,
         },
         embedding: EmbeddingRecipe::Never {
             why: "a fixture, not a memory",
@@ -530,6 +532,7 @@ pub(super) static TOO_MANY_WEIGHT_LEVELS: SpiiceContract = contract(
             language: LanguagePolicy::Pinned("simple"),
             bands: &[],
             substring: SubstringArm::Off,
+            recall: RecallSearch::Searched,
         },
         embedding: EmbeddingRecipe::Never {
             why: "a fixture, not a memory",
@@ -542,3 +545,91 @@ pub(super) static TOO_MANY_WEIGHT_LEVELS: SpiiceContract = contract(
     &[],
     &[],
 );
+
+/// A projected schema whose recall choice and kind are the parameters;
+/// everything else is a shape the earlier projection rules accept.
+pub(super) const fn recall_schema(
+    name: &'static str,
+    table: &'static str,
+    kind: PayloadKind,
+    recall: RecallSearch,
+    surfaces: &'static [Surface],
+) -> SchemaContract {
+    SchemaContract {
+        id: SchemaRef::new(FIXTURE_SPIICE, name, 1),
+        kind,
+        sidecar_table: Some(table),
+        search: SearchProjectionDecl::Projected {
+            fields: ONE_LEVEL,
+            tag_column: None,
+            language: LanguagePolicy::Pinned("simple"),
+            bands: FIXTURE_BANDS,
+            substring: SubstringArm::Off,
+            recall,
+        },
+        embedding: EmbeddingRecipe::Never {
+            why: "a fixture, not a memory",
+        },
+        transfer: TransferRule::StaysOnKey,
+        provenance: Provenance::None,
+        surfaces,
+        natural_key_columns: crate::NaturalKeyDeclaration::EMPTY,
+    }
+}
+
+static LEFT_OUT: RecallSearch = RecallSearch::LeftOut {
+    why: "the recall choice is what this fixture is about",
+};
+
+/// The second sidecar of [`RECALL_SIBLINGS_AGREE`].
+pub(super) static OTHER_SIDECAR: &[Surface] = &[state_surface(
+    "test_spiice.other_v1",
+    KeyShape::MemoryT { column: "t" },
+    EraseRule::ByKey,
+    ExportRule::Rows,
+)];
+
+/// Two registrations of one id, one searched and one left out: the search
+/// excludes by id, so the searched one would be left out with it.
+pub(super) static RECALL_SIBLINGS_DISAGREE: SpiiceContract = uniformity_contract(&[
+    recall_schema(
+        "thing",
+        "test_spiice.thing_v1",
+        PayloadKind::Abstraction,
+        RecallSearch::Searched,
+        MEMORY_KEYED_SIDECAR,
+    ),
+    recall_schema(
+        "thing",
+        "test_spiice.thing_v1",
+        PayloadKind::Fact,
+        LEFT_OUT,
+        &[],
+    ),
+]);
+
+/// The accepted twin: both registrations of `thing` are left out, and
+/// `other` is searched.
+pub(super) static RECALL_SIBLINGS_AGREE: SpiiceContract = uniformity_contract(&[
+    recall_schema(
+        "thing",
+        "test_spiice.thing_v1",
+        PayloadKind::Abstraction,
+        LEFT_OUT,
+        MEMORY_KEYED_SIDECAR,
+    ),
+    recall_schema(
+        "thing",
+        "test_spiice.thing_v1",
+        PayloadKind::Fact,
+        LEFT_OUT,
+        &[],
+    ),
+    recall_schema(
+        "other",
+        "test_spiice.other_v1",
+        PayloadKind::Fact,
+        RecallSearch::Searched,
+        OTHER_SIDECAR,
+    ),
+]);

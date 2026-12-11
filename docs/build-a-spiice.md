@@ -281,6 +281,13 @@ without requiring a search projection. A schema with no search surface can
 declare `SearchProjectionDecl::None { why: "...", tag_column: Some("labels") }`;
 the named sidecar column contains `text[]` tags. Use `tag_column: None` when
 the schema has no filterable tags. The sidecar must be keyed by memory `t`.
+A projected schema also states whether `core_recall`'s question search reads
+it: `recall: RecallSearch::Searched`, or `RecallSearch::LeftOut { why: "..." }`
+for rows written in bulk that would crowd out the notes and conclusions
+recall returns, as core's conversation turns are. `core_search_memories`
+still finds a schema left out, and recall by `subjects` still reads its
+memories ([`Proxiima.Query`](ledger.md#query)). Every registration of one
+schema id makes the same choice; freeze refuses two that disagree.
 Migration authors can obtain the canonical projection DDL and its inverses
 through `proxiima_spiice::projection_artifacts(contract)`. Reuse
 `BAND_EXACT`, `BAND_RESCUE`, and `BAND_SUBSTRING` from the SDK when declaring

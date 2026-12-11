@@ -14,9 +14,9 @@ use proxiima::{
 };
 use proxiima_core::spiice::{
     BandComparability, CounterRule, EmbeddingRecipe, EraseRule, ExportRule, ForgetRule, KeyShape,
-    LanguagePolicy, ProjectionDecl, ProjectionSpec, Provenance, RankSource, SchemaContract,
-    SchemaRef, SearchProjectionDecl, SpiiceContract, SubstringArm, Surface, TransferRule,
-    WEIGHT_UNIFORM, WeightedField,
+    LanguagePolicy, ProjectionDecl, ProjectionSpec, Provenance, RankSource, RecallSearch,
+    SchemaContract, SchemaRef, SearchProjectionDecl, SpiiceContract, SubstringArm, Surface,
+    TransferRule, WEIGHT_UNIFORM, WeightedField,
 };
 use proxiima_core::verbs::schema::PayloadKind;
 use proxiima_core::{EntityKind, Role, SearchProjectionColumnKind, UserId};
@@ -1087,6 +1087,7 @@ const FACADE_SCHEMAS: &[SchemaContract] = &[
             language: LanguagePolicy::Pinned("simple"),
             bands: FACADE_BANDS,
             substring: SubstringArm::MemoryFirstNestedLoop,
+            recall: RecallSearch::Searched,
         },
         embedding: EmbeddingRecipe::Never {
             why: "the fixture proves lexical hydration, not embedding",

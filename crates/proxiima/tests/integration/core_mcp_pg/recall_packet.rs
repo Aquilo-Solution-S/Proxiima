@@ -187,3 +187,130 @@ async fn recall_output_reports_resolved_space_including_when_empty() {
     built.shutdown().await;
     result.expect("recall reports resolved space for current and group calls");
 }
+
+/// #805: recall's question search leaves out the schemas their contracts
+/// declare out of recall (`Proxiima.Query.questionReadsSchema`), raw
+/// conversation turns among them. A search naming the schema id still finds
+/// the turns, and recall by subjects still reads one.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one fixture: notes and turns, two reads compared
+async fn recall_question_leaves_out_turns_that_a_schema_search_finds() {
+    const TURNS: &str = "core/utterance-v1";
+    let split_db = clone_split_core_db("proxiima_recall_leaves_out_turns")
+        .await
+        .expect("PG required for tests");
+    let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+    let built = Proxiima::<AgentMemoryApp>::app()
+        .configure(|b| {
+            b.database_url(split_db.runtime_url().to_owned())
+                .store_number(0)
+                .platform_database_url(split_db.platform_url().to_owned())
+                .owner(owner)
+                .served_surface(proxiima_core::ServedSurface::All)
+        })
+        .build()
+        .await
+        .expect("host builds");
+    let tools = built.host().core_mcp_tools();
+    let authz = space_authz(owner, vec![owner], Role::admin());
+    let call =
+        |tool: &'static str, args| call_test_model_tool(&tools, authz.clone(), owner, tool, args);
+    let handles = |page: &serde_json::Value, list: &str, field: &str| -> Vec<String> {
+        page[list]
+            .as_array()
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|row| row[field].as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let mut notes = Vec::new();
+        for body in [
+            "Heliograph relay: the heliograph relay moved to the north ridge.",
+            "Heliograph relay maintenance happens every second week.",
+        ] {
+            notes.push(handle_of(
+                &call(
+                    "core_remember",
+                    serde_json::json!({"title": "Heliograph relay", "body": body}),
+                )
+                .await?,
+            )?);
+        }
+        let mut turns = Vec::new();
+        for (n, text) in [
+            "Where is the heliograph relay now?",
+            "The heliograph relay, the heliograph relay: say it again.",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            turns.push(handle_of(
+                &call(
+                    "core_record_utterance",
+                    serde_json::json!({"speaker": "user", "conversation_id": "relay",
+                        "text": text, "idempotency_key": format!("relay-turn-{n}")}),
+                )
+                .await?,
+            )?);
+        }
+        let question = "heliograph relay";
+        let search = |exclude: Vec<&str>, schema_id: Option<&str>| {
+            call(
+                "core_search_memories",
+                serde_json::json!({"query": question, "mode": "lexical", "limit": 16,
+                    "exclude_schema_ids": exclude, "schema_id": schema_id}),
+            )
+        };
+
+        // The turns match the question: a search that keeps them finds them.
+        let everything = handles(&search(Vec::new(), None).await?, "memories", "memory");
+        for turn in &turns {
+            assert!(everything.contains(turn), "{turn} in {everything:?}");
+        }
+
+        let packet = call(
+            "core_recall",
+            serde_json::json!({"question": question, "limit": 16}),
+        )
+        .await?;
+        assert_eq!(packet["degraded_to_lexical"], true, "{packet}");
+        let recalled = handles(&packet, "sketches", "handle");
+        // Recall's list equals a search that leaves the turns out.
+        let without_turns = handles(&search(vec![TURNS], None).await?, "memories", "memory");
+        assert_eq!(recalled, without_turns, "{packet}");
+        for note in &notes {
+            assert!(recalled.contains(note), "{note} in {packet}");
+        }
+        for turn in &turns {
+            assert!(!recalled.contains(turn), "{turn} in {packet}");
+        }
+
+        // A search naming the turns' schema id finds them.
+        let mut by_schema = handles(
+            &search(Vec::new(), Some(TURNS)).await?,
+            "memories",
+            "memory",
+        );
+        by_schema.sort();
+        let mut expected = turns.clone();
+        expected.sort();
+        assert_eq!(by_schema, expected);
+
+        // Recall by subjects reads a turn.
+        let by_subject = call(
+            "core_recall",
+            serde_json::json!({"subjects": [turns[0]], "question": question}),
+        )
+        .await?;
+        let sketches = by_subject["sketches"].as_array().ok_or("sketches")?;
+        assert_eq!(sketches[0]["handle"], turns[0], "{by_subject}");
+        assert_eq!(sketches[0]["reason"], "subject", "{by_subject}");
+        Ok(())
+    }
+    .await;
+    built.shutdown().await;
+    result.expect("recall leaves out turns a schema search finds");
+}

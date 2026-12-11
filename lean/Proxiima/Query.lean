@@ -379,4 +379,19 @@ def recallHasCue : (hasQuestion : Bool) → (hasSubjects : Bool) → Bool
   | true, true | true, false | false, true => true
   | false, false => false
 
+/-- What a schema's search declaration says about recall's question search. -/
+inductive RecallDeclaration where
+  /-- No search surface: no search reads it. -/
+  | noSurface
+  /-- A search surface recall's question search reads. -/
+  | searched
+  /-- A search surface recall's question search leaves out. -/
+  | leftOut
+  deriving DecidableEq
+
+/-- Recall's question search reads a schema only when it is a search surface declared searched. -/
+def questionReadsSchema : RecallDeclaration → Bool
+  | .searched => true
+  | .noSurface | .leftOut => false
+
 end Proxiima.Query

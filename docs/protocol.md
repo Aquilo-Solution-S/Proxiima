@@ -115,7 +115,9 @@ its JSON. It is `null` only when the owner is unknown: a node or visit with a
 `space` naming the selected space for its question, Perspective, and Goal legs
 (`current` or the owner UUID, while each sketch's `space` names its own home),
 and preserves each leg's order (request order for `subject`, relevance for
-`question`, newest-first for `cue_touch` and Goals).
+`question`, newest-first for `cue_touch` and Goals). Its question leg leaves
+out the schemas whose contracts declare them out of recall, among them raw
+conversation turns; `core_search_memories` with their `schema_id` finds them.
 
 Pagination uses an opaque cursor bound to the read's filters. Memory recency
 uses `(created_at, t)`; Goal pages use `(handle, t)`, so changing an Active Goal

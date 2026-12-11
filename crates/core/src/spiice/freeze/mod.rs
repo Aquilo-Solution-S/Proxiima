@@ -134,6 +134,7 @@ impl SpiiceRegistry {
         self.validate_schema_evolutions()?;
         self.validate_scope_declarations()?;
         self.validate_embedding_recipes_match_behavior()?;
+        self.validate_recall_choices_agree()?;
         SpiiceRegistryFrozen::from_registry(self)
     }
 
