@@ -17,7 +17,7 @@ order.
 2. **Choose the read by what you hold.**
    - A question or a situation, and no handle yet: `core_recall`. It returns
      short sketches (no bodies) of what the situation is about, the
-     Perspectives about it and the Active Goals, and it is how your own
+     Perspectives about it and the Active or InProgress Goals, and it is how your own
      stance comes back.
    - Words, a tag, a schema or a time range: `core_search_memories`, one
      call per `kind`. Why: Abstractions and Perspectives match a question's

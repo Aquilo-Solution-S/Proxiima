@@ -43,7 +43,7 @@ pub struct RecallArgs {
     pub subjects: Vec<String>,
     #[serde(default)]
     #[schemars(
-        description = "Perspective also keeps the Active Goals assigned to the returned Perspectives and the selected owner's unassigned Active Goals."
+        description = "Perspective also keeps Active/InProgress Goals assigned to returned Perspectives and the selected owner's unassigned ones."
     )]
     pub kind: Option<EntityKind>,
     #[serde(default = "default_limit")]
@@ -65,7 +65,7 @@ fn default_limit() -> u32 {
 pub struct RecallOutput {
     /// The selected space key (`current` for the session's bound owner,
     /// otherwise the owner key from `core_memory_spaces`) for question matches,
-    /// Perspectives, and Active Goals.
+    /// Perspectives, and Active or `InProgress` Goals.
     pub space: String,
     pub sketches: Vec<RecallSketch>,
     /// The question leg ran lexical-only: the space's Owner had no route
@@ -111,7 +111,7 @@ impl Tool for RecallTool {
     const OPEN_WORLD: bool = false;
     const NAME: &'static str = protocol_tool::CORE_RECALL;
     const TITLE: &'static str = "Recall a memory";
-    const DESCRIPTION: &'static str = "Recall sketches for a question and/or subject handles: question matches, Perspectives, and Active Goals come from one selected space (default current); readable Fact/Abstraction subjects come from any space. No bodies; use core_search_memories for filtered or multi-space search.";
+    const DESCRIPTION: &'static str = "Recall sketches for a question and/or subject handles: question matches, Perspectives, and Active/InProgress Goals come from one selected space (default current); readable Fact/Abstraction subjects come from any space. No bodies; use core_search_memories for filtered or multi-space search.";
     const EFFECT: Option<ToolEffect> = Some(ToolEffect::ReadOnly);
     type Args = RecallArgs;
     type Output = RecallOutput;
@@ -376,6 +376,7 @@ async fn collect_assigned_goals(
     req.entity_kind = Some(EntityKind::Goal);
     // `Proxiima.Goals.recallActiveGoal`.
     req.goal_states.insert(GoalState::Active);
+    req.goal_states.insert(GoalState::InProgress);
     req.motivated_by = GoalMotivationFilter::MotivatedBy(perspectives);
     req.include_payloads = false;
     req.limit = limit;
@@ -408,6 +409,7 @@ async fn collect_unassigned_goals(
     req.entity_kind = Some(EntityKind::Goal);
     // `Proxiima.Goals.recallActiveGoal`.
     req.goal_states.insert(GoalState::Active);
+    req.goal_states.insert(GoalState::InProgress);
     req.motivated_by = GoalMotivationFilter::Unmotivated;
     req.include_payloads = false;
     req.limit = limit;

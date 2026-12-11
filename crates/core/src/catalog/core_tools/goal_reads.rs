@@ -26,8 +26,8 @@ const GOAL_CURSOR: wire_cursor::FingerprintedCursor = wire_cursor::Fingerprinted
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ListGoalsArgs {
-    /// Comma-separated Active, Paused, Achieved or Abandoned (case-insensitive).
-    /// Omit for all states. Empty members are refused.
+    /// Comma-separated Active, `InProgress` (or `in_progress`), Paused, Achieved or Abandoned
+    /// (case-insensitive). Omit for all states. Empty members are refused.
     pub state: Option<String>,
     /// Optional space key from `core_memory_spaces` (`current` or owner UUID
     /// for a space where the caller holds a role). Omit to list all goals the

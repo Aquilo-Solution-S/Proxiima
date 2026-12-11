@@ -75,7 +75,7 @@ async fn prepare_goal_work_authority(
     .await?;
     source_reads.lock_goals(tx, (goal, hinted_owner)).await?;
     let goal_row = sqlx::query(
-        "SELECT gh.owner_id, gh.authority_generation, g.state::text AS state
+        "SELECT gh.owner_id, gh.authority_generation, g.state
            FROM proxiima_core.goal_head gh
            JOIN proxiima_core.goal g ON g.handle = gh.handle AND g.t = gh.t
           WHERE gh.handle = $1
@@ -87,10 +87,11 @@ async fn prepare_goal_work_authority(
     .map_err(crate::error::map_err)?
     .ok_or_else(|| StorageError::ConstraintViolation("Goal work Goal head not found".into()))?;
     let goal_owner = proxiima_core::OwnerId::new(goal_row.get("owner_id"));
+    let goal_state: proxiima_core::verbs::goal_write::GoalState = goal_row.get("state");
     // `Proxiima.GoalCollaboration.boundWorkStateAdmitted`.
-    if goal_owner != permit.owner() || goal_row.get::<String, _>("state") != "Active" {
+    if goal_owner != permit.owner() || !goal_state.is_live() {
         return Err(StorageError::ConstraintViolation(
-            "Goal work Goal is not active or owner mismatched".into(),
+            "Goal work Goal is not active or in progress, or owner mismatched".into(),
         ));
     }
     if goal_owner != hinted_owner {

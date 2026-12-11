@@ -477,7 +477,7 @@ async fn check_destination(
         ForkDestinationPermit::Owner(write) => current_role(permit.scope(), roles, *write.owner()),
         ForkDestinationPermit::WorkingGoal(command) => {
             // `Proxiima.GoalCollaboration.boundWorkStateAdmitted`.
-            let row = sqlx::query("SELECT gh.authority_generation FROM proxiima_core.goal_head gh JOIN proxiima_core.goal g ON g.t=gh.t AND g.handle=gh.handle WHERE gh.handle=$1 AND gh.owner_id=$2 AND g.state='Active'")
+            let row = sqlx::query("SELECT gh.authority_generation FROM proxiima_core.goal_head gh JOIN proxiima_core.goal g ON g.t=gh.t AND g.handle=gh.handle WHERE gh.handle=$1 AND gh.owner_id=$2 AND g.state IN ('Active', 'InProgress')")
                 .bind(command.goal().into_inner()).bind(command.controller().into_inner()).fetch_optional(&mut **tx).await.map_err(map_err)?.ok_or(StorageError::NotFound)?;
             current_goal_role(tx, command, roles, row.get("authority_generation")).await?
         }

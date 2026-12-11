@@ -618,16 +618,30 @@ fn goal_lifecycle_guide(s: Surface) -> Vec<(&'static str, String)> {
         ),
         (
             a::CORE_GOAL_MODIFY,
-            "- **modify** replaces an Active goal's title, text and payload. An omitted `evidence` \
-             or `motivated_by` keeps the links the goal has; a list replaces them and an empty \
-             list removes them. An omitted `space` is the Goal's owner."
+            "- **modify** replaces an Active or InProgress goal's title, text and payload. An \
+             omitted `evidence` or `motivated_by` keeps the links the goal has; a list replaces \
+             them and an empty list removes them. An omitted `space` is the Goal's owner."
+                .to_owned(),
+        ),
+        (
+            a::CORE_GOAL_START,
+            "- **start** claims an Active goal as InProgress. The head-handle check enforces \
+             compare-and-swap so concurrent callers cannot both start the same head. An omitted \
+             `space` is the Goal's owner."
+                .to_owned(),
+        ),
+        (
+            a::CORE_GOAL_RELEASE,
+            "- **release** returns an InProgress goal to Active. An omitted `space` is the Goal's \
+             owner."
                 .to_owned(),
         ),
         (
             a::CORE_GOAL_PAUSE,
-            "- **pause** holds an Active goal: `pending=keep` makes the scheduler hold the queued \
-             work and run it after a resume; `pending=discard` drops it, ready or waiting to \
-             retry. Running work finishes either way. An omitted `space` is the Goal's owner."
+            "- **pause** holds an Active or InProgress goal: `pending=keep` makes the scheduler \
+             hold the queued work and run it after a resume; `pending=discard` drops it, ready or \
+             waiting to retry. Running work finishes either way. An omitted `space` is the Goal's \
+             owner."
                 .to_owned(),
         ),
         (
@@ -637,23 +651,23 @@ fn goal_lifecycle_guide(s: Surface) -> Vec<(&'static str, String)> {
         ),
         (
             a::CORE_GOAL_ABANDON,
-            "- **abandon** ends an Active or Paused goal and is refused while a child goal is \
-             Active or Paused. An omitted `space` is the Goal's owner."
+            "- **abandon** ends an Active, InProgress or Paused goal and is refused while a child \
+             goal is open. An omitted `space` is the Goal's owner."
                 .to_owned(),
         ),
         (
             a::CORE_GOAL_MARK_ACHIEVED,
-            "- **mark_achieved** closes a goal and may cite completion `evidence` (Fact or \
-             Abstraction UUIDs). A goal with child goals needs every child Achieved or \
-             Abandoned, so close children before the parent. An omitted `space` is the Goal's \
-             owner."
+            "- **mark_achieved** closes an Active or InProgress goal and may cite completion \
+             `evidence` (Fact or Abstraction UUIDs). A goal with child goals needs every child \
+             Achieved or Abandoned, so close children before the parent. An omitted `space` is \
+             the Goal's owner."
                 .to_owned(),
         ),
         (
             a::CORE_GOAL_DECOMPOSE,
             "- **decompose** creates Active child Goals under `parent_goal`, which must be an \
-             Active goal named by its latest head handle. A child carries payload fields \
-             (`schema_id`, `schema_version`, `title`, `text`, `body`) and `evidence`; \
+             Active or InProgress goal named by its latest head handle. A child carries payload \
+             fields (`schema_id`, `schema_version`, `title`, `text`, `body`) and `evidence`; \
              `motivated_by`, `space` and the required `idempotency_key` belong to the call, and \
              each child's key derives from that key. The parent keeps its head; the reply holds \
              one head per child. A parent closes only after its children close. An omitted \
@@ -748,9 +762,9 @@ fn push_goals(out: &mut String, s: Surface, advertised: &BTreeSet<&str>) {
                  across accessible spaces (each item carries its `space`, head version id `goal`, \
                  stable series `handle`, `title`, `text`, `state`, `dependencies`, \
                  `parent_handle`, `evidence`, and `motivated_by`). Filter with comma-separated \
-                 `state` (`Active`, `Paused`, `Achieved`, `Abandoned`; omit for all states) and \
-                 optional `space` ({space_key} for a space you hold a role in; omit for all \
-                 readable goals, including shared ones)."
+                 `state` (`Active`, `InProgress`, `Paused`, `Achieved`, `Abandoned`; omit for all \
+                 states) and optional `space` ({space_key} for a space you hold a role in; omit \
+                 for all readable goals, including shared ones)."
             );
         }
         if s.get_goal {
@@ -913,7 +927,7 @@ fn push_reading(out: &mut String, s: Surface) {
         let _ = writeln!(
             out,
             "{n}. `core_recall` — cue packet (question ∪ subjects): question matches, \
-             Perspectives, and Active Goals come from the selected space (default `current`, \
+             Perspectives, and Active or InProgress Goals come from the selected space (default `current`, \
              echoed in `space`), while each sketch's `space` names its own home. This is how \
              Self is retrieved."
         );

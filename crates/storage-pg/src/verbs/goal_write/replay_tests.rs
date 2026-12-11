@@ -64,9 +64,12 @@ fn rewrite_roundtrips_all_goal_replay_verbs_and_replaces_payload_slots() {
             }),
         }),
         serialized(&ReplayDeclaration {
-            version: 1,
+            version: 2,
             command: ReplayCommand::Transition(TransitionBody {
                 prior_goal_id: id,
+                transition: ReplayTransitionKind(GoalTransitionKind::Pause {
+                    pending: proxiima_core::PendingWork::Keep,
+                }),
                 next_state: ReplayGoalState(GoalState::Paused),
                 authorship: "user",
                 pending: Some(ReplayPendingWork(proxiima_core::PendingWork::Keep)),
@@ -122,14 +125,16 @@ fn rewrite_roundtrips_all_goal_replay_verbs_and_replaces_payload_slots() {
 #[test]
 fn rewrite_refuses_unknown_version_and_closed_values() {
     let base = json!({
-        "version": 1,
+        "version": 2,
         "verb": "transition",
         "prior_goal_id": uuid::Uuid::from_u128(1),
+        "transition": "resume",
         "next_state": "Active",
         "authorship": "user"
     });
     for (field, value) in [
-        ("version", json!(2)),
+        ("version", json!(3)),
+        ("transition", json!("unknown")),
         ("next_state", json!("Unknown")),
         ("authorship", json!("robot")),
         ("pending", json!("later")),
@@ -182,9 +187,10 @@ fn rewrite_refuses_unknown_sidecar_kind() {
 fn rewrite_propagates_mapping_refusal() {
     let id = uuid::Uuid::from_u128(1);
     let raw = serialized(&ReplayDeclaration {
-        version: 1,
+        version: 2,
         command: ReplayCommand::Transition(TransitionBody {
             prior_goal_id: id,
+            transition: ReplayTransitionKind(GoalTransitionKind::Resume),
             next_state: ReplayGoalState(GoalState::Active),
             authorship: "user",
             pending: None,
@@ -286,9 +292,12 @@ fn create_declaration_preserves_the_versioned_wire_shape() {
 fn transition_declaration_preserves_the_versioned_wire_shape() {
     let id = uuid::Uuid::from_u128(1);
     let pause = ReplayDeclaration {
-        version: 1,
+        version: 2,
         command: ReplayCommand::Transition(TransitionBody {
             prior_goal_id: id,
+            transition: ReplayTransitionKind(GoalTransitionKind::Pause {
+                pending: proxiima_core::PendingWork::Keep,
+            }),
             next_state: ReplayGoalState(GoalState::Paused),
             authorship: "system_tool",
             pending: Some(ReplayPendingWork(proxiima_core::PendingWork::Keep)),
@@ -297,9 +306,10 @@ fn transition_declaration_preserves_the_versioned_wire_shape() {
     assert_eq!(
         serialized(&pause),
         json!({
-            "version": 1,
+            "version": 2,
             "verb": "transition",
             "prior_goal_id": id,
+            "transition": "pause",
             "next_state": "Paused",
             "authorship": "system_tool",
             "pending": "keep"
@@ -307,9 +317,10 @@ fn transition_declaration_preserves_the_versioned_wire_shape() {
     );
 
     let resume = ReplayDeclaration {
-        version: 1,
+        version: 2,
         command: ReplayCommand::Transition(TransitionBody {
             prior_goal_id: id,
+            transition: ReplayTransitionKind(GoalTransitionKind::Resume),
             next_state: ReplayGoalState(GoalState::Active),
             authorship: "external",
             pending: None,
@@ -318,12 +329,51 @@ fn transition_declaration_preserves_the_versioned_wire_shape() {
     assert_eq!(
         serialized(&resume),
         json!({
-            "version": 1,
+            "version": 2,
             "verb": "transition",
             "prior_goal_id": id,
+            "transition": "resume",
             "next_state": "Active",
             "authorship": "external"
         })
+    );
+
+    let start = ReplayDeclaration {
+        version: 2,
+        command: ReplayCommand::Transition(TransitionBody {
+            prior_goal_id: id,
+            transition: ReplayTransitionKind(GoalTransitionKind::Start),
+            next_state: ReplayGoalState(GoalState::InProgress),
+            authorship: "user",
+            pending: None,
+        }),
+    };
+    assert_eq!(
+        serialized(&start),
+        json!({
+            "version": 2,
+            "verb": "transition",
+            "prior_goal_id": id,
+            "transition": "start",
+            "next_state": "InProgress",
+            "authorship": "user"
+        })
+    );
+
+    let release = ReplayDeclaration {
+        version: 2,
+        command: ReplayCommand::Transition(TransitionBody {
+            prior_goal_id: id,
+            transition: ReplayTransitionKind(GoalTransitionKind::Release),
+            next_state: ReplayGoalState(GoalState::Active),
+            authorship: "external",
+            pending: None,
+        }),
+    };
+    assert_ne!(
+        serialized(&resume),
+        serialized(&release),
+        "resume and release share Active as next_state and must not collide on replay"
     );
 }
 

@@ -180,16 +180,22 @@ structure ForestRelabel (F F' : GoalForest) (x : Handle) (old new : GoalState) :
 inductive GoalStep : GoalForest → GoalForest → Prop where
   | set {F F' : GoalForest} (x : Handle) :
       ForestBirth F F' x none → GoalStep F F'
-  | decompose {F F' : GoalForest} (p x : Handle) :
-      F.state p = some .Active → ForestBirth F F' x (some p) → GoalStep F F'
-  | pause {F F' : GoalForest} (x : Handle) :
-      ForestRelabel F F' x .Active .Paused → GoalStep F F'
+  | decompose {F F' : GoalForest} (p x : Handle) {ps : GoalState} :
+      (ps = .Active ∨ ps = .InProgress) → F.state p = some ps → ForestBirth F F' x (some p) →
+      GoalStep F F'
+  | start {F F' : GoalForest} (x : Handle) :
+      ForestRelabel F F' x .Active .InProgress → GoalStep F F'
+  | release {F F' : GoalForest} (x : Handle) :
+      ForestRelabel F F' x .InProgress .Active → GoalStep F F'
+  | pause {F F' : GoalForest} (x : Handle) {old : GoalState} :
+      (old = .Active ∨ old = .InProgress) → ForestRelabel F F' x old .Paused → GoalStep F F'
   | resume {F F' : GoalForest} (x : Handle) :
       ForestRelabel F F' x .Paused .Active → GoalStep F F'
-  | modify {F F' : GoalForest} (x : Handle) :
-      ForestRelabel F F' x .Active .Active → GoalStep F F'
-  | achieve {F F' : GoalForest} (x : Handle) :
-      NoOpenChild F x → ForestRelabel F F' x .Active .Achieved → GoalStep F F'
+  | modify {F F' : GoalForest} (x : Handle) {old : GoalState} :
+      (old = .Active ∨ old = .InProgress) → ForestRelabel F F' x old old → GoalStep F F'
+  | achieve {F F' : GoalForest} (x : Handle) {old : GoalState} :
+      (old = .Active ∨ old = .InProgress) → NoOpenChild F x → ForestRelabel F F' x old .Achieved →
+      GoalStep F F'
   | abandon {F F' : GoalForest} (x : Handle) {old : GoalState} :
       old.isOpen = true → NoOpenChild F x → ForestRelabel F F' x old .Abandoned →
       GoalStep F F'
@@ -270,10 +276,11 @@ theorem closing_relabel_preserves {F F' : GoalForest} {x : Handle} {old new : Go
       rw [r.state_eq p hpx] at hsp
       exact inv.noOpenUnderClosed c p sc sp hp hc hsp hopen
 
-/-- Preservation of forest validity by creating a root or a child of an Active series. -/
+/-- Preservation of forest validity by creating a root or a child of an open series. -/
 theorem birth_preserves {F F' : GoalForest} {x : Handle} {parent : Option Handle}
     (inv : GoalForestInv F) (b : ForestBirth F F' x parent)
-    (hparent : ∀ p, parent = some p → F.state p = some .Active) : GoalForestInv F' := by
+    (hparent : ∀ p, parent = some p → ∃ ps, F.state p = some ps ∧ ps.isOpen = true) :
+    GoalForestInv F' := by
 
   have live_ne : ∀ h, (F.state h).isSome = true → h ≠ x := by
     intro h hh hx
@@ -292,11 +299,11 @@ theorem birth_preserves {F F' : GoalForest} {x : Handle} {parent : Option Handle
     | inl hcx =>
       subst hcx
       rw [b.parent_x] at hp
-      have hpa := hparent p hp
+      obtain ⟨ps, hpa, hps⟩ := hparent p hp
       have hpx : p ≠ c := live_ne p (by rw [hpa]; rfl)
       rw [b.state_eq p hpx, hpa] at hsp
       cases hsp
-      rfl
+      exact hps
     | inr hcx =>
       rw [b.parent_eq c hcx] at hp
       rw [b.state_eq c hcx] at hc
@@ -308,7 +315,7 @@ theorem birth_preserves {F F' : GoalForest} {x : Handle} {parent : Option Handle
     | inl hcx =>
       subst hcx
       rw [b.parent_x] at hp
-      have hpa := hparent p hp
+      obtain ⟨ps, hpa, _⟩ := hparent p hp
       have hpx : p ≠ c := live_ne p (by rw [hpa]; rfl)
       rw [isSome' p hpx, hpa]
       rfl
@@ -323,7 +330,7 @@ theorem birth_preserves {F F' : GoalForest} {x : Handle} {parent : Option Handle
     | inl hcx =>
       subst hcx
       rw [b.parent_x] at hp
-      have hpa := hparent p hp
+      obtain ⟨ps, hpa, _⟩ := hparent p hp
       have hlive : (F.state p).isSome = true := by rw [hpa]; rfl
       have hpx : p ≠ c := live_ne p hlive
       rw [b.born_eq p hpx, b.born_x]
@@ -346,30 +353,44 @@ theorem birth_preserves {F F' : GoalForest} {x : Handle} {parent : Option Handle
       rw [b.born_eq h hx]
       exact Nat.lt_succ_of_lt (inv.bornBelowClock h hh)
 
+private theorem live_isOpen {s : GoalState} (h : s = .Active ∨ s = .InProgress) :
+    s.isOpen = true := by
+  rcases h with rfl | rfl <;> rfl
+
 theorem set_preserves {F F' : GoalForest} {x : Handle}
     (inv : GoalForestInv F) (b : ForestBirth F F' x none) : GoalForestInv F' :=
   birth_preserves inv b (fun _ h => by cases h)
 
-theorem decompose_preserves {F F' : GoalForest} {p x : Handle}
-    (inv : GoalForestInv F) (hp : F.state p = some .Active)
+theorem decompose_preserves {F F' : GoalForest} {p x : Handle} {ps : GoalState}
+    (inv : GoalForestInv F) (hlive : ps = .Active ∨ ps = .InProgress) (hp : F.state p = some ps)
     (b : ForestBirth F F' x (some p)) : GoalForestInv F' :=
-  birth_preserves inv b (fun q h => by cases h; exact hp)
+  birth_preserves inv b (fun q h => by cases h; exact ⟨ps, hp, live_isOpen hlive⟩)
 
-theorem pause_preserves {F F' : GoalForest} {x : Handle}
-    (inv : GoalForestInv F) (r : ForestRelabel F F' x .Active .Paused) : GoalForestInv F' :=
+theorem start_preserves {F F' : GoalForest} {x : Handle}
+    (inv : GoalForestInv F) (r : ForestRelabel F F' x .Active .InProgress) : GoalForestInv F' :=
   open_relabel_preserves inv r rfl rfl
+
+theorem release_preserves {F F' : GoalForest} {x : Handle}
+    (inv : GoalForestInv F) (r : ForestRelabel F F' x .InProgress .Active) : GoalForestInv F' :=
+  open_relabel_preserves inv r rfl rfl
+
+theorem pause_preserves {F F' : GoalForest} {x : Handle} {old : GoalState}
+    (inv : GoalForestInv F) (hlive : old = .Active ∨ old = .InProgress)
+    (r : ForestRelabel F F' x old .Paused) : GoalForestInv F' :=
+  open_relabel_preserves inv r (live_isOpen hlive) rfl
 
 theorem resume_preserves {F F' : GoalForest} {x : Handle}
     (inv : GoalForestInv F) (r : ForestRelabel F F' x .Paused .Active) : GoalForestInv F' :=
   open_relabel_preserves inv r rfl rfl
 
-theorem modify_preserves {F F' : GoalForest} {x : Handle}
-    (inv : GoalForestInv F) (r : ForestRelabel F F' x .Active .Active) : GoalForestInv F' :=
-  open_relabel_preserves inv r rfl rfl
+theorem modify_preserves {F F' : GoalForest} {x : Handle} {old : GoalState}
+    (inv : GoalForestInv F) (hlive : old = .Active ∨ old = .InProgress)
+    (r : ForestRelabel F F' x old old) : GoalForestInv F' :=
+  open_relabel_preserves inv r (live_isOpen hlive) (live_isOpen hlive)
 
-theorem achieve_preserves {F F' : GoalForest} {x : Handle}
+theorem achieve_preserves {F F' : GoalForest} {x : Handle} {old : GoalState}
     (inv : GoalForestInv F) (hchild : NoOpenChild F x)
-    (r : ForestRelabel F F' x .Active .Achieved) : GoalForestInv F' :=
+    (r : ForestRelabel F F' x old .Achieved) : GoalForestInv F' :=
   closing_relabel_preserves inv hchild r rfl
 
 theorem abandon_preserves {F F' : GoalForest} {x : Handle} {old : GoalState}
@@ -382,11 +403,13 @@ theorem goalStep_preserves_inv :
   intro F F' inv step
   cases step with
   | set _ b => exact set_preserves inv b
-  | decompose _ _ hp b => exact decompose_preserves inv hp b
-  | pause _ r => exact pause_preserves inv r
+  | decompose _ _ hlive hp b => exact decompose_preserves inv hlive hp b
+  | start _ r => exact start_preserves inv r
+  | release _ r => exact release_preserves inv r
+  | pause _ hlive r => exact pause_preserves inv hlive r
   | resume _ r => exact resume_preserves inv r
-  | modify _ r => exact modify_preserves inv r
-  | achieve _ hchild r => exact achieve_preserves inv hchild r
+  | modify _ hlive r => exact modify_preserves inv hlive r
+  | achieve _ _ hchild r => exact achieve_preserves inv hchild r
   | abandon _ _ hchild r => exact abandon_preserves inv hchild r
 
 def emptyForest : GoalForest where

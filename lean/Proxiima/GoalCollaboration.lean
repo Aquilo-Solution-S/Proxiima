@@ -84,10 +84,10 @@ inductive BoundWorkAccess where
   | write
   deriving DecidableEq
 
-/-- A binding can be read in any Goal state, and the series can be worked while the Goal is active. -/
+/-- A binding can be read in any Goal state, and the series can be worked while the Goal is Active or InProgress. -/
 def boundWorkStateAdmitted : GoalState → BoundWorkAccess → Bool
-  | .Active, .read | .Paused, .read | .Achieved, .read | .Abandoned, .read
-  | .Active, .write => true
+  | .Active, .read | .InProgress, .read | .Paused, .read | .Achieved, .read | .Abandoned, .read
+  | .Active, .write | .InProgress, .write => true
   | .Paused, .write | .Achieved, .write | .Abandoned, .write => false
 
 /-- The source owner's permission recorded on one exact publication. -/

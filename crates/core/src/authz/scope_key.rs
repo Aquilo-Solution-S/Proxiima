@@ -366,6 +366,8 @@ mod tests {
             action::CORE_FACT_CITATION_OF_FACT,
             action::CORE_FACT_FACTS_CITING_OBJECT,
             action::CORE_GOAL_SET,
+            action::CORE_GOAL_START,
+            action::CORE_GOAL_RELEASE,
             action::CORE_GOAL_PAUSE,
             action::CORE_GOAL_RESUME,
             action::CORE_GOAL_ABANDON,

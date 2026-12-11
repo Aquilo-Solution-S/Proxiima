@@ -29,6 +29,8 @@ pub mod action {
     pub const CORE_FACT_FACTS_CITING_OBJECT: &str = "core_fact:facts_citing_object";
 
     pub const CORE_GOAL_SET: &str = "core_goal:set";
+    pub const CORE_GOAL_START: &str = "core_goal:start";
+    pub const CORE_GOAL_RELEASE: &str = "core_goal:release";
     pub const CORE_GOAL_PAUSE: &str = "core_goal:pause";
     pub const CORE_GOAL_RESUME: &str = "core_goal:resume";
     pub const CORE_GOAL_ABANDON: &str = "core_goal:abandon";

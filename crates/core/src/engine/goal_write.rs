@@ -283,8 +283,9 @@ impl Engine {
             .map_err(map_goal_storage_error)
     }
 
-    /// Pause, resume, or abandon a Goal. Abandon applies to this series alone.
-    /// Pause and resume do not check children; achievement goes through `mark_goal_achieved`.
+    /// Start, release, pause, resume, or abandon a Goal. Abandon applies to
+    /// this series alone. Non-closing transitions do not check children;
+    /// achievement goes through `mark_goal_achieved`.
     ///
     /// # Errors
     ///
@@ -325,7 +326,7 @@ impl Engine {
         transition_goal_authorized(&self.storage().goal_command, &atomic, permit.permit()).await
     }
 
-    /// Mark an Active Goal achieved with optional evidence.
+    /// Mark an Active or `InProgress` Goal achieved with optional evidence.
     ///
     /// # Errors
     ///
@@ -405,7 +406,7 @@ impl Engine {
         Ok((permit, atomic))
     }
 
-    /// Replace the content of an Active Goal.
+    /// Replace the content of an Active or `InProgress` Goal.
     ///
     /// # Errors
     ///

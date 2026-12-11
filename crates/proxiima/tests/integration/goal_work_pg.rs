@@ -208,7 +208,7 @@ async fn external_goal_editor_can_create_and_revise_bound_perspective() {
             .await
             .is_err()
     );
-    let _paused = h
+    let started = h
         .engine
         .transition_goal(
             &owner_auth,
@@ -223,6 +223,35 @@ async fn external_goal_editor_can_create_and_revise_bound_perspective() {
                     .await
                     .expect("current Goal version"),
                 ),
+                transition: GoalTransitionKind::Start,
+                authorship: GoalAuthorship::User,
+                request_id: IdempotencyKey::new("start-goal-work").expect("key"),
+                author_self_perspective_id: None,
+            },
+        )
+        .await
+        .expect("start Goal");
+    assert!(
+        h.engine
+            .derive_memory(
+                &writer_auth,
+                DerivedMemory::interpretation(
+                    MemoryTarget::Series(SeriesHandle::new(Uuid::now_v7())),
+                    MemoryDestination::WorkingGoal(goal),
+                    "in-progress Goal admits bound work writes",
+                    interpretation(fact, "in-progress"),
+                ),
+            )
+            .await
+            .is_ok()
+    );
+    let _paused = h
+        .engine
+        .transition_goal(
+            &owner_auth,
+            &GoalTransitionRequest {
+                owner,
+                prior_goal_id: started.goal_id,
                 transition: GoalTransitionKind::Pause {
                     pending: PendingWork::Keep,
                 },

@@ -96,6 +96,7 @@ impl SnapshotPinKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SnapshotGoalState {
     Active,
+    InProgress,
     Paused,
     Achieved,
     Abandoned,
@@ -105,11 +106,16 @@ impl SnapshotGoalState {
     fn parse(raw: &str) -> Result<Self, String> {
         match raw {
             "Active" => Ok(Self::Active),
+            "InProgress" => Ok(Self::InProgress),
             "Paused" => Ok(Self::Paused),
             "Achieved" => Ok(Self::Achieved),
             "Abandoned" => Ok(Self::Abandoned),
             other => Err(format!("unknown goal_state {other:?}")),
         }
+    }
+
+    const fn is_live(self) -> bool {
+        matches!(self, Self::Active | Self::InProgress)
     }
 
     const fn is_terminal(self) -> bool {
@@ -1799,6 +1805,8 @@ struct TraceCoverage {
     hard_erases: usize,
     goals_created: usize,
     goals_decomposed: usize,
+    goals_started: usize,
+    goals_released: usize,
     goals_paused: usize,
     goals_resumed: usize,
     goals_modified: usize,
@@ -2543,7 +2551,7 @@ impl OracleWorld {
         let active: Vec<TrackedGoal> = self.owners[idx]
             .goals
             .iter()
-            .filter(|g| g.state == SnapshotGoalState::Active)
+            .filter(|g| g.state.is_live())
             .cloned()
             .collect();
         let Some(parent) = rng.pick(&active).cloned() else {
@@ -2676,21 +2684,50 @@ impl OracleWorld {
     async fn op_transition_or_modify_goal(&mut self, idx: usize, rng: &mut Rng) -> TestResult {
         let seq = self.next_seq();
         let open = self.owners[idx].open_goals();
-        let Some(goal) = rng.pick(&open).cloned() else {
+        let Some(goal) = (if self.coverage.goals_resumed == 0 {
+            open.iter()
+                .find(|g| g.state == SnapshotGoalState::Paused)
+                .cloned()
+        } else if self.coverage.goals_released == 0 {
+            open.iter()
+                .find(|g| g.state == SnapshotGoalState::InProgress)
+                .cloned()
+        } else {
+            None
+        })
+        .or_else(|| rng.pick(&open).cloned()) else {
             return Ok(());
         };
-        if rng.range(3) == 0 && goal.state == SnapshotGoalState::Active {
+        if rng.range(3) == 0 && goal.state.is_live() {
             return self.op_modify_goal(idx, &goal, seq).await;
         }
         let has_stale_motivation = self.owners[idx].has_nonlive(&goal.motivated_by);
 
         let (transition, next_state) = match goal.state {
-            SnapshotGoalState::Active => (
-                GoalTransitionKind::Pause {
-                    pending: PendingWork::Keep,
-                },
-                SnapshotGoalState::Paused,
-            ),
+            SnapshotGoalState::Active => {
+                if self.coverage.goals_started == 0 || seq.is_multiple_of(2) {
+                    (GoalTransitionKind::Start, SnapshotGoalState::InProgress)
+                } else {
+                    (
+                        GoalTransitionKind::Pause {
+                            pending: PendingWork::Keep,
+                        },
+                        SnapshotGoalState::Paused,
+                    )
+                }
+            }
+            SnapshotGoalState::InProgress => {
+                if self.coverage.goals_released == 0 || seq.is_multiple_of(2) {
+                    (GoalTransitionKind::Release, SnapshotGoalState::Active)
+                } else {
+                    (
+                        GoalTransitionKind::Pause {
+                            pending: PendingWork::Keep,
+                        },
+                        SnapshotGoalState::Paused,
+                    )
+                }
+            }
             SnapshotGoalState::Paused => (GoalTransitionKind::Resume, SnapshotGoalState::Active),
             SnapshotGoalState::Achieved | SnapshotGoalState::Abandoned => return Ok(()),
         };
@@ -2737,10 +2774,12 @@ impl OracleWorld {
             // `Proxiima.Goals.mayDeclareEvidence`: transitions record empty evidence.
             tracked.evidence.clear();
         }
-        match next_state {
-            SnapshotGoalState::Paused => self.coverage.goals_paused += 1,
-            SnapshotGoalState::Active => self.coverage.goals_resumed += 1,
-            SnapshotGoalState::Achieved | SnapshotGoalState::Abandoned => {}
+        match transition {
+            GoalTransitionKind::Start => self.coverage.goals_started += 1,
+            GoalTransitionKind::Release => self.coverage.goals_released += 1,
+            GoalTransitionKind::Pause { .. } => self.coverage.goals_paused += 1,
+            GoalTransitionKind::Resume => self.coverage.goals_resumed += 1,
+            GoalTransitionKind::Abandon => {}
         }
         Ok(())
     }
@@ -3128,6 +3167,8 @@ fn assert_full_coverage(cov: &TraceCoverage) {
         cov.goals_decomposed > 0,
         "expected goals decomposed: {cov:?}"
     );
+    assert!(cov.goals_started > 0, "expected goals started: {cov:?}");
+    assert!(cov.goals_released > 0, "expected goals released: {cov:?}");
     assert!(cov.goals_paused > 0, "expected goals paused: {cov:?}");
     assert!(cov.goals_resumed > 0, "expected goals resumed: {cov:?}");
     assert!(cov.goals_modified > 0, "expected goals modified: {cov:?}");

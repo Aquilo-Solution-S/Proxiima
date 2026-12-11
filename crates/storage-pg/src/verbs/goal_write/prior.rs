@@ -80,12 +80,12 @@ pub(super) async fn validate_active_head(
     .fetch_optional(&mut **tx)
     .await
     .map_err(map_err)?;
-    if state != Some(GoalState::Active) {
+    if !state.is_some_and(GoalState::is_live) {
         if state.is_none() {
             return Err(StorageError::NotFound);
         }
         return Err(StorageError::ConstraintViolation(
-            "parent_goal must be Active".into(),
+            "parent_goal must be Active or InProgress".into(),
         ));
     }
     let is_head: bool = sqlx::query_scalar(

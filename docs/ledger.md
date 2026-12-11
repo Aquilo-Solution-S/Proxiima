@@ -3319,6 +3319,8 @@ stateDiagram-v2
 | --- | --- | --- |
 | Active | read | yes |
 | Active | write | yes |
+| InProgress | read | yes |
+| InProgress | write | yes |
 | Paused | read | yes |
 | Paused | write | no |
 | Achieved | read | yes |
@@ -3326,7 +3328,7 @@ stateDiagram-v2
 | Abandoned | read | yes |
 | Abandoned | write | no |
 
-- bound work state admitted: A binding can be read in any Goal state, and the series can be worked while the Goal is active.
+- bound work state admitted: A binding can be read in any Goal state, and the series can be worked while the Goal is Active or InProgress.
 
 | fork destination | source administrator | fork needs publication |
 | --- | --- | --- |
@@ -3357,6 +3359,7 @@ stateDiagram-v2
 **Goal state**: The lifecycle state of a Goal version.
 
 - Active
+- InProgress
 - Paused
 - Achieved
 - Abandoned
@@ -3371,6 +3374,8 @@ stateDiagram-v2
 - set
 - decompose
 - modify
+- start
+- release
 - pause
 - resume
 - achieve
@@ -3478,6 +3483,7 @@ stateDiagram-v2
 | goal state | is open | terminal | state label |
 | --- | --- | --- | --- |
 | Active | yes | no | "Active" |
+| InProgress | yes | no | "InProgress" |
 | Paused | yes | no | "Paused" |
 | Achieved | no | yes | "Achieved" |
 | Abandoned | no | yes | "Abandoned" |
@@ -3491,32 +3497,49 @@ stateDiagram-v2
 ```mermaid
 stateDiagram-v2
   state "Active" as s0
-  state "Paused" as s1
-  state "Achieved" as s2
-  state "Abandoned" as s3
+  state "InProgress" as s1
+  state "Paused" as s2
+  state "Achieved" as s3
+  state "Abandoned" as s4
   s0 --> s0 : decompose
   s0 --> s0 : modify
-  s0 --> s1 : pause (keep)
-  s0 --> s1 : pause (discard)
-  s0 --> s2 : achieve
-  s0 --> s3 : abandon
-  s1 --> s0 : resume
-  s1 --> s3 : abandon
+  s0 --> s1 : start
+  s0 --> s2 : pause (keep)
+  s0 --> s2 : pause (discard)
+  s0 --> s3 : achieve
+  s0 --> s4 : abandon
+  s1 --> s0 : decompose
+  s1 --> s1 : modify
+  s1 --> s0 : release
+  s1 --> s2 : pause (keep)
+  s1 --> s2 : pause (discard)
+  s1 --> s3 : achieve
+  s1 --> s4 : abandon
+  s2 --> s0 : resume
+  s2 --> s4 : abandon
 ```
 
 | goal state | event | answer |
 | --- | --- | --- |
 | Active | set | refused: wrongState |
+| Active | release | refused: wrongState |
 | Active | resume | refused: wrongState |
+| InProgress | set | refused: wrongState |
+| InProgress | start | refused: wrongState |
+| InProgress | resume | refused: wrongState |
 | Paused | set | refused: wrongState |
 | Paused | decompose | refused: wrongState |
 | Paused | modify | refused: wrongState |
+| Paused | start | refused: wrongState |
+| Paused | release | refused: wrongState |
 | Paused | pause (keep) | refused: wrongState |
 | Paused | pause (discard) | refused: wrongState |
 | Paused | achieve | refused: wrongState |
 | Achieved | set | refused: wrongState |
 | Achieved | decompose | refused: wrongState |
 | Achieved | modify | refused: wrongState |
+| Achieved | start | refused: wrongState |
+| Achieved | release | refused: wrongState |
 | Achieved | pause (keep) | refused: wrongState |
 | Achieved | pause (discard) | refused: wrongState |
 | Achieved | resume | refused: wrongState |
@@ -3525,6 +3548,8 @@ stateDiagram-v2
 | Abandoned | set | refused: wrongState |
 | Abandoned | decompose | refused: wrongState |
 | Abandoned | modify | refused: wrongState |
+| Abandoned | start | refused: wrongState |
+| Abandoned | release | refused: wrongState |
 | Abandoned | pause (keep) | refused: wrongState |
 | Abandoned | pause (discard) | refused: wrongState |
 | Abandoned | resume | refused: wrongState |
@@ -3536,6 +3561,8 @@ stateDiagram-v2
 | set | additive (nonIdempotent) | replace | replace | yes | plain |
 | decompose | additive (idempotent) | replace | replace | yes | parent |
 | modify | additive (nonIdempotent) | replace | carry | yes | plain |
+| start | additive (nonIdempotent) | carry | carry | no | plain |
+| release | additive (nonIdempotent) | carry | carry | no | plain |
 | pause (keep) | destructive (nonIdempotent) | carry | carry | no | pending |
 | pause (discard) | destructive (nonIdempotent) | carry | carry | no | pending |
 | resume | additive (nonIdempotent) | carry | carry | no | plain |
@@ -3637,7 +3664,7 @@ stateDiagram-v2
 | no | yes | yes |
 | no | no | yes |
 
-- recall active goal: Recall includes unmotivated Active Goals and Active Goals motivated by a recalled Perspective head.
+- recall active goal: Recall includes unmotivated Active or InProgress Goals and Active or InProgress Goals motivated by a recalled Perspective head.
 
 ✗ **achieve needs an achieved child**, rejected: An abandoned child leaves the parent free to close.
 
@@ -8752,11 +8779,17 @@ Causa — Goals
 
 ✓ **closing relabel preserves** (axioms: `propext`, `Classical.choice`, `Quot.sound`): Preservation of forest validity by closing a series with no open child.
 
-✓ **birth preserves** (axioms: `propext`, `Classical.choice`, `Quot.sound`): Preservation of forest validity by creating a root or a child of an Active series.
+✓ **birth preserves** (axioms: `propext`, `Classical.choice`, `Quot.sound`): Preservation of forest validity by creating a root or a child of an open series.
+
+✓ **live is open** (axioms: none)
 
 ✓ **set preserves** (axioms: `propext`, `Classical.choice`, `Quot.sound`)
 
 ✓ **decompose preserves** (axioms: `propext`, `Classical.choice`, `Quot.sound`)
+
+✓ **start preserves** (axioms: `propext`, `Classical.choice`, `Quot.sound`)
+
+✓ **release preserves** (axioms: `propext`, `Classical.choice`, `Quot.sound`)
 
 ✓ **pause preserves** (axioms: `propext`, `Classical.choice`, `Quot.sound`)
 

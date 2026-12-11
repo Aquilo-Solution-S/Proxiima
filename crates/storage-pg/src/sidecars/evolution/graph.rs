@@ -101,7 +101,7 @@ async fn validate_goal_parents(tx: &mut Transaction<'_, Postgres>) -> Result<(),
                    WHERE terminal.state IN ('Achieved','Abandoned'))
         OR EXISTS (SELECT 1 FROM proxiima_core.goal child JOIN proxiima_core.goal_head ch ON ch.t=child.t
                    JOIN proxiima_core.goal_head ph ON ph.handle=child.parent_handle JOIN proxiima_core.goal parent ON parent.t=ph.t
-                   WHERE child.state IN ('Active','Paused') AND parent.state IN ('Achieved','Abandoned'))")
+                   WHERE child.state IN ('Active','InProgress','Paused') AND parent.state IN ('Achieved','Abandoned'))")
         .fetch_one(&mut **tx).await.map_err(map_err)?;
     if invalid {
         return Err(refused(
