@@ -58,8 +58,8 @@ pub const STORE_WIDE_TABLES: &[(&str, &str)] = &[
     ),
     (
         "proxiima_core.memory_owner_move_count",
-        "The store's count of memory owner moves (0090): one row a transfer or group move adds \
-         to in the transaction that moves the heads, and hosts read. A count over every owner, \
+        "The store's count of memory owner moves (0090): one row the deferred trigger \
+         memory_head_owner_moves adds to as a head changes owner, and hosts read. A count over every owner, \
          not an owner's content.",
     ),
     (

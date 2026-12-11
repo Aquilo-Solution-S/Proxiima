@@ -991,7 +991,29 @@ in `proxiima_core` is internal. What code outside core may name:
 | Lexical text in a spiice's own query | The pure functions `lexical_scrub`, `lexical_tsv`, `lexical_config`, `lexical_join`, `lexical_text_array` and `memory_entity_kind` |
 | The owner of a sidecar row's memory, in a hand-written insert | `proxiima::spiice::insert_memory_sidecar_row::<P>(tx, memory_id, permit, table, columns, bind)`: the insert `pg_sidecar!` runs. It takes the key column and the owner stamp from `P`'s `MEMORY_KEY_COLUMN` and `OWNER`, writes the memory's owner into `owner_id` when `OWNER` stamps one, and refuses a row whose memory is absent; table, column and cast names are checked identifiers, and `bind` adds the values from `$2` |
 | A person's caps and holdings, a space's cap, a group's account | `proxiima::set_holder_cap(&scope, person, HolderCap)` writes `proxiima_core.holder_cap`; `proxiima::set_space_cap(&scope, space, Some(memories))` writes `proxiima_core.space_cap`; `proxiima::holder_holdings(&scope, &[person])` reads what each holder holds; `proxiima::set_group_account(tx, group, Some(person))` names whom a group's memories count against when their writer has no role in it. `proxiima::empty_group(tx, group)` takes every member out of a group. `proxiima::move_group(tx, moved, entered, relation)` moves a group into another. Platform scope; see [holder caps](#holder-caps) |
+| Whether any memory changed owner since a read | `proxiima_core.memory_owner_moves()`; see [owner moves](#owner-moves) |
 | A read on a transaction the caller holds | The functions below, in `proxiima::spiice` |
+
+### Owner moves
+
+A host that caches what a read drew on, such as a summary of the memories of
+several owners, needs to know when a memory changed owner after it filled the
+cache. `proxiima_core.memory_owner_moves()` answers a `bigint`: the number of
+memory series whose owner a committed transaction moved, since the store began.
+A transfer, a group move and any other write that changes a series' owner each
+add one for every owner change of a series, at commit. The count never falls, and a transaction that
+rolls back, or a transfer that answers `false`, adds nothing. Remember the count
+when the cache is filled; the cache is current while the count is the same.
+
+Read it in platform scope. An owner scope sees no row, so the function answers
+`NULL` there.
+
+Read it in the same snapshot as the reads it guards: in the same statement
+(`SELECT ... , proxiima_core.memory_owner_moves()`), or in one `REPEATABLE READ`
+transaction. Each statement of a `READ COMMITTED` transaction takes a new
+snapshot, so a count read in one statement and a read in the next can straddle
+a commit that moved a series between them, and the cache would hold a read the
+count does not describe.
 
 ### Owner policy
 
