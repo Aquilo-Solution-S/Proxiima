@@ -41,6 +41,23 @@ pub enum GoalCollaborationChange {
     Fork,
 }
 
+impl GoalCollaborationChange {
+    /// The tool argument that carries the Goal's handle for this change.
+    #[must_use]
+    pub fn goal_field(self) -> &'static str {
+        match self {
+            Self::AuthorWork | Self::Fork => "working_goal",
+            Self::Edit => "goal",
+            Self::GrantAccess
+            | Self::RevokeAccess
+            | Self::Publish
+            | Self::Unpublish
+            | Self::BindWork
+            | Self::UnbindWork => "goal_handle",
+        }
+    }
+}
+
 /// What one gate checks on the resolved owner: each operation names the
 /// part of the role it needs. A memory read or write needs the limit for that
 /// direction to be at least `kind`; Goal work and owner administration are

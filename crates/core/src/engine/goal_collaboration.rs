@@ -105,7 +105,7 @@ impl Engine {
             .await
             .map_err(super::goal_write::map_goal_storage_error)?;
         let Some(controller) = controller else {
-            return Err(self.goal_not_found(authz, goal).await?);
+            return Err(self.goal_not_found(scope, goal, change).await?);
         };
         let input = AuthzInput {
             authz,
@@ -123,28 +123,28 @@ impl Engine {
         Ok(GoalCommandPermit::new(scope.clone(), goal, controller))
     }
 
-    /// The refusal for a handle that names no Goal: when the caller can read a
-    /// Goal revision under it, it is that revision's handle, and the answer
-    /// names the field that carries the Goal's own handle.
+    /// The refusal for a handle that names no Goal head: when it is a Goal
+    /// revision the caller can read, the answer names the field that carries
+    /// the Goal's own handle.
     async fn goal_not_found(
         &self,
-        authz: &AuthzContext,
+        scope: &crate::OwnerScope,
         goal: GoalHandle,
+        change: GoalCollaborationChange,
     ) -> Result<ProtocolError, ProtocolError> {
-        let mut request = crate::verbs::query::QueryRequest::readable();
-        request.entity_kind = Some(crate::EntityKind::Goal);
-        request.goal_ids = vec![crate::GoalId::new(goal.into_inner())];
-        request.supersession = crate::verbs::query::SupersessionStatus::IncludeSuperseded;
-        request.include_payloads = false;
-        request.limit = 1;
-        let is_revision = !self.query(authz, &request).await?.goals.is_empty();
-        Ok(if is_revision {
-            ProtocolError::invalid_argument(
-                "working_goal",
+        let revision = self
+            .storage()
+            .goal_command
+            .goal_collaboration
+            .goal_handle_for_version(scope, crate::GoalId::new(goal.into_inner()))
+            .await
+            .map_err(super::goal_write::map_goal_storage_error)?;
+        Ok(match revision {
+            Some(_) => ProtocolError::invalid_argument(
+                change.goal_field(),
                 "this is a Goal revision's handle (`handle`); pass the Goal's own `goal_handle`",
-            )
-        } else {
-            ProtocolError::not_found("Goal not found")
+            ),
+            None => ProtocolError::not_found("Goal not found"),
         })
     }
 
