@@ -989,9 +989,10 @@ async fn a_transfer_drops_a_claim_outside_the_destinations_route() {
         "the destination retires no space: {retired:?}"
     );
 
+    // The source's own caller: the subject holds the personal role.
     let authz = authenticated_context(AuthzContext::for_subject_with_role(
-        UserId::new(Uuid::now_v7()),
-        [(seeded.owner, Role::admin()), (destination, Role::admin())],
+        UserId::new(seeded.owner.into_inner()),
+        [(destination, Role::admin())],
         AuthPath::HostBearer,
     ));
     engine

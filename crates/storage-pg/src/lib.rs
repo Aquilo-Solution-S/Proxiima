@@ -1382,7 +1382,7 @@ impl PgStorage {
     pub(crate) async fn owner_maintenance_transaction(
         &self,
         permit: &proxiima_core::storage_ports::OwnerWritePermit,
-    ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, StorageError> {
+    ) -> Result<crate::platform_scope::OwnerLifecycleTransaction, StorageError> {
         crate::platform_scope::begin_owner_lifecycle_transaction(
             &self.pool,
             &self.platform_scope,

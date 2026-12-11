@@ -27,6 +27,7 @@ pub mod holder_attribution;
 pub mod holder_cap;
 pub mod hot_path_plans;
 pub mod membership_relation_change;
+pub mod membership_removed_write;
 pub mod memory_counts;
 pub mod memory_version_view_pg;
 pub mod migration_reset;

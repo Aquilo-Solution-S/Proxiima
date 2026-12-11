@@ -944,7 +944,7 @@ pub(crate) async fn forget_memory(
 }
 
 pub(crate) async fn forget_memory_oneshot_in_transaction(
-    mut tx: Transaction<'static, Postgres>,
+    mut tx: crate::platform_scope::OwnerLifecycleTransaction,
     sidecars: &PgSidecarRegistryFrozen,
     surfaces: &OwnerSurfaces,
     t: Uuid,
@@ -970,7 +970,7 @@ pub(crate) async fn forget_memory_oneshot_in_transaction(
         )
         .await?,
     )?;
-    crate::write_wake::commit(tx).await
+    tx.commit().await
 }
 
 /// A forget verb answers a `t` it found nothing live to forget at as absent.
@@ -1117,14 +1117,14 @@ const LOCK_OWNED_FOR_RESTORE_SQL: &str = "SELECT handle, kind, schema_id, sideca
 /// Takes the same lock footprint as forget, leaves lifecycle scope and commits `tx`.
 /// Answers whether the memory was forgotten and came back.
 pub(crate) async fn restore_memory_oneshot_in_transaction(
-    mut tx: Transaction<'static, Postgres>,
+    mut tx: crate::platform_scope::OwnerLifecycleTransaction,
     sidecars: &PgSidecarRegistryFrozen,
     t: Uuid,
     reach: &Reach,
     embeddings: crate::verbs::fact_embeddings::RouteSpaces<'_>,
 ) -> Result<bool, StorageError> {
     let restored = restore_marked(&mut tx, sidecars, t, reach, embeddings).await?;
-    crate::write_wake::commit(tx).await?;
+    tx.commit().await?;
     Ok(restored)
 }
 

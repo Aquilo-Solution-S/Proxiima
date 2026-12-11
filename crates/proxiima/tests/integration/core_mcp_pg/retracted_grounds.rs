@@ -2,14 +2,14 @@
 //! badge on `proxiima://memory/{id}` and `proxiima://memories`.
 
 use proxiima::{CoreMcpErrorKind, Proxiima, ReadPin, ReadSet};
-use proxiima_core::{AuthzContext, GroupId, MemoryId, OwnerId, Role, UserId};
+use proxiima_core::{AuthzContext, GroupId, MemoryId, OwnerId, Relation, Role, UserId};
 use uuid::Uuid;
 
 use super::erased_targets::{erase_group, register_abandoned_group};
 use super::split_core_db::clone_split_core_db;
 use super::{
-    AgentMemoryApp, call_test_model_tool, read_test_model_resource,
-    server_issued_group_space_selector, space_authz,
+    AgentMemoryApp, call_test_model_tool, read_test_model_resource, seed_group_membership,
+    server_issued_group_space_selector, space_authz, storage,
 };
 
 fn handle(value: &serde_json::Value) -> String {
@@ -502,6 +502,7 @@ async fn retracted_grounds_respects_space_filters_cross_space_origins_and_rls() 
             .build()
             .await?;
         let tools = built.host().core_mcp_tools();
+        seed_group_membership(&storage(&split_db).await?, &group, Relation::Admin, &owner_a).await;
         let authz_a = space_authz(owner_a, vec![owner_a, group], Role::admin());
         let authz_b = space_authz(owner_b, vec![owner_b, group], Role::admin());
         let shared = server_issued_group_space_selector(&tools, authz_a.clone(), owner_a).await;
@@ -849,6 +850,7 @@ async fn retracted_grounds_respects_non_admin_role_ceilings() {
             .build()
             .await?;
         let tools = built.host().core_mcp_tools();
+        seed_group_membership(&storage(&split_db).await?, &group, Relation::Admin, &admin_owner).await;
         let admin_authz = space_authz(admin_owner, vec![admin_owner, group], Role::admin());
         let shared =
             server_issued_group_space_selector(&tools, admin_authz.clone(), admin_owner).await;
@@ -1011,6 +1013,7 @@ async fn retracted_grounds_surfaces_goal_published_heads_including_live_version_
             .build()
             .await?;
         let tools = built.host().core_mcp_tools();
+        seed_group_membership(&storage(&split_db).await?, &group, Relation::Admin, &host_owner).await;
         let host_authz = space_authz(host_owner, vec![host_owner, group], Role::admin());
         let guest_authz = space_authz(guest_owner, vec![guest_owner, group], Role::viewer());
         let shared =

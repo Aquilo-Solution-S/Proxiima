@@ -2,13 +2,13 @@
 //! which is forgotten lists as forgotten, and lineage stops there.
 
 use proxiima::{CoreMcpErrorKind, Proxiima};
-use proxiima_core::{OwnerId, Role, UserId};
+use proxiima_core::{OwnerId, Relation, Role, UserId};
 use uuid::Uuid;
 
 use super::split_core_db::clone_split_core_db;
 use super::{
-    AgentMemoryApp, call_test_model_tool, read_test_model_resource,
-    server_issued_group_space_selector, space_authz,
+    AgentMemoryApp, call_test_model_tool, read_test_model_resource, seed_group_membership,
+    server_issued_group_space_selector, space_authz, storage,
 };
 
 /// A ← B ← C, and C also rests on a live Abstraction E over a Fact D, so
@@ -302,6 +302,7 @@ async fn forget_and_restore_follow_an_explicit_memory_space() {
             .build()
             .await?;
         let tools = built.host().core_mcp_tools();
+        seed_group_membership(&storage(&split_db).await?, &group, Relation::Admin, &personal).await;
         let authz = space_authz(personal, vec![personal, group], Role::admin());
         let shared = server_issued_group_space_selector(&tools, authz.clone(), personal).await;
         let call = |name: &'static str, args: serde_json::Value| {

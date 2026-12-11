@@ -563,6 +563,17 @@ async fn multi_space_goal_and_memory_lifecycle_uses_one_http_session()
         vec![(shared_owner, Role::admin())],
     ));
     let (handle, addr) = start_host_auth_server_on_db(auth, &db_name).await?;
+    // The bearer's admin role on the group is stored membership: the
+    // lifecycle writes below re-read it at commit.
+    let membership_pool = sqlx::PgPool::connect(&proxiima_pg_testkit::db_url(&db_name)).await?;
+    proxiima_storage_pg::test_fixtures::add_member(
+        &membership_pool,
+        proxiima_core::GroupId::new(shared_owner.into_inner()),
+        default_owner,
+        proxiima_core::Relation::Admin,
+    )
+    .await?;
+    membership_pool.close().await;
     let client = reqwest::Client::new();
     let url = format!("http://{addr}/mcp");
     let bearer = "Bearer host-token";

@@ -118,11 +118,11 @@ pub(crate) async fn transfer_to_owner(
             // rows are already re-homed to the destination in this
             // transaction. Roll back so they revert to
             // the prior owner.
-            tx.rollback().await.map_err(map_err)?;
+            tx.rollback().await?;
             return Ok(false);
         }
         route.persist(tx.as_mut()).await?;
-        crate::write_wake::commit(tx).await?;
+        tx.commit().await?;
         Ok(transferred)
     })
     .await
@@ -203,7 +203,7 @@ pub(crate) async fn move_group_to_personal(
         .map_err(map_err)?;
         counts.goals = crate::sidecars::int_to_u64(goals, "group goal count")?;
         route.persist(tx.as_mut()).await?;
-        crate::write_wake::commit(tx).await?;
+        tx.commit().await?;
         Ok(counts)
     })
     .await

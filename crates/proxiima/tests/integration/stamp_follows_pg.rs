@@ -200,6 +200,16 @@ async fn stamp_row_is_visible_to_its_owner_scope_only_across_transfer_forget_and
         "destination sees nothing before transfer"
     );
 
+    // The destination admin role is stored membership: the forget and
+    // restore below re-read it at commit.
+    proxiima_storage_pg::test_fixtures::add_member(
+        &harness.pool,
+        GroupId::new(destination.into_inner()),
+        author,
+        proxiima_core::Relation::Admin,
+    )
+    .await
+    .expect("the author is stored as the destination's admin");
     let dest_authz = authenticated_context(AuthzContext::for_subject_with_role(
         author,
         [(destination, Role::admin())],
