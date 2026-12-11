@@ -102,6 +102,42 @@ async fn goal_collaboration_roundtrip_uses_stable_goal_handle_and_typed_fork() {
         )
         .await?;
 
+        let revision_handle = env
+            .call(
+                "core_interpret",
+                serde_json::json!({
+                    "claim": "a revision handle is no working goal",
+                    "confidence": 80,
+                    "subjects": [abstraction],
+                    "working_goal": exact_goal,
+                }),
+            )
+            .await
+            .expect_err("a Goal revision's handle is refused as working_goal");
+        assert_eq!(revision_handle.kind(), CoreMcpErrorKind::InvalidInput);
+        assert!(
+            revision_handle
+                .to_string()
+                .contains("invalid argument working_goal:")
+        );
+        let revision_grant = env
+            .call(
+                "core_goal",
+                serde_json::json!({
+                    "action": "grant_access", "goal_handle": exact_goal,
+                    "subject": subject, "read_ceiling": "Perspective",
+                    "write_ceiling": "Perspective", "manage": false,
+                }),
+            )
+            .await
+            .expect_err("a Goal revision's handle is refused as goal_handle");
+        assert_eq!(revision_grant.kind(), CoreMcpErrorKind::InvalidInput);
+        assert!(
+            revision_grant
+                .to_string()
+                .contains("invalid argument goal_handle:")
+        );
+
         let interpreted = env
             .call(
                 "core_interpret",
