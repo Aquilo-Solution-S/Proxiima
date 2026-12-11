@@ -144,6 +144,22 @@ jobs:
           lake exe ledger view > ../docs/ledger.md
           git diff --exit-code -- ../crates/core/src/ledger.rs ../crates/core/tests/ledger_vectors.json ../docs/ledger.md
 
+  # The processor a plugin ships runs on the python3 a machine already has: 3.9 on macOS.
+  # Python 3.9 is built for no runner image newer than Ubuntu 24.04.
+  plugins:
+    name: plugin processor
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      # actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      # actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.9"
+      - name: conversations
+        run: python3 -m unittest discover -s plugins/proxiima-conversations/tests
+
   deny:
     name: cargo-deny (advisories + licenses + bans + sources)
     needs: changes
