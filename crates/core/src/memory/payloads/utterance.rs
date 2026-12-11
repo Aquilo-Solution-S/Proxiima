@@ -69,6 +69,10 @@ impl PayloadProjection for UtteranceV1 {
             title,
             body: Some(self.text.clone()),
             sketch: Some(self.text.clone()),
+            fields: vec![
+                ("speaker", self.speaker.as_str().to_owned()),
+                ("conversation_id", self.conversation_id.clone()),
+            ],
             ..PayloadDisplay::default()
         }
     }
@@ -97,6 +101,22 @@ mod projection_tests {
         assert_eq!(display.title.as_deref(), Some("what the person said"));
         assert_eq!(display.body.as_deref(), Some("what the person said"));
         assert_eq!(display.sketch.as_deref(), Some("what the person said"));
+    }
+    #[test]
+    fn display_offers_its_speaker_and_conversation_to_a_hit() {
+        let display = UtteranceV1 {
+            speaker: Speaker::Agent,
+            conversation_id: "conversation".into(),
+            text: "what the agent said".into(),
+        }
+        .display();
+        assert_eq!(
+            display.fields,
+            [
+                ("speaker", "agent".to_owned()),
+                ("conversation_id", "conversation".to_owned()),
+            ]
+        );
     }
     #[test]
     fn title_is_the_first_line_cut_to_the_title_limit() {

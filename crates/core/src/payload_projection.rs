@@ -22,6 +22,11 @@ pub struct PayloadDisplay {
     pub sketch: Option<String>,
     /// Declared filterable tags.
     pub tags: Vec<String>,
+    /// Named values a search hit shows beside the title, so a reader can
+    /// place the memory without a full read. Empty unless the schema offers some.
+    /// Each name once: a hit shows them as one object, which keeps the later
+    /// of two values under one name.
+    pub fields: Vec<(&'static str, String)>,
 }
 
 /// The longest title a memory carries.

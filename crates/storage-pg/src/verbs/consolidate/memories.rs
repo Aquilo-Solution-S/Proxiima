@@ -210,13 +210,15 @@ pub(crate) async fn load_memory_graph_payloads_on_connection(
             let spec = resolve_memory_schema(schemas, identity.kind, &identity.schema_id)?;
             let payload = payloads.get(&identity.memory_id);
             let sketch = sketches.get(&identity.memory_id.into_inner());
+            let display = payload.map(SidecarPayload::display);
             Ok(MemoryGraphPayloadRow {
                 memory_id: identity.memory_id,
                 tags: payload.map(|payload| spec.display_tags(Some(payload))),
-                title: payload.and_then(|payload| payload.display().title),
+                title: display.as_ref().and_then(|display| display.title.clone()),
                 body: include_body
                     .then(|| spec.display_body(payload, sketch.map(String::as_str)))
                     .flatten(),
+                fields: display.map(|display| display.fields).unwrap_or_default(),
             })
         })
         .collect()

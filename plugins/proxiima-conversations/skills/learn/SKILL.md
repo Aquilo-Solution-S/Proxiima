@@ -36,8 +36,11 @@ this skill before turns grow that old.
 
    For the next page, pass the page's `next_cursor` as `cursor`. The pass is
    finished when a page's `has_more` is false. A page shows each turn's
-   `title` and `snippet`, and most turns
-   carry nothing worth keeping. Read a turn's full text (search again with
+   `title` and `snippet`, and its `fields`: `speaker` (`user` or `agent`)
+   tells the user's words from an agent's, and `conversation_id` groups the
+   turns of one conversation, without a full read. A turn another store
+   holds (its hit names a `store`) shows no `fields`. Most turns carry
+   nothing worth keeping. Read a turn's full text (search again with
    `include_body: true`, or read `proxiima://memory/{id}`) only where a
    snippet shows something to keep. Read at most 8 pages in one run: a larger
    page does not fit into one tool answer, and the rest of the pass waits for

@@ -4,6 +4,7 @@ use crate::catalog::ToolEffect;
 use futures::future::BoxFuture;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use time::format_description::well_known::Rfc3339;
 
 use crate::EmbeddingSpace;
@@ -300,6 +301,11 @@ pub struct SearchMemoryOutput {
     /// The memory's display title. The snippet stays the matched text.
     /// Absent when the payload has no title.
     pub title: Option<String>,
+    /// Named values the memory's schema offers a hit beside its title, such
+    /// as a turn's `speaker` and `conversation_id`. Absent when the schema
+    /// offers none, and on another store's hit.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: BTreeMap<String, String>,
     /// Mode score. Local lexical and semantic searches retain their raw scores;
     /// hybrid and federated relevance searches use reciprocal ranks
     /// (`Proxiima.Search.rankOffset`, k=20), comparable within this result list.
@@ -615,6 +621,7 @@ fn remote_hit_output(
         occurred_at: None,
         snippet: hit.snippet,
         title: None,
+        fields: BTreeMap::new(),
         score: 0.0,
         lexical_score: 0.0,
         similarity_score: 0.0,
@@ -2899,6 +2906,15 @@ fn ranked_hit(
         .and_then(|payload| payload.tags.clone())
         .unwrap_or_default();
     let title = payload.and_then(|payload| payload.title.clone());
+    let fields = payload
+        .map(|payload| {
+            payload
+                .fields
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), value.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
     let hydrated = include_body
         .then(|| {
             payload
@@ -2913,7 +2929,10 @@ fn ranked_hit(
     RankedMemoryOutput {
         memory_id,
         created_at,
-        output: search_memory_output(space, row, tags, title, body, body_truncated, citation),
+        output: SearchMemoryOutput {
+            fields,
+            ..search_memory_output(space, row, tags, title, body, body_truncated, citation)
+        },
     }
 }
 
@@ -2941,6 +2960,7 @@ fn search_memory_output(
         occurred_at: row.occurred_at,
         snippet: row.snippet,
         title,
+        fields: BTreeMap::new(),
         score: row.score,
         lexical_score: row.lexical_score,
         similarity_score: row.similarity_score,

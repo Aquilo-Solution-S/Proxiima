@@ -451,6 +451,11 @@ fn assert_search_listing_schemas(
             .any(|field| field == "mode"),
         "a listing omits mode: {output}"
     );
+    let hit = &output["properties"]["memories"]["items"];
+    assert_eq!(
+        hit["properties"]["fields"]["type"], "object",
+        "a hit documents its schema's fields: {output}"
+    );
 }
 
 /// The full output schema a tool registered: what `tools/list` no longer
@@ -669,7 +674,63 @@ async fn assert_union_reply_matches_schema(
         "core_memory_spaces",
         &spaces["result"]["structuredContent"],
     );
+    assert_a_turns_hit_shows_its_fields(client, url, session_id, bearer, registry).await
+}
 
+/// A turn's served hit shows the fields its schema offers, a note's hit
+/// shows none, and the reply validates: the registered schema documents
+/// `fields`. Runs after the two observations above are remembered.
+async fn assert_a_turns_hit_shows_its_fields(
+    client: &reqwest::Client,
+    url: &str,
+    session_id: &str,
+    bearer: &str,
+    registry: &proxiima_core::SpiiceRegistryFrozen,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let call = |id: u64, name: &str, arguments: serde_json::Value| {
+        let request = json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": { "name": name, "arguments": arguments },
+        });
+        async move { post_rpc(client, url, Some(session_id), bearer, request).await }
+    };
+    let turn = call(
+        20,
+        "core_record_utterance",
+        json!({
+            "speaker": "user",
+            "conversation_id": "schema-check",
+            "text": "a third observation, said in a turn",
+        }),
+    )
+    .await?;
+    let turn = turn["result"]["structuredContent"]["handle"].clone();
+    let found = call(
+        21,
+        "core_search_memories",
+        json!({ "query": "observation", "mode": "lexical" }),
+    )
+    .await?;
+    let output = &found["result"]["structuredContent"];
+    assert_reply_matches_registered_schema(registry, "core_search_memories", output);
+    let hits = output["memories"].as_array().expect("search hits");
+    let turn_hit = hits
+        .iter()
+        .find(|hit| hit["memory"] == turn)
+        .unwrap_or_else(|| panic!("the turn {turn} is found: {found}"));
+    assert_eq!(
+        turn_hit["fields"],
+        json!({"speaker": "user", "conversation_id": "schema-check"}),
+        "{turn_hit}"
+    );
+    assert!(
+        hits.len() > 1
+            && hits
+                .iter()
+                .filter(|hit| hit["memory"] != turn)
+                .all(|hit| hit.get("fields").is_none()),
+        "a note's hit has no fields: {found}"
+    );
     Ok(())
 }
 
