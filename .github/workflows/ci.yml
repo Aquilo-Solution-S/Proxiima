@@ -145,9 +145,10 @@ jobs:
           git diff --exit-code -- ../crates/core/src/ledger.rs ../crates/core/tests/ledger_vectors.json ../docs/ledger.md
 
   # The processor a plugin ships runs on the python3 a machine already has: 3.9 on macOS.
+  # Python 3.9 is built for no runner image newer than Ubuntu 24.04.
   plugins:
     name: plugin processor
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       # actions/checkout@v7
