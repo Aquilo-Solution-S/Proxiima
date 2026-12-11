@@ -59,6 +59,13 @@ decides on:
 - **Where it goes:** the person's own space, as Facts of `core/utterance-v1`.
   `core_recall`'s question search leaves them out; `core_search_memories`
   with `schema_id: "core/utterance-v1"` finds them.
+- **How long:** as long as the person says. `keep` sets the server's
+  [retention](../docs/data-and-erasure.md#retention) for the conversation
+  turns of that space, whoever sent them, and for no other schema. The host
+  runs that clock, by when a turn was said, or by when it was sent where an
+  app's file gives no time; a server whose host runs none keeps every turn.
+  Each turn is one memory, so it counts where a host caps memories. A note
+  made from turns stays when they are erased.
 - **When:** nothing until the person turns it on through the `conversations`
   skill. From then the end of a turn (`Stop`) and the next prompt
   (`UserPromptSubmit`) start a send in a process of its own. The hook returns
