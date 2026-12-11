@@ -1002,12 +1002,11 @@ async fn goal_decompose(
     )
     .map_err(ToolError::InvalidInput)?;
     ChildGoalDrafts::admit_count(args.children.len()).map_err(ToolError::InvalidInput)?;
-    let space = super::memory_spaces::resolve_space_owner(
-        &ctx,
-        args.space.as_deref(),
-        super::memory_spaces::SpaceDefault::Current,
-    )?;
     let parent = ctx.resolve_goal(&args.parent_goal)?;
+    // The children join the parent's own owner, as every other edit of a Goal does.
+    let owner = existing_goal(&ctx, parent, args.space.as_deref())
+        .await?
+        .owner;
     let motivated_by = resolve_goal_motivations(&ctx, &args.motivated_by)?;
     let topology = GoalTopologyWrite::new(motivated_by, Vec::new(), Vec::new())
         .map_err(ToolError::Protocol)?;
@@ -1028,7 +1027,7 @@ async fn goal_decompose(
         });
     }
     let mut request = GoalDecomposeRequest {
-        owner: space.owner,
+        owner,
         parent_goal_id: parent,
         authorship: OPERATOR_AUTHORSHIP,
         topology,
@@ -1063,7 +1062,7 @@ async fn goal_decompose(
         children: outcome
             .children
             .into_iter()
-            .map(|child| format_goal_write_output(space.owner, &child.outcome))
+            .map(|child| format_goal_write_output(owner, &child.outcome))
             .collect(),
         idempotent_replay: outcome.idempotent_replay,
     })

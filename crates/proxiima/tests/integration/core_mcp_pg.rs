@@ -59,6 +59,8 @@ mod goal_tree;
 #[path = "core_mcp_pg/goal_parent.rs"]
 mod goal_parent;
 
+#[path = "core_mcp_pg/goal_decompose_space.rs"]
+mod goal_decompose_space;
 #[path = "core_mcp_pg/goal_space.rs"]
 mod goal_space;
 
