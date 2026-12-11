@@ -1203,8 +1203,9 @@ def run(since: float | None, server: Server | None, limit: int | None, rate: flo
     return 75 if later else 0
 
 
-def _onto(opened: int, *streams: int) -> None:
-    """Makes each of the process's `streams` the file `opened`, which is then closed."""
+def _onto(path: object, flags: int, *streams: int) -> None:
+    """Makes each of the process's `streams` the file at `path`, kept for its owner alone."""
+    opened = os.open(path, flags, 0o600)
     try:
         for stream in streams:
             os.dup2(opened, stream)
@@ -1225,7 +1226,7 @@ def send(since: float | None, limit: int | None, rate: float, files: list[str] |
         if os.fork():
             return 0
         os.setsid()
-        _onto(os.open(os.devnull, os.O_RDWR), 0, 1, 2)
+        _onto(os.devnull, os.O_RDWR, 0, 1, 2)
     elif streams and not on:
         raise Refused("the stream is off: `on` sends what is said from now on, `send --since DAY` what is there")
     sender = only_sender()
@@ -1234,7 +1235,7 @@ def send(since: float | None, limit: int | None, rate: float, files: list[str] |
         return 0
     try:
         if background:
-            _onto(os.open(state_dir() / "last-send.log", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 1, 2)
+            _onto(state_dir() / "last-send.log", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 1, 2)
             print(stamp(time.time()) + "Z")
         server = Server()
         server.space = space
