@@ -24,6 +24,12 @@
       "description": "Reminds the agent to consolidate into Proxiima after its context is compacted. Needs the proxiima plugin's consolidate skill.",
       "source": "./plugins/proxiima-compaction",
       "category": "development"
+    },
+    {
+      "name": "proxiima-conversations",
+      "description": "Sends what you and your agents said to Proxiima as conversation turns when a turn ends, with skills to set it up and to learn from the turns. Signs in on its own; needs python3 on macOS or Linux.",
+      "source": "./plugins/proxiima-conversations",
+      "category": "development"
     }
   ]
 }
