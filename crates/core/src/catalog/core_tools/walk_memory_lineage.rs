@@ -140,6 +140,11 @@ pub struct LineageEdgeOutput {
     pub target: String,
     pub kind: crate::EdgeKind,
     pub distance: u8,
+    /// Why an other-store target the walk could not read is a `redacted target`, the reason
+    /// its `unavailable` node carries. Absent on every other edge, and on one whose store
+    /// refused the caller the target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<UnavailableReason>,
 }
 
 fn default_direction() -> WalkMemoryLineageDirectionArg {
@@ -274,6 +279,7 @@ pub async fn walk_memory_lineage(
             target: super::wire_ref::format_target_projection(&ctx, hop.edge.target),
             kind: hop.edge.kind,
             distance: hop.distance,
+            unavailable_reason: None,
         })
         .collect();
 
@@ -341,7 +347,7 @@ async fn remote_ancestors(
             if let RemoteEdgeTarget::Visible(id) = node.memory
                 && memory != node.memory
             {
-                unread.insert(id, memory);
+                unread.insert(id, (memory, node.unavailable_reason));
             }
             let store = match memory {
                 RemoteEdgeTarget::Visible(id) => Some(crate::memory_store_number(id)),
@@ -367,17 +373,21 @@ async fn remote_ancestors(
         .edges
         .into_iter()
         .map(|edge| {
-            let target = match edge.target {
-                RemoteEdgeTarget::Visible(id) => unread.get(&id).copied().unwrap_or(edge.target),
+            let (target, unavailable_reason) = match edge.target {
+                RemoteEdgeTarget::Visible(id) => unread
+                    .get(&id)
+                    .copied()
+                    .unwrap_or((edge.target, edge.unavailable_reason)),
                 target @ (RemoteEdgeTarget::Redacted
                 | RemoteEdgeTarget::Forgotten
-                | RemoteEdgeTarget::Erased) => target,
+                | RemoteEdgeTarget::Erased) => (target, edge.unavailable_reason),
             };
             LineageEdgeOutput {
                 source: edge.source.to_string(),
                 target: super::wire_ref::format_remote_target(target),
                 kind: edge.kind,
                 distance: edge.distance,
+                unavailable_reason,
             }
         })
         .collect();
@@ -713,6 +723,7 @@ async fn render_ancestor_page(
                     ),
                     kind: hop.edge.kind,
                     distance: hop.distance,
+                    unavailable_reason: None,
                 });
             }
             AncestorTarget::Remote(id) => {
@@ -780,6 +791,9 @@ fn append_external_edges(
             target: super::wire_ref::format_remote_target(target),
             kind: edge_kind,
             distance,
+            unavailable_reason: leaf
+                .and_then(super::ancestry::RemoteProjection::status)
+                .and_then(super::ancestry::Unread::reason),
         });
     }
 }
@@ -1105,6 +1119,18 @@ mod tests {
             24
         );
         assert_eq!(edges.len(), 200 * 255);
+        // An edge to a leaf the walk could not read says why, as its node does.
+        let reason_edges = |reason| {
+            edges
+                .iter()
+                .filter(|edge| edge.unavailable_reason == Some(reason))
+                .count()
+        };
+        assert_eq!(
+            reason_edges(UnavailableReason::OriginLimitExceeded),
+            200 * 191
+        );
+        assert_eq!(reason_edges(UnavailableReason::DeadlineExceeded), 200 * 24);
         assert!(
             nodes
                 .iter()
@@ -1114,6 +1140,105 @@ mod tests {
             nodes
                 .iter()
                 .any(|node| node.unavailable_reason == Some(UnavailableReason::DeadlineExceeded))
+        );
+    }
+
+    /// An answer a store gives for one origin read.
+    #[derive(Clone, Copy)]
+    enum Answer {
+        NotFound,
+        Erased,
+        Down,
+    }
+
+    struct AnsweringStore(Vec<(uuid::Uuid, Answer)>);
+
+    impl OtherStores for AnsweringStore {
+        fn stores<'a>(
+            &'a self,
+            _caller: StoreCaller<'a>,
+        ) -> BoxFuture<'a, Result<Vec<StoreInfo>, OtherStoresError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn search<'a>(
+            &'a self,
+            _caller: StoreCaller<'a>,
+            _store: u16,
+            _args: &'a RemoteSearch,
+        ) -> BoxFuture<'a, Result<RemoteSearchResult, OtherStoresError>> {
+            Box::pin(async { Err(OtherStoresError::Unavailable("not asked".into())) })
+        }
+        fn read<'a>(
+            &'a self,
+            _caller: StoreCaller<'a>,
+            id: uuid::Uuid,
+            _at: crate::storage_ports::other_stores::ReadAt,
+        ) -> BoxFuture<'a, Result<RemoteRead, OtherStoresError>> {
+            let answer = self
+                .0
+                .iter()
+                .find(|(known, _)| *known == id)
+                .map(|(_, a)| *a);
+            Box::pin(async move {
+                match answer.expect("a leaf the test named") {
+                    Answer::NotFound => Ok(RemoteRead::NotFound),
+                    Answer::Erased => Ok(RemoteRead::Erased),
+                    Answer::Down => Err(OtherStoresError::Unavailable("down".into())),
+                }
+            })
+        }
+    }
+
+    /// An edge to a leaf whose store did not answer says `store unavailable`; one to a leaf its
+    /// store refused the caller, or erased, says nothing, so the console can tell a store that is
+    /// down from a memory it may not read.
+    #[tokio::test]
+    async fn an_edge_names_why_a_leaf_is_unavailable_only_where_its_node_does() {
+        let mut ctx = ctx_for(UserId::new(uuid::Uuid::now_v7()), Vec::new());
+        let (refused, erased, down) = (
+            crate::new_memory_uuid(1),
+            crate::new_memory_uuid(1),
+            crate::new_memory_uuid(1),
+        );
+        ctx.try_insert_service(crate::storage_ports::other_stores::OtherStoresService::new(
+            Arc::new(AnsweringStore(vec![
+                (refused, Answer::NotFound),
+                (erased, Answer::Erased),
+                (down, Answer::Down),
+            ])),
+        ))
+        .expect("the fixture context holds no service");
+        let start = MemoryId::new(uuid::Uuid::from_u128(1));
+        let (mut nodes, mut edges) = (Vec::new(), Vec::new());
+        let mut remote = RemoteLeaves::new();
+        remote.read(&ctx, &[refused, erased, down]).await;
+        append_external_edges(
+            &mut nodes,
+            &mut edges,
+            [refused, erased, down]
+                .map(|leaf| (start, leaf, crate::EdgeKind::Origin, 1))
+                .to_vec(),
+            &remote,
+        );
+        let said = edges
+            .iter()
+            .map(|edge| (edge.target.as_str(), edge.unavailable_reason))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            said,
+            [
+                ("redacted target", None),
+                ("erased target", None),
+                ("redacted target", Some(UnavailableReason::StoreUnavailable)),
+            ]
+        );
+        assert_eq!(
+            nodes
+                .iter()
+                .map(|node| node.unavailable_reason)
+                .collect::<Vec<_>>(),
+            [None, Some(UnavailableReason::StoreUnavailable)],
+            "the refused leaf has no node, the erased one a node without a reason"
         );
     }
 

@@ -464,6 +464,9 @@ pub struct RemoteLineageEdge {
     pub target: RemoteEdgeTarget,
     pub kind: EdgeKind,
     pub distance: u8,
+    /// Why a `Redacted` target was not read, as its `unavailable` node says; `None` for every
+    /// other edge and for a target its store refused the caller.
+    pub unavailable_reason: Option<UnavailableReason>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

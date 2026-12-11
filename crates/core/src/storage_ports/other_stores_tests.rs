@@ -695,6 +695,7 @@ impl OtherStores for ReadLeakingStore {
                     target: RemoteEdgeTarget::Visible(Uuid::from_u128(9)),
                     kind: crate::EdgeKind::Read,
                     distance: 1,
+                    unavailable_reason: None,
                 }],
                 next_cursor: None,
             }))

@@ -376,9 +376,11 @@ store admitted to it. Lineage keeps an origin it could not read as a node
 with no `store`: an erased one has the `memory` and edge target `erased
 target` and status `erased`; an unanswered one has `redacted target`,
 status `unavailable` and an `unavailable_reason`: `store unavailable`,
-`deadline exceeded`, or `origin limit exceeded`. An origin its store
+`deadline exceeded`, or `origin limit exceeded`; the edge to it repeats
+that `unavailable_reason`, so a client can tell which edge leads to a store
+that did not answer. An origin its store
 refuses the caller, or that no store knows, has only an edge, with the
-target `redacted target`. The edge to another
+target `redacted target` and no `unavailable_reason`. The edge to another
 store's memory carries its recorded kind: `origin` for a derivation's source,
 `reference` for an interpretation's subject, `read` for a memory the host says
 the session read (descendant walks from that memory cannot see it). Lineage ancestors and

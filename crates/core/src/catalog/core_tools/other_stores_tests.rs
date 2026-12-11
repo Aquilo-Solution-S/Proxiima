@@ -635,12 +635,14 @@ impl OtherStores for GraphStore {
                     target: RemoteEdgeTarget::Visible(self.ancestor),
                     kind: crate::EdgeKind::Origin,
                     distance: 1,
+                    unavailable_reason: None,
                 },
                 RemoteLineageEdge {
                     source: self.ancestor,
                     target: RemoteEdgeTarget::Visible(self.unread),
                     kind: crate::EdgeKind::Origin,
                     distance: 2,
+                    unavailable_reason: None,
                 },
             ],
             next_cursor: Some("owning store cursor".into()),
@@ -763,6 +765,11 @@ async fn a_remote_memory_serves_its_neighbor_edges_and_ancestors_through_its_sto
     assert_eq!(unread.memory, "redacted target");
     assert_eq!(unread.store, None);
     assert_eq!(walk.edges[1].target, "redacted target");
+    assert_eq!(
+        walk.edges[1].unavailable_reason,
+        Some(UnavailableReason::OriginLimitExceeded)
+    );
+    assert_eq!(walk.edges[0].unavailable_reason, None);
     let id = store.unread.to_string();
     assert!(walk.nodes.iter().all(|node| node.memory != id));
     assert!(walk.edges.iter().all(|edge| edge.target != id));
