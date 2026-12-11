@@ -232,6 +232,35 @@ pub async fn stage_previous_head(
              DROP COLUMN purge_claimed_until",
         "ALTER TABLE proxiima_core.agent_derivation_v1
              ADD COLUMN source_memory_ids uuid[] DEFAULT '{}'::uuid[] NOT NULL",
+        "ALTER TABLE proxiima_core.goal DROP CONSTRAINT goal_terminal_close_chk",
+        "CREATE TYPE proxiima_core.goal_state_prev AS ENUM
+             ('Active', 'Paused', 'Achieved', 'Abandoned')",
+        "ALTER TABLE proxiima_core.goal
+             ALTER COLUMN state TYPE proxiima_core.goal_state_prev
+             USING state::text::proxiima_core.goal_state_prev",
+        "ALTER TABLE proxiima_core.goal_change_v1
+             ALTER COLUMN state TYPE proxiima_core.goal_state_prev
+             USING state::text::proxiima_core.goal_state_prev",
+        "DROP TYPE proxiima_core.goal_state",
+        "ALTER TYPE proxiima_core.goal_state_prev RENAME TO goal_state",
+        "ALTER TABLE proxiima_core.goal
+             ADD CONSTRAINT goal_terminal_close_chk
+             CHECK (((state = ANY (ARRAY['Achieved'::proxiima_core.goal_state, 'Abandoned'::proxiima_core.goal_state])) = (close_fact_t IS NOT NULL)))",
+        "ALTER TABLE proxiima_core.goal_change_v1
+             DROP CONSTRAINT goal_change_v1_parent_chk,
+             DROP CONSTRAINT goal_change_v1_pending_chk",
+        "CREATE TYPE proxiima_core.goal_change_kind_prev AS ENUM
+             ('set', 'modify', 'decompose_child', 'pause', 'resume', 'abandon', 'achieve')",
+        "ALTER TABLE proxiima_core.goal_change_v1
+             ALTER COLUMN change_kind TYPE proxiima_core.goal_change_kind_prev
+             USING change_kind::text::proxiima_core.goal_change_kind_prev",
+        "DROP TYPE proxiima_core.goal_change_kind",
+        "ALTER TYPE proxiima_core.goal_change_kind_prev RENAME TO goal_change_kind",
+        "ALTER TABLE proxiima_core.goal_change_v1
+             ADD CONSTRAINT goal_change_v1_parent_chk
+             CHECK (((change_kind = 'decompose_child'::proxiima_core.goal_change_kind) = (parent_t IS NOT NULL))),
+             ADD CONSTRAINT goal_change_v1_pending_chk
+             CHECK (((change_kind = 'pause'::proxiima_core.goal_change_kind) = (pending IS NOT NULL)))",
     ] {
         sqlx::query(statement).execute(&mut *transaction).await?;
     }

@@ -54,7 +54,9 @@ const OUTPUT_SCHEMA_URL: &str = "https://proxiima.test/core-fact-output.json";
 /// `core_list_members`.
 /// 34,207 when `core_think`'s title and description say it explores related
 /// memories.
-const TOOLS_LIST_BUDGET: usize = 34_207;
+/// 34,399 when `core_goal` added `start` and `release` actions and
+/// `core_recall` documented `Active`/`InProgress` Goals, prose trimmed.
+const TOOLS_LIST_BUDGET: usize = 34_399;
 
 #[test]
 fn an_explicit_object_root_constrains_every_union_branch() {

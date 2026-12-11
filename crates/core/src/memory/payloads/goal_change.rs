@@ -70,12 +70,14 @@ impl PendingWork {
 pub enum GoalChange {
     /// A new goal series.
     Set,
-    /// A replacement of an Active goal's content.
+    /// A replacement of an Active or `InProgress` goal's content.
     Modify,
     /// A child created by a decompose. The child starts its own series.
     DecomposeChild {
         parent: GoalId,
     },
+    Start,
+    Release,
     Pause {
         pending: PendingWork,
     },
@@ -95,6 +97,8 @@ pub enum GoalChangeKind {
     Set,
     Modify,
     DecomposeChild,
+    Start,
+    Release,
     Pause,
     Resume,
     Abandon,
@@ -121,6 +125,8 @@ impl GoalChange {
             Self::Set => GoalChangeKind::Set,
             Self::Modify => GoalChangeKind::Modify,
             Self::DecomposeChild { .. } => GoalChangeKind::DecomposeChild,
+            Self::Start => GoalChangeKind::Start,
+            Self::Release => GoalChangeKind::Release,
             Self::Pause { .. } => GoalChangeKind::Pause,
             Self::Resume => GoalChangeKind::Resume,
             Self::Abandon => GoalChangeKind::Abandon,
@@ -135,6 +141,8 @@ impl GoalChange {
             Self::DecomposeChild { parent } => Some(parent),
             Self::Set
             | Self::Modify
+            | Self::Start
+            | Self::Release
             | Self::Pause { .. }
             | Self::Resume
             | Self::Abandon
@@ -150,6 +158,8 @@ impl GoalChange {
             Self::Set
             | Self::Modify
             | Self::DecomposeChild { .. }
+            | Self::Start
+            | Self::Release
             | Self::Resume
             | Self::Abandon
             | Self::Achieve => None,
@@ -182,6 +192,8 @@ impl GoalChange {
             },
             GoalChangeKind::Set => Self::bare(kind, Self::Set, parent, pending),
             GoalChangeKind::Modify => Self::bare(kind, Self::Modify, parent, pending),
+            GoalChangeKind::Start => Self::bare(kind, Self::Start, parent, pending),
+            GoalChangeKind::Release => Self::bare(kind, Self::Release, parent, pending),
             GoalChangeKind::Resume => Self::bare(kind, Self::Resume, parent, pending),
             GoalChangeKind::Abandon => Self::bare(kind, Self::Abandon, parent, pending),
             GoalChangeKind::Achieve => Self::bare(kind, Self::Achieve, parent, pending),
@@ -281,7 +293,7 @@ impl FactPayload for GoalChangeV1 {
                 "goal": handle,
                 "prior": { "oneOf": [handle, { "type": "null" }] },
                 "revision": { "type": "integer", "minimum": 1 },
-                "state": { "enum": ["Active", "Paused", "Achieved", "Abandoned"] },
+                "state": { "enum": ["Active", "InProgress", "Paused", "Achieved", "Abandoned"] },
                 "change": {
                     "oneOf": [
                         kind_only("set"),
@@ -295,6 +307,8 @@ impl FactPayload for GoalChangeV1 {
                             },
                             "additionalProperties": false
                         },
+                        kind_only("start"),
+                        kind_only("release"),
                         {
                             "type": "object",
                             "required": ["kind", "pending"],
@@ -332,6 +346,8 @@ impl PayloadProjection for GoalChangeV1 {
             GoalChange::DecomposeChild { parent } => DurableGoalChange::DecomposeChild {
                 parent: parent.into_inner(),
             },
+            GoalChange::Start => DurableGoalChange::Start,
+            GoalChange::Release => DurableGoalChange::Release,
             GoalChange::Pause { pending } => DurableGoalChange::Pause {
                 pending: match pending {
                     PendingWork::Keep => "keep",
@@ -344,6 +360,7 @@ impl PayloadProjection for GoalChangeV1 {
         };
         let state = match self.state {
             GoalState::Active => "Active",
+            GoalState::InProgress => "InProgress",
             GoalState::Paused => "Paused",
             GoalState::Achieved => "Achieved",
             GoalState::Abandoned => "Abandoned",
@@ -369,6 +386,10 @@ enum DurableGoalChange {
     Modify,
     #[serde(rename = "decompose_child")]
     DecomposeChild { parent: uuid::Uuid },
+    #[serde(rename = "start")]
+    Start,
+    #[serde(rename = "release")]
+    Release,
     #[serde(rename = "pause")]
     Pause { pending: &'static str },
     #[serde(rename = "resume")]
@@ -391,6 +412,8 @@ mod projection_tests {
             GoalChange::Set,
             GoalChange::Modify,
             GoalChange::DecomposeChild { parent },
+            GoalChange::Start,
+            GoalChange::Release,
             GoalChange::Pause {
                 pending: PendingWork::Keep,
             },
@@ -425,6 +448,8 @@ impl GoalChangeKind {
             Self::Set => "set",
             Self::Modify => "modify",
             Self::DecomposeChild => "decompose_child",
+            Self::Start => "start",
+            Self::Release => "release",
             Self::Pause => "pause",
             Self::Resume => "resume",
             Self::Abandon => "abandon",
@@ -454,6 +479,8 @@ mod tests {
                 C::DecomposeChild { parent: id(9) },
                 json!({ "kind": "decompose_child", "parent": parent }),
             ),
+            (C::Start, json!({ "kind": "start" })),
+            (C::Release, json!({ "kind": "release" })),
             (
                 C::Pause { pending },
                 json!({ "kind": "pause", "pending": "discard" }),
@@ -515,12 +542,20 @@ mod tests {
         let pause = C::Pause {
             pending: PendingWork::Discard,
         };
-        for change in [C::Set, C::DecomposeChild { parent: id(9) }, pause] {
+        for change in [
+            C::Set,
+            C::Start,
+            C::Release,
+            C::DecomposeChild { parent: id(9) },
+            pause,
+        ] {
             let (kind, parent, pending) = (change.kind(), change.parent(), change.pending());
             assert_eq!(C::from_columns(kind, parent, pending), Ok(change));
         }
         let keep = Some(PendingWork::Keep);
         let bad = [
+            (K::Start, None, keep),
+            (K::Release, Some(id(1)), None),
             (K::Resume, None, keep),
             (K::Set, Some(id(1)), None),
             (K::Pause, None, None),

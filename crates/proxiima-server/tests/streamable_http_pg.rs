@@ -994,3 +994,258 @@ async fn multi_space_goal_and_memory_lifecycle_uses_one_http_session()
     common::stop_server(catalog_handle, &db_name).await?;
     Ok(())
 }
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one HTTP fixture exercises start, stale-head refusal, state filter, recall, release/resume replay separation, and achieve"
+)]
+async fn goal_in_progress_start_release_filter_and_recall_over_mcp()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db_name = create_db().await?;
+    let owner = OwnerId::from(UserId::new(uuid::Uuid::now_v7()));
+    let auth = Arc::new(TestHostAuth::with_roles(owner, Vec::new()));
+    let (handle, addr) = start_host_auth_server_on_db(auth, &db_name).await?;
+    let client = reqwest::Client::new();
+    let url = format!("http://{addr}/mcp");
+    let bearer = "Bearer host-token";
+    let session = initialize_without_owner(&client, &url, bearer).await?;
+    notify_without_owner(&client, &url, &session, bearer).await?;
+
+    let active_goal = tool_result(
+        call_tool_raw(
+            &client,
+            &url,
+            &session,
+            bearer,
+            1,
+            "core_goal",
+            json!({
+                "action": "set",
+                "schema_id": "core/simple-text-v1",
+                "title": "waiting goal",
+                "text": "still waiting in queue",
+                "body": {},
+                "idempotency_key": "ip-mcp-waiting"
+            }),
+        )
+        .await?,
+    )?;
+    let claimed_goal = tool_result(
+        call_tool_raw(
+            &client,
+            &url,
+            &session,
+            bearer,
+            2,
+            "core_goal",
+            json!({
+                "action": "set",
+                "schema_id": "core/simple-text-v1",
+                "title": "claimed goal",
+                "text": "actively worked by a session",
+                "body": {},
+                "idempotency_key": "ip-mcp-claimed"
+            }),
+        )
+        .await?,
+    )?;
+    let claimed_id = claimed_goal["handle"]
+        .as_str()
+        .ok_or("claimed handle")?
+        .to_owned();
+    let claimed_series = claimed_goal["goal_handle"]
+        .as_str()
+        .ok_or("claimed series")?
+        .to_owned();
+    let waiting_series = active_goal["goal_handle"]
+        .as_str()
+        .ok_or("waiting series")?
+        .to_owned();
+
+    let started = tool_result(
+        call_tool_raw(
+            &client,
+            &url,
+            &session,
+            bearer,
+            3,
+            "core_goal",
+            json!({
+                "action": "start",
+                "goal": claimed_id,
+                "idempotency_key": "ip-mcp-start"
+            }),
+        )
+        .await?,
+    )?;
+    let started_id = started["handle"]
+        .as_str()
+        .ok_or("started handle")?
+        .to_owned();
+
+    // Starting the stale Active head again fails.
+    let stale_start = call_tool_raw(
+        &client,
+        &url,
+        &session,
+        bearer,
+        4,
+        "core_goal",
+        json!({
+            "action": "start",
+            "goal": claimed_id,
+            "idempotency_key": "ip-mcp-start-stale"
+        }),
+    )
+    .await?;
+    assert!(!tool_error(stale_start).is_empty(), "stale start refused");
+
+    let list_active = read_resource_without_owner(
+        &client,
+        &url,
+        &session,
+        bearer,
+        "proxiima://goals?state=active",
+    )
+    .await?;
+    let active_json: serde_json::Value = serde_json::from_str(
+        list_active["result"]["contents"][0]["text"]
+            .as_str()
+            .ok_or("active goals content")?,
+    )?;
+    let active_handles: Vec<&str> = active_json["goals"]
+        .as_array()
+        .ok_or("active goals array")?
+        .iter()
+        .filter_map(|g| g["handle"].as_str())
+        .collect();
+    assert_eq!(active_handles, vec![waiting_series.as_str()]);
+
+    let list_in_progress = read_resource_without_owner(
+        &client,
+        &url,
+        &session,
+        bearer,
+        "proxiima://goals?state=in_progress",
+    )
+    .await?;
+    let ip_json: serde_json::Value = serde_json::from_str(
+        list_in_progress["result"]["contents"][0]["text"]
+            .as_str()
+            .ok_or("in_progress goals content")?,
+    )?;
+    let ip_goals = ip_json["goals"].as_array().ok_or("in_progress array")?;
+    assert_eq!(ip_goals.len(), 1);
+    assert_eq!(ip_goals[0]["handle"], claimed_series);
+    assert_eq!(ip_goals[0]["state"], "InProgress");
+
+    // `core_recall` surfaces both Active and InProgress goals.
+    let recalled = tool_result(
+        call_tool_raw(
+            &client,
+            &url,
+            &session,
+            bearer,
+            5,
+            "core_recall",
+            json!({ "question": "queue session" }),
+        )
+        .await?,
+    )?;
+    let active_id = active_goal["handle"]
+        .as_str()
+        .ok_or("active handle")?
+        .to_owned();
+    let recalled_goals = serde_json::to_string(&recalled)?;
+    assert!(
+        recalled_goals.contains(&active_id),
+        "recall includes Active goal: {recalled_goals}"
+    );
+    assert!(
+        recalled_goals.contains(&started_id),
+        "recall includes InProgress goal: {recalled_goals}"
+    );
+
+    // Release returns InProgress -> Active, and a different transition under
+    // the same key conflicts instead of falsely replaying.
+    let released = tool_result(
+        call_tool_raw(
+            &client,
+            &url,
+            &session,
+            bearer,
+            6,
+            "core_goal",
+            json!({
+                "action": "release",
+                "goal": started_id,
+                "idempotency_key": "ip-mcp-release"
+            }),
+        )
+        .await?,
+    )?;
+    let resume_same_key = call_tool_raw(
+        &client,
+        &url,
+        &session,
+        bearer,
+        7,
+        "core_goal",
+        json!({
+            "action": "resume",
+            "goal": started_id,
+            "idempotency_key": "ip-mcp-release"
+        }),
+    )
+    .await?;
+    let conflict_err = resume_same_key
+        .get("error")
+        .ok_or_else(|| format!("expected JSON-RPC error: {resume_same_key}"))?;
+    assert_eq!(conflict_err["code"], -32600, "{resume_same_key}");
+    assert_eq!(
+        conflict_err["data"]["code"], "idempotency_conflict",
+        "{resume_same_key}"
+    );
+    assert_eq!(
+        conflict_err["data"]["existing"], released["handle"],
+        "{resume_same_key}"
+    );
+
+    let restarted = tool_result(
+        call_tool_raw(
+            &client,
+            &url,
+            &session,
+            bearer,
+            8,
+            "core_goal",
+            json!({
+                "action": "start",
+                "goal": released["handle"],
+                "idempotency_key": "ip-mcp-restart"
+            }),
+        )
+        .await?,
+    )?;
+    let achieved = tool_result(
+        call_tool_raw(
+            &client,
+            &url,
+            &session,
+            bearer,
+            9,
+            "core_goal",
+            json!({
+                "action": "mark_achieved",
+                "goal": restarted["handle"],
+                "idempotency_key": "ip-mcp-achieve"
+            }),
+        )
+        .await?,
+    )?;
+    assert!(achieved["handle"].as_str().is_some());
+
+    common::stop_server(handle, &db_name).await?;
+    Ok(())
+}

@@ -239,6 +239,36 @@ impl Tree {
         Ok(outcome.goal_id)
     }
 
+    async fn start_raw(
+        &self,
+        prior: GoalId,
+        request: &str,
+    ) -> Result<GoalWriteOutcome, StorageError> {
+        self.pg
+            .transition_goal_atomic(
+                &TransitionGoalAtomicRequest {
+                    owner: self.owner,
+                    prior_goal_id: prior,
+                    transition: GoalTransitionKind::Start,
+                    authorship: GoalAuthorship::User,
+                    request_id: key(request),
+                    context: self.context(),
+                },
+                GoalEditPermit::Owner(&self.permit),
+            )
+            .await
+    }
+
+    async fn start(&self, prior: GoalId, request: &str) -> TestResult<GoalId> {
+        self.transition(prior, GoalTransitionKind::Start, request)
+            .await
+    }
+
+    async fn release(&self, prior: GoalId, request: &str) -> TestResult<GoalId> {
+        self.transition(prior, GoalTransitionKind::Release, request)
+            .await
+    }
+
     async fn pause(&self, prior: GoalId, request: &str) -> TestResult<GoalId> {
         self.transition(
             prior,
@@ -762,8 +792,8 @@ async fn hold_lifecycle_lock(
     Ok(tx)
 }
 
-/// No closed (Achieved or Abandoned) parent head has an Active or Paused
-/// child head: by induction, the depth-independent form of the rule.
+/// No closed (Achieved or Abandoned) parent head has an Active, `InProgress`,
+/// or Paused child head: by induction, the depth-independent form of the rule.
 async fn assert_tree_invariant(pool: &sqlx::PgPool, what: &str) -> TestResult<()> {
     let broken: i64 = sqlx::query_scalar(
         "SELECT count(*)
@@ -771,7 +801,7 @@ async fn assert_tree_invariant(pool: &sqlx::PgPool, what: &str) -> TestResult<()
            JOIN proxiima_core.goal_head ph ON ph.handle = p.handle AND ph.t = p.t
            JOIN proxiima_core.goal c ON c.parent_handle = p.handle
            JOIN proxiima_core.goal_head ch ON ch.handle = c.handle AND ch.t = c.t
-          WHERE p.state IN ('Achieved', 'Abandoned') AND c.state IN ('Active', 'Paused')",
+          WHERE p.state IN ('Achieved', 'Abandoned') AND c.state IN ('Active', 'InProgress', 'Paused')",
     )
     .fetch_one(pool)
     .await?;
@@ -897,7 +927,7 @@ async fn open_below_closed(pool: &sqlx::PgPool) -> TestResult<i64> {
            FROM below b
            JOIN heads a ON a.handle = b.ancestor
            JOIN heads d ON d.handle = b.descendant
-          WHERE a.state IN ('Achieved', 'Abandoned') AND d.state IN ('Active', 'Paused')",
+          WHERE a.state IN ('Achieved', 'Abandoned') AND d.state IN ('Active', 'InProgress', 'Paused')",
     )
     .fetch_one(pool)
     .await?)
@@ -1511,4 +1541,111 @@ async fn a_racing_resume_first_refuses_the_abandon() {
     }
     .await;
     tree.finish(result, "P7b").await;
+}
+
+/// `InProgress` lifecycle: start, modify preserves `InProgress`, decompose under
+/// `InProgress`, `InProgress` child blocks parent closure, release returns to Active,
+/// and achieve closes from `InProgress`.
+#[tokio::test]
+async fn in_progress_lifecycle_and_parent_closure() {
+    let tree = Tree::new().await.expect("fixture");
+    let result = async {
+        let pool = tree.pg.pool_for_tests();
+        let p = tree.create("ip-p", &[]).await?;
+        let p_started = tree.start(p, "ip-p-start").await?;
+        assert_eq!(head_state(&tree, p).await?, "InProgress");
+
+        let p_modified = tree.modify(p_started, "ip-p-modify").await?;
+        assert_eq!(
+            head_state(&tree, p).await?,
+            "InProgress",
+            "modify on an InProgress goal preserves InProgress"
+        );
+
+        let children = tree.decompose(p_modified, &["ip-c"]).await?;
+        let child = children[0];
+        assert_eq!(head_state(&tree, child).await?, "Active");
+
+        let child_started = tree.start(child, "ip-c-start").await?;
+        assert_eq!(head_state(&tree, child).await?, "InProgress");
+
+        let open_achieve = open_children(
+            tree.achieve(p_modified, "ip-p-achieve-early").await,
+            "IP achieve",
+        );
+        assert_eq!(open_achieve, vec![child_started]);
+        let open_abandon = refused_open(
+            tree.abandon(p_modified, "ip-p-abandon-early").await,
+            "IP abandon",
+        )?;
+        assert_eq!(open_abandon, vec![child_started]);
+        assert_tree_invariant(pool, "IP open child").await?;
+
+        let child_released = tree.release(child_started, "ip-c-release").await?;
+        assert_eq!(head_state(&tree, child).await?, "Active");
+        let child_restarted = tree.start(child_released, "ip-c-restart").await?;
+        let child_paused = tree.pause(child_restarted, "ip-c-pause").await?;
+        assert_eq!(head_state(&tree, child).await?, "Paused");
+        let child_resumed = tree.resume_raw(child_paused, "ip-c-resume").await?.goal_id;
+        assert_eq!(head_state(&tree, child).await?, "Active");
+        let child_working = tree.start(child_resumed, "ip-c-work").await?;
+        tree.achieve(child_working, "ip-c-achieve").await?;
+        assert_eq!(head_state(&tree, child).await?, "Achieved");
+
+        tree.achieve(p_modified, "ip-p-achieve").await?;
+        assert_eq!(head_state(&tree, p).await?, "Achieved");
+        assert_tree_invariant(pool, "IP done").await?;
+        Ok(())
+    }
+    .await;
+    tree.finish(result, "IP").await;
+}
+
+/// Two concurrent `start` calls naming the same Active head race on the head
+/// lock: exactly one transitions the Goal to `InProgress` and the other fails
+/// with a stale-head conflict.
+#[tokio::test]
+async fn concurrent_start_on_same_active_head_admits_exactly_one() {
+    let tree = Tree::new().await.expect("fixture");
+    let result = async {
+        let g = tree.create("cas-g", &[]).await?;
+        let pool = tree.pg.pool_for_tests();
+        let before = tree.counts().await?;
+        let blocker = hold_lifecycle_lock(pool, g.into_inner()).await?;
+        let (first, second, released) = tokio::join!(
+            tree.start_raw(g, "cas-start-1"),
+            async {
+                await_lock_waiters(pool, 1, "CAS first start queued").await?;
+                Ok::<_, Box<dyn std::error::Error>>(tree.start_raw(g, "cas-start-2").await)
+            },
+            async {
+                await_lock_waiters(pool, 2, "CAS second start queued").await?;
+                blocker.commit().await?;
+                Ok::<_, Box<dyn std::error::Error>>(())
+            },
+        );
+        released?;
+        let first_ok = first.is_ok();
+        let second_res = second?;
+        let second_ok = second_res.is_ok();
+        assert_ne!(first_ok, second_ok, "exactly one start must succeed");
+        let loser = if first_ok {
+            second_res.expect_err("second lost")
+        } else {
+            first.expect_err("first lost")
+        };
+        assert!(
+            matches!(loser, StorageError::Conflict(_)),
+            "CAS loser: {loser:?}"
+        );
+        assert_eq!(head_state(&tree, g).await?, "InProgress");
+        assert_eq!(
+            tree.counts().await?[0] - before[0],
+            1,
+            "exactly one new goal row"
+        );
+        Ok(())
+    }
+    .await;
+    tree.finish(result, "CAS").await;
 }

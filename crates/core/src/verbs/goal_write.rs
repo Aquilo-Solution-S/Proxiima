@@ -35,6 +35,7 @@ pub const REMOTE_EVIDENCE_NOT_CARRIED: &str =
 #[sqlx(type_name = "proxiima_core.goal_state")]
 pub enum GoalState {
     Active,
+    InProgress,
     Paused,
     Achieved,
     Abandoned,
@@ -46,6 +47,7 @@ impl GoalState {
     pub const fn list_label(self) -> &'static str {
         match self {
             Self::Active => "Active",
+            Self::InProgress => "InProgress",
             Self::Paused => "Paused",
             Self::Achieved => "Achieved",
             Self::Abandoned => "Abandoned",
@@ -57,6 +59,7 @@ impl GoalState {
     pub const fn filter_label(self) -> &'static str {
         match self {
             Self::Active => "active",
+            Self::InProgress => "in_progress",
             Self::Paused => "paused",
             Self::Achieved => "achieved",
             Self::Abandoned => "abandoned",
@@ -68,6 +71,7 @@ impl GoalState {
     pub fn from_filter_label(raw: &str) -> Option<Self> {
         match raw.to_ascii_lowercase().as_str() {
             "active" => Some(Self::Active),
+            "in_progress" | "inprogress" => Some(Self::InProgress),
             "paused" => Some(Self::Paused),
             "achieved" => Some(Self::Achieved),
             "abandoned" => Some(Self::Abandoned),
@@ -75,10 +79,22 @@ impl GoalState {
         }
     }
 
+    /// Whether the series can take another version: `Proxiima.Goals.GoalState.isOpen`.
+    #[must_use]
+    pub const fn is_open(self) -> bool {
+        matches!(self, Self::Active | Self::InProgress | Self::Paused)
+    }
+
+    /// Whether the Goal is actively pursued (ready or in progress): `Proxiima.Goals.lifecycle`.
+    #[must_use]
+    pub const fn is_live(self) -> bool {
+        matches!(self, Self::Active | Self::InProgress)
+    }
+
     /// `Proxiima.Goals.lifecycle`. This checks only the Goal state. Storage checks child closure after locking.
     #[must_use]
     pub const fn may_achieve(self) -> bool {
-        matches!(self, Self::Active)
+        self.is_live()
     }
 }
 
@@ -88,7 +104,7 @@ impl std::fmt::Display for GoalState {
     }
 }
 
-/// A filter member that is not Active, Paused, Achieved, or Abandoned.
+/// A filter member that is not Active, `InProgress`, Paused, Achieved, or Abandoned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GoalStateParseError(String);
 
@@ -96,7 +112,7 @@ impl std::fmt::Display for GoalStateParseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "state must be one of Active, Paused, Achieved, Abandoned; got '{}'",
+            "state must be one of Active, InProgress, Paused, Achieved, Abandoned; got '{}'",
             self.0
         )
     }
@@ -127,11 +143,15 @@ impl std::str::FromStr for GoalState {
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GoalTransitionKind {
-    /// Active to Paused. `pending` says what happens to the queued work.
+    /// Active to `InProgress`.
+    Start,
+    /// `InProgress` to Active.
+    Release,
+    /// Active or `InProgress` to Paused. `pending` says what happens to the queued work.
     Pause { pending: PendingWork },
     /// Paused to Active.
     Resume,
-    /// Active or Paused to Abandoned; refused while a decompose child is Active or Paused.
+    /// Active, `InProgress`, or Paused to Abandoned; refused while a decompose child is open.
     Abandon,
 }
 
@@ -140,8 +160,9 @@ impl GoalTransitionKind {
     #[must_use]
     pub const fn next_state(self) -> GoalState {
         match self {
+            Self::Start => GoalState::InProgress,
+            Self::Release | Self::Resume => GoalState::Active,
             Self::Pause { .. } => GoalState::Paused,
-            Self::Resume => GoalState::Active,
             Self::Abandon => GoalState::Abandoned,
         }
     }
@@ -150,13 +171,19 @@ impl GoalTransitionKind {
     #[must_use]
     pub const fn from_state(self, prior: GoalState) -> Option<GoalState> {
         match (self, prior) {
-            (Self::Pause { .. }, GoalState::Active)
+            (Self::Start, GoalState::Active)
+            | (Self::Release, GoalState::InProgress)
+            | (Self::Pause { .. }, GoalState::Active | GoalState::InProgress)
             | (Self::Resume, GoalState::Paused)
-            | (Self::Abandon, GoalState::Active | GoalState::Paused) => Some(self.next_state()),
-            (Self::Pause { .. }, GoalState::Paused)
-            | (Self::Resume, GoalState::Active)
+            | (Self::Abandon, GoalState::Active | GoalState::InProgress | GoalState::Paused) => {
+                Some(self.next_state())
+            }
+            (Self::Start, GoalState::InProgress | GoalState::Paused)
+            | (Self::Release, GoalState::Active | GoalState::Paused)
+            | (Self::Pause { .. }, GoalState::Paused)
+            | (Self::Resume, GoalState::Active | GoalState::InProgress)
             | (
-                Self::Pause { .. } | Self::Resume | Self::Abandon,
+                Self::Start | Self::Release | Self::Pause { .. } | Self::Resume | Self::Abandon,
                 GoalState::Achieved | GoalState::Abandoned,
             ) => None,
         }
@@ -166,6 +193,8 @@ impl GoalTransitionKind {
 impl From<GoalTransitionKind> for GoalChange {
     fn from(kind: GoalTransitionKind) -> Self {
         match kind {
+            GoalTransitionKind::Start => Self::Start,
+            GoalTransitionKind::Release => Self::Release,
             GoalTransitionKind::Pause { pending } => Self::Pause { pending },
             GoalTransitionKind::Resume => Self::Resume,
             GoalTransitionKind::Abandon => Self::Abandon,
@@ -773,8 +802,9 @@ pub struct DecomposeGoalOutcome {
 mod goal_state_matrix_tests {
     use super::GoalState;
 
-    const ALL: [GoalState; 4] = [
+    const ALL: [GoalState; 5] = [
         GoalState::Active,
+        GoalState::InProgress,
         GoalState::Paused,
         GoalState::Achieved,
         GoalState::Abandoned,
@@ -792,6 +822,8 @@ mod goal_state_matrix_tests {
             Set,
             Decompose,
             Modify,
+            Start,
+            Release,
             Pause([PendingWork; 1]),
             Resume,
             Achieve,
@@ -827,6 +859,8 @@ mod goal_state_matrix_tests {
         } in rows
         {
             let kind = match event {
+                Event::Start => GoalTransitionKind::Start,
+                Event::Release => GoalTransitionKind::Release,
                 Event::Pause([pending]) => GoalTransitionKind::Pause { pending },
                 Event::Resume => GoalTransitionKind::Resume,
                 Event::Abandon => GoalTransitionKind::Abandon,
@@ -841,15 +875,16 @@ mod goal_state_matrix_tests {
         }
         assert_eq!(
             replayed,
-            ALL.len() * 4,
-            "pause twice, resume and abandon per state"
+            ALL.len() * 6,
+            "start, release, pause twice, resume and abandon per state"
         );
     }
 
     // `Proxiima.Goals.lifecycle`.
     #[test]
-    fn only_active_may_achieve() {
+    fn only_live_may_achieve() {
         assert!(GoalState::Active.may_achieve());
+        assert!(GoalState::InProgress.may_achieve());
         assert!(!GoalState::Paused.may_achieve());
         assert!(!GoalState::Achieved.may_achieve());
         assert!(!GoalState::Abandoned.may_achieve());
@@ -885,12 +920,16 @@ mod goal_state_matrix_tests {
     #[test]
     fn filter_and_list_labels_stay_paired() {
         for state in ALL {
-            assert_eq!(
-                state.filter_label(),
-                state.list_label().to_ascii_lowercase()
-            );
             assert_eq!(state.filter_label().parse::<GoalState>().ok(), Some(state));
             assert_eq!(state.list_label().parse::<GoalState>().ok(), Some(state));
+            assert_eq!(
+                state
+                    .list_label()
+                    .to_ascii_lowercase()
+                    .parse::<GoalState>()
+                    .ok(),
+                Some(state)
+            );
             assert_eq!(state.to_string(), state.list_label());
         }
     }

@@ -63,10 +63,29 @@ struct ReplayDraft {
 #[derive(Debug, Serialize)]
 struct TransitionBody {
     prior_goal_id: uuid::Uuid,
+    transition: ReplayTransitionKind,
     next_state: ReplayGoalState,
     authorship: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pending: Option<ReplayPendingWork>,
+}
+
+#[derive(Debug)]
+struct ReplayTransitionKind(GoalTransitionKind);
+
+impl Serialize for ReplayTransitionKind {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(match self.0 {
+            GoalTransitionKind::Start => "start",
+            GoalTransitionKind::Release => "release",
+            GoalTransitionKind::Pause { .. } => "pause",
+            GoalTransitionKind::Resume => "resume",
+            GoalTransitionKind::Abandon => "abandon",
+        })
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -123,6 +142,7 @@ impl Serialize for ReplayGoalState {
         use proxiima_core::verbs::goal_write::GoalState;
         serializer.serialize_str(match self.0 {
             GoalState::Active => "Active",
+            GoalState::InProgress => "InProgress",
             GoalState::Paused => "Paused",
             GoalState::Achieved => "Achieved",
             GoalState::Abandoned => "Abandoned",
@@ -239,12 +259,13 @@ impl ReplayVerb {
     /// declares takes its next version, so the retry of a declaration an
     /// earlier release stored answers
     /// [`StorageError::ReplayStoredByEarlierRelease`] instead of a false
-    /// conflict or a false replay. Revisions name their motivations and
-    /// decomposition children their whole request since version 2.
+    /// conflict or a false replay. Revisions name their motivations,
+    /// decomposition children their whole request, and transitions their
+    /// transition kind since version 2.
     const fn version(self) -> u8 {
         match self {
-            Self::Create | Self::Transition | Self::Achieve => 1,
-            Self::Modify | Self::DecomposeChild => 2,
+            Self::Create | Self::Achieve => 1,
+            Self::Transition | Self::Modify | Self::DecomposeChild => 2,
         }
     }
 }
@@ -354,9 +375,20 @@ enum StoredPayloadKind {
 #[serde(rename_all = "PascalCase")]
 enum StoredGoalState {
     Active,
+    InProgress,
     Paused,
     Achieved,
     Abandoned,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum StoredTransitionKind {
+    Start,
+    Release,
+    Pause,
+    Resume,
+    Abandon,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -379,6 +411,7 @@ enum StoredPendingWork {
 #[serde(deny_unknown_fields)]
 struct StoredTransitionBody {
     prior_goal_id: uuid::Uuid,
+    transition: StoredTransitionKind,
     next_state: StoredGoalState,
     authorship: StoredAuthorship,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -618,11 +651,16 @@ pub(super) fn transition_replay_declaration(
     let prior = req.prior_goal_id.into_inner();
     let pending = match req.transition {
         GoalTransitionKind::Pause { pending } => Some(pending),
-        GoalTransitionKind::Resume | GoalTransitionKind::Abandon => None,
+        GoalTransitionKind::Start
+        | GoalTransitionKind::Release
+        | GoalTransitionKind::Resume
+        | GoalTransitionKind::Abandon => None,
     };
-    // `Proxiima.Goals.replayIdentity`. Resume and abandon declare no `pending`.
+    // `Proxiima.Goals.replayIdentity`. Only pause declares `pending`; `transition` distinguishes
+    // transitions that share a destination state (such as `resume` and `release`).
     replay_declaration(ReplayCommand::Transition(TransitionBody {
         prior_goal_id: prior,
+        transition: ReplayTransitionKind(req.transition),
         next_state: ReplayGoalState(req.transition.next_state()),
         authorship: authorship_declaration(&req.authorship),
         pending: pending.map(ReplayPendingWork),

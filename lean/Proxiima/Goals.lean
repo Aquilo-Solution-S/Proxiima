@@ -7,6 +7,7 @@ namespace Proxiima.Goals
 /-- The lifecycle state of a Goal version. -/
 inductive GoalState where
   | Active
+  | InProgress
   | Paused
   | Achieved
   | Abandoned
@@ -15,13 +16,14 @@ inductive GoalState where
 /-- Whether the series can take another version. -/
 def GoalState.isOpen : GoalState → Bool
   | .Active => true
+  | .InProgress => true
   | .Paused => true
   | .Achieved => false
   | .Abandoned => false
 
 /-- Whether a Goal version requires a close Fact and ends its series. -/
 def GoalState.terminal : GoalState → Bool
-  | .Active | .Paused => false
+  | .Active | .InProgress | .Paused => false
   | .Achieved | .Abandoned => true
 
 /-- The host's pause disposition for queued work, with running work allowed to finish. -/
@@ -37,6 +39,8 @@ inductive Event where
   | set
   | decompose
   | modify
+  | start
+  | release
   | pause (pending : PendingWork)
   | resume
   | achieve
@@ -56,34 +60,50 @@ def lifecycle : GoalState → Event → Except LifecycleRefusal GoalState
   | .Active, .set => .error .wrongState
   | .Active, .decompose => .ok birthState
   | .Active, .modify => .ok .Active
+  | .Active, .start => .ok .InProgress
+  | .Active, .release => .error .wrongState
   | .Active, .pause .keep | .Active, .pause .discard => .ok .Paused
   | .Active, .resume => .error .wrongState
   | .Active, .achieve => .ok .Achieved
   | .Active, .abandon => .ok .Abandoned
+  | .InProgress, .set => .error .wrongState
+  | .InProgress, .decompose => .ok birthState
+  | .InProgress, .modify => .ok .InProgress
+  | .InProgress, .start => .error .wrongState
+  | .InProgress, .release => .ok .Active
+  | .InProgress, .pause .keep | .InProgress, .pause .discard => .ok .Paused
+  | .InProgress, .resume => .error .wrongState
+  | .InProgress, .achieve => .ok .Achieved
+  | .InProgress, .abandon => .ok .Abandoned
   | .Paused, .set => .error .wrongState
   | .Paused, .decompose => .error .wrongState
   | .Paused, .modify => .error .wrongState
+  | .Paused, .start => .error .wrongState
+  | .Paused, .release => .error .wrongState
   | .Paused, .pause .keep | .Paused, .pause .discard => .error .wrongState
   | .Paused, .resume => .ok .Active
   | .Paused, .achieve => .error .wrongState
   | .Paused, .abandon => .ok .Abandoned
   | .Achieved, .set | .Achieved, .decompose | .Achieved, .modify
+  | .Achieved, .start | .Achieved, .release
   | .Achieved, .pause .keep | .Achieved, .pause .discard
   | .Achieved, .resume | .Achieved, .achieve | .Achieved, .abandon => .error .wrongState
   | .Abandoned, .set | .Abandoned, .decompose | .Abandoned, .modify
+  | .Abandoned, .start | .Abandoned, .release
   | .Abandoned, .pause .keep | .Abandoned, .pause .discard
   | .Abandoned, .resume | .Abandoned, .achieve | .Abandoned, .abandon => .error .wrongState
 
 /-- The label projected on Goal reads. -/
 def stateLabel : GoalState → String
   | .Active => "Active"
+  | .InProgress => "InProgress"
   | .Paused => "Paused"
   | .Achieved => "Achieved"
   | .Abandoned => "Abandoned"
 
 /-- The effect each Goal command declares as its own tool action: pause may drop queued work and abandon ends the series, so both are destructive; only decomposition, whose key is required, replays a keyless resend. -/
 def commandEffect : Event → ToolSurface.Effect
-  | .set | .modify | .resume | .achieve => .additive .nonIdempotent
+  | .set | .modify | .start | .release | .resume | .achieve => .additive .nonIdempotent
   | .decompose => .additive .idempotent
   | .pause .keep | .pause .discard | .abandon => .destructive .nonIdempotent
 
@@ -114,17 +134,17 @@ inductive RevisionField where
 /-- Declaring writes supply a prompt and lifecycle changes carry the stored prompt byte for byte. -/
 def promptRevision : Event → RevisionField
   | .set | .decompose | .modify => .replace
-  | .pause .keep | .pause .discard | .resume | .achieve | .abandon => .carry
+  | .start | .release | .pause .keep | .pause .discard | .resume | .achieve | .abandon => .carry
 
 /-- A child keeps the parent series chosen at birth alongside its exact parent dependency under `Causa.GoalStep`. -/
 def parentRevision : Event → RevisionField
   | .set | .decompose => .replace
-  | .modify | .pause .keep | .pause .discard | .resume | .achieve | .abandon => .carry
+  | .modify | .start | .release | .pause .keep | .pause .discard | .resume | .achieve | .abandon => .carry
 
 /-- Which Goal operations can supply an evidence statement, always optional. -/
 def mayDeclareEvidence : Event → Bool
   | .set | .decompose | .modify | .achieve => true
-  | .pause .keep | .pause .discard | .resume | .abandon => false
+  | .start | .release | .pause .keep | .pause .discard | .resume | .abandon => false
 
 /-- Goal evidence is read from the exact declaration whose pins are projected by `Causa.goalDeclaredTargetIds`. -/
 def evidenceDeclaration : String := "goal.evidence_t"
@@ -253,7 +273,7 @@ inductive ChangeFields where
 
 /-- Decomposition alone carries the parent revision and pause alone carries a pending disposition. -/
 def changeFields : Event → ChangeFields
-  | .set | .modify | .resume | .achieve | .abandon => .plain
+  | .set | .modify | .start | .release | .resume | .achieve | .abandon => .plain
   | .decompose => .parent
   | .pause .keep | .pause .discard => .pending
 
@@ -279,7 +299,7 @@ def stateFilter : (filterOmitted : Bool) → (inCanonicalSet : Bool) → Bool
   | true, false | true, true | false, true => true
   | false, false => false
 
-/-- Recall includes unmotivated Active Goals and Active Goals motivated by a recalled Perspective head. -/
+/-- Recall includes unmotivated Active or InProgress Goals and Active or InProgress Goals motivated by a recalled Perspective head. -/
 def recallActiveGoal : (hasMotivation : Bool) → (perspectiveMatches : Bool) → Bool
   | false, true | false, false | true, true => true
   | true, false => false

@@ -93,6 +93,9 @@ async fn validate_goal_pins(tx: &mut Transaction<'_, Postgres>) -> Result<(), St
 }
 
 async fn validate_goal_parents(tx: &mut Transaction<'_, Postgres>) -> Result<(), StorageError> {
+    // `Proxiima.Goals.GoalState.isOpen`: express open as not-terminal so validation
+    // never names an enum label added earlier in the same migration
+    // transaction (PostgreSQL SQLSTATE 55P04).
     let invalid: bool = sqlx::query_scalar("SELECT
         EXISTS (SELECT 1 FROM proxiima_core.goal g LEFT JOIN proxiima_core.goal_head parent ON parent.handle=g.parent_handle
                    WHERE g.parent_handle IS NOT NULL AND (parent.handle IS NULL OR parent.owner_id<>g.owner_id))
@@ -101,7 +104,7 @@ async fn validate_goal_parents(tx: &mut Transaction<'_, Postgres>) -> Result<(),
                    WHERE terminal.state IN ('Achieved','Abandoned'))
         OR EXISTS (SELECT 1 FROM proxiima_core.goal child JOIN proxiima_core.goal_head ch ON ch.t=child.t
                    JOIN proxiima_core.goal_head ph ON ph.handle=child.parent_handle JOIN proxiima_core.goal parent ON parent.t=ph.t
-                   WHERE child.state IN ('Active','Paused') AND parent.state IN ('Achieved','Abandoned'))")
+                   WHERE child.state NOT IN ('Achieved','Abandoned') AND parent.state IN ('Achieved','Abandoned'))")
         .fetch_one(&mut **tx).await.map_err(map_err)?;
     if invalid {
         return Err(refused(

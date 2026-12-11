@@ -28,7 +28,7 @@ pub(super) async fn ensure_goal_children_closed(
 pub(super) fn open_children(rows: &[(uuid::Uuid, GoalState)]) -> Result<(), StorageError> {
     let open: Vec<GoalId> = rows
         .iter()
-        .filter(|(_, state)| matches!(state, GoalState::Active | GoalState::Paused))
+        .filter(|(_, state)| state.is_open())
         .map(|(t, _)| GoalId::new(*t))
         .collect();
     if open.is_empty() {
@@ -67,6 +67,7 @@ mod tests {
             cases,
             [
                 GoalState::Active,
+                GoalState::InProgress,
                 GoalState::Paused,
                 GoalState::Achieved,
                 GoalState::Abandoned
@@ -85,7 +86,7 @@ mod tests {
 
     #[test]
     fn open_children_table() {
-        use GoalState::{Abandoned, Achieved, Active, Paused};
+        use GoalState::{Abandoned, Achieved, Active, InProgress, Paused};
         assert!(open_children(&[]).is_ok(), "no children");
         assert!(open_children(&[(t(1), Achieved)]).is_ok(), "one achieved");
         assert!(
@@ -96,9 +97,17 @@ mod tests {
             open_children(&[(t(1), Abandoned), (t(2), Abandoned)]).is_ok(),
             "all abandoned"
         );
-        match open_children(&[(t(1), Paused), (t(2), Abandoned), (t(3), Active)]) {
+        match open_children(&[
+            (t(1), Paused),
+            (t(2), Abandoned),
+            (t(3), Active),
+            (t(4), InProgress),
+        ]) {
             Err(StorageError::GoalChildrenOpen { open }) => {
-                assert_eq!(open, vec![GoalId::new(t(1)), GoalId::new(t(3))]);
+                assert_eq!(
+                    open,
+                    vec![GoalId::new(t(1)), GoalId::new(t(3)), GoalId::new(t(4))]
+                );
             }
             other => panic!("open children: {other:?}"),
         }

@@ -381,9 +381,9 @@ async fn prepare_modified_goal(
         }
     };
     let prior = load_prior_goal(tx, &req.owner, req.prior_goal_id, req.context.registry).await?;
-    if prior.state != GoalState::Active {
+    if !prior.state.is_live() {
         return Err(StorageError::ConstraintViolation(
-            "goal_modify requires an Active prior head".into(),
+            "goal_modify requires an Active or InProgress prior head".into(),
         ));
     }
     let motivated_by = req.motivated_by.as_ref().map_or_else(
@@ -397,7 +397,7 @@ async fn prepare_modified_goal(
     let draft = draft_from_payload(DraftFromPayload {
         owner: &req.owner,
         payload: &req.replacement,
-        state: GoalState::Active,
+        state: prior.state,
         motivated_by,
         dependencies: prior.dependencies,
         supersedes: Some(req.prior_goal_id),

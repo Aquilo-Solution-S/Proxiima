@@ -8,7 +8,7 @@ description: Work with Goals in Proxiima. Frame a goal so its end can be checked
 The server's `proxiima://how-to` resource documents `core_goal`'s actions and
 fields, and the handles they take. This skill only puts them in order.
 
-1. **Look before you set.** List Active Goals through
+1. **Look before you set.** List Active and InProgress Goals through
    `proxiima://goals{?state,space,limit,cursor}` (omit `space` to list every
    readable goal, shared ones included; pass a `core_memory_spaces` key to
    narrow to one space) or recall them through `core_recall` (which returns the
@@ -41,15 +41,17 @@ fields, and the handles they take. This skill only puts them in order.
    needs no children. Close the children before their parent: the parent only
    closes once every child is Achieved or Abandoned.
 5. **Act on the latest head.** Know which handle each call returns. A
-   lifecycle change (`set`, `modify`, `pause`, `resume`, `abandon`,
-   `mark_achieved`) returns the goal's new head handle, and the server refuses
-   a stale one. Granting, publishing and binding return the stable
-   `goal_handle`, which does not change. `decompose` leaves the parent's head
-   as it is and returns one head per child. Take the handle from the last
+   lifecycle change (`set`, `modify`, `start`, `release`, `pause`, `resume`,
+   `abandon`, `mark_achieved`) returns the goal's new head handle, and the
+   server refuses a stale one. Granting, publishing and binding return the
+   stable `goal_handle`, which does not change. `decompose` leaves the parent's
+   head as it is and returns one head per child. Take the handle from the last
    reply or from a fresh read (`proxiima://goal/{id}`), never from earlier in
-   the conversation. Pause (`pending=keep` unless the queued work no longer
-   makes sense) when the goal is blocked, and `abandon` one that no longer
-   matters rather than leaving it Active.
+   the conversation. Use `start` to claim an Active goal as InProgress and
+   `release` to return it to Active if work stops before finishing. Pause
+   (`pending=keep` unless the queued work no longer makes sense) when the goal
+   is blocked, and `abandon` one that no longer matters rather than leaving it
+   open.
 6. **Ask before you disclose.** Granting access, publishing and binding work
    open a goal or memory to collaborators. Confirm with the user who gets
    access, how much they may read and write, and which exact memory version is

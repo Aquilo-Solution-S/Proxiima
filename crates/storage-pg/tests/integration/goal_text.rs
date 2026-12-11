@@ -167,6 +167,7 @@ impl Harness {
         request_id: &str,
     ) -> TestResult<GoalWriteOutcome> {
         let transition = match next_state {
+            GoalState::InProgress => GoalTransitionKind::Start,
             GoalState::Paused => GoalTransitionKind::Pause {
                 pending: PendingWork::Keep,
             },
@@ -592,7 +593,9 @@ goal_test!(
                         .await?
                 }
                 GoalState::Paused => h.transition(prior, GoalState::Active, request).await?,
-                GoalState::Achieved | GoalState::Abandoned => unreachable!(),
+                GoalState::InProgress | GoalState::Achieved | GoalState::Abandoned => {
+                    unreachable!()
+                }
             };
             assert!(successor.goal_id.into_inner() > prior.into_inner());
             assert_eq!(successor.goal_id.into_inner().get_version_num(), 8);
@@ -619,7 +622,9 @@ goal_test!(
             let stale_move = match state {
                 GoalState::Active => GoalState::Paused,
                 GoalState::Paused => GoalState::Active,
-                GoalState::Achieved | GoalState::Abandoned => unreachable!(),
+                GoalState::InProgress | GoalState::Achieved | GoalState::Abandoned => {
+                    unreachable!()
+                }
             };
             let stale = h
                 .transition(prior, stale_move, &format!("{request}-stale"))
@@ -762,23 +767,24 @@ goal_test!(
         let source = h.create("replay-source", "replayable", "replay me").await?;
 
         // The declaration a transition and an achievement record names the
-        // request, never the Goal's text. A resume, an abandon and an achieve
-        // record what a v0.0.30 binary wrote, so a request recorded then and
-        // retried now compares equal. A pause also records `pending`.
+        // request, never the Goal's text. Transitions carry `transition`
+        // (version 2) so commands sharing a destination state (`resume` and
+        // `release`) never collide on replay. A pause also records `pending`.
         let transition = h
             .transition(source.goal_id, GoalState::Paused, "replay-live")
             .await?;
         assert_eq!(
             declaration_of(&h.pg, transition.goal_id).await?,
             serde_json::json!({
-                "version": 1,
+                "version": 2,
                 "verb": "transition",
                 "prior_goal_id": source.goal_id.into_inner(),
+                "transition": "pause",
                 "next_state": "Paused",
                 "pending": "keep",
                 "authorship": "user",
             }),
-            "a pause declaration records what happens to pending work"
+            "a pause declaration records its transition kind and pending disposition"
         );
         let live_retry = h
             .transition(source.goal_id, GoalState::Paused, "replay-live")
@@ -794,13 +800,14 @@ goal_test!(
         assert_eq!(
             declaration_of(&h.pg, resumed.goal_id).await?,
             serde_json::json!({
-                "version": 1,
+                "version": 2,
                 "verb": "transition",
                 "prior_goal_id": transition.goal_id.into_inner(),
+                "transition": "resume",
                 "next_state": "Active",
                 "authorship": "user",
             }),
-            "the resume declaration is the one v0.0.30 recorded"
+            "the resume declaration records its transition kind at version 2"
         );
         let achieved = h.achieve(resumed.goal_id, "replay-live-achieve").await?;
         let evidence: Vec<MemoryId> = sqlx::query_scalar::<_, Vec<Uuid>>(
@@ -867,9 +874,10 @@ goal_test!(
         .bind(recorded)
         .bind(h.owner.into_inner())
         .bind(serde_json::json!({
-            "version": 1,
+            "version": 2,
             "verb": "transition",
             "prior_goal_id": source_two.goal_id.into_inner(),
+            "transition": "resume",
             "next_state": "Active",
             "authorship": "user",
         }))
@@ -932,9 +940,10 @@ goal_test!(
             "{conflict}"
         );
 
-        // A pause recorded before `pending` existed has no `pending` to compare:
-        // its retry now conflicts instead of replaying (the migration guide says
-        // so).
+        // A version-1 transition recorded by an earlier release cannot be
+        // compared against a version-2 declaration (`Proxiima.Goals.requestReplay`),
+        // so its retry is refused as an earlier release instead of replaying or
+        // falsely conflicting.
         let legacy = Uuid::now_v7();
         // Raw INSERT on purpose: a transition row and declaration as an older binary recorded them, which the writer no longer produces
         sqlx::query(
@@ -971,11 +980,14 @@ goal_test!(
         let legacy_pause = h
             .transition(source_two.goal_id, GoalState::Paused, "recorded-pause")
             .await
-            .expect_err("a pause recorded without pending conflicts with a retry that has one");
+            .expect_err("an earlier-release v1 transition declaration must refuse");
         assert!(
             legacy_pause
                 .downcast_ref::<StorageError>()
-                .is_some_and(|error| matches!(error, StorageError::IdempotencyConflict { .. })),
+                .is_some_and(|error| matches!(
+                    error,
+                    StorageError::ReplayStoredByEarlierRelease { .. }
+                )),
             "{legacy_pause}"
         );
         Ok(())

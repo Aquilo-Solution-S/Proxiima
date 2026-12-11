@@ -555,7 +555,12 @@ fn core_goal_declares_set_modify_and_lifecycle_goal_work() {
             admitted.push(action);
         }
     }
-    assert_eq!(admitted, ["set", "pause", "resume", "abandon", "modify"]);
+    assert_eq!(
+        admitted,
+        [
+            "set", "start", "release", "pause", "resume", "abandon", "modify"
+        ]
+    );
 }
 
 /// A host's Goal work declaration turns its write into Goal work and

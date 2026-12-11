@@ -59,6 +59,18 @@ pub const CORE_GOAL_ACTIONS: &[CoreActionMeta] = &[
     },
     CoreActionMeta {
         tool: CoreGoalTool::NAME,
+        action: "start",
+        scope_key: protocol_action::CORE_GOAL_START,
+        produces_schema_ids: &[],
+    },
+    CoreActionMeta {
+        tool: CoreGoalTool::NAME,
+        action: "release",
+        scope_key: protocol_action::CORE_GOAL_RELEASE,
+        produces_schema_ids: &[],
+    },
+    CoreActionMeta {
+        tool: CoreGoalTool::NAME,
         action: "pause",
         scope_key: protocol_action::CORE_GOAL_PAUSE,
         produces_schema_ids: &[],
@@ -247,6 +259,10 @@ pub struct CoreGoalTool;
 pub enum CoreGoalArgs {
     /// Create a goal.
     Set(GoalSetArgs),
+    /// Start a goal.
+    Start(GoalLifecycleArgs),
+    /// Release a goal.
+    Release(GoalLifecycleArgs),
     /// Pause a goal.
     Pause(GoalPauseArgs),
     /// Resume a goal.
@@ -285,7 +301,7 @@ impl Tool for CoreGoalTool {
     const OPEN_WORLD: bool = true;
     const NAME: &'static str = protocol_tool::CORE_GOAL;
     const TITLE: &'static str = "Goals";
-    const DESCRIPTION: &'static str = "Write Goals: create, decompose, pause, resume, abandon, edit, achieve, share, publish, or bind work (latest head handle; pause needs pending=keep|discard). Read via proxiima://goals or proxiima://goal/{id}.";
+    const DESCRIPTION: &'static str = "Write Goals: create, decompose, start, release, pause, resume, abandon, edit, achieve, share, publish, or bind work (latest head handle; pause needs pending=keep|discard). Read via proxiima://goals or proxiima://goal/{id}.";
     const PRODUCES_SCHEMA_IDS: &'static [&'static str] = CORE_GOAL_PRODUCES_SCHEMA_IDS;
     // A Goal command's effect: `Proxiima.Goals.commandEffect`.
     const ACTION_ARG_SPECS: &'static [ActionArgSpec] = &[
@@ -378,6 +394,26 @@ impl Tool for CoreGoalTool {
             answer: ToolAnswer::Value,
         },
         ActionArgSpec {
+            action: "start",
+            title: "Start a goal",
+            allowed_fields: &["goal", "space", "idempotency_key"],
+            required_fields: &["goal"],
+            effect: ToolEffect::Additive(Replay::NonIdempotent),
+            audience: ToolAudience::Shared,
+            need: OwnerNeed::GoalWork,
+            answer: ToolAnswer::Value,
+        },
+        ActionArgSpec {
+            action: "release",
+            title: "Release a goal",
+            allowed_fields: &["goal", "space", "idempotency_key"],
+            required_fields: &["goal"],
+            effect: ToolEffect::Additive(Replay::NonIdempotent),
+            audience: ToolAudience::Shared,
+            need: OwnerNeed::GoalWork,
+            answer: ToolAnswer::Value,
+        },
+        ActionArgSpec {
             action: "pause",
             title: "Pause a goal",
             allowed_fields: &["goal", "pending", "space", "idempotency_key"],
@@ -465,6 +501,24 @@ impl Tool for CoreGoalTool {
         Box::pin(async move {
             match args {
                 CoreGoalArgs::Set(args) => goal_set(ctx, args).await.map(CoreGoalOutput::Write),
+                CoreGoalArgs::Start(args) => goal_transition(
+                    ctx,
+                    &args.goal,
+                    args.space.as_deref(),
+                    GoalTransitionKind::Start,
+                    args.idempotency_key,
+                )
+                .await
+                .map(CoreGoalOutput::Write),
+                CoreGoalArgs::Release(args) => goal_transition(
+                    ctx,
+                    &args.goal,
+                    args.space.as_deref(),
+                    GoalTransitionKind::Release,
+                    args.idempotency_key,
+                )
+                .await
+                .map(CoreGoalOutput::Write),
                 CoreGoalArgs::Pause(args) => goal_transition(
                     ctx,
                     &args.goal,
@@ -750,7 +804,7 @@ pub struct GoalPauseArgs {
     pub idempotency_key: Option<String>,
 }
 
-/// Resume or abandon: a lifecycle step that carries nothing beside its Goal.
+/// Start, release, resume or abandon: a lifecycle step that carries nothing beside its Goal.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GoalLifecycleArgs {
     #[schemars(description = GOAL_HANDLE_DOC)]
