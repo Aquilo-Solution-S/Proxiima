@@ -93,7 +93,7 @@ async fn validate_goal_pins(tx: &mut Transaction<'_, Postgres>) -> Result<(), St
 }
 
 async fn validate_goal_parents(tx: &mut Transaction<'_, Postgres>) -> Result<(), StorageError> {
-    // `Proxiima.Goals.isOpen`: express open as not-terminal so validation
+    // `Proxiima.Goals.GoalState.isOpen`: express open as not-terminal so validation
     // never names an enum label added earlier in the same migration
     // transaction (PostgreSQL SQLSTATE 55P04).
     let invalid: bool = sqlx::query_scalar("SELECT
