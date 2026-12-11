@@ -124,6 +124,7 @@ async fn core_read_resources_return_bare_uuids_and_author() -> Result<(), Box<dy
         fetched.get("neighbor_edges").is_none(),
         "neighbor_edges should be omitted when neighbor_edges defaults to none"
     );
+    assert!(fetched.get("neighbor_edges_truncated").is_none());
 
     let prefixed_uuid_err = server
         .read_resource(
@@ -146,6 +147,7 @@ async fn core_read_resources_return_bare_uuids_and_author() -> Result<(), Box<dy
         )
         .await?;
     assert_eq!(expanded["memory"], format!("{derived}"));
+    assert_eq!(expanded["neighbor_edges_truncated"], false);
     // Four fields is the whole edge: no handle, no relation, no payload.
     assert_eq!(expanded["neighbor_edges"][0]["kind"], "origin");
     assert_eq!(
@@ -176,6 +178,30 @@ async fn core_read_resources_return_bare_uuids_and_author() -> Result<(), Box<dy
     assert_eq!(lineage["edges"][0]["kind"], "origin");
     assert_eq!(lineage["edges"][0]["source"], format!("{derived}"));
     assert_eq!(lineage["edges"][0]["target"], format!("{source}"));
+
+    let limit = proxiima_core::ledger!(Proxiima.Edges.maxNeighborPins);
+    let resource = format!("proxiima://memory/{derived}?neighbor_edges=structural");
+    for (count, truncated) in [(limit, false), (limit + 1, true)] {
+        let already_present = if truncated { limit } else { 1 };
+        for inbound in already_present..count {
+            insert_memory(
+                &server,
+                &pg,
+                &auth,
+                &format!("inbound {inbound}"),
+                &[derived],
+            )
+            .await?;
+        }
+        let sampled = server
+            .read_resource(&resource, author_ctx(), Some(auth.clone()))
+            .await?;
+        assert_eq!(sampled["neighbor_edges_truncated"], truncated);
+        assert_eq!(
+            sampled["neighbor_edges"].as_array().expect("edges").len(),
+            limit
+        );
+    }
 
     drop(server);
     drop(pg);

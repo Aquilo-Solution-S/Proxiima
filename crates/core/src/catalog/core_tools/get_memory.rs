@@ -93,6 +93,11 @@ pub struct GetMemoryOutput {
     pub guided_by: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub neighbor_edges: Option<Vec<NeighborEdge>>,
+    /// Whether the local neighbor sample omitted edges in the requested scope.
+    /// Absent for remote reads or when neighbor edges were not requested.
+    /// Follow the paged lineage resource to recover omitted ancestry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neighbor_edges_truncated: Option<bool>,
     /// Present only on a local derived Memory (`Abstraction` or `Perspective`)
     /// when at least one readable direct ground is forgotten or witnessed as
     /// hard-erased. Absent when zero or for Facts and remote memories.
@@ -147,10 +152,9 @@ pub async fn get_memory(ctx: ToolCtx, args: GetMemoryArgs) -> Result<GetMemoryOu
     let snapshot = response
         .memory
         .ok_or_else(|| ToolError::memory_not_found(&args.memory))?;
-    let neighbor_edges = args
-        .neighbor_edges
-        .is_enabled()
-        .then(|| neighbor_edges_from_rows(&ctx, response.neighbor_edges));
+    let neighbor_edges = response
+        .neighbor_edges_truncated
+        .map(|_| neighbor_edges_from_rows(&ctx, response.neighbor_edges));
     let retracted_grounds = if DerivedMemoryKind::of(snapshot.kind).is_some() {
         engine
             .retracted_grounds_for(ctx.authz(), &[snapshot.memory_id])
@@ -160,7 +164,9 @@ pub async fn get_memory(ctx: ToolCtx, args: GetMemoryArgs) -> Result<GetMemoryOu
     } else {
         None
     };
-    project_memory_snapshot(&ctx, snapshot, neighbor_edges, retracted_grounds)
+    let mut output = project_memory_snapshot(&ctx, snapshot, neighbor_edges, retracted_grounds)?;
+    output.neighbor_edges_truncated = response.neighbor_edges_truncated;
+    Ok(output)
 }
 
 /// A remote UUID read through the other-stores port, as the caller.
@@ -223,6 +229,7 @@ pub(super) fn project_remote_memory(
         tags: memory.tags,
         guided_by: Vec::new(),
         neighbor_edges: None,
+        neighbor_edges_truncated: None,
         retracted_grounds: None,
     }
 }
@@ -274,6 +281,7 @@ pub(super) fn project_memory_snapshot(
             .map(|id| id.into_inner().to_string())
             .collect(),
         neighbor_edges,
+        neighbor_edges_truncated: None,
         retracted_grounds,
     })
 }
