@@ -1856,11 +1856,19 @@ stateDiagram-v2
 
 ✓ **retracted ground omits live and redacted**: Live and redacted grounds carry no retraction report.
 
+`Proxiima.Edges.retractedGround Proxiima.Edges.TargetProjection.visible = Proxiima.Edges.RetractedGround.none ∧ Proxiima.Edges.retractedGround Proxiima.Edges.TargetProjection.redacted = Proxiima.Edges.RetractedGround.none`
+
 ✓ **structural excludes read**: A structural graph read excludes session read pins.
+
+`Proxiima.Edges.edgeScopeIncludes Proxiima.Edges.EdgeScope.structural Proxiima.Edges.PinKind.read = false`
 
 ✓ **structural ancestors exclude read**: Structural ancestor traversal follows only authored origin or reference pins.
 
+`∀ (p : Proxiima.Edges.Provenance), Proxiima.Edges.localAncestorKinds Proxiima.Edges.EdgeScope.structural p = [Proxiima.Edges.PinKind.origin] ∨ Proxiima.Edges.localAncestorKinds Proxiima.Edges.EdgeScope.structural p = [Proxiima.Edges.PinKind.reference] ∨ Proxiima.Edges.localAncestorKinds Proxiima.Edges.EdgeScope.structural p = []`
+
 ✓ **structural descendants exclude read**: Structural descendant traversal follows only authored origin pins.
+
+`Proxiima.Edges.localDescendantKinds Proxiima.Edges.EdgeScope.structural = [Proxiima.Edges.PinKind.origin]`
 
 ## Embeddings
 
@@ -2563,13 +2571,23 @@ stateDiagram-v2
 
 ✓ **an invalidated intent keeps its settled debt**: A failed put never restores or records an intent a purge or a drain already settled.
 
+`∀ (delivery : Proxiima.Embeddings.PutDelivery), Proxiima.Embeddings.failedPutStep delivery Proxiima.Embeddings.IntentRow.invalidated = Proxiima.Embeddings.FailedPutStep.keepSettled`
+
 ✓ **an owner move survives an unsent restore**: An owner move during a failed put is never restored as no debt or as a head update.
+
+`∀ (headFlipped : Bool) (prior : Proxiima.Embeddings.UnsentPrior), Proxiima.Embeddings.unsentRestore true headFlipped prior ≠ Proxiima.Embeddings.UnsentRestore.drop ∧ Proxiima.Embeddings.unsentRestore true headFlipped prior ≠ Proxiima.Embeddings.UnsentRestore.owe Proxiima.Embeddings.IndexDebt.head`
 
 ✓ **acts only at its revision**: A call acts at no revision but its own.
 
+`∀ (answered : Proxiima.Embeddings.Answered) (minimumAbove : Bool), Proxiima.Embeddings.exactRevision answered minimumAbove = Proxiima.Embeddings.AtRevision.acts → answered = Proxiima.Embeddings.Answered.at ∧ minimumAbove = false`
+
 ✓ **nothing written after a publication**: A host publishes each newer route revision by raising the Owner's durable minimum to it under the route revision lock, in the transaction that writes it, and a purge or reconcile reads that minimum under the same lock in its one transaction: a publication that came first is above the call's revision, so the call writes nothing, and one that comes second waits until the call's transaction ended.
 
+`Proxiima.Embeddings.exactRevision Proxiima.Embeddings.Answered.at true = Proxiima.Embeddings.AtRevision.routeMoved`
+
 ✓ **a write recorded since keeps the catch up**: A write recorded after the drain's read keeps the Owner owed.
+
+`∀ (pass : Proxiima.Embeddings.CatchUpPass), Proxiima.Embeddings.catchUpOwed pass true = true`
 
 ## Erasure and export
 
@@ -3667,6 +3685,8 @@ stateDiagram-v2
 - recall active goal: Recall includes unmotivated Active or InProgress Goals and Active or InProgress Goals motivated by a recalled Perspective head.
 
 ✗ **achieve needs an achieved child**, rejected: An abandoned child leaves the parent free to close.
+
+`Proxiima.Goals.GoalState.Abandoned.isOpen = false`
 
 ## Holder caps
 
@@ -7908,9 +7928,15 @@ a search takes, never what it answers.
 
 ✓ **goal is not a search kind**: A Goal is not a search kind.
 
+`Proxiima.Search.searchKind Proxiima.Memory.EntityKind.Goal = none`
+
 ✓ **search kind eq memory kind**: Search kinds are the Memory layers.
 
+`∀ (kind : Proxiima.Memory.EntityKind), Proxiima.Search.searchKind kind = Proxiima.Memory.memoryKind kind`
+
 ✓ **metadata needs the exact generation**: An owner or head update aimed at another generation never lands, whatever its revision.
+
+`∀ (revision : Proxiima.Search.Compared), Proxiima.Search.metadataLands Proxiima.Search.Compared.older revision = false ∧ Proxiima.Search.metadataLands Proxiima.Search.Compared.newer revision = false`
 
 ## Tool surface
 
@@ -8486,19 +8512,33 @@ Causa — Audience
 
 ✓ **has meet** (axioms: `propext`, `Classical.choice`, `Quot.sound`): Capability intersection for a role cap.
 
+`∀ (x y : Causa.Role) (c : Causa.Capability), (x.meet y).has c ↔ x.has c ∧ y.has c`
+
 ✓ **has join** (axioms: `propext`, `Classical.choice`, `Quot.sound`): Capability union across roles.
+
+`∀ (x y : Causa.Role) (c : Causa.Capability), (x.join y).has c ↔ x.has c ∨ y.has c`
 
 ✓ **has write read** (axioms: none): Read access follows from write access at the same memory kind.
 
+`∀ (r : Causa.Role) (k : Causa.AccessKind), r.has (Causa.Capability.write k) → r.has (Causa.Capability.read k)`
+
 ✓ **admin has** (axioms: none): The capabilities of the unrestricted group role.
+
+`∀ (c : Causa.Capability), Causa.Role.admin.has c`
 
 - Definition **gives**: A capability inherited through group membership.
 
 ✓ **gives mono** (axioms: none): Lifting capability implication from roles to groups.
 
+`∀ {g : Causa.Group} {u : Causa.User} {c d : Causa.Capability}, (∀ (r : Causa.Role), r.has c → r.has d) → g.gives u c → g.gives u d`
+
 ✓ **gives mount** (axioms: `propext`, `Classical.choice`, `Quot.sound`): Capability resolution under a subgroup cap.
 
+`∀ (g : Causa.Group) (cap : Causa.Role) (u : Causa.User) (c : Causa.Capability), (g.mount cap).gives u c ↔ g.gives u c ∧ cap.has c`
+
 ✓ **gives union** (axioms: `propext`, `Classical.choice`, `Quot.sound`): Capability resolution across group memberships.
+
+`∀ (a b : Causa.Group) (u : Causa.User) (c : Causa.Capability), (a.union b).gives u c ↔ a.gives u c ∨ b.gives u c`
 
 - Definition **only**: The synthetic group used to resolve an individual grant subject.
 
@@ -8508,25 +8548,45 @@ Causa — Audience
 
 ✓ **gives iff** (axioms: `propext`, `Classical.choice`, `Quot.sound`): The two conditions for a grant to convey a capability.
 
+`∀ (g : Causa.Grant) (s : Causa.OwnerState) (u : Causa.User) (c : Causa.Capability), g.gives s u c ↔ g.role.has c ∧ (s.subject g.subject).gives u c`
+
 - Definition **flattened**: The resolved group used for audience lookup.
 
 ✓ **flattened gives** (axioms: `propext`, `Classical.choice`, `Quot.sound`): Equivalence of flattened lookup and per-grant authorization.
 
+`∀ (s : Causa.OwnerState) (o : Causa.Owner) (gs : List Causa.Grant) (u : Causa.User) (c : Causa.Capability), (Causa.flattened s o gs).gives u c ↔ Causa.Group.gives o u c ∨ ∃ g, g ∈ gs ∧ g.gives s u c`
+
 ✓ **mount mount** (axioms: `propext`, `Quot.sound`): Composition of nested subgroup caps.
+
+`∀ (g : Causa.Group) (a b : Causa.Role), (g.mount a).mount b = g.mount (a.meet b)`
 
 ✓ **mount union** (axioms: `propext`, `Quot.sound`): Distribution of a subgroup cap over a group union.
 
+`∀ (a b : Causa.Group) (cap : Causa.Role), (a.union b).mount cap = (a.mount cap).union (b.mount cap)`
+
 ✓ **grant to person** (axioms: `propext`, `Classical.choice`, `Quot.sound`): Capability resolution for a grant addressed directly to a person.
+
+`∀ (s : Causa.OwnerState) (u requester : Causa.User) (r : Causa.Role) (c : Causa.Capability), { subject := Causa.Subject.person u, role := r }.gives s requester c ↔ requester = u ∧ r.has c`
 
 ✓ **drop gives self** (axioms: `propext`): Revocation of the removed member's group capabilities.
 
+`∀ (g : Causa.Group) (u : Causa.User) (c : Causa.Capability), ¬(g.drop u).gives u c`
+
 ✓ **drop gives other** (axioms: `propext`, `Quot.sound`): Preservation of other members' capabilities on removal.
+
+`∀ (g : Causa.Group) {u x : Causa.User}, x ≠ u → ∀ (c : Causa.Capability), (g.drop u).gives x c ↔ g.gives x c`
 
 ✓ **drop ends grant** (axioms: `propext`, `Classical.choice`, `Quot.sound`): Revocation through a group grant after membership removal.
 
+`∀ (s s' : Causa.OwnerState) (o : Causa.OwnerRef) (u : Causa.User) (r : Causa.Role) (c : Causa.Capability), s'.resolve o = Causa.Group.drop (s.resolve o) u → ¬{ subject := Causa.Subject.group o, role := r }.gives s' u c`
+
 ✓ **drop keeps others** (axioms: `propext`, `Classical.choice`, `Quot.sound`): Preservation of other recipients' grant capabilities after membership removal.
 
+`∀ (s s' : Causa.OwnerState) (o : Causa.OwnerRef) {u x : Causa.User}, x ≠ u → ∀ (r : Causa.Role) (c : Causa.Capability), s'.resolve o = Causa.Group.drop (s.resolve o) u → ({ subject := Causa.Subject.group o, role := r }.gives s' x c ↔ { subject := Causa.Subject.group o, role := r }.gives s x c)`
+
 ✓ **may manage iff gives** (axioms: `propext`): Group management expressed as a resolved capability.
+
+`∀ (r : Causa.User) (o : Causa.Owner), Causa.may_manage r o ↔ Causa.Group.gives o r Causa.Capability.manages`
 
 Causa — Authorization
 
@@ -8542,6 +8602,8 @@ Causa — Authorization
 
 ✓ **may write implies read** (axioms: none): Owner-scoped writes imply reads at the same memory kind.
 
+`∀ (r : Causa.User) (o : Causa.Owner) (k : Causa.AccessKind), Causa.may_write r o k → Causa.may_read r o k`
+
 - Definition **forwarding role**: Roles available to verified forwarders.
 
 - Definition **forwarding cap**: The upper bound on a forwarded role.
@@ -8556,15 +8618,27 @@ Causa — Authorization
 
 ✓ **forwarding role capped** (axioms: `propext`, `Quot.sound`): A forwarded role is bounded by `Causa.Role.forwardingCap`.
 
+`∀ (s : Causa.OwnerState) (p : Causa.ForwardingPolicy) (r : Causa.User) (c : Causa.VerifiedForwardedOwner) (o : Causa.OwnerRef) (role : Causa.Role), Causa.request_has_role s p r (Causa.RequestAuthority.forwarded c) o role → ∃ x, role = x.meet Causa.Role.forwardingCap`
+
 ✓ **forwarding role reads within claim** (axioms: `propext`, `Quot.sound`): A forwarded request reads no memory kind above the read ceiling its credential claims.
+
+`∀ (s : Causa.OwnerState) (p : Causa.ForwardingPolicy) (r : Causa.User) (c : Causa.VerifiedForwardedOwner) (o : Causa.OwnerRef) (role : Causa.Role), Causa.request_has_role s p r (Causa.RequestAuthority.forwarded c) o role → ∀ (k : Causa.AccessKind), role.mayRead k → Proxiima.OwnerAuthority.covers c.read k = true`
 
 ✓ **forwarding role reads goals within claim** (axioms: `propext`, `Quot.sound`): A forwarded request reads no Goal its credential's Goal claim does not read.
 
+`∀ (s : Causa.OwnerState) (p : Causa.ForwardingPolicy) (r : Causa.User) (c : Causa.VerifiedForwardedOwner) (o : Causa.OwnerRef) (role : Causa.Role), Causa.request_has_role s p r (Causa.RequestAuthority.forwarded c) o role → role.readsGoals → c.goals.canRead = true`
+
 ✓ **forwarding role no management** (axioms: `propext`, `Quot.sound`)
+
+`∀ (s : Causa.OwnerState) (p : Causa.ForwardingPolicy) (r : Causa.User) (c : Causa.VerifiedForwardedOwner) (o : Causa.OwnerRef) (role : Causa.Role), Causa.request_has_role s p r (Causa.RequestAuthority.forwarded c) o role → ¬role.manages`
 
 ✓ **forwarding role no administration** (axioms: `propext`, `Quot.sound`)
 
+`∀ (s : Causa.OwnerState) (p : Causa.ForwardingPolicy) (r : Causa.User) (c : Causa.VerifiedForwardedOwner) (o : Causa.OwnerRef) (role : Causa.Role), Causa.request_has_role s p r (Causa.RequestAuthority.forwarded c) o role → ¬role.administers`
+
 ✓ **forwarding role no goal work** (axioms: `propext`, `Quot.sound`)
+
+`∀ (s : Causa.OwnerState) (p : Causa.ForwardingPolicy) (r : Causa.User) (c : Causa.VerifiedForwardedOwner) (o : Causa.OwnerRef) (role : Causa.Role), Causa.request_has_role s p r (Causa.RequestAuthority.forwarded c) o role → ¬role.worksGoals`
 
 - Definition **request may work goals**: Owner-scoped Goal work authorization.
 
@@ -8579,6 +8653,8 @@ Causa — Citations
 - Definition **memory cites**: The blob citation declared by a Memory admission.
 
 ✓ **citation owner match** (axioms: none)
+
+`∀ (m : Causa.Memory) (b : Causa.Blob), Causa.memory_cites m b → Causa.memory_owner m = Causa.blob_owner b`
 
 Causa — Compliance
 
@@ -8606,6 +8682,8 @@ Causa — Compliance
 
 ✓ **pin render live not forgotten** (axioms: `propext`)
 
+`∀ (memories : Causa.Set Causa.Memory), Causa.MemoryIdUnique memories → ∀ (id : Causa.MemoryId), Causa.pin_render_live memories id → ¬Causa.pin_render_forgotten memories id`
+
 - Definition **hard erase memory rows**: The committed Memory set after a hard erase.
 
 - Definition **hard erase memory witnesses**: The pin-witness set after a Memory hard erase.
@@ -8624,7 +8702,11 @@ Causa — Compliance
 
 ✓ **hard erase memory records kind** (axioms: `propext`)
 
+`∀ (memories : Causa.Set Causa.Memory) (goals : Causa.Set Causa.Goal) (targets : Causa.Set Causa.ErasedPinTarget) (target : Causa.Memory) (memories' : Causa.Set Causa.Memory) (targets' : Causa.Set Causa.ErasedPinTarget), Causa.HardEraseMemoryTransition memories goals targets target memories' targets' → Causa.recordedMemoryTargetKind targets' (Causa.memory_t target) (Causa.memory_kind target)`
+
 ✓ **hard erase memory result well formed** (axioms: `propext`)
+
+`∀ (memories : Causa.Set Causa.Memory) (goals : Causa.Set Causa.Goal) (targets : Causa.Set Causa.ErasedPinTarget) (target : Causa.Memory) (memories' : Causa.Set Causa.Memory) (targets' : Causa.Set Causa.ErasedPinTarget), Causa.HardEraseMemoryTransition memories goals targets target memories' targets' → Causa.ErasedPinTargetIdUnique targets' ∧ Causa.ErasedTargetsDisjointMemories targets' memories' ∧ Causa.ErasedTargetsDisjointGoals targets' goals`
 
 - Definition **hard erase goal rows**: The committed Goal set after a hard erase.
 
@@ -8644,7 +8726,11 @@ Causa — Compliance
 
 ✓ **hard erase goal records kind** (axioms: `propext`)
 
+`∀ (memories : Causa.Set Causa.Memory) (goals : Causa.Set Causa.Goal) (targets : Causa.Set Causa.ErasedPinTarget) (target : Causa.Goal) (memories' : Causa.Set Causa.Memory) (goals' : Causa.Set Causa.Goal) (targets' : Causa.Set Causa.ErasedPinTarget), Causa.HardEraseGoalTransition memories goals targets target memories' goals' targets' → Causa.recordedGoalTargetExists targets' (Causa.goal_t target)`
+
 ✓ **hard erase goal result well formed** (axioms: `propext`)
+
+`∀ (memories : Causa.Set Causa.Memory) (goals : Causa.Set Causa.Goal) (targets : Causa.Set Causa.ErasedPinTarget) (target : Causa.Goal) (memories' : Causa.Set Causa.Memory) (goals' : Causa.Set Causa.Goal) (targets' : Causa.Set Causa.ErasedPinTarget), Causa.HardEraseGoalTransition memories goals targets target memories' goals' targets' → Causa.ErasedPinTargetIdUnique targets' ∧ Causa.ErasedTargetsDisjointMemories targets' memories' ∧ Causa.ErasedTargetsDisjointGoals targets' goals'`
 
 Causa — Goal collaboration authority
 
@@ -8667,6 +8753,8 @@ Causa — Goal collaboration authority
 
 ✓ **goal edit implies read** (axioms: `propext`, `Classical.choice`, `Quot.sound`): Goal read authorization follows from edit authorization.
 
+`∀ (s : Causa.OwnerState) (requester : Causa.User) (controller : Causa.GoalControllerEpoch) (grants : List Causa.GoalAudienceGrant) (goal : Causa.Goal) (generation now : Nat), Causa.goal_edit_admitted s requester controller grants goal generation now → Causa.goal_read_admitted s requester controller grants goal generation now`
+
 - Definition **goal achieve admitted**: Authorization to achieve a Goal.
 
 - Definition **goal work write admitted**: Authorization to write Memory through a Goal work binding.
@@ -8675,7 +8763,11 @@ Causa — Goal collaboration authority
 
 ✓ **goal route is flattened** (axioms: `propext`, `Classical.choice`, `Quot.sound`): Goal audience resolution agrees with `Causa.flattened` for grants in force.
 
+`∀ (s : Causa.OwnerState) (owner : Causa.Owner) (goal : Causa.GoalControllerEpoch) (generation now : Nat) (grants : List Causa.GoalAudienceGrant), (∀ (g : Causa.GoalAudienceGrant), g ∈ grants → g.inForce goal generation now) → ∀ (requester : Causa.User) (c : Causa.Capability), Causa.goal_route s requester owner goal generation now grants c ↔ (Causa.flattened s owner (List.map (fun x => x.toGrant) grants)).gives requester c`
+
 ✓ **goal work write implies read** (axioms: `propext`, `Classical.choice`, `Quot.sound`)
+
+`∀ (s : Causa.OwnerState) (requester : Causa.User) (binding : Causa.GoalWorkBinding) (grants : List Causa.GoalAudienceGrant) (goal : Causa.Goal) (controller_generation memory_generation now : Nat) (memory : Causa.Memory), Causa.goal_work_write_admitted s requester binding grants goal controller_generation memory_generation now memory → Causa.goal_work_read_admitted s requester binding grants goal controller_generation memory_generation now memory`
 
 - Definition **fork admitted**: Authorization for an independent fork of a Memory version.
 
@@ -8697,15 +8789,27 @@ Causa — Pins
 
 ✓ **unreadable goal reference resolves like a memory reference** (axioms: `propext`): Indistinguishability of unreadable Goal and Memory references after projection.
 
+`∀ (readable : Causa.GoalId → Bool) (m n : Causa.Memory) (g : Causa.GoalId), Causa.memory_goal_refs m = [g] → Causa.memory_goal_refs n = [] → Causa.memory_refs n = Causa.memory_refs m ++ [g] → readable g = false → Causa.resolveVisibleGoalRefs readable m = Causa.resolveVisibleGoalRefs readable n`
+
 ✓ **local ancestor kinds respects scope** (axioms: `propext`): Every pin kind followed by a local ancestor walk is admitted by its edge scope.
+
+`∀ (s : Proxiima.Edges.EdgeScope) (p : Proxiima.Edges.Provenance) (k : Proxiima.Edges.PinKind), k ∈ Proxiima.Edges.localAncestorKinds s p → Proxiima.Edges.edgeScopeIncludes s k = true`
 
 ✓ **local descendant kinds respects scope** (axioms: `propext`): Every pin kind followed by a local descendant walk is admitted by its edge scope.
 
+`∀ (s : Proxiima.Edges.EdgeScope) (k : Proxiima.Edges.PinKind), k ∈ Proxiima.Edges.localDescendantKinds s → Proxiima.Edges.edgeScopeIncludes s k = true`
+
 ✓ **retracted ground only names named targets** (axioms: none): Retracted-grounds reporting names a target UUID only when `TargetProjection.named` admits it.
+
+`∀ (t : Proxiima.Edges.TargetProjection), Proxiima.Edges.retractedGround t = Proxiima.Edges.RetractedGround.forgottenId → t.named = true`
 
 ✓ **retracted ground withholds erased and redacted** (axioms: none): Hard-erased targets are counted without identities, and redacted targets report nothing.
 
+`Proxiima.Edges.retractedGround Proxiima.Edges.TargetProjection.erased = Proxiima.Edges.RetractedGround.erasedCount ∧ Proxiima.Edges.retractedGround Proxiima.Edges.TargetProjection.redacted = Proxiima.Edges.RetractedGround.none`
+
 ✓ **derived memory kind iff derived** (axioms: none): Only Abstractions and Perspectives are derived Memory kinds.
+
+`∀ (k : Proxiima.Memory.EntityKind), Proxiima.Edges.derivedMemoryKind k = true ↔ k = Proxiima.Memory.EntityKind.Abstraction ∨ k = Proxiima.Memory.EntityKind.Perspective`
 
 Causa — Goals
 
@@ -8795,47 +8899,89 @@ Causa — Goals
 
 ✓ **relabel is some** (axioms: `propext`, `Classical.choice`, `Quot.sound`)
 
+`∀ {F F' : Causa.GoalForest} {x : Causa.Handle} {old new : Proxiima.Goals.GoalState}, Causa.ForestRelabel F F' x old new → ∀ (h : Causa.Handle), (F'.state h).isSome = (F.state h).isSome`
+
 ✓ **relabel keeps shape** (axioms: `propext`, `Classical.choice`, `Quot.sound`): The forest shape conditions preserved by relabeling.
+
+`∀ {F F' : Causa.GoalForest} {x : Causa.Handle} {old new : Proxiima.Goals.GoalState}, Causa.GoalForestInv F → Causa.ForestRelabel F F' x old new → Causa.ParentsExist F' ∧ Causa.ParentOlder F' ∧ Causa.BornBelowClock F'`
 
 ✓ **open relabel preserves** (axioms: `propext`, `Classical.choice`, `Quot.sound`): Preservation of forest validity by relabeling to an open state from an open state.
 
+`∀ {F F' : Causa.GoalForest} {x : Causa.Handle} {old new : Proxiima.Goals.GoalState}, Causa.GoalForestInv F → Causa.ForestRelabel F F' x old new → old.isOpen = true → new.isOpen = true → Causa.GoalForestInv F'`
+
 ✓ **closing relabel preserves** (axioms: `propext`, `Classical.choice`, `Quot.sound`): Preservation of forest validity by closing a series with no open child.
+
+`∀ {F F' : Causa.GoalForest} {x : Causa.Handle} {old new : Proxiima.Goals.GoalState}, Causa.GoalForestInv F → Causa.NoOpenChild F x → Causa.ForestRelabel F F' x old new → new.isOpen = false → Causa.GoalForestInv F'`
 
 ✓ **birth preserves** (axioms: `propext`, `Classical.choice`, `Quot.sound`): Preservation of forest validity by creating a root or a child of an open series.
 
+`∀ {F F' : Causa.GoalForest} {x : Causa.Handle} {parent : Option Causa.Handle}, Causa.GoalForestInv F → Causa.ForestBirth F F' x parent → (∀ (p : Causa.Handle), parent = some p → ∃ ps, F.state p = some ps ∧ ps.isOpen = true) → Causa.GoalForestInv F'`
+
 ✓ **live is open** (axioms: none)
+
+`∀ {s : Proxiima.Goals.GoalState}, s = Proxiima.Goals.GoalState.Active ∨ s = Proxiima.Goals.GoalState.InProgress → s.isOpen = true`
 
 ✓ **set preserves** (axioms: `propext`, `Classical.choice`, `Quot.sound`)
 
+`∀ {F F' : Causa.GoalForest} {x : Causa.Handle}, Causa.GoalForestInv F → Causa.ForestBirth F F' x none → Causa.GoalForestInv F'`
+
 ✓ **decompose preserves** (axioms: `propext`, `Classical.choice`, `Quot.sound`)
+
+`∀ {F F' : Causa.GoalForest} {p x : Causa.Handle} {ps : Proxiima.Goals.GoalState}, Causa.GoalForestInv F → ps = Proxiima.Goals.GoalState.Active ∨ ps = Proxiima.Goals.GoalState.InProgress → F.state p = some ps → Causa.ForestBirth F F' x (some p) → Causa.GoalForestInv F'`
 
 ✓ **start preserves** (axioms: `propext`, `Classical.choice`, `Quot.sound`)
 
+`∀ {F F' : Causa.GoalForest} {x : Causa.Handle}, Causa.GoalForestInv F → Causa.ForestRelabel F F' x Proxiima.Goals.GoalState.Active Proxiima.Goals.GoalState.InProgress → Causa.GoalForestInv F'`
+
 ✓ **release preserves** (axioms: `propext`, `Classical.choice`, `Quot.sound`)
+
+`∀ {F F' : Causa.GoalForest} {x : Causa.Handle}, Causa.GoalForestInv F → Causa.ForestRelabel F F' x Proxiima.Goals.GoalState.InProgress Proxiima.Goals.GoalState.Active → Causa.GoalForestInv F'`
 
 ✓ **pause preserves** (axioms: `propext`, `Classical.choice`, `Quot.sound`)
 
+`∀ {F F' : Causa.GoalForest} {x : Causa.Handle} {old : Proxiima.Goals.GoalState}, Causa.GoalForestInv F → old = Proxiima.Goals.GoalState.Active ∨ old = Proxiima.Goals.GoalState.InProgress → Causa.ForestRelabel F F' x old Proxiima.Goals.GoalState.Paused → Causa.GoalForestInv F'`
+
 ✓ **resume preserves** (axioms: `propext`, `Classical.choice`, `Quot.sound`)
+
+`∀ {F F' : Causa.GoalForest} {x : Causa.Handle}, Causa.GoalForestInv F → Causa.ForestRelabel F F' x Proxiima.Goals.GoalState.Paused Proxiima.Goals.GoalState.Active → Causa.GoalForestInv F'`
 
 ✓ **modify preserves** (axioms: `propext`, `Classical.choice`, `Quot.sound`)
 
+`∀ {F F' : Causa.GoalForest} {x : Causa.Handle} {old : Proxiima.Goals.GoalState}, Causa.GoalForestInv F → old = Proxiima.Goals.GoalState.Active ∨ old = Proxiima.Goals.GoalState.InProgress → Causa.ForestRelabel F F' x old old → Causa.GoalForestInv F'`
+
 ✓ **achieve preserves** (axioms: `propext`, `Classical.choice`, `Quot.sound`)
+
+`∀ {F F' : Causa.GoalForest} {x : Causa.Handle} {old : Proxiima.Goals.GoalState}, Causa.GoalForestInv F → Causa.NoOpenChild F x → Causa.ForestRelabel F F' x old Proxiima.Goals.GoalState.Achieved → Causa.GoalForestInv F'`
 
 ✓ **abandon preserves** (axioms: `propext`, `Classical.choice`, `Quot.sound`)
 
+`∀ {F F' : Causa.GoalForest} {x : Causa.Handle} {old : Proxiima.Goals.GoalState}, Causa.GoalForestInv F → Causa.NoOpenChild F x → Causa.ForestRelabel F F' x old Proxiima.Goals.GoalState.Abandoned → Causa.GoalForestInv F'`
+
 ✓ **goal step preserves inv** (axioms: `propext`, `Classical.choice`, `Quot.sound`)
+
+`∀ {F F' : Causa.GoalForest}, Causa.GoalForestInv F → Causa.GoalStep F F' → Causa.GoalForestInv F'`
 
 - Definition **empty forest**: `Causa.GoalForest`
 
 ✓ **empty forest inv** (axioms: none)
 
+`Causa.GoalForestInv Causa.emptyForest`
+
 ✓ **reachable inv** (axioms: `propext`, `Classical.choice`, `Quot.sound`)
+
+`∀ {F : Causa.GoalForest}, Causa.GoalForestReachable F → Causa.GoalForestInv F`
 
 ✓ **closed ancestor closes descendant** (axioms: none): Closure of all descendants of a closed Goal.
 
+`∀ {F : Causa.GoalForest} {d a : Causa.Handle} {sa : Proxiima.Goals.GoalState}, Causa.GoalForestInv F → Causa.GoalDescends F d a → F.state a = some sa → sa.isOpen = false → ∃ sd, F.state d = some sd ∧ sd.isOpen = false`
+
 ✓ **descends born lt** (axioms: none)
 
+`∀ {F : Causa.GoalForest} {d a : Causa.Handle}, Causa.GoalForestInv F → Causa.GoalDescends F d a → F.born a < F.born d`
+
 ✓ **goal tree acyclic** (axioms: none): Acyclicity of the Goal tree.
+
+`∀ {F : Causa.GoalForest} {h : Causa.Handle}, Causa.GoalForestInv F → ¬Causa.GoalDescends F h h`
 
 - Definition **owner perspectives**: The candidate pool for situated Self.
 
@@ -8884,6 +9030,8 @@ Causa — Memory
 - Definition **erased pin target kind**: `Causa.ErasedPinTarget → Causa.PinTargetKind`
 
 ✓ **erased pin target ext** (axioms: none)
+
+`∀ (e1 e2 : Causa.ErasedPinTarget), Causa.erased_pin_target_t e1 = Causa.erased_pin_target_t e2 → Causa.erased_pin_target_kind e1 = Causa.erased_pin_target_kind e2 → e1 = e2`
 
 - Definition **erased pin target id unique**: `Causa.Set Causa.ErasedPinTarget → Prop`
 
@@ -8957,9 +9105,13 @@ Causa — Memory
 
 ✓ **restore forget** (axioms: `propext`): Forget followed by an admitted restore recovers the original live Memory row.
 
+`∀ (m : Causa.Memory), m.forgotten = false → ∀ (retired : Bool), Proxiima.ForgetRestore.restoreAdmission retired m.forget.forgotten = Except.ok Proxiima.ForgetRestore.RestoreAction.rebuild → m.forget.restore = m`
+
 - Definition **forget in**: The Memory store after forgetting one admission.
 
 ✓ **forget in keeps row** (axioms: `propext`, `Classical.choice`, `Quot.sound`): Preservation of the admission's identity, kind and owner through forgetting.
+
+`∀ (memories : Causa.Set Causa.Memory) (id : Causa.MemoryId) (m : Causa.Memory), m ∈ memories → ∃ m', m' ∈ Causa.forgetIn memories id ∧ Causa.memory_t m' = Causa.memory_t m ∧ Causa.memory_kind m' = Causa.memory_kind m ∧ Causa.memory_owner m' = Causa.memory_owner m`
 
 - Definition **pin exists**: Existence of a stored Memory pin target.
 
@@ -8968,6 +9120,8 @@ Causa — Memory
 - Definition **pin kind fact or abstraction**: Admissible origin target kinds for an Abstraction.
 
 ✓ **pin kind is forget in** (axioms: `propext`, `Classical.choice`, `Quot.sound`): Preservation of target kind across forgetting.
+
+`∀ (memories : Causa.Set Causa.Memory) (forgotten id : Causa.MemoryId) (k : Causa.MemoryKind), Causa.pinKindIs memories id k → Causa.pinKindIs (Causa.forgetIn memories forgotten) id k`
 
 - Definition **erased targets disjoint memories**: `Causa.Set Causa.ErasedPinTarget → Causa.Set Causa.Memory → Prop`
 
@@ -8993,9 +9147,13 @@ Causa — Memory
 
 ✓ **purge retry delay saturates** (axioms: `propext`, `Quot.sound`): Additional failures past the exponent cap do not increase the delay.
 
+`∀ (attempts base ceiling : Nat), Proxiima.ObjectMaintenance.purgeBackoffExponentMax ≤ attempts → Causa.purgeRetryDelay attempts base ceiling = Causa.purgeRetryDelay Proxiima.ObjectMaintenance.purgeBackoffExponentMax base ceiling`
+
 Causa — Operators
 
 ✓ **operator inputs are origin targets** (axioms: `propext`): Memory operators admit exactly the origin target kinds of their output layer.
+
+`∀ (k : Proxiima.Memory.EntityKind), Proxiima.Memory.operatorAdmitsInput Proxiima.Memory.OperatorPhase.ToA k = decide (k ∈ (Proxiima.Edges.pinField Proxiima.Edges.PinField.origins).abstraction) ∧ Proxiima.Memory.operatorAdmitsInput Proxiima.Memory.OperatorPhase.AtoP k = decide (k ∈ (Proxiima.Edges.pinField Proxiima.Edges.PinField.origins).perspective)`
 
 - Definition **input kind**: `Proxiima.Memory.OperatorPhase → Causa.MemoryKind → Prop`
 
@@ -9015,6 +9173,8 @@ Causa — Operators
 - Premise **goal inputs**: ∀ (g : Causa.Goal), g ∈ inv.outputGoals → ∀ (inp : Causa.Memory), inp ∈ inv.inputs → Causa.memory\_t inp ∈ Causa.goal\_evidence g
 
 ✓ **operator memory output not fact** (axioms: `propext`)
+
+`∀ (inv : Causa.OperatorInvocation) (m : Causa.Memory), Causa.InvocationShapeValid inv → m ∈ inv.outputMemories → Causa.memory_kind m ≠ Proxiima.Memory.Kind.Fact`
 
 Causa — Owner
 
@@ -9044,6 +9204,8 @@ Causa — Owner
 
 ✓ **works goals reads goals** (axioms: `propext`): Goal work includes Goal read access.
 
+`∀ (x : Causa.Role), x.worksGoals → x.readsGoals`
+
 - Definition **of preset**: The numerical proof projection of a ledger role preset.
 
 - Definition **personal**: The role derived from personal ownership.
@@ -9062,19 +9224,35 @@ Causa — Owner
 
 ✓ **meet capped** (axioms: `propext`, `Quot.sound`): Preservation of capability bounds under a role cap.
 
+`∀ (x cap : Causa.Role), ((x.meet cap).worksGoals → cap.worksGoals) ∧ ((x.meet cap).administers → cap.administers) ∧ ((x.meet cap).manages → cap.manages)`
+
 ✓ **meet comm** (axioms: none): Commutativity of the Goal capability meet.
+
+`∀ (x y : Causa.GoalAccess), x.meet y = y.meet x`
 
 ✓ **meet assoc** (axioms: none)
 
+`∀ (x y z : Causa.GoalAccess), (x.meet y).meet z = x.meet (y.meet z)`
+
 ✓ **meet join distrib** (axioms: none)
+
+`∀ (x y z : Causa.GoalAccess), x.meet (y.join z) = (x.meet y).join (x.meet z)`
 
 ✓ **ext** (axioms: none): Role equality determined by capability fields.
 
+`∀ {x y : Causa.Role}, x.read = y.read → x.write = y.write → x.goals = y.goals → x.administer = y.administer → x.manage = y.manage → x = y`
+
 ✓ **meet comm** (axioms: `propext`, `Quot.sound`)
+
+`∀ (x y : Causa.Role), x.meet y = y.meet x`
 
 ✓ **meet assoc** (axioms: `propext`, `Quot.sound`)
 
+`∀ (x y z : Causa.Role), (x.meet y).meet z = x.meet (y.meet z)`
+
 ✓ **meet join distrib** (axioms: `propext`, `Quot.sound`): Distributivity of a role cap over a membership join.
+
+`∀ (x y z : Causa.Role), x.meet (y.join z) = (x.meet y).join (x.meet z)`
 
 - Definition **group**: The resolved group membership view.
 
@@ -9104,21 +9282,39 @@ Causa — Principles
 
 ✓ **principle 1 fact has no origins** (axioms: none): Principle 1 — Facts are primitive observations.
 
+`∀ (m : Causa.Memory), Causa.memory_kind m = Proxiima.Memory.Kind.Fact → Causa.memory_origins m = []`
+
 ✓ **principle 2 derivation goes up and grounds in facts** (axioms: `propext`): Principle 2 — The layering and grounding of derived Memory.
+
+`∀ (memories : Causa.Set Causa.Memory) (goals : Causa.Set Causa.Goal) (heads : Causa.Set Causa.MemoryHead), Causa.MemoryGraphValid memories goals heads → ∀ (m : Causa.Memory), m ∈ memories → Causa.GroundsInFact memories m ∧ (Causa.memory_kind m = Proxiima.Memory.Kind.Abstraction → ∀ (id : Causa.MemoryId), id ∈ Causa.memory_origins m → Causa.pinKindFactOrAbstraction memories id) ∧ (Causa.memory_kind m = Proxiima.Memory.Kind.Perspective → Causa.memory_origins m = [] ∨ ∀ (id : Causa.MemoryId), id ∈ Causa.memory_origins m → Causa.pinKindIs memories id Proxiima.Memory.Kind.Abstraction)`
 
 ✓ **principle access is one resolved role** (axioms: `propext`, `Classical.choice`, `Quot.sound`): Principle 3 — Owner and audience access through one resolved role.
 
+`∀ (s : Causa.OwnerState) (o : Causa.Owner) (gs : List Causa.Grant) (u : Causa.User) (c : Causa.Capability), (Causa.flattened s o gs).gives u c ↔ Causa.Group.gives o u c ∨ ∃ g, g ∈ gs ∧ g.gives s u c`
+
 ✓ **principle 4 the field fixes the kind** (axioms: `propext`): Each relationship field fixes its target kind (`Proxiima.Edges.pinField`).
+
+`∀ (memories : Causa.Set Causa.Memory) (goals : Causa.Set Causa.Goal) (heads : Causa.Set Causa.MemoryHead), Causa.MemoryGraphValid memories goals heads → ∀ (m : Causa.Memory), m ∈ memories → (∀ (id : Causa.MemoryId), id ∈ Causa.memory_reference_ids m → Causa.pinExists memories id) ∧ (∀ (g : Causa.Goal), g ∈ goals → ¬Causa.goal_t g ∈ Causa.memory_reference_ids m) ∧ ∀ (id : Causa.GoalId), id ∈ Causa.memory_goal_refs m → Causa.goalReferenceTargetExists goals id`
 
 ✓ **principle 5 no transition retargets a pin** (axioms: `propext`): Principle 5 — Stability of pin targets through forgetting and erasure.
 
+`(∀ (memories : Causa.Set Causa.Memory) (forgottenId : Causa.MemoryId) (m' : Causa.Memory), m' ∈ Causa.forgetIn memories forgottenId → ∃ m, m ∈ memories ∧ Causa.memory_t m' = Causa.memory_t m ∧ Causa.memory_handle m' = Causa.memory_handle m ∧ Causa.derivePins m' = Causa.derivePins m) ∧ ∀ (memories : Causa.Set Causa.Memory) (goals : Causa.Set Causa.Goal) (targets : Causa.Set Causa.ErasedPinTarget) (target : Causa.Memory) (memories' : Causa.Set Causa.Memory) (targets' : Causa.Set Causa.ErasedPinTarget), Causa.HardEraseMemoryTransition memories goals targets target memories' targets' → ∀ (m' : Causa.Memory), m' ∈ memories' → m' ∈ memories ∧ Causa.memory_t m' ≠ Causa.memory_t target`
+
 ✓ **principle 6 erasure leaves no dangling pin** (axioms: `propext`, `Classical.choice`, `Quot.sound`): Principle 6 — Preservation of pin resolution through hard erasure.
+
+`(∀ (memories : Causa.Set Causa.Memory) (goals : Causa.Set Causa.Goal) (targets : Causa.Set Causa.ErasedPinTarget) (target : Causa.Memory) (memories' : Causa.Set Causa.Memory) (targets' : Causa.Set Causa.ErasedPinTarget), Causa.HardEraseMemoryTransition memories goals targets target memories' targets' → ∀ (id : Causa.MemoryId), Causa.retainedMemoryReferenceTargetExists memories targets id → Causa.retainedMemoryReferenceTargetExists memories' targets' id) ∧ ∀ (memories : Causa.Set Causa.Memory) (goals : Causa.Set Causa.Goal) (targets : Causa.Set Causa.ErasedPinTarget) (target : Causa.Goal) (memories' : Causa.Set Causa.Memory) (goals' : Causa.Set Causa.Goal) (targets' : Causa.Set Causa.ErasedPinTarget), Causa.HardEraseGoalTransition memories goals targets target memories' goals' targets' → ∀ (id : Causa.GoalId), Causa.retainedGoalReferenceTargetExists goals targets id → Causa.retainedGoalReferenceTargetExists goals' targets' id`
 
 ✓ **principle 7 a read pin never grounds** (axioms: none): Principle 7 — Read context is independent of grounding.
 
+`∀ (memories : Causa.Set Causa.Memory) (m : Causa.Memory) (reads : List Causa.MemoryId), Causa.GroundsInFact memories m ↔ Causa.GroundsInFact memories { handle := m.handle, t := m.t, kind := m.kind, owner := m.owner, writer := m.writer, origins := m.origins, refs := m.refs, goal_refs := m.goal_refs, guided_by := m.guided_by, forked_from := m.forked_from, reads := reads, blob_id := m.blob_id, content_id := m.content_id, tick := m.tick, forgotten := m.forgotten, guided_by_only_perspective := ⋯, fact_origins_empty := ⋯, blob_kind_admitted := ⋯ }`
+
 ✓ **principle 8 a goal never grounds** (axioms: `propext`): Principle 8 — Goal intent is outside Memory grounding.
 
+`∀ (memories : Causa.Set Causa.Memory) (goals : Causa.Set Causa.Goal) (heads : Causa.Set Causa.MemoryHead), Causa.MemoryGraphValid memories goals heads → ∀ (m : Causa.Memory), m ∈ memories → (∀ (g : Causa.Goal), g ∈ goals → ¬Causa.goal_t g ∈ Causa.memory_origins m) ∧ (Causa.memory_kind m = Proxiima.Memory.Kind.Perspective → ∀ (id : Causa.GoalId), id ∈ Causa.memory_guided_by m → ¬id ∈ Causa.memory_origins m)`
+
 ✓ **principle 9 reflective goal observation grounds** (axioms: `propext`): Principle 9 — A Goal observed in an admitted Fact resolves in Goal space without entering Memory origins, and any admitted derivation chained through that Fact grounds in Facts.
+
+`∀ (memories : Causa.Set Causa.Memory) (goals : Causa.Set Causa.Goal) (heads : Causa.Set Causa.MemoryHead), Causa.MemoryGraphValid memories goals heads → ∀ (f : Causa.Memory) (goal_id : Causa.GoalId), goal_id ∈ Causa.memory_goal_refs f → ∀ (m : Causa.Memory), Causa.GroundsThroughFact memories f m → m ∈ memories ∧ (∃ g, g ∈ goals ∧ Causa.goal_t g = goal_id ∧ ∀ (n : Causa.Memory), n ∈ memories → ¬Causa.goal_t g ∈ Causa.memory_origins n) ∧ Causa.GroundsInFact memories m`
 
 Causa — Provenance grounding
 
@@ -9171,15 +9367,27 @@ Causa — Provenance grounding
 
 ✓ **grounding wf** (axioms: `propext`)
 
+`∀ (memories : Causa.Set Causa.Memory) (goals : Causa.Set Causa.Goal) (heads : Causa.Set Causa.MemoryHead), Causa.MemoryGraphValid memories goals heads → WellFounded fun lo hi => Causa.pinFromInTable memories hi lo`
+
 ✓ **grounds through fact mem** (axioms: none): Any grounding chain through a specific admitted Fact stays in `memories`.
+
+`∀ (memories : Causa.Set Causa.Memory) (leaf m : Causa.Memory), Causa.GroundsThroughFact memories leaf m → leaf ∈ memories ∧ m ∈ memories`
 
 ✓ **grounds through fact grounds in fact** (axioms: none): Any grounding chain through a specific admitted Fact establishes `Causa.GroundsInFact`.
 
+`∀ (memories : Causa.Set Causa.Memory) (leaf m : Causa.Memory), Causa.GroundsThroughFact memories leaf m → Causa.GroundsInFact memories m`
+
 ✓ **memory grounds in facts** (axioms: `propext`)
+
+`∀ (memories : Causa.Set Causa.Memory) (goals : Causa.Set Causa.Goal) (heads : Causa.Set Causa.MemoryHead), Causa.MemoryGraphValid memories goals heads → ∀ (m : Causa.Memory), m ∈ memories → Causa.GroundsInFact memories m`
 
 ✓ **perspective has provenance** (axioms: `propext`)
 
+`∀ (memories : Causa.Set Causa.Memory) (goals : Causa.Set Causa.Goal) (heads : Causa.Set Causa.MemoryHead), Causa.MemoryGraphValid memories goals heads → ∀ (m : Causa.Memory), m ∈ memories → Causa.memory_kind m = Proxiima.Memory.Kind.Perspective → Causa.memory_origins m ≠ [] ∨ Causa.memory_refs m ≠ []`
+
 ✓ **guidance does not ground** (axioms: `propext`)
+
+`∀ (memories : Causa.Set Causa.Memory) (goals : Causa.Set Causa.Goal) (heads : Causa.Set Causa.MemoryHead), Causa.MemoryGraphValid memories goals heads → ∀ (p : Causa.Memory), p ∈ memories → Causa.memory_kind p = Proxiima.Memory.Kind.Perspective → ∀ (goal_id : Causa.GoalId), goal_id ∈ Causa.memory_guided_by p → ¬goal_id ∈ Causa.memory_origins p`
 
 Causa — Schema evolution
 
@@ -9223,15 +9431,23 @@ Causa — Schema evolution
 
 ✓ **schema migration pins resolve** (axioms: `propext`): Every Memory and Goal pin in the retained migration graph resolves in its identity space and avoids removed identities.
 
+`∀ (migration : Causa.SchemaMigrationWitness), (∀ (m : Causa.Memory), m ∈ migration.newMemories → ∀ (role : Proxiima.Edges.PinField) (id : Causa.Id), id ∈ (Causa.memoryMigrationPins m role).ids → migration.pinTargetExists id (Causa.memoryMigrationPins m role).target ∧ ¬id ∈ migration.removedIdentities (Causa.memoryMigrationPins m role).target) ∧ ∀ (g : Causa.Goal), g ∈ migration.newGoals → ∀ (role : Proxiima.SchemaEvolution.GoalPinRole) (id : Causa.Id), id ∈ (Causa.goalMigrationPins g role).ids → migration.pinTargetExists id (Causa.goalMigrationPins g role).target ∧ ¬id ∈ migration.removedIdentities (Causa.goalMigrationPins g role).target`
+
 ✓ **schema migration validates retained store** (axioms: `propext`)
+
+`∀ (migration : Causa.SchemaMigrationWitness), Causa.RetainedCommittedStoreValid migration.newMemories migration.newGoals migration.newHeads migration.retainedTargets`
 
 ## Transport timing
 
 ✓ **heartbeat before idle** (axioms: `propext`, `Quot.sound`): A positive idle timeout strictly above the progress floor admits a heartbeat before the deadline.
 
+`∀ (idle floor cadence : Nat), floor < idle → max floor (min cadence (idle / 2)) < idle`
+
 ## Host-index leases and revision-fenced metadata
 
 ✓ **debt lease survives a missed renewal** (axioms: none): A publication or drain that misses one lease renewal still renews before its lease lapses.
+
+`2 * Proxiima.Embeddings.debtLeaseRenewSeconds < Proxiima.Embeddings.debtLeaseSeconds`
 
 - Definition **compared**: How an incoming revision compares with the stored one.
 
@@ -9239,6 +9455,12 @@ Causa — Schema evolution
 
 ✓ **lands iff newer** (axioms: `propext`, `Quot.sound`): An update lands exactly when its revision is newer than the stored one.
 
+`∀ (incoming stored : Nat), Proxiima.Search.metadataLands Proxiima.Search.Compared.same (Causa.compared incoming stored) = true ↔ stored < incoming`
+
 ✓ **update eq** (axioms: `propext`, `Quot.sound`): An update replaces the field exactly when its revision is newer.
 
+`∀ {α : Type} (stored incoming : Causa.Revised α), stored.update incoming = if stored.revision < incoming.revision then incoming else stored`
+
 ✓ **update comm** (axioms: `propext`, `Classical.choice`, `Quot.sound`): Updates with distinct revisions leave the same field whichever the index receives first.
+
+`∀ {α : Type} (stored a b : Causa.Revised α), a.revision ≠ b.revision → (stored.update a).update b = (stored.update b).update a`
