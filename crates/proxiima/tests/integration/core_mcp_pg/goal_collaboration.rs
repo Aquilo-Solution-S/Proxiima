@@ -888,6 +888,12 @@ async fn goal_g4_guest_can_edit_exact_readable_goal_without_source_membership() 
             .map_err(|error| std::io::Error::other(format!("guest final read: {error}")))?;
         assert_eq!(final_goal["title"], "guest title");
         assert_eq!(final_goal["state"], "Achieved");
+        // `Proxiima.Goals.evidenceRevision`.
+        assert_eq!(
+            final_goal["evidence"],
+            serde_json::json!([evidence]),
+            "pause, resume and achieve keep evidence the guest cannot read"
+        );
 
         env.call(
             "core_goal",

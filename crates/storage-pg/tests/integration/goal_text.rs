@@ -185,6 +185,7 @@ impl Harness {
                     authorship: GoalAuthorship::User,
                     request_id: IdempotencyKey::new(request_id)?,
                     context: self.context(),
+                    carried_remote_evidence: Vec::new(),
                 },
                 GoalEditPermit::Owner(&self.permit),
             )
@@ -237,6 +238,7 @@ impl Harness {
                     request_id: IdempotencyKey::new(request_id)?,
                     context: self.context(),
                     evidence: vec![GoalEvidenceRef::new(evidence)],
+                    carried_remote_evidence: Vec::new(),
                 },
                 GoalEditPermit::Owner(&self.permit),
             )
@@ -917,6 +919,7 @@ goal_test!(
             authorship: GoalAuthorship::User,
             request_id: IdempotencyKey::new("recorded-before")?,
             context: h.context(),
+            carried_remote_evidence: Vec::new(),
         };
         assert!(
             h.pg.resolve_goal_replay(
@@ -1136,6 +1139,97 @@ goal_test!(
         .fetch_one(h.pg.pool_for_tests())
         .await?;
         assert_eq!(left, 0, "the text is erased with its row");
+        Ok(())
+    }
+);
+
+// `Proxiima.Goals.evidenceRevision`, `Proxiima.Goals.motivationRevision` and
+// `Proxiima.Goals.only_modify_replaces_goal_links`: lifecycle changes keep the
+// stored evidence and motivations, and achieve adds its evidence after them.
+goal_test!(
+    lifecycle_changes_carry_evidence_and_motivations,
+    |h| async {
+        let declared = vec![h.evidence().await?, h.evidence().await?];
+        let draft = GoalDraft::active_from_payload_write(
+            h.owner,
+            Harness::payload("carried", "keeps its evidence"),
+            GoalTopologyWrite::new(
+                vec![GoalMotivationRef::perspective(h.assignment)],
+                Vec::new(),
+                declared.iter().copied().map(GoalEvidenceRef::new).collect(),
+            )?,
+            GoalAuthorship::User,
+            IdempotencyKey::new("carry-create")?,
+        );
+        let mut head =
+            h.pg.create_goal_atomic(
+                &CreateGoalAtomicRequest {
+                    draft,
+                    context: h.context(),
+                    write_act_t: None,
+                },
+                &h.permit,
+            )
+            .await?
+            .goal_id;
+        for (index, transition) in [
+            GoalTransitionKind::Start,
+            GoalTransitionKind::Release,
+            GoalTransitionKind::Start,
+            GoalTransitionKind::Pause {
+                pending: PendingWork::Keep,
+            },
+            GoalTransitionKind::Resume,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            head =
+                h.pg.transition_goal_atomic(
+                    &TransitionGoalAtomicRequest {
+                        owner: h.owner,
+                        prior_goal_id: head,
+                        transition,
+                        authorship: GoalAuthorship::User,
+                        request_id: IdempotencyKey::new(format!("carry-step-{index}"))?,
+                        context: h.context(),
+                        carried_remote_evidence: Vec::new(),
+                    },
+                    GoalEditPermit::Owner(&h.permit),
+                )
+                .await?
+                .goal_id;
+            let row = h.read(head).await?;
+            assert_eq!(row.evidence, declared, "{transition:?} keeps the evidence");
+            assert_eq!(
+                row.motivated_by,
+                vec![h.assignment],
+                "{transition:?} keeps the motivations"
+            );
+        }
+        let completion = h.evidence().await?;
+        let achieved =
+            h.pg.achieve_goal_atomic(
+                &AchieveGoalAtomicRequest {
+                    owner: h.owner,
+                    prior_goal_id: head,
+                    authorship: GoalAuthorship::User,
+                    request_id: IdempotencyKey::new("carry-achieve")?,
+                    context: h.context(),
+                    evidence: vec![GoalEvidenceRef::new(completion)],
+                    carried_remote_evidence: Vec::new(),
+                },
+                GoalEditPermit::Owner(&h.permit),
+            )
+            .await?;
+        let row = h.read(achieved.goal_id).await?;
+        let mut expected = declared.clone();
+        expected.push(completion);
+        assert_eq!(
+            row.evidence, expected,
+            "achieve adds after the kept evidence"
+        );
+        assert_eq!(row.motivated_by, vec![h.assignment]);
         Ok(())
     }
 );

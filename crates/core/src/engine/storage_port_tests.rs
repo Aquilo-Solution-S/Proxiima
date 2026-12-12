@@ -394,6 +394,7 @@ async fn goal_helper_accepts_only_goal_command_handles() {
             author_self_perspective_id: None,
             publication: None,
         },
+        carried_remote_evidence: Vec::new(),
     };
     let permit = crate::storage_ports::OwnerWritePermit::new(
         req.owner,

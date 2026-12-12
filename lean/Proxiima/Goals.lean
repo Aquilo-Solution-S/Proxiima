@@ -146,6 +146,45 @@ def mayDeclareEvidence : Event → Bool
   | .set | .decompose | .modify | .achieve => true
   | .start | .release | .pause .keep | .pause .discard | .resume | .abandon => false
 
+/-- What a Goal revision does with the evidence or motivation list its prior version declares. -/
+inductive LinkRevision where
+  /-- A new series declares its list. -/
+  | declare
+  /-- The prior list, unchanged. -/
+  | carry
+  /-- The prior list, followed by what the change declares beside it. -/
+  | extend
+  /-- A supplied list replaces the prior one; an omitted list is carried. -/
+  | revise
+  deriving DecidableEq
+
+/-- Lifecycle changes keep a Goal's evidence, achieve adds its completion evidence, and only modify replaces it. -/
+def evidenceRevision : Event → LinkRevision
+  | .set | .decompose => .declare
+  | .modify => .revise
+  | .achieve => .extend
+  | .start | .release | .pause .keep | .pause .discard | .resume | .abandon => .carry
+
+/-- Lifecycle changes keep a Goal's motivations, and only modify replaces them. -/
+def motivationRevision : Event → LinkRevision
+  | .set | .decompose => .declare
+  | .modify => .revise
+  | .start | .release | .pause .keep | .pause .discard | .resume | .achieve | .abandon => .carry
+
+/-- Only modify replaces evidence or motivations a Goal already declares. -/
+theorem only_modify_replaces_goal_links (e : Event) :
+    (evidenceRevision e = .revise ∨ motivationRevision e = .revise) ↔ e = .modify := by
+  cases e with
+  | pause pending => cases pending <;> decide
+  | _ => decide
+
+/-- A change declares evidence exactly when it does more than carry the prior list. -/
+theorem declares_evidence_unless_carried (e : Event) :
+    mayDeclareEvidence e = true ↔ evidenceRevision e ≠ .carry := by
+  cases e with
+  | pause pending => cases pending <;> decide
+  | _ => decide
+
 /-- Goal evidence is read from the exact declaration whose pins are projected by `Causa.goalDeclaredTargetIds`. -/
 def evidenceDeclaration : String := "goal.evidence_t"
 

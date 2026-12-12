@@ -300,6 +300,37 @@ impl Engine {
         authz: &AuthzContext,
         req: &GoalTransitionRequest,
     ) -> Result<GoalWriteOutcome, ProtocolError> {
+        self.transition_goal_carrying(authz, req, &[]).await
+    }
+
+    /// The stored answer of an exact retry of a committed
+    /// [`Self::transition_goal`], or `None` when the request has not
+    /// committed. It reads no other store, so a caller looks it up before
+    /// reading the prior evidence of other stores (`Proxiima.Goals.requestReplay`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::transition_goal`] for authorization and a changed replay.
+    pub async fn goal_transition_replay(
+        &self,
+        authz: &AuthzContext,
+        req: &GoalTransitionRequest,
+    ) -> Result<Option<GoalWriteOutcome>, ProtocolError> {
+        let (permit, atomic) = self.prepare_transition(authz, req, &[]).await?;
+        resolve_single_goal_replay(
+            &self.storage().goal_command,
+            GoalReplayRequest::Transition(&atomic),
+            permit.permit(),
+        )
+        .await
+    }
+
+    async fn prepare_transition<'a>(
+        &'a self,
+        authz: &'a AuthzContext,
+        req: &GoalTransitionRequest,
+        carried_remote_evidence: &[crate::storage_ports::other_stores::ReadOrigin],
+    ) -> Result<(GoalEditAuthority, TransitionGoalAtomicRequest<'a>), ProtocolError> {
         let permit = self
             .authorize_goal_edit(authz, req.owner, req.prior_goal_id, GoalEdit::Work)
             .await?;
@@ -311,7 +342,29 @@ impl Engine {
             authorship: req.authorship.clone(),
             request_id: req.request_id.clone(),
             context,
+            carried_remote_evidence: carried_remote_evidence.to_vec(),
         };
+        Ok((permit, atomic))
+    }
+
+    /// [`Self::transition_goal`] for a Goal whose prior version names
+    /// evidence of another store: a lifecycle change carries the prior
+    /// evidence (`Proxiima.Goals.evidenceRevision`), and
+    /// `carried_remote_evidence` holds the caller's reads of it at its source.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::transition_goal`]; `InvalidArgument` when carried evidence
+    /// of another store has no read here or is a goal-change Fact.
+    pub async fn transition_goal_carrying(
+        &self,
+        authz: &AuthzContext,
+        req: &GoalTransitionRequest,
+        carried_remote_evidence: &[crate::storage_ports::other_stores::ReadOrigin],
+    ) -> Result<GoalWriteOutcome, ProtocolError> {
+        let (permit, atomic) = self
+            .prepare_transition(authz, req, carried_remote_evidence)
+            .await?;
         if let Some(replay) = resolve_single_goal_replay(
             &self.storage().goal_command,
             GoalReplayRequest::Transition(&atomic),
@@ -342,7 +395,28 @@ impl Engine {
         authz: &AuthzContext,
         req: &GoalMarkAchievedRequest,
     ) -> Result<GoalWriteOutcome, ProtocolError> {
-        let (permit, atomic) = self.prepare_mark_achieved(authz, req).await?;
+        self.mark_goal_achieved_carrying(authz, req, &[]).await
+    }
+
+    /// [`Self::mark_goal_achieved`] for a Goal whose prior version names
+    /// evidence of another store: achieve writes its evidence after the
+    /// carried prior evidence (`Proxiima.Goals.evidenceRevision`), and
+    /// `carried_remote_evidence` holds the caller's reads of the carried
+    /// evidence of other stores.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::mark_goal_achieved`]; `InvalidArgument` when carried
+    /// evidence of another store has no read here or is a goal-change Fact.
+    pub async fn mark_goal_achieved_carrying(
+        &self,
+        authz: &AuthzContext,
+        req: &GoalMarkAchievedRequest,
+        carried_remote_evidence: &[crate::storage_ports::other_stores::ReadOrigin],
+    ) -> Result<GoalWriteOutcome, ProtocolError> {
+        let (permit, atomic) = self
+            .prepare_mark_achieved(authz, req, carried_remote_evidence)
+            .await?;
         if let Some(replay) = resolve_single_goal_replay(
             &self.storage().goal_command,
             GoalReplayRequest::Achieve(&atomic),
@@ -377,7 +451,7 @@ impl Engine {
         authz: &AuthzContext,
         req: &GoalMarkAchievedRequest,
     ) -> Result<Option<GoalWriteOutcome>, ProtocolError> {
-        let (permit, atomic) = self.prepare_mark_achieved(authz, req).await?;
+        let (permit, atomic) = self.prepare_mark_achieved(authz, req, &[]).await?;
         resolve_single_goal_replay(
             &self.storage().goal_command,
             GoalReplayRequest::Achieve(&atomic),
@@ -390,6 +464,7 @@ impl Engine {
         &'a self,
         authz: &'a AuthzContext,
         req: &GoalMarkAchievedRequest,
+        carried_remote_evidence: &[crate::storage_ports::other_stores::ReadOrigin],
     ) -> Result<(GoalEditAuthority, AchieveGoalAtomicRequest<'a>), ProtocolError> {
         let permit = self
             .authorize_goal_edit(authz, req.owner, req.prior_goal_id, GoalEdit::Achieve)
@@ -402,6 +477,7 @@ impl Engine {
             request_id: req.request_id.clone(),
             context,
             evidence: req.evidence.clone(),
+            carried_remote_evidence: carried_remote_evidence.to_vec(),
         };
         Ok((permit, atomic))
     }

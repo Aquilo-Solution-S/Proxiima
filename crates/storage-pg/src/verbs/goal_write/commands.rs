@@ -186,7 +186,7 @@ pub(crate) async fn transition_goal_atomic_in_pool(
         req.prior_goal_id,
         &[],
         &[],
-        None,
+        Some(req.prior_goal_id),
         req.context.author_self_perspective_id,
     )
     .await?;
@@ -197,6 +197,17 @@ pub(crate) async fn transition_goal_atomic_in_pool(
         crate::write_wake::commit(tx).await?;
         return Ok(replay);
     }
+    // `Proxiima.Goals.evidenceRevision` and
+    // `Proxiima.Goals.declares_evidence_unless_carried`: a lifecycle change
+    // declares no evidence and carries the prior version's.
+    let evidence = carried_evidence(
+        &mut tx,
+        &req.owner,
+        req.prior_goal_id,
+        store_number,
+        &req.carried_remote_evidence,
+    )
+    .await?;
     let prior =
         load_prior_goal(&mut tx, &req.owner, req.prior_goal_id, req.context.registry).await?;
     let next_state = validate_goal_transition(prior.state, req.transition)?;
@@ -207,8 +218,7 @@ pub(crate) async fn transition_goal_atomic_in_pool(
         Some(req.prior_goal_id),
         req.authorship.clone(),
         &req.request_id,
-        // `Proxiima.Goals.mayDeclareEvidence`.
-        &[],
+        &evidence,
     );
     let inserted = insert_or_replay_goal(
         &mut tx,
@@ -246,7 +256,7 @@ pub(crate) async fn transition_goal_atomic_in_pool(
             inserted,
             motivated_by: &prior.motivated_by,
             dependencies: &prior.dependencies,
-            evidence: &[],
+            evidence: &evidence,
         },
     )
     .await?;
@@ -271,7 +281,7 @@ pub(crate) async fn achieve_goal_atomic_in_pool(
         req.prior_goal_id,
         &req.evidence,
         &[],
-        None,
+        Some(req.prior_goal_id),
         req.context.author_self_perspective_id,
     )
     .await?;
@@ -282,7 +292,25 @@ pub(crate) async fn achieve_goal_atomic_in_pool(
         crate::write_wake::commit(tx).await?;
         return Ok(replay);
     }
-    let evidence = validate_evidence_in_owner(&mut tx, &req.owner, &req.evidence).await?;
+    // `Proxiima.Goals.evidenceRevision`: achieve writes its completion
+    // evidence after the carried prior evidence.
+    let declared = validate_evidence_in_owner(&mut tx, &req.owner, &req.evidence).await?;
+    let mut evidence = carried_evidence(
+        &mut tx,
+        &req.owner,
+        req.prior_goal_id,
+        store_number,
+        &req.carried_remote_evidence,
+    )
+    .await?;
+    for target in declared {
+        if !evidence
+            .iter()
+            .any(|kept| kept.memory_id == target.memory_id)
+        {
+            evidence.push(target);
+        }
+    }
     let prior =
         load_prior_goal(&mut tx, &req.owner, req.prior_goal_id, req.context.registry).await?;
     validate_goal_achievement(prior.state)?;
