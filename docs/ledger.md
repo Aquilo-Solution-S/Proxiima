@@ -7404,7 +7404,7 @@ stateDiagram-v2
 
 **closure checks** = \[rejectUnresolvedIncomingPins, validateTargetsAndGraph, enforceDeferredDataConstraints, removePermits]: Final validation holds the conversion permits through deferred constraint checks.
 
-**rebuild parts** = \[projections, sketches, embeddingJobsForMappedSpaces, discardObsoleteVectorsAndClaims]: Generated payload state is rebuilt and embedding spaces follow the mapping without carrying old vectors or claims.
+**rebuild parts** = \[projections, sketches, embeddingJobsForMappedSpaces, discardObsoleteVectorsAndClaims]: Generated payload state is rebuilt and embedding spaces follow the mapping without carrying old vectors or claims. Host vector publication and this rebuild serialize on the admission tables. A publication that follows the rebuild must still match the live schema before it commits its head.
 
 **retired drain** = \[inventoryRawAdmissionsByAscendingOwnerPages, commitEachOwnerPage, resumeFromRemainingAdmissions]: Retired Fact drain uses raw admissions and resumes at committed page boundaries.
 
@@ -7468,6 +7468,12 @@ a search takes, never what it answers.
 - admitVisibleMemory
 - selectPage
 - hydrateSnippet
+
+**Vector schema**: A vector's schema relative to the participating projections. An older host index may lack a schema label.
+
+- participating
+- excluded
+- unknown
 
 **Projection requirement**: The fields determining whether a ranked projection participates in the shared search.
 
@@ -7701,7 +7707,7 @@ a search takes, never what it answers.
 
 **hnsw scan tuples min** = 1: The minimum admitted HNSW iterative scan tuple cap.
 
-**candidate stages** = \[restrictToAdmissible, boundRankedWindow, admitVisibleMemory, selectPage, hydrateSnippet]: Spend the lexical projection window on admissible candidates, read visible Memories, then hydrate the selected page.
+**candidate stages** = \[restrictToAdmissible, boundRankedWindow, admitVisibleMemory, selectPage, hydrateSnippet]: Restrict lexical and vector candidates before spending the ranked window. The store still admits visible Memories before paging.
 
 **projection requirements** = \[comparableScale, rendererBands, matchesRequestedKind, matchesRequestedSchema, supportsRequestedTags]: An unscoped search still requires the renderer's comparable bands and narrows only by supplied filters.
 
@@ -7829,6 +7835,20 @@ a search takes, never what it answers.
 | hybrid | no | no |
 
 - keep semantic weight: A supplied fusion weight follows only an effective hybrid search.
+
+**vector schema eligible**: Before limiting nearest memories, discard known schema or kind mismatches. Missing labels leave the decision to store admission.
+
+```mermaid
+stateDiagram-v2
+  state "yes" as s0
+  state "no" as s1
+  s0 --> s0 : participating
+  s0 --> s1 : excluded
+  s0 --> s0 : unknown
+  s1 --> s1 : participating
+  s1 --> s1 : excluded
+  s1 --> s1 : unknown
+```
 
 | language policy | language stamp |
 | --- | --- |
@@ -7999,6 +8019,14 @@ a search takes, never what it answers.
 ✓ **search kind eq memory kind**: Search kinds are the Memory layers.
 
 `∀ (kind : Proxiima.Memory.EntityKind), Proxiima.Search.searchKind kind = Proxiima.Memory.memoryKind kind`
+
+✓ **excluded schema never ranked**: Excluded schemas never spend a vector slot, even when the kind matches.
+
+`∀ (kindEligible : Bool), Proxiima.Search.vectorSchemaEligible kindEligible Proxiima.Search.VectorSchema.excluded = false`
+
+✓ **excluded kind never ranked**: An unlabelled vector cannot bypass a known kind mismatch.
+
+`∀ (schema : Proxiima.Search.VectorSchema), Proxiima.Search.vectorSchemaEligible false schema = false`
 
 ✓ **metadata needs the exact generation**: An owner or head update aimed at another generation never lands, whatever its revision.
 

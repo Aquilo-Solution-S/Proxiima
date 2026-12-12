@@ -251,6 +251,10 @@ impl PgStorage {
         puts: &[proxiima_core::storage_ports::VectorPut<'_>],
     ) -> Result<Vec<EmbeddingWriteOutcome>, StorageError> {
         let mut tx2 = self.platform_transaction().await?;
+        // `Proxiima.SchemaEvolution.rebuildParts`. Wait before taking route
+        // or lifecycle locks. A rebuild either sees our committed head or
+        // finishes before we recheck the schema from the host publication.
+        crate::access::fences::lock_evolution_tables_tx(&mut tx2).await?;
         let route = verbs::fact_embeddings::admit_write_routes_tx(
             tx2.as_mut(),
             &route_revisions(writes, spaces.iter().copied()),

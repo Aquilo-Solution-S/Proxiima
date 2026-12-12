@@ -13,16 +13,18 @@ use proxiima_core::storage_ports::{
 };
 use proxiima_core::verbs::query::SupersessionStatus;
 use proxiima_core::{
-    EmbeddableEntityRef, EmbeddingDim, EmbeddingSpace, GoalId, MemoryId, OwnerId, SpaceVector,
-    StorageError, UserId,
+    EmbeddableEntityRef, EmbeddingDim, EmbeddingSpace, GoalId, MemoryId, MemoryKind, OwnerId,
+    SchemaId, SpaceVector, StorageError, UserId,
 };
+use qdrant_client::qdrant::value::Kind;
 use qdrant_client::qdrant::{
-    BoolIndexParamsBuilder, CollectionStatus, CreateCollectionBuilder,
-    CreateFieldIndexCollectionBuilder, Distance, FieldType, HnswConfigDiffBuilder,
+    BoolIndexParamsBuilder, CollectionStatus, Condition, CreateCollectionBuilder,
+    CreateFieldIndexCollectionBuilder, DeleteFieldIndexCollectionBuilder,
+    DeletePayloadPointsBuilder, Distance, FieldType, Filter, HnswConfigDiffBuilder,
     IntegerIndexParamsBuilder, KeywordIndexParamsBuilder, OptimizersConfigDiffBuilder,
-    QuantizationType, ScalarQuantizationBuilder, SparseVectorParamsBuilder,
-    SparseVectorsConfigBuilder, StrictModeConfigBuilder, UpdateCollectionBuilder,
-    VectorParamsBuilder, VectorsConfigBuilder,
+    PayloadSchemaType, QuantizationType, ScalarQuantizationBuilder, ScrollPointsBuilder,
+    SparseVectorParamsBuilder, SparseVectorsConfigBuilder, StrictModeConfigBuilder,
+    UpdateCollectionBuilder, VectorParamsBuilder, VectorsConfigBuilder,
 };
 use uuid::Uuid;
 
@@ -62,6 +64,7 @@ impl Twin {
         vectors: &[SpaceVector],
     ) {
         let put = [VectorPut {
+            schema_id: None,
             entity,
             owner,
             version: i32::try_from(generation).unwrap_or(i32::MAX),
@@ -153,6 +156,7 @@ fn filter(
         owners: owners.to_vec(),
         memories: memories.iter().copied().map(MemoryId::new).collect(),
         supersession,
+        ..VectorCandidateFilter::default()
     }
 }
 
@@ -478,6 +482,7 @@ async fn entries_page_across_spaces_in_key_order() -> TestResult {
             generation += 1;
             let vectors = [at(space, 0.0)];
             let put = [VectorPut {
+                schema_id: None,
                 entity: fact(*entity),
                 owner: owner(10),
                 version: 1,
@@ -586,6 +591,7 @@ async fn a_failed_batch_names_the_entries_it_never_sent() -> TestResult {
 
     let (va, vb, vc) = ([at(&a, 0.0)], [at(&b, 0.0)], [at(&c, 0.0)]);
     let put = |entity, generation, vectors| VectorPut {
+        schema_id: None,
         entity: fact(entity),
         owner: owner(10),
         version: 1,
@@ -1628,5 +1634,383 @@ async fn an_exactly_orthogonal_chunk_scores_zero_as_the_reference_scores_it() ->
         "an exact zero",
     )
     .await;
+    Ok(())
+}
+
+fn memory_of(kind: MemoryKind, entity: Uuid) -> EmbeddableEntityRef {
+    EmbeddableEntityRef::Memory {
+        kind,
+        memory_id: MemoryId::new(entity),
+    }
+}
+
+/// A put of owner 10's head `entity` at `generation` in `schema_id`.
+fn classed_put<'v>(
+    entity: EmbeddableEntityRef,
+    schema_id: Option<&str>,
+    generation: i64,
+    vectors: &'v [SpaceVector],
+) -> VectorPut<'v> {
+    VectorPut {
+        schema_id: schema_id.map(|name| SchemaId::new(name.to_owned())),
+        entity,
+        owner: owner(10),
+        version: 1,
+        generation,
+        is_head: true,
+        vectors,
+    }
+}
+
+/// Owner 10's memories `filter`'s class admits, as `nearest` ranks them.
+fn classed_filter(schemas: &[&str], kind: Option<MemoryKind>) -> VectorCandidateFilter {
+    VectorCandidateFilter {
+        owners: vec![owner(10)],
+        schema_ids: schemas
+            .iter()
+            .map(|name| SchemaId::new((*name).to_owned()))
+            .collect(),
+        kind,
+        ..VectorCandidateFilter::default()
+    }
+}
+
+async fn ranked_ids(
+    index: &proxiima_vector_qdrant::QdrantVectorIndex,
+    filter: &VectorCandidateFilter,
+    query: &SpaceVector,
+    window: u32,
+) -> Result<(Vec<Uuid>, CandidateBound), StorageError> {
+    let page = index.nearest(filter, query, window).await?;
+    Ok((
+        page.candidates
+            .iter()
+            .map(|candidate| candidate.memory_id.into_inner())
+            .collect(),
+        page.bound,
+    ))
+}
+
+/// What a payload field holds, as a test reads it.
+#[derive(Debug, PartialEq, Eq)]
+enum Stored {
+    Absent,
+    Null,
+    Text(String),
+}
+
+fn stored(
+    payload: &std::collections::HashMap<String, qdrant_client::qdrant::Value>,
+    field: &str,
+) -> Stored {
+    match payload.get(field).map(|value| &value.kind) {
+        None => Stored::Absent,
+        Some(Some(Kind::NullValue(_))) => Stored::Null,
+        Some(Some(Kind::StringValue(text))) => Stored::Text(text.clone()),
+        Some(other) => panic!("{field} holds {other:?}"),
+    }
+}
+
+/// The payload of `entity`'s state point and of its chunk points.
+async fn raw_points(
+    scratch: &Scratch,
+    entity: Uuid,
+) -> Result<
+    Vec<std::collections::HashMap<String, qdrant_client::qdrant::Value>>,
+    Box<dyn std::error::Error>,
+> {
+    let response = scratch
+        .client
+        .scroll(
+            ScrollPointsBuilder::new(scratch.only_collection().await)
+                .filter(Filter::must([Condition::matches(
+                    "entity_id",
+                    entity.to_string(),
+                )]))
+                .limit(1000)
+                .with_payload(true),
+        )
+        .await?;
+    Ok(response
+        .result
+        .into_iter()
+        .map(|point| point.payload)
+        .collect())
+}
+
+/// `Proxiima.Search.vectorSchemaEligible`: the schemas and the layer a
+/// search names narrow the memories Qdrant ranks before the window is read,
+/// on the owner route and the exact memory route alike, so memories of a
+/// left-out schema nearest the query never take the window's places. A
+/// memory whose publication holds no schema, or no layer, passes that
+/// field alone, and a Goal never ranks.
+#[tokio::test]
+#[ignore = "needs the Qdrant lane: set PROXIIMA_TEST_QDRANT_URL"]
+#[allow(clippy::too_many_lines)] // One scenario, read top to bottom.
+async fn a_class_filter_narrows_the_candidates_before_the_window() -> TestResult {
+    let scratch = Scratch::new();
+    let narrow = space("m", EmbeddingDim::D384);
+    let index = scratch.index(0);
+    let turns: Vec<Uuid> = (1..=6).map(id).collect();
+    let (note, view, far_note, unschemed, legacy, goal, old_note) =
+        (id(10), id(11), id(12), id(13), id(14), id(15), id(16));
+    let nearest: Vec<[SpaceVector; 1]> = (0_u16..6)
+        .map(|n| [at(&narrow, 0.001 * f32::from(n))])
+        .collect();
+    let (v_note, v_view, v_far, v_unschemed, v_legacy, v_goal, v_old) = (
+        [at(&narrow, 0.3)],
+        [at(&narrow, 0.35)],
+        [at(&narrow, 0.4)],
+        [at(&narrow, 0.5)],
+        [at(&narrow, 0.6)],
+        [at(&narrow, 0.0)],
+        [at(&narrow, 0.2)],
+    );
+    let mut batch: Vec<VectorPut<'_>> = turns
+        .iter()
+        .zip(&nearest)
+        .map(|(turn, vectors)| classed_put(fact(*turn), Some("core/utterance-v1"), 1, vectors))
+        .collect();
+    batch.extend([
+        classed_put(fact(note), Some("s/note"), 1, &v_note),
+        classed_put(
+            memory_of(MemoryKind::Perspective, view),
+            Some("s/note"),
+            1,
+            &v_view,
+        ),
+        classed_put(fact(far_note), Some("s/note"), 1, &v_far),
+        // A put that names no schema: its layer is still stored.
+        classed_put(fact(unschemed), None, 1, &v_unschemed),
+        classed_put(
+            memory_of(MemoryKind::Perspective, legacy),
+            Some("s/note"),
+            1,
+            &v_legacy,
+        ),
+        classed_put(
+            EmbeddableEntityRef::Goal(GoalId::new(goal)),
+            None,
+            1,
+            &v_goal,
+        ),
+        VectorPut {
+            is_head: false,
+            ..classed_put(fact(old_note), Some("s/note"), 1, &v_old)
+        },
+    ]);
+    index.put_batch(&batch).await?;
+    // A key committed before the class fields were stored holds neither,
+    // on its state or its chunks.
+    scratch
+        .client
+        .delete_payload(
+            DeletePayloadPointsBuilder::new(
+                scratch.only_collection().await,
+                vec!["memory_kind".to_owned(), "schema_id".to_owned()],
+            )
+            .points_selector(Filter::must([Condition::matches(
+                "entity_id",
+                legacy.to_string(),
+            )]))
+            .wait(true),
+        )
+        .await?;
+    let query = at(&narrow, 0.0);
+
+    // Without a class, the turns nearest the query fill the window.
+    let (ids, bound) = ranked_ids(&index, &classed_filter(&[], None), &query, 3).await?;
+    assert_eq!(ids, turns[..3]);
+    assert_eq!(bound, CandidateBound::Bounded);
+    // Left out, they take none of its places.
+    let (ids, bound) = ranked_ids(&index, &classed_filter(&["s/note"], None), &query, 3).await?;
+    assert_eq!(ids, [note, view, far_note]);
+    assert_eq!(bound, CandidateBound::Bounded);
+    let (ids, _) = ranked_ids(&index, &classed_filter(&["s/note"], None), &query, 10).await?;
+    assert_eq!(ids, [note, view, far_note, unschemed, legacy]);
+    // A layer and a schema narrow together; neither unknown field passes
+    // the other's known one.
+    let fact_notes = classed_filter(&["s/note"], Some(MemoryKind::Fact));
+    let (ids, bound) = ranked_ids(&index, &fact_notes, &query, 10).await?;
+    assert_eq!(ids, [note, far_note, unschemed, legacy]);
+    assert_eq!(bound, CandidateBound::Unknown);
+    let views = classed_filter(&[], Some(MemoryKind::Perspective));
+    let (ids, _) = ranked_ids(&index, &views, &query, 10).await?;
+    assert_eq!(ids, [view, legacy]);
+    let other = classed_filter(&["s/other"], Some(MemoryKind::Abstraction));
+    let (ids, _) = ranked_ids(&index, &other, &query, 10).await?;
+    assert_eq!(ids, [legacy]);
+    // A superseded version ranks only where the search asks for one.
+    let superseded = VectorCandidateFilter {
+        supersession: SupersessionStatus::IncludeSuperseded,
+        ..classed_filter(&["s/note"], Some(MemoryKind::Fact))
+    };
+    let (ids, _) = ranked_ids(&index, &superseded, &query, 2).await?;
+    assert_eq!(ids, [old_note, note]);
+    // The exact memory route narrows by class as the owner route does.
+    let exact = VectorCandidateFilter {
+        memories: [turns[0], note, view, goal]
+            .into_iter()
+            .map(MemoryId::new)
+            .collect(),
+        schema_ids: vec![SchemaId::new("s/note".to_owned())],
+        kind: Some(MemoryKind::Fact),
+        ..VectorCandidateFilter::default()
+    };
+    let (ids, _) = ranked_ids(&index, &exact, &query, 10).await?;
+    assert_eq!(ids, [note]);
+    // A zero query scores every memory at zero: the fallback lists the
+    // admitted ones by id, largest first, and no other.
+    let zero = SpaceVector::new(narrow.clone(), vec![0.0; 384])?;
+    let (ids, _) = ranked_ids(&index, &fact_notes, &zero, 10).await?;
+    assert_eq!(ids, [legacy, unschemed, far_note, note]);
+    // What the index stored: each memory's class on its state and chunks,
+    // none on a Goal.
+    for (entity, kind, schema_id) in [
+        (note, Some("Fact"), Some("s/note")),
+        (view, Some("Perspective"), Some("s/note")),
+        (unschemed, Some("Fact"), None),
+        (goal, None, None),
+    ] {
+        let points = raw_points(&scratch, entity).await?;
+        assert_eq!(points.len(), 2, "a state and one chunk");
+        for payload in points {
+            let state = stored(&payload, "kind") == Stored::Text("state".into());
+            // A state commit sets a field it names no value for to null; a
+            // chunk leaves it out.
+            let expected = |value: Option<&str>| match value {
+                Some(text) => Stored::Text(text.into()),
+                None if state => Stored::Null,
+                None => Stored::Absent,
+            };
+            assert_eq!(stored(&payload, "memory_kind"), expected(kind), "{entity}");
+            assert_eq!(
+                stored(&payload, "schema_id"),
+                expected(schema_id),
+                "{entity}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A newer publication replaces or clears both labels. Deleting the publication
+/// clears them too.
+#[tokio::test]
+#[ignore = "needs the Qdrant lane: set PROXIIMA_TEST_QDRANT_URL"]
+async fn a_newer_publication_replaces_the_class_and_a_delete_clears_it() -> TestResult {
+    let scratch = Scratch::new();
+    let narrow = space("m", EmbeddingDim::D384);
+    let index = scratch.index(0);
+    let entity = id(1);
+    let vectors = [at(&narrow, 0.0)];
+    let query = at(&narrow, 0.0);
+    let found = |schemas: &'static [&'static str]| {
+        let index = &index;
+        let query = &query;
+        async move {
+            ranked_ids(index, &classed_filter(schemas, None), query, 10)
+                .await
+                .map(|(ids, _)| ids)
+        }
+    };
+    let state_schema = || async {
+        let points = raw_points(&scratch, entity).await?;
+        let schemas: Vec<Option<String>> = points
+            .iter()
+            .filter(|payload| {
+                matches!(
+                    payload.get("kind").and_then(|value| value.kind.as_ref()),
+                    Some(Kind::StringValue(kind)) if kind == "state"
+                )
+            })
+            .map(|payload| match stored(payload, "schema_id") {
+                Stored::Text(text) => Some(text),
+                Stored::Null | Stored::Absent => None,
+            })
+            .collect();
+        Ok::<_, Box<dyn std::error::Error>>(schemas)
+    };
+
+    index
+        .put_batch(&[classed_put(fact(entity), Some("s/a"), 1, &vectors)])
+        .await?;
+    assert_eq!(found(&["s/a"]).await?, [entity]);
+    assert_eq!(found(&["s/b"]).await?, Vec::<Uuid>::new());
+    // The convenience put names no schema: the state drops the older one,
+    // and the key passes any schema filter until it is classed again.
+    index
+        .put(fact(entity), owner(10), 2, 2, true, &vectors)
+        .await?;
+    assert_eq!(state_schema().await?, [None]);
+    assert_eq!(found(&["s/b"]).await?, [entity]);
+    index
+        .put_batch(&[classed_put(fact(entity), Some("s/b"), 3, &vectors)])
+        .await?;
+    assert_eq!(state_schema().await?, [Some("s/b".to_owned())]);
+    assert_eq!(found(&["s/b"]).await?, [entity]);
+    assert_eq!(found(&["s/a"]).await?, Vec::<Uuid>::new());
+    index.delete(&[key(entity, &narrow)], 3).await?;
+    assert_eq!(state_schema().await?, [None]);
+    assert_eq!(found(&["s/b"]).await?, Vec::<Uuid>::new());
+    Ok(())
+}
+
+/// Reads leave legacy collections unchanged. The next write installs both missing
+/// payload indexes.
+#[tokio::test]
+#[ignore = "needs the Qdrant lane: set PROXIIMA_TEST_QDRANT_URL"]
+async fn a_collection_made_before_the_class_indexes_gets_them_on_its_next_write() -> TestResult {
+    let scratch = Scratch::new();
+    let narrow = space("m", EmbeddingDim::D384);
+    let index = scratch.index(0);
+    let vectors = [at(&narrow, 0.0)];
+    index
+        .put_batch(&[classed_put(fact(id(1)), Some("s/a"), 1, &vectors)])
+        .await?;
+    let collection = scratch.only_collection().await;
+    for field in ["schema_id", "memory_kind"] {
+        scratch
+            .client
+            .delete_field_index(
+                DeleteFieldIndexCollectionBuilder::new(&collection, field).wait(true),
+            )
+            .await?;
+    }
+    let indexes = || async {
+        let info = scratch
+            .client
+            .collection_info(&collection)
+            .await?
+            .result
+            .expect("collection info");
+        let mut class: Vec<(String, i32)> = info
+            .payload_schema
+            .into_iter()
+            .filter(|(field, _)| field == "schema_id" || field == "memory_kind")
+            .map(|(field, info)| (field, info.data_type))
+            .collect();
+        class.sort();
+        Ok::<_, Box<dyn std::error::Error>>(class)
+    };
+    assert_eq!(indexes().await?, []);
+    // A search reads the collection without changing it.
+    let filter = classed_filter(&["s/a"], Some(MemoryKind::Fact));
+    let (ids, _) = ranked_ids(&index, &filter, &at(&narrow, 0.0), 10).await?;
+    assert_eq!(ids, [id(1)]);
+    assert_eq!(indexes().await?, []);
+    index
+        .put_batch(&[classed_put(fact(id(2)), Some("s/b"), 2, &vectors)])
+        .await?;
+    let keyword = PayloadSchemaType::Keyword as i32;
+    assert_eq!(
+        indexes().await?,
+        [
+            ("memory_kind".to_owned(), keyword),
+            ("schema_id".to_owned(), keyword)
+        ]
+    );
+    let (ids, _) = ranked_ids(&index, &filter, &at(&narrow, 0.0), 10).await?;
+    assert_eq!(ids, [id(1)]);
     Ok(())
 }

@@ -32,8 +32,8 @@ use qdrant_client::qdrant::{
 
 use crate::layout::{
     ACTIVE_ATTEMPT, ATTEMPT_ID, CHUNK_VECTOR, CLAIM_SEQ, DELETE_FENCE, ENTITY_ID, GENERATION,
-    HAS_VECTOR, HEAD_REVISION, IS_HEAD, IS_MEMORY, KIND, METADATA_SYNC_PENDING, OWNER_ID,
-    OWNER_REVISION, PRESENT, PUBLISHED, RAW_VECTOR,
+    HAS_VECTOR, HEAD_REVISION, IS_HEAD, IS_MEMORY, KIND, MEMORY_KIND, METADATA_SYNC_PENDING,
+    OWNER_ID, OWNER_REVISION, PRESENT, PUBLISHED, RAW_VECTOR, SCHEMA_ID,
 };
 
 /// The oldest Qdrant this index runs against: the release its live tests
@@ -132,8 +132,9 @@ impl PayloadIndex {
 }
 
 /// The payload indexes a space collection needs: every field a request of
-/// this index filters on.
-pub(crate) const PAYLOAD_INDEXES: [(&str, PayloadIndex); 16] = [
+/// this index filters on. A collection made before an index was listed here
+/// gets it on its next write ([`missing_indexes`]).
+pub(crate) const PAYLOAD_INDEXES: [(&str, PayloadIndex); 18] = [
     (KIND, PayloadIndex::Keyword),
     (PUBLISHED, PayloadIndex::Bool),
     (PRESENT, PayloadIndex::Bool),
@@ -150,6 +151,8 @@ pub(crate) const PAYLOAD_INDEXES: [(&str, PayloadIndex); 16] = [
     (CLAIM_SEQ, PayloadIndex::Integer),
     (OWNER_REVISION, PayloadIndex::Integer),
     (HEAD_REVISION, PayloadIndex::Integer),
+    (SCHEMA_ID, PayloadIndex::Keyword),
+    (MEMORY_KIND, PayloadIndex::Keyword),
 ];
 
 /// The collection `name` of a space of width `dim`: the named chunk vector

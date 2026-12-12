@@ -1243,6 +1243,42 @@ names. The shape check is the same preflight, a defence, not a lock: to drop
 a collection and make it again under the same name, stop every writer of the
 store first.
 
+Apply the schema and kind restrictions in `VectorCandidateFilter` **before**
+taking the nearest memories, on both owner and exact memory routes. The
+store supplies the schemas of the participating search projections. For
+example, a recall that leaves out conversation turns can still find a note
+even if the nearest thousand vectors all belong to turns. Two layers can
+share a schema, so check the kind independently. See
+[`Proxiima.Search.vectorSchemaEligible`](ledger.md#search).
+
+When implementing a host index, persist `VectorPut::schema_id` and the
+memory kind from `entity` with the same generation as the vectors. A host
+index now learns the schema ID of each published memory. Use
+`VectorCandidateMatcher::admits` for the selection rule.
+PostgreSQL still checks the live row, its projection and its visibility
+before returning a hit.
+
+Upgrade an HTTP index server before its clients. Older entries without
+schema labels remain candidates, so they can still consume the window.
+New publications carry the labels. For full coverage of existing vectors,
+use the fresh provider namespace and rebuild procedure below. Before a
+Qdrant upgrade or rebuild, check that each memory schema ID fits the
+provider's 1,024-byte limit. Longer IDs cause publication to fail.
+
+Local pgvector reads schema IDs from memory rows. Apply the updated
+definitions before starting the new binary. The definitions replace
+the five-argument candidate functions with seven-argument functions
+whose last two arguments have defaults. If you grant execution manually,
+reapply those grants to the new signatures before restarting the runtime.
+Local vectors need no rebuild.
+
+The defaults preserve SQL calls from older clients. An older binary can
+still refuse the new signatures at boot. To roll back, stop the services
+using the database and restore the previous definitions and grants,
+including removal of the seven-argument functions, before restarting the
+older binary. Applying the old definitions alone can leave both overloads
+in place and make five-argument calls ambiguous.
+
 `nearest` returns a `VectorCandidatePage` with an explicit `CandidateBound` and
 respects `VectorCandidateFilter::supersession` (`HeadsOnly` filters to entries
 whose `is_head` is true, so superseded series versions do not consume the

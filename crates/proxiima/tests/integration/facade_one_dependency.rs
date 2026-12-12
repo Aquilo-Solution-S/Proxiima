@@ -45,6 +45,21 @@ async fn host_tier_mints_an_owner_scope_through_authenticate() {
 }
 
 #[test]
+fn host_index_can_match_a_memory_before_ranking_it() {
+    let owner = proxiima::OwnerId::new(uuid::Uuid::from_u128(1));
+    let memory = proxiima::MemoryId::new(uuid::Uuid::from_u128(2));
+    let filter = proxiima::VectorCandidateFilter {
+        owners: vec![owner],
+        schema_ids: vec![proxiima::SchemaId::new("notes".into())],
+        kind: Some(proxiima::MemoryKind::Fact),
+        ..proxiima::VectorCandidateFilter::default()
+    };
+    let matcher = proxiima::VectorCandidateMatcher::new(&filter);
+    assert!(matcher.admits(memory, owner, true, filter.kind, Some("notes")));
+    assert!(!matcher.admits(memory, owner, true, filter.kind, Some("turns")));
+}
+
+#[test]
 fn host_tier_binds_publication_extensions() {
     let bound: Result<proxiima::AuthzContext, proxiima::PublicationExtensionsError> =
         proxiima::AuthzContext::for_subject(

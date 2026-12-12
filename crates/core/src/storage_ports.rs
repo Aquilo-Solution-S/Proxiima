@@ -114,8 +114,8 @@ pub use retention::RetentionPort;
 pub use search_continuations::{SearchContinuationPlan, SearchContinuationPort};
 pub use vector_index::{
     CandidateBound, InMemoryVectorIndex, VectorCandidate, VectorCandidateFilter,
-    VectorCandidatePage, VectorEntry, VectorEntryPage, VectorIndex, VectorIndexSweepOutcome,
-    VectorKey, VectorMetadataTarget, VectorPut, VectorPutBatchError,
+    VectorCandidateMatcher, VectorCandidatePage, VectorEntry, VectorEntryPage, VectorIndex,
+    VectorIndexSweepOutcome, VectorKey, VectorMetadataTarget, VectorPut, VectorPutBatchError,
 };
 pub use write_session::{
     SIDECAR_SESSION_READ_MAX_ROWS, SidecarSessionRead, WriteSession, WriteSessionFactory,

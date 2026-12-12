@@ -1418,3 +1418,196 @@ async fn notes_in_two_languages_rank_as_the_single_pass_ranks_them() -> TestResu
     );
     Ok(())
 }
+
+/// A unit vector `degrees` from `embed_vector()`, so nearer means smaller.
+fn vector_at(degrees: f32) -> pgvector::Vector {
+    let radians = degrees.to_radians();
+    embed_vector_xy(radians.cos(), radians.sin())
+}
+
+/// The production HNSW settings, with sorting off: a table this small sorts
+/// faster than the index walks it, and the walk is what the test needs to see.
+async fn walk_small_tables(connection: &mut PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::raw_sql(
+        proxiima_storage_pg::verbs::query::set_hnsw_search_sql_for_tests(
+            &proxiima_storage_pg::PgTuning::default(),
+        ),
+    )
+    .execute(&mut *connection)
+    .await?;
+    sqlx::raw_sql("SET LOCAL enable_sort = off")
+        .execute(connection)
+        .await?;
+    Ok(())
+}
+
+/// One candidate-function call with the schema list and kind a search reads.
+async fn eligible_vector_candidates(
+    connection: &mut PgConnection,
+    owner: OwnerId,
+    target: i64,
+    schema_ids: &[&str],
+    kind: Option<&str>,
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT memory_id
+           FROM proxiima_core.vector_candidates_d1024($1, 'test-embed', $2, $3, true, $4, $5)",
+    )
+    .bind(vec![owner.into_inner()])
+    .bind(embed_vector())
+    .bind(target)
+    .bind(schema_ids)
+    .bind(kind)
+    .fetch_all(connection)
+    .await
+}
+
+/// Both HNSW and the exact scan must find the eligible memory behind 150 closer
+/// memories of another schema and one of another kind. The five-argument control
+/// still returns the nearest memory overall
+/// (`Proxiima.Search.vectorSchemaEligible`).
+#[tokio::test]
+async fn local_vector_candidates_read_only_the_admitted_schemas_and_kind() -> TestResult {
+    const NOTE: &str = "core/agent-note-v1";
+    const UPLOAD: &str = "core/upload-v1";
+    let derivation =
+        <proxiima_core::AgentDerivationV1 as proxiima_core::AbstractionPayload>::SCHEMA_ID;
+    let (pg, _database) = fresh_pg("vector_candidate_schemas").await;
+    let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+    // More owner chunks than the exact budget of a one-memory target, so that
+    // target walks the index; a target of three is scored exactly.
+    let mut notes = Vec::new();
+    for step in 0..150_u16 {
+        let t = seed_note(&pg, owner, &format!("Note {step}"), "Near the query").await?;
+        seed_embedding(&pg, owner, t, &vector_at(2.0 + 0.2 * f32::from(step))).await?;
+        notes.push(t);
+    }
+    let abstraction =
+        proxiima_storage_pg::test_fixtures::TestDerived::abstraction(MemoryId::new(notes[0]))
+            .create(&pg, owner)
+            .await?
+            .memory_id
+            .into_inner();
+    seed_embedding(&pg, owner, abstraction, &vector_at(0.5)).await?;
+    let upload = TestUpload::new("far-away.bin")
+        .create(&pg, owner)
+        .await?
+        .memory_id
+        .into_inner();
+    seed_embedding(&pg, owner, upload, &vector_at(60.0)).await?;
+    sqlx::query("ANALYZE proxiima_core.embeddings")
+        .execute(pg.pool_for_tests())
+        .await?;
+    let scope = owner_scope_for_tests(&[owner]);
+
+    let runtime = pg.clone_pool_for_backend();
+    let walked = "SELECT pg_catalog.pg_stat_get_xact_numscans(
+                        'proxiima_core.embeddings_hnsw_d1024'::regclass)";
+    for (target, walks) in [(1_i64, true), (3, false)] {
+        let mut tx = begin_owner_transaction(&runtime, &scope).await?;
+        walk_small_tables(tx.as_mut()).await?;
+        let before: i64 = sqlx::query_scalar(walked).fetch_one(tx.as_mut()).await?;
+        assert_eq!(
+            eligible_vector_candidates(tx.as_mut(), owner, target, &[UPLOAD], Some("fact")).await?,
+            vec![upload],
+            "target {target}: only the upload schema is read"
+        );
+        let after: i64 = sqlx::query_scalar(walked).fetch_one(tx.as_mut()).await?;
+        assert_eq!(after > before, walks, "target {target} walks: {walks}");
+        let facts = eligible_vector_candidates(
+            tx.as_mut(),
+            owner,
+            target,
+            &[NOTE, derivation],
+            Some("fact"),
+        )
+        .await?;
+        assert_eq!(
+            facts,
+            notes[..usize::try_from(target)?].to_vec(),
+            "target {target}: the nearer Abstraction is not a Fact"
+        );
+        assert_eq!(
+            eligible_vector_candidates(
+                tx.as_mut(),
+                owner,
+                target,
+                &[derivation],
+                Some("abstraction")
+            )
+            .await?,
+            vec![abstraction],
+            "target {target}: the kind asked for"
+        );
+        assert_eq!(
+            eligible_vector_candidates(
+                tx.as_mut(),
+                owner,
+                target,
+                &[NOTE, derivation, UPLOAD],
+                None
+            )
+            .await?
+            .first(),
+            Some(&abstraction),
+            "target {target}: every schema and kind, the nearest of all"
+        );
+        let unrestricted: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT memory_id
+               FROM proxiima_core.vector_candidates_d1024($1, 'test-embed', $2, $3, true)",
+        )
+        .bind(vec![owner.into_inner()])
+        .bind(embed_vector())
+        .bind(target)
+        .fetch_all(tx.as_mut())
+        .await?;
+        assert_eq!(
+            unrestricted.first(),
+            Some(&abstraction),
+            "target {target}: a five-argument call reads every schema and kind"
+        );
+        tx.rollback().await?;
+    }
+
+    // The two statements the function runs, each limited to one memory: the
+    // restriction is applied before the limit, and without it the nearest of
+    // all comes first.
+    for (label, statement) in [
+        (
+            "index walk",
+            proxiima_storage_pg::vector_index::candidate_scan_sql_for_tests(
+                proxiima_core::EmbeddingDim::D1024,
+            ),
+        ),
+        (
+            "exact scan",
+            proxiima_storage_pg::vector_index::best_chunk_scores_sql_for_tests(
+                proxiima_core::EmbeddingDim::D1024,
+            ),
+        ),
+    ] {
+        let mut tx = begin_owner_transaction(pg.pool_for_tests(), &scope).await?;
+        sqlx::query("SET LOCAL ROLE proxiima_search")
+            .execute(tx.as_mut())
+            .await?;
+        walk_small_tables(tx.as_mut()).await?;
+        for (schemas, kind, expected) in [
+            (Some(vec![UPLOAD]), Some("fact"), upload),
+            (None, None, abstraction),
+        ] {
+            let found: Uuid = sqlx::query_scalar(statement.clone())
+                .bind(vec![owner.into_inner()])
+                .bind("test-embed")
+                .bind(embed_vector())
+                .bind(1_i64)
+                .bind(true)
+                .bind(schemas.as_deref())
+                .bind(kind)
+                .fetch_one(tx.as_mut())
+                .await?;
+            assert_eq!(found, expected, "{label}, schemas {schemas:?}");
+        }
+        tx.rollback().await?;
+    }
+    Ok(())
+}

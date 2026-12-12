@@ -594,6 +594,8 @@ fn assert_definer_path(
     Ok(())
 }
 
+// Stores that switched to a host index skip vector.sql and may retain the
+// five-argument functions. Recognize both signatures with the same checks.
 async fn definers(
     conn: &mut PgConnection,
     schemas: &[String],
@@ -647,12 +649,11 @@ async fn definers(
                      AND shape.output_names = ARRAY['t', 'lexical_score']::text[]
                     THEN 'substring'
                     WHEN n.nspname = 'proxiima_core' AND p.proname = ANY($3::text[])
-                     AND p.pronargs = 5
-                     AND p.proargtypes[0] = 'uuid[]'::regtype
-                     AND p.proargtypes[1] = 'text'::regtype
+                     AND p.proargtypes[0] = 'uuid[]'::regtype AND p.proargtypes[1] = 'text'::regtype
                      AND p.proargtypes[2] = to_regtype('public.vector')
-                     AND p.proargtypes[3] = 'bigint'::regtype
-                     AND p.proargtypes[4] = 'boolean'::regtype
+                     AND p.proargtypes[3] = 'bigint'::regtype AND p.proargtypes[4] = 'boolean'::regtype
+                     AND (p.pronargs = 5 OR (p.pronargs = 7
+                          AND p.proargtypes[5] = 'text[]'::regtype AND p.proargtypes[6] = 'text'::regtype))
                      AND shape.table_result
                      AND shape.output_types = ARRAY['uuid'::regtype::oid, 'real'::regtype::oid]
                      AND shape.output_names = ARRAY['memory_id', 'similarity_score']::text[]

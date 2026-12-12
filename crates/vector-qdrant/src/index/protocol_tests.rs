@@ -14,10 +14,10 @@ use proxiima_core::storage_ports::{VectorCandidate, VectorEntry};
 use proxiima_core::verbs::query::SupersessionStatus;
 
 use super::search::{PageFill, Pause, Search, candidate_filter, next_band, rank};
-use super::write::{PreparedPut, Seam, skeleton};
+use super::write::{PreparedPut, Seam, commit_operations, skeleton};
 use super::*;
 use crate::cosine::normalize_for_cosine;
-use crate::layout::{CHUNK_KIND, CHUNK_VECTOR, DELETE_FENCE, chunk_point_id};
+use crate::layout::{CHUNK_KIND, CHUNK_VECTOR, DELETE_FENCE, SCHEMA_ID, chunk_point_id};
 use crate::replies::{Eligible, Shortlisted};
 
 /// Every seam of a put, in order.
@@ -64,6 +64,7 @@ fn entry_put(
     vectors: &[SpaceVector],
 ) -> VectorPut<'_> {
     VectorPut {
+        schema_id: None,
         entity: fact(entity),
         owner,
         version: 1,
@@ -1997,4 +1998,75 @@ async fn every_chunk_keeps_the_components_it_was_put_with() {
         seen += 1;
     }
     assert_eq!(seen, chunks.len());
+}
+
+/// Simulate a lost reply after the operation that commits the generation. A retry
+/// of that generation does no work, so even this partial delivery must have cleared
+/// the old schema.
+#[tokio::test]
+#[ignore = "needs the Qdrant lane: set PROXIIMA_TEST_QDRANT_URL"]
+async fn a_commit_landed_in_part_leaves_no_older_class() {
+    let scratch = Scratch::new();
+    let index = scratch.index(0);
+    let entity = id(1);
+    let vectors = [at(&space(), 0.0)];
+    let schema = |name: &str| Some(proxiima_core::SchemaId::new(name.to_owned()));
+    index
+        .put_batch(&[VectorPut {
+            schema_id: schema("s/a"),
+            ..entry_put(entity, owner(10), 7, &vectors)
+        }])
+        .await
+        .unwrap();
+    // Stop the unlabelled replacement just before commit.
+    let put = prepared(entity, owner(10), 8, &vectors);
+    put_at(&index, &put, Seam::Commit, Some(Seam::Commit), || async {})
+        .await
+        .unwrap();
+    let collection = index.collection(&space());
+    let states = index.states(&collection, "test", [entity]).await.unwrap();
+    let commit = commit_operations(&[&put], &states);
+    // Only the first operation of the commit lands.
+    index
+        .update(&collection, "test", commit[..1].to_vec())
+        .await
+        .unwrap();
+    // The retry finds its generation landed and commits nothing again.
+    let retry = prepared(entity, owner(10), 8, &vectors);
+    put_at(&index, &retry, Seam::Claim, None, || async {})
+        .await
+        .unwrap();
+
+    let held = state(&index, entity).await.expect("a state");
+    assert_eq!(held.generation, 8);
+    let landed = held.landed.expect("committed");
+    assert_eq!(
+        (landed.kind, landed.schema),
+        (Some(proxiima_core::MemoryKind::Fact), None)
+    );
+    // A merged null clears the old field. An upsert can store an explicit null.
+    // Both represent an unknown schema.
+    let payload = state_payload(&scratch, entity).await;
+    assert!(
+        matches!(
+            payload.get(SCHEMA_ID).and_then(|value| value.kind.as_ref()),
+            None | Some(qdrant_client::qdrant::value::Kind::NullValue(_))
+        ),
+        "{payload:?}"
+    );
+    // The replacement now qualifies for either schema at its new generation.
+    for name in ["s/a", "s/b"] {
+        let filter = VectorCandidateFilter {
+            owners: vec![owner(10)],
+            schema_ids: vec![proxiima_core::SchemaId::new(name.to_owned())],
+            ..VectorCandidateFilter::default()
+        };
+        let page = index.nearest(&filter, &vectors[0], 10).await.unwrap();
+        let ranked: Vec<(Uuid, i64)> = page
+            .candidates
+            .iter()
+            .map(|candidate| (candidate.memory_id.into_inner(), candidate.generation))
+            .collect();
+        assert_eq!(ranked, [(entity, 8)], "{name}");
+    }
 }

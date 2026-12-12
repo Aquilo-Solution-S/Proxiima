@@ -172,9 +172,9 @@ pub use proxiima_core::storage_ports::{
     VerifiedCitedBlobRead,
 };
 pub use proxiima_core::storage_ports::{
-    CandidateBound, VectorCandidate, VectorCandidateFilter, VectorCandidatePage, VectorEntry,
-    VectorEntryPage, VectorIndex, VectorIndexSweepOutcome, VectorKey, VectorMetadataTarget,
-    VectorPut, VectorPutBatchError,
+    CandidateBound, VectorCandidate, VectorCandidateFilter, VectorCandidateMatcher,
+    VectorCandidatePage, VectorEntry, VectorEntryPage, VectorIndex, VectorIndexSweepOutcome,
+    VectorKey, VectorMetadataTarget, VectorPut, VectorPutBatchError,
 };
 pub use proxiima_core::verbs::fact_ingest::{
     CitationSpec, FactIngestOutcome, FactReceiptDraft, FactWriteCommand, IngestReceipt,

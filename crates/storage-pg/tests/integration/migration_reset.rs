@@ -252,6 +252,154 @@ async fn definitions_pass_is_idempotent() {
     }
 }
 
+/// The roles holding EXECUTE on `proxiima_core.vector_candidates_d384`, of
+/// every signature, the owner and PUBLIC included.
+async fn vector_candidate_executors(pool: &sqlx::PgPool) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT COALESCE(r.rolname, 'PUBLIC')
+           FROM pg_proc p
+           JOIN pg_namespace n ON n.oid = p.pronamespace
+          CROSS JOIN LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) acl
+           LEFT JOIN pg_roles r ON r.oid = acl.grantee
+          WHERE n.nspname = 'proxiima_core' AND p.proname = 'vector_candidates_d384'
+            AND acl.privilege_type = 'EXECUTE'
+          ORDER BY 1",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("executors")
+}
+
+async fn assert_guards_accept(platform_url: &str, runtime: &sqlx::PgPool, state: &str) {
+    let platform = sqlx::PgPool::connect(platform_url)
+        .await
+        .expect("platform connection");
+    if let Err(error) =
+        proxiima_storage_pg::PgPlatformScope::new(platform.clone(), &["proxiima_core"]).await
+    {
+        panic!("the platform guard refuses {state}: {error}");
+    }
+    platform.close().await;
+    if let Err(error) = proxiima_storage_pg::assert_runtime_rls(runtime, &["proxiima_core"]).await {
+        panic!("the runtime guard refuses {state}: {error}");
+    }
+}
+
+/// Plan a five- or seven-argument call of the d384 candidate function, which
+/// resolves it without running it.
+async fn explain_vector_candidates(
+    pool: &sqlx::PgPool,
+    restricted: bool,
+) -> Result<(), sqlx::Error> {
+    let call = if restricted {
+        "EXPLAIN SELECT memory_id
+           FROM proxiima_core.vector_candidates_d384($1, $2, $3, $4, $5, $6, $7)"
+    } else {
+        "EXPLAIN SELECT memory_id
+           FROM proxiima_core.vector_candidates_d384($1, $2, $3, $4, $5)"
+    };
+    let mut query = sqlx::query(call)
+        .bind(Vec::<uuid::Uuid>::new())
+        .bind("model")
+        .bind(pgvector::Vector::from(vec![0.0; 384]))
+        .bind(1_i64)
+        .bind(true);
+    if restricted {
+        query = query.bind(vec!["core/agent-note-v1"]).bind(Some("fact"));
+    }
+    query.execute(pool).await.map(drop)
+}
+
+/// A switch to a host index can leave the old functions in place. Both
+/// boot guards must accept them. When local definitions run again, only
+/// the new function may remain. Runtime grants and calls with either
+/// argument count must work after that upgrade.
+#[tokio::test]
+async fn definitions_replace_the_five_argument_vector_candidates() {
+    let Some((name, migration, _guard)) = migration_db("vec5", VectorStorage::Local).await else {
+        return;
+    };
+    migration.run_migrations().await.expect("first migration");
+    let pool = migration.clone_pool_for_backend();
+    let (runtime_url, platform_url) = split_role_urls(&name).await.expect("role urls");
+    let runtime = sqlx::PgPool::connect(&runtime_url)
+        .await
+        .expect("runtime connection");
+    sqlx::raw_sql(
+        "BEGIN;
+         GRANT CREATE ON SCHEMA proxiima_core TO proxiima_search;
+         SET LOCAL ROLE proxiima_search;
+         CREATE FUNCTION proxiima_core.vector_candidates_d384(uuid[], text, public.vector, bigint, boolean)
+         RETURNS TABLE(memory_id uuid, similarity_score real)
+         LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+         AS $$ SELECT NULL::uuid, NULL::real WHERE false $$;
+         REVOKE ALL ON FUNCTION proxiima_core.vector_candidates_d384(uuid[], text, public.vector, bigint, boolean) FROM PUBLIC;
+         RESET ROLE;
+         REVOKE CREATE ON SCHEMA proxiima_core FROM proxiima_search;
+         COMMIT;",
+    )
+    .execute(&pool)
+    .await
+    .expect("the earlier release's function");
+    let ambiguous = explain_vector_candidates(&runtime, false)
+        .await
+        .expect_err("two candidates");
+    assert_eq!(
+        ambiguous
+            .as_database_error()
+            .and_then(sqlx::error::DatabaseError::code)
+            .as_deref(),
+        Some("42725"),
+        "{ambiguous}"
+    );
+    sqlx::raw_sql(
+        "BEGIN;
+         SET LOCAL ROLE proxiima_search;
+         DROP FUNCTION proxiima_core.vector_candidates_d384(uuid[], text, public.vector, bigint, boolean, text[], text);
+         COMMIT;",
+    )
+    .execute(&pool)
+    .await
+    .expect("leave only the earlier release's function");
+    let earlier = vector_candidate_executors(&pool).await;
+    assert!(!earlier.contains(&"PUBLIC".to_owned()), "{earlier:?}");
+    assert_guards_accept(&platform_url, &runtime, "only the five-argument function").await;
+    sqlx::raw_sql(definitions_record_sql(
+        "deadbeef",
+        proxiima_core::RELEASE_VERSION,
+    ))
+    .execute(&pool)
+    .await
+    .expect("force definitions pass");
+    migration.run_migrations().await.expect("definitions rerun");
+    let arities: Vec<(i16, i16)> = sqlx::query_as(
+        "SELECT p.pronargs, p.pronargdefaults
+           FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+          WHERE n.nspname = 'proxiima_core' AND p.proname = 'vector_candidates_d384'",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("signatures");
+    assert_eq!(
+        arities,
+        vec![(7, 2)],
+        "one function, its last two defaulted"
+    );
+    assert_eq!(
+        vector_candidate_executors(&pool).await,
+        earlier,
+        "the upgrade neither widens nor drops who may execute"
+    );
+    explain_vector_candidates(&runtime, false)
+        .await
+        .expect("an earlier binary's five-argument call resolves");
+    explain_vector_candidates(&runtime, true)
+        .await
+        .expect("the seven-argument call resolves");
+    assert_guards_accept(&platform_url, &runtime, "only the seven-argument function").await;
+    runtime.close().await;
+}
+
 #[tokio::test]
 async fn definitions_preserve_spiice_trigger() {
     let Some((_name, migration, _guard)) = migration_db("trigger", VectorStorage::Local).await

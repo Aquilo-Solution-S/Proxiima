@@ -37,17 +37,21 @@ impl std::fmt::Debug for StoreVectors {
     }
 }
 
-/// Up to `window` memories nearest `query` from the local pgvector index, on
-/// the caller's transaction.
+/// Read up to `window` nearest memories in the caller's transaction. The schema
+/// list must contain a participating projection. An empty list admits nothing
+/// (`Proxiima.Search.vectorSchemaEligible`).
 pub(crate) async fn local_nearest(
     context: &mut Transaction<'static, Postgres>,
     owners: &[OwnerId],
     query: &SpaceVector,
     window: u32,
     supersession: proxiima_core::verbs::query::SupersessionStatus,
+    schema_ids: &[&str],
+    kind: Option<&str>,
 ) -> Result<VectorCandidatePage, StorageError> {
-    if owners.is_empty() || window == 0 {
-        let bound = if owners.is_empty() {
+    let nothing_eligible = owners.is_empty() || schema_ids.is_empty();
+    if nothing_eligible || window == 0 {
+        let bound = if nothing_eligible {
             CandidateBound::Complete
         } else {
             CandidateBound::Bounded
@@ -61,7 +65,8 @@ pub(crate) async fn local_nearest(
         "SELECT memory_id, similarity_score
            FROM proxiima_core.",
     );
-    sql.push_ident(&function).push("($1, $2, $3, $4, $5)");
+    sql.push_ident(&function)
+        .push("($1, $2, $3, $4, $5, $6, $7)");
     let rows: Vec<(uuid::Uuid, f32)> = sqlx::query_as(sql)
         .bind(owner_ids)
         .bind(query.space().model_id())
@@ -71,6 +76,8 @@ pub(crate) async fn local_nearest(
             supersession,
             proxiima_core::verbs::query::SupersessionStatus::HeadsOnly
         ))
+        .bind(schema_ids)
+        .bind(kind)
         .fetch_all(context.as_mut())
         .await
         .map_err(map_err)?;
@@ -97,6 +104,8 @@ pub(crate) async fn local_nearest(
 
 /// Candidate functions for every supported width, with their inverses.
 ///
+/// The schema list (`$6`) and kind (`$7`) default to NULL. Drop the earlier
+/// overloads so five-argument calls resolve unambiguously.
 /// Provision `proxiima_search` before installing these artifacts. Memory RLS remains enabled for that role. Runtime roles need
 /// explicit execution grants; no candidate function is public.
 /// # Errors
@@ -111,17 +120,20 @@ pub fn vector_candidate_artifacts() -> Result<Vec<Artifact>, StorageError> {
             let mut signature = SqlText::new("");
             signature
                 .push_ident(&name)
-                .push("(uuid[], text, public.vector, bigint, boolean)");
+                .push("(uuid[], text, public.vector, bigint, boolean, text[], text)");
             let body = nearest_sql(lane);
             let mut ddl = SqlText::new("DROP FUNCTION IF EXISTS ");
             ddl.push_ident(&name)
+                .push("(uuid[], text, public.vector, bigint), ")
+                .push_ident(&name)
                 .push(
-                    "(uuid[], text, public.vector, bigint);
+                    "(uuid[], text, public.vector, bigint, boolean);
                  CREATE OR REPLACE FUNCTION ",
                 )
                 .push_ident(&name)
                 .push(
-                    "(uuid[], text, public.vector, bigint, boolean)
+                    "(uuid[], text, public.vector, bigint, boolean,
+                   text[] DEFAULT NULL, text DEFAULT NULL)
                  RETURNS TABLE(memory_id uuid, similarity_score real)
                  LANGUAGE plpgsql STABLE SECURITY DEFINER
                  SET search_path = pg_catalog, pg_temp
@@ -287,12 +299,16 @@ END;
     sql
 }
 
-/// What `heads_only` (`$5`) admits of a candidate memory `m`: a head a Goal
-/// shows the caller, asked only with a Goal subject, or the head of `m`'s own
-/// series. A head has its versions' owner
-/// (`Proxiima.Identity.seriesContract`), so it is looked up among
-/// `m.owner_id`'s heads alone.
-const HEADS_ONLY_FILTER: &str = "
+/// The graph walk and exact scan both restrict by owner, schema and kind before the
+/// limit (`Proxiima.Search.vectorSchemaEligible`). NULL skips the corresponding
+/// schema or kind restriction. With `heads_only`, a Goal can expose an older
+/// version as the caller's visible head. A series shares one owner
+/// (`Proxiima.Identity.seriesContract`), so the head lookup can use the owner's
+/// index.
+const ELIGIBLE_MEMORY_FILTER: &str = "
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -336,10 +352,9 @@ fn best_chunk_scores_sql(lane: Lane, candidates_only: bool, target: &'static str
                 WHERE head.entity_id = s.entity_id
                   AND head.model_id = s.model_id
                   AND head.dim = s.dim
-                  AND head.embedding_version = s.embedding_version
-                  AND m.owner_id = ANY($1)",
+                  AND head.embedding_version = s.embedding_version",
         )
-        .push(HEADS_ONLY_FILTER)
+        .push(ELIGIBLE_MEMORY_FILTER)
         .push(
             "
                 LIMIT 1) eligible
@@ -374,10 +389,9 @@ fn candidate_scan_sql(lane: Lane, limit: &'static str) -> SqlText {
                )
                AND EXISTS (
                    SELECT 1 FROM proxiima_core.live_memory m
-                    WHERE m.t = emb.entity_id
-                      AND m.owner_id = ANY($1)",
+                    WHERE m.t = emb.entity_id",
         )
-        .push(HEADS_ONLY_FILTER)
+        .push(ELIGIBLE_MEMORY_FILTER)
         .push(
             "
                )
@@ -394,7 +408,7 @@ fn candidate_scan_sql(lane: Lane, limit: &'static str) -> SqlText {
     sql
 }
 
-/// The production candidate scan with its local chunk budget as bind four.
+/// Bind the chunk budget at four, the schema list at six and the kind at seven.
 #[cfg(any(test, feature = "testkit"))]
 #[doc(hidden)]
 #[must_use]
@@ -407,7 +421,8 @@ pub fn candidate_scan_sql_for_tests(dim: EmbeddingDim) -> SqlText {
 #[doc(hidden)]
 pub const EXACT_SCAN_RATIO_FOR_TESTS: u32 = EXACT_SCAN_RATIO;
 
-/// The production exact owner scan, with its target as bind four.
+/// Bind the exact scan's target at four, the schema list at six and the kind at
+/// seven.
 #[cfg(any(test, feature = "testkit"))]
 #[doc(hidden)]
 #[must_use]

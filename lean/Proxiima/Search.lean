@@ -266,9 +266,31 @@ inductive CandidateStage where
   | hydrateSnippet
   deriving DecidableEq
 
-/-- Spend the lexical projection window on admissible candidates, read visible Memories, then hydrate the selected page. -/
+/-- Restrict lexical and vector candidates before spending the ranked window. The store still admits visible Memories before paging. -/
 def candidateStages : List CandidateStage :=
   [.restrictToAdmissible, .boundRankedWindow, .admitVisibleMemory, .selectPage, .hydrateSnippet]
+
+/-- A vector's schema relative to the participating projections. An older host index may lack a schema label. -/
+inductive VectorSchema where
+  | participating
+  | excluded
+  | unknown
+  deriving DecidableEq
+
+/-- Before limiting nearest memories, discard known schema or kind mismatches. Missing labels leave the decision to store admission. -/
+def vectorSchemaEligible : (kindEligible : Bool) → VectorSchema → Bool
+  | true, .participating | true, .unknown => true
+  | true, .excluded | false, .participating | false, .unknown | false, .excluded => false
+
+/-- Excluded schemas never spend a vector slot, even when the kind matches. -/
+theorem excluded_schema_never_ranked (kindEligible : Bool) :
+    vectorSchemaEligible kindEligible .excluded = false := by
+  cases kindEligible <;> decide
+
+/-- An unlabelled vector cannot bypass a known kind mismatch. -/
+theorem excluded_kind_never_ranked (schema : VectorSchema) :
+    vectorSchemaEligible false schema = false := by
+  cases schema <;> decide
 
 /-- The fields determining whether a ranked projection participates in the shared search. -/
 inductive ProjectionRequirement where

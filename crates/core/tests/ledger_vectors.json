@@ -137,6 +137,13 @@
   {"out": false, "in": ["hybrid", true, false]},
   {"out": false, "in": ["hybrid", false, true]},
   {"out": true, "in": ["hybrid", false, false]}],
+ "Proxiima.Search.vectorSchemaEligible":
+ [{"out": true, "in": [true, "participating"]},
+  {"out": false, "in": [true, "excluded"]},
+  {"out": true, "in": [true, "unknown"]},
+  {"out": false, "in": [false, "participating"]},
+  {"out": false, "in": [false, "excluded"]},
+  {"out": false, "in": [false, "unknown"]}],
  "Proxiima.Search.vectorErrorStatus":
  [{"out": 400, "in": ["refused"]},
   {"out": 503, "in": ["unavailable"]},
