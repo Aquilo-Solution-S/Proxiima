@@ -50,9 +50,12 @@ def upgrade_error(commit: dict) -> str | None:
     if not any(item["token"] == "Upgrade" for item in footers):
         return "breaking commit requires one nonempty Upgrade: footer"
 
-    # Match the parser's complete footer block from the end. In a squash,
-    # even another footer's value can contain a literal Upgrade: line.
     message = written_message(commit)
+    # A blank line starts an independent paragraph. A literal Upgrade:
+    # immediately after a heading can instead be that heading's value.
+    standalone = {m.end() for m in re.finditer(r"\n[^\S\n]*\n(?=Upgrade(?::(?!:)| #))", message)}
+    # Match the complete parsed block from the end so quotations in a
+    # squash cannot stand in for a different footer.
     end = len(message)
     for item in reversed(footers):
         header = re.escape(item["token"] + item["separator"])
@@ -64,6 +67,7 @@ def upgrade_error(commit: dict) -> str | None:
         following, end = end, written.start()
         if item["token"] != "Upgrade":
             continue
+        standalone.discard(end)
         before, after = written.groups()
         if not value or "\n" in before:
             return "breaking commit has an empty Upgrade: footer"
@@ -76,6 +80,12 @@ def upgrade_error(commit: dict) -> str | None:
             number = message.count("\n", 0, following) + 1
             return (f"Upgrade: footer cut at line {number} ({line!r}). "
                     "Indent the continuation so git-cliff keeps it.")
+    if standalone:
+        start = min(standalone)
+        line = message[start:].partition("\n")[0]
+        number = message.count("\n", 0, start) + 1
+        return (f"Upgrade: footer missing at line {number} ({line!r}). "
+                "Check for an empty heading before the note.")
     return None
 
 
@@ -170,6 +180,12 @@ def self_test() -> None:
     assert len(failures) == 1 and "line 6" in failures[0] and "`Type::Variant`" in failures[0], failures
     kept = example.format(continuation="", quoted="Disable")
     assert not validate(json.loads(cliff("--context", "HEAD..HEAD", "--with-commit", kept)))
+    # Across a blank line, an Upgrade paragraph must be parsed as its own
+    # note, even when the previous footer consumes the paragraph as a value.
+    for note in ["Upgrade: Replace\n`Type::Variant` fields.", "Upgrade:", "Upgrade #123"]:
+        swallowed = f"feat(core)!: combined\n\nMigration:\n\n{note}\n\nUpgrade: Rebuild."
+        failures = validate(json.loads(cliff("--context", "HEAD..HEAD", "--with-commit", swallowed)))
+        assert len(failures) == 1 and "line 5" in failures[0] and note.splitlines()[0] in failures[0], failures
     # A later squash bullet can be part of the parsed value even though
     # a blank line already ended the written Upgrade paragraph.
     later = ("feat(core)!: fixture later bullet\n\nUpgrade: Rebuild.\n\n"
