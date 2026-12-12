@@ -108,6 +108,7 @@ mod read_veto;
 
 #[path = "core_mcp_pg/idempotency_rule.rs"]
 mod idempotency_rule;
+mod utterance_batch;
 
 #[path = "core_mcp_pg/goal_replay_identity.rs"]
 mod goal_replay_identity;

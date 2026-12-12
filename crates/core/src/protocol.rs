@@ -9,6 +9,7 @@ pub mod tool {
     pub const CORE_REMEMBER: &str = "core_remember";
     pub const CORE_EPISODE_COMMIT: &str = "core_episode_commit";
     pub const CORE_RECORD_UTTERANCE: &str = "core_record_utterance";
+    pub const CORE_RECORD_UTTERANCE_BATCH: &str = "core_record_utterance_batch";
     pub const CORE_DERIVE: &str = "core_derive";
     pub const CORE_INTERPRET: &str = "core_interpret";
     pub const CORE_GOAL: &str = "core_goal";

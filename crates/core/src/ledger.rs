@@ -5,6 +5,14 @@ macro_rules! ledger {
     (Proxiima.Admission.requestKeyMax) => {
         180
     };
+    // Maximum conversation turns in one atomic import into a single space.
+    (Proxiima.Admission.utteranceBatchMax) => {
+        100
+    };
+    // Maximum combined UTF-8 bytes of decoded string values, including space and per-turn metadata, before trimming.
+    (Proxiima.Admission.utteranceBatchBytes) => {
+        1048576
+    };
     // Maximum remembered Facts in one episode.
     (Proxiima.Admission.episodeRememberMax) => {
         16

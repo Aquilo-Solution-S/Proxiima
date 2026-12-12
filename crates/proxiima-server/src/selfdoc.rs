@@ -19,7 +19,8 @@ use std::fmt::Write as _;
 use proxiima_core::Tool;
 use proxiima_core::catalog::core_tools::{
     CoreGoalTool, CoreUploadTool, DeriveTool, EpisodeCommitTool, ForgetTool, InterpretTool,
-    MemorySpacesTool, RecallTool, RecordUtteranceTool, RememberTool, SearchMemoriesTool, ThinkTool,
+    MemorySpacesTool, RecallTool, RecordUtteranceBatchTool, RecordUtteranceTool, RememberTool,
+    SearchMemoriesTool, ThinkTool,
 };
 use proxiima_core::protocol::action as protocol_action;
 use proxiima_core::protocol::resource as protocol_resource;
@@ -50,6 +51,7 @@ struct Surface {
     how_to: bool,
     remember: bool,
     record_utterance: bool,
+    record_utterance_batch: bool,
     derive: bool,
     interpret: bool,
     recall: bool,
@@ -87,6 +89,7 @@ impl Surface {
             how_to: has_resource(protocol_resource::HOW_TO),
             remember: has_tool(RememberTool::NAME),
             record_utterance: has_tool(RecordUtteranceTool::NAME),
+            record_utterance_batch: has_tool(RecordUtteranceBatchTool::NAME),
             derive: has_tool(DeriveTool::NAME),
             interpret: has_tool(InterpretTool::NAME),
             recall: has_tool(RecallTool::NAME),
@@ -124,6 +127,7 @@ fn space_key_guidance(s: Surface) -> String {
     let accepting: Vec<&str> = [
         (s.remember, RememberTool::NAME),
         (s.record_utterance, RecordUtteranceTool::NAME),
+        (s.record_utterance_batch, RecordUtteranceBatchTool::NAME),
         (s.recall, RecallTool::NAME),
         (s.search, SearchMemoriesTool::NAME),
         (s.derive, DeriveTool::NAME),
@@ -344,6 +348,9 @@ pub fn how_to_markdown(
     }
     push_capture_table(&mut out, s);
     push_edges(&mut out, s);
+    if s.record_utterance_batch {
+        out.push_str("## Importing conversations\n\nUse `core_record_utterance_batch` to import conversation history into one space. Give each turn a distinct stable key and its original `observed_at` when known. Results follow input order. If a turn fails, the whole batch rolls back. After a lost reply, retry with the same keys even if you regroup the turns.\n\n");
+    }
     push_idempotency(&mut out, s);
     push_worked_example(&mut out, s);
     push_goals(&mut out, s, advertised_tools);
@@ -1287,9 +1294,10 @@ mod tests {
     }
 
     /// Every tool id the generated texts can name.
-    const NAMEABLE_TOOLS: [&str; 12] = [
+    const NAMEABLE_TOOLS: [&str; 13] = [
         "core_remember",
         "core_record_utterance",
+        "core_record_utterance_batch",
         "core_derive",
         "core_interpret",
         "core_search_memories",
@@ -1418,7 +1426,9 @@ mod tests {
             assert!(!instructions.is_empty(), "{hidden}");
             for (what, text) in [("instructions", &instructions), ("how-to", &how_to)] {
                 assert!(
-                    !text.contains(hidden),
+                    !text
+                        .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+                        .any(|name| name == hidden),
                     "{what} names {hidden} without it being advertised"
                 );
             }
@@ -1517,7 +1527,7 @@ mod tests {
     }
 
     const SPACES_CLAUSE_FULL: &str = "Use a returned `space` key in `core_remember`, \
-        `core_record_utterance`, `core_recall`, `core_search_memories`, `core_derive`, and \
+        `core_record_utterance`, `core_record_utterance_batch`, `core_recall`, `core_search_memories`, `core_derive`, and \
         `core_interpret`; hydrate a memory by reading `proxiima://memory/{id}`.";
 
     /// With the whole surface the memory-spaces clause is the one the docs

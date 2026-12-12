@@ -732,6 +732,17 @@ async fn assert_a_turns_hit_shows_its_fields(
                 .all(|hit| hit.get("fields").is_none()),
         "a note's hit has no fields: {found}"
     );
+    let batch = call(
+        22,
+        "core_record_utterance_batch",
+        json!({"turns":[
+            {"speaker":"agent","conversation_id":"schema-check","text":"A reply","idempotency_key":"reply"}
+        ]}),
+    )
+    .await?;
+    let output = &batch["result"]["structuredContent"];
+    assert_reply_matches_registered_schema(registry, "core_record_utterance_batch", output);
+    assert_eq!(output["results"][0]["idempotent_replay"], false);
     Ok(())
 }
 

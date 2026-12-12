@@ -1586,6 +1586,9 @@ const TOOLS: &[ToolContract] = &[
         wire_name: tool::CORE_RECORD_UTTERANCE,
     },
     ToolContract {
+        wire_name: tool::CORE_RECORD_UTTERANCE_BATCH,
+    },
+    ToolContract {
         wire_name: tool::CORE_DERIVE,
     },
     ToolContract {

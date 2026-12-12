@@ -88,6 +88,37 @@ async fn disallowed_origin_returns_403_with_valid_token() -> Result<(), Box<dyn 
     Ok(())
 }
 
+fn check_utterance_contract(tools: &[serde_json::Value]) {
+    let get = |name| {
+        tools
+            .iter()
+            .find(|t| t["name"] == name)
+            .expect("advertised tool")
+    };
+    let single = &get("core_record_utterance")["inputSchema"];
+    let batch = get("core_record_utterance_batch");
+    let input = &batch["inputSchema"];
+    let turns = &input["properties"]["turns"];
+    let item = &turns["items"];
+    assert_eq!(input["required"], json!(["turns"]));
+    assert!(input["properties"]["space"].is_object());
+    assert_eq!(turns["minItems"], 1);
+    assert_eq!(turns["maxItems"], 100);
+    assert_eq!(item["additionalProperties"], false);
+    assert!(item["properties"].get("space").is_none());
+    for (field, max) in [
+        ("text", 20_000),
+        ("idempotency_key", proxiima_core::IdempotencyKey::MAX_CHARS),
+    ] {
+        assert_eq!(single["properties"][field]["maxLength"], max, "{single}");
+        assert_eq!(item["properties"][field]["maxLength"], max, "{item}");
+    }
+    let key = json!("idempotency_key");
+    assert!(!single["required"].as_array().unwrap().contains(&key));
+    assert!(item["required"].as_array().unwrap().contains(&key));
+    assert_eq!(batch["annotations"]["idempotentHint"], true, "{batch}");
+}
+
 #[tokio::test]
 async fn host_bearer_lists_all_tools_without_origin() -> Result<(), Box<dyn std::error::Error>> {
     let auth_store = Arc::new(
@@ -108,6 +139,7 @@ async fn host_bearer_lists_all_tools_without_origin() -> Result<(), Box<dyn std:
         json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
     )
     .await?;
+    check_utterance_contract(list["result"]["tools"].as_array().expect("tools"));
     let names: Vec<_> = list["result"]["tools"]
         .as_array()
         .expect("tools")

@@ -7,7 +7,12 @@ use crate::{Tool, ToolCtx, ToolError};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{SidecarPayload, Speaker, UtteranceV1};
+use crate::{
+    FactIngestOutcome, FactWrite, OwnerId, RequestKey, SidecarPayload, Speaker, UtteranceV1,
+};
+
+mod batch;
+pub use batch::RecordUtteranceBatchTool;
 
 const SOURCE_ID: &str = crate::ledger!(Proxiima.Admission.utteranceSource);
 const UTTERANCE_NAMESPACE: uuid::Uuid = uuid::Uuid::from_bytes([
@@ -16,35 +21,28 @@ const UTTERANCE_NAMESPACE: uuid::Uuid = uuid::Uuid::from_bytes([
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct RecordUtteranceArgs {
-    #[schemars(description = "Who produced the utterance: `user` or `agent`.")]
+    #[schemars(description = "Turn author.")]
     pub speaker: Speaker,
-    #[schemars(
-        length(min = 1),
-        description = "Stable id grouping the utterances of one conversation; surrounding whitespace is removed."
-    )]
+    #[schemars(length(min = 1), description = "Stable conversation ID, trimmed.")]
     pub conversation_id: String,
     #[schemars(
         length(min = 1, max = AUTHORING_BODY_MAX),
-        description = "The utterance text. Leading and trailing whitespace is removed before the length check."
+        description = "Turn text, trimmed before measuring."
     )]
     pub text: String,
     #[schemars(
         length(min = 1, max = crate::IdempotencyKey::MAX_CHARS),
-        description = "Optional key naming this one request: same key and content replays; changed content is `idempotency_conflict`."
+        description = "Reuse to replay. Changed content returns `idempotency_conflict`."
     )]
     pub idempotency_key: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Memory space key from core_memory_spaces. Omit for current owner.")]
+    #[schemars(description = super::SPACE_DOC)]
     pub space: Option<String>,
     #[serde(default)]
-    #[schemars(
-        description = "Optional RFC3339 timestamp of when this utterance originally happened, for importing historical conversations. Stored as the Fact's occurred_at and returned on every read; at most 5 minutes in the future. Search by occurred_at with time_basis=observed. Default recency uses ingestion time. Omit for 'now'."
-    )]
+    #[schemars(description = super::OBSERVED_AT_DOC)]
     pub observed_at: Option<String>,
     #[serde(default)]
-    #[schemars(
-        description = "Optional lexical language of the utterance: a PostgreSQL text-search configuration name (e.g. 'german'), an ISO 639 / BCP-47 code (e.g. 'de', 'de-DE'), or 'auto' to detect it from the text (an unreliable detection falls back to the database default). Affects lexical search tokenisation only; embeddings are language-agnostic. Omit for the database default."
-    )]
+    #[schemars(description = super::LANGUAGE_DOC)]
     pub language: Option<String>,
 }
 
@@ -65,7 +63,7 @@ impl Tool for RecordUtteranceTool {
     const OPEN_WORLD: bool = false;
     const NAME: &'static str = protocol_tool::CORE_RECORD_UTTERANCE;
     const TITLE: &'static str = "Record an utterance";
-    const DESCRIPTION: &'static str = "Append one raw conversation turn (utterance) as a Fact. Use `core_remember` for distilled observations rather than verbatim transcript.";
+    const DESCRIPTION: &'static str = "Record one verbatim conversation turn as a Fact. Use core_remember for a distilled observation.";
     const EFFECT: Option<ToolEffect> = Some(ToolEffect::Additive(Replay::NonIdempotent));
     type Args = RecordUtteranceArgs;
     type Output = RecordUtteranceOutput;
@@ -75,63 +73,105 @@ impl Tool for RecordUtteranceTool {
         args: RecordUtteranceArgs,
     ) -> futures::future::BoxFuture<'static, Result<RecordUtteranceOutput, ToolError>> {
         Box::pin(async move {
-            let conversation_id = args.conversation_id.trim();
-            if conversation_id.is_empty() {
-                return Err(ToolError::InvalidInput(
-                    "conversation_id must be non-empty".into(),
-                ));
-            }
-            let text = validate_trimmed_len("text", &args.text, AUTHORING_BODY_MAX)?;
-            let idempotency_key =
-                super::util::parse_idempotency_key(args.idempotency_key.as_deref())?;
-
+            let turn = args.prepare()?;
             let (_, authz) =
                 super::super::memory_spaces::resolve_space_for_write(&ctx, args.space.as_deref())?;
-            let payload = UtteranceV1 {
-                speaker: args.speaker,
-                conversation_id: conversation_id.to_string(),
-                text: text.to_string(),
-            };
-            let source_instance_id = idempotency_key
-                .as_ref()
-                .map_or_else(uuid::Uuid::now_v7, |key| {
-                    uuid::Uuid::new_v5(&UTTERANCE_NAMESPACE, key.as_str().as_bytes())
-                });
-            let source_id = format!("{SOURCE_ID}/{source_instance_id}");
-
-            // The engine bounds it and defaults it to the write time.
-            let occurred_at = super::util::parse_observed_at(args.observed_at.as_deref())?;
-            let lexical_language =
-                crate::lexical_language::resolve_lexical_language(args.language.as_deref(), text)
-                    .map_err(|err| ToolError::InvalidInput(err.to_string()))?;
+            // Keep the single-write port and its transaction retry policy.
             let mut draft = FactWriteCommand {
-                occurred_at,
-                ..FactWriteCommand::from_payload(source_id, &payload)
+                occurred_at: turn.occurred_at,
+                ..FactWriteCommand::from_payload(turn.source_id, &turn.payload)
             }
-            .with_lexical_language(Some(lexical_language));
-            if let Some(key) = idempotency_key {
-                let fp = crate::ContentFingerprint::builder(crate::KeyScope::Utterance)
-                    .text("body", text)
-                    .bytes("speaker", payload.speaker.as_str().as_bytes())
-                    .text("conversation_id", conversation_id)
-                    .tags(std::iter::empty::<&str>())
-                    .build();
-                draft =
-                    draft.request_key(crate::RequestKey::new(crate::KeyScope::Utterance, key, fp));
+            .with_lexical_language(Some(turn.lexical_language));
+            if let Some(request) = turn.request {
+                draft = draft.request_key(request);
             }
-
             let engine = ctx.engine();
-            let sidecars = [SidecarPayload::fact(payload.clone())];
+            let sidecars = [SidecarPayload::fact(turn.payload)];
             let authorized = engine
                 .authorize_fact_ingest(&authz, draft, &sidecars)
                 .await?;
             let outcome = engine.ingest_authorized_fact(&authorized).await?;
 
-            Ok(RecordUtteranceOutput {
-                handle: outcome.memory_id.into_inner().to_string(),
-                idempotent_replay: outcome.idempotent_replay,
-                forgotten: outcome.forgotten,
-            })
+            Ok(outcome.into())
         })
+    }
+}
+
+impl From<FactIngestOutcome> for RecordUtteranceOutput {
+    fn from(outcome: FactIngestOutcome) -> Self {
+        Self {
+            handle: outcome.memory_id.into_inner().to_string(),
+            idempotent_replay: outcome.idempotent_replay,
+            forgotten: outcome.forgotten,
+        }
+    }
+}
+
+struct PreparedTurn {
+    source_id: String,
+    payload: UtteranceV1,
+    occurred_at: Option<time::OffsetDateTime>,
+    lexical_language: String,
+    request: Option<RequestKey>,
+}
+
+impl RecordUtteranceArgs {
+    fn prepare(&self) -> Result<PreparedTurn, ToolError> {
+        let conversation_id = self.conversation_id.trim();
+        if conversation_id.is_empty() {
+            return Err(ToolError::InvalidInput(
+                "conversation_id must be non-empty".into(),
+            ));
+        }
+        let text = validate_trimmed_len("text", &self.text, AUTHORING_BODY_MAX)?;
+        let idempotency_key = super::util::parse_idempotency_key(self.idempotency_key.as_deref())?;
+
+        let payload = UtteranceV1 {
+            speaker: self.speaker.clone(),
+            conversation_id: conversation_id.to_string(),
+            text: text.to_string(),
+        };
+        let source_instance_id = idempotency_key
+            .as_ref()
+            .map_or_else(uuid::Uuid::now_v7, |key| {
+                uuid::Uuid::new_v5(&UTTERANCE_NAMESPACE, key.as_str().as_bytes())
+            });
+        let source_id = format!("{SOURCE_ID}/{source_instance_id}");
+
+        // The engine bounds it and defaults it to the write time.
+        let occurred_at = super::util::parse_observed_at(self.observed_at.as_deref())?;
+        let lexical_language =
+            crate::lexical_language::resolve_lexical_language(self.language.as_deref(), text)
+                .map_err(|err| ToolError::InvalidInput(err.to_string()))?;
+        let request = idempotency_key.map(|key| {
+            let fp = crate::ContentFingerprint::builder(crate::KeyScope::Utterance)
+                .text("body", text)
+                .bytes("speaker", payload.speaker.as_str().as_bytes())
+                .text("conversation_id", conversation_id)
+                .tags(std::iter::empty::<&str>())
+                .build();
+            RequestKey::new(crate::KeyScope::Utterance, key, fp)
+        });
+        Ok(PreparedTurn {
+            source_id,
+            payload,
+            occurred_at,
+            lexical_language,
+            request,
+        })
+    }
+}
+
+impl PreparedTurn {
+    fn fact(&self, owner: OwnerId) -> FactWrite<'_, UtteranceV1> {
+        let mut write = FactWrite::new(owner, &self.source_id, &self.payload)
+            .lexical_language(&self.lexical_language);
+        if let Some(at) = self.occurred_at {
+            write = write.observed_at(at);
+        }
+        if let Some(request) = &self.request {
+            write = write.request_key(request.clone());
+        }
+        write
     }
 }

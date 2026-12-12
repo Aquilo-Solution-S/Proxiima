@@ -2442,6 +2442,15 @@
   {"out": false, "in": ["displacedLive", false]},
   {"out": false, "in": ["forgotten", true]},
   {"out": false, "in": ["forgotten", false]}],
+ "Proxiima.Admission.admitUtteranceBatch":
+ [{"out": true, "in": [true, true, true]},
+  {"out": false, "in": [true, true, false]},
+  {"out": false, "in": [true, false, true]},
+  {"out": false, "in": [true, false, false]},
+  {"out": false, "in": [false, true, true]},
+  {"out": false, "in": [false, true, false]},
+  {"out": false, "in": [false, false, true]},
+  {"out": false, "in": [false, false, false]}],
  "Proxiima.Admission.acceptEpisodeItem":
  [{"out": false, "in": [true, true]},
   {"out": true, "in": [true, false]},

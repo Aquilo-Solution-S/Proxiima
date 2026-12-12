@@ -21,48 +21,44 @@ pub(crate) const NOTE_NAMESPACE: uuid::Uuid = uuid::Uuid::from_bytes([
 pub struct RememberArgs {
     #[schemars(
         length(min = 1, max = AUTHORING_TITLE_MAX),
-        description = "Short title for the agent-observed Fact. Leading and trailing whitespace is removed before the length check."
+        description = "Short title, trimmed before measuring."
     )]
     pub title: String,
     #[schemars(
         length(min = 1, max = AUTHORING_BODY_MAX),
-        description = "Body text for the agent-observed Fact. Leading and trailing whitespace is removed before the length check."
+        description = "Fact text, trimmed before measuring."
     )]
     pub body: String,
     #[serde(default)]
     #[schemars(
         length(max = super::util::MAX_TAGS),
         inner(length(min = 1, max = super::util::MAX_TAG_CHARS)),
-        description = "Search tags; stored and matched lowercase."
+        description = "Search tags are stored and matched in lowercase."
     )]
     pub tags: Vec<String>,
     #[schemars(
         length(min = 1, max = crate::IdempotencyKey::MAX_CHARS),
-        description = "Optional key naming this one request: same key and content replays; changed content is `idempotency_conflict`. Use `supersedes` for a new version."
+        description = "Reuse to replay. Changed content returns `idempotency_conflict`."
     )]
     pub idempotency_key: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Optional memory handle of a live agent-note Fact to revise. Requires a new `idempotency_key`. The new version reuses that note's identity and replaces it in default search."
+        description = "Revise this live note with a new idempotency_key. The new version replaces it in default search."
     )]
     pub supersedes: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Optional typed citation linking this Fact to an external artifact. Either inline (object_schema_id + object_schema_version + object_payload describing the artifact) or by reference (cited_object_id of an already-stored object, e.g. from core_upload's complete action). The object schema must be registered (`CitedObject` kind — discover it via the `proxiima://schemas{?kind}` resource)."
+        description = "Cite an artifact by cited_object_id or supply all three object_* fields inline."
     )]
     pub citation: Option<RememberCitation>,
     #[serde(default)]
-    #[schemars(description = "Memory space key from core_memory_spaces. Omit for current owner.")]
+    #[schemars(description = super::SPACE_DOC)]
     pub space: Option<String>,
     #[serde(default)]
-    #[schemars(
-        description = "RFC3339 time this was originally observed, for imports. Stored as the Fact's occurred_at and returned on every read; at most 5 minutes in the future. Search by occurred_at with time_basis=observed. Default ordering and versioning use write time. Omit for now."
-    )]
+    #[schemars(description = super::OBSERVED_AT_DOC)]
     pub observed_at: Option<String>,
     #[serde(default)]
-    #[schemars(
-        description = "Optional lexical language of the content: a PostgreSQL text-search configuration name (e.g. 'german'), an ISO 639 / BCP-47 code (e.g. 'de', 'de-DE'), or 'auto' to detect it from title+body (an unreliable detection falls back to the database default). Affects lexical search tokenisation only; embeddings are language-agnostic. Omit for the database default."
-    )]
+    #[schemars(description = super::LANGUAGE_DOC)]
     pub language: Option<String>,
 }
 
@@ -70,21 +66,19 @@ pub struct RememberArgs {
 pub struct RememberCitation {
     #[serde(default)]
     #[schemars(
-        description = "Id of an ALREADY-STORED cited object to cite by reference (e.g. from core_upload's complete action or a citation read-back), as a bare UUID. Mutually exclusive with the three object_* fields. The object must belong to the Fact's owner."
+        description = "Existing object UUID from this owner, e.g. from a completed upload."
     )]
     pub cited_object_id: Option<String>,
     #[serde(default)]
-    #[schemars(
-        description = "Schema id of the cited external object (a registered `CitedObject` schema — discover via `proxiima://schemas{?kind}`). For an inline citation, required together with object_schema_version and object_payload; omit all three when citing by cited_object_id."
-    )]
+    #[schemars(description = "Registered CitedObject schema from proxiima://schemas{?kind}.")]
     pub object_schema_id: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Version of the cited-object schema (inline citation only).")]
+    #[schemars(description = "Inline schema version.")]
     pub object_schema_version: Option<u32>,
     #[serde(default)]
     #[schemars(
         schema_with = "any_json_value",
-        description = "The cited object payload as JSON, conforming to its schema (inline citation only)."
+        description = "Inline JSON matching the schema."
     )]
     pub object_payload: Option<serde_json::Value>,
 }

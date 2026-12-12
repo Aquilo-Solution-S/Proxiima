@@ -5,6 +5,23 @@ namespace Proxiima.Admission
 /-- Maximum characters in a trimmed explicit request key. -/
 def requestKeyMax : Nat := 180
 
+/-- Maximum conversation turns in one atomic import into a single space. -/
+def utteranceBatchMax : Nat := 100
+
+/-- Maximum combined UTF-8 bytes of decoded string values, including space and per-turn metadata, before trimming. -/
+def utteranceBatchBytes : Nat := 1048576
+
+/-- Require one to utteranceBatchMax turns within utteranceBatchBytes with distinct trimmed keys. -/
+def admitUtteranceBatch : (countInRange : Bool) → (bytesInRange : Bool) → (distinctKeys : Bool) → Bool
+  | true, true, true => true
+  | true, true, false | true, false, true | true, false, false
+  | false, true, true | false, true, false | false, false, true | false, false, false => false
+
+/-- A repeated request key cannot enter the transaction, even for equal text. -/
+theorem duplicate_turn_refused (countInRange bytesInRange : Bool) :
+    admitUtteranceBatch countInRange bytesInRange false = false := by
+  cases countInRange <;> cases bytesInRange <;> decide
+
 /-- Maximum remembered Facts in one episode. -/
 def episodeRememberMax : Nat := 16
 

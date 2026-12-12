@@ -32,7 +32,7 @@ It returns a Perspective UUID. A reason and a confidence are a judgment, and a j
 
 ## Memory spaces
 
-In multi-space hosts, call `core_memory_spaces` before durable memory writes. Use a returned `space` key in `core_remember`, `core_record_utterance`, `core_recall`, `core_search_memories`, `core_derive`, and `core_interpret`; hydrate a memory by reading `proxiima://memory/{id}`. Omitted `space` preserves the current bound owner. Space keys are selectors only; every write/read is re-authorized by the server. A cross-space derivation or interpretation may ground in readable handles outside the selected write space.
+In multi-space hosts, call `core_memory_spaces` before durable memory writes. Use a returned `space` key in `core_remember`, `core_record_utterance`, `core_record_utterance_batch`, `core_recall`, `core_search_memories`, `core_derive`, and `core_interpret`; hydrate a memory by reading `proxiima://memory/{id}`. Omitted `space` preserves the current bound owner. Space keys are selectors only; every write/read is re-authorized by the server. A cross-space derivation or interpretation may ground in readable handles outside the selected write space.
 
 ## What to capture → which tool
 
@@ -62,6 +62,10 @@ The kind follows the write that produced the row; nobody picks one.
 | `read` | your host, from the memories your session read before the write; no tool argument | new memory → each memory read |
 
 `core_interpret` writes no edge of its own: its `subjects` are payload fields of the interpretation Perspective, so they arrive as `reference` entries.
+
+## Importing conversations
+
+Use `core_record_utterance_batch` to import conversation history into one space. Give each turn a distinct stable key and its original `observed_at` when known. Results follow input order. If a turn fails, the whole batch rolls back. After a lost reply, retry with the same keys even if you regroup the turns.
 
 ## Idempotency
 
