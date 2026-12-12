@@ -6600,7 +6600,13 @@ stateDiagram-v2
 
 - seriesHandle
 - createdAt
+- occurredAt
 - admissionId
+
+**Search time basis**: Search windows and recency use creation time by default or observation time for local Facts.
+
+- created
+- observed
 
 **Cursor encoding**: The two wire encodings of a cursor envelope.
 
@@ -6712,8 +6718,6 @@ stateDiagram-v2
 **max remote reads per store** = 8: The maximum concurrent origin reads per store in a batch.
 
 **goal page keys** = \[seriesHandle, admissionId]: The Goal keyset puts its stable series handle before the version ID.
-
-**search recency keys** = \[createdAt, admissionId]: A recency search resumes by creation time and then by admission ID.
 
 **cursor encoding** = \[json, unpaddedBase64Url]: Serialize the envelope as JSON and encode its bytes as unpadded base64url.
 
@@ -6831,6 +6835,13 @@ stateDiagram-v2
 | no | no | no |
 
 - asks remote stores: A page past the newest row, a continuation that reuses the local cursor or a listing that skips its newest rows, asks no remote store; only the first page asks them for hits.
+
+| search time basis | search recency keys |
+| --- | --- |
+| created | \[createdAt, admissionId] |
+| observed | \[occurredAt, admissionId] |
+
+- search recency keys: A recency search resumes by the selected timestamp and then by admission ID.
 
 | cursor input | cursor binding |
 | --- | --- |
@@ -6990,6 +7001,10 @@ stateDiagram-v2
 | leftOut | no |
 
 - question reads schema: Recall's question search reads a schema only when it is a search surface declared searched.
+
+✓ **search recency breaks ties**: Both clocks break timestamp ties by exact admission, including batched imports.
+
+`∀ (basis : Proxiima.Query.SearchTimeBasis), ∃ stamp, Proxiima.Query.searchRecencyKeys basis = [stamp, Proxiima.Query.DescendingPageKey.admissionId]`
 
 ✓ **goal memory pins select only goals**: An evidence or motivation lookup cannot widen to memories or a mixed stream.
 
@@ -7867,14 +7882,16 @@ a search takes, never what it answers.
 
 - warns on lexical degradation: Warn a spiice caller when a nonempty hybrid page has no positive semantic score.
 
-| hybrid fusion | recency | candidate horizon |
+| search mode | recency | candidate horizon |
 | --- | --- | --- |
-| yes | yes | fixed |
-| yes | no | fixed |
-| no | yes | recencyKeyset |
-| no | no | depthPlusPage |
+| lexical | yes | recencyKeyset |
+| lexical | no | depthPlusPage |
+| semantic | yes | fixed |
+| semantic | no | depthPlusPage |
+| hybrid | yes | fixed |
+| hybrid | no | fixed |
 
-- candidate horizon: Hybrid fixes its horizon, pure relevance widens within the cap, and pure recency applies its keyset.
+- candidate horizon: The effective mode determines which candidates can be sought before ranking.
 
 | iterative scan | hnsw settings |
 | --- | --- |
@@ -7947,6 +7964,10 @@ a search takes, never what it answers.
 ✓ **metadata needs the exact generation**: An owner or head update aimed at another generation never lands, whatever its revision.
 
 `∀ (revision : Proxiima.Search.Compared), Proxiima.Search.metadataLands Proxiima.Search.Compared.older revision = false ∧ Proxiima.Search.metadataLands Proxiima.Search.Compared.newer revision = false`
+
+✓ **recency horizon**: Only lexical search can seek by time before choosing candidates.
+
+`∀ (mode : Proxiima.Search.SearchMode), Proxiima.Search.candidateHorizon mode true = Proxiima.Search.CandidateHorizon.fixed ↔ mode ≠ Proxiima.Search.SearchMode.lexical`
 
 ## Tool surface
 

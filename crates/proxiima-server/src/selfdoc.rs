@@ -840,8 +840,10 @@ fn push_search_arguments(out: &mut String, s: Surface) {
         "Filters: `kind` (omit for all kinds), `schema_id`{schemas}, \
          `exclude_schema_ids` (removed before paging), `tags` (matched in stored form, trimmed \
          and lowercased, so `Rust` and `rust` filter alike; empty means no tag filter) with \
-         `tag_match` `any` or `all`, and `since` and `until` (inclusive `created_at` bounds, \
-         RFC 3339). `min_score` (0..=1, needs a query) is the raw relevance floor, applied to \
+         `tag_match` `any` or `all`, and `since` and `until` (inclusive RFC 3339 bounds). \
+         Bounds and recency use `created_at` by default. To find local \
+         Facts by observation time, pass `time_basis` set to `observed`. This selects Facts and \
+         uses `occurred_at`, even for later imports. Observation bounds accept up to nine fractional digits. `min_score` (0..=1, needs a query) is the raw relevance floor, applied to \
          either leg before hybrid fusion or to the sole leg in lexical or semantic mode. \
          `semantic_weight` (0..=1, default 0.5, needs a hybrid query) puts the complement on \
          the lexical leg.\n\n",

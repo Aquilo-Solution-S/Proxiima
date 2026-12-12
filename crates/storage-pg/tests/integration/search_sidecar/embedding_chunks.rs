@@ -148,6 +148,7 @@ async fn chunk_clusters_do_not_spend_distinct_memory_limit_or_cursor() -> TestRe
         assert!(first_page.has_more);
         let last = first_page.results.last().expect("full first page");
         req.after = Some(SearchCursor::Relevance {
+            time_basis: req.time_basis,
             score_bits: last.score.to_bits(),
             memory_id: last.memory_id,
             seen: 2,

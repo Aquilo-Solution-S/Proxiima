@@ -79,8 +79,7 @@
 use proxiima_core::storage_ports::MemoryReadPort;
 use proxiima_core::test_fixtures::owner_scope_for_tests;
 use proxiima_core::verbs::query::{
-    EntityKind, MemorySearchPage, MemorySearchRequest, SearchMode, SearchOrder, SupersessionStatus,
-    TagMatch,
+    EntityKind, MemorySearchPage, MemorySearchRequest, SearchMode, SearchOrder, TagMatch,
 };
 use proxiima_core::verbs::schema::MemorySearchProjection;
 use proxiima_core::{OwnerId, UserId};
@@ -447,27 +446,17 @@ async fn seed(
 }
 
 fn request(read_owners: Vec<OwnerId>, query: &str, order: SearchOrder) -> MemorySearchRequest {
+    let first = read_owners[0];
     MemorySearchRequest {
-        skip: 0,
-        scope: proxiima_core::verbs::query::MemorySearchScope::Owner(read_owners[0]),
         read_owners,
-        query: Some(query.into()),
-        mode: SearchMode::Lexical,
-        supersession: SupersessionStatus::HeadsOnly,
-        limit: 8,
         kind: Some(EntityKind::Fact),
-        schema_id: None,
-        exclude_schema_ids: Vec::new(),
-        tags: Vec::new(),
-        tag_match: TagMatch::Any,
-        since: None,
-        until: None,
         order,
-        min_score: None,
-        semantic_weight: None,
-        after: None,
-        route_revisions: Vec::new(),
-        semantic: None,
+        ..MemorySearchRequest::matching(
+            proxiima_core::verbs::query::MemorySearchScope::Owner(first),
+            query.into(),
+            SearchMode::Lexical,
+            8,
+        )
     }
 }
 

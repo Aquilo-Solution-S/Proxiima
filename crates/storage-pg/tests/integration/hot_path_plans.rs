@@ -10,8 +10,7 @@ use proxiima_core::storage_ports::PinTargetKind;
 use proxiima_core::test_fixtures::owner_scope_for_tests;
 use proxiima_core::verbs::query::SidecarAtom;
 use proxiima_core::verbs::query::{
-    EntityKind, MemorySearchRequest, QueryRequest, SearchMode, SearchOrder, SupersessionStatus,
-    TagMatch,
+    EntityKind, MemorySearchRequest, QueryRequest, SearchMode, SupersessionStatus,
 };
 use proxiima_core::verbs::schema::MemorySearchProjection;
 use proxiima_core::{
@@ -63,26 +62,14 @@ fn note_projection() -> MemorySearchProjection {
 
 fn search_req(owner: OwnerId) -> MemorySearchRequest {
     MemorySearchRequest {
-        skip: 0,
-        scope: proxiima_core::verbs::query::MemorySearchScope::Owner(owner),
         read_owners: vec![owner],
-        query: Some("needle".into()),
-        mode: SearchMode::Lexical,
-        supersession: SupersessionStatus::HeadsOnly,
-        limit: 8,
         kind: Some(EntityKind::Fact),
-        schema_id: None,
-        exclude_schema_ids: Vec::new(),
-        tags: Vec::new(),
-        tag_match: TagMatch::Any,
-        since: None,
-        until: None,
-        order: SearchOrder::Relevance,
-        min_score: None,
-        semantic_weight: None,
-        after: None,
-        route_revisions: Vec::new(),
-        semantic: None,
+        ..MemorySearchRequest::matching(
+            proxiima_core::verbs::query::MemorySearchScope::Owner(owner),
+            "needle".into(),
+            SearchMode::Lexical,
+            8,
+        )
     }
 }
 

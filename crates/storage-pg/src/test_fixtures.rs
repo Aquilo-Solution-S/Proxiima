@@ -1317,6 +1317,7 @@ pub struct TestNote {
     language: String,
     handle: Option<Uuid>,
     blob_id: Option<Uuid>,
+    occurred_at: Option<time::OffsetDateTime>,
 }
 
 impl TestNote {
@@ -1335,6 +1336,7 @@ impl TestNote {
                 .to_owned(),
             handle: None,
             blob_id: None,
+            occurred_at: None,
         }
     }
 
@@ -1349,6 +1351,13 @@ impl TestNote {
     #[must_use]
     pub fn blob(mut self, blob_id: Uuid) -> Self {
         self.blob_id = Some(blob_id);
+        self
+    }
+
+    /// Record a backdated observation.
+    #[must_use]
+    pub fn occurred_at(mut self, at: time::OffsetDateTime) -> Self {
+        self.occurred_at = Some(at);
         self
     }
 
@@ -1380,6 +1389,9 @@ impl TestNote {
         let mut command = FactWriteCommand::from_payload("test-note", &self.note);
         // `agent-note-v1` is a per-row language policy: the write names one.
         command.lexical_language = Some(self.language);
+        if let Some(at) = self.occurred_at {
+            command = command.occurred_at(at);
+        }
         command.handle = self.handle;
         command.blob_id = self.blob_id;
         let authorized = proxiima_core::verbs::fact_ingest::AuthorizedFactWrite::new_for_tests(

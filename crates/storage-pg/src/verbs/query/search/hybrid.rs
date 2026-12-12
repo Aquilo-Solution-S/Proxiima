@@ -272,12 +272,14 @@ mod tests {
                 let count = u32::try_from(seen.len()).expect("bounded window");
                 req.after = Some(match order {
                     SearchOrder::Relevance => SearchCursor::Relevance {
+                        time_basis: req.time_basis,
                         score_bits: last.score.to_bits(),
                         memory_id: last.memory_id,
                         seen: count,
                     },
                     SearchOrder::Recency => SearchCursor::Recency {
-                        created_at: last.created_at,
+                        time_basis: req.time_basis,
+                        recency_at: last.created_at,
                         memory_id: last.memory_id,
                         seen: count,
                     },

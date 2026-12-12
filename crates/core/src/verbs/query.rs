@@ -112,6 +112,60 @@ pub enum SearchOrder {
     Recency,
 }
 
+/// Clock used for inclusive search bounds and recency ordering.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum SearchTimeBasis {
+    #[default]
+    Created,
+    Observed,
+}
+
+impl SearchTimeBasis {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "Serde passes a reference to skip_serializing_if"
+    )]
+    fn is_created(&self) -> bool {
+        matches!(self, Self::Created)
+    }
+
+    /// Resolve an omitted kind before selecting the participating schemas.
+    ///
+    /// # Errors
+    /// Only Facts have an occurrence time.
+    pub fn search_kind(self, kind: Option<EntityKind>) -> Result<Option<EntityKind>, &'static str> {
+        match self {
+            Self::Created => Ok(kind),
+            Self::Observed => match kind {
+                Some(EntityKind::Fact) | None => Ok(Some(EntityKind::Fact)),
+                Some(EntityKind::Abstraction | EntityKind::Perspective | EntityKind::Goal) => {
+                    Err("time_basis=observed requires Facts")
+                }
+            },
+        }
+    }
+
+    /// An absent occurrence is never replaced with the version's creation time.
+    #[must_use]
+    pub fn timestamp(self, row: &MemorySearchResult) -> Option<time::OffsetDateTime> {
+        match self {
+            Self::Created => Some(row.created_at),
+            Self::Observed => row.occurred_at,
+        }
+    }
+}
+
 /// Hard per-page cap on memory search results. Callers page past it
 /// with [`MemorySearchRequest::after`] / the MCP-level cursor.
 pub const MAX_SEARCH_PAGE_LIMIT: u32 = crate::ledger!(Proxiima.Search.pageSizeMax);
@@ -140,7 +194,8 @@ pub const DEFAULT_HYBRID_SEMANTIC_WEIGHT: f32 = {
 /// Upper bound on [`SearchCursor::Relevance`] depth (`seen`). Relevance
 /// keysets in pure lexical and semantic modes grow their overfetch with
 /// depth. Hybrid keeps a fixed candidate window and ends at its boundary.
-/// Pure-mode recency keysets push into SQL and page without a depth cap.
+/// Recency cursors have no depth cap. Semantic recency pages
+/// within the fixed similarity window.
 pub const MAX_RELEVANCE_SEARCH_DEPTH: u32 = crate::ledger!(Proxiima.Search.relevanceDepthMax);
 
 /// Whether a finite score lies in the closed search interval.
@@ -151,21 +206,26 @@ pub fn valid_search_score(score: f32) -> bool {
     (f32::from(FLOOR)..=f32::from(CEILING)).contains(&score)
 }
 
-/// Resume point for paged memory search. The variant must match the
-/// request's `order`. A `Relevance` cursor carries the fused score of
+/// Resume point for paged memory search. Both `order` and `time_basis`
+/// must match the request. A `Relevance` cursor carries the score of
 /// the last emitted row as exact bits ([`f32::to_bits`]) plus the total
-/// rows already emitted (`seen`). Pure modes widen their candidate window
-/// with depth and push `Recency` keysets into SQL. Hybrid computes one fixed
-/// window for both orders, then applies either cursor after rank fusion.
+/// rows already emitted (`seen`). A `Recency` cursor uses the selected
+/// timestamp and exact version ID. Hybrid applies either cursor after fusion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SearchCursor {
     Relevance {
+        #[serde(default, skip_serializing_if = "SearchTimeBasis::is_created")]
+        time_basis: SearchTimeBasis,
         score_bits: u32,
         memory_id: MemoryId,
         seen: u32,
     },
     Recency {
-        created_at: time::OffsetDateTime,
+        #[serde(default, skip_serializing_if = "SearchTimeBasis::is_created")]
+        time_basis: SearchTimeBasis,
+        /// Selected timestamp. Existing creation-time tokens retain their wire key.
+        #[serde(rename = "created_at")]
+        recency_at: time::OffsetDateTime,
         memory_id: MemoryId,
         seen: u32,
     },
@@ -179,6 +239,23 @@ impl SearchCursor {
             Self::Relevance { .. } => SearchOrder::Relevance,
             Self::Recency { .. } => SearchOrder::Recency,
         }
+    }
+
+    /// # Errors
+    /// A cursor can resume only the ordering and clock that produced it.
+    pub fn check_order(
+        self,
+        order: SearchOrder,
+        basis: SearchTimeBasis,
+    ) -> Result<(), &'static str> {
+        if self.order() != order {
+            return Err("search cursor order does not match request order");
+        }
+        let (Self::Recency { time_basis, .. } | Self::Relevance { time_basis, .. }) = self;
+        if time_basis != basis {
+            return Err("search cursor time basis does not match request time basis");
+        }
+        Ok(())
     }
 
     /// Total results emitted by the pages before this cursor.
@@ -225,6 +302,8 @@ pub struct MemorySearchRequest {
     pub tags: Vec<String>,
     #[serde(default)]
     pub tag_match: TagMatch,
+    #[serde(default, skip_serializing_if = "SearchTimeBasis::is_created")]
+    pub time_basis: SearchTimeBasis,
     #[serde(default)]
     pub since: Option<time::OffsetDateTime>,
     #[serde(default)]
@@ -270,6 +349,48 @@ pub struct MemorySearchRequest {
     pub route_revisions: Vec<(OwnerId, Option<u64>)>,
 }
 
+impl MemorySearchRequest {
+    /// List current memories in one scope, newest write first.
+    #[must_use]
+    pub fn listing(scope: MemorySearchScope, limit: u32) -> Self {
+        Self {
+            scope,
+            read_owners: Vec::new(),
+            query: None,
+            mode: SearchMode::Lexical,
+            supersession: default_supersession_status(),
+            limit,
+            kind: None,
+            schema_id: None,
+            exclude_schema_ids: Vec::new(),
+            tags: Vec::new(),
+            tag_match: TagMatch::default(),
+            time_basis: SearchTimeBasis::default(),
+            since: None,
+            until: None,
+            order: SearchOrder::Recency,
+            min_score: None,
+            semantic_weight: None,
+            after: None,
+            skip: 0,
+            semantic: None,
+            route_revisions: Vec::new(),
+        }
+    }
+
+    /// Search current memories by relevance. Supply the embedded query and
+    /// route revisions before dispatching a vector search to storage.
+    #[must_use]
+    pub fn matching(scope: MemorySearchScope, query: String, mode: SearchMode, limit: u32) -> Self {
+        Self {
+            query: Some(query),
+            mode,
+            order: SearchOrder::Relevance,
+            ..Self::listing(scope, limit)
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MemorySearchResult {
     pub memory_id: MemoryId,
@@ -289,8 +410,8 @@ pub struct MemorySearchResult {
     pub schema_id: SchemaId,
     pub created_at: time::OffsetDateTime,
     /// When the observation occurred (`memory.occurred_at`): `Some` for
-    /// every Fact, `None` for an Abstraction or Perspective. Ranking,
-    /// recency and cursors still follow `created_at`.
+    /// every Fact, `None` for an Abstraction or Perspective. Time bounds
+    /// and recency order follow the requested time basis.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub occurred_at: Option<time::OffsetDateTime>,
     pub snippet: String,
@@ -311,9 +432,10 @@ pub struct MemorySearchResult {
 /// scan hit its per-owner candidate cap (`recency_resume_before` is `Some`,
 /// possibly with an empty `results` slice when every scanned candidate fell
 /// below `min_score`) and older unscanned rows may still match. Hybrid ends
-/// at the union of two fixed candidate windows in both orders. Pure-mode
-/// relevance may exhaust its overfetch cap at depth; pure-mode recency
-/// keysets are exact unless `min_score` exhausts the spiice's declared
+/// at the union of two fixed candidate windows in both orders. Semantic
+/// recency pages within a fixed similarity window. Pure-mode
+/// relevance may exhaust its overfetch cap at depth. A lexical recency
+/// scan can stop when `min_score` exhausts the spiice's declared
 /// candidate scan cap, in which case `candidate_bound` reports
 /// [`crate::storage_ports::CandidateBound::Bounded`] and
 /// `recency_resume_before` carries the resume boundary.
@@ -324,7 +446,7 @@ pub struct MemorySearchPage {
     #[serde(skip)]
     pub candidate_bound: crate::storage_ports::CandidateBound,
     /// When a bounded recency scan hit its per-owner candidate cap before
-    /// filling the page, the newest `(created_at, memory_id)` boundary through
+    /// filling the page, the newest `(recency timestamp, memory_id)` boundary through
     /// which every searched owner was completely examined so callers can emit
     /// `has_more = true` and resume strictly before this boundary with no
     /// skipped or duplicated rows.

@@ -4,7 +4,7 @@ use proxiima_core::storage_ports::{
 };
 use proxiima_core::verbs::query::{
     MemoryLineageRequest, MemoryLineageResponse, MemorySearchPage, MemorySearchRequest,
-    QueryRequest, QueryResponse,
+    QueryRequest, QueryResponse, SearchTimeBasis,
 };
 use proxiima_core::{
     AuthorDerivedOutcome, AuthorDerivedRequest, MemoryGraphIdentity, MemoryGraphPayloadRow,
@@ -221,6 +221,26 @@ impl MemoryAuthoringPort for PgStorage {
         })
         .await
     }
+}
+
+// PostgreSQL stores whole occurrence ticks. Round both inclusive bounds
+// inward before binding them so an instant between ticks matches no rows.
+fn align_observation_bounds(req: &mut MemorySearchRequest) -> Result<(), StorageError> {
+    const TICK_NS: u32 = proxiima_core::ledger!(Proxiima.Memory.occurrenceQuantumNanoseconds);
+    if let Some(since) = &mut req.since {
+        let ns = since.nanosecond();
+        let advance = ns.next_multiple_of(TICK_NS) - ns;
+        *since = since
+            .checked_add(time::Duration::nanoseconds(i64::from(advance)))
+            .ok_or_else(|| {
+                StorageError::ConstraintViolation("since exceeds the last observation tick".into())
+            })?;
+    }
+    if let Some(until) = &mut req.until {
+        let remainder = until.nanosecond() % TICK_NS;
+        *until -= time::Duration::nanoseconds(i64::from(remainder));
+    }
+    Ok(())
 }
 
 #[async_trait::async_trait]
@@ -470,6 +490,13 @@ impl MemoryReadPort for PgStorage {
                     .await
                     .map_err(crate::error::map_err)?;
             let mut req = req.clone();
+            req.kind = req
+                .time_basis
+                .search_kind(req.kind)
+                .map_err(|why| StorageError::ConstraintViolation(why.into()))?;
+            if req.time_basis == SearchTimeBasis::Observed {
+                align_observation_bounds(&mut req)?;
+            }
             req.read_owners
                 .retain(|owner| authenticated_owners.contains(&owner.into_inner()));
             verbs::query::search_memories_on_connection(
@@ -795,5 +822,22 @@ impl MemoryInspectPort for PgStorage {
             verbs::consolidate::load_series_head_on_connection(&mut tx, read_owners, memory_id)
                 .await;
         crate::owner_scope::finish_transaction(tx, result).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proxiima_core::verbs::query::MemorySearchScope;
+
+    #[test]
+    fn lower_bound_past_the_last_whole_tick_is_refused() {
+        let mut req = MemorySearchRequest::listing(MemorySearchScope::Readable, 1);
+        req.time_basis = SearchTimeBasis::Observed;
+        req.since = Some(time::PrimitiveDateTime::MAX.assume_utc());
+        assert!(matches!(
+            align_observation_bounds(&mut req),
+            Err(StorageError::ConstraintViolation(_))
+        ));
     }
 }

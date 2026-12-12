@@ -15,8 +15,7 @@ use proxiima_core::storage_ports::{
 };
 use proxiima_core::test_fixtures::owner_scope_for_tests;
 use proxiima_core::verbs::query::{
-    EntityKind, MemorySearchRequest, MemorySearchScope, SearchMode, SearchOrder,
-    SupersessionStatus, TagMatch,
+    EntityKind, MemorySearchRequest, MemorySearchScope, SearchMode, SupersessionStatus, TagMatch,
 };
 use proxiima_core::{
     EmbeddingDim, EmbeddingSpace, MemoryId, OwnerId, SpaceVector, StorageError, UserId,
@@ -55,26 +54,18 @@ fn search(
     supersession: SupersessionStatus,
 ) -> MemorySearchRequest {
     MemorySearchRequest {
-        skip: 0,
-        scope: MemorySearchScope::Owner(owner),
         read_owners: vec![owner],
-        query: Some("lighthouse".into()),
-        mode,
         supersession,
-        limit: 10,
         kind: Some(EntityKind::Fact),
-        schema_id: None,
-        exclude_schema_ids: Vec::new(),
         tags: vec!["wanted".into()],
         tag_match: TagMatch::All,
-        since: None,
-        until: None,
-        order: SearchOrder::Relevance,
-        min_score: None,
-        semantic_weight: None,
-        after: None,
         semantic: Some(vector(1.0)),
-        route_revisions: Vec::new(),
+        ..MemorySearchRequest::matching(
+            MemorySearchScope::Owner(owner),
+            "lighthouse".into(),
+            mode,
+            10,
+        )
     }
 }
 

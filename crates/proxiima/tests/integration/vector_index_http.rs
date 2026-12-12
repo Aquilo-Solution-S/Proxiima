@@ -846,30 +846,18 @@ async fn put_batch_validates_and_sizes_entries_on_exact_bytes_before_sending() {
 
 fn semantic_request_for(owner: OwnerId) -> proxiima_core::verbs::query::MemorySearchRequest {
     use proxiima_core::verbs::query::{
-        MemorySearchRequest, MemorySearchScope, SearchMode, SearchOrder, SupersessionStatus,
-        TagMatch,
+        MemorySearchRequest, MemorySearchScope, SearchMode, TagMatch,
     };
     MemorySearchRequest {
-        skip: 0,
-        scope: MemorySearchScope::Owner(owner),
         read_owners: vec![owner],
-        query: Some("index result".into()),
-        mode: SearchMode::Semantic,
-        supersession: SupersessionStatus::HeadsOnly,
-        limit: 5,
-        kind: None,
-        schema_id: None,
-        exclude_schema_ids: Vec::new(),
-        tags: vec![],
         tag_match: TagMatch::All,
-        since: None,
-        until: None,
-        order: SearchOrder::Relevance,
-        min_score: None,
-        semantic_weight: None,
-        after: None,
-        route_revisions: Vec::new(),
         semantic: Some(vector([1.0, 0.0])),
+        ..MemorySearchRequest::matching(
+            MemorySearchScope::Owner(owner),
+            "index result".into(),
+            SearchMode::Semantic,
+            5,
+        )
     }
 }
 
@@ -1000,8 +988,7 @@ async fn search_refuses_an_out_of_range_score_from_the_http_index() {
     use proxiima_core::storage_ports::MemoryReadPort;
     use proxiima_core::test_fixtures::owner_scope_for_tests;
     use proxiima_core::verbs::query::{
-        MemorySearchRequest, MemorySearchScope, SearchMode, SearchOrder, SupersessionStatus,
-        TagMatch,
+        MemorySearchRequest, MemorySearchScope, SearchMode, TagMatch,
     };
     use proxiima_storage_pg::test_fixtures::{TestNote, fresh_pg_host_index};
 
@@ -1029,26 +1016,15 @@ async fn search_refuses_an_out_of_range_score_from_the_http_index() {
     let scope = owner_scope_for_tests(&[owner]);
     let registry = proxiima_core::SpiiceRegistry::new().freeze_or_panic_for_tests();
     let request = MemorySearchRequest {
-        skip: 0,
-        scope: MemorySearchScope::Owner(owner),
         read_owners: vec![owner],
-        query: Some("index result".into()),
-        mode: SearchMode::Semantic,
-        supersession: SupersessionStatus::HeadsOnly,
-        limit: 1,
-        kind: None,
-        schema_id: None,
-        exclude_schema_ids: Vec::new(),
-        tags: vec![],
         tag_match: TagMatch::All,
-        since: None,
-        until: None,
-        order: SearchOrder::Relevance,
-        min_score: None,
-        semantic_weight: None,
-        after: None,
-        route_revisions: Vec::new(),
         semantic: Some(vector([1.0, 0.0])),
+        ..MemorySearchRequest::matching(
+            MemorySearchScope::Owner(owner),
+            "index result".into(),
+            SearchMode::Semantic,
+            1,
+        )
     };
     let result = pg
         .search_memories(Some(&scope), &request, registry.search_projections())

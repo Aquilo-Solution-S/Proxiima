@@ -12,8 +12,8 @@ use crate::embedding::BoundEmbeddingClient;
 use crate::engine::SearchReadRequest;
 use crate::protocol::tool as protocol_tool;
 use crate::verbs::query::{
-    EntityKind, MemorySearchRequest, SearchCursor, SearchMode, SearchOrder, SupersessionStatus,
-    TagMatch, search_page_limit,
+    EntityKind, MemorySearchRequest, SearchCursor, SearchMode, SearchOrder, SearchTimeBasis,
+    SupersessionStatus, TagMatch, search_page_limit,
 };
 use crate::{MemoryId, MemoryKind, SchemaId, Tool};
 use crate::{ToolCtx, ToolError};
@@ -122,81 +122,75 @@ where
 pub struct SearchMemoriesArgs {
     #[schemars(
         length(min = 1, max = crate::catalog::MAX_QUERY_CHARS),
-        description = "Search text; omit with order=recency to list."
+        description = "Omit with order=recency to list."
     )]
     pub query: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Default hybrid; not allowed in a listing.")]
+    #[schemars(description = "Defaults to hybrid. Omit for lists.")]
     pub mode: Option<SearchMemoriesMode>,
     #[serde(default = "default_limit")]
-    #[schemars(range(min = 1), description = "Page size; clamped.")]
+    #[schemars(range(min = 1))]
     pub limit: u32,
     #[serde(default = "default_supersession")]
-    #[schemars(description = "heads_only (default) or all versions.")]
     pub supersession: SearchMemoriesSupersession,
     #[serde(default, deserialize_with = "search_kind")]
-    #[schemars(description = "Omit for all kinds.")]
     pub kind: Option<MemoryKind>,
     #[serde(default)]
-    #[schemars(description = "Only this schema, e.g. `core/agent-note-v1`.")]
+    #[schemars(description = "E.g. core/agent-note-v1.")]
     pub schema_id: Option<String>,
     #[serde(default)]
-    #[schemars(length(max = MAX_EXCLUDED_SCHEMA_IDS), description = "Schema ids to omit.")]
+    #[schemars(length(max = MAX_EXCLUDED_SCHEMA_IDS))]
     pub exclude_schema_ids: Vec<String>,
     #[serde(default)]
     #[schemars(
         length(max = MAX_TAGS),
-        description = "Tag filter (trimmed, lowercased); empty is none."
+        description = "Trimmed and lowercased."
     )]
     pub tags: Vec<String>,
     #[serde(default)]
-    #[schemars(description = "Match any or all of `tags`.")]
     pub tag_match: TagMatch,
     #[serde(default)]
-    #[schemars(description = "Earliest created_at (RFC 3339).")]
+    #[schemars(
+        description = "Clock for since, until and recency. Observed selects local Facts only."
+    )]
+    pub time_basis: SearchTimeBasis,
+    #[serde(default)]
+    #[schemars(description = "Inclusive RFC 3339.")]
     pub since: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Latest created_at (RFC 3339).")]
+    #[schemars(description = "Inclusive RFC 3339.")]
     pub until: Option<String>,
     #[serde(default)]
-    #[schemars(description = "recency: newest first; required to list.")]
+    #[schemars(description = "Recency lists newest first.")]
     pub order: SearchOrder,
     #[serde(default)]
-    #[schemars(description = "Needs a query: minimum raw score, 0..=1.")]
+    #[schemars(description = "Raw query score, 0 to 1.")]
     pub min_score: Option<f32>,
     #[serde(default)]
-    #[schemars(description = "Needs a hybrid query: semantic weight, 0..=1.")]
+    #[schemars(description = "Hybrid queries only, 0 to 1.")]
     pub semantic_weight: Option<f32>,
     #[serde(default)]
-    #[schemars(description = "One-hop pins: none (default), structural, or all (adds read pins).")]
+    #[schemars(description = "One hop. All includes reads.")]
     pub neighbor_edges: crate::NeighborEdges,
     #[serde(default)]
-    #[schemars(description = "Include each result's body.")]
     pub include_body: bool,
     #[serde(default)]
-    #[schemars(
-        range(min = 1),
-        description = "Body cap; default 8000, larger is clamped."
-    )]
+    #[schemars(range(min = 1), description = "Default and maximum 8000.")]
     pub body_max_chars: Option<usize>,
     #[serde(default)]
     #[schemars(
         length(max = MAX_SEARCH_SPACES),
-        description = "Space keys; empty is the current owner."
+        description = "Defaults to current owner."
     )]
     pub spaces: Vec<String>,
     #[serde(default)]
-    #[schemars(description = "Every readable space; leave `spaces` empty.")]
+    #[schemars(description = "All readable. Omit spaces.")]
     pub all_spaces: bool,
     #[serde(default)]
-    #[schemars(
-        description = "Previous page's `next_cursor`; keep query, filters, order, scores and skip unchanged."
-    )]
+    #[schemars(description = "Use next_cursor with unchanged inputs.")]
     pub cursor: Option<String>,
     #[serde(default)]
-    #[schemars(
-        description = "Listing only: start after the newest `skip` it lists; other stores are not asked."
-    )]
+    #[schemars(description = "Skip newest rows in local lists.")]
     pub skip: u32,
     /// Stores to search. Left out of the static schema: a deployment with
     /// an other-stores port renders it per caller
@@ -288,8 +282,8 @@ pub struct SearchMemoryOutput {
     #[schemars(with = "String")]
     pub created_at: time::OffsetDateTime,
     /// When the observation occurred (a backdated import's `observed_at`,
-    /// else the write time). Present on every Fact of this store; ordering
-    /// still follows `created_at`.
+    /// else the write time). Present on every Fact of this store.
+    /// Used for recency when `time_basis=observed`.
     #[serde(
         default,
         with = "time::serde::rfc3339::option",
@@ -366,24 +360,20 @@ impl Tool for SearchMemoriesTool {
             validate_body_max_chars(args.body_max_chars)?;
             crate::reject_zero_limit(Some(args.limit))?;
             validate_list_caps(&args)?;
-            let since = parse_rfc3339(args.since.as_deref(), "since")?;
-            let until = parse_rfc3339(args.until.as_deref(), "until")?;
+            let since = parse_rfc3339(args.since.as_deref(), "since", args.time_basis)?;
+            let until = parse_rfc3339(args.until.as_deref(), "until", args.time_basis)?;
             // Fold the filter the way the write side folds a stored tag, and
             // before anything reads `args.tags`: both the storage request and
             // the cursor fingerprint consume it, and a cursor must rebind to
             // the same query whichever spelling the caller sent.
             fold_tag_filter(&mut args.tags);
+            args.kind = args
+                .time_basis
+                .search_kind(args.kind.map(EntityKind::from))
+                .map_err(|why| ToolError::InvalidInput(why.into()))?
+                .and_then(MemoryKind::of);
 
-            let stores = if args.skip > 0 {
-                super::other_stores::local_window(&ctx, args.stores.as_deref())?
-            } else {
-                super::other_stores::route_search(
-                    &ctx,
-                    args.stores.as_deref(),
-                    args.schema_id.as_deref(),
-                )
-                .await?
-            };
+            let stores = search_stores(&ctx, &args).await?;
             if !stores.route.local && args.cursor.is_some() {
                 return Err(ToolError::InvalidInput(
                     "cursor: a search of other stores only has no next page".into(),
@@ -454,6 +444,20 @@ impl Tool for SearchMemoriesTool {
             }
             Ok(output)
         })
+    }
+}
+
+async fn search_stores(
+    ctx: &ToolCtx,
+    args: &SearchMemoriesArgs,
+) -> Result<super::other_stores::SearchStores, ToolError> {
+    let stores = args.stores.as_deref();
+    if args.time_basis == SearchTimeBasis::Observed {
+        super::other_stores::local_window(ctx, "time_basis=observed", stores)
+    } else if args.skip > 0 {
+        super::other_stores::local_window(ctx, "skip", stores)
+    } else {
+        super::other_stores::route_search(ctx, stores, args.schema_id.as_deref()).await
     }
 }
 
@@ -747,7 +751,7 @@ async fn search_local(
     degraded_to_lexical |= ranked.degraded_to_lexical;
     let (memories, has_more, next_cursor) = paginate_search_results(
         ctx,
-        args.order,
+        args,
         merge,
         ranked.lists,
         prepared.limit as usize,
@@ -1236,7 +1240,7 @@ async fn resume_routed_plan(
 #[allow(clippy::too_many_arguments)]
 async fn paginate_search_results(
     ctx: &ToolCtx,
-    order: SearchOrder,
+    args: &SearchMemoriesArgs,
     merge: MergeKind,
     lists: Vec<RankedList>,
     page_len: usize,
@@ -1265,7 +1269,8 @@ async fn paginate_search_results(
     let page = match merge {
         MergeKind::Keyset => paginate_merged_outputs_with_plan(
             lists.into_iter().flat_map(|list| list.rows).collect(),
-            order,
+            args.order,
+            args.time_basis,
             page_len,
             any_space_has_more,
             recency_resume_before,
@@ -1275,6 +1280,7 @@ async fn paginate_search_results(
         ),
         MergeKind::Rank => paginate_rank_fused_with_plan(
             lists,
+            args.time_basis,
             page_len,
             any_space_has_more,
             cursor_fingerprint,
@@ -1858,14 +1864,11 @@ struct RankedList {
     rows: Vec<RankedMemoryOutput>,
 }
 
-/// A wire output paired with the typed sort/cursor keys it was ranked
-/// by. The wire `memory` field is a UUID whose prefix would
-/// distort cross-kind uuid tiebreaks, and `created_at` is a formatted
-/// string — the merge across spaces must sort on the raw values that
-/// storage sorted on.
+/// Merge across spaces and mint the cursor using the same clock and UUID
+/// storage ranked by. Keep both timestamps intact in the wire output.
 struct RankedMemoryOutput {
     memory_id: uuid::Uuid,
-    created_at: time::OffsetDateTime,
+    recency_at: time::OffsetDateTime,
     output: SearchMemoryOutput,
 }
 
@@ -2084,6 +2087,7 @@ fn build_statement_request(
         exclude_schema_ids: args.exclude_schema_ids.clone(),
         tags: args.tags.clone(),
         tag_match: args.tag_match,
+        time_basis: args.time_basis,
         since: prepared.since,
         until: prepared.until,
         order: args.order,
@@ -2197,7 +2201,13 @@ async fn search_statement(
                 })?;
             let memory_id = row.memory_id;
             let citation = citations.remove(&memory_id);
+            let recency_at = args.time_basis.timestamp(&row).ok_or_else(|| {
+                ToolError::Storage(crate::StorageError::Internal(
+                    "observed search returned a memory without an occurrence".into(),
+                ))
+            })?;
             Ok(ranked_hit(
+                recency_at,
                 space,
                 row,
                 payloads.get(&memory_id.into_inner()),
@@ -2231,6 +2241,7 @@ fn paginate_merged_outputs(
     paginate_merged_outputs_with_plan(
         all_memories,
         order,
+        SearchTimeBasis::Created,
         page_len,
         any_space_has_more,
         None,
@@ -2244,6 +2255,7 @@ fn paginate_merged_outputs(
 fn paginate_merged_outputs_with_plan(
     mut all_memories: Vec<RankedMemoryOutput>,
     order: SearchOrder,
+    time_basis: SearchTimeBasis,
     page_len: usize,
     any_space_has_more: bool,
     recency_resume_before: Option<(time::OffsetDateTime, MemoryId)>,
@@ -2258,7 +2270,7 @@ fn paginate_merged_outputs_with_plan(
         && matches!(order, SearchOrder::Recency)
     {
         all_memories
-            .retain(|item| (item.created_at, item.memory_id) >= (resume.0, resume.1.into_inner()));
+            .retain(|item| (item.recency_at, item.memory_id) >= (resume.0, resume.1.into_inner()));
         // When a full page already exists at or newer than `resume`, the last
         // emitted row is >= `resume` and must be the cursor so hits between the
         // last emitted row and `resume` from other statements are never skipped.
@@ -2277,7 +2289,8 @@ fn paginate_merged_outputs_with_plan(
             .map_or(0, |cursor| cursor.seen())
             .saturating_add(u32::try_from(all_memories.len()).unwrap_or(u32::MAX));
         let cursor = SearchCursor::Recency {
-            created_at: resume_at,
+            time_basis,
+            recency_at: resume_at,
             memory_id: resume_id,
             seen,
         };
@@ -2296,12 +2309,14 @@ fn paginate_merged_outputs_with_plan(
             .saturating_add(u32::try_from(all_memories.len()).unwrap_or(u32::MAX));
         let cursor = match order {
             SearchOrder::Relevance => SearchCursor::Relevance {
+                time_basis,
                 score_bits: last.output.score.to_bits(),
                 memory_id: MemoryId::new(last.memory_id),
                 seen,
             },
             SearchOrder::Recency => SearchCursor::Recency {
-                created_at: last.created_at,
+                time_basis,
+                recency_at: last.recency_at,
                 memory_id: MemoryId::new(last.memory_id),
                 seen,
             },
@@ -2341,11 +2356,19 @@ fn paginate_rank_fused(
     any_space_has_more: bool,
     fingerprint: &str,
 ) -> (Vec<SearchMemoryOutput>, bool, Option<String>) {
-    paginate_rank_fused_with_plan(lists, page_len, any_space_has_more, fingerprint, || None)
+    paginate_rank_fused_with_plan(
+        lists,
+        SearchTimeBasis::Created,
+        page_len,
+        any_space_has_more,
+        fingerprint,
+        || None,
+    )
 }
 
 fn paginate_rank_fused_with_plan(
     lists: Vec<RankedList>,
+    time_basis: SearchTimeBasis,
     page_len: usize,
     any_space_has_more: bool,
     fingerprint: &str,
@@ -2373,6 +2396,7 @@ fn paginate_rank_fused_with_plan(
             let position = &mut positions[*index].1;
             position.consumed = position.consumed.saturating_add(1);
             position.after = Some(SearchCursor::Relevance {
+                time_basis,
                 score_bits: row.output.score.to_bits(),
                 memory_id: MemoryId::new(row.memory_id),
                 seen: position.consumed,
@@ -2412,10 +2436,10 @@ fn sort_ranked_outputs(memories: &mut [RankedMemoryOutput], order: SearchOrder) 
                 .total_cmp(&a.output.score)
                 .then_with(|| b.memory_id.cmp(&a.memory_id))
         }),
-        // `Proxiima.Query.searchRecencyKeys`.
+        // `Proxiima.Query.searchRecencyKeys` and `Proxiima.Query.search_recency_breaks_ties`.
         SearchOrder::Recency => memories.sort_by(|a, b| {
-            b.created_at
-                .cmp(&a.created_at)
+            b.recency_at
+                .cmp(&a.recency_at)
                 .then_with(|| b.memory_id.cmp(&a.memory_id))
         }),
     }
@@ -2739,7 +2763,13 @@ fn query_fingerprint_from_entries(
         &space_keys,
     ))
     .expect("fingerprint canon serializes");
-    crate::catalog::cursor::fingerprint(&canon)
+    // Keep creation-time fingerprints byte-for-byte compatible.
+    match args.time_basis {
+        SearchTimeBasis::Created => crate::catalog::cursor::fingerprint(&canon),
+        SearchTimeBasis::Observed => {
+            crate::catalog::cursor::fingerprint(&format!("observed:{canon}"))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2899,6 +2929,7 @@ fn effective_body_max_chars(requested: Option<usize>) -> usize {
 }
 
 fn ranked_hit(
+    recency_at: time::OffsetDateTime,
     space: &ResolvedMemorySpace,
     row: crate::verbs::query::MemorySearchResult,
     payload: Option<&crate::MemoryGraphPayloadRow>,
@@ -2907,7 +2938,6 @@ fn ranked_hit(
     citation: Option<&crate::verbs::query::FactCitationReadback>,
 ) -> RankedMemoryOutput {
     let memory_id = row.memory_id.into_inner();
-    let created_at = row.created_at;
     let tags = payload
         .and_then(|payload| payload.tags.clone())
         .unwrap_or_default();
@@ -2934,7 +2964,7 @@ fn ranked_hit(
     };
     RankedMemoryOutput {
         memory_id,
-        created_at,
+        recency_at,
         output: SearchMemoryOutput {
             fields,
             ..search_memory_output(space, row, tags, title, body, body_truncated, citation)
@@ -3023,8 +3053,20 @@ fn retain_surviving_neighbor_edges(memories: &[SearchMemoryOutput], edges: &mut 
 fn parse_rfc3339(
     raw: Option<&str>,
     field: &str,
+    basis: SearchTimeBasis,
 ) -> Result<Option<time::OffsetDateTime>, ToolError> {
     raw.map(|value| {
+        // The RFC 3339 parser silently discards digits beyond nanoseconds.
+        // Losing a nonzero digit could move an inclusive bound onto a Fact.
+        if basis == SearchTimeBasis::Observed
+            && value.split_once('.').is_some_and(|(_, fraction)| {
+                fraction.bytes().take_while(u8::is_ascii_digit).count() > 9
+            })
+        {
+            return Err(ToolError::InvalidInput(format!(
+                "{field} accepts at most nine fractional second digits for observed searches"
+            )));
+        }
         time::OffsetDateTime::parse(value, &Rfc3339).map_err(|err| {
             ToolError::InvalidInput(format!("{field} must be an RFC3339 timestamp: {err}"))
         })

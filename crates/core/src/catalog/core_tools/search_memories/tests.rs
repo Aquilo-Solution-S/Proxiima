@@ -28,6 +28,7 @@ fn args(mode: SearchMemoriesMode) -> SearchMemoriesArgs {
         exclude_schema_ids: Vec::new(),
         tags: Vec::new(),
         tag_match: TagMatch::Any,
+        time_basis: super::SearchTimeBasis::Created,
         since: None,
         until: None,
         order: SearchOrder::Relevance,
@@ -99,7 +100,8 @@ fn a_cursor_continues_only_the_window_that_minted_it() {
         super::search_fingerprint(None, &window, None, None, &[])
     };
     let cursor = PageCursor::Keyset(SearchCursor::Recency {
-        created_at: time::OffsetDateTime::UNIX_EPOCH,
+        time_basis: crate::verbs::query::SearchTimeBasis::Created,
+        recency_at: time::OffsetDateTime::UNIX_EPOCH,
         memory_id: MemoryId::new(crate::new_memory_uuid(0)),
         seen: 2,
     });
@@ -331,6 +333,7 @@ fn ranked_note_hit(
     use crate::verbs::query::{EntityKind, MemorySearchResult};
 
     super::ranked_hit(
+        time::OffsetDateTime::UNIX_EPOCH,
         &crate::catalog::core_tools::memory_spaces::ResolvedMemorySpace {
             key: "current".into(),
             label: "Current owner".into(),
@@ -473,6 +476,7 @@ fn score_args_reject_out_of_range_and_non_hybrid_weight() {
 #[test]
 fn cursor_round_trips_and_rejects_foreign_or_garbled_tokens() {
     let cursor = SearchCursor::Relevance {
+        time_basis: crate::verbs::query::SearchTimeBasis::Created,
         score_bits: 0.75_f32.to_bits(),
         memory_id: MemoryId::new(crate::new_memory_uuid(0)),
         seen: 42,
@@ -726,6 +730,7 @@ fn hybrid_cursor_rejects_legacy_rank_offset_fingerprint() {
         );
         let old_cursor = encode_cursor(
             &PageCursor::Keyset(SearchCursor::Relevance {
+                time_basis: crate::verbs::query::SearchTimeBasis::Created,
                 score_bits: (0.5_f32 / 61.0_f32).to_bits(),
                 memory_id: MemoryId::new(uuid::Uuid::from_u128(1)),
                 seen: 1,
@@ -863,6 +868,7 @@ fn a_cursor_does_not_continue_a_reworded_route() {
         super::search_fingerprint(Some("needle"), &query_args, None, None, &statements(lanes))
     };
     let after = SearchCursor::Relevance {
+        time_basis: crate::verbs::query::SearchTimeBasis::Created,
         score_bits: 0.5_f32.to_bits(),
         memory_id: MemoryId::new(uuid::Uuid::from_u128(10)),
         seen: 1,
@@ -1688,7 +1694,7 @@ fn ranked_row(owner: u128, id: u128, score: f32) -> super::RankedMemoryOutput {
     let memory_id = uuid::Uuid::from_u128(id);
     super::RankedMemoryOutput {
         memory_id,
-        created_at: time::OffsetDateTime::UNIX_EPOCH,
+        recency_at: time::OffsetDateTime::UNIX_EPOCH,
         output: super::search_memory_output(
             &space,
             MemorySearchResult {
@@ -1827,6 +1833,7 @@ fn after_score(cursor: SearchCursor) -> u32 {
 fn a_cursor_of_the_other_merge_kind_is_rejected() {
     let lanes = statements(vec![lane(1, Some("m"))]);
     let keyset = PageCursor::Keyset(crate::verbs::query::SearchCursor::Relevance {
+        time_basis: crate::verbs::query::SearchTimeBasis::Created,
         score_bits: 0.5_f32.to_bits(),
         memory_id: MemoryId::new(uuid::Uuid::from_u128(1)),
         seen: 1,
@@ -4015,7 +4022,7 @@ fn mixed_recency_full_page_uses_last_emitted_row_instead_of_older_resume_frontie
     let recency_row = |owner: u128, id: u128, secs: i64| {
         let mut row = ranked_row(owner, id, 0.9);
         let ts = at(secs);
-        row.created_at = ts;
+        row.recency_at = ts;
         row.output.created_at = ts;
         row
     };
@@ -4023,10 +4030,10 @@ fn mixed_recency_full_page_uses_last_emitted_row_instead_of_older_resume_frontie
         let decoded = decode_cursor(&raw.expect("expected next_cursor"), "fp").expect("cursor");
         match decoded.keyset().expect("recency keyset") {
             SearchCursor::Recency {
-                created_at,
+                recency_at,
                 memory_id,
                 ..
-            } => (created_at, memory_id),
+            } => (recency_at, memory_id),
             SearchCursor::Relevance { .. } => panic!("expected recency cursor"),
         }
     };
@@ -4037,6 +4044,7 @@ fn mixed_recency_full_page_uses_last_emitted_row_instead_of_older_resume_frontie
     let (page1, has_more1, cursor1) = super::paginate_merged_outputs_with_plan(
         vec![recency_row(1, 100, 100)],
         SearchOrder::Recency,
+        super::SearchTimeBasis::Created,
         1,
         true,
         Some(resume_80),
@@ -4061,6 +4069,7 @@ fn mixed_recency_full_page_uses_last_emitted_row_instead_of_older_resume_frontie
     let (page2, has_more2, cursor2) = super::paginate_merged_outputs_with_plan(
         vec![recency_row(1, 90, 90)],
         SearchOrder::Recency,
+        super::SearchTimeBasis::Created,
         1,
         false,
         Some(resume_80),
@@ -4088,6 +4097,7 @@ fn mixed_recency_full_page_uses_last_emitted_row_instead_of_older_resume_frontie
     let (page3, has_more3, cursor3) = super::paginate_merged_outputs_with_plan(
         Vec::new(),
         SearchOrder::Recency,
+        super::SearchTimeBasis::Created,
         1,
         false,
         Some(resume_80),
@@ -4106,6 +4116,7 @@ fn mixed_recency_full_page_uses_last_emitted_row_instead_of_older_resume_frontie
     let (page4, has_more4, cursor4) = super::paginate_merged_outputs_with_plan(
         vec![recency_row(2, 70, 70)],
         SearchOrder::Recency,
+        super::SearchTimeBasis::Created,
         1,
         false,
         None,

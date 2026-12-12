@@ -747,6 +747,10 @@ impl Engine {
 /// the modes each knob is meaningful in. Storage re-validates the
 /// cursor/order pairing as defense in depth for direct port callers.
 fn validate_search_request(search: &MemorySearchRequest) -> Result<(), ProtocolError> {
+    search
+        .time_basis
+        .search_kind(search.kind)
+        .map_err(|why| ProtocolError::invalid_argument("kind", why))?;
     if search.query.is_none() {
         if !matches!(search.order, SearchOrder::Recency) {
             return Err(ProtocolError::invalid_argument(
@@ -818,11 +822,12 @@ fn validate_search_request(search: &MemorySearchRequest) -> Result<(), ProtocolE
             ));
         }
     }
+    if let Some(after) = search.after {
+        after
+            .check_order(search.order, search.time_basis)
+            .map_err(|why| ProtocolError::invalid_argument("cursor", why))?;
+    }
     match search.after {
-        Some(after) if after.order() != search.order => Err(ProtocolError::invalid_argument(
-            "cursor",
-            "search cursor order does not match request order",
-        )),
         Some(after @ SearchCursor::Relevance { .. })
             if after.seen() > MAX_RELEVANCE_SEARCH_DEPTH =>
         {

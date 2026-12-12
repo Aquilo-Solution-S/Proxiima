@@ -13,7 +13,7 @@ use proxiima_core::verbs::goal_write::{
 };
 use proxiima_core::verbs::query::{
     EntityKind, MemorySearchRequest, MemorySearchScope, QueryRequest, SearchMode, SearchOrder,
-    SupersessionStatus, TagMatch,
+    SupersessionStatus,
 };
 use proxiima_core::{
     AuthPath, AuthzContext, DerivedMemory, EmbeddingDim, EmbeddingSpace, FactPayload, FactWrite,
@@ -205,26 +205,13 @@ async fn goal_route_counts_latest_visible_series_once() {
         .expect("grant");
     let mut search_request = SearchReadRequest {
         search: MemorySearchRequest {
-            skip: 0,
-            scope: MemorySearchScope::Readable,
-            read_owners: Vec::new(),
-            query: Some("private successor".into()),
-            mode: SearchMode::Lexical,
-            supersession: SupersessionStatus::HeadsOnly,
-            limit: 1,
             kind: Some(EntityKind::Perspective),
-            schema_id: None,
-            exclude_schema_ids: Vec::new(),
-            tags: Vec::new(),
-            tag_match: TagMatch::default(),
-            since: None,
-            until: None,
-            order: SearchOrder::Relevance,
-            min_score: None,
-            semantic_weight: None,
-            after: None,
-            route_revisions: Vec::new(),
-            semantic: None,
+            ..MemorySearchRequest::matching(
+                MemorySearchScope::Readable,
+                "private successor".into(),
+                SearchMode::Lexical,
+                1,
+            )
         },
         include_body: false,
         neighbor_edges: proxiima::NeighborEdges::None,
@@ -313,26 +300,13 @@ async fn goal_route_counts_latest_visible_series_once() {
             &guest_auth,
             &SearchReadRequest {
                 search: MemorySearchRequest {
-                    skip: 0,
-                    scope: MemorySearchScope::Owner(owner_id),
-                    read_owners: Vec::new(),
-                    query: Some("published".into()),
-                    mode: SearchMode::Lexical,
-                    supersession: SupersessionStatus::HeadsOnly,
-                    limit: 1,
                     kind: Some(EntityKind::Perspective),
-                    schema_id: None,
-                    exclude_schema_ids: Vec::new(),
-                    tags: Vec::new(),
-                    tag_match: TagMatch::default(),
-                    since: None,
-                    until: None,
-                    order: SearchOrder::Relevance,
-                    min_score: None,
-                    semantic_weight: None,
-                    after: None,
-                    route_revisions: Vec::new(),
-                    semantic: None,
+                    ..MemorySearchRequest::matching(
+                        MemorySearchScope::Owner(owner_id),
+                        "published".into(),
+                        SearchMode::Lexical,
+                        1,
+                    )
                 },
                 include_body: false,
                 neighbor_edges: proxiima::NeighborEdges::None,
@@ -598,24 +572,8 @@ async fn a_goal_reader_searches_a_fenced_owner_at_its_minimum_revision_only() {
     let mut values = vec![0.0; EmbeddingDim::D384.width()];
     values[0] = 1.0;
     let search = |revision| MemorySearchRequest {
-        skip: 0,
-        scope: MemorySearchScope::Readable,
         read_owners: vec![owner_id],
-        query: Some("published stamp".into()),
-        mode: SearchMode::Semantic,
-        supersession: SupersessionStatus::HeadsOnly,
-        limit: 1,
         kind: Some(EntityKind::Fact),
-        schema_id: None,
-        exclude_schema_ids: Vec::new(),
-        tags: Vec::new(),
-        tag_match: TagMatch::default(),
-        since: None,
-        until: None,
-        order: SearchOrder::Relevance,
-        min_score: None,
-        semantic_weight: None,
-        after: None,
         route_revisions: vec![(owner_id, Some(revision))],
         semantic: Some(
             SpaceVector::new(
@@ -624,6 +582,12 @@ async fn a_goal_reader_searches_a_fenced_owner_at_its_minimum_revision_only() {
             )
             .expect("query vector"),
         ),
+        ..MemorySearchRequest::matching(
+            MemorySearchScope::Readable,
+            "published stamp".into(),
+            SearchMode::Semantic,
+            1,
+        )
     };
     let projections = host.engine.registry().search_projections();
     let stale = store

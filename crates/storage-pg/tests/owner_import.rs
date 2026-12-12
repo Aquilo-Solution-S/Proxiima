@@ -322,31 +322,17 @@ impl Reads {
 }
 
 fn lexical(owner: OwnerId, query: &str) -> proxiima_core::SearchReadRequest {
-    use proxiima_core::verbs::query::{
-        MemorySearchRequest, MemorySearchScope, SearchMode, SearchOrder, TagMatch,
-    };
+    use proxiima_core::verbs::query::{MemorySearchRequest, MemorySearchScope, SearchMode};
     proxiima_core::SearchReadRequest {
         search: MemorySearchRequest {
-            skip: 0,
-            scope: MemorySearchScope::Owner(owner),
             read_owners: vec![owner],
-            query: Some(query.to_owned()),
-            mode: SearchMode::Lexical,
             supersession: SupersessionStatus::IncludeSuperseded,
-            limit: 20,
-            kind: None,
-            schema_id: None,
-            exclude_schema_ids: Vec::new(),
-            tags: Vec::new(),
-            tag_match: TagMatch::Any,
-            since: None,
-            until: None,
-            order: SearchOrder::Relevance,
-            min_score: None,
-            semantic_weight: None,
-            after: None,
-            route_revisions: Vec::new(),
-            semantic: None,
+            ..MemorySearchRequest::matching(
+                MemorySearchScope::Owner(owner),
+                query.to_owned(),
+                SearchMode::Lexical,
+                20,
+            )
         },
         include_body: true,
         neighbor_edges: proxiima_core::NeighborEdges::All,

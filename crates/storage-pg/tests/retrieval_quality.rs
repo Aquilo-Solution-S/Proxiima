@@ -12,8 +12,7 @@ use std::time::Instant;
 use proxiima_core::storage_ports::MemoryReadPort;
 use proxiima_core::test_fixtures::owner_scope_for_tests;
 use proxiima_core::verbs::query::{
-    EntityKind, MemorySearchRequest, MemorySearchScope, SearchMode, SearchOrder,
-    SupersessionStatus, TagMatch,
+    EntityKind, MemorySearchRequest, MemorySearchScope, SearchMode, TagMatch,
 };
 use proxiima_core::{
     EmbeddingDim, EmbeddingSpace, MemoryId, OwnerId, SpaceVector, StorageError, UserId,
@@ -171,26 +170,13 @@ fn request(
     tags: Vec<String>,
 ) -> MemorySearchRequest {
     MemorySearchRequest {
-        skip: 0,
-        scope: MemorySearchScope::Owner(owner),
         read_owners: vec![owner],
-        query: Some(query.into()),
-        mode,
-        supersession: SupersessionStatus::HeadsOnly,
-        limit: 5,
         kind: Some(EntityKind::Fact),
-        schema_id: None,
-        exclude_schema_ids: Vec::new(),
         tags,
         tag_match: TagMatch::All,
-        since: None,
-        until: None,
-        order: SearchOrder::Relevance,
-        min_score: None,
         semantic_weight: (mode == SearchMode::Hybrid).then_some(0.5),
-        after: None,
-        route_revisions: Vec::new(),
         semantic: Some(semantic),
+        ..MemorySearchRequest::matching(MemorySearchScope::Owner(owner), query.into(), mode, 5)
     }
 }
 

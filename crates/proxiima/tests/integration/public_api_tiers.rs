@@ -433,6 +433,7 @@ fn host_api_can_build_a_search_read_request() {
             exclude_schema_ids: Vec::new(),
             tags: vec!["book:0198f0d2".to_owned()],
             tag_match: proxiima::TagMatch::Any,
+            time_basis: proxiima::SearchTimeBasis::Created,
             since: None,
             until: None,
             order: proxiima::SearchOrder::Relevance,

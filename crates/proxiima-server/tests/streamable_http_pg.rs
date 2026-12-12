@@ -117,7 +117,16 @@ async fn host_bearer_lists_all_tools_without_origin() -> Result<(), Box<dyn std:
     assert!(names.contains(&"core_remember"));
     assert!(!names.contains(&"core_get_memory"));
     assert!(!names.contains(&"core_walk_memory_lineage"));
-    assert!(names.contains(&"core_search_memories"));
+    let search = list["result"]["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .find(|tool| tool["name"] == "core_search_memories")
+        .expect("search tool");
+    assert!(
+        search["inputSchema"]["properties"]["time_basis"].is_object(),
+        "{search}"
+    );
     assert!(names.contains(&"core_fact"));
 
     let resources = post_rpc_without_origin(

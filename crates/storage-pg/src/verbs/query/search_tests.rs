@@ -1,6 +1,4 @@
-use super::{
-    EntityKind, MemorySearchRequest, OwnerId, SearchMode, SearchOrder, SupersessionStatus, TagMatch,
-};
+use super::{EntityKind, MemorySearchRequest, OwnerId, SearchMode, SupersessionStatus};
 
 /// The plan pins test the migrated candidate functions, so the scan must
 /// call them: with either one dropped, the search that reaches it fails.
@@ -517,7 +515,7 @@ fn every_admit_filter_is_mirrored_on_the_candidate_side() {
         ),
     ];
     for heads_only in [false, true] {
-        let admit = super::search_admit_sql(heads_only);
+        let admit = super::search_admit_sql(heads_only, super::SearchTimeBasis::Created);
         let admit = admit.as_str();
         for (bind, why) in MIRRORS {
             assert!(
@@ -547,12 +545,12 @@ fn every_admit_filter_is_mirrored_on_the_candidate_side() {
     }
     // …and supersession, which is not a bind but a shape.
     assert_ne!(
-        super::search_admit_sql(true),
-        super::search_admit_sql(false),
+        super::search_admit_sql(true, super::SearchTimeBasis::Created),
+        super::search_admit_sql(false, super::SearchTimeBasis::Created),
         "supersession is admit's seventh filter, spelled as a FROM clause"
     );
     assert!(
-        super::search_admit_sql(true)
+        super::search_admit_sql(true, super::SearchTimeBasis::Created)
             .as_str()
             .contains("EXISTS (SELECT 1 FROM proxiima_core.memory_head h"),
         "…and that is the shape `admit_side_restriction` mirrors"
@@ -561,29 +559,17 @@ fn every_admit_filter_is_mirrored_on_the_candidate_side() {
 
 /// A request the builders can render every clause of.
 pub(super) fn request_with_tags() -> MemorySearchRequest {
+    let owner = OwnerId::from(proxiima_core::UserId::new(uuid::Uuid::nil()));
     MemorySearchRequest {
-        skip: 0,
-        read_owners: vec![OwnerId::from(proxiima_core::UserId::new(uuid::Uuid::nil()))],
-        scope: proxiima_core::verbs::query::MemorySearchScope::Owner(OwnerId::from(
-            proxiima_core::UserId::new(uuid::Uuid::nil()),
-        )),
-        query: Some("needle".into()),
-        exclude_schema_ids: Vec::new(),
-        mode: SearchMode::Lexical,
-        supersession: SupersessionStatus::HeadsOnly,
-        limit: 8,
+        read_owners: vec![owner],
         kind: Some(EntityKind::Fact),
-        schema_id: None,
         tags: vec!["bucket-0".into()],
-        tag_match: TagMatch::Any,
-        since: None,
-        until: None,
-        order: SearchOrder::Relevance,
-        min_score: None,
-        semantic_weight: None,
-        after: None,
-        route_revisions: Vec::new(),
-        semantic: None,
+        ..MemorySearchRequest::matching(
+            proxiima_core::verbs::query::MemorySearchScope::Owner(owner),
+            "needle".into(),
+            SearchMode::Lexical,
+            8,
+        )
     }
 }
 

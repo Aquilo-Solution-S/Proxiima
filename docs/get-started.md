@@ -168,6 +168,14 @@ an empty list of links and no earlier version to take its place.
 {"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"proxiima://memory/FACT_UUID/impact"}}
 ```
 
+To list observations by when they occurred, use the same search tool with
+`time_basis` set to `observed`. A backdated import then appears alongside
+readings made at the same time. Omit `time_basis` to see the latest writes.
+
+```json
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"core_search_memories","arguments":{"time_basis":"observed","order":"recency","limit":5}}}
+```
+
 ## Troubleshooting
 
 - `DATABASE_URL` or `PROXIIMA_PLATFORM_DATABASE_URL` is missing: export both
