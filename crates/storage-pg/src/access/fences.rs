@@ -5,11 +5,11 @@ use proxiima_core::scope::ScopeKind;
 use proxiima_core::{OwnerId, StorageError};
 use sqlx::{PgConnection, Postgres, Transaction};
 
-/// Take the tables a schema evolution locks, in its order, before an erase or
-/// an owner import takes its first fence.
+/// Take the tables a schema evolution locks, in its order, before an erase,
+/// owner import or host vector commit takes its first fence.
 ///
 /// A schema evolution locks these four tables in SHARE ROW EXCLUSIVE mode
-/// before it touches a row or a fence. An erase or an import that takes ROW
+/// before it touches a row or a fence. A transaction that takes ROW
 /// EXCLUSIVE on them first waits for a running evolution while it holds
 /// nothing the evolution needs, and an evolution that starts later waits for
 /// it while it holds nothing either, so the two cannot wait for each other.

@@ -16,13 +16,16 @@
 //! remote search verifies each candidate's `generation` against the committed
 //! `embedding_heads` row before returning its score.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Mutex;
 
 use uuid::Uuid;
 
 use crate::verbs::query::SupersessionStatus;
-use crate::{EmbeddableEntityRef, EmbeddingSpace, MemoryId, OwnerId, SpaceVector, StorageError};
+use crate::{
+    EmbeddableEntityRef, EmbeddingSpace, MemoryId, MemoryKind, OwnerId, SchemaId, SpaceVector,
+    StorageError,
+};
 
 /// An index hit awaiting the store's owner-RLS read by id.
 ///
@@ -125,6 +128,11 @@ impl VectorCandidatePage {
 pub struct VectorCandidateFilter {
     pub owners: Vec<OwnerId>,
     pub memories: Vec<MemoryId>,
+    /// Schema IDs of the participating search projections. Empty means
+    /// unrestricted for callers querying an index directly.
+    pub schema_ids: Vec<SchemaId>,
+    /// Restrict either access route to this memory layer when known.
+    pub kind: Option<MemoryKind>,
     /// Whether to rank only series heads (`is_head = true`) or include
     /// superseded versions.
     pub supersession: SupersessionStatus,
@@ -135,8 +143,67 @@ impl Default for VectorCandidateFilter {
         Self {
             owners: Vec::new(),
             memories: Vec::new(),
+            schema_ids: Vec::new(),
+            kind: None,
             supersession: SupersessionStatus::HeadsOnly,
         }
+    }
+}
+
+/// Membership tests for a single nearest-vector request. Both the reference
+/// index and providers that recheck index replies use the same predicates.
+/// A matching candidate still needs the store's authorization.
+#[derive(Debug)]
+pub struct VectorCandidateMatcher {
+    owners: HashSet<OwnerId>,
+    memories: HashSet<MemoryId>,
+    supersession: SupersessionStatus,
+    schemas: HashSet<String>,
+    kind: Option<MemoryKind>,
+}
+
+impl VectorCandidateMatcher {
+    #[must_use]
+    pub fn new(filter: &VectorCandidateFilter) -> Self {
+        Self {
+            owners: filter.owners.iter().copied().collect(),
+            memories: filter.memories.iter().copied().collect(),
+            supersession: filter.supersession,
+            schemas: filter
+                .schema_ids
+                .iter()
+                .map(|s| s.as_str().to_owned())
+                .collect(),
+            kind: filter.kind,
+        }
+    }
+
+    /// Check a memory before ranking it. Older publications can lack a kind
+    /// or schema. A missing label passes only its own predicate.
+    #[must_use]
+    pub fn admits(
+        &self,
+        id: MemoryId,
+        owner: OwnerId,
+        is_head: bool,
+        kind: Option<MemoryKind>,
+        schema: Option<&str>,
+    ) -> bool {
+        let version = match self.supersession {
+            SupersessionStatus::HeadsOnly => is_head,
+            SupersessionStatus::IncludeSuperseded => true,
+        };
+        version
+            && (self.owners.contains(&owner) || self.memories.contains(&id))
+            && self.matches_projection(kind, schema)
+    }
+
+    fn matches_projection(&self, kind: Option<MemoryKind>, schema: Option<&str>) -> bool {
+        // `Proxiima.Search.vectorSchemaEligible`.
+        self.kind
+            .zip(kind)
+            .is_none_or(|(wanted, actual)| wanted == actual)
+            && (self.schemas.is_empty() || schema.is_none_or(|id| self.schemas.contains(id)))
     }
 }
 
@@ -174,9 +241,12 @@ pub struct VectorMetadataTarget {
 }
 
 /// One entity's chunks to write to a [`VectorIndex`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct VectorPut<'a> {
     pub entity: EmbeddableEntityRef,
+    /// Memory schema at this publication generation. Absent for Goals
+    /// and writes from clients predating schema-aware indexing.
+    pub schema_id: Option<SchemaId>,
     pub owner: OwnerId,
     pub version: i32,
     /// Strictly monotonic, never-reused positive publication generation.
@@ -187,6 +257,38 @@ pub struct VectorPut<'a> {
     /// (which are never search candidates).
     pub is_head: bool,
     pub vectors: &'a [SpaceVector],
+}
+
+impl VectorPut<'_> {
+    /// Check the common publication contract before any index sends or stores a batch.
+    ///
+    /// # Errors
+    /// Rejects a nonpositive generation, a Goal carrying a memory schema,
+    /// or chunks that do not name one common embedding space.
+    pub fn checked_space(&self) -> Result<&EmbeddingSpace, StorageError> {
+        if self.generation <= 0 {
+            return Err(StorageError::ConstraintViolation(
+                "embedding generation must be positive".into(),
+            ));
+        }
+        if self.schema_id.is_some() && matches!(self.entity, EmbeddableEntityRef::Goal(_)) {
+            return Err(StorageError::ConstraintViolation(
+                "a goal has no memory schema".into(),
+            ));
+        }
+        let Some(first) = self.vectors.first() else {
+            return Err(StorageError::ConstraintViolation(
+                "embedding must contain at least one chunk".into(),
+            ));
+        };
+        let space = first.space();
+        if self.vectors.iter().any(|vector| vector.space() != space) {
+            return Err(StorageError::ConstraintViolation(
+                "embedding chunks must use one space".into(),
+            ));
+        }
+        Ok(space)
+    }
 }
 
 /// What the index holds for one key.
@@ -341,7 +443,7 @@ pub trait VectorIndex: Send + Sync {
     /// `unsent_indices` receives fenced delete cleanup.
     async fn put_batch(&self, entries: &[VectorPut<'_>]) -> Result<(), VectorPutBatchError>;
 
-    /// One write of [`Self::put_batch`].
+    /// One unlabelled write. Use [`Self::put_batch`] to publish a schema ID.
     async fn put(
         &self,
         entity: EmbeddableEntityRef,
@@ -353,6 +455,7 @@ pub trait VectorIndex: Send + Sync {
     ) -> Result<(), StorageError> {
         self.put_batch(&[VectorPut {
             entity,
+            schema_id: None,
             owner,
             version,
             generation,
@@ -401,6 +504,8 @@ pub trait VectorIndex: Send + Sync {
     /// Up to `window` distinct memories in `query`'s space, narrowed to
     /// memories owned by `filter.owners` or named by `filter.memories` and to
     /// series heads when `filter.supersession` is [`SupersessionStatus::HeadsOnly`].
+    /// Apply [`VectorCandidateMatcher::admits`] before taking
+    /// the window (`Proxiima.Search.candidateStages`).
     /// Rank by each memory's best chunk, descending by score, then by memory id
     /// descending. Each returned candidate carries the stored `generation`. A
     /// goal is never a candidate. An empty filter or a zero window produce no
@@ -438,7 +543,8 @@ struct InMemoryState {
 
 #[derive(Debug, Clone)]
 struct Stored {
-    memory: bool,
+    kind: Option<MemoryKind>,
+    schema_id: Option<SchemaId>,
     space: EmbeddingSpace,
     owner: OwnerId,
     version: i32,
@@ -480,31 +586,11 @@ fn similarity(a: &[f32], b: &[f32]) -> f32 {
     score
 }
 
-fn validate_put_entry(entry: &VectorPut<'_>) -> Result<EmbeddingSpace, StorageError> {
-    if entry.generation <= 0 {
-        return Err(StorageError::ConstraintViolation(
-            "embedding generation must be positive".into(),
-        ));
-    }
-    let Some(first) = entry.vectors.first() else {
-        return Err(StorageError::ConstraintViolation(
-            "embedding must contain at least one chunk".into(),
-        ));
-    };
-    let space = first.space().clone();
-    if entry.vectors.iter().any(|vector| vector.space() != &space) {
-        return Err(StorageError::ConstraintViolation(
-            "embedding chunks must use one space".into(),
-        ));
-    }
-    Ok(space)
-}
-
 #[async_trait::async_trait]
 impl VectorIndex for InMemoryVectorIndex {
     fn validate_put_batch(&self, entries: &[VectorPut<'_>]) -> Result<(), StorageError> {
         for entry in entries {
-            let _ = validate_put_entry(entry)?;
+            entry.checked_space()?;
         }
         Ok(())
     }
@@ -512,7 +598,7 @@ impl VectorIndex for InMemoryVectorIndex {
     async fn put_batch(&self, entries: &[VectorPut<'_>]) -> Result<(), VectorPutBatchError> {
         let mut prepared = Vec::with_capacity(entries.len());
         for entry in entries {
-            let space = validate_put_entry(entry).map_err(|err| {
+            let space = entry.checked_space().map_err(|err| {
                 VectorPutBatchError::with_unsent(err, (0..entries.len()).collect())
             })?;
             let key = VectorKey {
@@ -522,8 +608,9 @@ impl VectorIndex for InMemoryVectorIndex {
             prepared.push((
                 map_key(&key),
                 Stored {
-                    memory: matches!(entry.entity, EmbeddableEntityRef::Memory { .. }),
-                    space,
+                    kind: MemoryKind::of(entry.entity.entity_kind()),
+                    schema_id: entry.schema_id.clone(),
+                    space: space.clone(),
                     owner: entry.owner,
                     version: entry.version,
                     generation: entry.generation,
@@ -638,19 +725,21 @@ impl VectorIndex for InMemoryVectorIndex {
         query: &SpaceVector,
         window: u32,
     ) -> Result<VectorCandidatePage, StorageError> {
+        let matcher = VectorCandidateMatcher::new(filter);
         let mut found: Vec<VectorCandidate> = self
             .state()
             .entries
             .iter()
             .filter(|((entity, _, _), stored)| {
-                stored.memory
+                stored.kind.is_some()
                     && &stored.space == query.space()
-                    && match filter.supersession {
-                        SupersessionStatus::HeadsOnly => stored.is_head,
-                        SupersessionStatus::IncludeSuperseded => true,
-                    }
-                    && (filter.owners.contains(&stored.owner)
-                        || filter.memories.contains(&MemoryId::new(*entity)))
+                    && matcher.admits(
+                        MemoryId::new(*entity),
+                        stored.owner,
+                        stored.is_head,
+                        stored.kind,
+                        stored.schema_id.as_ref().map(SchemaId::as_str),
+                    )
             })
             .map(|((entity, _, _), stored)| VectorCandidate {
                 memory_id: MemoryId::new(*entity),
@@ -713,6 +802,42 @@ mod tests {
     use super::*;
     use crate::{EmbeddingDim, GoalId, MemoryKind, UserId};
 
+    #[test]
+    fn projection_restriction_matches_the_ledger() {
+        // `Proxiima.Search.VectorSchema`, `Proxiima.Search.excluded_schema_never_ranked`
+        // and `Proxiima.Search.excluded_kind_never_ranked`.
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/ledger_vectors.json")).unwrap();
+        let filter = VectorCandidateMatcher::new(&VectorCandidateFilter {
+            schema_ids: vec![SchemaId::new("notes".into())],
+            kind: Some(MemoryKind::Fact),
+            ..VectorCandidateFilter::default()
+        });
+        for row in vectors["Proxiima.Search.vectorSchemaEligible"]
+            .as_array()
+            .unwrap()
+        {
+            let kind = if row["in"][0].as_bool().unwrap() {
+                MemoryKind::Fact
+            } else {
+                MemoryKind::Perspective
+            };
+            let schema = match row["in"][1].as_str().unwrap() {
+                "participating" => Some("notes"),
+                "excluded" => Some("turns"),
+                "unknown" => None,
+                other => panic!("unknown schema selection: {other}"),
+            };
+            assert_eq!(
+                filter.matches_projection(Some(kind), schema),
+                row["out"],
+                "{row}"
+            );
+        }
+        assert!(filter.matches_projection(None, None));
+        assert!(!filter.matches_projection(None, Some("turns")));
+    }
+
     fn vector(space: &EmbeddingSpace, head: [f32; 2]) -> SpaceVector {
         let mut values = vec![0.0; space.dim().width()];
         values[..2].copy_from_slice(&head);
@@ -769,6 +894,7 @@ mod tests {
             owners: vec![owner],
             memories: vec![],
             supersession: SupersessionStatus::HeadsOnly,
+            ..VectorCandidateFilter::default()
         };
         let ranked = index.nearest(&filter, &query, 10).await.unwrap();
         assert_eq!(ranked.bound, CandidateBound::Complete);
@@ -796,6 +922,7 @@ mod tests {
             owners: vec![],
             memories: vec![MemoryId::new(Uuid::from_u128(6))],
             supersession: SupersessionStatus::IncludeSuperseded,
+            ..VectorCandidateFilter::default()
         };
         let exact_ranked = index.nearest(&exact, &query, 1).await.unwrap().candidates;
         assert_eq!(exact_ranked.len(), 1);
@@ -1098,6 +1225,7 @@ mod tests {
             owners: vec![owner],
             memories: vec![],
             supersession: SupersessionStatus::HeadsOnly,
+            ..VectorCandidateFilter::default()
         };
         let key1 = VectorKey {
             entity_id: Uuid::from_u128(1),
@@ -1153,6 +1281,7 @@ mod tests {
             .put_batch(&[
                 VectorPut {
                     entity: memory(1),
+                    schema_id: None,
                     owner,
                     version: 1,
                     generation: 1,
@@ -1161,6 +1290,7 @@ mod tests {
                 },
                 VectorPut {
                     entity: memory(2),
+                    schema_id: None,
                     owner,
                     version: 1,
                     generation: 2,
@@ -1191,6 +1321,7 @@ mod tests {
                     owners: vec![owner],
                     memories: vec![],
                     supersession: SupersessionStatus::HeadsOnly,
+                    ..VectorCandidateFilter::default()
                 },
                 &query,
                 10,
@@ -1211,6 +1342,7 @@ mod tests {
                     owners: vec![owner],
                     memories: vec![],
                     supersession: SupersessionStatus::IncludeSuperseded,
+                    ..VectorCandidateFilter::default()
                 },
                 &query,
                 10,

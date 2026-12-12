@@ -90,6 +90,8 @@ fn owner_filter(who: OwnerId) -> VectorCandidateFilter {
         owners: vec![who],
         memories: vec![],
         supersession: SupersessionStatus::HeadsOnly,
+        schema_ids: vec![],
+        kind: None,
     }
 }
 
@@ -167,6 +169,8 @@ async fn the_wire_carries_every_call_to_its_stores_index() {
         owners: vec![],
         memories: vec![MemoryId::new(Uuid::from_u128(5))],
         supersession: SupersessionStatus::IncludeSuperseded,
+        schema_ids: vec![],
+        kind: None,
     };
     let exact_ranked = remote.nearest(&exact, &query, 1).await.unwrap().candidates;
     assert_eq!(exact_ranked.len(), 1);
@@ -297,6 +301,7 @@ async fn the_wire_carries_set_head_and_supersession_filters() {
     remote
         .put_batch(&[
             VectorPut {
+                schema_id: None,
                 entity: memory(1),
                 owner: me,
                 version: 1,
@@ -305,6 +310,7 @@ async fn the_wire_carries_set_head_and_supersession_filters() {
                 vectors: &v1,
             },
             VectorPut {
+                schema_id: None,
                 entity: memory(2),
                 owner: me,
                 version: 1,
@@ -333,6 +339,8 @@ async fn the_wire_carries_set_head_and_supersession_filters() {
                 owners: vec![me],
                 memories: vec![],
                 supersession: SupersessionStatus::HeadsOnly,
+                schema_ids: vec![],
+                kind: None,
             },
             &query,
             10,
@@ -348,6 +356,8 @@ async fn the_wire_carries_set_head_and_supersession_filters() {
                 owners: vec![me],
                 memories: vec![],
                 supersession: SupersessionStatus::IncludeSuperseded,
+                schema_ids: vec![],
+                kind: None,
             },
             &query,
             10,
@@ -467,6 +477,8 @@ async fn the_wire_filters_private_nearer_vectors_before_the_window() {
                 owners: vec![allowed],
                 memories: vec![target],
                 supersession: SupersessionStatus::HeadsOnly,
+                schema_ids: vec![],
+                kind: None,
             },
             &vector([1.0, 0.0]),
             1,
@@ -476,6 +488,304 @@ async fn the_wire_filters_private_nearer_vectors_before_the_window() {
         .candidates;
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].memory_id, target);
+}
+
+fn schema(id: &str) -> proxiima_core::SchemaId {
+    proxiima_core::SchemaId::new(id.to_owned())
+}
+
+fn typed(id: u128, kind: MemoryKind) -> EmbeddableEntityRef {
+    EmbeddableEntityRef::Memory {
+        kind,
+        memory_id: MemoryId::new(Uuid::from_u128(id)),
+    }
+}
+
+fn schema_put(
+    entity: EmbeddableEntityRef,
+    schema_id: Option<proxiima_core::SchemaId>,
+    owner: OwnerId,
+    generation: i64,
+    vectors: &[SpaceVector],
+) -> VectorPut<'_> {
+    VectorPut {
+        schema_id,
+        entity,
+        owner,
+        version: 1,
+        generation,
+        is_head: true,
+        vectors,
+    }
+}
+
+/// An unlabelled head for owner 1.
+fn head_put(id: u128, generation: i64, vectors: &[SpaceVector]) -> VectorPut<'_> {
+    schema_put(memory(id), None, owner(1), generation, vectors)
+}
+
+/// An index that keeps the last put and nearest filter it was called with.
+#[derive(Default)]
+struct Recording {
+    puts: std::sync::Mutex<Vec<(EmbeddableEntityRef, Option<proxiima_core::SchemaId>)>>,
+    filters: std::sync::Mutex<Vec<VectorCandidateFilter>>,
+}
+
+#[async_trait::async_trait]
+impl VectorIndex for Recording {
+    async fn put_batch(
+        &self,
+        entries: &[VectorPut<'_>],
+    ) -> Result<(), proxiima::VectorPutBatchError> {
+        self.puts.lock().unwrap().extend(
+            entries
+                .iter()
+                .map(|entry| (entry.entity, entry.schema_id.clone())),
+        );
+        Ok(())
+    }
+
+    async fn delete(&self, _: &[VectorKey], _: i64) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    async fn set_owner(
+        &self,
+        _: &[VectorMetadataTarget],
+        _: OwnerId,
+        _: i64,
+    ) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    async fn set_head(
+        &self,
+        _: &[VectorMetadataTarget],
+        _: bool,
+        _: i64,
+    ) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    async fn nearest(
+        &self,
+        filter: &VectorCandidateFilter,
+        _: &SpaceVector,
+        _: u32,
+    ) -> Result<proxiima_core::storage_ports::VectorCandidatePage, StorageError> {
+        self.filters.lock().unwrap().push(filter.clone());
+        Ok(proxiima_core::storage_ports::VectorCandidatePage::new(
+            Vec::new(),
+            proxiima_core::storage_ports::CandidateBound::Unknown,
+        ))
+    }
+
+    async fn entries(
+        &self,
+        _: Option<&VectorKey>,
+        _: u32,
+    ) -> Result<VectorEntryPage, StorageError> {
+        Ok(VectorEntryPage::new(Vec::new(), false))
+    }
+}
+
+/// Schema, kind and version restrictions apply before the limit on both access
+/// routes. A legacy memory still has a kind even if it lacks a schema label.
+#[tokio::test]
+async fn the_wire_filters_nearest_by_schema_and_kind_before_the_window() {
+    let index = Arc::new(InMemoryVectorIndex::default());
+    let served = serve(BTreeMap::from([(0, index as Arc<dyn VectorIndex>)])).await;
+    let remote = client(&served, 0);
+    let me = owner(10);
+    let (wanted, other) = (schema("wanted"), schema("other"));
+    // The nearer entries are the ones the filters must drop.
+    let near: &[SpaceVector] = &[vector([1.0, 0.0])];
+    let mid: &[SpaceVector] = &[vector([1.0, 1.0])];
+    let far: &[SpaceVector] = &[vector([0.0, 1.0])];
+    let put = |entity, schema_id, generation, vectors| {
+        schema_put(entity, schema_id, me, generation, vectors)
+    };
+    remote
+        .put_batch(&[
+            put(typed(1, MemoryKind::Fact), Some(other.clone()), 1, near),
+            put(typed(2, MemoryKind::Fact), Some(wanted.clone()), 2, far),
+            put(
+                typed(3, MemoryKind::Perspective),
+                Some(wanted.clone()),
+                3,
+                mid,
+            ),
+            put(typed(4, MemoryKind::Fact), None, 4, far),
+            put(
+                EmbeddableEntityRef::Goal(GoalId::new(Uuid::from_u128(5))),
+                None,
+                5,
+                near,
+            ),
+        ])
+        .await
+        .unwrap();
+    let query = vector([1.0, 0.0]);
+    let ids = |candidates: Vec<VectorCandidate>| -> Vec<u128> {
+        candidates
+            .iter()
+            .map(|candidate| candidate.memory_id.into_inner().as_u128())
+            .collect()
+    };
+    let nearest = |filter: VectorCandidateFilter, window| {
+        let (remote, query) = (&remote, &query);
+        async move {
+            ids(remote
+                .nearest(&filter, query, window)
+                .await
+                .unwrap()
+                .candidates)
+        }
+    };
+
+    // Without filters the nearest entry wins.
+    assert_eq!(nearest(owner_filter(me), 1).await, [1]);
+    // The schema filter drops the nearer `other` entry. The unlabelled entry
+    // remains eligible.
+    let by_schema = VectorCandidateFilter {
+        schema_ids: vec![wanted.clone()],
+        ..owner_filter(me)
+    };
+    assert_eq!(nearest(by_schema.clone(), 1).await, [3]);
+    assert_eq!(nearest(by_schema.clone(), 10).await, [3, 4, 2]);
+    // The kind restriction still applies to an unlabelled entry.
+    let facts = VectorCandidateFilter {
+        kind: Some(MemoryKind::Fact),
+        ..by_schema.clone()
+    };
+    assert_eq!(nearest(facts, 10).await, [4, 2]);
+    assert_eq!(
+        nearest(
+            VectorCandidateFilter {
+                kind: Some(MemoryKind::Abstraction),
+                ..owner_filter(me)
+            },
+            10
+        )
+        .await,
+        Vec::<u128>::new()
+    );
+    // The exact-memory route is narrowed the same way.
+    let exact = VectorCandidateFilter {
+        owners: vec![],
+        memories: [1, 2, 3]
+            .map(|id| MemoryId::new(Uuid::from_u128(id)))
+            .to_vec(),
+        supersession: SupersessionStatus::HeadsOnly,
+        schema_ids: vec![wanted],
+        kind: Some(MemoryKind::Perspective),
+    };
+    assert_eq!(nearest(exact, 1).await, [3]);
+}
+
+/// Exercise both wire directions, including old requests without labels, unknown
+/// kinds and invalid Goal metadata.
+#[tokio::test]
+async fn the_wire_carries_schema_and_kind_and_defaults_them_when_absent() {
+    let recording = Arc::new(Recording::default());
+    let served = serve(BTreeMap::from([(
+        0,
+        recording.clone() as Arc<dyn VectorIndex>,
+    )]))
+    .await;
+    let remote = client(&served, 0);
+    let me = owner(10);
+    let vectors = [vector([1.0, 0.0])];
+    let put = |entity, schema_id| schema_put(entity, schema_id, me, 1, &vectors);
+    let goal = EmbeddableEntityRef::Goal(GoalId::new(Uuid::from_u128(3)));
+    remote
+        .put_batch(&[
+            put(typed(1, MemoryKind::Fact), Some(schema("s"))),
+            put(typed(2, MemoryKind::Perspective), None),
+            put(goal, None),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(
+        *recording.puts.lock().unwrap(),
+        [
+            (typed(1, MemoryKind::Fact), Some(schema("s"))),
+            (typed(2, MemoryKind::Perspective), None),
+            (goal, None),
+        ]
+    );
+
+    let filter = VectorCandidateFilter {
+        schema_ids: vec![schema("a"), schema("b")],
+        kind: Some(MemoryKind::Abstraction),
+        ..owner_filter(me)
+    };
+    remote
+        .nearest(&filter, &vector([1.0, 0.0]), 3)
+        .await
+        .unwrap();
+    remote
+        .nearest(&owner_filter(me), &vector([1.0, 0.0]), 3)
+        .await
+        .unwrap();
+    assert_eq!(
+        *recording.filters.lock().unwrap(),
+        [filter, owner_filter(me)]
+    );
+
+    // A caller from before the fields sends neither.
+    let http = reqwest::Client::new();
+    let post = |path: &str, body: String| {
+        http.post(format!("{}/v1/stores/0/{path}", served.base))
+            .header("content-type", "application/json")
+            .bearer_auth(TOKEN)
+            .body(body)
+    };
+    let nearest_body = |extra: &str| {
+        format!(
+            "{{\"owners\":[],\"memories\":[],\"supersession\":\"HeadsOnly\",{extra}\"model_id\":\"wire\",\"dim\":384,\"query\":{:?},\"window\":1}}",
+            vector([1.0, 0.0]).values()
+        )
+    };
+    let legacy = post("nearest", nearest_body("")).send().await.unwrap();
+    assert_eq!(legacy.status().as_u16(), 200);
+    assert_eq!(
+        recording.filters.lock().unwrap().last().unwrap(),
+        &VectorCandidateFilter::default()
+    );
+    let unknown_kind = post("nearest", nearest_body("\"kind\":\"Goal\","))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown_kind.status().as_u16(), 400);
+    let bad_schemas = post("nearest", nearest_body("\"schema_ids\":[1],"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_schemas.status().as_u16(), 400);
+    assert_eq!(recording.filters.lock().unwrap().len(), 3);
+
+    let goal_put = |schema_id: &str| {
+        format!(
+            "{{\"entries\":[{{\"entity\":{{\"kind\":\"Goal\",\"id\":\"00000000-0000-0000-0000-000000000003\"}},{schema_id}\"owner\":\"00000000-0000-0000-0000-000000000002\",\"version\":1,\"generation\":1,\"is_head\":true,\"model_id\":\"wire\",\"dim\":384,\"vectors\":[{:?}]}}]}}",
+            vector([1.0, 0.0]).values()
+        )
+    };
+    let refused = post("put", goal_put("\"schema_id\":\"s\","))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status().as_u16(), 400);
+    assert_eq!(recording.puts.lock().unwrap().len(), 3);
+    let accepted = post("put", goal_put("")).send().await.unwrap();
+    assert_eq!(accepted.status().as_u16(), 200);
+    // The client refuses the same entry before sending it.
+    let error = remote
+        .put_batch(&[put(goal, Some(schema("s")))])
+        .await
+        .unwrap_err();
+    assert!(matches!(error.error, StorageError::ConstraintViolation(_)));
+    assert_eq!(recording.puts.lock().unwrap().len(), 4);
 }
 
 /// The router parses each body where it enters: an unknown store, a body
@@ -494,6 +804,8 @@ async fn the_router_refuses_unknown_stores_and_malformed_calls() {
                 owners: vec![owner(1)],
                 memories: vec![],
                 supersession: SupersessionStatus::HeadsOnly,
+                schema_ids: vec![],
+                kind: None,
             },
             &vector([1.0, 0.0]),
             5,
@@ -687,6 +999,8 @@ async fn the_client_refuses_answers_that_break_the_port() {
                         owners: vec![owner(1)],
                         memories: vec![],
                         supersession: SupersessionStatus::HeadsOnly,
+                        schema_ids: vec![],
+                        kind: None,
                     },
                     &query,
                     1,
@@ -703,6 +1017,8 @@ async fn the_client_refuses_answers_that_break_the_port() {
                     owners: vec![owner(1)],
                     memories: vec![],
                     supersession: SupersessionStatus::HeadsOnly,
+                    schema_ids: vec![],
+                    kind: None,
                 },
                 &query,
                 2,
@@ -763,6 +1079,7 @@ async fn put_batch_validates_and_sizes_entries_on_exact_bytes_before_sending() {
     let oversized_err = remote
         .put_batch(&[
             VectorPut {
+                schema_id: None,
                 entity: memory(1),
                 owner: owner(1),
                 version: 1,
@@ -771,6 +1088,7 @@ async fn put_batch_validates_and_sizes_entries_on_exact_bytes_before_sending() {
                 vectors: &valid_vec,
             },
             VectorPut {
+                schema_id: None,
                 entity: memory(2),
                 owner: owner(1),
                 version: 1,
@@ -815,6 +1133,7 @@ async fn put_batch_validates_and_sizes_entries_on_exact_bytes_before_sending() {
     let split_err = failing_remote
         .put_batch(&[
             VectorPut {
+                schema_id: None,
                 entity: memory(3),
                 owner: owner(1),
                 version: 1,
@@ -823,6 +1142,7 @@ async fn put_batch_validates_and_sizes_entries_on_exact_bytes_before_sending() {
                 vectors: &big_vec,
             },
             VectorPut {
+                schema_id: None,
                 entity: memory(4),
                 owner: owner(1),
                 version: 1,
@@ -1206,14 +1526,6 @@ impl VectorIndex for PartialUnsentBackend {
 /// the client discards the server list and keeps the failed chunk uncertain.
 #[tokio::test]
 async fn http_put_preserves_provider_unsent_indices_and_rejects_out_of_range_indices() {
-    let item = |id, generation, vectors| VectorPut {
-        entity: memory(id),
-        owner: owner(1),
-        version: 1,
-        generation,
-        is_head: true,
-        vectors,
-    };
     // 1. Chunk 1 (`0..2`) succeeds; chunk 2 (`2..4`) fails with request-relative
     //    `unsent_indices: [1]` (batch index `3`), while chunk 3 (`4..5`) is never
     //    sent -> client translates and merges to `[3, 4]`.
@@ -1233,11 +1545,11 @@ async fn http_put_preserves_provider_unsent_indices_and_rejects_out_of_range_ind
     let med_vec = [SpaceVector::new(med_space, vec![0.0; 384]).unwrap()];
     let err = remote
         .put_batch(&[
-            item(1, 1, &med_vec),
-            item(2, 2, &med_vec),
-            item(3, 3, &med_vec),
-            item(4, 4, &med_vec),
-            item(5, 5, &med_vec),
+            head_put(1, 1, &med_vec),
+            head_put(2, 2, &med_vec),
+            head_put(3, 3, &med_vec),
+            head_put(4, 4, &med_vec),
+            head_put(5, 5, &med_vec),
         ])
         .await;
     assert!(
@@ -1280,7 +1592,7 @@ async fn http_put_preserves_provider_unsent_indices_and_rejects_out_of_range_ind
     );
     let big_vec = [SpaceVector::new(big_space, vec![0.0; 384]).unwrap()];
     let lying_err = lying_client
-        .put_batch(&[item(4, 1, &big_vec), item(5, 2, &big_vec)])
+        .put_batch(&[head_put(4, 1, &big_vec), head_put(5, 2, &big_vec)])
         .await;
     handle.abort();
     assert!(
@@ -1305,9 +1617,9 @@ async fn http_put_preserves_provider_unsent_indices_and_rejects_out_of_range_ind
     let buggy_client = client(&buggy_served, 0);
     let buggy_err = buggy_client
         .put_batch(&[
-            item(6, 1, &med_vec),
-            item(7, 2, &med_vec),
-            item(8, 3, &med_vec),
+            head_put(6, 1, &med_vec),
+            head_put(7, 2, &med_vec),
+            head_put(8, 3, &med_vec),
         ])
         .await;
     assert!(
@@ -1328,14 +1640,6 @@ async fn http_put_preserves_provider_unsent_indices_and_rejects_out_of_range_ind
 /// reports `[]` and a 2-chunk batch trusts only trailing chunk `[1]`.
 #[tokio::test]
 async fn http_client_rejects_contradictory_all_unsent_and_indices() {
-    let item = |id, generation, vectors| VectorPut {
-        entity: memory(id),
-        owner: owner(1),
-        version: 1,
-        generation,
-        is_head: true,
-        vectors,
-    };
     let big_space = EmbeddingSpace::new(
         "m".repeat((VECTOR_INDEX_BODY_LIMIT / 2) + 1024),
         EmbeddingDim::D384,
@@ -1365,9 +1669,9 @@ async fn http_client_rejects_contradictory_all_unsent_and_indices() {
             token(),
         )
         .unwrap();
-        let single_err = mixed_client.put_batch(&[item(9, 1, &big_vec)]).await;
+        let single_err = mixed_client.put_batch(&[head_put(9, 1, &big_vec)]).await;
         let two_chunk_err = mixed_client
-            .put_batch(&[item(10, 1, &big_vec), item(11, 2, &big_vec)])
+            .put_batch(&[head_put(10, 1, &big_vec), head_put(11, 2, &big_vec)])
             .await;
         handle.abort();
         assert!(
@@ -1442,14 +1746,7 @@ async fn put_refusals_read_as_the_ledger_decides() {
         .unwrap();
     assert!(!rows.is_empty());
     let chunks = [vector([1.0, 0.0])];
-    let entries = [1, 2].map(|id| VectorPut {
-        entity: memory(id),
-        owner: owner(1),
-        version: 1,
-        generation: 1,
-        is_head: true,
-        vectors: &chunks,
-    });
+    let entries = [1, 2].map(|id| head_put(id, 1, &chunks));
     let unsent_of = |result: Result<(), proxiima::VectorPutBatchError>| {
         result.expect_err("the put is refused").unsent_indices
     };
@@ -1597,14 +1894,7 @@ async fn http_pre_dispatch_refusals_preserve_committed_vectors_after_token_recov
         VectorIndexClient::new(&served.base, 0, &PlaintextHosts::none(), wrong_token).unwrap();
     let unknown_store_client = client(&served, 99);
     let v = [vector([1.0, 0.0])];
-    let put = |id, generation| VectorPut {
-        entity: memory(id),
-        owner: owner(1),
-        version: 1,
-        generation,
-        is_head: true,
-        vectors: &v,
-    };
+    let put = |id, generation| head_put(id, generation, &v);
     let puts = [put(1, 1), put(2, 2)];
     for (label, remote) in [("401", &stale_client), ("404", &unknown_store_client)] {
         let err = remote.put_batch(&puts).await;

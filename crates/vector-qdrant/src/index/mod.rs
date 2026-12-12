@@ -75,9 +75,10 @@
 //! a search reads only such a collection too. Each operation on a space
 //! checks that once, before its first request: a preflight, not a lock.
 //!
-//! A search finds candidates through Qdrant's quantized HNSW graph, but
-//! admits each memory by its state and scores it exactly: a key counts only
-//! while its state is present and matches the filter, and is then scored
+//! Qdrant restricts both the graph shortlist and state reads before applying the
+//! window. Older points missing a schema or kind pass that restriction until they
+//! are embedded again (`Proxiima.Search.vectorSchemaEligible`). The index
+//! checks the current state and scores each admitted memory exactly
 //! against every chunk of its committed publication, read whole, as many as
 //! its state counts, by the components each was put with: its best chunk's
 //! cosine, summed here in `f64` as the reference sums it, never in Qdrant's
@@ -131,8 +132,8 @@ use uuid::Uuid;
 use crate::error::{is_not_found, unavailable};
 use crate::layout::{
     CHUNK_COUNT, COMMITTED_ATTEMPT, CollectionPrefix, DIM, ENTITY_ID, GENERATION, HEAD_REVISION,
-    IS_HEAD, IS_MEMORY, KIND, METADATA_SYNC_PENDING, MODEL_ID, OWNER_ID, OWNER_REVISION, PRESENT,
-    RAW_VECTOR, STATE_KIND, Stamp, VERSION, space_collection,
+    IS_HEAD, IS_MEMORY, KIND, MEMORY_KIND, METADATA_SYNC_PENDING, MODEL_ID, OWNER_ID,
+    OWNER_REVISION, PRESENT, RAW_VECTOR, SCHEMA_ID, STATE_KIND, Stamp, VERSION, space_collection,
 };
 use crate::locks::KeyLocks;
 use crate::points::{MAX_RESPONSE_BYTES, Points};
@@ -192,11 +193,15 @@ const _: () = assert!(2 * MAX_REPLY_BYTES <= MAX_RESPONSE_BYTES);
 /// The longest model id a put stores, in bytes: every state point holds
 /// its key's.
 const MAX_MODEL_ID_BYTES: usize = 1024;
-/// What a state point costs in a reply beside its model id, at most.
+/// Maximum bytes in a schema ID stored on each state and chunk point.
+const MAX_SCHEMA_ID_BYTES: usize = 1024;
+/// Maximum reply overhead per state point beyond model and schema IDs.
 const STATE_OVERHEAD_BYTES: usize = 1024;
 // A page of state points fits a reply.
-const _: () =
-    assert!(SCROLL_PAGE as usize * (MAX_MODEL_ID_BYTES + STATE_OVERHEAD_BYTES) <= MAX_REPLY_BYTES);
+const _: () = assert!(
+    SCROLL_PAGE as usize * (MAX_MODEL_ID_BYTES + MAX_SCHEMA_ID_BYTES + STATE_OVERHEAD_BYTES)
+        <= MAX_REPLY_BYTES
+);
 /// The most state points a search's zero band reads: past them the search
 /// fails rather than hold its caller.
 const MAX_ZERO_BAND_SCANNED: usize = 32_768;
@@ -745,7 +750,7 @@ fn set_payload(payload: HashMap<String, Value>, filter: Filter) -> PointsUpdateO
 
 /// The fields a committed publication sets on its key's state beside its
 /// generation and attempt; a delete that clears the publication drops them.
-const PUBLICATION_FIELDS: [&str; 9] = [
+const PUBLICATION_FIELDS: [&str; 11] = [
     OWNER_ID,
     OWNER_REVISION,
     IS_HEAD,
@@ -755,6 +760,8 @@ const PUBLICATION_FIELDS: [&str; 9] = [
     MODEL_ID,
     DIM,
     CHUNK_COUNT,
+    MEMORY_KIND,
+    SCHEMA_ID,
 ];
 
 fn delete_payload(keys: &[&str], filter: Filter) -> PointsUpdateOperation {

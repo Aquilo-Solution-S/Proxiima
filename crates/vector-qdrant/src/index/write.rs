@@ -9,7 +9,8 @@ use proxiima_core::storage_ports::{
     VectorKey, VectorMetadataTarget, VectorPut, VectorPutBatchError,
 };
 use proxiima_core::{
-    EmbeddableEntityRef, EmbeddingDim, EmbeddingSpace, OwnerId, SpaceVector, StorageError,
+    EmbeddableEntityRef, EmbeddingDim, EmbeddingSpace, MemoryKind, OwnerId, SchemaId, SpaceVector,
+    StorageError,
 };
 use qdrant_client::qdrant::points_update_operation::{Operation, PointStructList};
 use qdrant_client::qdrant::{
@@ -19,16 +20,17 @@ use uuid::Uuid;
 
 use super::{
     MAX_CLAIM_ROUNDS, MAX_IDS_PER_FILTER, MAX_IDS_PER_GET, MAX_MODEL_ID_BYTES, MAX_REQUEST_BYTES,
-    MAX_SLICE_ENTRIES, MAX_UPSERT_COMPONENTS, PUBLICATION_FIELDS, QdrantVectorIndex,
-    REQUEST_FRAME_BYTES, absent, at_most, below, delete_payload, delete_points, entity_in, exactly,
-    field_bytes, insert_only, is_kind, point, set_payload, state_of,
+    MAX_SCHEMA_ID_BYTES, MAX_SLICE_ENTRIES, MAX_UPSERT_COMPONENTS, PUBLICATION_FIELDS,
+    QdrantVectorIndex, REQUEST_FRAME_BYTES, absent, at_most, below, delete_payload, delete_points,
+    entity_in, exactly, field_bytes, insert_only, is_kind, point, set_payload, state_of,
 };
 use crate::cosine::normalize_for_cosine;
 use crate::layout::{
     ACTIVE_ATTEMPT, ATTEMPT_ID, CHUNK_COUNT, CHUNK_KIND, CHUNK_VECTOR, CLAIM_SEQ,
     COMMITTED_ATTEMPT, DELETE_FENCE, DIM, ENTITY_ID, GENERATION, HAS_VECTOR, HEAD_REVISION,
-    IS_HEAD, IS_MEMORY, KIND, METADATA_SYNC_PENDING, MODEL_ID, OWNER_ID, OWNER_REVISION, PRESENT,
-    PUBLISHED, RAW_VECTOR, STATE_KIND, Stamp, VERSION, chunk_point_id,
+    IS_HEAD, IS_MEMORY, KIND, MEMORY_KIND, METADATA_SYNC_PENDING, MODEL_ID, OWNER_ID,
+    OWNER_REVISION, PRESENT, PUBLISHED, RAW_VECTOR, SCHEMA_ID, STATE_KIND, Stamp, VERSION,
+    chunk_point_id, memory_kind_text,
 };
 use crate::replies::{KeyState, Publication};
 
@@ -692,13 +694,14 @@ fn committed_publication_payload(put: &PreparedPut<'_>) -> HashMap<String, Value
         (IS_HEAD.to_owned(), Value::from(put.is_head)),
         (HEAD_REVISION.to_owned(), Value::from(0_i64)),
         (VERSION.to_owned(), Value::from(i64::from(put.version))),
-        (IS_MEMORY.to_owned(), Value::from(put.is_memory)),
+        (IS_MEMORY.to_owned(), Value::from(put.is_memory())),
         (
             CHUNK_COUNT.to_owned(),
             Value::from(i64::try_from(put.vectors.len()).unwrap_or(i64::MAX)),
         ),
         (METADATA_SYNC_PENDING.to_owned(), Value::from(false)),
     ]);
+    payload.extend(put.state_class_payload());
     payload
 }
 
@@ -710,14 +713,27 @@ fn committed_publication_payload(put: &PreparedPut<'_>) -> HashMap<String, Value
 /// gated on `kind == state`, `active_attempt == attempt`, `claim_seq`,
 /// `generation == 0`, and `delete_fence == 0`. Any concurrent claim, commit, or
 /// delete fails the filter and surfaces cleanly at `collect`. Single-key slices
-/// and updates to already-committed or fenced keys keep the `SetPayload` path.
-fn commit_operations(
+/// and updates to already-committed or fenced keys keep the `SetPayload` path,
+/// which merges metadata into the existing state. Setting omitted fields to null in
+/// the same operation as the generation prevents a partial write from retaining an
+/// old label.
+pub(super) fn commit_operations(
     holding: &[&PreparedPut<'_>],
     states: &HashMap<Uuid, KeyState>,
 ) -> Vec<PointsUpdateOperation> {
-    type CommitKey = (i64, Uuid, Uuid, bool, i32, bool, usize);
+    type CommitKey<'p> = (
+        i64,
+        Uuid,
+        Uuid,
+        bool,
+        i32,
+        Option<&'static str>,
+        Option<&'p str>,
+        usize,
+    );
     let mut fresh_groups: BTreeMap<(i64, Uuid), Vec<PointStruct>> = BTreeMap::new();
-    let mut payload_groups: BTreeMap<CommitKey, (&PreparedPut<'_>, Vec<PointId>)> = BTreeMap::new();
+    let mut payload_groups: BTreeMap<CommitKey<'_>, (&PreparedPut<'_>, Vec<PointId>)> =
+        BTreeMap::new();
     let batch_fresh = holding.len() > 1;
     for put in holding {
         if batch_fresh
@@ -748,7 +764,8 @@ fn commit_operations(
             put.owner.into_inner(),
             put.is_head,
             put.version,
-            put.is_memory,
+            put.kind.map(memory_kind_text),
+            put.schema.as_ref().map(SchemaId::as_str),
             put.vectors.len(),
         );
         payload_groups
@@ -885,7 +902,10 @@ pub(super) struct PreparedPut<'a> {
     pub(super) entity: Uuid,
     /// New for every call, so no two attempts share a chunk or a claim.
     pub(super) attempt: Uuid,
-    pub(super) is_memory: bool,
+    /// Memory kind, absent for Goals.
+    pub(super) kind: Option<MemoryKind>,
+    /// Schema ID supplied by the publisher, if known.
+    pub(super) schema: Option<SchemaId>,
     pub(super) space: EmbeddingSpace,
     owner: OwnerId,
     version: i32,
@@ -897,6 +917,43 @@ pub(super) struct PreparedPut<'a> {
 }
 
 impl PreparedPut<'_> {
+    pub(super) fn is_memory(&self) -> bool {
+        self.kind.is_some()
+    }
+
+    /// The memory labels used to narrow a vector search.
+    fn class(&self) -> [(&'static str, Option<Value>); 2] {
+        [
+            (
+                MEMORY_KIND,
+                self.kind.map(|kind| Value::from(memory_kind_text(kind))),
+            ),
+            (
+                SCHEMA_ID,
+                self.schema
+                    .as_ref()
+                    .map(|schema| Value::from(schema.as_str())),
+            ),
+        ]
+    }
+
+    /// New chunks only need the labels supplied by the publisher.
+    fn chunk_class_payload(&self) -> HashMap<String, Value> {
+        self.class()
+            .into_iter()
+            .filter_map(|(field, value)| Some((field.to_owned(), value?)))
+            .collect()
+    }
+
+    /// Always replace both labels on the state point. An omitted label would leave
+    /// the previous generation's value in a merged payload.
+    pub(super) fn state_class_payload(&self) -> HashMap<String, Value> {
+        self.class()
+            .into_iter()
+            .map(|(field, value)| (field.to_owned(), value.unwrap_or_else(null)))
+            .collect()
+    }
+
     /// The chunks of the put's key whose generation `generations` matches,
     /// narrowed by `rest`.
     fn chunks(&self, generations: Condition, rest: impl IntoIterator<Item = Condition>) -> Filter {
@@ -945,7 +1002,7 @@ impl PreparedPut<'_> {
 
     /// A chunk's payload once its vector is attached: unpublished, with the
     /// metadata a commit sets.
-    fn chunk_payload(&self) -> HashMap<String, Value> {
+    pub(super) fn chunk_payload(&self) -> HashMap<String, Value> {
         let mut payload = self.shell_payload();
         payload.extend([
             (HAS_VECTOR.to_owned(), Value::from(true)),
@@ -956,8 +1013,9 @@ impl PreparedPut<'_> {
             (OWNER_REVISION.to_owned(), Value::from(0_i64)),
             (IS_HEAD.to_owned(), Value::from(self.is_head)),
             (HEAD_REVISION.to_owned(), Value::from(0_i64)),
-            (IS_MEMORY.to_owned(), Value::from(self.is_memory)),
+            (IS_MEMORY.to_owned(), Value::from(self.is_memory())),
         ]);
+        payload.extend(self.chunk_class_payload());
         payload
     }
 
@@ -1173,20 +1231,19 @@ pub(super) fn prepare<'a>(
     let mut keys: BTreeMap<(SpaceOrder, Uuid), PreparedPut<'a>> = BTreeMap::new();
     for (index, entry) in entries.iter().enumerate() {
         let generation = Stamp::new(entry.generation, "embedding generation")?;
-        let Some(first) = entry.vectors.first() else {
-            return Err(StorageError::ConstraintViolation(
-                "embedding must contain at least one chunk".into(),
-            ));
-        };
-        let space = first.space().clone();
-        if entry.vectors.iter().any(|vector| vector.space() != &space) {
-            return Err(StorageError::ConstraintViolation(
-                "embedding chunks must use one space".into(),
-            ));
-        }
+        let space = entry.checked_space()?.clone();
         if space.model_id().len() > MAX_MODEL_ID_BYTES {
             return Err(StorageError::ConstraintViolation(format!(
                 "a model id is at most {MAX_MODEL_ID_BYTES} bytes for the Qdrant index"
+            )));
+        }
+        if entry
+            .schema_id
+            .as_ref()
+            .is_some_and(|schema| schema.as_str().len() > MAX_SCHEMA_ID_BYTES)
+        {
+            return Err(StorageError::ConstraintViolation(format!(
+                "a schema id is at most {MAX_SCHEMA_ID_BYTES} bytes for the Qdrant index"
             )));
         }
         if entry
@@ -1207,7 +1264,11 @@ pub(super) fn prepare<'a>(
             index,
             entity: entry.entity.entity_id(),
             attempt: batch_attempt,
-            is_memory: matches!(entry.entity, EmbeddableEntityRef::Memory { .. }),
+            kind: match entry.entity {
+                EmbeddableEntityRef::Memory { kind, .. } => Some(kind),
+                EmbeddableEntityRef::Goal(_) => None,
+            },
+            schema: entry.schema_id.clone(),
             space,
             owner: entry.owner,
             version: entry.version,
@@ -1274,6 +1335,14 @@ pub(super) fn unsent(entries: usize, dispatched: &BTreeSet<usize>) -> Vec<usize>
     (0..entries)
         .filter(|index| !dispatched.contains(index))
         .collect()
+}
+
+/// Qdrant 1.20.2 clears a field set to null in a merge and stores null on upsert.
+/// Its `is_empty` condition matches both.
+fn null() -> Value {
+    Value {
+        kind: Some(qdrant_client::qdrant::value::Kind::NullValue(0)),
+    }
 }
 
 fn space_payload(space: &EmbeddingSpace) -> HashMap<String, Value> {

@@ -53,14 +53,16 @@ use crate::tuning::PgTuning;
 use proxiima_core::spiice::{
     Band, BandComparability, LanguagePolicy, SubstringArm, TS_RANK_NORMALIZATION_NONE,
 };
-use proxiima_core::storage_ports::{CandidateBound, VectorCandidatePage};
+use proxiima_core::storage_ports::{
+    CandidateBound, VectorCandidate, VectorCandidateFilter, VectorCandidatePage,
+};
 use proxiima_core::verbs::query::{
     EntityKind, MemorySearchPage, MemorySearchRequest, MemorySearchResult, SearchCursor,
     SearchMode, SearchOrder, SearchTimeBasis, SupersessionStatus, TagMatch, like_pattern,
     search_page_limit,
 };
 use proxiima_core::verbs::schema::{MemorySearchProjection, PayloadKind, RenderBands};
-use proxiima_core::{MemoryId, OwnerId, SchemaId, StorageError};
+use proxiima_core::{MemoryId, MemoryKind, OwnerId, SchemaId, StorageError};
 use proxiima_core::{PgIdent, SqlText};
 use sqlx::{PgConnection, Postgres, Transaction};
 
@@ -2731,20 +2733,31 @@ fn semantic_candidate_admission_sql_mode(
     Ok(sql)
 }
 
+// `Proxiima.Search.candidateStages`: rank only the participating projections.
+// The same selection already accounts for requested kind, schema and exclusions.
+fn vector_schemas<'a>(spiices: &[SpiiceScan<'a>]) -> impl Iterator<Item = &'a SchemaId> {
+    spiices
+        .iter()
+        .flat_map(|scan| scan.schemas.iter().map(|p| &p.schema_id))
+}
+
 enum SemanticCandidates<'a> {
-    Local,
+    Local {
+        schema_ids: Vec<&'a str>,
+    },
     Remote {
         index: &'a dyn proxiima_core::storage_ports::VectorIndex,
-        filter: proxiima_core::storage_ports::VectorCandidateFilter,
+        routes: Vec<VectorCandidateFilter>,
     },
 }
 
 /// The requested owners the scope reads, and the memories a Goal shows the
 /// caller, in one statement.
-async fn remote_candidate_filter(
+async fn remote_candidate_routes(
     connection: &mut PgConnection,
     req: &MemorySearchRequest,
-) -> Result<proxiima_core::storage_ports::VectorCandidateFilter, StorageError> {
+    spiices: &[SpiiceScan<'_>],
+) -> Result<Vec<VectorCandidateFilter>, StorageError> {
     let selectors: Vec<_> = req.read_owners.iter().map(|id| id.into_inner()).collect();
     let mut sql = SqlText::new(
         "SELECT ARRAY(SELECT owner_id FROM unnest(proxiima_core.search_owner_ids()) owner_id
@@ -2758,11 +2771,31 @@ async fn remote_candidate_filter(
         .fetch_one(connection)
         .await
         .map_err(map_err)?;
-    Ok(proxiima_core::storage_ports::VectorCandidateFilter {
-        owners: owners.into_iter().map(OwnerId::new).collect(),
-        memories: memories.into_iter().map(MemoryId::new).collect(),
-        supersession: req.supersession,
-    })
+    let route = |owners, memories, supersession| VectorCandidateFilter {
+        owners,
+        memories,
+        schema_ids: vector_schemas(spiices).cloned().collect(),
+        kind: req.kind.and_then(MemoryKind::of),
+        supersession,
+    };
+    let mut routes = Vec::new();
+    if !owners.is_empty() {
+        routes.push(route(
+            owners.into_iter().map(OwnerId::new).collect(),
+            Vec::new(),
+            req.supersession,
+        ));
+    }
+    if !memories.is_empty() {
+        // A Goal can show an older head behind a private successor. These
+        // exact IDs already passed the requested version selection in SQL.
+        routes.push(route(
+            Vec::new(),
+            memories.into_iter().map(MemoryId::new).collect(),
+            SupersessionStatus::IncludeSuperseded,
+        ));
+    }
+    Ok(routes)
 }
 
 /// The memories of `$1`'s owners a Goal shows the caller, each series' head
@@ -2793,34 +2826,14 @@ pub(crate) const SEARCH_OWNERS_SQL: &str = "SELECT proxiima_core.search_owner_id
 // their own candidate budget so those rows cannot consume that route's window.
 async fn remote_nearest(
     index: &dyn proxiima_core::storage_ports::VectorIndex,
-    filter: &proxiima_core::storage_ports::VectorCandidateFilter,
+    routes: &[VectorCandidateFilter],
     query: &proxiima_core::SpaceVector,
     window: u32,
 ) -> Result<VectorCandidatePage, StorageError> {
-    use proxiima_core::storage_ports::{VectorCandidate, VectorCandidateFilter};
-
     let mut candidates = BTreeMap::<uuid::Uuid, VectorCandidate>::new();
     let mut bound = CandidateBound::Complete;
-    for route in [
-        VectorCandidateFilter {
-            owners: filter.owners.clone(),
-            memories: Vec::new(),
-            supersession: filter.supersession,
-        },
-        VectorCandidateFilter {
-            owners: Vec::new(),
-            memories: filter.memories.clone(),
-            // `filter.memories` is already resolved through
-            // `goal_visible_memory_heads()` for `HeadsOnly`, which may select
-            // an older version when a private global successor exists; never
-            // filter those exact IDs on global `is_head`.
-            supersession: SupersessionStatus::IncludeSuperseded,
-        },
-    ] {
-        if route.owners.is_empty() && route.memories.is_empty() {
-            continue;
-        }
-        let page = index.nearest(&route, query, window).await?;
+    for route in routes {
+        let page = index.nearest(route, query, window).await?;
         bound = bound.combine(page.bound);
         for candidate in page.candidates {
             if !proxiima_core::verbs::query::valid_search_score(candidate.similarity_score) {
@@ -2884,12 +2897,12 @@ async fn scan_hybrid_legs_on_connection(
     // search holds. What that round needs from the store is read first; its
     // error, like the round's, waits for the lexical statements.
     let setup = host_round_setup(connection.as_mut(), req, spiices).await;
-    let (lexical, (admission, filter, first_round)) = beside_lexical(
+    let (lexical, (admission, routes, first_round)) = beside_lexical(
         scan_spiices_on_connection(connection.as_mut(), req, spiices, limit, true),
         async {
-            let (admission, filter) = setup?;
-            let first_round = remote_nearest(index, &filter, query, overfetch).await?;
-            Ok((admission, filter, first_round))
+            let (admission, routes) = setup?;
+            let first_round = remote_nearest(index, &routes, query, overfetch).await?;
+            Ok((admission, routes, first_round))
         },
     )
     .await?;
@@ -2897,7 +2910,7 @@ async fn scan_hybrid_legs_on_connection(
         req,
         spiices,
         query,
-        SemanticCandidates::Remote { index, filter },
+        SemanticCandidates::Remote { index, routes },
         admission,
         overfetch,
         Some(first_round),
@@ -2905,22 +2918,20 @@ async fn scan_hybrid_legs_on_connection(
     Ok((lexical, Some(leg.scan(connection, req).await?)))
 }
 
-/// The statement that admits a host index's candidates, and the filter its
-/// rounds read with. The filter is read in a savepoint of its own, so that
-/// its failure leaves the transaction clean for the lexical statements after
-/// it without leaving a savepoint behind.
+/// Prepare the admission statement and both access routes once per search.
+/// A savepoint lets the lexical statements run even if route lookup fails.
 async fn host_round_setup(
     connection: &mut PgConnection,
     req: &MemorySearchRequest,
     spiices: &[SpiiceScan<'_>],
-) -> Result<(SqlText, proxiima_core::storage_ports::VectorCandidateFilter), StorageError> {
+) -> Result<(SqlText, Vec<VectorCandidateFilter>), StorageError> {
     let admission = semantic_candidate_admission_sql_mode(spiices, req, true)?;
     sqlx::raw_sql("SAVEPOINT proxiima_remote_filter")
         .execute(&mut *connection)
         .await
         .map_err(map_err)?;
-    let filter = remote_candidate_filter(&mut *connection, req).await;
-    let cleanup = if filter.is_ok() {
+    let routes = remote_candidate_routes(&mut *connection, req, spiices).await;
+    let cleanup = if routes.is_ok() {
         "RELEASE SAVEPOINT proxiima_remote_filter"
     } else {
         "ROLLBACK TO SAVEPOINT proxiima_remote_filter; RELEASE SAVEPOINT proxiima_remote_filter"
@@ -2929,7 +2940,7 @@ async fn host_round_setup(
         .execute(&mut *connection)
         .await
         .map_err(map_err)?;
-    Ok((admission, filter?))
+    Ok((admission, routes?))
 }
 
 /// The lexical leg's hits and what runs `beside` it meanwhile. The lexical
@@ -3012,11 +3023,13 @@ impl<'a> SemanticLeg<'a> {
                     .execute(connection.as_mut())
                     .await
                     .map_err(map_err)?;
-                SemanticCandidates::Local
+                SemanticCandidates::Local {
+                    schema_ids: vector_schemas(spiices).map(SchemaId::as_str).collect(),
+                }
             }
             crate::vector_index::StoreVectors::Remote(index) => SemanticCandidates::Remote {
                 index: index.as_ref(),
-                filter: remote_candidate_filter(connection.as_mut(), req).await?,
+                routes: remote_candidate_routes(connection.as_mut(), req, spiices).await?,
             },
         };
         Ok(Some(Self::new(
@@ -3064,7 +3077,7 @@ impl<'a> SemanticLeg<'a> {
             // that committed before either fails the read, and one that comes
             // later waits on the shared route revision lock until it ends.
             let candidates = match &self.candidates {
-                SemanticCandidates::Local => {
+                SemanticCandidates::Local { schema_ids } => {
                     admit_search_route(connection, req, &mut purge_epochs).await?;
                     crate::vector_index::local_nearest(
                         connection,
@@ -3072,14 +3085,16 @@ impl<'a> SemanticLeg<'a> {
                         self.query,
                         window,
                         req.supersession,
+                        schema_ids,
+                        kind_literal(req.kind),
                     )
                     .await?
                 }
-                SemanticCandidates::Remote { index, filter } => {
+                SemanticCandidates::Remote { index, routes } => {
                     // The read-ahead answered round one, at `self.overfetch`.
                     let candidates = match self.host_round.take() {
                         Some(page) => page,
-                        None => remote_nearest(*index, filter, self.query, window).await?,
+                        None => remote_nearest(*index, routes, self.query, window).await?,
                     };
                     admit_search_route(connection, req, &mut purge_epochs).await?;
                     candidates

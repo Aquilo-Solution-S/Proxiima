@@ -21,11 +21,16 @@
 //!   an owner or head update has reached the state but maybe not yet its
 //!   chunks. A key without a committed publication holds none of its
 //!   metadata or revisions: a delete drops them with the publication.
+//!   Memory publications record `memory_kind` and, when available, `schema_id`.
+//!   Goals carry neither. Older points without these fields stay eligible until
+//!   re-embedded (`Proxiima.Search.vectorSchemaEligible`).
 //! - one **chunk** point per chunk of a put attempt, with two named vectors,
 //!   the attempt's id (`attempt_id`) and the fields `nearest` filters on:
 //!   `chunk`, the components scaled to unit length in cosine, int8 in
 //!   memory for the graph, and `raw`, the components as they were put, on
 //!   disk without a graph or quantization, which a search scores exactly.
+//!   A chunk holding its vector carries its memory's `memory_kind` and
+//!   `schema_id` as its key's state does.
 //!   A chunk is reserved without a vector (`has_vector` false)
 //!   or any of the memory's metadata, gets both once its attempt read the
 //!   key's claim back as its own, and is published once it has them. The
@@ -37,7 +42,7 @@
 //! loses fences and vectors together, and the store's sweep embeds the
 //! heads again.
 
-use proxiima_core::{EmbeddingDim, EmbeddingSpace, StorageError};
+use proxiima_core::{EmbeddingDim, EmbeddingSpace, MemoryKind, StorageError};
 use uuid::Uuid;
 
 use crate::QdrantConfigError;
@@ -63,6 +68,20 @@ pub(crate) const METADATA_SYNC_PENDING: &str = "metadata_sync_pending";
 pub(crate) const MODEL_ID: &str = "model_id";
 pub(crate) const DIM: &str = "dim";
 pub(crate) const CHUNK_COUNT: &str = "chunk_count";
+pub(crate) const MEMORY_KIND: &str = "memory_kind";
+pub(crate) const SCHEMA_ID: &str = "schema_id";
+
+/// The memory kind as stored in the point payload.
+pub(crate) const fn memory_kind_text(kind: MemoryKind) -> &'static str {
+    kind.entity_kind().as_str()
+}
+
+/// Decode the exact spelling written by [`memory_kind_text`].
+pub(crate) fn parse_memory_kind(text: &str) -> Option<MemoryKind> {
+    MemoryKind::ALL
+        .into_iter()
+        .find(|&kind| memory_kind_text(kind) == text)
+}
 
 /// The value of [`KIND`] on a state point.
 pub(crate) const STATE_KIND: &str = "state";
@@ -309,6 +328,16 @@ mod tests {
         assert_ne!(id, chunk_point_id(entity, g(5), Uuid::from_u128(8), 0));
         assert_ne!(id, chunk_point_id(entity, g(5), attempt, 1));
         assert_ne!(id, chunk_point_id(Uuid::from_u128(2), g(5), attempt, 0));
+    }
+
+    #[test]
+    fn a_memory_kind_reads_back_as_it_is_stored() {
+        for kind in MemoryKind::ALL {
+            assert_eq!(parse_memory_kind(memory_kind_text(kind)), Some(kind));
+        }
+        for other in ["", "Goal", "fact", "Fact "] {
+            assert_eq!(parse_memory_kind(other), None, "{other:?}");
+        }
     }
 
     #[test]

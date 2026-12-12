@@ -7,16 +7,19 @@
 //!
 //! | Path | Body | Answer |
 //! |---|---|---|
-//! | `/v1/stores/{store}/put` | `{entries: [{entity, owner, version, generation, is_head, model_id, dim, vectors}]}` | `{}` |
+//! | `/v1/stores/{store}/put` | `{entries: [{entity, schema_id?, owner, version, generation, is_head, model_id, dim, vectors}]}` | `{}` |
 //! | `/v1/stores/{store}/delete` | `{keys, fence}` | `{}` |
 //! | `/v1/stores/{store}/owner` | `{targets: [{entity_id, model_id, dim, generation}], owner, revision}` | `{}` |
 //! | `/v1/stores/{store}/head` | `{targets: [{entity_id, model_id, dim, generation}], is_head, revision}` | `{}` |
-//! | `/v1/stores/{store}/nearest` | `{owners, memories, supersession, model_id, dim, query, window}` | `{candidates: [{memory_id, score, generation}]}` |
+//! | `/v1/stores/{store}/nearest` | `{owners, memories, supersession, schema_ids?, kind?, model_id, dim, query, window}` | `{candidates: [{memory_id, score, generation}]}` |
 //! | `/v1/stores/{store}/entries` | `{after, limit}` | `{entries: [{entity_id, model_id, dim, owner, version, generation, is_head}], has_more}` |
 //!
 //! `entity` is `{"kind": "Fact" | "Abstraction" | "Perspective" | "Goal", "id": uuid}`;
 //! a key is `{entity_id, model_id, dim}`; `vectors` and `query` are arrays of
-//! numbers of the space's width. A refusal answers `400` with
+//! numbers of the space's width. A memory put may include its `schema_id`. On a
+//! nearest request, `schema_ids` limits the search to those schemas and `kind`
+//! selects a memory layer. An absent or empty list permits every schema. An absent
+//! kind permits every layer. A refusal answers `400` with
 //! `{"error": text}` (and optional `all_unsent` / request-relative
 //! `unsent_indices` on `/put`), any other failure `503` without the index's
 //! own error (carrying validated `unsent_indices` on `/put` when reported),
@@ -43,7 +46,7 @@ use proxiima_core::storage_ports::{
 use proxiima_core::verbs::query::SupersessionStatus;
 use proxiima_core::{
     EmbeddableEntityRef, EmbeddingDim, EmbeddingSpace, EndpointUrlPolicy, EntityKind, GoalId,
-    MemoryId, MemoryKind, OwnerId, PlaintextHosts, SpaceVector, StorageError,
+    MemoryId, MemoryKind, OwnerId, PlaintextHosts, SchemaId, SpaceVector, StorageError,
     validate_endpoint_url_for_hosts,
 };
 use serde::{Deserialize, Serialize};
@@ -120,6 +123,8 @@ struct WireKey {
 #[derive(Serialize, Deserialize)]
 struct WirePutItem {
     entity: WireEntity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    schema_id: Option<SchemaId>,
     owner: Uuid,
     version: i32,
     generation: i64,
@@ -166,6 +171,10 @@ struct NearestBody {
     owners: Vec<Uuid>,
     memories: Vec<Uuid>,
     supersession: SupersessionStatus,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    schema_ids: Vec<SchemaId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kind: Option<MemoryKind>,
     model_id: String,
     dim: usize,
     query: Vec<f32>,
@@ -492,17 +501,7 @@ const PUT_BODY_SUFFIX: &[u8] = b"]}";
 const PUT_BODY_OVERHEAD: usize = PUT_BODY_PREFIX.len() + PUT_BODY_SUFFIX.len();
 
 fn encode_put_item(entry: &VectorPut<'_>) -> Result<Vec<u8>, StorageError> {
-    if entry.generation <= 0 {
-        return Err(invalid("embedding generation must be positive"));
-    }
-    let first = entry
-        .vectors
-        .first()
-        .ok_or_else(|| invalid("embedding must contain at least one chunk"))?;
-    let space = first.space();
-    if entry.vectors.iter().any(|vector| vector.space() != space) {
-        return Err(invalid("embedding chunks must use one space"));
-    }
+    let space = entry.checked_space()?;
     if entry
         .vectors
         .iter()
@@ -515,6 +514,7 @@ fn encode_put_item(entry: &VectorPut<'_>) -> Result<Vec<u8>, StorageError> {
             kind: entry.entity.entity_kind(),
             id: entry.entity.entity_id(),
         },
+        schema_id: entry.schema_id.clone(),
         owner: entry.owner.into_inner(),
         version: entry.version,
         generation: entry.generation,
@@ -646,6 +646,7 @@ impl VectorIndex for VectorIndexClient {
         query: &SpaceVector,
         window: u32,
     ) -> Result<VectorCandidatePage, StorageError> {
+        // The index applies `Proxiima.Search.vectorSchemaEligible` before ranking.
         let body = NearestBody {
             owners: filter
                 .owners
@@ -659,6 +660,8 @@ impl VectorIndex for VectorIndexClient {
                 .map(|memory| memory.into_inner())
                 .collect(),
             supersession: filter.supersession,
+            schema_ids: filter.schema_ids.clone(),
+            kind: filter.kind,
             model_id: query.space().model_id().to_owned(),
             dim: query.space().dim().width(),
             query: query.values().to_vec(),
@@ -920,16 +923,15 @@ async fn put(State(indexes): State<Indexes>, Path(store): Path<u16>, body: Bytes
         };
         let puts: Vec<VectorPut<'_>> = parsed
             .iter()
-            .map(
-                |(entity, owner, version, generation, is_head, vectors)| VectorPut {
-                    entity: *entity,
-                    owner: *owner,
-                    version: *version,
-                    generation: *generation,
-                    is_head: *is_head,
-                    vectors,
-                },
-            )
+            .map(|put| VectorPut {
+                entity: put.entity,
+                schema_id: put.schema_id.clone(),
+                owner: put.owner,
+                version: put.version,
+                generation: put.generation,
+                is_head: put.is_head,
+                vectors: &put.vectors,
+            })
             .collect();
         let response = match index.put_batch(&puts).await {
             Ok(()) => json_response(StatusCode::OK, &Done {}),
@@ -966,14 +968,16 @@ async fn put(State(indexes): State<Indexes>, Path(store): Path<u16>, body: Bytes
     .await
 }
 
-type ParsedWirePut = (
-    EmbeddableEntityRef,
-    OwnerId,
-    i32,
-    i64,
-    bool,
-    Vec<SpaceVector>,
-);
+/// Own the decoded vectors until the index has borrowed the batch.
+struct ParsedWirePut {
+    entity: EmbeddableEntityRef,
+    schema_id: Option<SchemaId>,
+    owner: OwnerId,
+    version: i32,
+    generation: i64,
+    is_head: bool,
+    vectors: Vec<SpaceVector>,
+}
 
 fn parse_wire_puts(entries: Vec<WirePutItem>) -> Result<Vec<ParsedWirePut>, StorageError> {
     let mut parsed = Vec::with_capacity(entries.len());
@@ -984,20 +988,25 @@ fn parse_wire_puts(entries: Vec<WirePutItem>) -> Result<Vec<ParsedWirePut>, Stor
         if item.vectors.is_empty() {
             return Err(invalid("embedding must contain at least one chunk"));
         }
+        let entity = entity_from_wire(&item.entity);
+        if item.schema_id.is_some() && matches!(entity, EmbeddableEntityRef::Goal(_)) {
+            return Err(invalid("a goal has no memory schema"));
+        }
         let space = space(item.model_id, item.dim)?;
         let vectors = item
             .vectors
             .into_iter()
             .map(|values| space_vector(&space, values))
             .collect::<Result<Vec<_>, _>>()?;
-        parsed.push((
-            entity_from_wire(&item.entity),
-            OwnerId::new(item.owner),
-            item.version,
-            item.generation,
-            item.is_head,
+        parsed.push(ParsedWirePut {
+            entity,
+            schema_id: item.schema_id,
+            owner: OwnerId::new(item.owner),
+            version: item.version,
+            generation: item.generation,
+            is_head: item.is_head,
             vectors,
-        ));
+        });
     }
     Ok(parsed)
 }
@@ -1066,6 +1075,8 @@ async fn nearest(State(indexes): State<Indexes>, Path(store): Path<u16>, body: B
                 owners: body.owners.into_iter().map(OwnerId::new).collect(),
                 memories: body.memories.into_iter().map(MemoryId::new).collect(),
                 supersession: body.supersession,
+                schema_ids: body.schema_ids,
+                kind: body.kind,
             };
             let candidates = index
                 .nearest(&filter, &query, body.window)

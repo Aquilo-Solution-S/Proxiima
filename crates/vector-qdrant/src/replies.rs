@@ -2,12 +2,11 @@
 //! what was asked and what this crate writes, and anything else fails closed
 //! as unavailable rather than being guessed at.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::num::NonZeroU32;
 
-use proxiima_core::storage_ports::VectorCandidateFilter;
-use proxiima_core::verbs::query::SupersessionStatus;
-use proxiima_core::{EmbeddingSpace, StorageError};
+pub(crate) use proxiima_core::storage_ports::VectorCandidateMatcher as Eligible;
+use proxiima_core::{EmbeddingSpace, MemoryId, MemoryKind, OwnerId, StorageError};
 use qdrant_client::QdrantError;
 use qdrant_client::qdrant::value::Kind;
 use qdrant_client::qdrant::vector_output::Vector;
@@ -22,8 +21,8 @@ use crate::index::MAX_CHUNKS_PER_REQUEST;
 use crate::layout::{
     ACTIVE_ATTEMPT, ATTEMPT_ID, CHUNK_COUNT, CHUNK_KIND, CLAIM_SEQ, COMMITTED_ATTEMPT,
     DELETE_FENCE, DIM, ENTITY_ID, GENERATION, HAS_VECTOR, HEAD_REVISION, IS_HEAD, IS_MEMORY, KIND,
-    METADATA_SYNC_PENDING, MODEL_ID, OWNER_ID, OWNER_REVISION, PRESENT, PUBLISHED, RAW_VECTOR,
-    STAMP_MAX, STATE_KIND, VERSION,
+    MEMORY_KIND, METADATA_SYNC_PENDING, MODEL_ID, OWNER_ID, OWNER_REVISION, PRESENT, PUBLISHED,
+    RAW_VECTOR, SCHEMA_ID, STAMP_MAX, STATE_KIND, VERSION, parse_memory_kind,
 };
 
 /// How far past `-1..=1` a cosine Qdrant computes in `f32` may stray.
@@ -146,6 +145,10 @@ pub(crate) struct Landed {
     pub(crate) version: i32,
     pub(crate) is_head: bool,
     pub(crate) is_memory: bool,
+    /// Absent on Goals and memories published before the index stored the layer.
+    pub(crate) kind: Option<MemoryKind>,
+    /// Schema ID if present on this publication.
+    pub(crate) schema: Option<String>,
     pub(crate) owner_revision: i64,
     pub(crate) head_revision: i64,
 }
@@ -208,9 +211,17 @@ pub(crate) fn key_state(point: &RetrievedPoint) -> Result<(Uuid, KeyState), Stor
             .ok_or_else(|| corrupt("state version"))?,
         is_head: flag(IS_HEAD)?,
         is_memory: flag(IS_MEMORY)?,
+        kind: optional_text(payload, MEMORY_KIND, "state memory kind")?
+            .map(|kind| parse_memory_kind(kind).ok_or_else(|| corrupt("state memory kind")))
+            .transpose()?,
+        schema: optional_text(payload, SCHEMA_ID, "state schema")?.map(str::to_owned),
         owner_revision: stamp(OWNER_REVISION)?,
         head_revision: stamp(HEAD_REVISION)?,
     };
+    // Only a memory has a layer.
+    if landed.kind.is_some() && !landed.is_memory {
+        return Err(corrupt("state memory kind"));
+    }
     Ok((
         entity,
         KeyState {
@@ -299,41 +310,6 @@ pub(crate) fn chunk_vector(
     }
 }
 
-/// The memories a search may rank, as its filter names them.
-#[derive(Debug)]
-pub(crate) struct Eligible {
-    owners: HashSet<Uuid>,
-    memories: HashSet<Uuid>,
-    heads_only: bool,
-}
-
-impl Eligible {
-    pub(crate) fn new(filter: &VectorCandidateFilter) -> Self {
-        Self {
-            owners: filter
-                .owners
-                .iter()
-                .map(|owner| owner.into_inner())
-                .collect(),
-            memories: filter
-                .memories
-                .iter()
-                .map(|memory| memory.into_inner())
-                .collect(),
-            heads_only: match filter.supersession {
-                SupersessionStatus::HeadsOnly => true,
-                SupersessionStatus::IncludeSuperseded => false,
-            },
-        }
-    }
-
-    fn admits(&self, entity: Uuid, landed: &Landed) -> bool {
-        landed.is_memory
-            && (landed.is_head || !self.heads_only)
-            && (self.owners.contains(&landed.owner) || self.memories.contains(&entity))
-    }
-}
-
 /// The publication a search may rank `entity` by from the state it holds:
 /// `None` when the key is absent or the filter does not admit what the
 /// state holds. A state of another space fails closed.
@@ -351,7 +327,15 @@ pub(crate) fn rankable(
     {
         return Err(corrupt("state space"));
     }
-    Ok(eligible.admits(entity, landed).then_some(committed))
+    let matches = landed.is_memory
+        && eligible.admits(
+            MemoryId::new(entity),
+            OwnerId::new(landed.owner),
+            landed.is_head,
+            landed.kind,
+            landed.schema.as_deref(),
+        );
+    Ok(matches.then_some(committed))
 }
 
 /// A state point a search's own state filter returned: a present memory of
@@ -546,6 +530,19 @@ fn attempt(
         Some("") => Ok(None),
         Some(id) => Uuid::parse_str(id).map(Some).map_err(|_| corrupt(what)),
         None => Err(corrupt(what)),
+    }
+}
+
+/// Older points omit these fields. A new publication can also clear a label with an
+/// explicit null. Reject any other non-string value.
+fn optional_text<'a>(
+    payload: &'a HashMap<String, Value>,
+    key: &str,
+    what: &str,
+) -> Result<Option<&'a str>, StorageError> {
+    match payload.get(key).map(|value| value.kind.as_ref()) {
+        None | Some(Some(Kind::NullValue(_))) => Ok(None),
+        Some(_) => text(payload, key).map(Some).ok_or_else(|| corrupt(what)),
     }
 }
 

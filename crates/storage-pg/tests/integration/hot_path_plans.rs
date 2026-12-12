@@ -504,6 +504,8 @@ async fn hot_path_plans_use_expected_indexes() {
                     .bind(pgvector::Vector::from(unit_values(dim)))
                     .bind(20_i64)
                     .bind(true)
+                    .bind(&schema_ids)
+                    .bind(Some("fact"))
                     .fetch_one(&mut *tx)
                     .await?;
             assert_plan_names(&lane_plan, &format!("embeddings_hnsw_d{}", dim.width()));
@@ -900,6 +902,8 @@ async fn candidate_head_checks_read_the_owners_heads() {
                 .bind(pgvector::Vector::from(unit_values(EmbeddingDim::D384)))
                 .bind(20_i64)
                 .bind(true)
+                .bind(&schema_ids)
+                .bind(Some("fact"))
                 .fetch_one(&mut *tx)
                 .await?;
             plans.push((label, plan));

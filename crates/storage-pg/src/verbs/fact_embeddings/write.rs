@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use proxiima_core::storage_ports::{EmbeddingWriteProof, VectorPut};
 use proxiima_core::{
-    EmbeddableEntityRef, EmbeddingSpace, EmbeddingWriteOutcome, OwnerId, SpaceVector, StorageError,
+    EmbeddableEntityRef, EmbeddingSpace, EmbeddingWriteOutcome, GoalId, MemoryId, OwnerId,
+    SchemaId, SpaceVector, StorageError,
 };
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
@@ -390,12 +391,11 @@ pub(crate) async fn prepare_remote_publish_intent<'a>(
         let model_id = space.model_id();
         let dim = crate::pgvector::Lane::of(space.dim()).width;
         let entity_id = write.entity.entity_id();
-        let Some((is_head, handle)) =
-            embedding_entity_head_status(tx, write.owner, write.entity).await?
+        let Some(status) = embedding_entity_head_status(tx, write.owner, write.entity).await?
         else {
             continue;
         };
-        let covered = match handle {
+        let covered = match status.handle {
             Some(handle) => fences.handles.contains(&handle) && fences.targets.contains(&entity_id),
             None => fences.targets.contains(&entity_id),
         };
@@ -426,11 +426,12 @@ pub(crate) async fn prepare_remote_publish_intent<'a>(
         staged_by_key.insert(
             (entity_id, model_id, dim),
             VectorPut {
-                entity: write.entity,
+                entity: status.entity(entity_id),
+                schema_id: status.schema_id.map(SchemaId::new),
                 owner: *write.owner,
                 version,
                 generation,
-                is_head,
+                is_head: status.is_head,
                 vectors: write.vectors,
             },
         );
@@ -602,8 +603,13 @@ pub(crate) async fn commit_remote_publish_heads(
         let model_id = space.model_id();
         let dim = crate::pgvector::Lane::of(space.dim()).width;
         let entity_id = put.entity.entity_id();
-        let Some((now_is_head, handle)) =
-            embedding_entity_head_status(tx, &put.owner, put.entity).await?
+        // A schema evolution during the host call invalidates this generation.
+        // Leave the same fenced cleanup as for a disappeared target.
+        let Some(status) = embedding_entity_head_status(tx, &put.owner, put.entity)
+            .await?
+            .filter(|status| {
+                status.schema_id.as_deref() == put.schema_id.as_ref().map(SchemaId::as_str)
+            })
         else {
             release_ineligible_publish_intent(
                 tx.as_mut(),
@@ -615,7 +621,7 @@ pub(crate) async fn commit_remote_publish_heads(
             .await?;
             continue;
         };
-        let covered = match handle {
+        let covered = match status.handle {
             Some(handle) => fences.handles.contains(&handle) && fences.targets.contains(&entity_id),
             None => fences.targets.contains(&entity_id),
         };
@@ -652,7 +658,7 @@ pub(crate) async fn commit_remote_publish_heads(
                 "a newer embedding generation already committed for this key".into(),
             ));
         };
-        if now_is_head != put.is_head {
+        if status.is_head != put.is_head {
             enqueue_head_sync_debt(tx.as_mut(), entity_id, model_id, dim, put.owner).await?;
         }
         committed_versions.insert((entity_id, model_id, dim), embedding_version);
@@ -810,26 +816,46 @@ pub(crate) fn validate_embedding_vectors(
     Ok(first.space())
 }
 
+#[derive(sqlx::FromRow)]
+struct EmbeddingStatus {
+    is_head: bool,
+    handle: Option<Uuid>,
+    kind: Option<crate::pg_enums::PgMemoryKind>,
+    schema_id: Option<String>,
+}
+
+impl EmbeddingStatus {
+    fn entity(&self, id: Uuid) -> EmbeddableEntityRef {
+        match self.kind {
+            Some(kind) => EmbeddableEntityRef::Memory {
+                kind: kind.into(),
+                memory_id: MemoryId::new(id),
+            },
+            None => EmbeddableEntityRef::Goal(GoalId::new(id)),
+        }
+    }
+}
+
 async fn embedding_entity_head_status(
     tx: &mut Transaction<'_, Postgres>,
     owner: &OwnerId,
     entity: EmbeddableEntityRef,
-) -> Result<Option<(bool, Option<Uuid>)>, StorageError> {
+) -> Result<Option<EmbeddingStatus>, StorageError> {
     let owner_id = owner.into_inner();
     let entity_id = entity.entity_id();
     sqlx::query_as(
-        "SELECT is_head, handle FROM (
+        "SELECT is_head, handle, kind, schema_id FROM (
             SELECT EXISTS (
                 SELECT 1 FROM proxiima_core.memory_head mh
                  WHERE mh.owner_id = m.owner_id
                    AND mh.t = m.t
                    AND mh.handle = m.handle
             ) AS is_head,
-            m.handle AS handle
+            m.handle, m.kind, m.schema_id
               FROM proxiima_core.live_memory m
              WHERE m.t = $1 AND m.owner_id = $2
             UNION ALL
-            SELECT true AS is_head, NULL::uuid AS handle
+            SELECT true, NULL, NULL, NULL
               FROM proxiima_core.goal g
              WHERE g.t = $1 AND g.owner_id = $2
         ) eligible

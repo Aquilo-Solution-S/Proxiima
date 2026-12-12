@@ -26,8 +26,9 @@ use super::{
 use crate::cosine::{cosine, normalize_for_cosine};
 use crate::error::{is_not_found, unavailable};
 use crate::layout::{
-    CHUNK_KIND, CHUNK_VECTOR, ENTITY_ID, IS_HEAD, IS_MEMORY, METADATA_SYNC_PENDING, OWNER_ID,
-    PRESENT, PUBLISHED, RAW_VECTOR, STATE_KIND, Stamp, chunk_point_id,
+    CHUNK_KIND, CHUNK_VECTOR, ENTITY_ID, IS_HEAD, IS_MEMORY, MEMORY_KIND, METADATA_SYNC_PENDING,
+    OWNER_ID, PRESENT, PUBLISHED, RAW_VECTOR, SCHEMA_ID, STATE_KIND, Stamp, chunk_point_id,
+    memory_kind_text,
 };
 use crate::replies::{self, Committed, Eligible, Hit, Publication, Shortlisted, corrupt};
 
@@ -781,7 +782,8 @@ pub(super) fn candidate_page(
     VectorCandidatePage::new(candidates, bound)
 }
 
-/// The memories a search may rank, as a filter on state or chunk points.
+/// Apply the same restrictions as [`Eligible`] before Qdrant limits state or chunk
+/// points.
 pub(super) fn candidate_filter(filter: &VectorCandidateFilter, kind: &str) -> Filter {
     let mut must = vec![is_kind(kind), Condition::matches(IS_MEMORY, true)];
     if kind == CHUNK_KIND {
@@ -792,6 +794,30 @@ pub(super) fn candidate_filter(filter: &VectorCandidateFilter, kind: &str) -> Fi
     match filter.supersession {
         SupersessionStatus::HeadsOnly => must.push(Condition::matches(IS_HEAD, true)),
         SupersessionStatus::IncludeSuperseded => {}
+    }
+    // Missing labels pass only their own restriction
+    // (`Proxiima.Search.vectorSchemaEligible`).
+    if let Some(wanted) = filter.kind {
+        must.push(unknown_or(
+            MEMORY_KIND,
+            [Condition::matches(
+                MEMORY_KIND,
+                memory_kind_text(wanted).to_owned(),
+            )],
+        ));
+    }
+    if !filter.schema_ids.is_empty() {
+        let schemas: Vec<String> = filter
+            .schema_ids
+            .iter()
+            .map(|schema| schema.as_str().to_owned())
+            .collect();
+        must.push(unknown_or(
+            SCHEMA_ID,
+            schemas
+                .chunks(MAX_IDS_PER_FILTER)
+                .map(|schemas| Condition::matches(SCHEMA_ID, schemas.to_vec())),
+        ));
     }
     // Single-owner (or single-memory) searches put an exact `MatchValue` in
     // `must` so Qdrant's per-tenant HNSW subgraph (`is_tenant = true`) activates
@@ -834,4 +860,9 @@ pub(super) fn candidate_filter(filter: &VectorCandidateFilter, kind: &str) -> Fi
         should,
         ..Filter::default()
     }
+}
+
+/// Match either an absent field or one of its permitted values.
+fn unknown_or(field: &str, matches: impl IntoIterator<Item = Condition>) -> Condition {
+    Filter::should(std::iter::once(Condition::is_empty(field)).chain(matches)).into()
 }

@@ -483,6 +483,110 @@ async fn a_vector_read_admits_every_owner_it_reads() -> TestResult {
 }
 
 #[tokio::test]
+async fn local_schema_filters_precede_the_vector_window() -> TestResult {
+    let (pg, _database) = proxiima_storage_pg::test_fixtures::fresh_pg("local_schema_window").await;
+    check_schema_window(&pg, None).await
+}
+
+#[tokio::test]
+async fn host_schema_filters_precede_the_vector_window() -> TestResult {
+    let index = Arc::new(RecordingIndex::default());
+    let (pg, _database) = fresh_pg_host_index("host_schema_window", index.clone()).await;
+    check_schema_window(&pg, Some(&index)).await
+}
+
+async fn check_schema_window(pg: &PgStorage, index: Option<&RecordingIndex>) -> TestResult {
+    use proxiima_core::{
+        AbstractionPayload, AgentDerivationV1, AgentNoteV1, FactPayload, MemoryKind,
+    };
+
+    let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+    let note = TestNote::new("Index result", "Hydrated from memory")
+        .create(pg, owner)
+        .await?
+        .memory_id;
+    let cap: usize = proxiima_core::ledger!(Proxiima.Search.semanticScanCap);
+    let mut abstractions = Vec::with_capacity(cap);
+    for _ in 0..cap {
+        let derived = TestDerived::abstraction(note).create(pg, owner).await?;
+        abstractions.push(derived.memory_id);
+    }
+    // A Perspective shares its schema with the nearer Abstractions. Only
+    // the kind predicate can keep them out of its window.
+    let perspective = TestDerived::perspective(abstractions[0])
+        .create(pg, owner)
+        .await?
+        .memory_id;
+
+    let near = [vector(1.0)];
+    let far = [vector(0.8)];
+    let write = |kind, memory_id, vectors| EmbeddingWrite {
+        owner: &owner,
+        entity: EmbeddableEntityRef::Memory { kind, memory_id },
+        vectors,
+        route_revision: None,
+        proof: EmbeddingWriteProof::for_direct_write_for_tests(),
+    };
+    let mut writes = Vec::with_capacity(cap + 2);
+    for id in abstractions {
+        writes.push(write(MemoryKind::Abstraction, id, &near));
+    }
+    writes.push(write(MemoryKind::Fact, note, &far));
+    writes.push(write(MemoryKind::Perspective, perspective, &far));
+    let outcomes = pg.insert_embeddings(&writes).await?;
+    assert_eq!(outcomes.len(), writes.len());
+    assert!(outcomes.iter().all(|row| row.embedding_version == 1));
+
+    let scope = owner_scope_for_tests(&[owner]);
+    let registry = proxiima_core::SpiiceRegistry::new().freeze_or_panic_for_tests();
+    let base = MemorySearchRequest {
+        kind: None,
+        tags: vec![],
+        ..request(owner)
+    };
+    let excluded = MemorySearchRequest {
+        exclude_schema_ids: vec![AgentDerivationV1::SCHEMA_ID.into()],
+        ..base.clone()
+    };
+    let selected = MemorySearchRequest {
+        schema_id: Some(AgentNoteV1::schema_id()),
+        ..base.clone()
+    };
+    let by_kind = MemorySearchRequest {
+        kind: Some(EntityKind::Perspective),
+        ..base
+    };
+    for (filter, mut req, expected) in [
+        ("exclude_schema_ids", excluded, note),
+        ("schema_id", selected, note),
+        ("kind", by_kind, perspective),
+    ] {
+        for mode in [SearchMode::Hybrid, SearchMode::Semantic] {
+            req.mode = mode;
+            let page = pg
+                .search_memories(Some(&scope), &req, registry.search_projections())
+                .await?;
+            if let Some(index) = index {
+                let windows = std::mem::take(&mut *index.windows.lock().unwrap());
+                if mode == SearchMode::Hybrid {
+                    assert_eq!(
+                        windows,
+                        [proxiima_core::ledger!(Proxiima.Search.hybridWindow)],
+                        "{filter}"
+                    );
+                }
+            }
+            assert_eq!(page.results.len(), 1, "{mode:?} {filter}: {page:?}");
+            let hit = &page.results[0];
+            assert_eq!(hit.memory_id, expected);
+            assert!(hit.lexical_score.abs() < f32::EPSILON);
+            assert!((hit.similarity_score - 0.8).abs() < 0.000_001);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn semantic_port_expands_past_stale_foreign_and_filtered_candidates() -> TestResult {
     let index = Arc::new(RecordingIndex::default());
     let (pg, _database) = fresh_pg_host_index("semantic_memory_index", index.clone()).await;
@@ -2809,6 +2913,133 @@ impl VectorIndex for PauseAfterWriteIndex {
     ) -> Result<VectorEntryPage, StorageError> {
         self.inner.entries(after, limit).await
     }
+}
+
+/// Keep the in-place schema change open while the publisher tries to
+/// commit. Its first embedding has no previous head for a rebuild to see.
+async fn change_note_schema(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    pool: &PgPool,
+    owner: OwnerId,
+    note: Uuid,
+) -> TestResult {
+    let (handle, schema): (Uuid, String) =
+        sqlx::query_as("SELECT handle, schema_id FROM proxiima_core.memory WHERE t=$1")
+            .bind(note)
+            .fetch_one(pool)
+            .await?;
+    let target = "fixture/changed-note";
+
+    sqlx::query("SELECT set_config('app.proxiima_scope', 'platform', true)")
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query(
+        "LOCK TABLE proxiima_core.memory, proxiima_core.goal_head,
+                    proxiima_core.goal, proxiima_core.blob IN SHARE ROW EXCLUSIVE MODE",
+    )
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query("SELECT proxiima_core.lock_schema_evolution_exclusive($1)")
+        .bind(&schema)
+        .execute(&mut **tx)
+        .await?;
+    // Raw INSERT on purpose. The schema evolution permit belongs to
+    // the transaction that changes the row and its head.
+    sqlx::query(
+        "INSERT INTO proxiima_core.schema_evolution_authority
+             (record_kind, source_id, target_id, source_schema, target_schema,
+              source_handle, target_handle, record_owner, primary_target)
+         VALUES ('memory', $1, $1, $2, $3, $4, $4, $5, true)",
+    )
+    .bind(note)
+    .bind(schema)
+    .bind(target)
+    .bind(handle)
+    .bind(owner.into_inner())
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query("UPDATE proxiima_core.memory_head SET schema_id=$1 WHERE handle=$2")
+        .bind(target)
+        .bind(handle)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("UPDATE proxiima_core.memory SET schema_id=$1 WHERE t=$2")
+        .bind(target)
+        .bind(note)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query(
+        "DELETE FROM proxiima_core.schema_evolution_authority WHERE xact=pg_current_xact_id()",
+    )
+    .execute(&mut **tx)
+    .await?;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_vector_schema_after_publish_is_not_committed() -> TestResult {
+    let index = Arc::new(PauseAfterWriteIndex::default());
+    let (pg, database) = fresh_pg_host_index("stale_vector_schema", index.clone()).await;
+    let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+    let note = seed_note(&pg, owner, "wanted").await?;
+    let pool = pg.pool_for_tests();
+    let (_, platform_url) =
+        proxiima_pg_testkit::split_role_urls_without_pgvector(database.name()).await?;
+    let platform = PgPool::connect(&platform_url).await?;
+
+    // The host accepts a first vector for a memory without a prior embedding.
+    index.arm_next_put.store(true, Ordering::SeqCst);
+    let writer_pg = pg.clone();
+    let writer = tokio::spawn(async move {
+        let v = [vector(0.99)];
+        writer_pg
+            .insert_embeddings(&[EmbeddingWrite {
+                owner: &owner,
+                entity: fact(note),
+                vectors: &v,
+                route_revision: None,
+                proof: EmbeddingWriteProof::for_direct_write_for_tests(),
+            }])
+            .await
+    });
+    tokio::time::timeout(CONCURRENCY_PATIENCE, index.entered.notified()).await?;
+
+    let mut tx = platform.begin().await?;
+    change_note_schema(&mut tx, pool, owner, note).await?;
+    // A publisher that misses the fence finishes before the migration and
+    // leaves a committed head for the old schema. Wait for either outcome.
+    index.release.notify_one();
+    tokio::time::timeout(CONCURRENCY_PATIENCE, async {
+        while !writer.is_finished() {
+            if sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (
+                    SELECT 1 FROM pg_stat_activity WHERE datname = current_database()
+                     AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+            )
+            .fetch_one(&mut *tx)
+            .await?
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        Ok::<(), sqlx::Error>(())
+    })
+    .await??;
+    tx.commit().await?;
+
+    let result = tokio::time::timeout(CONCURRENCY_PATIENCE, writer).await???;
+    assert_eq!(result[0].embedding_version, 0);
+    let heads: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM proxiima_core.embedding_heads WHERE entity_id=$1")
+            .bind(note)
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(heads, 0);
+    assert_eq!(pg.drain_vector_index_debt(10).await?, 1);
+    assert!(index.inner.entries(None, 10).await?.entries.is_empty());
+    Ok(())
 }
 
 /// Remote search verifies each candidate's `generation` against the committed

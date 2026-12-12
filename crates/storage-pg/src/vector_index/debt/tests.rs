@@ -1232,6 +1232,7 @@ async fn seed_unsent_cutover_rows(
         let staged_gen = committed_gen + 10_000;
         index
             .put_batch(&[proxiima_core::storage_ports::VectorPut {
+                schema_id: None,
                 entity: EmbeddableEntityRef::Memory {
                     kind: MemoryKind::Fact,
                     memory_id: MemoryId::new(entity),

@@ -13,8 +13,9 @@ CREATE POLICY proxiima_search_candidates ON proxiima_core.embeddings FOR SELECT 
 DROP POLICY IF EXISTS proxiima_search_candidates ON proxiima_core.embedding_heads;
 CREATE POLICY proxiima_search_candidates ON proxiima_core.embedding_heads FOR SELECT TO proxiima_search USING (true);
 SET LOCAL ROLE proxiima_search;
-EXECUTE $generated_function$DROP FUNCTION IF EXISTS proxiima_core.vector_candidates_d384(uuid[], text, public.vector, bigint);
-                 CREATE OR REPLACE FUNCTION proxiima_core.vector_candidates_d384(uuid[], text, public.vector, bigint, boolean)
+EXECUTE $generated_function$DROP FUNCTION IF EXISTS proxiima_core.vector_candidates_d384(uuid[], text, public.vector, bigint), proxiima_core.vector_candidates_d384(uuid[], text, public.vector, bigint, boolean);
+                 CREATE OR REPLACE FUNCTION proxiima_core.vector_candidates_d384(uuid[], text, public.vector, bigint, boolean,
+                   text[] DEFAULT NULL, text DEFAULT NULL)
                  RETURNS TABLE(memory_id uuid, similarity_score real)
                  LANGUAGE plpgsql STABLE SECURITY DEFINER
                  SET search_path = pg_catalog, pg_temp
@@ -65,7 +66,9 @@ BEGIN
                AND EXISTS (
                    SELECT 1 FROM proxiima_core.live_memory m
                     WHERE m.t = emb.entity_id
-                      AND m.owner_id = ANY($1)
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -105,7 +108,9 @@ BEGIN
                   AND head.model_id = s.model_id
                   AND head.dim = s.dim
                   AND head.embedding_version = s.embedding_version
-                  AND m.owner_id = ANY($1)
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -136,7 +141,9 @@ BEGIN
                   AND head.model_id = s.model_id
                   AND head.dim = s.dim
                   AND head.embedding_version = s.embedding_version
-                  AND m.owner_id = ANY($1)
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -147,7 +154,7 @@ BEGIN
          LIMIT target;
 END;
 $body$;$generated_function$;
-REVOKE ALL ON FUNCTION proxiima_core.vector_candidates_d384(uuid[], text, public.vector, bigint, boolean) FROM PUBLIC;
+REVOKE ALL ON FUNCTION proxiima_core.vector_candidates_d384(uuid[], text, public.vector, bigint, boolean, text[], text) FROM PUBLIC;
 EXECUTE format('SET LOCAL ROLE %I', original_role);
 REVOKE CREATE ON SCHEMA proxiima_core FROM proxiima_search;
 END
@@ -163,8 +170,9 @@ CREATE POLICY proxiima_search_candidates ON proxiima_core.embeddings FOR SELECT 
 DROP POLICY IF EXISTS proxiima_search_candidates ON proxiima_core.embedding_heads;
 CREATE POLICY proxiima_search_candidates ON proxiima_core.embedding_heads FOR SELECT TO proxiima_search USING (true);
 SET LOCAL ROLE proxiima_search;
-EXECUTE $generated_function$DROP FUNCTION IF EXISTS proxiima_core.vector_candidates_d768(uuid[], text, public.vector, bigint);
-                 CREATE OR REPLACE FUNCTION proxiima_core.vector_candidates_d768(uuid[], text, public.vector, bigint, boolean)
+EXECUTE $generated_function$DROP FUNCTION IF EXISTS proxiima_core.vector_candidates_d768(uuid[], text, public.vector, bigint), proxiima_core.vector_candidates_d768(uuid[], text, public.vector, bigint, boolean);
+                 CREATE OR REPLACE FUNCTION proxiima_core.vector_candidates_d768(uuid[], text, public.vector, bigint, boolean,
+                   text[] DEFAULT NULL, text DEFAULT NULL)
                  RETURNS TABLE(memory_id uuid, similarity_score real)
                  LANGUAGE plpgsql STABLE SECURITY DEFINER
                  SET search_path = pg_catalog, pg_temp
@@ -215,7 +223,9 @@ BEGIN
                AND EXISTS (
                    SELECT 1 FROM proxiima_core.live_memory m
                     WHERE m.t = emb.entity_id
-                      AND m.owner_id = ANY($1)
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -255,7 +265,9 @@ BEGIN
                   AND head.model_id = s.model_id
                   AND head.dim = s.dim
                   AND head.embedding_version = s.embedding_version
-                  AND m.owner_id = ANY($1)
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -286,7 +298,9 @@ BEGIN
                   AND head.model_id = s.model_id
                   AND head.dim = s.dim
                   AND head.embedding_version = s.embedding_version
-                  AND m.owner_id = ANY($1)
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -297,7 +311,7 @@ BEGIN
          LIMIT target;
 END;
 $body$;$generated_function$;
-REVOKE ALL ON FUNCTION proxiima_core.vector_candidates_d768(uuid[], text, public.vector, bigint, boolean) FROM PUBLIC;
+REVOKE ALL ON FUNCTION proxiima_core.vector_candidates_d768(uuid[], text, public.vector, bigint, boolean, text[], text) FROM PUBLIC;
 EXECUTE format('SET LOCAL ROLE %I', original_role);
 REVOKE CREATE ON SCHEMA proxiima_core FROM proxiima_search;
 END
@@ -313,8 +327,9 @@ CREATE POLICY proxiima_search_candidates ON proxiima_core.embeddings FOR SELECT 
 DROP POLICY IF EXISTS proxiima_search_candidates ON proxiima_core.embedding_heads;
 CREATE POLICY proxiima_search_candidates ON proxiima_core.embedding_heads FOR SELECT TO proxiima_search USING (true);
 SET LOCAL ROLE proxiima_search;
-EXECUTE $generated_function$DROP FUNCTION IF EXISTS proxiima_core.vector_candidates_d1024(uuid[], text, public.vector, bigint);
-                 CREATE OR REPLACE FUNCTION proxiima_core.vector_candidates_d1024(uuid[], text, public.vector, bigint, boolean)
+EXECUTE $generated_function$DROP FUNCTION IF EXISTS proxiima_core.vector_candidates_d1024(uuid[], text, public.vector, bigint), proxiima_core.vector_candidates_d1024(uuid[], text, public.vector, bigint, boolean);
+                 CREATE OR REPLACE FUNCTION proxiima_core.vector_candidates_d1024(uuid[], text, public.vector, bigint, boolean,
+                   text[] DEFAULT NULL, text DEFAULT NULL)
                  RETURNS TABLE(memory_id uuid, similarity_score real)
                  LANGUAGE plpgsql STABLE SECURITY DEFINER
                  SET search_path = pg_catalog, pg_temp
@@ -365,7 +380,9 @@ BEGIN
                AND EXISTS (
                    SELECT 1 FROM proxiima_core.live_memory m
                     WHERE m.t = emb.entity_id
-                      AND m.owner_id = ANY($1)
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -405,7 +422,9 @@ BEGIN
                   AND head.model_id = s.model_id
                   AND head.dim = s.dim
                   AND head.embedding_version = s.embedding_version
-                  AND m.owner_id = ANY($1)
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -436,7 +455,9 @@ BEGIN
                   AND head.model_id = s.model_id
                   AND head.dim = s.dim
                   AND head.embedding_version = s.embedding_version
-                  AND m.owner_id = ANY($1)
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -447,7 +468,7 @@ BEGIN
          LIMIT target;
 END;
 $body$;$generated_function$;
-REVOKE ALL ON FUNCTION proxiima_core.vector_candidates_d1024(uuid[], text, public.vector, bigint, boolean) FROM PUBLIC;
+REVOKE ALL ON FUNCTION proxiima_core.vector_candidates_d1024(uuid[], text, public.vector, bigint, boolean, text[], text) FROM PUBLIC;
 EXECUTE format('SET LOCAL ROLE %I', original_role);
 REVOKE CREATE ON SCHEMA proxiima_core FROM proxiima_search;
 END
@@ -463,8 +484,9 @@ CREATE POLICY proxiima_search_candidates ON proxiima_core.embeddings FOR SELECT 
 DROP POLICY IF EXISTS proxiima_search_candidates ON proxiima_core.embedding_heads;
 CREATE POLICY proxiima_search_candidates ON proxiima_core.embedding_heads FOR SELECT TO proxiima_search USING (true);
 SET LOCAL ROLE proxiima_search;
-EXECUTE $generated_function$DROP FUNCTION IF EXISTS proxiima_core.vector_candidates_d1536(uuid[], text, public.vector, bigint);
-                 CREATE OR REPLACE FUNCTION proxiima_core.vector_candidates_d1536(uuid[], text, public.vector, bigint, boolean)
+EXECUTE $generated_function$DROP FUNCTION IF EXISTS proxiima_core.vector_candidates_d1536(uuid[], text, public.vector, bigint), proxiima_core.vector_candidates_d1536(uuid[], text, public.vector, bigint, boolean);
+                 CREATE OR REPLACE FUNCTION proxiima_core.vector_candidates_d1536(uuid[], text, public.vector, bigint, boolean,
+                   text[] DEFAULT NULL, text DEFAULT NULL)
                  RETURNS TABLE(memory_id uuid, similarity_score real)
                  LANGUAGE plpgsql STABLE SECURITY DEFINER
                  SET search_path = pg_catalog, pg_temp
@@ -515,7 +537,9 @@ BEGIN
                AND EXISTS (
                    SELECT 1 FROM proxiima_core.live_memory m
                     WHERE m.t = emb.entity_id
-                      AND m.owner_id = ANY($1)
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -555,7 +579,9 @@ BEGIN
                   AND head.model_id = s.model_id
                   AND head.dim = s.dim
                   AND head.embedding_version = s.embedding_version
-                  AND m.owner_id = ANY($1)
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -586,7 +612,9 @@ BEGIN
                   AND head.model_id = s.model_id
                   AND head.dim = s.dim
                   AND head.embedding_version = s.embedding_version
-                  AND m.owner_id = ANY($1)
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -597,7 +625,7 @@ BEGIN
          LIMIT target;
 END;
 $body$;$generated_function$;
-REVOKE ALL ON FUNCTION proxiima_core.vector_candidates_d1536(uuid[], text, public.vector, bigint, boolean) FROM PUBLIC;
+REVOKE ALL ON FUNCTION proxiima_core.vector_candidates_d1536(uuid[], text, public.vector, bigint, boolean, text[], text) FROM PUBLIC;
 EXECUTE format('SET LOCAL ROLE %I', original_role);
 REVOKE CREATE ON SCHEMA proxiima_core FROM proxiima_search;
 END
@@ -613,8 +641,9 @@ CREATE POLICY proxiima_search_candidates ON proxiima_core.embeddings FOR SELECT 
 DROP POLICY IF EXISTS proxiima_search_candidates ON proxiima_core.embedding_heads;
 CREATE POLICY proxiima_search_candidates ON proxiima_core.embedding_heads FOR SELECT TO proxiima_search USING (true);
 SET LOCAL ROLE proxiima_search;
-EXECUTE $generated_function$DROP FUNCTION IF EXISTS proxiima_core.vector_candidates_d2048(uuid[], text, public.vector, bigint);
-                 CREATE OR REPLACE FUNCTION proxiima_core.vector_candidates_d2048(uuid[], text, public.vector, bigint, boolean)
+EXECUTE $generated_function$DROP FUNCTION IF EXISTS proxiima_core.vector_candidates_d2048(uuid[], text, public.vector, bigint), proxiima_core.vector_candidates_d2048(uuid[], text, public.vector, bigint, boolean);
+                 CREATE OR REPLACE FUNCTION proxiima_core.vector_candidates_d2048(uuid[], text, public.vector, bigint, boolean,
+                   text[] DEFAULT NULL, text DEFAULT NULL)
                  RETURNS TABLE(memory_id uuid, similarity_score real)
                  LANGUAGE plpgsql STABLE SECURITY DEFINER
                  SET search_path = pg_catalog, pg_temp
@@ -665,7 +694,9 @@ BEGIN
                AND EXISTS (
                    SELECT 1 FROM proxiima_core.live_memory m
                     WHERE m.t = emb.entity_id
-                      AND m.owner_id = ANY($1)
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -705,7 +736,9 @@ BEGIN
                   AND head.model_id = s.model_id
                   AND head.dim = s.dim
                   AND head.embedding_version = s.embedding_version
-                  AND m.owner_id = ANY($1)
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -736,7 +769,9 @@ BEGIN
                   AND head.model_id = s.model_id
                   AND head.dim = s.dim
                   AND head.embedding_version = s.embedding_version
-                  AND m.owner_id = ANY($1)
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -747,7 +782,7 @@ BEGIN
          LIMIT target;
 END;
 $body$;$generated_function$;
-REVOKE ALL ON FUNCTION proxiima_core.vector_candidates_d2048(uuid[], text, public.vector, bigint, boolean) FROM PUBLIC;
+REVOKE ALL ON FUNCTION proxiima_core.vector_candidates_d2048(uuid[], text, public.vector, bigint, boolean, text[], text) FROM PUBLIC;
 EXECUTE format('SET LOCAL ROLE %I', original_role);
 REVOKE CREATE ON SCHEMA proxiima_core FROM proxiima_search;
 END
@@ -763,8 +798,9 @@ CREATE POLICY proxiima_search_candidates ON proxiima_core.embeddings FOR SELECT 
 DROP POLICY IF EXISTS proxiima_search_candidates ON proxiima_core.embedding_heads;
 CREATE POLICY proxiima_search_candidates ON proxiima_core.embedding_heads FOR SELECT TO proxiima_search USING (true);
 SET LOCAL ROLE proxiima_search;
-EXECUTE $generated_function$DROP FUNCTION IF EXISTS proxiima_core.vector_candidates_d3072(uuid[], text, public.vector, bigint);
-                 CREATE OR REPLACE FUNCTION proxiima_core.vector_candidates_d3072(uuid[], text, public.vector, bigint, boolean)
+EXECUTE $generated_function$DROP FUNCTION IF EXISTS proxiima_core.vector_candidates_d3072(uuid[], text, public.vector, bigint), proxiima_core.vector_candidates_d3072(uuid[], text, public.vector, bigint, boolean);
+                 CREATE OR REPLACE FUNCTION proxiima_core.vector_candidates_d3072(uuid[], text, public.vector, bigint, boolean,
+                   text[] DEFAULT NULL, text DEFAULT NULL)
                  RETURNS TABLE(memory_id uuid, similarity_score real)
                  LANGUAGE plpgsql STABLE SECURITY DEFINER
                  SET search_path = pg_catalog, pg_temp
@@ -815,7 +851,9 @@ BEGIN
                AND EXISTS (
                    SELECT 1 FROM proxiima_core.live_memory m
                     WHERE m.t = emb.entity_id
-                      AND m.owner_id = ANY($1)
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -855,7 +893,9 @@ BEGIN
                   AND head.model_id = s.model_id
                   AND head.dim = s.dim
                   AND head.embedding_version = s.embedding_version
-                  AND m.owner_id = ANY($1)
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -886,7 +926,9 @@ BEGIN
                   AND head.model_id = s.model_id
                   AND head.dim = s.dim
                   AND head.embedding_version = s.embedding_version
-                  AND m.owner_id = ANY($1)
+           AND m.owner_id = ANY($1)
+           AND ($6::text[] IS NULL OR m.schema_id = ANY($6::text[]))
+           AND ($7::text IS NULL OR m.kind = $7::text::proxiima_core.memory_kind)
            AND (NOT $5::boolean
                 OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL
                     AND m.t IN (SELECT memory_t FROM proxiima_core.goal_visible_memory_heads()))
@@ -897,7 +939,7 @@ BEGIN
          LIMIT target;
 END;
 $body$;$generated_function$;
-REVOKE ALL ON FUNCTION proxiima_core.vector_candidates_d3072(uuid[], text, public.vector, bigint, boolean) FROM PUBLIC;
+REVOKE ALL ON FUNCTION proxiima_core.vector_candidates_d3072(uuid[], text, public.vector, bigint, boolean, text[], text) FROM PUBLIC;
 EXECUTE format('SET LOCAL ROLE %I', original_role);
 REVOKE CREATE ON SCHEMA proxiima_core FROM proxiima_search;
 END

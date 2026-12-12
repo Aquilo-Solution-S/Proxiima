@@ -1,4 +1,6 @@
-use proxiima_core::{EmbeddingDim, MemoryId, OwnerId, UserId};
+use proxiima_core::storage_ports::VectorCandidateFilter;
+use proxiima_core::verbs::query::SupersessionStatus;
+use proxiima_core::{EmbeddingDim, UserId};
 use qdrant_client::qdrant::{
     DenseVector, GroupId, GroupsResult, NamedVectorsOutput, SparseVector, UpdateResult,
     VectorOutput, VectorsOutput, vectors_output,
@@ -297,6 +299,7 @@ fn eligible(owners: &[u128], memories: &[u128], supersession: SupersessionStatus
             .map(|memory| MemoryId::new(Uuid::from_u128(*memory)))
             .collect(),
         supersession,
+        ..VectorCandidateFilter::default()
     })
 }
 
@@ -764,4 +767,138 @@ fn a_chunk_is_read_whole_or_refused_whatever_step_it_reached() {
     let mut numbered = chunk_point(entity);
     numbered.id = Some(PointId::from(5_u64));
     assert!(unavailable(chunk(&numbered)));
+}
+
+/// Build a committed point with optional kind and schema labels.
+fn classed_point(entity: Uuid, kind: Option<&str>, schema: Option<&str>) -> RetrievedPoint {
+    let mut point = landed_point(entity);
+    if let Some(kind) = kind {
+        point
+            .payload
+            .insert(MEMORY_KIND.to_owned(), Value::from(kind));
+    }
+    if let Some(schema) = schema {
+        point
+            .payload
+            .insert(SCHEMA_ID.to_owned(), Value::from(schema));
+    }
+    point
+}
+
+fn classed(schemas: &[&str], kind: Option<MemoryKind>) -> Eligible {
+    Eligible::new(&VectorCandidateFilter {
+        owners: vec![OwnerId::from(UserId::new(Uuid::from_u128(OWNER)))],
+        schema_ids: schemas
+            .iter()
+            .map(|schema| proxiima_core::SchemaId::new((*schema).to_owned()))
+            .collect(),
+        kind,
+        ..VectorCandidateFilter::default()
+    })
+}
+
+#[test]
+fn a_state_reads_its_memory_kind_and_schema_or_none_where_not_stored() {
+    let entity = Uuid::from_u128(1);
+    let landed = |point: &RetrievedPoint| key_state(point).unwrap().1.landed.unwrap();
+    let legacy = landed(&landed_point(entity));
+    assert_eq!((legacy.kind, legacy.schema), (None, None));
+    let full = landed(&classed_point(entity, Some("Perspective"), Some("s/a")));
+    assert_eq!(
+        (full.kind, full.schema.as_deref()),
+        (Some(MemoryKind::Perspective), Some("s/a"))
+    );
+    let kind_only = landed(&classed_point(entity, Some("Fact"), None));
+    assert_eq!(
+        (kind_only.kind, kind_only.schema),
+        (Some(MemoryKind::Fact), None)
+    );
+
+    let change = |field: &str, value: Value| {
+        let mut point = classed_point(entity, Some("Fact"), Some("s/a"));
+        point.payload.insert(field.into(), value);
+        point
+    };
+    for bad in [
+        change(MEMORY_KIND, Value::from("Goal")),
+        change(MEMORY_KIND, Value::from("fact")),
+        change(MEMORY_KIND, Value::from(1_i64)),
+        change(SCHEMA_ID, Value::from(true)),
+        // Only a memory has a layer.
+        change(IS_MEMORY, Value::from(false)),
+    ] {
+        assert!(unavailable(key_state(&bad)), "{bad:?}");
+    }
+    // A field a commit names no value for holds null: unknown, as absent.
+    let null = || Value {
+        kind: Some(Kind::NullValue(0)),
+    };
+    let mut nulled = classed_point(entity, Some("Fact"), None);
+    nulled.payload.insert(SCHEMA_ID.into(), null());
+    let nulled = landed(&nulled);
+    assert_eq!((nulled.kind, nulled.schema), (Some(MemoryKind::Fact), None));
+    // A Goal holds neither field, or both as null.
+    let mut goal = landed_point(entity);
+    goal.payload.insert(IS_MEMORY.into(), Value::from(false));
+    goal.payload.insert(MEMORY_KIND.into(), null());
+    goal.payload.insert(SCHEMA_ID.into(), null());
+    assert_eq!(landed(&goal).kind, None);
+    let mut goal = landed_point(entity);
+    goal.payload.insert(IS_MEMORY.into(), Value::from(false));
+    assert!(key_state(&goal).is_ok());
+}
+
+/// `Proxiima.Search.vectorSchemaEligible`: each field narrows on its own,
+/// and a field the publication does not hold passes that field alone.
+#[test]
+fn a_schema_or_kind_filter_admits_its_class_and_what_lacks_the_field() {
+    let entity = Uuid::from_u128(1);
+    let rank = |eligible: &Eligible, point: &RetrievedPoint| {
+        let (_, state) = key_state(point).unwrap();
+        rankable(entity, &state, &space(), eligible)
+            .unwrap()
+            .is_some()
+    };
+    let fact_a = classed_point(entity, Some("Fact"), Some("s/a"));
+    let fact_b = classed_point(entity, Some("Fact"), Some("s/b"));
+    let view_a = classed_point(entity, Some("Perspective"), Some("s/a"));
+    let fact_unknown_schema = classed_point(entity, Some("Fact"), None);
+    let view_unknown_schema = classed_point(entity, Some("Perspective"), None);
+    let legacy = landed_point(entity);
+    let fact = Some(MemoryKind::Fact);
+    for (eligible, point, admitted) in [
+        // No class filter admits every class.
+        (classed(&[], None), &fact_a, true),
+        (classed(&[], None), &view_a, true),
+        (classed(&[], None), &legacy, true),
+        // A schema filter: membership, or no schema stored.
+        (classed(&["s/a"], None), &fact_a, true),
+        (classed(&["s/a"], None), &fact_b, false),
+        (classed(&["s/b", "s/a"], None), &fact_b, true),
+        (classed(&["s/a"], None), &fact_unknown_schema, true),
+        (classed(&["s/a"], None), &legacy, true),
+        // A kind filter: the kind, or no kind stored.
+        (classed(&[], fact), &fact_a, true),
+        (classed(&[], fact), &view_a, false),
+        (classed(&[], fact), &legacy, true),
+        // Both, conjunctively; an unknown schema never passes a known kind.
+        (classed(&["s/a"], fact), &fact_a, true),
+        (classed(&["s/a"], fact), &view_a, false),
+        (classed(&["s/a"], fact), &fact_b, false),
+        (classed(&["s/a"], fact), &fact_unknown_schema, true),
+        (classed(&["s/a"], fact), &view_unknown_schema, false),
+        (classed(&["s/a"], fact), &legacy, true),
+    ] {
+        assert_eq!(rank(&eligible, point), admitted, "{eligible:?} {point:?}");
+    }
+    // The class narrows the owner route and the exact memory route alike.
+    let exact = Eligible::new(&VectorCandidateFilter {
+        memories: vec![MemoryId::new(entity)],
+        kind: fact,
+        ..VectorCandidateFilter::default()
+    });
+    assert!(rank(&exact, &fact_a));
+    assert!(!rank(&exact, &view_a));
+    // A listed state the class filter should have kept out fails closed.
+    assert!(unavailable(listed(&view_a, &space(), &classed(&[], fact))));
 }

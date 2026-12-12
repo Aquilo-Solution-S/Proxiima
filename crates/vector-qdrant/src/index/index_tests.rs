@@ -2,10 +2,12 @@ use proxiima_core::storage_ports::{CandidateBound, VectorEntry};
 use proxiima_core::{EmbeddableEntityRef, GoalId, MemoryId, MemoryKind, UserId};
 
 use super::entries::{abandoned, merge_into, merged_page};
-use super::search::{PageFill, ZeroBand, candidate_page, next_band, rank};
-use super::write::{PreparedPut, slices, unsent};
+use qdrant_client::qdrant::condition::ConditionOneOf;
+
+use super::search::{PageFill, ZeroBand, candidate_filter, candidate_page, next_band, rank};
+use super::write::{PreparedPut, commit_operations, slices, unsent};
 use super::*;
-use crate::layout::CHUNK_KIND;
+use crate::layout::{CHUNK_KIND, MEMORY_KIND, SCHEMA_ID};
 use crate::replies::{Hit, Landed, Publication, Shortlisted};
 
 fn space(width: EmbeddingDim) -> EmbeddingSpace {
@@ -27,6 +29,7 @@ fn memory(id: u128) -> EmbeddableEntityRef {
 
 fn put(entity: EmbeddableEntityRef, generation: i64, vectors: &[SpaceVector]) -> VectorPut<'_> {
     VectorPut {
+        schema_id: None,
         entity,
         owner: OwnerId::from(UserId::new(Uuid::from_u128(10))),
         version: 1,
@@ -239,7 +242,7 @@ fn puts_of_one_key_fold_into_the_newest_and_spaces_group_apart() {
                             put.entity.as_u128(),
                             put.generation.get(),
                             put.index,
-                            put.is_memory,
+                            put.is_memory(),
                         )
                     })
                     .collect(),
@@ -593,6 +596,8 @@ fn a_chunk_is_abandoned_once_its_attempt_neither_committed_nor_can() {
                 version: 1,
                 is_head: true,
                 is_memory: true,
+                kind: Some(MemoryKind::Fact),
+                schema: None,
                 owner_revision: 0,
                 head_revision: 0,
             }),
@@ -632,6 +637,200 @@ fn unreachable_index() -> QdrantVectorIndex {
         QdrantVectorIndexConfig::new("http://127.0.0.1:9", &proxiima_core::PlaintextHosts::none())
             .unwrap();
     QdrantVectorIndex::new(&config, 0).unwrap()
+}
+
+#[test]
+fn a_goal_cannot_publish_a_memory_schema() {
+    let vectors = [vector(&space(EmbeddingDim::D384), 1.0)];
+    let goal = EmbeddableEntityRef::Goal(GoalId::new(Uuid::from_u128(1)));
+    let mut entry = put(goal, 1, &vectors);
+    let memory = proxiima_core::storage_ports::InMemoryVectorIndex::default();
+    let qdrant = unreachable_index();
+    let indexes: [&dyn VectorIndex; 2] = [&memory, &qdrant];
+    for index in indexes {
+        index
+            .validate_put_batch(std::slice::from_ref(&entry))
+            .unwrap();
+    }
+    entry.schema_id = Some(proxiima_core::SchemaId::new("notes".into()));
+    for index in indexes {
+        assert!(matches!(
+            index.validate_put_batch(std::slice::from_ref(&entry)),
+            Err(StorageError::ConstraintViolation(_))
+        ));
+    }
+}
+
+#[test]
+fn a_schema_id_past_its_bound_in_bytes_is_refused_before_any_debt() {
+    let chunk = [vector(&space(EmbeddingDim::D384), 1.0)];
+    let classed = |schema: String| VectorPut {
+        schema_id: Some(proxiima_core::SchemaId::new(schema)),
+        ..put(memory(1), 1, &chunk)
+    };
+    // Two bytes a character: the bound counts bytes.
+    let longest = "é".repeat(MAX_SCHEMA_ID_BYTES / 2);
+    assert!(prepare(&[classed(longest.clone())]).is_ok());
+    let error = unreachable_index()
+        .validate_put_batch(&[classed(format!("{longest}s"))])
+        .unwrap_err();
+    assert!(
+        matches!(&error, StorageError::ConstraintViolation(text) if text.contains("schema id")),
+        "{error:?}"
+    );
+}
+
+/// Decode the kind, schema and cleared fields from a single merged state update.
+type ClassFields = (Option<String>, Option<String>, Vec<String>);
+
+fn class_fields(operation: &PointsUpdateOperation) -> ClassFields {
+    let Some(Operation::SetPayload(set)) = operation.operation.as_ref() else {
+        panic!("a commit is one SetPayload per group: {operation:?}");
+    };
+    let text = |key: &str| crate::replies::text(&set.payload, key).map(str::to_owned);
+    let nulls = [MEMORY_KIND, SCHEMA_ID]
+        .into_iter()
+        .filter(|field| {
+            matches!(
+                set.payload
+                    .get(*field)
+                    .and_then(|value| value.kind.as_ref()),
+                Some(qdrant_client::qdrant::value::Kind::NullValue(_))
+            )
+        })
+        .map(str::to_owned)
+        .collect();
+    (text(MEMORY_KIND), text(SCHEMA_ID), nulls)
+}
+
+/// Different schemas or kinds must never share one commit payload. Replacements
+/// clear omitted fields in the same operation as the generation change.
+#[test]
+fn a_commit_names_each_puts_class_and_drops_what_it_does_not_name() {
+    let chunk = [vector(&space(EmbeddingDim::D384), 1.0)];
+    let schema = |name: &str| Some(proxiima_core::SchemaId::new(name.to_owned()));
+    let view = EmbeddableEntityRef::Memory {
+        kind: MemoryKind::Perspective,
+        memory_id: MemoryId::new(Uuid::from_u128(4)),
+    };
+    let goal = EmbeddableEntityRef::Goal(GoalId::new(Uuid::from_u128(5)));
+    let entries = [
+        VectorPut {
+            schema_id: schema("s/a"),
+            ..put(memory(1), 5, &chunk)
+        },
+        VectorPut {
+            schema_id: schema("s/b"),
+            ..put(memory(2), 5, &chunk)
+        },
+        put(memory(3), 5, &chunk),
+        VectorPut {
+            schema_id: schema("s/a"),
+            ..put(view, 5, &chunk)
+        },
+        put(goal, 5, &chunk),
+    ];
+    let mut spaces = prepare(&entries).unwrap();
+    let puts = spaces.pop_first().unwrap().1.1;
+    let holding: Vec<&PreparedPut<'_>> = puts.iter().collect();
+    // Every key was claimed before: the merging path, as over an older
+    // publication.
+    let states: HashMap<Uuid, KeyState> = puts
+        .iter()
+        .map(|put| {
+            let state = KeyState {
+                generation: 1,
+                active: Some(put.attempt),
+                claim_seq: 2,
+                fence: 0,
+                unsynced: false,
+                landed: None,
+            };
+            (put.entity, state)
+        })
+        .collect();
+    let mut found: Vec<ClassFields> = commit_operations(&holding, &states)
+        .iter()
+        .map(class_fields)
+        .collect();
+    found.sort();
+    let some = |text: &str| Some(text.to_owned());
+    let mut expected: Vec<ClassFields> = vec![
+        (some("Fact"), some("s/a"), Vec::new()),
+        (some("Fact"), some("s/b"), Vec::new()),
+        (some("Fact"), None, vec![SCHEMA_ID.to_owned()]),
+        (some("Perspective"), some("s/a"), Vec::new()),
+        (
+            None,
+            None,
+            vec![MEMORY_KIND.to_owned(), SCHEMA_ID.to_owned()],
+        ),
+    ];
+    expected.sort();
+    assert_eq!(found, expected);
+    // A chunk carries its memory's class as the state does.
+    let chunk_of = |entity: u128| {
+        let put = puts
+            .iter()
+            .find(|put| put.entity == Uuid::from_u128(entity))
+            .unwrap();
+        let payload = put.chunk_payload();
+        (
+            crate::replies::text(&payload, MEMORY_KIND).map(str::to_owned),
+            crate::replies::text(&payload, SCHEMA_ID).map(str::to_owned),
+        )
+    };
+    assert_eq!(chunk_of(1), (some("Fact"), some("s/a")));
+    assert_eq!(chunk_of(3), (some("Fact"), None));
+    assert_eq!(chunk_of(5), (None, None));
+}
+
+/// Each requested label adds one condition that also permits unlabelled points.
+#[test]
+fn a_class_filter_adds_one_condition_per_field_that_unknown_passes() {
+    let owner = OwnerId::from(UserId::new(Uuid::from_u128(10)));
+    let plain = VectorCandidateFilter {
+        owners: vec![owner],
+        ..VectorCandidateFilter::default()
+    };
+    let classed = VectorCandidateFilter {
+        schema_ids: vec![
+            proxiima_core::SchemaId::new("s/a".into()),
+            proxiima_core::SchemaId::new("s/b".into()),
+        ],
+        kind: Some(MemoryKind::Abstraction),
+        ..plain.clone()
+    };
+    for point_kind in [CHUNK_KIND, STATE_KIND] {
+        let before = candidate_filter(&plain, point_kind);
+        let after = candidate_filter(&classed, point_kind);
+        assert_eq!(after.should, before.should);
+        let (added, kept): (Vec<&Condition>, Vec<&Condition>) =
+            after.must.iter().partition(|condition| {
+                matches!(condition.condition_one_of, Some(ConditionOneOf::Filter(_)))
+            });
+        assert_eq!(kept, before.must.iter().collect::<Vec<_>>());
+        let added: Vec<Filter> = added
+            .into_iter()
+            .map(|condition| match &condition.condition_one_of {
+                Some(ConditionOneOf::Filter(nested)) => nested.clone(),
+                other => panic!("expected a nested filter, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            added,
+            [
+                Filter::should([
+                    Condition::is_empty(MEMORY_KIND),
+                    Condition::matches(MEMORY_KIND, "Abstraction".to_owned()),
+                ]),
+                Filter::should([
+                    Condition::is_empty(SCHEMA_ID),
+                    Condition::matches(SCHEMA_ID, vec!["s/a".to_owned(), "s/b".to_owned()]),
+                ]),
+            ]
+        );
+    }
 }
 
 fn refused<T: std::fmt::Debug>(result: Result<T, StorageError>) -> String {
