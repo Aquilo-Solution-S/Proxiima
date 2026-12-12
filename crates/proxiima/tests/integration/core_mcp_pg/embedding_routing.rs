@@ -7226,3 +7226,70 @@ async fn a_vector_cursor_never_resumes_across_a_purge_and_back() {
     .await;
     result.expect("cursor across a purge and back test failed");
 }
+
+#[tokio::test]
+async fn utterance_batch_queues_only_new_turns_and_reports_the_backlog()
+-> Result<(), Box<dyn std::error::Error>> {
+    use serde_json::json;
+    let db = clone_split_core_db("proxiima_batch_queue")
+        .await
+        .expect("PG required for tests");
+    let fixture = TwoOwnerFixture::boot(db.name()).await?;
+    let client =
+        RecordingRouteEmbedding::new("batch", proxiima_core::embedding::EmbeddingDim::D768);
+    fixture
+        .router
+        .set_owner(fixture.personal, Some(client.bound()));
+    let record = |turns| {
+        call_test_model_tool(
+            &fixture.tools,
+            fixture.authz.clone(),
+            fixture.personal,
+            "core_record_utterance_batch",
+            json!({"turns":turns}),
+        )
+    };
+    let graph = || {
+        read_test_model_resource(
+            &fixture.tools,
+            fixture.authz.clone(),
+            fixture.personal,
+            "proxiima://graph",
+        )
+    };
+    let turn = |i| {
+        json!({"conversation_id":"history", "speaker":"user",
+        "text":format!("Message {i}"), "idempotency_key":format!("turn-{i}")})
+    };
+    let turns = (0..100).map(turn).collect::<Vec<_>>();
+    let first = record(turns.clone()).await?;
+    assert_eq!(first["results"].as_array().unwrap().len(), turns.len());
+    assert_eq!(graph().await?["pending_embedding_jobs"], turns.len());
+    let mut conflict = turn(0);
+    conflict["text"] = json!("different");
+    record(vec![turn(100), conflict])
+        .await
+        .expect_err("late conflict");
+    assert_eq!(graph().await?["pending_embedding_jobs"], turns.len());
+    assert!(client.texts().is_empty());
+    let engine = fixture.built.host().engine();
+    let mut processed = 0;
+    while processed < turns.len() {
+        let drain = engine.drain_embedding_jobs(25).await?;
+        assert_eq!(drain.failed, 0);
+        assert!(drain.processed > 0);
+        processed += drain.processed;
+    }
+    assert_eq!(processed, turns.len());
+    assert_eq!(client.texts().len(), turns.len());
+    let replay = record(turns).await?;
+    for (index, initial) in first["results"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(replay["results"][index]["handle"], initial["handle"]);
+        assert_eq!(replay["results"][index]["idempotent_replay"], true);
+    }
+    let after = graph().await?;
+    assert_eq!(after["pending_embedding_jobs"], 0);
+    assert_eq!(after["failed_embedding_jobs"], 0);
+    fixture.shutdown().await;
+    Ok(())
+}

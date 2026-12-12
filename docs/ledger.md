@@ -162,6 +162,10 @@
 
 **request key max** = 180: Maximum characters in a trimmed explicit request key.
 
+**utterance batch max** = 100: Maximum conversation turns in one atomic import into a single space.
+
+**utterance batch bytes** = 1048576: Maximum combined UTF-8 bytes of decoded string values, including space and per-turn metadata, before trimming.
+
 **episode remember max** = 16: Maximum remembered Facts in one episode.
 
 **episode stance max** = 16: Maximum stances in one episode.
@@ -207,6 +211,19 @@
 **utterance source** = "core/conversation": The direct observation source family for a recorded conversation turn.
 
 **remembered note source** = "core/agent": The distilled Fact source for remembered notes and episode notes.
+
+| count in range | bytes in range | distinct keys | admit utterance batch |
+| --- | --- | --- | --- |
+| yes | yes | yes | yes |
+| yes | yes | no | no |
+| yes | no | yes | no |
+| yes | no | no | no |
+| no | yes | yes | no |
+| no | yes | no | no |
+| no | no | yes | no |
+| no | no | no | no |
+
+- admit utterance batch: Require one to utteranceBatchMax turns within utteranceBatchBytes with distinct trimmed keys.
 
 | transaction outcome | attempt left | collision retried | retry transaction |
 | --- | --- | --- | --- |
@@ -334,6 +351,10 @@
 | noMatch | no |
 
 - reuse natural series: An existing natural-key series can take a new version even if its predecessor is forgotten.
+
+✓ **duplicate turn refused**: A repeated request key cannot enter the transaction, even for equal text.
+
+`∀ (countInRange bytesInRange : Bool), Proxiima.Admission.admitUtteranceBatch countInRange bytesInRange false = false`
 
 ## Authentication
 

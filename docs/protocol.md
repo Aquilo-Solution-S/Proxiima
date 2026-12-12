@@ -87,6 +87,42 @@ the engine command ports, and PostgreSQL owner RLS. See the
 nested groups, and use cases, and the
 [request flow](host-integration.md#authentication-and-owner-scope) for integration.
 
+## Importing conversation history
+
+Discover `core_record_utterance_batch` in `tools/list`. A host can grant this
+tool separately from `core_record_utterance`. Choose one `space` per call.
+Each turn becomes its own `core/utterance-v1` Fact, even when the request
+mixes conversations.
+
+```json
+{
+  "turns": [
+    {"conversation_id": "garden", "speaker": "user", "text": "When did the peas sprout?",
+     "idempotency_key": "garden/41", "observed_at": "2021-04-04T08:20:00Z"},
+    {"conversation_id": "garden", "speaker": "agent", "text": "On Saturday.",
+     "idempotency_key": "garden/42", "observed_at": "2021-04-04T08:20:02Z"}
+  ]
+}
+```
+
+Pack turns up to the advertised item and byte limits. Count the UTF-8 bytes
+of all decoded string values, including metadata and the space key, before
+trimming. The HTTP body limit applies separately to the encoded request.
+Use the original `observed_at` for historical searches with
+`time_basis=observed`. The default search clock remains ingestion time.
+
+Read `results` in request order. Each entry has the single-turn result shape.
+If a turn fails, the error identifies its zero-based index and the transaction
+rolls back. After a lost reply, retry with the same keys in the same space,
+even if the batches change. Both tools share per-owner utterance keys.
+Reusing a key with changed text, speaker or conversation ID conflicts.
+Changing only the observation time or language leaves the original intact.
+A replay marked `forgotten` leaves the Fact forgotten.
+
+Embedding work queues with each new Fact on its configured routes. For the
+current owner, read `pending_embedding_jobs` and `failed_embedding_jobs`
+on `proxiima://graph` to track the asynchronous backlog.
+
 ## Reads and consistency
 
 Reads return committed rows admitted by owner or Goal authority. A `t` identifies one version;

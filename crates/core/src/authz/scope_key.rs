@@ -351,6 +351,7 @@ mod tests {
             tool::CORE_REMEMBER,
             tool::CORE_EPISODE_COMMIT,
             tool::CORE_RECORD_UTTERANCE,
+            tool::CORE_RECORD_UTTERANCE_BATCH,
             tool::CORE_DERIVE,
             tool::CORE_INTERPRET,
             tool::CORE_GOAL,

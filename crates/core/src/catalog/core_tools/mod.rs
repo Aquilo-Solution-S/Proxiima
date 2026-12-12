@@ -39,7 +39,8 @@ pub use fact::CoreFactTool;
 pub use goal::CoreGoalTool;
 pub use membership::{CoreListMembersTool, CoreMembershipTool};
 pub use memory::{
-    DeriveTool, ForgetTool, ForkTool, InterpretTool, RecordUtteranceTool, RememberTool, RestoreTool,
+    DeriveTool, ForgetTool, ForkTool, InterpretTool, RecordUtteranceBatchTool, RecordUtteranceTool,
+    RememberTool, RestoreTool,
 };
 pub use memory_spaces::MemorySpacesTool;
 pub use recall::RecallTool;
@@ -105,6 +106,7 @@ fn install_substrate_tools(
     registry.try_add_tool::<RestoreTool>("core")?;
     registry.try_add_tool::<ForkTool>("core")?;
     registry.try_add_tool::<RecordUtteranceTool>("core")?;
+    registry.try_add_tool::<RecordUtteranceBatchTool>("core")?;
     registry.try_add_tool::<DeriveTool>("core")?;
     registry.try_add_tool::<InterpretTool>("core")?;
     registry.try_add_tool::<CoreGoalTool>("core")?;
