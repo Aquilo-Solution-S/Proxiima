@@ -166,8 +166,12 @@ async fn recall(ctx: ToolCtx, args: RecallArgs) -> Result<RecallOutput, ToolErro
     }
     mark_perspective_heads(engine, &ctx, &mut packet).await?;
     if includes_goals(args.kind) {
-        collect_assigned_goals(&ctx, engine, space.owner, limit, &mut packet).await?;
-        collect_unassigned_goals(&ctx, engine, space.owner, limit, &mut packet).await?;
+        let slot = packet.goal_slot(args.kind, limit);
+        let perspectives = packet.head_perspective_ids(space.owner, slot);
+        collect_assigned_goals(&ctx, engine, perspectives, limit, &mut packet).await?;
+        if slot == GoalSlot::Available {
+            collect_unassigned_goals(&ctx, engine, space.owner, limit, &mut packet).await?;
+        }
     }
 
     Ok(RecallOutput {
@@ -357,11 +361,10 @@ async fn mark_perspective_heads(
 async fn collect_assigned_goals(
     ctx: &ToolCtx,
     engine: &crate::Engine,
-    owner: crate::OwnerId,
+    perspectives: Vec<MemoryId>,
     limit: u32,
     packet: &mut Packet,
 ) -> Result<(), ToolError> {
-    let perspectives = packet.head_perspective_ids(owner);
     if perspectives.is_empty() {
         return Ok(());
     }
@@ -467,6 +470,32 @@ struct Entry {
     is_head: bool,
 }
 
+impl Entry {
+    fn visible(&self, filter: Option<EntityKind>) -> bool {
+        (self.kind != EntityKind::Perspective || self.is_head)
+            && filter.is_none_or(|filter| kind_matches(filter, self.kind))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GoalSlot {
+    Available,
+    Question,
+    Occupied,
+}
+
+impl GoalSlot {
+    // `Proxiima.Query.recallGoalSource`, `Proxiima.Query.question_yields_only_to_subject`
+    // and `Proxiima.Query.protected_recall_slot`.
+    fn accepts(self, reason: RecallReason) -> bool {
+        match self {
+            Self::Available => true,
+            Self::Question => reason == RecallReason::Subject,
+            Self::Occupied => false,
+        }
+    }
+}
+
 struct Packet {
     entries: Vec<Entry>,
     by_id: HashMap<Uuid, usize>,
@@ -549,24 +578,53 @@ impl Packet {
         }
     }
 
-    fn head_perspective_ids(&self, owner: crate::OwnerId) -> Vec<MemoryId> {
+    // Plan the Goal query after the kind and head filters. When the packet
+    // is full, incidental Perspectives must not spend the subject's Goal slot.
+    fn goal_slot(&self, filter: Option<EntityKind>, limit: u32) -> GoalSlot {
+        let last = self
+            .entries
+            .iter()
+            .filter(|entry| entry.visible(filter))
+            .nth(limit as usize - 1);
+        match last.map(|entry| entry.reason) {
+            None => GoalSlot::Available,
+            Some(RecallReason::Question) => GoalSlot::Question,
+            Some(
+                RecallReason::Subject
+                | RecallReason::CueTouch
+                | RecallReason::AssignedGoal
+                | RecallReason::UnassignedGoal,
+            ) => GoalSlot::Occupied,
+        }
+    }
+
+    fn head_perspective_ids(&self, owner: crate::OwnerId, slot: GoalSlot) -> Vec<MemoryId> {
         self.entries
             .iter()
             .filter(|entry| {
-                entry.kind == EntityKind::Perspective && entry.is_head && entry.owner == owner
+                entry.kind == EntityKind::Perspective
+                    && entry.is_head
+                    && entry.owner == owner
+                    && slot.accepts(entry.reason)
             })
             .map(|entry| MemoryId::new(entry.handle))
             .collect()
     }
 
     fn finish(mut self, filter: Option<EntityKind>, limit: u32) -> Vec<RecallSketch> {
-        self.entries.retain(|entry| {
-            (entry.kind != EntityKind::Perspective || entry.is_head)
-                && filter.is_none_or(|filter| kind_matches(filter, entry.kind))
-        });
+        self.entries.retain(|entry| entry.visible(filter));
         // Stable sort groups entries by `RecallReason` while preserving each
         // leg's insertion order inside `self.entries`.
         self.entries.sort_by_key(|entry| entry.reason);
+        if let Some((page, overflow)) = self.entries.split_at_mut_checked(limit as usize)
+            && let Some(last) = page.last_mut()
+            && last.reason == RecallReason::Question
+            && let Some(goal) = overflow
+                .iter_mut()
+                .find(|e| e.reason == RecallReason::AssignedGoal)
+        {
+            std::mem::swap(last, goal);
+        }
         self.entries
             .into_iter()
             .take(limit as usize)
@@ -695,6 +753,15 @@ async fn embed_query(
 mod tests {
     use super::*;
 
+    fn sketch(n: u128, kind: EntityKind, text: &str) -> crate::read_models::MemorySketch {
+        crate::read_models::MemorySketch {
+            id: MemoryId::new(Uuid::from_u128(n)),
+            owner: crate::UserId::new(Uuid::from_u128(1)).into(),
+            kind,
+            text: text.into(),
+        }
+    }
+
     #[test]
     fn empty_cue_is_rejected() {
         let err = require_cue(None, &[]).expect_err("empty");
@@ -731,20 +798,13 @@ mod tests {
     #[test]
     fn packet_preserves_question_rank_order_under_cap() {
         let subject = crate::UserId::new(Uuid::from_u128(1));
-        let owner = crate::OwnerId::from(subject);
         let ctx = super::super::memory_spaces::test_ctx::ctx_for(subject, vec![]);
-        let sketch = |n: u128, text: &str| crate::read_models::MemorySketch {
-            id: MemoryId::new(Uuid::from_u128(n)),
-            owner,
-            kind: EntityKind::Fact,
-            text: text.into(),
-        };
         // UUIDs satisfy a < b < c < s; search ranks c > a > b while storage
         // returns batch rows in scan order, here [a, b, c].
-        let a = sketch(10, "a");
-        let b = sketch(20, "b");
-        let c = sketch(30, "c");
-        let s = sketch(40, "s");
+        let a = sketch(10, EntityKind::Fact, "a");
+        let b = sketch(20, EntityKind::Fact, "b");
+        let c = sketch(30, EntityKind::Fact, "c");
+        let s = sketch(40, EntityKind::Fact, "s");
 
         let ranked_ids = [c.id, a.id, b.id];
         let mut packet = Packet::new();
@@ -768,6 +828,52 @@ mod tests {
                 (a.id.into_inner().to_string(), RecallReason::Question),
             ]
         );
+    }
+
+    #[test]
+    fn recall_goal_selection_matches_ledger() {
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/ledger_vectors.json"))
+                .expect("generated ledger vectors");
+        let subject = crate::UserId::new(Uuid::from_u128(1));
+        let ctx = super::super::memory_spaces::test_ctx::ctx_for(subject, vec![]);
+        let stance = sketch(10, EntityKind::Perspective, "stance");
+        let hit = sketch(20, EntityKind::Fact, "match");
+        let goal = sketch(30, EntityKind::Goal, "work");
+        for row in vectors["Proxiima.Query.recallGoalSource"]
+            .as_array()
+            .expect("goal slots")
+        {
+            let limit = match row["in"][0].as_str().expect("slot") {
+                "occupied" => 1,
+                "question" => 2,
+                "available" => 3,
+                other => panic!("unknown slot {other}"),
+            };
+            let reason = if row["in"][1].as_bool().expect("explicit subject") {
+                RecallReason::Subject
+            } else {
+                RecallReason::CueTouch
+            };
+            let mut packet = Packet::new();
+            packet.insert(&ctx, &stance, reason);
+            packet.set_head(stance.id, true);
+            packet.insert(&ctx, &hit, RecallReason::Question);
+            let slot = packet.goal_slot(None, limit);
+            if packet
+                .head_perspective_ids(stance.owner, slot)
+                .contains(&stance.id)
+            {
+                packet.insert_goal(&ctx, &goal, RecallReason::AssignedGoal);
+            }
+            let kept = packet.finish(None, limit);
+            assert_eq!(kept[0].reason, reason);
+            assert_eq!(
+                kept.last().unwrap().reason == RecallReason::AssignedGoal,
+                row["out"],
+                "{row}"
+            );
+        }
     }
 }
 

@@ -141,6 +141,12 @@ and preserves each leg's order (request order for `subject`, relevance for
 out the schemas whose contracts declare them out of recall, among them raw
 conversation turns; `core_search_memories` with their `schema_id` finds them.
 
+When question matches fill the packet, the first eligible Goal motivated
+by an explicitly supplied current Perspective can take the last question
+slot. The remaining matches keep their relevance order. For example, with
+one such Perspective and a limit of two, recall returns the Perspective
+and its Goal. A subject or a `cue_touch` Perspective keeps its place.
+
 Pagination uses an opaque cursor bound to the read's filters. Memory recency
 uses `(created_at, t)` by default and `(occurred_at, t)` for observation-time
 search. Goal pages use `(handle, t)`, so changing an Active Goal to Paused

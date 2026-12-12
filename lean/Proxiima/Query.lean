@@ -403,6 +403,28 @@ def recallHasCue : (hasQuestion : Bool) → (hasSubjects : Bool) → Bool
   | true, true | true, false | false, true => true
   | false, false => false
 
+/-- Which Perspective heads can supply an assigned Goal for the remaining recall space. -/
+inductive RecallGoalSlot where
+  | available
+  | question
+  | occupied
+  deriving DecidableEq
+
+/-- Free slots accept any recalled head. Only a supplied Perspective can displace the last question match. -/
+def recallGoalSource : RecallGoalSlot → (explicitSubject : Bool) → Bool
+  | .available, true | .available, false | .question, true => true
+  | .question, false | .occupied, true | .occupied, false => false
+
+/-- A question match yields exactly to work motivated by a supplied Perspective. -/
+theorem question_yields_only_to_subject (explicitSubject : Bool) :
+    recallGoalSource .question explicitSubject = true ↔ explicitSubject = true := by
+  cases explicitSubject <;> decide
+
+/-- A supplied subject or a cue-touch Perspective never yields its slot to a Goal. -/
+theorem protected_recall_slot (explicitSubject : Bool) :
+    recallGoalSource .occupied explicitSubject = false := by
+  cases explicitSubject <;> rfl
+
 /-- What a schema's search declaration says about recall's question search. -/
 inductive RecallDeclaration where
   /-- No search surface: no search reads it. -/
