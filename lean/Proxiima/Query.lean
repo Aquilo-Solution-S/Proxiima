@@ -255,6 +255,26 @@ theorem goal_memory_pins_select_only_goals (s : Stream) :
     acceptsExactFilter .goalMemoryPins s = true ↔ s = .goal := by
   cases s <;> decide
 
+/-- The two row streams an exact-id read can name. -/
+inductive IdStream where
+  | memory
+  | goal
+  deriving DecidableEq
+
+/-- A read naming no id answers every stream its filters admit. An exact-id read answers only the streams it names ids for: memory ids or series handles name memories, Goal version ids name Goals. -/
+def idReadAnswers : (namesMemories : Bool) → (namesGoals : Bool) → IdStream → Bool
+  | false, false, .memory | false, false, .goal
+  | true, false, .memory | true, true, .memory
+  | false, true, .goal | true, true, .goal => true
+  | false, true, .memory | true, false, .goal => false
+
+/-- An exact-id read never widens to a stream it names no id for, so a Goal id read reads no memory row. -/
+theorem id_read_stays_on_named_streams (namesMemories namesGoals : Bool) :
+    (namesMemories || namesGoals) = true →
+      idReadAnswers namesMemories namesGoals .memory = namesMemories ∧
+        idReadAnswers namesMemories namesGoals .goal = namesGoals := by
+  cases namesMemories <;> cases namesGoals <;> decide
+
 /-- Nonempty exact tag predicates check overlap or containment on one declared tag column. -/
 inductive TagMatch where
   | any

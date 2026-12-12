@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use proxiima_core::read_models::MemorySchemaSpec;
 use proxiima_core::verbs::query::{
-    EntityKind, MemoryRow, QueryCursor, QueryRequest, QueryResponse, SupersessionStatus,
+    EntityKind, IdStream, MemoryRow, QueryCursor, QueryRequest, QueryResponse, SupersessionStatus,
 };
 use proxiima_core::verbs::schema::PayloadKind;
 use proxiima_core::{
@@ -46,8 +46,11 @@ pub(crate) async fn query_memories_on_connection(
             next_cursor,
         });
     }
-    let mut rows =
-        fetch_memory_page_on_connection(connection, req, &owner_ids, schemas, sidecars).await?;
+    let mut rows = if req.answers_stream(IdStream::Memory) {
+        fetch_memory_page_on_connection(connection, req, &owner_ids, schemas, sidecars).await?
+    } else {
+        Vec::new()
+    };
     let limit = usize::try_from(req.limit)
         .map_err(|_| StorageError::Internal("query limit does not fit usize".into()))?;
     let next_memory_cursor = if rows.len() > limit {

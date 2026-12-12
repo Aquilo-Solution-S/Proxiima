@@ -1,6 +1,6 @@
 use proxiima_core::verbs::goal_write::GoalState;
 use proxiima_core::verbs::query::{
-    GoalMotivationFilter, GoalRow, QueryCursor, QueryRequest, SupersessionStatus,
+    GoalMotivationFilter, GoalRow, IdStream, QueryCursor, QueryRequest, SupersessionStatus,
 };
 use proxiima_core::{SqlText, StorageError};
 use sqlx::PgConnection;
@@ -15,9 +15,7 @@ pub(super) async fn query_goals_on_connection(
     req: &QueryRequest,
     owner_ids: &[uuid::Uuid],
 ) -> Result<(Vec<GoalRow>, Option<QueryCursor>), StorageError> {
-    let id_hydration =
-        !req.memory_ids.is_empty() || !req.memory_handles.is_empty() || !req.goal_ids.is_empty();
-    if id_hydration && req.goal_ids.is_empty() {
+    if !req.answers_stream(IdStream::Goal) {
         return Ok((Vec::new(), None));
     }
     let visible_motivations = match &req.motivated_by {

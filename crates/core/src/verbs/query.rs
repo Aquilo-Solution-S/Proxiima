@@ -762,6 +762,31 @@ impl QueryRequest {
     }
 }
 
+/// A row stream an exact-id read can name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdStream {
+    Memory,
+    Goal,
+}
+
+impl QueryRequest {
+    /// Whether this read answers `stream` (`Proxiima.Query.idReadAnswers`).
+    /// A read naming no id answers every stream its filters admit; an
+    /// exact-id read answers only the streams it names ids for, so a Goal
+    /// id read reads no memory row and a memory id read no Goal row.
+    #[must_use]
+    pub fn answers_stream(&self, stream: IdStream) -> bool {
+        let memories = !self.memory_ids.is_empty() || !self.memory_handles.is_empty();
+        let goals = !self.goal_ids.is_empty();
+        match (memories, goals, stream) {
+            (false, false, IdStream::Memory | IdStream::Goal)
+            | (true, _, IdStream::Memory)
+            | (_, true, IdStream::Goal) => true,
+            (false, true, IdStream::Memory) | (true, false, IdStream::Goal) => false,
+        }
+    }
+}
+
 /// Snapshot of a memory row. Goal rows have their own shape
 /// (M2+); not modelled here.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1281,5 +1306,52 @@ mod tests {
         assert!(
             bind_key_prefix_atom(KeyScalarKind::Bool, &SidecarAtom::Text("true".into())).is_none()
         );
+    }
+
+    /// Replays `Proxiima.Query.idReadAnswers` against the method storage
+    /// calls before it reads either stream.
+    #[test]
+    fn id_read_streams_match_ledger_vectors() {
+        use super::{IdStream, QueryRequest};
+
+        #[derive(Debug, Clone, Copy, serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        enum Stream {
+            Memory,
+            Goal,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct Vector {
+            #[serde(rename = "in")]
+            input: (bool, bool, Stream),
+            out: bool,
+        }
+
+        let all: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/ledger_vectors.json"))
+                .expect("generated ledger vectors");
+        let rows: Vec<Vector> = serde_json::from_value(all["Proxiima.Query.idReadAnswers"].clone())
+            .expect("id read vectors");
+        assert!(!rows.is_empty(), "the generated rule has vectors");
+        for row in rows {
+            let (memories, goals, stream) = row.input;
+            for by_handle in [false, true] {
+                let mut req = QueryRequest::readable();
+                if memories && by_handle {
+                    req.memory_handles = vec![uuid::Uuid::nil()];
+                } else if memories {
+                    req.memory_ids = vec![crate::MemoryId::new(uuid::Uuid::nil())];
+                }
+                if goals {
+                    req.goal_ids = vec![crate::GoalId::new(uuid::Uuid::nil())];
+                }
+                let stream = match stream {
+                    Stream::Memory => IdStream::Memory,
+                    Stream::Goal => IdStream::Goal,
+                };
+                assert_eq!(req.answers_stream(stream), row.out, "{:?}", row.input);
+            }
+        }
     }
 }
