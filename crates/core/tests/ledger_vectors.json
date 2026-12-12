@@ -502,6 +502,15 @@
   {"out": "allReadable", "in": [false, "none"]},
   {"out": "uniqueRemote", "in": [false, "one"]},
   {"out": "allReadable", "in": [false, "multiple"]}],
+ "Proxiima.Query.idReadAnswers":
+ [{"out": true, "in": [true, true, "memory"]},
+  {"out": true, "in": [true, true, "goal"]},
+  {"out": true, "in": [true, false, "memory"]},
+  {"out": false, "in": [true, false, "goal"]},
+  {"out": false, "in": [false, true, "memory"]},
+  {"out": true, "in": [false, true, "goal"]},
+  {"out": true, "in": [false, false, "memory"]},
+  {"out": true, "in": [false, false, "goal"]}],
  "Proxiima.Query.cursorMatchesStream":
  [{"out": false, "in": ["memory", "mixed"]},
   {"out": true, "in": ["memory", "fact"]},

@@ -569,6 +569,20 @@ async fn goal_surroundings_reads_both_ways_pages_and_hides_unreadable_leaves() {
         let shallow = read(serde_json::json!({"goal": goal, "depth": 1})).await?;
         assert!(!surroundings_nodes(&shallow).contains_key(&remote_text), "{shallow}");
         assert!(fake.take_reads().is_empty(), "a depth-one read never reaches the other store");
+        let (mut shallow_nodes, mut shallow_edges) = (BTreeMap::new(), std::collections::BTreeSet::new());
+        let mut shallow_cursor: Option<String> = None;
+        for _ in 0..16 {
+            let mut args = serde_json::json!({"goal": goal, "depth": 1, "limit": 2});
+            if let Some(cursor) = &shallow_cursor { args["cursor"] = cursor.clone().into(); }
+            let page = read(args).await?;
+            shallow_nodes.extend(surroundings_nodes(&page));
+            shallow_edges.extend(surroundings_edges(&page));
+            shallow_cursor = page["next_cursor"].as_str().map(str::to_owned);
+            if shallow_cursor.is_none() { break; }
+        }
+        assert!(shallow_cursor.is_none(), "depth one pages to its end");
+        assert_eq!(shallow_nodes, surroundings_nodes(&shallow), "the default page and two-pin pages name the same nodes");
+        assert_eq!(shallow_edges, surroundings_edges(&shallow), "and the same pins");
 
         let first = read(serde_json::json!({"goal": goal, "depth": 2, "limit": 6})).await?;
         assert_eq!(first["has_more"], true, "{first}");

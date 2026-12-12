@@ -514,3 +514,57 @@ async fn memory_handles_find_each_selected_series_head() -> Result<(), TestError
     assert_ne!(unselected, second);
     Ok(())
 }
+
+/// `Proxiima.Query.id_read_stays_on_named_streams`: an exact-id read answers
+/// only the streams it names ids for, so a Goal-only id read reads no memory
+/// row, and an unrelated row the reader cannot project (here a schema missing
+/// from its list) cannot fail it.
+#[tokio::test]
+async fn goal_id_hydration_reads_no_memory_rows() -> Result<(), TestError> {
+    let (pg, _db) = fresh_pg("proxiima_goal_id_hydration").await;
+    let reader = owner();
+    let scope = owner_scope_for_tests(&[reader]);
+    let target = goal(&pg, reader, None, GoalState::Active).await;
+    let target_id = GoalId::new(target.t);
+    let named = fact(&pg, reader, FACT_SCHEMA, &[]).await;
+    for _ in 0..3 {
+        fact(&pg, reader, OTHER_SCHEMA, &[]).await;
+    }
+    let fact_schema_only: Vec<_> = schemas()
+        .into_iter()
+        .filter(|spec| spec.schema_id.as_str() == FACT_SCHEMA)
+        .collect();
+    let mut req = QueryRequest::readable();
+    req.goal_ids = vec![target_id];
+    req.supersession = SupersessionStatus::IncludeSuperseded;
+    req.include_payloads = false;
+    req.limit = 5;
+    for (label, specs) in [
+        ("one schema", fact_schema_only.clone()),
+        ("every schema", schemas()),
+    ] {
+        let answer = pg
+            .query_memories(Some(&scope), &[reader], &req, &specs)
+            .await
+            .map_err(|error| format!("{label}: {error}"))?;
+        assert!(answer.memories.is_empty(), "{label}: {:?}", answer.memories);
+        let goals: Vec<_> = answer.goals.iter().map(|row| row.id).collect();
+        assert_eq!(goals, vec![target_id], "{label}");
+    }
+
+    req.memory_ids = vec![named];
+    let mixed = pg
+        .query_memories(Some(&scope), &[reader], &req, &fact_schema_only)
+        .await?;
+    let memories: Vec<_> = mixed.memories.iter().map(|row| row.id).collect();
+    assert_eq!(memories, vec![named], "a mixed read names its memory");
+    let goals: Vec<_> = mixed.goals.iter().map(|row| row.id).collect();
+    assert_eq!(goals, vec![target_id], "and its Goal");
+
+    req.goal_ids.clear();
+    let memory_only = pg
+        .query_memories(Some(&scope), &[reader], &req, &fact_schema_only)
+        .await?;
+    assert!(memory_only.goals.is_empty(), "{:?}", memory_only.goals);
+    Ok(())
+}

@@ -6673,6 +6673,11 @@ stateDiagram-v2
 - referencedGoalHandles
 - tags
 
+**Id stream**: The two row streams an exact-id read can name.
+
+- memory
+- goal
+
 **Tag match**: Nonempty exact tag predicates check overlap or containment on one declared tag column.
 
 - any
@@ -6920,6 +6925,19 @@ stateDiagram-v2
 
 - accepts exact filter: Nonempty exact filters are accepted only on a stream that implements them.
 
+| names memories | names goals | id stream | id read answers |
+| --- | --- | --- | --- |
+| yes | yes | memory | yes |
+| yes | yes | goal | yes |
+| yes | no | memory | yes |
+| yes | no | goal | no |
+| no | yes | memory | no |
+| no | yes | goal | yes |
+| no | no | memory | yes |
+| no | no | goal | yes |
+
+- id read answers: A read naming no id answers every stream its filters admit. An exact-id read answers only the streams it names ids for: memory ids or series handles name memories, Goal version ids name Goals.
+
 | tag match | any match | all match | matches tags |
 | --- | --- | --- | --- |
 | any | yes | yes | yes |
@@ -7047,6 +7065,10 @@ stateDiagram-v2
 ✓ **goal memory pins select only goals**: An evidence or motivation lookup cannot widen to memories or a mixed stream.
 
 `∀ (s : Proxiima.Query.Stream), Proxiima.Query.acceptsExactFilter Proxiima.Query.ExactFilter.goalMemoryPins s = true ↔ s = Proxiima.Query.Stream.goal`
+
+✓ **id read stays on named streams**: An exact-id read never widens to a stream it names no id for, so a Goal id read reads no memory row.
+
+`∀ (namesMemories namesGoals : Bool), (namesMemories || namesGoals) = true → Proxiima.Query.idReadAnswers namesMemories namesGoals Proxiima.Query.IdStream.memory = namesMemories ∧ Proxiima.Query.idReadAnswers namesMemories namesGoals Proxiima.Query.IdStream.goal = namesGoals`
 
 ✓ **question yields only to subject**: A question match yields exactly to work motivated by a supplied Perspective.
 
