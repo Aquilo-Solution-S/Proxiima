@@ -40,6 +40,7 @@ pub(super) async fn query_goals_on_connection(
             GoalFilter::Evidence(value) => q.bind(value),
             GoalFilter::Unmotivated => q,
             GoalFilter::MotivatedBy(value)
+            | GoalFilter::MemoryPins(value)
             | GoalFilter::Ids(value)
             | GoalFilter::Handles(value) => q.bind(value),
             GoalFilter::Cursor(handle, goal_id) => q.bind(handle).bind(goal_id),
@@ -171,7 +172,10 @@ fn goal_page_sql(req: &QueryRequest, filters: &[GoalFilter]) -> SqlText {
         && filters.iter().all(|filter| {
             !matches!(
                 filter,
-                GoalFilter::Unmotivated | GoalFilter::MotivatedBy(_) | GoalFilter::Evidence(_)
+                GoalFilter::Unmotivated
+                    | GoalFilter::MotivatedBy(_)
+                    | GoalFilter::Evidence(_)
+                    | GoalFilter::MemoryPins(_)
             )
         })
     {
@@ -291,6 +295,7 @@ enum GoalFilter {
     Unmotivated,
     MotivatedBy(Vec<uuid::Uuid>),
     Evidence(uuid::Uuid),
+    MemoryPins(Vec<uuid::Uuid>),
     Ids(Vec<uuid::Uuid>),
     Handles(Vec<uuid::Uuid>),
     Cursor(uuid::Uuid, uuid::Uuid),
@@ -304,6 +309,7 @@ impl GoalFilter {
             Self::Schema(_)
             | Self::States(_)
             | Self::MotivatedBy(_)
+            | Self::MemoryPins(_)
             | Self::Evidence(_)
             | Self::Ids(_)
             | Self::Handles(_) => 1,
@@ -356,6 +362,23 @@ impl GoalFilter {
             Self::Evidence(_) => {
                 sql.push(" AND $").push_u64(at).push(" = ANY(g.evidence_t)");
             }
+            Self::MemoryPins(_) => {
+                // A guessed or forgotten version must not select a Goal. The
+                // live view applies the same audience rules as the root read.
+                // Keep both probes independent of the Goal row so PostgreSQL
+                // can use the GIN indexes on evidence and motivation.
+                let mut visible = SqlText::new(
+                    "ARRAY(SELECT pin.t FROM proxiima_core.live_memory pin WHERE pin.t = ANY($",
+                );
+                visible
+                    .push_u64(at)
+                    .push("::uuid[]) AND pin.owner_id = ANY($1::uuid[]))");
+                sql.push(" AND (g.evidence_t && ")
+                    .push_text(&visible)
+                    .push(" OR g.motivated_by && ")
+                    .push_text(&visible)
+                    .push(")");
+            }
             Self::Ids(_) => {
                 sql.push(" AND g.t = ANY($").push_u64(at).push("::uuid[])");
             }
@@ -400,6 +423,14 @@ fn goal_filters(req: &QueryRequest, visible_motivations: Option<&[uuid::Uuid]>) 
     }
     if let Some(evidence) = req.evidence_contains {
         filters.push(GoalFilter::Evidence(evidence.into_inner()));
+    }
+    if !req.goal_memory_pins.is_empty() {
+        filters.push(GoalFilter::MemoryPins(
+            req.goal_memory_pins
+                .iter()
+                .map(|id| id.into_inner())
+                .collect(),
+        ));
     }
     if !req.goal_ids.is_empty() {
         filters.push(GoalFilter::Ids(

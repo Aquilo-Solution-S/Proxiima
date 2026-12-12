@@ -54,39 +54,8 @@ pub(crate) async fn ancestor_edges(
         return Ok(Vec::new());
     }
     let pins = engine.pin_nodes(ctx.authz(), frontier).await?;
-    let mut edges = Vec::new();
-    let mut grounded: Vec<(MemoryId, &'static [&'static str])> = Vec::new();
-    let mut visible = Vec::with_capacity(pins.len());
-    let mut reads = Vec::new();
-    // `Proxiima.Edges.localAncestorKinds` and `Proxiima.Edges.structural_ancestors_exclude_read`.
-    // Payload references use only declared subject fields.
-    for node in pins {
-        visible.push(node.id);
-        if scope.includes_reads() {
-            reads.extend(node.reads.iter().map(|read| AncestorEdge {
-                source: node.id,
-                target: AncestorTarget::Local(*read),
-                kind: EdgeKind::Read,
-            }));
-        }
-        match ctx
-            .registry()
-            .provenance_of(&node.schema_id, node.kind.entity_kind())
-        {
-            None | Some(Provenance::OriginEdges) => {
-                edges.extend(node.origins.into_iter().map(|origin| AncestorEdge {
-                    source: node.id,
-                    target: AncestorTarget::Local(origin),
-                    kind: EdgeKind::Origin,
-                }));
-            }
-            Some(Provenance::PayloadOnly { subject_columns }) => {
-                grounded.push((node.id, subject_columns));
-            }
-            Some(Provenance::None) => {}
-        }
-    }
-    edges.extend(payload_subjects(engine, ctx, &grounded).await?);
+    let mut edges = declared_grounds(ctx, &pins).await?;
+    let visible: Vec<_> = pins.iter().map(|node| node.id).collect();
     edges.extend(
         engine
             .external_edges(ctx.authz(), &visible)
@@ -100,9 +69,48 @@ pub(crate) async fn ancestor_edges(
             }),
     );
     // Append reads last so the stable sort gives declared pins precedence.
-    edges.extend(reads);
+    if scope.includes_reads() {
+        for node in pins {
+            edges.extend(node.reads.into_iter().map(|read| AncestorEdge {
+                source: node.id,
+                target: AncestorTarget::Local(read),
+                kind: EdgeKind::Read,
+            }));
+        }
+    }
     edges.sort_by_key(|edge| std::cmp::Reverse((edge.source, edge.target.uuid())));
     edges.dedup_by_key(|edge| (edge.source, edge.target));
+    Ok(edges)
+}
+
+/// The same declarations determine what a memory rests on and which
+/// memories rest on it. A reference in an unrelated field is not a subject.
+pub(super) async fn declared_grounds(
+    ctx: &ToolCtx,
+    pins: &[crate::PinNode],
+) -> Result<Vec<AncestorEdge>, ToolError> {
+    let mut edges = Vec::new();
+    let mut grounded = Vec::new();
+    // `Proxiima.Edges.localAncestorKinds` and `Proxiima.Edges.structural_ancestors_exclude_read`.
+    for node in pins {
+        match ctx
+            .registry()
+            .provenance_of(&node.schema_id, node.kind.entity_kind())
+        {
+            None | Some(Provenance::OriginEdges) => {
+                edges.extend(node.origins.iter().copied().map(|origin| AncestorEdge {
+                    source: node.id,
+                    target: AncestorTarget::Local(origin),
+                    kind: EdgeKind::Origin,
+                }));
+            }
+            Some(Provenance::PayloadOnly { subject_columns }) => {
+                grounded.push((node.id, subject_columns));
+            }
+            Some(Provenance::None) => {}
+        }
+    }
+    edges.extend(payload_subjects(ctx.engine(), ctx, &grounded).await?);
     Ok(edges)
 }
 

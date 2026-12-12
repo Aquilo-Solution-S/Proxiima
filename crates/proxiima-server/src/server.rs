@@ -11,6 +11,7 @@ use proxiima_core::catalog::core_tools::{
     list_schemas::{ListSchemasArgs, get_schema, list_schemas},
     list_substrate_tools::{ListSubstrateToolsArgs, list_substrate_tools},
     memory_counts::memory_counts,
+    memory_impact::{MemoryImpactArgs, memory_impact},
     retracted_grounds::{RetractedGroundsArgs, retracted_grounds},
     walk_memory_lineage::{WalkMemoryLineageArgs, walk_memory_lineage},
 };
@@ -858,6 +859,9 @@ async fn dispatch_resource(
         ParsedResource::MemoryRetractedGrounds(args) => {
             resource_output_value(retracted_grounds(ctx, args).await?)
         }
+        ParsedResource::MemoryImpact(args) => {
+            resource_output_value(memory_impact(ctx, args).await?)
+        }
         ParsedResource::MemoryLineage(args) => {
             resource_output_value(walk_memory_lineage(ctx, args).await?)
         }
@@ -977,6 +981,7 @@ enum ParsedResource {
     Memories(GetMemoriesArgs),
     MemoryCounts,
     MemoryRetractedGrounds(RetractedGroundsArgs),
+    MemoryImpact(MemoryImpactArgs),
     MemoryLineage(WalkMemoryLineageArgs),
     Goals(ListGoalsArgs),
     Goal(String),
@@ -994,6 +999,7 @@ impl ParsedResource {
             Self::Memories(_) => protocol_resource::MEMORIES,
             Self::MemoryCounts => protocol_resource::MEMORY_COUNTS,
             Self::MemoryRetractedGrounds(_) => protocol_resource::MEMORY_RETRACTED_GROUNDS,
+            Self::MemoryImpact(_) => protocol_resource::MEMORY_IMPACT,
             Self::MemoryLineage(_) => protocol_resource::MEMORY_LINEAGE,
             Self::Goals(_) => protocol_resource::GOALS,
             Self::Goal(_) => protocol_resource::GOAL,
@@ -1145,6 +1151,12 @@ fn parse_memory_resource_path(
     rest: &str,
     query: &[(&str, &str)],
 ) -> Result<ParsedResource, ResourceUriError> {
+    if let Some(id) = rest.strip_suffix("/impact") {
+        if id.is_empty() || id.contains('/') {
+            return Err(ResourceUriError::UnknownPath);
+        }
+        return query_args("memory", id, query).map(ParsedResource::MemoryImpact);
+    }
     if let Some(id) = rest.strip_suffix("/lineage") {
         if id.is_empty() || id.contains('/') {
             return Err(ResourceUriError::UnknownPath);

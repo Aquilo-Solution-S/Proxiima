@@ -230,7 +230,10 @@ impl CoreMcpTools {
     }
 
     /// Read one core MCP resource through the same host authz boundary as
-    /// direct tool dispatch.
+    /// direct tool dispatch. For example, `proxiima://memory/{id}/impact`
+    /// previews local dependencies of an exact version and the readable
+    /// series head after forgetting it. Pass the same id and depth with
+    /// each returned cursor until the preview is complete.
     ///
     /// # Errors
     ///

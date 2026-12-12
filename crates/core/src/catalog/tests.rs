@@ -24,6 +24,7 @@ mod manifest_tests {
             protocol_resource::MEMORIES,
             protocol_resource::MEMORY_COUNTS,
             protocol_resource::MEMORY_RETRACTED_GROUNDS,
+            protocol_resource::MEMORY_IMPACT,
             protocol_resource::MEMORY_LINEAGE,
             protocol_resource::GOALS,
             protocol_resource::GOAL,

@@ -97,6 +97,28 @@ version selectors can retrieve historical rows. An explicit `space` on a
 another store. When `space` is omitted, only the local route requires read
 access to the session's own space.
 
+Before revising or forgetting a memory, read
+`proxiima://memory/{id}/impact` with its exact version UUID. For each link,
+`source` is the version that relies on `target`. An Abstraction can cite a
+Fact as an `origin`, a Perspective can interpret that Abstraction as a
+`subject`, and a Goal can name that Perspective in `motivated_by` or cite a
+memory as `evidence`. Follow links back to the starting version to see why
+each item merits review. A Goal still names the Perspective version that
+motivated it even when the link for that Perspective has `is_current: false`.
+
+The preview follows readable local declarations across live memory versions
+and stops at current Goals. It excludes incidental references, session reads
+and declarations in other stores. `head_after_forget` gives the newest
+readable version that would remain, or null if none would remain. Reading the
+preview changes nothing. Forgetting the root leaves downstream items intact.
+
+Use `depth` to bound the number of links along a path. Within that depth,
+follow `next_cursor` as `cursor` with the same id and depth until `has_more`
+is false. The page `limit` counts links. Each page rechecks visibility, so
+restart the preview if the graph changes while paging. On the last page,
+`depth_limited` tells you whether a readable link lies beyond that depth.
+To continue deeper, start at a memory on the final level.
+
 Search hits and single and batch memory reads report the stored `owner` UUID
 independently of the writer. Local `space` labels that home owner: `current` for the session's
 owner, otherwise its UUID. A Goal-authorized read can report an owner outside

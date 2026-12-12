@@ -29,6 +29,9 @@ mod embedding_routing;
 #[path = "core_mcp_pg/hybrid_search.rs"]
 mod hybrid_search;
 
+#[path = "core_mcp_pg/impact.rs"]
+mod impact;
+
 #[path = "core_mcp_pg/large_listing.rs"]
 mod large_listing;
 

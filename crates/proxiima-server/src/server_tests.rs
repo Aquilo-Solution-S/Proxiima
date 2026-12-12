@@ -638,6 +638,33 @@ fn parse_resource_uri_serves_goals_and_refuses_unknown_params() {
 const MEMORY: &str = "018f0000-0000-7000-8000-000000000001";
 
 #[test]
+fn memory_impact_binds_its_own_scope_and_rejects_malformed_selectors() {
+    let uri = format!("proxiima://memory/{MEMORY}/impact");
+    assert_eq!(
+        parse_resource_uri(&uri).unwrap().scope_key(),
+        protocol_resource::MEMORY_IMPACT
+    );
+    for query in [
+        "depth=deep",
+        "limit=-1",
+        "limit=2&limit=3",
+        "memory=another",
+        "edges=all",
+    ] {
+        assert!(
+            parse_resource_uri(&format!("{uri}?{query}")).is_err(),
+            "{query}"
+        );
+    }
+    for path in ["/impact", "one/two/impact", "one/impact/more"] {
+        assert!(
+            parse_resource_uri(&format!("proxiima://memory/{path}")).is_err(),
+            "{path}"
+        );
+    }
+}
+
+#[test]
 fn goal_surroundings_resource_parses_defaults_and_pagination() {
     let parsed = parse_resource_uri(&format!("proxiima://goal/{MEMORY}/surroundings"))
         .expect("Goal surroundings resource");

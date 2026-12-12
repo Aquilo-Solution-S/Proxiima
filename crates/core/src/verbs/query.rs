@@ -587,6 +587,10 @@ pub struct QueryRequest {
     /// meaningful with `entity_kind == Some(EntityKind::Goal)`.
     #[serde(default)]
     pub evidence_contains: Option<MemoryId>,
+    /// Goal stream only. Keep Goals citing any of these readable exact memory
+    /// versions as evidence or motivation. An empty list leaves Goals unfiltered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub goal_memory_pins: Vec<MemoryId>,
     pub limit: u32,
     #[serde(default)]
     pub page: QueryPage,
@@ -625,6 +629,7 @@ impl QueryRequest {
             referenced_goal_handles: Vec::new(),
             motivated_by: GoalMotivationFilter::Any,
             evidence_contains: None,
+            goal_memory_pins: Vec::new(),
             limit: 100,
             page: QueryPage::default(),
             include_payloads: true,

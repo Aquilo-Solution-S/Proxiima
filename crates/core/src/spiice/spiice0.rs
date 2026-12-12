@@ -24,6 +24,7 @@ use crate::catalog::core_tools::goal_surroundings::GoalSurroundingsOutput;
 use crate::catalog::core_tools::list_schemas::{GetSchemaOutput, ListSchemasOutput};
 use crate::catalog::core_tools::list_substrate_tools::ListSubstrateToolsOutput;
 use crate::catalog::core_tools::memory_counts::MemoryCountsOutput;
+use crate::catalog::core_tools::memory_impact::MemoryImpactOutput;
 use crate::catalog::core_tools::retracted_grounds::RetractedGroundsOutput;
 use crate::catalog::core_tools::walk_memory_lineage::WalkMemoryLineageOutput;
 use crate::protocol::resource as scope;
@@ -1704,6 +1705,24 @@ const RESOURCES: &[ResourceContract] = &[
             "proxiima_core.owners",
         ],
         answer: ResourceAnswer::of::<GetMemoriesOutput>(),
+    },
+    ResourceContract {
+        uri_template: "proxiima://memory/{id}/impact{?depth,limit,cursor}",
+        path: "memory",
+        name: "proxiima-memory-impact",
+        title: "Proxiima Memory Impact",
+        description: "Preview the local memories and current Goals that rely on an exact memory version. Follow origins, declared subjects, evidence and motivations across readable versions. Shows the readable head after forgetting. Depth 1 through 8, default 3. Follow next_cursor on an unchanged graph. On the final page depth_limited flags deeper links.",
+        scope_key: scope::MEMORY_IMPACT,
+        is_template: true,
+        read_only: true,
+        reads: &[
+            "proxiima_core.memory",
+            "proxiima_core.memory_head",
+            "proxiima_core.goal",
+            "proxiima_core.goal_head",
+            "proxiima_core.owners",
+        ],
+        answer: ResourceAnswer::of::<MemoryImpactOutput>(),
     },
     ResourceContract {
         uri_template: "proxiima://memory/{id}/lineage{?direction,depth,limit,cursor,edges}",
