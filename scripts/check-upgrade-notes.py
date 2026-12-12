@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -36,20 +37,57 @@ def written_message(commit: dict) -> str:
     return shown.stdout
 
 
-# `Proxiima.Repository.renderUpgrade`.
+def starts_trailer(line: str) -> bool:
+    # Treat scheme:// as a URI, including host-defined schemes. Resolve
+    # ambiguous //host values in favor of Upgrade and Reviewed-on trailers.
+    if re.match(r"[A-Za-z][A-Za-z0-9+.-]*://", line):
+        return line.lower().startswith(("upgrade:", "reviewed-on:"))
+    return re.match(r"(?:[\w-]+|BREAKING CHANGE)(?::(?!:)| #)", line) is not None
+
+
+def upgrade_error(commit: dict) -> str | None:
+    footers = commit["footers"]
+    if not any(item["token"] == "Upgrade" for item in footers):
+        return "breaking commit requires one nonempty Upgrade: footer"
+
+    # Match the parser's complete footer block from the end. In a squash,
+    # even another footer's value can contain a literal Upgrade: line.
+    message = written_message(commit)
+    end = len(message)
+    for item in reversed(footers):
+        header = re.escape(item["token"] + item["separator"])
+        value = item["value"].strip()
+        pattern = re.compile(rf"^{header}(\s*){re.escape(value)}(\s*)\Z", re.MULTILINE)
+        written = pattern.search(message, 0, end)
+        if not written:
+            return "cannot match the parsed footers to the written message"
+        following, end = end, written.start()
+        if item["token"] != "Upgrade":
+            continue
+        before, after = written.groups()
+        if not value or "\n" in before:
+            return "breaking commit has an empty Upgrade: footer"
+        # A blank line ends the written paragraph even when git-cliff
+        # includes later paragraphs in the same parsed value.
+        if after.count("\n") != 1 or re.search(r"\n\s*\n", value):
+            continue
+        line = message[following:].partition("\n")[0]
+        if line and not starts_trailer(line):
+            number = message.count("\n", 0, following) + 1
+            return (f"Upgrade: footer cut at line {number} ({line!r}). "
+                    "Indent the continuation so git-cliff keeps it.")
+    return None
+
+
+# `Proxiima.Repository.renderUpgrade` and `Proxiima.Repository.breaking_upgrade_requires_complete_notes`.
 def validate(releases: list[dict]) -> list[str]:
     failures = []
     for release in releases:
         for commit in release["commits"]:
             if not commit["breaking"]:
                 continue
-            notes = [item["value"] for item in commit["footers"] if item["token"] == "Upgrade"]
-            if not notes:
-                failures.append(f'{commit["id"][:7]} {commit["message"]}: breaking commit requires one nonempty Upgrade: footer')
-                continue
-            written = [line for line in written_message(commit).splitlines() if line.startswith("Upgrade:")]
-            if any(not line.removeprefix("Upgrade:").strip() for line in written):
-                failures.append(f'{commit["id"][:7]} {commit["message"]}: breaking commit has an empty Upgrade: footer')
+            if error := upgrade_error(commit):
+                failures.append(f'{commit["id"][:7]} {commit["message"]}: {error}')
     return failures
 
 
@@ -102,6 +140,41 @@ def self_test() -> None:
     fixtures = [{"commits": [commit for release in parsed for commit in release["commits"]
                               if commit["message"].startswith("fixture")]}]
     assert not validate(fixtures)
+    # A Rust path at the start of a line can become a separate footer.
+    first = "feat(core)!: fixture cut\n\nUpgrade: Update the client.\n"
+    for header, continuation in [
+        ("Upgrade:", "`Type::Variant` literal and rebuild."),
+        ("Upgrade #123:", "Upgrade::Record literal."),
+        ("Upgrade://host/share", "`Type::Variant` literal."),
+        ("Upgrade:", "https://example.org/guide"),
+        ("Upgrade:", "proxiima://memory/{id}?version=head"),
+        ("Upgrade:", "x-host://catalog?limit=10"),
+    ]:
+        prefix = first + header + " Change every\n"
+        cut = json.loads(cliff("--context", "HEAD..HEAD", "--with-commit", prefix + continuation))
+        failures = validate(cut)
+        assert len(failures) == 1 and "line 5" in failures[0] and continuation in failures[0], failures
+        kept = prefix + "  " + continuation + "\nCo-authored-by: Author <author@example.com>"
+        assert not validate(json.loads(cliff("--context", "HEAD..HEAD", "--with-commit", kept)))
+        assert continuation in cliff("HEAD..HEAD", "--with-commit", kept)
+    compact = ("feat(core)!: fixture compact\n\nThe old CLI printed:\nUpgrade: disabled\n\n"
+               "Upgrade: Adjust settings.\nRefs:123\nUpgrade:Rebuild clients.\nReviewed-on://review.example.org/123")
+    assert not validate(json.loads(cliff("--context", "HEAD..HEAD", "--with-commit", compact)))
+    # The Example footer consumes the next line, which quotes the first
+    # note. It must neither hide a cut nor supply a different note.
+    example = ("feat(core)!: fixture example\n\n* feat(core)!: change layout\n\n"
+               "Upgrade: Rebuild\n{continuation}\nRefs:123\n\n* fix(cli): show sample\n\n"
+               "Example:\nUpgrade: {quoted}\n\nUpgrade: Restart.")
+    cut = example.format(continuation="`Type::Variant` literals.\n", quoted="Rebuild")
+    failures = validate(json.loads(cliff("--context", "HEAD..HEAD", "--with-commit", cut)))
+    assert len(failures) == 1 and "line 6" in failures[0] and "`Type::Variant`" in failures[0], failures
+    kept = example.format(continuation="", quoted="Disable")
+    assert not validate(json.loads(cliff("--context", "HEAD..HEAD", "--with-commit", kept)))
+    # A later squash bullet can be part of the parsed value even though
+    # a blank line already ended the written Upgrade paragraph.
+    later = ("feat(core)!: fixture later bullet\n\nUpgrade: Rebuild.\n\n"
+             "* docs(cli): explain types\n\nDocument the\n`Type::Variant` literal.")
+    assert not validate(json.loads(cliff("--context", "HEAD..HEAD", "--with-commit", later)))
     missing = json.loads(cliff("--unreleased", "--context", "--with-commit", "feat(core)!: fixture missing"))
     bad = [commit for release in missing for commit in release["commits"]
            if commit["message"] == "fixture missing"]
@@ -112,11 +185,13 @@ def self_test() -> None:
     # that ends on a bare `Upgrade:`, so this fixture carries the written line.
     empty = {"id": "0000000", "message": "fixture empty", "breaking": True,
              "raw_message": "feat(core)!: fixture empty\n\nUpgrade:\n",
-             "footers": [{"token": "Upgrade", "value": " \n"}]}
+             "footers": [{"token": "Upgrade", "separator": ":", "value": " \n"}]}
     empty_failures = validate([{"commits": [empty]}])
     assert len(empty_failures) == 1
     assert empty_failures[0].endswith(
         "fixture empty: breaking commit has an empty Upgrade: footer")
+    unmatched_footer = dict(empty, raw_message="feat(core)!: no written footer")
+    assert upgrade_error(unmatched_footer) == "cannot match the parsed footers to the written message"
     # Two empty `Upgrade:` lines in a squash. Cliff takes the next subject and
     # the dash line as the footer values; the written lines are still empty.
     probe = (
@@ -152,7 +227,7 @@ def self_test() -> None:
     unmatched = cliff("--unreleased", "--with-commit",
                       "feat(core)!: fixture unmatched\n\nUpgrade: run `a <b> and <c>.")
     assert "- run `a &lt;b> and &lt;c>.\n" in unmatched, unmatched
-    print("upgrade notes: parser, breaking-only rendering, continuation, missing, empty, empty-squash, two-note and squash footer fixtures passed")
+    print("upgrade notes: parser, breaking-only rendering, continuation, truncation, missing, empty, empty-squash, two-note and squash footer fixtures passed")
 
 
 def main() -> int:

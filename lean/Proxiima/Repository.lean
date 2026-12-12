@@ -101,11 +101,24 @@ def versionAccepted : VersionStep → Bool
   | .initial | .unchanged | .nextPatch | .nextMinor | .nextMajor => true
   | .invalid => false
 
-/-- A breaking commit in the candidate range requires at least one Upgrade footer, and every Upgrade footer is nonempty. Continuations stay in the rendered notes. -/
-def renderUpgrade : (breaking : Bool) → (hasFooter : Bool) → (everyNonempty : Bool) → Bool
-  | true, true, true => true
-  | true, true, false | true, false, true | true, false, false
-  | false, true, true | false, true, false | false, false, true | false, false, false => false
+/-- A complete set contains at least one Upgrade footer, each nonempty and retaining all written continuation lines. -/
+inductive UpgradeNotes where
+  | missing
+  | empty
+  | truncated
+  | complete
+  deriving DecidableEq
+
+/-- Only breaking commits contribute Upgrade notes, and the candidate check requires their full text. -/
+def renderUpgrade : (breaking : Bool) → UpgradeNotes → Bool
+  | true, .complete => true
+  | true, .missing | true, .empty | true, .truncated
+  | false, .missing | false, .empty | false, .truncated | false, .complete => false
+
+/-- Keeping a nonempty first line cannot make a truncated Upgrade note eligible. -/
+theorem breaking_upgrade_requires_complete_notes (notes : UpgradeNotes) :
+    renderUpgrade true notes = true ↔ notes = .complete := by
+  cases notes <;> decide
 
 /-- Dependency input selected for the repository's allow or refuse decision. -/
 inductive DependencyInput where
