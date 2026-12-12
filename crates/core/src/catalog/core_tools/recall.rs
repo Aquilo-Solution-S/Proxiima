@@ -13,8 +13,8 @@ use crate::engine::SearchReadRequest;
 use crate::protocol::tool as protocol_tool;
 use crate::verbs::goal_write::GoalState;
 use crate::verbs::query::{
-    EntityKind, GoalMotivationFilter, MemorySearchRequest, QueryRequest, SearchMode, SearchOrder,
-    SupersessionStatus, TagMatch,
+    EntityKind, GoalMotivationFilter, MemorySearchRequest, QueryRequest, SearchMode,
+    SupersessionStatus,
 };
 use crate::{Tool, ToolCtx, ToolError};
 use uuid::Uuid;
@@ -282,27 +282,17 @@ async fn collect_question(
         };
         SearchReadRequest {
             search: MemorySearchRequest {
-                skip: 0,
-                // Keep question matches in the selected memory space.
-                scope: crate::verbs::query::MemorySearchScope::Owners(vec![owner]),
-                read_owners: Vec::new(),
-                query: Some(query.to_string()),
-                mode,
-                supersession: SupersessionStatus::HeadsOnly,
-                limit,
                 kind,
-                schema_id: None,
                 exclude_schema_ids: left_out.to_vec(),
-                tags: Vec::new(),
-                tag_match: TagMatch::Any,
-                since: None,
-                until: None,
-                order: SearchOrder::Relevance,
-                min_score: None,
-                semantic_weight: None,
-                after: None,
                 route_revisions,
                 semantic,
+                // Keep question matches in the selected memory space.
+                ..MemorySearchRequest::matching(
+                    crate::verbs::query::MemorySearchScope::Owners(vec![owner]),
+                    query.to_string(),
+                    mode,
+                    limit,
+                )
             },
             include_body: false,
             neighbor_edges: crate::NeighborEdges::None,

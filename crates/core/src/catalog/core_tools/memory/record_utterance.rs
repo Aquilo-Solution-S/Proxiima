@@ -38,7 +38,7 @@ pub struct RecordUtteranceArgs {
     pub space: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Optional RFC3339 timestamp of when this utterance originally happened, for importing historical conversations. Stored as the Fact's occurred_at and returned on every read; at most 5 minutes in the future. Recency ordering still follows ingestion time. Omit for 'now'."
+        description = "Optional RFC3339 timestamp of when this utterance originally happened, for importing historical conversations. Stored as the Fact's occurred_at and returned on every read; at most 5 minutes in the future. Search by occurred_at with time_basis=observed. Default recency uses ingestion time. Omit for 'now'."
     )]
     pub observed_at: Option<String>,
     #[serde(default)]

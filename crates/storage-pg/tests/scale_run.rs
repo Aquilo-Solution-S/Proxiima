@@ -40,10 +40,7 @@ use proxiima_core::owner_inverse::{
 };
 use proxiima_core::storage_ports::{MemoryReadPort, OwnerInversePort};
 use proxiima_core::test_fixtures::owner_scope_for_tests;
-use proxiima_core::verbs::query::{
-    EntityKind, MemorySearchRequest, MemorySearchScope, SearchMode, SearchOrder,
-    SupersessionStatus, TagMatch,
-};
+use proxiima_core::verbs::query::{EntityKind, MemorySearchRequest, MemorySearchScope, SearchMode};
 use proxiima_core::{EmbeddingDim, EmbeddingSpace, OwnerId, SpaceVector, UserId};
 use proxiima_pg_testkit::split_role_urls;
 use proxiima_storage_pg::test_fixtures::{create_user, fresh_pg};
@@ -393,28 +390,17 @@ async fn handle_with(
 fn search_request(owner: OwnerId, query: &[f32]) -> MemorySearchRequest {
     let space = EmbeddingSpace::new(MODEL, EmbeddingDim::D384);
     MemorySearchRequest {
-        skip: 0,
-        scope: MemorySearchScope::Owner(owner),
         read_owners: vec![owner],
-        query: Some("unused: semantic mode ranks by the vector".into()),
-        mode: SearchMode::Semantic,
-        supersession: SupersessionStatus::HeadsOnly,
-        limit: u32::try_from(K).expect("K fits"),
         kind: Some(EntityKind::Fact),
-        schema_id: None,
-        exclude_schema_ids: Vec::new(),
-        tags: Vec::new(),
-        tag_match: TagMatch::Any,
-        since: None,
-        until: None,
-        order: SearchOrder::Relevance,
-        min_score: None,
-        semantic_weight: None,
-        after: None,
-        route_revisions: Vec::new(),
         semantic: Some(
             SpaceVector::new(space, query.to_vec()).expect("the query has the declared width"),
         ),
+        ..MemorySearchRequest::matching(
+            MemorySearchScope::Owner(owner),
+            "unused: semantic mode ranks by the vector".into(),
+            SearchMode::Semantic,
+            u32::try_from(K).expect("K fits"),
+        )
     }
 }
 

@@ -1,8 +1,6 @@
 use crate::authz::{AuthPath, AuthzContext};
 use crate::error::ErrorCode;
-use crate::verbs::query::{
-    MemorySearchRequest, SearchMode, SearchOrder, SupersessionStatus, TagMatch,
-};
+use crate::verbs::query::{MemorySearchRequest, SearchMode, SearchOrder};
 use crate::{Engine, GroupId, MemoryId, OwnerId, SpiiceRegistry, UserId};
 
 type ResolvedAuthz = AuthzContext;
@@ -150,26 +148,13 @@ fn group_owner() -> OwnerId {
 fn search_req(owner: &OwnerId) -> SearchReadRequest {
     SearchReadRequest {
         search: MemorySearchRequest {
-            skip: 0,
-            scope: crate::verbs::query::MemorySearchScope::Owner(*owner),
             read_owners: vec![*owner],
-            query: Some("needle".into()),
-            mode: SearchMode::Lexical,
-            supersession: SupersessionStatus::HeadsOnly,
-            limit: 8,
-            kind: None,
-            schema_id: None,
-            exclude_schema_ids: Vec::new(),
-            tags: Vec::new(),
-            tag_match: TagMatch::Any,
-            since: None,
-            until: None,
-            order: SearchOrder::Relevance,
-            min_score: None,
-            semantic_weight: None,
-            after: None,
-            route_revisions: Vec::new(),
-            semantic: None,
+            ..MemorySearchRequest::matching(
+                crate::verbs::query::MemorySearchScope::Owner(*owner),
+                "needle".into(),
+                SearchMode::Lexical,
+                8,
+            )
         },
         include_body: false,
         neighbor_edges: crate::NeighborEdges::None,
@@ -182,6 +167,64 @@ fn assert_forbidden(err: &crate::ProtocolError) {
 
 fn granted_authz(owner: &OwnerId) -> ResolvedAuthz {
     AuthzContext::single_owner(owner, AuthPath::HostBearer)
+}
+
+#[tokio::test]
+async fn observed_search_rejects_non_facts_before_dispatch() {
+    let owner = owner();
+    let mut request = search_req(&owner);
+    request.search.kind = Some(crate::EntityKind::Perspective);
+    request.search.time_basis = crate::verbs::query::SearchTimeBasis::Observed;
+    let err = engine()
+        .search(&granted_authz(&owner), &request)
+        .await
+        .expect_err("a Perspective has no occurrence");
+    assert_eq!(err.code, ErrorCode::InvalidArgument);
+}
+
+#[tokio::test]
+async fn search_cursors_keep_their_time_basis_across_pages() {
+    use crate::verbs::query::{SearchCursor, SearchTimeBasis};
+
+    let owner = owner();
+    let mut request = search_req(&owner);
+    request.search.kind = Some(crate::EntityKind::Fact);
+    let memory_id = MemoryId::new(uuid::Uuid::now_v7());
+    for (basis, other) in [
+        (SearchTimeBasis::Created, SearchTimeBasis::Observed),
+        (SearchTimeBasis::Observed, SearchTimeBasis::Created),
+    ] {
+        for cursor in [
+            SearchCursor::Recency {
+                time_basis: basis,
+                recency_at: time::OffsetDateTime::UNIX_EPOCH,
+                memory_id,
+                seen: 1,
+            },
+            SearchCursor::Relevance {
+                time_basis: basis,
+                score_bits: 0.5_f32.to_bits(),
+                memory_id,
+                seen: 1,
+            },
+        ] {
+            let wire = serde_json::to_string(&cursor).expect("encode search cursor");
+            if basis == SearchTimeBasis::Created {
+                assert!(!wire.contains("time_basis"), "legacy cursor encoding");
+            }
+            let decoded = serde_json::from_str(&wire).expect("decode search cursor");
+            assert_eq!(cursor, decoded);
+            request.search.order = cursor.order();
+            request.search.after = Some(decoded);
+            request.search.time_basis = other;
+            let err = engine()
+                .search(&granted_authz(&owner), &request)
+                .await
+                .expect_err("switching clocks must fail before dispatch");
+            assert_eq!(err.code, ErrorCode::InvalidArgument);
+            assert!(err.to_string().contains("time basis"));
+        }
+    }
 }
 
 #[tokio::test]
@@ -212,7 +255,8 @@ async fn search_rejects_out_of_range_floor_weight_and_cursor() {
 
     let mut order_mismatch = search_req(&owner);
     order_mismatch.search.after = Some(SearchCursor::Recency {
-        created_at: time::OffsetDateTime::UNIX_EPOCH,
+        time_basis: crate::verbs::query::SearchTimeBasis::Created,
+        recency_at: time::OffsetDateTime::UNIX_EPOCH,
         memory_id: MemoryId::new(uuid::Uuid::now_v7()),
         seen: 8,
     });
@@ -224,6 +268,7 @@ async fn search_rejects_out_of_range_floor_weight_and_cursor() {
 
     let mut too_deep = search_req(&owner);
     too_deep.search.after = Some(SearchCursor::Relevance {
+        time_basis: crate::verbs::query::SearchTimeBasis::Created,
         score_bits: 0.5_f32.to_bits(),
         memory_id: MemoryId::new(uuid::Uuid::now_v7()),
         seen: MAX_RELEVANCE_SEARCH_DEPTH + 1,
@@ -280,7 +325,8 @@ async fn listing_rejects_semantic_and_score_knobs_at_engine_boundary() {
         |req: &mut SearchReadRequest| {
             req.search.skip = 1;
             req.search.after = Some(crate::verbs::query::SearchCursor::Recency {
-                created_at: time::OffsetDateTime::UNIX_EPOCH,
+                time_basis: crate::verbs::query::SearchTimeBasis::Created,
+                recency_at: time::OffsetDateTime::UNIX_EPOCH,
                 memory_id: crate::MemoryId::new(crate::new_memory_uuid(0)),
                 seen: 1,
             });

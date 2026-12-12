@@ -492,11 +492,16 @@ inductive CandidateHorizon where
   | recencyKeyset
   deriving DecidableEq
 
-/-- Hybrid fixes its horizon, pure relevance widens within the cap, and pure recency applies its keyset. -/
-def candidateHorizon : (hybridFusion : Bool) → (recency : Bool) → CandidateHorizon
-  | true, true | true, false => .fixed
-  | false, true => .recencyKeyset
-  | false, false => .depthPlusPage
+/-- The effective mode determines which candidates can be sought before ranking. -/
+def candidateHorizon : SearchMode → (recency : Bool) → CandidateHorizon
+  | .hybrid, true | .hybrid, false | .semantic, true => .fixed
+  | .lexical, true => .recencyKeyset
+  | .lexical, false | .semantic, false => .depthPlusPage
+
+/-- Only lexical search can seek by time before choosing candidates. -/
+theorem recency_horizon (mode : SearchMode) :
+    candidateHorizon mode true = .fixed ↔ mode ≠ .lexical := by
+  cases mode <;> decide
 
 /-- The lexical forms of pgvector's iterative index scan. -/
 inductive IterativeScan where

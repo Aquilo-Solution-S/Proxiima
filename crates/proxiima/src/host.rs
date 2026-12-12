@@ -312,7 +312,8 @@ pub use proxiima_core::verbs::query::{
     GoalMotivationFilter, MAX_SEARCH_PAGE_LIMIT, MemoryLineageDirection, MemoryLineageEdge,
     MemoryLineageNode, MemoryLineageRequest, MemoryLineageResponse, MemoryRow, MemorySearchPage,
     MemorySearchRequest, MemorySearchResult, MemorySearchScope, QueryRequest, QueryResponse,
-    SearchCursor, SearchMode, SearchOrder, SidecarAtom, SupersessionStatus, TagMatch,
+    SearchCursor, SearchMode, SearchOrder, SearchTimeBasis, SidecarAtom, SupersessionStatus,
+    TagMatch,
 };
 pub use proxiima_core::verbs::schema::{PayloadKind, SchemaRequest, SchemaResponse};
 pub use proxiima_core::{

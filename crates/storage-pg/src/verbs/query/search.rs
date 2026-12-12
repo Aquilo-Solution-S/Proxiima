@@ -56,7 +56,8 @@ use proxiima_core::spiice::{
 use proxiima_core::storage_ports::{CandidateBound, VectorCandidatePage};
 use proxiima_core::verbs::query::{
     EntityKind, MemorySearchPage, MemorySearchRequest, MemorySearchResult, SearchCursor,
-    SearchMode, SearchOrder, SupersessionStatus, TagMatch, like_pattern, search_page_limit,
+    SearchMode, SearchOrder, SearchTimeBasis, SupersessionStatus, TagMatch, like_pattern,
+    search_page_limit,
 };
 use proxiima_core::verbs::schema::{MemorySearchProjection, PayloadKind, RenderBands};
 use proxiima_core::{MemoryId, OwnerId, SchemaId, StorageError};
@@ -68,6 +69,7 @@ use super::lineage::load_one_schema_snippets_on_connection;
 use super::memories::{TagSpec, tag_predicate};
 
 mod hybrid;
+mod observed;
 
 use hybrid::{HYBRID_CANDIDATE_WINDOW, apply_hybrid_fusion, uses_hybrid_fusion};
 
@@ -170,12 +172,10 @@ pub(crate) async fn search_memories_on_connection(
             purge_epochs: Vec::new(),
         });
     }
-    if let Some(after) = req.after
-        && after.order() != req.order
-    {
-        return Err(StorageError::ConstraintViolation(
-            "search cursor order does not match request order".into(),
-        ));
+    if let Some(after) = req.after {
+        after
+            .check_order(req.order, req.time_basis)
+            .map_err(|why| StorageError::ConstraintViolation(why.into()))?;
     }
     let limit = search_page_limit(req.limit, req.query.as_deref());
     let spiices = core_search_spiices(req, projections);
@@ -259,11 +259,15 @@ fn overfetch(limit: u32, overfetch_k: u32, after: Option<SearchCursor>) -> u32 {
 }
 
 /// Hybrid retains one fixed window regardless of page size, cursor depth,
-/// or requested output order. Other modes retain their existing overfetch.
+/// or requested output order. Neither clock follows similarity rank. Keep
+/// the same `Proxiima.Search.semanticScanCap` on every semantic recency page
+/// so shrinking a page cannot remove candidates before the cursor is applied.
 fn candidate_overfetch(req: &MemorySearchRequest, limit: u32, cap: u32) -> u32 {
-    // `Proxiima.Search.candidateHorizon`.
+    // `Proxiima.Search.candidateHorizon` and `Proxiima.Search.recency_horizon`.
     if uses_hybrid_fusion(req) {
         HYBRID_CANDIDATE_WINDOW.min(cap)
+    } else if req.mode == SearchMode::Semantic && req.order == SearchOrder::Recency {
+        cap
     } else {
         overfetch(limit, cap, req.after)
     }
@@ -305,6 +309,10 @@ impl<'a> SpiiceScan<'a> {
     fn new(schemas: Vec<&'a MemorySearchProjection>) -> Option<Self> {
         let bands = schemas.first()?.render_bands?;
         Some(Self { schemas, bands })
+    }
+
+    fn schema_ids(&self) -> Vec<&'a str> {
+        self.schemas.iter().map(|p| p.schema_id.as_str()).collect()
     }
 
     /// The schema whose declaration the spiice-wide statement renders.
@@ -378,8 +386,8 @@ struct ListingNarrowing<'a> {
     kind: Option<&'static str>,
     since: Option<time::OffsetDateTime>,
     until: Option<time::OffsetDateTime>,
-    /// The recency keyset: rows strictly older than the cursor's `t`.
-    before: Option<uuid::Uuid>,
+    time_basis: SearchTimeBasis,
+    before: Option<(time::OffsetDateTime, uuid::Uuid)>,
     tag_specs: Vec<TagSpec>,
     tags: &'a [String],
     tag_match: TagMatch,
@@ -392,6 +400,30 @@ impl ListingNarrowing<'_> {
     /// `skip + fetch_limit` rows, enough for any window of the merge, so the
     /// skipped rows are rows this statement lists.
     fn statement(&self, heads_only: bool, skip: u64, fetch_limit: u64) -> SqlText {
+        if self.time_basis == SearchTimeBasis::Observed {
+            // memory_head lacks the occurrence. Keep head selection independent
+            // of the time window, including heads published through a Goal.
+            let mut sql = SqlText::new(
+                "SELECT m.t FROM proxiima_core.live_memory m
+                WHERE m.occurred_at IS NOT NULL AND (m.owner_id = ANY($1::uuid[])
+                OR m.t IN (",
+            );
+            sql.push(goal_visible_memories_sql(if heads_only {
+                SupersessionStatus::HeadsOnly
+            } else {
+                SupersessionStatus::IncludeSuperseded
+            }))
+            .push("))")
+            .push_text(&self.predicates("m"));
+            if heads_only {
+                sql.push(" AND (").push(IS_SERIES_HEAD).push(")");
+            }
+            sql.push(" ORDER BY m.occurred_at DESC, m.t DESC OFFSET ")
+                .push_u64(skip)
+                .push(" LIMIT ")
+                .push_u64(fetch_limit);
+            return sql;
+        }
         let stream_limit = skip.saturating_add(fetch_limit);
         // Heads come from `memory_head`, which carries no forgotten mark, so
         // the live check stays; every version comes from `live_memory` itself.
@@ -454,22 +486,31 @@ impl ListingNarrowing<'_> {
                 .push("'::proxiima_core.memory_kind");
         }
         let mut next: u64 = 3;
-        if self.since.is_some() {
-            sql.push(" AND proxiima_core.memory_created_at(")
+        let mut clock = SqlText::new("");
+        match self.time_basis {
+            SearchTimeBasis::Created => clock
+                .push("proxiima_core.memory_created_at(")
                 .push(alias)
-                .push(".t) >= $")
-                .push_u64(next);
-            next += 1;
-        }
-        if self.until.is_some() {
-            sql.push(" AND proxiima_core.memory_created_at(")
-                .push(alias)
-                .push(".t) <= $")
-                .push_u64(next);
-            next += 1;
+                .push(".t)"),
+            SearchTimeBasis::Observed => clock.push("m.occurred_at"),
+        };
+        for (bound, op) in [(self.since, " >= $"), (self.until, " <= $")] {
+            if bound.is_some() {
+                sql.push(" AND ").push_text(&clock).push(op).push_u64(next);
+                next += 1;
+            }
         }
         if self.before.is_some() {
-            sql.push(" AND ").push(alias).push(".t < $").push_u64(next);
+            match self.time_basis {
+                SearchTimeBasis::Created => {
+                    sql.push(" AND ").push(alias).push(".t < $").push_u64(next)
+                }
+                SearchTimeBasis::Observed => {
+                    sql.push(" AND (m.occurred_at, m.t) < ($").push_u64(next);
+                    next += 1;
+                    sql.push(", $").push_u64(next).push(")")
+                }
+            };
             next += 1;
         }
         if !self.tag_specs.is_empty() {
@@ -485,17 +526,33 @@ impl ListingNarrowing<'_> {
     }
 }
 
+fn search_owner_ids(req: &MemorySearchRequest) -> Vec<uuid::Uuid> {
+    req.read_owners
+        .iter()
+        .copied()
+        .map(OwnerId::into_inner)
+        .collect()
+}
+
+/// Hybrid selects its fixed candidates before seeking in the fused results.
+fn recency_seek(req: &MemorySearchRequest) -> Option<(time::OffsetDateTime, uuid::Uuid)> {
+    match req.after {
+        Some(SearchCursor::Recency {
+            recency_at,
+            memory_id,
+            ..
+        }) if !uses_hybrid_fusion(req) => Some((recency_at, memory_id.into_inner())),
+        _ => None,
+    }
+}
+
 async fn listing_on_connection(
     connection: &mut PgConnection,
     req: &MemorySearchRequest,
     spiices: &[SpiiceScan<'_>],
     limit: u32,
 ) -> Result<MemorySearchPage, StorageError> {
-    let owner_ids: Vec<_> = req
-        .read_owners
-        .iter()
-        .map(|owner| owner.into_inner())
-        .collect();
+    let owner_ids = search_owner_ids(req);
     let participating: Vec<_> = spiices.iter().flat_map(|spiice| &spiice.schemas).collect();
     let schema_ids: Vec<_> = participating
         .iter()
@@ -527,10 +584,8 @@ async fn listing_on_connection(
         kind: kind_literal(req.kind),
         since: req.since,
         until: req.until,
-        before: match req.after {
-            Some(SearchCursor::Recency { memory_id, .. }) => Some(memory_id.into_inner()),
-            _ => None,
-        },
+        time_basis: req.time_basis,
+        before: recency_seek(req),
         tag_specs,
         tags: &req.tags,
         tag_match: req.tag_match,
@@ -549,7 +604,10 @@ async fn listing_on_connection(
     if let Some(until) = narrowing.until {
         query = query.bind(until);
     }
-    if let Some(before) = narrowing.before {
+    if let Some((at, before)) = narrowing.before {
+        if req.time_basis == SearchTimeBasis::Observed {
+            query = query.bind(at);
+        }
         query = query.bind(before);
     }
     if !narrowing.tag_specs.is_empty() {
@@ -741,24 +799,13 @@ async fn scan_one_spiice_on_connection(
     let query_text = req.query.as_deref().ok_or_else(|| {
         StorageError::ConstraintViolation("lexical search requires a query".into())
     })?;
-    let recency_t = match req.after {
-        Some(SearchCursor::Recency { memory_id, .. }) if !uses_hybrid_fusion(req) => {
-            Some(memory_id.into_inner())
-        }
-        _ => None,
-    };
-    let owner_ids: Vec<uuid::Uuid> = req
-        .read_owners
-        .iter()
-        .copied()
-        .map(OwnerId::into_inner)
-        .collect();
-    let schema_ids: Vec<&str> = spiice
-        .schemas
-        .iter()
-        .map(|projection| projection.schema_id.as_str())
-        .collect();
+    if req.time_basis == SearchTimeBasis::Observed {
+        return observed::scan(connection, req, spiice, query_text, limit, rescue).await;
+    }
     let budget = candidate_overfetch(req, limit, spiice.head().overfetch_k);
+    let owner_ids = search_owner_ids(req);
+    let schema_ids = spiice.schema_ids();
+    let recency_t = recency_seek(req).map(|(_, id)| id);
     let overfetch = i64::from(budget);
     let tags = (!req.tags.is_empty()).then_some(req.tags.as_slice());
     let (rows, known_present, presence_incomplete, mut bound, recency_resume_before) =
@@ -2453,7 +2500,11 @@ fn rank_weight_array(projection: &MemorySearchProjection) -> Result<SqlText, Sto
 /// Admission of hit `t`s `$1`. A head has its versions' owner
 /// (`Proxiima.Identity.seriesContract`), so `HeadsOnly` looks the physical
 /// head up among its memory's owner's heads alone.
-fn search_admit_sql(heads_only: bool) -> SqlText {
+fn search_admit_sql(heads_only: bool, time_basis: SearchTimeBasis) -> SqlText {
+    let clock = match time_basis {
+        SearchTimeBasis::Created => "proxiima_core.memory_created_at(m.t)",
+        SearchTimeBasis::Observed => "m.occurred_at",
+    };
     // A heads-only admission keeps the heads alone, so the filter already
     // answers the flag; only a search over every version probes for it.
     let is_current = if heads_only { "TRUE" } else { IS_SERIES_HEAD };
@@ -2478,11 +2529,14 @@ fn search_admit_sql(heads_only: bool) -> SqlText {
             AND ($3::text IS NULL OR m.kind::text = $3)
             AND ($4::text IS NULL OR m.schema_id = $4)
             AND ($5::timestamptz IS NULL
-                 OR proxiima_core.memory_created_at(m.t) >= $5)
+                 OR ").push(clock).push(" >= $5)
             AND ($6::timestamptz IS NULL
-                 OR proxiima_core.memory_created_at(m.t) <= $6)
+                 OR ").push(clock).push(" <= $6)
             ",
         );
+    if time_basis == SearchTimeBasis::Observed {
+        sql.push(" AND m.occurred_at IS NOT NULL");
+    }
     if heads_only {
         sql.push(" AND (").push(IS_SERIES_HEAD).push(")");
     }
@@ -2639,7 +2693,10 @@ fn semantic_candidate_admission_sql_mode(
     if spiices.is_empty() {
         projection_pred.push("FALSE");
     }
-    let mut sql = search_admit_sql(matches!(req.supersession, SupersessionStatus::HeadsOnly));
+    let mut sql = search_admit_sql(
+        matches!(req.supersession, SupersessionStatus::HeadsOnly),
+        req.time_basis,
+    );
     sql.push(" AND (").push_text(&projection_pred).push(")");
     if require_committed_generation {
         let base = usize::from(schema_bind_base.get()) + spiices.len();
@@ -2980,16 +3037,8 @@ impl<'a> SemanticLeg<'a> {
             query,
             candidates,
             admission,
-            owner_ids: req
-                .read_owners
-                .iter()
-                .copied()
-                .map(OwnerId::into_inner)
-                .collect(),
-            schema_sets: spiices
-                .iter()
-                .map(|f| f.schemas.iter().map(|p| p.schema_id.as_str()).collect())
-                .collect(),
+            owner_ids: search_owner_ids(req),
+            schema_sets: spiices.iter().map(SpiiceScan::schema_ids).collect(),
             overfetch,
             host_round,
         }
@@ -3181,7 +3230,7 @@ async fn admit_semantic_candidates_on_connection(
 /// in one statement and one MVCC snapshot so every remote semantic score's
 /// generation is re-checked against `embedding_heads.vector_generation` without
 /// duplicating authorization or supersession predicates.
-fn hybrid_remote_admit_sql(heads_only: bool) -> SqlText {
+fn hybrid_remote_admit_sql(heads_only: bool, time_basis: SearchTimeBasis) -> SqlText {
     let mut sql = SqlText::new(
         "SELECT base.t,
                 base.series,
@@ -3206,7 +3255,8 @@ fn hybrid_remote_admit_sql(heads_only: bool) -> SqlText {
                 ) AS similarity_current
            FROM (",
     );
-    sql.push_text(&search_admit_sql(heads_only)).push(") base");
+    sql.push_text(&search_admit_sql(heads_only, time_basis))
+        .push(") base");
     sql
 }
 
@@ -3224,12 +3274,7 @@ async fn admit_hits_on_connection(
     if hits.is_empty() {
         return Ok(Vec::new());
     }
-    let owner_ids: Vec<uuid::Uuid> = req
-        .read_owners
-        .iter()
-        .copied()
-        .map(OwnerId::into_inner)
-        .collect();
+    let owner_ids = search_owner_ids(req);
     let hit_ts: Vec<uuid::Uuid> = hits.keys().copied().collect();
     let heads_only = matches!(req.supersession, SupersessionStatus::HeadsOnly);
     let check_remote_generations = matches!(vectors, crate::vector_index::StoreVectors::Remote(_))
@@ -3244,7 +3289,7 @@ async fn admit_hits_on_connection(
                     .unwrap_or(0)
             })
             .collect();
-        let sql = hybrid_remote_admit_sql(heads_only);
+        let sql = hybrid_remote_admit_sql(heads_only, req.time_basis);
         let rows: Vec<HybridAdmitRow> = sqlx::query_as(sql)
             .bind(&hit_ts)
             .bind(&owner_ids)
@@ -3275,7 +3320,7 @@ async fn admit_hits_on_connection(
         }
         return Ok(results);
     }
-    let sql = search_admit_sql(heads_only);
+    let sql = search_admit_sql(heads_only, req.time_basis);
     let rows: Vec<AdmitRow> = sqlx::query_as(sql)
         .bind(&hit_ts)
         .bind(&owner_ids)
@@ -3339,7 +3384,7 @@ fn page_hits(
         results.retain(|result| result.score >= floor);
     }
     if let Some(after) = req.after {
-        results.retain(|result| ranks_after_cursor(result, after));
+        results.retain(|result| ranks_after_cursor(result, after, req.time_basis));
     }
     match req.order {
         SearchOrder::Relevance => results.sort_by(|a, b| {
@@ -3348,8 +3393,9 @@ fn page_hits(
                 .then_with(|| b.memory_id.into_inner().cmp(&a.memory_id.into_inner()))
         }),
         SearchOrder::Recency => results.sort_by(|a, b| {
-            b.created_at
-                .cmp(&a.created_at)
+            req.time_basis
+                .timestamp(b)
+                .cmp(&req.time_basis.timestamp(a))
                 .then_with(|| b.memory_id.into_inner().cmp(&a.memory_id.into_inner()))
         }),
     }
@@ -3360,7 +3406,10 @@ fn page_hits(
         && matches!(req.order, SearchOrder::Recency)
     {
         results.retain(|result| {
-            (result.created_at, result.memory_id.into_inner()) >= (resume.0, resume.1.into_inner())
+            (
+                req.time_basis.timestamp(result),
+                result.memory_id.into_inner(),
+            ) >= (Some(resume.0), resume.1.into_inner())
         });
         if page_len > 0 && results.len() >= page_len {
             None
@@ -3381,7 +3430,11 @@ fn page_hits(
     }
 }
 
-fn ranks_after_cursor(result: &MemorySearchResult, after: SearchCursor) -> bool {
+fn ranks_after_cursor(
+    result: &MemorySearchResult,
+    after: SearchCursor,
+    time_basis: SearchTimeBasis,
+) -> bool {
     match after {
         // `Proxiima.Search.relevanceCursorKeys`.
         SearchCursor::Relevance {
@@ -3394,12 +3447,12 @@ fn ranks_after_cursor(result: &MemorySearchResult, after: SearchCursor) -> bool 
             std::cmp::Ordering::Greater => false,
         },
         SearchCursor::Recency {
-            created_at,
+            recency_at,
             memory_id,
             ..
         } => {
-            (result.created_at, result.memory_id.into_inner())
-                < (created_at, memory_id.into_inner())
+            (time_basis.timestamp(result), result.memory_id.into_inner())
+                < (Some(recency_at), memory_id.into_inner())
         }
     }
 }
@@ -3562,7 +3615,7 @@ pub fn semantic_candidate_admission_sql_for_tests(
 #[doc(hidden)]
 #[must_use]
 pub fn search_admit_sql_for_tests(heads_only: bool) -> SqlText {
-    search_admit_sql(heads_only)
+    search_admit_sql(heads_only, SearchTimeBasis::Created)
 }
 
 /// The remote vector filter's Goal-visible memories, binding `$1`, the owners.

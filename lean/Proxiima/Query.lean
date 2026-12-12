@@ -138,14 +138,30 @@ def asksRemoteStores : (selectedRemote : Bool) → (continuation : Bool) → Boo
 inductive DescendingPageKey where
   | seriesHandle
   | createdAt
+  | occurredAt
   | admissionId
   deriving DecidableEq
 
 /-- The Goal keyset puts its stable series handle before the version ID. -/
 def goalPageKeys : List DescendingPageKey := [.seriesHandle, .admissionId]
 
-/-- A recency search resumes by creation time and then by admission ID. -/
-def searchRecencyKeys : List DescendingPageKey := [.createdAt, .admissionId]
+/-- Search windows and recency use creation time by default or observation time for local Facts. -/
+inductive SearchTimeBasis where
+  | created
+  | observed
+  deriving DecidableEq
+
+/-- A recency search resumes by the selected timestamp and then by admission ID. -/
+def searchRecencyKeys : SearchTimeBasis → List DescendingPageKey
+  | .created => [.createdAt, .admissionId]
+  | .observed => [.occurredAt, .admissionId]
+
+/-- Both clocks break timestamp ties by exact admission, including batched imports. -/
+theorem search_recency_breaks_ties (basis : SearchTimeBasis) :
+    ∃ stamp : DescendingPageKey, searchRecencyKeys basis = [stamp, .admissionId] := by
+  cases basis
+  · exact ⟨.createdAt, rfl⟩
+  · exact ⟨.occurredAt, rfl⟩
 
 /-- The two wire encodings of a cursor envelope. -/
 inductive CursorEncoding where

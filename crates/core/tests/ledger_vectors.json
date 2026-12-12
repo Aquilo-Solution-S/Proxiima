@@ -274,10 +274,12 @@
   {"out": "bounded", "in": [false, true]},
   {"out": "unknown", "in": [false, false]}],
  "Proxiima.Search.candidateHorizon":
- [{"out": "fixed", "in": [true, true]},
-  {"out": "fixed", "in": [true, false]},
-  {"out": "recencyKeyset", "in": [false, true]},
-  {"out": "depthPlusPage", "in": [false, false]}],
+ [{"out": "recencyKeyset", "in": ["lexical", true]},
+  {"out": "depthPlusPage", "in": ["lexical", false]},
+  {"out": "fixed", "in": ["semantic", true]},
+  {"out": "depthPlusPage", "in": ["semantic", false]},
+  {"out": "fixed", "in": ["hybrid", true]},
+  {"out": "fixed", "in": ["hybrid", false]}],
  "Proxiima.Search.admitLanguagePolicy":
  [{"out": true, "in": ["pinned"]},
   {"out": false, "in": ["emptyUnion"]},
@@ -398,6 +400,9 @@
   {"out": "ownerUuid", "in": ["otherLocal"]},
   {"out": "ownerUuid", "in": ["remote"]},
   {"out": null, "in": ["unknown"]}],
+ "Proxiima.Query.searchRecencyKeys":
+ [{"out": ["createdAt", "admissionId"], "in": ["created"]},
+  {"out": ["occurredAt", "admissionId"], "in": ["observed"]}],
  "Proxiima.Query.recallHasCue":
  [{"out": true, "in": [true, true]},
   {"out": true, "in": [true, false]},

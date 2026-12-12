@@ -81,26 +81,14 @@ fn test_semantic(vector: Vec<f32>) -> proxiima_core::SpaceVector {
 
 fn search_req(owner: OwnerId, query: &str) -> MemorySearchRequest {
     MemorySearchRequest {
-        skip: 0,
-        scope: proxiima_core::verbs::query::MemorySearchScope::Owner(owner),
         read_owners: vec![owner],
-        query: Some(query.into()),
-        mode: SearchMode::Lexical,
-        supersession: SupersessionStatus::HeadsOnly,
-        limit: 8,
         kind: Some(EntityKind::Fact),
-        schema_id: None,
-        exclude_schema_ids: Vec::new(),
-        tags: Vec::new(),
-        tag_match: TagMatch::Any,
-        since: None,
-        until: None,
-        order: SearchOrder::Relevance,
-        min_score: None,
-        semantic_weight: None,
-        after: None,
-        route_revisions: Vec::new(),
-        semantic: None,
+        ..MemorySearchRequest::matching(
+            proxiima_core::verbs::query::MemorySearchScope::Owner(owner),
+            query.into(),
+            SearchMode::Lexical,
+            8,
+        )
     }
 }
 

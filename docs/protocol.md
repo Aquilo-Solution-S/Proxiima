@@ -142,9 +142,10 @@ out the schemas whose contracts declare them out of recall, among them raw
 conversation turns; `core_search_memories` with their `schema_id` finds them.
 
 Pagination uses an opaque cursor bound to the read's filters. Memory recency
-uses `(created_at, t)`; Goal pages use `(handle, t)`, so changing an Active Goal
-to Paused does not move its series across the page boundary. A page is not a
-long-lived database snapshot: concurrent writes can change later results.
+uses `(created_at, t)` by default and `(occurred_at, t)` for observation-time
+search. Goal pages use `(handle, t)`, so changing an Active Goal to Paused
+keeps its series on the same side of the page boundary. Concurrent writes
+can change later results.
 Lexical searches and hybrid searches that degrade completely to lexical emit
 stateless cursors bound to the lexical execution plan that continue on any
 replica without re-calling the embedding provider (even after restarts or
@@ -182,6 +183,26 @@ and `order=recency` is explicit, without embedding or text matching.
 `exclude_schema_ids` removes schemas before the page limit for listings and
 query searches, including searches of other stores. See the
 [live catalog](#protocol) for arguments and defaults.
+
+Search bounds (`since` and `until`, inclusive) and recency use the version's
+write time by default. With `time_basis: "observed"`, both use the Fact's
+`occurred_at` instead. For example, an observation made on Tuesday and
+imported on Thursday belongs to Tuesday's observed window and Thursday's
+default window. Both timestamps remain in the hit. Head selection and
+relevance scoring keep their existing meanings.
+
+Observation-time search selects local Facts. Omit `kind` and `stores`, or
+specify `Fact` and only this store. Other kinds and remote stores are
+refused. Observation bounds accept up to nine fractional digits. A window
+between two stored microseconds contains no observations. Use the same
+time basis when continuing a page. Equal timestamps
+are ordered by version UUID, newest first. An observation window describes
+when the events occurred. It cannot reconstruct what a caller knew then.
+
+For an exhaustive time window, omit the query and list by recency. Semantic
+and hybrid searches sort the candidates available within their ranking
+windows. For either time basis, a semantic search ordered by recency keeps
+the same candidate limit across pages, even if the page size changes.
 
 An other-store search carries the caller's filters and requested mode through
 `RemoteSearch`. Each store resolves its own embedding availability and returns

@@ -10,9 +10,7 @@ use super::{
 };
 use proxiima::MAX_SEARCH_PAGE_LIMIT;
 use proxiima_core::engine::SearchReadRequest;
-use proxiima_core::verbs::query::{
-    MemorySearchRequest, MemorySearchScope, SearchMode, SearchOrder, SupersessionStatus, TagMatch,
-};
+use proxiima_core::verbs::query::{MemorySearchRequest, MemorySearchScope};
 
 /// Facts under each Abstraction: every episode adds this many origin edges.
 const SOURCES: usize = 4;
@@ -162,28 +160,10 @@ async fn a_group_listing_pages_past_the_search_page_size() {
             .search(
                 &authz,
                 &SearchReadRequest {
-                    search: MemorySearchRequest {
-                        skip: 0,
-                        scope: MemorySearchScope::Owners(vec![group]),
-                        read_owners: Vec::new(),
-                        query: None,
-                        mode: SearchMode::Lexical,
-                        supersession: SupersessionStatus::HeadsOnly,
-                        limit: u32::try_from(rows)?,
-                        kind: None,
-                        schema_id: None,
-                        exclude_schema_ids: Vec::new(),
-                        tags: Vec::new(),
-                        tag_match: TagMatch::default(),
-                        since: None,
-                        until: None,
-                        order: SearchOrder::Recency,
-                        min_score: None,
-                        semantic_weight: None,
-                        after: None,
-                        route_revisions: Vec::new(),
-                        semantic: None,
-                    },
+                    search: MemorySearchRequest::listing(
+                        MemorySearchScope::Owners(vec![group]),
+                        u32::try_from(rows)?,
+                    ),
                     include_body: false,
                     neighbor_edges: proxiima::NeighborEdges::Structural,
                 },

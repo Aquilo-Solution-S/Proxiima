@@ -10,7 +10,7 @@ use proxiima_core::storage_ports::{
 };
 use proxiima_core::test_fixtures::owner_scope_for_tests;
 use proxiima_core::verbs::query::{
-    EntityKind, MemorySearchRequest, SearchMode, SearchOrder, SupersessionStatus, TagMatch,
+    EntityKind, MemorySearchRequest, SearchMode, SupersessionStatus, TagMatch,
 };
 use proxiima_core::{
     AccessCeiling, EmbeddableEntityRef, EmbeddingDim, EmbeddingSpace, GoalAccess, MemoryId,
@@ -178,76 +178,51 @@ fn vector(score: f32) -> SpaceVector {
 
 fn request(owner: OwnerId) -> MemorySearchRequest {
     MemorySearchRequest {
-        skip: 0,
-        scope: proxiima_core::verbs::query::MemorySearchScope::Owner(owner),
         read_owners: vec![owner],
-        query: Some("unrelated lexical text".into()),
-        mode: SearchMode::Semantic,
-        supersession: SupersessionStatus::HeadsOnly,
-        limit: 1,
         kind: Some(EntityKind::Fact),
-        schema_id: None,
-        exclude_schema_ids: Vec::new(),
         tags: vec!["wanted".into()],
         tag_match: TagMatch::All,
-        since: None,
-        until: None,
-        order: SearchOrder::Relevance,
-        min_score: None,
-        semantic_weight: None,
-        after: None,
-        route_revisions: Vec::new(),
         semantic: Some(vector(1.0)),
+        ..MemorySearchRequest::matching(
+            proxiima_core::verbs::query::MemorySearchScope::Owner(owner),
+            "unrelated lexical text".into(),
+            SearchMode::Semantic,
+            1,
+        )
     }
 }
 
 fn readable_request(source_owner: OwnerId) -> MemorySearchRequest {
     MemorySearchRequest {
-        skip: 0,
-        scope: proxiima_core::verbs::query::MemorySearchScope::Readable,
         read_owners: vec![source_owner],
-        query: Some("unrelated lexical text".into()),
-        mode: SearchMode::Semantic,
-        supersession: SupersessionStatus::HeadsOnly,
-        limit: 1,
         kind: Some(EntityKind::Fact),
         schema_id: Some(SchemaId::new("core/agent-note-v1".into())),
-        exclude_schema_ids: Vec::new(),
         tags: vec!["wanted".into()],
         tag_match: TagMatch::All,
-        since: None,
-        until: None,
-        order: SearchOrder::Relevance,
-        min_score: None,
-        semantic_weight: None,
-        after: None,
-        route_revisions: Vec::new(),
         semantic: Some(vector(1.0)),
+        ..MemorySearchRequest::matching(
+            proxiima_core::verbs::query::MemorySearchScope::Readable,
+            "unrelated lexical text".into(),
+            SearchMode::Semantic,
+            1,
+        )
     }
 }
 
 fn readable_perspective_request(source_owner: OwnerId) -> MemorySearchRequest {
     MemorySearchRequest {
-        skip: 0,
-        scope: proxiima_core::verbs::query::MemorySearchScope::Readable,
         read_owners: vec![source_owner],
-        query: Some("unrelated lexical text".into()),
-        mode: SearchMode::Semantic,
-        supersession: SupersessionStatus::HeadsOnly,
-        limit: 1,
         kind: Some(EntityKind::Perspective),
         schema_id: Some(SchemaId::new("core/agent-derivation-v1".into())),
-        exclude_schema_ids: Vec::new(),
         tags: vec!["wanted".into()],
         tag_match: TagMatch::All,
-        since: None,
-        until: None,
-        order: SearchOrder::Relevance,
-        min_score: None,
-        semantic_weight: None,
-        after: None,
-        route_revisions: Vec::new(),
         semantic: Some(vector(1.0)),
+        ..MemorySearchRequest::matching(
+            proxiima_core::verbs::query::MemorySearchScope::Readable,
+            "unrelated lexical text".into(),
+            SearchMode::Semantic,
+            1,
+        )
     }
 }
 
@@ -5187,5 +5162,112 @@ async fn whole_owner_erase_clears_unsent_markers_for_entities_without_debt() -> 
         unsent_after, 0,
         "whole-owner erase must clear unsent markers for selected entities even without debt"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn semantic_recency_keeps_the_same_candidate_set_across_pages() -> TestResult {
+    use proxiima_core::verbs::query::{SearchCursor, SearchOrder, SearchTimeBasis};
+
+    let index = Arc::new(RecordingIndex::default());
+    let (pg, _database) = fresh_pg_host_index("semantic_recency", index.clone()).await;
+    let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+    let registry = proxiima_core::SpiiceRegistry::new().freeze_or_panic_for_tests();
+    let scope = owner_scope_for_tests(&[owner]);
+    let fact = |memory_id| EmbeddableEntityRef::Memory {
+        kind: proxiima_core::MemoryKind::Fact,
+        memory_id,
+    };
+    let mut writes = Vec::new();
+    // The first write is newest by observation but ranks 21st by similarity.
+    for day in (1_u8..=21).rev() {
+        // Two observations tie across the third hit's cursor.
+        let observed_day = if day == 19 { 18 } else { day };
+        let at = time::OffsetDateTime::UNIX_EPOCH + time::Duration::days(i64::from(observed_day));
+        let note = TestNote::new("Counter", "Entrance reading")
+            .tags(&["wanted"])
+            .occurred_at(at)
+            .create(&pg, owner)
+            .await?;
+        put_committed_vector(
+            &pg,
+            index.as_ref(),
+            fact(note.memory_id),
+            owner,
+            1,
+            &[vector(1.0 - f32::from(day) / 32.0)],
+        )
+        .await?;
+        writes.push((at, note.memory_id));
+    }
+    let created: Vec<_> = writes.iter().rev().map(|&(_, id)| id).collect();
+    writes.sort_unstable_by(|a, b| b.cmp(a));
+    let observed: Vec<_> = writes.into_iter().map(|(_, id)| id).collect();
+    let cap: u32 = proxiima_core::ledger!(Proxiima.Search.semanticScanCap);
+    for bound in [CandidateBound::Complete, CandidateBound::Bounded] {
+        if bound == CandidateBound::Bounded {
+            // Fill the rest of the index window with stale low-score IDs.
+            // Admission removes them without claiming index exhaustion.
+            for _ in u32::try_from(created.len())?..cap {
+                index
+                    .put(
+                        fact(MemoryId::new(Uuid::now_v7())),
+                        owner,
+                        1,
+                        1,
+                        true,
+                        &[vector(0.1)],
+                    )
+                    .await?;
+            }
+        }
+        for (basis, expected, limits) in [
+            (SearchTimeBasis::Created, &created, [2, 1, 16, 1, 3]),
+            (SearchTimeBasis::Observed, &observed, [1, 2, 16, 1, 3]),
+        ] {
+            let mut req = request(owner);
+            req.order = SearchOrder::Recency;
+            req.time_basis = basis;
+            let mut seen = 0;
+            let mut bounds = Vec::new();
+            for limit in limits {
+                req.limit = limit;
+                let page = pg
+                    .search_memories(Some(&scope), &req, registry.search_projections())
+                    .await?;
+                let end = (seen + usize::try_from(limit)?).min(expected.len());
+                assert_eq!(
+                    page.results
+                        .iter()
+                        .map(|hit| hit.memory_id)
+                        .collect::<Vec<_>>(),
+                    expected[seen..end],
+                    "{basis:?} after {seen} hits"
+                );
+                // A one-hit page at rank 20 still owes the first write on the
+                // creation clock, even though its similarity rank is 21.
+                assert_eq!(
+                    page.has_more,
+                    end < expected.len(),
+                    "{basis:?} after {end} hits"
+                );
+                bounds.push(page.candidate_bound);
+                let last = page.results.last().expect("nonempty page");
+                req.after = Some(SearchCursor::Recency {
+                    time_basis: basis,
+                    recency_at: basis.timestamp(last).expect("Fact"),
+                    memory_id: last.memory_id,
+                    seen: u32::try_from(end)?,
+                });
+                seen = end;
+            }
+            assert_eq!(seen, expected.len());
+            assert_eq!(bounds, [bound; 5]);
+            assert_eq!(
+                std::mem::take(&mut *index.windows.lock().unwrap()),
+                [cap; 5]
+            );
+        }
+    }
     Ok(())
 }

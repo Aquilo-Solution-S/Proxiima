@@ -8386,8 +8386,7 @@ mod pg_tests {
     -> Result<(), Box<dyn std::error::Error>> {
         use proxiima_core::storage_ports::{InMemoryVectorIndex, MemoryReadPort, VectorIndex};
         use proxiima_core::verbs::query::{
-            MemorySearchRequest, MemorySearchScope, SearchMode, SearchOrder, SupersessionStatus,
-            TagMatch,
+            MemorySearchRequest, MemorySearchScope, SearchMode, TagMatch,
         };
 
         let index = Arc::new(InMemoryVectorIndex::default());
@@ -8454,26 +8453,15 @@ mod pg_tests {
                         destination,
                     ])),
                     &MemorySearchRequest {
-                        skip: 0,
-                        scope: MemorySearchScope::Owner(destination),
                         read_owners: vec![destination],
-                        query: Some("unrelated lexical text".into()),
-                        mode: SearchMode::Semantic,
-                        supersession: SupersessionStatus::HeadsOnly,
-                        limit: 10,
-                        kind: None,
-                        schema_id: None,
-                        exclude_schema_ids: Vec::new(),
-                        tags: Vec::new(),
                         tag_match: TagMatch::All,
-                        since: None,
-                        until: None,
-                        order: SearchOrder::Relevance,
-                        min_score: None,
-                        semantic_weight: None,
-                        after: None,
-                        route_revisions: Vec::new(),
                         semantic: Some(query.clone()),
+                        ..MemorySearchRequest::matching(
+                            MemorySearchScope::Owner(destination),
+                            "unrelated lexical text".into(),
+                            SearchMode::Semantic,
+                            10,
+                        )
                     },
                     registry.search_projections(),
                 )
