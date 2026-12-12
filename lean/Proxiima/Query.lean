@@ -215,21 +215,29 @@ def cursorMatchesStream : CursorKind → Stream → Bool
   | .memory, .mixed | .memory, .goal | .goal, .mixed
   | .goal, .fact | .goal, .abstraction | .goal, .perspective => false
 
-/-- A nonempty exact filter selects Goal handles, Fact references to Goals, or tags. -/
+/-- A nonempty exact filter selects Goal handles, evidence or motivation pins, Fact references to Goals, or tags. -/
 inductive ExactFilter where
   | goalHandles
+  | goalMemoryPins
   | referencedGoalHandles
   | tags
   deriving DecidableEq
 
 /-- Nonempty exact filters are accepted only on a stream that implements them. -/
 def acceptsExactFilter : ExactFilter → Stream → Bool
-  | .goalHandles, .goal | .referencedGoalHandles, .fact
+  | .goalHandles, .goal | .goalMemoryPins, .goal | .referencedGoalHandles, .fact
   | .tags, .fact | .tags, .abstraction | .tags, .perspective => true
   | .goalHandles, .fact | .goalHandles, .abstraction | .goalHandles, .perspective
+  | .goalMemoryPins, .fact | .goalMemoryPins, .abstraction | .goalMemoryPins, .perspective
+  | .goalMemoryPins, .mixed
   | .referencedGoalHandles, .goal | .referencedGoalHandles, .abstraction
   | .referencedGoalHandles, .perspective | .tags, .goal
   | .goalHandles, .mixed | .referencedGoalHandles, .mixed | .tags, .mixed => false
+
+/-- An evidence or motivation lookup cannot widen to memories or a mixed stream. -/
+theorem goal_memory_pins_select_only_goals (s : Stream) :
+    acceptsExactFilter .goalMemoryPins s = true ↔ s = .goal := by
+  cases s <;> decide
 
 /-- Nonempty exact tag predicates check overlap or containment on one declared tag column. -/
 inductive TagMatch where

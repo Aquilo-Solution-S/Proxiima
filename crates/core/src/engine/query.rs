@@ -436,6 +436,13 @@ fn validate_goal_selectors(req: &QueryRequest) -> Result<(), ProtocolError> {
             "requires entity_kind Goal",
         ));
     }
+    // `Proxiima.Query.goal_memory_pins_select_only_goals`.
+    if !req.goal_memory_pins.is_empty() && req.entity_kind != Some(crate::EntityKind::Goal) {
+        return Err(ProtocolError::invalid_argument(
+            "goal_memory_pins",
+            "requires entity_kind Goal",
+        ));
+    }
     if !req.memory_handles.is_empty() && req.entity_kind == Some(crate::EntityKind::Goal) {
         return Err(ProtocolError::invalid_argument(
             "memory_handles",
@@ -605,6 +612,7 @@ mod tests {
         #[serde(rename_all = "camelCase")]
         enum Filter {
             GoalHandles,
+            GoalMemoryPins,
             ReferencedGoalHandles,
             Tags,
         }
@@ -615,6 +623,10 @@ mod tests {
             let result = match filter {
                 Filter::GoalHandles => {
                     req.goal_handles = vec![uuid::Uuid::nil()];
+                    validate_goal_selectors(&req)
+                }
+                Filter::GoalMemoryPins => {
+                    req.goal_memory_pins = vec![crate::MemoryId::new(uuid::Uuid::nil())];
                     validate_goal_selectors(&req)
                 }
                 Filter::ReferencedGoalHandles => {

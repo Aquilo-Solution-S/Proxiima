@@ -160,6 +160,14 @@ These JSON-RPC bodies can be pasted into an MCP client:
 No `PROXIIMA_EMBED_*` variables are needed for this path. Semantic search
 requires an embedding client; lexical search remains available without one.
 
+To preview the effect of forgetting the Fact, replace `FACT_UUID` with its
+returned handle and read the following resource. A new standalone Fact has
+an empty list of links and no earlier version to take its place.
+
+```json
+{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"proxiima://memory/FACT_UUID/impact"}}
+```
+
 ## Troubleshooting
 
 - `DATABASE_URL` or `PROXIIMA_PLATFORM_DATABASE_URL` is missing: export both

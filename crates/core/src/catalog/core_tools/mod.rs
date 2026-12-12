@@ -23,6 +23,7 @@ pub mod list_substrate_tools;
 pub mod membership;
 pub mod memory;
 pub mod memory_counts;
+pub mod memory_impact;
 pub mod memory_spaces;
 pub(crate) mod other_stores;
 pub mod retention;

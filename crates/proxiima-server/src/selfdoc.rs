@@ -61,6 +61,7 @@ struct Surface {
     get_memories: bool,
     retracted_grounds: bool,
     lineage: bool,
+    impact: bool,
     get_goals: bool,
     get_goal: bool,
     goal_surroundings: bool,
@@ -97,6 +98,7 @@ impl Surface {
             get_memories: has_resource(protocol_resource::MEMORIES),
             retracted_grounds: has_resource(protocol_resource::MEMORY_RETRACTED_GROUNDS),
             lineage: has_resource(protocol_resource::MEMORY_LINEAGE),
+            impact: has_resource(protocol_resource::MEMORY_IMPACT),
             get_goals: has_resource(protocol_resource::GOALS),
             get_goal: has_resource(protocol_resource::GOAL),
             goal_surroundings: has_resource(protocol_resource::GOAL_SURROUNDINGS),
@@ -918,7 +920,7 @@ fn push_upload(out: &mut String, s: Surface, advertised: &BTreeSet<&str>) {
 }
 
 fn push_reading(out: &mut String, s: Surface) {
-    if !s.search && !s.recall && !s.has_goal_reads() {
+    if !s.search && !s.recall && !s.has_goal_reads() && !s.impact {
         return;
     }
     out.push_str("## Reading: which surface first\n\n");
@@ -995,6 +997,13 @@ fn push_reading(out: &mut String, s: Surface) {
             out,
             "{n}. `proxiima://goal/{{id}}/surroundings` — paged bidirectional walk of declared \
              Goal and memory links around a Goal (`depth`, `limit`, `cursor`)."
+        );
+        n += 1;
+    }
+    if s.impact {
+        let _ = writeln!(
+            out,
+            "{n}. `proxiima://memory/{{id}}/impact` — Preview which local memories and current Goals rely on this exact version. Follow `next_cursor` for more links. The preview shows the readable head that would remain after forgetting."
         );
     }
     out.push_str(
@@ -1231,6 +1240,7 @@ mod tests {
             protocol_resource::MEMORIES,
             protocol_resource::MEMORY_RETRACTED_GROUNDS,
             protocol_resource::MEMORY_LINEAGE,
+            protocol_resource::MEMORY_IMPACT,
             protocol_resource::GOALS,
             protocol_resource::GOAL,
             protocol_resource::GOAL_SURROUNDINGS,

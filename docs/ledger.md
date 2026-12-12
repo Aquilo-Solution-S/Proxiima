@@ -6639,9 +6639,10 @@ stateDiagram-v2
 - perspective
 - goal
 
-**Exact filter**: A nonempty exact filter selects Goal handles, Fact references to Goals, or tags.
+**Exact filter**: A nonempty exact filter selects Goal handles, evidence or motivation pins, Fact references to Goals, or tags.
 
 - goalHandles
+- goalMemoryPins
 - referencedGoalHandles
 - tags
 
@@ -6863,6 +6864,11 @@ stateDiagram-v2
 | goalHandles | abstraction | no |
 | goalHandles | perspective | no |
 | goalHandles | goal | yes |
+| goalMemoryPins | mixed | no |
+| goalMemoryPins | fact | no |
+| goalMemoryPins | abstraction | no |
+| goalMemoryPins | perspective | no |
+| goalMemoryPins | goal | yes |
 | referencedGoalHandles | mixed | no |
 | referencedGoalHandles | fact | yes |
 | referencedGoalHandles | abstraction | no |
@@ -6984,6 +6990,10 @@ stateDiagram-v2
 | leftOut | no |
 
 - question reads schema: Recall's question search reads a schema only when it is a search surface declared searched.
+
+✓ **goal memory pins select only goals**: An evidence or motivation lookup cannot widen to memories or a mixed stream.
+
+`∀ (s : Proxiima.Query.Stream), Proxiima.Query.acceptsExactFilter Proxiima.Query.ExactFilter.goalMemoryPins s = true ↔ s = Proxiima.Query.Stream.goal`
 
 ## Repository
 

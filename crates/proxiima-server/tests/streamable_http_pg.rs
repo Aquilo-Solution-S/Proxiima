@@ -163,6 +163,7 @@ async fn host_bearer_lists_all_tools_without_origin() -> Result<(), Box<dyn std:
         .collect();
     assert!(template_uris.contains(&"proxiima://memory/{id}{?neighbor_edges,version,space}"));
     assert!(template_uris.contains(&"proxiima://memories{?ids}"));
+    assert!(template_uris.contains(&"proxiima://memory/{id}/impact{?depth,limit,cursor}"));
     assert!(
         template_uris
             .contains(&"proxiima://memory/{id}/lineage{?direction,depth,limit,cursor,edges}")
