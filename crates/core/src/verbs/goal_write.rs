@@ -622,6 +622,11 @@ pub struct TransitionGoalAtomicRequest<'a> {
     pub authorship: GoalAuthorship,
     pub request_id: IdempotencyKey,
     pub context: GoalAtomicContext<'a>,
+    /// Reads, at their source, of the prior version's evidence of other
+    /// stores. A lifecycle change carries the prior evidence
+    /// (`Proxiima.Goals.evidenceRevision`), and the store carries another
+    /// store's id only with its read here, as for a modify.
+    pub carried_remote_evidence: Vec<ReadOrigin>,
 }
 
 #[derive(Debug, Clone)]
@@ -631,7 +636,12 @@ pub struct AchieveGoalAtomicRequest<'a> {
     pub authorship: GoalAuthorship,
     pub request_id: IdempotencyKey,
     pub context: GoalAtomicContext<'a>,
+    /// Completion evidence, written after the carried prior evidence
+    /// (`Proxiima.Goals.evidenceRevision`).
     pub evidence: Vec<GoalEvidenceRef>,
+    /// Reads of the prior version's evidence of other stores, as for a
+    /// lifecycle change.
+    pub carried_remote_evidence: Vec<ReadOrigin>,
 }
 
 #[derive(Debug, Clone)]

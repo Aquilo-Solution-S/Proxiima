@@ -244,6 +244,7 @@ async fn perspective_evidence_is_rejected_in_tx() {
                     publication: None,
                 },
                 evidence: vec![GoalEvidenceRef::new(fact.memory_id)],
+                carried_remote_evidence: Vec::new(),
             },
                 GoalEditPermit::Owner(&permit))
         .await
@@ -342,6 +343,7 @@ async fn perspective_evidence_is_rejected_in_tx() {
                     publication: None,
                 },
                 evidence: vec![GoalEvidenceRef::new(abs.memory_id)],
+                carried_remote_evidence: Vec::new(),
             },
                 GoalEditPermit::Owner(&permit))
         .await
@@ -390,6 +392,7 @@ async fn perspective_evidence_is_rejected_in_tx() {
                         publication: None,
                     },
                     evidence: vec![GoalEvidenceRef::new(perspective.memory_id)],
+                    carried_remote_evidence: Vec::new(),
                 },
                 GoalEditPermit::Owner(&permit))
             .await
@@ -864,6 +867,7 @@ async fn unassigned_operator_goals_allow_empty_evidence_through_successors() {
                         request_id: IdempotencyKey::new(format!("unassigned-achieve-{index}"))?,
                         context: context(&registry),
                         evidence: Vec::new(),
+                        carried_remote_evidence: Vec::new(),
                     },
                     GoalEditPermit::Owner(&fx.permit),
                 )

@@ -232,6 +232,7 @@ impl Tree {
                     authorship: GoalAuthorship::User,
                     request_id: key(request),
                     context: self.context(),
+                    carried_remote_evidence: Vec::new(),
                 },
                 GoalEditPermit::Owner(&self.permit),
             )
@@ -253,6 +254,7 @@ impl Tree {
                     authorship: GoalAuthorship::User,
                     request_id: key(request),
                     context: self.context(),
+                    carried_remote_evidence: Vec::new(),
                 },
                 GoalEditPermit::Owner(&self.permit),
             )
@@ -315,6 +317,7 @@ impl Tree {
                     request_id: key(request),
                     context: self.context(),
                     evidence: vec![GoalEvidenceRef::new(self.fact)],
+                    carried_remote_evidence: Vec::new(),
                 },
                 GoalEditPermit::Owner(&self.permit),
             )
@@ -335,6 +338,7 @@ impl Tree {
                     authorship: GoalAuthorship::User,
                     request_id: key(request),
                     context: self.context(),
+                    carried_remote_evidence: Vec::new(),
                 },
                 GoalEditPermit::Owner(&self.permit),
             )
@@ -355,6 +359,7 @@ impl Tree {
                     authorship: GoalAuthorship::User,
                     request_id: key(request),
                     context: self.context(),
+                    carried_remote_evidence: Vec::new(),
                 },
                 GoalEditPermit::Owner(&self.permit),
             )

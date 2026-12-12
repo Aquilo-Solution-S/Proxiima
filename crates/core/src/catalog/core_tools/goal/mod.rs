@@ -859,25 +859,50 @@ async fn goal_transition(
     idempotency_key: Option<String>,
 ) -> Result<GoalWriteOutput, ToolError> {
     let prior = ctx.resolve_goal(goal)?;
-    let owner = existing_goal(&ctx, prior, space).await?.owner;
+    let row = existing_goal(&ctx, prior, space).await?;
+    let owner = row.owner;
     let request_id = IdempotencyKey::optional_or_generated("goal_transition", idempotency_key)
         .map_err(ToolError::InvalidInput)?;
+    let request = GoalTransitionRequest {
+        owner,
+        prior_goal_id: prior,
+        transition,
+        authorship: GoalAuthorship::User,
+        request_id,
+        author_self_perspective_id: ctx.caller_self_perspective(),
+    };
     let engine = ctx.engine();
+    // A lifecycle change carries the prior evidence
+    // (`Proxiima.Goals.evidenceRevision`); its evidence of other stores is
+    // read again, after an exact retry has had its stored answer
+    // (`Proxiima.Goals.requestReplay`).
+    let remote = remote_evidence(&ctx, &row);
+    let mut carried = Vec::new();
+    if !remote.is_empty() {
+        if let Some(replay) = engine
+            .goal_transition_replay(ctx.authz(), &request)
+            .await
+            .map_err(ToolError::Protocol)?
+        {
+            return Ok(format_goal_write_output(owner, &replay));
+        }
+        carried = super::other_stores::resolve_remote_origins(&ctx, &remote).await?;
+    }
     let outcome = engine
-        .transition_goal(
-            ctx.authz(),
-            &GoalTransitionRequest {
-                owner,
-                prior_goal_id: prior,
-                transition,
-                authorship: GoalAuthorship::User,
-                request_id,
-                author_self_perspective_id: ctx.caller_self_perspective(),
-            },
-        )
+        .transition_goal_carrying(ctx.authz(), &request, &carried)
         .await
         .map_err(ToolError::Protocol)?;
     Ok(format_goal_write_output(owner, &outcome))
+}
+
+/// The prior version's evidence of other stores, which a carrying write
+/// reads again at its source.
+fn remote_evidence(ctx: &ToolCtx, row: &crate::verbs::query::GoalRow) -> Vec<uuid::Uuid> {
+    row.evidence
+        .iter()
+        .map(|id| id.into_inner())
+        .filter(|id| crate::memory_store_number(*id) != ctx.engine().store_number())
+        .collect()
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -899,9 +924,9 @@ async fn goal_mark_achieved(
     args: GoalMarkAchievedArgs,
 ) -> Result<GoalWriteOutput, ToolError> {
     let prior = ctx.resolve_goal(&args.goal)?;
-    let owner = existing_goal(&ctx, prior, args.space.as_deref())
-        .await?
-        .owner;
+    let row = existing_goal(&ctx, prior, args.space.as_deref()).await?;
+    let owner = row.owner;
+    let carried_remote = remote_evidence(&ctx, &row);
     let (evidence, names_another_store) = local_evidence(&ctx, &args.evidence)?;
     let request_id =
         IdempotencyKey::optional_or_generated("goal_mark_achieved", args.idempotency_key)
@@ -915,8 +940,11 @@ async fn goal_mark_achieved(
         author_self_perspective_id: ctx.caller_self_perspective(),
     };
     let engine = ctx.engine();
-    // `Proxiima.Goals.requestReplay`, as in `goal_set`.
-    if names_another_store {
+    // `Proxiima.Goals.requestReplay`, as in `goal_set`. Achieve carries the
+    // prior evidence (`Proxiima.Goals.evidenceRevision`), so the prior
+    // evidence of other stores is read again too.
+    let mut carried = Vec::new();
+    if names_another_store || !carried_remote.is_empty() {
         if let Some(replay) = engine
             .goal_mark_achieved_replay(ctx.authz(), &request)
             .await
@@ -924,10 +952,15 @@ async fn goal_mark_achieved(
         {
             return Ok(format_goal_write_output(owner, &replay));
         }
-        request.evidence = resolve_goal_evidence_handles(&ctx, &args.evidence).await?;
+        if names_another_store {
+            request.evidence = resolve_goal_evidence_handles(&ctx, &args.evidence).await?;
+        }
+        if !carried_remote.is_empty() {
+            carried = super::other_stores::resolve_remote_origins(&ctx, &carried_remote).await?;
+        }
     }
     let outcome = engine
-        .mark_goal_achieved(ctx.authz(), &request)
+        .mark_goal_achieved_carrying(ctx.authz(), &request, &carried)
         .await
         .map_err(ToolError::Protocol)?;
     Ok(format_goal_write_output(owner, &outcome))

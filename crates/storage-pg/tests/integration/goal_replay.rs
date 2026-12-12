@@ -405,6 +405,7 @@ async fn every_goal_verb_writes_one_goal_change_fact_and_a_replay_writes_none() 
             authorship: GoalAuthorship::User,
             request_id: IdempotencyKey::new(id).expect("request id"),
             context: stamped(),
+            carried_remote_evidence: Vec::new(),
         };
 
         let set = CreateGoalAtomicRequest {
@@ -458,6 +459,7 @@ async fn every_goal_verb_writes_one_goal_change_fact_and_a_replay_writes_none() 
                     request_id: IdempotencyKey::new("feed-achieve-two")?,
                     context: stamped(),
                     evidence: vec![GoalEvidenceRef::new(evidence)],
+                    carried_remote_evidence: Vec::new(),
                 },
                 GoalEditPermit::Owner(&permit),
             )
@@ -470,6 +472,7 @@ async fn every_goal_verb_writes_one_goal_change_fact_and_a_replay_writes_none() 
             request_id: IdempotencyKey::new("feed-achieve")?,
             context: stamped(),
             evidence: vec![GoalEvidenceRef::new(evidence)],
+            carried_remote_evidence: Vec::new(),
         };
         let achieved = pg.achieve_goal_atomic(&achieve,
                 GoalEditPermit::Owner(&permit)).await?.goal_id;
@@ -676,6 +679,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                     authorship: GoalAuthorship::User,
                     request_id: IdempotencyKey::new("replay-transition")?,
                     context: context(&registry),
+                    carried_remote_evidence: Vec::new(),
                 },
                 GoalEditPermit::Owner(&permit),
             )
@@ -693,6 +697,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                     authorship: GoalAuthorship::User,
                     request_id: IdempotencyKey::new("replay-transition")?,
                     context: context(&registry),
+                    carried_remote_evidence: Vec::new(),
                 },
                 GoalEditPermit::Owner(&permit),
             )
@@ -707,6 +712,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                     authorship: GoalAuthorship::User,
                     request_id: IdempotencyKey::new("replay-transition")?,
                     context: context(&registry),
+                    carried_remote_evidence: Vec::new(),
                 },
                 GoalEditPermit::Owner(&permit),
             )
@@ -724,6 +730,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                     authorship: GoalAuthorship::User,
                     request_id: IdempotencyKey::new("replay-transition")?,
                     context: context(&registry),
+                    carried_remote_evidence: Vec::new(),
                 },
                 GoalEditPermit::Owner(&permit),
             )
@@ -742,6 +749,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                     authorship: GoalAuthorship::User,
                     request_id: IdempotencyKey::new("replay-transition-fresh")?,
                     context: context(&registry),
+                    carried_remote_evidence: Vec::new(),
                 },
                 GoalEditPermit::Owner(&permit),
             )
@@ -800,6 +808,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                     request_id: IdempotencyKey::new("replay-achieve")?,
                     context: context(&registry),
                     evidence: vec![GoalEvidenceRef::new(achieve_evidence.memory_id)],
+                    carried_remote_evidence: Vec::new(),
                 },
                 GoalEditPermit::Owner(&permit),
             )
@@ -815,6 +824,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                     request_id: IdempotencyKey::new("replay-achieve")?,
                     context: context(&registry),
                     evidence: vec![GoalEvidenceRef::new(achieve_evidence.memory_id)],
+                    carried_remote_evidence: Vec::new(),
                 },
                 GoalEditPermit::Owner(&permit),
             )
@@ -829,6 +839,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                     request_id: IdempotencyKey::new("replay-achieve")?,
                     context: context(&registry),
                     evidence: vec![GoalEvidenceRef::new(changed_evidence.memory_id)],
+                    carried_remote_evidence: Vec::new(),
                 },
                 GoalEditPermit::Owner(&permit),
             )
@@ -844,6 +855,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                     request_id: IdempotencyKey::new("replay-achieve-fresh")?,
                     context: context(&registry),
                     evidence: vec![GoalEvidenceRef::new(achieve_evidence.memory_id)],
+                    carried_remote_evidence: Vec::new(),
                 },
                 GoalEditPermit::Owner(&permit),
             )
@@ -996,6 +1008,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                 authorship: GoalAuthorship::User,
                 request_id: IdempotencyKey::new("replay-decompose-parent-pause")?,
                 context: context(&registry),
+                carried_remote_evidence: Vec::new(),
             },
             GoalEditPermit::Owner(&permit),
         )

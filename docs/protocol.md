@@ -493,7 +493,10 @@ Goal evidence (`core_goal` set, modify, decompose children, `mark_achieved`)
 may name a memory on another store. The write reads it there as the caller
 first, so an unreadable memory is `not_found` and an unanswering store is
 `store_unavailable`, both before any write; nothing of the memory is copied.
-A modify that omits evidence keeps a remote id as written. `proxiima://goals`
+A modify that omits evidence keeps a remote id as written. Start, release,
+pause, resume and abandon keep the prior evidence, and `mark_achieved` writes
+its evidence after it ([`Proxiima.Goals.evidenceRevision`](ledger.md#goals));
+evidence of another store is read again first, as for a modify. `proxiima://goals`
 lists each version's `evidence`. `proxiima://memory/{id}` reads the version
 named (`version=exact`, the default); `?version=head` returns the newest
 version of its series the caller may read, from this store or from the store

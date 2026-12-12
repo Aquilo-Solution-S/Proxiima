@@ -3429,6 +3429,13 @@ stateDiagram-v2
 - carry
 - replace
 
+**Link revision**: What a Goal revision does with the evidence or motivation list its prior version declares.
+
+- declare: A new series declares its list.
+- carry: The prior list, unchanged.
+- extend: The prior list, followed by what the change declares beside it.
+- revise: A supplied list replaces the prior one; an omitted list is carried.
+
 **Request match**: The durable request comparison made under the owner and request key. An edit's key is scoped to the Goal it edits, in a key space of its own, so no caller's key meets it; it is the same whichever authority admits the caller: authority is checked, not keyed.
 
 - fresh
@@ -3595,23 +3602,25 @@ stateDiagram-v2
 | Abandoned | achieve | refused: wrongState |
 | Abandoned | abandon | refused: wrongState |
 
-| event | command effect | prompt revision | parent revision | may declare evidence | change fields |
-| --- | --- | --- | --- | --- | --- |
-| set | additive (nonIdempotent) | replace | replace | yes | plain |
-| decompose | additive (idempotent) | replace | replace | yes | parent |
-| modify | additive (nonIdempotent) | replace | carry | yes | plain |
-| start | additive (nonIdempotent) | carry | carry | no | plain |
-| release | additive (nonIdempotent) | carry | carry | no | plain |
-| pause (keep) | destructive (nonIdempotent) | carry | carry | no | pending |
-| pause (discard) | destructive (nonIdempotent) | carry | carry | no | pending |
-| resume | additive (nonIdempotent) | carry | carry | no | plain |
-| achieve | additive (nonIdempotent) | carry | carry | yes | plain |
-| abandon | destructive (nonIdempotent) | carry | carry | no | plain |
+| event | command effect | prompt revision | parent revision | may declare evidence | evidence revision | motivation revision | change fields |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| set | additive (nonIdempotent) | replace | replace | yes | declare | declare | plain |
+| decompose | additive (idempotent) | replace | replace | yes | declare | declare | parent |
+| modify | additive (nonIdempotent) | replace | carry | yes | revise | revise | plain |
+| start | additive (nonIdempotent) | carry | carry | no | carry | carry | plain |
+| release | additive (nonIdempotent) | carry | carry | no | carry | carry | plain |
+| pause (keep) | destructive (nonIdempotent) | carry | carry | no | carry | carry | pending |
+| pause (discard) | destructive (nonIdempotent) | carry | carry | no | carry | carry | pending |
+| resume | additive (nonIdempotent) | carry | carry | no | carry | carry | plain |
+| achieve | additive (nonIdempotent) | carry | carry | yes | extend | carry | plain |
+| abandon | destructive (nonIdempotent) | carry | carry | no | carry | carry | plain |
 
 - command effect: The effect each Goal command declares as its own tool action: pause may drop queued work and abandon ends the series, so both are destructive; only decomposition, whose key is required, replays a keyless resend.
 - prompt revision: Declaring writes supply a prompt and lifecycle changes carry the stored prompt byte for byte.
 - parent revision: A child keeps the parent series chosen at birth alongside its exact parent dependency under `Causa.GoalStep`.
 - may declare evidence: Which Goal operations can supply an evidence statement, always optional.
+- evidence revision: Lifecycle changes keep a Goal's evidence, achieve adds its completion evidence, and only modify replaces it.
+- motivation revision: Lifecycle changes keep a Goal's motivations, and only modify replaces them.
 - change fields: Decomposition alone carries the parent revision and pause alone carries a pending disposition.
 
 | request match | request replay |
@@ -3708,6 +3717,14 @@ stateDiagram-v2
 ✗ **achieve needs an achieved child**, rejected: An abandoned child leaves the parent free to close.
 
 `Proxiima.Goals.GoalState.Abandoned.isOpen = false`
+
+✓ **only modify replaces goal links**: Only modify replaces evidence or motivations a Goal already declares.
+
+`∀ (e : Proxiima.Goals.Event), Proxiima.Goals.evidenceRevision e = Proxiima.Goals.LinkRevision.revise ∨ Proxiima.Goals.motivationRevision e = Proxiima.Goals.LinkRevision.revise ↔ e = Proxiima.Goals.Event.modify`
+
+✓ **declares evidence unless carried**: A change declares evidence exactly when it does more than carry the prior list.
+
+`∀ (e : Proxiima.Goals.Event), Proxiima.Goals.mayDeclareEvidence e = true ↔ Proxiima.Goals.evidenceRevision e ≠ Proxiima.Goals.LinkRevision.carry`
 
 ## Holder caps
 
