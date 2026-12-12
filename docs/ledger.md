@@ -6705,6 +6705,12 @@ stateDiagram-v2
 - blank
 - tooLong
 
+**Recall goal slot**: Which Perspective heads can supply an assigned Goal for the remaining recall space.
+
+- available
+- question
+- occupied
+
 **Recall declaration**: What a schema's search declaration says about recall's question search.
 
 - noSurface: No search surface: no search reads it.
@@ -6994,6 +7000,17 @@ stateDiagram-v2
 
 - recall has cue: Recall requires a nonblank question or at least one subject.
 
+| recall goal slot | explicit subject | recall goal source |
+| --- | --- | --- |
+| available | yes | yes |
+| available | no | yes |
+| question | yes | yes |
+| question | no | no |
+| occupied | yes | no |
+| occupied | no | no |
+
+- recall goal source: Free slots accept any recalled head. Only a supplied Perspective can displace the last question match.
+
 | recall declaration | question reads schema |
 | --- | --- |
 | noSurface | no |
@@ -7009,6 +7026,14 @@ stateDiagram-v2
 ✓ **goal memory pins select only goals**: An evidence or motivation lookup cannot widen to memories or a mixed stream.
 
 `∀ (s : Proxiima.Query.Stream), Proxiima.Query.acceptsExactFilter Proxiima.Query.ExactFilter.goalMemoryPins s = true ↔ s = Proxiima.Query.Stream.goal`
+
+✓ **question yields only to subject**: A question match yields exactly to work motivated by a supplied Perspective.
+
+`∀ (explicitSubject : Bool), Proxiima.Query.recallGoalSource Proxiima.Query.RecallGoalSlot.question explicitSubject = true ↔ explicitSubject = true`
+
+✓ **protected recall slot**: A supplied subject or a cue-touch Perspective never yields its slot to a Goal.
+
+`∀ (explicitSubject : Bool), Proxiima.Query.recallGoalSource Proxiima.Query.RecallGoalSlot.occupied explicitSubject = false`
 
 ## Repository
 

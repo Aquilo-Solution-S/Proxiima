@@ -408,6 +408,13 @@
   {"out": true, "in": [true, false]},
   {"out": true, "in": [false, true]},
   {"out": false, "in": [false, false]}],
+ "Proxiima.Query.recallGoalSource":
+ [{"out": true, "in": ["available", true]},
+  {"out": true, "in": ["available", false]},
+  {"out": true, "in": ["question", true]},
+  {"out": false, "in": ["question", false]},
+  {"out": false, "in": ["occupied", true]},
+  {"out": false, "in": ["occupied", false]}],
  "Proxiima.Query.readableSketch":
  [{"out": true, "in": [true, true]},
   {"out": true, "in": [true, false]},

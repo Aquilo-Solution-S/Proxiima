@@ -940,7 +940,8 @@ fn push_reading(out: &mut String, s: Surface) {
             "{n}. `core_recall` — cue packet (question ∪ subjects): question matches, \
              Perspectives, and Active or InProgress Goals come from the selected space (default `current`, \
              echoed in `space`), while each sketch's `space` names its own home. This is how \
-             Self is retrieved.{turns}"
+             Self is retrieved. When question matches fill the packet, the first eligible \
+             Goal motivated by a supplied current Perspective takes the last question slot.{turns}"
         );
         n += 1;
     }

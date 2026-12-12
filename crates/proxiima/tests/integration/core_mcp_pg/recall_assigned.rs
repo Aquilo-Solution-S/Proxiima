@@ -49,3 +49,82 @@ async fn recall_returns_the_goals_assigned_to_every_recalled_perspective() {
     env.shutdown().await;
     result.expect("assigned goals of every recalled perspective");
 }
+
+// `Proxiima.Query.question_yields_only_to_subject` and `Proxiima.Goals.recallActiveGoal`.
+#[tokio::test]
+async fn question_matches_leave_room_for_the_subjects_assigned_goal() {
+    let env = Env::new("proxiima_recall_full")
+        .await
+        .expect("PG required for tests");
+    let result: TestResult<()> = async {
+        let source = env.remember("instrument history").await?;
+        let subject = env
+            .interpret("keep instruments calibrated", &source)
+            .await?;
+        let active = handle_of(
+            &env.set_goal(&[&source], &subject, "inspect sensors")
+                .await?,
+        )?;
+        let limit: usize = proxiima_core::ledger!(Proxiima.Query.defaultRecallLimit);
+        for n in 0..limit {
+            env.remember(&format!("zephyr reading {n}")).await?;
+        }
+
+        let cue = json!({"subjects": [subject], "question": "zephyr"});
+        let mut filtered = cue.clone();
+        filtered["kind"] = json!("Fact");
+        let baseline = env.call("core_recall", filtered).await?;
+        let facts = baseline["sketches"].as_array().ok_or("sketches")?;
+        assert_eq!(facts.len(), limit);
+        assert!(
+            facts
+                .iter()
+                .all(|row| row["kind"] == "Fact" && row["reason"] == "question")
+        );
+
+        let check = async |goal: Option<&str>| -> TestResult<()> {
+            let mut pair = cue.clone();
+            pair["limit"] = json!(2);
+            for (args, cap) in [(cue.clone(), limit), (pair, 2)] {
+                let packet = env.call("core_recall", args).await?;
+                let rows = packet["sketches"].as_array().ok_or("sketches")?;
+                assert_eq!(rows.len(), cap, "{packet}");
+                let ids = rows
+                    .iter()
+                    .map(handle_of)
+                    .collect::<TestResult<std::collections::HashSet<_>>>()?;
+                assert_eq!(ids.len(), cap, "{packet}");
+                assert_eq!(rows[0]["handle"], subject, "{packet}");
+                assert_eq!(rows[0]["reason"], "subject");
+
+                let mut matches = rows[1..].to_vec();
+                if let Some(goal) = goal {
+                    let index = matches
+                        .iter()
+                        .position(|row| row["handle"] == goal)
+                        .unwrap_or_else(|| panic!("missing assigned goal {goal} in {packet}"));
+                    let assigned = matches.remove(index);
+                    assert_eq!(assigned["kind"], "Goal");
+                    assert_eq!(assigned["reason"], "assigned_goal");
+                }
+                assert_eq!(matches, facts[..matches.len()]);
+            }
+            Ok(())
+        };
+        check(Some(&active)).await?;
+        let started = env
+            .call("core_goal", json!({"action": "start", "goal": active}))
+            .await?;
+        let in_progress = handle_of(&started)?;
+        check(Some(&in_progress)).await?;
+        env.call(
+            "core_goal",
+            json!({"action": "pause", "goal": in_progress, "pending": "keep"}),
+        )
+        .await?;
+        check(None).await
+    }
+    .await;
+    env.shutdown().await;
+    result.expect("question rank and assigned goal across lifecycle changes");
+}
