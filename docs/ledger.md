@@ -7080,6 +7080,13 @@ stateDiagram-v2
 - nextMajor
 - invalid
 
+**Upgrade notes**: A complete set contains at least one Upgrade footer, each nonempty and retaining all written continuation lines.
+
+- missing
+- empty
+- truncated
+- complete
+
 **Dependency input**: Dependency input selected for the repository's allow or refuse decision.
 
 - vulnerability
@@ -7212,18 +7219,21 @@ stateDiagram-v2
 
 - version accepted: Stable versions use canonical ASCII components and stay at the latest release or take one valid SemVer step.
 
-| breaking | has footer | every nonempty | render upgrade |
-| --- | --- | --- | --- |
-| yes | yes | yes | yes |
-| yes | yes | no | no |
-| yes | no | yes | no |
-| yes | no | no | no |
-| no | yes | yes | no |
-| no | yes | no | no |
-| no | no | yes | no |
-| no | no | no | no |
+**render upgrade**: Only breaking commits contribute Upgrade notes, and the candidate check requires their full text.
 
-- render upgrade: A breaking commit in the candidate range requires at least one Upgrade footer, and every Upgrade footer is nonempty. Continuations stay in the rendered notes.
+```mermaid
+stateDiagram-v2
+  state "yes" as s0
+  state "no" as s1
+  s0 --> s1 : missing
+  s0 --> s1 : empty
+  s0 --> s1 : truncated
+  s0 --> s0 : complete
+  s1 --> s1 : missing
+  s1 --> s1 : empty
+  s1 --> s1 : truncated
+  s1 --> s1 : complete
+```
 
 | dependency input | dependency policy |
 | --- | --- |
@@ -7280,6 +7290,10 @@ stateDiagram-v2
 | no | no | no |
 
 - collect template: Template collection takes an exclusive lease and retains a database that has gained a client.
+
+✓ **breaking upgrade requires complete notes**: Keeping a nonempty first line cannot make a truncated Upgrade note eligible.
+
+`∀ (notes : Proxiima.Repository.UpgradeNotes), Proxiima.Repository.renderUpgrade true notes = true ↔ notes = Proxiima.Repository.UpgradeNotes.complete`
 
 ## Schema evolution
 
