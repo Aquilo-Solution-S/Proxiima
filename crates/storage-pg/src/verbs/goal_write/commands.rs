@@ -207,7 +207,11 @@ pub(crate) async fn transition_goal_atomic_in_pool(
         Some(req.prior_goal_id),
         req.authorship.clone(),
         &req.request_id,
-        // `Proxiima.Goals.mayDeclareEvidence`.
+        // `Proxiima.Goals.mayDeclareEvidence`. A transition states nothing
+        // (`Proxiima.Goals.evidence_stated_only_where_declarable`), so its row
+        // stores no list and reads as `Proxiima.Goals.EvidenceStatement` silent
+        // under `Proxiima.Goals.rowStatement`. The command mapping onto
+        // `Proxiima.Goals.evidenceStatement` lands with the replayed read.
         &[],
     );
     let inserted = insert_or_replay_goal(

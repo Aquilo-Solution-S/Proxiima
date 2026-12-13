@@ -3429,6 +3429,12 @@ stateDiagram-v2
 - carry
 - replace
 
+**Evidence statement**: What a Goal version states about the evidence of its series.
+
+- silent: Names nothing: the evidence in force stays.
+- revise: Its list is the evidence from this version on.
+- append: Its list follows the evidence in force, without repeating a handle already in force.
+
 **Request match**: The durable request comparison made under the owner and request key. An edit's key is scoped to the Goal it edits, in a key space of its own, so no caller's key meets it; it is the same whichever authority admits the caller: authority is checked, not keyed.
 
 - fresh
@@ -3513,7 +3519,7 @@ stateDiagram-v2
 
 **decompose child prefix** = "goal\_decompose": The prefix of each child request key, followed by the root key and zero-based index.
 
-**evidence declaration** = "goal.evidence\_t": Goal evidence is read from the exact declaration whose pins are projected by `Causa.goalDeclaredTargetIds`.
+**evidence declaration** = "goal.evidence\_t": Each Goal version's row pins only the evidence its own request declared, as `Causa.goal_evidence` and `Causa.goalDeclaredTargetIds` project it; a read of a version shows `Causa.replayEvidence` over its series up to that version.
 
 **motivation declaration** = "goal.motivated\_by": The authoritative field behind the reverse index, with targets governed by `Causa.goal_motivations_valid`.
 
@@ -3616,6 +3622,44 @@ stateDiagram-v2
 - may declare evidence: Which Goal operations can supply an evidence statement, always optional.
 - change fields: Decomposition alone carries the parent revision and pause alone carries a pending disposition and reason.
 
+| event | supplied | evidence statement |
+| --- | --- | --- |
+| set | yes | revise |
+| set | no | revise |
+| decompose | yes | revise |
+| decompose | no | revise |
+| modify | yes | revise |
+| modify | no | silent |
+| start | yes | silent |
+| start | no | silent |
+| release | yes | silent |
+| release | no | silent |
+| pause (keep) | yes | silent |
+| pause (keep) | no | silent |
+| pause (discard) | yes | silent |
+| pause (discard) | no | silent |
+| resume | yes | silent |
+| resume | no | silent |
+| achieve | yes | append |
+| achieve | no | append |
+| abandon | yes | silent |
+| abandon | no | silent |
+
+- evidence statement: The statement each Goal change makes; `supplied` says the request carries an evidence list, an empty one included.
+
+| achieved | non empty | cleared | row statement |
+| --- | --- | --- | --- |
+| yes | yes | yes | append |
+| yes | yes | no | append |
+| yes | no | yes | append |
+| yes | no | no | append |
+| no | yes | yes | revise |
+| no | yes | no | revise |
+| no | no | yes | revise |
+| no | no | no | silent |
+
+- row statement: The statement a stored row makes, read from the row alone: an Achieved row appends; otherwise a non-empty list or a cleared mark revises, and anything else is silent.
+
 | request match | request replay |
 | --- | --- |
 | fresh | freshAdmission |
@@ -3710,6 +3754,10 @@ stateDiagram-v2
 ✗ **achieve needs an achieved child**, rejected: An abandoned child leaves the parent free to close.
 
 `Proxiima.Goals.GoalState.Abandoned.isOpen = false`
+
+✓ **evidence stated only where declarable**: Only a change that may declare evidence states any.
+
+`∀ (e : Proxiima.Goals.Event) (supplied : Bool), Proxiima.Goals.evidenceStatement e supplied ≠ Proxiima.Goals.EvidenceStatement.silent → Proxiima.Goals.mayDeclareEvidence e = true`
 
 ## Holder caps
 
@@ -9137,6 +9185,38 @@ Causa — Goals
 - Definition **retained goal evidence valid**: `Causa.Set Causa.Goal → Causa.Set Causa.Memory → Causa.Set Causa.ErasedPinTarget → Prop`
 
 - Definition **retained goal terminal close fact valid**: `Causa.Set Causa.Goal → Causa.Set Causa.Memory → Causa.Set Causa.ErasedPinTarget → Prop`
+
+- Definition **replay step**: The evidence in force after one more version.
+
+- Definition **replay evidence**: The evidence a read of a version shows: the replay of its series up to it (`Proxiima.Goals.evidenceDeclaration`).
+
+- Definition **persisted evidence**: What a version's row persists: the list its own request declared and nothing of the evidence in force.
+
+- Definition **version of**: The version a change writes, as the rule states it.
+
+✓ **lifecycle change neither drops nor copies evidence** (axioms: `propext`, `Quot.sound`): A lifecycle change neither drops nor copies evidence: its row holds no pin and the replay after it equals the replay before it.
+
+`∀ {α : Type} [inst : DecidableEq α] (e : Proxiima.Goals.Event), Proxiima.Goals.mayDeclareEvidence e = false → ∀ (history : List (Causa.VersionEvidence α)) (declared : Option (List α)), (Causa.versionOf e (Causa.replayEvidence history) declared).declared = [] ∧ Causa.replayEvidence (history ++ [Causa.versionOf e (Causa.replayEvidence history) declared]) = Causa.replayEvidence history`
+
+✓ **achieve appends completion evidence** (axioms: `propext`, `Quot.sound`): Achieve keeps every handle in force and puts its completion evidence after them.
+
+`∀ {α : Type} [inst : DecidableEq α] (history : List (Causa.VersionEvidence α)) (declared : Option (List α)), ∃ added, Causa.replayEvidence (history ++ [Causa.versionOf Proxiima.Goals.Event.achieve (Causa.replayEvidence history) declared]) = Causa.replayEvidence history ++ added`
+
+✓ **only supplied modify removes evidence** (axioms: `propext`, `Quot.sound`): Only a modify that supplies a list takes a handle out of an existing Goal's evidence.
+
+`∀ {α : Type} [inst : DecidableEq α] (e : Proxiima.Goals.Event) (history : List (Causa.VersionEvidence α)) (declared : Option (List α)) (id : α), id ∈ Causa.replayEvidence history → ¬id ∈ Causa.replayEvidence (history ++ [Causa.versionOf e (Causa.replayEvidence history) declared]) → e ≠ Proxiima.Goals.Event.set ∧ e ≠ Proxiima.Goals.Event.decompose → e = Proxiima.Goals.Event.modify ∧ declared.isSome = true`
+
+- Definition **stored row**: The row a change writes.
+
+- Definition **decode row**: A row read back as a version, through `Proxiima.Goals.rowStatement` and nothing else.
+
+✓ **decoded row replays as stated** (axioms: `propext`, `Quot.sound`): A later version's row, decoded alone, replays exactly as the change it records states.
+
+`∀ {α : Type} [inst : DecidableEq α] (e : Proxiima.Goals.Event), e ≠ Proxiima.Goals.Event.set ∧ e ≠ Proxiima.Goals.Event.decompose → ∀ (inForce : List α) (declared : Option (List α)), Causa.replayStep inForce (Causa.decodeRow (Causa.storedRow e declared)) = Causa.replayStep inForce (Causa.versionOf e inForce declared)`
+
+✓ **decoded first row replays as stated** (axioms: `propext`): A series' first row, decoded alone, replays exactly as the set or decompose it records states.
+
+`∀ {α : Type} [inst : DecidableEq α] (e : Proxiima.Goals.Event), e = Proxiima.Goals.Event.set ∨ e = Proxiima.Goals.Event.decompose → ∀ (declared : Option (List α)), Causa.replayStep [] (Causa.decodeRow (Causa.storedRow e declared)) = Causa.replayStep [] (Causa.versionOf e [] declared)`
 
 Causa — Identity
 

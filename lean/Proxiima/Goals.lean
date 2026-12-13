@@ -149,8 +149,41 @@ def mayDeclareEvidence : Event → Bool
   | .set | .decompose | .modify | .achieve => true
   | .start | .release | .pause .keep | .pause .discard | .resume | .abandon => false
 
-/-- Goal evidence is read from the exact declaration whose pins are projected by `Causa.goalDeclaredTargetIds`. -/
+/-- Each Goal version's row pins only the evidence its own request declared, as `Causa.goal_evidence` and `Causa.goalDeclaredTargetIds` project it; a read of a version shows `Causa.replayEvidence` over its series up to that version. -/
 def evidenceDeclaration : String := "goal.evidence_t"
+
+/-- What a Goal version states about the evidence of its series. -/
+inductive EvidenceStatement where
+  /-- Names nothing: the evidence in force stays. -/
+  | silent
+  /-- Its list is the evidence from this version on. -/
+  | revise
+  /-- Its list follows the evidence in force, without repeating a handle already in force. -/
+  | append
+  deriving DecidableEq
+
+/-- The statement each Goal change makes; `supplied` says the request carries an evidence list, an empty one included. -/
+def evidenceStatement : Event → (supplied : Bool) → EvidenceStatement
+  | .set, false | .set, true | .decompose, false | .decompose, true => .revise
+  | .modify, true => .revise
+  | .modify, false => .silent
+  | .achieve, false | .achieve, true => .append
+  | .start, false | .start, true | .release, false | .release, true => .silent
+  | .pause .keep, false | .pause .keep, true | .pause .discard, false | .pause .discard, true => .silent
+  | .resume, false | .resume, true | .abandon, false | .abandon, true => .silent
+
+/-- The statement a stored row makes, read from the row alone: an Achieved row appends; otherwise a non-empty list or a cleared mark revises, and anything else is silent. -/
+def rowStatement : (achieved : Bool) → (nonEmpty : Bool) → (cleared : Bool) → EvidenceStatement
+  | true, false, false | true, false, true | true, true, false | true, true, true => .append
+  | false, true, false | false, true, true | false, false, true => .revise
+  | false, false, false => .silent
+
+/-- Only a change that may declare evidence states any. -/
+theorem evidence_stated_only_where_declarable (e : Event) (supplied : Bool) :
+    evidenceStatement e supplied ≠ .silent → mayDeclareEvidence e = true := by
+  cases e with
+  | pause pending => cases pending <;> cases supplied <;> decide
+  | _ => cases supplied <;> decide
 
 /-- The authoritative field behind the reverse index, with targets governed by `Causa.goal_motivations_valid`. -/
 def motivationDeclaration : String := "goal.motivated_by"
