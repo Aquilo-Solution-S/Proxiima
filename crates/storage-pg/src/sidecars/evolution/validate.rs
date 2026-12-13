@@ -99,12 +99,14 @@ pub(super) fn plan(
     Ok(())
 }
 
-/// Where the memory a Goal version's evidence `pin` names is after this step:
-/// its targets when it is a source of this step; otherwise each target of the
-/// transaction's terminal mapping for it (an earlier step, or an Owner this
-/// step processed before), taken through this step; otherwise the pin itself.
-/// Memory and Goal ids are disjoint, so a mapping keyed by an evidence pin is
-/// a memory's.
+/// Where the memory a Goal version's evidence `pin` names is after this step.
+/// The transaction's terminal mapping for the pin comes first (an earlier
+/// step, or an Owner this step processed before), else the pin itself; each
+/// of those ids is then taken through this step's mapping, or stays where no
+/// source of this step has it. The order matters: a memory an earlier step
+/// retained and split is followed into both parts when this step evolves it
+/// again, as a split in this step would be. Memory and Goal ids are
+/// disjoint, so a mapping keyed by an evidence pin is a memory's.
 fn evidence_successors(input: &MigrationInput, plan: &MigrationPlan, pin: Uuid) -> Vec<Uuid> {
     let through_this_step = |id: Uuid| -> Vec<Uuid> {
         plan.mappings
@@ -1126,113 +1128,132 @@ mod tests {
         assert_eq!(evidence_disagreements(&vectors), vec![planted]);
     }
 
+    /// The memories of test 10, as small ids (`memory`).
+    const A: u8 = 1;
+    const B: u8 = 2;
+    const Q: u8 = 3;
+    const R: u8 = 4;
+
     /// One case of test 10: its name, the source's pins, the transaction's
     /// earlier mappings, this step's mappings, the target's pins, and a part
     /// of the verdict.
-    type Case<'a> = (
-        &'a str,
-        &'a [Uuid],
-        &'a [(Uuid, Uuid)],
-        &'a [(Uuid, Uuid)],
-        &'a [Uuid],
-        &'a str,
+    type Case = (
+        &'static str,
+        &'static [u8],
+        &'static [(u8, u8)],
+        &'static [(u8, u8)],
+        &'static [u8],
+        &'static str,
     );
 
+    /// Test 10's cases: a memory that is no source of the step, one the
+    /// transaction mapped already (an earlier step, or an Owner this step
+    /// processed before), two such memories merged, one the transaction
+    /// mapped to a memory this step moves again, and one an earlier step
+    /// retained and split. The last pins the lookup order of
+    /// `evidence_successors`: the transaction's mapping comes before this
+    /// step's, so the part split off earlier counts as a successor, as a part
+    /// split off by this step would.
+    const TRANSACTION_MAPPING_CASES: [Case; 13] = [
+        ("no source, kept", &[A], &[], &[], &[A], "admitted"),
+        ("no source, dropped", &[A], &[], &[], &[], "dependent step"),
+        (
+            "mapped earlier, re-pointed",
+            &[A],
+            &[(A, Q)],
+            &[],
+            &[Q],
+            "admitted",
+        ),
+        (
+            "mapped earlier, dropped",
+            &[A],
+            &[(A, Q)],
+            &[],
+            &[],
+            "admitted",
+        ),
+        (
+            "mapped earlier, old id kept",
+            &[A],
+            &[(A, Q)],
+            &[],
+            &[A],
+            "retires",
+        ),
+        (
+            "retained earlier, dropped",
+            &[A],
+            &[(A, A)],
+            &[],
+            &[],
+            "keeps its id",
+        ),
+        (
+            "merged earlier, named twice",
+            &[A, B],
+            &[(A, Q), (B, Q)],
+            &[],
+            &[Q, Q],
+            "twice",
+        ),
+        (
+            "merged earlier, named once",
+            &[A, B],
+            &[(A, Q), (B, Q)],
+            &[],
+            &[Q],
+            "admitted",
+        ),
+        (
+            "moved again, re-pointed",
+            &[A],
+            &[(A, Q)],
+            &[(Q, R)],
+            &[R],
+            "admitted",
+        ),
+        (
+            "moved again, dropped",
+            &[A],
+            &[(A, Q)],
+            &[(Q, R)],
+            &[],
+            "admitted",
+        ),
+        (
+            "moved again, left on the earlier id",
+            &[A],
+            &[(A, Q)],
+            &[(Q, R)],
+            &[Q],
+            "no pin of its source",
+        ),
+        (
+            "stored twice, kept twice",
+            &[A, A],
+            &[],
+            &[],
+            &[A, A],
+            "admitted",
+        ),
+        (
+            "retained and split earlier, evolved again",
+            &[A],
+            &[(A, A), (A, B)],
+            &[(A, A), (B, Q)],
+            &[A, Q],
+            "admitted",
+        ),
+    ];
+
     /// Test 10: where a memory is, from the plan and the transaction's
-    /// mappings, in the cases the vectors do not reach: a memory that is no
-    /// source of the step, one the transaction mapped already (an earlier
-    /// step, or an Owner this step processed before), two such memories
-    /// merged, and one the transaction mapped to a memory this step moves
-    /// again.
+    /// mappings, in the cases the vectors do not reach
+    /// (`TRANSACTION_MAPPING_CASES`).
     #[test]
     fn a_pin_follows_the_transactions_mappings() {
         let owner = OwnerId::new(Uuid::new_v4());
-        let [a, b, q, r] = [1, 2, 3, 4].map(memory);
-        let cases: [Case; 12] = [
-            ("no source, kept", &[a], &[], &[], &[a], "admitted"),
-            ("no source, dropped", &[a], &[], &[], &[], "dependent step"),
-            (
-                "mapped earlier, re-pointed",
-                &[a],
-                &[(a, q)],
-                &[],
-                &[q],
-                "admitted",
-            ),
-            (
-                "mapped earlier, dropped",
-                &[a],
-                &[(a, q)],
-                &[],
-                &[],
-                "admitted",
-            ),
-            (
-                "mapped earlier, old id kept",
-                &[a],
-                &[(a, q)],
-                &[],
-                &[a],
-                "retires",
-            ),
-            (
-                "retained earlier, dropped",
-                &[a],
-                &[(a, a)],
-                &[],
-                &[],
-                "keeps its id",
-            ),
-            (
-                "merged earlier, named twice",
-                &[a, b],
-                &[(a, q), (b, q)],
-                &[],
-                &[q, q],
-                "twice",
-            ),
-            (
-                "merged earlier, named once",
-                &[a, b],
-                &[(a, q), (b, q)],
-                &[],
-                &[q],
-                "admitted",
-            ),
-            (
-                "moved again, re-pointed",
-                &[a],
-                &[(a, q)],
-                &[(q, r)],
-                &[r],
-                "admitted",
-            ),
-            (
-                "moved again, dropped",
-                &[a],
-                &[(a, q)],
-                &[(q, r)],
-                &[],
-                "admitted",
-            ),
-            (
-                "moved again, left on the earlier id",
-                &[a],
-                &[(a, q)],
-                &[(q, r)],
-                &[q],
-                "no pin of its source",
-            ),
-            (
-                "stored twice, kept twice",
-                &[a, a],
-                &[],
-                &[],
-                &[a, a],
-                "admitted",
-            ),
-        ];
-        for (case, source, earlier, moved, target, expected) in cases {
+        for (case, source, earlier, moved, target, expected) in TRANSACTION_MAPPING_CASES {
             let verdict = evidence_verdict(owner, source, earlier, moved, target);
             assert!(verdict.contains(expected), "{case}: {verdict}");
         }
@@ -1243,27 +1264,31 @@ mod tests {
     /// mappings and this step's `moved` ones: `admitted` or the refusal.
     fn evidence_verdict(
         owner: OwnerId,
-        source: &[Uuid],
-        earlier: &[(Uuid, Uuid)],
-        moved: &[(Uuid, Uuid)],
-        target: &[Uuid],
+        source: &[u8],
+        earlier: &[(u8, u8)],
+        moved: &[(u8, u8)],
+        target: &[u8],
     ) -> String {
         let mut input = input(owner, Vec::new());
         for (from, to) in earlier {
-            input.mapped.entry(*from).or_default().push(*to);
+            input
+                .mapped
+                .entry(memory(*from))
+                .or_default()
+                .push(memory(*to));
         }
         let mut plan = MigrationPlan::new(owner, 1);
         for (from, to) in moved {
             plan.mappings.insert(
-                *from,
+                memory(*from),
                 IdentityMapping {
-                    primary: *to,
+                    primary: memory(*to),
                     additional: Vec::new(),
                 },
             );
         }
         plan.goals
-            .push(evidence_target(owner, source.to_vec(), target));
+            .push(evidence_target(owner, memories(source), &memories(target)));
         match super::validate_goal_evidence(&input, &plan) {
             Ok(()) => "admitted".to_owned(),
             Err(error) => error.to_string(),

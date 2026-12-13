@@ -1279,6 +1279,42 @@ async fn a_pin_goes_with_its_memory() {
     );
 }
 
+/// Test 2 for a Goal moved whole to new admissions, whose rows the runner
+/// inserts instead of rewriting in place: the inserted modify left without a
+/// pin is marked cleared too (`Causa.evolvedStoredRow`), so the set's
+/// evidence does not return at the modify or the start.
+#[tokio::test]
+async fn a_moved_version_left_without_a_pin_still_revises() {
+    let (goals, facts, _) = evidence_goal(
+        "proxiima_goal_evidence_moved_dropped",
+        &["stay", "readmit"],
+        &[0],
+        Some(&[1]),
+    )
+    .await;
+    let a = facts[0];
+    let before = versions(&goals).await;
+    cut_over(&goals, with_basis(evolve_evidence::<DROP_MOVED, true>))
+        .await
+        .expect("a Goal moved whole may leave out a pin whose memory gets a new id");
+    let after = versions(&goals).await;
+    assert!(
+        after
+            .iter()
+            .all(|moved| before.iter().all(|old| old.0 != moved.0)),
+        "every version is a new admission: {before:?} {after:?}"
+    );
+    assert_eq!(
+        evidence_of(&goals).await,
+        [
+            (vec![a], false, vec![a]),
+            (vec![], true, vec![]),
+            (vec![], false, vec![])
+        ],
+        "the inserted modify still revises to nothing"
+    );
+}
+
 /// Test 3 (`Causa.EvidencePins.a_pin_follows_its_memory_to_a_new_id`): the
 /// modify's pin re-pointed to the new id is read at the modify and the start,
 /// declared by the modify.
