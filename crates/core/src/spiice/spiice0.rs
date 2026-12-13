@@ -1778,7 +1778,7 @@ const RESOURCES: &[ResourceContract] = &[
         path: "goal",
         name: "proxiima-goal-versions",
         title: "Proxiima Goal Versions",
-        description: "A Goal series' readable versions by series handle or any version UUID, newest first with keyset cursor. Each is the Goal as at that version: its `evidence` is the series' declarations replayed up to it, and `evidence_declared` names the version that declared each handle.",
+        description: "A Goal series' readable versions by series handle or any version UUID, newest first with keyset cursor. Each is the Goal as at that version: its `evidence` is the series' declarations replayed up to it, and `evidence_declared` names the version that put each handle in force.",
         scope_key: scope::GOAL_VERSIONS,
         is_template: true,
         read_only: true,

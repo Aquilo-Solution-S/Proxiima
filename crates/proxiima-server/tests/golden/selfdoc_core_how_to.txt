@@ -106,7 +106,7 @@ Reading goals uses MCP resources, not `core_goal`:
 - `proxiima://goals{?state,space,limit,cursor}` — list readable goal heads across accessible spaces (each item carries its `space`, head version id `goal`, stable series `handle`, `title`, `text`, `state`, `dependencies`, `parent_handle`, the `evidence` in force at that version, and `motivated_by`). Filter with comma-separated `state` (`Active`, `InProgress`, `Paused`, `Achieved`, `Abandoned`; omit for all states) and optional `space` (a `core_memory_spaces` key for a space you hold a role in; omit for all readable goals, including shared ones).
 - `proxiima://goal/{id}` — read one Goal's current head by its series `handle` or any version UUID, together with its readable `children` (decomposed sub-goals) and bound `work` series (each with its series `handle` and readable `head`).
 - `proxiima://goal/{id}/surroundings{?depth,limit,cursor}` — paged bidirectional walk of declared Goal and memory links (dependencies, evidence, motivation, guidance, and memory pins) up to `depth` (1–8), plus `children` and bound `work`.
-- `proxiima://goal/{id}/versions{?limit,cursor}` — the series' readable versions, newest first, each as at that version: its `evidence` is the evidence in force then, and `evidence_declared` pairs each handle with the version that declared it (`declared_by`).
+- `proxiima://goal/{id}/versions{?limit,cursor}` — the series' readable versions, newest first, each as at that version: its `evidence` is the evidence in force then, and `evidence_declared` pairs each handle with the version that put it in force (`declared_by`).
 
 ## Episode commit
 
@@ -130,7 +130,7 @@ Each item's `idempotency_key` is unique among items of its kind and follows the 
 6. `proxiima://goals` — list readable goal heads across spaces or in one `space`, optionally filtered by `state` (`proxiima://goals{?state,space,limit,cursor}`).
 7. `proxiima://goal/{id}` — read one Goal's full prompt `text`, `evidence`, `motivated_by`, `dependencies`, `children`, and bound `work` by series `handle` or version UUID.
 8. `proxiima://goal/{id}/surroundings` — paged bidirectional walk of declared Goal and memory links around a Goal (`depth`, `limit`, `cursor`).
-9. `proxiima://goal/{id}/versions` — a Goal's versions, newest first, each with the evidence in force at it and the version that declared each handle (`limit`, `cursor`).
+9. `proxiima://goal/{id}/versions` — a Goal's versions, newest first, each with the evidence in force at it and the version that put each handle in force (`limit`, `cursor`).
 10. `proxiima://memory/{id}/impact` — Preview which local memories and current Goals rely on this exact version. Follow `next_cursor` for more links. The preview shows the readable head that would remain after forgetting.
 
 Discover available reads with `resources/list` and `resources/templates/list`. Semantic ranking needs embeddings; a space with no embedding client degrades to lexical search. When the searched spaces score on different scales the result says `ranking: "rank"`: compare `score` only within one `space`.

@@ -1137,22 +1137,16 @@ fn parse_id_resource(
         return parse_memory_resource_path(rest, query);
     }
     if let Some(id) = resource_path::tail(path, resource_path::GOAL) {
-        if let Some(goal) = id.strip_suffix("/surroundings") {
-            if goal.is_empty() || goal.contains('/') {
-                return Err(ResourceUriError::UnknownPath);
+        return match id.split_once('/') {
+            None if !id.is_empty() => Ok(ParsedResource::Goal(id.to_string())),
+            Some((goal, "surroundings")) if !goal.is_empty() => {
+                query_args("goal", goal, query).map(ParsedResource::GoalSurroundings)
             }
-            return query_args("goal", goal, query).map(ParsedResource::GoalSurroundings);
-        }
-        if let Some(goal) = id.strip_suffix("/versions") {
-            if goal.is_empty() || goal.contains('/') {
-                return Err(ResourceUriError::UnknownPath);
+            Some((goal, "versions")) if !goal.is_empty() => {
+                query_args("goal", goal, query).map(ParsedResource::GoalVersions)
             }
-            return query_args("goal", goal, query).map(ParsedResource::GoalVersions);
-        }
-        if id.is_empty() || id.contains('/') {
-            return Err(ResourceUriError::UnknownPath);
-        }
-        return Ok(ParsedResource::Goal(id.to_string()));
+            _ => Err(ResourceUriError::UnknownPath),
+        };
     }
     Err(ResourceUriError::UnknownPath)
 }

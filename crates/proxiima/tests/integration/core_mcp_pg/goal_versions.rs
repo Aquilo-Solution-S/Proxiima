@@ -217,3 +217,62 @@ async fn versions_of_a_goal_the_caller_cannot_read_are_not_found() {
     env.shutdown().await;
     result.expect("Goal versions refusal failed");
 }
+
+/// An erased series reads as `not_found`, as an unknown id does, for a guest
+/// who read its versions before.
+#[tokio::test]
+async fn versions_of_an_erased_series_are_not_found() {
+    if proxiima_pg_testkit::admin_url_or_skip().is_none() {
+        return;
+    }
+    let env = Env::erasable("proxiima_goal_versions_erased")
+        .await
+        .expect("PG required for tests");
+    let result: TestResult<()> = async {
+        let a = env.remember("erased evidence").await?;
+        let target = env.interpret("erased motivation", &a).await?;
+        let created = env.set_goal(&[&a], &target, "erased-set").await?;
+        let version = handle_of(&created)?;
+        let guest = OwnerId::from(UserId::new(Uuid::now_v7()));
+        env.call(
+            "core_goal",
+            serde_json::json!({
+                "action": "grant_access", "goal_handle": created["goal_handle"],
+                "subject": guest.into_inner(), "read_ceiling": "Perspective",
+                "write_ceiling": "None", "manage": false,
+            }),
+        )
+        .await?;
+        let before = env
+            .read_as(guest, &format!("proxiima://goal/{version}/versions"))
+            .await?;
+        assert_eq!(before["versions"][0]["goal"], version.as_str());
+
+        let system = proxiima_core::AuthzContext::for_subject(
+            UserId::new(Uuid::now_v7()),
+            proxiima_core::AuthPath::System,
+        );
+        let outcome = env
+            .engine()
+            .erase_personal_owner(
+                &system,
+                UserId::new(env.owner.into_inner()),
+                "versions-drop".into(),
+            )
+            .await?;
+        assert!(
+            matches!(outcome, proxiima::OwnerEraseOutcome::Completed { .. }),
+            "{outcome:?}"
+        );
+
+        let erased = env
+            .read_as(guest, &format!("proxiima://goal/{version}/versions"))
+            .await
+            .expect_err("an erased series is not listed");
+        assert_eq!(erased.kind(), CoreMcpErrorKind::NotFound);
+        Ok(())
+    }
+    .await;
+    env.shutdown().await;
+    result.expect("erased Goal versions failed");
+}

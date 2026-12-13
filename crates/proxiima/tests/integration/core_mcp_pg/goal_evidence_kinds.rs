@@ -25,15 +25,42 @@ impl Env {
         Self::in_owner(prefix, owner, owner).await
     }
 
+    /// An env whose host proves every personal-owner drop, so a test can
+    /// erase the owner through the engine.
+    pub(super) async fn erasable(prefix: &str) -> TestResult<Self> {
+        let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+        Self::built(
+            prefix,
+            owner,
+            owner,
+            Some(std::sync::Arc::new(EveryDropProven)),
+        )
+        .await
+    }
+
     async fn in_owner(prefix: &str, owner: OwnerId, subject: OwnerId) -> TestResult<Self> {
+        Self::built(prefix, owner, subject, None).await
+    }
+
+    async fn built(
+        prefix: &str,
+        owner: OwnerId,
+        subject: OwnerId,
+        drop_proof: Option<std::sync::Arc<dyn proxiima::OwnerDropProofPort>>,
+    ) -> TestResult<Self> {
         let split_db = clone_split_core_db(prefix).await?;
         let built = Proxiima::<AgentMemoryApp>::app()
             .configure(|b| {
-                b.database_url(split_db.runtime_url().to_owned())
+                let b = b
+                    .database_url(split_db.runtime_url().to_owned())
                     .store_number(0)
                     .platform_database_url(split_db.platform_url().to_owned())
                     .owner(owner)
-                    .served_surface(proxiima_core::ServedSurface::All)
+                    .served_surface(proxiima_core::ServedSurface::All);
+                match drop_proof {
+                    Some(proof) => b.owner_drop_proof(proof),
+                    None => b,
+                }
             })
             .build()
             .await?;
@@ -265,6 +292,20 @@ impl Env {
 
     pub(super) async fn shutdown(self) {
         self.built.shutdown().await;
+    }
+}
+
+/// A host drop proof that confirms every personal-owner drop.
+struct EveryDropProven;
+
+#[async_trait::async_trait]
+impl proxiima::OwnerDropProofPort for EveryDropProven {
+    async fn verify_personal_owner_dropped(
+        &self,
+        _user_id: UserId,
+        _drop_event_id: &str,
+    ) -> Result<bool, proxiima::AccessError> {
+        Ok(true)
     }
 }
 

@@ -175,20 +175,21 @@ pub struct GoalVersionItem {
     #[serde(flatten)]
     pub goal: GoalItem,
     /// The `evidence` handles in the same order, each with the version of
-    /// this series whose row declared it. An entry whose `declared_by` is
-    /// this item's `goal` was declared by this version; the others are kept
-    /// in force from an earlier one.
+    /// this series that put it in force. A version that cites a handle
+    /// already in force, as an achieve may, leaves its earlier
+    /// `declared_by`, so an entry whose `declared_by` is this item's `goal`
+    /// entered force at this version.
     // `Causa.replayEvidence`.
     pub evidence_declared: Vec<DeclaredEvidenceItem>,
 }
 
-/// One handle of the evidence in force and the version that declared it.
+/// One handle of the evidence in force and the version that put it in force.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct DeclaredEvidenceItem {
     /// The memory version (`<uuid>`), a pointer read with
     /// `proxiima://memory/{id}`.
     pub memory: String,
-    /// The Goal version (`<uuid>`) whose row declared it.
+    /// The Goal version (`<uuid>`) that put it in force.
     pub declared_by: String,
 }
 

@@ -805,7 +805,7 @@ fn push_goals(out: &mut String, s: Surface, advertised: &BTreeSet<&str>) {
                 "- `proxiima://goal/{id}/versions{?limit,cursor}` — the series' readable \
                  versions, newest first, each as at that version: its `evidence` is the evidence \
                  in force then, and `evidence_declared` pairs each handle with the version that \
-                 declared it (`declared_by`).\n",
+                 put it in force (`declared_by`).\n",
             );
         }
     }
@@ -1052,8 +1052,8 @@ fn push_goal_reading(out: &mut String, s: Surface, n: &mut u8) {
         let _ = writeln!(
             out,
             "{n}. `proxiima://goal/{{id}}/versions` — a Goal's versions, newest first, each with \
-             the evidence in force at it and the version that declared each handle (`limit`, \
-             `cursor`)."
+             the evidence in force at it and the version that put each handle in force \
+             (`limit`, `cursor`)."
         );
         *n += 1;
     }
