@@ -322,7 +322,18 @@ pub struct SystemAuthorityBinding(uuid::Uuid);
 /// states. A context it seals passes this engine's System write gate and
 /// nothing else. The read gates and the owner-admin gate refuse it, so it
 /// reads no memory or Goal and changes no membership, transfer, group move
-/// or Goal sharing. Owner export, import and erase, group-admin bootstrap
+/// or Goal sharing.
+///
+/// Its writes create entries and cite or revise none. A write that names a
+/// committed entry it must read is refused at that read: a Fact's
+/// references, a derived memory's sources or revision prior, a Goal's
+/// motivations, local evidence or author Perspective, and an edge to a Goal.
+/// So a derived memory it writes stands on entries the same unit of work
+/// wrote. It does Goal work on an owner's Goals at the roles it was sealed
+/// with: it creates them, and it transitions and modifies them, which reads
+/// no prior (`Proxiima.Authentication.SystemPower`'s `cite`).
+///
+/// Owner export, import and erase, group-admin bootstrap
 /// and operator maintenance refuse it too, because they take a System
 /// context only with the witness's own seal
 /// (`Proxiima.ErasureExport.inverseAuthority`). It holds the binding of the

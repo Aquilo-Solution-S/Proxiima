@@ -315,10 +315,12 @@ inductive SystemHold where
 
 /-- What a hold on system authority lets its holder do. -/
 inductive SystemPower where
-  /-- Seal a System context that passes the System write gate, for memories and Goal work, with or without a writer the host attested. -/
+  /-- Seal a System context that passes the System write gate, for memories and Goal work, with or without a writer the host attested. A write that cites or revises a committed entry needs `cite` as well. -/
   | systemWrite
   /-- Seal a System context that passes the engine's read gates: an owner's memories and Goals at the roles it was sealed with. -/
   | read
+  /-- Seal a System context whose write cites or revises a committed entry it must read: a Fact's references, a derived memory's sources or revision prior, a Goal's motivations, local evidence or author Perspective, an edge to a Goal, or a Goal edited through a grant on that Goal. An owner's Goal edited at the roles the context was sealed with is Goal work, `systemWrite`. -/
+  | cite
   /-- Seal a System context that passes the owner-admin gate: membership, transfers, group moves and Goal sharing. -/
   | administer
   /-- Seal a System context that owner export, import and erase, group-admin bootstrap and operator maintenance grant: `Proxiima.ErasureExport.inverseAuthority`'s sealed System route. -/
@@ -327,20 +329,22 @@ inductive SystemPower where
   | operate
   deriving DecidableEq
 
-/-- The witness holds every power. A context sealer's contexts make System writes and nothing else, and the sealer operates nothing. -/
+/-- The witness holds every power. A context sealer's contexts make System writes that cite nothing and nothing else, and the sealer operates nothing. -/
 def systemHoldGrants : SystemHold → SystemPower → Bool
   | .witness, .systemWrite => true
   | .witness, .read => true
+  | .witness, .cite => true
   | .witness, .administer => true
   | .witness, .ownerInverse => true
   | .witness, .operate => true
   | .contextSealer, .systemWrite => true
   | .contextSealer, .read => false
+  | .contextSealer, .cite => false
   | .contextSealer, .administer => false
   | .contextSealer, .ownerInverse => false
   | .contextSealer, .operate => false
 
-/-- A context sealer reaches the System write and nothing else: a context it seals reads nothing through the engine's gates, administers no owner and is granted no owner-inverse lane, and the sealer reaches no lane that takes the witness itself. -/
+/-- A context sealer reaches the System write and nothing else: a context it seals reads nothing through the engine's gates, so its writes cite and revise no committed entry they must read; it administers no owner and is granted no owner-inverse lane, and the sealer reaches no lane that takes the witness itself. -/
 theorem the_context_sealer_only_writes (power : SystemPower) :
     systemHoldGrants .contextSealer power = true ↔ power = .systemWrite := by
   cases power <;> simp [systemHoldGrants]

@@ -28,9 +28,14 @@ use proxiima_core::storage_ports::{
     CitedBlobUploadPrepared,
 };
 use proxiima_core::test_fixtures::{ConstantEmbedding, TestEmbeddingRouter};
+use proxiima_core::verbs::goal_write::{
+    GoalAuthorship, GoalCreateRequest, GoalEvidenceRef, GoalMotivationRef, GoalTopologyWrite,
+    IdempotencyKey,
+};
 use proxiima_core::{
-    AccessCeiling, AgentNoteV1, AuthPath, EdgeTargetProjection, EntityKind, EntityRef, GoalAccess,
-    GroupId, MemoryId, MemoryKind, OwnerId, OwnerImportError, OwnerRoles, Role, SpiiceRegistry,
+    AccessCeiling, AgentNoteV1, AuthPath, DerivedMemory, EdgeTargetProjection, EntityKind,
+    EntityRef, GoalAccess, GroupId, InterpretationV1, MemoryId, MemoryKind, MemoryTarget, OwnerId,
+    OwnerImportError, OwnerRoles, Role, SeriesHandle, SimpleTextGoalV1, SpiiceRegistry,
     StorageError, UploadedBlobPayload, UserId, WriterAttribution,
 };
 use proxiima_core::{PgIdent, SqlText};
@@ -1661,7 +1666,9 @@ async fn a_system_write_records_the_writer_its_seal_names() -> TestResult {
 /// borrowed witness directly and the owned [`proxiima::SystemContextSealer`]
 /// in a spawned task, and the context reaches exactly what its row grants:
 /// `systemWrite` is a group's Fact write; `read` is a read of the group's
-/// Fact; `administer` is adding a member to a group; `ownerInverse` is the
+/// Fact; `cite` is a Fact write that cites it (every path family:
+/// `a_context_sealers_write_cites_and_revises_nothing`); `administer` is
+/// adding a member to a group; `ownerInverse` is the
 /// group's export, import and erase, a group-admin bootstrap and operator
 /// maintenance; `operate` is a System unit of work, which takes the witness
 /// itself. That the sealer is no witness is held by the `compile_fail,E0308`
@@ -1730,6 +1737,7 @@ async fn each_system_hold_reaches_what_the_ledger_grants() -> TestResult {
                         .map(drop),
                 )?,
                 "read" => reads(engine, &authz, fact).await?,
+                "cite" => cites(engine, &authz, group, fact).await?,
                 "administer" => administers(engine, &admin, &authz, administered).await?,
                 "ownerInverse" => {
                     owner_inverse_reach(engine, &admin, &authz, group_id, &stream).await?
@@ -1752,6 +1760,165 @@ async fn each_system_hold_reaches_what_the_ledger_grants() -> TestResult {
     result
 }
 
+/// `Proxiima.Authentication.systemHoldGrants` at `cite`, once per path
+/// family: a Fact's references, a Goal's motivation, a Goal's local evidence
+/// and a derived memory's revision prior. Each write passes with the
+/// witness's context, and with a context sealer's at the same roles it is
+/// refused by the read of the committed entry it names, with a refusal that
+/// says so. The same sealer still writes a plain Fact, creates a plain Goal
+/// and starts it, Goal work at the roles it was sealed with.
+#[tokio::test]
+async fn a_context_sealers_write_cites_and_revises_nothing() -> TestResult {
+    let split_db = clone_split_core_db("proxiima_kind_rule_system_cite").await?;
+    let database = split_db.name().to_owned();
+    let result: TestResult = async {
+        let group = OwnerId::from(GroupId::new(Uuid::now_v7()));
+        let built = boot(
+            &database,
+            group,
+            Arc::new(TestEmbeddingRouter::default()),
+            None,
+        )
+        .await?;
+        let engine = built.host().engine();
+        let roles = OwnerRoles::for_subject(UserId::new(Uuid::now_v7()), [(group, Role::admin())])?;
+        let witness = AuthzContext::for_system(built.system_authority(), roles.clone());
+        let sealer = sealed_under(&built, "contextSealer", roles, None).await?;
+        // The committed entries the writes name, written by the witness.
+        let fact = engine
+            .ingest_fact(
+                &witness,
+                FactWrite::new(group, "test/system-cite", &system_note()),
+            )
+            .await?
+            .memory_id;
+        let perspective = engine
+            .derive_memory(&witness, interpretation(new_series(), group, fact))
+            .await?
+            .memory_id;
+        engine
+            .ingest_fact(
+                &sealer,
+                FactWrite::new(group, "test/system-cite", &system_note()),
+            )
+            .await?;
+        let plain = engine
+            .create_goal(&sealer, goal(group, "sealer-plain", (None, None))?)
+            .await?;
+        // Editing the owner's Goal at the sealed roles is Goal work, which reads no prior.
+        engine
+            .transition_goal(
+                &sealer,
+                &proxiima_core::GoalTransitionRequest {
+                    owner: group,
+                    prior_goal_id: plain.goal_id,
+                    transition: proxiima_core::verbs::goal_write::GoalTransitionKind::Start,
+                    authorship: GoalAuthorship::User,
+                    request_id: IdempotencyKey::new("sealer-start")?,
+                    author_self_perspective_id: None,
+                },
+            )
+            .await?;
+        // The sealer first, so the witness's revision is the only one of its prior.
+        for (hold, authz, passes) in [
+            ("contextSealer", &sealer, false),
+            ("witness", &witness, true),
+        ] {
+            let refs = engine
+                .ingest_fact(
+                    authz,
+                    FactWrite::new(group, "test/system-cite", &system_note()).refs([fact]),
+                )
+                .await;
+            assert_eq!(cited(refs)?, passes, "{hold} refs");
+            let motivated = goal(
+                group,
+                &format!("{hold}-motivated"),
+                (Some(perspective), None),
+            )?;
+            let motivated = engine.create_goal(authz, motivated).await;
+            assert_eq!(cited(motivated)?, passes, "{hold} motivation");
+            let evidenced = goal(group, &format!("{hold}-evidenced"), (None, Some(fact)))?;
+            let evidenced = engine.create_goal(authz, evidenced).await;
+            assert_eq!(cited(evidenced)?, passes, "{hold} evidence");
+            // The unit writes the revision's subject, so only its prior is read.
+            let mut unit = engine.unit_of_work(authz).await?;
+            let subject = unit
+                .ingest_fact(FactWrite::new(group, "test/system-cite", &system_note()))
+                .await?
+                .memory_id;
+            let revision = interpretation(MemoryTarget::Revision(perspective), group, subject);
+            let revised = cited(unit.derive_memory(revision).await)?;
+            if revised {
+                unit.commit().await?;
+            }
+            assert_eq!(revised, passes, "{hold} revision prior");
+        }
+        built.shutdown().await;
+        Ok(())
+    }
+    .await;
+    result
+}
+
+/// Whether a write that names a committed entry passed. Its only accepted
+/// refusal is a context sealer's (`Proxiima.Authentication.systemHoldGrants`
+/// at `cite`).
+fn cited<T>(result: Result<T, ProtocolError>) -> TestResult<bool> {
+    match result {
+        Ok(_) => Ok(true),
+        Err(error)
+            if error.code == ErrorCode::Forbidden
+                && error.message.starts_with(
+                    "a SystemContextSealer's context reads nothing, so its write cites no committed entry",
+                ) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error.to_string().into()),
+    }
+}
+
+fn new_series() -> MemoryTarget {
+    MemoryTarget::Series(SeriesHandle::new(Uuid::now_v7()))
+}
+
+/// A Perspective on the Fact `subject`.
+fn interpretation(target: MemoryTarget, owner: OwnerId, subject: MemoryId) -> DerivedMemory {
+    DerivedMemory::interpretation(
+        target,
+        owner,
+        "system cite",
+        InterpretationV1::fixture("system cite", 90, [(subject, MemoryKind::Fact)]),
+    )
+}
+
+/// A Goal for `owner`, motivated by the Perspective and evidenced by the
+/// Fact the pair names.
+fn goal(
+    owner: OwnerId,
+    key: &str,
+    (motivation, evidence): (Option<MemoryId>, Option<MemoryId>),
+) -> TestResult<GoalCreateRequest<SimpleTextGoalV1>> {
+    Ok(GoalCreateRequest {
+        owner,
+        topology: GoalTopologyWrite::new(
+            motivation
+                .map(GoalMotivationRef::perspective)
+                .into_iter()
+                .collect(),
+            Vec::new(),
+            evidence.map(GoalEvidenceRef::new).into_iter().collect(),
+        )?,
+        title: key.into(),
+        text: key.into(),
+        payload: SimpleTextGoalV1 {},
+        request_id: IdempotencyKey::new(key)?,
+        authorship: GoalAuthorship::User,
+        author_self_perspective_id: None,
+    })
+}
+
 /// A `Proxiima.Authentication.systemHoldGrants` row, as the vectors carry it.
 #[derive(serde::Deserialize)]
 struct HoldGrant {
@@ -1763,7 +1930,7 @@ struct HoldGrant {
 fn hold_grants(vectors: &Value) -> TestResult<Vec<HoldGrant>> {
     let grants: Vec<HoldGrant> =
         serde_json::from_value(vectors["Proxiima.Authentication.systemHoldGrants"].clone())?;
-    assert_eq!(grants.len(), 10);
+    assert_eq!(grants.len(), 12);
     Ok(grants)
 }
 
@@ -1832,6 +1999,24 @@ async fn reads(
                     neighbor_edges: proxiima::NeighborEdges::Structural,
                     at: proxiima::host::ReadAt::Version,
                 },
+            )
+            .await
+            .map(drop),
+    )
+}
+
+/// Whether `authz` writes a Fact that cites the Fact `fact`.
+async fn cites(
+    engine: &proxiima::Engine,
+    authz: &AuthzContext,
+    group: OwnerId,
+    fact: MemoryId,
+) -> TestResult<bool> {
+    granted(
+        engine
+            .ingest_fact(
+                authz,
+                FactWrite::new(group, "test/system-hold", &system_note()).refs([fact]),
             )
             .await
             .map(drop),

@@ -265,9 +265,10 @@ fn refusal<T>(result: Result<T, ProtocolError>, source: &str) -> String {
 
 /// `Proxiima.Authentication.systemHoldGrants`: a context sealer's context
 /// passes the write gate for memories and Goal work, and every read gate and
-/// the owner-admin gate refuse it at the roles its holder chose. They
-/// refuse a System context with no seal the same way. The witness's own
-/// context at the same roles passes each gate.
+/// the owner-admin gate refuse it at the roles its holder chose. A read
+/// gate's refusal names the write it stops, one that cites or revises a
+/// committed entry (`cite`). The gates refuse a System context with no seal
+/// too. The witness's own context at the same roles passes each gate.
 #[tokio::test]
 async fn a_context_sealers_context_reads_nothing_and_administers_no_owner() {
     let (engine, authority) = Engine::new_with_system_authority_or_panic_for_tests(
@@ -281,7 +282,8 @@ async fn a_context_sealers_context_reads_nothing_and_administers_no_owner() {
     let witness = AuthzContext::for_system(&authority, roles.clone());
     let from_sealer = authority.context_sealer().for_system(roles.clone());
     let unsealed = AuthzContext::unsealed_system_for_tests(roles);
-    let read = "System read authority requires a context from AuthzContext::for_system or AuthzContext::for_system_with_writer";
+    let cite = "a SystemContextSealer's context reads nothing, so its write cites no committed entry and revises none it must read; that requires a context from AuthzContext::for_system or AuthzContext::for_system_with_writer";
+    let unsealed_read = "System read authority requires a context from AuthzContext::for_system or AuthzContext::for_system_with_writer";
     let administer = "System owner administration requires a context from AuthzContext::for_system or AuthzContext::for_system_with_writer";
 
     for kind in [MemoryKind::Fact, MemoryKind::Perspective] {
@@ -307,9 +309,9 @@ async fn a_context_sealers_context_reads_nothing_and_administers_no_owner() {
         .await
         .expect("a context sealer's context does Goal work");
 
-    for (context, source) in [
-        (&from_sealer, "a context sealer's context"),
-        (&unsealed, "an unsealed System context"),
+    for (context, source, read) in [
+        (&from_sealer, "a context sealer's context", cite),
+        (&unsealed, "an unsealed System context", unsealed_read),
     ] {
         for kind in [MemoryKind::Fact, MemoryKind::Perspective] {
             let refused = engine.authorize_owner_read(context, &group, kind).await;

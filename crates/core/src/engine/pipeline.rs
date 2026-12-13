@@ -303,12 +303,8 @@ impl Engine {
             self.registry.run_authorization_observers(&input, outcome);
             Err(err)
         };
-        if !self.system_seal_admits(authz, &operation) {
-            return refuse(
-                owner,
-                AuthzOutcome::DeniedGrant,
-                system_seal_refusal(&operation),
-            );
+        if let Some(refused) = self.system_seal_refusal(authz, &operation) {
+            return refuse(owner, AuthzOutcome::DeniedGrant, refused);
         }
         // `Proxiima.OwnerAuthority.ownerGateOrder`. Host vetoes run in registration order.
         let resolved = match self.registry.resolve_owner(&shown, owner) {
@@ -334,35 +330,55 @@ impl Engine {
         Ok(resolved)
     }
 
-    /// Whether this engine's seal on a System context admits `operation`
+    /// The refusal of `operation` by this engine's seal on a System context,
+    /// or `None` when the seal admits it
     /// (`Proxiima.Authentication.systemHoldGrants`). The witness's own seal
     /// writes, reads and administers by the context's roles. A context
-    /// sealer's seal writes memories and Goal work and nothing else. A
-    /// System context without this engine's seal is admitted to nothing. A
-    /// context that is not System-path is not asked.
-    fn system_seal_admits(&self, authz: &AuthzContext, operation: &AuthzOperation) -> bool {
+    /// sealer's seal writes memories and Goal work and nothing else, so a
+    /// write through it that cites or revises a committed entry is refused
+    /// at that entry's read (`cite`). A System context without this engine's
+    /// seal is admitted to nothing. A context that is not System-path is not
+    /// asked.
+    fn system_seal_refusal(
+        &self,
+        authz: &AuthzContext,
+        operation: &AuthzOperation,
+    ) -> Option<ProtocolError> {
         if authz.auth_path() != AuthProvenance::System {
-            return true;
+            return None;
         }
         let hold = authz.system_hold(&self.system_authority_binding);
-        match operation {
+        let refused = match operation {
             // `systemWrite`.
             AuthzOperation::Write { .. } | AuthzOperation::GoalWork => match hold {
-                Some(SystemHold::Witness | SystemHold::ContextSealer) => true,
-                None => false,
+                Some(SystemHold::Witness | SystemHold::ContextSealer) => return None,
+                None => {
+                    "System write authority requires a context from AuthzContext::for_system, AuthzContext::for_system_with_writer or a SystemContextSealer"
+                }
             },
-            // `read` and `administer`.
-            AuthzOperation::Read { .. }
-            | AuthzOperation::GoalRead
-            | AuthzOperation::OwnerAdmin
+            // `read` and `cite`.
+            AuthzOperation::Read { .. } | AuthzOperation::GoalRead => match hold {
+                Some(SystemHold::Witness) => return None,
+                Some(SystemHold::ContextSealer) => {
+                    "a SystemContextSealer's context reads nothing, so its write cites no committed entry and revises none it must read; that requires a context from AuthzContext::for_system or AuthzContext::for_system_with_writer"
+                }
+                None => {
+                    "System read authority requires a context from AuthzContext::for_system or AuthzContext::for_system_with_writer"
+                }
+            },
+            // `administer`.
+            AuthzOperation::OwnerAdmin
             | AuthzOperation::Membership { .. }
             | AuthzOperation::EntityTransfer { .. }
             | AuthzOperation::GroupMoveToPersonal
             | AuthzOperation::GoalCollaboration { .. } => match hold {
-                Some(SystemHold::Witness) => true,
-                Some(SystemHold::ContextSealer) | None => false,
+                Some(SystemHold::Witness) => return None,
+                Some(SystemHold::ContextSealer) | None => {
+                    "System owner administration requires a context from AuthzContext::for_system or AuthzContext::for_system_with_writer"
+                }
             },
-        }
+        };
+        Some(ProtocolError::forbidden(refused))
     }
 
     /// Refuse a set or entry read by a System context whose seal admits no
@@ -375,19 +391,19 @@ impl Engine {
         let operation = AuthzOperation::Read {
             kind: MemoryKind::Fact,
         };
-        if self.system_seal_admits(authz, &operation) {
+        let Some(refused) = self.system_seal_refusal(authz, &operation) else {
             return Ok(());
-        }
+        };
         let principal = shown.principal();
         let input = AuthzInput {
             authz: shown,
             requested: &principal,
             resolved: &principal,
-            operation: operation.clone(),
+            operation,
         };
         self.registry
             .run_authorization_observers(&input, AuthzOutcome::DeniedGrant);
-        Err(system_seal_refusal(&operation))
+        Err(refused)
     }
 
     /// Veto each candidate owner once at Fact-read standing. Storage applies the actual kind ceiling.
@@ -643,25 +659,6 @@ fn allows(authz: &AuthzContext, owner: &OwnerId, operation: &AuthzOperation) -> 
         | AuthzOperation::GroupMoveToPersonal
         | AuthzOperation::GoalCollaboration { .. } => false,
     }
-}
-
-/// The refusal of a System context whose seal does not admit `operation`.
-fn system_seal_refusal(operation: &AuthzOperation) -> ProtocolError {
-    ProtocolError::forbidden(match operation {
-        AuthzOperation::Write { .. } | AuthzOperation::GoalWork => {
-            "System write authority requires a context from AuthzContext::for_system, AuthzContext::for_system_with_writer or a SystemContextSealer"
-        }
-        AuthzOperation::Read { .. } | AuthzOperation::GoalRead => {
-            "System read authority requires a context from AuthzContext::for_system or AuthzContext::for_system_with_writer"
-        }
-        AuthzOperation::OwnerAdmin
-        | AuthzOperation::Membership { .. }
-        | AuthzOperation::EntityTransfer { .. }
-        | AuthzOperation::GroupMoveToPersonal
-        | AuthzOperation::GoalCollaboration { .. } => {
-            "System owner administration requires a context from AuthzContext::for_system or AuthzContext::for_system_with_writer"
-        }
-    })
 }
 
 fn denied(operation: &AuthzOperation) -> ProtocolError {
