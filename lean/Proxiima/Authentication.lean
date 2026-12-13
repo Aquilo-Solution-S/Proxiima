@@ -285,6 +285,26 @@ theorem only_the_witness_attests_a_system_writer (source : SystemWriterSource) :
     systemWriteWriter source = .attestedWriter → source = .witnessAttested := by
   cases source <;> simp [systemWriteWriter]
 
+/-- Where a holder could take an engine's runtime witnesses from. -/
+inductive WitnessSource where
+  /-- The engine's constructor, which returns the engine and its witnesses to the host that builds it. -/
+  | construction
+  /-- A shared engine handle, as tool and worker contexts hold one. -/
+  | sharedEngine
+  /-- An engine value held outright, such as a shared handle unwrapped once the host dropped its own. -/
+  | ownedEngine
+  deriving DecidableEq
+
+/-- The runtime witnesses are issued with the engine they bind, and an engine value yields none afterwards, shared or owned. -/
+def issuesWitness : WitnessSource → Bool
+  | .construction => true
+  | .sharedEngine | .ownedEngine => false
+
+/-- Only the engine's constructor issues the runtime witness: holding the engine, even outright, mints none. -/
+theorem only_construction_issues_the_witness (source : WitnessSource) :
+    issuesWitness source = true → source = .construction := by
+  cases source <;> simp [issuesWitness]
+
 /-- Only engine gates construct read and write permits from their checked authority. -/
 inductive EnginePermit where
   | entryRead | write

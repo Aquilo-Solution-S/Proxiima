@@ -377,7 +377,10 @@ async fn a_series_erase_waits_for_a_schema_evolution_before_it_takes_a_fence() {
         sidecars_v2(),
     )
     .await;
-    let (engine, authority) = evolution_engine(r2, active).into_system_authority();
+    let (engine, authority) = proxiima_core::Engine::new_with_system_authority_or_panic_for_tests(
+        r2,
+        Arc::new(active).storage_ports(),
+    );
     let pg = Arc::new(seeded.pg);
 
     let gate = hold(&admin, UPDATE_GATE).await;

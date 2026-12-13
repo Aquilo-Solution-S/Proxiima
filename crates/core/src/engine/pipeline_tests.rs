@@ -185,7 +185,10 @@ async fn authorize_write_allows_self_editor() {
 
 #[tokio::test]
 async fn a_system_context_writes_only_when_for_system_built_it() {
-    let (engine, authority) = engine().into_system_authority();
+    let (engine, authority) = Engine::new_with_system_authority_or_panic_for_tests(
+        SpiiceRegistry::new().freeze_or_panic_for_tests(),
+        crate::StoragePorts::rejecting_for_tests(),
+    );
     let owner = owner();
     let subject = owner.as_user();
     let roles = crate::OwnerRoles::for_subject(subject, []).expect("roles");
@@ -215,7 +218,10 @@ async fn a_system_context_writes_only_when_for_system_built_it() {
         "System write authority requires a context from AuthzContext::for_system or AuthzContext::for_system_with_writer"
     );
 
-    let (_, foreign) = self::engine().into_system_authority();
+    let (_, foreign) = Engine::new_with_system_authority_or_panic_for_tests(
+        SpiiceRegistry::new().freeze_or_panic_for_tests(),
+        crate::StoragePorts::rejecting_for_tests(),
+    );
     let error = engine
         .authorize_owner_write(
             &AuthzContext::for_system(&foreign, roles),

@@ -203,11 +203,9 @@ async fn a_row_is_set_by_whoever_may_erase_that_owners_memory() {
             "a set replaces the row, and a set with no days removes it"
         );
 
-        let (engine, system) = std::sync::Arc::into_inner(h.engine)
-            .expect("the fixture holds the one engine handle")
-            .into_system_authority();
+        let (engine, system) = (&h.engine, &h.system);
         assert_eq!(
-            engine.all_retention(&system).await?,
+            engine.all_retention(system).await?,
             sorted(vec![
                 row(group, MAIL, 60),
                 row(group, PAGE, 14),
@@ -218,11 +216,10 @@ async fn a_row_is_set_by_whoever_may_erase_that_owners_memory() {
             ]),
             "the host's clock reads every owner's rows"
         );
-        let (_, foreign) = proxiima_core::Engine::new_or_panic_for_tests(
+        let (_, foreign) = proxiima_core::Engine::new_with_system_authority_or_panic_for_tests(
             proxiima_core::SpiiceRegistry::new().freeze_or_panic_for_tests(),
             proxiima_core::StoragePorts::rejecting_for_tests(),
-        )
-        .into_system_authority();
+        );
         let refused = engine
             .all_retention(&foreign)
             .await

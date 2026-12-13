@@ -2071,6 +2071,7 @@ pub(crate) mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use crate::authz::SystemAuthority;
     use crate::spiice::contract::{
         CounterRule, EraseRule, ExportRule, ForgetRule, KeyShape, ProjectionDecl, SpiiceContract,
         Surface, TransferRule,
@@ -2167,33 +2168,38 @@ pub(crate) mod tests {
         }
     }
 
-    fn engine(begin_calls: Arc<AtomicUsize>) -> Engine {
+    fn engine(begin_calls: Arc<AtomicUsize>) -> (Engine, SystemAuthority) {
         engine_with(Arc::new(BeginSpyFactory { begin_calls }))
     }
 
-    fn engine_with(factory: crate::storage_ports::WriteSessionFactoryHandle) -> Engine {
-        Engine::try_compose(
+    fn engine_with(
+        factory: crate::storage_ports::WriteSessionFactoryHandle,
+    ) -> (Engine, SystemAuthority) {
+        let mut registry = crate::SpiiceRegistry::new();
+        registry
+            .try_add_contract(&HOST_STATE_TEST_CONTRACT)
+            .expect("the host-state test contract registers");
+        Engine::new_with_system_authority(
+            registry
+                .try_freeze()
+                .expect("the host-state test registry must freeze"),
             StoragePorts::rejecting_with_write_session(factory),
             crate::publication::PublicationConfig::default(),
-            |registry| {
-                registry.try_add_contract(&HOST_STATE_TEST_CONTRACT)?;
-                Ok(())
-            },
         )
-        .expect("the host-state test registry must freeze")
+        .expect("the host-state test engine assembles")
     }
 
     #[test]
     fn foreign_engine_maintenance_authority_is_rejected_before_storage_begin() {
         let issuer_begins = Arc::new(AtomicUsize::new(0));
-        let (issuer, system, _) = engine(issuer_begins.clone()).into_runtime_authorities();
+        let (issuer, system) = engine(issuer_begins.clone());
         let authority = issuer
             .host_state_maintenance_authority(&system)
             .expect("the issuer's descriptor is valid")
             .expect("the test backend has a host-state participant");
 
         let foreign_begins = Arc::new(AtomicUsize::new(0));
-        let foreign_engine = engine(foreign_begins.clone());
+        let (foreign_engine, _) = engine(foreign_begins.clone());
         let err = foreign_engine
             .host_state_unit_of_work(&authority, OwnerId::from(UserId::new(uuid::Uuid::nil())))
             .expect_err("another engine boot cannot accept the authority");
@@ -2206,7 +2212,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn empty_host_state_command_is_rejected_before_storage_begin() {
         let begin_calls = Arc::new(AtomicUsize::new(0));
-        let (engine, system, _) = engine(begin_calls.clone()).into_runtime_authorities();
+        let (engine, system) = engine(begin_calls.clone());
         let authority = engine
             .host_state_maintenance_authority(&system)
             .expect("the participant descriptor is valid")
@@ -2377,8 +2383,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_participant_conflict_asks_the_caller_to_run_the_unit_again() {
-        let (engine, system, _) = engine_with(Arc::new(ConflictedFactory(ConflictAt::Participant)))
-            .into_runtime_authorities();
+        let (engine, system) = engine_with(Arc::new(ConflictedFactory(ConflictAt::Participant)));
         let authority = engine
             .host_state_maintenance_authority(&system)
             .expect("the participant descriptor is valid")
@@ -2400,7 +2405,7 @@ pub(crate) mod tests {
 
     /// A Fact written on an open unit that meets a deadlock at `step`.
     async fn fact_write_meeting(step: ConflictAt) -> crate::ProtocolError {
-        let engine = engine_with(Arc::new(ConflictedFactory(step)));
+        let (engine, _) = engine_with(Arc::new(ConflictedFactory(step)));
         let user = UserId::new(uuid::Uuid::now_v7());
         let owner = OwnerId::from(user);
         // The subject's own id holds the personal role.

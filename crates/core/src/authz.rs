@@ -310,6 +310,11 @@ impl From<AuthPath> for AuthProvenance {
 /// are the only ways outside core to a System context, and they take this
 /// witness. Owner-write permits and the owner-inverse lanes accept a System
 /// context only with this engine's seal.
+///
+/// Only the engine's constructor issues it, to the host that builds the
+/// engine ([`crate::Engine::new_with_system_authority`]). No engine value
+/// yields it afterwards, shared or owned
+/// (`Proxiima.Authentication.only_construction_issues_the_witness`).
 #[derive(Debug)]
 pub struct SystemAuthority {
     binding: SystemAuthorityBinding,
@@ -350,7 +355,8 @@ impl SystemAuthorityBinding {
 
 /// Uncloneable boot witness used only while composing the one delegated
 /// authority service and the worker-facing backend services for an Engine.
-/// It is never published through `SpiiceServices` or `SpiiceWorkerContext`.
+/// Only the engine's constructor issues it, and it is never published
+/// through `SpiiceServices` or `SpiiceWorkerContext`.
 #[doc(hidden)]
 pub struct DelegationRuntimeAuthority {
     binding: DelegationRuntimeBinding,

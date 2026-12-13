@@ -19,7 +19,7 @@ use proxiima_core::verbs::own_erase::{
 };
 use proxiima_core::{
     AgentNoteV1, AuthPath, AuthzContext, Engine, FactPayload, FactWrite, MemoryId, OwnerId,
-    SchemaId, SpiiceRegistry, UserId,
+    SchemaId, SpiiceRegistry, SystemAuthority, UserId,
 };
 use proxiima_example::ExampleSpiice;
 use proxiima_storage_pg::test_fixtures;
@@ -71,6 +71,7 @@ static CONTRACT: SpiiceContract = SpiiceContract {
 
 struct Harness {
     engine: Engine,
+    system: SystemAuthority,
     pool: PgPool,
     db: proxiima::testkit::SplitRoleDb,
 }
@@ -140,8 +141,16 @@ async fn harness() -> Harness {
     .await
     .expect("typed sidecar key schema")
     .with_spiices(&registry);
-    let engine = Engine::new_or_panic_for_tests(registry, Arc::new(pg).storage_ports());
-    Harness { engine, pool, db }
+    let (engine, system) = Engine::new_with_system_authority_or_panic_for_tests(
+        registry,
+        Arc::new(pg).storage_ports(),
+    );
+    Harness {
+        engine,
+        system,
+        pool,
+        db,
+    }
 }
 
 fn owner() -> OwnerId {
@@ -214,7 +223,12 @@ async fn footprint(pool: &PgPool, ids: &[MemoryId]) -> (i64, i64, i64) {
 
 #[tokio::test]
 async fn inventory_and_pages_reach_unretained_forgotten_and_older_versions() {
-    let Harness { engine, pool, db } = harness().await;
+    let Harness {
+        engine,
+        system,
+        pool,
+        db,
+    } = harness().await;
     let first = owner();
     let second = owner();
     let first_ids = seed(&pool, first, MAX_ERASE_SERIES_PER_CALL + 1, 1, false, None).await;
@@ -249,7 +263,6 @@ async fn inventory_and_pages_reach_unretained_forgotten_and_older_versions() {
             .await
             .unwrap();
     assert_eq!(retention, 0, "retention is neither inventory nor consent");
-    let (engine, system) = engine.into_system_authority();
     for selection in [
         SeriesSelection::Ids(vec![first_ids[0]]),
         SeriesSelection::AdmittedBefore {
@@ -304,8 +317,12 @@ async fn inventory_and_pages_reach_unretained_forgotten_and_older_versions() {
 
 #[tokio::test]
 async fn retirement_rejects_active_undeclared_foreign_targets_and_another_engines_authority() {
-    let Harness { engine, pool, db } = harness().await;
-    let (engine, system) = engine.into_system_authority();
+    let Harness {
+        engine,
+        system,
+        pool,
+        db,
+    } = harness().await;
     for (spiice, target) in [
         (SPIICE, SchemaId::new("test-retired/undeclared-v1".into())),
         (SPIICE, SchemaId::new(AgentNoteV1::SCHEMA_ID.into())),
@@ -314,11 +331,10 @@ async fn retirement_rejects_active_undeclared_foreign_targets_and_another_engine
     ] {
         assert!(engine.retired_fact_erase(&system, spiice, &target).is_err());
     }
-    let (_, foreign_system) = Engine::new_or_panic_for_tests(
+    let (_, foreign_system) = Engine::new_with_system_authority_or_panic_for_tests(
         SpiiceRegistry::new().try_freeze().unwrap(),
         proxiima_core::StoragePorts::rejecting_for_tests(),
-    )
-    .into_system_authority();
+    );
     assert!(
         engine
             .retired_fact_erase(&foreign_system, SPIICE, &schema())
@@ -330,12 +346,16 @@ async fn retirement_rejects_active_undeclared_foreign_targets_and_another_engine
 
 #[tokio::test]
 async fn retired_reference_closure_refuses_another_owner_before_any_delete() {
-    let Harness { engine, pool, db } = harness().await;
+    let Harness {
+        engine,
+        system,
+        pool,
+        db,
+    } = harness().await;
     let selected_owner = owner();
     let other_owner = owner();
     let selected = seed(&pool, selected_owner, 1, 1, false, None).await;
     let foreign = seed(&pool, other_owner, 1, 1, false, Some(selected[0])).await;
-    let (engine, system) = engine.into_system_authority();
     let retirement = engine
         .retired_fact_erase(&system, SPIICE, &schema())
         .unwrap();
@@ -353,7 +373,12 @@ async fn retired_reference_closure_refuses_another_owner_before_any_delete() {
 
 #[tokio::test]
 async fn owner_inventory_is_bounded_and_cursor_reaches_the_next_page() {
-    let Harness { engine, pool, db } = harness().await;
+    let Harness {
+        engine,
+        system,
+        pool,
+        db,
+    } = harness().await;
     let mut owners: Vec<_> = (0..=MAX_ERASE_SERIES_PER_CALL).map(|_| owner()).collect();
     owners.sort_unstable_by_key(|id| id.into_inner());
     let raw_owners: Vec<_> = owners.iter().map(|id| id.into_inner()).collect();
@@ -399,7 +424,6 @@ async fn owner_inventory_is_bounded_and_cursor_reaches_the_next_page() {
     .await
     .unwrap();
     tx.commit().await.unwrap();
-    let (engine, system) = engine.into_system_authority();
     let retirement = engine
         .retired_fact_erase(&system, SPIICE, &schema())
         .unwrap();
@@ -423,7 +447,12 @@ async fn owner_inventory_is_bounded_and_cursor_reaches_the_next_page() {
 
 #[tokio::test]
 async fn retired_reference_closure_refuses_a_foreign_spiices_schema() {
-    let Harness { engine, pool, db } = harness().await;
+    let Harness {
+        engine,
+        system,
+        pool,
+        db,
+    } = harness().await;
     let selected_owner = owner();
     let selected = seed(&pool, selected_owner, 1, 1, false, None).await;
     let authz = proxiima_core::test_fixtures::authenticated_context(AuthzContext::for_subject(
@@ -452,7 +481,6 @@ async fn retired_reference_closure_refuses_a_foreign_spiices_schema() {
         .execute(&pool)
         .await
         .unwrap();
-    let (engine, system) = engine.into_system_authority();
     let retirement = engine
         .retired_fact_erase(&system, SPIICE, &schema())
         .unwrap();

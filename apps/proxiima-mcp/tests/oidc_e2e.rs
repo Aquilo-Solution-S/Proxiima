@@ -1008,11 +1008,10 @@ async fn imported_versions_and_historical_origin_survive_an_authenticated_mcp_re
     let owner = OwnerId::from(user);
     proxiima_storage_pg::test_fixtures::create_user(source.pool_for_tests(), user).await?;
     let source = Arc::new(source);
-    let (engine, witness) = Engine::new_or_panic_for_tests(
+    let (engine, witness) = Engine::new_with_system_authority_or_panic_for_tests(
         SpiiceRegistry::new().freeze_or_panic_for_tests(),
         Arc::clone(&source).storage_ports(),
-    )
-    .into_system_authority();
+    );
     let versions = archive_history(&engine, user).await?;
     let first = versions[0].memory_id;
     let abstraction = proxiima_storage_pg::test_fixtures::TestDerived::abstraction(first)

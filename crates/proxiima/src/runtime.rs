@@ -510,10 +510,12 @@ impl<'env, A: SpiiceApp + 'static> StorageProxiima<'env, A> {
         let ValidatedStorage {
             storage, registry, ..
         } = Self::connect_validated_storage(&config, &parts).await?;
-        let (engine, authority) =
-            crate::Engine::new(registry, Arc::new(storage).storage_ports(), publication)
-                .map_err(|error| ProxiimaError::Engine(error.into()))?
-                .into_system_authority();
+        let (engine, authority) = crate::Engine::new_with_system_authority(
+            registry,
+            Arc::new(storage).storage_ports(),
+            publication,
+        )
+        .map_err(|error| ProxiimaError::Engine(error.into()))?;
         Ok(BootedEngine {
             engine: Arc::new(engine),
             system_authority: Arc::new(authority),
@@ -540,11 +542,13 @@ impl<'env, A: SpiiceApp + 'static> StorageProxiima<'env, A> {
             storage, registry, ..
         } = Self::connect_validated_storage(&config, &parts).await?;
         let (storage, blobs) = crate::boot::connect_blob_store(storage, s3)?;
-        let (engine, authority) =
-            crate::Engine::new(registry, Arc::new(storage).storage_ports(), publication)
-                .map_err(|error| ProxiimaError::Engine(error.into()))?
-                .with_import_object_store(Arc::new(blobs.clone()))
-                .into_system_authority();
+        let (engine, authority) = crate::Engine::new_with_system_authority(
+            registry,
+            Arc::new(storage).storage_ports(),
+            publication,
+        )
+        .map_err(|error| ProxiimaError::Engine(error.into()))?;
+        let engine = engine.with_import_object_store(Arc::new(blobs.clone()));
         blobs
             .bind_system_authority(&authority)
             .map_err(|error| ProxiimaError::Config(error.to_string()))?;
@@ -571,13 +575,12 @@ impl<'env, A: SpiiceApp + 'static> StorageProxiima<'env, A> {
         } = Self::connect_validated_storage(&config, &parts).await?;
         let (storage, blobs) = crate::boot::connect_blob_store(storage, s3)?;
         // The one-shot command owns the authority of the engine it composes.
-        let (_, authority) = crate::Engine::new(
+        let (_, authority) = crate::Engine::new_with_system_authority(
             registry,
             Arc::new(storage.clone()).storage_ports(),
             publication,
         )
-        .map_err(|error| ProxiimaError::Config(error.to_string()))?
-        .into_system_authority();
+        .map_err(|error| ProxiimaError::Config(error.to_string()))?;
         blobs
             .bind_system_authority(&authority)
             .map_err(|error| ProxiimaError::Config(error.to_string()))?;

@@ -92,7 +92,10 @@ async fn seed_referencing_fact() -> (SeededFacts, Uuid) {
     register_v1(&mut registry).unwrap();
     let registry = registry.try_freeze().unwrap();
     let storage = storage(&runtime_url, &platform_url, &registry, sidecars_v1()).await;
-    let (engine, system) = evolution_engine(registry, storage).into_system_authority();
+    let (engine, system) = proxiima_core::Engine::new_with_system_authority_or_panic_for_tests(
+        registry,
+        Arc::new(storage).storage_ports(),
+    );
     let authz = authenticated_context(AuthzContext::for_subject(
         UserId::new(seeded.owner.into_inner()),
         AuthPath::HostBearer,

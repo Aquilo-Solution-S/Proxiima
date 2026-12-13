@@ -11,7 +11,10 @@ pub(super) async fn assert_split_capture_erasure(seeded: &SeededFacts, targets: 
         sidecars_v2_with(evolve_split),
     )
     .await;
-    let (engine, authority) = evolution_engine(registry, active).into_system_authority();
+    let (engine, authority) = proxiima_core::Engine::new_with_system_authority_or_panic_for_tests(
+        registry,
+        Arc::new(active).storage_ports(),
+    );
     let mut erase = engine.system_unit_of_work(&authority).unwrap();
     erase
         .erase_own_series(

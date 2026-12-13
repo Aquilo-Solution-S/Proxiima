@@ -14,6 +14,10 @@ use crate::verbs::schema::SpiiceRegistryFrozen;
 impl Engine {
     /// Build an engine with the deployment's publication source and bounds.
     ///
+    /// Nobody holds this engine's runtime witnesses, so it accepts no System
+    /// context. A host that writes as System builds with
+    /// [`Self::new_with_system_authority`] instead.
+    ///
     /// # Errors
     ///
     /// Returns a publication error when a listenable schema requires a source.
@@ -22,11 +26,52 @@ impl Engine {
         storage: StoragePorts,
         publication: PublicationConfig,
     ) -> Result<Self, PublicationError> {
+        Self::new_with_runtime_authorities(registry, storage, publication)
+            .map(|(engine, _, _)| engine)
+    }
+
+    /// Build an engine together with its System write witness.
+    ///
+    /// The constructor is the only place the witness is issued
+    /// (`Proxiima.Authentication.only_construction_issues_the_witness`). No
+    /// engine value yields it afterwards, shared or owned: a spiice that keeps
+    /// the `Arc<Engine>` of its worker context and unwraps it once the host has
+    /// dropped its handles gets an engine and no witness.
+    ///
+    /// # Errors
+    ///
+    /// Returns a publication error when a listenable schema requires a source.
+    pub fn new_with_system_authority(
+        registry: SpiiceRegistryFrozen,
+        storage: StoragePorts,
+        publication: PublicationConfig,
+    ) -> Result<(Self, SystemAuthority), PublicationError> {
+        Self::new_with_runtime_authorities(registry, storage, publication)
+            .map(|(engine, system, _)| (engine, system))
+    }
+
+    /// Build an engine together with both runtime witnesses, which the host's
+    /// boot keeps. The delegation witness has no accessor and is withheld
+    /// from tool and worker contexts after composing the one bound service
+    /// set. Like [`Self::new_with_system_authority`], this is the only place
+    /// either witness is issued.
+    ///
+    /// # Errors
+    ///
+    /// Returns a publication error when a listenable schema requires a source.
+    #[doc(hidden)]
+    pub fn new_with_runtime_authorities(
+        registry: SpiiceRegistryFrozen,
+        storage: StoragePorts,
+        publication: PublicationConfig,
+    ) -> Result<(Self, SystemAuthority, DelegationRuntimeAuthority), PublicationError> {
         publication.validate_against(registry.listenable_schema_ids())?;
-        Ok(Self {
+        let system = SystemAuthorityBinding::fresh();
+        let delegation = DelegationRuntimeBinding::fresh();
+        let engine = Self {
             registry,
-            system_authority_binding: SystemAuthorityBinding::fresh(),
-            delegation_runtime_binding: DelegationRuntimeBinding::fresh(),
+            system_authority_binding: system.clone(),
+            delegation_runtime_binding: delegation.clone(),
             storage: EngineStoragePorts::from(storage),
             embedding_router: None,
             import_objects: None,
@@ -35,7 +80,12 @@ impl Engine {
             refresh_shutdown: tokio::sync::watch::channel(()).0,
             publication,
             mcp_url: Arc::new(RwLock::new(None)),
-        })
+        };
+        Ok((
+            engine,
+            SystemAuthority::new(system),
+            DelegationRuntimeAuthority::new(delegation),
+        ))
     }
 
     /// Assemble an engine with the fixed test publication source.
@@ -47,31 +97,45 @@ impl Engine {
     #[doc(hidden)]
     #[must_use]
     pub fn new_or_panic_for_tests(registry: SpiiceRegistryFrozen, storage: StoragePorts) -> Self {
+        Self::new_with_runtime_authorities_or_panic_for_tests(registry, storage).0
+    }
+
+    /// [`Self::new_with_system_authority`] with the fixed test publication
+    /// source.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the test publication configuration is invalid.
+    #[cfg(any(test, feature = "testkit"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn new_with_system_authority_or_panic_for_tests(
+        registry: SpiiceRegistryFrozen,
+        storage: StoragePorts,
+    ) -> (Self, SystemAuthority) {
+        let (engine, system, _) =
+            Self::new_with_runtime_authorities_or_panic_for_tests(registry, storage);
+        (engine, system)
+    }
+
+    /// [`Self::new_with_runtime_authorities`] with the fixed test publication
+    /// source.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the test publication configuration is invalid.
+    #[cfg(any(test, feature = "testkit"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn new_with_runtime_authorities_or_panic_for_tests(
+        registry: SpiiceRegistryFrozen,
+        storage: StoragePorts,
+    ) -> (Self, SystemAuthority, DelegationRuntimeAuthority) {
         let source = "urn:proxiima:test"
             .parse()
             .expect("valid test publication source");
-        Self::new(registry, storage, PublicationConfig::new(source))
+        Self::new_with_runtime_authorities(registry, storage, PublicationConfig::new(source))
             .expect("valid test engine configuration")
-    }
-
-    /// Split out the host-held System write witness while the caller still
-    /// owns the engine value. Tool contexts receive only shared engine handles,
-    /// so they cannot extract this after boot.
-    #[must_use]
-    pub fn into_system_authority(self) -> (Self, SystemAuthority) {
-        let authority = SystemAuthority::new(self.system_authority_binding.clone());
-        (self, authority)
-    }
-
-    /// Split out both boot-only runtime witnesses while the caller still owns
-    /// the Engine. The delegation witness has no accessor and is withheld
-    /// from tool/worker contexts after composing the one bound service set.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn into_runtime_authorities(self) -> (Self, SystemAuthority, DelegationRuntimeAuthority) {
-        let system = SystemAuthority::new(self.system_authority_binding.clone());
-        let delegation = DelegationRuntimeAuthority::new(self.delegation_runtime_binding.clone());
-        (self, system, delegation)
     }
 
     /// Test-only infallible composite assembly.

@@ -991,12 +991,12 @@ async fn the_host_erases_under_system_authority_with_the_same_scope_rules() {
     let (owner, authz) = personal();
     let notebook_id = harness.notebook(&owner).await;
     let Harness {
-        pool, engine, db, ..
+        pool,
+        engine,
+        system,
+        db,
     } = harness;
     let result: Result<(), Box<dyn std::error::Error>> = async {
-        let (engine, system) = std::sync::Arc::into_inner(engine)
-            .expect("the harness holds the one engine handle")
-            .into_system_authority();
         let fact = ingest(&engine, &authz, owner, &note(notebook_id, "h1"), None).await;
         let core_note = engine
             .ingest_fact(
@@ -1140,9 +1140,10 @@ async fn the_host_writes_its_rows_about_the_erased_series_in_the_erase() {
     let storage = example_engine::storage_over(db.runtime_url(), db.platform_url(), &registry)
         .await
         .with_host_state_participant(std::sync::Arc::new(participant));
-    let (engine, system) =
-        Engine::new_or_panic_for_tests(registry, std::sync::Arc::new(storage).storage_ports())
-            .into_system_authority();
+    let (engine, system) = Engine::new_with_system_authority_or_panic_for_tests(
+        registry,
+        std::sync::Arc::new(storage).storage_ports(),
+    );
     let pool = example_engine::fixture_pool(&db.admin_url(), 2)
         .await
         .expect("admin connection");

@@ -122,7 +122,7 @@ impl Fixture {
         initialize_store_number(&db)
             .await
             .unwrap_or_else(|why| panic!("{why}"));
-        let engine = compose(db.runtime_url(), db.platform_url(), |_| {}).await;
+        let (engine, _) = compose(db.runtime_url(), db.platform_url(), |_| {}).await;
         let admin =
             expect_described("admin connection", fixture_pool(&db.admin_url(), 2).await).await;
         Self { admin, engine, db }
@@ -243,7 +243,9 @@ impl Fixture {
     /// a boot that fails or stalls does so here, at its cause, and the task
     /// starts at the operation the test is about.
     async fn task_engine(&self) -> Engine {
-        compose(self.db.runtime_url(), self.db.platform_url(), |_| {}).await
+        compose(self.db.runtime_url(), self.db.platform_url(), |_| {})
+            .await
+            .0
     }
 
     /// One note written through its own Engine on its own pools, spawned so

@@ -1813,11 +1813,10 @@ async fn authorize_owner_delivery(
 
 fn delivery_service(store: &CitedBlobStore) -> CitedBlobDeliveryService {
     let registry = SpiiceRegistry::new().freeze_or_panic_for_tests();
-    let (_, _, runtime_authority) = Engine::new_or_panic_for_tests(
+    let (_, _, runtime_authority) = Engine::new_with_runtime_authorities_or_panic_for_tests(
         registry.clone(),
         proxiima_core::StoragePorts::rejecting_for_tests(),
-    )
-    .into_runtime_authorities();
+    );
     CitedBlobDeliveryService::bind(
         CitedBlobReadService::new_runtime(Arc::new(store.clone()), &runtime_authority),
         &registry,
@@ -2471,20 +2470,18 @@ async fn assert_owner_reconcile_isolated(
 }
 
 async fn reconcile_with_bound_authority(store: &CitedBlobStore) -> CitedBlobReconcileOutcome {
-    let (_, authority) = Engine::new_or_panic_for_tests(
+    let (_, authority) = Engine::new_with_system_authority_or_panic_for_tests(
         SpiiceRegistry::new().freeze_or_panic_for_tests(),
         proxiima_core::StoragePorts::rejecting_for_tests(),
-    )
-    .into_system_authority();
+    );
     store
         .bind_system_authority(&authority)
         .expect("test store binds to its maintenance engine");
 
-    let (_, foreign_authority) = Engine::new_or_panic_for_tests(
+    let (_, foreign_authority) = Engine::new_with_system_authority_or_panic_for_tests(
         SpiiceRegistry::new().freeze_or_panic_for_tests(),
         proxiima_core::StoragePorts::rejecting_for_tests(),
-    )
-    .into_system_authority();
+    );
     let foreign_error = store
         .reconcile_all(&foreign_authority, UnnamedObjects::Keep)
         .await

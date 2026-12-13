@@ -56,11 +56,11 @@ async fn an_issued_grant_is_stored_as_issued_and_redeems() {
 
     let mut registry = SpiiceRegistry::new();
     ExampleSpiice::register(&mut registry).expect("the example spiice registers");
-    let (engine, _system, delegation_runtime) = Engine::new_or_panic_for_tests(
-        registry.freeze_or_panic_for_tests(),
-        StoragePorts::rejecting_for_tests(),
-    )
-    .into_runtime_authorities();
+    let (engine, _system, delegation_runtime) =
+        Engine::new_with_runtime_authorities_or_panic_for_tests(
+            registry.freeze_or_panic_for_tests(),
+            StoragePorts::rejecting_for_tests(),
+        );
     let registry = Arc::new(engine.registry().clone());
     let service = DelegatedAuthorityService::new(
         Arc::new(PgDelegationStore::new(platform.clone())),
@@ -151,8 +151,10 @@ async fn a_delegated_write_commits_nothing_once_its_issuers_membership_is_remove
     let storage = storage_over(db.runtime_url(), db.platform_url(), &registry).await;
     let platform = storage.platform_scope_for_host();
     let (engine, _system, delegation_runtime) =
-        Engine::new_or_panic_for_tests(registry, Arc::new(storage).storage_ports())
-            .into_runtime_authorities();
+        Engine::new_with_runtime_authorities_or_panic_for_tests(
+            registry,
+            Arc::new(storage).storage_ports(),
+        );
     let registry = Arc::new(engine.registry().clone());
     let service = DelegatedAuthorityService::new(
         Arc::new(PgDelegationStore::new(platform.clone())),

@@ -337,16 +337,14 @@ mod tests {
             proxiima_storage_pg::PgPlatformScope::for_tests(),
         )
         .expect("test store builds");
-        let (_, authority) = Engine::new_or_panic_for_tests(
+        let (_, authority) = Engine::new_with_system_authority_or_panic_for_tests(
             SpiiceRegistry::new().freeze_or_panic_for_tests(),
             proxiima_core::StoragePorts::rejecting_for_tests(),
-        )
-        .into_system_authority();
-        let (_, foreign) = Engine::new_or_panic_for_tests(
+        );
+        let (_, foreign) = Engine::new_with_system_authority_or_panic_for_tests(
             SpiiceRegistry::new().freeze_or_panic_for_tests(),
             proxiima_core::StoragePorts::rejecting_for_tests(),
-        )
-        .into_system_authority();
+        );
 
         store.bind_system_authority(&authority).expect("first bind");
         store

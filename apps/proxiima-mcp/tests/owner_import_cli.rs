@@ -43,11 +43,10 @@ async fn imports_a_core_archive_and_leaves_prior_rows_intact_on_refusal() -> Tes
     let note = TestNote::new("garden", "sow beans after the frost")
         .create(&source, owner)
         .await?;
-    let (engine, witness) = Engine::new_or_panic_for_tests(
+    let (engine, witness) = Engine::new_with_system_authority_or_panic_for_tests(
         SpiiceRegistry::new().freeze_or_panic_for_tests(),
         Arc::new(source).storage_ports(),
-    )
-    .into_system_authority();
+    );
     let mut stream = Vec::new();
     let trailer = engine
         .export_owner(
@@ -236,11 +235,10 @@ async fn local_archive(handle: Option<Uuid>) -> TestResult<(Vec<u8>, OwnerId, Uu
         None => note,
     };
     let written = note.create(&source, owner).await?;
-    let (engine, witness) = Engine::new_or_panic_for_tests(
+    let (engine, witness) = Engine::new_with_system_authority_or_panic_for_tests(
         SpiiceRegistry::new().freeze_or_panic_for_tests(),
         Arc::new(source).storage_ports(),
-    )
-    .into_system_authority();
+    );
     let mut stream = Vec::new();
     engine
         .export_owner(

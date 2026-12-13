@@ -42,9 +42,10 @@ struct Store {
 /// An engine over `pg` with `registry`, and that engine's System witness:
 /// a store changes the two together.
 fn engine_over(pg: &PgStorage, registry: SpiiceRegistryFrozen) -> (Arc<Engine>, SystemAuthority) {
-    let (engine, witness) =
-        Engine::new_or_panic_for_tests(registry, Arc::new(pg.clone()).storage_ports())
-            .into_system_authority();
+    let (engine, witness) = Engine::new_with_system_authority_or_panic_for_tests(
+        registry,
+        Arc::new(pg.clone()).storage_ports(),
+    );
     (Arc::new(engine), witness)
 }
 

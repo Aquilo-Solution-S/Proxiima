@@ -522,6 +522,12 @@
 - subject: The context's subject, with no caller.
 - refused: Nothing: the write is refused.
 
+**Witness source**: Where a holder could take an engine's runtime witnesses from.
+
+- construction: The engine's constructor, which returns the engine and its witnesses to the host that builds it.
+- sharedEngine: A shared engine handle, as tool and worker contexts hold one.
+- ownedEngine: An engine value held outright, such as a shared handle unwrapped once the host dropped its own.
+
 **Engine permit**: Only engine gates construct read and write permits from their checked authority.
 
 - entryRead
@@ -834,6 +840,14 @@ stateDiagram-v2
 
 - system write writer: A System write keeps the writer the host attested when the runtime witness sealed the context, records the subject when the witness was given none, and commits nothing from a System-path context the witness did not seal.
 
+| witness source | issues witness |
+| --- | --- |
+| construction | yes |
+| sharedEngine | no |
+| ownedEngine | no |
+
+- issues witness: The runtime witnesses are issued with the engine they bind, and an engine value yields none afterwards, shared or owned.
+
 | attested | model claim | model label source |
 | --- | --- | --- |
 | yes | absent | credential |
@@ -887,6 +901,10 @@ stateDiagram-v2
 ✓ **only the witness attests a system writer**: Only the runtime witness's seal attests a System write's writer.
 
 `∀ (source : Proxiima.Authentication.SystemWriterSource), Proxiima.Authentication.systemWriteWriter source = Proxiima.Authentication.SystemWriteRecord.attestedWriter → source = Proxiima.Authentication.SystemWriterSource.witnessAttested`
+
+✓ **only construction issues the witness**: Only the engine's constructor issues the runtime witness: holding the engine, even outright, mints none.
+
+`∀ (source : Proxiima.Authentication.WitnessSource), Proxiima.Authentication.issuesWitness source = true → source = Proxiima.Authentication.WitnessSource.construction`
 
 ## Citations
 

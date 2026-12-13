@@ -134,11 +134,11 @@ async fn extension_assembly_publishes_owner_blob_reconcile_separately() {
         PgPlatformScope::for_tests(),
     )
     .expect("test store config");
-    let (engine, _system, delegation_runtime) = proxiima_core::Engine::new_or_panic_for_tests(
-        SpiiceRegistry::new().freeze_or_panic_for_tests(),
-        proxiima_core::StoragePorts::rejecting_for_tests(),
-    )
-    .into_runtime_authorities();
+    let (engine, _system, delegation_runtime) =
+        proxiima_core::Engine::new_with_runtime_authorities_or_panic_for_tests(
+            SpiiceRegistry::new().freeze_or_panic_for_tests(),
+            proxiima_core::StoragePorts::rejecting_for_tests(),
+        );
     let registry = Arc::new(engine.registry().clone());
     let mut host = ProxiimaHost::for_tests(Arc::new(engine));
     host.blobs = Some(store);
@@ -181,11 +181,11 @@ async fn extension_assembly_publishes_owner_blob_reconcile_separately() {
 
 #[tokio::test]
 async fn delegation_service_is_authenticator_gated_and_shared_by_identity() {
-    let (engine, _system, delegation_runtime) = proxiima_core::Engine::new_or_panic_for_tests(
-        SpiiceRegistry::new().freeze_or_panic_for_tests(),
-        proxiima_core::StoragePorts::rejecting_for_tests(),
-    )
-    .into_runtime_authorities();
+    let (engine, _system, delegation_runtime) =
+        proxiima_core::Engine::new_with_runtime_authorities_or_panic_for_tests(
+            SpiiceRegistry::new().freeze_or_panic_for_tests(),
+            proxiima_core::StoragePorts::rejecting_for_tests(),
+        );
     let engine = Arc::new(engine);
     let registry = Arc::new(engine.registry().clone());
     let app_ctx = AppContext {
