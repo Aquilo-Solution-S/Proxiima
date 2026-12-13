@@ -37,7 +37,10 @@ fn wire_extension_admitted(origin: &ToolOrigin, tool: &str, keyword: &str) -> bo
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use crate::catalog::core_tools::RecordUtteranceBatchTool;
+    use crate::catalog::schema::find_schema_keyword;
     use crate::{Tool, ToolOrigin};
 
     /// `Proxiima.ToolSurface.spiice_serves_no_wire_extension` holds of the
@@ -49,19 +52,21 @@ mod tests {
         let rows = vectors["Proxiima.ToolSurface.wireExtensionAdmitted"]
             .as_array()
             .unwrap();
-        assert_eq!(rows.len(), 4);
+        assert_eq!(rows.len(), 8);
         for row in rows {
             let origin = match row["in"][0].as_str().unwrap() {
                 "substrate" => ToolOrigin::Substrate,
                 "spiice" => ToolOrigin::Spiice("proxiima-test".into()),
                 other => panic!("unknown origin {other}"),
             };
-            let (tool, keyword) = match row["in"][1].as_str().unwrap() {
-                "batchByteLimit" => (
-                    RecordUtteranceBatchTool::NAME,
-                    RecordUtteranceBatchTool::MAX_BYTES_KEYWORD,
-                ),
-                "other" => (RecordUtteranceBatchTool::NAME, "x-proxiima-other"),
+            let tool = match row["in"][1].as_str().unwrap() {
+                "recordUtteranceBatch" => RecordUtteranceBatchTool::NAME,
+                "other" => "core_goal",
+                other => panic!("unknown tool {other}"),
+            };
+            let keyword = match row["in"][2].as_str().unwrap() {
+                "batchByteLimit" => RecordUtteranceBatchTool::MAX_BYTES_KEYWORD,
+                "other" => "x-proxiima-other",
                 other => panic!("unknown extension {other}"),
             };
             assert_eq!(
@@ -70,10 +75,89 @@ mod tests {
                 "{row}"
             );
         }
-        assert!(!super::wire_extension_admitted(
-            &ToolOrigin::Substrate,
-            "core_goal",
-            RecordUtteranceBatchTool::MAX_BYTES_KEYWORD
-        ));
+    }
+
+    /// Every position where JSON Schema (draft 2020-12, and the legacy
+    /// `items` tuple, `additionalItems`, `dependencies` and `definitions`)
+    /// holds a subschema: freeze finds an `x-` keyword planted there. The
+    /// table is written from the vocabulary, not from the walk's own lists,
+    /// so a position the walk drops fails here.
+    #[test]
+    fn freeze_finds_an_x_keyword_in_every_subschema_position() {
+        let probe = || json!({ "x-probe": true });
+        let positions = [
+            ("properties", json!({ "properties": { "a": probe() } })),
+            ("items as an object", json!({ "items": probe() })),
+            ("items as a tuple", json!({ "items": [{}, probe()] })),
+            ("prefixItems", json!({ "prefixItems": [{}, probe()] })),
+            ("$defs", json!({ "$defs": { "a": probe() } })),
+            ("definitions", json!({ "definitions": { "a": probe() } })),
+            ("allOf", json!({ "allOf": [{}, probe()] })),
+            ("anyOf", json!({ "anyOf": [{}, probe()] })),
+            ("oneOf", json!({ "oneOf": [{}, probe()] })),
+            ("not", json!({ "not": probe() })),
+            ("if", json!({ "if": probe() })),
+            ("then", json!({ "then": probe() })),
+            ("else", json!({ "else": probe() })),
+            (
+                "additionalProperties",
+                json!({ "additionalProperties": probe() }),
+            ),
+            (
+                "patternProperties",
+                json!({ "patternProperties": { "^a": probe() } }),
+            ),
+            (
+                "dependentSchemas",
+                json!({ "dependentSchemas": { "a": probe() } }),
+            ),
+            ("dependencies", json!({ "dependencies": { "a": probe() } })),
+            ("propertyNames", json!({ "propertyNames": probe() })),
+            ("contains", json!({ "contains": probe() })),
+            (
+                "unevaluatedProperties",
+                json!({ "unevaluatedProperties": probe() }),
+            ),
+            ("unevaluatedItems", json!({ "unevaluatedItems": probe() })),
+            ("additionalItems", json!({ "additionalItems": probe() })),
+            ("contentSchema", json!({ "contentSchema": probe() })),
+            (
+                "a deep mix",
+                json!({ "properties": { "a": { "items": { "anyOf": [{}, {
+                    "additionalProperties": { "not": probe() }
+                }] } } } }),
+            ),
+        ];
+        for (position, schema) in positions {
+            assert_eq!(
+                find_schema_keyword(&schema, &|keyword| keyword.starts_with("x-")),
+                Some("x-probe"),
+                "{position}"
+            );
+        }
+    }
+
+    /// A property name and a literal value are no keywords, whatever they
+    /// spell.
+    #[test]
+    fn freeze_reads_names_and_literals_as_no_keyword() {
+        let x = json!({ "x-probe": true });
+        let positions = [
+            (
+                "a property named x-",
+                json!({ "properties": { "x-probe": {} } }),
+            ),
+            ("enum", json!({ "enum": [x] })),
+            ("const", json!({ "const": x })),
+            ("default", json!({ "default": x })),
+            ("examples", json!({ "examples": [x] })),
+        ];
+        for (position, schema) in positions {
+            assert_eq!(
+                find_schema_keyword(&schema, &|keyword| keyword.starts_with("x-")),
+                None,
+                "{position}"
+            );
+        }
     }
 }

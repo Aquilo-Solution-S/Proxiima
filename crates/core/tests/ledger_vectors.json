@@ -48,10 +48,14 @@
   {"out": "limitReads", "in": ["withinLimit"]},
   {"out": "limitReads", "in": ["unavailable"]}],
  "Proxiima.ToolSurface.wireExtensionAdmitted":
- [{"out": true, "in": ["substrate", "batchByteLimit"]},
-  {"out": false, "in": ["substrate", "other"]},
-  {"out": false, "in": ["spiice", "batchByteLimit"]},
-  {"out": false, "in": ["spiice", "other"]}],
+ [{"out": true, "in": ["substrate", "recordUtteranceBatch", "batchByteLimit"]},
+  {"out": false, "in": ["substrate", "recordUtteranceBatch", "other"]},
+  {"out": false, "in": ["substrate", "other", "batchByteLimit"]},
+  {"out": false, "in": ["substrate", "other", "other"]},
+  {"out": false, "in": ["spiice", "recordUtteranceBatch", "batchByteLimit"]},
+  {"out": false, "in": ["spiice", "recordUtteranceBatch", "other"]},
+  {"out": false, "in": ["spiice", "other", "batchByteLimit"]},
+  {"out": false, "in": ["spiice", "other", "other"]}],
  "Proxiima.ToolSurface.toolKeyForm":
  [{"out": "tool", "in": ["flat"]},
   {"out": "actionLeaf", "in": ["taggedAction"]},

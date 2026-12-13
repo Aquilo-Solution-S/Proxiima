@@ -266,20 +266,28 @@ inductive ToolOrigin where
   | substrate | spiice
   deriving DecidableEq
 
-/-- An `x-` keyword in a served input schema: the batch byte limit on the core batch tool, or any other. -/
+/-- The tool whose input schema carries an `x-` keyword: the conversation batch tool, or any other. -/
+inductive ServedTool where
+  | recordUtteranceBatch | other
+  deriving DecidableEq
+
+/-- An `x-` keyword in a served input schema: the batch byte limit, or any other. -/
 inductive WireExtension where
   | batchByteLimit | other
   deriving DecidableEq
 
-/-- Freeze serves the batch byte limit on the core tool and refuses every other `x-` keyword, so a client acts on no keyword a spiice declares. -/
-def wireExtensionAdmitted : ToolOrigin → WireExtension → Bool
-  | .substrate, .batchByteLimit => true
-  | .substrate, .other | .spiice, .batchByteLimit | .spiice, .other => false
+/-- Freeze serves the batch byte limit on the core batch tool and refuses every other `x-` keyword, so a client acts on no keyword a spiice declares. -/
+def wireExtensionAdmitted : ToolOrigin → ServedTool → WireExtension → Bool
+  | .substrate, .recordUtteranceBatch, .batchByteLimit => true
+  | .substrate, .recordUtteranceBatch, .other
+  | .substrate, .other, .batchByteLimit | .substrate, .other, .other
+  | .spiice, .recordUtteranceBatch, .batchByteLimit | .spiice, .recordUtteranceBatch, .other
+  | .spiice, .other, .batchByteLimit | .spiice, .other, .other => false
 
 /-- No `x-` keyword of a spiice's schema reaches the wire. -/
-theorem spiice_serves_no_wire_extension (extension : WireExtension) :
-    wireExtensionAdmitted .spiice extension = false := by
-  cases extension <;> rfl
+theorem spiice_serves_no_wire_extension (tool : ServedTool) (extension : WireExtension) :
+    wireExtensionAdmitted .spiice tool extension = false := by
+  cases tool <;> cases extension <;> rfl
 
 /-- The registered vocabulary entries an authorization leaf can resolve. -/
 inductive ActionArgumentSource where
