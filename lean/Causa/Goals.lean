@@ -550,4 +550,139 @@ def RetainedGoalTerminalCloseFactValid
       goal_close_fact_t g = some (erased_pin_target_t e) ∧
       erased_pin_target_kind e = .Fact)
 
+section EvidenceReplay
+
+open Proxiima.Goals (Event EvidenceStatement evidenceStatement rowStatement mayDeclareEvidence)
+
+/-- One Goal version's evidence: the statement its row makes and the list it declared. -/
+structure VersionEvidence (α : Type) where
+  statement : EvidenceStatement
+  declared : List α
+
+variable {α : Type} [DecidableEq α]
+
+/-- The evidence in force after one more version. -/
+def replayStep (inForce : List α) (v : VersionEvidence α) : List α :=
+  match v.statement with
+  | .silent => inForce
+  | .revise => v.declared
+  | .append => inForce ++ v.declared.filter (fun id => !inForce.contains id)
+
+/-- The evidence a read of a version shows: the replay of its series up to it (`Proxiima.Goals.evidenceDeclaration`). -/
+def replayEvidence (versions : List (VersionEvidence α)) : List α :=
+  versions.foldl replayStep []
+
+/-- What a version's row persists: the list its own request declared and nothing of the evidence in force. -/
+def persistedEvidence (e : Event) (_inForce : List α) (declared : Option (List α)) : List α :=
+  if mayDeclareEvidence e then declared.getD [] else []
+
+/-- The version a change writes, as the rule states it. -/
+def versionOf (e : Event) (inForce : List α) (declared : Option (List α)) : VersionEvidence α :=
+  ⟨evidenceStatement e declared.isSome, persistedEvidence e inForce declared⟩
+
+/-- A lifecycle change neither drops nor copies evidence: its row holds no pin and the replay after it equals the replay before it. -/
+theorem lifecycle_change_neither_drops_nor_copies_evidence
+    (e : Event) (h : mayDeclareEvidence e = false)
+    (history : List (VersionEvidence α)) (declared : Option (List α)) :
+    (versionOf e (replayEvidence history) declared).declared = [] ∧
+    replayEvidence (history ++ [versionOf e (replayEvidence history) declared]) =
+      replayEvidence history := by
+  cases e with
+  | pause pending =>
+    cases pending <;> cases hd : declared.isSome <;>
+      simp [versionOf, persistedEvidence, mayDeclareEvidence, evidenceStatement,
+        replayEvidence, replayStep, hd]
+  | set | decompose | modify | achieve => simp [mayDeclareEvidence] at h
+  | start | release | resume | abandon =>
+    cases hd : declared.isSome <;>
+      simp [versionOf, persistedEvidence, mayDeclareEvidence, evidenceStatement,
+        replayEvidence, replayStep, hd]
+
+/-- Achieve keeps every handle in force and puts its completion evidence after them. -/
+theorem achieve_appends_completion_evidence
+    (history : List (VersionEvidence α)) (declared : Option (List α)) :
+    ∃ added, replayEvidence (history ++ [versionOf .achieve (replayEvidence history) declared]) =
+      replayEvidence history ++ added := by
+  refine ⟨(declared.getD []).filter (fun id => !(replayEvidence history).contains id), ?_⟩
+  cases hd : declared.isSome <;>
+    simp [versionOf, persistedEvidence, mayDeclareEvidence, evidenceStatement,
+      replayEvidence, replayStep, hd]
+
+/-- Only a modify that supplies a list takes a handle out of an existing Goal's evidence. -/
+theorem only_supplied_modify_removes_evidence
+    (e : Event) (history : List (VersionEvidence α)) (declared : Option (List α)) (id : α)
+    (was : id ∈ replayEvidence history)
+    (gone : id ∉ replayEvidence (history ++ [versionOf e (replayEvidence history) declared]))
+    (edit : e ≠ .set ∧ e ≠ .decompose) :
+    e = .modify ∧ declared.isSome = true := by
+  cases e with
+  | set | decompose => simp_all
+  | modify =>
+    cases declared <;>
+      simp_all [versionOf, persistedEvidence, mayDeclareEvidence, evidenceStatement,
+        replayEvidence, replayStep]
+  | achieve =>
+    cases hd : declared.isSome <;>
+      simp_all [versionOf, persistedEvidence, mayDeclareEvidence, evidenceStatement,
+        replayEvidence, replayStep]
+  | pause pending =>
+    cases pending <;> cases hd : declared.isSome <;>
+      simp_all [versionOf, persistedEvidence, mayDeclareEvidence, evidenceStatement,
+        replayEvidence, replayStep]
+  | start | release | resume | abandon =>
+    cases hd : declared.isSome <;>
+      simp_all [versionOf, persistedEvidence, mayDeclareEvidence, evidenceStatement,
+        replayEvidence, replayStep]
+
+/-- What a Goal row stores of its evidence: the Achieved state, its own list and the mark of a supplied empty list. -/
+structure StoredRow (α : Type) where
+  achieved : Bool
+  list : List α
+  cleared : Bool
+
+/-- The row a change writes. -/
+def storedRow (e : Event) (declared : Option (List α)) : StoredRow α :=
+  ⟨decide (e = .achieve), persistedEvidence e ([] : List α) declared,
+   decide (e = .modify) && decide (declared = some [])⟩
+
+/-- A row read back as a version, through `Proxiima.Goals.rowStatement` and nothing else. -/
+def decodeRow (r : StoredRow α) : VersionEvidence α :=
+  ⟨rowStatement r.achieved (!r.list.isEmpty) r.cleared, r.list⟩
+
+/-- A later version's row, decoded alone, replays exactly as the change it records states. -/
+theorem decoded_row_replays_as_stated
+    (e : Event) (later : e ≠ .set ∧ e ≠ .decompose)
+    (inForce : List α) (declared : Option (List α)) :
+    replayStep inForce (decodeRow (storedRow e declared)) =
+      replayStep inForce (versionOf e inForce declared) := by
+  cases e with
+  | set | decompose => simp at later
+  | modify =>
+    rcases declared with _ | ⟨_ | ⟨x, xs⟩⟩ <;>
+      simp (config := { decide := true }) [decodeRow, storedRow, rowStatement, versionOf, persistedEvidence,
+        evidenceStatement, replayStep]
+  | achieve =>
+    rcases declared with _ | ⟨_ | ⟨x, xs⟩⟩ <;>
+      simp (config := { decide := true }) [decodeRow, storedRow, rowStatement, versionOf, persistedEvidence,
+        evidenceStatement, replayStep]
+  | pause p =>
+    cases p <;> rcases declared with _ | ⟨_ | ⟨x, xs⟩⟩ <;>
+      simp (config := { decide := true }) [decodeRow, storedRow, rowStatement, versionOf, persistedEvidence,
+        evidenceStatement, replayStep]
+  | start | release | resume | abandon =>
+    rcases declared with _ | ⟨_ | ⟨x, xs⟩⟩ <;>
+      simp (config := { decide := true }) [decodeRow, storedRow, rowStatement, versionOf, persistedEvidence,
+        evidenceStatement, replayStep]
+
+/-- A series' first row, decoded alone, replays exactly as the set or decompose it records states. -/
+theorem decoded_first_row_replays_as_stated
+    (e : Event) (first : e = .set ∨ e = .decompose) (declared : Option (List α)) :
+    replayStep [] (decodeRow (storedRow e declared)) = replayStep [] (versionOf e [] declared) := by
+  rcases first with rfl | rfl <;>
+    rcases declared with _ | ⟨_ | ⟨x, xs⟩⟩ <;>
+      simp (config := { decide := true }) [decodeRow, storedRow, rowStatement, versionOf, persistedEvidence,
+        evidenceStatement, replayStep]
+
+end EvidenceReplay
+
 end Causa

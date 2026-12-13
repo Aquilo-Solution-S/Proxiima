@@ -557,7 +557,7 @@ macro_rules! ledger {
     (Proxiima.Goals.decomposeChildPrefix) => {
         "goal_decompose"
     };
-    // Goal evidence is read from the exact declaration whose pins are projected by `Causa.goalDeclaredTargetIds`.
+    // Each Goal version's row pins only the evidence its own request declared, as `Causa.goal_evidence` and `Causa.goalDeclaredTargetIds` project it; a read of a version shows `Causa.replayEvidence` over its series up to that version.
     (Proxiima.Goals.evidenceDeclaration) => {
         "goal.evidence_t"
     };
