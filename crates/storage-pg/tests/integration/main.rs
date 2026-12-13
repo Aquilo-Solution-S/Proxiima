@@ -18,7 +18,6 @@ pub mod facade_reads_pg;
 pub mod goal_evidence;
 pub mod goal_read_filters;
 pub mod goal_replay;
-pub mod goal_text;
 pub mod goal_timeseries;
 pub mod goal_tree;
 pub mod graph_pins;
