@@ -6,7 +6,8 @@ use proxiima::UploadCompleted;
 use proxiima::spiice::{NamedMigrator, SpiiceBundle, SpiiceRegistry, SpiiceRegistryError};
 use proxiima::{
     AppInfo, AuthPath, AuthzContext, BuiltProxiima, CitedBlobDeliveryRequest, FactWrite, GroupId,
-    OwnerEraseOutcome, OwnerId, Proxiima, Role, ScopeKey, ServedSurface, SpiiceApp, UserId,
+    OwnerEraseOutcome, OwnerId, OwnerRoles, Proxiima, Role, ScopeKey, ServedSurface, SpiiceApp,
+    UserId,
 };
 use proxiima_blob_s3::{CitedBlobUploadPrepareTs, S3RuntimeConfig};
 use proxiima_core::StorageError;
@@ -108,7 +109,7 @@ async fn fresh_database_without_s3_still_erases_database_only_facts() -> TestRes
             .await?;
         assert_eq!(corpus_counts(&admin_pool(&database).await?).await?, (0, 1));
         proxiima::testkit::leave_sealed_memberships(&admin_pool(&database).await?, &authz).await?;
-        let system = host_context(owner, AuthPath::System);
+        let system = system_context(&boot);
         let receipt = boot
             .host()
             .engine()
@@ -440,7 +441,7 @@ async fn run_reboot(database: &str, keep_s3: bool) -> TestResult<EraseObservatio
     }
     // Its only member leaves, so the Group may be erased.
     proxiima::testkit::leave_sealed_memberships(&admin_pool(database).await?, &authz).await?;
-    let system = host_context(owner, AuthPath::System);
+    let system = system_context(&restarted);
     let receipt = restarted
         .host()
         .engine()
@@ -638,6 +639,15 @@ async fn stop(boot: BuiltProxiima) {
     let pool = boot.host().pool_for_tests().clone();
     boot.shutdown().await;
     pool.close().await;
+}
+
+/// A System context the runtime's witness sealed: the host's operator route
+/// to owner erase.
+fn system_context(built: &BuiltProxiima) -> AuthzContext {
+    AuthzContext::for_system(
+        built.system_authority(),
+        OwnerRoles::empty_for_subject(UserId::new(Uuid::now_v7())),
+    )
 }
 
 fn host_context(owner: OwnerId, path: AuthPath) -> AuthzContext {

@@ -1,5 +1,5 @@
 use proxiima::Proxiima;
-use proxiima_core::{AuthPath, AuthzContext, GroupId, OwnerId, Role, UserId};
+use proxiima_core::{AuthzContext, GroupId, OwnerId, OwnerRoles, Role, UserId};
 use uuid::Uuid;
 
 use super::split_core_db::clone_split_core_db;
@@ -75,7 +75,7 @@ async fn a_pin_to_an_erased_memory_reads_erased_target() {
             .await?,
         );
 
-        erase_group(built.host().engine(), split_db.name(), group_id, &authz).await?;
+        erase_group(&built, split_db.name(), group_id, &authz).await?;
 
         let read = read_test_model_resource(
             &tools,
@@ -189,7 +189,7 @@ async fn a_page_cursor_names_no_erased_target() {
             )
             .await?,
         );
-        erase_group(engine, split_db.name(), group_id, &authz).await?;
+        erase_group(&built, split_db.name(), group_id, &authz).await?;
         let derived_id = proxiima_core::MemoryId::new(Uuid::parse_str(&derived)?);
         let names = |seen: &str| seen.contains(&erased);
 
@@ -316,7 +316,7 @@ async fn witness_visible(
 /// Erase `group` with system authority once `member`, its only stored
 /// member, has left; the erase must complete.
 pub(super) async fn erase_group(
-    engine: &proxiima_core::Engine,
+    built: &proxiima::BuiltProxiima,
     database: &str,
     group: GroupId,
     member: &AuthzContext,
@@ -325,15 +325,17 @@ pub(super) async fn erase_group(
     proxiima::testkit::leave_sealed_memberships(&admin, member).await?;
     admin.close().await;
     let owner = OwnerId::from(group);
-    let system =
-        proxiima_core::test_fixtures::authenticated_context(AuthzContext::for_subject_with_role(
-            UserId::new(Uuid::now_v7()),
-            [(owner, Role::admin())],
-            AuthPath::System,
-        ))
-        .narrowed_to_owner(owner)
-        .ok_or("the erase context covers the group")?;
-    let outcome = engine.erase_group_owner(&system, group).await?;
+    let system = AuthzContext::for_system(
+        built.system_authority(),
+        OwnerRoles::for_subject(UserId::new(Uuid::now_v7()), [(owner, Role::admin())])?,
+    )
+    .narrowed_to_owner(owner)
+    .ok_or("the erase context covers the group")?;
+    let outcome = built
+        .host()
+        .engine()
+        .erase_group_owner(&system, group)
+        .await?;
     assert!(
         matches!(outcome, proxiima_core::OwnerEraseOutcome::Completed { .. }),
         "{outcome:?}"

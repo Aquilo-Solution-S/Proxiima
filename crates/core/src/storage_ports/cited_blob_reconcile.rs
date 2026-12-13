@@ -36,7 +36,7 @@
 use std::sync::Arc;
 
 use crate::OwnerId;
-use crate::authz::{AuthPath, AuthzContext, SystemAuthority};
+use crate::authz::{AuthProvenance, AuthzContext, SystemAuthority};
 use crate::storage::StorageError;
 
 /// How many examples of each divergence a reconcile carries back.
@@ -270,7 +270,7 @@ impl CitedBlobOwnerReconcileService {
         owner: OwnerId,
     ) -> Result<CitedBlobOwnerReconcileOutcome, StorageError> {
         // `Proxiima.Authentication.delegateBlobOperation`.
-        if authz.auth_path() == AuthPath::Delegated {
+        if authz.auth_path() == AuthProvenance::Delegated {
             return Err(StorageError::ConstraintViolation(
                 "raw delegated authorization contexts are not blob authority".into(),
             ));
@@ -284,7 +284,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::{GroupId, Role, UserId};
+    use crate::{AuthPath, GroupId, Role, UserId};
 
     #[derive(Debug, Default)]
     struct RecordingReconcile {

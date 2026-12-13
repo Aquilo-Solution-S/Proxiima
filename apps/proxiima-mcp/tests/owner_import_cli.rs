@@ -4,8 +4,8 @@ use std::process::Output;
 use std::sync::Arc;
 
 use proxiima::{
-    AuthPath, AuthzContext, Engine, OwnerExportRecord, OwnerExportTarget, OwnerId,
-    OwnerImportReceipt, UserId,
+    AuthzContext, Engine, OwnerExportRecord, OwnerExportTarget, OwnerId, OwnerImportReceipt,
+    OwnerRoles, UserId,
 };
 use proxiima_core::SpiiceRegistry;
 use proxiima_pg_testkit::SplitRoleDb;
@@ -43,14 +43,15 @@ async fn imports_a_core_archive_and_leaves_prior_rows_intact_on_refusal() -> Tes
     let note = TestNote::new("garden", "sow beans after the frost")
         .create(&source, owner)
         .await?;
-    let engine = Engine::new_or_panic_for_tests(
+    let (engine, witness) = Engine::new_or_panic_for_tests(
         SpiiceRegistry::new().freeze_or_panic_for_tests(),
         Arc::new(source).storage_ports(),
-    );
+    )
+    .into_system_authority();
     let mut stream = Vec::new();
     let trailer = engine
         .export_owner(
-            &AuthzContext::for_subject(user, AuthPath::System),
+            &AuthzContext::for_system(&witness, OwnerRoles::empty_for_subject(user)),
             OwnerExportTarget::PersonalOwner { user_id: user },
             &mut stream,
         )
@@ -235,14 +236,15 @@ async fn local_archive(handle: Option<Uuid>) -> TestResult<(Vec<u8>, OwnerId, Uu
         None => note,
     };
     let written = note.create(&source, owner).await?;
-    let engine = Engine::new_or_panic_for_tests(
+    let (engine, witness) = Engine::new_or_panic_for_tests(
         SpiiceRegistry::new().freeze_or_panic_for_tests(),
         Arc::new(source).storage_ports(),
-    );
+    )
+    .into_system_authority();
     let mut stream = Vec::new();
     engine
         .export_owner(
-            &AuthzContext::for_subject(user, AuthPath::System),
+            &AuthzContext::for_system(&witness, OwnerRoles::empty_for_subject(user)),
             OwnerExportTarget::PersonalOwner { user_id: user },
             &mut stream,
         )

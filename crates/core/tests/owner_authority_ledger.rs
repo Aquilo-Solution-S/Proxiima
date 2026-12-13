@@ -2,8 +2,8 @@ use std::collections::HashSet;
 
 use proxiima_core::catalog::core_tools::membership::AddMemberArgs;
 use proxiima_core::{
-    AccessCeiling, AuthPath, AuthzContext, GoalAccess, GroupId, MemoryKind, OwnerId, Relation,
-    Role, UserId,
+    AccessCeiling, AuthPath, AuthzContext, GoalAccess, GroupId, MemoryKind, OwnerId, OwnerRoles,
+    Relation, Role, UserId,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -178,11 +178,6 @@ fn owner_goal_work_matches_ledger_vectors() {
         vectors::<(GoalWorkPath, bool, bool), bool>("Proxiima.OwnerAuthority.goalWorkAdmitted")
     {
         let (path, works, administers) = row.input;
-        let path = match path {
-            GoalWorkPath::HostBearer => AuthPath::HostBearer,
-            GoalWorkPath::Delegated => AuthPath::Delegated,
-            GoalWorkPath::System => AuthPath::System,
-        };
         let mut role = Role::new(AccessCeiling::None, AccessCeiling::None).unwrap();
         if works {
             role = role.with_goals(GoalAccess::Works);
@@ -190,7 +185,12 @@ fn owner_goal_work_matches_ledger_vectors() {
         if administers {
             role = role.administering();
         }
-        let authz = AuthzContext::for_subject_with_role(subject, [(owner, role)], path);
+        let roles = OwnerRoles::for_subject(subject, [(owner, role)]).unwrap();
+        let authz = match path {
+            GoalWorkPath::HostBearer => AuthzContext::server_resolved(roles, AuthPath::HostBearer),
+            GoalWorkPath::Delegated => AuthzContext::server_resolved(roles, AuthPath::Delegated),
+            GoalWorkPath::System => AuthzContext::unsealed_system_for_tests(roles),
+        };
         assert_eq!(authz.may_work_goals(&owner), row.out);
     }
 }

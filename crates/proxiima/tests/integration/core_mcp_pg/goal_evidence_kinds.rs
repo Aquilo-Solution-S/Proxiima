@@ -282,6 +282,16 @@ impl Env {
         self.built.host().engine()
     }
 
+    /// A System context this runtime's witness sealed.
+    pub(super) fn system(&self) -> proxiima_core::AuthzContext {
+        proxiima_core::AuthzContext::for_system(
+            self.built.system_authority(),
+            proxiima_core::OwnerRoles::empty_for_subject(proxiima_core::UserId::new(
+                uuid::Uuid::now_v7(),
+            )),
+        )
+    }
+
     pub(super) fn authz(&self) -> &ResolvedAuthz {
         &self.authz
     }

@@ -3,12 +3,12 @@ use std::sync::{Arc, Mutex};
 use crate::MemoryKind;
 use crate::access::{AccessCeiling, Relation, Role};
 use crate::authz::{
-    AuthPath, AuthorizationHook, AuthzContext, AuthzInput, AuthzOperation, AuthzOutcome, AuthzVeto,
-    OwnerResolver,
+    AuthPath, AuthProvenance, AuthorizationHook, AuthzContext, AuthzInput, AuthzOperation,
+    AuthzOutcome, AuthzVeto, OwnerResolver,
 };
 use crate::error::ErrorCode;
 use crate::error::ProtocolError;
-use crate::{GroupId, MemoryId, OwnerId, SpiiceRegistry, UserId};
+use crate::{GroupId, MemoryId, OwnerId, OwnerRoles, SpiiceRegistry, UserId};
 
 use super::Engine;
 
@@ -86,7 +86,7 @@ impl AuthorizationHook for RecordingHook {
     fn observe(&self, input: &AuthzInput<'_>, outcome: AuthzOutcome) {
         assert!(matches!(
             input.authz.auth_path(),
-            AuthPath::System | AuthPath::HostBearer
+            AuthProvenance::System | AuthProvenance::HostBearer
         ));
         assert_eq!(
             input.operation,
@@ -204,7 +204,7 @@ async fn a_system_context_writes_only_when_for_system_built_it() {
         crate::storage_ports::WriteAuthority::Memory(MemoryKind::Perspective)
     );
 
-    let forged = AuthzContext::server_resolved(roles.clone(), AuthPath::System);
+    let forged = AuthzContext::unsealed_system_for_tests(roles.clone());
     let error = engine
         .authorize_owner_write(&forged, &owner, MemoryKind::Fact)
         .await
@@ -570,7 +570,8 @@ async fn resolver_remap_still_gates_resolved_owner() {
     let mut registry = SpiiceRegistry::new();
     registry.set_owner_resolver_or_panic_for_tests(Arc::new(StaticResolver { resolved: hidden }));
     let engine = engine_from_registry(registry);
-    let authz = AuthzContext::single_owner(&requested, AuthPath::System);
+    let authz =
+        AuthzContext::unsealed_system_for_tests(OwnerRoles::empty_for_subject(requested.as_user()));
 
     let err = engine
         .authorize_owner_read(&authz, &requested, MemoryKind::Fact)
@@ -586,7 +587,8 @@ async fn veto_hook_denies_otherwise_allowed_request() {
     let mut registry = SpiiceRegistry::new();
     registry.add_authorization_hook(Arc::new(VetoHook));
     let engine = engine_from_registry(registry);
-    let authz = AuthzContext::single_owner(&owner, AuthPath::System);
+    let authz =
+        AuthzContext::unsealed_system_for_tests(OwnerRoles::empty_for_subject(owner.as_user()));
 
     let err = engine
         .authorize_owner_read(&authz, &owner, MemoryKind::Fact)
@@ -607,7 +609,8 @@ async fn observer_records_allowed_and_denied_outcomes() {
         outcomes: outcomes.clone(),
     }));
     let engine = engine_from_registry(registry);
-    let allowed = AuthzContext::single_owner(&owner, AuthPath::System);
+    let allowed =
+        AuthzContext::unsealed_system_for_tests(OwnerRoles::empty_for_subject(owner.as_user()));
     let denied = granted_context(&owner);
 
     engine

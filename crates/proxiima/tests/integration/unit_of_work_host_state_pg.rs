@@ -15,7 +15,7 @@ use proxiima::{
     AuthPath, AuthzContext, ErrorCode, HostStateOutcome, PgHostStateParticipant, Proxiima, Role,
     ServedSurface, company_owner,
 };
-use proxiima_core::{AgentNoteV1, GroupId, OwnerId, UserId};
+use proxiima_core::{AgentNoteV1, GroupId, OwnerId, OwnerRoles, UserId};
 use proxiima_pg_testkit::db_url;
 use split_core_db::clone_split_core_db;
 use sqlx::PgPool;
@@ -1188,7 +1188,10 @@ async fn host_state_and_whole_owner_erase_wait_on_the_same_owner_fence_both_ways
             })?;
 
         let erase_engine = engine.clone();
-        let erase_authz = AuthzContext::for_subject(UserId::new(Uuid::now_v7()), AuthPath::System);
+        let erase_authz = AuthzContext::for_system(
+            built.system_authority(),
+            OwnerRoles::empty_for_subject(UserId::new(Uuid::now_v7())),
+        );
         let erase = tokio::spawn(async move {
             erase_engine
                 .erase_group_owner(&erase_authz, GroupId::new(owner.into_inner()))
@@ -1254,7 +1257,10 @@ async fn host_state_and_whole_owner_erase_wait_on_the_same_owner_fence_both_ways
         proxiima::testkit::leave_sealed_memberships(&pool, &authz).await?;
 
         let erase_engine = engine.clone();
-        let erase_authz = AuthzContext::for_subject(UserId::new(Uuid::now_v7()), AuthPath::System);
+        let erase_authz = AuthzContext::for_system(
+            built.system_authority(),
+            OwnerRoles::empty_for_subject(UserId::new(Uuid::now_v7())),
+        );
         let erase = tokio::spawn(async move {
             erase_engine
                 .erase_group_owner(&erase_authz, GroupId::new(owner.into_inner()))

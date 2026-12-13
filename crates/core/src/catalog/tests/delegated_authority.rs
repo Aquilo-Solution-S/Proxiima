@@ -654,10 +654,11 @@ async fn issue_rejects_non_host_authority_before_store_access() {
     let (subject, owner, store, access) = fixtures();
     let (_engine, service, command) =
         runtime(registry(true), store.clone(), access, ServedSurface::All);
-    let system =
-        AuthzContext::for_subject_with_role(subject, [(owner, Role::editor())], AuthPath::System)
-            .with_expires_at(Some(SystemTime::now() + Duration::from_secs(30)))
-            .with_tool_scope(ToolScope::All);
+    let system = AuthzContext::unsealed_system_for_tests(
+        crate::OwnerRoles::for_subject(subject, [(owner, Role::editor())]).unwrap(),
+    )
+    .with_expires_at(Some(SystemTime::now() + Duration::from_secs(30)))
+    .with_tool_scope(ToolScope::All);
 
     assert!(matches!(
         service.issue(&system, owner, command, Role::editor()).await,

@@ -2716,7 +2716,7 @@ stateDiagram-v2
 - eraseOwnedRows
 - markRemoved
 
-**Authority route**: Outcomes of the shared owner-inverse authority route.
+**Authority route**: Outcomes of the shared owner-inverse authority route. A System context is `sealed` when this engine's runtime witness sealed it; outside core the witness is the only way to a System context, and core's own unsealed one only names provenance to hooks.
 
 - delegated
 - system
@@ -3059,11 +3059,12 @@ stateDiagram-v2
 | authority route | inverse authority |
 | --- | --- |
 | delegated | refuse |
-| system | grant |
+| system (yes) | grant |
+| system (no) | refuse |
 | host (yes) | askHost |
 | host (no) | refuse |
 
-- inverse authority: The system route grants directly, the host route consults its provider when present, and delegated or unconfigured requests are refused.
+- inverse authority: A System context this engine's witness sealed grants directly, the host route consults its provider when present, and delegated, unsealed System or unconfigured requests are refused.
 
 | bulk scope | bulk selection key | grant selection |
 | --- | --- | --- |
@@ -3265,6 +3266,10 @@ stateDiagram-v2
 
 - stores: Whether the entry leaves a pin in the stored row: a named source as `Proxiima.Edges.admitSource` keeps it, a copy where its witness is a captured pin the source row holds, an import as `importEndpoint` keeps it.
 - names nothing: The stored id names no memory row and no erased witness in this store. A copied pin names what a stored pin already named, which is a row or, after an erase, its witness.
+
+✓ **only the witness grants an owner inverse**: Owner export, import and erase are granted outright only to a System context this engine's witness sealed.
+
+`∀ (route : Proxiima.ErasureExport.AuthorityRoute), Proxiima.ErasureExport.inverseAuthority route = Proxiima.ErasureExport.AuthorityAction.grant → route = Proxiima.ErasureExport.AuthorityRoute.system true`
 
 ✓ **stores follows its rules**: `stores` is the three rules it lists, not a fourth: a named pin is kept as `admitSource` keeps it, a copied one where `pinAdmissionWitness` asks for the captured pin it holds, and an imported one unless `importEndpoint` refuses it.
 

@@ -1659,7 +1659,8 @@
   {"out": "system", "in": ["inventory"]}],
  "Proxiima.ErasureExport.inverseAuthority":
  [{"out": "refuse", "in": ["delegated"]},
-  {"out": "grant", "in": ["system"]},
+  {"out": "grant", "in": [{"system": [true]}]},
+  {"out": "refuse", "in": [{"system": [false]}]},
   {"out": "askHost", "in": [{"host": [true]}]},
   {"out": "refuse", "in": [{"host": [false]}]}],
  "Proxiima.ErasureExport.importInverse":

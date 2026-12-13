@@ -72,6 +72,7 @@ pub mod spiice_sdk_conformance;
 pub mod spiice_workers_pg;
 pub mod stamp_follows_pg;
 pub mod stateful_heads_pg;
+pub mod system_witness_pg;
 pub mod unit_of_work_authority_pg;
 pub mod unit_of_work_host_state_pg;
 pub mod unit_of_work_pg;

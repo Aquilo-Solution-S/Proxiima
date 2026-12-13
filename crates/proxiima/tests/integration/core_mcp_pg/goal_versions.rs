@@ -248,10 +248,7 @@ async fn versions_of_an_erased_series_are_not_found() {
             .await?;
         assert_eq!(before["versions"][0]["goal"], version.as_str());
 
-        let system = proxiima_core::AuthzContext::for_subject(
-            UserId::new(Uuid::now_v7()),
-            proxiima_core::AuthPath::System,
-        );
+        let system = env.system();
         let outcome = env
             .engine()
             .erase_personal_owner(

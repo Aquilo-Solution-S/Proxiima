@@ -542,7 +542,7 @@ async fn erase_of_a_read_target_or_its_writer_leaves_no_dangling_pin() {
         );
 
         super::erased_targets::erase_group(
-            built.host().engine(),
+            &built,
             split_db.name(),
             group_id,
             &authz,

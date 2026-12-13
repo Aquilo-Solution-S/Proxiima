@@ -27,8 +27,8 @@ use proxiima_auth_oidc::{OidcAuthConfig, OidcAuthenticator, OidcSubjectMap, Stat
 use proxiima_core::ToolScope;
 use proxiima_core::storage_ports::{MembershipWritePermit, OwnerMembershipAdminPort};
 use proxiima_core::{
-    AuthPath, AuthzContext, Engine, GroupId, MemoryKind, OwnerAccessPort, OwnerId, Relation, Role,
-    SpiiceRegistry, UserId,
+    AuthPath, AuthzContext, Engine, GroupId, MemoryKind, OwnerAccessPort, OwnerId, OwnerRoles,
+    Relation, Role, SpiiceRegistry, UserId,
 };
 use proxiima_mcp::ProxiimaMcpApp;
 use serde_json::json;
@@ -1008,10 +1008,11 @@ async fn imported_versions_and_historical_origin_survive_an_authenticated_mcp_re
     let owner = OwnerId::from(user);
     proxiima_storage_pg::test_fixtures::create_user(source.pool_for_tests(), user).await?;
     let source = Arc::new(source);
-    let engine = Engine::new_or_panic_for_tests(
+    let (engine, witness) = Engine::new_or_panic_for_tests(
         SpiiceRegistry::new().freeze_or_panic_for_tests(),
         Arc::clone(&source).storage_ports(),
-    );
+    )
+    .into_system_authority();
     let versions = archive_history(&engine, user).await?;
     let first = versions[0].memory_id;
     let abstraction = proxiima_storage_pg::test_fixtures::TestDerived::abstraction(first)
@@ -1027,7 +1028,7 @@ async fn imported_versions_and_historical_origin_survive_an_authenticated_mcp_re
     let mut stream = Vec::new();
     engine
         .export_owner(
-            &AuthzContext::for_subject(user, AuthPath::System),
+            &AuthzContext::for_system(&witness, OwnerRoles::empty_for_subject(user)),
             proxiima::OwnerExportTarget::PersonalOwner { user_id: user },
             &mut stream,
         )

@@ -10,8 +10,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use proxiima_core::{
-    AccessCeiling, AuthError, AuthPath, Authenticator, AuthzContext, Credentials, ForwardedReach,
-    GoalAccess, OwnerAccessPort, OwnerId, ToolScope, UserId, WriterAttribution,
+    AccessCeiling, AuthError, AuthPath, AuthProvenance, Authenticator, AuthzContext, Credentials,
+    ForwardedReach, GoalAccess, OwnerAccessPort, OwnerId, ToolScope, UserId, WriterAttribution,
 };
 
 use crate::{
@@ -105,7 +105,7 @@ fn narrowed_by_host(
     token_expires_at: std::time::SystemTime,
 ) -> Result<AuthzContext, AuthError> {
     // `Proxiima.Authentication.hostShape`.
-    if shaped.auth_path() != AuthPath::HostBearer
+    if shaped.auth_path() != AuthProvenance::HostBearer
         || shaped.subject() != resolved.subject()
         || shaped.writer() != resolved.writer()
         || shaped.trusted_model_id() != resolved.trusted_model_id()

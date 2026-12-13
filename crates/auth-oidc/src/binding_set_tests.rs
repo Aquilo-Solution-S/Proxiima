@@ -104,8 +104,8 @@ use aws_lc_rs::signature::{KeyPair as _, RSA_PKCS1_SHA256, RsaKeyPair};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jsonwebtoken::DecodingKey;
 use proxiima_core::{
-    AccessError, ActionName, AuthPath, MemoryKind, OwnerId, OwnerRoles, Role, ScopeKey, ToolName,
-    UserId,
+    AccessError, ActionName, AuthPath, AuthProvenance, MemoryKind, OwnerId, OwnerRoles, Role,
+    ScopeKey, ToolName, UserId,
 };
 use serde::Serialize;
 use uuid::Uuid;
@@ -381,7 +381,7 @@ async fn two_binding_routing_uses_matching_audience() {
         .await
         .expect("agent binding authenticates");
 
-    assert_eq!(ctx.auth_path(), AuthPath::HostBearer);
+    assert_eq!(ctx.auth_path(), AuthProvenance::HostBearer);
     assert!(ctx.may_write(&OwnerId::from(agent_group), MemoryKind::Perspective));
     assert!(allows_leaf(ctx.tool_scope(), "core_goal", "set"));
     assert!(!ctx.tool_scope().allows(&key("core_membership")));
@@ -841,7 +841,7 @@ async fn only_the_bindings_of_the_claimed_issuer_look_up_keys() {
         .authenticate(&Credentials::Bearer(signed(&keys, &claims)))
         .await
         .expect("the owner binding of ISSUER accepts");
-    assert_eq!(ctx.auth_path(), AuthPath::HostBearer);
+    assert_eq!(ctx.auth_path(), AuthProvenance::HostBearer);
     assert_eq!(ctx.verified_claims(), claims.as_object());
     let owner = OwnerId::from(ctx.subject());
     let narrowed = ctx.narrowed_to_owner(owner).expect("own personal owner");

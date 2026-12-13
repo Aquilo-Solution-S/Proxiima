@@ -182,14 +182,14 @@ mod tests {
     #[test]
     fn owner_access_gate_allows_accessible_owner() {
         let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
-        let ctx = AuthzContext::single_owner(&owner, proxiima_core::AuthPath::System);
+        let ctx = AuthzContext::single_owner(&owner, proxiima_core::AuthPath::HostBearer);
         ensure_owner_access(&ctx, &owner).expect("accessible owner passes");
     }
 
     #[test]
     fn owner_access_gate_denies_foreign_owner() {
         let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
-        let ctx = AuthzContext::single_owner(&owner, proxiima_core::AuthPath::System);
+        let ctx = AuthzContext::single_owner(&owner, proxiima_core::AuthPath::HostBearer);
         let foreign = OwnerId::from(UserId::new(Uuid::now_v7()));
         let err = ensure_owner_access(&ctx, &foreign).expect_err("foreign owner denied");
         assert!(matches!(err, BlobError::Denied(_)));
@@ -218,7 +218,7 @@ mod tests {
     #[test]
     fn an_expired_context_reads_and_uploads_nothing() {
         let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
-        let ctx = AuthzContext::single_owner(&owner, proxiima_core::AuthPath::System)
+        let ctx = AuthzContext::single_owner(&owner, proxiima_core::AuthPath::HostBearer)
             .with_expires_at(Some(std::time::SystemTime::UNIX_EPOCH));
         assert!(matches!(
             ensure_owner_access(&ctx, &owner),

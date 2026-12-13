@@ -24,7 +24,7 @@ use crate::text_bounds::check_trimmed_len;
 pub(crate) const MAX_TOOL_ID_CHARS: usize =
     crate::ledger!(Proxiima.Authentication.maxDelegatedCommandChars);
 use crate::{
-    AccessError, ActionName, AuthPath, AuthzContext, CapabilitySet, DelegatedPhase,
+    AccessError, ActionName, AuthProvenance, AuthzContext, CapabilitySet, DelegatedPhase,
     DelegationRuntimeAuthority, OwnerAccessPort, OwnerId, OwnerRoles, ProtocolError, Role,
     ScopeKey, ScopeKeyError, ServedSurface, SpiiceRegistryFrozen, StorageError, ToolName,
     ToolScope, UserId, WriterAttribution,
@@ -627,7 +627,7 @@ impl DelegatedAuthorityService {
 
         let authz = AuthzContext::server_resolved_with_writer(
             OwnerRoles::scoped_to(grant.subject(), expected_owner, effective_role),
-            AuthPath::Delegated,
+            AuthProvenance::Delegated,
             grant.writer(),
         )
         .with_expires_at(Some(grant.expires_at()))
@@ -693,7 +693,8 @@ impl DelegatedAuthorityService {
     fn validate_host_bearer(
         source: &AuthzContext,
     ) -> Result<(UserId, SystemTime), DelegatedAuthorityError> {
-        if source.auth_path() != AuthPath::HostBearer || source.verified_forwarded_owner().is_some()
+        if source.auth_path() != AuthProvenance::HostBearer
+            || source.verified_forwarded_owner().is_some()
         {
             return Err(DelegatedAuthorityError::HostBearerRequired);
         }

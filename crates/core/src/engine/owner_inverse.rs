@@ -1,7 +1,7 @@
 //! Engine owner erase methods — abandonment-only.
 
 use super::Engine;
-use crate::authz::{AuthPath, AuthzContext};
+use crate::authz::{AuthProvenance, AuthzContext};
 use crate::error::ProtocolError;
 use crate::owner_inverse::{
     ArchiveEntry, ArchiveFileError, ArchiveFiles, ArchiveImportError, EraseAuthorization,
@@ -74,13 +74,18 @@ impl Engine {
         )
     }
 
-    /// Shared by erase, export and operator maintenance.
-    /// `Proxiima.ErasureExport.inverseAuthority`.
+    /// Shared by erase, export, import and operator maintenance. A System
+    /// context grants only with this engine's witness seal: core's own
+    /// unsealed hook context and another engine's seal grant nothing.
+    /// `Proxiima.ErasureExport.inverseAuthority`,
+    /// `Proxiima.ErasureExport.only_the_witness_grants_an_owner_inverse`.
     fn authority_for(&self, authz: &AuthzContext) -> Authority<'_> {
         match authz.auth_path() {
-            AuthPath::Delegated => Authority::Settled(false),
-            AuthPath::System => Authority::Settled(true),
-            AuthPath::HostBearer => match &self.storage.owner_inverse.erase_authority {
+            AuthProvenance::Delegated => Authority::Settled(false),
+            AuthProvenance::System => {
+                Authority::Settled(authz.carries_system_authority(&self.system_authority_binding))
+            }
+            AuthProvenance::HostBearer => match &self.storage.owner_inverse.erase_authority {
                 Some(port) => Authority::Ask(port),
                 None => Authority::Settled(false),
             },
@@ -549,7 +554,8 @@ impl Engine {
 
     /// Erase an abandoned group owner and all its owned rows.
     ///
-    /// Requires `OwnerEraseAuthorityPort` approval or [`AuthPath::System`].
+    /// Requires `OwnerEraseAuthorityPort` approval or a System context sealed
+    /// by this engine's [`crate::SystemAuthority`].
     /// Storage rechecks abandonment under lock before deleting.
     ///
     /// # Errors
@@ -617,7 +623,8 @@ impl Engine {
     /// even where the store held nothing of them, so a later write for that
     /// person is refused.
     ///
-    /// Requires `OwnerEraseAuthorityPort` approval or [`AuthPath::System`].
+    /// Requires `OwnerEraseAuthorityPort` approval or a System context sealed
+    /// by this engine's [`crate::SystemAuthority`].
     ///
     /// # Errors
     ///
