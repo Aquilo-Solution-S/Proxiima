@@ -109,6 +109,9 @@ filter_unconventional = true
 commit_preprocessors = [
   # Strip trailing "(#123)" issue/PR suffixes.
   { pattern = '\((\w+\s)?#([0-9]+)\)', replace = "" },
+  # Keep an Upgrade paragraph whole up to the next blank line or trailer,
+  # even where a line such as `Type::Variant` reads as a footer token.
+  { pattern = '(?m)^Upgrade(:| #)', replace_command = 'python3 "$(git rev-parse --show-toplevel)/scripts/check-upgrade-notes.py" --keep-upgrade-paragraphs' },
 ]
 # Type-based grouping for Conventional Commits. The `<!-- N -->` prefixes only
 # set group order; `striptags` removes them before rendering. chore/ci/build/

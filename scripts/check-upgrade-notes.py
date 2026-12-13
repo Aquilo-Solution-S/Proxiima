@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Check candidate Upgrade footers and exercise release-note rendering."""
+"""Check candidate Upgrade footers and exercise release-note rendering.
+
+`--keep-upgrade-paragraphs` is the commit preprocessor cliff.toml runs: it
+reads a commit message on stdin and writes it back with every Upgrade
+paragraph kept whole.
+"""
 from __future__ import annotations
 
 import argparse
@@ -25,8 +30,9 @@ def cliff(*arguments: str, candidate: bool = False) -> str:
 
 
 def written_message(commit: dict) -> str:
-    # Cliff's context carries the message it parsed. A footer value is not that
-    # text: an empty `Upgrade:` takes the next line as its continuation.
+    # Cliff's context carries the message it parsed, after the preprocessors.
+    # A footer value is not that text: an empty `Upgrade:` takes the next line
+    # as its continuation.
     raw = commit.get("raw_message")
     if raw:
         return raw
@@ -34,7 +40,7 @@ def written_message(commit: dict) -> str:
         ["git", "show", "-s", "--format=%B", commit["id"]],
         cwd=ROOT, text=True, capture_output=True, check=True,
     )
-    return shown.stdout
+    return keep_upgrade_paragraphs(shown.stdout)
 
 
 def starts_trailer(line: str) -> bool:
@@ -43,6 +49,22 @@ def starts_trailer(line: str) -> bool:
     if re.match(r"[A-Za-z][A-Za-z0-9+.-]*://", line):
         return line.lower().startswith(("upgrade:", "reviewed-on:"))
     return re.match(r"(?:[\w-]+|BREAKING CHANGE)(?::(?!:)| #)", line) is not None
+
+
+def keep_upgrade_paragraphs(message: str) -> str:
+    # git-cliff's footer parser starts a new footer at any `word:` line, so an
+    # unindented `Type::Variant` would cut the note. An Upgrade paragraph runs
+    # to the next blank line or trailer; indenting its other lines keeps them.
+    lines, inside = [], False
+    for line in message.split("\n"):
+        if not line.strip():
+            inside = False
+        elif starts_trailer(line):
+            inside = re.match(r"Upgrade(?::(?!:)| #)", line) is not None
+        elif inside and not line[0].isspace():
+            line = "  " + line
+        lines.append(line)
+    return "\n".join(lines)
 
 
 def upgrade_error(commit: dict) -> str | None:
@@ -60,26 +82,16 @@ def upgrade_error(commit: dict) -> str | None:
     for item in reversed(footers):
         header = re.escape(item["token"] + item["separator"])
         value = item["value"].strip()
-        pattern = re.compile(rf"^{header}(\s*){re.escape(value)}(\s*)\Z", re.MULTILINE)
+        pattern = re.compile(rf"^{header}(\s*){re.escape(value)}\s*\Z", re.MULTILINE)
         written = pattern.search(message, 0, end)
         if not written:
             return "cannot match the parsed footers to the written message"
-        following, end = end, written.start()
+        end = written.start()
         if item["token"] != "Upgrade":
             continue
         standalone.discard(end)
-        before, after = written.groups()
-        if not value or "\n" in before:
+        if not value or "\n" in written.group(1):
             return "breaking commit has an empty Upgrade: footer"
-        # A blank line ends the written paragraph even when git-cliff
-        # includes later paragraphs in the same parsed value.
-        if after.count("\n") != 1 or re.search(r"\n\s*\n", value):
-            continue
-        line = message[following:].partition("\n")[0]
-        if line and not starts_trailer(line):
-            number = message.count("\n", 0, following) + 1
-            return (f"Upgrade: footer cut at line {number} ({line!r}). "
-                    "Indent the continuation so git-cliff keeps it.")
     if standalone:
         start = min(standalone)
         line = message[start:].partition("\n")[0]
@@ -150,7 +162,8 @@ def self_test() -> None:
     fixtures = [{"commits": [commit for release in parsed for commit in release["commits"]
                               if commit["message"].startswith("fixture")]}]
     assert not validate(fixtures)
-    # A Rust path at the start of a line can become a separate footer.
+    # A Rust path or URI at the start of a line reads as a footer token to
+    # git-cliff; the preprocessor keeps it in the note, and a trailer ends it.
     first = "feat(core)!: fixture cut\n\nUpgrade: Update the client.\n"
     for header, continuation in [
         ("Upgrade:", "`Type::Variant` literal and rebuild."),
@@ -160,26 +173,35 @@ def self_test() -> None:
         ("Upgrade:", "proxiima://memory/{id}?version=head"),
         ("Upgrade:", "x-host://catalog?limit=10"),
     ]:
-        prefix = first + header + " Change every\n"
-        cut = json.loads(cliff("--context", "HEAD..HEAD", "--with-commit", prefix + continuation))
-        failures = validate(cut)
-        assert len(failures) == 1 and "line 5" in failures[0] and continuation in failures[0], failures
-        kept = prefix + "  " + continuation + "\nCo-authored-by: Author <author@example.com>"
-        assert not validate(json.loads(cliff("--context", "HEAD..HEAD", "--with-commit", kept)))
-        assert continuation in cliff("HEAD..HEAD", "--with-commit", kept)
+        for indent in ["", "  "]:
+            kept = (first + header + " Change every\n" + indent + continuation
+                    + "\nCo-authored-by: Author <author@example.com>")
+            assert not validate(json.loads(cliff("--context", "HEAD..HEAD", "--with-commit", kept)))
+            upgrade = cliff("HEAD..HEAD", "--with-commit", kept).split("### Upgrade", 1)[1]
+            assert continuation in upgrade and "author@example.com" not in upgrade, upgrade
+    # d727428d: an unindented multi-line paragraph, a blank line, trailers.
+    paragraph = ("Upgrade: a host that matches `Rejection::Old` (or\n"
+                 "`KeyError::Gone` on a resolver it composes) now receives\n"
+                 "`Rejection::New`; answer it as a retry.")
+    squashed = ("fix(auth-oidc)!: fixture unindented paragraph\n\nThe body.\n\n" + paragraph
+                + "\n\nTesla-Valve: the class is typed.\nTesla-Valve: the match is exhaustive.\n\n"
+                "Co-Authored-By: Author <author@example.com>\n")
+    assert not validate(json.loads(cliff("--context", "HEAD..HEAD", "--with-commit", squashed)))
+    upgrade = cliff("HEAD..HEAD", "--with-commit", squashed).split("### Upgrade", 1)[1]
+    note = paragraph.removeprefix("Upgrade: ").replace("\n", "\n  ")
+    assert f"\n- {note}\n" in upgrade and "Tesla-Valve" not in upgrade, upgrade
     compact = ("feat(core)!: fixture compact\n\nThe old CLI printed:\nUpgrade: disabled\n\n"
                "Upgrade: Adjust settings.\nRefs:123\nUpgrade:Rebuild clients.\nReviewed-on://review.example.org/123")
     assert not validate(json.loads(cliff("--context", "HEAD..HEAD", "--with-commit", compact)))
     # The Example footer consumes the next line, which quotes the first
-    # note. It must neither hide a cut nor supply a different note.
+    # note. It must not supply a different note.
     example = ("feat(core)!: fixture example\n\n* feat(core)!: change layout\n\n"
                "Upgrade: Rebuild\n{continuation}\nRefs:123\n\n* fix(cli): show sample\n\n"
                "Example:\nUpgrade: {quoted}\n\nUpgrade: Restart.")
-    cut = example.format(continuation="`Type::Variant` literals.\n", quoted="Rebuild")
-    failures = validate(json.loads(cliff("--context", "HEAD..HEAD", "--with-commit", cut)))
-    assert len(failures) == 1 and "line 6" in failures[0] and "`Type::Variant`" in failures[0], failures
-    kept = example.format(continuation="", quoted="Disable")
-    assert not validate(json.loads(cliff("--context", "HEAD..HEAD", "--with-commit", kept)))
+    for continuation, quoted in [("`Type::Variant` literals.\n", "Rebuild"), ("", "Disable")]:
+        kept = example.format(continuation=continuation, quoted=quoted)
+        assert not validate(json.loads(cliff("--context", "HEAD..HEAD", "--with-commit", kept)))
+        assert continuation.strip() in cliff("HEAD..HEAD", "--with-commit", kept).split("### Upgrade", 1)[1]
     # Across a blank line, an Upgrade paragraph must be parsed as its own
     # note, even when the previous footer consumes the paragraph as a value.
     for note in ["Upgrade: Replace\n`Type::Variant` fields.", "Upgrade:", "Upgrade #123"]:
@@ -243,7 +265,7 @@ def self_test() -> None:
     unmatched = cliff("--unreleased", "--with-commit",
                       "feat(core)!: fixture unmatched\n\nUpgrade: run `a <b> and <c>.")
     assert "- run `a &lt;b> and &lt;c>.\n" in unmatched, unmatched
-    print("upgrade notes: parser, breaking-only rendering, continuation, truncation, missing, empty, empty-squash, two-note and squash footer fixtures passed")
+    print("upgrade notes: parser, breaking-only rendering, continuation, unindented paragraph, missing, empty, empty-squash, two-note and squash footer fixtures passed")
 
 
 def main() -> int:
@@ -251,9 +273,12 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--self-test", action="store_true")
     mode.add_argument("--range", dest="commit_range", metavar="BASE..TIP")
+    mode.add_argument("--keep-upgrade-paragraphs", action="store_true")
     args = parser.parse_args()
     try:
-        if args.self_test:
+        if args.keep_upgrade_paragraphs:
+            sys.stdout.write(keep_upgrade_paragraphs(sys.stdin.read()))
+        elif args.self_test:
             self_test()
         else:
             failures = validate(json.loads(cliff("--context", "--", args.commit_range, candidate=True)))
