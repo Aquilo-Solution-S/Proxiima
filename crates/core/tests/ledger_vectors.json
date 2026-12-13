@@ -1319,6 +1319,10 @@
   {"out": "none", "in": ["furtherCap"]},
   {"out": "dropCounters", "in": ["lastLift"]},
   {"out": "none", "in": ["furtherLift"]}],
+ "Proxiima.HolderCaps.commitDoes":
+ [{"out": {"refusesOverCap": true, "counts": true}, "in": ["theEnginesCommit"]},
+  {"out": {"refusesOverCap": false, "counts": true},
+   "in": ["theHostsOwnCommit"]}],
  "Proxiima.HolderCaps.adminRowWriteAdmitted":
  [{"out": false, "in": [true, "endOrLowerAdmin"]},
   {"out": true, "in": [true, "other"]},

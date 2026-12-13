@@ -9,12 +9,14 @@ use proxiima_core::owner_inverse::{EraseAuthorization, OwnerEraseTarget, OwnerSu
 use proxiima_core::storage_ports::{
     MemoryAuthoringPort, OwnerInversePort, OwnerTransferPort, OwnerWritePermit,
 };
+use proxiima_core::test_fixtures::authenticated_context;
 use proxiima_core::{
-    EntityId, MemoryKind, OwnerId, SpiiceRegistry, StorageError, StorageRule, UserId, WriteSpaces,
+    AuthPath, AuthzContext, Engine, EntityId, GroupId, MemoryKind, OwnerId, Relation, Role,
+    SpiiceRegistry, StorageError, StorageRule, UserId, WriteSpaces,
 };
 use proxiima_pg_testkit::DbGuard;
 use proxiima_storage_pg::access::owner_registry::ensure_owner_row;
-use proxiima_storage_pg::test_fixtures::{TestMemory, fresh_pg};
+use proxiima_storage_pg::test_fixtures::{TestMemory, add_member, create_group, fresh_pg};
 use proxiima_storage_pg::verbs::forget::{MemoryColdStore, erase_memory, erase_memory_series};
 use proxiima_storage_pg::{
     HolderCap, HolderHoldings, PgHostStateEraseContext, PgStorage, commit_with_holder_caps,
@@ -1884,5 +1886,124 @@ async fn an_upload_an_evolution_moves_onto_a_cited_blob_is_charged_again() -> Te
     commit_with_holder_caps(tx).await?;
     assert_eq!(counters(&pg, owner).await?.cited_bytes, 90);
     assert_counters_equal_recount(&pg, &[owner], "an upload moved onto a cited blob").await?;
+    Ok(())
+}
+
+/// A person at their cap, who administers a group holding one memory, and the
+/// engine's prepared move of the whole group into the person's own space: the
+/// state a host redoes a group move from, after the destination reached its
+/// cap by other means.
+struct MoveIntoCap {
+    pg: PgStorage,
+    _guard: DbGuard,
+    engine: Engine,
+    group: GroupId,
+    destination: OwnerId,
+}
+
+async fn move_into_a_destination_at_its_cap() -> TestResult<MoveIntoCap> {
+    let (pg, guard) = fixture().await;
+    let person = UserId::new(Uuid::now_v7());
+    let destination = OwnerId::from(person);
+    let group = GroupId::new(Uuid::now_v7());
+    create_group(pg.pool_for_tests(), group).await?;
+    add_member(pg.pool_for_tests(), group, person, Relation::Admin).await?;
+    TestMemory::fact().create(&pg, OwnerId::from(group)).await?;
+    TestMemory::fact().create(&pg, destination).await?;
+    let mut conn = pg.pool_for_tests().acquire().await?;
+    ensure_owner_row(&mut conn, &destination).await?;
+    set_cap(
+        &pg,
+        destination,
+        HolderCap {
+            memories: Some(1),
+            cited_bytes: None,
+        },
+    )
+    .await?;
+    assert_eq!(held(&pg, destination).await?.memories, 1, "at its cap");
+    let engine = Engine::new_or_panic_for_tests(
+        SpiiceRegistry::new().freeze_or_panic_for_tests(),
+        Arc::new(pg.clone()).storage_ports(),
+    );
+    Ok(MoveIntoCap {
+        pg,
+        _guard: guard,
+        engine,
+        group,
+        destination,
+    })
+}
+
+impl MoveIntoCap {
+    /// The complete move and the emptying of the group on one platform
+    /// transaction, as a host redoes a committed move, left uncommitted.
+    async fn move_whole_group(&self) -> TestResult<Transaction<'static, Postgres>> {
+        let authz = authenticated_context(AuthzContext::for_subject_with_role(
+            UserId::new(self.destination.into_inner()),
+            [(OwnerId::from(self.group), Role::admin())],
+            AuthPath::HostBearer,
+        ));
+        let movement = self.engine.prepare_group_move(&authz, self.group).await?;
+        let platform = self.pg.platform_scope_for_host();
+        let mut tx = platform.begin().await?;
+        assert_eq!(
+            platform
+                .move_whole_group_to_personal_on(&mut tx, &movement)
+                .await?,
+            1
+        );
+        proxiima_storage_pg::empty_group(&mut tx, self.group).await?;
+        Ok(tx)
+    }
+}
+
+/// `Proxiima.HolderCaps.commitDoes` for
+/// `Proxiima.HolderCaps.CommittedBy.theHostsOwnCommit`: a host that redoes a
+/// state it had already accepted commits it itself, and no cap refuses it
+/// (`Proxiima.HolderCaps.a_hosts_own_commit_refuses_nothing`). The holder then
+/// stands over the cap with counters at a recount
+/// (`Proxiima.HolderCaps.every_commit_counts`), and its next adding write is
+/// refused.
+#[tokio::test]
+async fn a_hosts_own_commit_of_a_group_move_into_a_destination_at_its_cap_commits() -> TestResult {
+    let w = move_into_a_destination_at_its_cap().await?;
+
+    w.move_whole_group().await?.commit().await?;
+
+    assert_eq!(
+        held(&w.pg, w.destination).await?.memories,
+        2,
+        "over the cap"
+    );
+    assert_counters_equal_recount(&w.pg, &[w.destination], "the host's own commit").await?;
+    let refused = TestMemory::fact()
+        .create(&w.pg, w.destination)
+        .await
+        .expect_err("the next adding write of a holder over its cap");
+    assert_eq!(refused_rule(&refused), &StorageRule::HolderCapMemories);
+    Ok(())
+}
+
+/// The pair of the test above, for
+/// `Proxiima.HolderCaps.CommittedBy.theEnginesCommit`
+/// (`Proxiima.HolderCaps.commitDoes` refuses over the cap): the same move
+/// committed through [`commit_with_holder_caps`] is refused and leaves the
+/// group where it was.
+#[tokio::test]
+async fn the_same_group_move_committed_through_the_holder_check_is_refused() -> TestResult {
+    let w = move_into_a_destination_at_its_cap().await?;
+
+    let refused = commit_with_holder_caps(w.move_whole_group().await?)
+        .await
+        .expect_err("a transfer in is an adding event for a destination at its cap");
+
+    assert_eq!(refused_rule(&refused), &StorageRule::HolderCapMemories);
+    assert_eq!(
+        held(&w.pg, w.destination).await?.memories,
+        1,
+        "nothing moved"
+    );
+    assert_counters_equal_recount(&w.pg, &[w.destination], "the refused move").await?;
     Ok(())
 }
