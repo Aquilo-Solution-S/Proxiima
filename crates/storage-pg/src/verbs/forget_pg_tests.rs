@@ -573,8 +573,32 @@ async fn a_physical_erase_waits_for_a_schema_evolutions_tables_before_it_takes_t
     result.expect("erase first locks");
 }
 
+/// The advisory lock modes a waiting transaction asks for under `name`.
+async fn advisory_waits_on(pool: &sqlx::PgPool, name: &str) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT l.mode
+           FROM pg_locks l, LATERAL (SELECT hashtextextended($1, 0) AS key) k
+          WHERE l.locktype = 'advisory' AND NOT l.granted
+            AND l.classid::bigint = ((k.key >> 32) & 4294967295)
+            AND l.objid::bigint = (k.key & 4294967295)",
+    )
+    .bind(name)
+    .fetch_all(pool)
+    .await
+}
+
+/// The erase wins the hot handle in the order `begin_series_erase` takes:
+/// its fences first, the owner's exclusively
+/// (`Proxiima.SchemaEvolution.eraseFenceOrder`), then the series handle. An
+/// append takes its owner's fence shared before it reads the series head
+/// (`take_admission_fences`), so it queues at the fence, never prepares
+/// against the version the erase removes, and lands after the erase as the
+/// only version of the series. Neither side meets a deadlock: holding the
+/// handle before the exclusive fence would form one with the append's
+/// shared fence, and PostgreSQL's choice of victim would decide the test
+/// (#857).
 #[tokio::test]
-async fn series_erase_wins_hot_handle_and_append_retries_then_survives() {
+async fn series_erase_wins_hot_handle_and_queued_append_survives() {
     let db_name = format!("proxiima_test_{}", Uuid::now_v7().simple());
     if let Err(e) = create_core_db(&db_name).await {
         panic!("PG required for tests but admin connect failed: {e}");
@@ -589,6 +613,9 @@ async fn series_erase_wins_hot_handle_and_append_retries_then_survives() {
         let first_t = first.memory_id.into_inner();
 
         let mut erase_holder = pool.begin().await?;
+        erase_context(surfaces())
+            .lock_before_physical_erase(&mut erase_holder, &owner)
+            .await?;
         lock_memory_handles_tx(&mut erase_holder, &[first.handle]).await?;
         let append_pool = pool.clone();
         let append_owner = owner;
@@ -598,6 +625,23 @@ async fn series_erase_wins_hot_handle_and_append_retries_then_survives() {
             append_in_own_transaction(&append_pool, append_owner, append_draft).await
         });
         wait_for_advisory_waiters(pool, 1).await?;
+        // `Proxiima.Admission.memoryLockOrder` follows the owner fence: the
+        // append waits there, not on the handle.
+        assert_eq!(
+            advisory_waits_on(
+                pool,
+                &format!("proxiima-owner-fence:{}", owner.into_inner())
+            )
+            .await?,
+            ["ShareLock"],
+            "the append queues at its owner's fence"
+        );
+        assert!(
+            advisory_waits_on(pool, &format!("proxiima-memory-handle:{}", first.handle))
+                .await?
+                .is_empty(),
+            "the append takes no handle before its owner's fence"
+        );
 
         let (erased, _) = erase_memory_series(
             &mut erase_holder,
@@ -609,18 +653,11 @@ async fn series_erase_wins_hot_handle_and_append_retries_then_survives() {
         .await?;
         assert_eq!(erased, 1);
         erase_holder.commit().await?;
-        let append_result = tokio::time::timeout(std::time::Duration::from_secs(10), append)
+        let survivor = tokio::time::timeout(std::time::Duration::from_secs(10), append)
             .await?
-            .expect("the record restores");
-        let append_err = append_result.expect_err("stale append must retry");
-        assert!(
-            matches!(append_err, StorageError::Retryable(_)),
-            "append was prepared against the erased head: {append_err:?}"
-        );
+            .expect("the record restores")?;
+        assert_ne!(survivor.memory_id.into_inner(), first_t);
 
-        let mut retry_draft = draft(None);
-        retry_draft.handle = Some(first.handle);
-        let survivor = pg.ingest_fact_atomic(&permit, &retry_draft, None).await?;
         let head_t: Uuid =
             sqlx::query_scalar("SELECT t FROM proxiima_core.memory_head WHERE handle = $1")
                 .bind(first.handle)
@@ -639,6 +676,104 @@ async fn series_erase_wins_hot_handle_and_append_retries_then_survives() {
     .await;
     let _ = drop_db(&db_name).await;
     result.expect("hot erase-before-append linearization failed");
+}
+
+/// An append that read the series head and then waited on the handle while
+/// another append moved that head retries (`validate_prepared_memory_head`)
+/// instead of materializing against the stale head, then lands on retry.
+/// Both appends hold their owner's fence shared, so this is the interleaving
+/// in which a prepared head goes stale; a series erase, which takes that
+/// fence exclusively, cannot produce it.
+#[tokio::test]
+async fn series_append_wins_hot_handle_and_stale_append_retries_then_survives() {
+    let db_name = format!("proxiima_test_{}", Uuid::now_v7().simple());
+    if let Err(e) = create_core_db(&db_name).await {
+        panic!("PG required for tests but admin connect failed: {e}");
+    }
+    let url = db_url(&db_name);
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let pg = PgStorage::connect_for_tests(url.clone()).await?;
+        let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+        let permit = OwnerWritePermit::new_for_tests(owner, MemoryKind::Fact);
+        let pool = pg.pool_for_tests();
+        let first = pg.ingest_fact_atomic(&permit, &draft(None), None).await?;
+
+        // The winner holds what an admission holds before its head moves:
+        // the owner fence shared, then the handle.
+        let mut winner = pool.begin().await?;
+        crate::access::fences::lock_owner_fence_shared_tx(&mut winner, &owner).await?;
+        lock_memory_handles_tx(&mut winner, &[first.handle]).await?;
+        let append_pool = pool.clone();
+        let append_owner = owner;
+        let mut stale_draft = draft(None);
+        stale_draft.handle = Some(first.handle);
+        let stale = tokio::spawn(async move {
+            append_in_own_transaction(&append_pool, append_owner, stale_draft).await
+        });
+        wait_for_advisory_waiters(pool, 1).await?;
+        assert_eq!(
+            advisory_waits_on(pool, &format!("proxiima-memory-handle:{}", first.handle)).await?,
+            ["ExclusiveLock"],
+            "the stale append read the head and waits on the handle"
+        );
+
+        let mut winner_draft = draft(None);
+        winner_draft.handle = Some(first.handle);
+        let moved = ingest_fact_timeseries(
+            &mut winner,
+            crate::verbs::memory_timeseries::MemoryAdmissionDraft {
+                store_number: 1,
+                natural_key: None,
+                owner: permit.owner(),
+                writer: crate::test_fixtures::writer(),
+                draft: &winner_draft,
+                origins: &[],
+                references: &[],
+                sidecar_tables: &[],
+                scopes: &[],
+                reads: &proxiima_core::BoundReadSet::default(),
+            },
+            None,
+        )
+        .await?;
+        winner.commit().await?;
+        let stale_result = tokio::time::timeout(std::time::Duration::from_secs(10), stale)
+            .await?
+            .expect("the record restores");
+        let stale_err = stale_result.expect_err("stale append must retry");
+        assert!(
+            matches!(&stale_err, StorageError::Retryable(reason)
+                if reason.contains("head changed while preparing admission")),
+            "append was prepared against the moved head, not aborted as a deadlock: {stale_err:?}"
+        );
+
+        let mut retry_draft = draft(None);
+        retry_draft.handle = Some(first.handle);
+        let survivor = pg.ingest_fact_atomic(&permit, &retry_draft, None).await?;
+        let head_t: Uuid =
+            sqlx::query_scalar("SELECT t FROM proxiima_core.memory_head WHERE handle = $1")
+                .bind(first.handle)
+                .fetch_one(pool)
+                .await?;
+        assert_eq!(head_t, survivor.memory_id.into_inner());
+        let versions: Vec<Uuid> =
+            sqlx::query_scalar("SELECT t FROM proxiima_core.memory WHERE handle = $1 ORDER BY t")
+                .bind(first.handle)
+                .fetch_all(pool)
+                .await?;
+        assert_eq!(
+            versions,
+            [
+                first.memory_id.into_inner(),
+                moved.memory_id.into_inner(),
+                survivor.memory_id.into_inner()
+            ]
+        );
+        Ok(())
+    }
+    .await;
+    let _ = drop_db(&db_name).await;
+    result.expect("hot append-before-append linearization failed");
 }
 
 /// A hard erase takes a memory's other-store origins (0029) with it: no
