@@ -188,6 +188,39 @@ fn a_system_context_seals_the_writer_the_host_attested() {
     );
 }
 
+/// What a resolver or hook is shown of a sealed context keeps its subject,
+/// writer, roles and provenance, and loses only the seal
+/// (`Proxiima.ErasureExport.shownRoute`).
+#[test]
+fn a_shown_context_loses_only_the_seal() {
+    let binding = SystemAuthorityBinding::fresh();
+    let authority = SystemAuthority::new(binding.clone());
+    let subject = UserId::new(uuid::Uuid::now_v7());
+    let group = OwnerId::from(GroupId::new(uuid::Uuid::now_v7()));
+    let roles = OwnerRoles::for_subject(subject, [(group, Role::admin())]).expect("roles");
+    let writer = WriterAttribution {
+        by: uuid::Uuid::now_v7(),
+        via: Some(uuid::Uuid::now_v7()),
+    };
+    let sealed = AuthzContext::for_system_with_writer(&authority, roles, writer);
+
+    let shown = sealed.shown();
+
+    assert!(sealed.carries_system_authority(&binding));
+    assert!(
+        !shown.carries_system_authority(&binding),
+        "the seal is gone"
+    );
+    assert_eq!(shown.auth_path(), AuthProvenance::System);
+    assert_eq!(shown.subject(), subject);
+    assert_eq!(shown.role_for_owner(&group), Some(Role::admin()));
+    assert_eq!(shown.writer(), writer);
+    assert_eq!(shown.owner_scope().map(OwnerScope::writer), Some(writer));
+    let mut unsealed = sealed.clone();
+    unsealed.system_binding = None;
+    assert_eq!(*shown, unsealed, "nothing but the seal differs");
+}
+
 #[test]
 fn insecure_single_owner_scope_cannot_expand_beyond_its_owner() {
     // With bare owner ids the synthetic subject's own id *is* the owner,
