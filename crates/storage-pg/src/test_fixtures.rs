@@ -248,7 +248,9 @@ pub async fn stage_previous_head(
              CHECK (((state = ANY (ARRAY['Achieved'::proxiima_core.goal_state, 'Abandoned'::proxiima_core.goal_state])) = (close_fact_t IS NOT NULL)))",
         "ALTER TABLE proxiima_core.goal_change_v1
              DROP CONSTRAINT goal_change_v1_parent_chk,
-             DROP CONSTRAINT goal_change_v1_pending_chk",
+             DROP CONSTRAINT goal_change_v1_pending_chk,
+             DROP CONSTRAINT goal_change_v1_reason_chk,
+             DROP COLUMN reason",
         "CREATE TYPE proxiima_core.goal_change_kind_prev AS ENUM
              ('set', 'modify', 'decompose_child', 'pause', 'resume', 'abandon', 'achieve')",
         "ALTER TABLE proxiima_core.goal_change_v1

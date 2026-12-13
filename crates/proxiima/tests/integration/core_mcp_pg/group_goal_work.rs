@@ -114,6 +114,7 @@ async fn group_members_work_group_goals_without_writing_group_memory() {
             serde_json::json!({
                 "action": "pause", "space": space, "goal": modified,
                 "pending": "keep",
+                "reason": "waiting on review",
             }),
         )
         .await

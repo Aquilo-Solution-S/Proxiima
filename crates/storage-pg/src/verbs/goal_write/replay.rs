@@ -68,6 +68,8 @@ struct TransitionBody {
     authorship: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pending: Option<ReplayPendingWork>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<proxiima_core::PauseReason>,
 }
 
 #[derive(Debug)]
@@ -78,7 +80,7 @@ impl Serialize for ReplayTransitionKind {
     where
         S: Serializer,
     {
-        serializer.serialize_str(match self.0 {
+        serializer.serialize_str(match &self.0 {
             GoalTransitionKind::Start => "start",
             GoalTransitionKind::Release => "release",
             GoalTransitionKind::Pause { .. } => "pause",
@@ -259,13 +261,15 @@ impl ReplayVerb {
     /// declares takes its next version, so the retry of a declaration an
     /// earlier release stored answers
     /// [`StorageError::ReplayStoredByEarlierRelease`] instead of a false
-    /// conflict or a false replay. Revisions name their motivations,
-    /// decomposition children their whole request, and transitions their
-    /// transition kind since version 2.
+    /// conflict or a false replay. Revisions name their motivations and
+    /// decomposition children their whole request since version 2; transitions
+    /// name their transition kind since version 2 and pause `reason` since
+    /// version 3.
     const fn version(self) -> u8 {
         match self {
             Self::Create | Self::Achieve => 1,
-            Self::Transition | Self::Modify | Self::DecomposeChild => 2,
+            Self::Modify | Self::DecomposeChild => 2,
+            Self::Transition => 3,
         }
     }
 }
@@ -416,6 +420,8 @@ struct StoredTransitionBody {
     authorship: StoredAuthorship,
     #[serde(skip_serializing_if = "Option::is_none")]
     pending: Option<StoredPendingWork>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<proxiima_core::PauseReason>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -649,21 +655,23 @@ pub(super) fn transition_replay_declaration(
     req: &TransitionGoalAtomicRequest<'_>,
 ) -> ReplayDeclaration {
     let prior = req.prior_goal_id.into_inner();
-    let pending = match req.transition {
-        GoalTransitionKind::Pause { pending } => Some(pending),
+    let (pending, reason) = match &req.transition {
+        GoalTransitionKind::Pause { pending, reason } => (Some(*pending), Some(reason.clone())),
         GoalTransitionKind::Start
         | GoalTransitionKind::Release
         | GoalTransitionKind::Resume
-        | GoalTransitionKind::Abandon => None,
+        | GoalTransitionKind::Abandon => (None, None),
     };
-    // `Proxiima.Goals.replayIdentity`. Only pause declares `pending`; `transition` distinguishes
-    // transitions that share a destination state (such as `resume` and `release`).
+    // `Proxiima.Goals.replayIdentity`. Only pause declares `pending` and `reason`;
+    // `transition` distinguishes transitions that share a destination state (such as `resume` and
+    // `release`).
     replay_declaration(ReplayCommand::Transition(TransitionBody {
         prior_goal_id: prior,
-        transition: ReplayTransitionKind(req.transition),
+        transition: ReplayTransitionKind(req.transition.clone()),
         next_state: ReplayGoalState(req.transition.next_state()),
         authorship: authorship_declaration(&req.authorship),
         pending: pending.map(ReplayPendingWork),
+        reason,
     }))
 }
 

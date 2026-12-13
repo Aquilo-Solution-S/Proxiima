@@ -28,6 +28,7 @@ async fn transition(env: &Env, goal: &str, state: &str) -> TestResult<String> {
     let mut args = json!({"action": state, "goal": goal});
     if state == "pause" {
         args["pending"] = json!("keep");
+        args["reason"] = json!("blocked");
     }
     handle_of(&env.call("core_goal", args).await?)
 }

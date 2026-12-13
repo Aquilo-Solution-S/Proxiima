@@ -465,6 +465,7 @@ async fn idempotency_rule_table() -> TestResult {
     let tr_args = serde_json::json!({
         "action": "pause", "goal": gh,
         "pending": "keep",
+        "reason": "waiting on review",
         "idempotency_key": "goal-tr-k",
     });
     let gt = call("core_goal", tr_args.clone()).await?;
@@ -479,6 +480,7 @@ async fn idempotency_rule_table() -> TestResult {
         serde_json::json!({
             "action": "pause", "goal": gth,
             "pending": "discard",
+            "reason": "waiting on review",
             "idempotency_key": "goal-tr-k",
         }),
     )

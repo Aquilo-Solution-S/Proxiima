@@ -274,6 +274,7 @@ impl Tree {
             prior,
             GoalTransitionKind::Pause {
                 pending: PendingWork::Keep,
+                reason: proxiima_core::PauseReason::new("blocked").expect("valid reason"),
             },
             request,
         )

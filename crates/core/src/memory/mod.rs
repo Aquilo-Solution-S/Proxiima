@@ -5,7 +5,8 @@ pub mod payloads;
 pub use payloads::{
     AgentDerivationV1, AgentNoteV1, GoalChange, GoalChangeColumnsError, GoalChangeKind,
     GoalChangeV1, InterpretationConfidence, InterpretationV1, InvalidInterpretationConfidence,
-    MisalignedInterpretationSubjects, PendingWork, Speaker, UploadV1, UtteranceV1, WriteActV1,
+    InvalidPauseReason, MAX_GOAL_PAUSE_REASON_CHARS, MisalignedInterpretationSubjects, PauseReason,
+    PendingWork, Speaker, UNRECORDED_PAUSE_REASON, UploadV1, UtteranceV1, WriteActV1,
 };
 
 use crate::SpiiceRegistry;

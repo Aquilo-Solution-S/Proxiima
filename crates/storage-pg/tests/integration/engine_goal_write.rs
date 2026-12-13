@@ -300,6 +300,8 @@ async fn a_hook_sees_each_goal_write_under_its_declared_need() -> TestResult {
                 prior_goal_id: modified.goal_id,
                 transition: GoalTransitionKind::Pause {
                     pending: PendingWork::Keep,
+                    reason: proxiima_core::PauseReason::new("waiting on input")
+                        .expect("valid reason"),
                 },
                 authorship: GoalAuthorship::User,
                 request_id: request_id("need-transition"),

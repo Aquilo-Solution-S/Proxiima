@@ -116,6 +116,9 @@ def titleMax : Nat := 240
 /-- The largest trimmed Goal prompt in characters. -/
 def textMax : Nat := 20000
 
+/-- The largest trimmed Goal pause reason in characters. -/
+def pauseReasonMax : Nat := 1000
+
 /-- The largest number of children in one decompose request. -/
 def decomposeChildMax : Nat := 50
 
@@ -206,7 +209,7 @@ inductive ReplayField where
   | writeAct
   deriving DecidableEq
 
-/-- Replay seals the command, including any pause disposition, and excludes attempt attribution. -/
+/-- Replay seals the command, including any pause disposition and reason, and excludes attempt attribution. -/
 def replayIdentity : ReplayField → Bool
   | .command | .expectedHead | .authorCategory => true
   | .sessionSelf | .writeAct => false
@@ -268,14 +271,14 @@ def changeFactRead : (readsFacts readsGoals : Bool) → Bool
 inductive ChangeFields where
   | plain
   | parent
-  | pending
+  | pause
   deriving DecidableEq
 
-/-- Decomposition alone carries the parent revision and pause alone carries a pending disposition. -/
+/-- Decomposition alone carries the parent revision and pause alone carries a pending disposition and reason. -/
 def changeFields : Event → ChangeFields
   | .set | .modify | .start | .release | .resume | .achieve | .abandon => .plain
   | .decompose => .parent
-  | .pause .keep | .pause .discard => .pending
+  | .pause .keep | .pause .discard => .pause
 
 /-- The title or prompt’s length after trimming surrounding Unicode White_Space. -/
 inductive TrimmedDisplayLength where
@@ -284,7 +287,7 @@ inductive TrimmedDisplayLength where
   | oversized
   deriving DecidableEq
 
-/-- The Rust input boundary uses str::trim, counts the remaining Unicode scalar values and admits a title or prompt with length from one through its field limit. -/
+/-- The Rust input boundary uses str::trim, counts the remaining Unicode scalar values and admits a title, prompt or pause reason with length from one through its field limit. -/
 def displayAdmitted : TrimmedDisplayLength → Bool
   | .withinBound => true
   | .blank | .oversized => false

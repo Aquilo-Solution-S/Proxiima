@@ -254,6 +254,8 @@ async fn external_goal_editor_can_create_and_revise_bound_perspective() {
                 prior_goal_id: started.goal_id,
                 transition: GoalTransitionKind::Pause {
                     pending: PendingWork::Keep,
+                    reason: proxiima_core::PauseReason::new("pause goal work")
+                        .expect("valid reason"),
                 },
                 authorship: GoalAuthorship::User,
                 request_id: IdempotencyKey::new("pause-goal-work").expect("key"),

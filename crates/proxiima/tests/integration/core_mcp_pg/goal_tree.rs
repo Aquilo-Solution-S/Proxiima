@@ -121,6 +121,7 @@ async fn abandon_on_a_paused_goal_is_one_write() {
             });
             if action == "pause" {
                 args["pending"] = serde_json::json!("keep");
+                args["reason"] = serde_json::json!("blocked");
             }
             env.call("core_goal", args)
         };
@@ -175,6 +176,7 @@ async fn each_lifecycle_action_refuses_a_head_in_the_wrong_state() {
             });
             if action == "pause" {
                 args["pending"] = serde_json::json!("discard");
+                args["reason"] = serde_json::json!("blocked");
             }
             env.call("core_goal", args)
         };
@@ -260,6 +262,7 @@ async fn abandon_on_a_paused_parent_waits_for_its_children() {
             });
             if action == "pause" {
                 args["pending"] = serde_json::json!("keep");
+                args["reason"] = serde_json::json!("blocked");
             }
             env.call("core_goal", args)
         };

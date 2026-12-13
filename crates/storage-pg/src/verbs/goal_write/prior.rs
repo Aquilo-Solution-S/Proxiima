@@ -112,7 +112,7 @@ pub(super) async fn validate_active_head(
 
 pub(super) fn validate_goal_transition(
     prior: GoalState,
-    transition: GoalTransitionKind,
+    transition: &GoalTransitionKind,
 ) -> Result<GoalState, StorageError> {
     transition.from_state(prior).ok_or_else(|| {
         StorageError::ConstraintViolation(format!(

@@ -11,12 +11,97 @@
 //! Storage composes the payload inside the goal transaction, because the new
 //! version's `t` and the series handle are minted there.
 
+use crate::text_bounds::{TrimmedLenViolation, check_trimmed_len};
 use crate::verbs::goal_write::GoalState;
 use crate::{
     DurablePayloadBuilder, FactPayload, GoalId, KeyField, PayloadDisplay, PayloadKeyBuilder,
     PayloadProjection,
 };
 use serde::{Deserialize, Serialize};
+
+/// The largest trimmed Goal pause reason in characters (`Proxiima.Goals.pauseReasonMax`).
+pub const MAX_GOAL_PAUSE_REASON_CHARS: usize = crate::ledger!(Proxiima.Goals.pauseReasonMax);
+
+/// Person-facing label shown when a pre-migration pause row carries no stored reason.
+pub const UNRECORDED_PAUSE_REASON: &str = "not recorded";
+
+/// Why a [`PauseReason`] could not be built (`Proxiima.Goals.displayAdmitted`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("{}", .0.reason("reason"))]
+pub struct InvalidPauseReason(pub TrimmedLenViolation);
+
+/// Why a goal is paused: trimmed, non-blank, and at most [`MAX_GOAL_PAUSE_REASON_CHARS`] chars.
+///
+/// The only way to build one is [`PauseReason::new`] (or deserializing a string through it):
+///
+/// ```
+/// use proxiima_core::PauseReason;
+///
+/// let reason = PauseReason::new("  waiting on an external decision  ").unwrap();
+/// assert_eq!(reason.as_str(), "waiting on an external decision");
+/// ```
+///
+/// ```compile_fail
+/// let _ = proxiima_core::PauseReason(String::from(""));
+/// ```
+///
+/// ```compile_fail
+/// let _: proxiima_core::PauseReason = Default::default();
+/// ```
+///
+/// ```compile_fail
+/// let _ = proxiima_core::PauseReason::from(String::from(""));
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct PauseReason(String);
+
+impl PauseReason {
+    /// Maximum trimmed character count (`Proxiima.Goals.pauseReasonMax`).
+    pub const MAX_CHARS: usize = MAX_GOAL_PAUSE_REASON_CHARS;
+
+    /// Trim and validate a pause reason (`Proxiima.Goals.displayAdmitted`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidPauseReason`] when `raw` is blank after trimming or
+    /// exceeds [`Self::MAX_CHARS`] characters.
+    pub fn new(raw: impl Into<String>) -> Result<Self, InvalidPauseReason> {
+        let raw = raw.into();
+        let trimmed = check_trimmed_len(&raw, Self::MAX_CHARS).map_err(InvalidPauseReason)?;
+        Ok(Self(trimmed.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl TryFrom<String> for PauseReason {
+    type Error = InvalidPauseReason;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        Self::new(raw)
+    }
+}
+
+impl AsRef<str> for PauseReason {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl std::fmt::Display for PauseReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// What a pause does with the work a scheduler already queued for the goal.
 ///
@@ -57,14 +142,14 @@ impl PendingWork {
     }
 }
 
-/// What a goal write did. Closed: `pending` exists only on [`Self::Pause`]
-/// and `parent` only on [`Self::DecomposeChild`], so the other variants
-/// cannot carry them.
+/// What a goal write did. Closed: `pending` and `reason` exist only on
+/// [`Self::Pause`] and `parent` only on [`Self::DecomposeChild`], so the other
+/// variants cannot carry them.
 ///
 /// Serialized as `{"kind": "...", ...}`. A non-pause change says nothing
-/// about pending work: on abandon or achieve the goal is terminal, and a
-/// scheduler drops what it queued.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// about pending work or a pause reason: on abandon or achieve the goal is
+/// terminal, and a scheduler drops what it queued.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 // `Proxiima.Goals.changeFields`.
 pub enum GoalChange {
@@ -80,6 +165,10 @@ pub enum GoalChange {
     Release,
     Pause {
         pending: PendingWork,
+        /// Why the goal was paused. `Some` on every pause written after migration
+        /// `0094_goal_pause_reason.sql`; `None` is the explicit typed unknown for
+        /// pre-migration pause rows (displayed via [`GoalChange::pause_reason_display`]).
+        reason: Option<PauseReason>,
     },
     Resume,
     Abandon,
@@ -112,15 +201,22 @@ pub enum GoalChangeColumnsError {
     MissingParent { kind: GoalChangeKind },
     #[error("a {kind:?} change row needs `pending`")]
     MissingPending { kind: GoalChangeKind },
+    #[error("a {kind:?} change row has invalid `reason`: {error}")]
+    InvalidReason {
+        kind: GoalChangeKind,
+        error: InvalidPauseReason,
+    },
     #[error("a {kind:?} change row must not carry `parent_t`")]
     UnexpectedParent { kind: GoalChangeKind },
     #[error("a {kind:?} change row must not carry `pending`")]
     UnexpectedPending { kind: GoalChangeKind },
+    #[error("a {kind:?} change row must not carry `reason`")]
+    UnexpectedReason { kind: GoalChangeKind },
 }
 
 impl GoalChange {
     #[must_use]
-    pub const fn kind(self) -> GoalChangeKind {
+    pub const fn kind(&self) -> GoalChangeKind {
         match self {
             Self::Set => GoalChangeKind::Set,
             Self::Modify => GoalChangeKind::Modify,
@@ -136,8 +232,8 @@ impl GoalChange {
 
     /// The parent of a decomposed child.
     #[must_use]
-    pub const fn parent(self) -> Option<GoalId> {
-        match self {
+    pub const fn parent(&self) -> Option<GoalId> {
+        match *self {
             Self::DecomposeChild { parent } => Some(parent),
             Self::Set
             | Self::Modify
@@ -152,9 +248,9 @@ impl GoalChange {
 
     /// What a pause does with queued work.
     #[must_use]
-    pub const fn pending(self) -> Option<PendingWork> {
-        match self {
-            Self::Pause { pending } => Some(pending),
+    pub const fn pending(&self) -> Option<PendingWork> {
+        match *self {
+            Self::Pause { pending, .. } => Some(pending),
             Self::Set
             | Self::Modify
             | Self::DecomposeChild { .. }
@@ -166,51 +262,107 @@ impl GoalChange {
         }
     }
 
-    /// Rebuild a change from the sidecar's three columns: the one place a
-    /// stored row becomes a [`GoalChange`]. The table's CHECKs refuse the
-    /// rows this refuses; the second look is for a row that skipped them.
-    ///
-    /// # Errors
-    ///
-    /// [`GoalChangeColumnsError`] when `parent` or `pending` is present on a
-    /// kind that cannot carry it, or missing on the kind that needs it.
-    pub const fn from_columns(
-        kind: GoalChangeKind,
-        parent: Option<GoalId>,
-        pending: Option<PendingWork>,
-    ) -> Result<Self, GoalChangeColumnsError> {
-        match kind {
-            GoalChangeKind::DecomposeChild => match (parent, pending) {
-                (Some(parent), None) => Ok(Self::DecomposeChild { parent }),
-                (None, _) => Err(GoalChangeColumnsError::MissingParent { kind }),
-                (Some(_), Some(_)) => Err(GoalChangeColumnsError::UnexpectedPending { kind }),
-            },
-            GoalChangeKind::Pause => match (parent, pending) {
-                (None, Some(pending)) => Ok(Self::Pause { pending }),
-                (_, None) => Err(GoalChangeColumnsError::MissingPending { kind }),
-                (Some(_), Some(_)) => Err(GoalChangeColumnsError::UnexpectedParent { kind }),
-            },
-            GoalChangeKind::Set => Self::bare(kind, Self::Set, parent, pending),
-            GoalChangeKind::Modify => Self::bare(kind, Self::Modify, parent, pending),
-            GoalChangeKind::Start => Self::bare(kind, Self::Start, parent, pending),
-            GoalChangeKind::Release => Self::bare(kind, Self::Release, parent, pending),
-            GoalChangeKind::Resume => Self::bare(kind, Self::Resume, parent, pending),
-            GoalChangeKind::Abandon => Self::bare(kind, Self::Abandon, parent, pending),
-            GoalChangeKind::Achieve => Self::bare(kind, Self::Achieve, parent, pending),
+    /// Why a pause held the goal, when recorded. Returns `None` for non-pause
+    /// changes and for pre-migration pause rows whose reason was not recorded.
+    #[must_use]
+    pub fn reason(&self) -> Option<&PauseReason> {
+        match self {
+            Self::Pause { reason, .. } => reason.as_ref(),
+            Self::Set
+            | Self::Modify
+            | Self::DecomposeChild { .. }
+            | Self::Start
+            | Self::Release
+            | Self::Resume
+            | Self::Abandon
+            | Self::Achieve => None,
         }
     }
 
-    /// A kind that carries neither `parent` nor `pending`.
-    const fn bare(
+    /// Person-facing pause reason text: the recorded reason for a pause,
+    /// [`UNRECORDED_PAUSE_REASON`] for a pre-migration pause whose reason is
+    /// `None`, and `None` for non-pause changes.
+    #[must_use]
+    pub fn pause_reason_display(&self) -> Option<&str> {
+        match self {
+            Self::Pause { reason, .. } => Some(
+                reason
+                    .as_ref()
+                    .map_or(UNRECORDED_PAUSE_REASON, PauseReason::as_str),
+            ),
+            Self::Set
+            | Self::Modify
+            | Self::DecomposeChild { .. }
+            | Self::Start
+            | Self::Release
+            | Self::Resume
+            | Self::Abandon
+            | Self::Achieve => None,
+        }
+    }
+
+    /// Rebuild a change from the sidecar's four columns: the one place a
+    /// stored row becomes a [`GoalChange`]. The table's CHECKs refuse new rows
+    /// this refuses; a pre-migration pause row with `reason = NULL` reads back
+    /// as `GoalChange::Pause { pending, reason: None }`.
+    ///
+    /// # Errors
+    ///
+    /// [`GoalChangeColumnsError`] when `parent`, `pending` or `reason` is
+    /// present on a kind that cannot carry it, `parent` or `pending` is missing
+    /// on the kind that needs it, or `reason` fails [`PauseReason::new`].
+    pub fn from_columns(
+        kind: GoalChangeKind,
+        parent: Option<GoalId>,
+        pending: Option<PendingWork>,
+        reason: Option<String>,
+    ) -> Result<Self, GoalChangeColumnsError> {
+        match kind {
+            GoalChangeKind::DecomposeChild => match (parent, pending, reason) {
+                (Some(parent), None, None) => Ok(Self::DecomposeChild { parent }),
+                (None, _, _) => Err(GoalChangeColumnsError::MissingParent { kind }),
+                (Some(_), Some(_), _) => Err(GoalChangeColumnsError::UnexpectedPending { kind }),
+                (Some(_), None, Some(_)) => Err(GoalChangeColumnsError::UnexpectedReason { kind }),
+            },
+            GoalChangeKind::Pause => match (parent, pending, reason) {
+                (None, Some(pending), Some(raw_reason)) => {
+                    let reason = PauseReason::new(raw_reason)
+                        .map_err(|error| GoalChangeColumnsError::InvalidReason { kind, error })?;
+                    Ok(Self::Pause {
+                        pending,
+                        reason: Some(reason),
+                    })
+                }
+                (None, Some(pending), None) => Ok(Self::Pause {
+                    pending,
+                    reason: None,
+                }),
+                (_, None, _) => Err(GoalChangeColumnsError::MissingPending { kind }),
+                (Some(_), Some(_), _) => Err(GoalChangeColumnsError::UnexpectedParent { kind }),
+            },
+            GoalChangeKind::Set => Self::bare(kind, Self::Set, parent, pending, reason),
+            GoalChangeKind::Modify => Self::bare(kind, Self::Modify, parent, pending, reason),
+            GoalChangeKind::Start => Self::bare(kind, Self::Start, parent, pending, reason),
+            GoalChangeKind::Release => Self::bare(kind, Self::Release, parent, pending, reason),
+            GoalChangeKind::Resume => Self::bare(kind, Self::Resume, parent, pending, reason),
+            GoalChangeKind::Abandon => Self::bare(kind, Self::Abandon, parent, pending, reason),
+            GoalChangeKind::Achieve => Self::bare(kind, Self::Achieve, parent, pending, reason),
+        }
+    }
+
+    /// A kind that carries none of `parent`, `pending`, or `reason`.
+    fn bare(
         kind: GoalChangeKind,
         change: Self,
         parent: Option<GoalId>,
         pending: Option<PendingWork>,
+        reason: Option<String>,
     ) -> Result<Self, GoalChangeColumnsError> {
-        match (parent, pending) {
-            (None, None) => Ok(change),
-            (Some(_), _) => Err(GoalChangeColumnsError::UnexpectedParent { kind }),
-            (None, Some(_)) => Err(GoalChangeColumnsError::UnexpectedPending { kind }),
+        match (parent, pending, reason) {
+            (None, None, None) => Ok(change),
+            (Some(_), _, _) => Err(GoalChangeColumnsError::UnexpectedParent { kind }),
+            (None, Some(_), _) => Err(GoalChangeColumnsError::UnexpectedPending { kind }),
+            (None, None, Some(_)) => Err(GoalChangeColumnsError::UnexpectedReason { kind }),
         }
     }
 }
@@ -311,10 +463,20 @@ impl FactPayload for GoalChangeV1 {
                         kind_only("release"),
                         {
                             "type": "object",
-                            "required": ["kind", "pending"],
+                            "required": ["kind", "pending", "reason"],
                             "properties": {
                                 "kind": { "const": "pause" },
-                                "pending": { "enum": ["keep", "discard"] }
+                                "pending": { "enum": ["keep", "discard"] },
+                                "reason": {
+                                    "oneOf": [
+                                        {
+                                            "type": "string",
+                                            "minLength": 1,
+                                            "maxLength": MAX_GOAL_PAUSE_REASON_CHARS
+                                        },
+                                        { "type": "null" }
+                                    ]
+                                }
                             },
                             "additionalProperties": false
                         },
@@ -340,7 +502,7 @@ impl PayloadProjection for GoalChangeV1 {
     }
     fn durable(&self) -> Result<crate::DurablePayload, String> {
         let mut fields = DurablePayloadBuilder::new();
-        let change = match self.change {
+        let change = match &self.change {
             GoalChange::Set => DurableGoalChange::Set,
             GoalChange::Modify => DurableGoalChange::Modify,
             GoalChange::DecomposeChild { parent } => DurableGoalChange::DecomposeChild {
@@ -348,11 +510,12 @@ impl PayloadProjection for GoalChangeV1 {
             },
             GoalChange::Start => DurableGoalChange::Start,
             GoalChange::Release => DurableGoalChange::Release,
-            GoalChange::Pause { pending } => DurableGoalChange::Pause {
+            GoalChange::Pause { pending, reason } => DurableGoalChange::Pause {
                 pending: match pending {
                     PendingWork::Keep => "keep",
                     PendingWork::Discard => "discard",
                 },
+                reason: reason.as_ref().map(PauseReason::as_str),
             },
             GoalChange::Resume => DurableGoalChange::Resume,
             GoalChange::Abandon => DurableGoalChange::Abandon,
@@ -379,7 +542,7 @@ impl PayloadProjection for GoalChangeV1 {
 // Persisted v1 names are independent of the protocol enum's serde attributes.
 #[derive(Serialize)]
 #[serde(tag = "kind")]
-enum DurableGoalChange {
+enum DurableGoalChange<'a> {
     #[serde(rename = "set")]
     Set,
     #[serde(rename = "modify")]
@@ -391,7 +554,10 @@ enum DurableGoalChange {
     #[serde(rename = "release")]
     Release,
     #[serde(rename = "pause")]
-    Pause { pending: &'static str },
+    Pause {
+        pending: &'static str,
+        reason: Option<&'a str>,
+    },
     #[serde(rename = "resume")]
     Resume,
     #[serde(rename = "abandon")]
@@ -408,6 +574,7 @@ mod projection_tests {
     fn durable_change_variants_match_the_v1_wire_shape() {
         let goal = GoalId::new(uuid::Uuid::nil());
         let parent = GoalId::new(uuid::Uuid::from_u128(1));
+        let reason = PauseReason::new("waiting on upstream").expect("valid reason");
         let changes = [
             GoalChange::Set,
             GoalChange::Modify,
@@ -416,9 +583,15 @@ mod projection_tests {
             GoalChange::Release,
             GoalChange::Pause {
                 pending: PendingWork::Keep,
+                reason: Some(reason.clone()),
             },
             GoalChange::Pause {
                 pending: PendingWork::Discard,
+                reason: Some(reason),
+            },
+            GoalChange::Pause {
+                pending: PendingWork::Keep,
+                reason: None,
             },
             GoalChange::Resume,
             GoalChange::Abandon,
@@ -461,7 +634,11 @@ impl GoalChangeKind {
 #[cfg(test)]
 mod tests {
     use super::{GoalChange as C, GoalChangeKind as K};
-    use super::{GoalChangeV1, GoalId, GoalState, PendingWork};
+    use super::{
+        GoalChangeColumnsError, GoalChangeV1, GoalId, GoalState, InvalidPauseReason,
+        MAX_GOAL_PAUSE_REASON_CHARS, PauseReason, PendingWork, UNRECORDED_PAUSE_REASON,
+    };
+    use crate::text_bounds::TrimmedLenViolation;
     use serde_json::json;
 
     fn id(n: u128) -> GoalId {
@@ -472,6 +649,7 @@ mod tests {
     fn the_payload_is_the_documented_json() {
         let parent = "00000000-0000-0000-0000-000000000009";
         let pending = PendingWork::Discard;
+        let reason = PauseReason::new("waiting on owner confirmation").expect("valid reason");
         let changes = [
             (C::Set, json!({ "kind": "set" })),
             (C::Modify, json!({ "kind": "modify" })),
@@ -482,8 +660,26 @@ mod tests {
             (C::Start, json!({ "kind": "start" })),
             (C::Release, json!({ "kind": "release" })),
             (
-                C::Pause { pending },
-                json!({ "kind": "pause", "pending": "discard" }),
+                C::Pause {
+                    pending,
+                    reason: Some(reason),
+                },
+                json!({
+                    "kind": "pause",
+                    "pending": "discard",
+                    "reason": "waiting on owner confirmation"
+                }),
+            ),
+            (
+                C::Pause {
+                    pending: PendingWork::Keep,
+                    reason: None,
+                },
+                json!({
+                    "kind": "pause",
+                    "pending": "keep",
+                    "reason": null
+                }),
             ),
             (C::Resume, json!({ "kind": "resume" })),
             (C::Abandon, json!({ "kind": "abandon" })),
@@ -507,6 +703,60 @@ mod tests {
             let parsed: GoalChangeV1 = serde_json::from_value(value).expect("parses");
             assert_eq!(parsed, payload);
         }
+    }
+
+    #[test]
+    fn pause_reason_refuses_blank_and_oversized_on_parse_and_deserialization() {
+        assert_eq!(
+            PauseReason::new("   "),
+            Err(InvalidPauseReason(TrimmedLenViolation::Blank))
+        );
+        let over = "é".repeat(MAX_GOAL_PAUSE_REASON_CHARS + 1);
+        assert_eq!(
+            PauseReason::new(&over),
+            Err(InvalidPauseReason(TrimmedLenViolation::TooLong {
+                max: MAX_GOAL_PAUSE_REASON_CHARS,
+                got: MAX_GOAL_PAUSE_REASON_CHARS + 1,
+            }))
+        );
+        let at_cap = "é".repeat(MAX_GOAL_PAUSE_REASON_CHARS);
+        let trimmed = PauseReason::new(format!("  {at_cap}  ")).expect("trimmed fits");
+        assert_eq!(trimmed.as_str(), at_cap);
+
+        for bad in [json!(""), json!("   "), json!(over)] {
+            assert!(
+                serde_json::from_value::<PauseReason>(bad.clone()).is_err(),
+                "wire spring must refuse {bad}"
+            );
+        }
+        let blank_reason = json!({
+            "kind": "pause",
+            "pending": "keep",
+            "reason": "   ",
+        });
+        assert!(serde_json::from_value::<C>(blank_reason).is_err());
+
+        // A pre-migration pause (`reason: None`) stays distinct from an explicit
+        // caller string `"not recorded"` while displaying as `"not recorded"`.
+        let unrecorded = C::Pause {
+            pending: PendingWork::Keep,
+            reason: None,
+        };
+        let literal = C::Pause {
+            pending: PendingWork::Keep,
+            reason: Some(PauseReason::new(UNRECORDED_PAUSE_REASON).expect("valid literal")),
+        };
+        assert_ne!(unrecorded, literal);
+        assert_eq!(unrecorded.reason(), None);
+        assert_eq!(
+            unrecorded.pause_reason_display(),
+            Some(UNRECORDED_PAUSE_REASON)
+        );
+        assert_eq!(
+            literal.pause_reason_display(),
+            Some(UNRECORDED_PAUSE_REASON)
+        );
+        assert_eq!(C::Set.pause_reason_display(), None);
     }
 
     #[test]
@@ -541,6 +791,11 @@ mod tests {
     fn columns_rebuild_exactly_the_change_they_were_cut_from() {
         let pause = C::Pause {
             pending: PendingWork::Discard,
+            reason: Some(PauseReason::new("blocked on review").expect("valid reason")),
+        };
+        let legacy_pause = C::Pause {
+            pending: PendingWork::Keep,
+            reason: None,
         };
         for change in [
             C::Set,
@@ -548,21 +803,49 @@ mod tests {
             C::Release,
             C::DecomposeChild { parent: id(9) },
             pause,
+            legacy_pause,
         ] {
-            let (kind, parent, pending) = (change.kind(), change.parent(), change.pending());
-            assert_eq!(C::from_columns(kind, parent, pending), Ok(change));
+            let (kind, parent, pending, reason) = (
+                change.kind(),
+                change.parent(),
+                change.pending(),
+                change.reason().map(|r| r.as_str().to_owned()),
+            );
+            assert_eq!(C::from_columns(kind, parent, pending, reason), Ok(change));
         }
         let keep = Some(PendingWork::Keep);
+        let some_reason = || Some("blocked".to_owned());
         let bad = [
-            (K::Start, None, keep),
-            (K::Release, Some(id(1)), None),
-            (K::Resume, None, keep),
-            (K::Set, Some(id(1)), None),
-            (K::Pause, None, None),
-            (K::DecomposeChild, None, None),
+            (K::Start, None, keep, None),
+            (K::Release, Some(id(1)), None, None),
+            (K::Resume, None, keep, None),
+            (K::Resume, None, None, some_reason()),
+            (K::Set, Some(id(1)), None, None),
+            (K::Pause, None, None, some_reason()),
+            (K::Pause, Some(id(1)), keep, None),
+            (K::Pause, None, keep, Some("   ".to_owned())),
+            (K::DecomposeChild, None, None, None),
+            (K::DecomposeChild, Some(id(1)), None, some_reason()),
         ];
-        for (kind, parent, pending) in bad {
-            assert!(C::from_columns(kind, parent, pending).is_err(), "{kind:?}");
+        for (kind, parent, pending, reason) in bad {
+            assert!(
+                C::from_columns(kind, parent, pending, reason).is_err(),
+                "{kind:?}"
+            );
         }
+        assert_eq!(
+            C::from_columns(K::Pause, None, keep, None),
+            Ok(C::Pause {
+                pending: PendingWork::Keep,
+                reason: None,
+            })
+        );
+        assert_eq!(
+            C::from_columns(K::Pause, None, keep, Some("  ".to_owned())),
+            Err(GoalChangeColumnsError::InvalidReason {
+                kind: K::Pause,
+                error: InvalidPauseReason(TrimmedLenViolation::Blank),
+            })
+        );
     }
 }

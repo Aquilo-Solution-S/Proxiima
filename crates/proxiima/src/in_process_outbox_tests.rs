@@ -561,7 +561,11 @@ async fn set_and_pause(world: &World, pending: PendingWork) -> (GoalId, GoalId) 
     let pause = GoalTransitionRequest {
         owner: world.owner,
         prior_goal_id: set,
-        transition: GoalTransitionKind::Pause { pending },
+        transition: GoalTransitionKind::Pause {
+            pending,
+            reason: proxiima_core::PauseReason::new("waiting on owner review")
+                .expect("valid reason"),
+        },
         authorship: GoalAuthorship::User,
         request_id: IdempotencyKey::new("feed-pause").expect("request id"),
         author_self_perspective_id: None,
@@ -585,7 +589,7 @@ async fn a_pause_that_discards_pending_work_reaches_the_intake_as_a_goal_change(
         .await
         .expect("goal change records");
         assert_eq!(records.len(), 2);
-        for t in records {
+        for &t in &records {
             wait_for_outbox(&world.pool, t, "published").await;
         }
         let events = intake.events.lock().expect("events lock").clone();
@@ -597,16 +601,54 @@ async fn a_pause_that_discards_pending_work_reaches_the_intake_as_a_goal_change(
         };
         let set_data = data("set").expect("the set event");
         assert_eq!(set_data["prior"], serde_json::Value::Null);
+        let pause_data = data("pause").expect("the pause event");
         assert_eq!(
-            data("pause").expect("the pause event"),
+            pause_data,
             serde_json::json!({
                 "series": set_data["series"],
                 "goal": paused.into_inner().to_string(),
                 "prior": set.into_inner().to_string(),
                 "revision": 2,
                 "state": "Paused",
-                "change": {"kind": "pause", "pending": "discard"},
+                "change": {
+                    "kind": "pause",
+                    "pending": "discard",
+                    "reason": "waiting on owner review"
+                },
             })
+        );
+        let authz = authenticated_context(world.built.single_owner_authz().expect("single owner"));
+        let hydrated = world
+            .built
+            .host()
+            .engine()
+            .get_memories(
+                &authz,
+                &proxiima_core::GetMemoriesReadRequest {
+                    memory_ids: records.iter().copied().map(proxiima_core::MemoryId::new).collect(),
+                },
+            )
+            .await
+            .expect("hydrate goal-change facts");
+        let paused_fact = hydrated
+            .memories
+            .iter()
+            .find_map(|row| {
+                row.payload
+                    .as_ref()
+                    .and_then(|p| p.downcast_ref::<proxiima_core::GoalChangeV1>())
+                    .filter(|change| change.goal == paused)
+            })
+            .expect("hydrated pause GoalChangeV1");
+        assert_eq!(
+            paused_fact.change,
+            proxiima_core::GoalChange::Pause {
+                pending: PendingWork::Discard,
+                reason: Some(
+                    proxiima_core::PauseReason::new("waiting on owner review")
+                        .expect("valid reason"),
+                ),
+            }
         );
     })
     .catch_unwind()

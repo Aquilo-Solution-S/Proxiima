@@ -811,6 +811,7 @@ async fn goal_g4_guest_can_edit_exact_readable_goal_without_source_membership() 
                 serde_json::json!({
                     "action": "pause", "goal": modified["handle"],
                     "pending": "keep",
+                    "reason": "guest pause",
                     "idempotency_key": "g4-guest-pause",
                 }),
             )

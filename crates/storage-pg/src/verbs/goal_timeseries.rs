@@ -472,7 +472,7 @@ pub(crate) fn attach_goal_close_fact_reservation(
 /// What a goal write's change Fact is made of, fixed while the write is
 /// prepared: the identity it will take, what the write did, and the stamp it
 /// is captured with.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct GoalChangeFact<'a> {
     identity: ReservedFactIdentity,
     change: GoalChange,
@@ -537,7 +537,7 @@ pub(crate) async fn persist_goal_change_fact(
         prior: prepared.expected_prior_t.map(GoalId::new),
         revision,
         state: prepared.command.state,
-        change: fact.change,
+        change: fact.change.clone(),
     });
     let data = payload
         .to_protocol_json()

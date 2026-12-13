@@ -103,7 +103,7 @@ async fn resolve_series_edge(
     tx: &mut Transaction<'_, Postgres>,
     owner: &proxiima_core::OwnerId,
     expected_prior: Option<GoalId>,
-    change: GoalChange,
+    change: &GoalChange,
 ) -> Result<(Option<uuid::Uuid>, Option<uuid::Uuid>), StorageError> {
     if let Some(prior) = expected_prior {
         let row: Option<(uuid::Uuid, Option<uuid::Uuid>)> = sqlx::query_as(
@@ -116,7 +116,7 @@ async fn resolve_series_edge(
         .map_err(crate::error::map_err)?;
         let (handle, parent_handle) = row.ok_or(StorageError::NotFound)?;
         Ok((Some(handle), parent_handle))
-    } else if let GoalChange::DecomposeChild { parent } = change {
+    } else if let GoalChange::DecomposeChild { parent } = *change {
         let parent_handle: Option<uuid::Uuid> = sqlx::query_scalar(
             "SELECT handle FROM proxiima_core.goal WHERE t = $1 AND owner_id = $2",
         )
@@ -170,7 +170,7 @@ pub(super) async fn prepare_goal_insert<'a>(
     crate::access::owner_registry::ensure_owner_row(tx.as_mut(), &owner).await?;
     validate_goal_schema(context, draft)?;
 
-    let (handle, parent_handle) = resolve_series_edge(tx, &owner, expected_prior, change).await?;
+    let (handle, parent_handle) = resolve_series_edge(tx, &owner, expected_prior, &change).await?;
 
     let command = GoalWriteCommand {
         handle,

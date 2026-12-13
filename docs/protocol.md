@@ -328,10 +328,11 @@ decompose child is open, with `InvalidArgument` on `goal` and the message
 prefix `goal has open children: ` followed by the open children's current
 version IDs in child series handle order. A Goal can close once none of its
 children are open, including when they are all Abandoned.
-Pause's `pending: keep|discard` is an instruction for the host's queue. The
-host decides how to execute that instruction; Proxiima persists intent and
-state. Hard deletion uses the explicit host or spiice-scoped inverse paths in
-[data and erasure](data-and-erasure.md).
+Pause takes a required non-blank `reason` (the caller's words for why, stored
+with the goal-change event) alongside `pending: keep|discard`, an instruction
+for the host's queue. The host decides how to execute that instruction; Proxiima
+persists intent, reason, and state. Hard deletion uses the explicit host or
+spiice-scoped inverse paths in [data and erasure](data-and-erasure.md).
 
 Caller scope names exact command/action and resource keys. A deployment's
 served surface always includes declared reads and core resources; that does

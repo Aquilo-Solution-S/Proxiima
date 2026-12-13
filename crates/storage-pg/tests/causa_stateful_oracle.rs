@@ -2703,29 +2703,23 @@ impl OracleWorld {
         }
         let has_stale_motivation = self.owners[idx].has_nonlive(&goal.motivated_by);
 
+        let pause = || GoalTransitionKind::Pause {
+            pending: PendingWork::Keep,
+            reason: proxiima_core::PauseReason::new("oracle pause").expect("valid reason"),
+        };
         let (transition, next_state) = match goal.state {
             SnapshotGoalState::Active => {
                 if self.coverage.goals_started == 0 || seq.is_multiple_of(2) {
                     (GoalTransitionKind::Start, SnapshotGoalState::InProgress)
                 } else {
-                    (
-                        GoalTransitionKind::Pause {
-                            pending: PendingWork::Keep,
-                        },
-                        SnapshotGoalState::Paused,
-                    )
+                    (pause(), SnapshotGoalState::Paused)
                 }
             }
             SnapshotGoalState::InProgress => {
                 if self.coverage.goals_released == 0 || seq.is_multiple_of(2) {
                     (GoalTransitionKind::Release, SnapshotGoalState::Active)
                 } else {
-                    (
-                        GoalTransitionKind::Pause {
-                            pending: PendingWork::Keep,
-                        },
-                        SnapshotGoalState::Paused,
-                    )
+                    (pause(), SnapshotGoalState::Paused)
                 }
             }
             SnapshotGoalState::Paused => (GoalTransitionKind::Resume, SnapshotGoalState::Active),
@@ -2743,7 +2737,7 @@ impl OracleWorld {
                 &GoalTransitionRequest {
                     owner: self.owners[idx].owner,
                     prior_goal_id: goal.head_t,
-                    transition,
+                    transition: transition.clone(),
                     authorship: GoalAuthorship::User,
                     request_id: IdempotencyKey::new(format!("goal-tr-{seq}")).expect("key"),
                     author_self_perspective_id: None,
@@ -2981,6 +2975,8 @@ impl OracleWorld {
                     prior_goal_id: goal.head_t,
                     transition: GoalTransitionKind::Pause {
                         pending: PendingWork::Keep,
+                        reason: proxiima_core::PauseReason::new("oracle stale pin pause")
+                            .expect("valid reason"),
                     },
                     authorship: GoalAuthorship::User,
                     request_id: IdempotencyKey::new(format!("seed-stale-tr-{seq}")).expect("key"),

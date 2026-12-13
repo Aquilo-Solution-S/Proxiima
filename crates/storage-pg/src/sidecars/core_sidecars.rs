@@ -259,9 +259,9 @@ impl PgMemoryPayload for proxiima_core::InterpretationV1 {
 /// One goal write, as `proxiima_core.goal_change_v1` stores it.
 ///
 /// Hand-written rather than `pg_sidecar!`-generated: `change` is a closed
-/// enum whose `parent` and `pending` live in their own columns, and the macro
-/// maps one field to one column. The three columns are cut from the enum by
-/// `GoalChange::{kind, parent, pending}` and rebuilt by
+/// enum whose `parent`, `pending` and `reason` live in their own columns, and
+/// the macro maps one field to one column. The four columns are cut from the
+/// enum by `GoalChange::{kind, parent, pending, reason}` and rebuilt by
 /// `GoalChange::from_columns`, the one place a stored row becomes a change.
 #[derive(Debug, sqlx::FromRow)]
 struct GoalChangePayloadRow {
@@ -274,6 +274,7 @@ struct GoalChangePayloadRow {
     change_kind: proxiima_core::GoalChangeKind,
     parent_t: Option<uuid::Uuid>,
     pending: Option<proxiima_core::PendingWork>,
+    reason: Option<String>,
 }
 
 impl PgMemorySidecar for proxiima_core::GoalChangeV1 {
@@ -286,8 +287,8 @@ impl PgMemorySidecar for proxiima_core::GoalChangeV1 {
         Box::pin(async move {
             sqlx::query(
                 "INSERT INTO proxiima_core.goal_change_v1
-                    (t, series, goal_t, prior_t, revision, state, change_kind, parent_t, pending)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                    (t, series, goal_t, prior_t, revision, state, change_kind, parent_t, pending, reason)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
             )
             .bind(memory_id.into_inner())
             .bind(self.series)
@@ -301,6 +302,7 @@ impl PgMemorySidecar for proxiima_core::GoalChangeV1 {
             .bind(self.change.kind())
             .bind(self.change.parent().map(GoalId::into_inner))
             .bind(self.change.pending())
+            .bind(self.change.reason().map(proxiima_core::PauseReason::as_str))
             .execute(tx.as_mut())
             .await
             .map_err(crate::error::map_err)?;
@@ -324,7 +326,7 @@ impl PgMemoryPayload for proxiima_core::GoalChangeV1 {
             let rows: Vec<GoalChangePayloadRow> = ctx
                 .fetch_all_by_memory_ids(
                     "SELECT t, series, goal_t, prior_t, revision, state, change_kind, parent_t,
-                            pending
+                            pending, reason
                        FROM proxiima_core.goal_change_v1
                       WHERE t = ANY($1::uuid[])",
                     memory_ids,
@@ -336,6 +338,7 @@ impl PgMemoryPayload for proxiima_core::GoalChangeV1 {
                         row.change_kind,
                         row.parent_t.map(GoalId::new),
                         row.pending,
+                        row.reason,
                     )
                     .map_err(|error| {
                         StorageError::Internal(format!(

@@ -12,7 +12,9 @@ use crate::verbs::goal_write::{
     MAX_GOAL_TEXT_CHARS, MAX_GOAL_TITLE_CHARS, SystemOrigin,
 };
 use crate::verbs::schema::PayloadKind;
-use crate::{GoalHandle, PendingWork, SchemaId, SchemaVersion};
+use crate::{
+    GoalHandle, MAX_GOAL_PAUSE_REASON_CHARS, PauseReason, PendingWork, SchemaId, SchemaVersion,
+};
 use crate::{Tool, ToolCtx, ToolError};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -301,7 +303,7 @@ impl Tool for CoreGoalTool {
     const OPEN_WORLD: bool = true;
     const NAME: &'static str = protocol_tool::CORE_GOAL;
     const TITLE: &'static str = "Goals";
-    const DESCRIPTION: &'static str = "Write Goals: create, decompose, start, release, pause, resume, abandon, edit, achieve, share, publish, or bind work (latest head handle; pause needs pending=keep|discard). Read via proxiima://goals or proxiima://goal/{id}.";
+    const DESCRIPTION: &'static str = "Write Goals: create, decompose, start, release, pause, resume, abandon, edit, achieve, share, publish, or bind work (latest head handle; pause needs pending=keep|discard and reason). Read via proxiima://goals or proxiima://goal/{id}.";
     const PRODUCES_SCHEMA_IDS: &'static [&'static str] = CORE_GOAL_PRODUCES_SCHEMA_IDS;
     // A Goal command's effect: `Proxiima.Goals.commandEffect`.
     const ACTION_ARG_SPECS: &'static [ActionArgSpec] = &[
@@ -416,8 +418,8 @@ impl Tool for CoreGoalTool {
         ActionArgSpec {
             action: "pause",
             title: "Pause a goal",
-            allowed_fields: &["goal", "pending", "space", "idempotency_key"],
-            required_fields: &["goal", "pending"],
+            allowed_fields: &["goal", "pending", "reason", "space", "idempotency_key"],
+            required_fields: &["goal", "pending", "reason"],
             effect: ToolEffect::Destructive(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
             need: OwnerNeed::GoalWork,
@@ -525,6 +527,7 @@ impl Tool for CoreGoalTool {
                     args.space.as_deref(),
                     GoalTransitionKind::Pause {
                         pending: args.pending,
+                        reason: args.reason,
                     },
                     args.idempotency_key,
                 )
@@ -797,6 +800,14 @@ pub struct GoalPauseArgs {
     pub goal: String,
     #[schemars(description = "Hold (`keep`) or drop (`discard`) queued work.")]
     pub pending: PendingWork,
+    #[schemars(
+        with = "String",
+        length(min = 1, max = MAX_GOAL_PAUSE_REASON_CHARS),
+        description = format!(
+            "Why the goal is paused; 1-{MAX_GOAL_PAUSE_REASON_CHARS} trimmed chars."
+        )
+    )]
+    pub reason: PauseReason,
     #[serde(default)]
     #[schemars(description = SPACE_DOC)]
     pub space: Option<String>,
@@ -1400,6 +1411,60 @@ mod tests {
                 .await
                 .expect_err("bare UUID required");
             assert!(matches!(err, ToolError::InvalidInput(_)), "{err}");
+        }
+    }
+
+    // `Proxiima.Goals.pauseReasonMax` and `Proxiima.Goals.displayAdmitted`.
+    #[test]
+    fn pause_reason_bound_is_advertised_and_enforced_on_deserialization() {
+        let schema =
+            serde_json::to_value(schemars::schema_for!(GoalPauseArgs)).expect("schema serializes");
+        let reason_schema = &schema["properties"]["reason"];
+        assert_eq!(reason_schema["type"], serde_json::json!("string"));
+        assert_eq!(reason_schema["minLength"], serde_json::json!(1));
+        assert_eq!(
+            reason_schema["maxLength"],
+            serde_json::json!(MAX_GOAL_PAUSE_REASON_CHARS)
+        );
+        let required = schema["required"].as_array().expect("required array");
+        assert!(required.iter().any(|field| field == "reason"));
+
+        let goal = uuid::Uuid::now_v7().to_string();
+        let ok: CoreGoalArgs = serde_json::from_value(serde_json::json!({
+            "action": "pause",
+            "goal": goal,
+            "pending": "keep",
+            "reason": "  waiting on upstream approval  ",
+        }))
+        .expect("valid pause deserializes");
+        let CoreGoalArgs::Pause(pause) = ok else {
+            panic!("expected pause variant");
+        };
+        assert_eq!(pause.reason.as_str(), "waiting on upstream approval");
+
+        for bad in [
+            serde_json::json!({
+                "action": "pause",
+                "goal": goal,
+                "pending": "keep",
+            }),
+            serde_json::json!({
+                "action": "pause",
+                "goal": goal,
+                "pending": "keep",
+                "reason": "   ",
+            }),
+            serde_json::json!({
+                "action": "pause",
+                "goal": goal,
+                "pending": "keep",
+                "reason": "x".repeat(MAX_GOAL_PAUSE_REASON_CHARS + 1),
+            }),
+        ] {
+            assert!(
+                serde_json::from_value::<CoreGoalArgs>(bad.clone()).is_err(),
+                "must reject {bad}"
+            );
         }
     }
 }

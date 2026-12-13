@@ -86,7 +86,7 @@ An `idempotency_key` names one request: the same key with the same content repla
 - **modify** replaces an Active or InProgress goal's title, text and payload. An omitted `evidence` or `motivated_by` keeps the links the goal has; a list replaces them and an empty list removes them. An omitted `space` is the Goal's owner.
 - **start** claims an Active goal as InProgress. The head-handle check enforces compare-and-swap so concurrent callers cannot both start the same head. An omitted `space` is the Goal's owner.
 - **release** returns an InProgress goal to Active. An omitted `space` is the Goal's owner.
-- **pause** holds an Active or InProgress goal: `pending=keep` makes the scheduler hold the queued work and run it after a resume; `pending=discard` drops it, ready or waiting to retry. Running work finishes either way. An omitted `space` is the Goal's owner.
+- **pause** holds an Active or InProgress goal with a non-blank `reason` saying why: `pending=keep` makes the scheduler hold the queued work and run it after a resume; `pending=discard` drops it, ready or waiting to retry. Running work finishes either way. An omitted `space` is the Goal's owner.
 - **resume** takes a Paused goal back. An omitted `space` is the Goal's owner.
 - **abandon** ends an Active, InProgress or Paused goal and is refused while a child goal is open. An omitted `space` is the Goal's owner.
 - **mark_achieved** closes an Active or InProgress goal and may cite completion `evidence` (Fact or Abstraction UUIDs). A goal with child goals needs every child Achieved or Abandoned, so close children before the parent. An omitted `space` is the Goal's owner.

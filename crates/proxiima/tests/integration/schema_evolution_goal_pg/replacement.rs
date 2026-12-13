@@ -189,7 +189,8 @@ async fn terminal_goal_history_survives_new_admission_identity_replacement() {
                     owner,
                     prior_goal_id: terminal,
                     transition: GoalTransitionKind::Pause {
-                        pending: PendingWork::Keep
+                        pending: PendingWork::Keep,
+                        reason: proxiima_core::PauseReason::new("blocked").expect("valid reason"),
                     },
                     authorship: GoalAuthorship::User,
                     request_id: IdempotencyKey::new("resurrect-terminal").unwrap(),
@@ -377,6 +378,7 @@ fn owner_pause(owner: OwnerId, prior: GoalId) -> proxiima_core::GoalTransitionRe
         prior_goal_id: prior,
         transition: GoalTransitionKind::Pause {
             pending: PendingWork::Keep,
+            reason: proxiima_core::PauseReason::new("owner pause").expect("valid reason"),
         },
         authorship: GoalAuthorship::User,
         request_id: IdempotencyKey::new("goal-new-series-pause").unwrap(),

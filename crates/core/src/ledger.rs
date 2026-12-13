@@ -541,6 +541,10 @@ macro_rules! ledger {
     (Proxiima.Goals.textMax) => {
         20000
     };
+    // The largest trimmed Goal pause reason in characters.
+    (Proxiima.Goals.pauseReasonMax) => {
+        1000
+    };
     // The largest number of children in one decompose request.
     (Proxiima.Goals.decomposeChildMax) => {
         50

@@ -199,7 +199,7 @@ pub(crate) async fn transition_goal_atomic_in_pool(
     }
     let prior =
         load_prior_goal(&mut tx, &req.owner, req.prior_goal_id, req.context.registry).await?;
-    let next_state = validate_goal_transition(prior.state, req.transition)?;
+    let next_state = validate_goal_transition(prior.state, &req.transition)?;
     let draft = draft_from_stored(
         &req.owner,
         &prior,
@@ -216,7 +216,7 @@ pub(crate) async fn transition_goal_atomic_in_pool(
         &draft,
         &key,
         Some(req.prior_goal_id),
-        GoalChange::from(req.transition),
+        GoalChange::from(req.transition.clone()),
         req.context,
         RowColumns {
             store_number,
@@ -226,7 +226,10 @@ pub(crate) async fn transition_goal_atomic_in_pool(
             write_act_t: None,
         },
         // Decompose takes the same parent lifecycle lock through the child dependency.
-        if req.transition == proxiima_core::verbs::goal_write::GoalTransitionKind::Abandon {
+        if matches!(
+            req.transition,
+            proxiima_core::verbs::goal_write::GoalTransitionKind::Abandon
+        ) {
             PostLockGuard::NoOpenChildren
         } else {
             PostLockGuard::None

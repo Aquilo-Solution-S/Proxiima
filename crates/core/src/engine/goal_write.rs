@@ -307,7 +307,7 @@ impl Engine {
         let atomic = TransitionGoalAtomicRequest {
             owner: req.owner,
             prior_goal_id: req.prior_goal_id,
-            transition: req.transition,
+            transition: req.transition.clone(),
             authorship: req.authorship.clone(),
             request_id: req.request_id.clone(),
             context,
@@ -1026,6 +1026,7 @@ mod tests {
             prior_goal_id: goal_id(),
             transition: GoalTransitionKind::Pause {
                 pending: crate::PendingWork::Keep,
+                reason: crate::PauseReason::new("blocked").expect("valid reason"),
             },
             authorship: GoalAuthorship::User,
             request_id: request_id("transition"),

@@ -850,6 +850,8 @@ async fn finish_goal_evolution(finish: GoalEvolutionFinish) {
                 prior_goal_id: modified.goal_id,
                 transition: GoalTransitionKind::Pause {
                     pending: PendingWork::Keep,
+                    reason: proxiima_core::PauseReason::new("post-evolution pause")
+                        .expect("valid reason"),
                 },
                 authorship: GoalAuthorship::User,
                 request_id: IdempotencyKey::new("goal-pause-after-evolution").unwrap(),

@@ -77,6 +77,7 @@ async fn a_goal_names_the_space_it_lives_in() {
                 "core_goal",
                 serde_json::json!({
                     "action": "pause", "goal": set["handle"], "pending": "keep",
+                    "reason": "waiting on review",
                 }),
             )
             .await?;

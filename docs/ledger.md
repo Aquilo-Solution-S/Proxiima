@@ -3491,7 +3491,7 @@ stateDiagram-v2
 
 - plain
 - parent
-- pending
+- pause
 
 **Trimmed display length**: The title or prompt’s length after trimming surrounding Unicode White_Space.
 
@@ -3504,6 +3504,8 @@ stateDiagram-v2
 **title max** = 240: The largest trimmed Goal title in characters.
 
 **text max** = 20000: The largest trimmed Goal prompt in characters.
+
+**pause reason max** = 1000: The largest trimmed Goal pause reason in characters.
 
 **decompose child max** = 50: The largest number of children in one decompose request.
 
@@ -3602,8 +3604,8 @@ stateDiagram-v2
 | modify | additive (nonIdempotent) | replace | carry | yes | plain |
 | start | additive (nonIdempotent) | carry | carry | no | plain |
 | release | additive (nonIdempotent) | carry | carry | no | plain |
-| pause (keep) | destructive (nonIdempotent) | carry | carry | no | pending |
-| pause (discard) | destructive (nonIdempotent) | carry | carry | no | pending |
+| pause (keep) | destructive (nonIdempotent) | carry | carry | no | pause |
+| pause (discard) | destructive (nonIdempotent) | carry | carry | no | pause |
 | resume | additive (nonIdempotent) | carry | carry | no | plain |
 | achieve | additive (nonIdempotent) | carry | carry | yes | plain |
 | abandon | destructive (nonIdempotent) | carry | carry | no | plain |
@@ -3612,7 +3614,7 @@ stateDiagram-v2
 - prompt revision: Declaring writes supply a prompt and lifecycle changes carry the stored prompt byte for byte.
 - parent revision: A child keeps the parent series chosen at birth alongside its exact parent dependency under `Causa.GoalStep`.
 - may declare evidence: Which Goal operations can supply an evidence statement, always optional.
-- change fields: Decomposition alone carries the parent revision and pause alone carries a pending disposition.
+- change fields: Decomposition alone carries the parent revision and pause alone carries a pending disposition and reason.
 
 | request match | request replay |
 | --- | --- |
@@ -3642,7 +3644,7 @@ stateDiagram-v2
 | sessionSelf | no |
 | writeAct | no |
 
-- replay identity: Replay seals the command, including any pause disposition, and excludes attempt attribution.
+- replay identity: Replay seals the command, including any pause disposition and reason, and excludes attempt attribution.
 
 | head comparison | predecessor arbitration |
 | --- | --- |
@@ -3676,7 +3678,7 @@ stateDiagram-v2
 | withinBound | yes |
 | oversized | no |
 
-- display admitted: The Rust input boundary uses str::trim, counts the remaining Unicode scalar values and admits a title or prompt with length from one through its field limit.
+- display admitted: The Rust input boundary uses str::trim, counts the remaining Unicode scalar values and admits a title, prompt or pause reason with length from one through its field limit.
 
 | explicit space | same owner | edit space matches |
 | --- | --- | --- |

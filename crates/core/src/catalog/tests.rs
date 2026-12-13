@@ -77,6 +77,7 @@ mod manifest_tests {
                     "action": "pause",
                     "goal": goal,
                     "pending": "keep",
+                    "reason": "blocked",
                     "title": "belongs to set/modify",
                 }),
             )
@@ -99,17 +100,30 @@ mod manifest_tests {
             .expect("core_goal registered");
         // None of these reaches the engine (the test context has none): each
         // is refused where the argument is parsed.
-        for (action, pending, named) in [
-            ("pause", None, vec!["pending"]),
-            ("resume", Some("keep"), vec!["pending", "resume"]),
-            ("abandon", Some("discard"), vec!["pending", "abandon"]),
-            ("pause", Some("maybe"), vec!["maybe", "keep"]),
+        for (action, pending, reason, named) in [
+            ("pause", None, Some("blocked"), vec!["pending"]),
+            ("pause", Some("keep"), None, vec!["reason"]),
+            ("pause", Some("keep"), Some("   "), vec!["reason", "blank"]),
+            ("resume", Some("keep"), None, vec!["pending", "resume"]),
+            ("resume", None, Some("blocked"), vec!["reason", "resume"]),
+            ("abandon", Some("discard"), None, vec!["pending", "abandon"]),
+            ("abandon", None, Some("blocked"), vec!["reason", "abandon"]),
+            ("release", None, Some("blocked"), vec!["reason", "release"]),
+            (
+                "pause",
+                Some("maybe"),
+                Some("blocked"),
+                vec!["maybe", "keep"],
+            ),
         ] {
             let ctx = wire_ctx();
             let goal = (GoalId::new(uuid::Uuid::now_v7())).into_inner().to_string();
             let mut args = serde_json::json!({ "action": action, "goal": goal });
             if let Some(pending) = pending {
                 args["pending"] = pending.into();
+            }
+            if let Some(reason) = reason {
+                args["reason"] = reason.into();
             }
             let err = desc
                 .call_ungated(ctx, args)

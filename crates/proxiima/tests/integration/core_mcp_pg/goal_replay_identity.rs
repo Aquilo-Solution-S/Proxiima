@@ -129,6 +129,7 @@ async fn a_pause_and_a_revision_under_one_key_conflict() {
             "core_goal",
             serde_json::json!({
                 "action": "pause", "goal": set["handle"], "pending": "keep",
+                "reason": "waiting on review",
                 "idempotency_key": "one-key",
             }),
         )

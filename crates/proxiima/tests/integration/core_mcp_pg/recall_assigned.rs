@@ -119,7 +119,7 @@ async fn question_matches_leave_room_for_the_subjects_assigned_goal() {
         check(Some(&in_progress)).await?;
         env.call(
             "core_goal",
-            json!({"action": "pause", "goal": in_progress, "pending": "keep"}),
+            json!({"action": "pause", "goal": in_progress, "pending": "keep", "reason": "blocked"}),
         )
         .await?;
         check(None).await

@@ -139,7 +139,7 @@ pub use proxiima_core::verbs::fact_ingest::{
 pub use proxiima_core::verbs::goal_write::{
     ChildGoalDraft, DecomposeGoalOutcome, GoalAuthorship, GoalCreateRequest, GoalDependencyRef,
     GoalEvidenceRef, GoalMotivationRef, GoalPayloadWrite, GoalState, GoalTopologyWrite,
-    GoalWriteBuildError, GoalWriteOutcome, IdempotencyKey, SystemOrigin,
+    GoalTransitionKind, GoalWriteBuildError, GoalWriteOutcome, IdempotencyKey, SystemOrigin,
 };
 /// Spiice-scoped erase ([`UnitOfWork::erase_own_series`]): the selection,
 /// the mode, the receipt, the refusal, and the per-call caps a caller pages
@@ -167,14 +167,15 @@ pub use proxiima_core::{
     AbstractionPayload, ActionName, CapabilitySet, CitedObjectPayload, DelegatedAuthorityError,
     DelegatedAuthorityService, DelegatedCommand, DelegatedPhase, DelegationId, DelegationIssued,
     DelegationRevocation, EndpointUrlError, EndpointUrlPolicy, EngineAuthority, FactPayload,
-    FactReceiptId, FactTombstone, GoalId, GoalPayload, GroupId, InputContractId, MemoryId, ModelId,
-    OperatorId, OwnerId, PayloadKeyBuilder, PerspectivePayload, PlaintextHosts,
+    FactReceiptId, FactTombstone, GoalId, GoalPayload, GroupId, InputContractId,
+    InvalidPauseReason, MAX_GOAL_PAUSE_REASON_CHARS, MemoryId, ModelId, OperatorId, OwnerId,
+    PauseReason, PayloadKeyBuilder, PendingWork, PerspectivePayload, PlaintextHosts,
     PlaintextHostsError, ProjectionRenderProperty, RequestHeaders, ResourceKey, SchemaId,
     SchemaVersion, ScopeKey, ScopeKeyError, SearchProjectionColumnKind, ServedSurface,
     SidecarPayload, SpiiceDescriptor, SpiiceProvenance, SpiiceRegistry, SpiiceRegistryError,
     SpiiceRegistryFrozen, SpiiceServiceError, SpiiceServices, Tool, ToolCaller, ToolCtx, ToolError,
-    ToolName, ToolScope, TrustedModelIdError, UserId, WriterAttribution, proxiima_spiice,
-    validate_endpoint_url, validate_endpoint_url_for_hosts,
+    ToolName, ToolScope, TrustedModelIdError, UNRECORDED_PAUSE_REASON, UserId, WriterAttribution,
+    proxiima_spiice, validate_endpoint_url, validate_endpoint_url_for_hosts,
 };
 /// Query / ingest types a spiice names next to [`proxiima_core::Engine`]
 /// (Host API). `Engine` itself stays off this module (`docs/protocol.md`).

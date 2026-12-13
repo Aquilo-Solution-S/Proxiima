@@ -49,9 +49,9 @@ fields, and the handles they take. This skill only puts them in order.
    reply or from a fresh read (`proxiima://goal/{id}`), never from earlier in
    the conversation. Use `start` to claim an Active goal as InProgress and
    `release` to return it to Active if work stops before finishing. Pause
-   (`pending=keep` unless the queued work no longer makes sense) when the goal
-   is blocked, and `abandon` one that no longer matters rather than leaving it
-   open.
+   (`pending=keep` unless the queued work no longer makes sense, with a clear
+   `reason` explaining why) when the goal is blocked, and `abandon` one that no
+   longer matters rather than leaving it open.
 6. **Ask before you disclose.** Granting access, publishing and binding work
    open a goal or memory to collaborators. Confirm with the user who gets
    access, how much they may read and write, and which exact memory version is

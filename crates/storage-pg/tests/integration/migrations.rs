@@ -2408,7 +2408,49 @@ async fn the_edit_predecessor_foreign_key_check_reads_an_index() {
     result.expect("Goal edit predecessor foreign key plan test failed");
 }
 
-/// The checks of `goal_change_v1` refuse the rows they name.
+async fn insert_goal_change_check_row(
+    pool: &sqlx::PgPool,
+    kind: &str,
+    has_parent: bool,
+    pending: Option<&str>,
+    reason: Option<&str>,
+    revision: i32,
+) -> Result<Option<String>, sqlx::Error> {
+    // Only the checks are under test, not the declaration triggers.
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await?;
+    // Raw INSERT on purpose: each row exercises one CHECK of goal_change_v1 with
+    // the declaration triggers off.
+    let inserted = sqlx::query(
+        "INSERT INTO proxiima_core.goal_change_v1
+             (t, series, goal_t, revision, state, change_kind, parent_t, pending, reason)
+         VALUES (gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), $1, 'Paused',
+                 $2::proxiima_core.goal_change_kind,
+                 CASE WHEN $3 THEN gen_random_uuid() END,
+                 $4::proxiima_core.goal_pending_work,
+                 $5)",
+    )
+    .bind(revision)
+    .bind(kind)
+    .bind(has_parent)
+    .bind(pending)
+    .bind(reason)
+    .execute(&mut *tx)
+    .await;
+    let refused = inserted
+        .err()
+        .and_then(|error| error.as_database_error()?.constraint().map(str::to_owned));
+    if refused.is_none() {
+        tx.commit().await?;
+    }
+    Ok(refused)
+}
+
+/// The checks of `goal_change_v1` refuse the rows they name, and the `reason`
+/// check agrees with Rust's `char::is_whitespace` (`str::trim`) on every
+/// Unicode whitespace scalar.
 #[tokio::test]
 async fn goal_change_checks_refuse_the_rows_they_name() {
     let db_name = format!("proxiima_test_{}", Uuid::now_v7().simple());
@@ -2419,45 +2461,69 @@ async fn goal_change_checks_refuse_the_rows_they_name() {
         let pg = PgStorage::connect_for_tests(db_url(&db_name)).await?;
         apply_current_migrations(&pg).await?;
         let pool = pg.pool_for_tests();
-        // kind, has parent, pending, revision, the `goal_change_v1_<>_chk` that refuses it
+        let too_long = "é".repeat(proxiima_core::MAX_GOAL_PAUSE_REASON_CHARS + 1);
+        // kind, has parent, pending, reason, revision, the `goal_change_v1_<>_chk` that refuses it
         let rows = [
-            ("pause", false, Some("keep"), 1, None),
-            ("set", false, Some("keep"), 1, Some("pending")),
-            ("resume", false, Some("discard"), 1, Some("pending")),
-            ("pause", false, None, 1, Some("pending")),
-            ("set", true, None, 1, Some("parent")),
-            ("decompose_child", false, None, 1, Some("parent")),
-            ("set", false, None, 0, Some("revision")),
+            ("pause", false, Some("keep"), Some("blocked"), 1, None),
+            ("set", false, Some("keep"), None, 1, Some("pending")),
+            ("resume", false, Some("discard"), None, 1, Some("pending")),
+            ("pause", false, None, Some("blocked"), 1, Some("pending")),
+            ("pause", false, Some("keep"), None, 1, Some("reason")),
+            ("pause", false, Some("keep"), Some(""), 1, Some("reason")),
+            ("pause", false, Some("keep"), Some("   "), 1, Some("reason")),
+            (
+                "pause",
+                false,
+                Some("keep"),
+                Some(" blocked "),
+                1,
+                Some("reason"),
+            ),
+            (
+                "pause",
+                false,
+                Some("keep"),
+                Some(too_long.as_str()),
+                1,
+                Some("reason"),
+            ),
+            ("set", false, None, Some("blocked"), 1, Some("reason")),
+            ("resume", false, None, Some("blocked"), 1, Some("reason")),
+            ("set", true, None, None, 1, Some("parent")),
+            ("decompose_child", false, None, None, 1, Some("parent")),
+            ("set", false, None, None, 0, Some("revision")),
         ];
-        for (kind, has_parent, pending, revision, refused_by) in rows {
-            // Only the checks are under test, not the declaration triggers.
-            let mut tx = pool.begin().await?;
-            sqlx::query("SET LOCAL session_replication_role = replica")
-                .execute(&mut *tx)
-                .await?;
-            // Raw INSERT on purpose: each row breaks one CHECK of goal_change_v1, with the
-            // declaration triggers off.
-            let inserted = sqlx::query(
-                "INSERT INTO proxiima_core.goal_change_v1
-                     (t, series, goal_t, revision, state, change_kind, parent_t, pending)
-                 VALUES (gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), $1, 'Paused',
-                         $2::proxiima_core.goal_change_kind,
-                         CASE WHEN $3 THEN gen_random_uuid() END,
-                         $4::proxiima_core.goal_pending_work)",
-            )
-            .bind(revision)
-            .bind(kind)
-            .bind(has_parent)
-            .bind(pending)
-            .execute(&mut *tx)
-            .await;
-            let refused = inserted
-                .err()
-                .and_then(|error| error.as_database_error()?.constraint().map(str::to_owned));
+        for (kind, has_parent, pending, reason, revision, refused_by) in rows {
+            let refused =
+                insert_goal_change_check_row(pool, kind, has_parent, pending, reason, revision)
+                    .await?;
             let wanted = refused_by.map(|check| format!("goal_change_v1_{check}_chk"));
-            assert_eq!(refused, wanted, "{kind} {pending:?} {revision}");
-            if refused.is_none() {
-                tx.commit().await?;
+            assert_eq!(refused, wanted, "{kind} {pending:?} {reason:?} {revision}");
+        }
+
+        // Every Unicode whitespace scalar Rust's `str::trim` strips must also be
+        // refused by `goal_change_v1_reason_chk` (alone or as padding).
+        for ws in ('\0'..=char::MAX).filter(|ch| ch.is_whitespace()) {
+            for candidate in [
+                ws.to_string(),
+                format!("{ws}blocked"),
+                format!("blocked{ws}"),
+            ] {
+                let refused = insert_goal_change_check_row(
+                    pool,
+                    "pause",
+                    false,
+                    Some("keep"),
+                    Some(&candidate),
+                    1,
+                )
+                .await?;
+                assert_eq!(
+                    refused.as_deref(),
+                    Some("goal_change_v1_reason_chk"),
+                    "whitespace U+{:04X} ({candidate:?}) must be refused",
+                    ws as u32
+                );
             }
         }
 
@@ -2471,6 +2537,186 @@ async fn goal_change_checks_refuse_the_rows_they_name() {
 
     let _ = drop_db(&db_name).await;
     result.expect("goal_change_v1 check test failed");
+}
+
+async fn seed_pre_0094_pause_row(
+    runtime_url: &str,
+    owner: OwnerId,
+) -> Result<Uuid, Box<dyn std::error::Error>> {
+    let pool = sqlx::PgPool::connect(runtime_url).await?;
+    let (change_t, series_id, goal_t) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    let scope = proxiima_core::test_fixtures::owner_scope_for_tests(&[owner]);
+    let mut tx = proxiima_storage_pg::begin_owner_transaction(&pool, &scope).await?;
+    let owner_uuid = owner.into_inner();
+    // Raw INSERT on purpose: the pre-0094 schema has no `reason` column on
+    // `goal_change_v1`, so the current write path cannot author a 0093-shape row.
+    sqlx::query(
+        "INSERT INTO proxiima_core.memory_head (handle, kind, schema_id, owner_id, t)
+         VALUES ($1, 'fact', 'core/goal-change-v1', $2, $1)",
+    )
+    .bind(change_t)
+    .bind(owner_uuid)
+    .execute(&mut *tx)
+    .await?;
+    // Raw INSERT on purpose: pairs with the pre-0094 `goal_change_v1` row below.
+    sqlx::query(
+        "INSERT INTO proxiima_core.memory
+             (handle, t, kind, owner_id, schema_id, sidecar_tables, occurred_at, \"by\", via)
+         VALUES ($1, $1, 'fact', $2, 'core/goal-change-v1',
+                 ARRAY['proxiima_core.goal_change_v1'], uuid_extract_timestamp($1),
+                 '00000000-0000-0000-0000-000000000509'::uuid, NULL)",
+    )
+    .bind(change_t)
+    .bind(owner_uuid)
+    .execute(&mut *tx)
+    .await?;
+    // Raw INSERT on purpose: pre-0094 pause row without the `reason` column,
+    // written under owner RLS with declaration triggers active.
+    sqlx::query(
+        "INSERT INTO proxiima_core.goal_change_v1
+             (t, series, goal_t, revision, state, change_kind, pending)
+         VALUES ($1, $2, $3, 2, 'Paused', 'pause', 'keep')",
+    )
+    .bind(change_t)
+    .bind(series_id)
+    .bind(goal_t)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    pool.close().await;
+    Ok(change_t)
+}
+
+async fn hydrate_goal_change_fact(
+    runtime_url: &str,
+    platform_scope: proxiima_storage_pg::PgPlatformScope,
+    owner: OwnerId,
+    change_t: Uuid,
+) -> Result<proxiima_core::GoalChangeV1, Box<dyn std::error::Error>> {
+    use proxiima_core::read_models::MemorySchemaSpec;
+    use proxiima_core::storage_ports::MemoryInspectPort;
+    use proxiima_core::test_fixtures::owner_scope_for_tests;
+    use proxiima_core::verbs::query::EntityKind;
+    use proxiima_core::{FactPayload, GoalChangeV1, MemoryId, SchemaId, SchemaVersion};
+
+    let runtime = PgStorage::connect_with_config(
+        runtime_url,
+        proxiima_storage_pg::PgPoolConfig::default(),
+        proxiima_storage_pg::PgTuning::default(),
+        platform_scope,
+        1,
+    )
+    .await?
+    .with_sidecars(proxiima_storage_pg::core_pg_sidecars())
+    .await?;
+    let scope = owner_scope_for_tests(&[owner]);
+    let specs = [MemorySchemaSpec::new(
+        EntityKind::Fact,
+        SchemaId::new(GoalChangeV1::SCHEMA_ID.into()),
+        SchemaVersion::new(GoalChangeV1::SCHEMA_VERSION),
+        GoalChangeV1::sidecar_table().map(str::to_owned),
+    )];
+    let rows = runtime
+        .load_memories_by_ids(Some(&scope), &[owner], &[MemoryId::new(change_t)], &specs)
+        .await?;
+    rows.first()
+        .and_then(|row| row.payload.as_ref())
+        .and_then(|payload| payload.downcast_ref::<GoalChangeV1>())
+        .cloned()
+        .ok_or_else(|| "pre-migration pause Fact must hydrate via GoalChangeV1::load_batch".into())
+}
+
+/// A pause row written before migration `0094_goal_pause_reason.sql` survives
+/// applying `0094` under `FORCE ROW LEVEL SECURITY` and reads back through
+/// `GoalChangeV1::load_batch` as the typed unknown (`reason: None`), while new
+/// pauses without a reason are refused by `goal_change_v1_reason_chk`.
+#[tokio::test]
+async fn goal_pause_reason_migration_adopts_pre_migration_pause_under_forced_rls() {
+    use proxiima_core::{GoalChange, PauseReason, PendingWork, UNRECORDED_PAUSE_REASON};
+
+    let db_name = format!("proxiima_test_{}", Uuid::now_v7().simple());
+    create_db(&db_name).await.expect("PG required");
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let admin = PgStorage::connect_for_tests(db_url(&db_name)).await?;
+        let (runtime_url, platform_url) = proxiima_pg_testkit::split_role_urls(&db_name).await?;
+        let migration = proxiima_storage_pg::PgMigrationStorage::connect_with_config(
+            &platform_url,
+            proxiima_storage_pg::PgPoolConfig::default(),
+            proxiima_storage_pg::PgTuning::default(),
+        )
+        .await?;
+        migration.run_migrations().await?;
+
+        let (rls_on, rls_forced): (bool, bool) = sqlx::query_as(
+            "SELECT relrowsecurity, relforcerowsecurity FROM pg_class
+              WHERE oid = 'proxiima_core.goal_change_v1'::regclass",
+        )
+        .fetch_one(admin.pool_for_tests())
+        .await?;
+        assert!(rls_on && rls_forced, "goal_change_v1 must have forced RLS");
+
+        // Roll back only migration 0094 so the store holds the 0093 shape.
+        let mig_pool = migration.clone_pool_for_backend();
+        sqlx::query(
+            "ALTER TABLE proxiima_core.goal_change_v1
+                 DROP CONSTRAINT goal_change_v1_reason_chk, DROP COLUMN reason",
+        )
+        .execute(&mig_pool)
+        .await?;
+        sqlx::query("DELETE FROM public._sqlx_migrations WHERE version = 94")
+            .execute(&mig_pool)
+            .await?;
+
+        let user = UserId::new(Uuid::now_v7());
+        create_user(admin.pool_for_tests(), user).await?;
+        let change_t = seed_pre_0094_pause_row(&runtime_url, OwnerId::from(user)).await?;
+
+        // Apply migration 0094 as the non-superuser migration role under forced RLS.
+        migration.run_migrations().await?;
+
+        // Read back through MemoryReadPort -> GoalChangeV1::load_batch under forced RLS.
+        let fact = hydrate_goal_change_fact(
+            &runtime_url,
+            admin.platform_scope_for_host(),
+            OwnerId::from(user),
+            change_t,
+        )
+        .await?;
+        assert_eq!(
+            fact.change,
+            GoalChange::Pause {
+                pending: PendingWork::Keep,
+                reason: None
+            }
+        );
+        assert_ne!(
+            fact.change,
+            GoalChange::Pause {
+                pending: PendingWork::Keep,
+                reason: Some(PauseReason::new(UNRECORDED_PAUSE_REASON)?),
+            }
+        );
+        assert_eq!(fact.change.reason(), None);
+        assert_eq!(
+            fact.change.pause_reason_display(),
+            Some(UNRECORDED_PAUSE_REASON)
+        );
+
+        let refused = insert_goal_change_check_row(
+            admin.pool_for_tests(),
+            "pause",
+            false,
+            Some("keep"),
+            None,
+            2,
+        )
+        .await?;
+        assert_eq!(refused.as_deref(), Some("goal_change_v1_reason_chk"));
+        Ok(())
+    }
+    .await;
+    let _ = drop_db(&db_name).await;
+    result.expect("goal pause reason forced-RLS adoption test failed");
 }
 
 /// The boot guardrail is bidirectional, like its projection sibling.

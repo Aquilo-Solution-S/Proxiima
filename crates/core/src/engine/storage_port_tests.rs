@@ -385,6 +385,7 @@ async fn goal_helper_accepts_only_goal_command_handles() {
         prior_goal_id: crate::GoalId::new(uuid::Uuid::now_v7()),
         transition: crate::verbs::goal_write::GoalTransitionKind::Pause {
             pending: crate::PendingWork::Keep,
+            reason: crate::PauseReason::new("blocked").expect("valid reason"),
         },
         authorship: crate::verbs::goal_write::GoalAuthorship::User,
         request_id: crate::verbs::goal_write::IdempotencyKey::generated("test")

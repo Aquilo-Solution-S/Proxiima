@@ -5,8 +5,8 @@ use crate::publication::PublicationStamp;
 use crate::storage_ports::other_stores::ReadOrigin;
 use crate::text_bounds::{TrimmedLenViolation, check_trimmed_len};
 use crate::{
-    GoalChange, GoalId, GoalPayload, MemoryId, OwnerId, PendingWork, SchemaId, SchemaVersion,
-    SidecarPayload,
+    GoalChange, GoalId, GoalPayload, MemoryId, OwnerId, PauseReason, PendingWork, SchemaId,
+    SchemaVersion, SidecarPayload,
 };
 
 /// The in-transaction refusal of goal evidence whose memory row the owner
@@ -128,7 +128,8 @@ impl std::str::FromStr for GoalState {
     }
 }
 
-/// A plain lifecycle transition. Pause alone carries a queued-work disposition.
+/// A plain lifecycle transition. Pause alone carries a queued-work disposition
+/// and the caller's reason.
 ///
 /// Achievement has a dedicated write that may carry evidence.
 ///
@@ -141,14 +142,29 @@ impl std::str::FromStr for GoalState {
 ///     pending: PendingWork::Keep,
 /// };
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// ```compile_fail
+/// use proxiima_core::{PauseReason, PendingWork};
+/// use proxiima_core::verbs::goal_write::GoalTransitionKind;
+///
+/// // `reason` is required on `Pause`, never optional.
+/// let _ = GoalTransitionKind::Pause {
+///     pending: PendingWork::Keep,
+///     reason: None::<PauseReason>,
+/// };
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GoalTransitionKind {
     /// Active to `InProgress`.
     Start,
     /// `InProgress` to Active.
     Release,
-    /// Active or `InProgress` to Paused. `pending` says what happens to the queued work.
-    Pause { pending: PendingWork },
+    /// Active or `InProgress` to Paused. `pending` says what happens to the
+    /// queued work and `reason` says why the goal is paused.
+    Pause {
+        pending: PendingWork,
+        reason: PauseReason,
+    },
     /// Paused to Active.
     Resume,
     /// Active, `InProgress`, or Paused to Abandoned; refused while a decompose child is open.
@@ -158,7 +174,7 @@ pub enum GoalTransitionKind {
 impl GoalTransitionKind {
     /// The state the goal is in after this transition.
     #[must_use]
-    pub const fn next_state(self) -> GoalState {
+    pub const fn next_state(&self) -> GoalState {
         match self {
             Self::Start => GoalState::InProgress,
             Self::Release | Self::Resume => GoalState::Active,
@@ -169,7 +185,7 @@ impl GoalTransitionKind {
 
     /// `Proxiima.Goals.lifecycle`: the state after this transition from `prior`, or `None` when `prior` refuses it.
     #[must_use]
-    pub const fn from_state(self, prior: GoalState) -> Option<GoalState> {
+    pub const fn from_state(&self, prior: GoalState) -> Option<GoalState> {
         match (self, prior) {
             (Self::Start, GoalState::Active)
             | (Self::Release, GoalState::InProgress)
@@ -195,7 +211,10 @@ impl From<GoalTransitionKind> for GoalChange {
         match kind {
             GoalTransitionKind::Start => Self::Start,
             GoalTransitionKind::Release => Self::Release,
-            GoalTransitionKind::Pause { pending } => Self::Pause { pending },
+            GoalTransitionKind::Pause { pending, reason } => Self::Pause {
+                pending,
+                reason: Some(reason),
+            },
             GoalTransitionKind::Resume => Self::Resume,
             GoalTransitionKind::Abandon => Self::Abandon,
         }
@@ -814,7 +833,7 @@ mod goal_state_matrix_tests {
     #[test]
     fn plain_transitions_match_ledger_vectors() {
         use super::GoalTransitionKind;
-        use crate::PendingWork;
+        use crate::{PauseReason, PendingWork};
 
         #[derive(serde::Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -861,7 +880,10 @@ mod goal_state_matrix_tests {
             let kind = match event {
                 Event::Start => GoalTransitionKind::Start,
                 Event::Release => GoalTransitionKind::Release,
-                Event::Pause([pending]) => GoalTransitionKind::Pause { pending },
+                Event::Pause([pending]) => GoalTransitionKind::Pause {
+                    pending,
+                    reason: PauseReason::new("blocked").expect("valid reason"),
+                },
                 Event::Resume => GoalTransitionKind::Resume,
                 Event::Abandon => GoalTransitionKind::Abandon,
                 Event::Set | Event::Decompose | Event::Modify | Event::Achieve => continue,
@@ -993,6 +1015,18 @@ mod goal_display_tests {
                 if let Ok(normalized) = result {
                     assert_eq!(normalized, text);
                 }
+            }
+            let reason_count = match length {
+                Length::Blank => 0,
+                Length::WithinBound => crate::MAX_GOAL_PAUSE_REASON_CHARS,
+                Length::Oversized => crate::MAX_GOAL_PAUSE_REASON_CHARS + 1,
+            };
+            let reason_text = "é".repeat(reason_count);
+            let reason_input = format!("\u{2003}{reason_text}\u{a0}");
+            let reason_result = crate::PauseReason::new(&reason_input);
+            assert_eq!(reason_result.is_ok(), out, "{length:?}, pause reason");
+            if let Ok(reason) = reason_result {
+                assert_eq!(reason.as_str(), reason_text);
             }
         }
     }

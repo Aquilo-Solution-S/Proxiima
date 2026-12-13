@@ -170,6 +170,7 @@ impl Harness {
             GoalState::InProgress => GoalTransitionKind::Start,
             GoalState::Paused => GoalTransitionKind::Pause {
                 pending: PendingWork::Keep,
+                reason: proxiima_core::PauseReason::new("blocked").expect("valid reason"),
             },
             GoalState::Active => GoalTransitionKind::Resume,
             GoalState::Abandoned => GoalTransitionKind::Abandon,
@@ -769,22 +770,23 @@ goal_test!(
         // The declaration a transition and an achievement record names the
         // request, never the Goal's text. Transitions carry `transition`
         // (version 2) so commands sharing a destination state (`resume` and
-        // `release`) never collide on replay. A pause also records `pending`.
+        // `release`) never collide on replay, and pause `reason` (version 3).
         let transition = h
             .transition(source.goal_id, GoalState::Paused, "replay-live")
             .await?;
         assert_eq!(
             declaration_of(&h.pg, transition.goal_id).await?,
             serde_json::json!({
-                "version": 2,
+                "version": 3,
                 "verb": "transition",
                 "prior_goal_id": source.goal_id.into_inner(),
                 "transition": "pause",
                 "next_state": "Paused",
                 "pending": "keep",
+                "reason": "blocked",
                 "authorship": "user",
             }),
-            "a pause declaration records its transition kind and pending disposition"
+            "a pause declaration records its transition kind, pending disposition, and reason"
         );
         let live_retry = h
             .transition(source.goal_id, GoalState::Paused, "replay-live")
@@ -800,14 +802,14 @@ goal_test!(
         assert_eq!(
             declaration_of(&h.pg, resumed.goal_id).await?,
             serde_json::json!({
-                "version": 2,
+                "version": 3,
                 "verb": "transition",
                 "prior_goal_id": transition.goal_id.into_inner(),
                 "transition": "resume",
                 "next_state": "Active",
                 "authorship": "user",
             }),
-            "the resume declaration records its transition kind at version 2"
+            "the resume declaration records its transition kind at version 3"
         );
         let achieved = h.achieve(resumed.goal_id, "replay-live-achieve").await?;
         let evidence: Vec<MemoryId> = sqlx::query_scalar::<_, Vec<Uuid>>(
@@ -874,7 +876,7 @@ goal_test!(
         .bind(recorded)
         .bind(h.owner.into_inner())
         .bind(serde_json::json!({
-            "version": 2,
+            "version": 3,
             "verb": "transition",
             "prior_goal_id": source_two.goal_id.into_inner(),
             "transition": "resume",
@@ -940,8 +942,8 @@ goal_test!(
             "{conflict}"
         );
 
-        // A version-1 transition recorded by an earlier release cannot be
-        // compared against a version-2 declaration (`Proxiima.Goals.requestReplay`),
+        // A version-2 transition recorded by an earlier release cannot be
+        // compared against a version-3 declaration (`Proxiima.Goals.requestReplay`),
         // so its retry is refused as an earlier release instead of replaying or
         // falsely conflicting.
         let legacy = Uuid::now_v7();
@@ -966,10 +968,12 @@ goal_test!(
         .bind(legacy)
         .bind(h.owner.into_inner())
         .bind(serde_json::json!({
-            "version": 1,
+            "version": 2,
             "verb": "transition",
             "prior_goal_id": source_two.goal_id.into_inner(),
+            "transition": "pause",
             "next_state": "Paused",
+            "pending": "keep",
             "authorship": "user",
         }))
         .bind("recorded-pause")
@@ -980,7 +984,7 @@ goal_test!(
         let legacy_pause = h
             .transition(source_two.goal_id, GoalState::Paused, "recorded-pause")
             .await
-            .expect_err("an earlier-release v1 transition declaration must refuse");
+            .expect_err("an earlier-release v2 transition declaration must refuse");
         assert!(
             legacy_pause
                 .downcast_ref::<StorageError>()

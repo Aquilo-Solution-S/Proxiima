@@ -64,15 +64,17 @@ fn rewrite_roundtrips_all_goal_replay_verbs_and_replaces_payload_slots() {
             }),
         }),
         serialized(&ReplayDeclaration {
-            version: 2,
+            version: 3,
             command: ReplayCommand::Transition(TransitionBody {
                 prior_goal_id: id,
                 transition: ReplayTransitionKind(GoalTransitionKind::Pause {
                     pending: proxiima_core::PendingWork::Keep,
+                    reason: proxiima_core::PauseReason::new("blocked").expect("valid reason"),
                 }),
                 next_state: ReplayGoalState(GoalState::Paused),
                 authorship: "user",
                 pending: Some(ReplayPendingWork(proxiima_core::PendingWork::Keep)),
+                reason: Some(proxiima_core::PauseReason::new("blocked").expect("valid reason")),
             }),
         }),
         serialized(&ReplayDeclaration {
@@ -125,7 +127,7 @@ fn rewrite_roundtrips_all_goal_replay_verbs_and_replaces_payload_slots() {
 #[test]
 fn rewrite_refuses_unknown_version_and_closed_values() {
     let base = json!({
-        "version": 2,
+        "version": 3,
         "verb": "transition",
         "prior_goal_id": uuid::Uuid::from_u128(1),
         "transition": "resume",
@@ -133,11 +135,12 @@ fn rewrite_refuses_unknown_version_and_closed_values() {
         "authorship": "user"
     });
     for (field, value) in [
-        ("version", json!(3)),
+        ("version", json!(4)),
         ("transition", json!("unknown")),
         ("next_state", json!("Unknown")),
         ("authorship", json!("robot")),
         ("pending", json!("later")),
+        ("reason", json!("   ")),
         ("unexpected", json!(true)),
     ] {
         let mut raw = base.clone();
@@ -187,13 +190,14 @@ fn rewrite_refuses_unknown_sidecar_kind() {
 fn rewrite_propagates_mapping_refusal() {
     let id = uuid::Uuid::from_u128(1);
     let raw = serialized(&ReplayDeclaration {
-        version: 2,
+        version: 3,
         command: ReplayCommand::Transition(TransitionBody {
             prior_goal_id: id,
             transition: ReplayTransitionKind(GoalTransitionKind::Resume),
             next_state: ReplayGoalState(GoalState::Active),
             authorship: "user",
             pending: None,
+            reason: None,
         }),
     });
     let result = rewrite_goal_replay(
@@ -291,45 +295,50 @@ fn create_declaration_preserves_the_versioned_wire_shape() {
 #[test]
 fn transition_declaration_preserves_the_versioned_wire_shape() {
     let id = uuid::Uuid::from_u128(1);
+    let reason = proxiima_core::PauseReason::new("waiting on upstream").expect("valid reason");
     let pause = ReplayDeclaration {
-        version: 2,
+        version: 3,
         command: ReplayCommand::Transition(TransitionBody {
             prior_goal_id: id,
             transition: ReplayTransitionKind(GoalTransitionKind::Pause {
                 pending: proxiima_core::PendingWork::Keep,
+                reason: reason.clone(),
             }),
             next_state: ReplayGoalState(GoalState::Paused),
             authorship: "system_tool",
             pending: Some(ReplayPendingWork(proxiima_core::PendingWork::Keep)),
+            reason: Some(reason),
         }),
     };
     assert_eq!(
         serialized(&pause),
         json!({
-            "version": 2,
+            "version": 3,
             "verb": "transition",
             "prior_goal_id": id,
             "transition": "pause",
             "next_state": "Paused",
             "authorship": "system_tool",
-            "pending": "keep"
+            "pending": "keep",
+            "reason": "waiting on upstream"
         })
     );
 
     let resume = ReplayDeclaration {
-        version: 2,
+        version: 3,
         command: ReplayCommand::Transition(TransitionBody {
             prior_goal_id: id,
             transition: ReplayTransitionKind(GoalTransitionKind::Resume),
             next_state: ReplayGoalState(GoalState::Active),
             authorship: "external",
             pending: None,
+            reason: None,
         }),
     };
     assert_eq!(
         serialized(&resume),
         json!({
-            "version": 2,
+            "version": 3,
             "verb": "transition",
             "prior_goal_id": id,
             "transition": "resume",
@@ -339,19 +348,20 @@ fn transition_declaration_preserves_the_versioned_wire_shape() {
     );
 
     let start = ReplayDeclaration {
-        version: 2,
+        version: 3,
         command: ReplayCommand::Transition(TransitionBody {
             prior_goal_id: id,
             transition: ReplayTransitionKind(GoalTransitionKind::Start),
             next_state: ReplayGoalState(GoalState::InProgress),
             authorship: "user",
             pending: None,
+            reason: None,
         }),
     };
     assert_eq!(
         serialized(&start),
         json!({
-            "version": 2,
+            "version": 3,
             "verb": "transition",
             "prior_goal_id": id,
             "transition": "start",
@@ -361,13 +371,14 @@ fn transition_declaration_preserves_the_versioned_wire_shape() {
     );
 
     let release = ReplayDeclaration {
-        version: 2,
+        version: 3,
         command: ReplayCommand::Transition(TransitionBody {
             prior_goal_id: id,
             transition: ReplayTransitionKind(GoalTransitionKind::Release),
             next_state: ReplayGoalState(GoalState::Active),
             authorship: "external",
             pending: None,
+            reason: None,
         }),
     };
     assert_ne!(

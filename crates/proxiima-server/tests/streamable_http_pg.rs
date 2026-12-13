@@ -727,6 +727,35 @@ async fn multi_space_goal_and_memory_lifecycle_uses_one_http_session()
         .ok_or("default goal handle")?
         .to_owned();
 
+    let missing_reason = call_tool_raw(
+        &client,
+        &url,
+        &session,
+        bearer,
+        49,
+        "core_goal",
+        json!({"action": "pause", "space": shared_key, "goal": goal_id, "pending": "keep", "idempotency_key": "issue-668-pause-no-reason"}),
+    )
+    .await?;
+    assert!(
+        tool_result(missing_reason).is_err(),
+        "pause without reason must be refused"
+    );
+    let blank_reason = call_tool_raw(
+        &client,
+        &url,
+        &session,
+        bearer,
+        50,
+        "core_goal",
+        json!({"action": "pause", "space": shared_key, "goal": goal_id, "pending": "keep", "reason": "   ", "idempotency_key": "issue-668-pause-blank-reason"}),
+    )
+    .await?;
+    assert!(
+        tool_result(blank_reason).is_err(),
+        "pause with blank reason must be refused"
+    );
+
     let transition = tool_result(
         call_tool_raw(
             &client,
@@ -735,7 +764,7 @@ async fn multi_space_goal_and_memory_lifecycle_uses_one_http_session()
             bearer,
             5,
             "core_goal",
-            json!({"action": "pause", "space": shared_key, "goal": goal_id, "pending": "keep", "idempotency_key": "issue-668-pause"}),
+            json!({"action": "pause", "space": shared_key, "goal": goal_id, "pending": "keep", "reason": "waiting on review", "idempotency_key": "issue-668-pause"}),
         )
         .await?,
     )?;
@@ -808,7 +837,7 @@ async fn multi_space_goal_and_memory_lifecycle_uses_one_http_session()
         (
             61,
             "transition",
-            json!({"action": "pause", "space": default_owner.to_string(), "goal": parent["handle"], "pending": "keep", "idempotency_key": "issue-668-wrong-transition"}),
+            json!({"action": "pause", "space": default_owner.to_string(), "goal": parent["handle"], "pending": "keep", "reason": "waiting on review", "idempotency_key": "issue-668-wrong-transition"}),
         ),
         (
             62,

@@ -647,10 +647,10 @@ fn goal_lifecycle_guide(s: Surface) -> Vec<(&'static str, String)> {
         ),
         (
             a::CORE_GOAL_PAUSE,
-            "- **pause** holds an Active or InProgress goal: `pending=keep` makes the scheduler \
-             hold the queued work and run it after a resume; `pending=discard` drops it, ready or \
-             waiting to retry. Running work finishes either way. An omitted `space` is the Goal's \
-             owner."
+            "- **pause** holds an Active or InProgress goal with a non-blank `reason` saying why: \
+             `pending=keep` makes the scheduler hold the queued work and run it after a resume; \
+             `pending=discard` drops it, ready or waiting to retry. Running work finishes either \
+             way. An omitted `space` is the Goal's owner."
                 .to_owned(),
         ),
         (

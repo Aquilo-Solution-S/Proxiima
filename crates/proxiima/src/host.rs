@@ -183,7 +183,7 @@ pub use proxiima_core::verbs::fact_ingest::{
 pub use proxiima_core::verbs::goal_write::{
     ChildGoalDraft, DecomposeGoalOutcome, GoalAuthorship, GoalCreateRequest, GoalDependencyRef,
     GoalEvidenceRef, GoalMotivationRef, GoalPayloadWrite, GoalState, GoalTopologyWrite,
-    GoalWriteBuildError, GoalWriteOutcome, IdempotencyKey, MAX_GOAL_TEXT_CHARS,
+    GoalTransitionKind, GoalWriteBuildError, GoalWriteOutcome, IdempotencyKey, MAX_GOAL_TEXT_CHARS,
     MAX_GOAL_TITLE_CHARS, SystemOrigin,
 };
 /// Spiice-scoped erase for the host's retention schedule: open a unit with
@@ -196,6 +196,10 @@ pub use proxiima_core::{
     DerivationIdentity, DerivedMemory, DerivedMemoryOutcome, MemoryTarget, SeriesHandle,
 };
 pub use proxiima_core::{FeatureControlError, FeatureStatus};
+pub use proxiima_core::{
+    InvalidPauseReason, MAX_GOAL_PAUSE_REASON_CHARS, PauseReason, PendingWork,
+    UNRECORDED_PAUSE_REASON,
+};
 pub use proxiima_core::{KeepDays, KeepDaysOutOfRange, Retention};
 /// The `plaintext_hosts` field of [`S3RuntimeConfig`] holds one.
 pub use proxiima_core::{PlaintextHosts, PlaintextHostsError};

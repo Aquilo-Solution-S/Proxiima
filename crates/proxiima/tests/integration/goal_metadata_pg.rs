@@ -430,6 +430,7 @@ async fn g4_guest_edits_metadata_and_revocation_rechecks_replay() {
                 prior_goal_id: modified.goal_id,
                 transition: proxiima_core::verbs::goal_write::GoalTransitionKind::Pause {
                     pending: PendingWork::Keep,
+                    reason: proxiima_core::PauseReason::new("guest pause").expect("valid reason"),
                 },
                 authorship: GoalAuthorship::User,
                 request_id: IdempotencyKey::new("guest-pause").unwrap(),

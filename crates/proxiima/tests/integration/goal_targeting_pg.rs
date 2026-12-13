@@ -134,6 +134,8 @@ async fn goal_perspective_feedback_keeps_declared_exact_version_context() {
                 prior_goal_id: goal.goal_id,
                 transition: GoalTransitionKind::Pause {
                     pending: PendingWork::Keep,
+                    reason: proxiima_core::PauseReason::new("pause guiding goal")
+                        .expect("valid reason"),
                 },
                 authorship: GoalAuthorship::User,
                 request_id: IdempotencyKey::new("pause-guiding-goal").expect("valid request id"),

@@ -369,6 +369,16 @@ async fn goal_replay_identity_uses_durable_body_across_wire_field_rename() {
     result.expect("goal replay wire rename test");
 }
 
+type GoalChangeRow = (
+    String,
+    String,
+    i32,
+    Option<Uuid>,
+    Option<Uuid>,
+    Option<String>,
+    Option<String>,
+);
+
 /// With `core/goal-change-v1` listenable, every verb that inserts a goal row
 /// writes one change Fact and captures one record in its transaction, and a
 /// replay writes neither.
@@ -417,6 +427,8 @@ async fn every_goal_verb_writes_one_goal_change_fact_and_a_replay_writes_none() 
             set,
             GoalTransitionKind::Pause {
                 pending: PendingWork::Discard,
+                reason: proxiima_core::PauseReason::new("waiting on upstream")
+                    .expect("valid reason"),
             },
             "feed-pause",
         );
@@ -474,27 +486,35 @@ async fn every_goal_verb_writes_one_goal_change_fact_and_a_replay_writes_none() 
         let achieved = pg.achieve_goal_atomic(&achieve,
                 GoalEditPermit::Owner(&permit)).await?.goal_id;
 
-        // goal, kind, state, revision, prior, parent, pending
+        // goal, kind, state, revision, prior, parent, pending, reason
         let expected = [
-            (set, "set", "Active", 1, None, None, None),
-            (paused, "pause", "Paused", 2, Some(set), None, Some("discard")),
-            (resumed, "resume", "Active", 3, Some(paused), None, None),
-            (modified, "modify", "Active", 4, Some(resumed), None, None),
-            (one, "decompose_child", "Active", 1, None, Some(modified), None),
-            (two, "decompose_child", "Active", 1, None, Some(modified), None),
-            (abandoned, "abandon", "Abandoned", 2, Some(one), None, None),
-            (two_achieved, "achieve", "Achieved", 2, Some(two), None, None),
-            (achieved, "achieve", "Achieved", 5, Some(modified), None, None),
+            (set, "set", "Active", 1, None, None, None, None),
+            (
+                paused,
+                "pause",
+                "Paused",
+                2,
+                Some(set),
+                None,
+                Some("discard"),
+                Some("waiting on upstream"),
+            ),
+            (resumed, "resume", "Active", 3, Some(paused), None, None, None),
+            (modified, "modify", "Active", 4, Some(resumed), None, None, None),
+            (one, "decompose_child", "Active", 1, None, Some(modified), None, None),
+            (two, "decompose_child", "Active", 1, None, Some(modified), None, None),
+            (abandoned, "abandon", "Abandoned", 2, Some(one), None, None, None),
+            (two_achieved, "achieve", "Achieved", 2, Some(two), None, None, None),
+            (achieved, "achieve", "Achieved", 5, Some(modified), None, None, None),
         ];
-        for (goal, kind, state, revision, prior, parent, pending) in expected {
-            let row: (String, String, i32, Option<Uuid>, Option<Uuid>, Option<String>) =
-                sqlx::query_as(
-                    "SELECT change_kind::text, state::text, revision, prior_t, parent_t, pending::text
-                       FROM proxiima_core.goal_change_v1 WHERE goal_t = $1",
-                )
-                .bind(goal.into_inner())
-                .fetch_one(pg.pool_for_tests())
-                .await?;
+        for (goal, kind, state, revision, prior, parent, pending, reason) in expected {
+            let row: GoalChangeRow = sqlx::query_as(
+                "SELECT change_kind::text, state::text, revision, prior_t, parent_t, pending::text, reason
+                   FROM proxiima_core.goal_change_v1 WHERE goal_t = $1",
+            )
+            .bind(goal.into_inner())
+            .fetch_one(pg.pool_for_tests())
+            .await?;
             let wanted = (
                 kind.to_owned(),
                 state.to_owned(),
@@ -502,6 +522,7 @@ async fn every_goal_verb_writes_one_goal_change_fact_and_a_replay_writes_none() 
                 prior.map(GoalId::into_inner),
                 parent.map(GoalId::into_inner),
                 pending.map(str::to_owned),
+                reason.map(str::to_owned),
             );
             assert_eq!(row, wanted, "{kind}");
         }
@@ -672,6 +693,8 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                     prior_goal_id: transition_source.goal_id,
                     transition: GoalTransitionKind::Pause {
                         pending: PendingWork::Keep,
+                        reason: proxiima_core::PauseReason::new("blocked on review")
+                            .expect("valid reason"),
                     },
                     authorship: GoalAuthorship::User,
                     request_id: IdempotencyKey::new("replay-transition")?,
@@ -689,6 +712,8 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                     prior_goal_id: transition_source.goal_id,
                     transition: GoalTransitionKind::Pause {
                         pending: PendingWork::Keep,
+                        reason: proxiima_core::PauseReason::new("blocked on review")
+                            .expect("valid reason"),
                     },
                     authorship: GoalAuthorship::User,
                     request_id: IdempotencyKey::new("replay-transition")?,
@@ -720,6 +745,8 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                     prior_goal_id: transition_source.goal_id,
                     transition: GoalTransitionKind::Pause {
                         pending: PendingWork::Discard,
+                        reason: proxiima_core::PauseReason::new("blocked on review")
+                            .expect("valid reason"),
                     },
                     authorship: GoalAuthorship::User,
                     request_id: IdempotencyKey::new("replay-transition")?,
@@ -731,6 +758,28 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
             .expect_err("a pause that changes what happens to pending work must conflict");
         assert!(matches!(
             changed_pending,
+            StorageError::IdempotencyConflict { .. }
+        ));
+        let changed_reason = pg
+            .transition_goal_atomic(
+                &TransitionGoalAtomicRequest {
+                    owner,
+                    prior_goal_id: transition_source.goal_id,
+                    transition: GoalTransitionKind::Pause {
+                        pending: PendingWork::Keep,
+                        reason: proxiima_core::PauseReason::new("different reason")
+                            .expect("valid reason"),
+                    },
+                    authorship: GoalAuthorship::User,
+                    request_id: IdempotencyKey::new("replay-transition")?,
+                    context: context(&registry),
+                },
+                GoalEditPermit::Owner(&permit),
+            )
+            .await
+            .expect_err("a pause that changes its reason must conflict");
+        assert!(matches!(
+            changed_reason,
             StorageError::IdempotencyConflict { .. }
         ));
         let fresh = pg
@@ -992,6 +1041,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                 prior_goal_id: decompose_parent.goal_id,
                 transition: GoalTransitionKind::Pause {
                     pending: PendingWork::Keep,
+                    reason: proxiima_core::PauseReason::new("pause parent").expect("valid reason"),
                 },
                 authorship: GoalAuthorship::User,
                 request_id: IdempotencyKey::new("replay-decompose-parent-pause")?,
