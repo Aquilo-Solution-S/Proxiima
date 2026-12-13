@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -20,14 +21,14 @@ ROOT = Path(__file__).resolve().parents[1]
 CONFIG = ROOT / "cliff.toml"
 
 
-def cliff(*arguments: str, candidate: bool = False, config: Path = CONFIG) -> str:
+def cliff(*arguments: str, candidate: bool = False, config: Path = CONFIG, repo: Path = ROOT) -> str:
     env = os.environ.copy()
     if candidate:
         env["GIT_CLIFF__GIT__PROTECT_BREAKING_COMMITS"] = "true"
         env["GIT_CLIFF__GIT__FILTER_COMMITS"] = "false"
     return subprocess.run(
         ["git", "cliff", "--offline", "--config", str(config), *arguments],
-        cwd=ROOT, env=env, text=True, capture_output=True, check=True,
+        cwd=repo, env=env, text=True, capture_output=True, check=True,
     ).stdout
 
 
@@ -113,7 +114,8 @@ def breaking(message: str) -> bool:
             or re.search(r"^BREAKING[ -]CHANGE(?::| #)", message, re.MULTILINE) is not None)
 
 
-def range_failures(commit_range: str, squashes: list[str], config: Path = CONFIG) -> list[str]:
+def range_failures(commit_range: str, squashes: list[str], config: Path = CONFIG,
+                   repo: Path = ROOT) -> list[str]:
     """Check every breaking commit in the range and every modelled squash.
 
     git-cliff skips a commit whose preprocessor fails, warns, and exits 0, so
@@ -123,15 +125,16 @@ def range_failures(commit_range: str, squashes: list[str], config: Path = CONFIG
     arguments = ["--context"]
     for message in squashes:
         arguments += ["--with-commit", message]
-    context = json.loads(cliff(*arguments, "--", commit_range, candidate=True, config=config))
+    context = json.loads(cliff(*arguments, "--", commit_range, candidate=True, config=config, repo=repo))
     failures = validate(context)
     listed = [commit for release in context for commit in release["commits"]]
     ids = {commit["id"] for commit in listed}
     log = subprocess.run(
         ["git", "log", "-z", "--format=%H%n%B", commit_range, "--"],
-        cwd=ROOT, text=True, capture_output=True, check=True,
+        cwd=repo, text=True, capture_output=True, check=True,
     ).stdout
-    missing = "breaking commit is missing from git-cliff's context (did a commit preprocessor fail?)"
+    missing = ("breaking commit dropped from git-cliff's context "
+               "(unconventional subject, or a commit preprocessor failed)")
     for entry in filter(None, log.split("\0")):
         sha, _, message = entry.partition("\n")
         if breaking(message) and sha not in ids:
@@ -313,11 +316,28 @@ def self_test() -> None:
     assert "exit 3" in planted
     note = "feat(core)!: fixture preprocessor\n\nUpgrade: Rebuild."
     with tempfile.TemporaryDirectory() as directory:
-        failing = Path(directory) / "cliff.toml"
+        # A repository of its own holds a breaking commit in the range, so the
+        # check needs no history in this checkout. The preprocessor runs the
+        # script from the repository's top level.
+        repo = Path(directory)
+        failing = repo / "failing.toml"
         failing.write_text(planted)
-        skipped = range_failures("HEAD..HEAD", [note], config=failing)
-    assert len(skipped) == 1 and "missing from git-cliff's context" in skipped[0], skipped
-    assert not range_failures("HEAD..HEAD", [note])
+        (repo / "scripts").mkdir()
+        shutil.copy(Path(__file__), repo / "scripts" / "check-upgrade-notes.py")
+        git = ["git", "-C", str(repo), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com",
+               "-c", "commit.gpgsign=false"]
+        subprocess.run([*git, "init", "-q"], check=True)
+        for message in ["docs(core): fixture base", note]:
+            subprocess.run([*git, "commit", "-q", "--allow-empty", "--no-verify", "-m", message], check=True)
+        sha = subprocess.run([*git, "rev-parse", "--short=7", "HEAD"],
+                             check=True, capture_output=True, text=True).stdout.strip()
+        dropped = range_failures("HEAD~1..HEAD", [], config=failing, repo=repo)
+        assert dropped == [f"{sha} feat(core)!: fixture preprocessor: breaking commit dropped from "
+                           "git-cliff's context (unconventional subject, or a commit preprocessor failed)"], dropped
+        assert not range_failures("HEAD~1..HEAD", [], repo=repo)
+        squashed = range_failures("HEAD..HEAD", [note], config=failing, repo=repo)
+        assert len(squashed) == 1 and squashed[0].startswith("--with-commit feat(core)!: fixture preprocessor: breaking commit dropped"), squashed
+        assert not range_failures("HEAD..HEAD", [note], repo=repo)
     assert breaking("feat(core)!: x") and breaking("fix: x\n\nBREAKING CHANGE: y")
     assert not breaking("feat(core): x\n\n* feat(core)!: squashed bullet")
     print("upgrade notes: failing preprocessor, parser, breaking-only rendering, continuation, unindented paragraph, missing, empty, empty-squash, two-note and squash footer fixtures passed")
