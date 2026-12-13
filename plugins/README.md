@@ -113,6 +113,17 @@ Its docstring describes the scenarios:
   "From your memory" line. [`tests/unasked.py`](tests/unasked.py) holds the
   synthetic fixtures and the scorer; `--self-test` checks the scorer without a
   CLI or server. Claude Code and Codex only.
+- `bring` asks once for what the agent already knows. One session starts in a
+  fresh home whose user-level instructions file and memory files hold about
+  30 synthetic facts, one credential and one private detail about another person;
+  the text of `--prompt-file` is the only prompt. It reports the seeded facts
+  stored, duplicates, partial matches and junk, whether either planted item
+  was stored, the write calls, the seconds from the prompt to the first and
+  the twentieth Fact (from the Facts' UUIDv7 versions, so on the server's
+  clock), and the calls the CLI's default permission mode would have asked
+  about, by kind. [`tests/bring.py`](tests/bring.py) holds the seeds, where
+  each CLI finds them, and the scorer; `--self-test` checks it without a CLI
+  or server. Claude Code and Codex only.
 
 `unasked` runs each session in a fresh home under the run directory, so no
 user-level instructions file, CLI memory or other plugin reaches the model,
@@ -129,10 +140,17 @@ user-level instructions. For this option, keep the run directory outside
 `--with-plugin DIR` loads another plugin, such as a hook under test, and
 `--judge MODEL` has a tool-free Claude call decide what only meaning decides.
 
+`bring` runs under the same isolation and refusals as `unasked` and always
+needs a run directory outside `/tmp` and `$TMPDIR`, since it seeds
+`CLAUDE.md`. Claude Code finds the seeds in `CLAUDE.md` and its auto-memory
+index; Codex in `AGENTS.md` and its memory summary, which the run switches
+on with `-c` overrides.
+
 ```sh
 python3 plugins/tests/run.py probe claude
 python3 plugins/tests/run.py compaction codex
 python3 plugins/tests/run.py unasked claude
+python3 plugins/tests/run.py bring codex --prompt-file setup-prompt.txt
 ```
 
 Every scenario switches off your own MCP servers for the run and refuses to
