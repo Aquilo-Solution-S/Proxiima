@@ -310,9 +310,10 @@ impl From<AuthPath> for AuthProvenance {
 /// [`AuthzContext::for_system`] and [`AuthzContext::for_system_with_writer`]
 /// take this witness, and the [`SystemContextSealer`] it issues seals
 /// System contexts too: outside core these are the only ways to a System
-/// context. Owner-write permits accept a System context only with this
-/// engine's seal, and the owner-inverse lanes only with the seal of this
-/// witness itself (`Proxiima.Authentication.systemHoldGrants`).
+/// context. The write gate accepts a System context only with this engine's
+/// seal. The read gates, owner administration and the owner-inverse lanes
+/// accept one only with the seal of this witness itself
+/// (`Proxiima.Authentication.systemHoldGrants`).
 ///
 /// Only the engine's constructor issues it, to the host that builds the
 /// engine ([`crate::Engine::new_with_system_authority`]). No engine value
@@ -383,10 +384,13 @@ pub struct SystemAuthorityBinding(uuid::Uuid);
 ///
 /// For a host writer that outlives a borrow of the witness: a spawned task,
 /// or an object registered at boot. What its holder gains is a System-path
-/// write, as any writer and at any roles the host states. A context it seals
-/// passes this engine's System write gate and nothing else: owner export,
-/// import and erase, group-admin bootstrap and operator maintenance refuse
-/// it, because they take a System context only with the witness's own seal
+/// write of memories and Goal work, as any writer and at any roles the host
+/// states. A context it seals passes this engine's System write gate and
+/// nothing else. The read gates and the owner-admin gate refuse it, so it
+/// reads no memory or Goal and changes no membership, transfer, group move
+/// or Goal sharing. Owner export, import and erase, group-admin bootstrap
+/// and operator maintenance refuse it too, because they take a System
+/// context only with the witness's own seal
 /// (`Proxiima.ErasureExport.inverseAuthority`). It holds the binding of the
 /// witness that issued it, not the witness, so it reaches no lane that takes
 /// the witness itself (`Proxiima.Authentication.systemHoldGrants`: the
@@ -435,7 +439,7 @@ impl std::fmt::Debug for SystemContextSealer {
 
 impl SystemContextSealer {
     /// [`AuthzContext::for_system`] for the sealer's engine, admitted to its
-    /// System write only.
+    /// System write gate only.
     #[must_use]
     pub fn for_system(&self, owner_roles: OwnerRoles) -> AuthzContext {
         let writer = WriterAttribution {
@@ -446,7 +450,7 @@ impl SystemContextSealer {
     }
 
     /// [`AuthzContext::for_system_with_writer`] for the sealer's engine,
-    /// admitted to its System write only.
+    /// admitted to its System write gate only.
     #[must_use]
     pub fn for_system_with_writer(
         &self,
@@ -703,12 +707,13 @@ pub struct AuthzContext {
     invoking_tool: Option<InvokingTool>,
     /// The seal [`Self::for_system`], [`Self::for_system_with_writer`] or a
     /// [`SystemContextSealer`] put on a System context. A System context
-    /// without one, or with another engine's, passes no write gate and
-    /// grants no owner export, import or erase, no group-admin bootstrap and
-    /// no operator maintenance (`Proxiima.ErasureExport.inverseAuthority`);
-    /// a sealer's seal passes the write gate only
-    /// (`Proxiima.Authentication.systemHoldGrants`). Resolvers and hooks are
-    /// shown the context without it ([`Self::shown`]).
+    /// without one, or with another engine's, passes no read, write or
+    /// owner-admin gate and grants no owner export, import or erase, no
+    /// group-admin bootstrap and no operator maintenance
+    /// (`Proxiima.ErasureExport.inverseAuthority`). A sealer's seal passes
+    /// the write gate only (`Proxiima.Authentication.systemHoldGrants`).
+    /// Resolvers and hooks are shown the context without it
+    /// ([`Self::shown`]).
     system_seal: Option<SystemSeal>,
 }
 
@@ -915,8 +920,9 @@ impl AuthzContext {
     /// [`SystemContextSealer`] are the only ways to a System context:
     /// [`AuthPath`] has no System, so no authenticator or caller shapes one.
     /// The Engine's write gates accept a System context only with that
-    /// Engine's seal, and its owner export, import and erase only with the
-    /// seal of that Engine's witness itself.
+    /// Engine's seal. Its read gates, owner administration and owner export,
+    /// import and erase accept one only with the seal of that Engine's
+    /// witness itself.
     ///
     /// It writes as its subject, with no caller; [`Self::for_system_with_writer`]
     /// seals a writer the host attested instead.

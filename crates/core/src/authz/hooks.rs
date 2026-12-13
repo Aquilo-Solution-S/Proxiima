@@ -118,8 +118,9 @@ pub enum AuthzOperation {
 /// A resolver or hook can keep a clone of what it is shown. So a context the
 /// witness or its [`SystemContextSealer`](crate::SystemContextSealer)
 /// sealed is shown as a copy without the seal, and a kept clone
-/// grants what an unsealed context grants: no System write, no owner export,
-/// import or erase, no group-admin bootstrap and no operator maintenance
+/// grants what an unsealed context grants: no System read or write, no owner
+/// administration, no owner export, import or erase, no group-admin
+/// bootstrap and no operator maintenance
 /// (`Proxiima.ErasureExport.shownRoute`,
 /// `Proxiima.ErasureExport.a_shown_context_grants_no_owner_inverse`). Any
 /// other context is shown as itself, without a copy.

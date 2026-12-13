@@ -2386,9 +2386,13 @@
   {"out": "refused", "in": ["callerShaped"]}],
  "Proxiima.Authentication.systemHoldGrants":
  [{"out": true, "in": ["witness", "systemWrite"]},
+  {"out": true, "in": ["witness", "read"]},
+  {"out": true, "in": ["witness", "administer"]},
   {"out": true, "in": ["witness", "ownerInverse"]},
   {"out": true, "in": ["witness", "operate"]},
   {"out": true, "in": ["contextSealer", "systemWrite"]},
+  {"out": false, "in": ["contextSealer", "read"]},
+  {"out": false, "in": ["contextSealer", "administer"]},
   {"out": false, "in": ["contextSealer", "ownerInverse"]},
   {"out": false, "in": ["contextSealer", "operate"]}],
  "Proxiima.Authentication.subjectAdmission":

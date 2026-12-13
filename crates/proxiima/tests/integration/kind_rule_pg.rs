@@ -1660,8 +1660,9 @@ async fn a_system_write_records_the_writer_its_seal_names() -> TestResult {
 /// Each `Proxiima.Authentication.SystemHold` seals a System context, the
 /// borrowed witness directly and the owned [`proxiima::SystemContextSealer`]
 /// in a spawned task, and the context reaches exactly what its row grants:
-/// `systemWrite` is a group's Fact write; `ownerInverse` is the group's
-/// export, import and erase, a group-admin bootstrap and operator
+/// `systemWrite` is a group's Fact write; `read` is a read of the group's
+/// Fact; `administer` is adding a member to a group; `ownerInverse` is the
+/// group's export, import and erase, a group-admin bootstrap and operator
 /// maintenance; `operate` is a System unit of work, which takes the witness
 /// itself. That the sealer is no witness is held by the `compile_fail,E0308`
 /// doctest on `SystemContextSealer`
@@ -1685,15 +1686,25 @@ async fn each_system_hold_reaches_what_the_ledger_grants() -> TestResult {
         .await?;
         let admin = PgPool::connect(&db_url(&database)).await?;
         let engine = built.host().engine();
-        let roles = OwnerRoles::for_subject(UserId::new(Uuid::now_v7()), [(group, Role::admin())])?;
-        // The control writes the group a Fact and exports it, for the imports.
+        let administered = GroupId::new(Uuid::now_v7());
+        test_fixtures::create_group(&admin, administered).await?;
+        let roles = OwnerRoles::for_subject(
+            UserId::new(Uuid::now_v7()),
+            [
+                (group, Role::admin()),
+                (OwnerId::from(administered), Role::admin()),
+            ],
+        )?;
+        // The control writes the group a Fact, to read, and exports it, for
+        // the imports.
         let control = AuthzContext::for_system(built.system_authority(), roles.clone());
-        engine
+        let fact = engine
             .ingest_fact(
                 &control,
                 FactWrite::new(group, "test/system-hold", &system_note()),
             )
-            .await?;
+            .await?
+            .memory_id;
         let mut stream = Vec::new();
         engine
             .export_owner(
@@ -1718,6 +1729,8 @@ async fn each_system_hold_reaches_what_the_ledger_grants() -> TestResult {
                         .await
                         .map(drop),
                 )?,
+                "read" => reads(engine, &authz, fact).await?,
+                "administer" => administers(engine, &admin, &authz, administered).await?,
                 "ownerInverse" => {
                     owner_inverse_reach(engine, &admin, &authz, group_id, &stream).await?
                 }
@@ -1750,7 +1763,7 @@ struct HoldGrant {
 fn hold_grants(vectors: &Value) -> TestResult<Vec<HoldGrant>> {
     let grants: Vec<HoldGrant> =
         serde_json::from_value(vectors["Proxiima.Authentication.systemHoldGrants"].clone())?;
-    assert_eq!(grants.len(), 6);
+    assert_eq!(grants.len(), 10);
     Ok(grants)
 }
 
@@ -1802,6 +1815,48 @@ fn granted(result: Result<(), ProtocolError>) -> TestResult<bool> {
         Err(error) if error.code == ErrorCode::Forbidden => Ok(false),
         Err(error) => Err(error.to_string().into()),
     }
+}
+
+/// Whether `authz` reads the Fact `fact`.
+async fn reads(
+    engine: &proxiima::Engine,
+    authz: &AuthzContext,
+    fact: MemoryId,
+) -> TestResult<bool> {
+    granted(
+        engine
+            .get_memory(
+                authz,
+                &GetMemoryReadRequest {
+                    memory_id: fact,
+                    neighbor_edges: proxiima::NeighborEdges::Structural,
+                    at: proxiima::host::ReadAt::Version,
+                },
+            )
+            .await
+            .map(drop),
+    )
+}
+
+/// Whether `authz` adds a fresh user to `group` as a viewer.
+async fn administers(
+    engine: &proxiima::Engine,
+    admin: &PgPool,
+    authz: &AuthzContext,
+    group: GroupId,
+) -> TestResult<bool> {
+    let member = UserId::new(Uuid::now_v7());
+    test_fixtures::create_user(admin, member).await?;
+    granted(
+        engine
+            .add_member(
+                authz,
+                group,
+                OwnerId::from(member),
+                proxiima_core::Relation::Viewer,
+            )
+            .await,
+    )
 }
 
 /// Whether `authz` is admitted to the owner-inverse lanes: the group's

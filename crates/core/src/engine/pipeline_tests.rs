@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use crate::MemoryKind;
-use crate::access::{AccessCeiling, Relation, Role};
+use crate::access::{AccessCeiling, EntityId, Relation, Role};
 use crate::authz::{
     AuthPath, AuthProvenance, AuthorizationHook, AuthzContext, AuthzInput, AuthzOperation,
     AuthzOutcome, AuthzVeto, OwnerResolver,
@@ -249,6 +249,86 @@ async fn a_system_context_writes_only_when_for_system_built_it() {
             .await
             .expect_err(source);
         assert_eq!(error.code, ErrorCode::Forbidden, "{source} stays powerless");
+    }
+}
+
+/// The message of a refused gate.
+fn refusal<T>(result: Result<T, ProtocolError>, source: &str) -> String {
+    match result {
+        Ok(_) => panic!("{source} was admitted"),
+        Err(error) => {
+            assert_eq!(error.code, ErrorCode::Forbidden, "{source}");
+            error.message
+        }
+    }
+}
+
+/// `Proxiima.Authentication.systemHoldGrants`: a context sealer's context
+/// passes the write gate for memories and Goal work, and every read gate and
+/// the owner-admin gate refuse it at the roles its holder chose. They
+/// refuse a System context with no seal the same way. The witness's own
+/// context at the same roles passes each gate.
+#[tokio::test]
+async fn a_context_sealers_context_reads_nothing_and_administers_no_owner() {
+    let (engine, authority) = Engine::new_with_system_authority_or_panic_for_tests(
+        SpiiceRegistry::new().freeze_or_panic_for_tests(),
+        crate::StoragePorts::rejecting_for_tests(),
+    );
+    let group = group_owner();
+    let roles =
+        OwnerRoles::for_subject(UserId::new(uuid::Uuid::now_v7()), [(group, Role::admin())])
+            .expect("roles");
+    let witness = AuthzContext::for_system(&authority, roles.clone());
+    let from_sealer = authority.context_sealer().for_system(roles.clone());
+    let unsealed = AuthzContext::unsealed_system_for_tests(roles);
+    let read = "System read authority requires a context from AuthzContext::for_system or AuthzContext::for_system_with_writer";
+    let administer = "System owner administration requires a context from AuthzContext::for_system or AuthzContext::for_system_with_writer";
+
+    for kind in [MemoryKind::Fact, MemoryKind::Perspective] {
+        let resolved = engine
+            .authorize_owner_read(&witness, &group, kind)
+            .await
+            .expect("the witness's context reads");
+        assert_eq!(resolved, group);
+    }
+    let readable = engine.authorize_read(&witness).await.expect("read set");
+    assert!(readable.contains(&group), "{readable:?}");
+    let rows = engine
+        .authorize_row_read(&witness)
+        .await
+        .expect("row read set");
+    assert!(rows.contains(&group), "{rows:?}");
+    engine
+        .authorize_owner_admin(&witness, &group)
+        .await
+        .expect("the witness's context administers");
+    engine
+        .authorize_goal_work(&from_sealer, &group)
+        .await
+        .expect("a context sealer's context does Goal work");
+
+    for (context, source) in [
+        (&from_sealer, "a context sealer's context"),
+        (&unsealed, "an unsealed System context"),
+    ] {
+        for kind in [MemoryKind::Fact, MemoryKind::Perspective] {
+            let refused = engine.authorize_owner_read(context, &group, kind).await;
+            assert_eq!(refusal(refused, source), read, "{source} {kind:?}");
+        }
+        assert_eq!(refusal(engine.authorize_read(context).await, source), read);
+        assert_eq!(
+            refusal(engine.authorize_row_read(context).await, source),
+            read
+        );
+        let entry = EntityId::Memory(MemoryId::new(uuid::Uuid::now_v7()));
+        assert_eq!(
+            refusal(engine.authorize_entry_read(context, entry).await, source),
+            read
+        );
+        assert_eq!(
+            refusal(engine.authorize_owner_admin(context, &group).await, source),
+            administer
+        );
     }
 }
 
@@ -595,8 +675,7 @@ async fn resolver_remap_still_gates_resolved_owner() {
     let mut registry = SpiiceRegistry::new();
     registry.set_owner_resolver_or_panic_for_tests(Arc::new(StaticResolver { resolved: hidden }));
     let engine = engine_from_registry(registry);
-    let authz =
-        AuthzContext::unsealed_system_for_tests(OwnerRoles::empty_for_subject(requested.as_user()));
+    let authz = granted_context(&requested);
 
     let err = engine
         .authorize_owner_read(&authz, &requested, MemoryKind::Fact)
@@ -612,8 +691,7 @@ async fn veto_hook_denies_otherwise_allowed_request() {
     let mut registry = SpiiceRegistry::new();
     registry.add_authorization_hook(Arc::new(VetoHook));
     let engine = engine_from_registry(registry);
-    let authz =
-        AuthzContext::unsealed_system_for_tests(OwnerRoles::empty_for_subject(owner.as_user()));
+    let authz = granted_context(&owner);
 
     let err = engine
         .authorize_owner_read(&authz, &owner, MemoryKind::Fact)
@@ -634,8 +712,7 @@ async fn observer_records_allowed_and_denied_outcomes() {
         outcomes: outcomes.clone(),
     }));
     let engine = engine_from_registry(registry);
-    let allowed =
-        AuthzContext::unsealed_system_for_tests(OwnerRoles::empty_for_subject(owner.as_user()));
+    let allowed = granted_context(&owner);
     let denied = granted_context(&owner);
 
     engine
