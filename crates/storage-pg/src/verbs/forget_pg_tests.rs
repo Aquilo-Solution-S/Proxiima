@@ -2013,9 +2013,79 @@ async fn admission_locks_existing_head_without_declared_pins() {
     result.expect("same-handle head-only admission ordering test failed");
 }
 
-/// Citation persistence also follows the lifecycle lock. A series erase may
-/// therefore lock and collect its cited blob before a concurrent append
-/// attempts to reuse that blob, without an advisory/blob inversion.
+/// A cited Fact and a second version of its series, both citing one blob.
+fn cited_draft() -> FactWriteCommand {
+    let mut cited = draft(None);
+    cited.citation = Some(CitationSpec::v1("core/test-cited-object-v1", [0xA7; 32]).into());
+    cited
+}
+
+/// Citation persistence follows the series handle and lifecycle set
+/// (`Proxiima.Admission.memoryLockOrder`): an append that reuses a cited blob
+/// touches the blob only after it holds them.
+///
+/// The holder takes the handle and lifecycle set as a forget or a series
+/// erase does, but not the owner's exclusive fence, so the writer passes its
+/// own fences and queues on the handle. Then the probe shows the blob row is
+/// still free. A writer that persisted its citation before the handle would
+/// hold the row, and the probe would fail. The holder rolls back rather than
+/// erasing, so no exclusive-fence wait can close the #851 cycle.
+#[tokio::test]
+async fn citation_persistence_waits_for_the_series_handle() {
+    let db_name = format!("proxiima_test_{}", Uuid::now_v7().simple());
+    if let Err(e) = create_core_db(&db_name).await {
+        panic!("PG required for tests but admin connect failed: {e}");
+    }
+    let url = db_url(&db_name);
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let pg = PgStorage::connect_for_tests(url.clone()).await?;
+        let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+        let permit = OwnerWritePermit::new_for_tests(owner, MemoryKind::Fact);
+        let pool = pg.pool_for_tests().clone();
+        let first = pg.ingest_fact_atomic(&permit, &cited_draft(), None).await?;
+        let blob_id = first.cited_object_id.expect("first citation blob");
+        let first_t = first.memory_id.into_inner();
+
+        let mut holder = pool.begin().await?;
+        lock_memory_handles_tx(&mut holder, &[first.handle]).await?;
+        lock_lifecycle_targets_tx(&mut holder, &[first_t]).await?;
+
+        let mut writer_draft = cited_draft();
+        writer_draft.handle = Some(first.handle);
+        let writer_pg = pg.clone();
+        let writer = tokio::spawn(async move {
+            let writer_permit = OwnerWritePermit::new_for_tests(owner, MemoryKind::Fact);
+            writer_pg
+                .ingest_fact_atomic(&writer_permit, &writer_draft, None)
+                .await
+        });
+        wait_for_advisory_waiters(&pool, 1).await?;
+
+        let mut blob_probe = pool.begin().await?;
+        sqlx::query("SELECT 1 FROM proxiima_core.blob WHERE blob_id = $1 FOR UPDATE NOWAIT")
+            .bind(blob_id)
+            .execute(&mut *blob_probe)
+            .await
+            .expect("writer must not touch the citation blob before its lifecycle lock");
+        blob_probe.rollback().await?;
+        holder.rollback().await?;
+
+        let written = tokio::time::timeout(std::time::Duration::from_secs(10), writer).await???;
+        assert_eq!(written.handle, first.handle);
+        assert_eq!(
+            written.cited_object_id,
+            Some(blob_id),
+            "the append reuses the series' cited blob"
+        );
+        Ok(())
+    }
+    .await;
+    let _ = drop_db(&db_name).await;
+    result.expect("citation persistence ordering test failed");
+}
+
+/// A citation reuse queued behind a series erase fails cleanly, without a
+/// deadlock, and leaves neither an orphan memory nor the blob behind.
 #[tokio::test]
 async fn citation_reuse_and_series_erase_share_one_lock_order() {
     let db_name = format!("proxiima_test_{}", Uuid::now_v7().simple());
@@ -2028,23 +2098,19 @@ async fn citation_reuse_and_series_erase_share_one_lock_order() {
         let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
         let permit = OwnerWritePermit::new_for_tests(owner, MemoryKind::Fact);
         let pool = pg.pool_for_tests().clone();
-        let mut cited_draft = draft(None);
-        cited_draft.citation =
-            Some(CitationSpec::v1("core/test-cited-object-v1", [0xA7; 32]).into());
-        let first = pg.ingest_fact_atomic(&permit, &cited_draft, None).await?;
-        let mut second_draft = cited_draft.clone();
+        let first = pg.ingest_fact_atomic(&permit, &cited_draft(), None).await?;
+        let mut second_draft = cited_draft();
         second_draft.handle = Some(first.handle);
         let second = pg.ingest_fact_atomic(&permit, &second_draft, None).await?;
-        let blob_id = first.cited_object_id.expect("first citation blob");
 
         // Hold the erase's locks in the order `begin_series_erase` and
         // `erase_series` take them, then pause before the erase body: the
         // erase fences, the owner's exclusive fence among them
         // (`Proxiima.SchemaEvolution.eraseFenceOrder`), then the series handle
         // and lifecycle set (`Proxiima.ErasureExport.selectionLockOrder`).
-        // The writer queues on the owner fence. The blob stays freely
-        // lockable, proving the writer did not reach citation/blob
-        // persistence before lifecycle arbitration.
+        // The writer queues on the owner fence, before any of its own locks
+        // past the fence; `citation_persistence_waits_for_the_series_handle`
+        // checks what it does after the fence.
         //
         // The fence comes first because the writer holds it shared while it
         // waits on the handle: an erase that took the handle first and the
@@ -2089,7 +2155,7 @@ async fn citation_reuse_and_series_erase_share_one_lock_order() {
             Ok::<_, StorageError>(result)
         });
         erase_ready.acquire().await?.forget();
-        let mut writer_draft = cited_draft;
+        let mut writer_draft = cited_draft();
         writer_draft.handle = Some(second.handle);
         writer_draft.refs = vec![first_t];
         let writer_pg = pg.clone();
@@ -2100,14 +2166,6 @@ async fn citation_reuse_and_series_erase_share_one_lock_order() {
                 .await
         });
         wait_for_advisory_waiters(&pool, 1).await?;
-
-        let mut blob_probe = pool.begin().await?;
-        sqlx::query("SELECT 1 FROM proxiima_core.blob WHERE blob_id = $1 FOR UPDATE NOWAIT")
-            .bind(blob_id)
-            .execute(&mut *blob_probe)
-            .await
-            .expect("writer must not touch the citation blob before its lifecycle lock");
-        blob_probe.rollback().await?;
         erase_release.add_permits(1);
 
         let (erase_result, writer_result) =
