@@ -399,25 +399,28 @@ class Writes(unittest.TestCase):
 
     BOUNDS = conversations.Bounds(text=50, key=60)
 
+    def parts(self, turn, bounds=BOUNDS):
+        return [(write.key, write.text) for write in conversations.parts(turn, bounds)]
+
     def test_a_turn_is_one_write_under_its_vendors_id(self):
-        self.assertEqual(conversations.parts(self.turn(), self.BOUNDS), [("transcript/claude-code/u-1", "hello")])
+        self.assertEqual(self.parts(self.turn()), [("transcript/claude-code/u-1", "hello")])
 
     def test_a_long_turn_is_one_write_per_text_the_home_takes(self):
         text = "a" * (2 * self.BOUNDS.text + 5)
-        keyed = conversations.parts(self.turn(text), self.BOUNDS)
+        keyed = self.parts(self.turn(text))
         self.assertEqual([key for key, _ in keyed], [f"transcript/claude-code/u-1/{n}" for n in (1, 2, 3)])
         self.assertEqual("".join(piece for _, piece in keyed), text)
         self.assertTrue(all(len(piece) <= self.BOUNDS.text for _, piece in keyed))
 
     def test_a_key_past_the_homes_bound_is_its_hash(self):
         long = self.turn(key="codex/" + "t" * 200)
-        (key, _), = conversations.parts(long, conversations.Bounds(text=50, key=100))
+        (key, _), = self.parts(long, conversations.Bounds(text=50, key=100))
         self.assertLessEqual(len(key), 100)
-        self.assertEqual(conversations.parts(long, conversations.Bounds(text=50, key=100))[0][0], key)
+        self.assertEqual(self.parts(long, conversations.Bounds(text=50, key=100))[0][0], key)
 
     def test_a_home_that_names_no_bound_gets_the_turn_whole(self):
         long = self.turn("a" * 500, key="codex/" + "t" * 200)
-        self.assertEqual(conversations.parts(long, conversations.Bounds(None, None)), [("transcript/codex/" + "t" * 200, "a" * 500)])
+        self.assertEqual(self.parts(long, conversations.Bounds(None, None)), [("transcript/codex/" + "t" * 200, "a" * 500)])
 
     def test_the_bounds_are_what_the_servers_tool_says(self):
         tool = lambda **fields: {"name": "core_record_utterance", "inputSchema": {"properties": fields}}
@@ -428,6 +431,26 @@ class Writes(unittest.TestCase):
             self.assertEqual(conversations.bounds_of([unbounded]), conversations.Bounds(None, None))
         with self.assertRaisesRegex(Refused, "no core_record_utterance"):
             conversations.bounds_of([{"name": "core_recall"}])
+
+    def test_the_batch_limits_are_what_the_servers_batch_tool_says(self):
+        single = {"name": "core_record_utterance", "inputSchema": {"properties": {"text": {"maxLength": 20000}}}}
+        said = "Distinct trimmed keys. All decoded strings including space share 1048576 UTF-8 bytes before trimming."
+        batch = lambda **turns: {"name": "core_record_utterance_batch", "inputSchema": {"properties": {"turns": turns}}}
+        self.assertEqual(conversations.bounds_of([single, batch(maxItems=100, description=said)]),
+                         conversations.Bounds(20000, None, conversations.Batch(items=100, bytes=1048576)))
+        for unknown in ([single], [single, batch(description=said)], [single, batch(maxItems=100)],
+                        [single, batch(maxItems=0, description=said)], [single, batch(maxItems=100, description="no limit named")],
+                        [single, batch(maxItems=100, description=said.replace("1048576", "0"))],
+                        [single, {"name": "core_record_utterance_batch"}]):
+            self.assertEqual(conversations.bounds_of(unknown).batch, None, msg=unknown)
+        with self.assertRaisesRegex(Refused, "no core_record_utterance"):
+            conversations.bounds_of([batch(maxItems=100, description=said)])
+
+    def test_a_write_counts_the_bytes_of_what_it_gives_the_server(self):
+        write = conversations.Write("k", Turn("u", "c-1", "agent", "üb", "2021-01-01T00:00:00Z", None), "üb")
+        self.assertEqual(write.size(), len("agent") + len("c-1") + len("üb".encode()) + len("k") + len("2021-01-01T00:00:00Z"))
+        self.assertEqual(conversations.Write("k", said("hi"), "hi").arguments(),
+                         {"speaker": "user", "conversation_id": "claude-code/s-1", "text": "hi", "idempotency_key": "k"})
 
     def test_a_reply_says_whether_its_turn_was_written_was_there_or_is_refused(self):
         said = lambda text, error=False: {"result": {"isError": error, "content": [{"type": "text", "text": text}]}}
@@ -723,7 +746,7 @@ class Calls(unittest.TestCase):
         server = self.signed_in(opened(1, "s-1"), (202, {}, b""), reply(3, tools=[{"name": "core_record_utterance"}]),
                                 (404, {}, b""), opened(5, "s-2"), (202, {}, b""), reply(7, structuredContent={"handle": "h"}))
         self.assertEqual(server.bounds, conversations.Bounds(None, None))
-        self.assertEqual(server.record("k", said("hello"), "hello"), (Outcome.WRITTEN, ""))
+        self.assertEqual(server.write([conversations.Write("k", said("hello"), "hello")]), [(Outcome.WRITTEN, "")])
         self.assertEqual(self.wire.sent[-1][2]["mcp-session-id"], "s-2")
         self.assertEqual(self.wire.answers, [])
 
@@ -802,7 +825,41 @@ class Calls(unittest.TestCase):
     def test_a_write_the_server_cannot_take_now_is_tried_later(self):
         busy = {"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "busy", "data": {"code": "capacity_exhausted"}}}
         with self.assertRaisesRegex(TryLater, "capacity_exhausted"):
-            self.signed_in((200, {}, busy)).record("k", said("hello"), "hello")
+            self.signed_in((200, {}, busy)).write([conversations.Write("k", said("hello"), "hello")])
+
+    def writes(self, *texts):
+        return [conversations.Write(f"k-{text}", said(text), text) for text in texts]
+
+    def called(self):
+        return [json.loads(body)["params"] for _, body, _ in self.wire.sent]
+
+    def test_several_writes_go_in_one_batch_call_with_the_space_once(self):
+        server = self.signed_in(reply(1, structuredContent={"results": [{"handle": "h-1"}, {"handle": "h-2", "idempotent_replay": True}]}))
+        server.space = "s-9"
+        self.assertEqual(server.write(self.writes("one", "two")), [(Outcome.WRITTEN, ""), (Outcome.REPLAYED, "")])
+        self.assertEqual(self.called(), [{"name": "core_record_utterance_batch", "arguments": {"space": "s-9", "turns": [
+            {"speaker": "user", "conversation_id": "claude-code/s-1", "text": text, "idempotency_key": f"k-{text}"}
+            for text in ("one", "two")]}}])
+
+    def test_one_write_goes_alone_with_its_space(self):
+        server = self.signed_in(reply(1, structuredContent={"handle": "h-1"}))
+        server.space = "s-9"
+        self.assertEqual(server.write(self.writes("one")), [(Outcome.WRITTEN, "")])
+        self.assertEqual(self.called(), [{"name": "core_record_utterance", "arguments": {
+            "speaker": "user", "conversation_id": "claude-code/s-1", "text": "one", "idempotency_key": "k-one", "space": "s-9"}}])
+
+    def test_a_refused_batch_goes_again_one_write_a_call_to_learn_which_is_refused(self):
+        refused = {"jsonrpc": "2.0", "id": 1, "error": {"code": -32602, "message": "turns[1]: text too long"}}
+        server = self.signed_in((200, {}, refused), reply(2, structuredContent={"handle": "h-1"}),
+                                (200, {}, {"jsonrpc": "2.0", "id": 3, "error": {"code": -32602, "message": "text too long"}}))
+        self.assertEqual(server.write(self.writes("one", "two")), [(Outcome.WRITTEN, ""), (Outcome.REFUSED, "text too long")])
+        self.assertEqual([call["name"] for call in self.called()],
+                         ["core_record_utterance_batch", "core_record_utterance", "core_record_utterance"])
+
+    def test_a_batch_answer_without_a_stored_result_for_each_write_is_tried_later(self):
+        for results in ([{"handle": "h-1"}], [{"handle": "h-1"}, {"status": "held"}], "odd"):
+            with self.assertRaises(TryLater, msg=results):
+                self.signed_in(reply(1, structuredContent={"results": results})).write(self.writes("one", "two"))
 
 
 class Redirects(unittest.TestCase):
@@ -838,23 +895,26 @@ class Redirects(unittest.TestCase):
 
 
 class Taking:
-    """Stands in for the server: takes each write and says it was written, unless told otherwise."""
+    """Stands in for the server: takes each write and says it was written, unless told otherwise.
+    It takes texts of at most `text` characters, and lists a batch call where `batch` is set; a call that holds a write answered `TryLater`
+    takes none of its writes."""
 
-    def __init__(self):
-        self.written, self.opened, self.answers = [], 0, {}
+    def __init__(self, batch=None, text=None):
+        self.written, self.calls, self.opened, self.answers = [], [], 0, {}
+        self.batch, self.text, self.space = batch, text, None
 
     @property
     def bounds(self):
         self.opened += 1
-        return conversations.Bounds(None, None)
+        return conversations.Bounds(self.text, None, self.batch)
 
-    def record(self, key, turn, text):
-        answer = self.answers.pop(text, Outcome.WRITTEN)
-        if answer is TryLater:
+    def write(self, writes):
+        self.calls.append([write.text for write in writes])
+        answers = [self.answers.pop(write.text, Outcome.WRITTEN) for write in writes]
+        if TryLater in answers:
             raise TryLater("http 503")
-        if answer is not Outcome.REFUSED:
-            self.written.append(text)
-        return answer, ""
+        self.written += [write.text for write, answer in zip(writes, answers) if answer is not Outcome.REFUSED]
+        return [(answer, "") for answer in answers]
 
 
 class Sending(unittest.TestCase):
@@ -1025,6 +1085,84 @@ class Sending(unittest.TestCase):
         self.assertIsNone(conversations.only_sender())
         os.close(first)
         self.assertIsNotNone(conversations.only_sender())
+
+    def test_where_the_server_lists_no_batch_call_each_write_is_a_call_of_its_own(self):
+        for text in ("first", "second", "third"):
+            self.say(text)
+        self.assertEqual(self.send(), ["first", "second", "third"])
+        self.assertEqual(self.server.calls, [["first"], ["second"], ["third"]])
+        self.assertIn("in 3 calls", self.said.getvalue())
+
+    def test_writes_are_packed_up_to_the_batch_count_the_server_lists(self):
+        self.server = Taking(conversations.Batch(items=2, bytes=10**6))
+        for text in ("first", "second", "third", "fourth", "fifth"):
+            self.say(text)
+        self.assertEqual(self.send(), ["first", "second", "third", "fourth", "fifth"])
+        self.assertEqual(self.server.calls, [["first", "second"], ["third", "fourth"], ["fifth"]])
+        self.assertIn("in 3 calls", self.said.getvalue())
+
+    def size(self, text):
+        """The bytes a batch counts for `text` said in a session as long named as `s-1`."""
+        self.say(text, session="s-0")
+        (turn,) = [turn for turn, _ in conversations.turns_of(
+            conversations.ClaudeCode(str(self.sessions / "s-0.jsonl")), 0, collections.Counter()) if turn]
+        (self.sessions / "s-0.jsonl").unlink()
+        return conversations.parts(turn, conversations.Bounds(None, None))[0].size()
+
+    def test_writes_are_packed_up_to_the_batch_bytes_the_server_lists_with_the_space_counted(self):
+        one = self.size("aaaa")
+        self.server = Taking(conversations.Batch(items=100, bytes=2 * one + len("s-9")))
+        self.server.space = "s-9"
+        for text in ("aaaa", "bbbb", "cccc", "dddd", "eeee"):
+            self.say(text)
+        self.send()
+        self.assertEqual(self.server.calls, [["aaaa", "bbbb"], ["cccc", "dddd"], ["eeee"]])
+        self.server.space = "s-99"
+        self.assertEqual(self.send(since=0.0), ["aaaa", "bbbb", "cccc", "dddd", "eeee"])
+        self.assertEqual(self.server.calls[3:], [["aaaa"], ["bbbb"], ["cccc"], ["dddd"], ["eeee"]])
+
+    def test_a_write_over_the_batch_bytes_goes_alone_in_a_call_of_its_own(self):
+        self.server = Taking(conversations.Batch(items=100, bytes=2 * self.size("aaaa")))
+        large = "x" * 200
+        for text in ("aaaa", large, "bbbb", "cccc"):
+            self.say(text)
+        self.assertEqual(self.send(), ["aaaa", large, "bbbb", "cccc"])
+        self.assertEqual(self.server.calls, [["aaaa"], [large], ["bbbb", "cccc"]])
+
+    def test_a_batch_the_server_did_not_answer_for_is_sent_again_whole(self):
+        self.server = Taking(conversations.Batch(items=2, bytes=10**6))
+        for text in ("first", "second", "third"):
+            self.say(text)
+        self.server.answers["third"] = TryLater
+        self.assertEqual(self.send(ends=75), ["first", "second"])
+        self.assertEqual(self.send(), ["third"])
+
+    def test_a_limit_counts_writes_across_batches_and_the_next_run_goes_on(self):
+        self.server = Taking(conversations.Batch(items=2, bytes=10**6))
+        for text in ("first", "second", "third", "fourth"):
+            self.say(text)
+        self.assertEqual(self.send(since=0.0, limit=3), ["first", "second", "third"])
+        self.assertEqual(self.server.calls, [["first", "second"], ["third"]])
+        self.assertIn("its limit after 3 writes", self.said.getvalue())
+        self.assertEqual(self.send(since=0.0), ["fourth"])
+
+    def test_a_turn_split_across_batches_is_read_once_all_its_pieces_are_held(self):
+        self.server = Taking(conversations.Batch(items=2, bytes=10**6), text=10)
+        self.say("first")
+        self.say("y" * 10 + "z" * 10)
+        self.server.answers["z" * 10] = TryLater  # the turn's second piece, in the second call
+        self.assertEqual(self.send(ends=75), ["first", "y" * 10])
+        self.assertEqual(self.server.calls, [["first", "y" * 10], ["z" * 10]])
+        self.assertEqual(self.send(), ["y" * 10, "z" * 10])
+
+    def test_a_refused_write_in_a_batch_leaves_its_answer_unheld(self):
+        self.server = Taking(conversations.Batch(items=10, bytes=10**6))
+        self.say(self.LONG, session="builder", kind="assistant")
+        self.say("other")
+        self.server.answers[self.LONG] = Outcome.REFUSED
+        self.assertEqual(self.send(), ["other"])
+        self.say("the builder said: " + self.LONG)
+        self.assertEqual(self.send(), ["the builder said: " + self.LONG])
 
     def test_a_background_send_does_nothing_while_off_or_signed_out(self):
         def on_but_signed_out():

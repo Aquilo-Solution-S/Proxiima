@@ -3,11 +3,12 @@
 
 It reads the session files Claude Code, Codex and Grok keep and takes what the person typed and
 what the agent answered: no tool input or output, no thinking, nothing an agent said on its way
-to a tool call. It replaces credentials by their kind and writes each turn once through
-`core_record_utterance`. An answer that shows up again in another conversation is stored once
-and pointed to from there. A turn's key is the app's own id for it, so the server stores no
-turn twice: the places this keeps are a saving, not what makes it correct. Each turn is one
-memory of the person's space. `keep` sets the server's retention for the conversation turns of
+to a tool call. It replaces credentials by their kind and writes each turn once: through
+`core_record_utterance_batch`, as many to a call as the server's listing says one takes, or
+through `core_record_utterance` where it lists no batch call. An answer that shows up again in
+another conversation is stored once and pointed to from there. A turn's key is the app's own
+id for it, so the server stores no turn twice: the places this keeps are a saving, not what
+makes it correct. Each turn is one memory of the person's space. `keep` sets the server's retention for the conversation turns of
 that space, whoever sent them, and for no other schema. A turn ages from when it was said, or
 from when it was sent where an app's file gives no time, as Grok's does not.
 
@@ -545,30 +546,74 @@ def redact(text: str, more: tuple[Format, ...] = ()) -> tuple[str, collections.C
 
 
 @dataclasses.dataclass(frozen=True)
+class Batch:
+    """What one `core_record_utterance_batch` call takes, as the server's listing says: how many
+    turns, and how many UTF-8 bytes all their string values and the space hold together."""
+
+    items: int
+    bytes: int
+
+
+@dataclasses.dataclass(frozen=True)
 class Bounds:
-    """What the server's `core_record_utterance` takes at most, as its own schema says: the
-    characters of one text and of one idempotency key. None where the schema names no bound."""
+    """What the server takes at most, as its tool list says: the characters of one text and of
+    one idempotency key, None where the schema names no bound; and what one batch call takes,
+    None where the server lists no batch call or does not say its limits."""
 
     text: int | None
     key: int | None
+    batch: Batch | None = None
+
+
+def _properties(tool: object) -> dict:
+    schema = tool.get("inputSchema") if isinstance(tool, dict) else None
+    fields = schema.get("properties") if isinstance(schema, dict) else None
+    return fields if isinstance(fields, dict) else {}
+
+
+def _field(fields: dict, name: str) -> dict:
+    field = fields.get(name)
+    return field if isinstance(field, dict) else {}
 
 
 def bounds_of(tools: list) -> Bounds:
-    """The bounds in a server's tool list, or the reason this server cannot take conversations."""
-    tool = next((t for t in tools if isinstance(t, dict) and t.get("name") == "core_record_utterance"), None)
-    if tool is None:
+    """The bounds in a server's tool list, or the reason this server cannot take conversations.
+    The batch call's byte limit is said in the description of its turns, and only there."""
+    named = {t["name"]: t for t in tools if isinstance(t, dict) and isinstance(t.get("name"), str)}
+    if "core_record_utterance" not in named:
         raise Refused("this server offers no core_record_utterance, so it cannot take conversations")
-    schema = tool.get("inputSchema")
-    fields = schema.get("properties") if isinstance(schema, dict) else None
-    def most(name: str) -> int | None:
-        field = fields.get(name) if isinstance(fields, dict) else None
-        bound = field.get("maxLength") if isinstance(field, dict) else None
-        return bound if isinstance(bound, int) and not isinstance(bound, bool) and bound > 0 else None
-    return Bounds(text=most("text"), key=most("idempotency_key"))
+    single = _properties(named["core_record_utterance"])
+    turns = _field(_properties(named.get("core_record_utterance_batch")), "turns")
+    said = re.search(r"\b([0-9]{1,12}) UTF-8 bytes\b", turns.get("description") or "")
+    items, most = _positive(turns.get("maxItems")), _positive(int(said.group(1))) if said else None
+    return Bounds(text=_positive(_field(single, "text").get("maxLength")),
+                  key=_positive(_field(single, "idempotency_key").get("maxLength")),
+                  batch=Batch(items, most) if items and most else None)
 
 
-def parts(turn: Turn, bounds: Bounds) -> list[tuple[str, str]]:
-    """The idempotency key and text of each write a turn takes: one, or one per text the server takes."""
+@dataclasses.dataclass(frozen=True)
+class Write:
+    """One stored utterance: a turn, or one piece of a turn longer than the server takes."""
+
+    key: str
+    turn: Turn
+    text: str
+
+    def arguments(self) -> dict:
+        """What the server is given for it, alone or as one item of a batch."""
+        arguments = {"speaker": self.turn.speaker, "conversation_id": self.turn.conversation,
+                     "text": self.text, "idempotency_key": self.key}
+        if self.turn.at:
+            arguments["observed_at"] = self.turn.at
+        return arguments
+
+    def size(self) -> int:
+        """Its share of a batch's byte limit: the UTF-8 bytes of the values it is given."""
+        return sum(len(value.encode()) for value in self.arguments().values())
+
+
+def parts(turn: Turn, bounds: Bounds) -> list[Write]:
+    """Each write a turn takes: one, or one per text the server takes."""
     most = bounds.text or len(turn.text)
     pieces = [turn.text[i : i + most] for i in range(0, len(turn.text), most)]
     keyed = []
@@ -576,7 +621,7 @@ def parts(turn: Turn, bounds: Bounds) -> list[tuple[str, str]]:
         key = f"transcript/{turn.key}" + (f"/{number}" if len(pieces) > 1 else "")
         if bounds.key is not None and len(key) > bounds.key:
             key = "transcript/sha256/" + hashlib.sha256(key.encode()).hexdigest()
-        keyed.append((key, piece))
+        keyed.append(Write(key, turn, piece))
     return keyed
 
 
@@ -760,19 +805,35 @@ def answer_of(reply: dict) -> dict:
     return answer
 
 
+def stored(answer: object) -> Outcome:
+    """What one turn's result says: written or already there. A stored turn has a handle. A
+    result without one, such as a write the server holds until its person allows it, stored
+    nothing and is tried later."""
+    if not isinstance(answer, dict) or not isinstance(answer.get("handle"), str):
+        status = _words(answer.get("status")) if isinstance(answer, dict) else ""
+        raise TryLater(f"an answer that names no stored turn ({status or 'no handle'})")
+    return Outcome.REPLAYED if answer.get("idempotent_replay") else Outcome.WRITTEN
+
+
 def outcome_of(reply: dict) -> tuple[Outcome, str]:
-    """What the reply to a `core_record_utterance` call says of its turn: written, already there,
-    or refused for what the turn is. A stored turn has a handle. An answer without one, such as
-    a write the server holds until its person allows it, stored nothing and is tried later."""
+    """What the reply to a `core_record_utterance` call says of its turn: stored, or refused for
+    what the turn is."""
     try:
         answer = answer_of(reply)
     except Conflict:
         return Outcome.CONFLICT, ""
     except Declined as why:
         return Outcome.REFUSED, str(why)
-    if not isinstance(answer.get("handle"), str):
-        raise TryLater(f"an answer that names no stored turn ({_words(answer.get('status')) or 'no handle'})")
-    return (Outcome.REPLAYED if answer.get("idempotent_replay") else Outcome.WRITTEN), ""
+    return stored(answer), ""
+
+
+def outcomes_of(reply: dict, count: int) -> list[tuple[Outcome, str]]:
+    """What the reply to a `core_record_utterance_batch` call of `count` turns says of each, in
+    their order. A refusal is the whole batch's (`Declined`): the server rolled it back."""
+    results = answer_of(reply).get("results")
+    if not isinstance(results, list) or len(results) != count:
+        raise TryLater("an answer that names no result for each turn")
+    return [(stored(result), "") for result in results]
 
 
 def state_dir() -> Path:
@@ -1100,13 +1161,21 @@ class Server:
             self._bounds = bounds_of(tools)
         return self._bounds
 
-    def record(self, key: str, turn: Turn, text: str) -> tuple[Outcome, str]:
-        arguments = {"speaker": turn.speaker, "conversation_id": turn.conversation, "text": text, "idempotency_key": key}
-        if turn.at:
-            arguments["observed_at"] = turn.at
-        if self.space:
-            arguments["space"] = self.space
-        return outcome_of(self.rpc("tools/call", {"name": "core_record_utterance", "arguments": arguments}))
+    def write(self, writes: list[Write]) -> list[tuple[Outcome, str]]:
+        """Stores `writes` and says what became of each: several in one batch call, one alone.
+        A batch is atomic, so where the server refuses it each write goes again alone, under
+        the same key, to learn which the server refuses."""
+        spaced = {"space": self.space} if self.space else {}
+        if len(writes) > 1:
+            turns = {"turns": [write.arguments() for write in writes], **spaced}
+            try:
+                return outcomes_of(self.rpc("tools/call", {"name": "core_record_utterance_batch", "arguments": turns}),
+                                   len(writes))
+            except Declined:
+                pass
+        return [outcome_of(self.rpc("tools/call", {"name": "core_record_utterance",
+                                                   "arguments": {**write.arguments(), **spaced}}))
+                for write in writes]
 
     def kept(self) -> list[tuple[str, int]]:
         """The retention this sign-in reads for turns: each space that has one, and its days. An
@@ -1176,6 +1245,93 @@ class Places:
         save(self.path, self.read if self.since is None else {"since": self.since, "read": self.read})
 
 
+@dataclasses.dataclass
+class _Line:
+    """A line of a session file whose writes are not all answered yet."""
+
+    path: str
+    after: int  # the file's place once the line is done
+    turn: Turn | None  # the answer it holds, remembered once the server holds every write of it
+    waiting: int
+    held: bool = True
+
+
+class Outbox:
+    """Sends a run's writes: as many in one call as the server's batch takes, by its count and
+    its bytes, or one a call where it lists no batch. A line counts as read, and its answer as
+    held, once every write of it and of the lines before it is answered, so a run that stops
+    sends the rest again."""
+
+    def __init__(self, server: Server, places: Places, answers: Answers, limit: int | None,
+                 until: float | None, rate: float) -> None:
+        self.server, self.places, self.answers = server, places, answers
+        self.limit, self.until, self.rate = limit, until, rate
+        self.lines: collections.deque[_Line] = collections.deque()
+        self.writes: list[Write] = []
+        self.size = self.sent = self.calls = self.saved = 0
+        self.outcomes: collections.Counter = collections.Counter()
+        self.reasons: collections.Counter = collections.Counter()
+
+    def _room(self) -> tuple[int, int | None]:
+        """How many writes one call takes, and how many of their bytes, the space's taken out."""
+        batch = self.server.bounds.batch
+        if batch is None:
+            return 1, None
+        return batch.items, batch.bytes - len((self.server.space or "").encode())
+
+    def add(self, path: str, after: int, turn: Turn | None, writes: list[Write]) -> None:
+        """A line read up to `after`, and its writes; none for a line that is no turn to send."""
+        self.lines.append(_Line(path, after, turn, len(writes)))
+        for write in writes:
+            if (self.limit is not None and self.sent + len(self.writes) >= self.limit) or (
+                    self.until is not None and time.monotonic() >= self.until):
+                self.flush()
+                raise LimitReached
+            items, most = self._room()
+            size = write.size()
+            if self.writes and most is not None and self.size + size > most:
+                self.flush()
+            self.writes.append(write)
+            self.size += size
+            if len(self.writes) >= items or (most is not None and self.size >= most):
+                self.flush()
+        self._settle()
+
+    def flush(self) -> None:
+        """Sends what waits, if anything does."""
+        if self.writes:
+            answered = self.server.write(self.writes)
+            self.calls += 1
+            self.sent += len(self.writes)
+            waiting = iter(self.lines)
+            line = next(waiting)
+            for outcome, reason in answered:
+                while not line.waiting:
+                    line = next(waiting)
+                line.waiting -= 1
+                line.held = line.held and outcome is not Outcome.REFUSED
+                self.outcomes[outcome] += 1
+                if reason:
+                    self.reasons[reason] += 1
+            self.writes, self.size = [], 0
+            time.sleep(1.0 / self.rate)
+        self._settle()
+        if self.sent - self.saved >= Places.every:
+            self.save()
+
+    def _settle(self) -> None:
+        while self.lines and not self.lines[0].waiting:
+            line = self.lines.popleft()
+            if line.turn is not None and line.held:
+                self.answers.remember(line.turn)
+            self.places.read[line.path] = line.after
+
+    def save(self) -> None:
+        self.places.save()
+        self.answers.save()
+        self.saved = self.sent
+
+
 def run(since: float | None, server: Server | None, limit: int | None, rate: float, files: list[str] | None = None,
         seconds: float | None = None) -> int:
     """Reads what the session files hold and, with a server, sends it.
@@ -1188,14 +1344,13 @@ def run(since: float | None, server: Server | None, limit: int | None, rate: flo
     places = Places(since) if server else None
     began = load(state_dir() / "stream.json").get("since") if server and since is None and not files else None
     answers = Answers(state_dir() / "answers.json" if server else None)
+    until = time.monotonic() + seconds if seconds is not None else None
+    outbox = Outbox(server, places, answers, limit, until, rate) if server else None
     applied: collections.Counter = collections.Counter()
     skipped: collections.Counter = collections.Counter()
     turns: collections.Counter = collections.Counter()
     redacted: collections.Counter = collections.Counter()
-    outcomes: collections.Counter = collections.Counter()
-    reasons: collections.Counter = collections.Counter()
-    conversations, projects, characters, sent, stopped, later, copies = set(), set(), 0, 0, None, False, 0
-    until = time.monotonic() + seconds if seconds is not None else None
+    conversations, projects, characters, stopped, later, copies = set(), set(), 0, None, False, 0
     try:
         for reader in session_files(since or 0.0, settings.sources or usual_places(), files):
             provider, path = reader.name, reader.path
@@ -1213,41 +1368,31 @@ def run(since: float | None, server: Server | None, limit: int | None, rate: flo
                 continue
             first = stamp(began) if fresh and began is not None else stamp(since) if since is not None else None
             for turn, after in turns_of(reader, start, skipped, settings, applied):
-                if turn is not None and is_since(turn, first):
-                    text, found = redact(turn.text, settings.redact)
-                    turn = dataclasses.replace(turn, text=text)
-                    shown, copied = answers.without_copies(turn)
-                    copies += copied
-                    redacted.update(found)
-                    turns[(provider, turn.speaker)] += 1
-                    conversations.add(turn.conversation)
-                    projects.add(turn.project)
-                    characters += len(shown.text)
-                    held = True
-                    for key, piece in parts(shown, server.bounds) if server else ():
-                        if (limit is not None and sent >= limit) or (until is not None and time.monotonic() >= until):
-                            raise LimitReached
-                        outcome, reason = server.record(key, shown, piece)
-                        outcomes[outcome] += 1
-                        held = held and outcome is not Outcome.REFUSED
-                        if reason:
-                            reasons[reason] += 1
-                        sent += 1
-                        if sent % Places.every == 0:
-                            places.save()
-                            answers.save()
-                        time.sleep(1.0 / rate)
-                    if held:
-                        answers.remember(turn)
-                if places:
-                    places.read[path] = after
+                if turn is None or not is_since(turn, first):
+                    if outbox:
+                        outbox.add(path, after, None, [])
+                    continue
+                text, found = redact(turn.text, settings.redact)
+                turn = dataclasses.replace(turn, text=text)
+                shown, copied = answers.without_copies(turn)
+                copies += copied
+                redacted.update(found)
+                turns[(provider, turn.speaker)] += 1
+                conversations.add(turn.conversation)
+                projects.add(turn.project)
+                characters += len(shown.text)
+                if outbox:
+                    outbox.add(path, after, turn, parts(shown, server.bounds))
+                else:
+                    answers.remember(turn)
+        if outbox:
+            outbox.flush()
     except LimitReached:
-        stopped = f"its limit after {sent} writes; run again to go on"
+        stopped = f"its limit after {outbox.sent} writes; run again to go on"
     except TryLater as why:
         stopped, later = f"a turn the server did not take ({why}); it is sent again by the next run", True
-    if places:
-        places.save()
-        answers.save()
+    if outbox:
+        outbox.save()
     print(f"conversations {len(conversations)}  projects {len(projects)}  turns {sum(turns.values())}  "
           f"characters {characters}")
     for (provider, speaker), count in sorted(turns.items()):
@@ -1256,8 +1401,9 @@ def run(since: float | None, server: Server | None, limit: int | None, rate: flo
     print("answers stored once and pointed to:", copies)
     print("rules and blocks applied:", dict(applied) or "none")
     print("lines that are no turn:", {skip.name.lower(): count for skip, count in skipped.most_common()})
-    if server:
-        print("sent:", {outcome.value: count for outcome, count in outcomes.items()}, dict(reasons) or "")
+    if outbox:
+        print("sent:", {outcome.value: count for outcome, count in outbox.outcomes.items()},
+              f"in {outbox.calls} calls", dict(outbox.reasons) or "")
     if stopped:
         print("stopped at", stopped)
     elif server and since is not None:
@@ -1429,7 +1575,7 @@ def main() -> int:
         if name == "send":
             command.add_argument("--limit", type=int, help="stop after this many writes")
             command.add_argument("--seconds", type=float, help="stop after about this many seconds")
-            command.add_argument("--rate", type=float, default=5.0, help="writes a second (default 5)")
+            command.add_argument("--rate", type=float, default=5.0, help="calls a second (default 5)")
             command.add_argument("--space", help="the space to write into (default: the person's own)")
             command.add_argument("--background", action="store_true", help="as an app's hook starts it")
     command = commands.add_parser("connect")
