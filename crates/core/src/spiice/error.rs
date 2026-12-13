@@ -189,6 +189,14 @@ pub enum SpiiceRegistryError {
     )]
     ConflictingActionVocabularies { name: &'static str },
 
+    /// A tool's wire input schema carries an `x-` keyword Proxiima does not
+    /// own (`Proxiima.ToolSurface.wireExtensionAdmitted`). A client reading
+    /// `tools/list` would take it for a Proxiima contract.
+    #[error(
+        "tool {name} serves the `{keyword}` keyword in its input schema; \
+         a served schema carries no `x-` keyword but core's batch byte limit"
+    )]
+    UnownedWireExtension { name: &'static str, keyword: String },
     /// Ignoring unknown arguments is available only to flat read-only tools.
     #[error("tool {name} may ignore unknown fields only for a flat read")]
     InvalidUnknownFieldPolicy { name: &'static str },

@@ -1,6 +1,5 @@
 use super::*;
 use crate::Tool;
-use crate::catalog::core_tools::RecordUtteranceBatchTool;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -575,25 +574,9 @@ fn core_goal_modify_nullable_evidence_is_safe_on_the_flat_root() {
     }
 }
 
-/// The predicate admits the batch keyword on its core tool only. It does not
-/// refuse a spiice's extension at registration: that is #853.
-#[test]
-fn only_the_batch_byte_limit_is_a_permitted_extension() {
-    use crate::ToolOrigin::{Spiice, Substrate};
-    let permits = RecordUtteranceBatchTool::permits_wire_extension;
-    let (batch, keyword) = (
-        RecordUtteranceBatchTool::NAME,
-        RecordUtteranceBatchTool::MAX_BYTES_KEYWORD,
-    );
-    assert!(permits(&Substrate, batch, keyword));
-    assert!(!permits(&Spiice("proxiima-test".into()), batch, keyword));
-    assert!(!permits(&Substrate, "core_goal", keyword));
-    assert!(!permits(&Substrate, batch, "x-proxiima-other"));
-}
-
-/// Every registered tool's wire input schema is plain JSON Schema: no `x-`
-/// keyword but `RecordUtteranceBatchTool::permits_wire_extension`, no `$schema`, no root Rust type name, no non-standard
-/// `format`; a dispatcher's is its full render.
+/// Every registered tool's wire input schema is plain JSON Schema: no
+/// `$schema`, no root Rust type name, no non-standard `format`; a
+/// dispatcher's is its full render. Freeze refuses an unowned `x-` keyword.
 #[test]
 fn registered_wire_schemas_are_plain_json_schema() {
     fn keywords(value: &serde_json::Value, out: &mut Vec<String>) {
@@ -619,17 +602,7 @@ fn registered_wire_schemas_are_plain_json_schema() {
             tool.name
         );
         for keyword in &found {
-            assert!(
-                (!keyword.starts_with("x-")
-                    || RecordUtteranceBatchTool::permits_wire_extension(
-                        &tool.origin,
-                        tool.name,
-                        keyword
-                    ))
-                    && keyword != "$schema",
-                "{}: {keyword}",
-                tool.name
-            );
+            assert!(keyword != "$schema", "{}: {keyword}", tool.name);
             if let Some(format) = keyword.strip_prefix("format:") {
                 assert!(
                     STANDARD_FORMATS.contains(&format),

@@ -8342,6 +8342,16 @@ stateDiagram-v2
 - deriveOutputAsSerialized
 - validateOutputRoot
 
+**Tool origin**: Who registered a served tool.
+
+- substrate
+- spiice
+
+**Wire extension**: An `x-` keyword in a served input schema: the batch byte limit on the core batch tool, or any other.
+
+- batchByteLimit
+- other
+
 **Action argument source**: The registered vocabulary entries an authorization leaf can resolve.
 
 - selectedTaggedFields
@@ -8397,6 +8407,8 @@ stateDiagram-v2
 **mcp catalog sources** = \[frozenRegistry, hostSource]: A tools listing draws from the frozen registry and the host tool source.
 
 **schema preparation** = \[deriveInput, inlineReferences, normalizeInputRoot, deriveOutputAsSerialized, validateOutputRoot]: Registration inlines input schemas, normalizes the MCP root and derives output for serialization.
+
+**batch byte limit keyword** = "x-proxiima-max-bytes": The one `x-` keyword a served input schema may carry: the byte limit of a conversation batch, a sum over every string that JSON Schema has no keyword for.
 
 | dispatch | effect source | tool key form | action argument source |
 | --- | --- | --- | --- |
@@ -8470,6 +8482,19 @@ stateDiagram-v2
 | invalid | no |
 
 - host resource scheme admitted: Host resource listings and reads admit only valid non-reserved schemes.
+
+| tool origin | wire extension | wire extension admitted |
+| --- | --- | --- |
+| substrate | batchByteLimit | yes |
+| substrate | other | no |
+| spiice | batchByteLimit | no |
+| spiice | other | no |
+
+- wire extension admitted: Freeze serves the batch byte limit on the core tool and refuses every other `x-` keyword, so a client acts on no keyword a spiice declares.
+
+✓ **spiice serves no wire extension**: No `x-` keyword of a spiice's schema reaches the wire.
+
+`∀ (extension : Proxiima.ToolSurface.WireExtension), Proxiima.ToolSurface.wireExtensionAdmitted Proxiima.ToolSurface.ToolOrigin.spiice extension = false`
 
 ## Transport
 

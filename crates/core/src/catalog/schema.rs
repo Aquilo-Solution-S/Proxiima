@@ -9,11 +9,11 @@
 //! afterwards; see `mcp_output_schema`.
 //!
 //! What reaches the wire is plain JSON Schema: no `x-` extension but the one
-//! `RecordUtteranceBatchTool::permits_wire_extension` admits, no `$schema`, no Rust
-//! type name as `title`, no non-standard `format`. A
-//! dispatcher's per-action contract is typed data
-//! ([`DispatcherSchema`]) the flat `inputSchema` is rendered from, so a
-//! caller shown a subset of actions is shown only their fields and prose.
+//! freeze admits (`Proxiima.ToolSurface.wireExtensionAdmitted`), no `$schema`,
+//! no Rust type name as `title`, no non-standard `format`. A dispatcher's
+//! per-action contract is typed data ([`DispatcherSchema`]) the flat
+//! `inputSchema` is rendered from, so a caller shown a subset of actions is
+//! shown only their fields and prose.
 
 use schemars::JsonSchema;
 use schemars::generate::SchemaSettings;
@@ -1658,42 +1658,40 @@ pub(crate) fn schema_contains_defs(value: &serde_json::Value) -> bool {
 }
 
 fn schema_contains_keyword(value: &serde_json::Value, keyword: &str) -> bool {
+    find_schema_keyword(value, &|found| found == keyword).is_some()
+}
+
+/// The first keyword of a JSON-Schema node in `value` that `pick` accepts,
+/// walking only subschema-valued keywords, as [`schema_contains_ref`] does: a
+/// property name or a literal in `enum`, `const` or `default` is no keyword.
+pub(crate) fn find_schema_keyword<'a>(
+    value: &'a serde_json::Value,
+    pick: &impl Fn(&str) -> bool,
+) -> Option<&'a str> {
     let Some(map) = value.as_object() else {
-        return value.as_array().is_some_and(|items| {
-            items
-                .iter()
-                .any(|item| schema_contains_keyword(item, keyword))
-        });
+        return value
+            .as_array()?
+            .iter()
+            .find_map(|item| find_schema_keyword(item, pick));
     };
-    if map.contains_key(keyword) {
-        return true;
+    if let Some(keyword) = map.keys().find(|keyword| pick(keyword)) {
+        return Some(keyword);
     }
-    for &key in SUBSCHEMA_ARRAY_KEYWORDS {
-        if let Some(items) = map.get(key).and_then(serde_json::Value::as_array)
-            && items
-                .iter()
-                .any(|item| schema_contains_keyword(item, keyword))
-        {
-            return true;
-        }
-    }
-    for &key in SUBSCHEMA_SINGLE_KEYWORDS {
-        if let Some(child) = map.get(key)
-            && schema_contains_keyword(child, keyword)
-        {
-            return true;
-        }
-    }
-    for &key in SUBSCHEMA_MAP_KEYWORDS {
-        if let Some(children) = map.get(key).and_then(serde_json::Value::as_object)
-            && children
-                .values()
-                .any(|child| schema_contains_keyword(child, keyword))
-        {
-            return true;
-        }
-    }
-    false
+    let arrays = SUBSCHEMA_ARRAY_KEYWORDS
+        .iter()
+        .filter_map(|&key| map.get(key)?.as_array())
+        .flatten();
+    let singles = SUBSCHEMA_SINGLE_KEYWORDS
+        .iter()
+        .filter_map(|&key| map.get(key));
+    let maps = SUBSCHEMA_MAP_KEYWORDS
+        .iter()
+        .filter_map(|&key| map.get(key)?.as_object())
+        .flat_map(serde_json::Map::values);
+    arrays
+        .chain(singles)
+        .chain(maps)
+        .find_map(|child| find_schema_keyword(child, pick))
 }
 
 #[cfg(test)]

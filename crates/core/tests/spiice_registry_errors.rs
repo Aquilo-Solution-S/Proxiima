@@ -287,6 +287,42 @@ macro_rules! stub_tool {
 }
 
 stub_tool!(TaggedNoSpecsTool, "proxiima-test_tagged", TaggedArgs, &[]);
+
+/// A spiice's `Args` carrying a vendor keyword at its root.
+#[derive(schemars::JsonSchema, serde::Deserialize)]
+#[schemars(extend("x-proxiima-anything" = true))]
+#[expect(
+    dead_code,
+    reason = "the derived schema is the subject, not the values"
+)]
+struct RootExtensionArgs {
+    #[schemars(description = "a value")]
+    value: String,
+}
+
+/// A spiice's `Args` carrying core's own byte-limit keyword on a property.
+#[derive(schemars::JsonSchema, serde::Deserialize)]
+#[expect(
+    dead_code,
+    reason = "the derived schema is the subject, not the values"
+)]
+struct NestedExtensionArgs {
+    #[schemars(description = "a value", extend("x-proxiima-max-bytes" = 1024))]
+    value: String,
+}
+
+stub_tool!(
+    RootExtensionTool,
+    "proxiima-test_rootext",
+    RootExtensionArgs,
+    &[]
+);
+stub_tool!(
+    NestedExtensionTool,
+    "proxiima-test_nestedext",
+    NestedExtensionArgs,
+    &[]
+);
 /// A hand-written `JsonSchema` carrying the retired `x-proxiima-actions`
 /// extension. Only a tagged enum's derived schema makes a dispatcher; the
 /// extension is an inert keyword now, so its specs describe nothing.
@@ -654,7 +690,7 @@ fn freeze_error<T: Tool>() -> SpiiceRegistryError {
         .expect("stub registration is valid");
     registry
         .try_freeze()
-        .expect_err("an inconsistent dispatcher must not seal")
+        .expect_err("an invalid tool must not seal")
 }
 
 fn assert_invalid_argument_schema<T: Tool>(needle: &str) {
@@ -664,6 +700,33 @@ fn assert_invalid_argument_schema<T: Tool>(needle: &str) {
         "got {err:?}"
     );
     assert!(err.to_string().contains(needle), "{err}");
+}
+
+/// A client would take a served `x-` keyword for a Proxiima contract, so a
+/// spiice serves none, not even the one core serves on its batch tool.
+#[test]
+fn a_spiice_schema_carrying_an_x_keyword_cannot_be_frozen() {
+    for (err, tool, keyword) in [
+        (
+            freeze_error::<RootExtensionTool>(),
+            "proxiima-test_rootext",
+            "x-proxiima-anything",
+        ),
+        (
+            freeze_error::<NestedExtensionTool>(),
+            "proxiima-test_nestedext",
+            "x-proxiima-max-bytes",
+        ),
+    ] {
+        assert!(
+            matches!(
+                &err,
+                SpiiceRegistryError::UnownedWireExtension { name, keyword: found }
+                    if *name == tool && found == keyword
+            ),
+            "got {err:?}"
+        );
+    }
 }
 
 #[test]
