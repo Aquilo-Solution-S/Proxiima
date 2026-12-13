@@ -224,7 +224,7 @@ pub(crate) struct PreparedMemoryAdmissionNew {
 /// `admission.sidecar_tables` is the declared set forget will dump/delete —
 /// tables actually inserted for this `t`, never the global registry.
 /// `content_id` is the owner-scoped payload (required for A/P).
-#[cfg(test)]
+#[cfg(any(test, feature = "testkit"))]
 pub(crate) async fn ingest_fact_timeseries(
     tx: &mut Transaction<'_, Postgres>,
     admission: MemoryAdmissionDraft<'_>,

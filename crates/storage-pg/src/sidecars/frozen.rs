@@ -16,19 +16,12 @@ struct NaturalKeySqlColumn {
     deterministic: bool,
 }
 
-// The two suites that write a sidecar row through the registry deliberately —
-// to prove the projection row follows it, and that a transfer moves both.
-// `PgSidecarWriter::insert_memory_sidecar` is `pub(crate)`, so they live
-// beside it. Their goldens stay in `tests/golden/` with the erase
-// differential's; three pinned baselines in one place beat three beside
-// three readers.
+// The suite that writes a sidecar row through the registry deliberately, to
+// prove the projection row follows it. `PgSidecarWriter::insert_memory_sidecar`
+// is `pub(crate)`, so it lives beside it.
 #[cfg(test)]
 #[path = "projection_maintenance_pg_tests.rs"]
 mod projection_maintenance_pg_tests;
-
-#[cfg(test)]
-#[path = "owner_transfer_differential_pg_tests.rs"]
-mod owner_transfer_differential_pg_tests;
 
 #[derive(Debug, Clone, Default)]
 pub struct PgSidecarRegistryFrozen {
