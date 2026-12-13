@@ -1,6 +1,6 @@
 use super::{
-    ChildGoalDraft, EvidenceTarget, GoalAuthorship, GoalDraft, GoalId, GoalPayloadWrite, GoalState,
-    MemoryId, OwnerId, Postgres, SchemaId, StorageError, StoredGoal, Transaction, map_err,
+    ChildGoalDraft, GoalAuthorship, GoalDraft, GoalId, GoalPayloadWrite, GoalState, MemoryId,
+    OwnerId, Postgres, SchemaId, StorageError, StoredGoal, Transaction, map_err,
 };
 use proxiima_core::verbs::goal_write::{GoalTransitionKind, IdempotencyKey};
 use proxiima_core::verbs::schema::PayloadKind;
@@ -134,14 +134,9 @@ pub(super) fn validate_goal_achievement(prior: GoalState) -> Result<(), StorageE
     }
 }
 
-/// Keep the evidence in the successor declaration so the reference index is rebuildable.
-fn evidence_refs(evidence: &[EvidenceTarget]) -> Vec<proxiima_core::GoalEvidenceRef> {
-    evidence
-        .iter()
-        .map(|target| proxiima_core::GoalEvidenceRef::new(target.memory_id))
-        .collect()
-}
-
+/// The draft of a later version that keeps the prior's content: a transition
+/// or an achieve. It names no evidence; the row's evidence columns come from
+/// the change's own declaration (`RowColumns::evidence`), never from the prior.
 pub(super) fn draft_from_stored(
     owner: &OwnerId,
     stored: &StoredGoal,
@@ -149,7 +144,6 @@ pub(super) fn draft_from_stored(
     supersedes: Option<GoalId>,
     authorship: GoalAuthorship,
     request_id: &IdempotencyKey,
-    evidence: &[EvidenceTarget],
 ) -> GoalDraft {
     GoalDraft {
         owner: *owner,
@@ -176,7 +170,7 @@ pub(super) fn draft_from_stored(
                 .copied()
                 .map(proxiima_core::GoalDependencyRef::new)
                 .collect(),
-            evidence_refs(evidence),
+            Vec::new(),
         )
         .expect("stored topology has unique dependencies"),
         supersedes_goal_id: supersedes,
@@ -194,7 +188,6 @@ pub(super) struct DraftFromPayload<'a> {
     pub(super) supersedes: Option<GoalId>,
     pub(super) authorship: GoalAuthorship,
     pub(super) request_id: &'a IdempotencyKey,
-    pub(super) evidence: &'a [EvidenceTarget],
 }
 
 pub(super) fn draft_from_payload(input: DraftFromPayload<'_>) -> GoalDraft {
@@ -218,7 +211,7 @@ pub(super) fn draft_from_payload(input: DraftFromPayload<'_>) -> GoalDraft {
                 .into_iter()
                 .map(proxiima_core::GoalDependencyRef::new)
                 .collect(),
-            evidence_refs(input.evidence),
+            Vec::new(),
         )
         .expect("stored topology has unique dependencies"),
         supersedes_goal_id: input.supersedes,

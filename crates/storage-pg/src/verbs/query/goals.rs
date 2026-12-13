@@ -135,8 +135,17 @@ fn t_timestamp_sql(t: &'static str) -> SqlText {
     sql
 }
 
+/// The evidence in force at the goal version `g`: the replay of its series up
+/// to `g` (`Proxiima.Goals.evidenceDeclaration`), run once per row by
+/// `proxiima_core.goal_evidence_in_force` and read as two arrays in its
+/// order. Joined after `g` in every goal page, as `ev`.
+const EVIDENCE_IN_FORCE: &str = " CROSS JOIN LATERAL (SELECT \
+     COALESCE(array_agg(e.memory_t ORDER BY e.ordinal), '{}'::uuid[]) AS memory_t, \
+     COALESCE(array_agg(e.declared_by ORDER BY e.ordinal), '{}'::uuid[]) AS declared_by \
+     FROM proxiima_core.goal_evidence_in_force(g.handle, g.t) e) ev";
+
 /// The columns of a goal row, as [`GoalRowDb`] reads them. `g` is the goal
-/// version and `h` its series head.
+/// version, `h` its series head and `ev` its [`EVIDENCE_IN_FORCE`].
 fn goal_columns() -> SqlText {
     // `changed_at` comes from this version's `t`. `set_at` comes from the
     // series' first version, the least `t` among its rows.
@@ -156,7 +165,8 @@ fn goal_columns() -> SqlText {
          g.dependency_t AS dependency_goal_ids, \
          g.assignment_t AS assignment, \
          g.motivated_by, \
-         g.evidence_t AS evidence, \
+         ev.memory_t AS evidence, \
+         ev.declared_by AS evidence_declared_by, \
          g.parent_handle",
         );
     sql
@@ -187,10 +197,12 @@ fn goal_page_sql(req: &QueryRequest, filters: &[GoalFilter]) -> SqlText {
          JOIN proxiima_core.goal_head h ON h.handle = g.handle"
     };
     let columns = goal_columns();
-    let mut sql = SqlText::new("SELECT ");
-    sql.push_text(&columns)
+    let mut sql = evidence_candidates(filters);
+    sql.push("SELECT ")
+        .push_text(&columns)
         .push(" ")
         .push(from)
+        .push(EVIDENCE_IN_FORCE)
         .push(" WHERE g.owner_id = ANY($1::uuid[])");
     append_goal_filters(&mut sql, filters, |filter, next| {
         filter.predicate(next, heads_only)
@@ -199,6 +211,68 @@ fn goal_page_sql(req: &QueryRequest, filters: &[GoalFilter]) -> SqlText {
     sql.push(" ORDER BY g.handle DESC, g.t DESC LIMIT ")
         .push_u64(fetch_limit);
     sql
+}
+
+/// The series a filter may keep, each materialized before any row is
+/// replayed: a series' rows can keep a handle in force only when one of them
+/// declared it, and a version's motivations are its own, so the GIN indexes
+/// on `evidence_t` and `motivated_by` find every candidate. Without the fence
+/// PostgreSQL pushes the replay onto every head (`GoalFilter::predicate`).
+fn evidence_candidates(filters: &[GoalFilter]) -> SqlText {
+    let mut sql = SqlText::new("");
+    let mut next = 2_u32;
+    let mut first = true;
+    for filter in filters {
+        let at = u64::from(next);
+        next += filter.bind_count();
+        let declares = match filter {
+            GoalFilter::Evidence(_) => {
+                let mut declares = SqlText::new("c.evidence_t @> ARRAY[$");
+                declares.push_u64(at).push("::uuid]");
+                declares
+            }
+            GoalFilter::MemoryPins(_) => {
+                let visible = visible_pins(at);
+                let mut declares = SqlText::new("(c.evidence_t && ");
+                declares
+                    .push_text(&visible)
+                    .push(" OR c.motivated_by && ")
+                    .push_text(&visible)
+                    .push(")");
+                declares
+            }
+            GoalFilter::Schema(_)
+            | GoalFilter::States(_)
+            | GoalFilter::Unmotivated
+            | GoalFilter::MotivatedBy(_)
+            | GoalFilter::Ids(_)
+            | GoalFilter::Handles(_)
+            | GoalFilter::Cursor(..) => continue,
+        };
+        sql.push(if first { "WITH " } else { ", " })
+            .push("evidence_candidates_")
+            .push_u64(at)
+            .push(
+                " AS MATERIALIZED (SELECT DISTINCT c.handle FROM proxiima_core.goal c \
+                 WHERE c.owner_id = ANY($1::uuid[]) AND ",
+            )
+            .push_text(&declares)
+            .push(") ");
+        first = false;
+    }
+    sql
+}
+
+/// The readable exact memory versions among the pins bound at `$at`. A
+/// guessed or forgotten version must not select a Goal; the live view
+/// applies the same audience rules as the root read.
+fn visible_pins(at: u64) -> SqlText {
+    let mut visible =
+        SqlText::new("ARRAY(SELECT pin.t FROM proxiima_core.live_memory pin WHERE pin.t = ANY($");
+    visible
+        .push_u64(at)
+        .push("::uuid[]) AND pin.owner_id = ANY($1::uuid[]))");
+    visible
 }
 
 /// Append each filter's predicate, numbering its binds from `$2` (`$1` is the
@@ -233,12 +307,14 @@ fn owner_head_page_sql(filters: &[GoalFilter], fetch_limit: u64) -> SqlText {
          FROM proxiima_core.owners o CROSS JOIN LATERAL ( \
            SELECT ",
     );
-    sql.push_text(&columns).push(
-        " \
+    sql.push_text(&columns)
+        .push(
+            " \
            FROM proxiima_core.goal_head h \
-           JOIN proxiima_core.goal g ON g.t = h.t \
-           WHERE h.owner_id = o.owner_id AND g.owner_id = o.owner_id",
-    );
+           JOIN proxiima_core.goal g ON g.t = h.t",
+        )
+        .push(EVIDENCE_IN_FORCE)
+        .push(" WHERE h.owner_id = o.owner_id AND g.owner_id = o.owner_id");
     append_goal_filters(&mut sql, filters, GoalFilter::head_predicate);
     sql.push(" ORDER BY h.handle DESC LIMIT ")
         .push_u64(fetch_limit)
@@ -257,14 +333,19 @@ fn audience_head_page_sql(filters: &[GoalFilter], fetch_limit: u64) -> SqlText {
     let owner = owner_head_page_sql(filters, fetch_limit);
     let columns = goal_columns();
     let mut guests = SqlText::new("SELECT ");
-    guests.push_text(&columns).push(
-        " FROM proxiima_core.goal_grants_held() a \
+    guests
+        .push_text(&columns)
+        .push(
+            " FROM proxiima_core.goal_grants_held() a \
          JOIN proxiima_core.goal_head h ON h.handle=a.goal_handle \
-         JOIN proxiima_core.goal g ON g.t=h.t \
-         WHERE a.reads_goal \
+         JOIN proxiima_core.goal g ON g.t=h.t",
+        )
+        .push(EVIDENCE_IN_FORCE)
+        .push(
+            " WHERE a.reads_goal \
            AND a.controller_generation=h.authority_generation \
            AND g.owner_id=ANY($1::uuid[])",
-    );
+        );
     append_goal_filters(&mut guests, filters, GoalFilter::head_predicate);
     guests
         .push(" ORDER BY h.handle DESC LIMIT ")
@@ -357,23 +438,24 @@ impl GoalFilter {
                 .push_u64(at)
                 .push("::uuid[]))");
             }
+            // The evidence in force at `g` holds the id: replayed only on
+            // the series [`evidence_candidates`] materialized.
             Self::Evidence(_) => {
-                sql.push(" AND $").push_u64(at).push(" = ANY(g.evidence_t)");
-            }
-            Self::MemoryPins(_) => {
-                // A guessed or forgotten version must not select a Goal. The
-                // live view applies the same audience rules as the root read.
-                // Keep both probes independent of the Goal row so PostgreSQL
-                // can use the GIN indexes on evidence and motivation.
-                let mut visible = SqlText::new(
-                    "ARRAY(SELECT pin.t FROM proxiima_core.live_memory pin WHERE pin.t = ANY($",
-                );
-                visible
+                sql.push(" AND g.handle IN (SELECT handle FROM evidence_candidates_")
                     .push_u64(at)
-                    .push("::uuid[]) AND pin.owner_id = ANY($1::uuid[]))");
-                sql.push(" AND (g.evidence_t && ")
+                    .push(") AND $")
+                    .push_u64(at)
+                    .push("::uuid = ANY(ev.memory_t)");
+            }
+            // Motivations are the row's own; evidence is what `g` keeps in
+            // force. Both are read only on the materialized candidates.
+            Self::MemoryPins(_) => {
+                let visible = visible_pins(at);
+                sql.push(" AND g.handle IN (SELECT handle FROM evidence_candidates_")
+                    .push_u64(at)
+                    .push(") AND (g.motivated_by && ")
                     .push_text(&visible)
-                    .push(" OR g.motivated_by && ")
+                    .push(" OR ev.memory_t && ")
                     .push_text(&visible)
                     .push(")");
             }

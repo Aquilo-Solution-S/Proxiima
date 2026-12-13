@@ -1219,6 +1219,7 @@ async fn hard_erase_witnesses_each_hot_memory_kind() {
                 motivated_by: Vec::new(),
                 dependency_t: vec![],
                 evidence_t: vec![],
+                evidence_cleared: false,
                 mint_write_act: false,
                 write_act_t: None,
                 parent_handle: None,

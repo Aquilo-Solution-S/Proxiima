@@ -83,10 +83,12 @@ pub struct GoalItem {
     /// prerequisite in `dependencies` is not this series.
     // `Proxiima.Goals.parentRevision`.
     pub parent_handle: Option<String>,
-    /// Memories this goal names as evidence (`<uuid>`), as declared on its own
-    /// row; one may be held by another store. Read each with
+    /// The evidence in force at this version (`<uuid>`): the series'
+    /// declarations replayed up to it, so a pause or a modify that omits
+    /// evidence keeps it. One may be held by another store. Read each with
     /// `proxiima://memory/{id}` (`?version=head` for the newest version the
     /// caller may read).
+    // `Causa.replayEvidence`.
     pub evidence: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub historical_assignment: Option<String>,
@@ -295,7 +297,7 @@ fn project_goal(ctx: &ToolCtx, row: crate::verbs::query::GoalRow) -> GoalItem {
         evidence: row
             .evidence
             .into_iter()
-            .map(|id| id.into_inner().to_string())
+            .map(|evidence| evidence.memory.into_inner().to_string())
             .collect(),
         motivated_by: row
             .motivated_by

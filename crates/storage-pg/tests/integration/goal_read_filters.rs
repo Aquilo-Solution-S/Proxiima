@@ -108,6 +108,7 @@ async fn goal(
             motivated_by: Vec::new(),
             dependency_t: Vec::new(),
             evidence_t: Vec::new(),
+            evidence_cleared: false,
             mint_write_act: false,
             write_act_t: None,
             parent_handle: None,

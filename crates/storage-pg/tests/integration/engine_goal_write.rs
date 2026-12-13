@@ -415,13 +415,15 @@ impl AuthorizationHook for RefuseKind {
     }
 }
 
-/// Evidence carried by omission is read-authorized per target: a host hook
-/// that refuses either carried target (the Fact or the Abstraction) refuses
-/// the modify and leaves the Goal as it was; with neither refused it succeeds.
+/// A modify that omits evidence names none (`Proxiima.Goals.evidenceStatement`):
+/// a host hook that refuses reading the evidence in force does not refuse it,
+/// its row pins nothing, and a read of it still lists that evidence as the set
+/// declared it. A modify that supplies a refused target is refused and leaves
+/// the Goal as it was.
 #[tokio::test]
-async fn modify_authorizes_each_carried_evidence_target() -> TestResult {
+async fn a_modify_that_omits_evidence_authorizes_none_of_it() -> TestResult {
     let hook = Arc::new(RefuseKind::default());
-    let w = World::with_hooks("engine_goal_carried", vec![hook.clone()]).await;
+    let w = World::with_hooks("engine_goal_omitted", vec![hook.clone()]).await;
     let fact = w.fact(w.owner).await?;
     let abstraction = TestDerived::abstraction(fact)
         .create(&w.pg, w.owner)
@@ -440,40 +442,65 @@ async fn modify_authorizes_each_carried_evidence_target() -> TestResult {
                         GoalEvidenceRef::new(abstraction),
                     ],
                 )?,
-                ..w.create_request("carried-create", Vec::new(), None)
+                ..w.create_request("omitted-create", Vec::new(), None)
             },
         )
         .await?;
-    let modify = |prior, key: &str| GoalModifyRequest {
+    let modify = |prior, key: &str, evidence: Option<Vec<GoalEvidenceRef>>| GoalModifyRequest {
         owner: w.owner,
         prior_goal_id: prior,
         replacement: payload_write("modified"),
         authorship: GoalAuthorship::User,
         request_id: request_id(key),
-        evidence: None,
+        evidence,
         motivated_by: None,
         author_self_perspective_id: None,
     };
 
-    for (refused, key) in [
-        (MemoryKind::Fact, "carried-fact"),
-        (MemoryKind::Abstraction, "carried-abstraction"),
-    ] {
-        hook.set(Some(refused));
-        let before = w.goal_ids().await?;
-        let err = w
-            .engine
-            .modify_goal(&w.authz, &modify(goal.goal_id, key))
-            .await
-            .expect_err("a refused carried target refuses the modify");
-        assert_eq!(err.code, ErrorCode::Forbidden, "refused {refused:?}");
-        assert_eq!(w.goal_ids().await?, before, "refused {refused:?}");
-    }
-
-    hook.set(None);
-    w.engine
-        .modify_goal(&w.authz, &modify(goal.goal_id, "carried-control"))
+    hook.set(Some(MemoryKind::Fact));
+    let kept = w
+        .engine
+        .modify_goal(&w.authz, &modify(goal.goal_id, "omitted", None))
         .await?;
+    assert_eq!(kept.edge_count, 0, "the modify pins nothing");
+    // A row read probes the veto with a Fact read, so it reads with none.
+    hook.set(None);
+    let mut read = QueryRequest::readable();
+    read.entity_kind = Some(proxiima_core::EntityKind::Goal);
+    read.goal_ids = vec![kept.goal_id];
+    let rows = w.engine.query(&w.authz, &read).await?.goals;
+    assert_eq!(rows.len(), 1, "the kept version reads");
+    assert_eq!(
+        rows[0].evidence,
+        vec![
+            proxiima_core::DeclaredEvidence {
+                memory: fact,
+                declared_by: goal.goal_id,
+            },
+            proxiima_core::DeclaredEvidence {
+                memory: abstraction,
+                declared_by: goal.goal_id,
+            },
+        ],
+    );
+
+    let before = w.goal_ids().await?;
+    hook.set(Some(MemoryKind::Fact));
+    let err = w
+        .engine
+        .modify_goal(
+            &w.authz,
+            &modify(
+                kept.goal_id,
+                "supplied",
+                Some(vec![GoalEvidenceRef::new(fact)]),
+            ),
+        )
+        .await
+        .expect_err("a refused supplied target refuses the modify");
+    assert_eq!(err.code, ErrorCode::Forbidden);
+    hook.set(None);
+    assert_eq!(w.goal_ids().await?, before);
     Ok(())
 }
 

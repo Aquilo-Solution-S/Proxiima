@@ -79,6 +79,7 @@ async fn goal_write_replay_terminal_and_write_act() {
                 motivated_by: Vec::new(),
                 dependency_t: vec![],
                 evidence_t: vec![],
+                evidence_cleared: false,
                 mint_write_act: true,
                 write_act_t: None,
                 parent_handle: None,
@@ -132,6 +133,7 @@ async fn goal_write_replay_terminal_and_write_act() {
                 motivated_by: Vec::new(),
                 dependency_t: vec![],
                 evidence_t: vec![],
+                evidence_cleared: false,
                 mint_write_act: true,
                 write_act_t: None,
                 parent_handle: None,
@@ -162,6 +164,7 @@ async fn goal_write_replay_terminal_and_write_act() {
                 motivated_by: Vec::new(),
                 dependency_t: vec![],
                 evidence_t: vec![],
+                evidence_cleared: false,
                 mint_write_act: false,
                 write_act_t: None,
                 parent_handle: None,
@@ -210,6 +213,7 @@ async fn goal_write_replay_terminal_and_write_act() {
                 motivated_by: Vec::new(),
                 dependency_t: vec![],
                 evidence_t: vec![],
+                evidence_cleared: false,
                 mint_write_act: false,
                 write_act_t: None,
                 parent_handle: None,
@@ -285,6 +289,7 @@ async fn goal_query_projects_motivation_and_evidence_filters() {
                 motivated_by: vec![assignment.memory_id.into_inner()],
                 dependency_t: vec![],
                 evidence_t: vec![evidence.memory_id.into_inner()],
+                evidence_cleared: false,
                 mint_write_act: false,
                 write_act_t: None,
                 parent_handle: None,
@@ -313,7 +318,13 @@ async fn goal_query_projects_motivation_and_evidence_filters() {
             proxiima_storage_pg::test_fixtures::writer()
         );
         assert_eq!(assigned.goals[0].motivated_by, vec![assignment.memory_id]);
-        assert_eq!(assigned.goals[0].evidence, vec![evidence.memory_id]);
+        assert_eq!(
+            assigned.goals[0].evidence,
+            vec![proxiima_core::DeclaredEvidence {
+                memory: evidence.memory_id,
+                declared_by: proxiima_core::GoalId::new(created.t),
+            }]
+        );
 
         let mut by_evidence = QueryRequest::readable();
         by_evidence.entity_kind = Some(EntityKind::Goal);
@@ -356,6 +367,7 @@ async fn goal_query_projects_motivation_and_evidence_filters() {
                 motivated_by: vec![second.memory_id.into_inner()],
                 dependency_t: vec![],
                 evidence_t: vec![],
+                evidence_cleared: false,
                 mint_write_act: false,
                 write_act_t: None,
                 parent_handle: None,
@@ -422,6 +434,7 @@ async fn goal_query_projects_motivation_and_evidence_filters() {
                 motivated_by: Vec::new(),
                 dependency_t: vec![],
                 evidence_t: vec![],
+                evidence_cleared: false,
                 mint_write_act: false,
                 write_act_t: None,
                 parent_handle: None,

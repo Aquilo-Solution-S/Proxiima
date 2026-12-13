@@ -5,9 +5,10 @@
 //! no goal of the group; an admin keeps working them.
 
 use super::{
-    AgentMemoryApp, AuthzContext, CoreMcpTools, GroupId, OwnerId, PgStorage, Proxiima, Relation,
-    Role, UserId, Uuid, call_test_model_tool, clone_split_core_db, db_url, seed_group_membership,
-    server_issued_group_space_selector, space_authz,
+    AgentMemoryApp, AuthzContext, CoreMcpErrorKind, CoreMcpTools, GroupId, OwnerId, PgStorage,
+    Proxiima, Relation, Role, UserId, Uuid, call_test_model_tool, clone_split_core_db, db_url,
+    read_test_model_resource, seed_group_membership, server_issued_group_space_selector,
+    space_authz,
 };
 
 fn goal_set(space: &str, title: &str) -> serde_json::Value {
@@ -225,4 +226,104 @@ async fn group_members_work_group_goals_without_writing_group_memory() {
     }
     .await;
     result.expect("group goal work test failed");
+}
+
+/// `Proxiima.Goals.mayDeclareEvidence`: a pause declares no evidence, so a
+/// member pauses a group Goal that cites the admin's personal Fact without
+/// reading it. The member's Goal read lists the Fact as a pointer, and the
+/// member's read of it answers not found.
+#[tokio::test]
+async fn a_member_pauses_a_goal_citing_a_fact_the_member_cannot_read() {
+    let split_db = clone_split_core_db("proxiima_group_goal_personal_evidence")
+        .await
+        .expect("PG required for tests");
+    let (runtime_url, platform_url) = (
+        split_db.runtime_url().to_owned(),
+        split_db.platform_url().to_owned(),
+    );
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let viewer = OwnerId::from(UserId::new(Uuid::now_v7()));
+        let admin = OwnerId::from(UserId::new(Uuid::now_v7()));
+        let group = OwnerId::from(GroupId::new(Uuid::now_v7()));
+        let built = Proxiima::<AgentMemoryApp>::app()
+            .configure(|b| {
+                b.database_url(runtime_url.clone())
+                    .store_number(0)
+                    .platform_database_url(platform_url.clone())
+                    .owner(viewer)
+                    .served_surface(proxiima_core::ServedSurface::All)
+            })
+            .build()
+            .await?;
+        let tools = built.host().core_mcp_tools();
+        let scope = proxiima_storage_pg::PgPlatformScope::new(
+            sqlx::PgPool::connect(&platform_url).await?,
+            &["proxiima_core"],
+        )
+        .await?;
+        let pg = PgStorage::connect_with_config(
+            &runtime_url,
+            proxiima_storage_pg::PgPoolConfig::from_env()?,
+            proxiima_storage_pg::PgTuning::from_env()?,
+            scope,
+            0,
+        )
+        .await?;
+        seed_group_membership(&pg, &group, Relation::Viewer, &viewer).await;
+        seed_group_membership(&pg, &group, Relation::Admin, &admin).await;
+        let viewer_authz = space_authz(viewer, vec![viewer, group], Role::viewer());
+        let admin_authz = space_authz(admin, vec![admin, group], Role::admin());
+        let space = server_issued_group_space_selector(&tools, viewer_authz.clone(), viewer).await;
+
+        let fact = call_test_model_tool(
+            &tools,
+            admin_authz.clone(),
+            admin,
+            "core_remember",
+            serde_json::json!({"space": "current", "title": "admin's own basis",
+                "body": "personal", "tags": []}),
+        )
+        .await?;
+        let fact = fact["handle"].as_str().ok_or("fact handle")?.to_owned();
+        let mut set = goal_set(&space, "Rests on a personal Fact");
+        set["evidence"] = serde_json::json!([fact]);
+        let set = goal_call(&tools, &admin_authz, admin, set)
+            .await
+            .map_err(|e| format!("an admin cites a personal Fact: {e}"))?;
+
+        let paused = goal_call(
+            &tools,
+            &viewer_authz,
+            viewer,
+            serde_json::json!({
+                "action": "pause", "space": space, "goal": set,
+                "pending": "keep", "reason": "waiting on the admin",
+            }),
+        )
+        .await
+        .map_err(|e| format!("a member pauses over evidence it cannot read: {e}"))?;
+        let head = read_test_model_resource(
+            &tools,
+            viewer_authz.clone(),
+            viewer,
+            &format!("proxiima://goal/{paused}"),
+        )
+        .await?;
+        assert_eq!(head["state"], "Paused", "{head}");
+        assert_eq!(head["evidence"], serde_json::json!([fact]), "{head}");
+        let refused = read_test_model_resource(
+            &tools,
+            viewer_authz.clone(),
+            viewer,
+            &format!("proxiima://memory/{fact}"),
+        )
+        .await
+        .expect_err("the member cannot read the admin's personal Fact");
+        assert_eq!(refused.kind(), CoreMcpErrorKind::NotFound, "{refused:?}");
+
+        built.shutdown().await;
+        Ok(())
+    }
+    .await;
+    result.expect("group goal over personal evidence test failed");
 }

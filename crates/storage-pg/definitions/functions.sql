@@ -1322,6 +1322,56 @@ BEGIN
 END;
 $function$;
 
+-- `Causa.replayEvidence`, the read `Proxiima.Goals.evidenceDeclaration`
+-- states: the evidence in force at version `upto` of the Goal series
+-- `series`, folded over the series' rows up to it in `t` order. Each row is
+-- decoded alone by `Proxiima.Goals.rowStatement` (`Causa.decodeRow`): an
+-- Achieved row appends, a non-empty list or `evidence_cleared` revises, any
+-- other row is silent. So the latest revising row gives the list, and the
+-- Achieved row, terminal and so at most one, appends the handles it adds.
+-- `declared_by` is the row that declared, and pins, each handle; no row
+-- holds a handle it did not declare.
+--
+-- Invoker rights: the caller's `goal` read policy decides the rows folded.
+-- An owner reads its whole series, and `goal_read_admitted` admits every
+-- row of a granted series, so a guest folds the same rows as the owner.
+--
+-- Cost: the series' rows up to `upto` are read twice, once for the latest
+-- revising row and once for the Achieved row (a bitmap scan of `goal_pkey`
+-- in measured plans, not a backward walk that stops at the first match). A
+-- series holds tens of rows. No pinned search_path, so the planner inlines
+-- it into the calling statement; every name in it is qualified.
+CREATE OR REPLACE FUNCTION proxiima_core.goal_evidence_in_force(series uuid, upto uuid)
+ RETURNS TABLE(ordinal bigint, memory_t uuid, declared_by uuid)
+ LANGUAGE sql
+ STABLE
+AS $function$
+    WITH revised AS (
+        SELECT s.t, s.evidence_t
+          FROM proxiima_core.goal s
+         WHERE s.handle = series AND s.t <= upto
+           AND s.state <> 'Achieved'::proxiima_core.goal_state
+           AND (s.evidence_t <> '{}'::uuid[] OR s.evidence_cleared)
+         ORDER BY s.t DESC
+         LIMIT 1
+    ), base AS (
+        SELECT p.ord, p.id, r.t
+          FROM revised r
+         CROSS JOIN LATERAL unnest(r.evidence_t) WITH ORDINALITY AS p(id, ord)
+    ), appended AS (
+        SELECT p.ord, p.id, s.t
+          FROM proxiima_core.goal s
+         CROSS JOIN LATERAL unnest(s.evidence_t) WITH ORDINALITY AS p(id, ord)
+         WHERE s.handle = series AND s.t <= upto
+           AND s.state = 'Achieved'::proxiima_core.goal_state
+           AND p.id NOT IN (SELECT b.id FROM base b)
+    )
+    SELECT pg_catalog.row_number() OVER (ORDER BY x.part, x.ord), x.id, x.t
+      FROM (SELECT 0 AS part, b.ord, b.id, b.t FROM base b
+            UNION ALL
+            SELECT 1, a.ord, a.id, a.t FROM appended a) x
+$function$;
+
 -- `Causa.goal_motivations_valid`. The trigger also checks declared pins against erasure.
 -- `Proxiima.Identity.admissionIdAvailable`.
 CREATE OR REPLACE FUNCTION proxiima_core.goal_pin_target_checks()

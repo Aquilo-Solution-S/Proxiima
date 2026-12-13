@@ -30,7 +30,7 @@ mod types;
 
 use children::ensure_goal_children_closed;
 use edges::assert_goal_topology_references;
-use evidence::{carried_evidence, validate_evidence_in_owner};
+use evidence::validate_evidence_in_owner;
 use insert::{
     PostLockGuard, PreparedGoalInsert, insert_or_replay_goal, persist_prepared_goal_insert,
     prepare_goal_insert,

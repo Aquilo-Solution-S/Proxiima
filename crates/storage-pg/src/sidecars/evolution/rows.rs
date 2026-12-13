@@ -166,6 +166,10 @@ pub struct MigrationGoalRow {
     pub(crate) assignment_t: Option<Uuid>,
     pub(crate) dependency_t: Vec<Uuid>,
     pub(crate) evidence_t: Vec<Uuid>,
+    /// This version's mark of a supplied empty evidence list
+    /// (`Proxiima.Goals.rowStatement`): a rewritten version keeps it, so the
+    /// evolved series replays as the source did.
+    pub(crate) evidence_cleared: bool,
     pub(crate) motivated_by: Vec<Uuid>,
     pub(crate) write_act_t: Option<Uuid>,
     pub(crate) parent_handle: Option<Uuid>,

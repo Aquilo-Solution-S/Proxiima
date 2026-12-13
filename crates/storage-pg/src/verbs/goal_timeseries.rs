@@ -129,7 +129,13 @@ pub struct GoalWriteCommand {
     pub close_fact_t: Option<Uuid>,
     pub motivated_by: Vec<Uuid>,
     pub dependency_t: Vec<Uuid>,
+    /// This version's own evidence declaration (`Causa.StoredRow`).
     pub evidence_t: Vec<Uuid>,
+    /// A modify supplied an empty evidence list: with an empty `evidence_t`
+    /// the row revises the evidence to nothing instead of staying silent
+    /// (`Proxiima.Goals.rowStatement`). The verbs set it only through
+    /// `proxiima_core::StoredEvidence`; the table refuses it beside a list.
+    pub evidence_cleared: bool,
     pub mint_write_act: bool,
     /// Attach an already-minted write-act when `mint_write_act` is false.
     pub write_act_t: Option<Uuid>,
@@ -762,8 +768,9 @@ async fn insert_goal_revision(
     sqlx::query(
         "INSERT INTO proxiima_core.goal
             (handle, t, owner_id, title, text, state, edit_request, request_id, close_fact_t,
-            assignment_t, motivated_by, dependency_t, evidence_t, write_act_t, \"by\", via, parent_handle)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULL, $10, $11, $12, $13, $14, $15, $16)",
+            assignment_t, motivated_by, dependency_t, evidence_t, evidence_cleared, write_act_t,
+            \"by\", via, parent_handle)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULL, $10, $11, $12, $13, $14, $15, $16, $17)",
     )
     .bind(prepared.handle)
     .bind(prepared.t)
@@ -777,6 +784,7 @@ async fn insert_goal_revision(
     .bind(&prepared.command.motivated_by)
     .bind(&prepared.command.dependency_t)
     .bind(&prepared.command.evidence_t)
+    .bind(prepared.command.evidence_cleared)
     .bind(prepared.command.write_act_t)
     .bind(prepared.writer.by)
     .bind(prepared.writer.via)

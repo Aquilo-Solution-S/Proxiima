@@ -745,6 +745,10 @@ pub async fn dump_database(
                 // 0082 gives a Goal edit's key a key space of its own; the
                 // replay tests pin it, and the corpus writes no edit.
                 object.remove("edit_request");
+                // 0095 marks a modify that supplied an empty evidence list;
+                // the corpus writes no modify, and `goal_evidence.rs` and
+                // `owner_import.rs` pin it and the replay.
+                object.remove("evidence_cleared");
             }
             if table == "memory"
                 && let Some(object) = row.as_object_mut()

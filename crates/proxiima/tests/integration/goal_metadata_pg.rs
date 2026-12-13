@@ -18,9 +18,9 @@ use uuid::Uuid;
 #[tokio::test(flavor = "multi_thread")]
 #[expect(
     clippy::too_many_lines,
-    reason = "one live-target scenario covers carried evidence and motivation"
+    reason = "one live-target scenario covers kept evidence and a carried motivation"
 )]
-async fn guest_metadata_edit_refuses_forgotten_carried_targets() {
+async fn guest_metadata_edit_refuses_a_forgotten_motivation_but_not_kept_evidence() {
     if proxiima_pg_testkit::admin_url_or_skip().is_none() {
         return;
     }
@@ -90,42 +90,51 @@ async fn guest_metadata_edit_refuses_forgotten_carried_targets() {
         )
         .await
         .unwrap();
-    for target in [fact, perspective] {
-        h.engine
-            .forget_memory(&author_authz, owner, target)
-            .await
-            .unwrap();
-        let result = h
-            .engine
-            .modify_goal(
-                &direct(guest),
-                &EngineGoalModifyRequest {
-                    owner,
-                    prior_goal_id: goal.goal_id,
-                    replacement: GoalPayloadWrite::from_payload(
-                        "edited",
-                        "progress",
-                        SimpleTextGoalV1 {},
-                    )
-                    .unwrap(),
-                    authorship: GoalAuthorship::User,
-                    request_id: IdempotencyKey::new(format!("forgotten-{}", target.into_inner()))
-                        .unwrap(),
-                    evidence: None,
-                    motivated_by: None,
-                    author_self_perspective_id: None,
-                },
-            )
-            .await;
-        assert!(
-            result.is_err(),
-            "guest edit must refuse forgotten carried target {target:?}"
-        );
-        h.engine
-            .restore_memory(&author_authz, owner, target)
-            .await
-            .unwrap();
-    }
+    let edit = |target: proxiima_core::MemoryId| EngineGoalModifyRequest {
+        owner,
+        prior_goal_id: goal.goal_id,
+        replacement: GoalPayloadWrite::from_payload("edited", "progress", SimpleTextGoalV1 {})
+            .unwrap(),
+        authorship: GoalAuthorship::User,
+        request_id: IdempotencyKey::new(format!("forgotten-{}", target.into_inner())).unwrap(),
+        evidence: None,
+        motivated_by: None,
+        author_self_perspective_id: None,
+    };
+    // An omitted motivation list carries the motivations forward, each
+    // checked again: a forgotten one refuses the guest's edit.
+    h.engine
+        .forget_memory(&author_authz, owner, perspective)
+        .await
+        .unwrap();
+    let refused = h
+        .engine
+        .modify_goal(&direct(guest), &edit(perspective))
+        .await;
+    assert!(
+        refused.is_err(),
+        "guest edit must refuse a forgotten carried motivation"
+    );
+    h.engine
+        .restore_memory(&author_authz, owner, perspective)
+        .await
+        .unwrap();
+    // An omitted evidence list names nothing (`Proxiima.Goals.evidenceStatement`):
+    // forgotten evidence in force is neither read nor copied, so it does not
+    // refuse the edit.
+    h.engine
+        .forget_memory(&author_authz, owner, fact)
+        .await
+        .unwrap();
+    let kept = h
+        .engine
+        .modify_goal(&direct(guest), &edit(fact))
+        .await
+        .expect("forgotten evidence in force refuses no edit that omits evidence");
+    assert_eq!(
+        kept.edge_count, 1,
+        "the edit pins only its carried motivation"
+    );
     h.pool.close().await;
 }
 

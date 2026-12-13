@@ -148,6 +148,7 @@ async fn walk_query_history_and_transfer_over_one_corpus() {
                 motivated_by: vec![self_p.memory_id.into_inner()],
                 dependency_t: vec![],
                 evidence_t: vec![sum.memory_id.into_inner()],
+                evidence_cleared: false,
                 mint_write_act: true,
                 write_act_t: None,
                 parent_handle: None,

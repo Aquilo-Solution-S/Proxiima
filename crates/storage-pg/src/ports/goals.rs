@@ -30,7 +30,7 @@ async fn resolve_edit_replay(
     prior: proxiima_core::GoalId,
 ) -> Result<Option<GoalReplayOutcome>, StorageError> {
     use crate::verbs::goal_write::authority::{begin_goal_edit, revalidate_goal_edit};
-    let (mut tx, fence) = begin_goal_edit(storage, permit, prior, &[], &[], None, None).await?;
+    let (mut tx, fence) = begin_goal_edit(storage, permit, prior, &[], &[], None).await?;
     let result =
         verbs::goal_write::resolve_goal_command_replay_on(&mut tx, request, &permit).await?;
     revalidate_goal_edit(storage, &mut tx, fence.as_ref()).await?;
@@ -145,24 +145,6 @@ impl GoalReadPort for PgStorage {
                 limit,
             )
             .await
-        }
-        .await;
-        crate::owner_scope::finish_transaction(tx, result).await
-    }
-
-    async fn load_goal_evidence(
-        &self,
-        owner_scope: Option<&proxiima_core::OwnerScope>,
-        owner: &OwnerId,
-        goal_id: proxiima_core::GoalId,
-    ) -> Result<Option<Vec<MemoryId>>, StorageError> {
-        let mut tx = crate::owner_scope::begin_owner_transaction(
-            &self.pool,
-            crate::owner_scope::require_owner_scope(owner_scope)?,
-        )
-        .await?;
-        let result = async {
-            verbs::goal_reads::load_goal_evidence_on_connection(&mut tx, owner, goal_id).await
         }
         .await;
         crate::owner_scope::finish_transaction(tx, result).await

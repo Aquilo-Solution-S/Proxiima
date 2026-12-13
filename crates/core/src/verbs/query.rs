@@ -705,12 +705,14 @@ pub struct QueryRequest {
     /// `entity_kind == Some(EntityKind::Goal)`.
     #[serde(default)]
     pub motivated_by: GoalMotivationFilter,
-    /// Goal-stream evidence filter (`$id = ANY(goal.evidence_t)`). Only
-    /// meaningful with `entity_kind == Some(EntityKind::Goal)`.
+    /// Goal-stream evidence filter: keep a Goal version whose evidence in
+    /// force ([`GoalRow::evidence`]) holds this id. Only meaningful with
+    /// `entity_kind == Some(EntityKind::Goal)`.
     #[serde(default)]
     pub evidence_contains: Option<MemoryId>,
-    /// Goal stream only. Keep Goals citing any of these readable exact memory
-    /// versions as evidence or motivation. An empty list leaves Goals unfiltered.
+    /// Goal stream only. Keep Goals with any of these readable exact memory
+    /// versions in their evidence in force or their motivations. An empty
+    /// list leaves Goals unfiltered.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub goal_memory_pins: Vec<MemoryId>,
     pub limit: u32,
@@ -847,9 +849,11 @@ pub struct GoalRow {
     /// Exact Perspective versions that motivated this Goal version.
     #[serde(default)]
     pub motivated_by: Vec<MemoryId>,
-    /// Evidence pins (`goal.evidence_t`).
+    /// The evidence in force at this version: the replay of its series up
+    /// to it (`Proxiima.Goals.evidenceDeclaration`), each handle with the
+    /// version whose row declared, and pins, it.
     #[serde(default)]
-    pub evidence: Vec<MemoryId>,
+    pub evidence: Vec<crate::DeclaredEvidence>,
     /// The series this version was split from by decompose. None when it was not.
     /// A dependency is not this series.
     // `Proxiima.Goals.parentRevision`.
@@ -1154,6 +1158,11 @@ pub struct SurroundingPin {
     pub source: EntityRef,
     pub target: EntityRef,
     pub field: String,
+    /// For a Goal's evidence, which the source keeps in force by the replay
+    /// of its series (`Proxiima.Goals.evidenceDeclaration`): the version
+    /// whose row declares, and pins, the target. `None` for every pin the
+    /// source's own row holds.
+    pub declared_by: Option<GoalId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

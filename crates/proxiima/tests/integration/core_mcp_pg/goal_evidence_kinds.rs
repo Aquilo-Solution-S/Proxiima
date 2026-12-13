@@ -305,8 +305,16 @@ async fn core_goal_modify_with_fact_replacement_evidence() {
             vec![fact.clone()],
             "replacement"
         );
-        let carried = handle_of(&env.modify_goal(&modified, None, "mod-carried").await?)?;
-        assert_eq!(env.evidence_of(&carried).await?, vec![fact], "carried");
+        // `Proxiima.Goals.evidenceStatement`: an omitted list declares none,
+        // and the read keeps the replaced list in force.
+        let kept = handle_of(&env.modify_goal(&modified, None, "mod-kept").await?)?;
+        assert_eq!(
+            env.evidence_of(&kept).await?,
+            Vec::<String>::new(),
+            "kept row"
+        );
+        let read = env.read(&format!("proxiima://goal/{kept}")).await?;
+        assert_eq!(read["evidence"], serde_json::json!([fact]), "kept: {read}");
         Ok(())
     }
     .await;

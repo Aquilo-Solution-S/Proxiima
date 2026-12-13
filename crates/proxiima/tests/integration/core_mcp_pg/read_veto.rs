@@ -310,3 +310,125 @@ async fn a_host_read_veto_hides_an_owner_from_every_read_and_citation_path() {
 
     result.expect("read veto integration test failed");
 }
+
+/// `Proxiima.Goals.mayDeclareEvidence`: a pause and an achieve without a
+/// list declare no evidence, so a host veto on evidence the Goal already
+/// cites refuses neither. Their rows pin nothing, the head still lists the
+/// vetoed id, and the caller still cannot read it.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one story: cite, veto, pause, achieve, read"
+)]
+async fn a_read_veto_on_cited_evidence_refuses_no_lifecycle_change() {
+    let split_db = clone_split_core_db("proxiima_core_read_veto_goal")
+        .await
+        .expect("PG required for tests");
+    let (runtime_url, platform_url) = (
+        split_db.runtime_url().to_owned(),
+        split_db.platform_url().to_owned(),
+    );
+
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let admin_pool = sqlx::PgPool::connect(&db_url(split_db.name())).await?;
+        let personal = OwnerId::from(UserId::new(Uuid::now_v7()));
+        let group = OwnerId::from(GroupId::new(Uuid::now_v7()));
+        let built = Proxiima::<ReadVetoApp>::app()
+            .configure(|b| {
+                b.database_url(runtime_url.clone())
+                    .store_number(0)
+                    .platform_database_url(platform_url.clone())
+                    .owner(personal)
+                    .served_surface(proxiima_core::ServedSurface::All)
+            })
+            .build()
+            .await?;
+        let tools = built.host().core_mcp_tools();
+        let authz = super::stored(
+            split_db.name(),
+            space_authz(personal, vec![personal, group], Role::admin()),
+        )
+        .await?;
+        let shared = server_issued_group_space_selector(&tools, authz.clone(), personal).await;
+        let call = |name: &'static str, args: serde_json::Value| {
+            call_test_model_tool(&tools, authz.clone(), personal, name, args)
+        };
+        let handle = |out: &serde_json::Value| -> Result<String, &'static str> {
+            out["handle"].as_str().map(str::to_owned).ok_or("handle")
+        };
+        let evidence = handle(
+            &call(
+                "core_remember",
+                serde_json::json!({"space":shared,"title":"cited group fact",
+                    "body":"the group's basis","tags":[]}),
+            )
+            .await?,
+        )?;
+        let set = handle(
+            &call(
+                "core_goal",
+                serde_json::json!({"action":"set","schema_id":"core/simple-text-v1",
+                    "title":"vetoed basis","text":"vetoed basis","body":{},
+                    "evidence":[evidence.clone()],"idempotency_key":"veto-goal-set"}),
+            )
+            .await?,
+        )?;
+
+        VETOED.lock().expect("veto set").push(group);
+        let paused = call(
+            "core_goal",
+            serde_json::json!({"action":"pause","goal":set,"pending":"keep",
+                "reason":"the basis is hidden","idempotency_key":"veto-goal-pause"}),
+        )
+        .await?;
+        let resumed = call(
+            "core_goal",
+            serde_json::json!({"action":"resume","goal":paused["handle"],
+                "idempotency_key":"veto-goal-resume"}),
+        )
+        .await?;
+        let achieved = call(
+            "core_goal",
+            serde_json::json!({"action":"mark_achieved","goal":resumed["handle"],
+                "idempotency_key":"veto-goal-achieve"}),
+        )
+        .await?;
+
+        for version in [&paused, &resumed, &achieved] {
+            assert_eq!(version["edge_count"], 0, "{version}");
+            let row: Vec<Uuid> =
+                sqlx::query_scalar("SELECT evidence_t FROM proxiima_core.goal WHERE t = $1")
+                    .bind(handle(version)?.parse::<Uuid>()?)
+                    .fetch_one(&admin_pool)
+                    .await?;
+            assert!(row.is_empty(), "a lifecycle row pins nothing: {row:?}");
+        }
+        let head = read_test_model_resource(
+            &tools,
+            authz.clone(),
+            personal,
+            &format!("proxiima://goal/{}", handle(&achieved)?),
+        )
+        .await?;
+        assert_eq!(head["state"], "Achieved", "{head}");
+        assert_eq!(head["evidence"], serde_json::json!([evidence]), "{head}");
+        read_test_model_resource(
+            &tools,
+            authz.clone(),
+            personal,
+            &format!("proxiima://memory/{evidence}"),
+        )
+        .await
+        .expect_err("the vetoed evidence is not returned");
+
+        VETOED
+            .lock()
+            .expect("veto set")
+            .retain(|owner| *owner != group);
+        built.shutdown().await;
+        Ok(())
+    }
+    .await;
+
+    result.expect("read veto over goal evidence test failed");
+}

@@ -818,15 +818,6 @@ impl GoalReadPort for RejectingStorage {
     ) -> Result<Vec<ActiveGoalSummary>, StorageError> {
         Ok(Vec::new())
     }
-
-    async fn load_goal_evidence(
-        &self,
-        _scope: Option<&crate::OwnerScope>,
-        _owner: &OwnerId,
-        _goal_id: crate::GoalId,
-    ) -> Result<Option<Vec<crate::MemoryId>>, StorageError> {
-        Ok(None)
-    }
 }
 
 #[async_trait::async_trait]

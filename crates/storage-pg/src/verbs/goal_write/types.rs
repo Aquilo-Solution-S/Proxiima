@@ -35,4 +35,8 @@ pub(super) struct RowColumns<'a> {
     pub(super) writer: proxiima_core::WriterAttribution,
     pub(super) text: Option<&'a str>,
     pub(super) write_act_t: Option<uuid::Uuid>,
+    /// The row's evidence columns, as the change's request declared them
+    /// (`proxiima_core::StoredEvidence::declare`): the only source of
+    /// `evidence_t` and `evidence_cleared`.
+    pub(super) evidence: &'a proxiima_core::StoredEvidence<EvidenceTarget>,
 }

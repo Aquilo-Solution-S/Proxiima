@@ -17,8 +17,8 @@ use proxiima_core::spiice::{
 };
 use proxiima_core::test_fixtures::authenticated_context;
 use proxiima_core::verbs::goal_write::{
-    ChildGoalDraft, DecomposeGoalOutcome, GoalAuthorship, GoalCreateRequest, GoalTopologyWrite,
-    GoalTransitionKind, GoalWriteOutcome, IdempotencyKey,
+    ChildGoalDraft, DecomposeGoalOutcome, GoalAuthorship, GoalCreateRequest, GoalEvidenceRef,
+    GoalTopologyWrite, GoalTransitionKind, GoalWriteOutcome, IdempotencyKey,
 };
 use proxiima_core::{
     AuthPath, AuthzContext, GoalDecomposeRequest, GoalId, OwnerId, PendingWork, Role, UserId,
@@ -615,7 +615,8 @@ async fn create_and_modify_old_goal(
                 authorship: GoalAuthorship::User,
                 request_id: IdempotencyKey::new("goal-modify-evolution").unwrap(),
                 author_self_perspective_id: None,
-                evidence: None,
+                // `[]` clears the evidence the create declared.
+                evidence: Some(Vec::new()),
                 motivated_by: None,
             },
         )
@@ -691,11 +692,18 @@ async fn goal_schema_evolution_preserves_ids_series_sidecars_and_replay() {
     let admin = sqlx::PgPool::connect(&db.admin_url()).await.unwrap();
     insert_owner(&admin, owner).await;
     let old = storage(&runtime, &platform, &ro, so).await;
+    let basis = proxiima_storage_pg::test_fixtures::TestNote::new("basis", "the goal's basis")
+        .create(&old, owner)
+        .await
+        .unwrap()
+        .memory_id;
     let engine = proxiima_core::Engine::new_or_panic_for_tests(ro, Arc::new(old).storage_ports());
     let topology = GoalTopologyWrite::new(Vec::new(), Vec::new(), Vec::new()).unwrap();
+    let evidenced =
+        GoalTopologyWrite::new(Vec::new(), Vec::new(), vec![GoalEvidenceRef::new(basis)]).unwrap();
     let request = IdempotencyKey::new("goal-create-evolution").unwrap();
     let (first, modified) =
-        create_and_modify_old_goal(&engine, &authz, owner, &topology, &request).await;
+        create_and_modify_old_goal(&engine, &authz, owner, &evidenced, &request).await;
     let decomposed = engine
         .decompose_goal(
             &authz,
@@ -705,6 +713,7 @@ async fn goal_schema_evolution_preserves_ids_series_sidecars_and_replay() {
         )
         .await
         .unwrap();
+    let evidence = created_evidence(&admin, owner, basis, &first, &modified).await;
     let mut rn = SpiiceRegistry::new();
     register(&mut rn, false).unwrap();
     let rn = rn.try_freeze().unwrap();
@@ -730,10 +739,12 @@ async fn goal_schema_evolution_preserves_ids_series_sidecars_and_replay() {
         owner,
         authz,
         topology,
+        evidenced,
         request,
         first,
         modified,
         decomposed,
+        evidence,
         admin,
     })
     .await;
@@ -747,11 +758,97 @@ struct GoalEvolutionFinish {
     owner: OwnerId,
     authz: AuthzContext,
     topology: GoalTopologyWrite,
+    /// The create's topology: it declares the basis as evidence.
+    evidenced: GoalTopologyWrite,
     request: IdempotencyKey,
     first: GoalWriteOutcome,
     modified: GoalWriteOutcome,
     decomposed: DecomposeGoalOutcome,
+    /// [`goal_evidence_rows`] before the evolution.
+    evidence: Vec<GoalEvidenceRow>,
     admin: sqlx::PgPool,
+}
+
+/// One Goal version: its row's `evidence_t` and `evidence_cleared`, and the
+/// evidence `proxiima_core.goal_evidence_in_force` replays at it, each handle
+/// with the version that declared it.
+type GoalEvidenceRow = (Uuid, Vec<Uuid>, bool, Vec<(Uuid, Uuid)>);
+/// [`GoalEvidenceRow`] as the query returns it: the replay as two arrays.
+type GoalEvidenceRowDb = (Uuid, Vec<Uuid>, bool, Vec<Uuid>, Vec<Uuid>);
+
+/// The rows before the evolution: the create declares the basis and the
+/// modify clears it.
+async fn created_evidence(
+    admin: &sqlx::PgPool,
+    owner: OwnerId,
+    basis: proxiima_core::MemoryId,
+    first: &GoalWriteOutcome,
+    modified: &GoalWriteOutcome,
+) -> Vec<GoalEvidenceRow> {
+    let evidence = goal_evidence_rows(admin, owner).await;
+    let (basis, first) = (basis.into_inner(), first.goal_id.into_inner());
+    assert_eq!(
+        evidence[..2],
+        [
+            (first, vec![basis], false, vec![(basis, first)]),
+            (modified.goal_id.into_inner(), vec![], true, vec![]),
+        ],
+        "the create declares the basis and the modify clears it"
+    );
+    evidence
+}
+
+/// `Proxiima.Goals.rowStatement`: every evolved version keeps its row's
+/// declaration and cleared mark, so the series replays as before, and a
+/// later pause and resume keep the cleared list in force.
+async fn assert_evolved_evidence(
+    admin: &sqlx::PgPool,
+    owner: OwnerId,
+    before: &[GoalEvidenceRow],
+    resumed: GoalId,
+) {
+    let after = goal_evidence_rows(admin, owner).await;
+    let kept: Vec<_> = after
+        .iter()
+        .filter(|row| before.iter().any(|old| old.0 == row.0))
+        .cloned()
+        .collect();
+    assert_eq!(kept, before, "the evolution keeps each version's evidence");
+    let resumed = after
+        .iter()
+        .find(|row| row.0 == resumed.into_inner())
+        .expect("the resumed version");
+    assert_eq!(resumed.3, Vec::new(), "the cleared list stays in force");
+}
+
+/// [`GoalEvidenceRow`] for every Goal version of `owner`, in `t` order.
+async fn goal_evidence_rows(admin: &sqlx::PgPool, owner: OwnerId) -> Vec<GoalEvidenceRow> {
+    let rows: Vec<GoalEvidenceRowDb> = sqlx::query_as(
+        "SELECT g.t, g.evidence_t, g.evidence_cleared,
+                coalesce(array_agg(e.memory_t ORDER BY e.ordinal)
+                    FILTER (WHERE e.memory_t IS NOT NULL), '{}'),
+                coalesce(array_agg(e.declared_by ORDER BY e.ordinal)
+                    FILTER (WHERE e.memory_t IS NOT NULL), '{}')
+           FROM proxiima_core.goal g
+           LEFT JOIN LATERAL proxiima_core.goal_evidence_in_force(g.handle, g.t) e ON true
+          WHERE g.owner_id = $1
+          GROUP BY g.t, g.evidence_t, g.evidence_cleared
+          ORDER BY g.t",
+    )
+    .bind(owner.into_inner())
+    .fetch_all(admin)
+    .await
+    .unwrap();
+    rows.into_iter()
+        .map(|(t, list, cleared, memories, declared_by)| {
+            (
+                t,
+                list,
+                cleared,
+                memories.into_iter().zip(declared_by).collect(),
+            )
+        })
+        .collect()
 }
 
 async fn insert_owner(admin: &sqlx::PgPool, owner: OwnerId) {
@@ -803,10 +900,12 @@ async fn finish_goal_evolution(finish: GoalEvolutionFinish) {
         owner,
         authz,
         topology,
+        evidenced,
         request,
         first,
         modified,
         decomposed,
+        evidence,
         admin,
     } = finish;
     let new = storage(runtime.as_str(), platform.as_str(), &rn, sn).await;
@@ -816,7 +915,7 @@ async fn finish_goal_evolution(finish: GoalEvolutionFinish) {
             &authz,
             GoalCreateRequest {
                 owner,
-                topology: topology.clone(),
+                topology: evidenced,
                 title: "goal".into(),
                 text: "body".into(),
                 payload: GoalV2 {
@@ -884,14 +983,20 @@ async fn finish_goal_evolution(finish: GoalEvolutionFinish) {
             .unwrap();
     assert_eq!(ids.len(), 6);
     assert!(ids.iter().all(|(_, s)| s == V2_ID));
+    assert_sidecar_rows(&admin, 0, 6).await;
+    assert_evolved_evidence(&admin, owner, &evidence, resumed.goal_id).await;
+}
+
+/// The old and the new sidecar table hold `old` and `new` rows.
+async fn assert_sidecar_rows(admin: &sqlx::PgPool, old: i64, new: i64) {
     let old_count: i64 = sqlx::query_scalar("SELECT count(*) FROM evolution_goal_test.goal_v1")
-        .fetch_one(&admin)
+        .fetch_one(admin)
         .await
         .unwrap();
     let new_count: i64 = sqlx::query_scalar("SELECT count(*) FROM evolution_goal_test.goal_v2")
-        .fetch_one(&admin)
+        .fetch_one(admin)
         .await
         .unwrap();
-    assert_eq!(old_count, 0);
-    assert_eq!(new_count, 6);
+    assert_eq!(old_count, old);
+    assert_eq!(new_count, new);
 }

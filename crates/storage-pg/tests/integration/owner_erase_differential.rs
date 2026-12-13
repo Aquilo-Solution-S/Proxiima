@@ -757,6 +757,9 @@ pub const UNPAIRED_COLUMNS: &[(&str, &str)] = &[
     // pins them.
     ("goal_replay_declaration", "prior_goal_t"),
     ("goal_replay_declaration", "prior_handle"),
+    // 0095 marks a modify that supplied an empty evidence list;
+    // `goal_evidence.rs` and `owner_import.rs` pin it and the replay.
+    ("goal", "evidence_cleared"),
 ];
 
 fn names_relation(table: &str, relation: &str) -> bool {
