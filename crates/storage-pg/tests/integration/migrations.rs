@@ -2312,6 +2312,102 @@ async fn an_edit_declaration_is_held_to_its_predecessor_and_series() {
     result.expect("Goal edit declaration constraint test failed");
 }
 
+/// Deleting a Goal checks the edit declarations that name it as their
+/// predecessor with the query below, which names no `edit_request`: it must
+/// plan an index scan, however many declarations are not edits.
+#[tokio::test]
+async fn the_edit_predecessor_foreign_key_check_reads_an_index() {
+    let db_name = format!("proxiima_test_{}", Uuid::now_v7().simple());
+    create_db(&db_name)
+        .await
+        .expect("PG is required for migrations tests");
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let pg = PgStorage::connect_for_tests(db_url(&db_name)).await?;
+        apply_current_migrations(&pg).await?;
+        let pool = pg.pool_for_tests();
+        let user = UserId::new(Uuid::now_v7());
+        let owner = user.into_inner();
+        create_user(pool, user).await?;
+        let series = TestGoal::new("fk-plan-series")
+            .create(&pg, OwnerId::from(user))
+            .await?;
+        let predecessor = TestGoal::new("fk-plan-predecessor")
+            .create(&pg, OwnerId::from(user))
+            .await?;
+        // Raw INSERT on purpose: bulk volume for a query-plan test. Callers' keys are
+        // most declarations; one edit names the predecessor.
+        sqlx::query(
+            "INSERT INTO proxiima_core.goal_replay_declaration
+                 (goal_t, owner_id, edit_request, request_id, declaration, edge_count)
+             SELECT $1, $2, false, 'caller-' || n, '{}'::jsonb, 0
+               FROM generate_series(1, 20000) AS n",
+        )
+        .bind(series.t)
+        .bind(owner)
+        .execute(pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO proxiima_core.goal_replay_declaration
+                 (goal_t, owner_id, edit_request, request_id, prior_goal_t, prior_handle,
+                  declaration, edge_count)
+             VALUES ($1, $2, true, 'edit', $3, $4, '{}'::jsonb, 0)",
+        )
+        .bind(series.t)
+        .bind(owner)
+        .bind(predecessor.t)
+        .bind(predecessor.handle)
+        .execute(pool)
+        .await?;
+        sqlx::raw_sql("ANALYZE proxiima_core.goal_replay_declaration")
+            .execute(pool)
+            .await?;
+        let mut tx = pool.begin().await?;
+        // The text of the referential check, as PostgreSQL runs it with a generic plan.
+        sqlx::raw_sql(
+            "SET LOCAL plan_cache_mode = force_generic_plan;
+             PREPARE fk_check (uuid, uuid, uuid) AS
+                 SELECT 1 FROM ONLY proxiima_core.goal_replay_declaration x
+                  WHERE $1 OPERATOR(pg_catalog.=) prior_goal_t
+                    AND $2 OPERATOR(pg_catalog.=) prior_handle
+                    AND $3 OPERATOR(pg_catalog.=) owner_id
+                    FOR KEY SHARE OF x",
+        )
+        .execute(&mut *tx)
+        .await?;
+        // EXPLAIN takes no bind parameters: the values travel as settings.
+        sqlx::query(
+            "SELECT set_config('fk.t', $1, true), set_config('fk.handle', $2, true),
+                    set_config('fk.owner', $3, true)",
+        )
+        .bind(predecessor.t.to_string())
+        .bind(predecessor.handle.to_string())
+        .bind(owner.to_string())
+        .execute(&mut *tx)
+        .await?;
+        let plan: serde_json::Value = sqlx::query_scalar(
+            "EXPLAIN (FORMAT JSON, COSTS OFF) EXECUTE fk_check(
+                 current_setting('fk.t')::uuid, current_setting('fk.handle')::uuid,
+                 current_setting('fk.owner')::uuid)",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        let rendered = plan.to_string();
+        assert!(
+            rendered.contains("\"Index Name\":\"goal_replay_declaration_prior_idx\""),
+            "the check must read the predecessor index; plan:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("\"Node Type\":\"Seq Scan\""),
+            "the check must not scan the declarations; plan:\n{rendered}"
+        );
+        tx.rollback().await?;
+        Ok(())
+    }
+    .await;
+    let _ = drop_db(&db_name).await;
+    result.expect("Goal edit predecessor foreign key plan test failed");
+}
+
 /// The checks of `goal_change_v1` refuse the rows they name.
 #[tokio::test]
 async fn goal_change_checks_refuse_the_rows_they_name() {
