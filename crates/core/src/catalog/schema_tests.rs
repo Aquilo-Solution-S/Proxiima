@@ -574,8 +574,30 @@ fn core_goal_modify_nullable_evidence_is_safe_on_the_flat_root() {
     }
 }
 
+/// The one `x-` keyword a wire schema carries: the byte limit JSON Schema has
+/// no keyword for (a sum over every string of a batch), on a core tool.
+fn permitted_extension(origin: &crate::ToolOrigin, tool: &str, keyword: &str) -> bool {
+    matches!(origin, crate::ToolOrigin::Substrate)
+        && tool == "core_record_utterance_batch"
+        && keyword == "x-proxiima-max-bytes"
+}
+
+#[test]
+fn only_the_batch_byte_limit_is_a_permitted_extension() {
+    use crate::ToolOrigin::{Spiice, Substrate};
+    let (batch, keyword) = ("core_record_utterance_batch", "x-proxiima-max-bytes");
+    assert!(permitted_extension(&Substrate, batch, keyword));
+    assert!(!permitted_extension(
+        &Spiice("proxiima-test".into()),
+        batch,
+        keyword
+    ));
+    assert!(!permitted_extension(&Substrate, "core_goal", keyword));
+    assert!(!permitted_extension(&Substrate, batch, "x-proxiima-other"));
+}
+
 /// Every registered tool's wire input schema is plain JSON Schema: no `x-`
-/// keyword, no `$schema`, no root Rust type name, no non-standard
+/// keyword but `permitted_extension`, no `$schema`, no root Rust type name, no non-standard
 /// `format`; a dispatcher's is its full render.
 #[test]
 fn registered_wire_schemas_are_plain_json_schema() {
@@ -603,7 +625,9 @@ fn registered_wire_schemas_are_plain_json_schema() {
         );
         for keyword in &found {
             assert!(
-                !keyword.starts_with("x-") && keyword != "$schema",
+                (!keyword.starts_with("x-")
+                    || permitted_extension(&tool.origin, tool.name, keyword))
+                    && keyword != "$schema",
                 "{}: {keyword}",
                 tool.name
             );

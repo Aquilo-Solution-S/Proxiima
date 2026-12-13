@@ -578,14 +578,13 @@ def _field(fields: dict, name: str) -> dict:
 
 def bounds_of(tools: list) -> Bounds:
     """The bounds in a server's tool list, or the reason this server cannot take conversations.
-    The batch call's byte limit is said in the description of its turns, and only there."""
+    The batch call's byte limit is the `x-proxiima-max-bytes` keyword of its turns."""
     named = {t["name"]: t for t in tools if isinstance(t, dict) and isinstance(t.get("name"), str)}
     if "core_record_utterance" not in named:
         raise Refused("this server offers no core_record_utterance, so it cannot take conversations")
     single = _properties(named["core_record_utterance"])
     turns = _field(_properties(named.get("core_record_utterance_batch")), "turns")
-    said = re.search(r"\b([0-9]{1,12}) UTF-8 bytes\b", turns.get("description") or "")
-    items, most = _positive(turns.get("maxItems")), _positive(int(said.group(1))) if said else None
+    items, most = _positive(turns.get("maxItems")), _positive(turns.get("x-proxiima-max-bytes"))
     return Bounds(text=_positive(_field(single, "text").get("maxLength")),
                   key=_positive(_field(single, "idempotency_key").get("maxLength")),
                   batch=Batch(items, most) if items and most else None)
