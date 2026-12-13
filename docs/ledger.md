@@ -1730,6 +1730,7 @@ stateDiagram-v2
 - fresh
 - forkRevision
 - schemaEvolution
+- forkCopy: A fork copies the pins its source row holds.
 
 **Admission witness**: What witnesses an exact pin during admission.
 
@@ -1746,6 +1747,19 @@ stateDiagram-v2
 - keep
 - omit
 - refuse
+
+**Source state**: What the write's own transaction finds behind a handle a fresh pin names.
+
+- liveReadable: A live memory its writer reads.
+- forgotten: A memory its writer would read were it not forgotten.
+- erased: A memory that was erased; only its witness remains.
+- unreadable: A live memory outside what its writer reads.
+- unknown: No memory, in this store or the store the handle's number names.
+
+**Source binding**: Who names a source to a write.
+
+- declared: The caller, in a tool argument.
+- certified: The host, in its read set.
 
 **grounding fields** = \[origins, refs]: Local storage fields that can ground a derived Memory, per `Causa.GroundsInFact`.
 
@@ -1887,6 +1901,7 @@ stateDiagram-v2
 | fresh | liveReadableTarget |
 | forkRevision | capturedSourcePin |
 | schemaEvolution | capturedSourcePin |
+| forkCopy | capturedSourcePin |
 
 - pin admission witness: Fresh pins require a live readable target, while a retained pin requires an exact captured source pin.
 
@@ -1898,6 +1913,36 @@ stateDiagram-v2
 | replay | no | omit |
 
 - admit local read: A write keeps live readable local pins. Replay alone can omit an unavailable local pin.
+
+| source state | live readable target |
+| --- | --- |
+| liveReadable | yes |
+| forgotten | no |
+| erased | no |
+| unreadable | no |
+| unknown | no |
+
+- live readable target: Whether the state is the witness a fresh pin needs (`pinAdmissionWitness .fresh`).
+
+| source binding | source state | admit source |
+| --- | --- | --- |
+| declared | liveReadable | keep |
+| declared | forgotten | refuse |
+| declared | erased | refuse |
+| declared | unreadable | refuse |
+| declared | unknown | refuse |
+| certified (strict) | liveReadable | keep |
+| certified (strict) | forgotten | refuse |
+| certified (strict) | erased | refuse |
+| certified (strict) | unreadable | refuse |
+| certified (strict) | unknown | refuse |
+| certified (replay) | liveReadable | keep |
+| certified (replay) | forgotten | omit |
+| certified (replay) | erased | omit |
+| certified (replay) | unreadable | omit |
+| certified (replay) | unknown | omit |
+
+- admit source: The `.fresh` case of `pinAdmissionWitness`, per binding: a declared source without the witness refuses the write, and a certified read is admitted as `admitLocalRead` admits it.
 
 ✓ **retracted ground omits live and redacted**: Live and redacted grounds carry no retraction report.
 
@@ -1914,6 +1959,22 @@ stateDiagram-v2
 ✓ **structural descendants exclude read**: Structural descendant traversal follows only authored origin pins.
 
 `Proxiima.Edges.localDescendantKinds Proxiima.Edges.EdgeScope.structural = [Proxiima.Edges.PinKind.origin]`
+
+✓ **a named source is kept on the fresh witness**: A named source is kept exactly when the fresh pin's witness holds, and a certified read follows `admitLocalRead`: `admitSource` is no second rule.
+
+`∀ (binding : Proxiima.Edges.SourceBinding) (state : Proxiima.Edges.SourceState) (policy : Proxiima.Edges.ReadSetPolicy), Proxiima.Edges.pinAdmissionWitness Proxiima.Edges.Admission.fresh = Proxiima.Edges.AdmissionWitness.liveReadableTarget ∧ (Proxiima.Edges.admitSource binding state = Proxiima.Edges.LocalReadAdmission.keep ↔ state.liveReadableTarget = true) ∧ Proxiima.Edges.admitSource (Proxiima.Edges.SourceBinding.certified policy) state = Proxiima.Edges.admitLocalRead policy state.liveReadableTarget`
+
+✓ **declared unreadable source is refused**: A declared source its writer cannot read is refused, not kept as an opaque pointer.
+
+`Proxiima.Edges.admitSource Proxiima.Edges.SourceBinding.declared Proxiima.Edges.SourceState.unreadable = Proxiima.Edges.LocalReadAdmission.refuse`
+
+✓ **only a replayed read is omitted**: Only a replayed read set leaves a source out; every other unavailable source refuses the write.
+
+`∀ (binding : Proxiima.Edges.SourceBinding) (state : Proxiima.Edges.SourceState), Proxiima.Edges.admitSource binding state = Proxiima.Edges.LocalReadAdmission.omit → binding = Proxiima.Edges.SourceBinding.certified Proxiima.Edges.ReadSetPolicy.replay`
+
+✓ **refusal discloses no existence**: A refused source does not tell a memory that does not exist from one its writer may not read, one that was erased or one that was forgotten: one answer names the handle for all four.
+
+`Proxiima.Edges.admitSource Proxiima.Edges.SourceBinding.declared Proxiima.Edges.SourceState.unknown = Proxiima.Edges.admitSource Proxiima.Edges.SourceBinding.declared Proxiima.Edges.SourceState.unreadable ∧ Proxiima.Edges.admitSource Proxiima.Edges.SourceBinding.declared Proxiima.Edges.SourceState.unknown = Proxiima.Edges.admitSource Proxiima.Edges.SourceBinding.declared Proxiima.Edges.SourceState.erased ∧ Proxiima.Edges.admitSource Proxiima.Edges.SourceBinding.declared Proxiima.Edges.SourceState.unknown = Proxiima.Edges.admitSource Proxiima.Edges.SourceBinding.declared Proxiima.Edges.SourceState.forgotten`
 
 ## Embeddings
 
@@ -2919,6 +2980,12 @@ stateDiagram-v2
 - unavailableEndpoint
 - refused
 
+**Pin entry**: Every way a pin enters a stored row. It sits beside `importEndpoint`, which it needs, because this module imports `Proxiima.Edges`.
+
+- named: A write names it now (`Proxiima.Edges.pinAdmissionWitness .fresh`).
+- copied: Copied from a pin the source row holds; `held` is whether it holds it.
+- imported: Carried by an owner import.
+
 **min keep days** = 1: The shortest configurable retention in days.
 
 **max keep days** = 36500: The longest configurable retention in days.
@@ -3166,6 +3233,54 @@ stateDiagram-v2
 | heldOutsideStream | refused |
 
 - import endpoint: A pin to a version the stream holds is an edge, one to an id nothing in the store answers to stays an unavailable endpoint, and one to a memory the store holds outside the stream is refused, so an import forges no edge.
+
+| pin entry | stores | names nothing |
+| --- | --- | --- |
+| named (declared, liveReadable) | yes | no |
+| named (declared, forgotten) | no | no |
+| named (declared, erased) | no | no |
+| named (declared, unreadable) | no | no |
+| named (declared, unknown) | no | yes |
+| named (certified (strict), liveReadable) | yes | no |
+| named (certified (strict), forgotten) | no | no |
+| named (certified (strict), erased) | no | no |
+| named (certified (strict), unreadable) | no | no |
+| named (certified (strict), unknown) | no | yes |
+| named (certified (replay), liveReadable) | yes | no |
+| named (certified (replay), forgotten) | no | no |
+| named (certified (replay), erased) | no | no |
+| named (certified (replay), unreadable) | no | no |
+| named (certified (replay), unknown) | no | yes |
+| copied (fresh, yes) | no | no |
+| copied (fresh, no) | no | no |
+| copied (forkRevision, yes) | yes | no |
+| copied (forkRevision, no) | no | no |
+| copied (schemaEvolution, yes) | yes | no |
+| copied (schemaEvolution, no) | no | no |
+| copied (forkCopy, yes) | yes | no |
+| copied (forkCopy, no) | no | no |
+| imported (inStream) | yes | no |
+| imported (nowhereInStore) | yes | yes |
+| imported (heldOutsideStream) | no | no |
+
+- stores: Whether the entry leaves a pin in the stored row: a named source as `Proxiima.Edges.admitSource` keeps it, a copy where its witness is a captured pin the source row holds, an import as `importEndpoint` keeps it.
+- names nothing: The stored id names no memory row and no erased witness in this store. A copied pin names what a stored pin already named, which is a row or, after an erase, its witness.
+
+✓ **stores follows its rules**: `stores` is the three rules it lists, not a fourth: a named pin is kept as `admitSource` keeps it, a copied one where `pinAdmissionWitness` asks for the captured pin it holds, and an imported one unless `importEndpoint` refuses it.
+
+`∀ (binding : Proxiima.Edges.SourceBinding) (state : Proxiima.Edges.SourceState) (admission : Proxiima.Edges.Admission) (held : Bool) (target : Proxiima.ErasureExport.ImportPinTarget), ((Proxiima.ErasureExport.PinEntry.named binding state).stores = true ↔ Proxiima.Edges.admitSource binding state = Proxiima.Edges.LocalReadAdmission.keep) ∧ ((Proxiima.ErasureExport.PinEntry.copied admission held).stores = true ↔ Proxiima.Edges.pinAdmissionWitness admission = Proxiima.Edges.AdmissionWitness.capturedSourcePin ∧ held = true) ∧ ((Proxiima.ErasureExport.PinEntry.imported target).stores = true ↔ Proxiima.ErasureExport.importEndpoint target ≠ Proxiima.ErasureExport.ImportedPin.refused)`
+
+✓ **named pin was live and readable**: A pin a write names was live and readable to its writer when it wrote.
+
+`∀ (binding : Proxiima.Edges.SourceBinding) (state : Proxiima.Edges.SourceState), (Proxiima.ErasureExport.PinEntry.named binding state).stores = true → state = Proxiima.Edges.SourceState.liveReadable`
+
+✓ **only an import endpoint names nothing**: #828, store-wide: the one stored pin that names nothing is an import endpoint.
+
+`∀ (entry : Proxiima.ErasureExport.PinEntry), entry.stores = true → entry.namesNothing = true → entry = Proxiima.ErasureExport.PinEntry.imported Proxiima.ErasureExport.ImportPinTarget.nowhereInStore`
+
+✓ **a fresh pin is never copied**: A fresh admission never copies: a pin with no captured source pin is named.
+
+`∀ (held : Bool), (Proxiima.ErasureExport.PinEntry.copied Proxiima.Edges.Admission.fresh held).stores = false`
 
 ## Forget and restore
 

@@ -200,6 +200,8 @@ inductive Admission where
   | fresh
   | forkRevision
   | schemaEvolution
+  /-- A fork copies the pins its source row holds. -/
+  | forkCopy
   deriving DecidableEq
 
 /-- What witnesses an exact pin during admission. -/
@@ -211,7 +213,7 @@ inductive AdmissionWitness where
 /-- Fresh pins require a live readable target, while a retained pin requires an exact captured source pin. -/
 def pinAdmissionWitness : Admission → AdmissionWitness
   | .fresh => .liveReadableTarget
-  | .forkRevision | .schemaEvolution => .capturedSourcePin
+  | .forkRevision | .schemaEvolution | .forkCopy => .capturedSourcePin
 
 /-- The pin kinds compared for external-edge replay. -/
 def externalReplayKinds : List PinKind := [.origin, .reference]
@@ -236,6 +238,73 @@ def admitLocalRead : ReadSetPolicy → (liveReadableInSpace : Bool) → LocalRea
   | .strict, true | .replay, true => .keep
   | .strict, false => .refuse
   | .replay, false => .omit
+
+/-- What the write's own transaction finds behind a handle a fresh pin names. -/
+inductive SourceState where
+  /-- A live memory its writer reads. -/
+  | liveReadable
+  /-- A memory its writer would read were it not forgotten. -/
+  | forgotten
+  /-- A memory that was erased; only its witness remains. -/
+  | erased
+  /-- A live memory outside what its writer reads. -/
+  | unreadable
+  /-- No memory, in this store or the store the handle's number names. -/
+  | unknown
+  deriving DecidableEq
+
+/-- Whether the state is the witness a fresh pin needs (`pinAdmissionWitness .fresh`). -/
+def SourceState.liveReadableTarget : SourceState → Bool
+  | .liveReadable => true
+  | .forgotten | .erased | .unreadable | .unknown => false
+
+/-- Who names a source to a write. -/
+inductive SourceBinding where
+  /-- The caller, in a tool argument. -/
+  | declared
+  /-- The host, in its read set. -/
+  | certified (policy : ReadSetPolicy)
+  deriving DecidableEq
+
+/-- The `.fresh` case of `pinAdmissionWitness`, per binding: a declared source without the witness refuses the write, and a certified read is admitted as `admitLocalRead` admits it. -/
+def admitSource : SourceBinding → SourceState → LocalReadAdmission
+  | .declared, .liveReadable => .keep
+  | .declared, .forgotten | .declared, .erased | .declared, .unreadable
+  | .declared, .unknown => .refuse
+  | .certified .strict, .liveReadable | .certified .replay, .liveReadable => .keep
+  | .certified .strict, .forgotten | .certified .strict, .erased
+  | .certified .strict, .unreadable | .certified .strict, .unknown => .refuse
+  | .certified .replay, .forgotten | .certified .replay, .erased
+  | .certified .replay, .unreadable | .certified .replay, .unknown => .omit
+
+/-- A named source is kept exactly when the fresh pin's witness holds, and a certified read follows `admitLocalRead`: `admitSource` is no second rule. -/
+theorem a_named_source_is_kept_on_the_fresh_witness (binding : SourceBinding)
+    (state : SourceState) (policy : ReadSetPolicy) :
+    pinAdmissionWitness .fresh = .liveReadableTarget
+      ∧ (admitSource binding state = .keep ↔ state.liveReadableTarget = true)
+      ∧ admitSource (.certified policy) state = admitLocalRead policy state.liveReadableTarget := by
+  cases binding with
+  | declared => cases state <;> cases policy <;> decide
+  | certified bound => cases bound <;> cases state <;> cases policy <;> decide
+
+/-- A declared source its writer cannot read is refused, not kept as an opaque pointer. -/
+theorem declared_unreadable_source_is_refused :
+    admitSource .declared .unreadable = .refuse := by
+  decide
+
+/-- Only a replayed read set leaves a source out; every other unavailable source refuses the write. -/
+theorem only_a_replayed_read_is_omitted (binding : SourceBinding) (state : SourceState) :
+    admitSource binding state = .omit → binding = .certified .replay := by
+  cases binding with
+  | declared => cases state <;> decide
+  | certified policy => cases policy <;> cases state <;> decide
+
+/-- A refused source does not tell a memory that does not exist from one its writer may not read, one that was erased or one that was forgotten: one answer names the handle for all four. -/
+theorem refusal_discloses_no_existence :
+    admitSource .declared .unknown = admitSource .declared .unreadable
+      ∧ admitSource .declared .unknown = admitSource .declared .erased
+      ∧ admitSource .declared .unknown = admitSource .declared .forgotten := by
+  decide
 
 /-- The largest host read set, counted in distinct exact versions. -/
 def maxReadPins : Nat := 1024

@@ -520,6 +520,8 @@ async fn check_fork_consent(
     Ok(publication.get("cited_upload_id"))
 }
 
+/// The source row's own pins, copied without the caller's read: the copy claims what its source
+/// claimed (`Proxiima.Edges.Admission.forkCopy`, `Proxiima.ErasureExport.a_fresh_pin_is_never_copied`).
 async fn copied_memory_endpoints(
     tx: &mut Transaction<'_, Postgres>,
     ids: &[Uuid],

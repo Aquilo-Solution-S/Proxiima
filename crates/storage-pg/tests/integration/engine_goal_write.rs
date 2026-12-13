@@ -223,7 +223,11 @@ async fn create_goal_from_payload_write_rejects_foreign_perspective_target() -> 
         .await
         .expect_err("a foreign target Perspective must be rejected before the write");
 
-    assert_eq!(err.code, ErrorCode::Forbidden);
+    assert_eq!(err.code, ErrorCode::NotFound);
+    assert_eq!(
+        err.message,
+        format!("memory {} not found", foreign.into_inner())
+    );
     assert_eq!(w.goal_count().await?, 0);
     Ok(())
 }
@@ -258,7 +262,11 @@ async fn decompose_goal_rejects_foreign_perspective_target() -> TestResult {
         .await
         .expect_err("a foreign target Perspective must be rejected before the write");
 
-    assert_eq!(err.code, ErrorCode::Forbidden);
+    assert_eq!(err.code, ErrorCode::NotFound);
+    assert_eq!(
+        err.message,
+        format!("memory {} not found", foreign.into_inner())
+    );
     assert_eq!(w.goal_count().await?, 1, "only the parent exists");
     Ok(())
 }
@@ -498,7 +506,11 @@ async fn a_modify_that_omits_evidence_authorizes_none_of_it() -> TestResult {
         )
         .await
         .expect_err("a refused supplied target refuses the modify");
-    assert_eq!(err.code, ErrorCode::Forbidden);
+    assert_eq!(err.code, ErrorCode::NotFound);
+    assert_eq!(
+        err.message,
+        format!("memory {} not found", fact.into_inner())
+    );
     hook.set(None);
     assert_eq!(w.goal_ids().await?, before);
     Ok(())

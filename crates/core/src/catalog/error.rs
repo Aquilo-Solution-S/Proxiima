@@ -25,6 +25,18 @@ pub enum ToolErrorKind {
     Internal,
 }
 
+impl From<crate::error::ProtocolError> for ToolError {
+    /// The one conversion of an engine refusal: a source the engine refused is answered as every
+    /// memory the caller does not read is, local or of another store
+    /// (`Proxiima.Edges.refusal_discloses_no_existence`).
+    fn from(err: crate::error::ProtocolError) -> Self {
+        match err.unreadable_source() {
+            Some(memory) => Self::memory_not_found(memory.into_inner()),
+            None => Self::Protocol(err),
+        }
+    }
+}
+
 impl ToolError {
     /// The one answer for a memory the caller does not read: a memory that does not exist and one
     /// the caller may not see are indistinguishable.

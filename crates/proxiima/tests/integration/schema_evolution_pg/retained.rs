@@ -200,12 +200,7 @@ async fn run_case(new_identity: bool) {
         )
         .await
         .expect_err("ordinary writes cannot pin an erased target");
-    assert!(
-        err.to_string().contains("erased")
-            || err.to_string().contains("pin")
-            || err.to_string().contains("entry not found"),
-        "{err}"
-    );
+    assert_eq!(err.message, format!("memory {target} not found"), "{err}");
 }
 
 async fn assert_migrated(

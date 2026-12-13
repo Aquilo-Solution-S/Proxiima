@@ -76,7 +76,7 @@ impl Tool for ForkTool {
                     },
                 )
                 .await
-                .map_err(ToolError::Protocol)?;
+                .map_err(ToolError::from)?;
             Ok(ForkOutput {
                 memory: outcome.memory_id.into_inner().to_string(),
                 series: outcome.handle.into_inner().to_string(),

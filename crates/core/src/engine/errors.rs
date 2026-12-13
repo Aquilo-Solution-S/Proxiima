@@ -127,7 +127,7 @@ pub(crate) fn map_write_storage_error(
             RuleClass::Deployment => ProtocolError::internal(detail),
         },
         StorageError::Forbidden(message) => ProtocolError::forbidden(message),
-        StorageError::UnreadableRead { .. } => ProtocolError::forbidden(err.to_string()),
+        StorageError::UnreadableRead { memory } => ProtocolError::source_not_found(memory),
         StorageError::Suppressed(message) => ProtocolError::suppressed(message),
         StorageError::PublicationRefused(ref publication) => map_publication_error(publication),
         // A transient deadlock/serialization failure that outlived the

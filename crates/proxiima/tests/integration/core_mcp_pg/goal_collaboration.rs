@@ -864,7 +864,11 @@ async fn goal_g4_guest_can_edit_exact_readable_goal_without_source_membership() 
             )
             .await
             .expect_err("Goal write does not admit a new private evidence statement");
-        assert!(private_evidence_err.to_string().contains("entry not found"));
+        assert!(
+            private_evidence_err
+                .to_string()
+                .ends_with(&format!("memory {evidence} not found"))
+        );
 
         let achieved = env
             .call_as(

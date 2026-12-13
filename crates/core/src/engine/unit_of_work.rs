@@ -231,7 +231,7 @@ pub struct UnitOfWork<'a> {
     /// name such a slot only as part of its own replay. A derived item that
     /// names one is prepared with these kinds and must come back from
     /// storage as a replay; storage refuses any new write that pins a
-    /// forgotten memory, and that refusal reads `entry not found`. Goal
+    /// forgotten memory, and that refusal names the slot as not found. Goal
     /// writes never see these slots.
     replayed_forgotten: Vec<(MemoryId, EntityKind)>,
     /// Resolved destinations, for owner-constrained pending Goal motivations.
@@ -790,14 +790,14 @@ impl<'a> UnitOfWork<'a> {
         &mut self,
         memory: crate::DerivedMemory,
     ) -> Result<crate::DerivedMemoryOutcome, ProtocolError> {
-        let (item, replay_only) = self.prepare_derived(memory).await?;
-        self.write_prepared_derived(item, replay_only).await
+        let (item, forgotten_slot) = self.prepare_derived(memory).await?;
+        self.write_prepared_derived(item, forgotten_slot).await
     }
 
     /// Prepare one derived item. When it names a slot that replayed a
     /// forgotten memory, the slot's kind is known from this unit and the
-    /// item is marked replay-only: it must be a replay of its own earlier
-    /// write, or it is refused as an absent entry. The unit holds the item's
+    /// slot is returned: the item must be a replay of its own earlier write,
+    /// or it is refused as a source the caller does not read. The unit holds the item's
     /// write route guard from here until it commits or rolls back, so no
     /// cancelled write can release it while its jobs sit in the transaction.
     // `&mut self`: the unit holds a `dyn WriteSession`, which is Send but
@@ -805,7 +805,7 @@ impl<'a> UnitOfWork<'a> {
     async fn prepare_derived(
         &mut self,
         memory: crate::DerivedMemory,
-    ) -> Result<(PreparedDerived, bool), ProtocolError> {
+    ) -> Result<(PreparedDerived, Option<MemoryId>), ProtocolError> {
         let authz = self.authz()?;
         // A session already open holds a connection, which may be the
         // pool's last: the route's minimum is read in it.
@@ -825,7 +825,7 @@ impl<'a> UnitOfWork<'a> {
                 )
                 .await?;
             self.write_route_guards.push(write_guard);
-            return Ok((item, false));
+            return Ok((item, None));
         }
         let kinds = self
             .written_kinds
@@ -838,13 +838,13 @@ impl<'a> UnitOfWork<'a> {
             .prepare_derived_memory(authz, memory, &kinds, &self.written_goals, session)
             .await?;
         self.write_route_guards.push(write_guard);
-        let replay_only = item
+        let forgotten_slot = item
             .origins
             .iter()
             .chain(&item.references)
             .filter_map(|endpoint| endpoint.memory_id())
-            .any(|id| self.replayed_forgotten.iter().any(|(seen, _)| *seen == id));
-        Ok((item, replay_only))
+            .find(|id| self.replayed_forgotten.iter().any(|(seen, _)| seen == id));
+        Ok((item, forgotten_slot))
     }
 
     /// Prepare a batch before opening the write transaction, then append every row.
@@ -863,8 +863,8 @@ impl<'a> UnitOfWork<'a> {
             prepared.push(self.prepare_derived(memory).await?);
         }
         let mut outcomes = Vec::with_capacity(prepared.len());
-        for (item, replay_only) in prepared {
-            outcomes.push(self.write_prepared_derived(item, replay_only).await?);
+        for (item, forgotten_slot) in prepared {
+            outcomes.push(self.write_prepared_derived(item, forgotten_slot).await?);
         }
         Ok(outcomes)
     }
@@ -1240,7 +1240,7 @@ impl<'a> UnitOfWork<'a> {
     async fn write_prepared_derived(
         &mut self,
         item: PreparedDerived,
-        replay_only: bool,
+        forgotten_slot: Option<MemoryId>,
     ) -> Result<DerivedMemoryOutcome, ProtocolError> {
         let storage_req = item.storage_request();
         let (session, latch) = self.mutation_session().await?;
@@ -1249,7 +1249,7 @@ impl<'a> UnitOfWork<'a> {
             .await;
         latch.settle();
         let outcome = authored.map_err(unit_storage_error(|err| {
-            if replay_only
+            if let Some(slot) = forgotten_slot
                 && matches!(
                     err,
                     crate::StorageError::ConstraintViolation(_)
@@ -1262,7 +1262,7 @@ impl<'a> UnitOfWork<'a> {
             {
                 // Not a replay of its own write: a new write naming a
                 // forgotten slot reads it as absent, as any id does.
-                return ProtocolError::forbidden(super::pipeline::ENTRY_NOT_FOUND_MESSAGE);
+                return ProtocolError::source_not_found(slot);
             }
             super::errors::map_write_storage_error(
                 err,
@@ -1271,11 +1271,11 @@ impl<'a> UnitOfWork<'a> {
             )
         }))?;
         // Citing a same-unit forgotten replay is allowed only when this item also replays.
-        if replay_only && !outcome.idempotent_replay {
+        if let Some(slot) = forgotten_slot
+            && !outcome.idempotent_replay
+        {
             self.poisoned = true;
-            return Err(ProtocolError::forbidden(
-                super::pipeline::ENTRY_NOT_FOUND_MESSAGE,
-            ));
+            return Err(ProtocolError::source_not_found(slot));
         }
         if !outcome.idempotent_replay {
             self.written.push(outcome.memory_id);
@@ -1456,9 +1456,7 @@ impl<'a> UnitOfWork<'a> {
                 .find(|(id, _)| *id == perspective)
                 && owner != goal_owner
             {
-                return Err(ProtocolError::forbidden(
-                    super::pipeline::ENTRY_NOT_FOUND_MESSAGE,
-                ));
+                return Err(ProtocolError::source_not_found(perspective));
             }
             if let Some((_, kind)) = self.written_kinds.iter().find(|(id, _)| *id == perspective)
                 && *kind != EntityKind::Perspective

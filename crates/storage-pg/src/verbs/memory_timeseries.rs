@@ -1148,7 +1148,8 @@ struct ValidatedReads {
 
 /// Resolve local pins under the bound reader's scope in the write transaction,
 /// after the lifecycle locks have been taken. An unavailable local pin
-/// refuses a strict write and is omitted on replay (`Proxiima.Edges.admitLocalRead`).
+/// refuses a strict write and is omitted on replay (`Proxiima.Edges.admitLocalRead`,
+/// `Proxiima.Edges.only_a_replayed_read_is_omitted`).
 /// Other-store pins still require evidence from the other-stores port.
 async fn validate_read_set(
     tx: &mut Transaction<'_, Postgres>,

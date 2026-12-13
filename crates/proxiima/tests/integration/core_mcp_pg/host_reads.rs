@@ -403,19 +403,25 @@ async fn an_unreadable_read_refuses_the_whole_write() {
         let pool = built.host().pool_for_tests();
         let before = memory_count(pool, owner).await?;
 
-        for (label, reads) in [
-            ("nonexistent", vec![(missing.as_str(), owner)]),
-            ("another owner's", vec![(theirs.as_str(), stranger)]),
-            ("wrong space", vec![(mine.as_str(), stranger)]),
+        for (label, reads, refused_read) in [
+            ("nonexistent", vec![(missing.as_str(), owner)], &missing),
+            (
+                "another owner's",
+                vec![(theirs.as_str(), stranger)],
+                &theirs,
+            ),
+            ("wrong space", vec![(mine.as_str(), stranger)], &mine),
             (
                 "one bad among good",
                 vec![(mine.as_str(), owner), (missing.as_str(), owner)],
+                &missing,
             ),
         ] {
             let refused = remember(reading(&authz, &reads), owner, fact("refused")).await;
             let err = refused.expect_err(label);
             assert!(
-                err.to_string().contains("not readable in the named space"),
+                err.to_string()
+                    .ends_with(&format!("memory {refused_read} not found")),
                 "{label}: {err}"
             );
             let derive = call_test_model_tool(

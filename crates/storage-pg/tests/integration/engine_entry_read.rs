@@ -1,6 +1,7 @@
 //! The Engine's single-entry read gate over Postgres, seen through
 //! `Engine::memory_kinds`: an absent entry, one outside the caller's read set
-//! and one whose home owner a host veto denies are one answer, and each entry
+//! and one whose home owner a host veto denies are answered alike, naming the
+//! memory (`Proxiima.Edges.refusal_discloses_no_existence`), and each entry
 //! of a batch gets its own host decision.
 
 use std::sync::{Arc, Mutex};
@@ -104,6 +105,14 @@ fn refusal(result: Result<Vec<(MemoryId, EntityKind)>, ProtocolError>) -> Protoc
     result.expect_err("the entry must be refused")
 }
 
+/// The answer to a source the caller does not read, which names it.
+fn not_found(memory: MemoryId) -> (ErrorCode, String) {
+    (
+        ErrorCode::NotFound,
+        format!("memory {} not found", memory.into_inner()),
+    )
+}
+
 #[tokio::test]
 async fn a_readable_entry_answers_with_its_kind() -> TestResult {
     let w = World::new("engine_entry_readable").await;
@@ -123,15 +132,15 @@ async fn a_readable_entry_answers_with_its_kind() -> TestResult {
 async fn an_absent_entry_is_not_found() -> TestResult {
     let w = World::new("engine_entry_absent").await;
     let owner = user();
+    let absent = MemoryId::new(Uuid::now_v7());
 
     let err = refusal(
         w.engine(Vec::new())
-            .memory_kinds(&personal(owner), &[MemoryId::new(Uuid::now_v7())])
+            .memory_kinds(&personal(owner), &[absent])
             .await,
     );
 
-    assert_eq!(err.code, ErrorCode::Forbidden);
-    assert_eq!(err.message, "entry not found");
+    assert_eq!((err.code, err.message), not_found(absent));
     Ok(())
 }
 
@@ -147,8 +156,7 @@ async fn an_entry_outside_the_read_set_is_not_found() -> TestResult {
             .await,
     );
 
-    assert_eq!(err.code, ErrorCode::Forbidden);
-    assert_eq!(err.message, "entry not found");
+    assert_eq!((err.code, err.message), not_found(foreign));
     Ok(())
 }
 
@@ -167,18 +175,19 @@ async fn a_vetoed_home_owner_hides_the_entry_like_an_absent_one() -> TestResult 
             .memory_kinds(&authz, &[held])
             .await,
     );
+    let absent_id = MemoryId::new(Uuid::now_v7());
     let absent = refusal(
         w.engine(Vec::new())
-            .memory_kinds(&authz, &[MemoryId::new(Uuid::now_v7())])
+            .memory_kinds(&authz, &[absent_id])
             .await,
     );
 
-    assert_eq!(vetoed.message, "entry not found");
     assert_eq!(
         (vetoed.code, vetoed.message),
-        (absent.code, absent.message),
-        "a vetoed entry is byte-identical to an absent one"
+        not_found(held),
+        "a vetoed entry is answered as an absent one"
     );
+    assert_eq!((absent.code, absent.message), not_found(absent_id));
     assert_eq!(
         *decisions.0.lock().expect("decisions lock"),
         vec![(group_owner, MemoryKind::Fact, AuthzOutcome::DeniedVeto)],
@@ -220,7 +229,7 @@ async fn a_batch_decides_each_entry_and_stops_at_the_first_refusal() -> TestResu
             .memory_kinds(&authz, &held)
             .await,
     );
-    assert_eq!(err.message, "entry not found");
+    assert_eq!((err.code, err.message), not_found(held[0]));
     assert_eq!(
         *vetoed.0.lock().expect("decisions lock"),
         vec![(group_owner, MemoryKind::Fact, AuthzOutcome::DeniedVeto)],

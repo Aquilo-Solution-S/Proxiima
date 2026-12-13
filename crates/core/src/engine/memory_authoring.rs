@@ -569,7 +569,8 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// Returns an error when an id is absent, unreadable, or storage cannot resolve it.
+    /// [`ProtocolError::source_not_found`] for the first id that is absent or unreadable, or an
+    /// error when storage cannot resolve them.
     pub async fn memory_kinds<A>(
         &self,
         authority: &A,
@@ -580,8 +581,7 @@ impl Engine {
     {
         let mut seen = std::collections::HashSet::with_capacity(ids.len());
         let unique: Vec<MemoryId> = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
-        let entities: Vec<EntityId> = unique.iter().copied().map(EntityId::Memory).collect();
-        let permits = self.authorize_entry_reads(authority, &entities).await?;
+        let permits = self.authorize_source_reads(authority, &unique).await?;
         Ok(unique
             .into_iter()
             .zip(permits)
@@ -616,8 +616,7 @@ impl Engine {
                 unwritten.push(*id);
             }
         }
-        let entities: Vec<EntityId> = unwritten.iter().copied().map(EntityId::Memory).collect();
-        let permits = self.authorize_entry_reads(authority, &entities).await?;
+        let permits = self.authorize_source_reads(authority, &unwritten).await?;
         for (id, permit) in unwritten.into_iter().zip(permits) {
             if let Some((_, group)) = groups.iter_mut().find(|(owner, _)| owner == permit.owner()) {
                 group.push(id);
@@ -1322,11 +1321,14 @@ impl Engine {
         memory_ids
             .iter()
             .map(|memory_id| {
-                // `Proxiima.Edges.pinAdmissionWitness`.
-                // A forgotten id is refused exactly as an absent one, with no existence hint and no retry invitation.
-                by_id.get(memory_id).copied().ok_or_else(|| {
-                    ProtocolError::forbidden(super::pipeline::ENTRY_NOT_FOUND_MESSAGE)
-                })
+                // `Proxiima.Edges.pinAdmissionWitness`, of which a source the caller names is the
+                // fresh case (`Proxiima.Edges.a_named_source_is_kept_on_the_fresh_witness`): a
+                // forgotten id is refused as an absent one
+                // (`Proxiima.Edges.refusal_discloses_no_existence`).
+                by_id
+                    .get(memory_id)
+                    .copied()
+                    .ok_or_else(|| ProtocolError::source_not_found(*memory_id))
             })
             .collect()
     }

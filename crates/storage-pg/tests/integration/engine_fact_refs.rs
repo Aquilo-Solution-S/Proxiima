@@ -355,7 +355,11 @@ async fn a_replayed_write_omits_a_forgotten_read_pin() -> TestResult {
             .write(context, name)
             .await
             .expect_err("a strict binding refuses the forgotten read");
-        assert_eq!(error.code, ErrorCode::Forbidden, "{error}");
+        assert_eq!(error.code, ErrorCode::NotFound, "{error}");
+        assert_eq!(
+            error.message,
+            format!("memory {} not found", forgotten.into_inner())
+        );
     }
 
     let committed = w.write(&replay, "replay").await?;

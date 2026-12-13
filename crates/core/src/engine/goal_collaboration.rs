@@ -27,8 +27,9 @@ impl Engine {
                 ProtocolError::forbidden("direct authenticated fork authority required")
             })?;
         let source = self
-            .authorize_entry_read(authz, EntityId::Memory(request.source))
-            .await?;
+            .authorize_source_reads(authz, &[request.source])
+            .await?
+            .remove(0);
         let kind = match source.kind() {
             crate::EntityKind::Abstraction => crate::MemoryKind::Abstraction,
             crate::EntityKind::Perspective => crate::MemoryKind::Perspective,
@@ -39,6 +40,13 @@ impl Engine {
                 ));
             }
         };
+        // The anchor is a source the caller names: live as well as readable. A caller who reads
+        // it only through a Goal's publication cannot see its owner's rows; storage's live anchor
+        // read refuses a forgotten one for it, without the handle.
+        if authz.may_read(source.owner(), kind) {
+            self.load_required_memory_kind(Some(scope), source.owner(), request.source)
+                .await?;
+        }
         let destination = match request.destination {
             crate::MemoryDestination::Owner(owner) => crate::ForkDestinationPermit::Owner(
                 self.authorize_write(authz, &owner, kind)

@@ -10,6 +10,12 @@ pub struct ProtocolError {
     /// key already names. Skipped when absent so older clients keep working.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub existing: Option<uuid::Uuid>,
+    /// The memory a write named that its caller does not read, set only by
+    /// [`Self::source_not_found`]. The catalog answers it as
+    /// `ToolError::memory_not_found`; the message already names it, so the wire
+    /// never carries it twice.
+    #[serde(skip)]
+    unreadable_source: Option<crate::MemoryId>,
 }
 
 /// Subset of docs/protocol.md's `ErrorCode` exercised so far. Additional
@@ -74,36 +80,37 @@ impl ErrorCode {
 }
 
 impl ProtocolError {
-    pub fn forbidden(message: impl Into<String>) -> Self {
+    fn with(code: ErrorCode, message: impl Into<String>) -> Self {
         Self {
-            code: ErrorCode::Forbidden,
+            code,
             message: message.into(),
             request_id: None,
             existing: None,
+            unreadable_source: None,
         }
+    }
+
+    pub fn forbidden(message: impl Into<String>) -> Self {
+        Self::with(ErrorCode::Forbidden, message)
     }
 
     /// A replay declared something other than the admission its request key
     /// names: the same key with other content, so an idempotency conflict.
     #[must_use]
     pub fn replay_changed(drift: crate::ReplayDrift) -> Self {
-        Self {
-            code: ErrorCode::IdempotencyConflict,
-            message: format!(
+        Self::with(
+            ErrorCode::IdempotencyConflict,
+            format!(
                 "{drift}; resend it unchanged to replay, or write a new version with a new key and supersedes"
             ),
-            request_id: None,
-            existing: None,
-        }
+        )
     }
 
     pub fn unknown_schema(schema_id: impl AsRef<str>, version: u32) -> Self {
-        Self {
-            code: ErrorCode::UnknownSchema,
-            message: format!("schema not registered: {} v{}", schema_id.as_ref(), version),
-            request_id: None,
-            existing: None,
-        }
+        Self::with(
+            ErrorCode::UnknownSchema,
+            format!("schema not registered: {} v{}", schema_id.as_ref(), version),
+        )
     }
 
     pub fn idempotency_conflict(
@@ -121,10 +128,8 @@ impl ProtocolError {
             ),
         };
         Self {
-            code: ErrorCode::IdempotencyConflict,
-            message,
-            request_id: None,
             existing,
+            ..Self::with(ErrorCode::IdempotencyConflict, message)
         }
     }
 
@@ -135,32 +140,39 @@ impl ProtocolError {
     /// deliberately exhaustive at every transport, so a new variant would
     /// cost a rendering decision this refusal does not need.
     pub fn scope_not_registered(kind: impl AsRef<str>, id: uuid::Uuid) -> Self {
+        Self::with(
+            ErrorCode::NotFound,
+            format!("scope not registered: {}:{id}", kind.as_ref()),
+        )
+    }
+
+    /// A write named `memory` as a source, and its caller does not read it: absent, erased,
+    /// forgotten and unreadable alike (`Proxiima.Edges.refusal_discloses_no_existence`).
+    #[must_use]
+    pub fn source_not_found(memory: crate::MemoryId) -> Self {
         Self {
-            code: ErrorCode::NotFound,
-            message: format!("scope not registered: {}:{id}", kind.as_ref()),
-            request_id: None,
-            existing: None,
+            unreadable_source: Some(memory),
+            ..Self::with(
+                ErrorCode::NotFound,
+                format!("memory {} not found", memory.into_inner()),
+            )
         }
     }
 
+    /// The memory [`Self::source_not_found`] refused.
+    #[must_use]
+    pub const fn unreadable_source(&self) -> Option<crate::MemoryId> {
+        self.unreadable_source
+    }
+
     pub fn not_found(message: impl Into<String>) -> Self {
-        Self {
-            code: ErrorCode::NotFound,
-            message: message.into(),
-            request_id: None,
-            existing: None,
-        }
+        Self::with(ErrorCode::NotFound, message)
     }
 
     /// A legal write refused because a bounded backlog is full: retry
     /// later, not a fault in the request and not an incident.
     pub fn capacity_exhausted(message: impl Into<String>) -> Self {
-        Self {
-            code: ErrorCode::CapacityExhausted,
-            message: message.into(),
-            request_id: None,
-            existing: None,
-        }
+        Self::with(ErrorCode::CapacityExhausted, message)
     }
 
     /// A host's cap on a holder or a space the write counts against refused
@@ -175,76 +187,53 @@ impl ProtocolError {
                 | ErrorCode::HolderCapCitedBytes
                 | ErrorCode::SpaceCapMemories
         ));
-        Self {
-            code,
-            message: message.into(),
-            request_id: None,
-            existing: None,
-        }
+        Self::with(code, message)
     }
 
     pub fn internal(message: impl Into<String>) -> Self {
-        Self {
-            code: ErrorCode::Internal,
-            message: message.into(),
-            request_id: None,
-            existing: None,
-        }
+        Self::with(ErrorCode::Internal, message)
     }
 
     pub fn invalid_argument(field: impl AsRef<str>, reason: impl AsRef<str>) -> Self {
-        Self {
-            code: ErrorCode::InvalidArgument,
-            message: format!("invalid argument {}: {}", field.as_ref(), reason.as_ref()),
-            request_id: None,
-            existing: None,
-        }
+        Self::with(
+            ErrorCode::InvalidArgument,
+            format!("invalid argument {}: {}", field.as_ref(), reason.as_ref()),
+        )
     }
 
     pub fn tool_not_registered(tool_id: impl AsRef<str>) -> Self {
-        Self {
-            code: ErrorCode::ToolNotRegistered,
-            message: format!("tool not registered: {}", tool_id.as_ref()),
-            request_id: None,
-            existing: None,
-        }
+        Self::with(
+            ErrorCode::ToolNotRegistered,
+            format!("tool not registered: {}", tool_id.as_ref()),
+        )
     }
 
     pub fn suppressed(message: impl Into<String>) -> Self {
-        Self {
-            code: ErrorCode::Suppressed,
-            message: message.into(),
-            request_id: None,
-            existing: None,
-        }
+        Self::with(ErrorCode::Suppressed, message)
     }
 
     pub fn trigger_conflict(trigger_kind: impl AsRef<str>, trigger_id: impl AsRef<str>) -> Self {
-        Self {
-            code: ErrorCode::TriggerConflict,
-            message: format!(
+        Self::with(
+            ErrorCode::TriggerConflict,
+            format!(
                 "trigger conflict: {} {}",
                 trigger_kind.as_ref(),
                 trigger_id.as_ref()
             ),
-            request_id: None,
-            existing: None,
-        }
+        )
     }
 
     pub fn duplicate_trigger_in_request(
         trigger_kind: impl AsRef<str>,
         trigger_id: impl AsRef<str>,
     ) -> Self {
-        Self {
-            code: ErrorCode::DuplicateTriggerInRequest,
-            message: format!(
+        Self::with(
+            ErrorCode::DuplicateTriggerInRequest,
+            format!(
                 "duplicate trigger in request: {} {}",
                 trigger_kind.as_ref(),
                 trigger_id.as_ref()
             ),
-            request_id: None,
-            existing: None,
-        }
+        )
     }
 }

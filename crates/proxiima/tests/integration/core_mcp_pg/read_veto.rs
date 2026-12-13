@@ -284,7 +284,9 @@ async fn a_host_read_veto_hides_an_owner_from_every_read_and_citation_path() {
             observed(&cited_absent, &absent)
         );
         assert!(
-            format!("{cited_vetoed:?}").contains("entry not found"),
+            cited_vetoed
+                .to_string()
+                .ends_with(&format!("memory {m_gf} not found")),
             "{cited_vetoed:?}"
         );
 
