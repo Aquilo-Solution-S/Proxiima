@@ -512,8 +512,10 @@ and series that is.
 newest first, by its series `handle` or any version UUID. Each is the Goal as
 at that version, so its `evidence` is the replay up to it, and
 `evidence_declared` pairs each handle, in the same order, with the version
-whose row declared it (`declared_by`). The handles whose `declared_by` is the
-item's `goal` are what that version itself declared. It admits the caller as
+that put it in force (`declared_by`). A version that cites a handle already in
+force, as an achieve may, leaves its earlier `declared_by`, so a `declared_by`
+equal to the item's `goal` names what entered force at that version, not
+everything it cited. It admits the caller as
 `proxiima://goal/{id}` does: a version the caller cannot read is not listed,
 and a series with none is `not_found`. Its cursor is bound to the series.
 

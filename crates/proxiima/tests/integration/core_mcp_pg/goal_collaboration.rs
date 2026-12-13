@@ -901,7 +901,15 @@ async fn goal_g4_guest_can_edit_exact_readable_goal_without_source_membership() 
             .ok_or("guest versions")?;
         assert_eq!(versions.len(), 5, "set, modify, pause, resume, achieve");
         assert_eq!(versions[0]["goal"], achieved["handle"]);
+        // The owner's Perspective motivating the Goal is not the guest's to
+        // read: every version redacts it as the head read does.
+        let guest_head = env
+            .read_as(guest, &format!("proxiima://goal/{goal}"))
+            .await
+            .map_err(|error| std::io::Error::other(format!("guest head read: {error}")))?;
+        assert_eq!(guest_head["motivated_by"], serde_json::json!([]));
         for version in versions {
+            assert_eq!(version["motivated_by"], guest_head["motivated_by"]);
             assert_eq!(version["evidence"], serde_json::json!([evidence]));
             assert_eq!(
                 version["evidence_declared"],
