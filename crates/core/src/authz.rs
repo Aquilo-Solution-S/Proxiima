@@ -37,7 +37,7 @@ pub use declaration::{
 };
 pub use hooks::{
     AuthorizationHook, AuthzInput, AuthzOperation, AuthzOutcome, AuthzVeto,
-    GoalCollaborationChange, MembershipChange, OwnerResolver,
+    GoalCollaborationChange, MembershipChange, OwnerResolver, ShownContext,
 };
 pub use scope_key::{ActionName, ResourceKey, ScopeKey, ScopeKeyError, ScopeKeyPart, ToolName};
 pub use tool_name::{provider_safe_tool_name, tool_name_matches};
@@ -566,7 +566,12 @@ pub struct AuthzContext {
     /// ([`crate::UnitOfWork::erase_own_series`]).
     invoking_tool: Option<InvokingTool>,
     /// The engine binding of the [`SystemAuthority`] [`Self::for_system`] or
-    /// [`Self::for_system_with_writer`] was given. A System context without it drives no write gate.
+    /// [`Self::for_system_with_writer`] was given. A System context without
+    /// it, or with another engine's, passes no write gate and grants no
+    /// owner export, import or erase, no group-admin bootstrap and no
+    /// operator maintenance (`Proxiima.ErasureExport.inverseAuthority`).
+    /// Resolvers and hooks are shown the context without it
+    /// ([`Self::shown`]).
     system_binding: Option<SystemAuthorityBinding>,
 }
 

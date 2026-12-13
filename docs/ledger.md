@@ -3056,15 +3056,16 @@ stateDiagram-v2
 
 - admit owner erase: A registered personal owner needs verified drop proof, a personal target never erases a registered group, and any other owner must have no members.
 
-| authority route | inverse authority |
-| --- | --- |
-| delegated | refuse |
-| system (yes) | grant |
-| system (no) | refuse |
-| host (yes) | askHost |
-| host (no) | refuse |
+| authority route | inverse authority | shown route |
+| --- | --- | --- |
+| delegated | refuse | delegated |
+| system (yes) | grant | system (no) |
+| system (no) | refuse | system (no) |
+| host (yes) | askHost | host (yes) |
+| host (no) | refuse | host (no) |
 
 - inverse authority: A System context this engine's witness sealed grants directly, the host route consults its provider when present, and delegated, unsealed System or unconfigured requests are refused.
+- shown route: The route of the context core shows an owner resolver or an authorization hook, which may keep a clone of it: the caller's own, with a System context's seal removed.
 
 | bulk scope | bulk selection key | grant selection |
 | --- | --- | --- |
@@ -3270,6 +3271,10 @@ stateDiagram-v2
 ✓ **only the witness grants an owner inverse**: Owner export, import and erase are granted outright only to a System context this engine's witness sealed.
 
 `∀ (route : Proxiima.ErasureExport.AuthorityRoute), Proxiima.ErasureExport.inverseAuthority route = Proxiima.ErasureExport.AuthorityAction.grant → route = Proxiima.ErasureExport.AuthorityRoute.system true`
+
+✓ **a shown context grants no owner inverse**: A context shown to a resolver or a hook grants no owner export, import or erase, no group-admin bootstrap and no operator maintenance.
+
+`∀ (route : Proxiima.ErasureExport.AuthorityRoute), Proxiima.ErasureExport.inverseAuthority (Proxiima.ErasureExport.shownRoute route) ≠ Proxiima.ErasureExport.AuthorityAction.grant`
 
 ✓ **stores follows its rules**: `stores` is the three rules it lists, not a fourth: a named pin is kept as `admitSource` keeps it, a copied one where `pinAdmissionWitness` asks for the captured pin it holds, and an imported one unless `importEndpoint` refuses it.
 

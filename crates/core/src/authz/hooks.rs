@@ -1,4 +1,6 @@
+use std::borrow::Cow;
 use std::fmt::Debug;
+use std::ops::Deref;
 
 use crate::MemoryKind;
 use crate::access::{EntityId, Relation};
@@ -108,9 +110,93 @@ pub enum AuthzOperation {
     },
 }
 
+/// The caller's context as core shows it to an [`OwnerResolver`] and to every
+/// [`AuthorizationHook`]: its claims and its
+/// [`AuthProvenance`](crate::AuthProvenance), without the
+/// [`SystemAuthority`](crate::SystemAuthority) seal.
+///
+/// A resolver or hook can keep a clone of what it is shown. So a context the
+/// witness sealed is shown as a copy without the seal, and a kept clone
+/// grants what an unsealed context grants: no System write, no owner export,
+/// import or erase, no group-admin bootstrap and no operator maintenance
+/// (`Proxiima.ErasureExport.shownRoute`,
+/// `Proxiima.ErasureExport.a_shown_context_grants_no_owner_inverse`). Any
+/// other context is shown as itself, without a copy.
+///
+/// [`AuthzContext::shown`] is the only way to one, so the sealed original
+/// cannot be handed to a hook:
+///
+/// ```compile_fail
+/// # use proxiima_core::{AuthorizationHook, AuthzContext, AuthzInput, AuthzOperation, OwnerId};
+/// fn hand_over(hook: &dyn AuthorizationHook, sealed: &AuthzContext, owner: &OwnerId) {
+///     let _ = hook.veto(&AuthzInput {
+///         authz: sealed,
+///         requested: owner,
+///         resolved: owner,
+///         operation: AuthzOperation::OwnerAdmin,
+///     });
+/// }
+/// ```
+///
+/// nor to a resolver:
+///
+/// ```compile_fail
+/// # use proxiima_core::{AuthzContext, OwnerId, OwnerResolver};
+/// fn hand_over(resolver: &dyn OwnerResolver, sealed: &AuthzContext, owner: &OwnerId) {
+///     let _ = resolver.resolve(sealed, owner);
+/// }
+/// ```
+///
+/// What compiles is the context it shows:
+///
+/// ```
+/// # use proxiima_core::{AuthorizationHook, AuthzContext, AuthzInput, AuthzOperation, OwnerId, OwnerResolver};
+/// fn show(
+///     hook: &dyn AuthorizationHook,
+///     resolver: &dyn OwnerResolver,
+///     sealed: &AuthzContext,
+///     owner: &OwnerId,
+/// ) {
+///     let shown = sealed.shown();
+///     let _ = resolver.resolve(&shown, owner);
+///     let _ = hook.veto(&AuthzInput {
+///         authz: &shown,
+///         requested: owner,
+///         resolved: owner,
+///         operation: AuthzOperation::OwnerAdmin,
+///     });
+/// }
+/// ```
+#[derive(Debug)]
+pub struct ShownContext<'a>(Cow<'a, AuthzContext>);
+
+impl AuthzContext {
+    /// This context as core shows it to resolvers and hooks: itself, or a
+    /// copy without its [`SystemAuthority`](crate::SystemAuthority) seal when
+    /// the witness sealed it. See [`ShownContext`].
+    #[must_use]
+    pub fn shown(&self) -> ShownContext<'_> {
+        ShownContext(match self.system_binding {
+            None => Cow::Borrowed(self),
+            Some(_) => Cow::Owned(Self {
+                system_binding: None,
+                ..self.clone()
+            }),
+        })
+    }
+}
+
+impl Deref for ShownContext<'_> {
+    type Target = AuthzContext;
+
+    fn deref(&self) -> &AuthzContext {
+        &self.0
+    }
+}
+
 #[derive(Debug)]
 pub struct AuthzInput<'a> {
-    pub authz: &'a AuthzContext,
+    pub authz: &'a ShownContext<'a>,
     pub requested: &'a OwnerId,
     pub resolved: &'a OwnerId,
     pub operation: AuthzOperation,
@@ -122,7 +208,11 @@ pub trait OwnerResolver: Send + Sync + Debug + 'static {
     /// # Errors
     ///
     /// Returns a protocol error when the requested owner cannot be resolved.
-    fn resolve(&self, authz: &AuthzContext, requested: &OwnerId) -> Result<OwnerId, ProtocolError>;
+    fn resolve(
+        &self,
+        authz: &ShownContext<'_>,
+        requested: &OwnerId,
+    ) -> Result<OwnerId, ProtocolError>;
 }
 
 /// Zero or more, run in registration order. `veto` deny-only; `observe` is audit.

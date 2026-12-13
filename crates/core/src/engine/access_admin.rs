@@ -714,8 +714,9 @@ impl Engine {
         resolved: &OwnerId,
         operation: AuthzOperation,
     ) -> Result<(), ProtocolError> {
+        let shown = authz.shown();
         let input = AuthzInput {
-            authz,
+            authz: &shown,
             requested,
             resolved,
             operation,

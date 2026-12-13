@@ -101,6 +101,21 @@ theorem only_the_witness_grants_an_owner_inverse (route : AuthorityRoute) :
   | system sealed => cases sealed <;> simp [inverseAuthority]
   | host provider => cases provider <;> simp [inverseAuthority]
 
+/-- The route of the context core shows an owner resolver or an authorization hook, which may keep a clone of it: the caller's own, with a System context's seal removed. -/
+def shownRoute : AuthorityRoute → AuthorityRoute
+  | .delegated => .delegated
+  | .system true | .system false => .system false
+  | .host true => .host true
+  | .host false => .host false
+
+/-- A context shown to a resolver or a hook grants no owner export, import or erase, no group-admin bootstrap and no operator maintenance. -/
+theorem a_shown_context_grants_no_owner_inverse (route : AuthorityRoute) :
+    inverseAuthority (shownRoute route) ≠ .grant := by
+  cases route with
+  | delegated => simp [shownRoute, inverseAuthority]
+  | system sealed => cases sealed <;> simp [shownRoute, inverseAuthority]
+  | host provider => cases provider <;> simp [shownRoute, inverseAuthority]
+
 /-- How owner erase outcomes reach the host. -/
 inductive OperationReceipt where
   | completed

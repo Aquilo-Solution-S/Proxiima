@@ -1419,7 +1419,7 @@ struct TierOwnerResolver;
 impl proxiima::spiice::OwnerResolver for TierOwnerResolver {
     fn resolve(
         &self,
-        _authz: &proxiima::AuthzContext,
+        _authz: &proxiima::spiice::ShownContext<'_>,
         requested: &proxiima::OwnerId,
     ) -> Result<proxiima::OwnerId, proxiima::ProtocolError> {
         Ok(*requested)
@@ -1437,8 +1437,9 @@ fn spiice_sdk_names_query_and_ingest_types() {
 
     let owner = proxiima::OwnerId::from(proxiima::UserId::new(uuid::Uuid::nil()));
     let authz = proxiima::AuthzContext::single_owner(&owner, proxiima::AuthPath::HostBearer);
+    let shown = authz.shown();
     let input = proxiima::spiice::AuthzInput {
-        authz: &authz,
+        authz: &shown,
         requested: &owner,
         resolved: &owner,
         operation: proxiima::spiice::AuthzOperation::Read {
@@ -1448,7 +1449,7 @@ fn spiice_sdk_names_query_and_ingest_types() {
     TierAuthzHook.veto(&input).expect("read allow");
     TierAuthzHook.observe(&input, proxiima::spiice::AuthzOutcome::Allowed);
     let transfer = proxiima::spiice::AuthzInput {
-        authz: &authz,
+        authz: &shown,
         requested: &owner,
         resolved: &owner,
         operation: proxiima::spiice::AuthzOperation::EntityTransfer {
@@ -1458,7 +1459,7 @@ fn spiice_sdk_names_query_and_ingest_types() {
     };
     TierAuthzHook.veto(&transfer).expect("transfer allow");
     assert_eq!(
-        TierOwnerResolver.resolve(&authz, &owner).expect("resolve"),
+        TierOwnerResolver.resolve(&shown, &owner).expect("resolve"),
         owner
     );
 
