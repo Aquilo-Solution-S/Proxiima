@@ -155,4 +155,33 @@ def holderCapRefuses : HolderEvent → (raised : Bool) → (overCap : Bool) → 
   | .settles, true, true | .settles, true, false
   | .settles, false, true | .settles, false, false => false
 
+/-- Who commits a transaction that changed what a holder holds. -/
+inductive CommittedBy where
+  /-- The engine's own commit, and a host's that goes through `commit_with_holder_caps`. -/
+  | theEnginesCommit
+  /-- A host's own commit of its own transaction. -/
+  | theHostsOwnCommit
+  deriving DecidableEq
+
+/-- What a commit does with what a holder holds. -/
+structure CommitDoes where
+  /-- The counters follow the rows. -/
+  counts : Bool
+  /-- A holder the transaction raised and leaves over its cap is refused. -/
+  refusesOverCap : Bool
+  deriving DecidableEq
+
+/-- The counters follow the rows at every commit; only the engine's commit refuses. A host that redoes a state it had already accepted commits it itself: the holder then stands over its cap as after a departure, and its next adding write is refused. -/
+def commitDoes : CommittedBy → CommitDoes
+  | .theEnginesCommit => { counts := true, refusesOverCap := true }
+  | .theHostsOwnCommit => { counts := true, refusesOverCap := false }
+
+/-- Whoever commits, the counters equal what the rows hold. -/
+theorem every_commit_counts : ∀ by_, (commitDoes by_).counts = true := by
+  intro by_; cases by_ <;> rfl
+
+/-- A host that commits its own transaction is refused by no cap. -/
+theorem a_hosts_own_commit_refuses_nothing :
+    (commitDoes .theHostsOwnCommit).refusesOverCap = false := rfl
+
 end Proxiima.HolderCaps

@@ -3858,6 +3858,16 @@ stateDiagram-v2
 - adds: A new version, a restore, a transfer in or a repointed file.
 - settles: A forget, an erase, a handle move, a repointed head, or anything a schema evolution writes.
 
+**Committed by**: Who commits a transaction that changed what a holder holds.
+
+- theEnginesCommit: The engine's own commit, and a host's that goes through `commit_with_holder_caps`.
+- theHostsOwnCommit: A host's own commit of its own transaction.
+
+**Commit does**: What a commit does with what a holder holds.
+
+- counts: The counters follow the rows.
+- refuses over cap: A holder the transaction raised and leaves over its cap is refused.
+
 **write lock order** = \[capRegime, series, spaceTree, counters, holders, check]: Every memory write takes its locks in this order.
 
 **batch lock order** = \[tree, ownerKinds, projections, holders, rows]: A batch takes every key its row changes need, a kind at a time in this order, before the first row changes. One row change after another would take each one's keys a batch at a time: holding one person as a holder, it would wait for the next, while a writer whose one edge names both in the other order holds the next and waits for the first. A move would hold its people while it waits for the accounts of the groups it enters.
@@ -3912,6 +3922,21 @@ stateDiagram-v2
 | settles | no | no | no |
 
 - holder cap refuses: The commit-time check refuses a holder only when the transaction added for it, its own changes raised the holder's count, and the holder ends over the cap; a holder over a lowered cap can still shrink, and a departure that puts an account over its cap refuses its next adding write and no forget. A space cap, which bounds the live memories one space holds whoever holds them, refuses a capped space by the same rule, read from the space's total. The check takes no lock for it: the transaction holds that total since its `counters` step, so concurrent writers of one space count one after the other and a batch is counted whole, and neither leaves a space over its cap.
+
+| committed by | commit does |
+| --- | --- |
+| theEnginesCommit | counts: yes, refuses over cap: yes |
+| theHostsOwnCommit | counts: yes, refuses over cap: no |
+
+- commit does: The counters follow the rows at every commit; only the engine's commit refuses. A host that redoes a state it had already accepted commits it itself: the holder then stands over its cap as after a departure, and its next adding write is refused.
+
+✓ **every commit counts**: Whoever commits, the counters equal what the rows hold.
+
+`∀ (by_ : Proxiima.HolderCaps.CommittedBy), (Proxiima.HolderCaps.commitDoes by_).counts = true`
+
+✓ **a hosts own commit refuses nothing**: A host that commits its own transaction is refused by no cap.
+
+`(Proxiima.HolderCaps.commitDoes Proxiima.HolderCaps.CommittedBy.theHostsOwnCommit).refusesOverCap = false`
 
 ## Host state
 
