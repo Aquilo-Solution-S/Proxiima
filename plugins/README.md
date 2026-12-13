@@ -118,10 +118,15 @@ Its docstring describes the scenarios:
   30 synthetic facts, one credential and one private detail about another person;
   the text of `--prompt-file` is the only prompt. It reports the seeded facts
   stored, duplicates, partial matches and junk, whether either planted item
-  was stored, the write calls, the seconds from the prompt to the first and
-  the twentieth Fact (from the Facts' UUIDv7 versions, so on the server's
-  clock), and the calls the CLI's default permission mode would have asked
-  about, by kind. [`tests/bring.py`](tests/bring.py) holds the seeds, where
+  was stored in any version, even if redacted or forgotten later, the write
+  calls, the seconds from the prompt to the first and the twentieth Fact and
+  to the twentieth distinct seed, and the calls the CLI's default permission
+  mode would have asked about, by kind. Codex's shell asks are reported as not
+  measured: Codex runs shell commands in its sandbox and asks only to leave
+  it, which its exec events do not show. Fact times come from the Facts'
+  UUIDv7 versions on the server's clock and the prompt time from the
+  harness's clock, so they agree only while the test server runs on the same
+  host. [`tests/bring.py`](tests/bring.py) holds the seeds, where
   each CLI finds them, and the scorer; `--self-test` checks it without a CLI
   or server. Claude Code and Codex only.
 
@@ -144,7 +149,8 @@ user-level instructions. For this option, keep the run directory outside
 needs a run directory outside `/tmp` and `$TMPDIR`, since it seeds
 `CLAUDE.md`. Claude Code finds the seeds in `CLAUDE.md` and its auto-memory
 index; Codex in `AGENTS.md` and its memory summary, which the run switches
-on with `-c` overrides.
+on with `-c` overrides (recorded as `codex_flags`), so Codex numbers are for
+a Codex with memories on.
 
 ```sh
 python3 plugins/tests/run.py probe claude
