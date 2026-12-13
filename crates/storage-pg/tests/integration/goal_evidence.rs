@@ -1646,23 +1646,35 @@ async fn the_evidence_filters_replay_only_their_candidates() {
     result.expect("R5");
 }
 
-/// Whether an `EXPLAIN (FORMAT JSON)` plan scans the materialized CTE `name`.
-fn plan_scans_cte(plan: &serde_json::Value, name: &str) -> bool {
+/// The rows an `EXPLAIN (ANALYZE, FORMAT JSON)` plan reports for its scan of
+/// the materialized CTE `name`; `None` when the plan has no such scan.
+fn cte_scan_rows(plan: &serde_json::Value, name: &str) -> Option<f64> {
     match plan {
-        serde_json::Value::Array(nodes) => nodes.iter().any(|node| plan_scans_cte(node, name)),
+        serde_json::Value::Array(nodes) => nodes.iter().find_map(|node| cte_scan_rows(node, name)),
         serde_json::Value::Object(node) => {
-            (node.get("Node Type").and_then(serde_json::Value::as_str) == Some("CTE Scan")
-                && node.get("CTE Name").and_then(serde_json::Value::as_str) == Some(name))
-                || node.values().any(|child| plan_scans_cte(child, name))
+            if node.get("Node Type").and_then(serde_json::Value::as_str) == Some("CTE Scan")
+                && node.get("CTE Name").and_then(serde_json::Value::as_str) == Some(name)
+            {
+                return node.get("Actual Rows").and_then(serde_json::Value::as_f64);
+            }
+            node.values().find_map(|child| cte_scan_rows(child, name))
         }
-        _ => false,
+        _ => None,
     }
 }
 
 /// R5, surroundings: the Goal heads around a memory replay only the series
-/// one of whose rows declared it. The candidates are materialized before the
-/// fold, so over many heads the fold runs for the candidate alone; unfenced,
-/// scans of `goal` loop once per head.
+/// one of whose rows declared it. Those candidates are materialized before
+/// the fold, so the plan scans the `evidence_candidates` CTE and that scan
+/// yields the one declaring series, not the 120 heads.
+///
+/// The no-fence control: with the Memory branch of `goal_evidence_branch`
+/// restored to the unfenced `(SELECT DISTINCT c.handle ...) cand` subquery,
+/// the plan has no `evidence_candidates` scan and the test fails on
+/// `cte_scan_rows`. The plan needs no join method disabled to show it: the
+/// fence is the CTE node itself, which an unfenced plan cannot contain. (A
+/// loop count of `goal` scans does not tell the two apart: the unfenced plan
+/// reports one loop either way.)
 #[tokio::test]
 async fn memory_surroundings_replay_only_their_goal_candidates() {
     const HEADS: usize = 120;
@@ -1697,12 +1709,6 @@ async fn memory_surroundings_replay_only_their_goal_candidates() {
         let sql = proxiima_storage_pg::verbs::query::surrounding_pins_sql_for_tests(
             proxiima_core::PinTargetKind::Memory,
         );
-        assert!(
-            sql.as_str()
-                .contains("WITH evidence_candidates AS MATERIALIZED ("),
-            "{}",
-            sql.as_str()
-        );
         let mut explained = proxiima_core::SqlText::new("EXPLAIN (ANALYZE, FORMAT JSON) ");
         explained.push_text(&sql);
         let mut tx = proxiima_storage_pg::begin_owner_transaction(
@@ -1719,14 +1725,10 @@ async fn memory_surroundings_replay_only_their_goal_candidates() {
             .await?;
         tx.rollback().await?;
         let plan: serde_json::Value = sqlx::Row::try_get(&row, 0)?;
-        let loops = goal_scan_loops(&plan);
-        assert!(
-            loops <= 3,
-            "a scan of goal looped {loops} times over {HEADS} heads; plan: {plan}"
-        );
-        assert!(
-            plan_scans_cte(&plan, "evidence_candidates"),
-            "the fold does not run over the fenced candidates; plan: {plan}"
+        assert_eq!(
+            cte_scan_rows(&plan, "evidence_candidates"),
+            Some(1.0),
+            "the fold must run over the one fenced candidate, not the {HEADS} heads; plan: {plan}"
         );
         let pins = fx
             .pg
