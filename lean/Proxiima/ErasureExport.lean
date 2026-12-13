@@ -554,4 +554,85 @@ def importEndpoint : ImportPinTarget → ImportedPin
   | .nowhereInStore => .unavailableEndpoint
   | .heldOutsideStream => .refused
 
+open Proxiima.Edges (Admission SourceBinding SourceState admitSource pinAdmissionWitness)
+
+/-- Every way a pin enters a stored row. It sits beside `importEndpoint`, which it needs, because this module imports `Proxiima.Edges`. -/
+inductive PinEntry where
+  /-- A write names it now (`Proxiima.Edges.pinAdmissionWitness .fresh`). -/
+  | named (binding : SourceBinding) (state : SourceState)
+  /-- Copied from a pin the source row holds; `held` is whether it holds it. -/
+  | copied (admission : Admission) (held : Bool)
+  /-- Carried by an owner import. -/
+  | imported (target : ImportPinTarget)
+  deriving DecidableEq
+
+/-- Whether the entry leaves a pin in the stored row: a named source as `Proxiima.Edges.admitSource` keeps it, a copy where its witness is a captured pin the source row holds, an import as `importEndpoint` keeps it. -/
+def PinEntry.stores : PinEntry → Bool
+  | .named .declared .liveReadable => true
+  | .named .declared .forgotten | .named .declared .erased | .named .declared .unreadable
+  | .named .declared .unknown => false
+  | .named (.certified .strict) .liveReadable | .named (.certified .replay) .liveReadable => true
+  | .named (.certified .strict) .forgotten | .named (.certified .strict) .erased
+  | .named (.certified .strict) .unreadable | .named (.certified .strict) .unknown => false
+  | .named (.certified .replay) .forgotten | .named (.certified .replay) .erased
+  | .named (.certified .replay) .unreadable | .named (.certified .replay) .unknown => false
+  | .copied .forkRevision true | .copied .schemaEvolution true | .copied .forkCopy true => true
+  | .copied .fresh true | .copied .fresh false | .copied .forkRevision false
+  | .copied .schemaEvolution false | .copied .forkCopy false => false
+  | .imported .inStream | .imported .nowhereInStore => true
+  | .imported .heldOutsideStream => false
+
+/-- The stored id names no memory row and no erased witness in this store. A copied pin names what a stored pin already named, which is a row or, after an erase, its witness. -/
+def PinEntry.namesNothing : PinEntry → Bool
+  | .named .declared .unknown | .named (.certified .strict) .unknown
+  | .named (.certified .replay) .unknown => true
+  | .named .declared .liveReadable | .named .declared .forgotten | .named .declared .erased
+  | .named .declared .unreadable => false
+  | .named (.certified .strict) .liveReadable | .named (.certified .strict) .forgotten
+  | .named (.certified .strict) .erased | .named (.certified .strict) .unreadable => false
+  | .named (.certified .replay) .liveReadable | .named (.certified .replay) .forgotten
+  | .named (.certified .replay) .erased | .named (.certified .replay) .unreadable => false
+  | .copied .fresh true | .copied .fresh false | .copied .forkRevision true
+  | .copied .forkRevision false | .copied .schemaEvolution true
+  | .copied .schemaEvolution false | .copied .forkCopy true | .copied .forkCopy false => false
+  | .imported .nowhereInStore => true
+  | .imported .inStream | .imported .heldOutsideStream => false
+
+/-- `stores` is the three rules it lists, not a fourth: a named pin is kept as `admitSource` keeps it, a copied one where `pinAdmissionWitness` asks for the captured pin it holds, and an imported one unless `importEndpoint` refuses it. -/
+theorem stores_follows_its_rules (binding : SourceBinding) (state : SourceState)
+    (admission : Admission) (held : Bool) (target : ImportPinTarget) :
+    ((PinEntry.named binding state).stores = true ↔ admitSource binding state = .keep)
+      ∧ ((PinEntry.copied admission held).stores = true
+          ↔ pinAdmissionWitness admission = .capturedSourcePin ∧ held = true)
+      ∧ ((PinEntry.imported target).stores = true ↔ importEndpoint target ≠ .refused) := by
+  refine ⟨?_, ?_, ?_⟩
+  · cases binding with
+    | declared => cases state <;> decide
+    | certified policy => cases policy <;> cases state <;> decide
+  · cases admission <;> cases held <;> decide
+  · cases target <;> decide
+
+/-- A pin a write names was live and readable to its writer when it wrote. -/
+theorem named_pin_was_live_and_readable (binding : SourceBinding) (state : SourceState) :
+    (PinEntry.named binding state).stores = true → state = .liveReadable := by
+  cases binding with
+  | declared => cases state <;> decide
+  | certified policy => cases policy <;> cases state <;> decide
+
+/-- #828, store-wide: the one stored pin that names nothing is an import endpoint. -/
+theorem only_an_import_endpoint_names_nothing (entry : PinEntry) :
+    entry.stores = true → entry.namesNothing = true → entry = .imported .nowhereInStore := by
+  cases entry with
+  | named binding state =>
+    cases binding with
+    | declared => cases state <;> decide
+    | certified policy => cases policy <;> cases state <;> decide
+  | copied admission held => cases admission <;> cases held <;> decide
+  | imported target => cases target <;> decide
+
+/-- A fresh admission never copies: a pin with no captured source pin is named. -/
+theorem a_fresh_pin_is_never_copied (held : Bool) :
+    (PinEntry.copied .fresh held).stores = false := by
+  cases held <;> decide
+
 end Proxiima.ErasureExport

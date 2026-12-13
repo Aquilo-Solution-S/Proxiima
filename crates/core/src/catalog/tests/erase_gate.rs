@@ -40,10 +40,12 @@ fn erase_from(ctx: ToolCtx, args: &GateArgs) -> BoxFuture<'static, Result<GateOu
             .engine()
             .unit_of_work(ctx.authz())
             .await
-            .map_err(ToolError::Protocol)?;
+            .map_err(ToolError::from)?;
         unit.erase_own_series(GATE_SPIICE, ctx.owner(), selection, EraseMode::DryRun)
             .await
-            .map_err(|err: SeriesEraseError| ToolError::Protocol(err.into()))?;
+            .map_err(|err: SeriesEraseError| {
+                ToolError::from(crate::error::ProtocolError::from(err))
+            })?;
         Ok(GateOutput {})
     })
 }

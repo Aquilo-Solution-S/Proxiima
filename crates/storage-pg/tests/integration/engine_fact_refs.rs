@@ -324,7 +324,11 @@ async fn fact_reference_unreadable_writes_nothing() -> TestResult {
     .await
     .expect_err("an unreadable target must fail before persistence");
 
-    assert_eq!(error.code, ErrorCode::Forbidden);
+    assert_eq!(error.code, ErrorCode::NotFound);
+    assert_eq!(
+        error.message,
+        format!("memory {} not found", foreign.into_inner())
+    );
     assert_eq!(w.engine.memory_counts(&w.authz).await?, before);
     Ok(())
 }
@@ -355,7 +359,11 @@ async fn a_replayed_write_omits_a_forgotten_read_pin() -> TestResult {
             .write(context, name)
             .await
             .expect_err("a strict binding refuses the forgotten read");
-        assert_eq!(error.code, ErrorCode::Forbidden, "{error}");
+        assert_eq!(error.code, ErrorCode::NotFound, "{error}");
+        assert_eq!(
+            error.message,
+            format!("memory {} not found", forgotten.into_inner())
+        );
     }
 
     let committed = w.write(&replay, "replay").await?;

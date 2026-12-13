@@ -444,7 +444,11 @@ async fn typed_derivation_authorizes_foreign_origins_and_rejects_invalid_inputs(
             .derive_memory(&local_authz, request.clone())
             .await
             .expect_err("foreign premise is unreadable");
-        assert_eq!(denied.code, proxiima::ErrorCode::Forbidden);
+        assert_eq!(denied.code, proxiima::ErrorCode::NotFound);
+        assert_eq!(
+            denied.message,
+            format!("memory {} not found", foreign_a.memory_id.into_inner())
+        );
         let allowed = engine.derive_memory(&both, request).await?;
         let page = engine.query(&both, &QueryRequest::readable()).await?;
         let row = page

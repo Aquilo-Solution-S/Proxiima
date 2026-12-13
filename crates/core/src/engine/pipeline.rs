@@ -1,3 +1,4 @@
+use crate::MemoryId;
 use crate::MemoryKind;
 use crate::OwnerId;
 use crate::access::EntityId;
@@ -65,6 +66,20 @@ impl WritePermit {
 /// disclosed to non-readers. Read verbs that want to present the case as
 /// a not-found (rather than a forbidden) match on this constant.
 pub(in crate::engine) const ENTRY_NOT_FOUND_MESSAGE: &str = "entry not found";
+
+/// Why [`Engine::authorize_entry_reads`] refused.
+#[derive(Debug)]
+enum EntryRefusal {
+    /// The index of the first entry the caller does not read: absent, or outside what it may read.
+    Unreadable(usize),
+    Failed(ProtocolError),
+}
+
+impl From<ProtocolError> for EntryRefusal {
+    fn from(err: ProtocolError) -> Self {
+        Self::Failed(err)
+    }
+}
 
 /// Proof that one entry passed the read-scope predicate. Sealed: only this
 /// module's authorization gates can mint it.
@@ -463,8 +478,34 @@ impl Engine {
     where
         A: EngineAuthority + ?Sized,
     {
-        let mut permits = self.authorize_entry_reads(authority, &[entity]).await?;
-        Ok(permits.remove(0))
+        match self.authorize_entry_reads(authority, &[entity]).await {
+            Ok(mut permits) => Ok(permits.remove(0)),
+            Err(EntryRefusal::Unreadable(_)) => {
+                Err(ProtocolError::forbidden(ENTRY_NOT_FOUND_MESSAGE))
+            }
+            Err(EntryRefusal::Failed(err)) => Err(err),
+        }
+    }
+
+    /// The read gate for the memories a write names as its sources, in order: the first one the
+    /// caller does not read refuses the write, named as [`ProtocolError::source_not_found`]
+    /// (`Proxiima.Edges.admitSource`, `Proxiima.Edges.declared_unreadable_source_is_refused`).
+    /// A forgotten memory passes; the write's own live read refuses it.
+    pub(in crate::engine) async fn authorize_source_reads<A>(
+        &self,
+        authority: &A,
+        memories: &[MemoryId],
+    ) -> Result<Vec<EntryReadPermit>, ProtocolError>
+    where
+        A: EngineAuthority + ?Sized,
+    {
+        let entities: Vec<EntityId> = memories.iter().copied().map(EntityId::Memory).collect();
+        self.authorize_entry_reads(authority, &entities)
+            .await
+            .map_err(|refusal| match refusal {
+                EntryRefusal::Unreadable(index) => ProtocolError::source_not_found(memories[index]),
+                EntryRefusal::Failed(err) => err,
+            })
     }
 
     /// [`Self::authorize_entry_read`] for each of `entities`, in order, with
@@ -472,11 +513,11 @@ impl Engine {
     /// the first refused entry is the error and the entries after it are not
     /// decided.
     /// `Proxiima.Query.entryAuthorization`. The result collector stops at the first refusal.
-    pub(in crate::engine) async fn authorize_entry_reads<A>(
+    async fn authorize_entry_reads<A>(
         &self,
         authority: &A,
         entities: &[EntityId],
-    ) -> Result<Vec<EntryReadPermit>, ProtocolError>
+    ) -> Result<Vec<EntryReadPermit>, EntryRefusal>
     where
         A: EngineAuthority + ?Sized,
     {
@@ -495,7 +536,8 @@ impl Engine {
             .map_err(|err| storage_error("visible_home_owner", &err))?;
         homes
             .into_iter()
-            .map(|home| {
+            .enumerate()
+            .map(|(index, home)| {
                 let entry = home
                     .filter(|entry| match entry.route {
                         crate::storage_ports::EntryReadRoute::Owner => {
@@ -505,14 +547,14 @@ impl Engine {
                             .owner_scope()
                             .is_some_and(|scope| scope.goal_principal().is_some()),
                     })
-                    .ok_or_else(|| ProtocolError::forbidden(ENTRY_NOT_FOUND_MESSAGE))?;
+                    .ok_or(EntryRefusal::Unreadable(index))?;
                 let (owner, kind) = (entry.owner, entry.kind);
                 let operation = match MemoryKind::of(kind) {
                     Some(kind) => AuthzOperation::Read { kind },
                     None => AuthzOperation::GoalRead,
                 };
                 self.veto_read(authz, &owner, operation)
-                    .map_err(|_| ProtocolError::forbidden(ENTRY_NOT_FOUND_MESSAGE))?;
+                    .map_err(|_| EntryRefusal::Unreadable(index))?;
                 // `Proxiima.Authentication.enginePermits`.
                 Ok(EntryReadPermit {
                     owner,

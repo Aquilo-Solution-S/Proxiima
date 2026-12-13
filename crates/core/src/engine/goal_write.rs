@@ -682,19 +682,17 @@ impl Engine {
                     .await?;
             }
         }
-        let mut held: Vec<EntityId> = Vec::new();
+        let mut held: Vec<MemoryId> = Vec::new();
         for item in topology.evidence() {
             match item.remote_origin() {
                 Some(origin) => {
                     origin.pin_target("evidence")?;
                 }
-                None if !written.contains(&item.memory_id()) => {
-                    held.push(EntityId::Memory(item.memory_id()));
-                }
+                None if !written.contains(&item.memory_id()) => held.push(item.memory_id()),
                 None => {}
             }
         }
-        self.authorize_entry_reads(authz, &held).await?;
+        self.authorize_source_reads(authz, &held).await?;
         Ok(())
     }
 
@@ -723,10 +721,10 @@ impl Engine {
             .home_owner(authz.owner_scope(), EntityId::Memory(memory_id))
             .await
             .map_err(|err| ProtocolError::internal(format!("home_owner: {err}")))?
-            .ok_or_else(|| ProtocolError::forbidden("entry not found"))?;
-        if &home_owner != goal_owner {
-            return Err(ProtocolError::forbidden("entry not found"));
-        }
+            // A same-owner rule, not readability: another owner's Perspective is answered as one
+            // the caller cannot read, which discloses nothing either.
+            .filter(|home_owner| home_owner == goal_owner)
+            .ok_or_else(|| ProtocolError::source_not_found(memory_id))?;
         self.authorize_owner_read(authz, &home_owner, MemoryKind::Perspective)
             .await?;
         self.require_perspective_kind(authz, &home_owner, memory_id, "motivated_by")
@@ -766,16 +764,16 @@ impl Engine {
         authz: &AuthzContext,
         evidence: impl IntoIterator<Item = &'a GoalEvidenceRef>,
     ) -> Result<(), ProtocolError> {
-        let mut held: Vec<EntityId> = Vec::new();
+        let mut held: Vec<MemoryId> = Vec::new();
         for item in evidence {
             match item.remote_origin() {
                 Some(origin) => {
                     origin.pin_target("evidence")?;
                 }
-                None => held.push(EntityId::Memory(item.memory_id())),
+                None => held.push(item.memory_id()),
             }
         }
-        self.authorize_entry_reads(authz, &held).await?;
+        self.authorize_source_reads(authz, &held).await?;
         Ok(())
     }
 
@@ -877,12 +875,13 @@ fn map_goal_edit_storage_error(permit: GoalEditPermit<'_>, error: StorageError) 
 pub(in crate::engine) fn map_goal_storage_error(err: StorageError) -> ProtocolError {
     // Evidence passed the entry gate, which resolves a home in either state
     // (or, in a unit of work, named a slot that replayed a forgotten memory);
-    // a row the owner transaction cannot see is forgotten (or went away), and
-    // the caller gets the gate's answer for an unknown id.
+    // a row the owner transaction cannot see is forgotten (or went away).
+    // Storage does not say which, so the answer keeps the gate's code
+    // without the handle.
     if let StorageError::ConstraintViolation(message) = &err
         && message == crate::verbs::goal_write::EVIDENCE_DOES_NOT_EXIST
     {
-        return ProtocolError::forbidden(super::pipeline::ENTRY_NOT_FOUND_MESSAGE);
+        return ProtocolError::not_found("evidence memory not found");
     }
     super::errors::map_write_storage_error(err, "goal", "goal write referenced row not found")
 }

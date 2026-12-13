@@ -49,6 +49,7 @@ mod erased_targets;
 
 #[path = "core_mcp_pg/host_reads.rs"]
 mod host_reads;
+mod source_refusals;
 
 #[path = "core_mcp_pg/forgotten_reads.rs"]
 mod forgotten_reads;

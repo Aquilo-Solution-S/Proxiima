@@ -421,7 +421,7 @@ impl ToolCtx {
         self.engine
             .authorize_owner_write(&self.authz, &self.owner, kind)
             .await
-            .map_err(ToolError::Protocol)
+            .map_err(ToolError::from)
     }
 
     #[must_use]
@@ -643,8 +643,10 @@ pub enum ToolError {
     NotFound(String),
     #[error("tool not authorized: {0}")]
     NotAuthorized(String),
+    /// An engine refusal. Build it with `ToolError::from`, which answers a refused source as
+    /// [`ToolError::memory_not_found`].
     #[error("{0}")]
-    Protocol(#[from] crate::error::ProtocolError),
+    Protocol(crate::error::ProtocolError),
     #[error("layering violation: {0}")]
     LayeringViolation(String),
     #[error("storage: {0}")]

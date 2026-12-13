@@ -593,8 +593,7 @@ async fn goal_set(ctx: ToolCtx, args: GoalSetArgs) -> Result<GoalWriteOutput, To
     let (named, names_another_store) = local_evidence(&ctx, &args.evidence)?;
     let motivated_by = resolve_goal_motivations(&ctx, &args.motivated_by)?;
     let topology = |evidence| {
-        GoalTopologyWrite::new(motivated_by.clone(), Vec::new(), evidence)
-            .map_err(ToolError::Protocol)
+        GoalTopologyWrite::new(motivated_by.clone(), Vec::new(), evidence).map_err(ToolError::from)
     };
     let request_id = IdempotencyKey::optional_or_generated("goal_set", args.idempotency_key)
         .map_err(ToolError::InvalidInput)?;
@@ -614,7 +613,7 @@ async fn goal_set(ctx: ToolCtx, args: GoalSetArgs) -> Result<GoalWriteOutput, To
         if let Some(replay) = engine
             .goal_create_replay(ctx.authz(), &request)
             .await
-            .map_err(ToolError::Protocol)?
+            .map_err(ToolError::from)?
         {
             return Ok(format_goal_write_output(space.owner, &replay));
         }
@@ -623,7 +622,7 @@ async fn goal_set(ctx: ToolCtx, args: GoalSetArgs) -> Result<GoalWriteOutput, To
     let outcome = engine
         .create_goal_from_payload_write(ctx.authz(), &request)
         .await
-        .map_err(ToolError::Protocol)?;
+        .map_err(ToolError::from)?;
     Ok(format_goal_write_output(space.owner, &outcome))
 }
 
@@ -671,7 +670,7 @@ async fn goal_grant_access(
             memory_id: None,
             series: None,
         })
-        .map_err(ToolError::Protocol)
+        .map_err(ToolError::from)
 }
 
 async fn goal_revoke_access(
@@ -692,7 +691,7 @@ async fn goal_revoke_access(
             memory_id: None,
             series: None,
         })
-        .map_err(ToolError::Protocol)
+        .map_err(ToolError::from)
 }
 
 async fn goal_publish(
@@ -717,7 +716,7 @@ async fn goal_publish(
             memory_id: Some(a.memory_id),
             series: None,
         })
-        .map_err(ToolError::Protocol)
+        .map_err(ToolError::from)
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -743,7 +742,7 @@ async fn goal_unpublish(
             memory_id: Some(a.memory_id),
             series: None,
         })
-        .map_err(ToolError::Protocol)
+        .map_err(ToolError::from)
 }
 
 async fn goal_bind_work(
@@ -767,7 +766,7 @@ async fn goal_bind_work(
             memory_id: None,
             series: Some(a.series),
         })
-        .map_err(ToolError::Protocol)
+        .map_err(ToolError::from)
 }
 
 async fn goal_unbind_work(
@@ -791,7 +790,7 @@ async fn goal_unbind_work(
             memory_id: None,
             series: Some(a.series),
         })
-        .map_err(ToolError::Protocol)
+        .map_err(ToolError::from)
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -887,7 +886,7 @@ async fn goal_transition(
             },
         )
         .await
-        .map_err(ToolError::Protocol)?;
+        .map_err(ToolError::from)?;
     Ok(format_goal_write_output(owner, &outcome))
 }
 
@@ -931,7 +930,7 @@ async fn goal_mark_achieved(
         if let Some(replay) = engine
             .goal_mark_achieved_replay(ctx.authz(), &request)
             .await
-            .map_err(ToolError::Protocol)?
+            .map_err(ToolError::from)?
         {
             return Ok(format_goal_write_output(owner, &replay));
         }
@@ -940,7 +939,7 @@ async fn goal_mark_achieved(
     let outcome = engine
         .mark_goal_achieved(ctx.authz(), &request)
         .await
-        .map_err(ToolError::Protocol)?;
+        .map_err(ToolError::from)?;
     Ok(format_goal_write_output(owner, &outcome))
 }
 
@@ -1010,7 +1009,7 @@ async fn goal_modify(ctx: ToolCtx, args: GoalModifyArgs) -> Result<GoalWriteOutp
         if let Some(replay) = engine
             .goal_modify_replay(ctx.authz(), &request)
             .await
-            .map_err(ToolError::Protocol)?
+            .map_err(ToolError::from)?
         {
             return Ok(format_goal_write_output(owner, &replay));
         }
@@ -1019,7 +1018,7 @@ async fn goal_modify(ctx: ToolCtx, args: GoalModifyArgs) -> Result<GoalWriteOutp
     let outcome = engine
         .modify_goal(ctx.authz(), &request)
         .await
-        .map_err(ToolError::Protocol)?;
+        .map_err(ToolError::from)?;
     Ok(format_goal_write_output(owner, &outcome))
 }
 
@@ -1076,8 +1075,8 @@ async fn goal_decompose(
         .await?
         .owner;
     let motivated_by = resolve_goal_motivations(&ctx, &args.motivated_by)?;
-    let topology = GoalTopologyWrite::new(motivated_by, Vec::new(), Vec::new())
-        .map_err(ToolError::Protocol)?;
+    let topology =
+        GoalTopologyWrite::new(motivated_by, Vec::new(), Vec::new()).map_err(ToolError::from)?;
     let mut children = Vec::with_capacity(args.children.len());
     let mut names_another_store = false;
     for (index, child) in args.children.iter().enumerate() {
@@ -1108,7 +1107,7 @@ async fn goal_decompose(
         engine
             .goal_decompose_replay(ctx.authz(), &request)
             .await
-            .map_err(ToolError::Protocol)?
+            .map_err(ToolError::from)?
     } else {
         None
     };
@@ -1123,7 +1122,7 @@ async fn goal_decompose(
         engine
             .decompose_goal(ctx.authz(), &request)
             .await
-            .map_err(ToolError::Protocol)?
+            .map_err(ToolError::from)?
     };
     Ok(GoalDecomposeOutput {
         parent_goal: parent.into_inner().to_string(),

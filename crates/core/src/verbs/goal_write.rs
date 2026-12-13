@@ -11,8 +11,8 @@ use crate::{
 
 /// The in-transaction refusal of goal evidence whose memory row the owner
 /// transaction cannot see: absent, forgotten (owner reads hide it), or gone
-/// since the entry gate. The engine answers it as `entry not found`, the
-/// answer an unknown id gets at the gate.
+/// since the entry gate. The engine answers it with the gate's `not_found`
+/// code; storage does not say which memory, so the answer names none.
 pub const EVIDENCE_DOES_NOT_EXIST: &str = "evidence does not exist";
 
 /// The lifecycle state of a Goal version: `Proxiima.Goals.GoalState`.

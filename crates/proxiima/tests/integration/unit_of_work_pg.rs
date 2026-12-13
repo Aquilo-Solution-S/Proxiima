@@ -347,8 +347,11 @@ async fn typed_goal_pending_foreign_perspective_rejects_cross_owner_assignment()
             ))
             .await
             .expect_err("pending foreign Perspective must be rejected");
-        assert_eq!(error.code, ErrorCode::Forbidden);
-        assert_eq!(error.message, "entry not found");
+        assert_eq!(error.code, ErrorCode::NotFound);
+        assert_eq!(
+            error.message,
+            format!("memory {foreign_perspective_id} not found")
+        );
         drop(uow);
 
         let missing_memory: i64 = sqlx::query_scalar(

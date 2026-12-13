@@ -25,6 +25,18 @@ pub enum ToolErrorKind {
     Internal,
 }
 
+impl From<crate::error::ProtocolError> for ToolError {
+    /// The one conversion of an engine refusal: a source the engine refused is answered as every
+    /// memory the caller does not read is, local or of another store
+    /// (`Proxiima.Edges.refusal_discloses_no_existence`).
+    fn from(err: crate::error::ProtocolError) -> Self {
+        match err.unreadable_source() {
+            Some(memory) => Self::memory_not_found(memory.into_inner()),
+            None => Self::Protocol(err),
+        }
+    }
+}
+
 impl ToolError {
     /// The one answer for a memory the caller does not read: a memory that does not exist and one
     /// the caller may not see are indistinguishable.
@@ -142,6 +154,22 @@ impl ToolError {
 #[cfg(test)]
 mod tests {
     use super::{ToolError, ToolErrorKind};
+
+    /// The engine's refused source reaches the client as every unreadable memory does: the
+    /// conversion, not the engine's own rendering, decides the text.
+    #[test]
+    fn a_refused_source_converts_to_memory_not_found() {
+        let memory = crate::MemoryId::new(uuid::Uuid::from_u128(0x0828));
+        let converted = ToolError::from(crate::error::ProtocolError::source_not_found(memory));
+        let answer = ToolError::memory_not_found(memory.into_inner());
+        assert_eq!(converted.kind(), ToolErrorKind::NotFound);
+        assert_eq!(converted.kind(), answer.kind());
+        assert_eq!(converted.client_message(), answer.client_message());
+        assert_eq!(
+            converted.client_message(),
+            "memory 00000000-0000-0000-0000-000000000828 not found"
+        );
+    }
 
     #[test]
     fn unavailable_message_reaches_caller_verbatim() {

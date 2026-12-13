@@ -631,7 +631,7 @@ impl EpisodeWrite<'_> {
             let motivated_by = resolve_goal_motivations(ctx, &self.slots, &item.motivated_by)?;
             let topology = |evidence| {
                 GoalTopologyWrite::new(motivated_by.clone(), Vec::new(), evidence)
-                    .map_err(ToolError::Protocol)
+                    .map_err(ToolError::from)
             };
             let request_id = match key {
                 Some(key) => key,
@@ -709,7 +709,7 @@ fn map_bound_fact_error(err: crate::error::ProtocolError, kind: &str, pin: bool)
     if pin && err.code == ErrorCode::IdempotencyConflict {
         return bound_replay_refusal(kind, "row");
     }
-    ToolError::Protocol(err)
+    ToolError::from(err)
 }
 
 fn map_bound_derived_error(err: crate::error::ProtocolError, kind: &str, pin: bool) -> ToolError {
@@ -783,8 +783,8 @@ async fn resolve_goal_evidence(
 }
 
 fn slot_evidence(slot: &Slot) -> Result<MemoryId, ToolError> {
-    // A forgotten replay slot needs no case here: storage refuses it and the
-    // unit of work answers "entry not found".
+    // A forgotten replay slot needs no case here: storage refuses it as
+    // Goal evidence that is not there.
     match slot.class {
         MemoryKind::Fact | MemoryKind::Abstraction => Ok(slot.id),
         MemoryKind::Perspective => Err(ToolError::InvalidInput(

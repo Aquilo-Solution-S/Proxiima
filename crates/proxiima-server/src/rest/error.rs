@@ -266,12 +266,9 @@ mod tests {
     }
 
     fn protocol(code: ErrorCode) -> ToolInvocationError {
-        ToolInvocationError::Tool(ToolError::Protocol(ProtocolError {
-            code,
-            message: "boom".into(),
-            request_id: None,
-            existing: None,
-        }))
+        let mut err = ProtocolError::internal("boom");
+        err.code = code;
+        ToolInvocationError::Tool(ToolError::Protocol(err))
     }
 
     #[test]

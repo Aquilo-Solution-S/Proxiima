@@ -687,8 +687,10 @@ async fn replaying_a_derived_write_after_forget_answers_forgotten_and_does_not_r
 }
 
 /// Goal evidence and a goal's target Perspective that name a forgotten
-/// memory are refused exactly as an unknown id is: `entry not found`.
+/// memory are refused with an unknown id's code, `not_found`. Storage refuses
+/// forgotten evidence without saying which, so only the absent id is named.
 #[tokio::test]
+#[expect(clippy::too_many_lines, reason = "one fixture, evidence then target")]
 async fn goal_evidence_naming_a_forgotten_memory_is_refused_as_absent() {
     let split_db = clone_split_core_db("proxiima_goal_forgotten_evidence")
         .await
@@ -766,10 +768,16 @@ async fn goal_evidence_naming_a_forgotten_memory_is_refused_as_absent() {
         )
         .await
         .expect_err("absent evidence is refused");
-        assert_eq!(observed(&cited, &gone), observed(&missing, &absent));
-        assert!(
-            format!("{cited:?}").contains("entry not found"),
+        assert_eq!(
+            cited.kind(),
+            proxiima::CoreMcpErrorKind::NotFound,
             "{cited:?}"
+        );
+        assert!(
+            missing
+                .to_string()
+                .ends_with(&format!("memory {absent} not found")),
+            "{missing:?}"
         );
 
         let absent = absent_local_id(&gone_target)?;
@@ -796,7 +804,7 @@ async fn goal_evidence_naming_a_forgotten_memory_is_refused_as_absent() {
 }
 
 /// #513: Goal evidence may be a Fact, so a forgotten Fact is refused on set,
-/// modify and decompose exactly as an unknown id is (`entry not found`),
+/// modify and decompose with an unknown id's code (`not_found`),
 /// each after a live-Fact control that is accepted.
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // one fixture, three goal writes
@@ -876,11 +884,13 @@ async fn goal_evidence_naming_a_forgotten_fact_is_refused_as_absent() {
         };
         let parity = |cited: proxiima::CoreMcpError,
                       missing: proxiima::CoreMcpError,
-                      gone: &str,
                       absent: &str,
                       what: &str| {
-            assert_eq!(observed(&cited, gone), observed(&missing, absent), "{what}");
-            assert!(format!("{cited:?}").contains("entry not found"), "{what}: {cited:?}");
+            assert_eq!(cited.kind(), proxiima::CoreMcpErrorKind::NotFound, "{what}: {cited:?}");
+            assert!(
+                missing.to_string().ends_with(&format!("memory {absent} not found")),
+                "{what}: {missing:?}"
+            );
         };
 
         // set
@@ -890,7 +900,7 @@ async fn goal_evidence_naming_a_forgotten_fact_is_refused_as_absent() {
         let absent = absent_local_id(&gone)?;
         let cited = set_goal(gone.clone(), "ff-set-gone").await.expect_err("set gone");
         let missing = set_goal(absent.clone(), "ff-set-absent").await.expect_err("set absent");
-        parity(cited, missing, &gone, &absent, "set");
+        parity(cited, missing, &absent, "set");
 
         // modify
         let gone = handle(remember("ff modify").await?)?;
@@ -904,7 +914,7 @@ async fn goal_evidence_naming_a_forgotten_fact_is_refused_as_absent() {
         let missing = modify_goal(head.clone(), absent.clone(), "ff-mod-absent")
             .await
             .expect_err("modify absent");
-        parity(cited, missing, &gone, &absent, "modify");
+        parity(cited, missing, &absent, "modify");
 
         // decompose
         let gone = handle(remember("ff decompose").await?)?;
@@ -918,7 +928,7 @@ async fn goal_evidence_naming_a_forgotten_fact_is_refused_as_absent() {
         let missing = decompose_goal(parent.clone(), absent.clone(), "ff-dec-absent")
             .await
             .expect_err("decompose absent");
-        parity(cited, missing, &gone, &absent, "decompose");
+        parity(cited, missing, &absent, "decompose");
         built.shutdown().await;
         Ok(())
     }
@@ -1312,7 +1322,10 @@ async fn an_episode_replay_over_a_forgotten_remembered_fact_answers_as_a_replay(
         let refused = call("core_derive", standalone_args)
             .await
             .expect_err("a forgotten source id reads as absent");
-        assert!(refused.to_string().contains("entry not found"), "{refused}");
+        assert!(
+            refused.to_string().ends_with(&format!("memory {fact} not found")),
+            "{refused}"
+        );
         assert!(standalone["handle"].is_string());
 
         // A new derive over the forgotten Fact is still refused.
@@ -1333,7 +1346,7 @@ async fn an_episode_replay_over_a_forgotten_remembered_fact_answers_as_a_replay(
 
 /// #488 review r4: a slot that replayed a forgotten memory answers only its
 /// own replay. A NEW stance in the same episode naming that slot
-/// (`remember:N`, `derive` or `stance:N`) is refused as `entry not found`
+/// (`remember:N`, `derive` or `stance:N`) is refused as `not_found`
 /// and no live row comes to pin the forgotten memory. An identical replay of
 /// an episode whose stance subject was forgotten afterwards still answers.
 #[tokio::test]
@@ -1381,7 +1394,7 @@ async fn a_new_stance_on_a_forgotten_replay_slot_is_refused() {
         let refused = |result: Result<serde_json::Value, proxiima::CoreMcpError>, what: &str| {
             match result {
                 Ok(value) => panic!("{what}: a new stance pinned a forgotten slot: {value}"),
-                Err(err) => assert!(err.to_string().contains("entry not found"), "{what}: {err}"),
+                Err(err) => assert_eq!(err.kind(), proxiima::CoreMcpErrorKind::NotFound, "{what}: {err}"),
             }
         };
 
@@ -1454,8 +1467,7 @@ async fn a_new_stance_on_a_forgotten_replay_slot_is_refused() {
 
 /// #488 follow-up: a new Goal in an episode whose evidence (`derive`) or
 /// target (`stance:N`) names a slot that replayed a forgotten memory is
-/// refused like a new stance or derive on that slot: `entry not found`, not
-/// "evidence does not exist". No live row comes to pin the forgotten memory.
+/// refused like a new stance or derive on that slot, as `not_found`. No live row comes to pin the forgotten memory.
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // one fixture, three slot kinds and controls
 async fn a_new_goal_on_a_forgotten_replay_slot_says_entry_not_found() {
@@ -1517,7 +1529,11 @@ async fn a_new_goal_on_a_forgotten_replay_slot_says_entry_not_found() {
         let refused =
             |result: Result<serde_json::Value, proxiima::CoreMcpError>, what: &str| match result {
                 Ok(value) => panic!("{what}: a new goal pinned a forgotten slot: {value}"),
-                Err(err) => assert!(err.to_string().contains("entry not found"), "{what}: {err}"),
+                Err(err) => assert_eq!(
+                    err.kind(),
+                    proxiima::CoreMcpErrorKind::NotFound,
+                    "{what}: {err}"
+                ),
             };
 
         // Evidence `derive` replays a forgotten Abstraction.
