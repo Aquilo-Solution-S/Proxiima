@@ -3251,8 +3251,21 @@ async fn a_replayed_goal_write_reads_no_other_store() {
         };
         let goal = set("achieve-me").await?["handle"].clone();
         let parent = set("decompose-me").await?["handle"].clone();
+        let revised = set("modify-me").await?["handle"].clone();
         let evidence = serde_json::json!([basis.to_string()]);
         let writes = [
+            // A modify that supplies another store's id answers its exact
+            // retry from the stored result before reading that store
+            // (`Proxiima.Goals.requestReplay`).
+            (
+                "core_goal",
+                serde_json::json!({
+                    "action": "modify", "goal": revised,
+                    "schema_id": "core/simple-text-v1", "title": "revised",
+                    "text": "revised", "body": {},
+                    "evidence": evidence, "idempotency_key": "modify-once",
+                }),
+            ),
             (
                 "core_goal",
                 serde_json::json!({

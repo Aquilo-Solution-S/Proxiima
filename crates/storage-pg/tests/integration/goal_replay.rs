@@ -900,9 +900,9 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
         assert!(matches!(fresh, StorageError::ConstraintViolation(_)));
         assert_eq!(replay_state(&pg, owner).await?, achieve_before);
 
-        // Modify: omitted evidence states nothing
-        // (`Proxiima.Goals.evidenceStatement`). Replay must not load the
-        // now-retired target, and a fresh modify neither reads nor copies it.
+        // Modify: a supplied evidence list is checked when the request is
+        // admitted. Replay must not load the now-retired target the committed
+        // request named, and a fresh modify naming it is refused.
         let modify_assignment = ingest_grounded_perspective(&pg, &permit).await?;
         let modify_evidence = pg
             .ingest_fact_atomic(&permit, &memory_draft(MemoryKind::Fact), None)
@@ -933,7 +933,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                     authorship: GoalAuthorship::User,
                     request_id: IdempotencyKey::new("replay-modify")?,
                     context: context(&registry),
-                    evidence: None,
+                    evidence: Some(vec![GoalEvidenceRef::new(modify_evidence.memory_id)]),
                 },
                 GoalEditPermit::Owner(&permit),
             )
@@ -950,7 +950,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                     authorship: GoalAuthorship::User,
                     request_id: IdempotencyKey::new("replay-modify")?,
                     context: context(&registry),
-                    evidence: None,
+                    evidence: Some(vec![GoalEvidenceRef::new(modify_evidence.memory_id)]),
                 },
                 GoalEditPermit::Owner(&permit),
             )
@@ -966,7 +966,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                     authorship: GoalAuthorship::User,
                     request_id: IdempotencyKey::new("replay-modify")?,
                     context: context(&registry),
-                    evidence: None,
+                    evidence: Some(vec![GoalEvidenceRef::new(modify_evidence.memory_id)]),
                 },
                 GoalEditPermit::Owner(&permit),
             )
@@ -983,22 +983,14 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                     authorship: GoalAuthorship::User,
                     request_id: IdempotencyKey::new("replay-modify-fresh")?,
                     context: context(&registry),
-                    evidence: None,
+                    evidence: Some(vec![GoalEvidenceRef::new(modify_evidence.memory_id)]),
                 },
                 GoalEditPermit::Owner(&permit),
             )
-            .await?;
-        assert!(!fresh.idempotent_replay);
-        let fresh_row: Vec<uuid::Uuid> =
-            sqlx::query_scalar("SELECT evidence_t FROM proxiima_core.goal WHERE t = $1")
-                .bind(fresh.goal_id.into_inner())
-                .fetch_one(pg.pool_for_tests())
-                .await?;
-        assert!(
-            fresh_row.is_empty(),
-            "a fresh modify that omits evidence copies none of the forgotten target"
-        );
-        assert_ne!(replay_state(&pg, owner).await?, modify_before);
+            .await
+            .expect_err("a fresh modify must require live supplied evidence");
+        assert!(matches!(fresh, StorageError::ConstraintViolation(_)));
+        assert_eq!(replay_state(&pg, owner).await?, modify_before);
 
         // Decompose is one all-or-nothing replay set. It remains replayable
         // after its parent loses the active head and child targets retire;
