@@ -856,6 +856,29 @@ class Calls(unittest.TestCase):
         self.assertEqual([call["name"] for call in self.called()],
                          ["core_record_utterance_batch", "core_record_utterance", "core_record_utterance"])
 
+    def test_a_batch_too_large_for_the_server_is_split_down_to_a_write_that_is_refused(self):
+        too_large = (413, {}, b"")
+        stored = lambda number, count: reply(number, structuredContent={"results": [{"handle": "h"}] * count})
+        server = self.signed_in(too_large, stored(2, 2), too_large, reply(4, structuredContent={"handle": "h"}), too_large)
+        self.assertEqual(server.write(self.writes("one", "two", "three", "four")),
+                         [(Outcome.WRITTEN, "")] * 3 + [(Outcome.REFUSED, "too large for the server (http 413)")])
+        self.assertEqual([[turn["text"] for turn in call["arguments"].get("turns", [call["arguments"]])] for call in self.called()],
+                         [["one", "two", "three", "four"], ["one", "two"], ["three", "four"], ["three"], ["four"]])
+
+    def test_a_single_write_too_large_for_the_server_is_refused_not_tried_later(self):
+        server = self.signed_in((413, {}, b""))
+        self.assertEqual(server.write(self.writes("one")), [(Outcome.REFUSED, "too large for the server (http 413)")])
+
+    def test_a_batch_call_whose_byte_limit_is_not_said_is_named_once_and_writes_go_one_a_call(self):
+        batch = {"name": "core_record_utterance_batch", "inputSchema": {"properties": {"turns": {"maxItems": 100}}}}
+        server = self.signed_in(reply(1), (202, {}, b""), reply(3, tools=[{"name": "core_record_utterance"}, batch]))
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            self.assertIsNone(server.bounds.batch)
+            self.assertIsNone(server.bounds.batch)
+        self.assertEqual(said.getvalue().count("core_record_utterance_batch"), 1, said.getvalue())
+        self.assertIn("one turn a call", said.getvalue())
+
     def test_a_batch_answer_without_a_stored_result_for_each_write_is_tried_later(self):
         for results in ([{"handle": "h-1"}], [{"handle": "h-1"}, {"status": "held"}], "odd"):
             with self.assertRaises(TryLater, msg=results):
@@ -1154,6 +1177,22 @@ class Sending(unittest.TestCase):
         self.assertEqual(self.send(ends=75), ["first", "y" * 10])
         self.assertEqual(self.server.calls, [["first", "y" * 10], ["z" * 10]])
         self.assertEqual(self.send(), ["y" * 10, "z" * 10])
+
+    def test_a_lone_surrogate_in_a_turn_is_replaced_and_the_send_goes_on(self):
+        for batch in (None, conversations.Batch(items=10, bytes=10**6)):
+            self.server = Taking(batch)
+            self.say("half \ud83d of a pair", session=f"s-{batch is None}")
+            self.say("after it", session=f"s-{batch is None}")
+            self.assertEqual(self.send(since=0.0), ["half \ufffd of a pair", "after it"])
+
+    def test_an_answer_copied_within_one_batch_is_pointed_to_and_a_resend_sends_the_same(self):
+        self.server = Taking(conversations.Batch(items=10, bytes=10**6))
+        self.say(self.LONG, session="builder", kind="assistant")
+        self.say("the builder said: " + self.LONG)
+        pointed = [self.LONG, "the builder said: [copy of an answer in claude-code/builder]"]
+        self.assertEqual(self.send(since=0.0), pointed)
+        self.assertEqual(self.server.calls, [[self.LONG], [pointed[1]]])
+        self.assertEqual(self.send(since=86400.0), pointed)
 
     def test_a_refused_write_in_a_batch_leaves_its_answer_unheld(self):
         self.server = Taking(conversations.Batch(items=10, bytes=10**6))

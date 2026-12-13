@@ -656,13 +656,18 @@ class Answers:
             at += 1
         return (dataclasses.replace(turn, text="".join(kept) + text[start:]) if copies else turn), copies
 
+    def head_of(self, turn: Turn) -> str | None:
+        """The characters that find `turn` elsewhere, or None where it is not looked for."""
+        return turn.text[: self.head] if turn.speaker == "agent" and len(turn.text) >= self.shortest else None
+
     def remember(self, turn: Turn) -> None:
         """Keeps an agent's answer, as it was before its own copies were replaced, to be found
         elsewhere. A send calls it once the server holds the turn: a pointer must not name a
         turn that was never stored. A scan calls it for every answer, to count as a send whose
         every turn is taken."""
-        if turn.speaker == "agent" and len(turn.text) >= self.shortest:
-            self.seen[turn.text[: self.head]] = (len(turn.text), hashlib.sha256(turn.text.encode()).hexdigest(), turn.conversation)
+        head = self.head_of(turn)
+        if head is not None:
+            self.seen[head] = (len(turn.text), hashlib.sha256(turn.text.encode()).hexdigest(), turn.conversation)
 
     def save(self) -> None:
         if self.path:
@@ -686,6 +691,14 @@ def complete_lines(path: str, offset: int) -> Iterator[tuple[bytes, int]]:
             yield raw, offset
 
 
+def encodable(turn: Turn) -> Turn:
+    """`turn` with each lone surrogate, half a pair JSON can carry and UTF-8 cannot, replaced
+    by U+FFFD, so that every later step can encode it."""
+    def whole(value: object) -> object:
+        return value.encode("utf-16", "surrogatepass").decode("utf-16", "replace") if isinstance(value, str) else value
+    return Turn(*(whole(getattr(turn, field.name)) for field in dataclasses.fields(Turn)))
+
+
 def turns_of(reader: Reader, offset: int, skipped: collections.Counter, settings: Settings = Settings(),
              applied: collections.Counter | None = None) -> Iterator[tuple[Turn | None, int]]:
     """The turns of a reader's file from `offset`, each with the offset after its line. A line
@@ -700,7 +713,7 @@ def turns_of(reader: Reader, offset: int, skipped: collections.Counter, settings
             yield None, after
             continue
         turn = reader.turn(line, after - len(raw))
-        turn = turn if isinstance(turn, Skip) else seat(turn, settings, applied)
+        turn = turn if isinstance(turn, Skip) else seat(encodable(turn), settings, applied)
         if isinstance(turn, Skip):
             skipped[turn] += 1
             yield None, after
@@ -748,6 +761,10 @@ class Declined(Exception):
 
 class Conflict(Declined):
     """It holds the call's key with other content."""
+
+
+class TooLarge(Declined):
+    """It refused the call's body as too large (HTTP 413)."""
 
 
 class LimitReached(Exception):
@@ -1119,6 +1136,8 @@ class Server:
                 self.open()
                 continue
             break
+        if status == 413:
+            raise TooLarge("too large for the server (http 413)")
         if not 200 <= status < 300:
             raise TryLater(f"http {status}")
         for name, value in answered.items():
@@ -1159,23 +1178,31 @@ class Server:
                 if not cursor:
                     break
             self._bounds = bounds_of(tools)
+            if self._bounds.batch is None and any(isinstance(t, dict) and t.get("name") == "core_record_utterance_batch"
+                                                  for t in tools):
+                print("The server lists core_record_utterance_batch, but its listing does not say how many turns and"
+                      " bytes one call takes: this run sends one turn a call.")
         return self._bounds
 
     def write(self, writes: list[Write]) -> list[tuple[Outcome, str]]:
         """Stores `writes` and says what became of each: several in one batch call, one alone.
-        A batch is atomic, so where the server refuses it each write goes again alone, under
-        the same key, to learn which the server refuses."""
+        A batch is atomic, so where the server refuses it, for what a turn is or for the size
+        of the call, each half goes again under the same keys, down to the write it refuses."""
         spaced = {"space": self.space} if self.space else {}
-        if len(writes) > 1:
-            turns = {"turns": [write.arguments() for write in writes], **spaced}
+        if len(writes) == 1:
             try:
-                return outcomes_of(self.rpc("tools/call", {"name": "core_record_utterance_batch", "arguments": turns}),
-                                   len(writes))
-            except Declined:
-                pass
-        return [outcome_of(self.rpc("tools/call", {"name": "core_record_utterance",
-                                                   "arguments": {**write.arguments(), **spaced}}))
-                for write in writes]
+                reply = self.rpc("tools/call", {"name": "core_record_utterance",
+                                                "arguments": {**writes[0].arguments(), **spaced}})
+            except TooLarge as why:
+                return [(Outcome.REFUSED, str(why))]
+            return [outcome_of(reply)]
+        turns = {"turns": [write.arguments() for write in writes], **spaced}
+        try:
+            return outcomes_of(self.rpc("tools/call", {"name": "core_record_utterance_batch", "arguments": turns}),
+                               len(writes))
+        except Declined:
+            half = len(writes) // 2
+            return self.write(writes[:half]) + self.write(writes[half:])
 
     def kept(self) -> list[tuple[str, int]]:
         """The retention this sign-in reads for turns: each space that has one, and its days. An
@@ -1297,6 +1324,13 @@ class Outbox:
                 self.flush()
         self._settle()
 
+    def before(self, turn: Turn) -> None:
+        """Sends what waits where `turn` holds the start of an answer that waits, so that the
+        answer is held, and `turn` points to it, as when each write is a call of its own."""
+        heads = (self.answers.head_of(line.turn) for line in self.lines if line.turn is not None)
+        if any(head is not None and head in turn.text for head in heads):
+            self.flush()
+
     def flush(self) -> None:
         """Sends what waits, if anything does."""
         if self.writes:
@@ -1374,6 +1408,8 @@ def run(since: float | None, server: Server | None, limit: int | None, rate: flo
                     continue
                 text, found = redact(turn.text, settings.redact)
                 turn = dataclasses.replace(turn, text=text)
+                if outbox:
+                    outbox.before(turn)
                 shown, copied = answers.without_copies(turn)
                 copies += copied
                 redacted.update(found)
