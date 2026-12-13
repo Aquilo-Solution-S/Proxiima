@@ -22,8 +22,8 @@ use super::{
 // test needs neither `rsa` nor `rand` (RUSTSEC-2023-0071: the `rsa` crate
 // ships an unfixed Marvin timing sidechannel). The test only serves the
 // public JWK from a mock IdP and resolves it; nothing signs here.
-pub(super) const TEST_JWK_N: &str = "vcvNMtDvpJExXOyytyqUOWhX2sxa-Xtxd4KmfJ05-iPgT_RiyZzx3UoTuJYtvDCCRcXKU13Rn8cIc0ushWlKpLDW08U4r9bBVctcajpnOumCcuIvnM1_HEiM-WuYPRFk0I5h--ueLA0KhIfPs0ORLpqsvF0XIuL6_uZtObrH9wxPMmG4r5Hh7h3Gm5PchY0R8H7VrEOm79fnra7OGg5nh7XkmStnZnwozODW0FFnpW-kMeCK2-2fzmSWg1A_clFdicji1-xIvk7Wog9CVsZZK9iRHgAIxmsU-Iawb_Wwlwuu-_gIZWFkund24iA2qLktFx_39CORZqfFRNiIsHSvIQ";
-pub(super) const TEST_JWK_E: &str = "AQAB";
+pub(crate) const TEST_JWK_N: &str = "vcvNMtDvpJExXOyytyqUOWhX2sxa-Xtxd4KmfJ05-iPgT_RiyZzx3UoTuJYtvDCCRcXKU13Rn8cIc0ushWlKpLDW08U4r9bBVctcajpnOumCcuIvnM1_HEiM-WuYPRFk0I5h--ueLA0KhIfPs0ORLpqsvF0XIuL6_uZtObrH9wxPMmG4r5Hh7h3Gm5PchY0R8H7VrEOm79fnra7OGg5nh7XkmStnZnwozODW0FFnpW-kMeCK2-2fzmSWg1A_clFdicji1-xIvk7Wog9CVsZZK9iRHgAIxmsU-Iawb_Wwlwuu-_gIZWFkund24iA2qLktFx_39CORZqfFRNiIsHSvIQ";
+pub(crate) const TEST_JWK_E: &str = "AQAB";
 
 fn test_key() -> Arc<jsonwebtoken::DecodingKey> {
     Arc::new(
@@ -273,7 +273,7 @@ async fn a_cancelled_fetch_leaves_no_cooldown() {
             request = received.recv() => request.expect("the issuer received the request"),
         };
         let state = resolver.state.read().await;
-        assert!(state.attempted_at.is_none() && state.unreachable.is_none());
+        assert!(state.attempted_at.is_none() && state.last_failure.is_none());
     }
     server.abort();
 }
@@ -513,9 +513,10 @@ async fn discovery_issuer_mismatch_preserves_only_previously_cached_keys() {
     assert!(Arc::ptr_eq(&returned, &cached));
     assert_eq!(server.discovery_fetches.load(Ordering::SeqCst), 1);
     assert_eq!(server.jwks_fetches.load(Ordering::SeqCst), 0);
+    // The cooldown replays the failed attempt's class, not an unknown kid.
     assert!(matches!(
         resolver.key_at("k1", now).await,
-        Err(KeyError::UnknownKid)
+        Err(KeyError::Config(_))
     ));
     assert_eq!(cached_kids(&resolver).await, ["old"]);
 }
@@ -577,7 +578,9 @@ async fn plaintext_nonloopback_redirect_is_rejected_before_request() {
 
 /// Serves `jwks` from a loopback mock `IdP`, counting `/keys` fetches.
 /// Returns `(issuer, fetch_counter, server_handle)`.
-async fn spawn_mock_idp(jwks: String) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+pub(crate) async fn spawn_mock_idp(
+    jwks: String,
+) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind test listener");
@@ -978,7 +981,8 @@ async fn jwks_without_addressable_rsa_keys_is_rejected() {
         server.abort();
 
         assert!(matches!(result, Err(KeyError::Parse(_))));
-        assert!(matches!(absent, Err(KeyError::UnknownKid)));
+        // The second lookup is inside the cooldown: it replays the failure.
+        assert!(matches!(absent, Err(KeyError::Parse(_))));
         assert!(cached_kids(&resolver).await.is_empty());
         assert_eq!(fetches.load(Ordering::SeqCst), 1);
     }
@@ -1137,6 +1141,44 @@ async fn an_unknown_kid_in_a_fetched_set_stays_unknown_through_the_cooldown() {
     }
     assert_eq!(fetches.load(Ordering::SeqCst), 1);
     server.abort();
+}
+
+/// A fetch that fails leaves its class on record for the whole cooldown:
+/// a lookup the cooldown refuses to fetch for is not an unknown kid, whatever
+/// way the attempt failed, and no second request goes out.
+#[tokio::test]
+async fn a_failed_fetch_keeps_its_class_through_the_cooldown() {
+    for body in ["not json", "[]"] {
+        let (issuer, fetches, server) = spawn_mock_idp(body.to_owned()).await;
+        let resolver = HttpJwksResolver::new(issuer.clone(), Some(format!("{issuer}/keys")))
+            .expect("loopback http allowed in tests");
+
+        let first = resolver.key_for("k1").await.expect_err("no key set");
+        let second = resolver.key_for("k1").await.expect_err("inside cooldown");
+        assert!(matches!(first, KeyError::Parse(_)), "{body}: {first:?}");
+        assert_eq!(second, first, "{body}: the cooldown replays the failure");
+        assert_eq!(fetches.load(Ordering::SeqCst), 1, "{body}");
+        server.abort();
+    }
+
+    let server = spawn_discovery_idp(|_| Some(serde_json::json!("http://another.example"))).await;
+    let resolver = HttpJwksResolver::new(server.issuer.clone(), None).expect("issuer");
+    let first = resolver.key_for("k1").await.expect_err("no key set");
+    let second = resolver.key_for("k1").await.expect_err("inside cooldown");
+    assert!(matches!(first, KeyError::Config(_)), "{first:?}");
+    assert_eq!(second, first);
+    assert_eq!(server.discovery_fetches.load(Ordering::SeqCst), 1);
+
+    let (issuer, fetches, failing) = spawn_failing_jwks().await;
+    let resolver = HttpJwksResolver::new(issuer.clone(), Some(format!("{issuer}/keys")))
+        .expect("loopback http allowed in tests");
+    let first = resolver.key_for("k1").await.expect_err("no key set");
+    let second = resolver.key_for("k1").await.expect_err("inside cooldown");
+    assert!(matches!(first, KeyError::Fetch(_)), "{first:?}");
+    assert_eq!(second, first);
+    assert_eq!(fetches.load(Ordering::SeqCst), 1);
+    failing.abort();
+    server.task.abort();
 }
 
 /// The bound holds when the attempt ends, not when the lookup began.

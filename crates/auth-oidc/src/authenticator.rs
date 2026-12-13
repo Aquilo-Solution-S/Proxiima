@@ -94,8 +94,11 @@ pub enum OidcRejection {
     MissingKeyId,
     #[error("no verification key for kid {kid:?}: {reason}")]
     UnknownKey { kid: String, reason: String },
-    /// The issuer's key set could not be fetched, so no key resolved. The
-    /// token may be fine; a host answers "try again", not "sign in again".
+    /// The issuer's key set could not be used, so no key resolved: the fetch
+    /// failed, the document is not a key set, or discovery named an unusable
+    /// key endpoint. A usable set that lacks the token's `kid` is
+    /// [`Self::UnknownKey`] instead. The token may be fine; a host answers
+    /// "try again", not "sign in again".
     #[error("key set unavailable: {reason}")]
     KeySetUnavailable { reason: String },
     #[error("token algorithm is not one the verification key's type accepts")]
@@ -135,7 +138,7 @@ pub enum OidcRejection {
 
 impl From<OidcRejection> for AuthError {
     fn from(rejection: OidcRejection) -> Self {
-        // Only a key fetch that did not happen is the issuer's outage, not
+        // Only a key set that could not be used is the issuer's outage, not
         // the token's fault; each other refusal is about the token itself.
         match rejection {
             OidcRejection::KeySetUnavailable { .. } => Self::Unavailable,
@@ -293,13 +296,15 @@ impl OidcTokenValidator {
         check_token_type(header.typ.as_deref(), self.require_access_token_typ)?;
         let kid = header.kid.ok_or(OidcRejection::MissingKeyId)?;
         let key = self.keys.key_for(&kid).await.map_err(|err| match err {
-            KeyError::Fetch(reason) => OidcRejection::KeySetUnavailable { reason },
-            KeyError::UnknownKid | KeyError::Parse(_) | KeyError::Config(_) => {
-                OidcRejection::UnknownKey {
-                    reason: err.to_string(),
-                    kid,
-                }
+            // No usable key set, whatever the reason: the lookup says
+            // nothing about the token's `kid`.
+            KeyError::Fetch(reason) | KeyError::Parse(reason) | KeyError::Config(reason) => {
+                OidcRejection::KeySetUnavailable { reason }
             }
+            KeyError::UnknownKid => OidcRejection::UnknownKey {
+                reason: err.to_string(),
+                kid,
+            },
         })?;
 
         // The resolved key family sets the allowed algorithms for checking the token header.
