@@ -3724,7 +3724,7 @@ mod pg_tests {
             seed_uncovered_heads(pool, &owner, 3).await?;
 
             // Hold an advisory lock on a dedicated connection and block
-            // embedding_jobs INSERTs behind it past the 300ms budget deadline.
+            // embedding_jobs INSERTs behind it past the budget deadline.
             let mut holder = pool.acquire().await?;
             sqlx::query("SELECT pg_advisory_lock(4242, 7)")
                 .execute(&mut *holder)
@@ -3745,8 +3745,14 @@ mod pg_tests {
             .execute(pool)
             .await?;
 
+            // The shortest budget that leaves PostgreSQL's transaction
+            // timeout the whole cleanup reserve before the client deadline.
+            // A shorter one keeps a quarter of itself, and a timeout FATAL
+            // that arrives later than that (about 140 ms on a Darwin
+            // worker) loses to the client deadline: Unsettled (#861).
             let (_tx, stop) = proxiima_core::storage_ports::ReconcileStop::channel();
-            let stop = stop.with_deadline(tokio::time::Instant::now() + Duration::from_millis(300));
+            let stop =
+                stop.with_deadline_from_arm(super::super::reconcile::deadline_budget_from_arm());
             let started = tokio::time::Instant::now();
             let outcome = tokio::time::timeout(
                 Duration::from_secs(5),
@@ -3760,7 +3766,7 @@ mod pg_tests {
                 ),
             )
             .await
-            .expect("locked write must abort at the 300ms deadline, not hang")?;
+            .expect("locked write must abort at the deadline, not hang")?;
             assert!(
                 started.elapsed() < Duration::from_secs(3),
                 "transaction-local timeout returned promptly: {:?}",
@@ -4011,8 +4017,11 @@ mod pg_tests {
             .execute(pool)
             .await?;
 
+            // The shortest budget that leaves the timeout's FATAL the whole
+            // cleanup reserve (#861); still far below the 60s session timer.
             let (_tx, stop) = proxiima_core::storage_ports::ReconcileStop::channel();
-            let stop = stop.with_deadline(tokio::time::Instant::now() + Duration::from_millis(250));
+            let stop =
+                stop.with_deadline_from_arm(super::super::reconcile::deadline_budget_from_arm());
             let started = tokio::time::Instant::now();
             let outcome = tokio::time::timeout(
                 Duration::from_secs(5),
@@ -4026,7 +4035,7 @@ mod pg_tests {
                 ),
             )
             .await
-            .expect("rearmed transaction_timeout must abort near 250ms, not 60s")?;
+            .expect("rearmed transaction_timeout must abort at the budget, not 60s")?;
             assert!(
                 started.elapsed() < Duration::from_secs(3),
                 "rearmed transaction_timeout returned promptly: {:?}",

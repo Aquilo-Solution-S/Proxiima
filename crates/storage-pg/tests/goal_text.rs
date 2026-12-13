@@ -1,4 +1,12 @@
 //! Prompt and timestamp projections exercised through the Goal write and read paths.
+//!
+//! This suite owns its process. A successor of a head stamped an hour ahead
+//! raises the process-wide memory id generator to that hour, as
+//! `Proxiima.Identity.monotonicMint` requires: until the clock reaches that
+//! hour, every later id of the process takes the next counter value in it
+//! rather than the clock's millisecond. Inside the shared `integration`
+//! binary that collapsed the owner-erase goldens' timestamps under
+//! `cargo test` (#861).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

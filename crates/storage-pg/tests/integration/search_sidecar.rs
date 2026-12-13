@@ -290,16 +290,20 @@ fn docs_projection() -> MemorySearchProjection {
     }
 }
 
+/// A docs-surface row whose ids come from the generator the write path mints
+/// from, so it orders after every memory the test wrote before it whatever
+/// another test in this process did to that generator (#861).
 async fn seed_docs_note(
-    pool: &sqlx::PgPool,
+    pg: &PgStorage,
     owner: OwnerId,
     origin_t: Uuid,
     text: &str,
     tags: &[&str],
 ) -> Result<Uuid, sqlx::Error> {
+    let pool = pg.pool_for_tests();
     let owner_id = owner.into_inner();
-    let handle = Uuid::now_v7();
-    let t = Uuid::now_v7();
+    let handle = proxiima_core::new_memory_uuid(pg.store_number());
+    let t = proxiima_core::new_memory_uuid(pg.store_number());
     // Raw INSERT: no write path for a row of the synthetic proxiima_docs surface this test creates.
     sqlx::query(
         "INSERT INTO proxiima_core.memory_head (handle, kind, schema_id, owner_id, t)
@@ -636,7 +640,7 @@ async fn tagged_search_scans_spiice_sidecars() {
         create_docs_search_surface(pool).await?;
         let origin = seed_note_lang(&pg, owner, "Origin", "origin body", None, &[]).await?;
         let t = seed_docs_note(
-            pool,
+            &pg,
             owner,
             origin,
             "Antriebswelle im Getriebe",
@@ -644,7 +648,7 @@ async fn tagged_search_scans_spiice_sidecars() {
         )
         .await?;
         let other_t = seed_docs_note(
-            pool,
+            &pg,
             owner,
             origin,
             "Antriebswelle im Motor",
@@ -654,7 +658,7 @@ async fn tagged_search_scans_spiice_sidecars() {
         let other_origin =
             seed_note_lang(&pg, other_owner, "Origin", "origin body", None, &[]).await?;
         let hidden_t = seed_docs_note(
-            pool,
+            &pg,
             other_owner,
             other_origin,
             "Antriebswelle im Getriebe",
@@ -811,7 +815,7 @@ async fn spiice_lexical_functions_return_their_single_pass_rows() {
             ("Getriebe im Lager", &["shared"][..]),
             ("Lager im Motor", &["shared"][..]),
         ] {
-            seed_docs_note(pool, owner, origin, text, tags).await?;
+            seed_docs_note(&pg, owner, origin, text, tags).await?;
         }
         let per_row = docs_projection();
         let pinned = MemorySearchProjection {
@@ -1449,7 +1453,7 @@ async fn semantic_and_hybrid_respect_untagged_spiice_scope() {
             } else {
                 vec!["foreign"]
             };
-            let t = seed_docs_note(pool, owner, core_t, "foreign needle body", &tags).await?;
+            let t = seed_docs_note(&pg, owner, core_t, "foreign needle body", &tags).await?;
             seed_embedding(&pg, owner, t, &embed_vector()).await?;
             foreign.push(t);
         }
