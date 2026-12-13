@@ -191,9 +191,12 @@ pub struct MigrationGoalRow {
     pub(crate) assignment_t: Option<Uuid>,
     pub(crate) dependency_t: Vec<Uuid>,
     pub(crate) evidence_t: Vec<Uuid>,
-    /// This version's mark of a supplied empty evidence list
-    /// (`Proxiima.Goals.rowStatement`): a rewritten version keeps it, so the
-    /// evolved series replays as the source did.
+    /// This version's mark that it revises its evidence to nothing
+    /// (`Proxiima.Goals.rowStatement`). `Causa.StoredRow` names who sets it:
+    /// a modify that supplies an empty list, and a cutover that leaves a
+    /// revising version without a pin (`GoalTarget::evidence_cleared`). A
+    /// rewritten version keeps its statement, so the evolved series replays
+    /// along the memories as the source did.
     pub(crate) evidence_cleared: bool,
     pub(crate) motivated_by: Vec<Uuid>,
     pub(crate) write_act_t: Option<Uuid>,

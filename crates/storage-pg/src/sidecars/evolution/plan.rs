@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use proxiima_core::spiice::SchemaRef;
 use proxiima_core::verbs::fact_ingest::FactWriteCommand;
-use proxiima_core::verbs::goal_write::GoalPayloadWrite;
+use proxiima_core::verbs::goal_write::{GoalPayloadWrite, GoalState};
 use proxiima_core::{
     AbstractionPayload, EntityKind, FactPayload, GoalId, MemoryId, OwnerId, PerspectivePayload,
     SidecarPayload, StorageError,
@@ -149,6 +149,13 @@ pub struct MigrationGoalPins {
     pub close_fact: Option<MemoryId>,
     pub assignment: Option<MemoryId>,
     pub dependencies: Vec<GoalId>,
+    /// This version's own evidence list. A pin goes only with its memory, or
+    /// the plan is refused (`Causa.admitsEvidencePins`): keep the source's
+    /// pins (`MigrationGoal::pins`) wherever the
+    /// memory keeps its id, as often and in the same order; for a memory the
+    /// transaction gives a new id, re-point the pin to where the memory is or
+    /// leave it out; and name a memory that two pinned memories merge into
+    /// once. A version left without a pin still revises its evidence.
     pub evidence: Vec<MemoryId>,
     pub write_act: Option<MemoryId>,
     pub motivated_by: Vec<MemoryId>,
@@ -170,6 +177,19 @@ pub(crate) struct GoalTarget {
     pub series: Uuid,
     pub payload: GoalPayloadWrite,
     pub pins: MigrationGoalPins,
+}
+
+impl GoalTarget {
+    /// The stored row's cleared mark, so it keeps its source's statement
+    /// (`Proxiima.Goals.rowStatement`): the source's mark, also set where a
+    /// source row that revised its evidence is left without a pin.
+    // `Causa.evolvedStoredRow`.
+    pub(crate) fn evidence_cleared(&self) -> bool {
+        self.source.evidence_cleared
+            || (self.source.state != GoalState::Achieved
+                && !self.source.evidence_t.is_empty()
+                && self.pins.evidence.is_empty())
+    }
 }
 #[derive(Debug)]
 pub(crate) struct BlobTarget {

@@ -45,6 +45,14 @@ const V4_ID: &str = "evolution-goal-test/later-v1";
 const V4_TABLE: &str = "evolution_goal_test.goal_v4";
 const ANCHOR: i64 = 2_026_110_600_101;
 const ANCHOR_STEP: i64 = 2_026_110_600_103;
+/// After `ANCHOR`, whose owner-RLS installer classifies only the Goal
+/// sidecars: the sidecars of the evidence Facts, and the anchor of `EV_BASIS`.
+const ANCHOR_BASIS: i64 = 2_026_110_600_102;
+const BASIS_V1_TABLE: &str = "evolution_goal_test.basis_v1";
+const BASIS_V2_TABLE: &str = "evolution_goal_test.basis_v2";
+/// The source the Goal spiice ingests its evidence Facts from; one source
+/// lets two of them merge (`validate_fact_merges`).
+const BASIS_FEED: &str = "evolution-goal-test/basis-feed";
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 struct GoalV1 {
@@ -94,6 +102,77 @@ macro_rules! goal_payload {
 goal_payload!(GoalV1, V1_ID, 1, "evolution_goal_test.goal_v1");
 goal_payload!(GoalV2, V2_ID, 2, "evolution_goal_test.goal_v2");
 goal_payload!(GoalV4, V4_ID, 1, "evolution_goal_test.goal_v4");
+
+/// An evidence Fact the Goal spiice writes (#847). `fate` says what the
+/// evidence evolution (`EV_BASIS`) does with it: `stay` keeps its id,
+/// `readmit` gives it a new one and `merge` merges every such Fact into one.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct BasisV1 {
+    key: String,
+    fate: String,
+}
+/// `BasisV1` after the evidence evolution.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct BasisV2 {
+    key: String,
+    fate: String,
+}
+
+macro_rules! basis_payload {
+    ($ty:ty, $id:literal, $version:literal, $table:literal) => {
+        impl proxiima::spiice::FactPayload for $ty {
+            const SCHEMA_ID: &'static str = $id;
+            const SCHEMA_VERSION: u32 = $version;
+            const LISTENABLE: bool = true;
+            fn receipt_key(&self) -> Vec<u8> {
+                let mut key = PayloadKeyBuilder::new(Self::SCHEMA_ID, Self::SCHEMA_VERSION);
+                key.field_str("key", &self.key);
+                key.finish()
+            }
+            fn render(&self) -> String {
+                self.key.clone()
+            }
+            fn sidecar_table() -> Option<&'static str> {
+                Some($table)
+            }
+            fn json_schema() -> Option<serde_json::Value> {
+                Some(serde_json::json!({
+                    "type": "object",
+                    "required": ["key", "fate"],
+                    "properties": {"key": {"type": "string"}, "fate": {"type": "string"}}
+                }))
+            }
+        }
+        impl proxiima::spiice::PayloadProjection for $ty {
+            const KEY_FIELDS: &'static [proxiima::spiice::KeyField<Self>] = &[];
+            fn display(&self) -> proxiima::spiice::PayloadDisplay {
+                proxiima::spiice::PayloadDisplay {
+                    body: Some(self.key.clone()),
+                    ..Default::default()
+                }
+            }
+            fn durable(&self) -> Result<proxiima::spiice::DurablePayload, String> {
+                let mut b = proxiima::spiice::DurablePayloadBuilder::new();
+                b.field("key", &self.key)?.field("fate", &self.fate)?;
+                Ok(b.finish())
+            }
+        }
+    };
+}
+basis_payload!(
+    BasisV1,
+    "evolution-goal-test/basis-v1",
+    1,
+    "evolution_goal_test.basis_v1"
+);
+basis_payload!(
+    BasisV2,
+    "evolution-goal-test/basis-v2",
+    2,
+    "evolution_goal_test.basis_v2"
+);
+proxiima::spiice::pg_sidecar! { payload: BasisV1, row: BasisV1Row, kinds: [Fact], table: "evolution_goal_test.basis_v1", key: t, fields: { key => key: (text), fate => fate: (text), } }
+proxiima::spiice::pg_sidecar! { payload: BasisV2, row: BasisV2Row, kinds: [Fact], table: "evolution_goal_test.basis_v2", key: t, fields: { key => key: (text), fate => fate: (text), } }
 
 #[derive(Debug)]
 struct GoalRow {
@@ -329,6 +408,55 @@ static EV: SchemaEvolution = SchemaEvolution::new(
     "redeploy v2",
 );
 
+macro_rules! basis_contract {
+    ($surface:ident, $contract:ident, $table:expr, $constraint:literal, $version:literal) => {
+        static $surface: Surface = Surface {
+            table: $table,
+            key: KeyShape::MemoryT { column: "t" },
+            owner_column: None,
+            transfer: TransferRule::StaysOnKey,
+            erase: EraseRule::ByKey,
+            export: ExportRule::Rows,
+            import: proxiima_core::spiice::ImportRule::Taken,
+            forget: ForgetRule::DumpThenDelete,
+            lexical_language_column: None,
+            counter: CounterRule::Counted("sidecar_rows"),
+            completeness: Some(DbConstraint {
+                relation: $table,
+                name: $constraint,
+            }),
+        };
+        static $contract: SchemaContract = SchemaContract {
+            id: SchemaRef::new(SPIICE, "basis", $version),
+            kind: proxiima_core::verbs::schema::PayloadKind::Fact,
+            sidecar_table: Some($table),
+            search: SearchProjectionDecl::None {
+                why: "receipt",
+                tag_column: None,
+            },
+            embedding: EmbeddingRecipe::Never { why: "receipt" },
+            transfer: TransferRule::StaysOnKey,
+            provenance: Provenance::None,
+            surfaces: &[$surface],
+            natural_key_columns: proxiima_core::NaturalKeyDeclaration::EMPTY,
+        };
+    };
+}
+basis_contract!(SURFACE_B1, B1, BASIS_V1_TABLE, "basis_v1_t_fkey", 1);
+basis_contract!(SURFACE_B2, B2, BASIS_V2_TABLE, "basis_v2_t_fkey", 2);
+
+/// #847: one evolution whose sources are the Goal and its evidence Facts, so
+/// it can give an evidence memory a new id together with the Goal that pins it.
+static EV_BASIS: SchemaEvolution = SchemaEvolution::new(
+    "goal-and-basis-v1-to-v2",
+    &[C1, B1],
+    &[C2, B2],
+    ANCHOR_BASIS,
+    &[],
+    "change goal and evidence representation",
+    "redeploy v2",
+);
+
 static OLD_CONTRACT: SpiiceContract = SpiiceContract {
     spiice_id: SPIICE,
     ordinal: 41,
@@ -375,6 +503,82 @@ static STEP_CONTRACT: SpiiceContract = SpiiceContract {
     bespoke_erase_legs: &[],
     bespoke_transfer_legs: &[],
 };
+
+static OLD_BASIS_CONTRACT: SpiiceContract = SpiiceContract {
+    spiice_id: SPIICE,
+    ordinal: 41,
+    schemas: &[C1, B1],
+    evolutions: &[],
+    retired_facts: &[],
+    state_surfaces: &[],
+    scopes: &[],
+    kernel_surfaces: &[],
+    tools: &[],
+    resources: &[],
+    projection: ProjectionDecl::None { why: "receipt" },
+    bespoke_erase_legs: &[],
+    bespoke_transfer_legs: &[],
+};
+static NEW_BASIS_CONTRACT: SpiiceContract = SpiiceContract {
+    spiice_id: SPIICE,
+    ordinal: 41,
+    schemas: &[C2, B2],
+    evolutions: &[EV_BASIS],
+    retired_facts: &[],
+    state_surfaces: &[],
+    scopes: &[],
+    kernel_surfaces: &[],
+    tools: &[],
+    resources: &[],
+    projection: ProjectionDecl::None { why: "receipt" },
+    bespoke_erase_legs: &[],
+    bespoke_transfer_legs: &[],
+};
+
+/// The Goal spiice with its evidence Facts, before or after `EV_BASIS`.
+fn register_basis(r: &mut SpiiceRegistry, old: bool) -> Result<(), SpiiceRegistryError> {
+    r.try_add_spiice(SpiiceDescriptor {
+        spiice_id: SPIICE.into(),
+        display_name: SPIICE.into(),
+        package_version: "0".into(),
+        author: None,
+        provenance: SpiiceProvenance::Builtin,
+    })?;
+    if old {
+        r.try_add_goal_schema::<GoalV1>()?;
+        r.try_add_fact_schema::<BasisV1>()?;
+        r.try_add_contract(&OLD_BASIS_CONTRACT)
+    } else {
+        r.try_add_goal_schema::<GoalV2>()?;
+        r.try_add_fact_schema::<BasisV2>()?;
+        r.try_add_contract(&NEW_BASIS_CONTRACT)
+    }
+}
+
+/// `migrator`, then the evidence Facts' sidecars.
+fn basis_migrator() -> Migrator {
+    let mut base = migrator();
+    base.migrations.to_mut().push(
+        Migration::new(
+            ANCHOR_BASIS,
+            Cow::Borrowed("evidence sidecars"),
+            MigrationType::Simple,
+            "CREATE TABLE IF NOT EXISTS evolution_goal_test.basis_v1 (
+                 t uuid PRIMARY KEY REFERENCES proxiima_core.memory(t) ON DELETE CASCADE,
+                 key text NOT NULL, fate text NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS evolution_goal_test.basis_v2 (
+                 t uuid PRIMARY KEY REFERENCES proxiima_core.memory(t) ON DELETE CASCADE,
+                 key text NOT NULL, fate text NOT NULL
+             );
+             SELECT proxiima_core.install_sidecar('evolution_goal_test', 'basis_v1', 'evolution-goal-test');
+             SELECT proxiima_core.install_sidecar('evolution_goal_test', 'basis_v2', 'evolution-goal-test');"
+                .into_sql_str(),
+            false,
+        ),
+    );
+    base
+}
 
 fn register(r: &mut SpiiceRegistry, old: bool) -> Result<(), SpiiceRegistryError> {
     r.try_add_spiice(SpiiceDescriptor {
