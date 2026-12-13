@@ -8347,7 +8347,12 @@ stateDiagram-v2
 - substrate
 - spiice
 
-**Wire extension**: An `x-` keyword in a served input schema: the batch byte limit on the core batch tool, or any other.
+**Served tool**: The tool whose input schema carries an `x-` keyword: the conversation batch tool, or any other.
+
+- recordUtteranceBatch
+- other
+
+**Wire extension**: An `x-` keyword in a served input schema: the batch byte limit, or any other.
 
 - batchByteLimit
 - other
@@ -8483,18 +8488,22 @@ stateDiagram-v2
 
 - host resource scheme admitted: Host resource listings and reads admit only valid non-reserved schemes.
 
-| tool origin | wire extension | wire extension admitted |
-| --- | --- | --- |
-| substrate | batchByteLimit | yes |
-| substrate | other | no |
-| spiice | batchByteLimit | no |
-| spiice | other | no |
+| tool origin | served tool | wire extension | wire extension admitted |
+| --- | --- | --- | --- |
+| substrate | recordUtteranceBatch | batchByteLimit | yes |
+| substrate | recordUtteranceBatch | other | no |
+| substrate | other | batchByteLimit | no |
+| substrate | other | other | no |
+| spiice | recordUtteranceBatch | batchByteLimit | no |
+| spiice | recordUtteranceBatch | other | no |
+| spiice | other | batchByteLimit | no |
+| spiice | other | other | no |
 
-- wire extension admitted: Freeze serves the batch byte limit on the core tool and refuses every other `x-` keyword, so a client acts on no keyword a spiice declares.
+- wire extension admitted: Freeze serves the batch byte limit on the core batch tool and refuses every other `x-` keyword, so a client acts on no keyword a spiice declares.
 
 ✓ **spiice serves no wire extension**: No `x-` keyword of a spiice's schema reaches the wire.
 
-`∀ (extension : Proxiima.ToolSurface.WireExtension), Proxiima.ToolSurface.wireExtensionAdmitted Proxiima.ToolSurface.ToolOrigin.spiice extension = false`
+`∀ (tool : Proxiima.ToolSurface.ServedTool) (extension : Proxiima.ToolSurface.WireExtension), Proxiima.ToolSurface.wireExtensionAdmitted Proxiima.ToolSurface.ToolOrigin.spiice tool extension = false`
 
 ## Transport
 
