@@ -95,6 +95,114 @@ pub(super) fn plan(
     validate_blob_merges(input, &referenced_targets)?;
     validate_retained_state(input, plan, &referenced_targets)?;
     validate_goal_series(input, plan, &referenced_targets)?;
+    validate_goal_evidence(input, plan)?;
+    Ok(())
+}
+
+/// Where the memory a Goal version's evidence `pin` names is after this step:
+/// its targets when it is a source of this step; otherwise each target of the
+/// transaction's terminal mapping for it (an earlier step, or an Owner this
+/// step processed before), taken through this step; otherwise the pin itself.
+/// Memory and Goal ids are disjoint, so a mapping keyed by an evidence pin is
+/// a memory's.
+fn evidence_successors(input: &MigrationInput, plan: &MigrationPlan, pin: Uuid) -> Vec<Uuid> {
+    let through_this_step = |id: Uuid| -> Vec<Uuid> {
+        plan.mappings
+            .get(&id)
+            .map_or_else(|| vec![id], |mapping| mapping.targets().collect())
+    };
+    match input.mapped.get(&pin) {
+        Some(earlier) => earlier
+            .iter()
+            .copied()
+            .flat_map(through_this_step)
+            .collect(),
+        None => through_this_step(pin),
+    }
+}
+
+/// A Goal version's evidence pin goes only with its memory. The pins whose
+/// memory keeps its id stay, as often and in the order the source names them;
+/// every pin is where a memory the source pinned is after this step; and every
+/// other pin is named once. Checking each target against `target.source`
+/// covers every contributor, since merged contributors state the same evidence
+/// (`validate_retained_state`).
+// `Proxiima.SchemaEvolution.MappingCheck.goalEvidenceGoesWithItsMemory`, `Causa.admitsEvidencePins`.
+fn validate_goal_evidence(
+    input: &MigrationInput,
+    plan: &MigrationPlan,
+) -> Result<(), StorageError> {
+    for target in &plan.goals {
+        let source = &target.source.evidence_t;
+        let successors = source
+            .iter()
+            .map(|pin| (*pin, evidence_successors(input, plan, *pin)))
+            .collect::<HashMap<_, _>>();
+        // `Causa.keptPin`: a pin the source holds whose memory keeps its id.
+        let kept = |pin: &&Uuid| successors.get(pin).is_some_and(|after| after.contains(pin));
+        let pins = target
+            .pins
+            .evidence
+            .iter()
+            .map(|id| id.into_inner())
+            .collect::<Vec<_>>();
+
+        let source_kept = source.iter().filter(kept).collect::<Vec<_>>();
+        let target_kept = pins.iter().filter(kept).collect::<Vec<_>>();
+        let first_difference = (0..source_kept.len().max(target_kept.len())).find_map(|k| {
+            match (source_kept.get(k), target_kept.get(k)) {
+                (Some(left), Some(right)) if left == right => None,
+                (Some(pin), _) | (None, Some(pin)) => Some(**pin),
+                (None, None) => None,
+            }
+        });
+        if let Some(pin) = first_difference {
+            let unmoved = !plan.mappings.contains_key(&pin) && !input.mapped.contains_key(&pin);
+            return Err(refused(format!(
+                "Goal version {} does not keep evidence {pin}, whose memory keeps its id, as \
+                 often and where its source has it: pass the source's pins (MigrationGoal::pins) \
+                 and change `evidence` only for a memory this evolution gives a new id{}",
+                target.id,
+                if unmoved {
+                    "; a pin on a memory another Owner or a later step moves is rewritten in a \
+                     dependent step that reads that mapping (MigrationInput::mapped_one)"
+                } else {
+                    ""
+                }
+            )));
+        }
+
+        if let Some(pin) = pins
+            .iter()
+            .find(|pin| !successors.values().any(|after| after.contains(pin)))
+        {
+            return Err(refused(match successors.get(pin) {
+                Some(after) => format!(
+                    "Goal version {} keeps evidence {pin} on an id this transaction retires: \
+                     re-point it to where its memory is ({after:?}) or leave it out",
+                    target.id
+                ),
+                None => format!(
+                    "Goal version {} gains evidence {pin} that no pin of its source leads to: \
+                     a version keeps the evidence its source declared",
+                    target.id
+                ),
+            }));
+        }
+
+        let mut named = HashSet::new();
+        if let Some(twice) = pins
+            .iter()
+            .filter(|pin| !kept(pin))
+            .find(|pin| !named.insert(**pin))
+        {
+            return Err(refused(format!(
+                "Goal version {} names evidence {twice} twice: name a memory that two pinned \
+                 memories merge into once",
+                target.id
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -484,7 +592,8 @@ mod tests {
 
     use super::{SourceKind, same_kind};
     use crate::sidecars::evolution::plan::{
-        GoalTarget, MigrationGoalPins, MigrationPins, MigrationPlacement, MigrationPlan,
+        GoalTarget, IdentityMapping, MigrationGoalPins, MigrationPins, MigrationPlacement,
+        MigrationPlan,
     };
     use crate::sidecars::evolution::rows::{MigrationGoal, test_goal, test_memory};
     use crate::sidecars::evolution::{MigrationInput, PgMigrationSchemas, PgSchemaEvolution};
@@ -896,5 +1005,306 @@ mod tests {
         let error =
             placed([[1, 2], [2, 1]]).expect_err("versions merged across positions are refused");
         assert!(error.to_string().contains("whole and in order"), "{error}");
+    }
+
+    /// One pin list of the ledger: the source's, where memories 1 and 2 are
+    /// after the step, the target's, and `Causa.admitsEvidencePins`'s answer.
+    #[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+    struct PinVector {
+        source: Vec<u8>,
+        successors: [Vec<u8>; 2],
+        target: Vec<u8>,
+        admitted: bool,
+    }
+
+    /// One mark of the ledger: `Causa.evolvedStoredRow`'s cleared mark for a
+    /// source row and the pins the plan leaves it.
+    #[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+    struct MarkVector {
+        achieved: bool,
+        source: Vec<u8>,
+        cleared: bool,
+        target: Vec<u8>,
+        mark: bool,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct EvidenceVectors {
+        pins: Vec<PinVector>,
+        marks: Vec<MarkVector>,
+    }
+
+    fn ledger_evidence() -> EvidenceVectors {
+        serde_json::from_str(include_str!(
+            "../../../tests/golden/goal_evidence_pins.json"
+        ))
+        .expect("the golden evidence vectors parse")
+    }
+
+    /// The ledger's small ids as memory ids of the store.
+    fn memory(id: u8) -> Uuid {
+        Uuid::from_u128(u128::from(id) | 5 << 16)
+    }
+
+    fn memories(ids: &[u8]) -> Vec<Uuid> {
+        ids.iter().copied().map(memory).collect()
+    }
+
+    /// One Goal version whose row declares `source`, and a plan that leaves it
+    /// `target`.
+    fn evidence_target(owner: OwnerId, source: Vec<Uuid>, target: &[Uuid]) -> GoalTarget {
+        let mut goal = test_goal(owner, Uuid::from_u128(6 << 16), Uuid::from_u128(7 << 16));
+        goal.evidence_t = source;
+        let mut target_version = goal_target(&goal, goal.id().into_inner(), goal.series());
+        target_version.pins.evidence = target
+            .iter()
+            .copied()
+            .map(proxiima_core::MemoryId::new)
+            .collect();
+        target_version
+    }
+
+    /// The ledger's pin lists whose answer `validate_goal_evidence` does not
+    /// give. Memories 1 and 2 are sources of the step, mapped to the targets
+    /// the vector names; the first is the primary.
+    fn evidence_disagreements(vectors: &[PinVector]) -> Vec<PinVector> {
+        let owner = OwnerId::new(Uuid::new_v4());
+        vectors
+            .iter()
+            .filter(|vector| {
+                let mut plan = MigrationPlan::new(owner, 1);
+                for (handle, after) in [1, 2].into_iter().zip(&vector.successors) {
+                    let mut targets = after.iter().copied().map(memory);
+                    let primary = targets.next().expect("a memory goes somewhere");
+                    plan.mappings.insert(
+                        memory(handle),
+                        IdentityMapping {
+                            primary,
+                            additional: targets.collect(),
+                        },
+                    );
+                }
+                plan.goals.push(evidence_target(
+                    owner,
+                    memories(&vector.source),
+                    &memories(&vector.target),
+                ));
+                super::validate_goal_evidence(&input(owner, Vec::new()), &plan).is_ok()
+                    != vector.admitted
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Test 8, `lean/scripts/GoalEvidencePins.lean`: every pin list the ledger
+    /// generates gets `Causa.admitsEvidencePins`'s answer from the check.
+    #[test]
+    fn the_evidence_check_answers_every_ledger_pin_list_as_the_ledger_does() {
+        let vectors = ledger_evidence().pins;
+        for answer in [true, false] {
+            assert!(
+                vectors.iter().any(|v| v.admitted == answer),
+                "the golden file holds no pin list answered {answer}"
+            );
+        }
+        assert_eq!(evidence_disagreements(&vectors), Vec::new());
+    }
+
+    /// Test 9: a vector whose answer is flipped is reported.
+    #[test]
+    fn a_planted_wrong_evidence_answer_is_reported() {
+        let mut vectors = ledger_evidence().pins;
+        let planted = vectors
+            .iter_mut()
+            .find(|v| {
+                v.source == [1, 2] && v.target == [11] && v.successors == [vec![11], vec![11]]
+            })
+            .expect("the golden file holds a merge named once");
+        assert!(planted.admitted, "the ledger admits a merge named once");
+        planted.admitted = false;
+        let planted = planted.clone();
+        assert_eq!(evidence_disagreements(&vectors), vec![planted]);
+    }
+
+    /// One case of test 10: its name, the source's pins, the transaction's
+    /// earlier mappings, this step's mappings, the target's pins, and a part
+    /// of the verdict.
+    type Case<'a> = (
+        &'a str,
+        &'a [Uuid],
+        &'a [(Uuid, Uuid)],
+        &'a [(Uuid, Uuid)],
+        &'a [Uuid],
+        &'a str,
+    );
+
+    /// Test 10: where a memory is, from the plan and the transaction's
+    /// mappings, in the cases the vectors do not reach: a memory that is no
+    /// source of the step, one the transaction mapped already (an earlier
+    /// step, or an Owner this step processed before), two such memories
+    /// merged, and one the transaction mapped to a memory this step moves
+    /// again.
+    #[test]
+    fn a_pin_follows_the_transactions_mappings() {
+        let owner = OwnerId::new(Uuid::new_v4());
+        let [a, b, q, r] = [1, 2, 3, 4].map(memory);
+        let cases: [Case; 12] = [
+            ("no source, kept", &[a], &[], &[], &[a], "admitted"),
+            ("no source, dropped", &[a], &[], &[], &[], "dependent step"),
+            (
+                "mapped earlier, re-pointed",
+                &[a],
+                &[(a, q)],
+                &[],
+                &[q],
+                "admitted",
+            ),
+            (
+                "mapped earlier, dropped",
+                &[a],
+                &[(a, q)],
+                &[],
+                &[],
+                "admitted",
+            ),
+            (
+                "mapped earlier, old id kept",
+                &[a],
+                &[(a, q)],
+                &[],
+                &[a],
+                "retires",
+            ),
+            (
+                "retained earlier, dropped",
+                &[a],
+                &[(a, a)],
+                &[],
+                &[],
+                "keeps its id",
+            ),
+            (
+                "merged earlier, named twice",
+                &[a, b],
+                &[(a, q), (b, q)],
+                &[],
+                &[q, q],
+                "twice",
+            ),
+            (
+                "merged earlier, named once",
+                &[a, b],
+                &[(a, q), (b, q)],
+                &[],
+                &[q],
+                "admitted",
+            ),
+            (
+                "moved again, re-pointed",
+                &[a],
+                &[(a, q)],
+                &[(q, r)],
+                &[r],
+                "admitted",
+            ),
+            (
+                "moved again, dropped",
+                &[a],
+                &[(a, q)],
+                &[(q, r)],
+                &[],
+                "admitted",
+            ),
+            (
+                "moved again, left on the earlier id",
+                &[a],
+                &[(a, q)],
+                &[(q, r)],
+                &[q],
+                "no pin of its source",
+            ),
+            (
+                "stored twice, kept twice",
+                &[a, a],
+                &[],
+                &[],
+                &[a, a],
+                "admitted",
+            ),
+        ];
+        for (case, source, earlier, moved, target, expected) in cases {
+            let verdict = evidence_verdict(owner, source, earlier, moved, target);
+            assert!(verdict.contains(expected), "{case}: {verdict}");
+        }
+    }
+
+    /// `validate_goal_evidence`'s verdict on one Goal version that declares
+    /// `source` and is left `target`, given the transaction's `earlier`
+    /// mappings and this step's `moved` ones: `admitted` or the refusal.
+    fn evidence_verdict(
+        owner: OwnerId,
+        source: &[Uuid],
+        earlier: &[(Uuid, Uuid)],
+        moved: &[(Uuid, Uuid)],
+        target: &[Uuid],
+    ) -> String {
+        let mut input = input(owner, Vec::new());
+        for (from, to) in earlier {
+            input.mapped.entry(*from).or_default().push(*to);
+        }
+        let mut plan = MigrationPlan::new(owner, 1);
+        for (from, to) in moved {
+            plan.mappings.insert(
+                *from,
+                IdentityMapping {
+                    primary: *to,
+                    additional: Vec::new(),
+                },
+            );
+        }
+        plan.goals
+            .push(evidence_target(owner, source.to_vec(), target));
+        match super::validate_goal_evidence(&input, &plan) {
+            Ok(()) => "admitted".to_owned(),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    /// The ledger's marks whose answer `GoalTarget::evidence_cleared` does not
+    /// give.
+    fn mark_disagreements(vectors: &[MarkVector]) -> Vec<MarkVector> {
+        let owner = OwnerId::new(Uuid::new_v4());
+        vectors
+            .iter()
+            .filter(|vector| {
+                let mut target =
+                    evidence_target(owner, memories(&vector.source), &memories(&vector.target));
+                target.source.evidence_cleared = vector.cleared;
+                target.source.state = if vector.achieved {
+                    proxiima_core::verbs::goal_write::GoalState::Achieved
+                } else {
+                    proxiima_core::verbs::goal_write::GoalState::Active
+                };
+                target.evidence_cleared() != vector.mark
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Test 11, `Causa.evolvedStoredRow`: the runner marks a stored row as
+    /// the ledger does, and a planted wrong answer is reported.
+    #[test]
+    fn the_runner_marks_every_ledger_row_as_the_ledger_does() {
+        let mut vectors = ledger_evidence().marks;
+        assert_eq!(vectors.len(), 16, "every row the generator writes");
+        assert_eq!(mark_disagreements(&vectors), Vec::new());
+        let planted = vectors
+            .iter_mut()
+            .find(|v| !v.achieved && v.source == [1] && !v.cleared && v.target.is_empty())
+            .expect("the golden file holds an emptied revision");
+        assert!(planted.mark, "an emptied revision is marked");
+        planted.mark = false;
+        let planted = planted.clone();
+        assert_eq!(mark_disagreements(&vectors), vec![planted]);
     }
 }

@@ -634,7 +634,7 @@ theorem only_supplied_modify_removes_evidence
       simp_all [versionOf, persistedEvidence, mayDeclareEvidence, evidenceStatement,
         replayEvidence, replayStep]
 
-/-- What a Goal row stores of its evidence: the Achieved state, its own list and the mark of a supplied empty list. -/
+/-- What a Goal row stores of its evidence: the Achieved state, its own list and the mark that the row revises to nothing. Two writers set the mark: a modify that supplies an empty list (`storedRow`), and a schema evolution that leaves a revising row without a pin (`evolvedStoredRow`). -/
 structure StoredRow (α : Type) where
   achieved : Bool
   list : List α

@@ -232,6 +232,10 @@ explicitly map every source to a primary replay target and any additional
 targets. A step moves a Goal's versions together: reserve one series with
 `MigrationPlan::new_series` and place every version of the Goal in it, or the
 plan is refused ([`goalSeriesWholeInOrder`](ledger.md#schema-evolution)).
+A Goal version's evidence pin goes only with its memory: pass `MigrationGoal::pins`
+and re-point or leave out a pin only where the transaction gives its memory a
+new id, or the plan is refused
+([`goalEvidenceGoesWithItsMemory`](ledger.md#schema-evolution)).
 A dependent spiice uses the preceding mappings to rewrite its own
 reference-bearing payloads. Core refuses missing mappings and invalid target
 graphs; it never chooses a timezone, default business value, or split target.

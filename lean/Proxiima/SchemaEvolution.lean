@@ -34,12 +34,14 @@ inductive MappingCheck where
   | compatibleRetainedState
   /-- `Causa.admitsGoalPlacement`. -/
   | goalSeriesWholeInOrder
+  /-- `Causa.admitsEvidencePins`. -/
+  | goalEvidenceGoesWithItsMemory
   deriving DecidableEq
 
-/-- Every source and target participates in an owner-preserving relation, including splits and merges. A Goal's target series holds each of its source series whole and in order (`Causa.admitsGoalPlacement`), so a read of a version replays as it did before the cutover. -/
+/-- Every source and target participates in an owner-preserving relation, including splits and merges. A Goal's target series holds each of its source series whole and in order (`Causa.admitsGoalPlacement`), and a Goal version's evidence pin goes only with its memory (`Causa.admitsEvidencePins`), so a read of a version shows the evidence it showed before the cutover, along the memories' new ids. -/
 def mappingChecks : List MappingCheck :=
   [.everySourceMapped, .everyTargetDeclaredAndMapped, .sameOwner, .sameAdmissionKind,
-   .compatibleRetainedState, .goalSeriesWholeInOrder]
+   .compatibleRetainedState, .goalSeriesWholeInOrder, .goalEvidenceGoesWithItsMemory]
 
 /-- Goal fields carrying exact version targets during cutover. -/
 inductive GoalPinRole where

@@ -23,9 +23,10 @@ pub enum EvidenceStatement {
 
 /// The evidence columns of one Goal version's row (`Causa.StoredRow`): the
 /// list its own request declared, and whether a modify supplied an empty
-/// list. [`Self::declare`] is the only way in, so a change that may not
-/// declare evidence stores none, and only a modify that supplies `[]` is
-/// marked cleared.
+/// list. [`Self::declare`] is the only way in for a Goal write, so a change
+/// that may not declare evidence stores none, and of the writes only a modify
+/// that supplies `[]` is marked cleared. A schema evolution that leaves a
+/// revising version without a pin marks its row too (`Causa.evolvedStoredRow`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredEvidence<T> {
     statement: EvidenceStatement,

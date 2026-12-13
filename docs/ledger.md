@@ -7456,6 +7456,7 @@ stateDiagram-v2
 - sameAdmissionKind
 - compatibleRetainedState
 - goalSeriesWholeInOrder: `Causa.admitsGoalPlacement`.
+- goalEvidenceGoesWithItsMemory: `Causa.admitsEvidencePins`.
 
 **Goal pin role**: Goal fields carrying exact version targets during cutover.
 
@@ -7523,7 +7524,7 @@ stateDiagram-v2
 
 **conversion inputs** = \[ownedSourceAdmissionsIncludingForgotten, earlierMappingsForOwner, earlierForeignMappingsForReferencedTargets]: The transform receives one owner's historical admissions and only the earlier mappings it may inspect.
 
-**mapping checks** = \[everySourceMapped, everyTargetDeclaredAndMapped, sameOwner, sameAdmissionKind, compatibleRetainedState, goalSeriesWholeInOrder]: Every source and target participates in an owner-preserving relation, including splits and merges. A Goal's target series holds each of its source series whole and in order (`Causa.admitsGoalPlacement`), so a read of a version replays as it did before the cutover.
+**mapping checks** = \[everySourceMapped, everyTargetDeclaredAndMapped, sameOwner, sameAdmissionKind, compatibleRetainedState, goalSeriesWholeInOrder, goalEvidenceGoesWithItsMemory]: Every source and target participates in an owner-preserving relation, including splits and merges. A Goal's target series holds each of its source series whole and in order (`Causa.admitsGoalPlacement`), and a Goal version's evidence pin goes only with its memory (`Causa.admitsEvidencePins`), so a read of a version shows the evidence it showed before the cutover, along the memories' new ids.
 
 **goal pin roles** = \[assignment, dependency, evidence, motivation, closeFact, writeAct]: The exact Goal pins checked at cutover.
 
@@ -9664,6 +9665,10 @@ Causa — Schema evolution
 
 ### Carrying instead of refusing
 
+### The evidence pins of #847, and the pin lists the decision separates
+
+#### Copying the mark instead of deriving it
+
 - Definition **memory migration pins**: Exact targets of each Memory pin field, including context-only fields.
 
 - Definition **goal migration pins**: Exact targets of each Goal pin field.
@@ -9738,6 +9743,84 @@ Causa — Schema evolution
 
 `∀ {α : Type} [inst : DecidableEq α] (sources : Nat → List (Causa.VersionEvidence α)) (plan : List Causa.PlacedVersion), Causa.admitsGoalPlacement (fun s => (sources s).length) plan = true → ∀ (p : Causa.PlacedVersion), p ∈ plan → Causa.readAt sources plan p.series p.version = Causa.replayEvidence (List.take (p.version + 1) (sources p.fromSeries))`
 
+✓ **goal evidence checked with the mapping** (axioms: `propext`): The evidence check is one of the plan's mapping checks, made before a row is written.
+
+`Proxiima.SchemaEvolution.MappingCheck.goalEvidenceGoesWithItsMemory ∈ Proxiima.SchemaEvolution.mappingChecks`
+
+- Definition **keeps id**: Whether a memory keeps its id through the cutover. `successors p` is where the memory `p` is afterwards: `[p]` for a memory the transaction does not move, its mapped targets for one it does. A memory whose targets do not hold its own id retires that id.
+
+- Definition **kept pin**: Whether a pin of a target list is one its source holds and whose memory keeps its id.
+
+- Definition **admits evidence pins**: `Proxiima.SchemaEvolution.MappingCheck.goalEvidenceGoesWithItsMemory`: a pin goes only with its memory. The pins of a version whose memories keep their id stay, as often as and in the order the source names them; every pin the target holds is where a memory its source pinned is afterwards; and every other pin is named once, as every Goal write names each pin. So a pin may be left out or re-pointed only when its memory's id retires, a version gains no evidence its source did not declare, and two pins whose memories merge become one. A pin the stored source already names twice stays twice, so such a version can still evolve.
+
+- Definition **follows**: An evidence list follows another through a cutover: it keeps every handle whose memory keeps its id, and each of its handles is where a memory of the other is afterwards.
+
+✓ **admitted pins follow** (axioms: `propext`, `Quot.sound`): An admitted pin list follows its source's.
+
+`∀ {α : Type} [inst : DecidableEq α] (successors : α → List α) (source target : List α), Causa.admitsEvidencePins successors source target = true → Causa.Follows successors source target`
+
+✓ **an admitted list names each pin once** (axioms: `propext`, `Quot.sound`): Where the source names each pin once, an admitted list does too, so no read lists a handle twice because two pins were re-pointed to one memory.
+
+`∀ {α : Type} [inst : DecidableEq α] (successors : α → List α) (source target : List α), source.Nodup → Causa.admitsEvidencePins successors source target = true → target.Nodup`
+
+✓ **untouched pins stay as they are** (axioms: `propext`, `Quot.sound`): Pins never change unless a memory does: where every memory a version pins keeps its place, the admitted pin list is the source's.
+
+`∀ {α : Type} [inst : DecidableEq α] (successors : α → List α) (source target : List α), (∀ (p : α), p ∈ source → successors p = [p]) → Causa.admitsEvidencePins successors source target = true → target = source`
+
+✓ **a row without pins gains none** (axioms: `propext`, `Quot.sound`): A version that declares no evidence is given none.
+
+`∀ {α : Type} [inst : DecidableEq α] (successors : α → List α) (target : List α), Causa.admitsEvidencePins successors [] target = true → target = []`
+
+- Definition **evolved version**: The version a cutover writes: its source's statement, and the pins the plan supplies.
+
+- Definition **evolved rows**: The rows a read replays for a series after the cutover, given the pin list the plan supplies for each version.
+
+- Definition **admits evidence plan**: The check over one series: a pin list for every version, each admitted against its source's.
+
+✓ **mem appended** (axioms: `propext`)
+
+`∀ {α : Type} [inst : DecidableEq α] (inForce declared : List α) (x : α), x ∈ inForce ++ List.filter (fun id => !inForce.contains id) declared ↔ x ∈ inForce ∨ x ∈ declared`
+
+✓ **follows one more version** (axioms: `propext`): One more version keeps the relation: the evidence in force follows, whichever statement the version makes.
+
+`∀ {α : Type} [inst : DecidableEq α] (successors : α → List α) (statement : Proxiima.Goals.EvidenceStatement) {inForce inForce' declared declared' : List α}, Causa.Follows successors inForce inForce' → Causa.Follows successors declared declared' → Causa.Follows successors (Causa.replayStep inForce { statement := statement, declared := declared }) (Causa.replayStep inForce' { statement := statement, declared := declared' })`
+
+✓ **follows replay** (axioms: `propext`, `Classical.choice`, `Quot.sound`)
+
+`∀ {α : Type} [inst : DecidableEq α] (successors : α → List α) (rows : List (Causa.VersionEvidence α)) (pins : List (List α)) (inForce inForce' : List α), Causa.Follows successors inForce inForce' → rows.length = pins.length → (List.zipWith (fun v p => Causa.admitsEvidencePins successors v.declared p) rows pins).all id = true → ∀ (k : Nat), Causa.Follows successors (List.foldl Causa.replayStep inForce (List.take k rows)) (List.foldl Causa.replayStep inForce' (List.take k (Causa.evolvedRows rows pins)))`
+
+✓ **admitted pins keep every read** (axioms: `propext`, `Classical.choice`, `Quot.sound`): The decision: after an admitted cutover a read of any version follows the read of its source version. It shows every handle whose memory keeps its id, and each handle it shows is where a memory of the earlier read is afterwards.
+
+`∀ {α : Type} [inst : DecidableEq α] (successors : α → List α) (rows : List (Causa.VersionEvidence α)) (pins : List (List α)), Causa.admitsEvidencePlan successors rows pins = true → ∀ (k : Nat), Causa.Follows successors (Causa.replayEvidence (List.take k rows)) (Causa.replayEvidence (List.take k (Causa.evolvedRows rows pins)))`
+
+✓ **evolved version declared** (axioms: none)
+
+`∀ {α : Type} (v : Causa.VersionEvidence α), Causa.evolvedVersion v v.declared = v`
+
+✓ **an untouched series keeps its rows** (axioms: `propext`, `Classical.choice`, `Quot.sound`): A series none of whose evidence memories the evolution touches keeps its rows, so every read of it is the read before the cutover.
+
+`∀ {α : Type} [inst : DecidableEq α] (successors : α → List α) (rows : List (Causa.VersionEvidence α)) (pins : List (List α)), (∀ (v : Causa.VersionEvidence α), v ∈ rows → ∀ (p : α), p ∈ v.declared → successors p = [p]) → Causa.admitsEvidencePlan successors rows pins = true → Causa.evolvedRows rows pins = rows`
+
+- Definition **evolved stored row**: The row a cutover stores for a version: the Achieved state of its source, the pins the plan supplies, and the cleared mark. The mark is the source's, and is also set where a row that revised keeps no pin, so that it still revises: a row is silent only if its source was.
+
+- Definition **evolved stored rows**: The rows a cutover stores for a series.
+
+✓ **evolved row keeps its statement** (axioms: `propext`): The stored row reads back with its source's statement (`Proxiima.Goals.rowStatement`), whatever became of its pins.
+
+`∀ {α : Type} (r : Causa.StoredRow α) (pins : List α), (r.list = [] → pins = []) → Causa.decodeRow (Causa.evolvedStoredRow r pins) = Causa.evolvedVersion (Causa.decodeRow r) pins`
+
+✓ **decoded evolved rows** (axioms: `propext`, `Quot.sound`)
+
+`∀ {α : Type} [inst : DecidableEq α] (successors : α → List α) (rows : List (Causa.StoredRow α)) (pins : List (List α)), (List.zipWith (fun v p => Causa.admitsEvidencePins successors v.declared p) (List.map Causa.decodeRow rows) pins).all id = true → List.map Causa.decodeRow (Causa.evolvedStoredRows rows pins) = Causa.evolvedRows (List.map Causa.decodeRow rows) pins`
+
+✓ **admitted cutover reads follow the memories** (axioms: `propext`, `Classical.choice`, `Quot.sound`): The decision on the stored rows: after an admitted cutover, a read of any version, decoded from the rows the cutover stores, follows the read of its source version.
+
+`∀ {α : Type} [inst : DecidableEq α] (successors : α → List α) (rows : List (Causa.StoredRow α)) (pins : List (List α)), Causa.admitsEvidencePlan successors (List.map Causa.decodeRow rows) pins = true → ∀ (k : Nat), Causa.Follows successors (Causa.replayEvidence (List.take k (List.map Causa.decodeRow rows))) (Causa.replayEvidence (List.take k (List.map Causa.decodeRow (Causa.evolvedStoredRows rows pins))))`
+
+✓ **admitted cutover keeps every read along the memories** (axioms: `propext`, `Classical.choice`, `Quot.sound`): Both checks together: after a cutover that `admitsGoalPlacement` and `admitsEvidencePins` admit, a read of any placed version follows the read of its source version, along the memories.
+
+`∀ {α : Type} [inst : DecidableEq α] (successors : α → List α) (sources : Nat → List (Causa.VersionEvidence α)) (plan : List Causa.PlacedVersion) (pinsOf : Causa.PlacedVersion → List α), Causa.admitsGoalPlacement (fun s => (sources s).length) plan = true → ∀ (p : Causa.PlacedVersion), p ∈ plan → Causa.admitsEvidencePlan successors (sources p.fromSeries) (List.map pinsOf (Causa.placedIn plan p.series)) = true → Causa.Follows successors (Causa.replayEvidence (List.take (p.version + 1) (sources p.fromSeries))) (Causa.replayEvidence (List.take (p.version + 1) (Causa.evolvedRows (Causa.evolvedSeries sources plan p.series) (List.map pinsOf (Causa.placedIn plan p.series)))))`
+
 - Definition **set then start**: The issue's series: a set that declares evidence 1, then a start.
 
 - Definition **set then pause**: A second Goal: a set that declares evidence 2, then a pause.
@@ -9797,6 +9880,94 @@ Causa — Schema evolution
 ✓ **a part that starts by revising keeps its read and is refused** (axioms: `propext`): The rule refuses more than the evidence alone needs: a series parted at a version that revises keeps every read. Such a part still starts a series without a set or decompose, the premise of `decoded_first_row_replays_as_stated`.
 
 `have revised := fun x => [Causa.versionOf Proxiima.Goals.Event.set [] (some [1]), Causa.versionOf Proxiima.Goals.Event.modify [1] (some [2])]; Causa.readAt revised Causa.SplitSeries.partedVersions 11 0 = Causa.replayEvidence (revised 0) ∧ Causa.admitsGoalPlacement (fun s => (revised s).length) Causa.SplitSeries.partedVersions = false`
+
+- Definition **untouched**: No evidence memory is touched: each is where it was.
+
+- Definition **readmitted**: The evolution gives memory 2 the new id 20. Every other memory keeps its id.
+
+- Definition **merged**: The evolution merges memories 1 and 2 into the new memory 11.
+
+- Definition **reads**: The read of each version of a series, first to last, decoded from its stored rows.
+
+- Definition **admits**: Whether a plan's pin lists are admitted for a stored series.
+
+- Definition **set then start**: The issue's series: a set that declares evidence 1, then a start.
+
+- Definition **set on two then start**: The same series on memory 2, which the evolution readmits.
+
+- Definition **set on both then start**: A set that declares evidence 1 and 2, then a start.
+
+- Definition **set on two staying then start**: A set that declares evidence 1 and 3, then a start.
+
+- Definition **set modify start**: A set that declares evidence 1, a modify that replaces it with 2, then a start.
+
+- Definition **set twice then start**: A set whose stored list names memory `p` twice, then a start. No Goal write stores such a list; a cutover before `admitsEvidencePins` could.
+
+✓ **the started goal reads its evidence** (axioms: none): Before the cutover every version of the issue's series reads the evidence its set declared.
+
+`Causa.EvidencePins.reads Causa.EvidencePins.setThenStart = [[1], [1]]`
+
+✓ **dropped pins read no evidence** (axioms: none): The hole: the plan leaves the pin out while its memory stays, and every version reads no evidence.
+
+`Causa.EvidencePins.reads (Causa.evolvedStoredRows Causa.EvidencePins.setThenStart [[], []]) = [[], []]`
+
+✓ **not every pin list keeps every read** (axioms: `propext`, `Quot.sound`): The wrong decision, shown false: not every pin list a plan supplies keeps the reads.
+
+`¬∀ (pins : List (List Nat)), pins.length = 2 → Causa.Follows Causa.EvidencePins.untouched (Causa.replayEvidence (List.map Causa.decodeRow Causa.EvidencePins.setThenStart)) (Causa.replayEvidence (List.map Causa.decodeRow (Causa.evolvedStoredRows Causa.EvidencePins.setThenStart pins)))`
+
+✓ **a pin whose memory stays is kept** (axioms: none): Dropping a pin whose memory stays is refused.
+
+`Causa.EvidencePins.admits Causa.EvidencePins.untouched Causa.EvidencePins.setThenStart [[], []] = false`
+
+✓ **unchanged pins are admitted** (axioms: none): The same pins, unchanged, are admitted.
+
+`Causa.EvidencePins.admits Causa.EvidencePins.untouched Causa.EvidencePins.setThenStart [[1], []] = true`
+
+✓ **a pin goes with its memory** (axioms: none): Dropping a pin whose memory the same evolution retires is admitted, and no version reads the retired id.
+
+`Causa.EvidencePins.admits Causa.EvidencePins.readmitted Causa.EvidencePins.setOnTwoThenStart [[], []] = true ∧ Causa.EvidencePins.reads (Causa.evolvedStoredRows Causa.EvidencePins.setOnTwoThenStart [[], []]) = [[], []]`
+
+✓ **a pin follows its memory to a new id** (axioms: none): Re-pointing a pin to its memory's new id is admitted, and every version reads the new id.
+
+`Causa.EvidencePins.admits Causa.EvidencePins.readmitted Causa.EvidencePins.setOnTwoThenStart [[20], []] = true ∧ Causa.EvidencePins.reads (Causa.evolvedStoredRows Causa.EvidencePins.setOnTwoThenStart [[20], []]) = [[20], [20]]`
+
+✓ **a pin left on a retired id is refused** (axioms: none): A pin left on a retired id is refused, before `finish` would find it dangling.
+
+`Causa.EvidencePins.admits Causa.EvidencePins.readmitted Causa.EvidencePins.setOnTwoThenStart [[2], []] = false`
+
+✓ **the same drop is refused while the memory stays** (axioms: none): The retirement is what admits the drop: the same plan is refused while memory 2 keeps its id.
+
+`Causa.EvidencePins.admits Causa.EvidencePins.untouched Causa.EvidencePins.setOnTwoThenStart [[], []] = false`
+
+✓ **a survivor beside a retired pin stays** (axioms: none): Beside a retired pin, the pin whose memory stays is kept: with it the plan is admitted, re-pointed or not, and without it refused.
+
+`Causa.EvidencePins.admits Causa.EvidencePins.readmitted Causa.EvidencePins.setOnBothThenStart [[1], []] = true ∧ Causa.EvidencePins.admits Causa.EvidencePins.readmitted Causa.EvidencePins.setOnBothThenStart [[1, 20], []] = true ∧ Causa.EvidencePins.admits Causa.EvidencePins.readmitted Causa.EvidencePins.setOnBothThenStart [[20], []] = false`
+
+✓ **a merged pin is named once** (axioms: none): Two pins whose memories merge are named once: re-pointing each to the merged memory is refused, where every read would list it twice, and the one pin is admitted and read once.
+
+`Causa.EvidencePins.admits Causa.EvidencePins.merged Causa.EvidencePins.setOnBothThenStart [[11, 11], []] = false ∧ Causa.EvidencePins.reads (Causa.evolvedStoredRows Causa.EvidencePins.setOnBothThenStart [[11, 11], []]) = [[11, 11], [11, 11]] ∧ Causa.EvidencePins.admits Causa.EvidencePins.merged Causa.EvidencePins.setOnBothThenStart [[11], []] = true ∧ Causa.EvidencePins.reads (Causa.evolvedStoredRows Causa.EvidencePins.setOnBothThenStart [[11], []]) = [[11], [11]]`
+
+✓ **a repeat the source had stays** (axioms: none): A pin the stored source already names twice stays twice, so the version evolves and every read is the read before; the cutover does not repair it. A pin whose memory moves is still named once.
+
+`Causa.EvidencePins.admits Causa.EvidencePins.untouched (Causa.EvidencePins.setTwiceThenStart 1) [[1, 1], []] = true ∧ Causa.EvidencePins.reads (Causa.evolvedStoredRows (Causa.EvidencePins.setTwiceThenStart 1) [[1, 1], []]) = Causa.EvidencePins.reads (Causa.EvidencePins.setTwiceThenStart 1) ∧ Causa.EvidencePins.admits Causa.EvidencePins.untouched (Causa.EvidencePins.setTwiceThenStart 1) [[1], []] = false ∧ Causa.EvidencePins.admits Causa.EvidencePins.readmitted (Causa.EvidencePins.setTwiceThenStart 2) [[20, 20], []] = false ∧ Causa.EvidencePins.admits Causa.EvidencePins.readmitted (Causa.EvidencePins.setTwiceThenStart 2) [[20], []] = true`
+
+✓ **a silent version is given no pin** (axioms: none): A version that states nothing is given no pin: the start would revise, and read one handle where it read two.
+
+`Causa.EvidencePins.admits Causa.EvidencePins.untouched Causa.EvidencePins.setOnTwoStayingThenStart [[1, 3], [1]] = false ∧ Causa.EvidencePins.reads (Causa.evolvedStoredRows Causa.EvidencePins.setOnTwoStayingThenStart [[1, 3], [1]]) = [[1, 3], [1]]`
+
+✓ **surviving pins keep their order** (axioms: none): Pins whose memories stay keep their order: the reads would list them the other way round.
+
+`Causa.EvidencePins.admits Causa.EvidencePins.untouched Causa.EvidencePins.setOnTwoStayingThenStart [[3, 1], []] = false ∧ Causa.EvidencePins.reads (Causa.evolvedStoredRows Causa.EvidencePins.setOnTwoStayingThenStart [[3, 1], []]) = [[3, 1], [3, 1]]`
+
+✓ **an emptied revision still revises** (axioms: none): A modify whose only pin goes with its memory still revises: it and the start read no evidence, and the evidence it replaced does not return.
+
+`Causa.EvidencePins.admits Causa.EvidencePins.readmitted Causa.EvidencePins.setModifyStart [[1], [], []] = true ∧ Causa.EvidencePins.reads Causa.EvidencePins.setModifyStart = [[1], [2], [2]] ∧ Causa.EvidencePins.reads (Causa.evolvedStoredRows Causa.EvidencePins.setModifyStart [[1], [], []]) = [[1], [], []]`
+
+- Definition **copied mark row**: The runner before #847: the stored row keeps its source's cleared mark, whatever became of its pins.
+
+✓ **with a copied mark replaced evidence returns** (axioms: `propext`, `Quot.sound`): With the mark copied, the emptied modify reads as silent and the evidence it replaced is in force again: a read shows handle 1, which no memory of the earlier read leads to.
+
+`Causa.EvidencePins.reads (List.zipWith Causa.EvidencePins.copiedMarkRow Causa.EvidencePins.setModifyStart [[1], [], []]) = [[1], [1], [1]] ∧ ¬Causa.Follows Causa.EvidencePins.readmitted (Causa.replayEvidence (List.map Causa.decodeRow Causa.EvidencePins.setModifyStart)) (Causa.replayEvidence (List.map Causa.decodeRow (List.zipWith Causa.EvidencePins.copiedMarkRow Causa.EvidencePins.setModifyStart [[1], [], []])))`
 
 ## Transport timing
 

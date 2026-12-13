@@ -182,7 +182,8 @@ pub(super) async fn goal(
         sqlx::query(
             "UPDATE proxiima_core.goal
                 SET schema_id=$1,title=$2,text=$3,close_fact_t=$4,assignment_t=$5,dependency_t=$6,
-                    evidence_t=$7,motivated_by=$8,write_act_t=$9,parent_handle=$10,handle=$13
+                    evidence_t=$7,motivated_by=$8,write_act_t=$9,parent_handle=$10,handle=$13,
+                    evidence_cleared=$14
               WHERE t=$11 AND owner_id=$12",
         )
         .bind(target.payload.schema_id.as_str())
@@ -213,6 +214,7 @@ pub(super) async fn goal(
         .bind(target.id)
         .bind(source.owner_id.into_inner())
         .bind(target.series)
+        .bind(target.evidence_cleared())
         .execute(&mut **tx)
         .await
         .map_err(map_err)?;
@@ -240,7 +242,7 @@ pub(super) async fn goal(
         .bind(source.via)
         .bind(target.pins.parent_handle)
         .bind(target.pins.motivated_by.iter().map(|id| id.into_inner()).collect::<Vec<_>>())
-        .bind(source.evidence_cleared)
+        .bind(target.evidence_cleared())
         .execute(&mut **tx)
         .await
         .map_err(map_err)?;

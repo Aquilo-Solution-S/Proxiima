@@ -416,13 +416,42 @@ struct OldStore {
     created: Vec<GoalWriteOutcome>,
 }
 
+/// The registrations of the binary that writes an old store.
+#[derive(Clone, Copy)]
+struct OldBinary {
+    register: fn(&mut SpiiceRegistry) -> Result<(), SpiiceRegistryError>,
+    sidecars: fn(&mut PgSidecarRegistry),
+    migrator: fn() -> Migrator,
+}
+
+/// The Goal spiice on `GoalV1`.
+const GOALS_ONLY: OldBinary = OldBinary {
+    register: |r| register(r, true),
+    sidecars: |r| r.add_goal::<GoalV1>(),
+    migrator,
+};
+
+/// The Goal spiice on `GoalV1` with its evidence Facts on `BasisV1`.
+const GOALS_AND_BASIS: OldBinary = OldBinary {
+    register: |r| register_basis(r, true),
+    sidecars: |r| {
+        r.add_goal::<GoalV1>();
+        r.add_fact::<BasisV1>();
+    },
+    migrator: basis_migrator,
+};
+
 async fn old_store(name: &str) -> (OldStore, proxiima_core::Engine) {
+    old_store_of(name, GOALS_ONLY).await
+}
+
+async fn old_store_of(name: &str, binary: OldBinary) -> (OldStore, proxiima_core::Engine) {
     let db = split_core_db::clone_split_core_db(name)
         .await
         .expect("PG required");
     let platform = db.platform_url().to_owned();
     let mut ro = SpiiceRegistry::new();
-    register(&mut ro, true).unwrap();
+    (binary.register)(&mut ro).unwrap();
     let ro = ro.try_freeze().unwrap();
     let pg = PgMigrationStorage::connect_with_config(
         &platform,
@@ -433,11 +462,15 @@ async fn old_store(name: &str) -> (OldStore, proxiima_core::Engine) {
     .unwrap();
     let mut so = PgSidecarRegistry::new();
     register_core_pg_sidecars(&mut so);
-    so.add_goal::<GoalV1>();
+    (binary.sidecars)(&mut so);
     let fo = so.clone().freeze_against(&ro).unwrap();
-    proxiima::run_core_and_spiice_migrations(&pg, AppOld::migrators(), &fo)
-        .await
-        .unwrap();
+    proxiima::run_core_and_spiice_migrations(
+        &pg,
+        vec![NamedMigrator::new(SPIICE, (binary.migrator)())],
+        &fo,
+    )
+    .await
+    .unwrap();
     pg.initialize_store_number(0).await.unwrap();
     let owner = OwnerId::new(Uuid::now_v7());
     let authz = authenticated_context(AuthzContext::for_subject_with_role(
@@ -546,6 +579,26 @@ struct Cutover {
     sidecars: fn(&mut PgSidecarRegistry, proxiima::spiice::SchemaMigrationFn),
     evolve: proxiima::spiice::SchemaMigrationFn,
     migrator: fn() -> Migrator,
+}
+
+/// `GoalV1` to `GoalV2` and `BasisV1` to `BasisV2` through `evolve`, in one
+/// evolution (`EV_BASIS`).
+fn with_basis(evolve: proxiima::spiice::SchemaMigrationFn) -> Cutover {
+    Cutover {
+        register: |r| register_basis(r, false),
+        sidecars: |r, evolve| {
+            r.add_goal::<GoalV2>();
+            r.add_fact::<BasisV2>();
+            let mut schemas = PgMigrationSchemas::new();
+            schemas.add_goal_source::<GoalV1>();
+            schemas.add_goal::<GoalV2>();
+            schemas.add_fact::<BasisV1>();
+            schemas.add_fact::<BasisV2>();
+            r.add_evolution(PgSchemaEvolution::new(&EV_BASIS, schemas, evolve));
+        },
+        evolve,
+        migrator: basis_migrator,
+    }
 }
 
 /// `GoalV1` to `GoalV2` through `evolve`.
@@ -963,4 +1016,492 @@ async fn an_earlier_releases_edit_is_found_after_two_whole_moves() {
     );
     let engine = cut_over(&goals, to_v4()).await.expect("step two");
     assert_retry_refused_as_an_earlier_releases(&goals, &engine).await;
+}
+
+/// What the evidence evolution supplies as a Goal version's evidence pins,
+/// given where each pinned memory went: the source's pins.
+const KEEP: u8 = 0;
+/// The pins whose memory got a new id left out.
+const DROP_MOVED: u8 = 1;
+/// Each pin re-pointed to its memory's new id.
+const REPOINT: u8 = 2;
+/// As `REPOINT`, naming a memory that two pinned memories merge into once.
+const REPOINT_ONCE: u8 = 3;
+/// A version that states nothing given the first pin of the series.
+const GAIN: u8 = 4;
+/// The pins the other way round.
+const REVERSE: u8 = 5;
+/// No pin on any version.
+const DROP_ALL: u8 = 6;
+
+/// #847: each evidence Fact as its `fate` says, and each Goal version with
+/// the pins `PINS` names, retained or, with `MOVE`, moved whole to new
+/// admissions in a fresh series.
+fn evolve_evidence<const PINS: u8, const MOVE: bool>(
+    input: &proxiima::spiice::MigrationInput,
+    plan: &mut proxiima::spiice::MigrationPlan,
+) -> Result<(), proxiima_core::StorageError> {
+    let mut moved = std::collections::HashMap::new();
+    let mut merged = None;
+    for source in input.memories() {
+        let Some(old) = source.payload::<BasisV1>() else {
+            continue;
+        };
+        let payload = BasisV2 {
+            key: old.key.clone(),
+            fate: old.fate.clone(),
+        };
+        let target = match old.fate.as_str() {
+            "stay" => {
+                plan.retain_fact(source, payload)?;
+                continue;
+            }
+            "readmit" => plan.fact(source, payload, MigrationPlacement::NEW, source.pins())?,
+            "merge" => match merged {
+                Some(target) => target,
+                None => *merged.insert(plan.fact(
+                    source,
+                    payload,
+                    MigrationPlacement::NEW,
+                    source.pins(),
+                )?),
+            },
+            fate => {
+                return Err(proxiima_core::StorageError::Internal(format!(
+                    "unknown fate {fate}"
+                )));
+            }
+        };
+        plan.map_memory(source, target, &[])?;
+        moved.insert(source.id(), target);
+    }
+    let first = input
+        .goals()
+        .iter()
+        .find_map(|goal| goal.pins().evidence.first().copied());
+    let series = plan.new_series();
+    for source in input.goals() {
+        let mut pins = source.pins();
+        let at = |pin: proxiima_core::MemoryId| moved.get(&pin).copied().unwrap_or(pin);
+        pins.evidence = match PINS {
+            KEEP => pins.evidence,
+            DROP_MOVED => pins
+                .evidence
+                .into_iter()
+                .filter(|pin| !moved.contains_key(pin))
+                .collect(),
+            REPOINT => pins.evidence.into_iter().map(at).collect(),
+            REPOINT_ONCE => pins
+                .evidence
+                .into_iter()
+                .map(at)
+                .fold(Vec::new(), |mut once, pin| {
+                    if !once.contains(&pin) {
+                        once.push(pin);
+                    }
+                    once
+                }),
+            GAIN => {
+                if pins.evidence.is_empty() {
+                    first.into_iter().collect()
+                } else {
+                    pins.evidence
+                }
+            }
+            REVERSE => pins.evidence.into_iter().rev().collect(),
+            DROP_ALL => Vec::new(),
+            _ => unreachable!("a pin policy above"),
+        };
+        let placement = if MOVE {
+            new_admission_in(series)
+        } else {
+            MigrationPlacement::RETAIN
+        };
+        let id = plan.goal(source, v2(source)?, placement, pins)?;
+        plan.map_goal(source, id, &[])?;
+    }
+    Ok(())
+}
+
+/// #847's store: Facts the Goal spiice writes, each with the fate the
+/// evidence evolution gives it, and one Goal: a set that declares the Facts
+/// at `set`, a modify that declares those at `modify` when given, then a
+/// start.
+async fn evidence_goal(
+    name: &str,
+    fates: &[&str],
+    set: &[usize],
+    modify: Option<&[usize]>,
+) -> (OldStore, Vec<Uuid>, proxiima_core::Engine) {
+    let (mut store, engine) = old_store_of(name, GOALS_AND_BASIS).await;
+    // The Owner is a person (`insert_owner`): its own subject ingests.
+    let ingest = authenticated_context(AuthzContext::for_subject(
+        UserId::new(store.owner.into_inner()),
+        AuthPath::HostBearer,
+    ));
+    let mut facts = Vec::new();
+    for (k, fate) in fates.iter().enumerate() {
+        let payload = BasisV1 {
+            key: k.to_string(),
+            fate: (*fate).to_owned(),
+        };
+        let written = engine
+            .ingest_fact(
+                &ingest,
+                proxiima::FactWrite::new(store.owner, BASIS_FEED, &payload),
+            )
+            .await
+            .unwrap();
+        facts.push(written.memory_id);
+    }
+    let pins = |at: &[usize]| {
+        at.iter()
+            .map(|k| GoalEvidenceRef::new(facts[*k]))
+            .collect::<Vec<_>>()
+    };
+    let created = create(&engine, &store, "evidence", pins(set)).await;
+    let mut prior = created.goal_id;
+    store.created.push(created);
+    if let Some(modify) = modify {
+        let modified = engine
+            .modify_goal(
+                &store.authz,
+                &GoalModifyRequest {
+                    owner: store.owner,
+                    prior_goal_id: prior,
+                    replacement: GoalPayloadWrite::from_payload(
+                        "goal 2",
+                        "body 2",
+                        GoalV1 {
+                            key: "evidence-2".into(),
+                        },
+                    )
+                    .unwrap(),
+                    authorship: GoalAuthorship::User,
+                    request_id: IdempotencyKey::new("goal-evidence-modify").unwrap(),
+                    author_self_perspective_id: None,
+                    evidence: Some(pins(modify)),
+                    motivated_by: None,
+                },
+            )
+            .await
+            .unwrap();
+        prior = modified.goal_id;
+        store.created.push(modified);
+    }
+    let started = engine
+        .transition_goal(
+            &store.authz,
+            &proxiima_core::GoalTransitionRequest {
+                transition: GoalTransitionKind::Start,
+                request_id: IdempotencyKey::new("goal-evidence-start").unwrap(),
+                ..owner_pause(store.owner, prior)
+            },
+        )
+        .await
+        .unwrap();
+    store.created.push(started);
+    let facts = facts
+        .into_iter()
+        .map(proxiima_core::MemoryId::into_inner)
+        .collect();
+    (store, facts, engine)
+}
+
+/// Each version's stored list, its cleared mark and the handles a read of
+/// it shows, in `t` order.
+async fn evidence_of(goals: &OldStore) -> Vec<(Vec<Uuid>, bool, Vec<Uuid>)> {
+    goal_evidence_rows(&goals.admin, goals.owner)
+        .await
+        .into_iter()
+        .map(|(_, list, cleared, read)| {
+            (list, cleared, read.into_iter().map(|(id, _)| id).collect())
+        })
+        .collect()
+}
+
+/// The id the evidence evolution gave the Fact written `k`-th.
+async fn evolved_fact(goals: &OldStore, k: usize) -> Uuid {
+    sqlx::query_scalar("SELECT t FROM evolution_goal_test.basis_v2 WHERE key=$1")
+        .bind(k.to_string())
+        .fetch_one(&goals.admin)
+        .await
+        .unwrap()
+}
+
+/// Test 1, the issue: the plan leaves out the pin of a memory that keeps its
+/// id (`Causa.EvidencePins.a_pin_whose_memory_stays_is_kept`). The cutover is
+/// refused whole, where today every version would read no evidence.
+#[tokio::test]
+async fn a_pin_whose_memory_stays_is_not_dropped() {
+    let goals = started_goal("proxiima_goal_evidence_kept", false).await;
+    assert_refused_whole(
+        &goals,
+        to_v2(evolve_evidence::<DROP_ALL, false>),
+        "whose memory keeps its id",
+    )
+    .await;
+}
+
+/// Test 2 (`Causa.EvidencePins.an_emptied_revision_still_revises`): the
+/// modify's only pin goes with the memory the evolution gives a new id. The
+/// emptied modify is marked cleared, so it and the start read no evidence
+/// and the set's evidence does not return.
+#[tokio::test]
+async fn a_pin_goes_with_its_memory() {
+    let (goals, facts, _) = evidence_goal(
+        "proxiima_goal_evidence_dropped",
+        &["stay", "readmit"],
+        &[0],
+        Some(&[1]),
+    )
+    .await;
+    let [a, b] = facts[..] else { unreachable!() };
+    assert_eq!(
+        evidence_of(&goals).await,
+        [
+            (vec![a], false, vec![a]),
+            (vec![b], false, vec![b]),
+            (vec![], false, vec![b])
+        ]
+    );
+    cut_over(&goals, with_basis(evolve_evidence::<DROP_MOVED, false>))
+        .await
+        .expect("a pin whose memory gets a new id may be left out");
+    assert_eq!(
+        evidence_of(&goals).await,
+        [
+            (vec![a], false, vec![a]),
+            (vec![], true, vec![]),
+            (vec![], false, vec![])
+        ],
+        "no version names the retired id, and the emptied modify still revises"
+    );
+}
+
+/// Test 3 (`Causa.EvidencePins.a_pin_follows_its_memory_to_a_new_id`): the
+/// modify's pin re-pointed to the new id is read at the modify and the start,
+/// declared by the modify.
+#[tokio::test]
+async fn a_pin_follows_its_memory_to_a_new_id() {
+    let (goals, facts, _) = evidence_goal(
+        "proxiima_goal_evidence_repointed",
+        &["stay", "readmit"],
+        &[0],
+        Some(&[1]),
+    )
+    .await;
+    let a = facts[0];
+    cut_over(&goals, with_basis(evolve_evidence::<REPOINT, false>))
+        .await
+        .expect("a pin re-pointed to its memory's new id is admitted");
+    let b = evolved_fact(&goals, 1).await;
+    assert_ne!(b, facts[1], "the evolution gave the Fact a new id");
+    let (set, modify) = (
+        goals.created[0].goal_id.into_inner(),
+        goals.created[1].goal_id.into_inner(),
+    );
+    let rows = goal_evidence_rows(&goals.admin, goals.owner).await;
+    assert_eq!(
+        rows.iter().map(|row| row.3.clone()).collect::<Vec<_>>(),
+        [vec![(a, set)], vec![(b, modify)], vec![(b, modify)]]
+    );
+    assert_eq!(rows[1].1, [b]);
+}
+
+/// Test 4 (`Causa.EvidencePins.a_merged_pin_is_named_once`): two evidence
+/// Facts merge into one. Both pins re-pointed to it are refused whole, where
+/// every read would list it twice; the one pin is admitted and read once.
+#[tokio::test]
+async fn two_pins_whose_memories_merge_are_named_once() {
+    let (goals, _, _) = evidence_goal(
+        "proxiima_goal_evidence_merged",
+        &["merge", "merge"],
+        &[0, 1],
+        None,
+    )
+    .await;
+    assert_refused_whole(
+        &goals,
+        with_basis(evolve_evidence::<REPOINT, false>),
+        "twice",
+    )
+    .await;
+    cut_over(&goals, with_basis(evolve_evidence::<REPOINT_ONCE, false>))
+        .await
+        .expect("the merged memory named once is admitted");
+    let m = evolved_fact(&goals, 0).await;
+    assert_eq!(
+        evidence_of(&goals).await,
+        [(vec![m], false, vec![m]), (vec![], false, vec![m])]
+    );
+}
+
+/// Test 5 (`Causa.EvidencePins.a_pin_left_on_a_retired_id_is_refused`): every
+/// source's own pins, with the modify's pin on the id the evolution retires.
+/// The evidence check refuses it whole and names the pin, before `finish`
+/// would find it dangling.
+#[tokio::test]
+async fn a_pin_left_on_a_retired_id_is_refused_by_the_evidence_check() {
+    let (goals, facts, _) = evidence_goal(
+        "proxiima_goal_evidence_retired",
+        &["stay", "readmit"],
+        &[0],
+        Some(&[1]),
+    )
+    .await;
+    let refusal = format!(
+        "keeps evidence {} on an id this transaction retires",
+        facts[1]
+    );
+    assert_refused_whole(&goals, with_basis(evolve_evidence::<KEEP, false>), &refusal).await;
+}
+
+/// Test 6 (`Causa.EvidencePins.a_silent_version_is_given_no_pin`): the start,
+/// which states nothing, is given the set's first pin. Refused whole.
+#[tokio::test]
+async fn a_version_that_states_nothing_gains_no_pin() {
+    let (goals, _, _) = evidence_goal(
+        "proxiima_goal_evidence_gained",
+        &["stay", "stay"],
+        &[0, 1],
+        None,
+    )
+    .await;
+    assert_refused_whole(
+        &goals,
+        with_basis(evolve_evidence::<GAIN, false>),
+        "that no pin of its source leads to",
+    )
+    .await;
+}
+
+/// Test 7 (`Causa.EvidencePins.surviving_pins_keep_their_order`): the set's
+/// pins the other way round. Refused whole.
+#[tokio::test]
+async fn surviving_pins_keep_their_order() {
+    let (goals, _, _) = evidence_goal(
+        "proxiima_goal_evidence_reversed",
+        &["stay", "stay"],
+        &[0, 1],
+        None,
+    )
+    .await;
+    assert_refused_whole(
+        &goals,
+        with_basis(evolve_evidence::<REVERSE, false>),
+        "whose memory keeps its id",
+    )
+    .await;
+}
+
+/// The owner's decision on #847: a pin to an evidence Fact erased before the
+/// cutover stays, so its version keeps its admission id. Leaving the pin out
+/// is refused by the evidence check; a new admission that names the erased
+/// target is refused by the Goal row's pin trigger
+/// (`proxiima_core.goal_pin_target_checks`); retaining the version keeps
+/// every read.
+#[tokio::test]
+async fn an_erased_evidence_target_stays_pinned() {
+    let (goals, facts, engine) =
+        evidence_goal("proxiima_goal_evidence_erased", &["stay"], &[0], None).await;
+    let a = facts[0];
+    let (engine, authority) = engine.into_system_authority();
+    let mut erase = engine.system_unit_of_work(&authority).unwrap();
+    erase
+        .erase_own_series(
+            SPIICE,
+            goals.owner,
+            proxiima::spiice::SeriesSelection::Ids(vec![proxiima_core::MemoryId::new(a)]),
+            proxiima::spiice::EraseMode::Erase,
+        )
+        .await
+        .unwrap();
+    erase.commit().await.unwrap();
+    let erased: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM proxiima_core.erased_pin_target WHERE t=$1)
+            AND NOT EXISTS (SELECT 1 FROM proxiima_core.memory_including_forgotten WHERE t=$1)",
+    )
+    .bind(a)
+    .fetch_one(&goals.admin)
+    .await
+    .unwrap();
+    assert!(erased, "the Fact is erased and its pin kept as a witness");
+    let before = evidence_of(&goals).await;
+    assert_eq!(
+        before,
+        [(vec![a], false, vec![a]), (vec![], false, vec![a])]
+    );
+
+    assert_refused_whole(
+        &goals,
+        with_basis(evolve_evidence::<DROP_ALL, false>),
+        "whose memory keeps its id",
+    )
+    .await;
+    let stored_before = stored(&goals).await;
+    let moved = cut_over(&goals, with_basis(evolve_evidence::<KEEP, true>))
+        .await
+        .expect_err("a new admission naming the erased target is refused");
+    assert!(
+        format!("{moved:?}").contains(&format!("goal declaration names erased target {a}")),
+        "{moved:?}"
+    );
+    assert_eq!(stored(&goals).await, stored_before, "nothing moved");
+    cut_over(&goals, with_basis(evolve_evidence::<KEEP, false>))
+        .await
+        .expect("the retained version keeps its pin to the erased target");
+    assert_eq!(evidence_of(&goals).await, before);
+}
+
+/// The open item of #847's plan: a stored version whose list already names a
+/// pin twice. No Goal write stores one, but a cutover before this check could
+/// (test 4's `[m, m]`), and the testkit writer stands in for it here. The
+/// repeat stays as the source has it (`Causa.EvidencePins.a_repeat_the_source_had_stays`):
+/// the plan is admitted and every read is the read before.
+#[tokio::test]
+async fn a_repeat_the_stored_version_already_had_stays() {
+    let (goals, facts, _) =
+        evidence_goal("proxiima_goal_evidence_repeated", &["stay"], &[], None).await;
+    let a = facts[0];
+    let mut tx = goals.admin.begin().await.unwrap();
+    let twice = proxiima_storage_pg::verbs::goal_timeseries::write_goal(
+        &mut tx,
+        &goals.owner,
+        proxiima_storage_pg::test_fixtures::writer(),
+        &proxiima_storage_pg::verbs::goal_timeseries::GoalWriteCommand {
+            handle: None,
+            schema_id: V1_ID.into(),
+            title: "twice".into(),
+            text: None,
+            state: proxiima_core::verbs::goal_write::GoalState::Active,
+            request_id: proxiima_storage_pg::test_fixtures::goal_request_key("goal-evidence-twice"),
+            close_fact_t: None,
+            motivated_by: Vec::new(),
+            dependency_t: Vec::new(),
+            evidence_t: vec![a, a],
+            evidence_cleared: false,
+            mint_write_act: false,
+            write_act_t: None,
+            parent_handle: None,
+        },
+        0,
+    )
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO evolution_goal_test.goal_v1 (t, key) VALUES ($1, 'twice')")
+        .bind(twice.t)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let before = evidence_of(&goals).await;
+    assert!(
+        before.contains(&(vec![a, a], false, vec![a, a])),
+        "the stored list names the pin twice and a read lists it twice: {before:?}"
+    );
+    cut_over(&goals, with_basis(evolve_evidence::<KEEP, false>))
+        .await
+        .expect("a repeat the source already had is admitted");
+    assert_eq!(evidence_of(&goals).await, before);
 }
