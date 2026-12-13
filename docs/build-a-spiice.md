@@ -229,7 +229,10 @@ For a representation-only Fact conversion, `retain_fact` preserves admission
 and series, derives the new receipt key through the ordinary Fact constructor,
 and retains old receipt aliases. For a split or merge, choose placement and
 explicitly map every source to a primary replay target and any additional
-targets. A dependent spiice uses the preceding mappings to rewrite its own
+targets. A step moves a Goal's versions together: reserve one series with
+`MigrationPlan::new_series` and place every version of the Goal in it, or the
+plan is refused ([`goalSeriesWholeInOrder`](ledger.md#schema-evolution)).
+A dependent spiice uses the preceding mappings to rewrite its own
 reference-bearing payloads. Core refuses missing mappings and invalid target
 graphs; it never chooses a timezone, default business value, or split target.
 Each callback receives one owner's records. When replacements span owners,

@@ -3,6 +3,8 @@ use std::collections::{HashMap, HashSet};
 use proxiima_core::verbs::schema::PayloadKind;
 use proxiima_core::{EntityKind, StorageError};
 
+use uuid::Uuid;
+
 use super::{MigrationInput, MigrationPlan, PgSchemaEvolution, refused};
 
 // `Proxiima.SchemaEvolution.mappingChecks`.
@@ -50,7 +52,7 @@ pub(super) fn plan(
     }
 
     let targets = target_declarations(program);
-    let mut referenced_targets = HashMap::<uuid::Uuid, Vec<uuid::Uuid>>::new();
+    let mut referenced_targets = HashMap::<Uuid, Vec<Uuid>>::new();
     for (source, mapping) in &plan.mappings {
         let mut local = HashSet::new();
         for target in mapping.targets() {
@@ -92,13 +94,71 @@ pub(super) fn plan(
     validate_fact_merges(input, &referenced_targets)?;
     validate_blob_merges(input, &referenced_targets)?;
     validate_retained_state(input, plan, &referenced_targets)?;
+    validate_goal_series(input, plan, &referenced_targets)?;
+    Ok(())
+}
+
+/// Each Goal target series holds every source series that contributes to it
+/// whole and in order: as many versions, and the contributors of its `k`-th
+/// version from that source are exactly the source's `k`-th version. Both
+/// series are ordered by id, the order a read replays.
+// `Causa.admitsGoalPlacement`.
+fn validate_goal_series(
+    input: &MigrationInput,
+    plan: &MigrationPlan,
+    contributors: &HashMap<Uuid, Vec<Uuid>>,
+) -> Result<(), StorageError> {
+    let mut sources = HashMap::<Uuid, Vec<Uuid>>::new();
+    for goal in &input.goals {
+        sources
+            .entry(goal.series())
+            .or_default()
+            .push(goal.id().into_inner());
+    }
+    for versions in sources.values_mut() {
+        versions.sort_unstable();
+    }
+    let source_series = sources
+        .iter()
+        .flat_map(|(series, versions)| versions.iter().map(move |version| (*version, *series)))
+        .collect::<HashMap<_, _>>();
+
+    let mut targets = HashMap::<Uuid, Vec<Uuid>>::new();
+    for target in &plan.goals {
+        targets.entry(target.series).or_default().push(target.id);
+    }
+    for (series, versions) in &mut targets {
+        versions.sort_unstable();
+        let contributing = versions
+            .iter()
+            .flat_map(|version| &contributors[version])
+            .filter_map(|source| source_series.get(source))
+            .collect::<HashSet<_>>();
+        for source in contributing {
+            let whole = &sources[source];
+            let in_order = whole.len() == versions.len()
+                && versions.iter().zip(whole).all(|(version, expected)| {
+                    contributors[version]
+                        .iter()
+                        .filter(|c| source_series.get(c) == Some(source))
+                        .eq([expected])
+                });
+            if !in_order {
+                return Err(refused(format!(
+                    "Goal target series {series} does not hold source series {source} whole and \
+                     in order; a Goal's versions move together: reserve one series with \
+                     MigrationPlan::new_series and place every version of the Goal in it"
+                )));
+            }
+        }
+    }
     Ok(())
 }
 
 fn validate_retained_state(
     input: &MigrationInput,
     plan: &MigrationPlan,
-    contributors: &HashMap<uuid::Uuid, Vec<uuid::Uuid>>,
+    contributors: &HashMap<Uuid, Vec<Uuid>>,
 ) -> Result<(), StorageError> {
     for target in &plan.memories {
         let sources = &contributors[&target.id];
@@ -136,6 +196,19 @@ fn validate_retained_state(
                 "schema migration cannot merge different Goal lifecycle states",
             ));
         }
+        if input
+            .goals
+            .iter()
+            .filter(|g| sources.contains(&g.id().into_inner()))
+            .any(|g| {
+                g.evidence_t != target.source.evidence_t
+                    || g.evidence_cleared != target.source.evidence_cleared
+            })
+        {
+            return Err(refused(
+                "schema migration cannot merge Goal versions that state different evidence",
+            ));
+        }
     }
     Ok(())
 }
@@ -148,9 +221,9 @@ enum SourceKind {
 }
 
 fn insert_source(
-    ids: &mut HashSet<uuid::Uuid>,
-    kinds: &mut HashMap<uuid::Uuid, SourceKind>,
-    id: uuid::Uuid,
+    ids: &mut HashSet<Uuid>,
+    kinds: &mut HashMap<Uuid, SourceKind>,
+    id: Uuid,
     kind: SourceKind,
 ) -> Result<(), StorageError> {
     if !ids.insert(id) || kinds.insert(id, kind).is_some() {
@@ -162,9 +235,9 @@ fn insert_source(
 }
 
 fn validate_mapping_kind(
-    source: uuid::Uuid,
+    source: Uuid,
     mapping: &super::plan::IdentityMapping,
-    source_kinds: &HashMap<uuid::Uuid, SourceKind>,
+    source_kinds: &HashMap<Uuid, SourceKind>,
     plan: &MigrationPlan,
 ) -> Result<(), StorageError> {
     let kind = source_kinds
@@ -229,7 +302,7 @@ fn validate_memory_target(
     target: &super::plan::MemoryTarget,
     declarations: &[TargetDecl],
     input: &MigrationInput,
-    source_kinds: &HashMap<uuid::Uuid, SourceKind>,
+    source_kinds: &HashMap<Uuid, SourceKind>,
 ) -> Result<(), StorageError> {
     let source = input
         .memories
@@ -279,7 +352,7 @@ fn validate_goal_target(
     target: &super::plan::GoalTarget,
     declarations: &[TargetDecl],
     input: &MigrationInput,
-    source_kinds: &HashMap<uuid::Uuid, SourceKind>,
+    source_kinds: &HashMap<Uuid, SourceKind>,
 ) -> Result<(), StorageError> {
     let source = input
         .goals
@@ -321,7 +394,7 @@ fn validate_blob_target(
     target: &super::plan::BlobTarget,
     declarations: &[TargetDecl],
     input: &MigrationInput,
-    source_kinds: &HashMap<uuid::Uuid, SourceKind>,
+    source_kinds: &HashMap<Uuid, SourceKind>,
 ) -> Result<(), StorageError> {
     let source = input
         .blobs
@@ -355,7 +428,7 @@ fn validate_blob_target(
 
 fn validate_fact_merges(
     input: &MigrationInput,
-    references: &HashMap<uuid::Uuid, Vec<uuid::Uuid>>,
+    references: &HashMap<Uuid, Vec<Uuid>>,
 ) -> Result<(), StorageError> {
     for (target, sources) in references {
         let facts = sources
@@ -382,7 +455,7 @@ fn validate_fact_merges(
 
 fn validate_blob_merges(
     input: &MigrationInput,
-    references: &HashMap<uuid::Uuid, Vec<uuid::Uuid>>,
+    references: &HashMap<Uuid, Vec<Uuid>>,
 ) -> Result<(), StorageError> {
     for sources in references.values() {
         let blobs = sources
@@ -407,9 +480,13 @@ fn validate_blob_merges(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::{SourceKind, same_kind};
-    use crate::sidecars::evolution::plan::{MigrationPins, MigrationPlacement, MigrationPlan};
-    use crate::sidecars::evolution::rows::test_memory;
+    use crate::sidecars::evolution::plan::{
+        GoalTarget, MigrationGoalPins, MigrationPins, MigrationPlacement, MigrationPlan,
+    };
+    use crate::sidecars::evolution::rows::{MigrationGoal, test_goal, test_memory};
     use crate::sidecars::evolution::{MigrationInput, PgMigrationSchemas, PgSchemaEvolution};
     use proxiima_core::memory::payloads::AgentNoteV1;
     use proxiima_core::spiice::{
@@ -629,5 +706,195 @@ mod tests {
         let error = super::plan(&program(), &input(owner, vec![first, different]), &plan)
             .expect_err("different source IDs cannot merge");
         assert!(error.to_string().contains("different source IDs"));
+    }
+
+    fn goal_target(source: &MigrationGoal, id: Uuid, series: Uuid) -> GoalTarget {
+        GoalTarget {
+            source: source.clone(),
+            id,
+            series,
+            payload: proxiima_core::verbs::goal_write::GoalPayloadWrite {
+                schema_id: proxiima_core::SchemaId::new("test/goal-v2".to_owned()),
+                schema_version: proxiima_core::SchemaVersion::new(2),
+                title: "goal".to_owned(),
+                text: String::new(),
+                payload: Vec::new(),
+                sidecar_payload: None,
+            },
+            pins: MigrationGoalPins::default(),
+        }
+    }
+
+    /// One placed version of the ledger: `[target series, source series, source version]`.
+    type Placed = [u8; 3];
+
+    #[derive(serde::Deserialize)]
+    struct Placement {
+        plan: Vec<Placed>,
+        admitted: bool,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Placements {
+        source_lengths: Vec<u8>,
+        placements: Vec<Placement>,
+    }
+
+    /// The ledger's placements whose answer `validate_goal_series` does not
+    /// give. Each vector becomes its arguments: the input holds every source
+    /// series whole, the targets take ids that ascend in the vector's order,
+    /// and each target's one contributor is its placed source version.
+    fn disagreements(placements: &Placements) -> Vec<Vec<Placed>> {
+        let owner = OwnerId::new(Uuid::new_v4());
+        let source_version = |series: u8, version: u8| {
+            Uuid::from_u128(u128::from(series) << 8 | u128::from(version) | 1 << 16)
+        };
+        let goals = placements
+            .source_lengths
+            .iter()
+            .zip(0u8..)
+            .flat_map(|(length, series)| {
+                (0..*length).map(move |version| {
+                    test_goal(
+                        owner,
+                        Uuid::from_u128(u128::from(series) | 2 << 16),
+                        source_version(series, version),
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        let input = MigrationInput {
+            goals,
+            ..input(owner, Vec::new())
+        };
+        placements
+            .placements
+            .iter()
+            .filter(|placement| {
+                let mut plan = MigrationPlan::new(owner, 1);
+                let mut contributors = HashMap::new();
+                for (&[series, from, version], k) in placement.plan.iter().zip(0u128..) {
+                    let source = input
+                        .goals
+                        .iter()
+                        .find(|goal| goal.id().into_inner() == source_version(from, version))
+                        .expect("a placed version names a source version");
+                    let id = Uuid::from_u128(k | 3 << 16);
+                    plan.goals.push(goal_target(
+                        source,
+                        id,
+                        Uuid::from_u128(u128::from(series) | 4 << 16),
+                    ));
+                    contributors.insert(id, vec![source.id().into_inner()]);
+                }
+                super::validate_goal_series(&input, &plan, &contributors).is_ok()
+                    != placement.admitted
+            })
+            .map(|placement| placement.plan.clone())
+            .collect()
+    }
+
+    fn ledger_placements() -> Placements {
+        serde_json::from_str(include_str!(
+            "../../../tests/golden/goal_series_placements.json"
+        ))
+        .expect("the golden placements parse")
+    }
+
+    /// `lean/scripts/GoalSeriesPlacements.lean`: every placement the ledger
+    /// generates gets `Causa.admitsGoalPlacement`'s answer from the check.
+    #[test]
+    fn the_series_check_answers_every_ledger_placement_as_the_ledger_does() {
+        let placements = ledger_placements();
+        for answer in [true, false] {
+            assert!(
+                placements.placements.iter().any(|p| p.admitted == answer),
+                "the golden file holds no placement answered {answer}"
+            );
+        }
+        assert_eq!(disagreements(&placements), Vec::<Vec<Placed>>::new());
+    }
+
+    #[test]
+    fn a_planted_wrong_answer_is_reported() {
+        let mut placements = ledger_placements();
+        let planted = placements
+            .placements
+            .iter_mut()
+            .find(|p| p.plan.len() == 2 && p.admitted)
+            .expect("the golden file holds a whole move");
+        planted.admitted = false;
+        let planted = planted.plan.clone();
+        assert_eq!(disagreements(&placements), vec![planted]);
+    }
+
+    /// Two one-version Goals merged into one target; the second states the
+    /// first's evidence or none.
+    fn merge(same_evidence: bool) -> Result<(), proxiima_core::StorageError> {
+        let owner = OwnerId::new(Uuid::new_v4());
+        let mut first = test_goal(owner, Uuid::new_v4(), Uuid::new_v4());
+        first.evidence_t = vec![Uuid::new_v4()];
+        let mut second = test_goal(owner, Uuid::new_v4(), Uuid::new_v4());
+        if same_evidence {
+            second.evidence_t.clone_from(&first.evidence_t);
+        }
+        let mut plan = MigrationPlan::new(owner, 1);
+        let target = Uuid::new_v4();
+        plan.goals
+            .push(goal_target(&first, target, plan.new_series()));
+        let contributors = HashMap::from([(
+            target,
+            vec![first.id().into_inner(), second.id().into_inner()],
+        )]);
+        let input = MigrationInput {
+            goals: vec![first, second],
+            ..input(owner, Vec::new())
+        };
+        super::validate_retained_state(&input, &plan, &contributors)?;
+        super::validate_goal_series(&input, &plan, &contributors)
+    }
+
+    #[test]
+    fn a_merged_goal_keeps_one_statement_of_evidence() {
+        merge(true).expect("contributors that state the same evidence merge");
+        let error =
+            merge(false).expect_err("contributors that state different evidence are refused");
+        assert!(error.to_string().contains("different evidence"), "{error}");
+    }
+
+    #[test]
+    fn two_series_merge_version_by_version_and_not_across() {
+        let owner = OwnerId::new(Uuid::new_v4());
+        let (a, b) = (Uuid::from_u128(1 << 16), Uuid::from_u128(2 << 16));
+        let version = |series: Uuid, k: u128| Uuid::from_u128(series.as_u128() | k);
+        let input = MigrationInput {
+            goals: [a, b]
+                .into_iter()
+                .flat_map(|series| {
+                    (1..=2).map(move |k| test_goal(owner, series, version(series, k)))
+                })
+                .collect(),
+            ..input(owner, Vec::new())
+        };
+        let placed = |pairs: [[u128; 2]; 2]| {
+            let mut plan = MigrationPlan::new(owner, 1);
+            let series = plan.new_series();
+            let mut contributors = HashMap::new();
+            for ([from_a, from_b], k) in pairs.into_iter().zip(1u128..) {
+                let id = Uuid::from_u128(k | 3 << 16);
+                let source = input
+                    .goals
+                    .iter()
+                    .find(|g| g.id().into_inner() == version(a, from_a))
+                    .unwrap();
+                plan.goals.push(goal_target(source, id, series));
+                contributors.insert(id, vec![version(a, from_a), version(b, from_b)]);
+            }
+            super::validate_goal_series(&input, &plan, &contributors)
+        };
+        placed([[1, 1], [2, 2]]).expect("version by version is admitted");
+        let error =
+            placed([[1, 2], [2, 1]]).expect_err("versions merged across positions are refused");
+        assert!(error.to_string().contains("whole and in order"), "{error}");
     }
 }

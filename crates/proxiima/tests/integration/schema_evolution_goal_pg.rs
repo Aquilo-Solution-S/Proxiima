@@ -41,12 +41,9 @@ const V1_ID: &str = "evolution-goal-test/goal-v1";
 const V2_ID: &str = "evolution-goal-test/goal-v2";
 const V1_TABLE: &str = "evolution_goal_test.goal_v1";
 const V2_TABLE: &str = "evolution_goal_test.goal_v2";
-const V3_ID: &str = "evolution-goal-test/paused-v1";
-const V4_ID: &str = "evolution-goal-test/active-v1";
-const V3_TABLE: &str = "evolution_goal_test.goal_v3";
+const V4_ID: &str = "evolution-goal-test/later-v1";
 const V4_TABLE: &str = "evolution_goal_test.goal_v4";
 const ANCHOR: i64 = 2_026_110_600_101;
-const ANCHOR_SPLIT: i64 = 2_026_110_600_102;
 const ANCHOR_STEP: i64 = 2_026_110_600_103;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -57,11 +54,6 @@ struct GoalV1 {
 struct GoalV2 {
     key: String,
     label: String,
-}
-/// The paused versions a split cutover moves out of `GoalV1`.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-struct GoalV3 {
-    key: String,
 }
 /// What a later step moves `GoalV2` to.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -101,7 +93,6 @@ macro_rules! goal_payload {
 }
 goal_payload!(GoalV1, V1_ID, 1, "evolution_goal_test.goal_v1");
 goal_payload!(GoalV2, V2_ID, 2, "evolution_goal_test.goal_v2");
-goal_payload!(GoalV3, V3_ID, 1, "evolution_goal_test.goal_v3");
 goal_payload!(GoalV4, V4_ID, 1, "evolution_goal_test.goal_v4");
 
 #[derive(Debug)]
@@ -160,7 +151,6 @@ macro_rules! goal_sidecar {
 }
 goal_sidecar!(GoalV1, "evolution_goal_test.goal_v1");
 goal_sidecar!(GoalV2, "evolution_goal_test.goal_v2");
-goal_sidecar!(GoalV3, "evolution_goal_test.goal_v3");
 goal_sidecar!(GoalV4, "evolution_goal_test.goal_v4");
 
 impl PgMigrationGoalPayload for GoalV1 {
@@ -289,22 +279,6 @@ static C2: SchemaContract = SchemaContract {
     surfaces: &[SURFACE_V2],
     natural_key_columns: proxiima_core::NaturalKeyDeclaration::EMPTY,
 };
-static SURFACE_V3: Surface = Surface {
-    table: V3_TABLE,
-    key: KeyShape::GoalT { column: "t" },
-    owner_column: None,
-    transfer: TransferRule::StaysOnKey,
-    erase: EraseRule::ByKey,
-    export: ExportRule::Rows,
-    import: proxiima_core::spiice::ImportRule::Taken,
-    forget: ForgetRule::DeleteWithMemory,
-    lexical_language_column: None,
-    counter: CounterRule::Counted("sidecar_rows"),
-    completeness: Some(DbConstraint {
-        relation: V3_TABLE,
-        name: "goal_v3_t_fkey",
-    }),
-};
 static SURFACE_V4: Surface = Surface {
     table: V4_TABLE,
     key: KeyShape::GoalT { column: "t" },
@@ -321,22 +295,8 @@ static SURFACE_V4: Surface = Surface {
         name: "goal_v4_t_fkey",
     }),
 };
-static C3: SchemaContract = SchemaContract {
-    id: SchemaRef::new(SPIICE, "paused", 1),
-    kind: proxiima_core::verbs::schema::PayloadKind::Goal,
-    sidecar_table: Some(V3_TABLE),
-    search: SearchProjectionDecl::None {
-        why: "receipt",
-        tag_column: None,
-    },
-    embedding: EmbeddingRecipe::Never { why: "receipt" },
-    transfer: TransferRule::StaysOnKey,
-    provenance: Provenance::None,
-    surfaces: &[SURFACE_V3],
-    natural_key_columns: proxiima_core::NaturalKeyDeclaration::EMPTY,
-};
 static C4: SchemaContract = SchemaContract {
-    id: SchemaRef::new(SPIICE, "active", 1),
+    id: SchemaRef::new(SPIICE, "later", 1),
     kind: proxiima_core::verbs::schema::PayloadKind::Goal,
     sidecar_table: Some(V4_TABLE),
     search: SearchProjectionDecl::None {
@@ -349,25 +309,15 @@ static C4: SchemaContract = SchemaContract {
     surfaces: &[SURFACE_V4],
     natural_key_columns: proxiima_core::NaturalKeyDeclaration::EMPTY,
 };
-/// Active versions to `GoalV2`, paused ones to `GoalV3`.
-static EV_SPLIT: SchemaEvolution = SchemaEvolution::new(
-    "goal-v1-split-by-state",
-    &[C1],
-    &[C2, C3],
-    ANCHOR_SPLIT,
-    &[],
-    "split goal representation by state",
-    "redeploy the split consumers",
-);
-/// `GoalV2` alone to `GoalV4`.
+/// `GoalV2` to `GoalV4`.
 static EV_STEP: SchemaEvolution = SchemaEvolution::new(
-    "goal-v2-to-active",
+    "goal-v2-to-later",
     &[C2],
     &[C4],
     ANCHOR_STEP,
     &[],
-    "move active goals again",
-    "redeploy the active consumer",
+    "move goals again",
+    "redeploy the later consumer",
 );
 static EV: SchemaEvolution = SchemaEvolution::new(
     "goal-v1-to-v2",
@@ -410,27 +360,11 @@ static NEW_CONTRACT: SpiiceContract = SpiiceContract {
     bespoke_transfer_legs: &[],
 };
 
-static SPLIT_CONTRACT: SpiiceContract = SpiiceContract {
-    spiice_id: SPIICE,
-    ordinal: 41,
-    schemas: &[C2, C3],
-    evolutions: &[EV_SPLIT],
-    retired_facts: &[],
-    state_surfaces: &[],
-    scopes: &[],
-    kernel_surfaces: &[],
-    tools: &[],
-    resources: &[],
-    projection: ProjectionDecl::None { why: "receipt" },
-    bespoke_erase_legs: &[],
-    bespoke_transfer_legs: &[],
-};
-
 static STEP_CONTRACT: SpiiceContract = SpiiceContract {
     spiice_id: SPIICE,
     ordinal: 41,
-    schemas: &[C3, C4],
-    evolutions: &[EV_SPLIT, EV_STEP],
+    schemas: &[C4],
+    evolutions: &[EV, EV_STEP],
     retired_facts: &[],
     state_surfaces: &[],
     scopes: &[],

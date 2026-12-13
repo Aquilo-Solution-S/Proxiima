@@ -221,10 +221,12 @@ async fn goal_replay(
         .map(|source| source.id().into_inner())
         .collect();
     // A declaration moves with its result, and an edit's also with its
-    // predecessor: a later step can move the predecessor alone, and an exact
-    // retry names the predecessor's migrated version. The predecessor's
-    // columns, not the body's, say where the edit hangs, so a declaration an
-    // earlier release wrote moves with the rest.
+    // predecessor, whose migrated version an exact retry names. A step moves
+    // a Goal's series whole (`Causa.admitsGoalPlacement`), so the predecessor
+    // moves without its result only in a store whose series an evolution
+    // parted before that check. The predecessor's columns, not the body's,
+    // say where the edit hangs, so a declaration an earlier release wrote
+    // moves with the rest.
     let declarations: Vec<(Uuid, bool, String, Option<Uuid>, serde_json::Value)> = sqlx::query_as(
         "SELECT goal_t, edit_request, request_id, prior_goal_t, declaration
            FROM proxiima_core.goal_replay_declaration
