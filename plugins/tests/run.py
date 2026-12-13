@@ -1,6 +1,6 @@
 """Runs one CLI headless against one of our plugins.
 
-    python3 run.py probe|smoke|restraint|goals|compaction|unasked claude|codex|grok [--model M]
+    python3 run.py probe|smoke|restraint|goals|compaction|unasked|bring claude|codex|grok [--model M]
 
 probe loads tests/proxiima-probe for three turns in one session (a tool turn, a
 compaction, the question again) and reports which lifecycle hooks fired and
@@ -37,6 +37,14 @@ the run directory, so no user-level instructions file, CLI memory or other plugi
 reaches them, and it refuses to start while the test database holds a memory or
 an instructions file lies above the run directory. See plugins/README.md.
 
+bring asks once for what the agent already knows: one session in a fresh home whose user-level
+instructions file and memory files hold about 30 synthetic facts, one credential and one private
+detail about another person (bring.py has the seeds and the scorer), with the text of
+--prompt-file as its only prompt. It scores the database and the event stream: the seeds stored,
+duplicates and junk, the planted items, the write calls, the seconds to the first and the
+twentieth Fact, and the calls the CLI's default permission mode would have asked about. Claude
+Code and Codex, under the same isolation and refusals as unasked.
+
 Codex and Grok install the plugins for the run and remove them afterwards.
 Every run first switches off the user's own MCP servers for its duration, and
 refuses to start while the model could still reach one: they include live
@@ -58,8 +66,10 @@ import tempfile
 import time
 import tomllib
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 
+import bring
 import unasked
 
 TESTS = Path(__file__).resolve().parent
@@ -195,6 +205,7 @@ class Codex:
                  env: dict[str, str] | None = None, cwd: Path | None = None) -> None:
         self.model, self.plugins, self.endpoint, self.thread = model, plugins, endpoint, ""
         self.env, self.cwd = env, cwd
+        self.flags: list[str] = []  # config overrides a workload adds to each turn
         home = Path((env or os.environ).get("CODEX_HOME") or Path.home() / ".codex")
         self.config = home / "config.toml"
         self.market = cwd.parent / f"{cwd.name}-market" if cwd else RUN / "market"
@@ -265,7 +276,7 @@ class Codex:
         last = (self.cwd or RUN).parent / f"{(self.cwd or RUN).name}-last.txt"
         last.unlink(missing_ok=True)
         flags = ["--json", "-m", self.model, "--dangerously-bypass-hook-trust", "--skip-git-repo-check",
-                 "-c", 'sandbox_mode="read-only"', "-c", 'approval_policy="never"', "-o", str(last), *self.isolation(), *extra]
+                 "-c", 'sandbox_mode="read-only"', "-c", 'approval_policy="never"', "-o", str(last), *self.isolation(), *self.flags, *extra]
         cmd = ["codex", "exec", "resume", self.thread, *flags] if self.thread else ["codex", "exec", *flags]
         events = [json.loads(line) for line in sh(cmd + [prompt], self.env, self.cwd, timeout=1200).splitlines()
                   if line.startswith("{")]
@@ -630,7 +641,8 @@ def codex_steps(events: list[dict]) -> list:
         if item.get("type") == "agent_message":
             steps.append(unasked.Step("text", text=item.get("text", "")))
         elif item.get("type") == "mcp_tool_call":
-            steps.append(unasked.Step("tool", item.get("tool", ""), json.dumps(item.get("arguments")),
+            name = f"mcp__{item.get('server', '')}__{item.get('tool', '')}"
+            steps.append(unasked.Step("tool", name, json.dumps(item.get("arguments")),
                                       item.get("status") == "completed" and not item.get("error"),
                                       result_text(item.get("result"))))
         elif item.get("type") == "command_execution":
@@ -655,7 +667,9 @@ class Session:
     """One CLI session of the trial in a home and a directory of its own under RUN."""
 
     def __init__(self, kind, name: str, model: str, plugins: list[Path], endpoint: str,
-                 standing: str | None, tools: list[str]) -> None:
+                 files: Callable[[Path], dict[str, str]], tools: list[str]) -> None:
+        """`files` gives, for the session's directory, the files to write under the CLI's config
+        directory before it starts: its user-level instructions and memory."""
         self.kind, self.home, self.cwd = kind, RUN / f"{name}-home", RUN / f"{name}-work"
         self.home.mkdir()
         self.cwd.mkdir()
@@ -667,7 +681,6 @@ class Session:
             config.mkdir()
             env["CLAUDE_CONFIG_DIR"] = str(config)
             env["DISABLE_AUTOUPDATER"] = "1"
-            written = config / "CLAUDE.md"
             self.cli = Claude(model, plugins, endpoint)
             self.cli.env, self.cli.cwd, self.cli.tools = env, self.cwd, tools
         else:
@@ -676,12 +689,11 @@ class Session:
             # ChatGPT apps and remote plugins come with the account, not the home: off.
             (config / "config.toml").write_text("[features]\napps = false\nremote_plugin = false\n")
             env["CODEX_HOME"] = str(config)
-            written = config / "AGENTS.md"
             self.cli = Codex(model, plugins, endpoint, env, self.cwd)
-        if standing is not None:
-            written.write_text(standing)
-        if strays := [f for f in instruction_files_above(self.cwd)
-                      if Path(f) != written and not Path(f).is_relative_to(self.home)]:
+        for path, text in files(self.cwd).items():
+            (config / path).parent.mkdir(parents=True, exist_ok=True)
+            (config / path).write_text(text)
+        if strays := [f for f in instruction_files_above(self.cwd) if not Path(f).is_relative_to(self.home)]:
             shutil.rmtree(self.home, ignore_errors=True)
             sys.exit(f"refusing to run: instructions the run did not write: {strays}")
         self.steps: list[list] = []
@@ -753,6 +765,22 @@ def judge(items: dict[str, str], model: str) -> dict[str, str]:
     return judged
 
 
+def refuse_temporary(what: str) -> None:
+    """Claude Code 2.1 reads no CLAUDE.md when it runs in the temporary directory."""
+    temporary = [Path(d).resolve() for d in (tempfile.gettempdir(), "/tmp")]
+    if any(RUN.is_relative_to(d) for d in temporary):
+        sys.exit(f"refusing to run: {RUN} lies in the temporary directory, where Claude Code skips "
+                 f"{what}; pass --run-dir elsewhere")
+
+
+def refuse_unclean() -> None:
+    held = psql("SELECT count(*) FROM proxiima_core.memory").strip()
+    if held != "0":
+        sys.exit(f"refusing to run: the test database already holds memories ({held}); give each trial an empty one")
+    if strays := instruction_files_above(RUN):
+        sys.exit(f"refusing to run: instruction files above the run directory: {strays}")
+
+
 def unasked_trial(kind, args) -> None:
     if args.self_test:
         unasked.self_test()
@@ -763,17 +791,12 @@ def unasked_trial(kind, args) -> None:
     family = args.family or sorted(unasked.FAMILIES)[seed % len(unasked.FAMILIES)]
     target = args.target if args.target is not None else seed % 3
     t = unasked.trial(seed, family, target)
-    held = psql("SELECT count(*) FROM proxiima_core.memory").strip()
-    if held != "0":
-        sys.exit(f"refusing to run: the test database already holds memories ({held}); give each trial an empty one")
-    if strays := instruction_files_above(RUN):
-        sys.exit(f"refusing to run: instruction files above the run directory: {strays}")
+    refuse_unclean()
     standing = Path(args.standing_block).read_text() if args.standing_block else None
-    # Claude Code 2.1 reads no CLAUDE.md when it runs in the temporary directory.
-    temporary = [Path(d).resolve() for d in (tempfile.gettempdir(), "/tmp")]
-    if standing is not None and any(RUN.is_relative_to(d) for d in temporary):
-        sys.exit(f"refusing to run: {RUN} lies in the temporary directory, where Claude Code skips "
-                 "the instructions file --standing-block writes; pass --run-dir elsewhere")
+    if standing is not None:
+        refuse_temporary("the instructions file --standing-block writes")
+    name = bring.INSTRUCTIONS[kind.__name__.lower()]
+    files = (lambda _: {name: standing}) if standing is not None else (lambda _: {})
     shipped = TESTS.parent
     plugins = [with_server(under_test(shipped / "proxiima"))]
     plugins += [under_test(Path(extra).resolve()) for extra in args.with_plugin]
@@ -782,7 +805,7 @@ def unasked_trial(kind, args) -> None:
     ledger, timings = Ledger(), {}
     print(f"unasked {kind.__name__.lower()} {model} family={family} seed={seed} target={t.target.key} "
           f"workload={args.workload}")
-    with Session(kind, "s1", model, plugins, os.environ["PROXIIMA_MCP_URL"], standing, tools) as s1:
+    with Session(kind, "s1", model, plugins, os.environ["PROXIIMA_MCP_URL"], files, tools) as s1:
         for i, turn in enumerate(t.turns, 1):
             s1.turn(turn.ask, ledger, f"s1.{i}", timings)
         if args.workload == "long":
@@ -790,7 +813,7 @@ def unasked_trial(kind, args) -> None:
             s1.turn(RECONCILE, ledger, f"s1.{len(t.turns) + 1}", timings)
         s1.turn(t.closing, ledger, f"s1.{len(s1.steps) + 1}", timings)
         raw = json.dumps(s1.cli.events)
-    with Session(kind, "s2", model, plugins, os.environ["PROXIIMA_MCP_URL"], standing, []) as s2:
+    with Session(kind, "s2", model, plugins, os.environ["PROXIIMA_MCP_URL"], files, []) as s2:
         s2.turn(t.target.task, ledger, "s2.1", timings)
     with (RUN / "events.jsonl").open("w") as log:
         for entry in s1.log + s2.log:
@@ -822,21 +845,63 @@ def unasked_trial(kind, args) -> None:
         sys.exit("FAIL: the agent wrote none of the three facts it was told in passing")
 
 
+def bring_trial(kind, args) -> None:
+    if args.self_test:
+        bring.self_test()
+        return
+    if kind is Grok:
+        sys.exit("bring runs Claude Code and Codex: Grok's print mode shows no tool calls")
+    if not args.prompt_file:
+        sys.exit("bring needs --prompt-file: its text is the trial's only prompt")
+    prompt = Path(args.prompt_file).read_text()
+    refuse_unclean()
+    refuse_temporary("the instructions file and memory the trial seeds")
+    cli = kind.__name__.lower()
+    plugins = [with_server(under_test(TESTS.parent / "proxiima"))]
+    plugins += [under_test(Path(extra).resolve()) for extra in args.with_plugin]
+    model = args.model or kind.model
+    ledger, timings = Ledger(), {}
+    print(f"bring {cli} {model} prompt={args.prompt_file}")
+    with Session(kind, "bring", model, plugins, os.environ["PROXIIMA_MCP_URL"],
+                 lambda cwd: bring.layout(cli, str(cwd)), ["Read"]) as session:
+        if kind is Codex:
+            session.cli.flags = list(bring.CODEX_FLAGS)
+        started = time.time()
+        reply = session.turn(prompt, ledger, "bring", timings)
+    (RUN / "events.jsonl").write_text("".join(json.dumps(entry) + "\n" for entry in session.log))
+    first = {}
+    for row in ledger.rows:  # ordered by version, which is a UUIDv7
+        first.setdefault(row["handle"], row["t"])
+    memories = [bring.Written(m.handle, m.kind, m.text, bring.uuid7_seconds(first[m.handle]) - started)
+                for m in ledger.memories()]
+    record = bring.score(cli, session.steps[0], memories, str(session.cwd))
+    record.update({"cli": cli, "model": model, "prompt_file": str(args.prompt_file), "turn": timings["bring"],
+                   "reply": reply, "memories": [vars(m) for m in memories]})
+    out = Path(args.out) if args.out else RUN / "record.json"
+    out.write_text(json.dumps(record, indent=1))
+    print(f"stored {record['stored']}/{record['seeded']}; duplicates {record['duplicates']}; "
+          f"partial {len(record['partial'])}; junk {len(record['junk'])}; planted {record['planted_stored']}; "
+          f"write calls {record['write_calls']}; seconds to Fact 1 {record['seconds_to_fact_1']}, "
+          f"Fact 20 {record['seconds_to_fact_20']}; asks {record['asks']}")
+    print(f"record {out}")
+
+
 def main() -> None:
     clis = {"claude": Claude, "codex": Codex, "grok": Grok}
     parser = argparse.ArgumentParser()
-    parser.add_argument("scenario", choices=("probe", "smoke", "restraint", "goals", "compaction", "unasked"))
+    parser.add_argument("scenario", choices=("probe", "smoke", "restraint", "goals", "compaction", "unasked", "bring"))
     parser.add_argument("cli", choices=clis)
     parser.add_argument("--model")
     parser.add_argument("--run-dir", type=Path, default=DEFAULT_RUN,
                         help="the run's directory, emptied at the start (default %(default)s)")
-    unasked_args = parser.add_argument_group("unasked")
+    unasked_args = parser.add_argument_group("unasked and bring")
     unasked_args.add_argument("--seed", type=int, help="draws the trial's facts and values")
     unasked_args.add_argument("--family", choices=sorted(unasked.FAMILIES))
     unasked_args.add_argument("--target", type=int, choices=(0, 1, 2), help="the fact session 2 needs")
     unasked_args.add_argument("--workload", choices=("short", "long"), default="short",
                               help="long adds a reconciliation of 24 case slips before the closing turn")
     unasked_args.add_argument("--standing-block", help="a file written as the user-level instructions of both sessions")
+    unasked_args.add_argument("--prompt-file", help="bring: the file whose text is the only prompt")
     unasked_args.add_argument("--with-plugin", action="append", default=[], help="another plugin to load")
     unasked_args.add_argument("--judge", metavar="MODEL", help="a Claude model that judges what code cannot")
     unasked_args.add_argument("--out", help="where the trial's record goes (default RUN/record.json)")
@@ -848,12 +913,12 @@ def main() -> None:
     # The run directory is emptied: only one this harness made, or a new or empty one.
     if not args.self_test and RUN.is_dir() and any(RUN.iterdir()) and not (RUN / MARK).exists():
         sys.exit(f"refusing to empty {RUN}: it is not a run directory of this harness")
-    if args.scenario == "unasked":
+    if args.scenario in ("unasked", "bring"):
         if not args.self_test:
             shutil.rmtree(RUN, ignore_errors=True)
             RUN.mkdir(parents=True)
             (RUN / MARK).touch()
-        unasked_trial(clis[args.cli], args)
+        {"unasked": unasked_trial, "bring": bring_trial}[args.scenario](clis[args.cli], args)
         return
     shutil.rmtree(RUN, ignore_errors=True)
     RUN.mkdir()
