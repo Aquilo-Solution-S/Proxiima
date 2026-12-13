@@ -270,6 +270,16 @@ pub(crate) async fn hold_for_erase(
 /// goes through this; a host that writes memories on its own transaction and
 /// wants its caps enforced commits through it as well.
 ///
+/// This is the commit that refuses over a cap
+/// (`Proxiima.HolderCaps.CommittedBy.theEnginesCommit`,
+/// `Proxiima.HolderCaps.commitDoes`). A host that commits its own transaction
+/// with `commit()` instead counts every change and refuses nothing
+/// (`Proxiima.HolderCaps.every_commit_counts`,
+/// `Proxiima.HolderCaps.a_hosts_own_commit_refuses_nothing`): the holder then
+/// stands over its cap, as after a departure, and its next adding write is
+/// refused. The counters follow the rows at either commit through the
+/// `memory_head_holder` triggers, which are deferred and only count.
+///
 /// The check and the commit run on their own task, so a caller that stops
 /// waiting cannot cancel the commit midway. The check covers what was written
 /// up to the handle that commits: a handle nested in another transaction only
