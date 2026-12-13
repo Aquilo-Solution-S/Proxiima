@@ -212,7 +212,7 @@ async fn a_system_context_writes_only_when_for_system_built_it() {
     assert_eq!(error.code, ErrorCode::Forbidden);
     assert_eq!(
         error.message,
-        "System write authority requires a context from AuthzContext::for_system"
+        "System write authority requires a context from AuthzContext::for_system or AuthzContext::for_system_with_writer"
     );
 
     let (_, foreign) = self::engine().into_system_authority();

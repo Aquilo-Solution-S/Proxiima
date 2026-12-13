@@ -764,8 +764,8 @@ impl AuthzContext {
         context
     }
 
-    /// Whether [`Self::for_system`] built this context from the witness
-    /// bound to `binding`.
+    /// Whether [`Self::for_system`] or [`Self::for_system_with_writer`] built
+    /// this context from the witness bound to `binding`.
     pub(crate) fn carries_system_authority(&self, binding: &SystemAuthorityBinding) -> bool {
         self.system_binding.as_ref() == Some(binding)
     }

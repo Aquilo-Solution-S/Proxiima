@@ -291,7 +291,7 @@ impl Engine {
                 owner,
                 AuthzOutcome::DeniedGrant,
                 ProtocolError::forbidden(
-                    "System write authority requires a context from AuthzContext::for_system",
+                    "System write authority requires a context from AuthzContext::for_system or AuthzContext::for_system_with_writer",
                 ),
             );
         }
