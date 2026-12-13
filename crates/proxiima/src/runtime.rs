@@ -754,8 +754,9 @@ macro_rules! runtime_handle_methods {
         /// An owned [`SystemContextSealer`] under this boot's witness, for a
         /// host writer that outlives a borrow of this handle: a spawned task,
         /// or an object registered at boot. A context it seals makes a
-        /// System write and is refused owner export, import and erase,
-        /// group-admin bootstrap and operator maintenance
+        /// System write and nothing else: it reads nothing through the
+        /// engine, administers no owner, and is refused owner export,
+        /// import and erase, group-admin bootstrap and operator maintenance
         /// (`Proxiima.Authentication.systemHoldGrants`). Keep it out of
         /// everything a spiice reaches.
         ///

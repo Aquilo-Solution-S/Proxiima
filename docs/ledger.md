@@ -535,7 +535,9 @@
 
 **System power**: What a hold on system authority lets its holder do.
 
-- systemWrite: Seal a System context that passes the System write gate, with or without a writer the host attested.
+- systemWrite: Seal a System context that passes the System write gate, for memories and Goal work, with or without a writer the host attested.
+- read: Seal a System context that passes the engine's read gates: an owner's memories and Goals at the roles it was sealed with.
+- administer: Seal a System context that passes the owner-admin gate: membership, transfers, group moves and Goal sharing.
 - ownerInverse: Seal a System context that owner export, import and erase, group-admin bootstrap and operator maintenance grant: `Proxiima.ErasureExport.inverseAuthority`'s sealed System route.
 - operate: Act through a lane whose signature takes the witness itself.
 
@@ -862,9 +864,13 @@ stateDiagram-v2
 | system hold | system power | system hold grants |
 | --- | --- | --- |
 | witness | systemWrite | yes |
+| witness | read | yes |
+| witness | administer | yes |
 | witness | ownerInverse | yes |
 | witness | operate | yes |
 | contextSealer | systemWrite | yes |
+| contextSealer | read | no |
+| contextSealer | administer | no |
 | contextSealer | ownerInverse | no |
 | contextSealer | operate | no |
 
@@ -928,7 +934,7 @@ stateDiagram-v2
 
 `∀ (source : Proxiima.Authentication.WitnessSource), Proxiima.Authentication.issuesWitness source = true → source = Proxiima.Authentication.WitnessSource.construction`
 
-✓ **the context sealer only writes**: A context sealer reaches the System write and nothing else: a context it seals is granted no owner-inverse lane, and it reaches no lane that takes the witness itself.
+✓ **the context sealer only writes**: A context sealer reaches the System write and nothing else: a context it seals reads nothing through the engine's gates, administers no owner and is granted no owner-inverse lane, and the sealer reaches no lane that takes the witness itself.
 
 `∀ (power : Proxiima.Authentication.SystemPower), Proxiima.Authentication.systemHoldGrants Proxiima.Authentication.SystemHold.contextSealer power = true ↔ power = Proxiima.Authentication.SystemPower.systemWrite`
 
