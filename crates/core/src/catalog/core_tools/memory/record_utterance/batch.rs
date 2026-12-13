@@ -153,6 +153,24 @@ pub struct RecordUtteranceBatchOutput {
 #[derive(Debug)]
 pub struct RecordUtteranceBatchTool;
 
+impl RecordUtteranceBatchTool {
+    /// The `turns` keyword that serves the byte limit; the `extend` on
+    /// [`RecordUtteranceBatchArgs`]'s `turns` spells the same name, and
+    /// `the_served_byte_limit_is_the_enforced_one` reads it through this one.
+    pub const MAX_BYTES_KEYWORD: &'static str = "x-proxiima-max-bytes";
+
+    /// The one `x-` keyword a wire schema carries: the byte limit JSON Schema
+    /// has no keyword for (a sum over every string of a batch), on this core
+    /// tool. Every check of a served schema asks here. It only answers; no
+    /// registration refuses a spiice's extension yet (#853).
+    #[must_use]
+    pub fn permits_wire_extension(origin: &crate::ToolOrigin, tool: &str, keyword: &str) -> bool {
+        matches!(origin, crate::ToolOrigin::Substrate)
+            && tool == Self::NAME
+            && keyword == Self::MAX_BYTES_KEYWORD
+    }
+}
+
 impl Tool for RecordUtteranceBatchTool {
     const OPEN_WORLD: bool = false;
     const NAME: &'static str = crate::protocol::tool::CORE_RECORD_UTTERANCE_BATCH;
@@ -258,7 +276,10 @@ mod tests {
             .find(|tool| tool.name == RecordUtteranceBatchTool::NAME)
             .expect("batch tool registered")
             .args_schema
-            .pointer("/properties/turns/x-proxiima-max-bytes")
+            .pointer(&format!(
+                "/properties/turns/{}",
+                RecordUtteranceBatchTool::MAX_BYTES_KEYWORD
+            ))
             .and_then(Value::as_u64)
             .and_then(|bytes| usize::try_from(bytes).ok())
             .expect("served byte limit");

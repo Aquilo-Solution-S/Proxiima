@@ -1,4 +1,6 @@
 use super::*;
+use crate::Tool;
+use crate::catalog::core_tools::RecordUtteranceBatchTool;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -529,7 +531,6 @@ fn invalid_dispatcher_refs_fail_registration() {
 
 #[test]
 fn core_goal_modify_nullable_evidence_is_safe_on_the_flat_root() {
-    use crate::Tool;
     use crate::catalog::core_tools::goal::{CoreGoalArgs, CoreGoalTool};
     use crate::catalog::validate_action_args;
 
@@ -574,34 +575,24 @@ fn core_goal_modify_nullable_evidence_is_safe_on_the_flat_root() {
     }
 }
 
-/// The one `x-` keyword a wire schema carries: the byte limit JSON Schema has
-/// no keyword for (a sum over every string of a batch), on a core tool. This
-/// test helper only checks the core registry; nothing refuses an extension on
-/// a spiice tool at registration yet (#853).
-fn permitted_extension(origin: &crate::ToolOrigin, tool: &str, keyword: &str) -> bool {
-    matches!(origin, crate::ToolOrigin::Substrate)
-        && tool == "core_record_utterance_batch"
-        && keyword == "x-proxiima-max-bytes"
-}
-
 /// The predicate admits the batch keyword on its core tool only. It does not
 /// refuse a spiice's extension at registration: that is #853.
 #[test]
 fn only_the_batch_byte_limit_is_a_permitted_extension() {
     use crate::ToolOrigin::{Spiice, Substrate};
-    let (batch, keyword) = ("core_record_utterance_batch", "x-proxiima-max-bytes");
-    assert!(permitted_extension(&Substrate, batch, keyword));
-    assert!(!permitted_extension(
-        &Spiice("proxiima-test".into()),
-        batch,
-        keyword
-    ));
-    assert!(!permitted_extension(&Substrate, "core_goal", keyword));
-    assert!(!permitted_extension(&Substrate, batch, "x-proxiima-other"));
+    let permits = RecordUtteranceBatchTool::permits_wire_extension;
+    let (batch, keyword) = (
+        RecordUtteranceBatchTool::NAME,
+        RecordUtteranceBatchTool::MAX_BYTES_KEYWORD,
+    );
+    assert!(permits(&Substrate, batch, keyword));
+    assert!(!permits(&Spiice("proxiima-test".into()), batch, keyword));
+    assert!(!permits(&Substrate, "core_goal", keyword));
+    assert!(!permits(&Substrate, batch, "x-proxiima-other"));
 }
 
 /// Every registered tool's wire input schema is plain JSON Schema: no `x-`
-/// keyword but `permitted_extension`, no `$schema`, no root Rust type name, no non-standard
+/// keyword but `RecordUtteranceBatchTool::permits_wire_extension`, no `$schema`, no root Rust type name, no non-standard
 /// `format`; a dispatcher's is its full render.
 #[test]
 fn registered_wire_schemas_are_plain_json_schema() {
@@ -630,7 +621,11 @@ fn registered_wire_schemas_are_plain_json_schema() {
         for keyword in &found {
             assert!(
                 (!keyword.starts_with("x-")
-                    || permitted_extension(&tool.origin, tool.name, keyword))
+                    || RecordUtteranceBatchTool::permits_wire_extension(
+                        &tool.origin,
+                        tool.name,
+                        keyword
+                    ))
                     && keyword != "$schema",
                 "{}: {keyword}",
                 tool.name
