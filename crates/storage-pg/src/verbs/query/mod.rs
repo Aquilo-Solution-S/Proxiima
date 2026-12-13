@@ -71,6 +71,8 @@ pub use series_handle::explain_owned_head_handle_for_tests;
 pub(crate) use series_handle::{owned_head_handle, owned_head_memory_id, push_atom};
 pub(crate) use sidecar_heads::sidecar_heads_by_key_on_connection;
 pub(crate) use surroundings::surrounding_pins_on_connection;
+#[cfg(any(test, feature = "testkit"))]
+pub use surroundings::surrounding_pins_sql_for_tests;
 
 #[cfg(any(test, feature = "testkit"))]
 #[doc(hidden)]

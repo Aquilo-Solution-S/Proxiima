@@ -1645,3 +1645,111 @@ async fn the_evidence_filters_replay_only_their_candidates() {
     let _ = drop_db(&fx.db_name).await;
     result.expect("R5");
 }
+
+/// Whether an `EXPLAIN (FORMAT JSON)` plan scans the materialized CTE `name`.
+fn plan_scans_cte(plan: &serde_json::Value, name: &str) -> bool {
+    match plan {
+        serde_json::Value::Array(nodes) => nodes.iter().any(|node| plan_scans_cte(node, name)),
+        serde_json::Value::Object(node) => {
+            (node.get("Node Type").and_then(serde_json::Value::as_str) == Some("CTE Scan")
+                && node.get("CTE Name").and_then(serde_json::Value::as_str) == Some(name))
+                || node.values().any(|child| plan_scans_cte(child, name))
+        }
+        _ => false,
+    }
+}
+
+/// R5, surroundings: the Goal heads around a memory replay only the series
+/// one of whose rows declared it. The candidates are materialized before the
+/// fold, so over many heads the fold runs for the candidate alone; unfenced,
+/// scans of `goal` loop once per head.
+#[tokio::test]
+async fn memory_surroundings_replay_only_their_goal_candidates() {
+    const HEADS: usize = 120;
+    let fx = fixture().await.expect("fixture");
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let registry = SpiiceRegistry::new().freeze_or_panic_for_tests();
+        for index in 0..HEADS {
+            write_raw(
+                &fx,
+                None,
+                &format!("r5s-other-{index}"),
+                GoalState::Active,
+                &[fx.abs],
+                false,
+            )
+            .await?;
+        }
+        let set = fx
+            .create(&registry, "r5s-set", GoalAuthorship::User, &[fx.fact])
+            .await?;
+        let started = fx
+            .transition(
+                &registry,
+                "r5s-start",
+                set.goal_id,
+                GoalTransitionKind::Start,
+            )
+            .await?;
+        sqlx::query("ANALYZE proxiima_core.goal, proxiima_core.goal_head")
+            .execute(fx.pg.pool_for_tests())
+            .await?;
+        let sql = proxiima_storage_pg::verbs::query::surrounding_pins_sql_for_tests(
+            proxiima_core::PinTargetKind::Memory,
+        );
+        assert!(
+            sql.as_str()
+                .contains("WITH evidence_candidates AS MATERIALIZED ("),
+            "{}",
+            sql.as_str()
+        );
+        let mut explained = proxiima_core::SqlText::new("EXPLAIN (ANALYZE, FORMAT JSON) ");
+        explained.push_text(&sql);
+        let mut tx = proxiima_storage_pg::begin_owner_transaction(
+            fx.pg.pool_for_tests(),
+            &owner_scope_for_tests(&[fx.owner]),
+        )
+        .await?;
+        let row = sqlx::query(explained)
+            .bind(fx.fact.into_inner())
+            .bind(vec![fx.owner.into_inner()])
+            .bind(0_i64)
+            .bind(100_i64)
+            .fetch_one(tx.as_mut())
+            .await?;
+        tx.rollback().await?;
+        let plan: serde_json::Value = sqlx::Row::try_get(&row, 0)?;
+        let loops = goal_scan_loops(&plan);
+        assert!(
+            loops <= 3,
+            "a scan of goal looped {loops} times over {HEADS} heads; plan: {plan}"
+        );
+        assert!(
+            plan_scans_cte(&plan, "evidence_candidates"),
+            "the fold does not run over the fenced candidates; plan: {plan}"
+        );
+        let pins = fx
+            .pg
+            .surrounding_pins(
+                Some(&owner_scope_for_tests(&[fx.owner])),
+                &[fx.owner],
+                proxiima_core::EntityRef::Memory(fx.fact),
+                0,
+                100,
+            )
+            .await?;
+        let evidence: Vec<_> = pins
+            .iter()
+            .filter(|pin| pin.field == "evidence_t")
+            .collect();
+        assert_eq!(evidence.len(), 1, "{pins:?}");
+        assert_eq!(
+            evidence[0].source,
+            proxiima_core::EntityRef::Goal(started.goal_id)
+        );
+        Ok(())
+    }
+    .await;
+    let _ = drop_db(&fx.db_name).await;
+    result.expect("R5 surroundings");
+}
