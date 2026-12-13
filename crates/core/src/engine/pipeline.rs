@@ -88,7 +88,8 @@ impl EntryReadPermit {
 
 impl Engine {
     /// Storage-tier owner-write gate for `kind`. A `System` context must
-    /// come from [`AuthzContext::for_system`] with this engine's
+    /// come from [`AuthzContext::for_system`] or
+    /// [`AuthzContext::for_system_with_writer`] with this engine's
     /// [`crate::SystemAuthority`].
     ///
     /// # Errors

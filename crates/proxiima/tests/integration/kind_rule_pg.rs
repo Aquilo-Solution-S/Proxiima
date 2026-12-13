@@ -1510,8 +1510,8 @@ async fn edges_listed_from(
     Err("the edge listing ends".into())
 }
 
-/// A context `for_system` built drives a write verb; a System context built
-/// any other way is refused before storage.
+/// A context `for_system` or `for_system_with_writer` built drives a write
+/// verb; a System context built any other way is refused before storage.
 #[tokio::test]
 async fn only_a_for_system_context_writes_as_system() -> TestResult {
     let split_db = clone_split_core_db("proxiima_kind_rule_system").await?;
