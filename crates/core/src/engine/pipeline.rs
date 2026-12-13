@@ -4,6 +4,7 @@ use crate::OwnerId;
 use crate::access::EntityId;
 use crate::authz::{
     AuthProvenance, AuthzContext, AuthzInput, AuthzOperation, AuthzOutcome, EngineAuthority,
+    ShownContext,
 };
 use crate::error::ProtocolError;
 use crate::storage::StorageError;
@@ -290,9 +291,10 @@ impl Engine {
                 "raw delegated authorization contexts are not Engine authority",
             ));
         }
+        let shown = authz.shown();
         let refuse = |resolved: &OwnerId, outcome, err| {
             let input = AuthzInput {
-                authz,
+                authz: &shown,
                 requested: owner,
                 resolved,
                 operation: operation.clone(),
@@ -315,7 +317,7 @@ impl Engine {
             );
         }
         // `Proxiima.OwnerAuthority.ownerGateOrder`. Host vetoes run in registration order.
-        let resolved = match self.registry.resolve_owner(authz, owner) {
+        let resolved = match self.registry.resolve_owner(&shown, owner) {
             Ok(resolved) => resolved,
             Err(err) => return refuse(owner, AuthzOutcome::DeniedResolution, err),
         };
@@ -323,7 +325,7 @@ impl Engine {
             return refuse(&resolved, AuthzOutcome::DeniedGrant, denied(&operation));
         }
         let input = AuthzInput {
-            authz,
+            authz: &shown,
             requested: owner,
             resolved: &resolved,
             operation,
@@ -356,11 +358,14 @@ impl Engine {
         A: EngineAuthority + ?Sized,
     {
         let operation = self.operation_authority(authority)?;
-        let authz = operation.authz();
-        let read = self.readable_set(authz)?;
+        let shown = operation.authz().shown();
+        let read = self.readable_set(&shown)?;
         Ok(read
             .into_iter()
-            .filter(|owner| self.veto_read_owner(authz, owner, MemoryKind::Fact).is_ok())
+            .filter(|owner| {
+                self.veto_read_owner(&shown, owner, MemoryKind::Fact)
+                    .is_ok()
+            })
             .collect())
     }
 
@@ -377,20 +382,23 @@ impl Engine {
         A: EngineAuthority + ?Sized,
     {
         let operation = self.operation_authority(authority)?;
-        let authz = operation.authz();
-        let candidates = self.row_read_candidates(authz).await?;
+        let shown = operation.authz().shown();
+        let candidates = self.row_read_candidates(&shown).await?;
         Ok(candidates
             .into_iter()
-            .filter(|owner| self.veto_read_owner(authz, owner, MemoryKind::Fact).is_ok())
+            .filter(|owner| {
+                self.veto_read_owner(&shown, owner, MemoryKind::Fact)
+                    .is_ok()
+            })
             .collect())
     }
 
     async fn row_read_candidates(
         &self,
-        authz: &AuthzContext,
+        shown: &ShownContext<'_>,
     ) -> Result<Vec<OwnerId>, ProtocolError> {
-        let mut candidates = self.readable_set(authz)?;
-        if let Some(scope) = authz
+        let mut candidates = self.readable_set(shown)?;
+        if let Some(scope) = shown
             .owner_scope()
             .filter(|scope| scope.goal_principal().is_some())
         {
@@ -411,12 +419,12 @@ impl Engine {
     /// The unvetoed read set: every owner this context may read anything of.
     /// A context that reads nothing is refused here, with one
     /// `DeniedResolution` decision for its principal.
-    fn readable_set(&self, authz: &AuthzContext) -> Result<Vec<OwnerId>, ProtocolError> {
-        let read = authz.readable_owners(MemoryKind::Fact);
+    fn readable_set(&self, shown: &ShownContext<'_>) -> Result<Vec<OwnerId>, ProtocolError> {
+        let read = shown.readable_owners(MemoryKind::Fact);
         if read.is_empty() {
-            let principal = authz.principal();
+            let principal = shown.principal();
             let input = AuthzInput {
-                authz,
+                authz: shown,
                 requested: &principal,
                 resolved: &principal,
                 operation: AuthzOperation::Read {
@@ -433,22 +441,22 @@ impl Engine {
     /// [`Self::veto_read`] for a memory read of `kind`.
     fn veto_read_owner(
         &self,
-        authz: &AuthzContext,
+        shown: &ShownContext<'_>,
         owner: &OwnerId,
         kind: MemoryKind,
     ) -> Result<(), ProtocolError> {
-        self.veto_read(authz, owner, AuthzOperation::Read { kind })
+        self.veto_read(shown, owner, AuthzOperation::Read { kind })
     }
 
     /// Keep this veto aligned with the stored owner used by the storage filter.
     fn veto_read(
         &self,
-        authz: &AuthzContext,
+        shown: &ShownContext<'_>,
         owner: &OwnerId,
         operation: AuthzOperation,
     ) -> Result<(), ProtocolError> {
         let input = AuthzInput {
-            authz,
+            authz: shown,
             requested: owner,
             resolved: owner,
             operation,
@@ -526,7 +534,8 @@ impl Engine {
         }
         let operation = self.operation_authority(authority)?;
         let authz = operation.authz();
-        let read = self.row_read_candidates(authz).await?;
+        let shown = authz.shown();
+        let read = self.row_read_candidates(&shown).await?;
         let homes = self
             .storage()
             .pipeline
@@ -553,7 +562,7 @@ impl Engine {
                     Some(kind) => AuthzOperation::Read { kind },
                     None => AuthzOperation::GoalRead,
                 };
-                self.veto_read(authz, &owner, operation)
+                self.veto_read(&shown, &owner, operation)
                     .map_err(|_| EntryRefusal::Unreadable(index))?;
                 // `Proxiima.Authentication.enginePermits`.
                 Ok(EntryReadPermit {

@@ -1660,7 +1660,7 @@ struct AliasResolver {
 impl crate::authz::OwnerResolver for AliasResolver {
     fn resolve(
         &self,
-        _authz: &crate::AuthzContext,
+        _authz: &crate::ShownContext<'_>,
         _requested: &crate::OwnerId,
     ) -> Result<crate::OwnerId, crate::ProtocolError> {
         Ok(self.resolved)

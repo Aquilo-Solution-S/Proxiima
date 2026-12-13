@@ -5,7 +5,7 @@ use async_trait::async_trait;
 
 use super::Engine;
 use crate::access::AccessError;
-use crate::authz::{AuthPath, AuthzContext, SystemAuthority};
+use crate::authz::{AuthPath, AuthProvenance, AuthzContext, SystemAuthority};
 use crate::owner_inverse::{
     EraseAuthorization, ExportAuthorization, OwnerEraseCounts, OwnerEraseOutcome,
     OwnerEraseRefusal, OwnerExportRecord, OwnerExportTarget, OwnerExportTrailer,
@@ -209,73 +209,150 @@ fn engine_with(erase: Arc<FixedOutcomeErase>, drop_proof: Option<Arc<DropVerifie
     Engine::compose_or_panic_for_tests(storage, |_| {})
 }
 
+/// A ledger `AuthorityRoute`, as the vectors carry it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Route {
+    Delegated,
+    System([bool; 1]),
+    Host([bool; 1]),
+}
+
+/// A ledger `AuthorityAction`, as the vectors carry it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Action {
+    Refuse,
+    Grant,
+    AskHost,
+}
+
+#[derive(serde::Deserialize)]
+struct Vector<Out> {
+    #[serde(rename = "in")]
+    route: [Route; 1],
+    out: Out,
+}
+
+fn ledger_rows<Out: serde::de::DeserializeOwned>(decision: &str) -> Vec<Vector<Out>> {
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("../../tests/ledger_vectors.json")).unwrap();
+    serde_json::from_value(vectors[decision].clone()).unwrap()
+}
+
+/// The engines a route is asked of: one without an authority provider, one
+/// with, and a foreign one whose seal this engine refuses.
+struct RouteEngines {
+    without_provider: Engine,
+    with_provider: Engine,
+    foreign: Engine,
+}
+
+impl RouteEngines {
+    fn new() -> Self {
+        Self {
+            without_provider: engine_with(Arc::new(FixedOutcomeErase::completed()), None),
+            with_provider: Engine::compose_or_panic_for_tests(
+                StoragePorts::rejecting_with_erase_authority(Arc::new(PermissiveAdmin::default())),
+                |_| {},
+            ),
+            foreign: engine_with(Arc::new(FixedOutcomeErase::completed()), None),
+        }
+    }
+
+    /// Every context that stands for `route`, each with the engine it asks.
+    fn asked(&self, route: Route) -> Vec<(&Engine, AuthzContext)> {
+        let caller = |path| AuthzContext::server_resolved(someone(), path);
+        match route {
+            Route::Delegated => vec![(&self.with_provider, caller(AuthPath::Delegated))],
+            Route::System([true]) => {
+                vec![(&self.without_provider, system_authz(&self.without_provider))]
+            }
+            // Unsealed: core's own hook context, and another engine's seal.
+            Route::System([false]) => vec![
+                (
+                    &self.without_provider,
+                    AuthzContext::unsealed_system_for_tests(someone()),
+                ),
+                (&self.without_provider, system_authz(&self.foreign)),
+            ],
+            Route::Host([false]) => vec![(&self.without_provider, caller(AuthPath::HostBearer))],
+            Route::Host([true]) => vec![(&self.with_provider, caller(AuthPath::HostBearer))],
+        }
+    }
+}
+
+/// The action `engine.authority_for` takes for `authz`.
+fn action(engine: &Engine, authz: &AuthzContext) -> Action {
+    match engine.authority_for(authz) {
+        super::Authority::Settled(false) => Action::Refuse,
+        super::Authority::Settled(true) => Action::Grant,
+        super::Authority::Ask(_) => Action::AskHost,
+    }
+}
+
+/// The route `authz` stands for on `engine`.
+fn route_of(engine: &Engine, authz: &AuthzContext) -> Route {
+    match authz.auth_path() {
+        AuthProvenance::Delegated => Route::Delegated,
+        AuthProvenance::System => {
+            Route::System([authz.carries_system_authority(&engine.system_authority_binding)])
+        }
+        AuthProvenance::HostBearer => Route::Host([matches!(
+            engine.authority_for(authz),
+            super::Authority::Ask(_)
+        )]),
+    }
+}
+
 /// Replays `Proxiima.ErasureExport.inverseAuthority`: only a System context
 /// this engine's witness sealed is granted
 /// (`Proxiima.ErasureExport.only_the_witness_grants_an_owner_inverse`).
 #[test]
 fn inverse_authority_matches_ledger_vectors() {
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    enum Route {
-        Delegated,
-        System([bool; 1]),
-        Host([bool; 1]),
-    }
-
-    #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    enum Action {
-        Refuse,
-        Grant,
-        AskHost,
-    }
-
-    #[derive(serde::Deserialize)]
-    struct Vector {
-        #[serde(rename = "in")]
-        route: [Route; 1],
-        out: Action,
-    }
-
-    let vectors: serde_json::Value =
-        serde_json::from_str(include_str!("../../tests/ledger_vectors.json")).unwrap();
-    let rows: Vec<Vector> =
-        serde_json::from_value(vectors["Proxiima.ErasureExport.inverseAuthority"].clone()).unwrap();
+    let rows: Vec<Vector<Action>> = ledger_rows("Proxiima.ErasureExport.inverseAuthority");
     assert_eq!(rows.len(), 5);
-    let without_provider = engine_with(Arc::new(FixedOutcomeErase::completed()), None);
-    let with_provider = Engine::compose_or_panic_for_tests(
-        StoragePorts::rejecting_with_erase_authority(Arc::new(PermissiveAdmin::default())),
-        |_| {},
-    );
-    let foreign = engine_with(Arc::new(FixedOutcomeErase::completed()), None);
-    let caller = |path| AuthzContext::server_resolved(someone(), path);
-    let action = |engine: &Engine, authz: &AuthzContext| match engine.authority_for(authz) {
-        super::Authority::Settled(false) => Action::Refuse,
-        super::Authority::Settled(true) => Action::Grant,
-        super::Authority::Ask(_) => Action::AskHost,
-    };
+    let engines = RouteEngines::new();
     for Vector {
         route: [route],
         out,
     } in rows
     {
-        // Every context that stands for the route, each with what it asks.
-        let asked: Vec<(&Engine, AuthzContext)> = match route {
-            Route::Delegated => vec![(&with_provider, caller(AuthPath::Delegated))],
-            Route::System([true]) => vec![(&without_provider, system_authz(&without_provider))],
-            // Unsealed: core's own hook context, and another engine's seal.
-            Route::System([false]) => vec![
-                (
-                    &without_provider,
-                    AuthzContext::unsealed_system_for_tests(someone()),
-                ),
-                (&without_provider, system_authz(&foreign)),
-            ],
-            Route::Host([false]) => vec![(&without_provider, caller(AuthPath::HostBearer))],
-            Route::Host([true]) => vec![(&with_provider, caller(AuthPath::HostBearer))],
-        };
-        for (engine, authz) in asked {
+        for (engine, authz) in engines.asked(route) {
+            assert_eq!(route_of(engine, &authz), route);
             assert_eq!(action(engine, &authz), out);
+        }
+    }
+}
+
+/// Replays `Proxiima.ErasureExport.shownRoute` on [`AuthzContext::shown`],
+/// what a resolver or hook receives: it stands for the ledger's route, and
+/// `authority_for` takes `inverseAuthority` of that route for it, which
+/// never grants
+/// (`Proxiima.ErasureExport.a_shown_context_grants_no_owner_inverse`).
+#[test]
+fn shown_route_matches_ledger_vectors() {
+    let rows: Vec<Vector<Route>> = ledger_rows("Proxiima.ErasureExport.shownRoute");
+    assert_eq!(rows.len(), 5);
+    let inverse: Vec<Vector<Action>> = ledger_rows("Proxiima.ErasureExport.inverseAuthority");
+    let ledger_action = |route: Route| {
+        inverse
+            .iter()
+            .find(|row| row.route == [route])
+            .map(|row| row.out)
+            .expect("inverseAuthority is total")
+    };
+    let engines = RouteEngines::new();
+    for Vector {
+        route: [route],
+        out,
+    } in rows
+    {
+        for (engine, authz) in engines.asked(route) {
+            let shown = authz.shown();
+            assert_eq!(route_of(engine, &shown), out, "{route:?}");
+            assert_eq!(action(engine, &shown), ledger_action(out), "{route:?}");
+            assert_eq!(shown.auth_path(), authz.auth_path(), "provenance is kept");
         }
     }
 }

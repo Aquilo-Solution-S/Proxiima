@@ -115,8 +115,9 @@ impl Engine {
         let Some(controller) = controller else {
             return Err(self.goal_not_found(scope, goal, change).await?);
         };
+        let shown = authz.shown();
         let input = AuthzInput {
-            authz,
+            authz: &shown,
             requested: &controller,
             resolved: &controller,
             operation: AuthzOperation::GoalCollaboration { goal, change },

@@ -6819,7 +6819,7 @@ struct RecallAliasResolver;
 impl proxiima::spiice::OwnerResolver for RecallAliasResolver {
     fn resolve(
         &self,
-        _authz: &AuthzContext,
+        _authz: &proxiima::spiice::ShownContext<'_>,
         requested: &OwnerId,
     ) -> Result<OwnerId, proxiima::ProtocolError> {
         let aliases = RECALL_ALIASES.lock().expect("aliases");

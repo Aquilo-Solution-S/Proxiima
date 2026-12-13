@@ -1643,6 +1643,12 @@
   {"out": "cascaded", "in": [{"delete": [true, false]}]},
   {"out": "deleted", "in": [{"delete": [false, true]}]},
   {"out": "unreachable", "in": [{"delete": [false, false]}]}],
+ "Proxiima.ErasureExport.shownRoute":
+ [{"out": "delegated", "in": ["delegated"]},
+  {"out": {"system": [false]}, "in": [{"system": [true]}]},
+  {"out": {"system": [false]}, "in": [{"system": [false]}]},
+  {"out": {"host": [true]}, "in": [{"host": [true]}]},
+  {"out": {"host": [false]}, "in": [{"host": [false]}]}],
  "Proxiima.ErasureExport.seriesTransaction":
  [{"out": "runAndRollback", "in": [true, true]},
   {"out": "runAndKeepForCommit", "in": [true, false]},

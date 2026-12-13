@@ -376,7 +376,7 @@ async fn an_owners_search_authorizes_every_owner() {
     impl crate::authz::OwnerResolver for OneShotResolver {
         fn resolve(
             &self,
-            _authz: &AuthzContext,
+            _authz: &crate::ShownContext<'_>,
             requested: &OwnerId,
         ) -> Result<OwnerId, crate::ProtocolError> {
             let prior = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

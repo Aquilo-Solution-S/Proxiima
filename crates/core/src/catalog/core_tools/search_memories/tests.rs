@@ -1358,7 +1358,7 @@ struct MovingResolver {
 impl crate::authz::OwnerResolver for MovingResolver {
     fn resolve(
         &self,
-        _authz: &crate::AuthzContext,
+        _authz: &crate::ShownContext<'_>,
         requested: &OwnerId,
     ) -> Result<OwnerId, crate::ProtocolError> {
         let prior = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

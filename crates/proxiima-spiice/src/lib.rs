@@ -184,14 +184,16 @@ pub use proxiima_core::{
 ///
 /// [`AuthorizationHook`] is the advertised extension. Implementing `veto`
 /// or `observe` requires the input/outcome types; [`OwnerResolver`] is the
-/// sibling remap trait the registry already accepts. Naming the trait
-/// alone is not enough (see the `UploadedBlobPayload` note below).
+/// sibling remap trait the registry already accepts. Both are shown the
+/// caller's context as a [`ShownContext`], which never carries the
+/// runtime's System seal. Naming the trait alone is not enough (see the
+/// `UploadedBlobPayload` note below).
 /// A `veto` on [`AuthzOperation::Read`] applies to every engine read, not
 /// only search: a vetoed owner's memories read exactly like absent ones, and
 /// observers get one read decision per owner gated.
 pub use proxiima_core::{
     AuthorizationHook, AuthzInput, AuthzOperation, AuthzOutcome, AuthzVeto, EntityId,
-    GoalCollaborationChange, MembershipChange, OwnerResolver,
+    GoalCollaborationChange, MembershipChange, OwnerResolver, ShownContext,
 };
 /// Typed derived-memory writes. `DerivedMemory` infers kind/schema from its payload;
 /// `Engine::derive_memory` resolves actual origin kinds and validates provenance.

@@ -3,7 +3,7 @@
 //! See docs/protocol.md §"Schema" and
 //! docs/build-a-spiice.md.
 
-use crate::authz::{AuthorizationHook, AuthzContext, AuthzInput, AuthzOutcome, OwnerResolver};
+use crate::authz::{AuthorizationHook, AuthzInput, AuthzOutcome, OwnerResolver, ShownContext};
 use crate::catalog::RequestBehavior;
 use crate::error::ProtocolError;
 use crate::spiice::contract::{
@@ -1041,7 +1041,7 @@ impl SpiiceRegistryFrozen {
     /// Returns the registered resolver error when owner resolution denies.
     pub(crate) fn resolve_owner(
         &self,
-        authz: &AuthzContext,
+        authz: &ShownContext<'_>,
         requested: &OwnerId,
     ) -> Result<OwnerId, ProtocolError> {
         match &self.owner_resolver {

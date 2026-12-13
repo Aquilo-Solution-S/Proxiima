@@ -7,7 +7,7 @@ use proxiima_core::catalog::{
 use proxiima_core::error::ProtocolError;
 use proxiima_core::verbs::schema::PayloadKind;
 use proxiima_core::{
-    AuthzContext, OwnerId, SchemaId, SchemaVersion, ScopeKeyError, ScopeKeyPart, SpiiceDescriptor,
+    OwnerId, SchemaId, SchemaVersion, ScopeKeyError, ScopeKeyPart, ShownContext, SpiiceDescriptor,
     SpiiceProvenance, SpiiceRegistry, SpiiceRegistryError,
 };
 use proxiima_core::{Tool, ToolCtx, ToolError};
@@ -521,7 +521,7 @@ struct TestResolver;
 impl OwnerResolver for TestResolver {
     fn resolve(
         &self,
-        _authz: &AuthzContext,
+        _authz: &ShownContext<'_>,
         requested: &OwnerId,
     ) -> Result<OwnerId, ProtocolError> {
         Ok(*requested)

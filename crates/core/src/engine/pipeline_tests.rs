@@ -60,7 +60,7 @@ struct StaticResolver {
 impl OwnerResolver for StaticResolver {
     fn resolve(
         &self,
-        _authz: &AuthzContext,
+        _authz: &crate::ShownContext<'_>,
         _requested: &OwnerId,
     ) -> Result<OwnerId, ProtocolError> {
         Ok(self.resolved)
