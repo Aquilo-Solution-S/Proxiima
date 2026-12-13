@@ -575,13 +575,17 @@ fn core_goal_modify_nullable_evidence_is_safe_on_the_flat_root() {
 }
 
 /// The one `x-` keyword a wire schema carries: the byte limit JSON Schema has
-/// no keyword for (a sum over every string of a batch), on a core tool.
+/// no keyword for (a sum over every string of a batch), on a core tool. This
+/// test helper only checks the core registry; nothing refuses an extension on
+/// a spiice tool at registration yet (#853).
 fn permitted_extension(origin: &crate::ToolOrigin, tool: &str, keyword: &str) -> bool {
     matches!(origin, crate::ToolOrigin::Substrate)
         && tool == "core_record_utterance_batch"
         && keyword == "x-proxiima-max-bytes"
 }
 
+/// The predicate admits the batch keyword on its core tool only. It does not
+/// refuse a spiice's extension at registration: that is #853.
 #[test]
 fn only_the_batch_byte_limit_is_a_permitted_extension() {
     use crate::ToolOrigin::{Spiice, Substrate};
