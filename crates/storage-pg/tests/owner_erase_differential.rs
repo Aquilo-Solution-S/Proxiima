@@ -19,11 +19,24 @@
 //! sides cannot be compared. Everything else is compared, including every row
 //! of the neighbour owner that both erases must leave untouched.
 //!
-//! Determinism comes from two choices. `ORDER BY ctid` is physical insertion
+//! Determinism comes from three choices. `ORDER BY ctid` is physical insertion
 //! order, which is identical across two runs executing the same statements
 //! in the same order; and every uuid and timestamp is replaced by an
 //! order-of-first-appearance token, so values that are freshly generated on
 //! every run still compare.
+//!
+//! The third is that this suite owns its process (#863). A timestamp token
+//! stands for one distinct instant, so the goldens pin which values are the
+//! same instant: an exported row and the row the erase leaves share their
+//! `occurred_at` and `forgotten_at` tokens, which is how the golden says the
+//! erase did not rewrite them. That needs every admission to get its own
+//! millisecond. Any test in the same process that writes a successor of a
+//! head stamped in the future raises the process-wide memory id generator
+//! (`Proxiima.Identity.monotonicMint`), every later id takes the next counter
+//! value inside that one millisecond, and the corpus's timestamps collapse
+//! into one token. Numbering each occurrence instead would drop exactly the
+//! aliasing the golden pins, so the suite runs in a binary of its own rather
+//! than in the shared `integration` one.
 //!
 //! ## The one regeneration, and what was checked before it
 //!
@@ -1064,8 +1077,8 @@ async fn scenario(source_scope: Option<&str>, out_key: &str) {
             return Ok(());
         }
         let golden = match out_key {
-            "owner_scope" => include_str!("../golden/owner_erase_owner_scope.txt"),
-            _ => include_str!("../golden/owner_erase_source_scope.txt"),
+            "owner_scope" => include_str!("golden/owner_erase_owner_scope.txt"),
+            _ => include_str!("golden/owner_erase_source_scope.txt"),
         };
         assert_eq!(
             actual, golden,
