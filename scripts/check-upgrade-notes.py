@@ -21,8 +21,24 @@ ROOT = Path(__file__).resolve().parents[1]
 CONFIG = ROOT / "cliff.toml"
 
 
-def cliff(*arguments: str, candidate: bool = False, config: Path = CONFIG, repo: Path = ROOT) -> str:
+def git_env(repo: Path) -> dict[str, str]:
+    """The environment for a git call in `repo`.
+
+    Inside a git hook GIT_DIR and its siblings locate the caller's
+    repository, so a call in any other repository drops every variable git
+    itself names as repository-local.
+    """
     env = os.environ.copy()
+    if repo != ROOT:
+        local = subprocess.run(["git", "rev-parse", "--local-env-vars"],
+                               text=True, capture_output=True, check=True).stdout.split()
+        for name in local:
+            env.pop(name, None)
+    return env
+
+
+def cliff(*arguments: str, candidate: bool = False, config: Path = CONFIG, repo: Path = ROOT) -> str:
+    env = git_env(repo)
     if candidate:
         env["GIT_CLIFF__GIT__PROTECT_BREAKING_COMMITS"] = "true"
         env["GIT_CLIFF__GIT__FILTER_COMMITS"] = "false"
@@ -114,6 +130,31 @@ def breaking(message: str) -> bool:
             or re.search(r"^BREAKING[ -]CHANGE(?::| #)", message, re.MULTILINE) is not None)
 
 
+def squash_message(commit_range: str, title: str, repo: Path = ROOT) -> list[str]:
+    """The squash GitHub writes for the range under a PR title, if it writes one.
+
+    One commit squashes to its own message, already in the range. More than
+    one: the PR title, then each commit message as a `* ` bullet.
+    """
+    def git(*arguments: str) -> str:
+        return subprocess.run(["git", *arguments, commit_range, "--"], cwd=repo, env=git_env(repo),
+                              text=True, capture_output=True, check=True).stdout
+    if int(git("rev-list", "--count")) < 2:
+        return []
+    return [(f"{title}\n\n" + git("log", "--reverse", "--format=* %B")).rstrip("\n")]
+
+
+def squash_breaking(message: str, config: Path = CONFIG, repo: Path = ROOT) -> bool:
+    """Whether the release parser reads this squash as breaking.
+
+    A `!` title or a `BREAKING CHANGE:` footer in a bullet makes it so; a `!`
+    inside a bullet does not, and an unconventional title drops it.
+    """
+    context = json.loads(cliff("--context", "HEAD..HEAD", "--with-commit", message,
+                               candidate=True, config=config, repo=repo))
+    return any(commit["breaking"] for release in context for commit in release["commits"])
+
+
 def range_failures(commit_range: str, squashes: list[str], config: Path = CONFIG,
                    repo: Path = ROOT) -> list[str]:
     """Check every breaking commit in the range and every modelled squash.
@@ -121,6 +162,8 @@ def range_failures(commit_range: str, squashes: list[str], config: Path = CONFIG
     git-cliff skips a commit whose preprocessor fails, warns, and exits 0, so
     each breaking commit `git log` lists must also be in the context.
     The candidate settings keep every breaking commit a parser would skip.
+    A range with a breaking commit needs a breaking squash, since a squash
+    under a title without `!` would drop the break from the release note.
     """
     arguments = ["--context"]
     for message in squashes:
@@ -131,7 +174,7 @@ def range_failures(commit_range: str, squashes: list[str], config: Path = CONFIG
     ids = {commit["id"] for commit in listed}
     log = subprocess.run(
         ["git", "log", "-z", "--format=%H%n%B", commit_range, "--"],
-        cwd=repo, text=True, capture_output=True, check=True,
+        cwd=repo, env=git_env(repo), text=True, capture_output=True, check=True,
     ).stdout
     missing = ("breaking commit dropped from git-cliff's context "
                "(unconventional subject, or a commit preprocessor failed)")
@@ -143,6 +186,12 @@ def range_failures(commit_range: str, squashes: list[str], config: Path = CONFIG
     injected = sum(commit["id"] == "" for commit in listed)
     for message in [message for message in squashes if breaking(message)][injected:]:
         failures.append(f"--with-commit {message.partition(chr(10))[0]}: {missing}")
+    # `Proxiima.Repository.squashAccepted` and `Proxiima.Repository.breaking_range_requires_breaking_squash`.
+    if any(commit["id"] and commit["breaking"] for commit in listed):
+        for message in squashes:
+            if not squash_breaking(message, config=config, repo=repo):
+                failures.append(f"squash {message.partition(chr(10))[0]}: a breaking commit in the range "
+                                "loses its break in this squash; mark the PR title breaking with `!`")
     return failures
 
 
@@ -315,32 +364,85 @@ def self_test() -> None:
         "replace_command = 'python3 ", "replace_command = 'exit 3; python3 ", 1)
     assert "exit 3" in planted
     note = "feat(core)!: fixture preprocessor\n\nUpgrade: Rebuild."
+    planted_names = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"]
+    saved = {name: os.environ.get(name) for name in planted_names}
     with tempfile.TemporaryDirectory() as directory:
         # A repository of its own holds a breaking commit in the range, so the
         # check needs no history in this checkout. The preprocessor runs the
         # script from the repository's top level.
-        repo = Path(directory)
-        failing = repo / "failing.toml"
+        repo = Path(directory) / "fixture"
+        caller = Path(directory) / "caller"
+        failing = Path(directory) / "failing.toml"
         failing.write_text(planted)
-        (repo / "scripts").mkdir()
+        (repo / "scripts").mkdir(parents=True)
         shutil.copy(Path(__file__), repo / "scripts" / "check-upgrade-notes.py")
-        git = ["git", "-C", str(repo), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com",
-               "-c", "commit.gpgsign=false"]
-        subprocess.run([*git, "init", "-q"], check=True)
-        for message in ["docs(core): fixture base", note]:
-            subprocess.run([*git, "commit", "-q", "--allow-empty", "--no-verify", "-m", message], check=True)
-        sha = subprocess.run([*git, "rev-parse", "--short=7", "HEAD"],
-                             check=True, capture_output=True, text=True).stdout.strip()
-        dropped = range_failures("HEAD~1..HEAD", [], config=failing, repo=repo)
-        assert dropped == [f"{sha} feat(core)!: fixture preprocessor: breaking commit dropped from "
-                           "git-cliff's context (unconventional subject, or a commit preprocessor failed)"], dropped
-        assert not range_failures("HEAD~1..HEAD", [], repo=repo)
-        squashed = range_failures("HEAD..HEAD", [note], config=failing, repo=repo)
-        assert len(squashed) == 1 and squashed[0].startswith("--with-commit feat(core)!: fixture preprocessor: breaking commit dropped"), squashed
-        assert not range_failures("HEAD..HEAD", [note], repo=repo)
+        identity = ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.com",
+                    "-c", "commit.gpgsign=false"]
+
+        def head(path: Path) -> str:
+            return subprocess.run(["git", "-C", str(path), "rev-parse", "HEAD"], env=git_env(path),
+                                  check=True, capture_output=True, text=True).stdout.strip()
+
+        def commit(path: Path, message: str, env: dict[str, str] | None = None) -> None:
+            subprocess.run(["git", *identity, "commit", "-q", "--allow-empty", "--no-verify", "-m", message],
+                           cwd=path, env=env or git_env(path), check=True)
+
+        for path in [caller, repo]:
+            subprocess.run(["git", "init", "-q", str(path)], env=git_env(path), check=True)
+        commit(caller, "docs(core): caller base")
+        # Inside a git hook the caller's repository is exported. The planted
+        # control shows the export redirects an unscrubbed call in the fixture.
+        os.environ.update(GIT_DIR=str(caller / ".git"), GIT_WORK_TREE=str(caller),
+                          GIT_INDEX_FILE=str(caller / ".git" / "index"))
+        try:
+            before = head(caller)
+            commit(repo, "docs(core): planted control", env=os.environ.copy())
+            assert head(caller) != before, "the planted GIT_DIR did not reach git"
+            before = head(caller)
+
+            for message in ["docs(core): fixture base", note]:
+                commit(repo, message)
+            sha = head(repo)[:7]
+            dropped = range_failures("HEAD~1..HEAD", [], config=failing, repo=repo)
+            assert dropped == [f"{sha} feat(core)!: fixture preprocessor: breaking commit dropped from "
+                               "git-cliff's context (unconventional subject, or a commit preprocessor failed)"], dropped
+            assert not range_failures("HEAD~1..HEAD", [], repo=repo)
+            squashed = range_failures("HEAD..HEAD", [note], config=failing, repo=repo)
+            assert len(squashed) == 1 and squashed[0].startswith("--with-commit feat(core)!: fixture preprocessor: breaking commit dropped"), squashed
+            assert not range_failures("HEAD..HEAD", [note], repo=repo)
+            # One commit squashes to its own message, already in the range.
+            assert squash_message("HEAD~1..HEAD", "feat(core): rework (#1)", repo=repo) == []
+
+            # #876: a breaking commit squashed under a title without `!`
+            # loses its break; the squash must stay breaking.
+            for message in ["feat(core): a", "fix(core)!: b\n\nUpgrade: Rebuild."]:
+                commit(repo, message)
+            squash = squash_message("HEAD~2..HEAD", "feat(core): rework (#1)", repo=repo)
+            assert squash == ["feat(core): rework (#1)\n\n* feat(core): a\n\n* fix(core)!: b\n\nUpgrade: Rebuild."], squash
+            refused = range_failures("HEAD~2..HEAD", squash, repo=repo)
+            assert refused == ["squash feat(core): rework (#1): a breaking commit in the range loses its break "
+                               "in this squash; mark the PR title breaking with `!`"], refused
+            for title in ["Rework (#1)", "feat(core): rework (#1)"]:
+                assert len(range_failures("HEAD~2..HEAD", squash_message("HEAD~2..HEAD", title, repo=repo),
+                                          repo=repo)) == 1
+            assert not range_failures("HEAD~2..HEAD", squash_message("HEAD~2..HEAD", "feat(core)!: rework (#1)",
+                                                                     repo=repo), repo=repo)
+            # A BREAKING CHANGE footer in a bullet keeps the break in the squash.
+            commit(repo, "fix(core)!: c\n\nBREAKING CHANGE: c changed.\nUpgrade: Restart.")
+            assert not range_failures("HEAD~3..HEAD", squash_message("HEAD~3..HEAD", "feat(core): rework (#1)",
+                                                                     repo=repo), repo=repo)
+            # A range without a breaking commit takes any title.
+            assert not range_failures("HEAD~3..HEAD~2", ["Rework (#1)\n\n* feat(core): a"], repo=repo)
+            assert head(caller) == before, "a fixture call moved the caller's HEAD"
+        finally:
+            for name, value in saved.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
     assert breaking("feat(core)!: x") and breaking("fix: x\n\nBREAKING CHANGE: y")
     assert not breaking("feat(core): x\n\n* feat(core)!: squashed bullet")
-    print("upgrade notes: failing preprocessor, parser, breaking-only rendering, continuation, unindented paragraph, missing, empty, empty-squash, two-note and squash footer fixtures passed")
+    print("upgrade notes: failing preprocessor, parser, breaking-only rendering, continuation, unindented paragraph, missing, empty, empty-squash, two-note, squash footer, squash title and exported GIT_DIR fixtures passed")
 
 
 def main() -> int:
@@ -349,18 +451,19 @@ def main() -> int:
     mode.add_argument("--self-test", action="store_true")
     mode.add_argument("--range", dest="commit_range", metavar="BASE..TIP")
     mode.add_argument("--keep-upgrade-paragraphs", action="store_true")
-    parser.add_argument("--with-commit", action="append", default=[], metavar="MESSAGE",
-                        help="with --range: also check this message, such as a modelled squash")
+    parser.add_argument("--squash-title", metavar="TITLE",
+                        help="with --range: also check the squash GitHub writes under this PR title")
     args = parser.parse_args()
-    if args.with_commit and not args.commit_range:
-        parser.error("--with-commit requires --range")
+    if args.squash_title is not None and not args.commit_range:
+        parser.error("--squash-title requires --range")
     try:
         if args.keep_upgrade_paragraphs:
             sys.stdout.write(keep_upgrade_paragraphs(sys.stdin.read()))
         elif args.self_test:
             self_test()
         else:
-            failures = range_failures(args.commit_range, args.with_commit)
+            squashes = [] if args.squash_title is None else squash_message(args.commit_range, args.squash_title)
+            failures = range_failures(args.commit_range, squashes)
             if failures:
                 print("\n".join(failures), file=sys.stderr)
                 return 1

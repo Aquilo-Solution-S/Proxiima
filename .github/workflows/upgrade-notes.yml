@@ -18,7 +18,8 @@ concurrency:
 jobs:
   # Before merge, the commits a rebase would land and the squash GitHub would
   # write (PR title, then each commit message as a bullet) must keep their
-  # Upgrade notes. Verify checks direct pushes after they reach main.
+  # Upgrade notes, and a breaking range needs a breaking squash: a `!` title.
+  # Verify checks direct pushes after they reach main.
   notes:
     name: upgrade notes
     runs-on: ubuntu-latest
@@ -35,10 +36,4 @@ jobs:
           TIP: ${{ github.event.pull_request.head.sha }}
           TITLE: ${{ github.event.pull_request.title }}
           NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          squash=()
-          # One commit squashes to its own message, already in the range.
-          if (( $(git rev-list --count "${BASE}..${TIP}") > 1 )); then
-            squash=(--with-commit "$(printf '%s (#%s)\n\n' "${TITLE}" "${NUMBER}"; git log --reverse --format='* %B' "${BASE}..${TIP}")")
-          fi
-          python3 scripts/check-upgrade-notes.py --range "${BASE}..${TIP}" "${squash[@]}"
+        run: python3 scripts/check-upgrade-notes.py --range "${BASE}..${TIP}" --squash-title "${TITLE} (#${NUMBER})"
