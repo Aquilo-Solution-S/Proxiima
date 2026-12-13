@@ -71,7 +71,7 @@ pub struct ToolDescriptor {
     pub origin: ToolOrigin,
     pub produces_schema_ids: &'static [&'static str],
     /// The complete wire `inputSchema`: plain JSON Schema (the one extension is
-    /// `permitted_extension` in `schema_tests.rs`), every action of a
+    /// `RecordUtteranceBatchTool::permits_wire_extension`), every action of a
     /// dispatcher rendered. [`Self::input_schema`] narrows it per caller.
     pub args_schema: serde_json::Value,
     /// A tagged-enum dispatcher's per-action contract, which `args_schema`
