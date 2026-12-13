@@ -527,8 +527,8 @@ pub struct AuthzContext {
     /// verbs whose admission depends on the calling tool's declaration
     /// ([`crate::UnitOfWork::erase_own_series`]).
     invoking_tool: Option<InvokingTool>,
-    /// The engine binding of the [`SystemAuthority`] [`Self::for_system`]
-    /// was given. A System context without it drives no write gate.
+    /// The engine binding of the [`SystemAuthority`] [`Self::for_system`] or
+    /// [`Self::for_system_with_writer`] was given. A System context without it drives no write gate.
     system_binding: Option<SystemAuthorityBinding>,
 }
 
