@@ -256,7 +256,8 @@ impl OidcTokenValidator {
     /// `AuthError::InvalidCredentials` for malformed or unsigned tokens, a
     /// wrong issuer or audience, expiry, a disallowed subject, or a key id the
     /// key set does not hold. `AuthError::Unavailable` when the issuer's key
-    /// set could not be fetched: the token may be good, so the caller retries.
+    /// set could not be used (not fetched, not a key set, or discovery named
+    /// no usable key endpoint): the token may be good, so the caller retries.
     /// [`Self::validate_with`] gives the specific reason.
     pub async fn validate(&self, token: &str) -> Result<ValidatedOidcClaims, AuthError> {
         self.validate_with::<serde::de::IgnoredAny>(token)

@@ -358,10 +358,10 @@ async fn discovers_and_loads_jwks() {
     server.abort();
 }
 
-struct DiscoveryServer {
-    issuer: String,
+pub(crate) struct DiscoveryServer {
+    pub(crate) issuer: String,
     jwks_uri: String,
-    discovery_fetches: Arc<AtomicUsize>,
+    pub(crate) discovery_fetches: Arc<AtomicUsize>,
     jwks_fetches: Arc<AtomicUsize>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -372,7 +372,7 @@ impl Drop for DiscoveryServer {
     }
 }
 
-async fn spawn_discovery_idp(
+pub(crate) async fn spawn_discovery_idp(
     metadata_issuer: impl FnOnce(&str) -> Option<serde_json::Value>,
 ) -> DiscoveryServer {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

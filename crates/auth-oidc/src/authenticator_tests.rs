@@ -12,7 +12,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use super::*;
-use crate::keys::http_tests::{TEST_JWK_E, TEST_JWK_N, spawn_mock_idp};
+use crate::keys::http_tests::{TEST_JWK_E, TEST_JWK_N, spawn_discovery_idp, spawn_mock_idp};
 use crate::keys::{HttpJwksResolver, StaticJwksResolver, UnreachableKeys};
 
 const ISSUER: &str = "https://issuer.example";
@@ -702,6 +702,22 @@ async fn an_unusable_key_set_is_unavailable_through_the_cooldown() {
         assert_eq!(fetches.load(Ordering::SeqCst), 1, "{body}");
         server.abort();
     }
+
+    // Discovery that names another issuer is no key set either (`Config`).
+    let discovery =
+        spawn_discovery_idp(|_| Some(serde_json::json!("http://another.example"))).await;
+    let resolver = HttpJwksResolver::new(discovery.issuer.clone(), None).expect("issuer");
+    let validator = OidcTokenValidator::new(config(), Arc::new(resolver)).expect("config");
+    for lookup in ["first", "inside the cooldown"] {
+        assert!(
+            matches!(
+                validator.validate_with::<serde_json::Value>(&token).await,
+                Err(OidcRejection::KeySetUnavailable { .. })
+            ),
+            "discovery mismatch: the {lookup} lookup"
+        );
+    }
+    assert_eq!(discovery.discovery_fetches.load(Ordering::SeqCst), 1);
 
     let (issuer, fetches, server) = spawn_mock_idp(lacking_kid).await;
     let resolver = HttpJwksResolver::new(issuer.clone(), Some(format!("{issuer}/keys")))
