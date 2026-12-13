@@ -53,7 +53,7 @@ pub const MAX_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(proxiima_core
     Proxiima.Authentication.maxKeyRequestSeconds
 ));
 
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum KeyError {
     #[error("unknown key id")]
     UnknownKid,
@@ -70,8 +70,12 @@ pub enum KeyError {
 pub trait KeyResolver: Send + Sync {
     /// # Errors
     ///
-    /// Returns [`KeyError::UnknownKid`] when `kid` is unavailable, or a
-    /// fetch/parse error when remote JWKS loading fails.
+    /// [`KeyError::UnknownKid`] when a usable key set holds no `kid`.
+    /// [`KeyError::Fetch`], [`KeyError::Parse`] or [`KeyError::Config`] when
+    /// no usable key set could be had, so the lookup says nothing about the
+    /// `kid`. [`HttpJwksResolver`] answers a lookup its refresh cooldown
+    /// refuses to fetch for with the error of the last failed attempt, so
+    /// one outage keeps one class.
     async fn key_for(&self, kid: &str) -> Result<Arc<DecodingKey>, KeyError>;
 }
 
@@ -326,10 +330,12 @@ struct JwksState {
     /// When the last completed fetch attempt, successful or not, ended; drives
     /// the refresh cooldown.
     attempted_at: Option<Instant>,
-    /// The reason the last attempt could not reach the issuer, if that is how
-    /// it failed. A lookup the cooldown refuses to fetch for reports it, so
-    /// an outage stays an outage for the whole cooldown.
-    unreachable: Option<String>,
+    /// Why the last attempt left no usable key set, whatever the class, or
+    /// `None` when it fetched one. A lookup the cooldown refuses to fetch for
+    /// answers with it, so an unusable key set keeps its class for the whole
+    /// cooldown. A usable set that lacks the `kid` leaves `None`: that stays
+    /// [`KeyError::UnknownKid`].
+    last_failure: Option<KeyError>,
 }
 
 struct FetchedKeys {
@@ -532,14 +538,11 @@ impl HttpJwksResolver {
                     keys,
                     fetched_at: now,
                 });
-                state.unreachable = None;
+                state.last_failure = None;
                 (Ok(true), now)
             }
             Err(error) => {
-                state.unreachable = match &error {
-                    KeyError::Fetch(reason) => Some(reason.clone()),
-                    KeyError::UnknownKid | KeyError::Parse(_) | KeyError::Config(_) => None,
-                };
+                state.last_failure = Some(error.clone());
                 (Err(error), now)
             }
         }
@@ -583,14 +586,14 @@ impl HttpJwksResolver {
             }
             (Cached::Absent, Ok(true)) => Err(KeyError::UnknownKid),
             // The cooldown refused the attempt: the set is as absent as the
-            // last attempt left it.
+            // last attempt left it, and the lookup gets that attempt's class.
             (Cached::Absent, Ok(false)) => Err(self
                 .state
                 .read()
                 .await
-                .unreachable
+                .last_failure
                 .clone()
-                .map_or(KeyError::UnknownKid, KeyError::Fetch)),
+                .unwrap_or(KeyError::UnknownKid)),
             (Cached::Absent, Err(error)) => {
                 tracing::warn!(%error, "jwks fetch failed; the key set is unavailable");
                 Err(error)
@@ -798,7 +801,7 @@ mod fixtures {
 
 #[cfg(test)]
 #[path = "keys_http_tests.rs"]
-mod http_tests;
+pub(crate) mod http_tests;
 
 #[cfg(test)]
 mod pinned_jwks_tests {

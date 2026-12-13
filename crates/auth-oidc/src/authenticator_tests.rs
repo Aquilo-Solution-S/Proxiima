@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
 use aws_lc_rs::rand::SystemRandom;
@@ -11,7 +12,8 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use super::*;
-use crate::keys::{StaticJwksResolver, UnreachableKeys};
+use crate::keys::http_tests::{TEST_JWK_E, TEST_JWK_N, spawn_mock_idp};
+use crate::keys::{HttpJwksResolver, StaticJwksResolver, UnreachableKeys};
 
 const ISSUER: &str = "https://issuer.example";
 const AUDIENCE: &str = "proxiima-api";
@@ -669,6 +671,53 @@ async fn an_unreachable_key_set_is_not_an_unknown_key() {
         empty.validate_with::<serde_json::Value>(&token).await,
         Err(OidcRejection::UnknownKey { .. })
     ));
+}
+
+/// A key set the issuer serves but nobody can use is the issuer's outage, for
+/// the first lookup and for every lookup the refresh cooldown then answers
+/// without a fetch. A usable set that lacks the `kid` is a bad token instead.
+#[tokio::test]
+async fn an_unusable_key_set_is_unavailable_through_the_cooldown() {
+    let keys = test_keys();
+    let token = token(&keys, KID, ISSUER, AUDIENCE, "subject-1", future_exp());
+    let lacking_kid = serde_json::json!({
+        "keys": [{ "kid": "another", "kty": "RSA", "n": TEST_JWK_N, "e": TEST_JWK_E }]
+    })
+    .to_string();
+
+    for body in ["not json", "{}", "[]"] {
+        let (issuer, fetches, server) = spawn_mock_idp(body.to_owned()).await;
+        let resolver = HttpJwksResolver::new(issuer.clone(), Some(format!("{issuer}/keys")))
+            .expect("loopback http allowed in tests");
+        let validator = OidcTokenValidator::new(config(), Arc::new(resolver)).expect("config");
+        for lookup in ["first", "inside the cooldown"] {
+            assert!(
+                matches!(
+                    validator.validate_with::<serde_json::Value>(&token).await,
+                    Err(OidcRejection::KeySetUnavailable { .. })
+                ),
+                "{body}: the {lookup} lookup"
+            );
+        }
+        assert_eq!(fetches.load(Ordering::SeqCst), 1, "{body}");
+        server.abort();
+    }
+
+    let (issuer, fetches, server) = spawn_mock_idp(lacking_kid).await;
+    let resolver = HttpJwksResolver::new(issuer.clone(), Some(format!("{issuer}/keys")))
+        .expect("loopback http allowed in tests");
+    let validator = OidcTokenValidator::new(config(), Arc::new(resolver)).expect("config");
+    for lookup in ["first", "inside the cooldown"] {
+        assert!(
+            matches!(
+                validator.validate_with::<serde_json::Value>(&token).await,
+                Err(OidcRejection::UnknownKey { kid, .. }) if kid == KID
+            ),
+            "the {lookup} lookup"
+        );
+    }
+    assert_eq!(fetches.load(Ordering::SeqCst), 1);
+    server.abort();
 }
 
 fn authenticator_over(keys: Arc<dyn KeyResolver>) -> OidcAuthenticator {
