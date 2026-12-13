@@ -19,7 +19,7 @@ use crate::SearchProjectionColumnKind as ColumnKind;
 use crate::catalog::core_tools::get_graph::GetGraphOutput;
 use crate::catalog::core_tools::get_memories::GetMemoriesOutput;
 use crate::catalog::core_tools::get_memory::GetMemoryOutput;
-use crate::catalog::core_tools::goal_reads::{GoalRead, ListGoalsOutput};
+use crate::catalog::core_tools::goal_reads::{GoalRead, GoalVersionsOutput, ListGoalsOutput};
 use crate::catalog::core_tools::goal_surroundings::GoalSurroundingsOutput;
 use crate::catalog::core_tools::list_schemas::{GetSchemaOutput, ListSchemasOutput};
 use crate::catalog::core_tools::list_substrate_tools::ListSubstrateToolsOutput;
@@ -1772,6 +1772,22 @@ const RESOURCES: &[ResourceContract] = &[
             "proxiima_core.owners",
         ],
         answer: ResourceAnswer::of::<GoalRead>(),
+    },
+    ResourceContract {
+        uri_template: "proxiima://goal/{id}/versions{?limit,cursor}",
+        path: "goal",
+        name: "proxiima-goal-versions",
+        title: "Proxiima Goal Versions",
+        description: "A Goal series' readable versions by series handle or any version UUID, newest first with keyset cursor. Each is the Goal as at that version: its `evidence` is the series' declarations replayed up to it, and `evidence_declared` names the version that declared each handle.",
+        scope_key: scope::GOAL_VERSIONS,
+        is_template: true,
+        read_only: true,
+        reads: &[
+            "proxiima_core.goal",
+            "proxiima_core.goal_head",
+            "proxiima_core.owners",
+        ],
+        answer: ResourceAnswer::of::<GoalVersionsOutput>(),
     },
     ResourceContract {
         uri_template: "proxiima://goal/{id}/surroundings{?depth,limit,cursor}",

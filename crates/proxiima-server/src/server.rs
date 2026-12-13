@@ -6,7 +6,7 @@ use proxiima_core::catalog::core_tools::{
     get_graph::{GetGraphArgs, get_graph},
     get_memories::{GetMemoriesArgs, get_memories},
     get_memory::{GetMemoryArgs, get_memory},
-    goal_reads::{ListGoalsArgs, get_goal, list_goals},
+    goal_reads::{GoalVersionsArgs, ListGoalsArgs, get_goal, goal_versions, list_goals},
     goal_surroundings::{GoalSurroundingsArgs, goal_surroundings},
     list_schemas::{ListSchemasArgs, get_schema, list_schemas},
     list_substrate_tools::{ListSubstrateToolsArgs, list_substrate_tools},
@@ -870,6 +870,9 @@ async fn dispatch_resource(
         ParsedResource::GoalSurroundings(args) => {
             resource_output_value(goal_surroundings(ctx, args).await?)
         }
+        ParsedResource::GoalVersions(args) => {
+            resource_output_value(goal_versions(ctx, args).await?)
+        }
     }
 }
 
@@ -986,6 +989,7 @@ enum ParsedResource {
     Goals(ListGoalsArgs),
     Goal(String),
     GoalSurroundings(GoalSurroundingsArgs),
+    GoalVersions(GoalVersionsArgs),
 }
 
 impl ParsedResource {
@@ -1004,6 +1008,7 @@ impl ParsedResource {
             Self::Goals(_) => protocol_resource::GOALS,
             Self::Goal(_) => protocol_resource::GOAL,
             Self::GoalSurroundings(_) => protocol_resource::GOAL_SURROUNDINGS,
+            Self::GoalVersions(_) => protocol_resource::GOAL_VERSIONS,
         }
     }
 }
@@ -1137,6 +1142,12 @@ fn parse_id_resource(
                 return Err(ResourceUriError::UnknownPath);
             }
             return query_args("goal", goal, query).map(ParsedResource::GoalSurroundings);
+        }
+        if let Some(goal) = id.strip_suffix("/versions") {
+            if goal.is_empty() || goal.contains('/') {
+                return Err(ResourceUriError::UnknownPath);
+            }
+            return query_args("goal", goal, query).map(ParsedResource::GoalVersions);
         }
         if id.is_empty() || id.contains('/') {
             return Err(ResourceUriError::UnknownPath);

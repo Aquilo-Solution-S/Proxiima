@@ -720,6 +720,46 @@ fn goal_surroundings_resource_refuses_malformed_arguments() {
     }
 }
 
+#[test]
+fn goal_versions_resource_parses_pagination_and_refuses_other_arguments() {
+    let parsed = parse_resource_uri(&format!("proxiima://goal/{MEMORY}/versions"))
+        .expect("Goal versions resource");
+    assert_eq!(parsed.scope_key(), protocol_resource::GOAL_VERSIONS);
+    let ParsedResource::GoalVersions(args) = parsed else {
+        panic!("expected Goal versions");
+    };
+    assert_eq!(args.goal, MEMORY);
+    assert_eq!(args.limit, None);
+    assert_eq!(args.cursor, None);
+
+    let ParsedResource::GoalVersions(args) = parse_resource_uri(&format!(
+        "proxiima://goal/{MEMORY}/versions?limit=2&cursor=next-page"
+    ))
+    .expect("Goal versions page") else {
+        panic!("expected Goal versions");
+    };
+    assert_eq!(args.limit, Some(2));
+    assert_eq!(args.cursor.as_deref(), Some("next-page"));
+
+    for query in [
+        "limit=many",
+        "depth=2",
+        "goal=another-goal",
+        "limit=2&limit=3",
+    ] {
+        assert!(
+            parse_resource_uri(&format!("proxiima://goal/{MEMORY}/versions?{query}")).is_err(),
+            "{query}"
+        );
+    }
+    for path in ["/versions", "one/two/versions", "one/versions/more"] {
+        assert_eq!(
+            parse_resource_uri(&format!("proxiima://goal/{path}")).unwrap_err(),
+            ResourceUriError::UnknownPath,
+        );
+    }
+}
+
 /// A resource read with no query is the tool call with no optional
 /// arguments: core's defaults apply to both, none is restated here.
 #[test]

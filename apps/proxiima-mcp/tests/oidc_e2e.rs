@@ -558,6 +558,25 @@ async fn oidc_e2e_rest_openapi_matches_the_mcp_scope_on_the_mounted_runtime()
     assert!(mcp_tools.is_superset(&allowed_tools), "{mcp_tools:?}");
     assert!(mcp_tools.contains("core_search_memories"), "{mcp_tools:?}");
     assert!(!mcp_tools.contains("core_forget"), "{mcp_tools:?}");
+    // The served resource templates, as a client lists them.
+    let templates = post_rpc(
+        &client,
+        &mcp_url,
+        Some(&session),
+        &bearer,
+        json!({"jsonrpc": "2.0", "id": 3, "method": "resources/templates/list", "params": {}}),
+    )
+    .await?;
+    let served_templates: BTreeSet<&str> = templates["result"]["resourceTemplates"]
+        .as_array()
+        .expect("resource templates")
+        .iter()
+        .map(|template| template["uriTemplate"].as_str().expect("uriTemplate"))
+        .collect();
+    assert!(
+        served_templates.contains("proxiima://goal/{id}/versions{?limit,cursor}"),
+        "{served_templates:?}"
+    );
 
     let no_auth = client
         .get(&openapi_url)
