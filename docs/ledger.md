@@ -7370,6 +7370,12 @@ stateDiagram-v2
 - truncated
 - complete
 
+**Squash break**: What makes a pull request's squash breaking for the release parser: a `!` PR title, which becomes the squash subject, or a `BREAKING CHANGE:` footer in a commit's bullet. A `!` inside a bullet does not.
+
+- title
+- bulletFooter
+- absent
+
 **Dependency input**: Dependency input selected for the repository's allow or refuse decision.
 
 - vulnerability
@@ -7518,6 +7524,20 @@ stateDiagram-v2
   s1 --> s1 : complete
 ```
 
+**squash accepted**: A rebase lands the range's own commits, so the check cannot know the merge method: a range with a breaking commit merges only under a breaking squash.
+
+```mermaid
+stateDiagram-v2
+  state "yes" as s0
+  state "no" as s1
+  s0 --> s0 : title
+  s0 --> s0 : bulletFooter
+  s0 --> s1 : absent
+  s1 --> s0 : title
+  s1 --> s0 : bulletFooter
+  s1 --> s0 : absent
+```
+
 | dependency input | dependency policy |
 | --- | --- |
 | vulnerability | deny |
@@ -7577,6 +7597,10 @@ stateDiagram-v2
 ✓ **breaking upgrade requires complete notes**: Keeping a nonempty first line cannot make a truncated Upgrade note eligible.
 
 `∀ (notes : Proxiima.Repository.UpgradeNotes), Proxiima.Repository.renderUpgrade true notes = true ↔ notes = Proxiima.Repository.UpgradeNotes.complete`
+
+✓ **breaking range requires breaking squash**: A squash cannot drop a break from the release note: a breaking range is refused exactly when its squash is not breaking.
+
+`∀ (squash : Proxiima.Repository.SquashBreak), Proxiima.Repository.squashAccepted true squash = true ↔ squash ≠ Proxiima.Repository.SquashBreak.absent`
 
 ## Schema evolution
 

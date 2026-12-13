@@ -353,6 +353,13 @@
   {"out": true, "in": [true, false]},
   {"out": false, "in": [false, true]},
   {"out": false, "in": [false, false]}],
+ "Proxiima.Repository.squashAccepted":
+ [{"out": true, "in": [true, "title"]},
+  {"out": true, "in": [true, "bulletFooter"]},
+  {"out": false, "in": [true, "absent"]},
+  {"out": true, "in": [false, "title"]},
+  {"out": true, "in": [false, "bulletFooter"]},
+  {"out": true, "in": [false, "absent"]}],
  "Proxiima.Repository.renderUpgrade":
  [{"out": false, "in": [true, "missing"]},
   {"out": false, "in": [true, "empty"]},

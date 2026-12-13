@@ -120,6 +120,24 @@ theorem breaking_upgrade_requires_complete_notes (notes : UpgradeNotes) :
     renderUpgrade true notes = true ↔ notes = .complete := by
   cases notes <;> decide
 
+/-- What makes a pull request's squash breaking for the release parser: a `!` PR title, which becomes the squash subject, or a `BREAKING CHANGE:` footer in a commit's bullet. A `!` inside a bullet does not. -/
+inductive SquashBreak where
+  | title
+  | bulletFooter
+  | absent
+  deriving DecidableEq
+
+/-- A rebase lands the range's own commits, so the check cannot know the merge method: a range with a breaking commit merges only under a breaking squash. -/
+def squashAccepted : (rangeBreaking : Bool) → SquashBreak → Bool
+  | true, .title | true, .bulletFooter => true
+  | true, .absent => false
+  | false, .title | false, .bulletFooter | false, .absent => true
+
+/-- A squash cannot drop a break from the release note: a breaking range is refused exactly when its squash is not breaking. -/
+theorem breaking_range_requires_breaking_squash (squash : SquashBreak) :
+    squashAccepted true squash = true ↔ squash ≠ .absent := by
+  cases squash <;> decide
+
 /-- Dependency input selected for the repository's allow or refuse decision. -/
 inductive DependencyInput where
   | vulnerability
