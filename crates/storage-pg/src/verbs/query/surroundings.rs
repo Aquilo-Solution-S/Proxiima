@@ -9,6 +9,7 @@ use sqlx::PgConnection;
 
 use crate::error::map_err;
 use crate::pin_fields;
+use crate::verbs::query::goals::materialized_goal_candidates;
 
 pub(crate) async fn surrounding_pins_on_connection(
     connection: &mut PgConnection,
@@ -51,6 +52,16 @@ pub(crate) async fn surrounding_pins_on_connection(
             },
         )
         .collect())
+}
+
+/// The statement [`surrounding_pins_on_connection`] runs around an endpoint of
+/// `endpoint_kind`: `$1` is the endpoint, `$2` the owner list, `$3` and `$4`
+/// the offset and the limit.
+#[cfg(any(test, feature = "testkit"))]
+#[doc(hidden)]
+#[must_use]
+pub fn surrounding_pins_sql_for_tests(endpoint_kind: PinTargetKind) -> SqlText {
+    surrounding_pins_sql(endpoint_kind)
 }
 
 fn endpoint_of(id: uuid::Uuid, goal: bool) -> EntityRef {
@@ -167,32 +178,40 @@ fn surrounding_pins_sql(endpoint_kind: PinTargetKind) -> SqlText {
 /// (`Proxiima.Goals.evidenceDeclaration`), each edge naming the version
 /// whose row declared it. Around a Goal version: its evidence in force.
 /// Around a memory: the Goal heads that keep it in force, replayed only on
-/// the series one of whose rows declared it (the GIN index on `evidence_t`).
+/// the series one of whose rows declared it (the GIN index on `evidence_t`),
+/// those candidates fenced before the fold like the Goal evidence filters.
 fn goal_evidence_branch(endpoint_kind: PinTargetKind) -> SqlText {
-    let mut branch = SqlText::new(
-        "SELECT g.t AS source, e.memory_t AS target, true AS source_goal, false AS target_goal, \
-         'evidence_t'::text AS field, e.declared_by AS declared_by FROM ",
-    );
+    const COLUMNS: &str = "SELECT g.t AS source, e.memory_t AS target, true AS source_goal, \
+         false AS target_goal, 'evidence_t'::text AS field, e.declared_by AS declared_by FROM ";
     match endpoint_kind {
         PinTargetKind::Goal => {
+            let mut branch = SqlText::new(COLUMNS);
             branch.push(
                 "proxiima_core.goal g \
                  CROSS JOIN LATERAL proxiima_core.goal_evidence_in_force(g.handle, g.t) e \
                  WHERE g.owner_id = ANY($2::uuid[]) AND g.t = $1",
             );
+            branch
         }
         PinTargetKind::Memory => {
-            branch.push(
-                "(SELECT DISTINCT c.handle FROM proxiima_core.goal c \
-                   WHERE c.owner_id = ANY($2::uuid[]) AND c.evidence_t @> ARRAY[$1::uuid]) cand \
-                 JOIN proxiima_core.goal_head h ON h.handle = cand.handle \
-                 JOIN proxiima_core.goal g ON g.t = h.t \
-                 CROSS JOIN LATERAL proxiima_core.goal_evidence_in_force(g.handle, g.t) e \
-                 WHERE g.owner_id = ANY($2::uuid[]) AND e.memory_t = $1",
-            );
+            let mut branch = SqlText::new("(WITH evidence_candidates");
+            branch
+                .push_text(&materialized_goal_candidates(
+                    2,
+                    &SqlText::new("c.evidence_t @> ARRAY[$1::uuid]"),
+                ))
+                .push(" ")
+                .push(COLUMNS)
+                .push(
+                    "evidence_candidates cand \
+                     JOIN proxiima_core.goal_head h ON h.handle = cand.handle \
+                     JOIN proxiima_core.goal g ON g.t = h.t \
+                     CROSS JOIN LATERAL proxiima_core.goal_evidence_in_force(g.handle, g.t) e \
+                     WHERE g.owner_id = ANY($2::uuid[]) AND e.memory_t = $1)",
+                );
+            branch
         }
     }
-    branch
 }
 
 fn append_candidates(

@@ -252,14 +252,27 @@ fn evidence_candidates(filters: &[GoalFilter]) -> SqlText {
         sql.push(if first { "WITH " } else { ", " })
             .push("evidence_candidates_")
             .push_u64(at)
-            .push(
-                " AS MATERIALIZED (SELECT DISTINCT c.handle FROM proxiima_core.goal c \
-                 WHERE c.owner_id = ANY($1::uuid[]) AND ",
-            )
-            .push_text(&declares)
-            .push(") ");
+            .push_text(&materialized_goal_candidates(1, &declares))
+            .push(" ");
         first = false;
     }
+    sql
+}
+
+/// ` AS MATERIALIZED (...)`: the distinct handles of the owners bound at
+/// `$owners` whose rows satisfy `declares`, a predicate on `c`. The one
+/// fence every reader of a Goal's replayed evidence puts before the fold
+/// (`goal_evidence_in_force`), so PostgreSQL cannot push the replay onto
+/// every head.
+pub(super) fn materialized_goal_candidates(owners: u64, declares: &SqlText) -> SqlText {
+    let mut sql = SqlText::new(
+        " AS MATERIALIZED (SELECT DISTINCT c.handle FROM proxiima_core.goal c \
+         WHERE c.owner_id = ANY($",
+    );
+    sql.push_u64(owners)
+        .push("::uuid[]) AND ")
+        .push_text(declares)
+        .push(")");
     sql
 }
 
