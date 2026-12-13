@@ -190,7 +190,14 @@ impl PgPlatformScope {
     ///
     /// Commit the enclosing transaction through
     /// [`crate::commit_with_holder_caps`] so the destination's holdings are
-    /// checked. A failure rolls back the move's savepoint. Retryable errors
+    /// checked. A host that redoes a move it had already accepted commits the
+    /// transaction itself instead: that commit counts the move at the
+    /// destination through the `memory_head_holder` triggers and refuses
+    /// nothing (`Proxiima.HolderCaps.commitDoes`,
+    /// `Proxiima.HolderCaps.every_commit_counts`,
+    /// `Proxiima.HolderCaps.a_hosts_own_commit_refuses_nothing`), so the
+    /// destination may stand over its cap and its next adding write is
+    /// refused. A failure rolls back the move's savepoint. Retryable errors
     /// require the host to retry the whole transaction.
     ///
     /// # Errors
