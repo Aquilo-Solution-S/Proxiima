@@ -13,18 +13,18 @@ const MAX_BYTES: usize = crate::ledger!(Proxiima.Admission.utteranceBatchBytes);
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RecordUtteranceBatchArgs {
-    #[schemars(description = turns_description())]
+    #[schemars(
+        description = "Distinct trimmed keys. The UTF-8 bytes of all decoded strings including space, before trimming, count toward x-proxiima-max-bytes."
+    )]
     #[serde(deserialize_with = "decode_turns")]
-    #[schemars(with = "Vec<BatchTurn>", length(min = 1, max = MAX_TURNS))]
+    #[schemars(
+        with = "Vec<BatchTurn>",
+        length(min = 1, max = MAX_TURNS),
+        extend("x-proxiima-max-bytes" = MAX_BYTES)
+    )]
     turns: Vec<BatchTurn>,
     #[schemars(description = super::super::SPACE_DOC)]
     space: Option<String>,
-}
-
-fn turns_description() -> String {
-    format!(
-        "Distinct trimmed keys. All decoded strings including space share {MAX_BYTES} UTF-8 bytes before trimming."
-    )
 }
 
 // Keep the index even on structural errors such as a missing key or an unknown speaker.
@@ -247,6 +247,29 @@ mod tests {
         prepare(args.clone()).unwrap();
         args["space"] = json!("space ");
         assert!(prepare(args).unwrap_err().to_string().contains("UTF-8"));
+    }
+
+    #[test]
+    fn the_served_byte_limit_is_the_enforced_one() {
+        let registry = crate::SpiiceRegistry::default().freeze_or_panic_for_tests();
+        let served = registry
+            .list_mcp_tools()
+            .iter()
+            .find(|tool| tool.name == RecordUtteranceBatchTool::NAME)
+            .expect("batch tool registered")
+            .args_schema
+            .pointer("/properties/turns/x-proxiima-max-bytes")
+            .and_then(Value::as_u64)
+            .and_then(|bytes| usize::try_from(bytes).ok())
+            .expect("served byte limit");
+        let at = |extra: usize| {
+            let used = "user".len() + "c".len() + "k".len() + 1;
+            let mut item = turn("k");
+            item["text"] = json!(" ".repeat(served - used) + "a");
+            json!({"space": "s".repeat(extra), "turns":[item]})
+        };
+        prepare(at(0)).expect("the served limit is accepted");
+        assert!(prepare(at(1)).is_err(), "one byte past the served limit");
     }
 
     #[test]

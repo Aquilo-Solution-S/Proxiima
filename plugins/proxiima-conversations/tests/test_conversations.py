@@ -434,17 +434,19 @@ class Writes(unittest.TestCase):
 
     def test_the_batch_limits_are_what_the_servers_batch_tool_says(self):
         single = {"name": "core_record_utterance", "inputSchema": {"properties": {"text": {"maxLength": 20000}}}}
-        said = "Distinct trimmed keys. All decoded strings including space share 1048576 UTF-8 bytes before trimming."
         batch = lambda **turns: {"name": "core_record_utterance_batch", "inputSchema": {"properties": {"turns": turns}}}
-        self.assertEqual(conversations.bounds_of([single, batch(maxItems=100, description=said)]),
+        self.assertEqual(conversations.bounds_of([single, batch(**{"maxItems": 100, "x-proxiima-max-bytes": 1048576})]),
                          conversations.Bounds(20000, None, conversations.Batch(items=100, bytes=1048576)))
-        for unknown in ([single], [single, batch(description=said)], [single, batch(maxItems=100)],
-                        [single, batch(maxItems=0, description=said)], [single, batch(maxItems=100, description="no limit named")],
-                        [single, batch(maxItems=100, description=said.replace("1048576", "0"))],
+        said = "All decoded strings including space share 1048576 UTF-8 bytes before trimming."
+        for unknown in ([single], [single, batch(**{"x-proxiima-max-bytes": 1048576})], [single, batch(maxItems=100)],
+                        [single, batch(**{"maxItems": 0, "x-proxiima-max-bytes": 1048576})],
+                        [single, batch(maxItems=100, description=said)],
+                        [single, batch(**{"maxItems": 100, "x-proxiima-max-bytes": 0})],
+                        [single, batch(**{"maxItems": 100, "x-proxiima-max-bytes": "1048576"})],
                         [single, {"name": "core_record_utterance_batch"}]):
             self.assertEqual(conversations.bounds_of(unknown).batch, None, msg=unknown)
         with self.assertRaisesRegex(Refused, "no core_record_utterance"):
-            conversations.bounds_of([batch(maxItems=100, description=said)])
+            conversations.bounds_of([batch(**{"maxItems": 100, "x-proxiima-max-bytes": 1048576})])
 
     def test_a_write_counts_the_bytes_of_what_it_gives_the_server(self):
         write = conversations.Write("k", Turn("u", "c-1", "agent", "üb", "2021-01-01T00:00:00Z", None), "üb")
