@@ -1,0 +1,44 @@
+name: Upgrade notes
+
+# Its own workflow so a title edit reruns only this check: the PR title is the
+# subject of a squash. An `edited` trigger on CI would cancel and restart the
+# whole run on every description edit.
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Before merge, the commits a rebase would land and the squash GitHub would
+  # write (PR title, then each commit message as a bullet) must keep their
+  # Upgrade notes. Verify checks direct pushes after they reach main.
+  notes:
+    name: upgrade notes
+    runs-on: ubuntu-latest
+    steps:
+      # actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # taiki-e/install-action@v2
+        with:
+          tool: git-cliff@2.13.1
+      - env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          TIP: ${{ github.event.pull_request.head.sha }}
+          TITLE: ${{ github.event.pull_request.title }}
+          NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          squash=()
+          # One commit squashes to its own message, already in the range.
+          if (( $(git rev-list --count "${BASE}..${TIP}") > 1 )); then
+            squash=(--with-commit "$(printf '%s (#%s)\n\n' "${TITLE}" "${NUMBER}"; git log --reverse --format='* %B' "${BASE}..${TIP}")")
+          fi
+          python3 scripts/check-upgrade-notes.py --range "${BASE}..${TIP}" "${squash[@]}"
