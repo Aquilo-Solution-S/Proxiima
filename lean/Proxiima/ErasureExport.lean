@@ -281,7 +281,7 @@ inductive SelectionLock where
   | admissionRow
   deriving DecidableEq
 
-/-- Handle and lifecycle locks precede row locks on the complete footprint. -/
+/-- Handle and lifecycle locks precede row locks on the complete footprint. They follow the erase's fences (`Proxiima.SchemaEvolution.eraseFenceOrder`): an admission holds its Owner's shared fence while it waits on a series handle, so an erase that held a handle while it waited for the Owner's exclusive fence would close a cycle with it. -/
 def selectionLockOrder : List SelectionLock := [.seriesHandle, .versionLifecycle, .admissionRow]
 
 /-- Liveness checks before a cited object becomes cold debt. -/

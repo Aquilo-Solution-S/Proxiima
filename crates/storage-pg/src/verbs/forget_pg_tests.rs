@@ -2037,11 +2037,18 @@ async fn citation_reuse_and_series_erase_share_one_lock_order() {
         let second = pg.ingest_fact_atomic(&permit, &second_draft, None).await?;
         let blob_id = first.cited_object_id.expect("first citation blob");
 
-        // Hold the complete series handle and lifecycle set in the real erase
-        // transaction, but pause before invoking the erase body. The writer
-        // must queue on the handle before T; the blob remains freely lockable,
-        // proving it did not reach citation/blob persistence before lifecycle
-        // arbitration.
+        // Hold the erase's locks in the order `begin_series_erase` and
+        // `erase_series` take them, then pause before the erase body: the
+        // erase fences, the owner's exclusive fence among them
+        // (`Proxiima.SchemaEvolution.eraseFenceOrder`), then the series handle
+        // and lifecycle set (`Proxiima.ErasureExport.selectionLockOrder`).
+        // The writer queues on the owner fence. The blob stays freely
+        // lockable, proving the writer did not reach citation/blob
+        // persistence before lifecycle arbitration.
+        //
+        // The fence comes first because the writer holds it shared while it
+        // waits on the handle: an erase that took the handle first and the
+        // exclusive fence after would close a cycle with it (#851).
         let erase_ready = Arc::new(tokio::sync::Semaphore::new(0));
         let erase_release = Arc::new(tokio::sync::Semaphore::new(0));
         let erase_pool = pool.clone();
@@ -2056,6 +2063,10 @@ async fn citation_reuse_and_series_erase_share_one_lock_order() {
                 .begin()
                 .await
                 .map_err(|error| StorageError::Internal(error.to_string()))?;
+            let context = erase_context(surfaces());
+            context
+                .lock_before_physical_erase(&mut tx, &erase_owner)
+                .await?;
             lock_memory_handles_tx(&mut tx, &[series_handle]).await?;
             lock_lifecycle_targets_tx(&mut tx, &[first_t, second_t]).await?;
             erase_ready_signal.add_permits(1);
@@ -2067,7 +2078,7 @@ async fn citation_reuse_and_series_erase_share_one_lock_order() {
             let result = erase_memory_series(
                 &mut tx,
                 &core_pg_sidecars(),
-                &erase_context(surfaces()),
+                &context,
                 &erase_owner,
                 &[first_t],
             )
