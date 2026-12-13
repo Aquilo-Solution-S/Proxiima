@@ -115,6 +115,31 @@ pub(super) fn test_memory(
     }
 }
 
+#[cfg(test)]
+pub(super) fn test_goal(owner: OwnerId, series: Uuid, id: Uuid) -> MigrationGoal {
+    MigrationGoal {
+        handle: series,
+        t: GoalId::new(id),
+        owner_id: owner,
+        schema_id: "test/goal-v1".to_owned(),
+        by: id,
+        via: None,
+        title: "goal".to_owned(),
+        text: None,
+        state: proxiima_core::verbs::goal_write::GoalState::Active,
+        request_id: id.to_string(),
+        close_fact_t: None,
+        assignment_t: None,
+        dependency_t: Vec::new(),
+        evidence_t: Vec::new(),
+        evidence_cleared: false,
+        motivated_by: Vec::new(),
+        write_act_t: None,
+        parent_handle: None,
+        sidecar: None,
+    }
+}
+
 impl MigrationMemory {
     #[must_use]
     pub const fn row(&self) -> &MigrationMemoryRow {

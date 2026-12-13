@@ -7455,6 +7455,7 @@ stateDiagram-v2
 - sameOwner
 - sameAdmissionKind
 - compatibleRetainedState
+- goalSeriesWholeInOrder: `Causa.admitsGoalPlacement`.
 
 **Goal pin role**: Goal fields carrying exact version targets during cutover.
 
@@ -7522,7 +7523,7 @@ stateDiagram-v2
 
 **conversion inputs** = \[ownedSourceAdmissionsIncludingForgotten, earlierMappingsForOwner, earlierForeignMappingsForReferencedTargets]: The transform receives one owner's historical admissions and only the earlier mappings it may inspect.
 
-**mapping checks** = \[everySourceMapped, everyTargetDeclaredAndMapped, sameOwner, sameAdmissionKind, compatibleRetainedState]: Every source and target participates in an owner-preserving relation, including splits and merges.
+**mapping checks** = \[everySourceMapped, everyTargetDeclaredAndMapped, sameOwner, sameAdmissionKind, compatibleRetainedState, goalSeriesWholeInOrder]: Every source and target participates in an owner-preserving relation, including splits and merges. A Goal's target series holds each of its source series whole and in order (`Causa.admitsGoalPlacement`), so a read of a version replays as it did before the cutover.
 
 **goal pin roles** = \[assignment, dependency, evidence, motivation, closeFact, writeAct]: The exact Goal pins checked at cutover.
 
@@ -9659,6 +9660,10 @@ Causa — Provenance grounding
 
 Causa — Schema evolution
 
+### The issue's series, and the placements the decision separates
+
+### Carrying instead of refusing
+
 - Definition **memory migration pins**: Exact targets of each Memory pin field, including context-only fields.
 
 - Definition **goal migration pins**: Exact targets of each Goal pin field.
@@ -9704,6 +9709,94 @@ Causa — Schema evolution
 ✓ **schema migration validates retained store** (axioms: `propext`)
 
 `∀ (migration : Causa.SchemaMigrationWitness), Causa.RetainedCommittedStoreValid migration.newMemories migration.newGoals migration.newHeads migration.retainedTargets`
+
+✓ **goal series checked with the mapping** (axioms: `propext`): The Goal series check is one of the plan's mapping checks, made before a row is written.
+
+`Proxiima.SchemaEvolution.MappingCheck.goalSeriesWholeInOrder ∈ Proxiima.SchemaEvolution.mappingChecks`
+
+- Definition **placed in**: The versions a plan places in one target series, in replay order.
+
+- Definition **holds whole series**: A target series holds one source series whole and in order: its versions are that series' versions, each once, first to last.
+
+- Definition **admits goal placement**: `Proxiima.SchemaEvolution.MappingCheck.goalSeriesWholeInOrder`: a cutover is admitted only when every target series it writes holds one source series whole and in order. A series may move, and it may be copied whole into several successors; its versions may not part, mix with another series' or change places.
+
+- Definition **kept row**: The row a placed version keeps: its source version's statement and declared list.
+
+- Definition **evolved series**: The rows a read replays for a target series after the cutover.
+
+- Definition **read at**: The evidence a read shows at the version in position `k` of a target series (`replayEvidence` up to it).
+
+✓ **filter map get elem? range** (axioms: `propext`, `Quot.sound`)
+
+`∀ {α : Type} (l : List α), List.filterMap (fun i => l[i]?) (List.range l.length) = l`
+
+✓ **admitted placement keeps the series** (axioms: `propext`, `Classical.choice`, `Quot.sound`): An admitted cutover leaves each target series equal, row for row and in order, to the source series of each version in it, and each version at the position it had.
+
+`∀ {α : Type} (sources : Nat → List (Causa.VersionEvidence α)) (plan : List Causa.PlacedVersion), Causa.admitsGoalPlacement (fun s => (sources s).length) plan = true → ∀ (p : Causa.PlacedVersion), p ∈ plan → Causa.evolvedSeries sources plan p.series = sources p.fromSeries ∧ (Causa.placedIn plan p.series)[p.version]? = some p`
+
+✓ **admitted placement keeps every read** (axioms: `propext`, `Classical.choice`, `Quot.sound`): The decision: after an admitted cutover a read of any version shows the evidence a read of its source version showed.
+
+`∀ {α : Type} [inst : DecidableEq α] (sources : Nat → List (Causa.VersionEvidence α)) (plan : List Causa.PlacedVersion), Causa.admitsGoalPlacement (fun s => (sources s).length) plan = true → ∀ (p : Causa.PlacedVersion), p ∈ plan → Causa.readAt sources plan p.series p.version = Causa.replayEvidence (List.take (p.version + 1) (sources p.fromSeries))`
+
+- Definition **set then start**: The issue's series: a set that declares evidence 1, then a start.
+
+- Definition **set then pause**: A second Goal: a set that declares evidence 2, then a pause.
+
+- Definition **sources**: Source series 0 and 1.
+
+- Definition **lengths**: `Nat → Nat`
+
+- Definition **parted versions**: `MigrationSeries::New` for each version: the set in series 10, the start in series 11.
+
+- Definition **moved whole**: Both versions into one fresh series.
+
+- Definition **split whole**: The series copied whole into two successor series.
+
+- Definition **changed places**: One series, the start before the set.
+
+- Definition **mixed series**: Two Goals' versions in one series.
+
+✓ **the started goal reads its evidence** (axioms: none): Before the cutover a read of the started Goal shows the evidence its set declared.
+
+`Causa.replayEvidence Causa.SplitSeries.setThenStart = [1]`
+
+✓ **parted versions read no evidence** (axioms: `propext`): The hole: with its versions parted, the start is the head of its own series and reads no evidence.
+
+`Causa.readAt Causa.SplitSeries.sources Causa.SplitSeries.partedVersions 11 0 = []`
+
+✓ **not every placement keeps every read** (axioms: `propext`): The wrong decision, shown false: not every placement keeps every read.
+
+`¬∀ (plan : List Causa.PlacedVersion) (p : Causa.PlacedVersion), p ∈ plan → Causa.readAt Causa.SplitSeries.sources plan p.series p.version = Causa.replayEvidence (List.take (p.version + 1) (Causa.SplitSeries.sources p.fromSeries))`
+
+✓ **parted versions are refused** (axioms: none)
+
+`Causa.admitsGoalPlacement Causa.SplitSeries.lengths Causa.SplitSeries.partedVersions = false`
+
+✓ **a series moved whole is admitted** (axioms: none)
+
+`Causa.admitsGoalPlacement Causa.SplitSeries.lengths Causa.SplitSeries.movedWhole = true`
+
+✓ **a series split whole is admitted** (axioms: `propext`): The rule does not refuse a split: a series copied whole into two successors is admitted, and each successor's head reads the evidence.
+
+`Causa.admitsGoalPlacement Causa.SplitSeries.lengths Causa.SplitSeries.splitWhole = true ∧ Causa.readAt Causa.SplitSeries.sources Causa.SplitSeries.splitWhole 10 1 = [1] ∧ Causa.readAt Causa.SplitSeries.sources Causa.SplitSeries.splitWhole 11 1 = [1]`
+
+✓ **versions that change places are refused** (axioms: `propext`): Versions that change places are refused: the start would read nothing.
+
+`Causa.admitsGoalPlacement Causa.SplitSeries.lengths Causa.SplitSeries.changedPlaces = false ∧ Causa.readAt Causa.SplitSeries.sources Causa.SplitSeries.changedPlaces 10 0 = []`
+
+✓ **mixed series are refused** (axioms: `propext`): Two Goals in one series are refused: the started Goal would read the other Goal's evidence.
+
+`Causa.admitsGoalPlacement Causa.SplitSeries.lengths Causa.SplitSeries.mixedSeries = false ∧ Causa.readAt Causa.SplitSeries.sources Causa.SplitSeries.mixedSeries 10 2 = [2]`
+
+- Definition **carried row**: Carrying by copy: the first version a cutover places in a series is rewritten to state the evidence in force at it.
+
+✓ **a carried row declares what its change did not** (axioms: none): Carrying by copy keeps the read of the parted start, and makes its row declare evidence its change did not: what `lifecycle_change_neither_drops_nor_copies_evidence` rules out.
+
+`Causa.replayEvidence [Causa.SplitSeries.carriedRow [1] (Causa.versionOf Proxiima.Goals.Event.start [1] none)] = [1] ∧ (Causa.SplitSeries.carriedRow [1] (Causa.versionOf Proxiima.Goals.Event.start [1] none)).declared ≠ (Causa.versionOf Proxiima.Goals.Event.start [1] none).declared`
+
+✓ **a part that starts by revising keeps its read and is refused** (axioms: `propext`): The rule refuses more than the evidence alone needs: a series parted at a version that revises keeps every read. Such a part still starts a series without a set or decompose, the premise of `decoded_first_row_replays_as_stated`.
+
+`have revised := fun x => [Causa.versionOf Proxiima.Goals.Event.set [] (some [1]), Causa.versionOf Proxiima.Goals.Event.modify [1] (some [2])]; Causa.readAt revised Causa.SplitSeries.partedVersions 11 0 = Causa.replayEvidence (revised 0) ∧ Causa.admitsGoalPlacement (fun s => (revised s).length) Causa.SplitSeries.partedVersions = false`
 
 ## Transport timing
 

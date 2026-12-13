@@ -96,6 +96,14 @@ pub enum MigrationAdmission {
     New,
 }
 
+/// The series a target joins.
+///
+/// A Goal's versions move together: every target series holds each source
+/// series that contributes to it whole and in order, or the plan is refused
+/// (`Causa.admitsGoalPlacement`). To move a Goal, reserve one series with
+/// [`MigrationPlan::new_series`] and place every version of the Goal in it
+/// with `Use`. `New` mints a series on every call, so it moves only a Goal of
+/// one version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MigrationSeries {
     Retain,

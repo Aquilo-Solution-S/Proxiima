@@ -598,9 +598,10 @@ CREATE OR REPLACE FUNCTION proxiima_core.schema_evolution_replay_guard()
 AS $function$
 BEGIN
     -- A declaration moves with its result, and an edit's also with its
-    -- predecessor, each by the evolution that moved it: a later step can move
-    -- the predecessor alone. The predecessor's series follows it, and the key
-    -- never changes.
+    -- predecessor, each by the evolution that moved it. The predecessor moves
+    -- alone only in a store whose series an evolution parted before
+    -- `Causa.admitsGoalPlacement` was checked. The predecessor's series
+    -- follows it, and the key never changes.
     IF NEW.owner_id IS DISTINCT FROM OLD.owner_id
        OR NEW.edit_request IS DISTINCT FROM OLD.edit_request
        OR NEW.request_id IS DISTINCT FROM OLD.request_id

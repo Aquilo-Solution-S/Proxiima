@@ -215,4 +215,203 @@ theorem schema_migration_validates_retained_store
     terminalClose := migration.terminalCloseValid
   }
 
+section EvolvedReplay
+
+/-- The Goal series check is one of the plan's mapping checks, made before a row is written. -/
+theorem goal_series_checked_with_the_mapping :
+    Proxiima.SchemaEvolution.MappingCheck.goalSeriesWholeInOrder ∈
+      Proxiima.SchemaEvolution.mappingChecks := by
+  decide
+
+/-- One Goal version a cutover writes: the series it is placed in, the source series its row comes from and its position there. A plan lists them in ascending target id, the order a read replays. -/
+structure PlacedVersion where
+  series : Nat
+  fromSeries : Nat
+  version : Nat
+  deriving DecidableEq
+
+/-- The versions a plan places in one target series, in replay order. -/
+def placedIn (plan : List PlacedVersion) (series : Nat) : List PlacedVersion :=
+  plan.filter (·.series == series)
+
+/-- A target series holds one source series whole and in order: its versions are that series' versions, each once, first to last. -/
+def holdsWholeSeries (sourceLength : Nat → Nat) : List PlacedVersion → Bool
+  | [] => true
+  | p :: rest =>
+    (p :: rest).map (fun q => (q.fromSeries, q.version)) ==
+      (List.range (sourceLength p.fromSeries)).map (fun i => (p.fromSeries, i))
+
+/-- `Proxiima.SchemaEvolution.MappingCheck.goalSeriesWholeInOrder`: a cutover is admitted only when every target series it writes holds one source series whole and in order. A series may move, and it may be copied whole into several successors; its versions may not part, mix with another series' or change places. -/
+def admitsGoalPlacement (sourceLength : Nat → Nat) (plan : List PlacedVersion) : Bool :=
+  plan.all fun p => holdsWholeSeries sourceLength (placedIn plan p.series)
+
+variable {α : Type}
+
+/-- The row a placed version keeps: its source version's statement and declared list. -/
+def keptRow (sources : Nat → List (VersionEvidence α)) (p : PlacedVersion) :
+    Option (VersionEvidence α) :=
+  (sources p.fromSeries)[p.version]?
+
+/-- The rows a read replays for a target series after the cutover. -/
+def evolvedSeries (sources : Nat → List (VersionEvidence α)) (plan : List PlacedVersion)
+    (series : Nat) : List (VersionEvidence α) :=
+  (placedIn plan series).filterMap (keptRow sources)
+
+variable [DecidableEq α]
+
+/-- The evidence a read shows at the version in position `k` of a target series (`replayEvidence` up to it). -/
+def readAt (sources : Nat → List (VersionEvidence α)) (plan : List PlacedVersion)
+    (series k : Nat) : List α :=
+  replayEvidence ((evolvedSeries sources plan series).take (k + 1))
+
+omit [DecidableEq α] in
+private theorem filterMap_getElem?_range (l : List α) :
+    (List.range l.length).filterMap (fun i => l[i]?) = l := by
+  induction l with
+  | nil => rfl
+  | cons a t ih =>
+    rw [List.length_cons, List.range_succ_eq_map, List.filterMap_cons]
+    simp only [List.getElem?_cons_zero, List.filterMap_map]
+    congr 1
+
+omit [DecidableEq α] in
+/-- An admitted cutover leaves each target series equal, row for row and in order, to the source series of each version in it, and each version at the position it had. -/
+theorem admitted_placement_keeps_the_series
+    (sources : Nat → List (VersionEvidence α)) (plan : List PlacedVersion)
+    (admitted : admitsGoalPlacement (fun s => (sources s).length) plan = true)
+    (p : PlacedVersion) (placed : p ∈ plan) :
+    evolvedSeries sources plan p.series = sources p.fromSeries ∧
+    (placedIn plan p.series)[p.version]? = some p := by
+  have whole := List.all_eq_true.mp admitted p placed
+  have here : p ∈ placedIn plan p.series := by
+    simp [placedIn, placed]
+  generalize rowsEq : placedIn plan p.series = rows at whole here
+  cases rows with
+  | nil => cases here
+  | cons hd tl =>
+    simp only [holdsWholeSeries, beq_iff_eq] at whole
+    obtain ⟨j, hj, at_j⟩ := List.getElem_of_mem here
+    have keyed := congrArg (fun l => l[j]?) whole
+    simp only [List.getElem?_map, List.getElem?_eq_getElem hj, at_j, Option.map_some] at keyed
+    have inRange : j < (sources hd.fromSeries).length := by
+      have len := congrArg List.length whole
+      simp only [List.length_map, List.length_range] at len
+      omega
+    rw [List.getElem?_range inRange] at keyed
+    simp only [Option.map_some, Option.some.injEq, Prod.mk.injEq] at keyed
+    obtain ⟨fromEq, versionEq⟩ := keyed
+    refine ⟨?_, ?_⟩
+    · have rows : (hd :: tl).filterMap (keptRow sources) =
+          ((hd :: tl).map (fun q => (q.fromSeries, q.version))).filterMap
+            (fun k => (sources k.1)[k.2]?) := by
+        rw [List.filterMap_map]; rfl
+      simp only [evolvedSeries, rowsEq]
+      rw [rows, whole, List.filterMap_map, fromEq]
+      exact filterMap_getElem?_range (sources hd.fromSeries)
+    · rw [versionEq, List.getElem?_eq_getElem hj, at_j]
+
+/-- The decision: after an admitted cutover a read of any version shows the evidence a read of its source version showed. -/
+theorem admitted_placement_keeps_every_read
+    (sources : Nat → List (VersionEvidence α)) (plan : List PlacedVersion)
+    (admitted : admitsGoalPlacement (fun s => (sources s).length) plan = true)
+    (p : PlacedVersion) (placed : p ∈ plan) :
+    readAt sources plan p.series p.version =
+      replayEvidence ((sources p.fromSeries).take (p.version + 1)) := by
+  rw [readAt, (admitted_placement_keeps_the_series sources plan admitted p placed).1]
+
+end EvolvedReplay
+
+/-! ## The issue's series, and the placements the decision separates -/
+
+namespace SplitSeries
+
+open Proxiima.Goals (Event)
+
+/-- The issue's series: a set that declares evidence 1, then a start. -/
+def setThenStart : List (VersionEvidence Nat) :=
+  [versionOf .set [] (some [1]), versionOf .start [1] none]
+
+/-- A second Goal: a set that declares evidence 2, then a pause. -/
+def setThenPause : List (VersionEvidence Nat) :=
+  [versionOf .set [] (some [2]), versionOf (.pause .keep) [2] none]
+
+/-- Source series 0 and 1. -/
+def sources : Nat → List (VersionEvidence Nat)
+  | 0 => setThenStart
+  | 1 => setThenPause
+  | _ => []
+
+def lengths (s : Nat) : Nat := (sources s).length
+
+/-- `MigrationSeries::New` for each version: the set in series 10, the start in series 11. -/
+def partedVersions : List PlacedVersion := [⟨10, 0, 0⟩, ⟨11, 0, 1⟩]
+
+/-- Both versions into one fresh series. -/
+def movedWhole : List PlacedVersion := [⟨10, 0, 0⟩, ⟨10, 0, 1⟩]
+
+/-- The series copied whole into two successor series. -/
+def splitWhole : List PlacedVersion := [⟨10, 0, 0⟩, ⟨11, 0, 0⟩, ⟨10, 0, 1⟩, ⟨11, 0, 1⟩]
+
+/-- One series, the start before the set. -/
+def changedPlaces : List PlacedVersion := [⟨10, 0, 1⟩, ⟨10, 0, 0⟩]
+
+/-- Two Goals' versions in one series. -/
+def mixedSeries : List PlacedVersion := [⟨10, 0, 0⟩, ⟨10, 1, 0⟩, ⟨10, 0, 1⟩, ⟨10, 1, 1⟩]
+
+/-- Before the cutover a read of the started Goal shows the evidence its set declared. -/
+theorem the_started_goal_reads_its_evidence : replayEvidence setThenStart = [1] := by decide
+
+/-- The hole: with its versions parted, the start is the head of its own series and reads no evidence. -/
+theorem parted_versions_read_no_evidence : readAt sources partedVersions 11 0 = [] := by decide
+
+/-- The wrong decision, shown false: not every placement keeps every read. -/
+theorem not_every_placement_keeps_every_read :
+    ¬ ∀ (plan : List PlacedVersion) (p : PlacedVersion), p ∈ plan →
+      readAt sources plan p.series p.version =
+        replayEvidence ((sources p.fromSeries).take (p.version + 1)) := by
+  intro every
+  exact absurd (every partedVersions ⟨11, 0, 1⟩ (by decide)) (by decide)
+
+theorem parted_versions_are_refused : admitsGoalPlacement lengths partedVersions = false := by
+  decide
+
+theorem a_series_moved_whole_is_admitted : admitsGoalPlacement lengths movedWhole = true := by
+  decide
+
+/-- The rule does not refuse a split: a series copied whole into two successors is admitted, and each successor's head reads the evidence. -/
+theorem a_series_split_whole_is_admitted :
+    admitsGoalPlacement lengths splitWhole = true ∧
+    readAt sources splitWhole 10 1 = [1] ∧ readAt sources splitWhole 11 1 = [1] := by decide
+
+/-- Versions that change places are refused: the start would read nothing. -/
+theorem versions_that_change_places_are_refused :
+    admitsGoalPlacement lengths changedPlaces = false ∧
+    readAt sources changedPlaces 10 0 = [] := by decide
+
+/-- Two Goals in one series are refused: the started Goal would read the other Goal's evidence. -/
+theorem mixed_series_are_refused :
+    admitsGoalPlacement lengths mixedSeries = false ∧
+    readAt sources mixedSeries 10 2 = [2] := by decide
+
+/-! ## Carrying instead of refusing -/
+
+/-- Carrying by copy: the first version a cutover places in a series is rewritten to state the evidence in force at it. -/
+def carriedRow (inForce : List Nat) (v : VersionEvidence Nat) : VersionEvidence Nat :=
+  ⟨.revise, replayStep inForce v⟩
+
+/-- Carrying by copy keeps the read of the parted start, and makes its row declare evidence its change did not: what `lifecycle_change_neither_drops_nor_copies_evidence` rules out. -/
+theorem a_carried_row_declares_what_its_change_did_not :
+    replayEvidence [carriedRow [1] (versionOf .start [1] none)] = [1] ∧
+    (carriedRow [1] (versionOf .start [1] none)).declared ≠
+      (versionOf .start [1] none).declared := by decide
+
+/-- The rule refuses more than the evidence alone needs: a series parted at a version that revises keeps every read. Such a part still starts a series without a set or decompose, the premise of `decoded_first_row_replays_as_stated`. -/
+theorem a_part_that_starts_by_revising_keeps_its_read_and_is_refused :
+    let revised : Nat → List (VersionEvidence Nat) := fun _ =>
+      [versionOf .set [] (some [1]), versionOf .modify [1] (some [2])]
+    readAt revised partedVersions 11 0 = replayEvidence (revised 0) ∧
+    admitsGoalPlacement (fun s => (revised s).length) partedVersions = false := by decide
+
+end SplitSeries
+
 end Causa
