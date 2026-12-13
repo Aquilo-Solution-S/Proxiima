@@ -52,6 +52,10 @@ pub struct SurroundingsEdge {
     pub target: Uuid,
     /// The declaring pin field; no new relation is stored by this read.
     pub field: String,
+    /// For Goal evidence: the version of the source's series whose row
+    /// declared, and pins, `target`. The source keeps it in force.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_by: Option<Uuid>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -368,6 +372,7 @@ async fn project(
             source: endpoint_id(pin.source),
             target: endpoint_id(pin.target),
             field: pin.field,
+            declared_by: pin.declared_by.map(crate::GoalId::into_inner),
         })
         .collect();
     let mut nodes: Vec<_> = admitted.into_values().collect();

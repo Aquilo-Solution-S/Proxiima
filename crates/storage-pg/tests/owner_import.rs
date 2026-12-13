@@ -1582,3 +1582,173 @@ async fn a_blob_under_a_blank_schema_is_refused_by_the_store() -> TestResult {
     );
     Ok(())
 }
+
+/// One version of a Goal series as the store writes it: its state, the
+/// evidence its own row declares and the cleared mark.
+async fn write_goal_version(
+    pg: &PgStorage,
+    owner: OwnerId,
+    handle: Option<Uuid>,
+    key: &str,
+    state: proxiima_core::verbs::goal_write::GoalState,
+    evidence: &[MemoryId],
+    cleared: bool,
+) -> TestResult<proxiima_storage_pg::verbs::goal_timeseries::GoalWriteOutcome> {
+    use proxiima_core::verbs::goal_write::GoalState;
+    let close_fact_t = if matches!(state, GoalState::Achieved | GoalState::Abandoned) {
+        Some(
+            TestNote::new(key, "closed")
+                .create(pg, owner)
+                .await?
+                .memory_id
+                .into_inner(),
+        )
+    } else {
+        None
+    };
+    let mut tx = pg.pool_for_tests().begin().await?;
+    let outcome = proxiima_storage_pg::verbs::goal_timeseries::write_goal(
+        &mut tx,
+        &owner,
+        proxiima_storage_pg::test_fixtures::writer(),
+        &proxiima_storage_pg::verbs::goal_timeseries::GoalWriteCommand {
+            handle,
+            schema_id: "core/task-v1".into(),
+            title: key.into(),
+            text: None,
+            state,
+            request_id: proxiima_storage_pg::test_fixtures::goal_request_key(key),
+            close_fact_t,
+            motivated_by: Vec::new(),
+            dependency_t: Vec::new(),
+            evidence_t: evidence.iter().map(|id| id.into_inner()).collect(),
+            evidence_cleared: cleared,
+            mint_write_act: false,
+            write_act_t: None,
+            parent_handle: None,
+        },
+        pg.store_number(),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(outcome)
+}
+
+/// Each version's row (`evidence_t`, `evidence_cleared`) and the evidence a
+/// read of it shows, with the version that declared each handle.
+async fn goal_versions(
+    store: &Store,
+    user: UserId,
+    versions: &[Uuid],
+) -> TestResult<Vec<(Vec<Uuid>, bool, Vec<(Uuid, Uuid)>)>> {
+    let mut out = Vec::new();
+    for t in versions {
+        let (list, cleared): (Vec<Uuid>, bool) = sqlx::query_as(
+            "SELECT evidence_t, evidence_cleared FROM proxiima_core.goal WHERE t = $1",
+        )
+        .bind(t)
+        .fetch_one(store.pg.pool_for_tests())
+        .await?;
+        let read = store
+            .engine
+            .query(
+                &reader(user),
+                &QueryRequest {
+                    entity_kind: Some(EntityKind::Goal),
+                    goal_ids: vec![proxiima_core::GoalId::new(*t)],
+                    supersession: SupersessionStatus::IncludeSuperseded,
+                    limit: 1,
+                    ..QueryRequest::readable()
+                },
+            )
+            .await?;
+        let row = read.goals.first().ok_or("the version reads")?;
+        let replay = row
+            .evidence
+            .iter()
+            .map(|e| (e.memory.into_inner(), e.declared_by.into_inner()))
+            .collect();
+        out.push((list, cleared, replay));
+    }
+    Ok(out)
+}
+
+/// `Proxiima.Goals.rowStatement`: the bundle carries each Goal version's own
+/// row with its cleared mark, so the series replays alike in the receiving
+/// store: set, start, a modify that cleared, an achieve that appends.
+#[tokio::test]
+async fn goal_evidence_replays_the_same_after_an_import() -> TestResult {
+    use proxiima_core::verbs::goal_write::GoalState;
+    let source = Store::new("owner_import_goal_replay_a").await;
+    let pg = &source.pg;
+    let user = UserId::new(Uuid::now_v7());
+    let owner = OwnerId::from(user);
+    create_user(pg.pool_for_tests(), user).await?;
+    let note = |title: &'static str| TestNote::new(title, "evidence").create(pg, owner);
+    let (a, b, c) = (
+        note("a").await?.memory_id,
+        note("b").await?.memory_id,
+        note("c").await?.memory_id,
+    );
+    let set = write_goal_version(
+        pg,
+        owner,
+        None,
+        "replay-set",
+        GoalState::Active,
+        &[a, b],
+        false,
+    )
+    .await?;
+    let handle = Some(set.handle);
+    let start = write_goal_version(
+        pg,
+        owner,
+        handle,
+        "replay-start",
+        GoalState::InProgress,
+        &[],
+        false,
+    )
+    .await?;
+    let clear = write_goal_version(
+        pg,
+        owner,
+        handle,
+        "replay-clear",
+        GoalState::InProgress,
+        &[],
+        true,
+    )
+    .await?;
+    let achieve = write_goal_version(
+        pg,
+        owner,
+        handle,
+        "replay-achieve",
+        GoalState::Achieved,
+        &[c],
+        false,
+    )
+    .await?;
+    let versions = [set.t, start.t, clear.t, achieve.t];
+    let there = goal_versions(&source, user, &versions).await?;
+    let (a, b, c) = (a.into_inner(), b.into_inner(), c.into_inner());
+    assert_eq!(
+        there,
+        vec![
+            (vec![a, b], false, vec![(a, set.t), (b, set.t)]),
+            (vec![], false, vec![(a, set.t), (b, set.t)]),
+            (vec![], true, vec![]),
+            (vec![c], false, vec![(c, achieve.t)]),
+        ]
+    );
+
+    let stream = source
+        .export(OwnerExportTarget::PersonalOwner { user_id: user })
+        .await?;
+    let receiving = Store::new("owner_import_goal_replay_b").await;
+    receiving.import(&stream).await?;
+    assert_eq!(goal_versions(&receiving, user, &versions).await?, there);
+    Ok(())
+}

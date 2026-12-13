@@ -34,6 +34,20 @@ pub(super) fn memory_row_from_db(
 }
 
 pub(super) fn goal_row_from_db(r: GoalRowDb) -> Result<GoalRow, StorageError> {
+    if r.evidence.len() != r.evidence_declared_by.len() {
+        return Err(StorageError::Internal(
+            "replayed goal evidence and its declaring versions differ in length".into(),
+        ));
+    }
+    let evidence = r
+        .evidence
+        .into_iter()
+        .zip(r.evidence_declared_by)
+        .map(|(memory, declared_by)| proxiima_core::DeclaredEvidence {
+            memory: MemoryId::new(memory),
+            declared_by: GoalId::new(declared_by),
+        })
+        .collect();
     Ok(GoalRow {
         handle: r.handle,
         id: GoalId::new(r.goal_id),
@@ -49,7 +63,7 @@ pub(super) fn goal_row_from_db(r: GoalRowDb) -> Result<GoalRow, StorageError> {
         dependency_goal_ids: r.dependency_goal_ids.into_iter().map(GoalId::new).collect(),
         historical_assignment: r.assignment.map(MemoryId::new),
         motivated_by: r.motivated_by.into_iter().map(MemoryId::new).collect(),
-        evidence: r.evidence.into_iter().map(MemoryId::new).collect(),
+        evidence,
         parent_handle: r.parent_handle,
         set_at: r.set_at,
         changed_at: r.created_at,
@@ -80,7 +94,10 @@ pub(super) struct GoalRowDb {
     dependency_goal_ids: Vec<uuid::Uuid>,
     assignment: Option<uuid::Uuid>,
     motivated_by: Vec<uuid::Uuid>,
+    /// The evidence in force at this version (`goal_evidence_in_force`), in
+    /// replay order, and beside it the version that declared each handle.
     evidence: Vec<uuid::Uuid>,
+    evidence_declared_by: Vec<uuid::Uuid>,
     parent_handle: Option<uuid::Uuid>,
 }
 

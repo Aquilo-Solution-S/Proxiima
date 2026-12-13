@@ -104,7 +104,8 @@ pub async fn ensure_core_template(vectors: VectorStorage) -> Result<String, sqlx
 /// head, the shape [`crate::run_core_migrations`] adopts: the column the
 /// baseline dropped and the type a later migration dropped are back, the
 /// post-baseline confidence constraint, `embedding_jobs.retry_position`
-/// column/index changes, the Goal edit key space, the memory `via` index, an
+/// column/index changes, the Goal edit key space, the Goal evidence cleared
+/// mark, the memory `via` index, an
 /// upload receipt's `not_carried` disposition and the purge queue's import
 /// lease and drain claim are absent, and the ledger is the previous head's, with its pgvector row
 /// when `vectors` is [`VectorStorage::Local`]. `pool` connects as the store's
@@ -222,6 +223,9 @@ pub async fn stage_previous_head(
         "ALTER TABLE proxiima_core.goal
              DROP COLUMN edit_request,
              ADD CONSTRAINT goal_owner_id_request_id_key UNIQUE (owner_id, request_id)",
+        "ALTER TABLE proxiima_core.goal
+             DROP CONSTRAINT goal_evidence_cleared_empty_chk,
+             DROP COLUMN evidence_cleared",
         "ALTER TABLE proxiima_core.goal_replay_declaration
              DROP COLUMN edit_request,
              ADD CONSTRAINT goal_replay_declaration_pkey PRIMARY KEY (owner_id, request_id)",
@@ -1490,6 +1494,7 @@ impl TestGoal {
                 motivated_by: Vec::new(),
                 dependency_t: Vec::new(),
                 evidence_t: Vec::new(),
+                evidence_cleared: false,
                 mint_write_act: false,
                 write_act_t: None,
                 parent_handle: None,

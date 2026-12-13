@@ -93,6 +93,7 @@ async fn goal_motivations_require_same_owner_perspectives() {
             motivated_by: vec![target],
             dependency_t: vec![],
             evidence_t: vec![],
+            evidence_cleared: false,
             mint_write_act: false,
             write_act_t: None,
             parent_handle: None,
@@ -224,6 +225,7 @@ async fn run_concurrent_successor_race(
         motivated_by: vec![],
         dependency_t: vec![],
         evidence_t: vec![],
+        evidence_cleared: false,
         mint_write_act: true,
         write_act_t: None,
         parent_handle: None,
@@ -316,6 +318,7 @@ async fn decomposition_locks_the_union_before_first_goal_persist() {
             motivated_by: vec![],
             dependency_t: vec![],
             evidence_t: vec![evidence_t],
+            evidence_cleared: false,
             mint_write_act: false,
             write_act_t: None,
             parent_handle: None,
@@ -425,6 +428,7 @@ async fn concurrent_successors_classify_stale_head_before_persisting() {
                 motivated_by: vec![],
                 dependency_t: vec![],
                 evidence_t: vec![],
+                evidence_cleared: false,
                 mint_write_act: false,
                 write_act_t: None,
                 parent_handle: None,
@@ -495,6 +499,7 @@ async fn low_level_write_act_is_reserved_until_union_lock_release() {
                 motivated_by: vec![],
                 dependency_t: vec![],
                 evidence_t: vec![target.memory_id.into_inner()],
+                evidence_cleared: false,
                 mint_write_act: true,
                 write_act_t: None,
                 parent_handle: None,
@@ -575,6 +580,7 @@ async fn terminal_close_fact_is_reserved_until_union_lock_release() {
         };
         let pool = pg.pool_for_tests();
         let mut tx = pool.begin().await?;
+        let evidence = proxiima_core::StoredEvidence::declare(GoalChange::Set.kind(), None);
         let prepared = prepare_goal_insert(
             &mut tx,
             &draft,
@@ -591,6 +597,7 @@ async fn terminal_close_fact_is_reserved_until_union_lock_release() {
                 writer: crate::test_fixtures::writer(),
                 text: Some(&draft.text),
                 write_act_t: None,
+                evidence: &evidence,
             },
         )
         .await?;

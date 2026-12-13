@@ -14,10 +14,6 @@ use crate::{
 /// since the entry gate. The engine answers it as `entry not found`, the
 /// answer an unknown id gets at the gate.
 pub const EVIDENCE_DOES_NOT_EXIST: &str = "evidence does not exist";
-/// A revision that omits its evidence carries another store's evidence only
-/// with a read of it at its source (`ModifyGoalAtomicRequest::carried_remote_evidence`).
-pub const REMOTE_EVIDENCE_NOT_CARRIED: &str =
-    "evidence of another store is carried only when it is read again";
 
 /// The lifecycle state of a Goal version: `Proxiima.Goals.GoalState`.
 #[derive(
@@ -661,12 +657,9 @@ pub struct ModifyGoalAtomicRequest<'a> {
     pub authorship: GoalAuthorship,
     pub request_id: IdempotencyKey,
     pub context: GoalAtomicContext<'a>,
+    /// `Some` revises the evidence, `[]` included; `None` states nothing
+    /// (`Proxiima.Goals.evidenceStatement`).
     pub evidence: Option<Vec<GoalEvidenceRef>>,
-    /// Reads, at their source, of the prior version's evidence of other
-    /// stores, for a revision that omits `evidence`. The store carries another
-    /// store's id only with its read here, admitted as a pin target
-    /// (`Proxiima.Goals.changeFactRead`); this store's evidence carries as is.
-    pub carried_remote_evidence: Vec<ReadOrigin>,
     pub motivated_by: Option<Vec<GoalMotivationRef>>,
 }
 

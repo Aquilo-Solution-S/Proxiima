@@ -220,8 +220,8 @@ pub(super) async fn goal(
         sqlx::query(
             "INSERT INTO proxiima_core.goal
                 (handle,t,owner_id,schema_id,title,state,request_id,close_fact_t,assignment_t,dependency_t,
-                 evidence_t,write_act_t,text,by,via,parent_handle,motivated_by)
-             VALUES ($1,$2,$3,$4,$5,$6::proxiima_core.goal_state,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)",
+                 evidence_t,write_act_t,text,by,via,parent_handle,motivated_by,evidence_cleared)
+             VALUES ($1,$2,$3,$4,$5,$6::proxiima_core.goal_state,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)",
         )
         .bind(target.series)
         .bind(target.id)
@@ -240,6 +240,7 @@ pub(super) async fn goal(
         .bind(source.via)
         .bind(target.pins.parent_handle)
         .bind(target.pins.motivated_by.iter().map(|id| id.into_inner()).collect::<Vec<_>>())
+        .bind(source.evidence_cleared)
         .execute(&mut **tx)
         .await
         .map_err(map_err)?;

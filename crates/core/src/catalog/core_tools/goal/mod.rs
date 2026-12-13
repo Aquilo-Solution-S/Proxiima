@@ -964,8 +964,9 @@ pub struct GoalModifyArgs {
 
 async fn goal_modify(ctx: ToolCtx, args: GoalModifyArgs) -> Result<GoalWriteOutput, ToolError> {
     let prior = ctx.resolve_goal(&args.goal)?;
-    let row = existing_goal(&ctx, prior, args.space.as_deref()).await?;
-    let owner = row.owner;
+    let owner = existing_goal(&ctx, prior, args.space.as_deref())
+        .await?
+        .owner;
     let payload = encode_goal_payload(&ctx, args.payload)?;
     let named = match args.evidence.as_ref() {
         Some(handles) => Some(
@@ -995,18 +996,17 @@ async fn goal_modify(ctx: ToolCtx, args: GoalModifyArgs) -> Result<GoalWriteOutp
         author_self_perspective_id: ctx.caller_self_perspective(),
     };
     let engine = ctx.engine();
-    // Evidence of another store is read at its source only for a write that
-    // has not committed: an exact retry answers its stored result first
+    // Only a supplied list names evidence; an omitted one states nothing and
+    // reads nothing (`Proxiima.Goals.evidenceStatement`). Evidence of another
+    // store is read at its source only for a write that has not committed:
+    // an exact retry answers its stored result first
     // (`Proxiima.Goals.requestReplay`).
-    let remote: Vec<uuid::Uuid> = named
-        .as_deref()
-        .unwrap_or(row.evidence.as_slice())
-        .iter()
-        .map(|id| id.into_inner())
-        .filter(|id| crate::memory_store_number(*id) != engine.store_number())
-        .collect();
-    let mut carried_remote_evidence = Vec::new();
-    if !remote.is_empty() {
+    if let Some(handles) = args.evidence.as_ref()
+        && named
+            .iter()
+            .flatten()
+            .any(|id| crate::memory_store_number(id.into_inner()) != engine.store_number())
+    {
         if let Some(replay) = engine
             .goal_modify_replay(ctx.authz(), &request)
             .await
@@ -1014,20 +1014,10 @@ async fn goal_modify(ctx: ToolCtx, args: GoalModifyArgs) -> Result<GoalWriteOutp
         {
             return Ok(format_goal_write_output(owner, &replay));
         }
-        match args.evidence.as_ref() {
-            Some(handles) => {
-                request.evidence = Some(resolve_goal_evidence_handles(&ctx, handles).await?);
-            }
-            // An omitted list carries forward unchanged; only its evidence of
-            // other stores is read again (`Proxiima.Goals.changeFactRead`).
-            None => {
-                carried_remote_evidence =
-                    super::other_stores::resolve_remote_origins(&ctx, &remote).await?;
-            }
-        }
+        request.evidence = Some(resolve_goal_evidence_handles(&ctx, handles).await?);
     }
     let outcome = engine
-        .modify_goal_carrying(ctx.authz(), &request, &carried_remote_evidence)
+        .modify_goal(ctx.authz(), &request)
         .await
         .map_err(ToolError::Protocol)?;
     Ok(format_goal_write_output(owner, &outcome))

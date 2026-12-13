@@ -25,22 +25,29 @@ pub(crate) async fn surrounding_pins_on_connection(
         EntityRef::Goal(id) => (id.into_inner(), PinTargetKind::Goal),
     };
     let owners: Vec<uuid::Uuid> = read_owners.iter().map(|id| id.into_inner()).collect();
-    let rows: Vec<(uuid::Uuid, uuid::Uuid, bool, bool, String)> =
-        sqlx::query_as(surrounding_pins_sql(endpoint_kind))
-            .bind(id)
-            .bind(owners)
-            .bind(i64::from(offset))
-            .bind(i64::from(limit))
-            .fetch_all(&mut *connection)
-            .await
-            .map_err(map_err)?;
+    let rows: Vec<(
+        uuid::Uuid,
+        uuid::Uuid,
+        bool,
+        bool,
+        String,
+        Option<uuid::Uuid>,
+    )> = sqlx::query_as(surrounding_pins_sql(endpoint_kind))
+        .bind(id)
+        .bind(owners)
+        .bind(i64::from(offset))
+        .bind(i64::from(limit))
+        .fetch_all(&mut *connection)
+        .await
+        .map_err(map_err)?;
     Ok(rows
         .into_iter()
         .map(
-            |(source, target, source_goal, target_goal, field)| SurroundingPin {
+            |(source, target, source_goal, target_goal, field, declared_by)| SurroundingPin {
                 source: endpoint_of(source, source_goal),
                 target: endpoint_of(target, target_goal),
                 field,
+                declared_by: declared_by.map(GoalId::new),
             },
         )
         .collect())
@@ -72,7 +79,10 @@ fn surrounding_pins_sql(endpoint_kind: PinTargetKind) -> SqlText {
             })
             .push(" AS target_goal, '")
             .push(column)
-            .push("'::text AS field FROM proxiima_core.live_memory m CROSS JOIN LATERAL unnest(")
+            .push(
+                "'::text AS field, NULL::uuid AS declared_by \
+                 FROM proxiima_core.live_memory m CROSS JOIN LATERAL unnest(",
+            )
             .push_text(&pin_fields::pin_ids("m.", field))
             .push(") AS p(target) WHERE m.owner_id = ANY($2::uuid[]) AND (");
         append_candidates(
@@ -92,7 +102,7 @@ fn surrounding_pins_sql(endpoint_kind: PinTargetKind) -> SqlText {
     if endpoint_kind == PinTargetKind::Memory {
         let mut branch = SqlText::new(
             "SELECT m.t AS source, p.memory AS target, false AS source_goal, false AS target_goal, \
-             p.edge_kind AS field FROM proxiima_core.live_memory m \
+             p.edge_kind AS field, NULL::uuid AS declared_by FROM proxiima_core.live_memory m \
              JOIN proxiima_core.memory_external_origin p ON p.t = m.t \
              WHERE m.owner_id = ANY($2::uuid[]) AND (",
         );
@@ -103,9 +113,9 @@ fn surrounding_pins_sql(endpoint_kind: PinTargetKind) -> SqlText {
         branches.push(branch);
     }
 
+    branches.push(goal_evidence_branch(endpoint_kind));
     for (column, target_kind) in [
         ("dependency_t", PinTargetKind::Goal),
-        ("evidence_t", PinTargetKind::Memory),
         ("motivated_by", PinTargetKind::Memory),
     ] {
         let outgoing = endpoint_kind == PinTargetKind::Goal;
@@ -122,7 +132,10 @@ fn surrounding_pins_sql(endpoint_kind: PinTargetKind) -> SqlText {
             })
             .push(" AS target_goal, '")
             .push(column)
-            .push("'::text AS field FROM proxiima_core.goal g CROSS JOIN LATERAL unnest(g.")
+            .push(
+                "'::text AS field, NULL::uuid AS declared_by \
+                 FROM proxiima_core.goal g CROSS JOIN LATERAL unnest(g.",
+            )
             .push(column)
             .push(") AS p(target) WHERE g.owner_id = ANY($2::uuid[]) AND (");
         append_candidates(
@@ -138,7 +151,8 @@ fn surrounding_pins_sql(endpoint_kind: PinTargetKind) -> SqlText {
         branch.push(")");
         branches.push(branch);
     }
-    let mut sql = SqlText::new("SELECT source, target, source_goal, target_goal, field FROM (");
+    let mut sql =
+        SqlText::new("SELECT source, target, source_goal, target_goal, field, declared_by FROM (");
     for (index, branch) in branches.iter().enumerate() {
         if index > 0 {
             sql.push(" UNION ALL ");
@@ -147,6 +161,38 @@ fn surrounding_pins_sql(endpoint_kind: PinTargetKind) -> SqlText {
     }
     sql.push(") AS pins ORDER BY source, target, field OFFSET $3::bigint LIMIT $4::bigint");
     sql
+}
+
+/// Goal evidence is what a version keeps in force, the replay of its series
+/// (`Proxiima.Goals.evidenceDeclaration`), each edge naming the version
+/// whose row declared it. Around a Goal version: its evidence in force.
+/// Around a memory: the Goal heads that keep it in force, replayed only on
+/// the series one of whose rows declared it (the GIN index on `evidence_t`).
+fn goal_evidence_branch(endpoint_kind: PinTargetKind) -> SqlText {
+    let mut branch = SqlText::new(
+        "SELECT g.t AS source, e.memory_t AS target, true AS source_goal, false AS target_goal, \
+         'evidence_t'::text AS field, e.declared_by AS declared_by FROM ",
+    );
+    match endpoint_kind {
+        PinTargetKind::Goal => {
+            branch.push(
+                "proxiima_core.goal g \
+                 CROSS JOIN LATERAL proxiima_core.goal_evidence_in_force(g.handle, g.t) e \
+                 WHERE g.owner_id = ANY($2::uuid[]) AND g.t = $1",
+            );
+        }
+        PinTargetKind::Memory => {
+            branch.push(
+                "(SELECT DISTINCT c.handle FROM proxiima_core.goal c \
+                   WHERE c.owner_id = ANY($2::uuid[]) AND c.evidence_t @> ARRAY[$1::uuid]) cand \
+                 JOIN proxiima_core.goal_head h ON h.handle = cand.handle \
+                 JOIN proxiima_core.goal g ON g.t = h.t \
+                 CROSS JOIN LATERAL proxiima_core.goal_evidence_in_force(g.handle, g.t) e \
+                 WHERE g.owner_id = ANY($2::uuid[]) AND e.memory_t = $1",
+            );
+        }
+    }
+    branch
 }
 
 fn append_candidates(

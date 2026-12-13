@@ -32,6 +32,14 @@ fn link(
     })
 }
 
+/// A current Goal version's evidence link at distance 1: the version keeps
+/// `target` in force, and `declared_by` is the version whose row declared it.
+fn evidence(source: &str, target: &str, declared_by: &str) -> Value {
+    let mut link = link(source, "Goal", "evidence", target, 1, true);
+    link["declared_by"] = json!(declared_by);
+    link
+}
+
 fn assert_complete(page: &Value, expected: &[Value]) {
     let links = page["links"].as_array().expect("links");
     assert_eq!(links.len(), expected.len(), "{page}");
@@ -86,7 +94,8 @@ async fn impact_follows_exact_motivations_and_only_current_goal_evidence() {
         assert_eq!(page.get("head_after_forget"), Some(&Value::Null));
         let direct = [
             link(&estimate, "Abstraction", "origin", &fact, 1, true),
-            link(&audit, "Goal", "evidence", &fact, 1, true),
+            // The modify omitted evidence: it keeps what `prior` declared.
+            evidence(&audit, &fact, &prior),
         ];
         let shallow = env.read(&format!("{uri}?depth=1")).await?;
         assert_complete(&shallow, &direct);
@@ -270,7 +279,7 @@ async fn impact_pages_only_visible_links_and_refuses_a_private_root() {
             &[
                 visible.clone(),
                 link(&private, "Perspective", "subject", &root, 1, true),
-                link(&review, "Goal", "evidence", &root, 1, true),
+                evidence(&review, &root, &review),
             ],
         );
         let page = env.read_as(guest, &format!("{uri}?limit=1")).await?;

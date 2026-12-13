@@ -193,12 +193,13 @@ pub(super) async fn prepare_goal_insert<'a>(
             .iter()
             .map(|dependency| dependency.goal_id().into_inner())
             .collect(),
-        evidence_t: draft
-            .topology
-            .evidence()
+        evidence_t: columns
+            .evidence
+            .list()
             .iter()
-            .map(|item| item.memory_id().into_inner())
+            .map(|target| target.memory_id.into_inner())
             .collect(),
+        evidence_cleared: columns.evidence.cleared(),
         mint_write_act: false,
         write_act_t: columns.write_act_t,
         parent_handle,

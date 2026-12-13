@@ -318,7 +318,6 @@ impl WriteSessionFactory for PgStorage {
             goals: vec![goal],
             evidence: &[],
             memories: Vec::new(),
-            carried_from: None,
         };
         let scope = crate::owner_scope::require_owner_scope(permit.owner_scope())?;
         let mut tx =

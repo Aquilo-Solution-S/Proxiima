@@ -59,13 +59,13 @@ impl GoalEditFence<'_> {
 }
 
 /// What a Goal work write names besides its owner: its prior Goal and
-/// dependencies, its new evidence, motivations and author Perspective, and
-/// the prior whose evidence it carries.
+/// dependencies, its new evidence, motivations and author Perspective. No
+/// write names the evidence a prior version declared
+/// (`Proxiima.Goals.evidenceStatement`).
 pub(crate) struct GoalWorkSources<'a> {
     pub(crate) goals: Vec<GoalId>,
     pub(crate) evidence: &'a [GoalEvidenceRef],
     pub(crate) memories: Vec<MemoryId>,
-    pub(crate) carried_from: Option<GoalId>,
 }
 
 /// Begin one Goal work write on `owner` (set, modify, transition). A scope
@@ -92,11 +92,7 @@ pub(crate) async fn begin_goal_work(
     }
     let mut tx = storage.platform_transaction().await?;
     crate::owner_scope::bind_owner_scope(&mut tx, scope).await?;
-    let mut memories = named.memories.clone();
-    if let Some(prior) = named.carried_from {
-        memories.extend(carried_local_evidence(&mut tx, owner, prior, storage.store_number).await?);
-    }
-    let mut endpoints = memory_endpoints(&mut tx, named.evidence, &memories).await?;
+    let mut endpoints = memory_endpoints(&mut tx, named.evidence, &named.memories).await?;
     endpoints.extend(named.goals.iter().map(|goal| EdgeEndpoint::goal(*goal)));
     let sources = SourceReads::discover(storage, &mut tx, scope, &endpoints).await?;
     let owners: Vec<_> = sources.owners().chain([owner]).collect();
@@ -111,31 +107,6 @@ pub(crate) async fn begin_goal_work(
         .revalidate(storage, &mut tx, scope, &roles, &endpoints)
         .await?;
     Ok(tx)
-}
-
-/// The local evidence a modify carries from `prior`, read under the
-/// caller's bound scope.
-async fn carried_local_evidence(
-    tx: &mut Transaction<'_, Postgres>,
-    owner: OwnerId,
-    prior: GoalId,
-    store_number: u16,
-) -> Result<Vec<MemoryId>, StorageError> {
-    let ids: Option<Vec<uuid::Uuid>> = sqlx::query_scalar(
-        "SELECT evidence_t FROM proxiima_core.goal WHERE t = $1 AND owner_id = $2",
-    )
-    .bind(prior.into_inner())
-    .bind(owner.into_inner())
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(map_err)?
-    .ok_or(StorageError::NotFound)?;
-    Ok(ids
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|id| proxiima_core::memory_store_number(*id) == store_number)
-        .map(MemoryId::new)
-        .collect())
 }
 
 /// The named local memories with their kinds, read under the caller's
@@ -173,14 +144,13 @@ async fn memory_endpoints(
 
 /// Select the existing owner transaction or fence a single Goal route. New
 /// source statements are admitted under the original caller RLS before any
-/// platform materialization; carried prior statements are not new reads.
+/// platform materialization.
 pub(crate) async fn begin_goal_edit<'a>(
     storage: &PgStorage,
     permit: GoalEditPermit<'a>,
     prior: GoalId,
     evidence: &[GoalEvidenceRef],
     motivated_by: &[MemoryId],
-    carried_from: Option<GoalId>,
     author_self: Option<MemoryId>,
 ) -> Result<(Transaction<'static, Postgres>, Option<GoalEditFence<'a>>), StorageError> {
     let GoalEditPermit::Goal(command) = permit else {
@@ -188,7 +158,6 @@ pub(crate) async fn begin_goal_edit<'a>(
             goals: vec![prior],
             evidence,
             memories: motivated_by.iter().copied().chain(author_self).collect(),
-            carried_from,
         };
         return Ok((
             begin_goal_work(

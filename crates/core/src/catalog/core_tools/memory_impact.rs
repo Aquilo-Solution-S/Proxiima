@@ -49,7 +49,8 @@ pub struct MemoryImpactOutput {
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ImpactLink {
-    /// Exact version of the memory or Goal that declares this link.
+    /// Exact version of the memory or Goal that relies on `target`: by its
+    /// own declaration, or for a Goal's evidence by keeping it in force.
     pub source: Uuid,
     pub kind: EntityKind,
     /// Whether the source is its series' current readable version.
@@ -57,6 +58,11 @@ pub struct ImpactLink {
     pub relation: ImpactRelation,
     /// Exact memory version the source relies on.
     pub target: Uuid,
+    /// For a Goal's evidence: the version of its series whose row declared,
+    /// and pins, `target`. The source keeps it in force; it holds the pin
+    /// only when it is that version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_by: Option<Uuid>,
     /// Length of this path from the inspected memory, in links.
     pub distance: u8,
 }
@@ -242,6 +248,7 @@ impl Page {
                         relation,
                         target: target.into_inner(),
                         distance,
+                        declared_by: None,
                     }) {
                         return Ok(Some(distance));
                     }
@@ -303,23 +310,30 @@ impl Page {
         loop {
             let page = ctx.engine().query(ctx.authz(), &request).await?;
             for goal in page.goals {
-                for (relation, ids) in [
-                    (ImpactRelation::Evidence, goal.evidence),
-                    (ImpactRelation::MotivatedBy, goal.motivated_by),
-                ] {
-                    for id in ids {
-                        if targets.contains(&id)
-                            && self.push(ImpactLink {
-                                source: goal.id.into_inner(),
-                                kind: EntityKind::Goal,
-                                is_current: true,
-                                relation,
-                                target: id.into_inner(),
-                                distance,
-                            })
-                        {
-                            return Ok(true);
-                        }
+                let evidence = goal.evidence.iter().map(|evidence| {
+                    (
+                        ImpactRelation::Evidence,
+                        evidence.memory,
+                        Some(evidence.declared_by.into_inner()),
+                    )
+                });
+                let motivations = goal
+                    .motivated_by
+                    .iter()
+                    .map(|id| (ImpactRelation::MotivatedBy, *id, None));
+                for (relation, id, declared_by) in evidence.chain(motivations) {
+                    if targets.contains(&id)
+                        && self.push(ImpactLink {
+                            source: goal.id.into_inner(),
+                            kind: EntityKind::Goal,
+                            is_current: true,
+                            relation,
+                            target: id.into_inner(),
+                            distance,
+                            declared_by,
+                        })
+                    {
+                        return Ok(true);
                     }
                 }
             }

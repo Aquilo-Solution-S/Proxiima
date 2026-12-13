@@ -438,7 +438,6 @@ async fn every_goal_verb_writes_one_goal_change_fact_and_a_replay_writes_none() 
         let resumed = pg.transition_goal_atomic(&resume,
                 GoalEditPermit::Owner(&permit)).await?.goal_id;
         let modify = ModifyGoalAtomicRequest {
-                    carried_remote_evidence: Vec::new(),
                     motivated_by: None,
             owner,
             prior_goal_id: resumed,
@@ -901,8 +900,9 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
         assert!(matches!(fresh, StorageError::ConstraintViolation(_)));
         assert_eq!(replay_state(&pg, owner).await?, achieve_before);
 
-        // Modify: omitted evidence mean carry from the immutable
-        // prior declaration. Replay must not load those now-retired targets.
+        // Modify: omitted evidence states nothing
+        // (`Proxiima.Goals.evidenceStatement`). Replay must not load the
+        // now-retired target, and a fresh modify neither reads nor copies it.
         let modify_assignment = ingest_grounded_perspective(&pg, &permit).await?;
         let modify_evidence = pg
             .ingest_fact_atomic(&permit, &memory_draft(MemoryKind::Fact), None)
@@ -926,7 +926,6 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
         let modify_first = pg
             .modify_goal_atomic(
                 &ModifyGoalAtomicRequest {
-                    carried_remote_evidence: Vec::new(),
                     motivated_by: None,
                     owner,
                     prior_goal_id: modify_source.goal_id,
@@ -944,7 +943,6 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
         let modify_replay = pg
             .modify_goal_atomic(
                 &ModifyGoalAtomicRequest {
-                    carried_remote_evidence: Vec::new(),
                     motivated_by: None,
                     owner,
                     prior_goal_id: modify_source.goal_id,
@@ -961,7 +959,6 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
         let changed = pg
             .modify_goal_atomic(
                 &ModifyGoalAtomicRequest {
-                    carried_remote_evidence: Vec::new(),
                     motivated_by: None,
                     owner,
                     prior_goal_id: modify_source.goal_id,
@@ -979,7 +976,6 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
         let fresh = pg
             .modify_goal_atomic(
                 &ModifyGoalAtomicRequest {
-                    carried_remote_evidence: Vec::new(),
                     motivated_by: None,
                     owner,
                     prior_goal_id: modify_first.goal_id,
@@ -991,10 +987,18 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                 },
                 GoalEditPermit::Owner(&permit),
             )
-            .await
-            .expect_err("a fresh modify must require live carried evidence");
-        assert!(matches!(fresh, StorageError::ConstraintViolation(_)));
-        assert_eq!(replay_state(&pg, owner).await?, modify_before);
+            .await?;
+        assert!(!fresh.idempotent_replay);
+        let fresh_row: Vec<uuid::Uuid> =
+            sqlx::query_scalar("SELECT evidence_t FROM proxiima_core.goal WHERE t = $1")
+                .bind(fresh.goal_id.into_inner())
+                .fetch_one(pg.pool_for_tests())
+                .await?;
+        assert!(
+            fresh_row.is_empty(),
+            "a fresh modify that omits evidence copies none of the forgotten target"
+        );
+        assert_ne!(replay_state(&pg, owner).await?, modify_before);
 
         // Decompose is one all-or-nothing replay set. It remains replayable
         // after its parent loses the active head and child targets retire;

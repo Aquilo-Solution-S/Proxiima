@@ -5,7 +5,7 @@ use super::{
     GoalId, GoalRequestKey, GoalState, GoalWriteOutcome, LifecycleWrite, MemoryId,
     ModifyGoalAtomicRequest, OwnerWritePermit, PgPool, PgSidecarRegistryFrozen, PostLockGuard,
     PreparedGoalInsert, ReplayDeclaration, RowColumns, StorageError, SystemOrigin,
-    TransitionGoalAtomicRequest, achieve_replay_declaration, carried_evidence, child_draft,
+    TransitionGoalAtomicRequest, achieve_replay_declaration, child_draft,
     create_replay_declaration, decompose_replay_declarations, draft_from_payload,
     draft_from_stored, edit_request_key, insert_or_replay_goal, internal, lifecycle_outcome,
     load_prior_goal, lock_prepared_goal_writes, modify_replay_declaration,
@@ -16,6 +16,7 @@ use super::{
 };
 use crate::PgStorage;
 use crate::error::with_bounded_retry;
+use proxiima_core::StoredEvidence;
 use proxiima_core::goal_collaboration::GoalEditPermit;
 
 // Each goal `*_atomic` verb wraps its `_in_pool` body in `with_bounded_retry`,
@@ -95,7 +96,6 @@ pub(crate) async fn create_goal_atomic_in_pool(
             .into_iter()
             .chain(req.context.author_self_perspective_id)
             .collect(),
-        carried_from: None,
     };
     let mut tx = super::authority::begin_goal_work(
         storage,
@@ -123,20 +123,25 @@ pub(crate) async fn create_goal_in_tx(
     if let Some(replay) = resolve_goal_replay(tx.as_mut(), &owner, &key, &declaration).await? {
         return Ok(replay);
     }
-    let evidence = validate_evidence_in_owner(tx, &owner, req.draft.topology.evidence()).await?;
+    let change = GoalChange::Set;
+    let evidence = StoredEvidence::declare(
+        change.kind(),
+        Some(validate_evidence_in_owner(tx, &owner, req.draft.topology.evidence()).await?),
+    );
     let inserted = insert_or_replay_goal(
         tx,
         sidecars,
         &req.draft,
         &key,
         None,
-        GoalChange::Set,
+        change,
         req.context,
         RowColumns {
             store_number,
             writer,
             text: Some(&req.draft.text),
             write_act_t: req.write_act_t.map(proxiima_core::MemoryId::into_inner),
+            evidence: &evidence,
         },
         PostLockGuard::None,
     )
@@ -153,7 +158,7 @@ pub(crate) async fn create_goal_in_tx(
             inserted,
             motivated_by: &motivated_by,
             dependencies: &dependencies,
-            evidence: &evidence,
+            evidence: evidence.list(),
         },
     )
     .await?;
@@ -186,7 +191,6 @@ pub(crate) async fn transition_goal_atomic_in_pool(
         req.prior_goal_id,
         &[],
         &[],
-        None,
         req.context.author_self_perspective_id,
     )
     .await?;
@@ -207,20 +211,18 @@ pub(crate) async fn transition_goal_atomic_in_pool(
         Some(req.prior_goal_id),
         req.authorship.clone(),
         &req.request_id,
-        // `Proxiima.Goals.mayDeclareEvidence`. A transition states nothing
-        // (`Proxiima.Goals.evidence_stated_only_where_declarable`), so its row
-        // stores no list and reads as `Proxiima.Goals.EvidenceStatement` silent
-        // under `Proxiima.Goals.rowStatement`. The command mapping onto
-        // `Proxiima.Goals.evidenceStatement` lands with the replayed read.
-        &[],
     );
+    let change = GoalChange::from(req.transition.clone());
+    // A transition carries no evidence list: its row stores none and states
+    // nothing, so the evidence in force stays (`Proxiima.Goals.evidenceStatement`).
+    let evidence = StoredEvidence::declare(change.kind(), None);
     let inserted = insert_or_replay_goal(
         &mut tx,
         sidecars,
         &draft,
         &key,
         Some(req.prior_goal_id),
-        GoalChange::from(req.transition.clone()),
+        change,
         req.context,
         RowColumns {
             store_number,
@@ -228,6 +230,7 @@ pub(crate) async fn transition_goal_atomic_in_pool(
             // `Proxiima.Goals.promptRevision`.
             text: prior.text.as_deref(),
             write_act_t: None,
+            evidence: &evidence,
         },
         // Decompose takes the same parent lifecycle lock through the child dependency.
         if matches!(
@@ -253,7 +256,7 @@ pub(crate) async fn transition_goal_atomic_in_pool(
             inserted,
             motivated_by: &prior.motivated_by,
             dependencies: &prior.dependencies,
-            evidence: &[],
+            evidence: evidence.list(),
         },
     )
     .await?;
@@ -278,7 +281,6 @@ pub(crate) async fn achieve_goal_atomic_in_pool(
         req.prior_goal_id,
         &req.evidence,
         &[],
-        None,
         req.context.author_self_perspective_id,
     )
     .await?;
@@ -289,7 +291,13 @@ pub(crate) async fn achieve_goal_atomic_in_pool(
         crate::write_wake::commit(tx).await?;
         return Ok(replay);
     }
-    let evidence = validate_evidence_in_owner(&mut tx, &req.owner, &req.evidence).await?;
+    let change = GoalChange::Achieve;
+    // Achieve stores only its own completion list, which follows the
+    // evidence in force (`Proxiima.Goals.evidenceStatement`).
+    let evidence = StoredEvidence::declare(
+        change.kind(),
+        Some(validate_evidence_in_owner(&mut tx, &req.owner, &req.evidence).await?),
+    );
     let prior =
         load_prior_goal(&mut tx, &req.owner, req.prior_goal_id, req.context.registry).await?;
     validate_goal_achievement(prior.state)?;
@@ -300,7 +308,6 @@ pub(crate) async fn achieve_goal_atomic_in_pool(
         Some(req.prior_goal_id),
         req.authorship.clone(),
         &req.request_id,
-        &evidence,
     );
     let inserted = insert_or_replay_goal(
         &mut tx,
@@ -308,7 +315,7 @@ pub(crate) async fn achieve_goal_atomic_in_pool(
         &draft,
         &key,
         Some(req.prior_goal_id),
-        GoalChange::Achieve,
+        change,
         req.context,
         RowColumns {
             store_number,
@@ -316,6 +323,7 @@ pub(crate) async fn achieve_goal_atomic_in_pool(
             // `Proxiima.Goals.promptRevision`.
             text: prior.text.as_deref(),
             write_act_t: None,
+            evidence: &evidence,
         },
         PostLockGuard::NoOpenChildren,
     )
@@ -333,7 +341,7 @@ pub(crate) async fn achieve_goal_atomic_in_pool(
             inserted,
             motivated_by: &prior.motivated_by,
             dependencies: &prior.dependencies,
-            evidence: &evidence,
+            evidence: evidence.list(),
         },
     )
     .await?;
@@ -365,28 +373,23 @@ fn draft_motivation_ids(draft: &proxiima_core::verbs::goal_write::GoalDraft) -> 
 async fn prepare_modified_goal(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     req: &ModifyGoalAtomicRequest<'_>,
-    store_number: u16,
 ) -> Result<
     (
         proxiima_core::verbs::goal_write::GoalDraft,
-        Vec<super::EvidenceTarget>,
+        StoredEvidence<super::EvidenceTarget>,
     ),
     StorageError,
 > {
-    // Omitted motivation and evidence lists carry forward. Supplied lists replace them, even when empty.
-    let evidence = match &req.evidence {
-        Some(evidence) => validate_evidence_in_owner(tx, &req.owner, evidence).await?,
-        None => {
-            carried_evidence(
-                tx,
-                &req.owner,
-                req.prior_goal_id,
-                store_number,
-                &req.carried_remote_evidence,
-            )
-            .await?
-        }
+    // A supplied evidence list revises the evidence, `[]` included; an
+    // omitted one states nothing, so the row stores none and the evidence in
+    // force stays without being read or copied
+    // (`Proxiima.Goals.evidenceStatement`). An omitted motivation list
+    // carries forward; a supplied one replaces it, even when empty.
+    let declared = match &req.evidence {
+        Some(evidence) => Some(validate_evidence_in_owner(tx, &req.owner, evidence).await?),
+        None => None,
     };
+    let evidence = StoredEvidence::declare(GoalChange::Modify.kind(), declared);
     let prior = load_prior_goal(tx, &req.owner, req.prior_goal_id, req.context.registry).await?;
     if !prior.state.is_live() {
         return Err(StorageError::ConstraintViolation(
@@ -410,7 +413,6 @@ async fn prepare_modified_goal(
         supersedes: Some(req.prior_goal_id),
         authorship: req.authorship.clone(),
         request_id: &req.request_id,
-        evidence: &evidence,
     });
     Ok((draft, evidence))
 }
@@ -441,7 +443,6 @@ pub(crate) async fn modify_goal_atomic_in_pool(
         req.prior_goal_id,
         req.evidence.as_deref().unwrap_or_default(),
         &motivated_by,
-        req.evidence.is_none().then_some(req.prior_goal_id),
         req.context.author_self_perspective_id,
     )
     .await?;
@@ -452,7 +453,7 @@ pub(crate) async fn modify_goal_atomic_in_pool(
         crate::write_wake::commit(tx).await?;
         return Ok(replay);
     }
-    let (draft, evidence) = prepare_modified_goal(&mut tx, req, store_number).await?;
+    let (draft, evidence) = prepare_modified_goal(&mut tx, req).await?;
     let inserted = insert_or_replay_goal(
         &mut tx,
         sidecars,
@@ -466,6 +467,7 @@ pub(crate) async fn modify_goal_atomic_in_pool(
             writer,
             text: Some(&draft.text),
             write_act_t: None,
+            evidence: &evidence,
         },
         PostLockGuard::None,
     )
@@ -485,7 +487,7 @@ pub(crate) async fn modify_goal_atomic_in_pool(
             inserted,
             motivated_by: &motivated_by,
             dependencies: &dependencies,
-            evidence: &evidence,
+            evidence: evidence.list(),
         },
     )
     .await?;
@@ -514,12 +516,18 @@ pub(crate) async fn decompose_goal_atomic_in_pool(
 
     let mut prepared_children: Vec<(
         PreparedGoalInsert<'_>,
-        Vec<super::EvidenceTarget>,
+        StoredEvidence<super::EvidenceTarget>,
         &ReplayDeclaration,
         GoalRequestKey,
     )> = Vec::with_capacity(req.children.len());
     for (child, declaration) in req.children.iter().zip(&declarations) {
-        let evidence = validate_evidence_in_owner(&mut tx, &req.owner, &child.evidence).await?;
+        let change = GoalChange::DecomposeChild {
+            parent: req.parent_goal_id,
+        };
+        let evidence = StoredEvidence::declare(
+            change.kind(),
+            Some(validate_evidence_in_owner(&mut tx, &req.owner, &child.evidence).await?),
+        );
         let draft = child_draft(
             &req.owner,
             req.parent_goal_id,
@@ -533,15 +541,14 @@ pub(crate) async fn decompose_goal_atomic_in_pool(
             &draft,
             &key,
             None,
-            GoalChange::DecomposeChild {
-                parent: req.parent_goal_id,
-            },
+            change,
             req.context,
             RowColumns {
                 store_number,
                 writer,
                 text: Some(&draft.text),
                 write_act_t: None,
+                evidence: &evidence,
             },
         )
         .await?;
@@ -584,7 +591,7 @@ pub(crate) async fn decompose_goal_atomic_in_pool(
                 inserted,
                 motivated_by: &motivated_by,
                 dependencies: &dependencies,
-                evidence: &evidence,
+                evidence: evidence.list(),
             },
         )
         .await?;

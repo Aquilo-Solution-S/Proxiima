@@ -276,7 +276,7 @@ async fn read_goals(
     let rows = sqlx::query(
         "SELECT g.handle,g.t,g.owner_id,g.schema_id,g.\"by\",g.title,g.text,g.state,
                 g.request_id,g.close_fact_t,g.assignment_t,g.dependency_t,g.evidence_t,
-                g.motivated_by,g.write_act_t,g.parent_handle,g.via
+                g.evidence_cleared,g.motivated_by,g.write_act_t,g.parent_handle,g.via
            FROM proxiima_core.goal g
            JOIN proxiima_core.goal_head h ON h.handle = g.handle
           WHERE g.owner_id = $1 AND g.schema_id = ANY($2::text[])
@@ -305,6 +305,9 @@ async fn read_goals(
                 assignment_t: row.try_get("assignment_t").map_err(crate::error::map_err)?,
                 dependency_t: row.try_get("dependency_t").map_err(crate::error::map_err)?,
                 evidence_t: row.try_get("evidence_t").map_err(crate::error::map_err)?,
+                evidence_cleared: row
+                    .try_get("evidence_cleared")
+                    .map_err(crate::error::map_err)?,
                 motivated_by: row.try_get("motivated_by").map_err(crate::error::map_err)?,
                 write_act_t: row.try_get("write_act_t").map_err(crate::error::map_err)?,
                 parent_handle: row

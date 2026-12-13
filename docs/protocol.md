@@ -138,7 +138,9 @@ Before revising or forgetting a memory, read
 `source` is the version that relies on `target`. An Abstraction can cite a
 Fact as an `origin`, a Perspective can interpret that Abstraction as a
 `subject`, and a Goal can name that Perspective in `motivated_by` or cite a
-memory as `evidence`. Follow links back to the starting version to see why
+memory as `evidence`. A Goal's `evidence` link comes from the version that
+keeps the memory in force; its `declared_by` is the version of the series
+that declared it. Follow links back to the starting version to see why
 each item merits review. A Goal still names the Perspective version that
 motivated it even when the link for that Perspective has `is_current: false`.
 
@@ -290,10 +292,10 @@ Both name exact versions, with unreadable targets omitted from these role
 fields. A goal-change Fact is no pin target
 ([`Proxiima.Goals.changeFactRead`](ledger.md#goals)): a write that names
 one as an origin, a reference, a fork anchor or Goal evidence, of this store or
-another, is refused, and a certified read of one is not kept. Evidence and pins
-of another store are read again where a Goal revision carries them or a fork
-copies them; a schema migration, which cannot read them, keeps them only on the
-original row. A page cursor names no erased
+another, is refused, and a certified read of one is not kept. Pins of another
+store are read again where a fork copies them; a Goal revision reads only the
+evidence it supplies and copies none. A schema migration, which cannot read
+them, keeps them only on the original row. A page cursor names no erased
 or unreadable target other than one the request named
 ([`Proxiima.Edges.TargetProjection.named`](ledger.md#edges)). Generic memory-source edge traversal includes Perspective guidance;
 Goal-owned motivation is read through the Goal resource. Owner export keeps
@@ -494,8 +496,13 @@ Goal evidence (`core_goal` set, modify, decompose children, `mark_achieved`)
 may name a memory on another store. The write reads it there as the caller
 first, so an unreadable memory is `not_found` and an unanswering store is
 `store_unavailable`, both before any write; nothing of the memory is copied.
-A modify that omits evidence keeps a remote id as written. `proxiima://goals`
-lists each version's `evidence`. `proxiima://memory/{id}` reads the version
+A Goal version's `evidence`, in `proxiima://goal/{id}` and `proxiima://goals`,
+is the evidence in force at that version: the series' declarations replayed up
+to it. A modify that supplies a list, `[]` included, replaces it; a modify
+that omits evidence and every lifecycle change keep it and read no store;
+`mark_achieved` adds its list after it. Only a list the write supplies is
+read. A listed id is a pointer: opening it is an ordinary read, which may
+answer `not_found`. `proxiima://memory/{id}` reads the version
 named (`version=exact`, the default); `?version=head` returns the newest
 version of its series the caller may read, from this store or from the store
 that issued the UUID, and the output's `handle` and `series` say which version

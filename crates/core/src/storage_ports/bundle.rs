@@ -96,7 +96,6 @@ pub(crate) struct ReadVerbStoragePorts {
     pub memory_read: MemoryReadHandle,
     pub memory_inspect: MemoryInspectHandle,
     pub citation: CitationHandle,
-    pub goal_read: GoalReadHandle,
 }
 
 #[derive(Clone)]
@@ -364,7 +363,6 @@ impl From<StoragePorts> for EngineStoragePorts {
                 memory_read: ports.memory_read.clone(),
                 memory_inspect: ports.memory_inspect.clone(),
                 citation: ports.citation.clone(),
-                goal_read: ports.goal_read.clone(),
             },
             search_continuation: ports.search_continuation,
             write_session: ports.write_session,

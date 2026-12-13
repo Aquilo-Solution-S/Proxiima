@@ -406,7 +406,10 @@ impl Engine {
         Ok((permit, atomic))
     }
 
-    /// Replace the content of an Active or `InProgress` Goal.
+    /// Replace the content of an Active or `InProgress` Goal. A supplied
+    /// evidence list, `[]` included, revises the evidence; an omitted one
+    /// states nothing, so the evidence in force stays without being read
+    /// or copied (`Proxiima.Goals.evidenceStatement`).
     ///
     /// # Errors
     ///
@@ -420,7 +423,34 @@ impl Engine {
         authz: &AuthzContext,
         req: &GoalModifyRequest,
     ) -> Result<GoalWriteOutcome, ProtocolError> {
-        self.modify_goal_carrying(authz, req, &[]).await
+        let (permit, atomic) = self.prepare_goal_modify(authz, req).await?;
+        if let Some(replay) = resolve_single_goal_replay(
+            &self.storage().goal_command,
+            GoalReplayRequest::Modify(&atomic),
+            permit.permit(),
+        )
+        .await?
+        {
+            return Ok(replay);
+        }
+        self.author_self_perspective_authorized(authz, req.author_self_perspective_id)
+            .await?;
+        if let Some(evidence) = &req.evidence {
+            self.validate_goal_evidence_authorized(authz, evidence)
+                .await?;
+        }
+        if let Some(motivated_by) = &req.motivated_by {
+            let topology = GoalTopologyWrite::new(motivated_by.clone(), Vec::new(), Vec::new())
+                .map_err(|err| ProtocolError::invalid_argument("motivated_by", err.to_string()))?;
+            self.validate_goal_topology_authorized(authz, &req.owner, &topology)
+                .await?;
+        }
+        self.storage()
+            .goal_command
+            .goal_write
+            .modify_goal_atomic(&atomic, permit.permit())
+            .await
+            .map_err(|err| map_goal_edit_storage_error(permit.permit(), err))
     }
 
     /// The stored answer of an exact retry of a committed [`Self::modify_goal`],
@@ -437,7 +467,7 @@ impl Engine {
         authz: &AuthzContext,
         req: &GoalModifyRequest,
     ) -> Result<Option<GoalWriteOutcome>, ProtocolError> {
-        let (permit, atomic) = self.prepare_goal_modify(authz, req, &[]).await?;
+        let (permit, atomic) = self.prepare_goal_modify(authz, req).await?;
         resolve_single_goal_replay(
             &self.storage().goal_command,
             GoalReplayRequest::Modify(&atomic),
@@ -450,7 +480,6 @@ impl Engine {
         &'a self,
         authz: &'a AuthzContext,
         req: &GoalModifyRequest,
-        carried_remote_evidence: &[crate::storage_ports::other_stores::ReadOrigin],
     ) -> Result<(GoalEditAuthority, ModifyGoalAtomicRequest<'a>), ProtocolError> {
         let permit = self
             .authorize_goal_edit(authz, req.owner, req.prior_goal_id, GoalEdit::Work)
@@ -470,77 +499,9 @@ impl Engine {
             request_id: req.request_id.clone(),
             context,
             evidence: req.evidence.clone(),
-            carried_remote_evidence: carried_remote_evidence.to_vec(),
             motivated_by: req.motivated_by.clone(),
         };
         Ok((permit, atomic))
-    }
-
-    /// [`Self::modify_goal`] for a revision that omits `evidence` while the
-    /// prior version names evidence of another store: `carried_remote_evidence`
-    /// holds the caller's reads of it at its source, and the store carries
-    /// another store's id only with such a read (`Proxiima.Goals.changeFactRead`).
-    /// The replay declaration stays the omitted list.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::modify_goal`]; `InvalidArgument` when carried evidence of
-    /// another store has no read here or is a goal-change Fact.
-    pub async fn modify_goal_carrying(
-        &self,
-        authz: &AuthzContext,
-        req: &GoalModifyRequest,
-        carried_remote_evidence: &[crate::storage_ports::other_stores::ReadOrigin],
-    ) -> Result<GoalWriteOutcome, ProtocolError> {
-        let (permit, atomic) = self
-            .prepare_goal_modify(authz, req, carried_remote_evidence)
-            .await?;
-        if let Some(replay) = resolve_single_goal_replay(
-            &self.storage().goal_command,
-            GoalReplayRequest::Modify(&atomic),
-            permit.permit(),
-        )
-        .await?
-        {
-            return Ok(replay);
-        }
-        self.author_self_perspective_authorized(authz, req.author_self_perspective_id)
-            .await?;
-        if let Some(evidence) = &req.evidence {
-            self.validate_goal_evidence_authorized(authz, evidence)
-                .await?;
-        } else if let GoalEditAuthority::Owner(owner_permit) = &permit {
-            let carried = self
-                .storage()
-                .read_verb
-                .goal_read
-                .load_goal_evidence(owner_permit.owner_scope(), &req.owner, req.prior_goal_id)
-                .await
-                .map_err(|err| super::errors::internal_storage_error("load_goal_evidence", &err))?;
-            if let Some(ids) = carried {
-                // A carried id of another store is admitted by storage against
-                // the caller's read of it (`carried_remote_evidence`).
-                let evidence: Vec<_> = ids
-                    .into_iter()
-                    .filter(|id| crate::memory_store_number(id.into_inner()) == self.store_number())
-                    .map(GoalEvidenceRef::new)
-                    .collect();
-                self.validate_goal_evidence_authorized(authz, &evidence)
-                    .await?;
-            }
-        }
-        if let Some(motivated_by) = &req.motivated_by {
-            let topology = GoalTopologyWrite::new(motivated_by.clone(), Vec::new(), Vec::new())
-                .map_err(|err| ProtocolError::invalid_argument("motivated_by", err.to_string()))?;
-            self.validate_goal_topology_authorized(authz, &req.owner, &topology)
-                .await?;
-        }
-        self.storage()
-            .goal_command
-            .goal_write
-            .modify_goal_atomic(&atomic, permit.permit())
-            .await
-            .map_err(|err| map_goal_edit_storage_error(permit.permit(), err))
     }
 
     /// Create Active child Goals under the named parent.

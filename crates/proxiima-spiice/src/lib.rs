@@ -136,6 +136,8 @@ pub use proxiima_core::verbs::fact_ingest::{
     AuthorizedCitation, AuthorizedFactWrite, CitationSpec, FactIngestOutcome, FactWriteCommand,
     IngestReceipt, InlineCitedObjectDraft,
 };
+/// A [`GoalRow`]'s evidence in force, each handle with the version that declared it.
+pub use proxiima_core::verbs::goal_evidence::DeclaredEvidence;
 pub use proxiima_core::verbs::goal_write::{
     ChildGoalDraft, DecomposeGoalOutcome, GoalAuthorship, GoalCreateRequest, GoalDependencyRef,
     GoalEvidenceRef, GoalMotivationRef, GoalPayloadWrite, GoalState, GoalTopologyWrite,

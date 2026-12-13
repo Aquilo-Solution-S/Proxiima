@@ -23,6 +23,7 @@ use proxiima_core::verbs::goal_write::{
     ChildGoalDraft, GoalAuthorship, GoalDependencyRef, GoalEvidenceRef, GoalMotivationRef,
     GoalPayloadWrite, GoalTopologyWrite, GoalTransitionKind, IdempotencyKey,
 };
+use proxiima_core::verbs::query::{EntityKind, QueryRequest};
 use proxiima_core::{
     AgentDerivationV1, AgentNoteV1, AuthPath, AuthzContext, DerivationIdentity, DerivedMemory,
     EdgeEndpoint, Engine, ErrorCode, ForkMemoryRequest, GoalCreatePayloadWriteRequest,
@@ -1945,13 +1946,6 @@ fn assert_stale_motivation_refusal(err: &ProtocolError) {
     );
 }
 
-fn assert_stale_evidence_refusal(err: &ProtocolError) {
-    assert!(
-        err.code == ErrorCode::Forbidden && err.message == "entry not found",
-        "expected anti-oracle stale evidence Forbidden(\"entry not found\"), got {err:?}"
-    );
-}
-
 struct OracleWorld {
     pg: PgStorage,
     admin_pool: PgPool,
@@ -2047,6 +2041,45 @@ impl OracleWorld {
         );
         self.assert_persisted_versions_unchanged(expected_versions, context)
             .await
+    }
+
+    /// The read the replay serves: every tracked Goal's head, read as its
+    /// owner reads it, shows the evidence the oracle replayed for its series
+    /// (`Proxiima.Goals.evidenceDeclaration`), forgotten or erased handles
+    /// included as the pointers their declaring rows hold.
+    async fn assert_head_evidence(&self, step: usize, op_name: &str) -> TestResult {
+        for track in &self.owners {
+            if track.goals.is_empty() {
+                continue;
+            }
+            let mut req = QueryRequest::readable();
+            req.entity_kind = Some(EntityKind::Goal);
+            req.goal_handles = track.goals.iter().map(|goal| goal.handle).collect();
+            req.include_payloads = false;
+            req.limit = u32::try_from(req.goal_handles.len())?;
+            let rows = self.engine.query(&track.authz, &req).await?.goals;
+            for goal in &track.goals {
+                let row = rows
+                    .iter()
+                    .find(|row| row.handle == goal.handle)
+                    .ok_or_else(|| {
+                        format!(
+                            "step {step} after {op_name}: goal {} has no head read",
+                            goal.handle
+                        )
+                    })?;
+                let read: Vec<MemoryId> = row.evidence.iter().map(|item| item.memory).collect();
+                if row.id != goal.head_t || read != goal.evidence {
+                    return Err(format!(
+                        "step {step} after {op_name}: goal {} head {:?} reads evidence {read:?}; \
+                         the oracle replays head {:?} with {:?}",
+                        goal.handle, row.id, goal.head_t, goal.evidence
+                    )
+                    .into());
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn check_invariants(
@@ -2619,10 +2652,13 @@ impl OracleWorld {
         let replacement_persp = self.owners[idx].live_all_perspectives().first().copied();
         let replacement_motivation =
             replacement_persp.map(|p| vec![GoalMotivationRef::perspective(p)]);
-        let has_stale_evidence = self.owners[idx].has_nonlive(&goal.evidence);
+        // A modify that omits evidence names none of it
+        // (`Proxiima.Goals.evidenceStatement`), so evidence in force that was
+        // forgotten or erased since does not refuse it; only a carried
+        // motivation is rechecked.
         let has_stale_motivation =
             replacement_persp.is_none() && self.owners[idx].has_nonlive(&goal.motivated_by);
-        let before_versions = if has_stale_evidence || has_stale_motivation {
+        let before_versions = if has_stale_motivation {
             Some(self.persisted_version_sets().await?)
         } else {
             None
@@ -2651,18 +2687,15 @@ impl OracleWorld {
             )
             .await;
         if let Some(before) = before_versions {
-            let context = if has_stale_evidence {
-                let err = res.expect_err("modifying goal with non-live carried evidence must fail");
-                assert_stale_evidence_refusal(&err);
-                "stale-evidence modify"
-            } else {
-                let err =
-                    res.expect_err("modifying goal with non-live carried motivation must fail");
-                assert_stale_motivation_refusal(&err);
-                "stale-motivation modify"
-            };
-            self.assert_goal_refusal_unchanged(goal.handle, goal.head_t, &before, context)
-                .await?;
+            let err = res.expect_err("modifying goal with non-live carried motivation must fail");
+            assert_stale_motivation_refusal(&err);
+            self.assert_goal_refusal_unchanged(
+                goal.handle,
+                goal.head_t,
+                &before,
+                "stale-motivation modify",
+            )
+            .await?;
             self.coverage.refused_stale_inherited_pin += 1;
             return Ok(());
         }
@@ -2765,8 +2798,8 @@ impl OracleWorld {
         {
             tracked.head_t = outcome.goal_id;
             tracked.state = next_state;
-            // `Proxiima.Goals.mayDeclareEvidence`: transitions record empty evidence.
-            tracked.evidence.clear();
+            // A transition states nothing about evidence: the evidence in
+            // force stays (`Proxiima.Goals.evidenceStatement`).
         }
         match transition {
             GoalTransitionKind::Start => self.coverage.goals_started += 1,
@@ -2792,6 +2825,7 @@ impl OracleWorld {
             None
         };
         let abandon = goal.state == SnapshotGoalState::Paused || rng.range(2) == 0;
+        let mut completion = None;
         let res = if abandon {
             self.engine
                 .transition_goal(
@@ -2808,9 +2842,9 @@ impl OracleWorld {
                 .await
         } else {
             let live_facts = self.owners[idx].live_facts();
-            let evidence = rng
-                .pick(&live_facts)
-                .map(|&f| vec![GoalEvidenceRef::new(f)])
+            completion = rng.pick(&live_facts).copied();
+            let evidence = completion
+                .map(|f| vec![GoalEvidenceRef::new(f)])
                 .unwrap_or_default();
             self.engine
                 .mark_goal_achieved(
@@ -2859,6 +2893,13 @@ impl OracleWorld {
         {
             tracked.head_t = outcome.goal_id;
             tracked.state = final_state;
+            // Achieve appends its completion evidence after the evidence in
+            // force; abandon states nothing (`Proxiima.Goals.evidenceStatement`).
+            if let Some(fact) = completion
+                && !tracked.evidence.contains(&fact)
+            {
+                tracked.evidence.push(fact);
+            }
         }
         if abandon {
             self.coverage.goals_abandoned += 1;
@@ -3045,6 +3086,7 @@ impl OracleWorld {
             .await?;
         self.check_invariants(0, "seed_illegal_origin").await?;
         self.seed_guard_refusals(owner_idx, rng).await?;
+        self.assert_head_evidence(0, "seed").await?;
         Ok(())
     }
 
@@ -3205,6 +3247,10 @@ async fn causa_stateful_trace_preserves_all_invariants() -> TestResult {
             .await
             .map_err(|err| format!("seed={seed} step={step}: {err}"))?;
         world.check_invariants(step, op_name).await?;
+        world
+            .assert_head_evidence(step, op_name)
+            .await
+            .map_err(|err| format!("seed={seed}: {err}"))?;
     }
 
     assert_full_coverage(&world.coverage);

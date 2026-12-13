@@ -2308,7 +2308,7 @@ async fn goal_evidence_in_another_store_resolves_to_its_series_head() {
             .collect();
         assert_eq!(named, [v1.to_string()], "{goals}");
 
-        // A modify that omits evidence carries the remote id unchanged.
+        // A modify that omits evidence keeps the remote id in force.
         let modified = call_test_model_tool(
             &tools,
             authz.clone(),
@@ -2323,13 +2323,13 @@ async fn goal_evidence_in_another_store_resolves_to_its_series_head() {
         .await?;
         let goals =
             read_test_model_resource(&tools, authz.clone(), owner, "proxiima://goals").await?;
-        let carried = goals["goals"]
+        let kept = goals["goals"]
             .as_array()
             .expect("goals")
             .iter()
             .find(|item| item["goal"] == modified["handle"])
             .expect("the modified goal version");
-        assert_eq!(carried["evidence"], serde_json::json!([v1.to_string()]));
+        assert_eq!(kept["evidence"], serde_json::json!([v1.to_string()]));
 
         // The store revises the memory: a newer version of the same series.
         let series = fake_series(&fake, v1);
@@ -2667,21 +2667,22 @@ fn goal_change_fact(handle: Uuid) -> Entry {
     }))
 }
 
-/// `Proxiima.Goals.changeFactRead`: a revision that omits its evidence reads
-/// another store's evidence again, so a goal-change Fact there is refused as
-/// fresh evidence is; the store does not carry another store's id unread.
+/// `Proxiima.Goals.evidenceStatement`: a revision that omits its evidence
+/// states nothing, so it reads no other store and copies nothing. The
+/// evidence in force, another store's id included, stays as the earlier
+/// version declared it, whatever that store answers now.
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
-    reason = "one story: a guest carry, its replay with the other store down, then the refusals"
+    reason = "one story: a guest revision with the other store down, its replay, then a goal-change answer"
 )]
-async fn a_goal_revision_reads_another_stores_evidence_again() {
-    let split_db = clone_split_core_db("proxiima_other_stores_evidence_carry")
+async fn a_goal_revision_that_omits_evidence_reads_no_other_store() {
+    let split_db = clone_split_core_db("proxiima_other_stores_evidence_kept")
         .await
         .expect("PG required for tests");
     let result: Result<(), Box<dyn std::error::Error>> = async {
         let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
-        let basis = remote_id(1, "carried-basis");
+        let basis = remote_id(1, "kept-basis");
         let fake = Arc::new(FakeStores::default().with(
             1,
             basis,
@@ -2716,15 +2717,21 @@ async fn a_goal_revision_reads_another_stores_evidence_again() {
             "core_goal",
             serde_json::json!({
                 "action": "set", "schema_id": "core/simple-text-v1",
-                "title": "carried", "text": "carried", "body": {},
-                "evidence": [local.clone(), basis.to_string()], "idempotency_key": "carried",
+                "title": "kept", "text": "kept", "body": {},
+                "evidence": [local.clone(), basis.to_string()], "idempotency_key": "kept",
             }),
         )
         .await?;
+        assert_eq!(
+            fake.take_reads().len(),
+            1,
+            "the set reads its remote evidence once"
+        );
 
         // A Goal editor who cannot read the local evidence revises the Goal
-        // with evidence omitted: it carries unchanged, the local id as it
-        // stands and the remote one with the editor's read of it.
+        // with evidence omitted while the other store is down: nothing is
+        // read, and the evidence in force stays as the set declared it.
+        fake.put(1, basis, Entry::Unavailable);
         let guest = OwnerId::from(UserId::new(Uuid::now_v7()));
         built
             .host()
@@ -2750,60 +2757,53 @@ async fn a_goal_revision_reads_another_stores_evidence_again() {
                 "core_goal",
                 serde_json::json!({
                     "action": "modify", "goal": set["handle"],
-                    "schema_id": "core/simple-text-v1", "title": "carried-again",
-                    "text": "carried-again", "body": {}, "idempotency_key": "carried-again",
+                    "schema_id": "core/simple-text-v1", "title": "kept-again",
+                    "text": "kept-again", "body": {}, "idempotency_key": "kept-again",
                 }),
             )
         };
-        let carried = revise().await?;
+        let kept = revise().await?;
+        assert_eq!(
+            kept["edge_count"], 0,
+            "the revision declares no evidence: {kept}"
+        );
+        assert!(
+            fake.take_reads().is_empty(),
+            "an omitted list reads no other store"
+        );
         let goals =
             read_test_model_resource(&tools, authz.clone(), owner, "proxiima://goals").await?;
         let version = goals["goals"]
             .as_array()
             .ok_or("goals")?
             .iter()
-            .find(|item| item["goal"] == carried["handle"])
-            .ok_or("the carried version")?;
+            .find(|item| item["goal"] == kept["handle"])
+            .ok_or("the revised version")?;
         assert_eq!(
             version["evidence"],
             serde_json::json!([local, basis.to_string()]),
             "{version}"
         );
-
-        // The exact retry answers the committed revision without reading the
-        // other store, which is down.
-        fake.put(1, basis, Entry::Unavailable);
         let replayed = revise().await?;
-        assert_eq!(replayed["handle"], carried["handle"]);
+        assert_eq!(replayed["handle"], kept["handle"]);
         assert_eq!(replayed["idempotent_replay"], true, "{replayed}");
-        let prior = proxiima_core::GoalId::new(Uuid::parse_str(
-            carried["handle"].as_str().ok_or("handle")?,
-        )?);
 
-        // The Goal predates the rule: its remote evidence now answers as a
-        // goal-change Fact.
+        // The remote evidence now answers as a goal-change Fact. A revision
+        // that omits evidence names nothing, so it is not refused for it.
         fake.put(1, basis, goal_change_fact(basis));
-        let refused = call_test_model_tool(
+        let revised = call_test_model_tool(
             &tools,
             authz.clone(),
             owner,
             "core_goal",
             serde_json::json!({
-                "action": "modify", "goal": prior.into_inner().to_string(),
+                "action": "modify", "goal": kept["handle"],
                 "schema_id": "core/simple-text-v1", "title": "revised",
                 "text": "revised", "body": {}, "idempotency_key": "revised",
             }),
         )
-        .await
-        .expect_err("carried goal-change evidence refuses");
-        assert_eq!(
-            refused.kind(),
-            proxiima::CoreMcpErrorKind::InvalidInput,
-            "{refused}"
-        );
-        assert!(refused.to_string().contains("goal-change"), "{refused}");
-
-        // A host call that omits evidence carries this store's ids only.
+        .await?;
+        assert!(fake.take_reads().is_empty());
         let direct = built
             .host()
             .engine()
@@ -2811,7 +2811,9 @@ async fn a_goal_revision_reads_another_stores_evidence_again() {
                 &authz,
                 &proxiima_core::GoalModifyRequest {
                     owner,
-                    prior_goal_id: prior,
+                    prior_goal_id: proxiima_core::GoalId::new(Uuid::parse_str(
+                        revised["handle"].as_str().ok_or("handle")?,
+                    )?),
                     replacement: proxiima_core::verbs::goal_write::GoalPayloadWrite::from_payload(
                         "revised",
                         "revised",
@@ -2826,19 +2828,225 @@ async fn a_goal_revision_reads_another_stores_evidence_again() {
                     author_self_perspective_id: None,
                 },
             )
-            .await
-            .expect_err("an unread remote carry refuses");
+            .await?;
+        assert_eq!(direct.edge_count, 0);
+        // A supplied list is read again: the goal-change answer refuses it.
+        let refused = call_test_model_tool(
+            &tools,
+            authz.clone(),
+            owner,
+            "core_goal",
+            serde_json::json!({
+                "action": "modify", "goal": direct.goal_id.into_inner().to_string(),
+                "schema_id": "core/simple-text-v1", "title": "restated",
+                "text": "restated", "body": {}, "evidence": [basis.to_string()],
+                "idempotency_key": "restated",
+            }),
+        )
+        .await
+        .expect_err("supplied goal-change evidence refuses");
+        assert_eq!(
+            refused.kind(),
+            proxiima::CoreMcpErrorKind::InvalidInput,
+            "{refused}"
+        );
+        assert!(refused.to_string().contains("goal-change"), "{refused}");
+        built.shutdown().await;
+        Ok(())
+    }
+    .await;
+    result.expect("goal revision evidence test failed");
+}
+
+/// `Proxiima.Goals.mayDeclareEvidence`: a lifecycle change declares no
+/// evidence, so it reads none. Another store erases a child's evidence while
+/// the child is paused; the child still resumes and is abandoned, its parent
+/// closes, and the child's head lists the erased id, which a read answers as
+/// not found.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one story: decompose, pause, erase, resume, abandon, close"
+)]
+async fn a_lifecycle_change_reads_no_evidence_another_store_erased() {
+    let split_db = clone_split_core_db("proxiima_other_stores_lifecycle_erased")
+        .await
+        .expect("PG required for tests");
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+        let basis = remote_id(1, "erased-basis");
+        let fake = Arc::new(FakeStores::default().with(
+            1,
+            basis,
+            Entry::Readable(fact(basis, "remote basis")),
+        ));
+        let built = Proxiima::<AgentMemoryApp>::app()
+            .configure(|b| {
+                b.database_url(split_db.runtime_url().to_owned())
+                    .store_number(0)
+                    .platform_database_url(split_db.platform_url().to_owned())
+                    .owner(owner)
+                    .served_surface(proxiima_core::ServedSurface::All)
+                    .other_stores(fake.clone())
+            })
+            .build()
+            .await?;
+        let tools = built.host().core_mcp_tools();
+        let authz = space_authz(owner, vec![owner], Role::admin());
+        let goal = |args: serde_json::Value| {
+            call_test_model_tool(&tools, authz.clone(), owner, "core_goal", args)
+        };
+        let parent = goal(serde_json::json!({
+            "action": "set", "schema_id": "core/simple-text-v1",
+            "title": "parent", "text": "parent", "body": {}, "idempotency_key": "parent",
+        }))
+        .await?;
+        let split = goal(serde_json::json!({
+            "action": "decompose", "parent_goal": parent["handle"],
+            "children": [{"schema_id": "core/simple-text-v1", "title": "child",
+                "text": "child", "body": {}, "evidence": [basis.to_string()]}],
+            "idempotency_key": "split",
+        }))
+        .await?;
+        let child = split["children"][0]["handle"]
+            .as_str()
+            .ok_or("child handle")?
+            .to_owned();
+        assert_eq!(
+            fake.take_reads().len(),
+            1,
+            "the decompose reads its evidence"
+        );
+
+        let paused = goal(serde_json::json!({
+            "action": "pause", "goal": child, "pending": "keep",
+            "reason": "waiting on the other store", "idempotency_key": "pause",
+        }))
+        .await?;
+        fake.erase(1, basis);
+        let resumed = goal(serde_json::json!({
+            "action": "resume", "goal": paused["handle"], "idempotency_key": "resume",
+        }))
+        .await?;
+        let abandoned = goal(serde_json::json!({
+            "action": "abandon", "goal": resumed["handle"], "idempotency_key": "abandon",
+        }))
+        .await?;
         assert!(
-            direct
-                .message
-                .contains(proxiima_core::verbs::goal_write::REMOTE_EVIDENCE_NOT_CARRIED),
-            "{direct}"
+            fake.take_reads().is_empty(),
+            "no lifecycle change reads evidence"
+        );
+        goal(serde_json::json!({
+            "action": "mark_achieved", "goal": parent["handle"], "idempotency_key": "close",
+        }))
+        .await?;
+
+        let head = read_test_model_resource(
+            &tools,
+            authz.clone(),
+            owner,
+            &format!(
+                "proxiima://goal/{}",
+                abandoned["handle"].as_str().ok_or("handle")?
+            ),
+        )
+        .await?;
+        assert_eq!(head["state"], "Abandoned", "{head}");
+        assert_eq!(
+            head["evidence"],
+            serde_json::json!([basis.to_string()]),
+            "{head}"
+        );
+        let erased = read_test_model_resource(
+            &tools,
+            authz.clone(),
+            owner,
+            &format!("proxiima://memory/{basis}"),
+        )
+        .await
+        .expect_err("an erased memory is not returned");
+        assert_eq!(
+            erased.kind(),
+            proxiima::CoreMcpErrorKind::NotFound,
+            "{erased:?}"
         );
         built.shutdown().await;
         Ok(())
     }
     .await;
-    result.expect("goal revision evidence carry test failed");
+    result.expect("lifecycle over erased evidence test failed");
+}
+
+/// `Proxiima.Goals.evidenceStatement`: an achieve appends its completion
+/// evidence after the evidence in force. Naming another store's id already in
+/// force reads it once and lists it once.
+#[tokio::test]
+async fn an_achieve_naming_evidence_in_force_lists_it_once() {
+    let split_db = clone_split_core_db("proxiima_other_stores_achieve_in_force")
+        .await
+        .expect("PG required for tests");
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+        let basis = remote_id(1, "achieve-basis");
+        let fake = Arc::new(FakeStores::default().with(
+            1,
+            basis,
+            Entry::Readable(fact(basis, "remote basis")),
+        ));
+        let built = Proxiima::<AgentMemoryApp>::app()
+            .configure(|b| {
+                b.database_url(split_db.runtime_url().to_owned())
+                    .store_number(0)
+                    .platform_database_url(split_db.platform_url().to_owned())
+                    .owner(owner)
+                    .served_surface(proxiima_core::ServedSurface::All)
+                    .other_stores(fake.clone())
+            })
+            .build()
+            .await?;
+        let tools = built.host().core_mcp_tools();
+        let authz = space_authz(owner, vec![owner], Role::admin());
+        let goal = |args: serde_json::Value| {
+            call_test_model_tool(&tools, authz.clone(), owner, "core_goal", args)
+        };
+        let set = goal(serde_json::json!({
+            "action": "set", "schema_id": "core/simple-text-v1",
+            "title": "achieved", "text": "achieved", "body": {},
+            "evidence": [basis.to_string()], "idempotency_key": "set",
+        }))
+        .await?;
+        fake.take_reads();
+        let achieved = goal(serde_json::json!({
+            "action": "mark_achieved", "goal": set["handle"],
+            "evidence": [basis.to_string()], "idempotency_key": "achieve",
+        }))
+        .await?;
+        assert_eq!(
+            fake.take_reads().len(),
+            1,
+            "the achieve reads its list once"
+        );
+        let head = read_test_model_resource(
+            &tools,
+            authz.clone(),
+            owner,
+            &format!(
+                "proxiima://goal/{}",
+                achieved["handle"].as_str().ok_or("handle")?
+            ),
+        )
+        .await?;
+        assert_eq!(head["state"], "Achieved", "{head}");
+        assert_eq!(
+            head["evidence"],
+            serde_json::json!([basis.to_string()]),
+            "{head}"
+        );
+        built.shutdown().await;
+        Ok(())
+    }
+    .await;
+    result.expect("achieve over evidence in force test failed");
 }
 
 /// `Proxiima.Goals.changeFactRead`: a fork reads the source's pins of another

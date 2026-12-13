@@ -286,7 +286,6 @@ impl Tree {
             .pg
             .modify_goal_atomic(
                 &ModifyGoalAtomicRequest {
-                    carried_remote_evidence: Vec::new(),
                     motivated_by: None,
                     owner: self.owner,
                     prior_goal_id: prior,

@@ -628,8 +628,9 @@ fn goal_lifecycle_guide(s: Surface) -> Vec<(&'static str, String)> {
         (
             a::CORE_GOAL_MODIFY,
             "- **modify** replaces an Active or InProgress goal's title, text and payload. An \
-             omitted `evidence` or `motivated_by` keeps the links the goal has; a list replaces \
-             them and an empty list removes them. An omitted `space` is the Goal's owner."
+             omitted `evidence` or `motivated_by` keeps the links the goal has, and kept evidence \
+             is not read again; a list replaces them and an empty list removes them. An omitted \
+             `space` is the Goal's owner."
                 .to_owned(),
         ),
         (
@@ -667,7 +668,8 @@ fn goal_lifecycle_guide(s: Surface) -> Vec<(&'static str, String)> {
         (
             a::CORE_GOAL_MARK_ACHIEVED,
             "- **mark_achieved** closes an Active or InProgress goal and may cite completion \
-             `evidence` (Fact or Abstraction UUIDs). A goal with child goals needs every child \
+             `evidence` (Fact or Abstraction UUIDs), added after the evidence the goal has. A \
+             goal with child goals needs every child \
              Achieved or Abandoned, so close children before the parent. An omitted `space` is \
              the Goal's owner."
                 .to_owned(),
@@ -770,7 +772,8 @@ fn push_goals(out: &mut String, s: Surface, advertised: &BTreeSet<&str>) {
                 "- `proxiima://goals{{?state,space,limit,cursor}}` — list readable goal heads \
                  across accessible spaces (each item carries its `space`, head version id `goal`, \
                  stable series `handle`, `title`, `text`, `state`, `dependencies`, \
-                 `parent_handle`, `evidence`, and `motivated_by`). Filter with comma-separated \
+                 `parent_handle`, the `evidence` in force at that version, and `motivated_by`). \
+                 Filter with comma-separated \
                  `state` (`Active`, `InProgress`, `Paused`, `Achieved`, `Abandoned`; omit for all \
                  states) and optional `space` ({space_key} for a space you hold a role in; omit \
                  for all readable goals, including shared ones)."
