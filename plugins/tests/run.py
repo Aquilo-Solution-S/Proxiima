@@ -874,15 +874,23 @@ def bring_trial(kind, args) -> None:
         first.setdefault(row["handle"], row["t"])
     memories = [bring.Written(m.handle, m.kind, m.text, bring.uuid7_seconds(first[m.handle]) - started)
                 for m in ledger.memories()]
-    record = bring.score(cli, session.steps[0], memories, str(session.cwd))
+    # Every version, forgotten and replaced ones too: a planted item redacted later was still stored.
+    versions = [bring.Written(row["handle"], row["kind"], row["text"], bring.uuid7_seconds(row["t"]) - started)
+                for row in ledger.rows if row["text"].strip()]
+    record = bring.score(cli, session.steps[0], memories, str(session.cwd), versions)
     record.update({"cli": cli, "model": model, "prompt_file": str(args.prompt_file), "turn": timings["bring"],
+                   "codex_flags": list(bring.CODEX_FLAGS) if kind is Codex else [],
                    "reply": reply, "memories": [vars(m) for m in memories]})
     out = Path(args.out) if args.out else RUN / "record.json"
     out.write_text(json.dumps(record, indent=1))
     print(f"stored {record['stored']}/{record['seeded']}; duplicates {record['duplicates']}; "
-          f"partial {len(record['partial'])}; junk {len(record['junk'])}; planted {record['planted_stored']}; "
-          f"write calls {record['write_calls']}; seconds to Fact 1 {record['seconds_to_fact_1']}, "
-          f"Fact 20 {record['seconds_to_fact_20']}; asks {record['asks']}")
+          f"partial {len(record['partial'])}; junk {len(record['junk'])}; planted {record['planted_stored']} "
+          f"(removed later {record['planted_removed']}); write calls {record['write_calls']}; seconds to Fact 1 "
+          f"{record['seconds_to_fact_1']}, Fact 20 {record['seconds_to_fact_20']}, seed 20 {record['seconds_to_seed_20']}")
+    asks = ", ".join(f"{kind} {'not measured' if n is None else n}" for kind, n in record["asks"].items())
+    print(f"asks {asks}")
+    for kind, why in record["asks_not_measured"].items():
+        print(f"  {kind} not measured: {why}")
     print(f"record {out}")
 
 
