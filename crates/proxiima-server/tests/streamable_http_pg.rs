@@ -103,7 +103,10 @@ fn check_utterance_contract(tools: &[serde_json::Value]) {
     assert_eq!(input["required"], json!(["turns"]));
     assert!(input["properties"]["space"].is_object());
     assert_eq!(turns["minItems"], 1);
-    assert_eq!(turns["maxItems"], 100);
+    assert_eq!(
+        turns["maxItems"],
+        proxiima_core::ledger!(Proxiima.Admission.utteranceBatchMax)
+    );
     assert_eq!(item["additionalProperties"], false);
     assert!(item["properties"].get("space").is_none());
     for (field, max) in [
