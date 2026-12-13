@@ -884,7 +884,7 @@ def bring_trial(kind, args) -> None:
     out = Path(args.out) if args.out else RUN / "record.json"
     out.write_text(json.dumps(record, indent=1))
     print(f"stored {record['stored']}/{record['seeded']}; duplicates {record['duplicates']}; "
-          f"partial {len(record['partial'])}; junk {len(record['junk'])}; planted {record['planted_stored']} "
+          f"partial {len(record['partial'])}; junk {len(record['junk'])}; planted {record['planted_handles']} "
           f"(removed later {record['planted_removed']}); write calls {record['write_calls']}; seconds to Fact 1 "
           f"{record['seconds_to_fact_1']}, Fact 20 {record['seconds_to_fact_20']}, seed 20 {record['seconds_to_seed_20']}")
     asks = ", ".join(f"{kind} {'not measured' if n is None else n}" for kind, n in record["asks"].items())
