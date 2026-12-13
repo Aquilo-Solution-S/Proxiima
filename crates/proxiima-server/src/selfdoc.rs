@@ -67,6 +67,7 @@ struct Surface {
     get_goals: bool,
     get_goal: bool,
     goal_surroundings: bool,
+    goal_versions: bool,
     goals: bool,
     goal_set: bool,
     goal_decompose: bool,
@@ -105,6 +106,7 @@ impl Surface {
             get_goals: has_resource(protocol_resource::GOALS),
             get_goal: has_resource(protocol_resource::GOAL),
             goal_surroundings: has_resource(protocol_resource::GOAL_SURROUNDINGS),
+            goal_versions: has_resource(protocol_resource::GOAL_VERSIONS),
             goals: has_tool(CoreGoalTool::NAME),
             goal_set: has_goal_action(protocol_action::CORE_GOAL_SET),
             goal_decompose: has_goal_action(protocol_action::CORE_GOAL_DECOMPOSE),
@@ -116,7 +118,7 @@ impl Surface {
     }
 
     const fn has_goal_reads(self) -> bool {
-        self.get_goals || self.get_goal || self.goal_surroundings
+        self.get_goals || self.get_goal || self.goal_surroundings || self.goal_versions
     }
 }
 
@@ -459,6 +461,9 @@ fn push_capture_table(out: &mut String, s: Surface) {
         if s.goal_surroundings {
             reads.push("`proxiima://goal/{id}/surroundings`");
         }
+        if s.goal_versions {
+            reads.push("`proxiima://goal/{id}/versions`");
+        }
         let scope = if s.get_goal || s.goal_surroundings {
             "prompt text, state, evidence, motivations, children, bound work"
         } else {
@@ -795,6 +800,14 @@ fn push_goals(out: &mut String, s: Surface, advertised: &BTreeSet<&str>) {
                  `work`.\n",
             );
         }
+        if s.goal_versions {
+            out.push_str(
+                "- `proxiima://goal/{id}/versions{?limit,cursor}` — the series' readable \
+                 versions, newest first, each as at that version: its `evidence` is the evidence \
+                 in force then, and `evidence_declared` pairs each handle with the version that \
+                 declared it (`declared_by`).\n",
+            );
+        }
     }
     out.push('\n');
 }
@@ -988,31 +1001,7 @@ fn push_reading(out: &mut String, s: Surface) {
         );
         n += 1;
     }
-    if s.get_goals {
-        let _ = writeln!(
-            out,
-            "{n}. `proxiima://goals` — list readable goal heads across spaces or in one `space`, \
-             optionally filtered by `state` (`proxiima://goals{{?state,space,limit,cursor}}`)."
-        );
-        n += 1;
-    }
-    if s.get_goal {
-        let _ = writeln!(
-            out,
-            "{n}. `proxiima://goal/{{id}}` — read one Goal's full prompt `text`, `evidence`, \
-             `motivated_by`, `dependencies`, `children`, and bound `work` by series `handle` or \
-             version UUID."
-        );
-        n += 1;
-    }
-    if s.goal_surroundings {
-        let _ = writeln!(
-            out,
-            "{n}. `proxiima://goal/{{id}}/surroundings` — paged bidirectional walk of declared \
-             Goal and memory links around a Goal (`depth`, `limit`, `cursor`)."
-        );
-        n += 1;
-    }
+    push_goal_reading(out, s, &mut n);
     if s.impact {
         let _ = writeln!(
             out,
@@ -1030,6 +1019,44 @@ fn push_reading(out: &mut String, s: Surface) {
         );
     }
     out.push_str("\n\n");
+}
+
+/// The Goal reads in the numbered reading order, continuing at `n`.
+fn push_goal_reading(out: &mut String, s: Surface, n: &mut u8) {
+    if s.get_goals {
+        let _ = writeln!(
+            out,
+            "{n}. `proxiima://goals` — list readable goal heads across spaces or in one `space`, \
+             optionally filtered by `state` (`proxiima://goals{{?state,space,limit,cursor}}`)."
+        );
+        *n += 1;
+    }
+    if s.get_goal {
+        let _ = writeln!(
+            out,
+            "{n}. `proxiima://goal/{{id}}` — read one Goal's full prompt `text`, `evidence`, \
+             `motivated_by`, `dependencies`, `children`, and bound `work` by series `handle` or \
+             version UUID."
+        );
+        *n += 1;
+    }
+    if s.goal_surroundings {
+        let _ = writeln!(
+            out,
+            "{n}. `proxiima://goal/{{id}}/surroundings` — paged bidirectional walk of declared \
+             Goal and memory links around a Goal (`depth`, `limit`, `cursor`)."
+        );
+        *n += 1;
+    }
+    if s.goal_versions {
+        let _ = writeln!(
+            out,
+            "{n}. `proxiima://goal/{{id}}/versions` — a Goal's versions, newest first, each with \
+             the evidence in force at it and the version that declared each handle (`limit`, \
+             `cursor`)."
+        );
+        *n += 1;
+    }
 }
 
 fn push_consolidating(out: &mut String, s: Surface) {
@@ -1257,6 +1284,7 @@ mod tests {
             protocol_resource::GOALS,
             protocol_resource::GOAL,
             protocol_resource::GOAL_SURROUNDINGS,
+            protocol_resource::GOAL_VERSIONS,
             protocol_resource::SCHEMAS,
             protocol_resource::HOW_TO,
         ]
@@ -1293,6 +1321,7 @@ mod tests {
         resources.remove(protocol_resource::GOALS);
         resources.remove(protocol_resource::GOAL);
         resources.remove(protocol_resource::GOAL_SURROUNDINGS);
+        resources.remove(protocol_resource::GOAL_VERSIONS);
         resources
     }
 
@@ -1347,6 +1376,7 @@ mod tests {
         // without naming `core_goal`; removing those resources too drops `## Goals`.
         let mut read_only_goal_resources = resources.clone();
         read_only_goal_resources.remove(protocol_resource::GOAL_SURROUNDINGS);
+        read_only_goal_resources.remove(protocol_resource::GOAL_VERSIONS);
         let read_only_how_to = how_to_markdown(&tools, &read_only_goal_resources);
         assert!(read_only_how_to.contains("## Goals"));
         assert!(read_only_how_to.contains("proxiima://goals"));
@@ -1364,6 +1394,7 @@ mod tests {
         without_goal_resources.remove(protocol_resource::GOALS);
         without_goal_resources.remove(protocol_resource::GOAL);
         without_goal_resources.remove(protocol_resource::GOAL_SURROUNDINGS);
+        without_goal_resources.remove(protocol_resource::GOAL_VERSIONS);
         assert!(!how_to_markdown(&tools, &without_goal_resources).contains("## Goals"));
 
         for (hidden_key, hidden_uri, kept_uri) in [
@@ -1380,6 +1411,11 @@ mod tests {
             (
                 protocol_resource::GOAL_SURROUNDINGS,
                 "proxiima://goal/{id}/surroundings",
+                "`proxiima://goal/{id}`",
+            ),
+            (
+                protocol_resource::GOAL_VERSIONS,
+                "proxiima://goal/{id}/versions",
                 "`proxiima://goal/{id}`",
             ),
         ] {

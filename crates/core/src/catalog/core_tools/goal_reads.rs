@@ -1,6 +1,7 @@
-//! Goal introspection reads backing `proxiima://goals` and
-//! `proxiima://goal/{id}`: list-by-state with keyset pagination and a
-//! single-goal read. Goals stay write-only through `core_goal`.
+//! Goal introspection reads backing `proxiima://goals`,
+//! `proxiima://goal/{id}` and `proxiima://goal/{id}/versions`: list-by-state
+//! with keyset pagination, a single-goal read and a series' versions. Goals
+//! stay write-only through `core_goal`.
 
 use std::collections::BTreeSet;
 
@@ -144,6 +145,67 @@ pub struct GoalRead {
     pub structure: GoalStructure,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GoalVersionsArgs {
+    /// The Goal series `handle` or any version UUID of it.
+    pub goal: String,
+    /// Max versions per page; values above 200 are clamped, 0 is rejected,
+    /// default 50.
+    pub limit: Option<u32>,
+    /// Opaque pagination cursor from a previous response's `next_cursor`
+    /// for the same series; `limit` may vary.
+    pub cursor: Option<String>,
+}
+
+/// A Goal series' versions the caller can read, newest first.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct GoalVersionsOutput {
+    /// The series handle (`<uuid>`) the `goal` argument named.
+    pub handle: String,
+    pub versions: Vec<GoalVersionItem>,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+}
+
+/// One version of a series, read as at that version: its `evidence` is the
+/// replay of the series up to it.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct GoalVersionItem {
+    #[serde(flatten)]
+    pub goal: GoalItem,
+    /// The `evidence` handles in the same order, each with the version of
+    /// this series whose row declared it. An entry whose `declared_by` is
+    /// this item's `goal` was declared by this version; the others are kept
+    /// in force from an earlier one.
+    // `Causa.replayEvidence`.
+    pub evidence_declared: Vec<DeclaredEvidenceItem>,
+}
+
+/// One handle of the evidence in force and the version that declared it.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct DeclaredEvidenceItem {
+    /// The memory version (`<uuid>`), a pointer read with
+    /// `proxiima://memory/{id}`.
+    pub memory: String,
+    /// The Goal version (`<uuid>`) whose row declared it.
+    pub declared_by: String,
+}
+
+/// The `/versions` cursor envelope: the fingerprint binds the series, so a
+/// cursor from one series cannot page another.
+const GOAL_VERSIONS_CURSOR: wire_cursor::FingerprintedCursor = wire_cursor::FingerprintedCursor {
+    version: crate::ledger!(Proxiima.Query.cursorVersion),
+    source: "proxiima://goal/{id}/versions page",
+    rebind_hint: "repeat the Goal that produced it",
+};
+
+/// Keyset resume point inside the `/versions` cursor: the last version read.
+#[derive(Debug, Serialize, Deserialize)]
+struct GoalVersionCursorPos {
+    goal_id: uuid::Uuid,
+}
+
 /// Keyset resume point carried inside the opaque goal cursor.
 #[derive(Debug, Serialize, Deserialize)]
 struct GoalCursorPos {
@@ -251,6 +313,93 @@ pub async fn get_goal(ctx: ToolCtx, raw: &str) -> Result<GoalRead, ToolError> {
     Ok(GoalRead {
         goal: project_goal(&ctx, row),
         structure: links.into(),
+    })
+}
+
+/// Read a Goal series' versions, newest first, each as at that version.
+/// `goal` names the series or any of its readable versions. Admission is
+/// the Goal read's: a version the caller cannot read is not listed, and a
+/// series with none is `not_found`, as `proxiima://goal/{id}` answers.
+///
+/// # Errors
+///
+/// Returns malformed/unknown goal references, a cursor from another series,
+/// authorization, or storage failures.
+pub async fn goal_versions(
+    ctx: ToolCtx,
+    args: GoalVersionsArgs,
+) -> Result<GoalVersionsOutput, ToolError> {
+    let id = ctx.resolve_goal(&args.goal)?.into_inner();
+    let limit = super::resolve_page_limit(args.limit)?;
+    let engine = ctx.engine();
+    let handle = series_handle(&ctx, engine, id).await?;
+    let after = args
+        .cursor
+        .as_deref()
+        .map(|raw| decode_versions_cursor(raw, handle))
+        .transpose()?;
+    let first_page = after.is_none();
+    let mut req = QueryRequest::readable();
+    req.entity_kind = Some(EntityKind::Goal);
+    req.goal_handles = vec![handle];
+    req.supersession = SupersessionStatus::IncludeSuperseded;
+    req.limit = limit;
+    req.page = QueryPage { after };
+    req.include_payloads = false;
+    // `Proxiima.Query.goalPageKeys`: one series, so its versions by `t`.
+    let response = engine.query(ctx.authz(), &req).await?;
+    if first_page && response.goals.is_empty() {
+        return Err(ToolError::NotFound(format!("goal {} not found", args.goal)));
+    }
+    let next_cursor = response.next_cursor.and_then(|cursor| match cursor {
+        QueryCursor::Goal { goal_id, .. } => Some(encode_versions_cursor(handle, goal_id)),
+        QueryCursor::Memory { .. } => None,
+    });
+    let versions = response
+        .goals
+        .into_iter()
+        .map(|row| {
+            let evidence_declared = row
+                .evidence
+                .iter()
+                .map(|evidence| DeclaredEvidenceItem {
+                    memory: evidence.memory.into_inner().to_string(),
+                    declared_by: evidence.declared_by.into_inner().to_string(),
+                })
+                .collect();
+            GoalVersionItem {
+                goal: project_goal(&ctx, row),
+                evidence_declared,
+            }
+        })
+        .collect();
+    Ok(GoalVersionsOutput {
+        handle: handle.to_string(),
+        versions,
+        has_more: next_cursor.is_some(),
+        next_cursor,
+    })
+}
+
+fn versions_fingerprint(handle: uuid::Uuid) -> String {
+    wire_cursor::fingerprint(&handle.to_string())
+}
+
+fn encode_versions_cursor(handle: uuid::Uuid, goal_id: GoalId) -> String {
+    GOAL_VERSIONS_CURSOR.encode(
+        &versions_fingerprint(handle),
+        &GoalVersionCursorPos {
+            goal_id: goal_id.into_inner(),
+        },
+    )
+}
+
+fn decode_versions_cursor(raw: &str, handle: uuid::Uuid) -> Result<QueryCursor, ToolError> {
+    let pos: GoalVersionCursorPos =
+        GOAL_VERSIONS_CURSOR.decode(&versions_fingerprint(handle), raw)?;
+    Ok(QueryCursor::Goal {
+        handle,
+        goal_id: GoalId::new(pos.goal_id),
     })
 }
 

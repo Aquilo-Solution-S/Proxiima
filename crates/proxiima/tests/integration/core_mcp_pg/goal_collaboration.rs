@@ -890,6 +890,32 @@ async fn goal_g4_guest_can_edit_exact_readable_goal_without_source_membership() 
         assert_eq!(final_goal["title"], "guest title");
         assert_eq!(final_goal["state"], "Achieved");
 
+        // S2: the guest's version list replays the owner's evidence at every
+        // version, as a pointer the guest still cannot open.
+        let guest_versions = env
+            .read_as(guest, &format!("proxiima://goal/{goal}/versions"))
+            .await
+            .map_err(|error| std::io::Error::other(format!("guest versions read: {error}")))?;
+        let versions = guest_versions["versions"]
+            .as_array()
+            .ok_or("guest versions")?;
+        assert_eq!(versions.len(), 5, "set, modify, pause, resume, achieve");
+        assert_eq!(versions[0]["goal"], achieved["handle"]);
+        for version in versions {
+            assert_eq!(version["evidence"], serde_json::json!([evidence]));
+            assert_eq!(
+                version["evidence_declared"],
+                serde_json::json!([{"memory": evidence, "declared_by": goal}])
+            );
+        }
+        assert!(!guest_versions.to_string().contains("private source body"));
+        assert!(
+            env.read_as(guest, &format!("proxiima://memory/{evidence}"))
+                .await
+                .is_err(),
+            "the replayed evidence stays a pointer"
+        );
+
         env.call(
             "core_goal",
             serde_json::json!({

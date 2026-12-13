@@ -88,6 +88,9 @@ mod unit_goal_work;
 #[path = "core_mcp_pg/goal_collaboration.rs"]
 mod goal_collaboration;
 
+#[path = "core_mcp_pg/goal_versions.rs"]
+mod goal_versions;
+
 #[path = "core_mcp_pg/unassigned_goals.rs"]
 mod unassigned_goals;
 

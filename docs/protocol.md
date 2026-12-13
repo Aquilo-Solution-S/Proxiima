@@ -508,6 +508,15 @@ version of its series the caller may read, from this store or from the store
 that issued the UUID, and the output's `handle` and `series` say which version
 and series that is.
 
+`proxiima://goal/{id}/versions{?limit,cursor}` lists a Goal series' versions,
+newest first, by its series `handle` or any version UUID. Each is the Goal as
+at that version, so its `evidence` is the replay up to it, and
+`evidence_declared` pairs each handle, in the same order, with the version
+whose row declared it (`declared_by`). The handles whose `declared_by` is the
+item's `goal` are what that version itself declared. It admits the caller as
+`proxiima://goal/{id}` does: a version the caller cannot read is not listed,
+and a series with none is `not_found`. Its cursor is bound to the series.
+
 Operation-specific schema and error variants remain in code. Retry only when
 the operation and its idempotency contract allow it; a transport disconnect
 does not prove that a write rolled back.

@@ -29,6 +29,7 @@ mod manifest_tests {
             protocol_resource::GOALS,
             protocol_resource::GOAL,
             protocol_resource::GOAL_SURROUNDINGS,
+            protocol_resource::GOAL_VERSIONS,
         ]);
         let actual = all_core_resources()
             .map(|resource| resource.scope_key)

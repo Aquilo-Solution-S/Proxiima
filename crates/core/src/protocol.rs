@@ -71,6 +71,7 @@ pub mod resource {
     pub const GOALS: &str = "resource:goals";
     pub const GOAL: &str = "resource:goal";
     pub const GOAL_SURROUNDINGS: &str = "resource:goal-surroundings";
+    pub const GOAL_VERSIONS: &str = "resource:goal-versions";
 }
 
 pub mod profile {

@@ -165,7 +165,7 @@ impl Env {
         .await
     }
 
-    async fn modify_goal(
+    pub(super) async fn modify_goal(
         &self,
         goal: &str,
         evidence: Option<&[&str]>,

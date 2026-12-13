@@ -1,0 +1,219 @@
+//! `proxiima://goal/{id}/versions`: a series' versions, each with the
+//! evidence replayed up to it and the version that declared each handle.
+
+use super::goal_evidence_kinds::{Env, handle_of};
+use proxiima::CoreMcpErrorKind;
+use proxiima_core::{OwnerId, UserId};
+use uuid::Uuid;
+
+type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+/// `(memory, declared_by)` pairs as the resource lists them.
+fn declared(pairs: &[(&str, &str)]) -> serde_json::Value {
+    serde_json::Value::Array(
+        pairs
+            .iter()
+            .map(|(memory, by)| serde_json::json!({"memory": memory, "declared_by": by}))
+            .collect(),
+    )
+}
+
+/// The `(goal, evidence, evidence_declared)` of each listed version.
+fn listed(
+    page: &serde_json::Value,
+) -> TestResult<Vec<(String, serde_json::Value, serde_json::Value)>> {
+    page["versions"]
+        .as_array()
+        .ok_or("versions")?
+        .iter()
+        .map(|version| {
+            Ok((
+                version["goal"].as_str().ok_or("goal")?.to_owned(),
+                version["evidence"].clone(),
+                version["evidence_declared"].clone(),
+            ))
+        })
+        .collect()
+}
+
+async fn step(env: &Env, args: serde_json::Value) -> TestResult<String> {
+    handle_of(&env.call("core_goal", args).await?)
+}
+
+/// S1 and S3 on the six-version series of storage test R2: set `[a,b]`,
+/// start, modify `[c]`, pause, resume, achieve `[a]`.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one series carries S1, S3 and the cursor binding together"
+)]
+async fn versions_list_each_version_with_its_replayed_and_declaring_evidence() {
+    if proxiima_pg_testkit::admin_url_or_skip().is_none() {
+        return;
+    }
+    let env = Env::new("proxiima_goal_versions")
+        .await
+        .expect("PG required for tests");
+    let result: TestResult<()> = async {
+        let a = env.remember("versions a").await?;
+        let b = env.remember("versions b").await?;
+        let c = env.remember("versions c").await?;
+        let target = env.interpret("versions motivation", &a).await?;
+        let created = env.set_goal(&[&a, &b], &target, "versions-set").await?;
+        let set = handle_of(&created)?;
+        let series = created["goal_handle"].as_str().ok_or("goal_handle")?.to_owned();
+        let started = step(
+            &env,
+            serde_json::json!({"action": "start", "goal": set, "idempotency_key": "versions-start"}),
+        )
+        .await?;
+
+        // S1: after start, both handles are listed as the first version's.
+        let after_start = env
+            .read(&format!("proxiima://goal/{series}/versions"))
+            .await?;
+        assert_eq!(after_start["handle"], series.as_str());
+        let from_set = declared(&[(&a, &set), (&b, &set)]);
+        assert_eq!(
+            listed(&after_start)?,
+            vec![
+                (started.clone(), serde_json::json!([a, b]), from_set.clone()),
+                (set.clone(), serde_json::json!([a, b]), from_set.clone()),
+            ]
+        );
+
+        let modified = handle_of(&env.modify_goal(&started, Some(&[&c]), "versions-modify").await?)?;
+        let paused = step(
+            &env,
+            serde_json::json!({
+                "action": "pause", "goal": modified, "pending": "keep",
+                "reason": "waiting", "idempotency_key": "versions-pause",
+            }),
+        )
+        .await?;
+        let resumed = step(
+            &env,
+            serde_json::json!({"action": "resume", "goal": paused, "idempotency_key": "versions-resume"}),
+        )
+        .await?;
+        let achieved = step(
+            &env,
+            serde_json::json!({
+                "action": "mark_achieved", "goal": resumed, "evidence": [a],
+                "idempotency_key": "versions-achieve",
+            }),
+        )
+        .await?;
+
+        // R2's replay, newest first.
+        let from_modify = declared(&[(&c, &modified)]);
+        let expected = vec![
+            (
+                achieved.clone(),
+                serde_json::json!([c, a]),
+                declared(&[(&c, &modified), (&a, &achieved)]),
+            ),
+            (resumed.clone(), serde_json::json!([c]), from_modify.clone()),
+            (paused.clone(), serde_json::json!([c]), from_modify.clone()),
+            (modified.clone(), serde_json::json!([c]), from_modify.clone()),
+            (started.clone(), serde_json::json!([a, b]), from_set.clone()),
+            (set.clone(), serde_json::json!([a, b]), from_set),
+        ];
+
+        // S3: pages of two, read by a version id; together they are R2's replay.
+        let mut seen = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut pages = 0;
+        loop {
+            let uri = match &cursor {
+                None => format!("proxiima://goal/{achieved}/versions?limit=2"),
+                Some(cursor) => format!("proxiima://goal/{set}/versions?limit=2&cursor={cursor}"),
+            };
+            let page = env.read(&uri).await?;
+            pages += 1;
+            let items = listed(&page)?;
+            assert!(items.len() <= 2, "page {pages} holds {}", items.len());
+            assert_eq!(items, expected[seen.len()..seen.len() + items.len()].to_vec());
+            seen.extend(items);
+            assert_eq!(page["has_more"], page["next_cursor"].is_string());
+            match page["next_cursor"].as_str() {
+                Some(next) => cursor = Some(next.to_owned()),
+                None => break,
+            }
+        }
+        assert_eq!(pages, 3);
+        assert_eq!(seen, expected);
+
+        // S1: the completion handle names the achieve version.
+        let newest = env
+            .read(&format!("proxiima://goal/{series}/versions?limit=1"))
+            .await?;
+        assert_eq!(newest["versions"][0]["state"], "Achieved");
+        assert_eq!(
+            newest["versions"][0]["evidence_declared"][1],
+            serde_json::json!({"memory": a, "declared_by": achieved})
+        );
+
+        // A cursor pages only the series it came from.
+        let cursor = newest["next_cursor"].as_str().ok_or("next_cursor")?;
+        let other = env.set_goal(&[&b], &target, "versions-other").await?;
+        let other = handle_of(&other)?;
+        let rebound = env
+            .read(&format!("proxiima://goal/{other}/versions?cursor={cursor}"))
+            .await
+            .expect_err("a cursor is bound to its series");
+        assert_eq!(rebound.kind(), CoreMcpErrorKind::InvalidInput);
+        Ok(())
+    }
+    .await;
+    env.shutdown().await;
+    result.expect("Goal versions failed");
+}
+
+/// A version id of another owner's Goal that the caller cannot read is
+/// refused as an unknown id is: no version is listed and nothing tells the
+/// two apart.
+#[tokio::test]
+async fn versions_of_a_goal_the_caller_cannot_read_are_not_found() {
+    if proxiima_pg_testkit::admin_url_or_skip().is_none() {
+        return;
+    }
+    let env = Env::new("proxiima_goal_versions_refused")
+        .await
+        .expect("PG required for tests");
+    let result: TestResult<()> = async {
+        let a = env.remember("refused evidence").await?;
+        let target = env.interpret("refused motivation", &a).await?;
+        let created = env.set_goal(&[&a], &target, "refused-set").await?;
+        let version = handle_of(&created)?;
+        let series = created["goal_handle"].as_str().ok_or("goal_handle")?;
+
+        let stranger = OwnerId::from(UserId::new(Uuid::now_v7()));
+        for id in [version.as_str(), series] {
+            let refused = env
+                .read_as(stranger, &format!("proxiima://goal/{id}/versions"))
+                .await
+                .expect_err("another owner's Goal is not listed");
+            assert_eq!(refused.kind(), CoreMcpErrorKind::NotFound, "{id}");
+            assert!(!refused.to_string().contains(&a), "{refused}");
+        }
+        let unknown = env
+            .read_as(
+                stranger,
+                &format!("proxiima://goal/{}/versions", Uuid::now_v7()),
+            )
+            .await
+            .expect_err("an unknown Goal is not listed");
+        assert_eq!(unknown.kind(), CoreMcpErrorKind::NotFound);
+
+        // The owner reads the same id.
+        let own = env
+            .read(&format!("proxiima://goal/{version}/versions"))
+            .await?;
+        assert_eq!(own["versions"][0]["goal"], version.as_str());
+        Ok(())
+    }
+    .await;
+    env.shutdown().await;
+    result.expect("Goal versions refusal failed");
+}
