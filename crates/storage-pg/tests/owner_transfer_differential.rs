@@ -21,12 +21,23 @@
 //! source is entitled to keep. Both halves are dumped: the whole database,
 //! every owner in it.
 //!
-//! Determinism comes from two choices. The second is where this file departs
+//! Determinism comes from three choices. The second is where this file departs
 //! from `owner_erase_differential`, at a cost stated below.
 //!
 //! Every uuid and timestamp is replaced by an order-of-first-appearance
 //! token, so values freshly generated on every run still compare. That is
 //! the same.
+//!
+//! The third is the same as there too: this suite owns its process (#866,
+//! after #863). A timestamp token stands for one distinct instant, so the
+//! golden pins which values are the same instant. That needs every admission
+//! to get its own millisecond. Any test in the same process that writes a
+//! successor of a head stamped in the future raises the process-wide memory
+//! id generator (`Proxiima.Identity.monotonicMint`), every later id takes the
+//! next counter value inside that one millisecond, and the corpus's
+//! timestamps collapse into one token. Numbering each occurrence instead
+//! would drop the aliasing the golden pins, so the suite runs in a binary of
+//! its own rather than in the library's unit-test binary.
 //!
 //! The dump is `ORDER BY ctid`, but the COMPARISON is per-relation
 //! order-independent: two dumps are equal when every relation holds the same
@@ -116,10 +127,6 @@
 
 use std::collections::BTreeMap;
 
-use crate::PgStorage;
-use crate::core_pg_sidecars;
-use crate::test_fixtures::{create_core_db, repoint_content};
-use crate::verbs::memory_timeseries::ingest_fact_timeseries;
 use proxiima_core::storage_ports::OwnerWritePermit;
 use proxiima_core::verbs::fact_ingest::FactWriteCommand;
 use proxiima_core::{
@@ -127,6 +134,10 @@ use proxiima_core::{
     SchemaVersion, SidecarPayload, UserId,
 };
 use proxiima_pg_testkit::{db_url, drop_db};
+use proxiima_storage_pg::PgStorage;
+use proxiima_storage_pg::test_fixtures::{
+    admit_fact_with_sidecar, create_core_db, insert_delegated_grant, repoint_content,
+};
 use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -153,7 +164,6 @@ pub struct Corpus {
     /// asserted by the golden rather than by a caller of this field. Kept
     /// because the corpus's third participant is part of what the gate says
     /// it covers.
-    #[expect(dead_code, reason = "seeded participant, asserted through the dump")]
     pub bystander: OwnerId,
     /// Stable baseline labels for the upload ids that actually mint objects.
     /// The live rows use canonical `objects/<upload_id>` locators; only the
@@ -201,13 +211,15 @@ fn note(title: &str) -> SidecarPayload {
     })
 }
 
-/// The production write: the production admission phases, composed by
-/// `ingest_fact_timeseries`, for the admission and
-/// `insert_memory_sidecar` for the payload, which is where the generated
-/// projection statement runs. Hand-INSERTing would leave the projection
-/// leg unwitnessed.
+/// The production write: the production admission phases for the admission
+/// and the registry's `insert_memory_sidecar` for the payload, which is where
+/// the generated projection statement runs. Hand-INSERTing would leave the
+/// projection leg unwitnessed. Both are crate-private, so the pair is
+/// reached through the one testkit helper that composes them; the write port
+/// (`ingest_authorized_fact`) stamps a writer and a content row per payload
+/// that the pinned baseline does not have.
 async fn write_note(
-    pool: &PgPool,
+    pg: &PgStorage,
     owner: OwnerId,
     source: Option<(&str, &str)>,
     handle: Option<Uuid>,
@@ -215,34 +227,20 @@ async fn write_note(
     title: &str,
     _call_log: bool,
 ) -> Result<(MemoryId, Uuid), Box<dyn std::error::Error>> {
-    let mut tx = pool.begin().await?;
-    let write = draft(source, handle, blob_id);
+    let mut tx = pg.pool_for_tests().begin().await?;
     // `call_log` admissions carry a hand-written `RetainAtSource` row below,
     // and a sidecar row the memory does not declare is one no verb reaches.
     let tables = vec![AGENT_NOTE.to_owned()];
-    let outcome = ingest_fact_timeseries(
+    let (memory_id, handle) = admit_fact_with_sidecar(
         &mut tx,
-        crate::verbs::memory_timeseries::MemoryAdmissionDraft {
-            store_number: 1,
-            natural_key: None,
-            owner: &owner,
-            writer: crate::test_fixtures::writer(),
-            draft: &write,
-            origins: &[],
-            references: &[],
-            sidecar_tables: &tables,
-            scopes: &[],
-            reads: &proxiima_core::BoundReadSet::default(),
-        },
-        None,
+        owner,
+        &draft(source, handle, blob_id),
+        &note(title),
+        &tables,
     )
     .await?;
-    core_pg_sidecars()
-        .writing(&write)
-        .insert_memory_sidecar(&mut tx, outcome.memory_id, &note(title))
-        .await?;
     tx.commit().await?;
-    Ok((outcome.memory_id, outcome.handle))
+    Ok((memory_id, handle))
 }
 
 async fn owner_row(pool: &PgPool, owner: OwnerId, kind: &str) -> Result<(), sqlx::Error> {
@@ -369,7 +367,8 @@ async fn forget_row(pool: &PgPool, t: Uuid, at: &str) -> Result<(), Box<dyn std:
 /// arm reachable — it is the other owner whose live series names shared
 /// bytes — and every row of its is a row both implementations must leave
 /// exactly alone.
-pub async fn seed(pool: &PgPool) -> Result<Corpus, Box<dyn std::error::Error>> {
+pub async fn seed(pg: &PgStorage) -> Result<Corpus, Box<dyn std::error::Error>> {
+    let pool = pg.pool_for_tests();
     let source = OwnerId::from(UserId::new(Uuid::now_v7()));
     let destination = OwnerId::from(GroupId::new(Uuid::now_v7()));
     let bystander = OwnerId::from(UserId::new(Uuid::now_v7()));
@@ -406,7 +405,7 @@ pub async fn seed(pool: &PgPool) -> Result<Corpus, Box<dyn std::error::Error>> {
         ("mount", blob_mount),
     ] {
         let (first, handle) = write_note(
-            pool,
+            pg,
             source,
             Some(("src-a", &format!("{n}-1"))),
             None,
@@ -416,7 +415,7 @@ pub async fn seed(pool: &PgPool) -> Result<Corpus, Box<dyn std::error::Error>> {
         )
         .await?;
         let (second, _) = write_note(
-            pool,
+            pg,
             source,
             Some(("src-a", &format!("{n}-2"))),
             Some(handle),
@@ -426,7 +425,7 @@ pub async fn seed(pool: &PgPool) -> Result<Corpus, Box<dyn std::error::Error>> {
         )
         .await?;
         let (third, _) = write_note(
-            pool,
+            pg,
             source,
             Some(("src-a", &format!("{n}-3"))),
             Some(handle),
@@ -510,7 +509,7 @@ pub async fn seed(pool: &PgPool) -> Result<Corpus, Box<dyn std::error::Error>> {
 
     // ── The source's OTHER series: never named by a transfer ────────────
     let (kept, _) = write_note(
-        pool,
+        pg,
         source,
         Some(("src-b", "kept-1")),
         None,
@@ -524,7 +523,7 @@ pub async fn seed(pool: &PgPool) -> Result<Corpus, Box<dyn std::error::Error>> {
 
     // ── The bystander: names the mount blob from a live series ──────────
     let (bystander_t, _) = write_note(
-        pool,
+        pg,
         bystander,
         Some(("src-a", "bystander-1")),
         None,
@@ -549,7 +548,7 @@ pub async fn seed(pool: &PgPool) -> Result<Corpus, Box<dyn std::error::Error>> {
         .execute(pool)
         .await?;
     }
-    crate::test_fixtures::insert_delegated_grant(
+    insert_delegated_grant(
         pool,
         Uuid::now_v7(),
         source.into_inner(),
@@ -1143,7 +1142,7 @@ async fn transfer_differential() {
     let result: Result<(), Box<dyn std::error::Error>> = async {
         let pg = boot(&url).await?;
         let pool = pg.pool_for_tests();
-        let corpus = seed(pool).await?;
+        let corpus = seed(&pg).await?;
         // Every source series carries a publication position before the
         // transfer. The dump skips the counter, so the golden file holds.
         let source = Uuid::from(corpus.source);
@@ -1169,7 +1168,7 @@ async fn transfer_differential() {
         }
         // The original transfer receipt includes 0065's additional Goal schema
         // stamp and empty evolution tables; every original column stays pinned.
-        let golden = include_str!("../../tests/golden/owner_transfer.txt");
+        let golden = include_str!("golden/owner_transfer.txt");
         assert_eq!(
             by_relation(&actual),
             by_relation(golden),

@@ -930,6 +930,48 @@ pub const fn writer() -> proxiima_core::WriterAttribution {
     }
 }
 
+/// One Fact admitted through the production admission phases
+/// (`ingest_fact_timeseries`), with its payload written by
+/// `PgSidecarWriter::insert_memory_sidecar`, which is where the generated
+/// projection statement runs. For a suite outside the crate that must not
+/// hand-INSERT the sidecar row, and whose pinned baseline fixes the rows
+/// this path writes: the write port stamps a writer and a content row of its
+/// own per payload. Returns the new version's id and its series handle.
+///
+/// # Errors
+///
+/// Storage errors from the admission or the sidecar write.
+pub async fn admit_fact_with_sidecar(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    owner: OwnerId,
+    command: &FactWriteCommand,
+    payload: &proxiima_core::SidecarPayload,
+    sidecar_tables: &[String],
+) -> Result<(MemoryId, Uuid), StorageError> {
+    let outcome = crate::verbs::memory_timeseries::ingest_fact_timeseries(
+        tx,
+        crate::verbs::memory_timeseries::MemoryAdmissionDraft {
+            store_number: 1,
+            natural_key: None,
+            owner: &owner,
+            writer: writer(),
+            draft: command,
+            origins: &[],
+            references: &[],
+            sidecar_tables,
+            scopes: &[],
+            reads: &proxiima_core::BoundReadSet::default(),
+        },
+        None,
+    )
+    .await?;
+    crate::core_pg_sidecars()
+        .writing(command)
+        .insert_memory_sidecar(tx, outcome.memory_id, payload)
+        .await?;
+    Ok((outcome.memory_id, outcome.handle))
+}
+
 /// A Content row for `(owner, schema_id, content_hash)`, written the way an
 /// admission writes it (`crate::verbs::content::ensure_content`); an
 /// existing row for the same triple is reused. Returns its `content_id`.
