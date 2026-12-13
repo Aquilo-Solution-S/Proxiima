@@ -85,6 +85,8 @@ proceed directly.
 
 Run focused checks during iteration and the complete gates before pushing.
 Report skipped checks explicitly.
+The upgrade-notes checks run `git cliff` at the version the
+[CI workflow](https://github.com/Aquilo-Solution-S/proxiima/blob/main/.github/workflows/ci.yml) installs.
 Set `PROXIIMA_TEST_PG_URL` to your disposable PostgreSQL server. [Development bootstrap](get-started.md#1-boot-postgres)
 
 ```sh
@@ -101,6 +103,7 @@ python3 scripts/check-migrations.py --self-test
 python3 scripts/check-migrations.py
 python3 scripts/check-doc-links.py
 python3 scripts/check-upgrade-notes.py --self-test
+python3 scripts/check-upgrade-notes.py --range origin/main..HEAD
 python3 scripts/check-release-version.py --self-test
 python3 scripts/check-release-version.py
 python3 scripts/check-architecture-guardrails.py --self-test

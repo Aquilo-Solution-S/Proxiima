@@ -14,17 +14,19 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+CONFIG = ROOT / "cliff.toml"
 
 
-def cliff(*arguments: str, candidate: bool = False) -> str:
+def cliff(*arguments: str, candidate: bool = False, config: Path = CONFIG) -> str:
     env = os.environ.copy()
     if candidate:
         env["GIT_CLIFF__GIT__PROTECT_BREAKING_COMMITS"] = "true"
         env["GIT_CLIFF__GIT__FILTER_COMMITS"] = "false"
     return subprocess.run(
-        ["git", "cliff", "--offline", "--config", str(ROOT / "cliff.toml"), *arguments],
+        ["git", "cliff", "--offline", "--config", str(config), *arguments],
         cwd=ROOT, env=env, text=True, capture_output=True, check=True,
     ).stdout
 
@@ -44,8 +46,10 @@ def written_message(commit: dict) -> str:
 
 
 def starts_trailer(line: str) -> bool:
-    # Treat scheme:// as a URI, including host-defined schemes. Resolve
-    # ambiguous //host values in favor of Upgrade and Reviewed-on trailers.
+    # Any line that starts `word:` (not `word::`) or `word #` reads as a
+    # trailer, so in prose such a line also ends an Upgrade paragraph. Treat
+    # scheme:// as a URI, including host-defined schemes. Resolve ambiguous
+    # //host values in favor of Upgrade and Reviewed-on trailers.
     if re.match(r"[A-Za-z][A-Za-z0-9+.-]*://", line):
         return line.lower().startswith(("upgrade:", "reviewed-on:"))
     return re.match(r"(?:[\w-]+|BREAKING CHANGE)(?::(?!:)| #)", line) is not None
@@ -101,6 +105,44 @@ def upgrade_error(commit: dict) -> str | None:
     return None
 
 
+def breaking(message: str) -> bool:
+    # What the conventional parser reads as breaking: a `type(scope)!:`
+    # subject or a BREAKING CHANGE footer. A footer line quoted mid-body also
+    # counts here; that commit is refused only if git-cliff dropped it.
+    return (re.match(r"[^\s(:!]+(?:\([^()\n]*\))?!:", message) is not None
+            or re.search(r"^BREAKING[ -]CHANGE(?::| #)", message, re.MULTILINE) is not None)
+
+
+def range_failures(commit_range: str, squashes: list[str], config: Path = CONFIG) -> list[str]:
+    """Check every breaking commit in the range and every modelled squash.
+
+    git-cliff skips a commit whose preprocessor fails, warns, and exits 0, so
+    each breaking commit `git log` lists must also be in the context.
+    The candidate settings keep every breaking commit a parser would skip.
+    """
+    arguments = ["--context"]
+    for message in squashes:
+        arguments += ["--with-commit", message]
+    context = json.loads(cliff(*arguments, "--", commit_range, candidate=True, config=config))
+    failures = validate(context)
+    listed = [commit for release in context for commit in release["commits"]]
+    ids = {commit["id"] for commit in listed}
+    log = subprocess.run(
+        ["git", "log", "-z", "--format=%H%n%B", commit_range, "--"],
+        cwd=ROOT, text=True, capture_output=True, check=True,
+    ).stdout
+    missing = "breaking commit is missing from git-cliff's context (did a commit preprocessor fail?)"
+    for entry in filter(None, log.split("\0")):
+        sha, _, message = entry.partition("\n")
+        if breaking(message) and sha not in ids:
+            failures.append(f"{sha[:7]} {message.partition(chr(10))[0]}: {missing}")
+    # A --with-commit message enters the context without an id.
+    injected = sum(commit["id"] == "" for commit in listed)
+    for message in [message for message in squashes if breaking(message)][injected:]:
+        failures.append(f"--with-commit {message.partition(chr(10))[0]}: {missing}")
+    return failures
+
+
 # `Proxiima.Repository.renderUpgrade` and `Proxiima.Repository.breaking_upgrade_requires_complete_notes`.
 def validate(releases: list[dict]) -> list[str]:
     failures = []
@@ -109,7 +151,7 @@ def validate(releases: list[dict]) -> list[str]:
             if not commit["breaking"]:
                 continue
             if error := upgrade_error(commit):
-                failures.append(f'{commit["id"][:7]} {commit["message"]}: {error}')
+                failures.append(f'{commit["id"][:7] or "--with-commit"} {commit["message"]}: {error}')
     return failures
 
 
@@ -265,7 +307,20 @@ def self_test() -> None:
     unmatched = cliff("--unreleased", "--with-commit",
                       "feat(core)!: fixture unmatched\n\nUpgrade: run `a <b> and <c>.")
     assert "- run `a &lt;b> and &lt;c>.\n" in unmatched, unmatched
-    print("upgrade notes: parser, breaking-only rendering, continuation, unindented paragraph, missing, empty, empty-squash, two-note and squash footer fixtures passed")
+    # git-cliff skips a commit whose preprocessor fails and still exits 0.
+    planted = CONFIG.read_text().replace(
+        "replace_command = 'python3 ", "replace_command = 'exit 3; python3 ", 1)
+    assert "exit 3" in planted
+    note = "feat(core)!: fixture preprocessor\n\nUpgrade: Rebuild."
+    with tempfile.TemporaryDirectory() as directory:
+        failing = Path(directory) / "cliff.toml"
+        failing.write_text(planted)
+        skipped = range_failures("HEAD..HEAD", [note], config=failing)
+    assert len(skipped) == 1 and "missing from git-cliff's context" in skipped[0], skipped
+    assert not range_failures("HEAD..HEAD", [note])
+    assert breaking("feat(core)!: x") and breaking("fix: x\n\nBREAKING CHANGE: y")
+    assert not breaking("feat(core): x\n\n* feat(core)!: squashed bullet")
+    print("upgrade notes: failing preprocessor, parser, breaking-only rendering, continuation, unindented paragraph, missing, empty, empty-squash, two-note and squash footer fixtures passed")
 
 
 def main() -> int:
@@ -274,14 +329,18 @@ def main() -> int:
     mode.add_argument("--self-test", action="store_true")
     mode.add_argument("--range", dest="commit_range", metavar="BASE..TIP")
     mode.add_argument("--keep-upgrade-paragraphs", action="store_true")
+    parser.add_argument("--with-commit", action="append", default=[], metavar="MESSAGE",
+                        help="with --range: also check this message, such as a modelled squash")
     args = parser.parse_args()
+    if args.with_commit and not args.commit_range:
+        parser.error("--with-commit requires --range")
     try:
         if args.keep_upgrade_paragraphs:
             sys.stdout.write(keep_upgrade_paragraphs(sys.stdin.read()))
         elif args.self_test:
             self_test()
         else:
-            failures = validate(json.loads(cliff("--context", "--", args.commit_range, candidate=True)))
+            failures = range_failures(args.commit_range, args.with_commit)
             if failures:
                 print("\n".join(failures), file=sys.stderr)
                 return 1
