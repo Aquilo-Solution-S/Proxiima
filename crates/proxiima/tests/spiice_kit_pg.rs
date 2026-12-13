@@ -435,6 +435,10 @@ async fn write_and_read_a_note<F: SpiiceApp + 'static>(db: &SplitRoleDb, expect:
         .expect(expect);
 
     let authz = group_authz(owner);
+    let admin = sqlx::PgPool::connect(&db.admin_url()).await.unwrap();
+    proxiima::testkit::store_sealed_memberships(&admin, &authz)
+        .await
+        .expect("the caller is stored as the owner's admin");
     let runtime = sqlx::PgPool::connect(db.runtime_url()).await.unwrap();
     let notebook_id = register_notebook(
         &runtime,

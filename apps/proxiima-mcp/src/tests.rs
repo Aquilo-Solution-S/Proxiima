@@ -1554,12 +1554,32 @@ async fn spawn_route_gateway(
     (addr, requests, server)
 }
 
+/// Seed one note into each Group of `owners`, written by an admin whose
+/// membership is stored, as the commit reads it again.
 async fn seed_owner_notes(
+    admin: &sqlx::PgPool,
     runtime_url: &str,
     env: &[(&str, String)],
     owners: &[(proxiima::OwnerId, &str)],
 ) {
     let subject = proxiima::UserId::new(uuid::Uuid::now_v7());
+    proxiima_storage_pg::test_fixtures::create_user(admin, subject)
+        .await
+        .expect("seed user");
+    for &(owner, _) in owners {
+        let group = owner.as_group();
+        proxiima_storage_pg::test_fixtures::create_group(admin, group)
+            .await
+            .expect("seed group");
+        proxiima_storage_pg::test_fixtures::add_member(
+            admin,
+            group,
+            subject,
+            proxiima_core::Relation::Admin,
+        )
+        .await
+        .expect("seed membership");
+    }
     let seeded = maintenance_app(runtime_url.to_owned(), pairs(env))
         .into_app()
         .build()
@@ -1618,6 +1638,7 @@ async fn maintain_embeddings_reconciles_each_owner_through_the_configured_router
     let owner_a = proxiima::company_owner(uuid::Uuid::now_v7());
     let owner_b = proxiima::company_owner(uuid::Uuid::now_v7());
     seed_owner_notes(
+        &admin,
         db.runtime_url(),
         &base_env,
         &[(owner_a, "alpha note"), (owner_b, "beta note")],
@@ -1780,7 +1801,13 @@ async fn maintain_embeddings_stops_before_writing_when_lease_transfers_during_ro
     .expect("migrate");
 
     let owner = proxiima::company_owner(uuid::Uuid::now_v7());
-    seed_owner_notes(db.runtime_url(), &base_env, &[(owner, "alpha note")]).await;
+    seed_owner_notes(
+        &admin,
+        db.runtime_url(),
+        &base_env,
+        &[(owner, "alpha note")],
+    )
+    .await;
     let entity_id: uuid::Uuid =
         sqlx::query_scalar("SELECT t FROM proxiima_core.live_memory WHERE owner_id = $1 LIMIT 1")
             .bind(owner.into_inner())

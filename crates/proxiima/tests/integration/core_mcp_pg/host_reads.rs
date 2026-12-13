@@ -491,7 +491,7 @@ async fn erase_of_a_read_target_or_its_writer_leaves_no_dangling_pin() {
         let built = boot(&runtime_url, &platform_url, personal).await?;
         super::erased_targets::register_abandoned_group(&platform_url, group_id).await?;
         let tools = built.host().core_mcp_tools();
-        let authz = space_authz(personal, vec![personal, group], Role::admin());
+        let authz = super::stored(split_db.name(), space_authz(personal, vec![personal, group], Role::admin())).await?;
         let shared = server_issued_group_space_selector(&tools, authz.clone(), personal).await;
         let remember = |authz: AuthzContext, space: Option<&str>, title: &str| {
             let mut args = serde_json::json!({"title": title, "body": title, "tags": []});
@@ -535,7 +535,13 @@ async fn erase_of_a_read_target_or_its_writer_leaves_no_dangling_pin() {
             "control: the group writer's read pin is visible under neighbor_edges=all before the erase: {before}"
         );
 
-        super::erased_targets::erase_group(built.host().engine(), group_id).await?;
+        super::erased_targets::erase_group(
+            built.host().engine(),
+            split_db.name(),
+            group_id,
+            &authz,
+        )
+        .await?;
 
         let writer = read(format!(
             "proxiima://memory/{personal_writer}?neighbor_edges=all"

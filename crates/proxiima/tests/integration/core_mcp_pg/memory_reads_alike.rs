@@ -41,7 +41,11 @@ async fn a_memory_reads_the_same_from_search_and_by_id() {
             .build()
             .await?;
         let tools = built.host().core_mcp_tools();
-        let authz = space_authz(personal, vec![personal, group], Role::admin());
+        let authz = super::stored(
+            split_db.name(),
+            space_authz(personal, vec![personal, group], Role::admin()),
+        )
+        .await?;
         let shared = server_issued_group_space_selector(&tools, authz.clone(), personal).await;
         assert_eq!(shared, group.to_string());
         let call = |name: &'static str, args: serde_json::Value| {
@@ -219,7 +223,11 @@ async fn lineage_think_and_recall_name_each_memorys_own_space() {
             .build()
             .await?;
         let tools = built.host().core_mcp_tools();
-        let authz = space_authz(personal, vec![personal, group], Role::admin());
+        let authz = super::stored(
+            split_db.name(),
+            space_authz(personal, vec![personal, group], Role::admin()),
+        )
+        .await?;
         let shared = server_issued_group_space_selector(&tools, authz.clone(), personal).await;
         let call = |name: &'static str, args: serde_json::Value| {
             call_test_model_tool(&tools, authz.clone(), personal, name, args)

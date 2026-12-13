@@ -263,9 +263,10 @@ async fn owe_an_erase(
             .await,
     )
     .await?;
-    proxiima_storage_pg::test_fixtures::create_group(admin, group).await?;
     let store = first.blobs().expect("configured store").clone();
     let authz = host_context(owner, AuthPath::HostBearer);
+    // The bearer's admin role is stored membership, read again at commit.
+    proxiima::testkit::store_sealed_memberships(admin, &authz).await?;
     let prepared = store
         .prepare_upload(
             &authz,
@@ -293,6 +294,8 @@ async fn owe_an_erase(
     // ... and is erased by a process with no object store, so the erase
     // can only owe the bytes.
     let eraser = described("boot", app(database, owner).await?.build().await).await?;
+    // Its only member leaves, so the Group may be erased.
+    proxiima::testkit::leave_sealed_memberships(admin, &authz).await?;
     eraser
         .host()
         .engine()

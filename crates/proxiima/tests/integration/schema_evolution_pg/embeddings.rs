@@ -1,6 +1,7 @@
 use super::*;
 
 use proxiima::spiice::SpiiceBundle;
+use proxiima_core::Role;
 use proxiima_core::payload::SearchProjectionColumnKind;
 use proxiima_core::spiice::{BandComparability, ProjectionSpec, RankSource};
 use proxiima_core::spiice::{EmbedUnit, EmbeddingRecipe, SLOT_DEFAULT};
@@ -961,8 +962,9 @@ async fn a_transfer_drops_a_claim_outside_the_destinations_route() {
     seed_derived_rows(&admin, seeded.owner, seeded.ids[0], "processing")
         .await
         .unwrap();
-    let destination = OwnerId::new(Uuid::now_v7());
-    proxiima_storage_pg::test_fixtures::create_user(&admin, UserId::new(destination.into_inner()))
+    // A Group the caller administers through stored membership.
+    let destination = OwnerId::from(proxiima_core::GroupId::new(Uuid::now_v7()));
+    proxiima_storage_pg::test_fixtures::create_group(&admin, destination.as_group())
         .await
         .unwrap();
     let mut registry = SpiiceRegistry::new();
@@ -998,6 +1000,9 @@ async fn a_transfer_drops_a_claim_outside_the_destinations_route() {
         [(destination, Role::admin())],
         AuthPath::HostBearer,
     ));
+    proxiima::testkit::store_sealed_memberships(&admin, &authz)
+        .await
+        .expect("the caller is stored as the Group's admin");
     engine
         .transfer_to_owner(
             &authz,

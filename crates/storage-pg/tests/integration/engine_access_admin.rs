@@ -278,8 +278,9 @@ async fn access_admin_membership_and_transfer_require_manage_not_just_write() ->
     assert_eq!(w.owner_of(entity).await?, group_owner, "nothing moved");
 
     // manage == true (Role::admin) passes both gates and the writes land;
-    // the source role is stored membership, re-read as the transfer commits.
+    // both roles are stored membership, re-read as the transfer commits.
     add_member(w.pg.pool_for_tests(), group, caller, Relation::Admin).await?;
+    add_member(w.pg.pool_for_tests(), destination, caller, Relation::Admin).await?;
     let admin_authz = holding(
         caller,
         [

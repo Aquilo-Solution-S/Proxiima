@@ -10,12 +10,11 @@ use proxiima_core::verbs::goal_write::{
 };
 use proxiima_core::verbs::query::SidecarAtom;
 use proxiima_core::{
-    AuthorDerivedOutcome, AuthorDerivedRequest, ColdObjectStore, GroupId, MembershipRow, MemoryId,
+    AuthorDerivedOutcome, AuthorDerivedRequest, ColdObjectStore, MembershipRow, MemoryId,
     StorageError, UserId,
 };
 use sqlx::{Postgres, Transaction};
 
-use crate::access::role_columns::RoleColumns;
 use crate::error::map_err;
 use crate::pg_enums::PgMemoryKind;
 use crate::sidecars::PgSidecarRegistryFrozen;
@@ -80,42 +79,17 @@ impl<'connection> PgHostStateSession<'_, 'connection> {
                 "host-state authority read scope has expired".into(),
             ));
         }
-        // Fence the unit's authenticated subject as a person.
-        let subject = scope.subject();
-        let rows = sqlx::query_as::<_, AuthorityRow>(
-            "SELECT group_id, read_ceiling, write_ceiling, goal_access, administers, manage
-               FROM proxiima_core.read_subject_authority($1)",
-        )
-        .bind(subject.into_inner())
-        .fetch_all(&mut **self.tx)
-        .await
-        .map_err(crate::error::map_err)?;
+        let memberships = crate::owner_scope::subject_authority(self.tx, scope).await?;
         if scope.is_expired() {
             return Err(StorageError::ConstraintViolation(
                 "host-state authority read scope has expired".into(),
             ));
         }
-        let memberships = rows
-            .into_iter()
-            .map(|row| {
-                Ok(MembershipRow {
-                    group: GroupId::new(row.group_id),
-                    role: row.role.role()?,
-                })
-            })
-            .collect::<Result<Vec<_>, StorageError>>()?;
         Ok(SubjectMemberships {
-            subject,
+            subject: scope.subject(),
             memberships,
         })
     }
-}
-
-#[derive(sqlx::FromRow)]
-struct AuthorityRow {
-    group_id: uuid::Uuid,
-    #[sqlx(flatten)]
-    role: RoleColumns,
 }
 
 /// A read-only snapshot of one authenticated subject's memberships.
@@ -164,9 +138,32 @@ struct PgWriteSession {
     /// fences of its Goal's and sources' Owners from begin, and every write
     /// or advisory lock of the session takes one.
     holds_locks: bool,
+    /// The Group roles this session's memory writes were admitted on, which
+    /// `commit` reads again (`Proxiima.OwnerAuthority.recheckedAtCommit`).
+    membership: Vec<crate::platform_scope::MembershipRole>,
 }
 
 impl PgWriteSession {
+    /// Keep what a memory write on `permit` needs of the caller's Group role
+    /// when the session commits. A Goal work permit adds nothing: its unit
+    /// read the membership when it began, under fences it holds through
+    /// commit (`verbs::goal_write::authority::begin_goal_work`).
+    fn keep_membership_needs(&mut self, permit: &OwnerWritePermit) {
+        if permit.authority() == proxiima_core::storage_ports::WriteAuthority::GoalWork {
+            return;
+        }
+        let Some(mut needs) = crate::platform_scope::MembershipRole::for_owner_write(permit) else {
+            return;
+        };
+        for kept in &mut self.membership {
+            match kept.join(needs) {
+                None => return,
+                Some(other) => needs = other,
+            }
+        }
+        self.membership.push(needs);
+    }
+
     fn tx_mut(&mut self) -> Result<&mut Transaction<'static, Postgres>, StorageError> {
         self.tx.as_mut().ok_or_else(|| {
             StorageError::Internal("write session transaction is no longer open".into())
@@ -425,6 +422,7 @@ impl WriteSessionFactory for PgStorage {
             route_revision_held: vec![*permit.owner()],
             fact_writes: verbs::fact_ingest::SessionWriteCache::default(),
             holds_locks: true,
+            membership: Vec::new(),
         }))
     }
 }
@@ -455,6 +453,7 @@ impl PgStorage {
             route_revision_held: Vec::new(),
             fact_writes: verbs::fact_ingest::SessionWriteCache::default(),
             holds_locks,
+            membership: Vec::new(),
         }
     }
 }
@@ -533,6 +532,7 @@ impl WriteSession for PgWriteSession {
         embedding_spaces: &proxiima_core::WriteSpaces,
     ) -> Result<FactIngestOutcome, StorageError> {
         let owner = *authorized.owner_write_permit().owner();
+        self.keep_membership_needs(authorized.owner_write_permit());
         // An identical route an earlier Fact of this session admitted holds
         // what `hold_route_revision` would take.
         if !self.fact_writes.route_admitted(&owner, embedding_spaces) {
@@ -608,6 +608,7 @@ impl WriteSession for PgWriteSession {
         req: &AuthorDerivedRequest<'_>,
         permit: &OwnerWritePermit,
     ) -> Result<AuthorDerivedOutcome, StorageError> {
+        self.keep_membership_needs(permit);
         self.hold_route_revision(*permit.owner(), Some(req.queued_spaces))
             .await?;
         let draft = verbs::derive_append::DerivedDraft::from_request(req, self.store_number);
@@ -764,6 +765,7 @@ impl WriteSession for PgWriteSession {
         permit: &OwnerWritePermit,
         memory_id: MemoryId,
     ) -> Result<(), StorageError> {
+        self.keep_membership_needs(permit);
         self.hold_route_revision(*permit.owner(), None).await?;
         let owner = permit.owner();
         let owner_id = owner.into_inner();
@@ -880,6 +882,9 @@ impl WriteSession for PgWriteSession {
             if let Some(membership) = &state.membership {
                 membership.admit(&mut tx).await?;
             }
+        }
+        for membership in &session.membership {
+            membership.admit(&mut tx).await?;
         }
         crate::write_wake::commit(tx).await?;
         // After commit and never before: a rollback after an object delete

@@ -431,6 +431,7 @@ impl TwoOwnerFixture {
         let shared_space =
             server_issued_group_space_selector(&tools, authz.clone(), personal).await;
         let admin_pool = sqlx::PgPool::connect(&db_url(db_name)).await?;
+        proxiima::testkit::store_sealed_memberships(&admin_pool, &authz).await?;
         Ok(Self {
             built,
             tools,

@@ -112,6 +112,9 @@ async fn recall_output_reports_resolved_space_including_when_empty() {
         .expect("host builds");
     let tools = built.host().core_mcp_tools();
     let authz = space_authz(personal, vec![personal, shared], Role::admin());
+    let authz = super::stored(split_db.name(), authz)
+        .await
+        .expect("roles stored");
     let call = |owner, tool: &'static str, args| {
         call_test_model_tool(&tools, authz.clone(), owner, tool, args)
     };

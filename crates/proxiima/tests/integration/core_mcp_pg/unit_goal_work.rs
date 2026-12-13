@@ -53,7 +53,8 @@ async fn an_episode_goal_follows_goal_work_not_administration() {
             0,
         )
         .await?;
-        seed_group_membership(&pg, &group, Relation::Viewer, &worker).await;
+        // Editor covers the sealed Fact writes the commit re-reads.
+        seed_group_membership(&pg, &group, Relation::Editor, &worker).await;
         seed_group_membership(&pg, &group, Relation::Ingest, &ingest).await;
         let fact_worker =
             Role::new(AccessCeiling::Fact, AccessCeiling::Fact)?.with_goals(GoalAccess::Works);

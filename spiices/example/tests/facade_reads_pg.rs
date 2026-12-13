@@ -23,6 +23,10 @@ async fn a_receipt_is_read_on_the_caller_transaction_and_a_unit_has_no_job_row()
         .await
         .expect("the example boots");
     let authz = group_authz(owner);
+    let admin = sqlx::PgPool::connect(&db.admin_url()).await.unwrap();
+    proxiima::testkit::store_sealed_memberships(&admin, &authz)
+        .await
+        .expect("the admin role is stored membership");
     let scope = authz.owner_scope().expect("owner scope");
     let runtime = sqlx::PgPool::connect(db.runtime_url()).await.unwrap();
     let notebook_id = register_notebook(&runtime, scope, owner, "inbox")
@@ -116,6 +120,10 @@ async fn the_typed_owner_reads_are_spiice_names_on_the_caller_transaction() {
         .await
         .expect("the example boots");
     let authz = group_authz(owner);
+    let admin = sqlx::PgPool::connect(&db.admin_url()).await.unwrap();
+    proxiima::testkit::store_sealed_memberships(&admin, &authz)
+        .await
+        .expect("the admin role is stored membership");
     let scope = authz.owner_scope().expect("owner scope");
     let runtime = sqlx::PgPool::connect(db.runtime_url()).await.unwrap();
     let notebook_id = register_notebook(&runtime, scope, owner, "inbox")

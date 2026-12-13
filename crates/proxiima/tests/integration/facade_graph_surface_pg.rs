@@ -415,6 +415,13 @@ async fn typed_derivation_authorizes_foreign_origins_and_rejects_invalid_inputs(
             [(owner, Role::admin()), (foreign, Role::admin())],
             AuthPath::HostBearer,
         ));
+        proxiima::testkit::store_sealed_memberships(
+            &admin_pool(split_db.name()).await?,
+            &foreign_authz,
+        )
+        .await?;
+        proxiima::testkit::store_sealed_memberships(&admin_pool(split_db.name()).await?, &both)
+            .await?;
         let fact = engine
             .ingest_fact(
                 &foreign_authz,
@@ -604,6 +611,8 @@ async fn typed_facts_select_destination_and_reuse_uncommitted_natural_keys() {
             [(owner, Role::admin()), (foreign, Role::admin())],
             AuthPath::HostBearer,
         ));
+        proxiima::testkit::store_sealed_memberships(&admin_pool(split_db.name()).await?, &authz)
+            .await?;
         let first_payload = sdk_fact();
         let mut later_payload = first_payload.clone();
         later_payload.body = "Later observation".into();
@@ -1928,6 +1937,11 @@ async fn readable_query_and_typed_candidates_use_only_authenticated_owners() {
                 [(owner, Role::admin())],
                 AuthPath::HostBearer,
             ));
+            proxiima::testkit::store_sealed_memberships(
+                &admin_pool(split_db.name()).await?,
+                &authz,
+            )
+            .await?;
             ids.push(
                 engine
                     .ingest_fact(&authz, FactWrite::new(owner, "sdk/read", &sdk_fact()))
@@ -1940,6 +1954,8 @@ async fn readable_query_and_typed_candidates_use_only_authenticated_owners() {
             [(owners[0], Role::admin()), (owners[1], Role::admin())],
             AuthPath::HostBearer,
         ));
+        proxiima::testkit::store_sealed_memberships(&admin_pool(split_db.name()).await?, &authz)
+            .await?;
         let mut legacy = serde_json::to_value(QueryRequest::readable())?;
         legacy["owner"] = serde_json::to_value(owners[2])?;
         legacy["read_owners"] = serde_json::to_value([owners[2]])?;

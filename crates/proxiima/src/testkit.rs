@@ -299,6 +299,84 @@ pub fn group_authz(owner: OwnerId) -> AuthzContext {
     proxiima_core::test_fixtures::authenticated_context(context)
 }
 
+/// Store the Group memberships `authz`'s sealed roles stand for, through the
+/// admin pool `admin`: its subject becomes the Admin of every other owner the
+/// scope reaches, registered as a Group. A bearer's Group role is its stored
+/// membership, which a write reads again when it commits
+/// (`Proxiima.OwnerAuthority.recheckedAtCommit`); an Admin row met with the
+/// sealed role is the sealed role, so the sealed role stays the limit a test
+/// checks. Idempotent.
+///
+/// # Errors
+///
+/// A context without an owner scope, or the membership write's refusal.
+pub async fn store_sealed_memberships(
+    admin: &PgPool,
+    authz: &AuthzContext,
+) -> Result<(), proxiima_core::StorageError> {
+    let (subject, groups) = sealed_groups(authz)?;
+    let mut conn = admin_connection(admin).await?;
+    for group in groups {
+        proxiima_storage_pg::add_group_member(
+            &mut conn,
+            group,
+            subject,
+            proxiima_core::Relation::Admin,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Remove what [`store_sealed_memberships`] stored for `authz`: its subject
+/// leaves each Group, so a Group it was the last member of is abandoned and
+/// may be erased.
+///
+/// # Errors
+///
+/// A context without an owner scope, or the membership write's refusal.
+pub async fn leave_sealed_memberships(
+    admin: &PgPool,
+    authz: &AuthzContext,
+) -> Result<(), proxiima_core::StorageError> {
+    let (subject, groups) = sealed_groups(authz)?;
+    let mut conn = admin_connection(admin).await?;
+    for group in groups {
+        proxiima_storage_pg::remove_group_member(&mut conn, group, subject).await?;
+    }
+    Ok(())
+}
+
+/// The subject of `authz` and every other owner its scope reaches, as Groups.
+fn sealed_groups(
+    authz: &AuthzContext,
+) -> Result<(OwnerId, Vec<proxiima_core::GroupId>), proxiima_core::StorageError> {
+    let scope = authz.owner_scope().ok_or_else(|| {
+        proxiima_core::StorageError::ConstraintViolation("the context seals no owner scope".into())
+    })?;
+    let subject = OwnerId::from(scope.subject());
+    let mut owners = scope.readable_owners(proxiima_core::MemoryKind::Fact);
+    owners.extend(scope.goal_reading_owners());
+    owners.extend(scope.managed_owners());
+    owners.sort_unstable();
+    owners.dedup();
+    let groups = owners
+        .into_iter()
+        .filter(|owner| *owner != subject)
+        .map(OwnerId::as_group)
+        .collect();
+    Ok((subject, groups))
+}
+
+async fn admin_connection(
+    admin: &PgPool,
+) -> Result<sqlx::pool::PoolConnection<sqlx::Postgres>, proxiima_core::StorageError> {
+    admin
+        .acquire()
+        .await
+        .map_err(|error| proxiima_core::StorageError::Unavailable(error.to_string()))
+}
+
 /// A verified caller that is admin on each of `owners`: its owner scope
 /// reads all of them, for a test that shows a tool answers for the calling
 /// owner only.

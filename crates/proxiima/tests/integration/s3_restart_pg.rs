@@ -81,14 +81,14 @@ async fn fresh_database_without_s3_still_erases_database_only_facts() -> TestRes
         let group = GroupId::new(Uuid::now_v7());
         let owner = OwnerId::from(group);
         let boot = boot(&database, owner, None).await?;
-        proxiima_storage_pg::test_fixtures::create_group(&admin_pool(&database).await?, group)
-            .await?;
         assert!(boot.blobs().is_none());
         assert!(
             boot.blob_delivery(ScopeKey::parse("core_search_memories")?)?
                 .is_none()
         );
         let authz = host_context(owner, AuthPath::HostBearer);
+        // The bearer's admin role is stored membership, read again at commit.
+        proxiima::testkit::store_sealed_memberships(&admin_pool(&database).await?, &authz).await?;
         boot.host()
             .engine()
             .ingest_fact(
@@ -107,6 +107,7 @@ async fn fresh_database_without_s3_still_erases_database_only_facts() -> TestRes
             )
             .await?;
         assert_eq!(corpus_counts(&admin_pool(&database).await?).await?, (0, 1));
+        proxiima::testkit::leave_sealed_memberships(&admin_pool(&database).await?, &authz).await?;
         let system = host_context(owner, AuthPath::System);
         let receipt = boot
             .host()
@@ -226,8 +227,9 @@ async fn observe_failed_upload_finish(
     let owner = OwnerId::from(group);
     let built = boot(database, owner, Some(config.clone())).await?;
     let pool = admin_pool(database).await?;
-    proxiima_storage_pg::test_fixtures::create_group(&pool, group).await?;
     let authz = host_context(owner, AuthPath::HostBearer);
+    // The bearer's admin role is stored membership, read again at commit.
+    proxiima::testkit::store_sealed_memberships(&pool, &authz).await?;
     let store = built.blobs().ok_or("S3 store")?.clone();
     let prepared = store
         .prepare_upload(
@@ -382,11 +384,12 @@ async fn run_reboot(database: &str, keep_s3: bool) -> TestResult<EraseObservatio
     let group = GroupId::new(Uuid::now_v7());
     let owner = OwnerId::from(group);
     let initial = boot(database, owner, Some(config.clone())).await?;
-    proxiima_storage_pg::test_fixtures::create_group(&admin_pool(database).await?, group).await?;
     let store = initial
         .blobs()
         .expect("configured facade exposes blob store");
     let authz = host_context(owner, AuthPath::HostBearer);
+    // The bearer's admin role is stored membership, read again at commit.
+    proxiima::testkit::store_sealed_memberships(&admin_pool(database).await?, &authz).await?;
     let prepared = store
         .prepare_upload(
             &authz,
@@ -435,6 +438,8 @@ async fn run_reboot(database: &str, keep_s3: bool) -> TestResult<EraseObservatio
     if keep_s3 {
         assert_host_delivery(&restarted, &authz, owner, &completed, &canonical).await?;
     }
+    // Its only member leaves, so the Group may be erased.
+    proxiima::testkit::leave_sealed_memberships(&admin_pool(database).await?, &authz).await?;
     let system = host_context(owner, AuthPath::System);
     let receipt = restarted
         .host()

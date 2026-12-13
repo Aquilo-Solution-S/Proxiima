@@ -50,11 +50,9 @@ impl FactIngestPort for PgStorage {
             let fact_sidecars = self.sidecars.writing(authorized.draft());
             let payloads = sidecar_payloads.to_vec();
             async move {
-                let mut tx = crate::owner_scope::begin_owner_transaction(
+                let mut tx = crate::platform_scope::begin_owner_write_transaction(
                     &self.pool,
-                    crate::owner_scope::require_owner_scope(
-                        authorized.owner_write_permit().owner_scope(),
-                    )?,
+                    authorized.owner_write_permit(),
                 )
                 .await?;
                 let tables = self.sidecars.tables_for_payloads(&payloads)?;
@@ -86,7 +84,7 @@ impl FactIngestPort for PgStorage {
                     },
                 )
                 .await?;
-                crate::write_wake::commit(tx).await?;
+                tx.commit().await?;
                 Ok(outcome)
             }
         })

@@ -215,14 +215,14 @@ pub(crate) async fn ingest_authorized_fact_atomic(
 ) -> Result<FactIngestOutcome, StorageError> {
     // Retry the whole transaction on transient deadlock/serialization.
     with_bounded_retry(move || async move {
-        let mut tx = crate::owner_scope::begin_owner_transaction(
+        let mut tx = crate::platform_scope::begin_owner_write_transaction(
             pool,
-            crate::owner_scope::require_owner_scope(authorized.owner_write_permit().owner_scope())?,
+            authorized.owner_write_permit(),
         )
         .await?;
         let outcome =
             ingest_fact_command_in_tx(&mut tx, authorized, embedding_spaces, store_number).await?;
-        crate::write_wake::commit(tx).await?;
+        tx.commit().await?;
         Ok(outcome)
     })
     .await

@@ -533,8 +533,8 @@ async fn transfer_and_reuse<P: FactPayload + Clone>(
     let source = OwnerId::from(author);
     let destination_group = GroupId::new(Uuid::now_v7());
     let destination = OwnerId::from(destination_group);
-    proxiima_storage_pg::test_fixtures::create_group(&fixture.pool, destination_group).await?;
     let both = authz(author, &[destination_group]);
+    proxiima::testkit::store_sealed_memberships(&fixture.pool, &both).await?;
     let source_only = authz(author, &[]);
     let engine = &fixture.engine;
     let first_payload = payload("first");

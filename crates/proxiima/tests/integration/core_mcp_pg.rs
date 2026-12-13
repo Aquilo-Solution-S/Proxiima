@@ -562,6 +562,18 @@ fn space_authz(subject: OwnerId, owners: Vec<OwnerId>, group_role: Role) -> Reso
     ))
 }
 
+/// `authz` once its sealed Group roles are stored membership, which a
+/// Group write re-reads at commit.
+async fn stored(
+    db_name: &str,
+    authz: ResolvedAuthz,
+) -> Result<ResolvedAuthz, Box<dyn std::error::Error>> {
+    let admin = sqlx::PgPool::connect(&db_url(db_name)).await?;
+    proxiima::testkit::store_sealed_memberships(&admin, &authz).await?;
+    admin.close().await;
+    Ok(authz)
+}
+
 /// A storage handle on `db`'s runtime role, for seeding rows the engine writes.
 async fn storage(
     db: &proxiima::testkit::SplitRoleDb,
@@ -761,11 +773,11 @@ async fn shared_space_include_body_uses_shared_owner() {
             .build()
             .await?;
         let tools = built.host().core_mcp_tools();
-        let authz = space_authz(
-            personal,
-            vec![personal, shared],
-            Role::admin(),
-        );
+        let authz = stored(
+            split_db.name(),
+            space_authz(personal, vec![personal, shared], Role::admin()),
+        )
+        .await?;
         let shared_space = server_issued_group_space_selector(&tools, authz.clone(), personal).await;
 
         let remembered = call_test_model_tool(
@@ -854,11 +866,11 @@ async fn cross_space_derive_succeeds_when_sources_readable() {
             .build()
             .await?;
         let tools = built.host().core_mcp_tools();
-        let authz = space_authz(
-            personal,
-            vec![personal, shared],
-            Role::admin(),
-        );
+        let authz = stored(
+            split_db.name(),
+            space_authz(personal, vec![personal, shared], Role::admin()),
+        )
+        .await?;
         let shared_space = server_issued_group_space_selector(&tools, authz.clone(), personal).await;
 
         let personal_fact = call_test_model_tool(
@@ -3054,6 +3066,7 @@ async fn facade_authorized_read_surfaces_group_transferred_fact_to_group_member(
             [(group_owner, Role::admin())],
             AuthPath::HostBearer,
         ));
+        proxiima::testkit::store_sealed_memberships(&admin_pool, &transfer_authz).await?;
         built
             .host().engine()
             .transfer_to_owner(

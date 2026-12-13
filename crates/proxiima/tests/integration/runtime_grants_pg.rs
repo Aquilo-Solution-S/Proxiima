@@ -301,6 +301,9 @@ async fn assert_runtime_serves(
     owner: OwnerId,
 ) {
     let authz = host_context(owner);
+    proxiima::testkit::store_sealed_memberships(&fixture.admin, &authz)
+        .await
+        .expect("the admin role is stored membership");
     let note = AgentNoteV1 {
         note_id: Uuid::now_v7(),
         title: "runtime grants".into(),

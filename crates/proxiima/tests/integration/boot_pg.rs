@@ -502,6 +502,7 @@ async fn facade_boot_exposes_pg_sidecars_and_drains_embedding_jobs_with_no_extra
 
         let payload = drain_note("facade worker drain fact");
         let authz = host_context(owner, AuthPath::HostBearer);
+        proxiima::testkit::store_sealed_memberships(&inspection, &authz).await?;
         let outcome = built
             .host()
             .engine()

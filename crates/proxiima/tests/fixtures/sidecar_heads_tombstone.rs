@@ -232,6 +232,7 @@ pub async fn assert_tombstone_head() -> TestResult {
     ));
     let owner = owner();
     let authz = authz(&[owner]);
+    proxiima::testkit::store_sealed_memberships(&admin, &authz).await?;
     let ctx = proxiima_core::test_fixtures::tool_ctx_on(
         owner,
         authz.clone(),

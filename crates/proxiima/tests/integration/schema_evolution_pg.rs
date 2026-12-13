@@ -24,7 +24,7 @@ use proxiima_core::test_fixtures::authenticated_context;
 use proxiima_core::verbs::schema::PayloadKind;
 use proxiima_core::{
     AuthPath, AuthzContext, GoalHandle, GoalPublicationInput, GoalWorkBindingInput, OwnerId,
-    PublicationUse, Role, SeriesHandle, SimpleTextGoalV1, UserId,
+    PublicationUse, SeriesHandle, SimpleTextGoalV1, UserId,
 };
 use proxiima_storage_pg::{
     PgMigrationStorage, PgPlatformScope, PgPoolConfig, PgSidecarRegistry, PgStorage, PgTuning,
@@ -759,9 +759,8 @@ async fn seed_v1_facts(payloads: Vec<FactV1>) -> SeededFacts {
     let old = storage(&runtime_url, &platform_url, &r1, sidecars_v1()).await;
     let old_engine = evolution_engine(r1, old);
     let owner = proxiima_core::OwnerId::new(Uuid::now_v7());
-    let authz = authenticated_context(AuthzContext::for_subject_with_role(
-        UserId::new(Uuid::now_v7()),
-        [(owner, Role::admin())],
+    let authz = authenticated_context(AuthzContext::for_subject(
+        UserId::new(owner.into_inner()),
         AuthPath::HostBearer,
     ));
     let admin = sqlx::PgPool::connect(&db.admin_url()).await.unwrap();
@@ -865,9 +864,8 @@ async fn seed_goal_routes(
     let registry = registry.try_freeze().unwrap();
     let storage = storage(&runtime_url, &platform_url, &registry, sidecars_v1()).await;
     let engine = evolution_engine(registry, storage);
-    let authz = authenticated_context(AuthzContext::for_subject_with_role(
-        UserId::new(Uuid::now_v7()),
-        [(seeded.owner, Role::admin())],
+    let authz = authenticated_context(AuthzContext::for_subject(
+        UserId::new(seeded.owner.into_inner()),
         AuthPath::HostBearer,
     ));
     let mut unit = engine.unit_of_work(&authz).await.unwrap();
@@ -1013,9 +1011,8 @@ async fn fact_schema_evolution_preserves_receipt_and_replays_on_target() {
     let old = storage(&runtime_url, &platform_url, &r1, sidecars_v1()).await;
     let old_engine = evolution_engine(r1.clone(), old);
     let owner = proxiima_core::OwnerId::new(Uuid::now_v7());
-    let authz = authenticated_context(AuthzContext::for_subject_with_role(
-        UserId::new(Uuid::now_v7()),
-        [(owner, Role::admin())],
+    let authz = authenticated_context(AuthzContext::for_subject(
+        UserId::new(owner.into_inner()),
         AuthPath::HostBearer,
     ));
     let admin = sqlx::PgPool::connect(&db.admin_url()).await.unwrap();
@@ -1596,9 +1593,8 @@ async fn fact_schema_evolution_runs_v1_to_v3_chain_with_only_v3_active() {
         .fetch_one(&admin)
         .await
         .unwrap();
-    let authz = authenticated_context(AuthzContext::for_subject_with_role(
-        UserId::new(Uuid::now_v7()),
-        [(proxiima_core::OwnerId::new(owner), Role::admin())],
+    let authz = authenticated_context(AuthzContext::for_subject(
+        UserId::new(owner),
         AuthPath::HostBearer,
     ));
     let replay = engine
@@ -1710,9 +1706,8 @@ async fn run_replacement_chain(second_transform: proxiima::spiice::SchemaMigrati
     )
     .await;
     let engine = evolution_engine(registry, active);
-    let authz = authenticated_context(AuthzContext::for_subject_with_role(
-        UserId::new(Uuid::now_v7()),
-        [(seeded.owner, Role::admin())],
+    let authz = authenticated_context(AuthzContext::for_subject(
+        UserId::new(seeded.owner.into_inner()),
         AuthPath::HostBearer,
     ));
     let replay = engine

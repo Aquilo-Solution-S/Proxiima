@@ -189,11 +189,9 @@ async fn database_only_control(database: &str) -> TestResult<()> {
     let owner = OwnerId::from(group);
     let authz = host_context(owner, AuthPath::HostBearer);
     let initial = boot(database, owner).await?;
-    proxiima_storage_pg::test_fixtures::create_group(
-        &sqlx::PgPool::connect(&db_url(database)).await?,
-        group,
-    )
-    .await?;
+    // The bearer's admin role is stored membership, read again at commit.
+    let admin = sqlx::PgPool::connect(&db_url(database)).await?;
+    proxiima::testkit::store_sealed_memberships(&admin, &authz).await?;
     let expected = note("database-only control");
     let written = initial
         .host()
@@ -204,6 +202,9 @@ async fn database_only_control(database: &str) -> TestResult<()> {
     stop(initial).await;
     let restarted = boot(database, owner).await?;
     let restarted_read = read_note(&restarted, &authz, written.memory_id).await?;
+    // Its only member leaves, so the Group may be erased.
+    proxiima::testkit::leave_sealed_memberships(&admin, &authz).await?;
+    admin.close().await;
     let receipt = restarted
         .host()
         .engine()

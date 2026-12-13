@@ -240,6 +240,9 @@ impl World {
         )
         .narrowed_to_owner(owner)
         .expect("trusted host resolved this exact owner");
+        proxiima::testkit::store_sealed_memberships(&self.inspection, &authz)
+            .await
+            .expect("the subject is stored as the owner's admin");
         let note = AgentNoteV1 {
             note_id: Uuid::now_v7(),
             title: title.into(),
@@ -1101,6 +1104,9 @@ async fn startup_reconcile_queues_healthy_owner_while_another_route_is_held_open
         )
         .narrowed_to_owner(owner)
         .expect("trusted owner");
+        proxiima::testkit::store_sealed_memberships(&world.inspection, &authz)
+            .await
+            .expect("the subject is stored as the owner's admin");
         let note = AgentNoteV1 {
             note_id: Uuid::now_v7(),
             title: title.into(),

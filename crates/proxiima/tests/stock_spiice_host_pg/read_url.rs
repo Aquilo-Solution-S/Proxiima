@@ -83,9 +83,13 @@ async fn on_platform(
 
 /// A file uploaded into `group` and cited by its upload Fact, as the host's
 /// own upload path stores it; its cited object id.
-async fn upload_into(running: &RunningProxiima, group: Uuid) -> TestResult<Uuid> {
+async fn upload_into(stack: &Stack, running: &RunningProxiima, group: Uuid) -> TestResult<Uuid> {
     let owner = OwnerId::new(group);
     let authz = host_authz(owner, Role::admin())?;
+    // The host's admin role is stored membership, read again at commit.
+    let admin = sqlx::PgPool::connect(&stack.database.admin_url()).await?;
+    proxiima::testkit::store_sealed_memberships(&admin, &authz).await?;
+    admin.close().await;
     let store = running.blobs().ok_or("an S3 store")?.clone();
     let prepared = store
         .prepare_upload(
@@ -199,7 +203,7 @@ async fn a_forwarded_reader_gets_one_signed_download_of_the_cited_file() {
         let (running, base) = boot_s3(&stack, true).await?;
         let client = reqwest::Client::new();
         let group = stack.new_group().await?;
-        let cited = upload_into(&running, group).await?;
+        let cited = upload_into(&stack, &running, group).await?;
         let reader = stack.idp.bearer_for_owner(FORWARDER_SUB, group)?;
         let session = open_session(&client, &base, &reader, Some(&group_key(group))).await?;
 
@@ -307,7 +311,7 @@ async fn no_link_without_a_read_role_or_for_another_space() {
         let client = reqwest::Client::new();
         let group = stack.new_group().await?;
         let other = stack.new_group().await?;
-        let cited = upload_into(&running, group).await?;
+        let cited = upload_into(&stack, &running, group).await?;
         let writer = proxiima_core::WriterAttribution {
             by: group,
             via: None,
@@ -353,7 +357,7 @@ async fn no_link_without_a_public_endpoint() {
         let (running, base) = boot_s3(&stack, false).await?;
         let client = reqwest::Client::new();
         let group = stack.new_group().await?;
-        let cited = upload_into(&running, group).await?;
+        let cited = upload_into(&stack, &running, group).await?;
         let reader = stack.idp.bearer_for_owner(FORWARDER_SUB, group)?;
         let session = open_session(&client, &base, &reader, Some(&group_key(group))).await?;
         let listed = mcp_rpc(
@@ -392,7 +396,7 @@ async fn a_revoked_reader_gets_no_new_link_and_the_issued_one_lasts_until_it_exp
         let (running, base) = boot_s3(&stack, true).await?;
         let client = reqwest::Client::new();
         let group = stack.new_group().await?;
-        let cited = upload_into(&running, group).await?;
+        let cited = upload_into(&stack, &running, group).await?;
         stack.register_person(stack.member).await?;
         let (group_id, member_owner) = (
             proxiima_core::GroupId::new(group),
