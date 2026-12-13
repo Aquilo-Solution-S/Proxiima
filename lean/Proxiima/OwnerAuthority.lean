@@ -319,6 +319,29 @@ def destinationRoute : DestinationAuthority → DestinationRoute
   | .eligibleSubjectWithoutRole => .storedMembership
   | .ineligibleSubjectWithoutRole => .refuse
 
+/-- Where the role a write was admitted on comes from. -/
+inductive WriteRoleSource where
+  /-- The subject's own personal space. -/
+  | personalSpace
+  /-- A direct bearer's role on a Group, from the subject's stored membership. -/
+  | bearerMembership
+  /-- A redeemed delegation's role on a Group: its issuer's stored membership met with the grant's ceiling. -/
+  | delegatedMembership
+  /-- A verified forwarded owner's or a system context's role, which no stored membership supplies. -/
+  | forwardedOrSystem
+  deriving DecidableEq
+
+/-- A role held through stored Group membership is read again under the membership fences in the transaction that commits the write; the write commits only if the stored role, met with the sealed one, still gives what the write needs. A transfer reads its Group destination's receiving consent the same way. -/
+def recheckedAtCommit : WriteRoleSource → Bool
+  | .bearerMembership | .delegatedMembership => true
+  | .personalSpace | .forwardedOrSystem => false
+
+/-- Every role a membership removal can take away is read again at commit, the delegated one included. -/
+theorem membership_roles_rechecked (source : WriteRoleSource)
+    (fromMembership : source = .bearerMembership ∨ source = .delegatedMembership) :
+    recheckedAtCommit source = true := by
+  rcases fromMembership with rfl | rfl <;> rfl
+
 /-- A memory transfer may reach these admission checks in order. -/
 inductive TransferStep where
   | checkEntityKind
@@ -333,12 +356,15 @@ inductive TransferStep where
   | resolveDestinationEmbeddings
   /-- Ensure the destination owner row and move the series in the same transaction. -/
   | moveSeries
+  /-- Re-read the caller's stored Group roles on both endpoints under the membership fences before commit (`recheckedAtCommit`). -/
+  | recheckCurrentRoles
   deriving DecidableEq
 
 /-- Owner transfer admission steps, in order. -/
 def transferOrder : List TransferStep :=
   [.checkEntityKind, .refuseOwnPersonalDestination, .findVisibleSource, .authorizeSource, .authorizeDestination,
-   .checkSchema, .refuseSameOwner, .applyVetoes, .resolveDestinationEmbeddings, .moveSeries]
+   .checkSchema, .refuseSameOwner, .applyVetoes, .resolveDestinationEmbeddings, .moveSeries,
+   .recheckCurrentRoles]
 
 /-- The Memory series eligibility checked by transfer admission. -/
 inductive TransferClass where

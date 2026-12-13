@@ -250,24 +250,46 @@ async fn complete_via_engine_with_expectation(
     .await
 }
 
+/// Transfer `entity` into the Group `destination` as `source_user`, who is
+/// its stored Admin for the move (the receiving consent is read again at
+/// commit) and leaves it after, so the Group's own erase finds it abandoned.
 async fn transfer_via_engine(
     pg: &PgStorage,
+    db_name: &str,
     source_user: UserId,
     entity: EntityId,
     destination: OwnerId,
 ) -> Result<(), ProtocolError> {
+    let admin = sqlx::PgPool::connect(&db_url(db_name))
+        .await
+        .expect("admin connection");
+    proxiima_storage_pg::test_fixtures::add_member(
+        &admin,
+        destination.as_group(),
+        source_user,
+        Relation::Admin,
+    )
+    .await
+    .expect("the caller is stored as the destination's admin");
     let authz =
         proxiima_core::test_fixtures::authenticated_context(AuthzContext::for_subject_with_role(
             source_user,
             [(destination, Relation::Admin.role())],
             AuthPath::HostBearer,
         ));
-    Engine::new_or_panic_for_tests(
+    let moved = Engine::new_or_panic_for_tests(
         SpiiceRegistry::new().freeze_or_panic_for_tests(),
         std::sync::Arc::new(pg.clone()).storage_ports(),
     )
     .transfer_to_owner(&authz, entity, destination)
-    .await
+    .await;
+    let mut conn = admin.acquire().await.expect("admin connection");
+    proxiima_storage_pg::remove_group_member(&mut conn, destination.as_group(), source_user.into())
+        .await
+        .expect("the caller leaves the destination");
+    drop(conn);
+    admin.close().await;
+    moved
 }
 
 fn s3_config_for_dev() -> S3RuntimeConfig {
@@ -1541,6 +1563,7 @@ async fn a_transfer_moves_the_citation_without_copying_the_object() {
 
     transfer_via_engine(
         &pg,
+        &db_name,
         source_user,
         EntityId::Memory(completed.memory_id),
         destination,
@@ -1642,6 +1665,7 @@ async fn erase_follows_the_transfer_rather_than_the_key() {
 
     transfer_via_engine(
         &pg,
+        &db_name,
         source_user,
         EntityId::Memory(completed.memory_id),
         destination,

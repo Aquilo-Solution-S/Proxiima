@@ -815,6 +815,11 @@
   {"out": null, "in": [{"registered": ["personal"]}, "createGroup"]},
   {"out": "group", "in": [{"registered": ["group"]}, "admit"]},
   {"out": "group", "in": [{"registered": ["group"]}, "createGroup"]}],
+ "Proxiima.OwnerAuthority.recheckedAtCommit":
+ [{"out": false, "in": ["personalSpace"]},
+  {"out": true, "in": ["bearerMembership"]},
+  {"out": true, "in": ["delegatedMembership"]},
+  {"out": false, "in": ["forwardedOrSystem"]}],
  "Proxiima.OwnerAuthority.preservesManager":
  [{"out": true, "in": [true, true]},
   {"out": false, "in": [true, false]},

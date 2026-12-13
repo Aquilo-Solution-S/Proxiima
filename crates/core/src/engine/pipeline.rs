@@ -18,8 +18,12 @@ pub struct WritePermit {
 }
 
 impl WritePermit {
-    pub(in crate::engine) fn authorize_transfer_to(&mut self, destination: OwnerId) {
-        self.owner_write.authorize_transfer_to(destination);
+    pub(in crate::engine) fn authorize_transfer_to(
+        &mut self,
+        destination: OwnerId,
+        authz: &AuthzContext,
+    ) {
+        self.owner_write.authorize_transfer_to(destination, authz);
     }
 
     #[must_use]
@@ -222,8 +226,7 @@ impl Engine {
                 need,
                 self.delegation_runtime_binding.clone(),
                 expires_at,
-                authz.owner_scope().cloned(),
-                authz.bound_reads(),
+                authz,
             )
         } else {
             OwnerWritePermit::authorized(resolved, need, authz)

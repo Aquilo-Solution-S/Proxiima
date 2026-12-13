@@ -179,6 +179,44 @@ pub(crate) async fn bind_goal_work_owner(
     Ok(())
 }
 
+/// `scope`'s subject's current Group memberships, read on `connection`, an
+/// owner-scope transaction bound to `scope`. The database holds the
+/// subject's owner-kind and membership projection fences, the locks a
+/// membership change takes first, until the transaction ends, so no change
+/// commits between this read and that end.
+///
+/// # Errors
+///
+/// A transaction not bound to `scope`'s subject, not `READ COMMITTED`, or a
+/// stored role that does not decode.
+pub(crate) async fn subject_authority(
+    connection: &mut PgConnection,
+    scope: &OwnerScope,
+) -> Result<Vec<proxiima_core::MembershipRow>, StorageError> {
+    #[derive(sqlx::FromRow)]
+    struct AuthorityRow {
+        group_id: Uuid,
+        #[sqlx(flatten)]
+        role: crate::access::role_columns::RoleColumns,
+    }
+    sqlx::query_as::<_, AuthorityRow>(
+        "SELECT group_id, read_ceiling, write_ceiling, goal_access, administers, manage
+           FROM proxiima_core.read_subject_authority($1)",
+    )
+    .bind(scope.subject().into_inner())
+    .fetch_all(connection)
+    .await
+    .map_err(map_err)?
+    .into_iter()
+    .map(|row| {
+        Ok(proxiima_core::MembershipRow {
+            group: proxiima_core::GroupId::new(row.group_id),
+            role: row.role.role()?,
+        })
+    })
+    .collect()
+}
+
 // Bind the sealed subject's Memory ceilings and Goal access for this transaction only.
 pub(crate) async fn bind_owner_scope(
     connection: &mut PgConnection,

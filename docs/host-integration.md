@@ -634,6 +634,9 @@ Engine checks phase expiry again at the start of every delegated-capable
 operation; an expired phase cannot run
 ([`redeem_phase`](https://github.com/Aquilo-Solution-S/proxiima/blob/main/crates/core/src/storage_ports/delegated_authority.rs),
 [`DelegatedPhase`](https://github.com/Aquilo-Solution-S/proxiima/blob/main/crates/core/src/authz.rs)).
+A phase's write on a Group owner commits only while the issuer's stored
+membership still gives the role, read again in the transaction that commits it
+([`Proxiima.OwnerAuthority`](ledger.md#owner-authority)).
 
 Management is never delegable. System contexts and verified forwarder
 credentials are separate authority paths and cannot issue delegated grants.

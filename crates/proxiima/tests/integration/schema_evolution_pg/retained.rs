@@ -93,9 +93,8 @@ async fn seed_referencing_fact() -> (SeededFacts, Uuid) {
     let registry = registry.try_freeze().unwrap();
     let storage = storage(&runtime_url, &platform_url, &registry, sidecars_v1()).await;
     let (engine, system) = evolution_engine(registry, storage).into_system_authority();
-    let authz = authenticated_context(AuthzContext::for_subject_with_role(
-        UserId::new(Uuid::now_v7()),
-        [(seeded.owner, Role::admin())],
+    let authz = authenticated_context(AuthzContext::for_subject(
+        UserId::new(seeded.owner.into_inner()),
         AuthPath::HostBearer,
     ));
     let source = engine
@@ -181,9 +180,8 @@ async fn run_case(new_identity: bool) {
 
     let active = storage(seeded.db.runtime_url(), &platform_url, &registry, sidecars).await;
     let engine = evolution_engine(registry, active);
-    let authz = authenticated_context(AuthzContext::for_subject_with_role(
-        UserId::new(Uuid::now_v7()),
-        [(seeded.owner, Role::admin())],
+    let authz = authenticated_context(AuthzContext::for_subject(
+        UserId::new(seeded.owner.into_inner()),
         AuthPath::HostBearer,
     ));
     let err = engine

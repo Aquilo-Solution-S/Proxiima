@@ -129,6 +129,11 @@ async fn stored_member(admin: &PgPool, group: OwnerId) -> TestResult<UserId> {
     Ok(member)
 }
 
+/// [`context_of`] a [`stored_member`]: the context a write commits under.
+async fn stored_context(admin: &PgPool, group: OwnerId, role: Role) -> TestResult<AuthzContext> {
+    Ok(context_of(stored_member(admin, group).await?, group, role))
+}
+
 fn context(group: OwnerId, role: Role) -> AuthzContext {
     context_of(UserId::new(Uuid::now_v7()), group, role)
 }
@@ -245,8 +250,8 @@ async fn set_goal(
 
 /// A Fact, an Abstraction over it, a Perspective over that and a Goal
 /// assigned to the Perspective, all written by an admin of `group`.
-async fn seed(tools: &CoreMcpTools, group: OwnerId) -> TestResult<Seeded> {
-    let admin = context(group, Role::admin());
+async fn seed(tools: &CoreMcpTools, pool: &PgPool, group: OwnerId) -> TestResult<Seeded> {
+    let admin = stored_context(pool, group, Role::admin()).await?;
     let fact = remember(tools, &admin, group, "kindrule fact").await?;
     let abstraction = derive(
         tools,
@@ -776,7 +781,9 @@ async fn assert_upload(
     }));
     // The upload Fact's owner is the one writable owner of the context, so
     // the caller narrows to the space first, as `core_upload` does.
-    let authz = context(group, role)
+    let authz = stored_context(admin, group, role)
+        .await
+        .expect("the member is stored")
         .narrowed_to_owner(group)
         .expect("the role names the group");
     let completed = built
@@ -801,7 +808,8 @@ async fn assert_s3_writes(
     role: Role,
 ) -> TestResult {
     let body = format!("kindrule upload {name}");
-    let authz = context(group, role)
+    let authz = stored_context(admin_pool, group, role)
+        .await?
         .narrowed_to_owner(group)
         .expect("the role names the group");
     let store = built.blobs().ok_or("S3 configured")?;
@@ -846,7 +854,7 @@ async fn assert_s3_writes(
     );
 
     // Fresh rows with no dependants, so each forget stands alone.
-    let admin = context(group, Role::admin());
+    let admin = stored_context(admin_pool, group, Role::admin()).await?;
     let fact = remember(tools, &admin, group, &format!("{name} forget fact")).await?;
     let base = remember(tools, &admin, group, &format!("{name} forget base")).await?;
     let abstraction = derive(
@@ -921,7 +929,7 @@ async fn assert_backfill(
         let queued = built
             .host()
             .engine()
-            .backfill_missing_embeddings(&context(group, role), &group, 1_000)
+            .backfill_missing_embeddings(&stored_context(admin, group, role).await?, &group, 1_000)
             .await;
         let kinds: Vec<String> = sqlx::query_scalar(
             "SELECT m.kind::text
@@ -1013,7 +1021,7 @@ async fn every_role_acts_exactly_up_to_its_limit(
         let admin = PgPool::connect(&db_url(&database)).await?;
         // A registered group, so a member's membership rows can exist.
         test_fixtures::create_group(&admin, group.as_group()).await?;
-        let seeded = seed(&tools, group).await?;
+        let seeded = seed(&tools, &admin, group).await?;
         embed(&admin, &seeded, group).await?;
         router.set_default(BoundEmbeddingClient::bind(Arc::new(
             ConstantEmbedding::prefixed("test-embed", &[1.0, 0.0, 0.0]),
@@ -1115,7 +1123,7 @@ async fn a_forwarded_read_ceiling_reads_exactly_up_to_its_limit() -> TestResult 
     let tools = built.host().core_mcp_tools();
     let admin = PgPool::connect(&db_url(&database)).await?;
     test_fixtures::create_group(&admin, group.as_group()).await?;
-    let seeded = seed(&tools, group).await?;
+    let seeded = seed(&tools, &admin, group).await?;
     embed(&admin, &seeded, group).await?;
     router.set_default(BoundEmbeddingClient::bind(Arc::new(
         ConstantEmbedding::prefixed("test-embed", &[1.0, 0.0, 0.0]),
@@ -1216,8 +1224,8 @@ async fn a_forwarded_read_ceiling_pages_no_hidden_target_into_a_cursor() -> Test
     let tools = built.host().core_mcp_tools();
     let admin_pool = PgPool::connect(&db_url(&database)).await?;
     test_fixtures::create_group(&admin_pool, group.as_group()).await?;
-    let seeded = seed(&tools, group).await?;
-    let admin = context(group, Role::admin());
+    let seeded = seed(&tools, &admin_pool, group).await?;
+    let admin = stored_context(&admin_pool, group, Role::admin()).await?;
     let second = derive(
         &tools,
         &admin,
@@ -1308,7 +1316,7 @@ async fn a_forwarded_goal_access_names_no_goal_beyond_it() -> TestResult {
     let tools = built.host().core_mcp_tools();
     let admin_pool = PgPool::connect(&db_url(&database)).await?;
     test_fixtures::create_group(&admin_pool, group.as_group()).await?;
-    let admin = context(group, Role::admin());
+    let admin = stored_context(&admin_pool, group, Role::admin()).await?;
     let fact = remember(&tools, &admin, group, "kindrule guided fact").await?;
     let goal = set_goal(&tools, &admin, group, None).await?;
     let goal = goal["handle"].as_str().ok_or("a Goal handle")?.to_owned();
@@ -2082,8 +2090,8 @@ async fn an_embedding_row_of_a_goal_needs_the_goal_limit() -> TestResult {
     let result: TestResult = async {
         let group = OwnerId::from(GroupId::new(Uuid::now_v7()));
         let built = boot(&database, group, Arc::default(), None).await?;
-        let seeded = seed(&built.host().core_mcp_tools(), group).await?;
         let admin = PgPool::connect(&db_url(&database)).await?;
+        let seeded = seed(&built.host().core_mcp_tools(), &admin, group).await?;
         let owner_id = group.into_inner();
         let goal: Uuid =
             sqlx::query_scalar("SELECT t FROM proxiima_core.goal WHERE owner_id = $1 LIMIT 1")
@@ -2192,7 +2200,8 @@ async fn a_derivation_meets_no_content_above_its_limit() -> TestResult {
         )
         .await?;
         let tools = built.host().core_mcp_tools();
-        let admin = context(group, Role::admin());
+        let admin_pool = PgPool::connect(&db_url(&database)).await?;
+        let admin = stored_context(&admin_pool, group, Role::admin()).await?;
         let fact = remember(&tools, &admin, group, "kindrule twin fact").await?;
         let base = derive(
             &tools,
@@ -2211,10 +2220,12 @@ async fn a_derivation_meets_no_content_above_its_limit() -> TestResult {
         )
         .await?;
 
-        let abstractions = context(
+        let abstractions = stored_context(
+            &admin_pool,
             group,
             Role::new(AccessCeiling::Abstraction, AccessCeiling::Abstraction)?,
-        );
+        )
+        .await?;
         let abstraction = derive(
             &tools,
             &abstractions,
@@ -2290,7 +2301,7 @@ async fn a_goal_change_fact_is_read_only_by_a_reader_of_its_goal() -> TestResult
     for owner in [group, other] {
         test_fixtures::create_group(&admin_pool, owner.as_group()).await?;
     }
-    let admin = context(group, Role::admin());
+    let admin = stored_context(&admin_pool, group, Role::admin()).await?;
     set_goal(&tools, &admin, group, None).await?;
     let (fact, goal): (Uuid, Uuid) =
         sqlx::query_as("SELECT t, goal_t FROM proxiima_core.goal_change_v1")
@@ -2410,7 +2421,7 @@ async fn a_goal_change_fact_is_no_pin_target() -> TestResult {
     for owner in [group, other] {
         test_fixtures::create_group(&admin_pool, owner.as_group()).await?;
     }
-    let admin = context(group, Role::admin());
+    let admin = stored_context(&admin_pool, group, Role::admin()).await?;
     set_goal(&tools, &admin, group, None).await?;
     let fact: Uuid = sqlx::query_scalar("SELECT t FROM proxiima_core.goal_change_v1")
         .fetch_one(&admin_pool)

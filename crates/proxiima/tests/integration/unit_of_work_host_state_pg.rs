@@ -33,7 +33,12 @@ fn note(title: &str) -> AgentNoteV1 {
     }
 }
 
-fn admin_authz_for(owner: OwnerId) -> AuthzContext {
+/// A caller narrowed to `owner` whose admin role is stored membership, the
+/// role a Group write re-reads at commit.
+async fn admin_authz_for(
+    database: &str,
+    owner: OwnerId,
+) -> Result<AuthzContext, Box<dyn std::error::Error>> {
     let context = AuthzContext::for_subject_with_role(
         UserId::new(Uuid::now_v7()),
         [(owner, Role::admin())],
@@ -41,7 +46,11 @@ fn admin_authz_for(owner: OwnerId) -> AuthzContext {
     )
     .narrowed_to_owner(owner)
     .expect("an admin on exactly this owner narrows to it");
-    proxiima_core::test_fixtures::authenticated_context(context)
+    let authz = proxiima_core::test_fixtures::authenticated_context(context);
+    let admin = admin_pool(database).await?;
+    proxiima::testkit::store_sealed_memberships(&admin, &authz).await?;
+    admin.close().await;
+    Ok(authz)
 }
 
 async fn boot_fixture(
@@ -218,7 +227,7 @@ async fn injected_failures_leave_no_partial_commit() {
         let participant = Arc::new(HostFixtureParticipant::default());
         let built = boot_fixture(&url, &platform_url, owner, Some(participant.clone())).await?;
         let other = PgPool::connect(&db_url(&db_name)).await?;
-        let authz = admin_authz_for(owner);
+        let authz = admin_authz_for(&db_name, owner).await?;
         let engine = built.host().engine();
 
         participant.arm_fail_before_sql();
@@ -355,7 +364,7 @@ async fn unauthorized_unregistered_and_invalid_binding_refuse_before_mutation() 
         drop(unauthorized);
         assert_eq!(count_execution(&other, invocation).await?, 0);
 
-        let authz = admin_authz_for(owner);
+        let authz = admin_authz_for(&db_name, owner).await?;
         let mut invalid = engine.unit_of_work(&authz).await?;
         let err = invalid
             .apply_host_state(InvalidBindingCommand { owner })
@@ -386,7 +395,7 @@ async fn unauthorized_unregistered_and_invalid_binding_refuse_before_mutation() 
         built.shutdown().await;
 
         let unregistered = boot_fixture(&url, &platform_url, owner, None).await?;
-        let authz = admin_authz_for(owner);
+        let authz = admin_authz_for(&db_name, owner).await?;
         let engine = unregistered.host().engine();
         let mut uow = engine.unit_of_work(&authz).await?;
         let err = uow
@@ -422,8 +431,8 @@ async fn concurrent_finalize_commits_exactly_one_transition() {
         let other_owner = company_owner(Uuid::now_v7());
         let participant = Arc::new(HostFixtureParticipant::default());
         let built = boot_fixture(&url, &platform_url, owner, Some(participant)).await?;
-        let authz = admin_authz_for(owner);
-        let other_authz = admin_authz_for(other_owner);
+        let authz = admin_authz_for(&db_name, owner).await?;
+        let other_authz = admin_authz_for(&db_name, other_owner).await?;
         let engine = built.host().engine();
         let pool = admin_pool(&db_name).await?;
 
@@ -580,7 +589,7 @@ async fn refused_finalize_of_missing_row_writes_nothing() {
         let owner = company_owner(Uuid::now_v7());
         let participant = Arc::new(HostFixtureParticipant::default());
         let built = boot_fixture(&url, &platform_url, owner, Some(participant)).await?;
-        let authz = admin_authz_for(owner);
+        let authz = admin_authz_for(&db_name, owner).await?;
         let missing = proxiima_core::MemoryId::new(Uuid::now_v7());
         let engine = built.host().engine();
         let mut uow = engine.unit_of_work(&authz).await?;
@@ -624,7 +633,7 @@ async fn cancelled_host_op_after_sql_cannot_commit() {
         let participant = Arc::new(HostFixtureParticipant::default());
         let built = boot_fixture(&url, &platform_url, owner, Some(participant.clone())).await?;
         let other = PgPool::connect(&db_url(&db_name)).await?;
-        let authz = admin_authz_for(owner);
+        let authz = admin_authz_for(&db_name, owner).await?;
         let engine = built.host().engine();
 
         participant.arm_hang_after_sql();
@@ -673,7 +682,8 @@ async fn host_only_authority_is_engine_bound_owner_fixed_and_works_for_personal_
     );
     let result: Result<(), Box<dyn std::error::Error>> = async {
         let group = OwnerId::from(GroupId::new(Uuid::now_v7()));
-        let personal = OwnerId::from(UserId::new(Uuid::now_v7()));
+        let personal_user = UserId::new(Uuid::now_v7());
+        let personal = OwnerId::from(personal_user);
         let participant = Arc::new(HostFixtureParticipant::default());
         let built = boot_fixture(&url, &platform_url, group, Some(participant.clone())).await?;
         let authority = built
@@ -686,7 +696,14 @@ async fn host_only_authority_is_engine_bound_owner_fixed_and_works_for_personal_
             (group, "host-authority-group"),
             (personal, "host-authority-personal"),
         ] {
-            let authz = admin_authz_for(owner);
+            let authz = if owner == personal {
+                proxiima_core::test_fixtures::authenticated_context(AuthzContext::for_subject(
+                    personal_user,
+                    AuthPath::HostBearer,
+                ))
+            } else {
+                admin_authz_for(&db_name, owner).await?
+            };
             let mut setup = engine.unit_of_work(&authz).await?;
             let fact = setup
                 .ingest_fact(proxiima::FactWrite::new(owner, key, &note(key)))
@@ -916,6 +933,13 @@ async fn ordinary_group_editor_provenance_is_not_target_or_command_metadata() {
         );
         assert_eq!(authz.principal(), OwnerId::from(editor));
         assert_ne!(authz.principal(), group);
+        proxiima_storage_pg::test_fixtures::add_member(
+            &admin_pool(&db_name).await?,
+            GroupId::new(group.into_inner()),
+            editor,
+            proxiima_core::Relation::Editor,
+        )
+        .await?;
 
         let engine = built.host().engine();
         let mut unit = engine.unit_of_work(&authz).await?;
@@ -1056,7 +1080,7 @@ async fn deferred_fk_commit_failure_rolls_back_fact_and_host_state_rows() {
         let participant = Arc::new(HostFixtureParticipant::default());
         let built = boot_fixture(&url, &platform_url, owner, Some(participant)).await?;
         let other = PgPool::connect(&db_url(&db_name)).await?;
-        let authz = admin_authz_for(owner);
+        let authz = admin_authz_for(&db_name, owner).await?;
         let engine = built.host().engine();
         let mut unit = engine.unit_of_work(&authz).await?;
         let fact = unit
@@ -1120,7 +1144,7 @@ async fn host_state_and_whole_owner_erase_wait_on_the_same_owner_fence_both_ways
         let built = boot_fixture(&url, &platform_url, owner, Some(participant.clone())).await?;
         let engine = built.host().engine();
         let pool = admin_pool(&db_name).await?;
-        let authz = admin_authz_for(owner);
+        let authz = admin_authz_for(&db_name, owner).await?;
 
         let mut setup = engine.unit_of_work(&authz).await?;
         let fact = setup
@@ -1137,6 +1161,8 @@ async fn host_state_and_whole_owner_erase_wait_on_the_same_owner_fence_both_ways
             })
             .await?;
         setup.commit().await?;
+        // Its only member leaves, so the Group may be erased.
+        proxiima::testkit::leave_sealed_memberships(&pool, &authz).await?;
 
         // A host participant holds the production shared fence until its
         // write session is dropped. Whole-owner erase must wait for it.
@@ -1209,6 +1235,7 @@ async fn host_state_and_whole_owner_erase_wait_on_the_same_owner_fence_both_ways
         .execute(&pool)
         .await?;
 
+        proxiima::testkit::store_sealed_memberships(&pool, &authz).await?;
         let mut setup_again = engine.unit_of_work(&authz).await?;
         let seeded_fact = setup_again
             .ingest_fact(proxiima::FactWrite::new(
@@ -1224,6 +1251,7 @@ async fn host_state_and_whole_owner_erase_wait_on_the_same_owner_fence_both_ways
             })
             .await?;
         setup_again.commit().await?;
+        proxiima::testkit::leave_sealed_memberships(&pool, &authz).await?;
 
         let erase_engine = engine.clone();
         let erase_authz = AuthzContext::for_subject(UserId::new(Uuid::now_v7()), AuthPath::System);
@@ -1459,7 +1487,7 @@ mod dispatcher {
             let calls = Calls::default();
             let built = boot_fixture(&url, &platform_url, owner, Some(dispatcher(&calls))).await?;
             let engine = built.host().engine();
-            let authz = admin_authz_for(owner);
+            let authz = admin_authz_for(&db_name, owner).await?;
 
             let mut unit = engine.unit_of_work(&authz).await?;
             let fact = unit
@@ -1521,7 +1549,7 @@ mod dispatcher {
             let engine = built.host().engine();
             let observer = admin_pool(&db_name).await?;
 
-            let authz = admin_authz_for(owner);
+            let authz = admin_authz_for(&db_name, owner).await?;
             let mut ordinary = engine.unit_of_work(&authz).await?;
             let fact = ordinary
                 .ingest_fact(proxiima::FactWrite::new(
@@ -1588,7 +1616,7 @@ mod dispatcher {
             let calls = Calls::default();
             let built = boot_fixture(&url, &platform_url, owner, Some(dispatcher(&calls))).await?;
             let engine = built.host().engine();
-            let authz = admin_authz_for(owner);
+            let authz = admin_authz_for(&db_name, owner).await?;
 
             let mut unit = engine.unit_of_work(&authz).await?;
             let fact = unit

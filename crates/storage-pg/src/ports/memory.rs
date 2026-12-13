@@ -27,11 +27,8 @@ impl MemoryAuthoringPort for PgStorage {
         // re-running is clean — the derived row replays on its idempotency key
         // and the index rows re-assert the same primary keys.
         with_bounded_retry(move || async move {
-            let mut tx = crate::owner_scope::begin_owner_transaction(
-                &self.pool,
-                crate::owner_scope::require_owner_scope(permit.owner_scope())?,
-            )
-            .await?;
+            let mut tx =
+                crate::platform_scope::begin_owner_write_transaction(&self.pool, permit).await?;
             let draft = verbs::derive_append::DerivedDraft::from_request(req, self.store_number);
             // Shared with the write-session authoring path.
             let admitted =
@@ -104,7 +101,7 @@ impl MemoryAuthoringPort for PgStorage {
                 .await?,
             );
             admitted.persist(&mut tx).await?;
-            crate::write_wake::commit(tx).await?;
+            tx.commit().await?;
             Ok(AuthorDerivedOutcome {
                 memory_id: outcome.memory_id,
                 idempotent_replay: outcome.idempotent_replay,

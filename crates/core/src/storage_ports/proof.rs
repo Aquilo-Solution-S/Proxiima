@@ -45,7 +45,7 @@ pub struct OwnerWritePermit {
     owner: OwnerId,
     authority: WriteAuthority,
     owner_scope: Option<OwnerScope>,
-    transfer_destination: Option<crate::OwnerId>,
+    transfer_destination: Option<TransferDestination>,
     delegated: Option<DelegatedWriteGuard>,
     /// The host's read set, minted from the authorizing context (#677).
     reads: crate::authz::BoundReadSet,
@@ -53,6 +53,32 @@ pub struct OwnerWritePermit {
     /// Group membership ([`Self::held_through_membership`]).
     held_through_membership: bool,
     _private: (),
+}
+
+/// The destination the engine's transfer gate consented to.
+#[derive(Clone, Copy)]
+struct TransferDestination {
+    owner: OwnerId,
+    /// Whether the receiving consent is held through the subject's stored
+    /// Group membership ([`role_held_through_membership`]).
+    held_through_membership: bool,
+}
+
+/// Whether `authz`'s role on `owner` is held through the subject's stored
+/// Group membership, which a membership change can remove while a write
+/// runs: a direct bearer's role on an owner other than its own personal
+/// space, or a redeemed delegation's, whose role is its issuer's stored
+/// membership met with the grant's ceiling. A forwarded owner's and a
+/// system context's role come from no stored membership.
+/// `Proxiima.OwnerAuthority.recheckedAtCommit`.
+fn role_held_through_membership(authz: &crate::AuthzContext, owner: OwnerId) -> bool {
+    owner != OwnerId::from(authz.subject())
+        && match authz.auth_path() {
+            crate::AuthPath::HostBearer => authz.verified_forwarded_owner().is_none(),
+            // `Proxiima.OwnerAuthority.membership_roles_rechecked`.
+            crate::AuthPath::Delegated => true,
+            crate::AuthPath::System => false,
+        }
 }
 
 /// Authorization evidence carried with a membership write.
@@ -380,7 +406,10 @@ impl OwnerWritePermit {
                     via: None,
                 },
             )),
-            transfer_destination: Some(destination),
+            transfer_destination: Some(TransferDestination {
+                owner: destination,
+                held_through_membership: false,
+            }),
             delegated: None,
             reads: crate::authz::BoundReadSet::default(),
             held_through_membership: false,
@@ -389,21 +418,14 @@ impl OwnerWritePermit {
     }
 
     /// The permit `authz` was admitted on for `authority` on `owner`.
-    ///
-    /// A direct bearer's role on an owner other than its own personal space
-    /// comes from its stored Group membership; a forwarded, delegated or
-    /// system context's role does not.
     #[must_use]
     pub(crate) fn authorized(
         owner: OwnerId,
         authority: WriteAuthority,
         authz: &crate::AuthzContext,
     ) -> Self {
-        let held_through_membership = authz.auth_path() == crate::AuthPath::HostBearer
-            && authz.verified_forwarded_owner().is_none()
-            && owner != OwnerId::from(authz.subject());
         Self {
-            held_through_membership,
+            held_through_membership: role_held_through_membership(authz, owner),
             ..Self::new(
                 owner,
                 authority,
@@ -444,27 +466,23 @@ impl OwnerWritePermit {
         self
     }
 
+    /// The permit a redeemed delegation's `authz` was admitted on for
+    /// `authority` on `owner`, valid until `expires_at` on the runtime
+    /// `runtime_binding` names.
     #[must_use]
     pub(crate) fn new_delegated(
         owner: OwnerId,
         authority: WriteAuthority,
         runtime_binding: DelegationRuntimeBinding,
         expires_at: SystemTime,
-        owner_scope: Option<OwnerScope>,
-        reads: crate::authz::BoundReadSet,
+        authz: &crate::AuthzContext,
     ) -> Self {
         Self {
-            owner,
-            authority,
-            owner_scope,
-            transfer_destination: None,
             delegated: Some(DelegatedWriteGuard {
                 runtime_binding,
                 expires_at,
             }),
-            reads,
-            held_through_membership: false,
-            _private: (),
+            ..Self::authorized(owner, authority, authz)
         }
     }
 
@@ -513,14 +531,32 @@ impl OwnerWritePermit {
         self.authority
     }
 
-    pub(crate) fn authorize_transfer_to(&mut self, destination: crate::OwnerId) {
-        self.transfer_destination = Some(destination);
+    pub(crate) fn authorize_transfer_to(
+        &mut self,
+        destination: crate::OwnerId,
+        authz: &crate::AuthzContext,
+    ) {
+        self.transfer_destination = Some(TransferDestination {
+            owner: destination,
+            held_through_membership: role_held_through_membership(authz, destination),
+        });
     }
 
     /// Destination independently consented by the engine's transfer gate.
     #[must_use]
     pub fn transfer_destination(&self) -> Option<crate::OwnerId> {
         self.transfer_destination
+            .map(|destination| destination.owner)
+    }
+
+    /// The transfer destination whose receiving consent is held through the
+    /// subject's stored Group membership, which a backend reads again in the
+    /// transaction that commits the transfer.
+    #[must_use]
+    pub fn transfer_destination_held_through_membership(&self) -> Option<crate::OwnerId> {
+        self.transfer_destination
+            .filter(|destination| destination.held_through_membership)
+            .map(|destination| destination.owner)
     }
 
     /// The authenticated owner scope stamped by engine admission, if this
@@ -534,7 +570,7 @@ impl OwnerWritePermit {
     /// Whether the role this permit was admitted on is held through the
     /// subject's stored Group membership, which a membership change can
     /// remove while the write runs. A backend re-reads that role in the
-    /// transaction that commits an owner lifecycle write.
+    /// transaction that commits the write.
     #[must_use]
     pub const fn held_through_membership(&self) -> bool {
         self.held_through_membership
@@ -716,5 +752,44 @@ mod tests {
 
         let personal = OwnerWritePermit::admin_for_tests(OwnerId::from(caller));
         assert!(GroupMovePermit::new(personal, caller).is_none());
+    }
+
+    #[test]
+    fn the_roles_a_permit_rechecks_match_the_ledger() {
+        #[derive(serde::Deserialize)]
+        struct Vector {
+            #[serde(rename = "in")]
+            input: [String; 1],
+            out: bool,
+        }
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/ledger_vectors.json")).unwrap();
+        let rows: Vec<Vector> =
+            serde_json::from_value(vectors["Proxiima.OwnerAuthority.recheckedAtCommit"].clone())
+                .unwrap();
+        assert_eq!(rows.len(), 4);
+        let subject = crate::UserId::new(uuid::Uuid::now_v7());
+        let group = OwnerId::from(crate::GroupId::new(uuid::Uuid::now_v7()));
+        let context = |path| {
+            crate::AuthzContext::for_subject_with_role(
+                subject,
+                [(group, crate::Role::editor())],
+                path,
+            )
+        };
+        for Vector {
+            input: [source],
+            out,
+        } in rows
+        {
+            let (authz, owner) = match source.as_str() {
+                "personalSpace" => (context(crate::AuthPath::HostBearer), OwnerId::from(subject)),
+                "bearerMembership" => (context(crate::AuthPath::HostBearer), group),
+                "delegatedMembership" => (context(crate::AuthPath::Delegated), group),
+                "forwardedOrSystem" => (context(crate::AuthPath::System), group),
+                other => panic!("unknown ledger role source {other}"),
+            };
+            assert_eq!(role_held_through_membership(&authz, owner), out, "{source}");
+        }
     }
 }

@@ -196,6 +196,10 @@ async fn a_caller_who_may_not_manage_the_source_is_not_told_the_schema() {
         [(group, Role::admin())],
         AuthPath::HostBearer,
     ));
+    // The writer's admin role is stored membership, re-read at commit.
+    proxiima::testkit::store_sealed_memberships(&harness.pool, &write_authz)
+        .await
+        .expect("the writer is stored as the group's admin");
     let memory_id = remember_sealed_as(&harness, &write_authz, group).await;
     // Reads the group's facts, manages nothing: the most a refusal that
     // names the schema could leak to.

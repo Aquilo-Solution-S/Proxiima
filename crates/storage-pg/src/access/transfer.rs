@@ -174,7 +174,7 @@ pub(crate) async fn move_group_to_personal(
         )
         .await?;
         if let Some(role) = membership {
-            role.admit_group_move(&mut tx).await?;
+            role.moving_group().admit(&mut tx).await?;
         }
         crate::write_wake::commit(tx).await?;
         Ok(counts)
@@ -264,7 +264,7 @@ async fn move_group_rows(
     // role before exposing its census or invoking per-memory hooks. The
     // membership fences hold through the enclosing transaction's commit.
     if let MoveExtent::Whole(membership) = extent {
-        membership.admit_group_move(tx).await?;
+        membership.admit(tx).await?;
     }
     let (moving, mut counts) = group_series(tx, surfaces, from_id).await?;
     let goals: i64 = sqlx::query_scalar(

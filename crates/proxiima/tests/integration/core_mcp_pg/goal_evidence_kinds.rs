@@ -38,7 +38,11 @@ impl Env {
             .build()
             .await?;
         let tools = built.host().core_mcp_tools();
-        let authz = space_authz(subject, vec![owner], Role::admin());
+        let authz = super::stored(
+            split_db.name(),
+            space_authz(subject, vec![owner], Role::admin()),
+        )
+        .await?;
         Ok(Self {
             split_db,
             built,

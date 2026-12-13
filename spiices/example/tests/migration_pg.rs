@@ -21,6 +21,10 @@ async fn the_baseline_applies_under_split_roles_and_the_census_passes() {
         .await
         .expect("the example baseline boots under the runtime RLS guard");
     let authz = group_authz(owner);
+    let admin = sqlx::PgPool::connect(&db.admin_url()).await.unwrap();
+    proxiima::testkit::store_sealed_memberships(&admin, &authz)
+        .await
+        .expect("the admin role is stored membership");
     let runtime = sqlx::PgPool::connect(db.runtime_url()).await.unwrap();
     let notebook_id = register_notebook(
         &runtime,
@@ -55,7 +59,6 @@ async fn the_baseline_applies_under_split_roles_and_the_census_passes() {
             .any(|memory| memory.id == memory_id)
     );
 
-    let admin = sqlx::PgPool::connect(&db.admin_url()).await.unwrap();
     let versions: Vec<i64> = sqlx::query_scalar(
         "SELECT version FROM public._sqlx_migrations_proxiima_example ORDER BY version",
     )

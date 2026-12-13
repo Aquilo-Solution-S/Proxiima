@@ -47,9 +47,8 @@ async fn seed() -> Seeded {
     let mut owners = Vec::new();
     for _ in 0..2 {
         let owner = OwnerId::new(Uuid::now_v7());
-        let authz = authenticated_context(AuthzContext::for_subject_with_role(
-            UserId::new(Uuid::now_v7()),
-            [(owner, Role::admin())],
+        let authz = authenticated_context(AuthzContext::for_subject(
+            UserId::new(owner.into_inner()),
             AuthPath::HostBearer,
         ));
         proxiima_storage_pg::test_fixtures::create_user(&admin, UserId::new(owner.into_inner()))

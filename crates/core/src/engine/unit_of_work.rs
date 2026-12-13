@@ -1704,6 +1704,8 @@ fn commit_storage_error(err: crate::storage::StorageError) -> ProtocolError {
         crate::storage::StorageError::Retryable(message) => ProtocolError::capacity_exhausted(
             format!("the unit conflicted with another writer; run the unit again: {message}"),
         ),
+        // The caller's current Group role no longer admits a write of the unit.
+        crate::storage::StorageError::Forbidden(message) => ProtocolError::forbidden(message),
         other => ProtocolError::internal(other.to_string()),
     }
 }

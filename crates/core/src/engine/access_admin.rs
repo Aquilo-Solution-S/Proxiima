@@ -540,7 +540,7 @@ impl Engine {
             ));
         }
 
-        permit.authorize_transfer_to(to_owner);
+        permit.authorize_transfer_to(to_owner, authz);
 
         // Report a same-owner destination only after both sides authorize, since it reveals the entity's home.
         if current_owner == to_owner {

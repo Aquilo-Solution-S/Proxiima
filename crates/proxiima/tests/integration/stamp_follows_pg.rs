@@ -144,6 +144,9 @@ async fn stamp_row_carries_destination_owner_after_core_transfer() {
         [(destination, Role::admin())],
         AuthPath::HostBearer,
     ));
+    proxiima::testkit::store_sealed_memberships(&harness.pool, &transfer_authz)
+        .await
+        .expect("the author is stored as the destination's admin");
     harness
         .engine
         .transfer_to_owner(&transfer_authz, EntityId::Memory(memory_id), destination)

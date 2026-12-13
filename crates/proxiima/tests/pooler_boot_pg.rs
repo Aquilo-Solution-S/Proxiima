@@ -78,7 +78,12 @@ async fn boot(urls: &Urls, owner: OwnerId) -> TestResult<BuiltProxiima> {
     Ok(app(urls, owner).build().await?)
 }
 
-async fn write_one(runtime: &BuiltProxiima, owner: OwnerId, text: &str) -> TestResult<()> {
+async fn write_one(
+    runtime: &BuiltProxiima,
+    caller: &AuthzContext,
+    owner: OwnerId,
+    text: &str,
+) -> TestResult<()> {
     let note = AgentNoteV1 {
         note_id: Uuid::now_v7(),
         title: text.to_owned(),
@@ -89,10 +94,7 @@ async fn write_one(runtime: &BuiltProxiima, owner: OwnerId, text: &str) -> TestR
     runtime
         .host()
         .engine()
-        .ingest_fact(
-            &host_context(owner),
-            FactWrite::new(owner, "test/pooler-boot", &note),
-        )
+        .ingest_fact(caller, FactWrite::new(owner, "test/pooler-boot", &note))
         .await?;
     Ok(())
 }
@@ -133,16 +135,18 @@ async fn migrate_direct_serve_pooled(database: &str) -> TestResult<()> {
 
     // The migrate step uses the direct URL; serving then uses the pooler.
     app(&urls, owner).storage().migrate().await?;
+    let admin = sqlx::PgPool::connect(&db_url(database)).await?;
+    let caller = host_context(owner);
+    proxiima::testkit::store_sealed_memberships(&admin, &caller).await?;
     let first = boot(&urls, owner).await?;
-    write_one(&first, owner, "migrated direct").await?;
+    write_one(&first, &caller, owner, "migrated direct").await?;
     stop(first).await;
 
     // Restart validates the same installed composition without DDL.
     let second = boot(&urls, owner).await?;
-    write_one(&second, owner, "preflight direct").await?;
+    write_one(&second, &caller, owner, "preflight direct").await?;
     stop(second).await;
 
-    let admin = sqlx::PgPool::connect(&db_url(database)).await?;
     let written: i64 =
         sqlx::query_scalar("SELECT count(*) FROM proxiima_core.memory WHERE owner_id = $1")
             .bind(owner.into_inner())

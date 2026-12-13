@@ -944,7 +944,7 @@ pub(crate) async fn forget_memory(
 }
 
 pub(crate) async fn forget_memory_oneshot_in_transaction(
-    mut tx: crate::platform_scope::OwnerLifecycleTransaction,
+    mut tx: crate::platform_scope::RoleCheckedTransaction,
     sidecars: &PgSidecarRegistryFrozen,
     surfaces: &OwnerSurfaces,
     t: Uuid,
@@ -1117,7 +1117,7 @@ const LOCK_OWNED_FOR_RESTORE_SQL: &str = "SELECT handle, kind, schema_id, sideca
 /// Takes the same lock footprint as forget, leaves lifecycle scope and commits `tx`.
 /// Answers whether the memory was forgotten and came back.
 pub(crate) async fn restore_memory_oneshot_in_transaction(
-    mut tx: crate::platform_scope::OwnerLifecycleTransaction,
+    mut tx: crate::platform_scope::RoleCheckedTransaction,
     sidecars: &PgSidecarRegistryFrozen,
     t: Uuid,
     reach: &Reach,

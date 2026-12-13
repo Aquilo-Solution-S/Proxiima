@@ -35,6 +35,9 @@ async fn recall_unassigned_goals_keeps_space_scope_pages_and_dedupes_subjects() 
         .expect("host builds");
     let tools = built.host().core_mcp_tools();
     let authz = space_authz(personal, vec![personal, shared], Role::admin());
+    let authz = super::stored(split_db.name(), authz)
+        .await
+        .expect("roles stored");
     let call = |owner, tool: &'static str, args| {
         call_test_model_tool(&tools, authz.clone(), owner, tool, args)
     };
@@ -141,6 +144,9 @@ async fn recall_question_and_perspective_subjects_respect_the_selected_owner() {
         .expect("host builds");
     let tools = built.host().core_mcp_tools();
     let authz = space_authz(personal, vec![personal, shared], Role::admin());
+    let authz = super::stored(split_db.name(), authz)
+        .await
+        .expect("roles stored");
     let call = |owner, tool: &'static str, args| {
         call_test_model_tool(&tools, authz.clone(), owner, tool, args)
     };

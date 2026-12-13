@@ -112,7 +112,11 @@ async fn a_host_read_veto_hides_an_owner_from_every_read_and_citation_path() {
             .build()
             .await?;
         let tools = built.host().core_mcp_tools();
-        let authz = space_authz(personal, vec![personal, group], Role::admin());
+        let authz = super::stored(
+            split_db.name(),
+            space_authz(personal, vec![personal, group], Role::admin()),
+        )
+        .await?;
         let shared = server_issued_group_space_selector(&tools, authz.clone(), personal).await;
         let call = |name: &'static str, args: serde_json::Value| {
             call_test_model_tool(&tools, authz.clone(), personal, name, args)

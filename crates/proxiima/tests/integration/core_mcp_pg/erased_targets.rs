@@ -38,7 +38,11 @@ async fn a_pin_to_an_erased_memory_reads_erased_target() {
             .await?;
         register_abandoned_group(&platform_url, group_id).await?;
         let tools = built.host().core_mcp_tools();
-        let authz = space_authz(personal, vec![personal, group], Role::admin());
+        let authz = super::stored(
+            split_db.name(),
+            space_authz(personal, vec![personal, group], Role::admin()),
+        )
+        .await?;
         let shared = server_issued_group_space_selector(&tools, authz.clone(), personal).await;
         let call = |tool: &'static str, args: serde_json::Value| {
             call_test_model_tool(&tools, authz.clone(), personal, tool, args)
@@ -71,7 +75,7 @@ async fn a_pin_to_an_erased_memory_reads_erased_target() {
             .await?,
         );
 
-        erase_group(built.host().engine(), group_id).await?;
+        erase_group(built.host().engine(), split_db.name(), group_id, &authz).await?;
 
         let read = read_test_model_resource(
             &tools,
@@ -152,7 +156,11 @@ async fn a_page_cursor_names_no_erased_target() {
         register_abandoned_group(&platform_url, group_id).await?;
         let tools = built.host().core_mcp_tools();
         let engine = built.host().engine();
-        let authz = space_authz(personal, vec![personal, group], Role::admin());
+        let authz = super::stored(
+            split_db.name(),
+            space_authz(personal, vec![personal, group], Role::admin()),
+        )
+        .await?;
         let shared = server_issued_group_space_selector(&tools, authz.clone(), personal).await;
         let call = |tool: &'static str, args: serde_json::Value| {
             call_test_model_tool(&tools, authz.clone(), personal, tool, args)
@@ -181,7 +189,7 @@ async fn a_page_cursor_names_no_erased_target() {
             )
             .await?,
         );
-        erase_group(engine, group_id).await?;
+        erase_group(engine, split_db.name(), group_id, &authz).await?;
         let derived_id = proxiima_core::MemoryId::new(Uuid::parse_str(&derived)?);
         let names = |seen: &str| seen.contains(&erased);
 
@@ -305,11 +313,17 @@ async fn witness_visible(
     Ok(seen)
 }
 
-/// Erase `group` with system authority; the erase must complete.
+/// Erase `group` with system authority once `member`, its only stored
+/// member, has left; the erase must complete.
 pub(super) async fn erase_group(
     engine: &proxiima_core::Engine,
+    database: &str,
     group: GroupId,
+    member: &AuthzContext,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let admin = sqlx::PgPool::connect(&proxiima_pg_testkit::db_url(database)).await?;
+    proxiima::testkit::leave_sealed_memberships(&admin, member).await?;
+    admin.close().await;
     let owner = OwnerId::from(group);
     let system =
         proxiima_core::test_fixtures::authenticated_context(AuthzContext::for_subject_with_role(

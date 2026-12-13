@@ -46,14 +46,13 @@ async fn remember(
     key: &str,
     body: &str,
 ) -> MemoryId {
-    remember_note(
-        &fixture.engine,
-        &authz(&[owner]),
-        owner,
-        &note(notebook, key, body),
-    )
-    .await
-    .expect("the fixture note is admitted")
+    let authz = authz(&[owner]);
+    proxiima::testkit::store_sealed_memberships(&fixture.pool, &authz)
+        .await
+        .expect("the writer is stored as the owner's admin");
+    remember_note(&fixture.engine, &authz, owner, &note(notebook, key, body))
+        .await
+        .expect("the fixture note is admitted")
 }
 
 fn protocol_error(error: ToolError, expected: ErrorCode) {

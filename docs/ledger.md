@@ -5446,6 +5446,13 @@ stateDiagram-v2
 - storedMembership
 - refuse
 
+**Write role source**: Where the role a write was admitted on comes from.
+
+- personalSpace: The subject's own personal space.
+- bearerMembership: A direct bearer's role on a Group, from the subject's stored membership.
+- delegatedMembership: A redeemed delegation's role on a Group: its issuer's stored membership met with the grant's ceiling.
+- forwardedOrSystem: A verified forwarded owner's or a system context's role, which no stored membership supplies.
+
 **Transfer step**: A memory transfer may reach these admission checks in order.
 
 - checkEntityKind
@@ -5458,6 +5465,7 @@ stateDiagram-v2
 - applyVetoes
 - resolveDestinationEmbeddings
 - moveSeries: Ensure the destination owner row and move the series in the same transaction.
+- recheckCurrentRoles: Re-read the caller's stored Group roles on both endpoints under the membership fences before commit (`recheckedAtCommit`).
 
 **Transfer class**: The Memory series eligibility checked by transfer admission.
 
@@ -5497,7 +5505,7 @@ stateDiagram-v2
 
 **owner list order** = \[personalFirst, ownerId]: Ordering across read, write and Goal owner lists.
 
-**transfer order** = \[checkEntityKind, refuseOwnPersonalDestination, findVisibleSource, authorizeSource, authorizeDestination, checkSchema, refuseSameOwner, applyVetoes, resolveDestinationEmbeddings, moveSeries]: Owner transfer admission steps, in order.
+**transfer order** = \[checkEntityKind, refuseOwnPersonalDestination, findVisibleSource, authorizeSource, authorizeDestination, checkSchema, refuseSameOwner, applyVetoes, resolveDestinationEmbeddings, moveSeries, recheckCurrentRoles]: Owner transfer admission steps, in order.
 
 **captured transfer** = \[lockBothOwners, lockSeriesVersions, requireSelectedVersion, compareHeadOwner]: A stale capture cannot transfer a replacement series at the same handle.
 
@@ -5670,6 +5678,15 @@ stateDiagram-v2
 
 - destination route: Stored membership supplies destination consent only for an eligible subject whose request carries no destination role.
 
+| write role source | rechecked at commit |
+| --- | --- |
+| personalSpace | no |
+| bearerMembership | yes |
+| delegatedMembership | yes |
+| forwardedOrSystem | no |
+
+- rechecked at commit: A role held through stored Group membership is read again under the membership fences in the transaction that commits the write; the write commits only if the stored role, met with the sealed one, still gives what the write needs. A transfer reads its Group destination's receiving consent the same way.
+
 | transfer class | transfer admitted |
 | --- | --- |
 | schemaRefuses | no |
@@ -5677,6 +5694,10 @@ stateDiagram-v2
 | eligibleMemory | yes |
 
 - transfer admitted: A Memory series with Goal causality or a refusal in its schema cannot transfer.
+
+✓ **membership roles rechecked**: Every role a membership removal can take away is read again at commit, the delegated one included.
+
+`∀ (source : Proxiima.OwnerAuthority.WriteRoleSource), source = Proxiima.OwnerAuthority.WriteRoleSource.bearerMembership ∨ source = Proxiima.OwnerAuthority.WriteRoleSource.delegatedMembership → Proxiima.OwnerAuthority.recheckedAtCommit source = true`
 
 ## Payloads
 

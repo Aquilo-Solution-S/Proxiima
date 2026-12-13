@@ -459,9 +459,11 @@ async fn personal_writer_reads_complete_direct_and_inherited_authority_without_w
     h.add(foreign_group, foreign.into(), Relation::Admin)
         .await?;
     let engine = h.built.host().engine();
+    let group_writer = proxiima::testkit::group_authz(child.into());
+    proxiima::testkit::store_sealed_memberships(&h.admin, &group_writer).await?;
     let group_fact = engine
         .ingest_fact(
-            &proxiima::testkit::group_authz(child.into()),
+            &group_writer,
             proxiima::FactWrite::new(child.into(), "group-authority", &note("group")),
         )
         .await?;

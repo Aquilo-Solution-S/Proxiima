@@ -426,7 +426,7 @@ async fn goal_surroundings_reads_both_ways_pages_and_hides_unreadable_leaves() {
             .build()
             .await?;
         let tools = built.host().core_mcp_tools();
-        let author_authz = space_authz(author, vec![author, shared], Role::admin());
+        let author_authz = super::stored(split_db.name(), space_authz(author, vec![author, shared], Role::admin())).await?;
         let write = |name: &'static str, args: serde_json::Value| {
             call_test_model_tool(&tools, author_authz.clone(), author, name, args)
         };
@@ -1934,7 +1934,11 @@ async fn a_walk_redacts_a_remote_leaf_its_store_refuses_the_reader() {
             .build()
             .await?;
         let tools = built.host().core_mcp_tools();
-        let author_authz = space_authz(author, vec![author, shared], Role::admin());
+        let author_authz = super::stored(
+            split_db.name(),
+            space_authz(author, vec![author, shared], Role::admin()),
+        )
+        .await?;
         let reader_authz = space_authz(reader, vec![reader, shared], Role::ingest());
         let made = call_test_model_tool(
             &tools,

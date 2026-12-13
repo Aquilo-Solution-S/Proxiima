@@ -373,7 +373,7 @@ async fn retracted_grounds_counts_erased_without_naming_ids_and_mixes_with_forgo
             .await?;
         register_abandoned_group(&platform_url, group_id).await?;
         let tools = built.host().core_mcp_tools();
-        let authz = space_authz(personal, vec![personal, group], Role::admin());
+        let authz = super::stored(split_db.name(), space_authz(personal, vec![personal, group], Role::admin())).await?;
         let shared = server_issued_group_space_selector(&tools, authz.clone(), personal).await;
         let call = |tool: &'static str, args: serde_json::Value| {
             call_test_model_tool(&tools, authz.clone(), personal, tool, args)
@@ -431,7 +431,7 @@ async fn retracted_grounds_counts_erased_without_naming_ids_and_mixes_with_forgo
             .await?,
         );
 
-        erase_group(built.host().engine(), group_id).await?;
+        erase_group(built.host().engine(), split_db.name(), group_id, &authz).await?;
         call("core_forget", serde_json::json!({"memory": f_forget})).await?;
 
         let debt = read("proxiima://memories/retracted-grounds".into()).await?;
