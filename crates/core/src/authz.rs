@@ -731,14 +731,33 @@ impl AuthzContext {
     /// are sealed into the [`OwnerScope`] exactly as an authenticator's
     /// would be. The witness is not the only way to a System-path context
     /// (`authenticate` seals whatever a trusted authenticator returns); the
-    /// Engine's write gates accept only a System context built here, with
-    /// that Engine's witness.
+    /// Engine's write gates accept only a System context built here or by
+    /// [`Self::for_system_with_writer`], with that Engine's witness.
+    ///
+    /// It writes as its subject, with no caller; [`Self::for_system_with_writer`]
+    /// seals a writer the host attested instead.
     #[must_use]
     pub fn for_system(authority: &SystemAuthority, owner_roles: OwnerRoles) -> Self {
         let writer = WriterAttribution {
             by: owner_roles.subject().into_inner(),
             via: None,
         };
+        Self::for_system_with_writer(authority, owner_roles, writer)
+    }
+
+    /// [`Self::for_system`] for work the host attributes to a writer of its
+    /// own: `writer` is sealed into the context with the roles, so the
+    /// System write records it as its `by` and `via`. The pair must come
+    /// from the host's own verified records, never a tool argument or a
+    /// request. A context sealed here cannot be given another writer, and a
+    /// writer attested on a System-path context not built here writes
+    /// nothing (`Proxiima.Authentication.systemWriteWriter`).
+    #[must_use]
+    pub fn for_system_with_writer(
+        authority: &SystemAuthority,
+        owner_roles: OwnerRoles,
+        writer: WriterAttribution,
+    ) -> Self {
         let mut context = Self::server_resolved_with_writer(owner_roles, AuthPath::System, writer);
         context.owner_scope = context.owner_scope.sealed_by(writer);
         context.system_binding = Some(authority.binding());

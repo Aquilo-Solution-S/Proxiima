@@ -30,7 +30,7 @@ use proxiima_core::test_fixtures::{ConstantEmbedding, TestEmbeddingRouter};
 use proxiima_core::{
     AccessCeiling, AgentNoteV1, AuthPath, EdgeTargetProjection, EntityKind, EntityRef, GoalAccess,
     GroupId, MemoryId, MemoryKind, OwnerId, OwnerRoles, Role, SpiiceRegistry, StorageError,
-    UploadedBlobPayload, UserId,
+    UploadedBlobPayload, UserId, WriterAttribution,
 };
 use proxiima_core::{PgIdent, SqlText};
 use proxiima_pg_testkit::{db_url, split_role_urls};
@@ -1549,6 +1549,108 @@ async fn only_a_for_system_context_writes_as_system() -> TestResult {
             .await
             .expect_err("a System context not from for_system writes nothing");
         assert_eq!(error.code, ErrorCode::Forbidden, "{error}");
+        built.shutdown().await;
+        Ok(())
+    }
+    .await;
+    result
+}
+
+/// A System write records the writer its context was sealed with: the one
+/// the host gave the witness, else the subject with no caller. A writer
+/// attested on a System-path context the witness did not seal writes
+/// nothing. Replays `Proxiima.Authentication.systemWriteWriter` over each
+/// `Proxiima.Authentication.SystemWriterSource` against the stored row, whose
+/// writer is a `Proxiima.Authentication.SystemWriteRecord`
+/// (`Proxiima.Authentication.only_the_witness_attests_a_system_writer`).
+#[tokio::test]
+async fn a_system_write_records_the_writer_its_seal_names() -> TestResult {
+    #[derive(serde::Deserialize)]
+    struct Vector {
+        #[serde(rename = "in")]
+        input: [String; 1],
+        out: String,
+    }
+    let vectors: Value =
+        serde_json::from_str(include_str!("../../../core/tests/ledger_vectors.json"))?;
+    let rows: Vec<Vector> =
+        serde_json::from_value(vectors["Proxiima.Authentication.systemWriteWriter"].clone())?;
+    assert_eq!(rows.len(), 3);
+    let split_db = clone_split_core_db("proxiima_kind_rule_system_writer").await?;
+    let database = split_db.name().to_owned();
+    let result: TestResult = async {
+        let group = OwnerId::from(GroupId::new(Uuid::now_v7()));
+        let built = boot(
+            &database,
+            group,
+            Arc::new(TestEmbeddingRouter::default()),
+            None,
+        )
+        .await?;
+        let admin = PgPool::connect(&db_url(&database)).await?;
+        let subject = UserId::new(Uuid::now_v7());
+        let roles = OwnerRoles::for_subject(subject, [(group, Role::admin())])?;
+        let attested = WriterAttribution {
+            by: Uuid::now_v7(),
+            via: Some(Uuid::now_v7()),
+        };
+        let engine = built.host().engine();
+        for Vector {
+            input: [source],
+            out,
+        } in rows
+        {
+            let authz = match source.as_str() {
+                "witnessAttested" => AuthzContext::for_system_with_writer(
+                    built.system_authority(),
+                    roles.clone(),
+                    attested,
+                ),
+                "witnessSubject" => {
+                    AuthzContext::for_system(built.system_authority(), roles.clone())
+                }
+                "callerShaped" => AuthzContext::server_resolved(roles.clone(), AuthPath::System)
+                    .with_attested_writer(attested)
+                    .ok_or("an unsealed context takes a writer")?,
+                other => return Err(format!("unknown ledger source {other}").into()),
+            };
+            let note = AgentNoteV1 {
+                note_id: Uuid::now_v7(),
+                title: source.clone(),
+                body: "system writer".into(),
+                tags: Vec::new(),
+                idempotency_key: None,
+            };
+            let written = engine
+                .ingest_fact(&authz, FactWrite::new(group, "test/system-writer", &note))
+                .await;
+            let recorded = match written {
+                Ok(written) => {
+                    let (by, via): (Uuid, Option<Uuid>) =
+                        sqlx::query_as("SELECT \"by\", via FROM proxiima_core.memory WHERE t = $1")
+                            .bind(written.memory_id.into_inner())
+                            .fetch_one(&admin)
+                            .await?;
+                    let writer = WriterAttribution { by, via };
+                    if writer == attested {
+                        "attestedWriter"
+                    } else if writer
+                        == (WriterAttribution {
+                            by: subject.into_inner(),
+                            via: None,
+                        })
+                    {
+                        "subject"
+                    } else {
+                        return Err(format!("{source} recorded {writer:?}").into());
+                    }
+                }
+                Err(error) if error.code == ErrorCode::Forbidden => "refused",
+                Err(error) => return Err(format!("{source}: {error}").into()),
+            };
+            assert_eq!(recorded, out, "{source}");
+        }
+        admin.close().await;
         built.shutdown().await;
         Ok(())
     }
