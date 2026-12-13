@@ -995,17 +995,42 @@ async fn series_erase_linearizes_with_fully_forgotten_series() {
         let second_t = second.memory_id.into_inner();
         forget_one(pool, &owner, first_t).await?;
         forget_one(pool, &owner, second_t).await?;
+        // The erase wins the handle in `begin_series_erase`'s order: its
+        // fences first, the owner's exclusively
+        // (`Proxiima.SchemaEvolution.eraseFenceOrder`), then the handle.
+        // Holding the handle before the exclusive fence would close a cycle
+        // with the append's shared fence, and PostgreSQL's choice of
+        // deadlock victim would decide the test (#861).
         let mut erase_holder = pool.begin().await?;
+        erase_context(surfaces())
+            .lock_before_physical_erase(&mut erase_holder, &owner)
+            .await?;
         lock_memory_handles_tx(&mut erase_holder, &[first.handle]).await?;
         let append_pool = pool.clone();
         let append_owner = owner;
         let mut append_draft = draft(None);
         append_draft.handle = Some(first.handle);
-        let retry_draft = append_draft.clone();
         let append = tokio::spawn(async move {
             append_in_own_transaction(&append_pool, append_owner, append_draft).await
         });
         wait_for_advisory_waiters(pool, 1).await?;
+        // `Proxiima.Admission.memoryLockOrder` follows the owner fence: the
+        // append waits there and has read no head of the series.
+        assert_eq!(
+            advisory_waits_on(
+                pool,
+                &format!("proxiima-owner-fence:{}", owner.into_inner())
+            )
+            .await?,
+            ["ShareLock"],
+            "the append queues at its owner's fence"
+        );
+        assert!(
+            advisory_waits_on(pool, &format!("proxiima-memory-handle:{}", first.handle))
+                .await?
+                .is_empty(),
+            "the append takes no handle before its owner's fence"
+        );
         let (erased, _) = erase_memory_series(
             &mut erase_holder,
             &core_pg_sidecars(),
@@ -1016,16 +1041,14 @@ async fn series_erase_linearizes_with_fully_forgotten_series() {
         .await?;
         assert_eq!(erased, 2);
         erase_holder.commit().await?;
-        // The append prepared against the head on the newest forgotten
-        // version; the erase deleted that head, so the append retries, as
-        // production's bounded retry does.
-        let survivor =
-            match tokio::time::timeout(std::time::Duration::from_secs(10), append).await?? {
-                Err(StorageError::Retryable(_)) => {
-                    append_in_own_transaction(pool, owner, retry_draft).await?
-                }
-                other => other?,
-            };
+        // The queued append reads the head only after the erase removed the
+        // series, so it lands without a retry as the series' only version.
+        // A stale prepared head is reachable only between two appends:
+        // `series_append_wins_hot_handle_and_stale_append_retries_then_survives`.
+        let survivor = tokio::time::timeout(std::time::Duration::from_secs(10), append)
+            .await?
+            .expect("the record restores")?;
+        assert_ne!(survivor.memory_id.into_inner(), first_t);
         let head_t: Uuid =
             sqlx::query_scalar("SELECT t FROM proxiima_core.memory_head WHERE handle = $1")
                 .bind(first.handle)
