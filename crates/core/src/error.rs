@@ -13,7 +13,8 @@ pub struct ProtocolError {
     /// The memory a write named that its caller does not read, set only by
     /// [`Self::source_not_found`]. The catalog answers it as
     /// `ToolError::memory_not_found`; the message already names it, so the wire
-    /// never carries it twice.
+    /// never carries it twice. Not serialized, so an error that round-trips through serde
+    /// compares unequal to the original and converts as a plain `NotFound`.
     #[serde(skip)]
     unreadable_source: Option<crate::MemoryId>,
 }

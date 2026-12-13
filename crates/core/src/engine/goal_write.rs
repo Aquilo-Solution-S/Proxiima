@@ -721,6 +721,8 @@ impl Engine {
             .home_owner(authz.owner_scope(), EntityId::Memory(memory_id))
             .await
             .map_err(|err| ProtocolError::internal(format!("home_owner: {err}")))?
+            // A same-owner rule, not readability: another owner's Perspective is answered as one
+            // the caller cannot read, which discloses nothing either.
             .filter(|home_owner| home_owner == goal_owner)
             .ok_or_else(|| ProtocolError::source_not_found(memory_id))?;
         self.authorize_owner_read(authz, &home_owner, MemoryKind::Perspective)

@@ -155,6 +155,22 @@ impl ToolError {
 mod tests {
     use super::{ToolError, ToolErrorKind};
 
+    /// The engine's refused source reaches the client as every unreadable memory does: the
+    /// conversion, not the engine's own rendering, decides the text.
+    #[test]
+    fn a_refused_source_converts_to_memory_not_found() {
+        let memory = crate::MemoryId::new(uuid::Uuid::from_u128(0x0828));
+        let converted = ToolError::from(crate::error::ProtocolError::source_not_found(memory));
+        let answer = ToolError::memory_not_found(memory.into_inner());
+        assert_eq!(converted.kind(), ToolErrorKind::NotFound);
+        assert_eq!(converted.kind(), answer.kind());
+        assert_eq!(converted.client_message(), answer.client_message());
+        assert_eq!(
+            converted.client_message(),
+            "memory 00000000-0000-0000-0000-000000000828 not found"
+        );
+    }
+
     #[test]
     fn unavailable_message_reaches_caller_verbatim() {
         let err = ToolError::Unavailable(

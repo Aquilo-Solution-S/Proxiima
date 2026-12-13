@@ -1,13 +1,16 @@
 //! #828: a write refuses a source its caller does not read, on every path a
-//! source enters, and names it: `not_found`, `memory <uuid> not found`, no row
-//! written. The matrix replays `Proxiima.Edges.admitSource` from the ledger's
+//! source enters, and names it: class `not_found` and exactly the text
+//! `memory <uuid> not found`, which only the catalog's conversion renders; no
+//! row written. The matrix replays `Proxiima.Edges.admitSource` from the ledger's
 //! vectors against the real tools, each path after a live control that is
 //! accepted.
 //!
 //! Two stated exceptions: forgotten Goal evidence passes the gate and is
 //! refused in the transaction, which does not say which memory, so it keeps
 //! the code without the handle; and `guided_by` names a Goal, which keeps its
-//! own refusal. The copied and imported pins of `Proxiima.ErasureExport.PinEntry`
+//! own refusal. A third goes unnamed but is not driven here: a forgotten fork
+//! anchor reached only through a Goal's publication is refused by storage's
+//! live anchor read, without the handle. The copied and imported pins of `Proxiima.ErasureExport.PinEntry`
 //! (`Proxiima.ErasureExport.PinEntry.stores`, `Proxiima.ErasureExport.PinEntry.namesNothing`,
 //! `Proxiima.ErasureExport.stores_follows_its_rules`) need no caller's read, so
 //! a named pin is the one this matrix drives
@@ -15,6 +18,8 @@
 //! `Proxiima.ErasureExport.only_an_import_endpoint_names_nothing`).
 
 use proxiima::{BuiltProxiima, CoreMcpError, CoreMcpErrorKind, CoreMcpTools, ReadPin, ReadSet};
+use proxiima_core::SidecarPayload;
+use proxiima_core::verbs::fact_ingest::FactWriteCommand;
 use proxiima_core::{
     AgentNoteV1, AuthzContext, ErrorCode, GroupId, MemoryId, OwnerId, Role, UserId,
 };
@@ -112,10 +117,11 @@ enum Path {
     EpisodeGoalMotivation,
     ForkAnchor,
     FactReference,
+    FactDraftReference,
     HostRead(Binding),
 }
 
-const PATHS: [Path; 18] = [
+const PATHS: [Path; 19] = [
     Path::DeriveSource,
     Path::DeriveGuidedBy,
     Path::InterpretSubject,
@@ -132,6 +138,7 @@ const PATHS: [Path; 18] = [
     Path::EpisodeGoalMotivation,
     Path::ForkAnchor,
     Path::FactReference,
+    Path::FactDraftReference,
     Path::HostRead(Binding::Strict),
     Path::HostRead(Binding::Replay),
 ];
@@ -172,7 +179,7 @@ struct Source {
     space: OwnerId,
 }
 
-/// What a refused write answered.
+/// What a refused write answered: its class and the exact text its client reads.
 #[derive(Debug)]
 struct Refusal {
     not_found: bool,
@@ -181,9 +188,20 @@ struct Refusal {
 
 impl From<CoreMcpError> for Refusal {
     fn from(err: CoreMcpError) -> Self {
+        let not_found = err.kind() == CoreMcpErrorKind::NotFound;
+        let message = match err {
+            CoreMcpError::Tool { message, .. } => message,
+            other => other.to_string(),
+        };
+        Self { not_found, message }
+    }
+}
+
+impl From<proxiima_core::ProtocolError> for Refusal {
+    fn from(err: proxiima_core::ProtocolError) -> Self {
         Self {
-            not_found: err.kind() == CoreMcpErrorKind::NotFound,
-            message: err.to_string(),
+            not_found: err.code == ErrorCode::NotFound,
+            message: err.message,
         }
     }
 }
@@ -195,6 +213,7 @@ struct World {
     authz: AuthzContext,
     owner: OwnerId,
     admin: sqlx::PgPool,
+    live_fact: String,
     live_abstraction: String,
     live_perspective: String,
     live_goal: String,
@@ -295,6 +314,7 @@ impl World {
             authz,
             owner,
             admin,
+            live_fact: String::new(),
             live_abstraction: String::new(),
             live_perspective: String::new(),
             live_goal: String::new(),
@@ -303,6 +323,7 @@ impl World {
         };
         let fact = world.remember("live fact").await?;
         world.live_abstraction = world.abstraction("live abstraction", &fact).await?;
+        world.live_fact = fact.clone();
         world.live_perspective = handle(
             &world
                 .call(
@@ -455,6 +476,8 @@ impl World {
             Path::GoalSetMotivation
             | Path::GoalDecomposeMotivation
             | Path::EpisodeGoalMotivation => &self.live_perspective,
+            // A raw Fact reference is declared as a Fact.
+            Path::FactDraftReference => &self.live_fact,
             _ => &self.live_abstraction,
         }
     }
@@ -596,10 +619,30 @@ impl World {
                     )
                     .await
                     .map(|made| Some(made.memory_id.into_inner().to_string()))
-                    .map_err(|err| Refusal {
-                        not_found: err.code == ErrorCode::NotFound,
-                        message: err.message,
-                    })
+                    .map_err(Refusal::from)
+            }
+            Path::FactDraftReference => {
+                let note = AgentNoteV1 {
+                    note_id: Uuid::now_v7(),
+                    title: key.clone(),
+                    body: key.clone(),
+                    tags: Vec::new(),
+                    idempotency_key: Some(key.clone()),
+                };
+                let draft = FactWriteCommand::from_payload("source-refusal", &note)
+                    .with_refs(vec![Uuid::parse_str(handle).expect("a memory handle")])
+                    .with_lexical_language(Some(
+                        proxiima_core::lexical_language::LEXICAL_LANGUAGE_DEPLOYMENT_DEFAULT
+                            .to_owned(),
+                    ));
+                let engine = self.built.host().engine();
+                async {
+                    let authorized = engine.authorize_fact_ingest(&self.authz, draft, &[SidecarPayload::fact(note.clone())]).await?;
+                    engine.ingest_authorized_fact(&authorized).await
+                }
+                .await
+                .map(|made| Some(made.memory_id.into_inner().to_string()))
+                .map_err(Refusal::from)
             }
             Path::HostRead(binding) => {
                 let pin = ReadPin::Local {
@@ -672,7 +715,7 @@ impl World {
                     }
                     (Admission::Refuse, Err(refusal)) => {
                         let named = format!("memory {handle} not found");
-                        if refusal.not_found && refusal.message.ends_with(&named) {
+                        if refusal.not_found && refusal.message == named {
                             Ok(())
                         } else {
                             Err(format!("expected not_found naming {handle}: {refusal:?}"))

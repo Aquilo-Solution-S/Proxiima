@@ -1972,7 +1972,7 @@ stateDiagram-v2
 
 `∀ (binding : Proxiima.Edges.SourceBinding) (state : Proxiima.Edges.SourceState), Proxiima.Edges.admitSource binding state = Proxiima.Edges.LocalReadAdmission.omit → binding = Proxiima.Edges.SourceBinding.certified Proxiima.Edges.ReadSetPolicy.replay`
 
-✓ **refusal discloses no existence**: A refused source does not tell a memory that does not exist from one its writer may not read, one that was erased or one that was forgotten: one answer names the handle for all four.
+✓ **refusal discloses no existence**: A refused source does not tell a memory that does not exist from one its writer may not read, one that was erased or one that was forgotten: all four get one admission. That they get one answer, naming the handle, is checked by the source-refusal matrix against the tools.
 
 `Proxiima.Edges.admitSource Proxiima.Edges.SourceBinding.declared Proxiima.Edges.SourceState.unknown = Proxiima.Edges.admitSource Proxiima.Edges.SourceBinding.declared Proxiima.Edges.SourceState.unreadable ∧ Proxiima.Edges.admitSource Proxiima.Edges.SourceBinding.declared Proxiima.Edges.SourceState.unknown = Proxiima.Edges.admitSource Proxiima.Edges.SourceBinding.declared Proxiima.Edges.SourceState.erased ∧ Proxiima.Edges.admitSource Proxiima.Edges.SourceBinding.declared Proxiima.Edges.SourceState.unknown = Proxiima.Edges.admitSource Proxiima.Edges.SourceBinding.declared Proxiima.Edges.SourceState.forgotten`
 

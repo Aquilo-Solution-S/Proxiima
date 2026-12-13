@@ -324,7 +324,11 @@ async fn fact_reference_unreadable_writes_nothing() -> TestResult {
     .await
     .expect_err("an unreadable target must fail before persistence");
 
-    assert_eq!(error.code, ErrorCode::Forbidden);
+    assert_eq!(error.code, ErrorCode::NotFound);
+    assert_eq!(
+        error.message,
+        format!("memory {} not found", foreign.into_inner())
+    );
     assert_eq!(w.engine.memory_counts(&w.authz).await?, before);
     Ok(())
 }

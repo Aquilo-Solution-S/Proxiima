@@ -954,7 +954,11 @@ async fn target_kind_and_visibility_are_checked_before_fact_write() {
             )
             .await
             .expect_err("foreign Fact must not authorize");
-        assert_eq!(error.code, proxiima_core::error::ErrorCode::Forbidden);
+        assert_eq!(error.code, proxiima_core::error::ErrorCode::NotFound);
+        assert_eq!(
+            error.message,
+            format!("memory {} not found", foreign_fact.into_inner())
+        );
 
         let count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*)::bigint FROM proxiima_core.memory WHERE owner_id = $1 AND schema_id = $2",

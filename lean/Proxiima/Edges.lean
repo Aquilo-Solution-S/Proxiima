@@ -299,7 +299,7 @@ theorem only_a_replayed_read_is_omitted (binding : SourceBinding) (state : Sourc
   | declared => cases state <;> decide
   | certified policy => cases policy <;> cases state <;> decide
 
-/-- A refused source does not tell a memory that does not exist from one its writer may not read, one that was erased or one that was forgotten: one answer names the handle for all four. -/
+/-- A refused source does not tell a memory that does not exist from one its writer may not read, one that was erased or one that was forgotten: all four get one admission. That they get one answer, naming the handle, is checked by the source-refusal matrix against the tools. -/
 theorem refusal_discloses_no_existence :
     admitSource .declared .unknown = admitSource .declared .unreadable
       ∧ admitSource .declared .unknown = admitSource .declared .erased

@@ -29,5 +29,5 @@ pub async fn ingest_fact_detached<P: FactPayload + Clone>(
     ctx.engine()
         .ingest_fact_detached(ctx.authz(), write, deadline)
         .await
-        .map_err(ToolError::Protocol)
+        .map_err(ToolError::from)
 }

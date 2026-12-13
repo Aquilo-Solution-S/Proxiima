@@ -446,9 +446,11 @@ impl Engine {
                     }
                 }
                 crate::EntityRef::Memory(memory_id) => {
+                    // A reference the write declares is a source: refused by name.
                     let permit = self
-                        .authorize_entry_read(authority, crate::EntityId::Memory(memory_id))
-                        .await?;
+                        .authorize_source_reads(authority, &[memory_id])
+                        .await?
+                        .remove(0);
                     let owner = *permit.owner();
                     match deferred_kinds
                         .iter_mut()
