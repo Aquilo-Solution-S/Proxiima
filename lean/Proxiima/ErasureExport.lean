@@ -73,7 +73,7 @@ inductive RemovedOwnerStep where
 def removedOwnerOrder : List RemovedOwnerStep :=
   [.holdExclusiveFence, .eraseOwnedRows, .markRemoved]
 
-/-- Outcomes of the shared owner-inverse authority route. A System context is `sealed` when this engine's runtime witness sealed it; outside core the witness is the only way to a System context, and core's own unsealed one only names provenance to hooks. -/
+/-- Outcomes of the shared owner-inverse authority route. A System context is `sealed` when this engine's runtime witness sealed it itself; outside core the witness is the only way to a System context, a context sealer's context is not `sealed` here (`Proxiima.Authentication.systemHoldGrants`), and core's own unsealed one only names provenance to hooks. -/
 inductive AuthorityRoute where
   | delegated
   | system (sealed : Bool)

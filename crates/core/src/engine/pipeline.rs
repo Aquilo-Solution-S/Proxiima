@@ -4,7 +4,7 @@ use crate::OwnerId;
 use crate::access::EntityId;
 use crate::authz::{
     AuthProvenance, AuthzContext, AuthzInput, AuthzOperation, AuthzOutcome, EngineAuthority,
-    ShownContext,
+    ShownContext, SystemHold,
 };
 use crate::error::ProtocolError;
 use crate::storage::StorageError;
@@ -303,18 +303,21 @@ impl Engine {
             Err(err)
         };
         let writes = !matches!(operation, AuthzOperation::Read { .. });
-        // System writes require a witness bound to this engine's boot.
-        if writes
-            && authz.auth_path() == AuthProvenance::System
-            && !authz.carries_system_authority(&self.system_authority_binding)
-        {
-            return refuse(
-                owner,
-                AuthzOutcome::DeniedGrant,
-                ProtocolError::forbidden(
-                    "System write authority requires a context from AuthzContext::for_system or AuthzContext::for_system_with_writer",
-                ),
-            );
+        // System writes require a seal bound to this engine's boot, from the
+        // witness or its context sealer (`Proxiima.Authentication.systemHoldGrants`).
+        if writes && authz.auth_path() == AuthProvenance::System {
+            match authz.system_hold(&self.system_authority_binding) {
+                Some(SystemHold::Witness | SystemHold::ContextSealer) => {}
+                None => {
+                    return refuse(
+                        owner,
+                        AuthzOutcome::DeniedGrant,
+                        ProtocolError::forbidden(
+                            "System write authority requires a context from AuthzContext::for_system, AuthzContext::for_system_with_writer or a SystemContextSealer",
+                        ),
+                    );
+                }
+            }
         }
         // `Proxiima.OwnerAuthority.ownerGateOrder`. Host vetoes run in registration order.
         let resolved = match self.registry.resolve_owner(&shown, owner) {

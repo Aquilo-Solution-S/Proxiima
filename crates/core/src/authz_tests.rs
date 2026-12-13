@@ -133,7 +133,7 @@ async fn writer_is_sealed_once_and_preserved_by_narrowing_and_revalidation() {
 /// System context whose owner scope is sealed like an authenticated one.
 #[test]
 fn a_system_context_is_sealed_from_the_witness_without_a_bearer() {
-    let authority = SystemAuthority::new(SystemAuthorityBinding::fresh());
+    let authority = SystemAuthority::issue().0;
     let subject = UserId::new(uuid::Uuid::now_v7());
     let group = OwnerId::from(GroupId::new(uuid::Uuid::now_v7()));
     let roles = OwnerRoles::for_subject(subject, [(group, Role::admin())]).expect("roles");
@@ -160,7 +160,7 @@ fn a_system_context_is_sealed_from_the_witness_without_a_bearer() {
 /// that writer cannot be replaced after the seal.
 #[test]
 fn a_system_context_seals_the_writer_the_host_attested() {
-    let authority = SystemAuthority::new(SystemAuthorityBinding::fresh());
+    let authority = SystemAuthority::issue().0;
     let subject = UserId::new(uuid::Uuid::now_v7());
     let group = OwnerId::from(GroupId::new(uuid::Uuid::now_v7()));
     let roles = OwnerRoles::for_subject(subject, [(group, Role::ingest())]).expect("roles");
@@ -193,8 +193,7 @@ fn a_system_context_seals_the_writer_the_host_attested() {
 /// (`Proxiima.ErasureExport.shownRoute`).
 #[test]
 fn a_shown_context_loses_only_the_seal() {
-    let binding = SystemAuthorityBinding::fresh();
-    let authority = SystemAuthority::new(binding.clone());
+    let (authority, binding) = SystemAuthority::issue();
     let subject = UserId::new(uuid::Uuid::now_v7());
     let group = OwnerId::from(GroupId::new(uuid::Uuid::now_v7()));
     let roles = OwnerRoles::for_subject(subject, [(group, Role::admin())]).expect("roles");
@@ -206,19 +205,73 @@ fn a_shown_context_loses_only_the_seal() {
 
     let shown = sealed.shown();
 
-    assert!(sealed.carries_system_authority(&binding));
-    assert!(
-        !shown.carries_system_authority(&binding),
-        "the seal is gone"
-    );
+    assert_eq!(sealed.system_hold(&binding), Some(SystemHold::Witness));
+    assert_eq!(shown.system_hold(&binding), None, "the seal is gone");
     assert_eq!(shown.auth_path(), AuthProvenance::System);
     assert_eq!(shown.subject(), subject);
     assert_eq!(shown.role_for_owner(&group), Some(Role::admin()));
     assert_eq!(shown.writer(), writer);
     assert_eq!(shown.owner_scope().map(OwnerScope::writer), Some(writer));
     let mut unsealed = sealed.clone();
-    unsealed.system_binding = None;
+    unsealed.system_seal = None;
     assert_eq!(*shown, unsealed, "nothing but the seal differs");
+}
+
+/// A context sealer seals what the witness would, writer and roles alike,
+/// under its own hold: its engine's write gate takes the seal and its
+/// owner-inverse lanes do not (`Proxiima.Authentication.systemHoldGrants`),
+/// another engine sees no seal, and a resolver or hook is shown it without
+/// one.
+#[test]
+fn a_context_sealer_seals_as_the_witness_under_its_own_hold() {
+    let (authority, binding) = SystemAuthority::issue();
+    let (_, foreign) = SystemAuthority::issue();
+    let subject = UserId::new(uuid::Uuid::now_v7());
+    let group = OwnerId::from(GroupId::new(uuid::Uuid::now_v7()));
+    let roles = OwnerRoles::for_subject(subject, [(group, Role::ingest())]).expect("roles");
+    let writer = WriterAttribution {
+        by: uuid::Uuid::now_v7(),
+        via: Some(uuid::Uuid::now_v7()),
+    };
+    let sealer = authority.context_sealer();
+
+    let from_sealer = sealer.for_system_with_writer(roles.clone(), writer);
+    let from_witness = AuthzContext::for_system_with_writer(&authority, roles.clone(), writer);
+
+    assert_eq!(
+        from_sealer.system_hold(&binding),
+        Some(SystemHold::ContextSealer)
+    );
+    assert_eq!(
+        from_sealer.system_hold(&foreign),
+        None,
+        "another engine's binding"
+    );
+    let mut as_witness = from_sealer.clone();
+    as_witness.system_seal = from_witness.system_seal.clone();
+    assert_eq!(as_witness, from_witness, "nothing but the hold differs");
+    assert!(
+        from_sealer
+            .clone()
+            .with_attested_writer(WriterAttribution {
+                by: subject.into_inner(),
+                via: None,
+            })
+            .is_none(),
+        "a sealed System context takes no other writer"
+    );
+    assert_eq!(from_sealer.shown().system_hold(&binding), None);
+    assert_eq!(
+        sealer.for_system(roles.clone()),
+        sealer.for_system_with_writer(
+            roles,
+            WriterAttribution {
+                by: subject.into_inner(),
+                via: None,
+            },
+        ),
+        "without a writer it writes as its subject"
+    );
 }
 
 #[test]
@@ -226,7 +279,7 @@ fn insecure_single_owner_scope_cannot_expand_beyond_its_owner() {
     // With bare owner ids the synthetic subject's own id *is* the owner,
     // so the old "same uuid, other kind" owner no longer exists; the
     // property kept is that the scope reaches no owner but its own.
-    let authority = SystemAuthority::new(SystemAuthorityBinding::fresh());
+    let authority = SystemAuthority::issue().0;
     let group_id = GroupId::new(uuid::Uuid::now_v7());
     let group = OwnerId::from(group_id);
     let personal = OwnerId::from(UserId::new(uuid::Uuid::now_v7()));
@@ -1691,7 +1744,7 @@ async fn goal_principal_is_only_direct_unconfined_bearer() {
             .goal_principal()
             .is_none()
     );
-    let authority = SystemAuthority::new(SystemAuthorityBinding::fresh());
+    let authority = SystemAuthority::issue().0;
     let system = AuthzContext::for_system(
         &authority,
         OwnerRoles::for_subject(subject, []).expect("roles"),

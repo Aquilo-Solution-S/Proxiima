@@ -512,8 +512,8 @@
 
 **System writer source**: How a System-path context got the writer it would write as.
 
-- witnessAttested: The host gave a writer to the runtime witness, which sealed the context with it.
-- witnessSubject: The runtime witness sealed the context without a writer.
+- witnessAttested: The host gave a writer to the runtime witness, or to a context sealer it issued, which sealed the context with it.
+- witnessSubject: The runtime witness, or a context sealer it issued, sealed the context without a writer.
 - callerShaped: A writer attested on a System-path context the runtime witness did not seal.
 
 **System write record**: What a System write records as its writer.
@@ -527,6 +527,17 @@
 - construction: The engine's constructor, which returns the engine and its witnesses to the host that builds it.
 - sharedEngine: A shared engine handle, as tool and worker contexts hold one.
 - ownedEngine: An engine value held outright, such as a shared handle unwrapped once the host dropped its own.
+
+**System hold**: The form in which host code holds an engine's system authority after boot.
+
+- witness: The runtime witness, borrowed from the boot handle. It is neither cloned nor moved out.
+- contextSealer: The owned, cloneable context sealer the witness issues, which a writer keeps past a borrow of the boot handle.
+
+**System power**: What a hold on system authority lets its holder do.
+
+- systemWrite: Seal a System context that passes the System write gate, with or without a writer the host attested.
+- ownerInverse: Seal a System context that owner export, import and erase, group-admin bootstrap and operator maintenance grant: `Proxiima.ErasureExport.inverseAuthority`'s sealed System route.
+- operate: Act through a lane whose signature takes the witness itself.
 
 **Engine permit**: Only engine gates construct read and write permits from their checked authority.
 
@@ -848,6 +859,17 @@ stateDiagram-v2
 
 - issues witness: The runtime witnesses are issued with the engine they bind, and an engine value yields none afterwards, shared or owned.
 
+| system hold | system power | system hold grants |
+| --- | --- | --- |
+| witness | systemWrite | yes |
+| witness | ownerInverse | yes |
+| witness | operate | yes |
+| contextSealer | systemWrite | yes |
+| contextSealer | ownerInverse | no |
+| contextSealer | operate | no |
+
+- system hold grants: The witness holds every power. A context sealer's contexts make System writes and nothing else, and the sealer operates nothing.
+
 | attested | model claim | model label source |
 | --- | --- | --- |
 | yes | absent | credential |
@@ -905,6 +927,10 @@ stateDiagram-v2
 ✓ **only construction issues the witness**: Only the engine's constructor issues the runtime witness: holding the engine, even outright, mints none.
 
 `∀ (source : Proxiima.Authentication.WitnessSource), Proxiima.Authentication.issuesWitness source = true → source = Proxiima.Authentication.WitnessSource.construction`
+
+✓ **the context sealer only writes**: A context sealer reaches the System write and nothing else: a context it seals is granted no owner-inverse lane, and it reaches no lane that takes the witness itself.
+
+`∀ (power : Proxiima.Authentication.SystemPower), Proxiima.Authentication.systemHoldGrants Proxiima.Authentication.SystemHold.contextSealer power = true ↔ power = Proxiima.Authentication.SystemPower.systemWrite`
 
 ## Citations
 
@@ -2734,7 +2760,7 @@ stateDiagram-v2
 - eraseOwnedRows
 - markRemoved
 
-**Authority route**: Outcomes of the shared owner-inverse authority route. A System context is `sealed` when this engine's runtime witness sealed it; outside core the witness is the only way to a System context, and core's own unsealed one only names provenance to hooks.
+**Authority route**: Outcomes of the shared owner-inverse authority route. A System context is `sealed` when this engine's runtime witness sealed it itself; outside core the witness is the only way to a System context, a context sealer's context is not `sealed` here (`Proxiima.Authentication.systemHoldGrants`), and core's own unsealed one only names provenance to hooks.
 
 - delegated
 - system

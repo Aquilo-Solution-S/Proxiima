@@ -256,9 +256,9 @@ def scopeSources : List ScopeSource := [.verifiedCredential, .singleOwnerBoot]
 
 /-- How a System-path context got the writer it would write as. -/
 inductive SystemWriterSource where
-  /-- The host gave a writer to the runtime witness, which sealed the context with it. -/
+  /-- The host gave a writer to the runtime witness, or to a context sealer it issued, which sealed the context with it. -/
   | witnessAttested
-  /-- The runtime witness sealed the context without a writer. -/
+  /-- The runtime witness, or a context sealer it issued, sealed the context without a writer. -/
   | witnessSubject
   /-- A writer attested on a System-path context the runtime witness did not seal. -/
   | callerShaped
@@ -304,6 +304,38 @@ def issuesWitness : WitnessSource → Bool
 theorem only_construction_issues_the_witness (source : WitnessSource) :
     issuesWitness source = true → source = .construction := by
   cases source <;> simp [issuesWitness]
+
+/-- The form in which host code holds an engine's system authority after boot. -/
+inductive SystemHold where
+  /-- The runtime witness, borrowed from the boot handle. It is neither cloned nor moved out. -/
+  | witness
+  /-- The owned, cloneable context sealer the witness issues, which a writer keeps past a borrow of the boot handle. -/
+  | contextSealer
+  deriving DecidableEq
+
+/-- What a hold on system authority lets its holder do. -/
+inductive SystemPower where
+  /-- Seal a System context that passes the System write gate, with or without a writer the host attested. -/
+  | systemWrite
+  /-- Seal a System context that owner export, import and erase, group-admin bootstrap and operator maintenance grant: `Proxiima.ErasureExport.inverseAuthority`'s sealed System route. -/
+  | ownerInverse
+  /-- Act through a lane whose signature takes the witness itself. -/
+  | operate
+  deriving DecidableEq
+
+/-- The witness holds every power. A context sealer's contexts make System writes and nothing else, and the sealer operates nothing. -/
+def systemHoldGrants : SystemHold → SystemPower → Bool
+  | .witness, .systemWrite => true
+  | .witness, .ownerInverse => true
+  | .witness, .operate => true
+  | .contextSealer, .systemWrite => true
+  | .contextSealer, .ownerInverse => false
+  | .contextSealer, .operate => false
+
+/-- A context sealer reaches the System write and nothing else: a context it seals is granted no owner-inverse lane, and it reaches no lane that takes the witness itself. -/
+theorem the_context_sealer_only_writes (power : SystemPower) :
+    systemHoldGrants .contextSealer power = true ↔ power = .systemWrite := by
+  cases power <;> simp [systemHoldGrants]
 
 /-- Only engine gates construct read and write permits from their checked authority. -/
 inductive EnginePermit where

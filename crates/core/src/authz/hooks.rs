@@ -116,7 +116,8 @@ pub enum AuthzOperation {
 /// [`SystemAuthority`](crate::SystemAuthority) seal.
 ///
 /// A resolver or hook can keep a clone of what it is shown. So a context the
-/// witness sealed is shown as a copy without the seal, and a kept clone
+/// witness or its [`SystemContextSealer`](crate::SystemContextSealer)
+/// sealed is shown as a copy without the seal, and a kept clone
 /// grants what an unsealed context grants: no System write, no owner export,
 /// import or erase, no group-admin bootstrap and no operator maintenance
 /// (`Proxiima.ErasureExport.shownRoute`,
@@ -173,13 +174,13 @@ pub struct ShownContext<'a>(Cow<'a, AuthzContext>);
 impl AuthzContext {
     /// This context as core shows it to resolvers and hooks: itself, or a
     /// copy without its [`SystemAuthority`](crate::SystemAuthority) seal when
-    /// the witness sealed it. See [`ShownContext`].
+    /// it carries one. See [`ShownContext`].
     #[must_use]
     pub fn shown(&self) -> ShownContext<'_> {
-        ShownContext(match self.system_binding {
+        ShownContext(match self.system_seal {
             None => Cow::Borrowed(self),
             Some(_) => Cow::Owned(Self {
-                system_binding: None,
+                system_seal: None,
                 ..self.clone()
             }),
         })

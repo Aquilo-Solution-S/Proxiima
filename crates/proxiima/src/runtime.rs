@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicUsize;
 
 use axum::Router;
 use proxiima_blob_s3::CitedBlobStore;
-use proxiima_core::authz::SystemAuthority;
+use proxiima_core::authz::{SystemAuthority, SystemContextSealer};
 use proxiima_core::storage_ports::{
     CitedBlobDeliveryBindingError, CitedBlobDeliveryService, CitedBlobOwnerReconcileService,
     CitedBlobReadService, CitedBlobService, DelegatedAuthorityService,
@@ -749,6 +749,34 @@ macro_rules! runtime_handle_methods {
         #[must_use]
         pub fn system_authority(&self) -> &SystemAuthority {
             &self.runtime.system_authority
+        }
+
+        /// An owned [`SystemContextSealer`] under this boot's witness, for a
+        /// host writer that outlives a borrow of this handle: a spawned task,
+        /// or an object registered at boot. A context it seals makes a
+        /// System write and is refused owner export, import and erase,
+        /// group-admin bootstrap and operator maintenance
+        /// (`Proxiima.Authentication.systemHoldGrants`). Keep it out of
+        /// everything a spiice reaches.
+        ///
+        /// ```
+        /// fn spawn_writer(built: &proxiima::BuiltProxiima) -> std::thread::JoinHandle<()> {
+        ///     let sealer = built.system_context_sealer();
+        ///     std::thread::spawn(move || drop(sealer))
+        /// }
+        /// ```
+        ///
+        /// The witness itself stays a borrow of this handle:
+        ///
+        /// ```compile_fail,E0521
+        /// fn spawn_writer(built: &proxiima::BuiltProxiima) -> std::thread::JoinHandle<()> {
+        ///     let authority = built.system_authority();
+        ///     std::thread::spawn(move || drop(authority))
+        /// }
+        /// ```
+        #[must_use]
+        pub fn system_context_sealer(&self) -> SystemContextSealer {
+            self.runtime.system_authority.context_sealer()
         }
 
         /// Bind host-managed download admission to this boot's registered read operation.

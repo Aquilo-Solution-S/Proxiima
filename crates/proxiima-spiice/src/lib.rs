@@ -13,6 +13,13 @@
 //! ```compile_fail,E0432
 //! use proxiima_spiice::begin_owner_transaction;
 //! ```
+//!
+//! It names no handle to system authority either. Sealing a System context
+//! is the host's, through `proxiima::SystemContextSealer`:
+//!
+//! ```compile_fail,E0432
+//! use proxiima_spiice::SystemContextSealer;
+//! ```
 
 mod authorized_read;
 mod bundle;

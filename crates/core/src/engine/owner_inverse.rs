@@ -1,7 +1,7 @@
 //! Engine owner erase methods — abandonment-only.
 
 use super::Engine;
-use crate::authz::{AuthProvenance, AuthzContext};
+use crate::authz::{AuthProvenance, AuthzContext, SystemHold};
 use crate::error::ProtocolError;
 use crate::owner_inverse::{
     ArchiveEntry, ArchiveFileError, ArchiveFiles, ArchiveImportError, EraseAuthorization,
@@ -75,15 +75,20 @@ impl Engine {
     }
 
     /// Shared by erase, export, import and operator maintenance. A System
-    /// context grants only with this engine's witness seal: core's own
-    /// unsealed hook context and another engine's seal grant nothing.
+    /// context grants only with the seal of this engine's witness itself:
+    /// core's own unsealed hook context, another engine's seal and a context
+    /// sealer's seal grant nothing.
     /// `Proxiima.ErasureExport.inverseAuthority`,
-    /// `Proxiima.ErasureExport.only_the_witness_grants_an_owner_inverse`.
+    /// `Proxiima.ErasureExport.only_the_witness_grants_an_owner_inverse`,
+    /// `Proxiima.Authentication.the_context_sealer_only_writes`.
     fn authority_for(&self, authz: &AuthzContext) -> Authority<'_> {
         match authz.auth_path() {
             AuthProvenance::Delegated => Authority::Settled(false),
             AuthProvenance::System => {
-                Authority::Settled(authz.carries_system_authority(&self.system_authority_binding))
+                Authority::Settled(match authz.system_hold(&self.system_authority_binding) {
+                    Some(SystemHold::Witness) => true,
+                    Some(SystemHold::ContextSealer) | None => false,
+                })
             }
             AuthProvenance::HostBearer => match &self.storage.owner_inverse.erase_authority {
                 Some(port) => Authority::Ask(port),

@@ -2384,6 +2384,13 @@
  [{"out": "attestedWriter", "in": ["witnessAttested"]},
   {"out": "subject", "in": ["witnessSubject"]},
   {"out": "refused", "in": ["callerShaped"]}],
+ "Proxiima.Authentication.systemHoldGrants":
+ [{"out": true, "in": ["witness", "systemWrite"]},
+  {"out": true, "in": ["witness", "ownerInverse"]},
+  {"out": true, "in": ["witness", "operate"]},
+  {"out": true, "in": ["contextSealer", "systemWrite"]},
+  {"out": false, "in": ["contextSealer", "ownerInverse"]},
+  {"out": false, "in": ["contextSealer", "operate"]}],
  "Proxiima.Authentication.subjectAdmission":
  [{"out": "allow", "in": [true, true]},
   {"out": "refuse", "in": [true, false]},

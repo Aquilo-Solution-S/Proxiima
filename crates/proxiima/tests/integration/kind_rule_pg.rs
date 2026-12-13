@@ -16,8 +16,9 @@ use std::sync::Arc;
 use proxiima::spiice::{NamedMigrator, SpiiceBundle};
 use proxiima::{
     AppInfo, AuthzContext, BuiltProxiima, CoreMcpTools, FactWrite, GetMemoriesReadRequest,
-    GetMemoryReadRequest, MemoryLineageDirection, MemoryLineageRequest, Proxiima, QueryRequest,
-    S3RuntimeConfig, ServedSurface, SpiiceApp, ToolScope,
+    GetMemoryReadRequest, MemoryLineageDirection, MemoryLineageRequest, OwnerEraseOutcome,
+    OwnerExportTarget, Proxiima, QueryRequest, S3RuntimeConfig, ServedSurface, SpiiceApp,
+    ToolScope,
 };
 use proxiima_blob_s3::CitedBlobUploadPrepareTs;
 use proxiima_core::embedding::BoundEmbeddingClient;
@@ -29,8 +30,8 @@ use proxiima_core::storage_ports::{
 use proxiima_core::test_fixtures::{ConstantEmbedding, TestEmbeddingRouter};
 use proxiima_core::{
     AccessCeiling, AgentNoteV1, AuthPath, EdgeTargetProjection, EntityKind, EntityRef, GoalAccess,
-    GroupId, MemoryId, MemoryKind, OwnerId, OwnerRoles, Role, SpiiceRegistry, StorageError,
-    UploadedBlobPayload, UserId, WriterAttribution,
+    GroupId, MemoryId, MemoryKind, OwnerId, OwnerImportError, OwnerRoles, Role, SpiiceRegistry,
+    StorageError, UploadedBlobPayload, UserId, WriterAttribution,
 };
 use proxiima_core::{PgIdent, SqlText};
 use proxiima_pg_testkit::{db_url, split_role_urls};
@@ -1571,6 +1572,12 @@ async fn only_a_for_system_context_writes_as_system() -> TestResult {
 /// `Proxiima.Authentication.SystemWriterSource` against the stored row, whose
 /// writer is a `Proxiima.Authentication.SystemWriteRecord`
 /// (`Proxiima.Authentication.only_the_witness_attests_a_system_writer`).
+///
+/// Each witness source is sealed under every
+/// `Proxiima.Authentication.SystemHold`: the borrowed witness, and the owned
+/// [`proxiima::SystemContextSealer`] inside a spawned task. A hold whose
+/// `Proxiima.Authentication.systemHoldGrants` row grants no `systemWrite`
+/// records `refused`.
 #[tokio::test]
 async fn a_system_write_records_the_writer_its_seal_names() -> TestResult {
     #[derive(serde::Deserialize)]
@@ -1584,6 +1591,17 @@ async fn a_system_write_records_the_writer_its_seal_names() -> TestResult {
     let rows: Vec<Vector> =
         serde_json::from_value(vectors["Proxiima.Authentication.systemWriteWriter"].clone())?;
     assert_eq!(rows.len(), 3);
+    let holds: Vec<(String, bool)> = hold_grants(&vectors)?
+        .into_iter()
+        .filter(|grant| grant.input[1] == "systemWrite")
+        .map(
+            |HoldGrant {
+                 input: [hold, _],
+                 out,
+             }| (hold, out),
+        )
+        .collect();
+    assert_eq!(holds.len(), 2);
     let split_db = clone_split_core_db("proxiima_kind_rule_system_writer").await?;
     let database = split_db.name().to_owned();
     let result: TestResult = async {
@@ -1608,55 +1626,27 @@ async fn a_system_write_records_the_writer_its_seal_names() -> TestResult {
             out,
         } in rows
         {
-            let authz = match source.as_str() {
-                "witnessAttested" => AuthzContext::for_system_with_writer(
-                    built.system_authority(),
-                    roles.clone(),
-                    attested,
-                ),
-                "witnessSubject" => {
-                    AuthzContext::for_system(built.system_authority(), roles.clone())
+            let writer = match source.as_str() {
+                "witnessAttested" => Some(attested),
+                "witnessSubject" => None,
+                "callerShaped" => {
+                    let forged = AuthzContext::unsealed_system_for_tests(roles.clone())
+                        .with_attested_writer(attested)
+                        .ok_or("an unsealed context takes a writer")?;
+                    let recorded =
+                        recorded_writer(engine, &admin, group, &forged, subject, attested).await?;
+                    assert_eq!(recorded, out, "{source}");
+                    continue;
                 }
-                "callerShaped" => AuthzContext::unsealed_system_for_tests(roles.clone())
-                    .with_attested_writer(attested)
-                    .ok_or("an unsealed context takes a writer")?,
                 other => return Err(format!("unknown ledger source {other}").into()),
             };
-            let note = AgentNoteV1 {
-                note_id: Uuid::now_v7(),
-                title: source.clone(),
-                body: "system writer".into(),
-                tags: Vec::new(),
-                idempotency_key: None,
-            };
-            let written = engine
-                .ingest_fact(&authz, FactWrite::new(group, "test/system-writer", &note))
-                .await;
-            let recorded = match written {
-                Ok(written) => {
-                    let (by, via): (Uuid, Option<Uuid>) =
-                        sqlx::query_as("SELECT \"by\", via FROM proxiima_core.memory WHERE t = $1")
-                            .bind(written.memory_id.into_inner())
-                            .fetch_one(&admin)
-                            .await?;
-                    let writer = WriterAttribution { by, via };
-                    if writer == attested {
-                        "attestedWriter"
-                    } else if writer
-                        == (WriterAttribution {
-                            by: subject.into_inner(),
-                            via: None,
-                        })
-                    {
-                        "subject"
-                    } else {
-                        return Err(format!("{source} recorded {writer:?}").into());
-                    }
-                }
-                Err(error) if error.code == ErrorCode::Forbidden => "refused",
-                Err(error) => return Err(format!("{source}: {error}").into()),
-            };
-            assert_eq!(recorded, out, "{source}");
+            for (hold, writes) in &holds {
+                let authz = sealed_under(&built, hold, roles.clone(), writer).await?;
+                let recorded =
+                    recorded_writer(engine, &admin, group, &authz, subject, attested).await?;
+                let expected = if *writes { out.as_str() } else { "refused" };
+                assert_eq!(recorded, expected, "{source} sealed by {hold}");
+            }
         }
         admin.close().await;
         built.shutdown().await;
@@ -1664,6 +1654,241 @@ async fn a_system_write_records_the_writer_its_seal_names() -> TestResult {
     }
     .await;
     result
+}
+
+/// Replays `Proxiima.Authentication.systemHoldGrants` on a running engine.
+/// Each `Proxiima.Authentication.SystemHold` seals a System context, the
+/// borrowed witness directly and the owned [`proxiima::SystemContextSealer`]
+/// in a spawned task, and the context reaches exactly what its row grants:
+/// `systemWrite` is a group's Fact write; `ownerInverse` is the group's
+/// export, import and erase, a group-admin bootstrap and operator
+/// maintenance; `operate` is a System unit of work, which takes the witness
+/// itself. That the sealer is no witness is held by the `compile_fail,E0308`
+/// doctest on `SystemContextSealer`
+/// (`Proxiima.Authentication.the_context_sealer_only_writes`).
+#[tokio::test]
+async fn each_system_hold_reaches_what_the_ledger_grants() -> TestResult {
+    let vectors: Value =
+        serde_json::from_str(include_str!("../../../core/tests/ledger_vectors.json"))?;
+    let grants = hold_grants(&vectors)?;
+    let split_db = clone_split_core_db("proxiima_kind_rule_system_hold").await?;
+    let database = split_db.name().to_owned();
+    let result: TestResult = async {
+        let group_id = GroupId::new(Uuid::now_v7());
+        let group = OwnerId::from(group_id);
+        let built = boot(
+            &database,
+            group,
+            Arc::new(TestEmbeddingRouter::default()),
+            None,
+        )
+        .await?;
+        let admin = PgPool::connect(&db_url(&database)).await?;
+        let engine = built.host().engine();
+        let roles = OwnerRoles::for_subject(UserId::new(Uuid::now_v7()), [(group, Role::admin())])?;
+        // The control writes the group a Fact and exports it, for the imports.
+        let control = AuthzContext::for_system(built.system_authority(), roles.clone());
+        engine
+            .ingest_fact(
+                &control,
+                FactWrite::new(group, "test/system-hold", &system_note()),
+            )
+            .await?;
+        let mut stream = Vec::new();
+        engine
+            .export_owner(
+                &control,
+                OwnerExportTarget::GroupOwner { group_id },
+                &mut stream,
+            )
+            .await?;
+        for HoldGrant {
+            input: [hold, power],
+            out,
+        } in grants
+        {
+            let authz = sealed_under(&built, &hold, roles.clone(), None).await?;
+            let reached = match power.as_str() {
+                "systemWrite" => granted(
+                    engine
+                        .ingest_fact(
+                            &authz,
+                            FactWrite::new(group, "test/system-hold", &system_note()),
+                        )
+                        .await
+                        .map(drop),
+                )?,
+                "ownerInverse" => {
+                    owner_inverse_reach(engine, &admin, &authz, group_id, &stream).await?
+                }
+                "operate" => match hold.as_str() {
+                    "witness" => engine.system_unit_of_work(built.system_authority()).is_ok(),
+                    // Refused by the type: `SystemContextSealer`'s `compile_fail,E0308`.
+                    "contextSealer" => false,
+                    other => return Err(format!("unknown ledger hold {other}").into()),
+                },
+                other => return Err(format!("unknown ledger power {other}").into()),
+            };
+            assert_eq!(reached, out, "{hold} {power}");
+        }
+        admin.close().await;
+        built.shutdown().await;
+        Ok(())
+    }
+    .await;
+    result
+}
+
+/// A `Proxiima.Authentication.systemHoldGrants` row, as the vectors carry it.
+#[derive(serde::Deserialize)]
+struct HoldGrant {
+    #[serde(rename = "in")]
+    input: [String; 2],
+    out: bool,
+}
+
+fn hold_grants(vectors: &Value) -> TestResult<Vec<HoldGrant>> {
+    let grants: Vec<HoldGrant> =
+        serde_json::from_value(vectors["Proxiima.Authentication.systemHoldGrants"].clone())?;
+    assert_eq!(grants.len(), 6);
+    Ok(grants)
+}
+
+/// A System context sealed under the `Proxiima.Authentication.SystemHold`
+/// `hold`, with `writer` when the host gives one. The owned sealer seals in
+/// a spawned task, where a borrow of the witness cannot go.
+async fn sealed_under(
+    built: &BuiltProxiima,
+    hold: &str,
+    roles: OwnerRoles,
+    writer: Option<WriterAttribution>,
+) -> TestResult<AuthzContext> {
+    match hold {
+        "witness" => Ok(match writer {
+            Some(writer) => {
+                AuthzContext::for_system_with_writer(built.system_authority(), roles, writer)
+            }
+            None => AuthzContext::for_system(built.system_authority(), roles),
+        }),
+        "contextSealer" => {
+            let sealer = built.system_context_sealer();
+            Ok(tokio::spawn(async move {
+                match writer {
+                    Some(writer) => sealer.for_system_with_writer(roles, writer),
+                    None => sealer.for_system(roles),
+                }
+            })
+            .await?)
+        }
+        other => Err(format!("unknown ledger hold {other}").into()),
+    }
+}
+
+fn system_note() -> AgentNoteV1 {
+    AgentNoteV1 {
+        note_id: Uuid::now_v7(),
+        title: "system writer".into(),
+        body: "system writer".into(),
+        tags: Vec::new(),
+        idempotency_key: None,
+    }
+}
+
+/// Whether an engine call was granted: `Forbidden` is a refusal, and any
+/// other error fails the replay.
+fn granted(result: Result<(), ProtocolError>) -> TestResult<bool> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(error) if error.code == ErrorCode::Forbidden => Ok(false),
+        Err(error) => Err(error.to_string().into()),
+    }
+}
+
+/// Whether `authz` is admitted to the owner-inverse lanes: the group's
+/// export, import and erase, a group-admin bootstrap and operator
+/// maintenance. Every lane must answer alike. The erase and the bootstrap
+/// take a fresh group each.
+async fn owner_inverse_reach(
+    engine: &proxiima::Engine,
+    admin: &PgPool,
+    authz: &AuthzContext,
+    group_id: GroupId,
+    stream: &[u8],
+) -> TestResult<bool> {
+    let mut sink = Vec::new();
+    let export = granted(
+        engine
+            .export_owner(authz, OwnerExportTarget::GroupOwner { group_id }, &mut sink)
+            .await
+            .map(drop),
+    )?;
+    let import = !matches!(
+        engine.import_owner(authz, &mut &*stream).await,
+        Err(OwnerImportError::Admission(ref error)) if error.code == ErrorCode::Forbidden
+    );
+    let doomed = GroupId::new(Uuid::now_v7());
+    test_fixtures::create_group(admin, doomed).await?;
+    let erase = !matches!(
+        engine.erase_group_owner(authz, doomed).await?,
+        OwnerEraseOutcome::Unauthorized { .. }
+    );
+    let fresh = GroupId::new(Uuid::now_v7());
+    let first_admin = UserId::new(Uuid::now_v7());
+    test_fixtures::create_group(admin, fresh).await?;
+    test_fixtures::create_user(admin, first_admin).await?;
+    let bootstrap = granted(
+        engine
+            .bootstrap_group_admin(authz, fresh, first_admin)
+            .await,
+    )?;
+    let maintenance = granted(engine.sweep_orphan_embedding_rows(authz).await.map(drop))?;
+    let lanes = [export, import, erase, bootstrap, maintenance];
+    if lanes.iter().all(|lane| *lane == export) {
+        Ok(export)
+    } else {
+        Err(format!("export, import, erase, bootstrap, maintenance answered {lanes:?}").into())
+    }
+}
+
+/// Write a Fact as `authz` and name the stored row's writer as a
+/// `Proxiima.Authentication.SystemWriteRecord`.
+async fn recorded_writer(
+    engine: &proxiima::Engine,
+    admin: &PgPool,
+    group: OwnerId,
+    authz: &AuthzContext,
+    subject: UserId,
+    attested: WriterAttribution,
+) -> TestResult<&'static str> {
+    let written = match engine
+        .ingest_fact(
+            authz,
+            FactWrite::new(group, "test/system-writer", &system_note()),
+        )
+        .await
+    {
+        Ok(written) => written,
+        Err(error) if error.code == ErrorCode::Forbidden => return Ok("refused"),
+        Err(error) => return Err(error.to_string().into()),
+    };
+    let (by, via): (Uuid, Option<Uuid>) =
+        sqlx::query_as("SELECT \"by\", via FROM proxiima_core.memory WHERE t = $1")
+            .bind(written.memory_id.into_inner())
+            .fetch_one(admin)
+            .await?;
+    let writer = WriterAttribution { by, via };
+    if writer == attested {
+        Ok("attestedWriter")
+    } else if writer
+        == (WriterAttribution {
+            by: subject.into_inner(),
+            via: None,
+        })
+    {
+        Ok("subject")
+    } else {
+        Err(format!("recorded {writer:?}").into())
+    }
 }
 
 /// What decides a `proxiima_core` row's kind. Every base table is listed; the
