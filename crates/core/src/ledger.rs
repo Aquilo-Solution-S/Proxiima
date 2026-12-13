@@ -1313,6 +1313,10 @@ macro_rules! ledger {
     (Proxiima.ToolSurface.reservedResourceScheme) => {
         "proxiima"
     };
+    // The one `x-` keyword a served input schema may carry: the byte limit of a conversation batch, a sum over every string that JSON Schema has no keyword for.
+    (Proxiima.ToolSurface.batchByteLimitKeyword) => {
+        "x-proxiima-max-bytes"
+    };
     // The loopback address supplied by the canonical MCP host.
     (Proxiima.Transport.canonicalBind) => {
         "127.0.0.1:31415"

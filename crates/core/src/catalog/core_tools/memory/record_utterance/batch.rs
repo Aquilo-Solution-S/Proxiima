@@ -155,20 +155,10 @@ pub struct RecordUtteranceBatchTool;
 
 impl RecordUtteranceBatchTool {
     /// The `turns` keyword that serves the byte limit; the `extend` on
-    /// `RecordUtteranceBatchArgs`'s `turns` spells the same name, and
-    /// `the_served_byte_limit_is_the_enforced_one` reads it through this one.
-    pub const MAX_BYTES_KEYWORD: &'static str = "x-proxiima-max-bytes";
-
-    /// The one `x-` keyword a wire schema carries: the byte limit JSON Schema
-    /// has no keyword for (a sum over every string of a batch), on this core
-    /// tool. Every check of a served schema asks here. It only answers; no
-    /// registration refuses a spiice's extension yet (#853).
-    #[must_use]
-    pub fn permits_wire_extension(origin: &crate::ToolOrigin, tool: &str, keyword: &str) -> bool {
-        matches!(origin, crate::ToolOrigin::Substrate)
-            && tool == Self::NAME
-            && keyword == Self::MAX_BYTES_KEYWORD
-    }
+    /// `RecordUtteranceBatchArgs`'s `turns` spells the same name, and freeze
+    /// refuses the schema when the two differ.
+    pub const MAX_BYTES_KEYWORD: &'static str =
+        crate::ledger!(Proxiima.ToolSurface.batchByteLimitKeyword);
 }
 
 impl Tool for RecordUtteranceBatchTool {

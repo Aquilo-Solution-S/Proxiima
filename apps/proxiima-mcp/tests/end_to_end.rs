@@ -13,7 +13,6 @@ use boon::{Compiler, Schemas};
 use jsonwebtoken::DecodingKey;
 use proxiima::{AuthorizationServers, Proxiima, ResourceServerMetadata};
 use proxiima_auth_oidc::{OidcAuthConfig, OidcAuthenticator, OidcSubjectMap, StaticJwksResolver};
-use proxiima_core::catalog::core_tools::RecordUtteranceBatchTool;
 use proxiima_core::{OwnerAccessPort, OwnerId, SpiiceRegistry, UserId, provider_safe_tool_name};
 use proxiima_mcp::ProxiimaMcpApp;
 use serde_json::json;
@@ -401,7 +400,7 @@ async fn oidc_host_auth_serves_tools_list() -> Result<(), Box<dyn std::error::Er
             json!({"type": "object"}),
             "tools/list carries the object root alone: {tool}"
         );
-        assert_plain_input_schema(tool, &origin_of(running.host().registry(), tool));
+        assert_plain_input_schema(tool);
         assert_titled(tool);
     }
     assert_search_listing_schemas(listed, running.host().registry());
@@ -509,29 +508,16 @@ fn assert_titled(tool: &serde_json::Value) {
     );
 }
 
-/// Where a listed tool is registered from.
-fn origin_of(
-    registry: &proxiima_core::SpiiceRegistryFrozen,
-    tool: &serde_json::Value,
-) -> proxiima_core::ToolOrigin {
-    registry
-        .list_mcp_tools()
-        .iter()
-        .find(|descriptor| Some(descriptor.name) == tool["name"].as_str())
-        .map(|descriptor| descriptor.origin.clone())
-        .expect("a listed tool is registered")
-}
-
-/// `tools/list` carries a plain JSON Schema input: no `x-` extension
-/// but `RecordUtteranceBatchTool::permits_wire_extension` admits, no `$schema`, and every property, nested ones included,
-/// declares a `type`, as a client that validates typed schemas requires.
+/// `tools/list` carries a plain JSON Schema input: no `$schema`, and every
+/// property, nested ones included, declares a `type`, as a client that
+/// validates typed schemas requires. Freeze refuses an unowned `x-` keyword.
 ///
 /// The walk has two states. In a schema, every key is a keyword and its value
 /// is entered, except the literal-valued `enum`, `const`, `default` and
 /// `examples`. In a map of names (`properties`, `patternProperties`,
 /// `dependentSchemas`, `dependencies`, `$defs`, `definitions`) every key is a
 /// name, whatever it spells, and every value is a schema.
-fn assert_plain_input_schema(tool: &serde_json::Value, origin: &proxiima_core::ToolOrigin) {
+fn assert_plain_input_schema(tool: &serde_json::Value) {
     const NAME_MAPS: [&str; 6] = [
         "properties",
         "patternProperties",
@@ -540,28 +526,16 @@ fn assert_plain_input_schema(tool: &serde_json::Value, origin: &proxiima_core::T
         "$defs",
         "definitions",
     ];
-    fn visit(
-        schema: &serde_json::Value,
-        origin: &proxiima_core::ToolOrigin,
-        name: &str,
-        path: &str,
-    ) {
+    fn visit(schema: &serde_json::Value, name: &str, path: &str) {
         match schema {
             serde_json::Value::Array(items) => {
                 for (index, item) in items.iter().enumerate() {
-                    visit(item, origin, name, &format!("{path}/{index}"));
+                    visit(item, name, &format!("{path}/{index}"));
                 }
             }
             serde_json::Value::Object(map) => {
                 for (keyword, child) in map {
-                    assert!(
-                        (!keyword.starts_with("x-")
-                            || RecordUtteranceBatchTool::permits_wire_extension(
-                                origin, name, keyword
-                            ))
-                            && keyword != "$schema",
-                        "{name}: `{keyword}` at {path}"
-                    );
+                    assert!(keyword != "$schema", "{name}: `{keyword}` at {path}");
                     if matches!(keyword.as_str(), "enum" | "const" | "default" | "examples") {
                         continue;
                     }
@@ -572,15 +546,10 @@ fn assert_plain_input_schema(tool: &serde_json::Value, origin: &proxiima_core::T
                                     keyword != "properties" || subschema.get("type").is_some(),
                                     "{name}: `{property}` at {path} declares no type"
                                 );
-                                visit(
-                                    subschema,
-                                    origin,
-                                    name,
-                                    &format!("{path}/{keyword}/{property}"),
-                                );
+                                visit(subschema, name, &format!("{path}/{keyword}/{property}"));
                             }
                         }
-                        _ => visit(child, origin, name, &format!("{path}/{keyword}")),
+                        _ => visit(child, name, &format!("{path}/{keyword}")),
                     }
                 }
             }
@@ -588,7 +557,7 @@ fn assert_plain_input_schema(tool: &serde_json::Value, origin: &proxiima_core::T
         }
     }
     let name = tool["name"].as_str().unwrap_or_default();
-    visit(&tool["inputSchema"], origin, name, "inputSchema");
+    visit(&tool["inputSchema"], name, "inputSchema");
 }
 
 #[test]
@@ -597,13 +566,13 @@ fn the_input_schema_walk_reads_property_names_as_names() {
         "default": {"type": "string"},
         "x-key": {"type": "string", "default": {"properties": {"untyped": {}}}},
     }}});
-    assert_plain_input_schema(&typed, &proxiima_core::ToolOrigin::Substrate);
+    assert_plain_input_schema(&typed);
     let untyped = json!({"name": "t", "inputSchema": {"type": "object", "properties": {
         "default": {"type": "string"},
         "nested": {"type": "object", "dependentSchemas": {"enum": {"properties": {"default": {}}}}},
     }}});
     let refused = std::panic::catch_unwind(|| {
-        assert_plain_input_schema(&untyped, &proxiima_core::ToolOrigin::Substrate);
+        assert_plain_input_schema(&untyped);
     });
     assert!(
         refused.is_err(),
