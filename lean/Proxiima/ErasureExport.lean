@@ -73,10 +73,10 @@ inductive RemovedOwnerStep where
 def removedOwnerOrder : List RemovedOwnerStep :=
   [.holdExclusiveFence, .eraseOwnedRows, .markRemoved]
 
-/-- Outcomes of the shared owner-inverse authority route. -/
+/-- Outcomes of the shared owner-inverse authority route. A System context is `sealed` when this engine's runtime witness sealed it; outside core the witness is the only way to a System context, and core's own unsealed one only names provenance to hooks. -/
 inductive AuthorityRoute where
   | delegated
-  | system
+  | system (sealed : Bool)
   | host (provider : Bool)
   deriving DecidableEq
 
@@ -87,11 +87,19 @@ inductive AuthorityAction where
   | askHost
   deriving DecidableEq
 
-/-- The system route grants directly, the host route consults its provider when present, and delegated or unconfigured requests are refused. -/
+/-- A System context this engine's witness sealed grants directly, the host route consults its provider when present, and delegated, unsealed System or unconfigured requests are refused. -/
 def inverseAuthority : AuthorityRoute → AuthorityAction
-  | .delegated | .host false => .refuse
-  | .system => .grant
+  | .delegated | .system false | .host false => .refuse
+  | .system true => .grant
   | .host true => .askHost
+
+/-- Owner export, import and erase are granted outright only to a System context this engine's witness sealed. -/
+theorem only_the_witness_grants_an_owner_inverse (route : AuthorityRoute) :
+    inverseAuthority route = .grant → route = .system true := by
+  cases route with
+  | delegated => simp [inverseAuthority]
+  | system sealed => cases sealed <;> simp [inverseAuthority]
+  | host provider => cases provider <;> simp [inverseAuthority]
 
 /-- How owner erase outcomes reach the host. -/
 inductive OperationReceipt where

@@ -229,7 +229,8 @@ impl OtherStores for WrongMemoryStore {
 #[tokio::test]
 async fn a_port_cannot_answer_a_graph_read_with_another_memorys_graph() {
     let owner = crate::UserId::new(Uuid::nil());
-    let authz = AuthzContext::for_subject(owner, crate::AuthPath::System);
+    let authz =
+        AuthzContext::unsealed_system_for_tests(crate::OwnerRoles::empty_for_subject(owner));
     let caller = || StoreCaller {
         owner: owner.into(),
         authz: &authz,
@@ -257,7 +258,8 @@ async fn a_port_cannot_answer_a_graph_read_with_another_memorys_graph() {
 #[tokio::test]
 async fn a_port_cannot_bind_another_memorys_kind_to_the_requested_origin() {
     let owner = crate::UserId::new(Uuid::nil());
-    let authz = AuthzContext::for_subject(owner, crate::AuthPath::System);
+    let authz =
+        AuthzContext::unsealed_system_for_tests(crate::OwnerRoles::empty_for_subject(owner));
     let service = OtherStoresService::new(Arc::new(WrongMemoryStore));
     let requested = Uuid::from_u128(1);
     let error = service
@@ -296,7 +298,8 @@ async fn a_port_cannot_bind_another_memorys_kind_to_the_requested_origin() {
 #[tokio::test]
 async fn a_head_read_may_answer_with_another_version_of_the_requested_store_only() {
     let owner = crate::UserId::new(Uuid::nil());
-    let authz = AuthzContext::for_subject(owner, crate::AuthPath::System);
+    let authz =
+        AuthzContext::unsealed_system_for_tests(crate::OwnerRoles::empty_for_subject(owner));
     let caller = || StoreCaller {
         owner: owner.into(),
         authz: &authz,
@@ -330,7 +333,8 @@ async fn a_head_read_may_answer_with_another_version_of_the_requested_store_only
 #[tokio::test]
 async fn remote_version_admission_matches_ledger_vectors() {
     let owner = crate::UserId::new(Uuid::nil());
-    let authz = AuthzContext::for_subject(owner, crate::AuthPath::System);
+    let authz =
+        AuthzContext::unsealed_system_for_tests(crate::OwnerRoles::empty_for_subject(owner));
     let caller = StoreCaller {
         owner: owner.into(),
         authz: &authz,
@@ -592,7 +596,8 @@ impl OtherStores for SchemaStore {
 #[tokio::test]
 async fn another_stores_goal_change_fact_is_no_pin_target() {
     let owner = crate::UserId::new(Uuid::nil());
-    let authz = AuthzContext::for_subject(owner, crate::AuthPath::System);
+    let authz =
+        AuthzContext::unsealed_system_for_tests(crate::OwnerRoles::empty_for_subject(owner));
     let caller = || StoreCaller {
         owner: owner.into(),
         authz: &authz,
@@ -706,7 +711,8 @@ impl OtherStores for ReadLeakingStore {
 #[tokio::test]
 async fn a_port_cannot_leak_read_edges_into_a_structural_graph_read() {
     let owner = crate::UserId::new(Uuid::nil());
-    let authz = AuthzContext::for_subject(owner, crate::AuthPath::System);
+    let authz =
+        AuthzContext::unsealed_system_for_tests(crate::OwnerRoles::empty_for_subject(owner));
     let caller = || StoreCaller {
         owner: owner.into(),
         authz: &authz,

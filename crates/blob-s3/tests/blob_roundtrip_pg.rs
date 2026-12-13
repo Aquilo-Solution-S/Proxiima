@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 // Contexts here are `AuthPath::HostBearer`, matching every production
 // caller. Completion writes a Fact through the engine, and an
-// `AuthPath::System` context needs the host-held `SystemAuthority` witness
+// `AuthProvenance::System` context needs the host-held `SystemAuthority` witness
 // to issue any owner-write permit. Request fixtures use HostBearer; the
 // global maintenance test below obtains its witness by consuming a dedicated
 // Engine through the same host boundary as production boot.

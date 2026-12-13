@@ -140,7 +140,7 @@ fn a_system_context_is_sealed_from_the_witness_without_a_bearer() {
 
     let context = AuthzContext::for_system(&authority, roles);
 
-    assert_eq!(context.auth_path(), AuthPath::System);
+    assert_eq!(context.auth_path(), AuthProvenance::System);
     assert_eq!(context.subject(), subject);
     let writer = WriterAttribution {
         by: subject.into_inner(),
@@ -171,7 +171,7 @@ fn a_system_context_seals_the_writer_the_host_attested() {
 
     let context = AuthzContext::for_system_with_writer(&authority, roles, writer);
 
-    assert_eq!(context.auth_path(), AuthPath::System);
+    assert_eq!(context.auth_path(), AuthProvenance::System);
     assert_eq!(context.subject(), subject);
     assert_eq!(context.writer(), writer);
     assert_eq!(context.owner_scope().unwrap().writer(), writer);
@@ -199,7 +199,7 @@ fn insecure_single_owner_scope_cannot_expand_beyond_its_owner() {
     let personal = OwnerId::from(UserId::new(uuid::Uuid::now_v7()));
     let context = AuthzContext::for_insecure_single_owner(&authority, group);
 
-    assert_eq!(context.auth_path(), AuthPath::HostBearer);
+    assert_eq!(context.auth_path(), AuthProvenance::HostBearer);
     assert_eq!(context.readable_owners(MemoryKind::Fact), vec![group]);
     assert_eq!(context.writable_owners(MemoryKind::Fact), vec![group]);
     let scope = context.owner_scope().expect("sealed single-owner scope");
@@ -235,9 +235,9 @@ fn receiver_stream<T: Send + 'static>(
 #[test]
 fn single_owner_context_is_owner_accessible() {
     let o = owner();
-    let ctx = AuthzContext::single_owner(&o, AuthPath::System);
+    let ctx = AuthzContext::single_owner(&o, AuthPath::HostBearer);
 
-    assert_eq!(ctx.auth_path, AuthPath::System);
+    assert_eq!(ctx.auth_path, AuthProvenance::HostBearer);
     assert!(ctx.may_write(&o, MemoryKind::Fact));
     assert!(ctx.can_access_owner(&o));
     assert!(ctx.expires_at().is_none());
@@ -728,7 +728,7 @@ fn a_host_resolved_role_narrows_to_exactly_that_owner() {
         .expect("the one narrowing path now finds the role");
 
     assert_eq!(narrowed.subject(), subject);
-    assert_eq!(narrowed.auth_path(), AuthPath::HostBearer);
+    assert_eq!(narrowed.auth_path(), AuthProvenance::HostBearer);
     assert_eq!(narrowed.role_for_owner(&group), Some(Role::editor()));
     assert!(narrowed.may_write(&group, MemoryKind::Perspective));
     assert!(!narrowed.may_administer(&group));

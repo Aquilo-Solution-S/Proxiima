@@ -321,15 +321,16 @@ pub use proxiima_core::verbs::query::{
 };
 pub use proxiima_core::verbs::schema::{PayloadKind, SchemaRequest, SchemaResponse};
 pub use proxiima_core::{
-    AccessCeiling, AccessError, ActionName, AuthPath, Authenticator, AuthzContext, CapabilitySet,
-    DelegatedAuthorityError, DelegatedAuthorityService, DelegatedCommand, DelegatedPhase,
-    DelegationId, DelegationIssued, DelegationRevocation, EmbeddingAnnObservability,
-    EmbeddingJobBacklog, EmbeddingOrphanCounts, EmbeddingOrphanSweepOutcome, EmbeddingRecallCanary,
-    EmbeddingRuntimePolicy, Engine, EngineAuthority, ForwardedReach, ForwarderRole, GoalAccess,
-    GroupId, MemoryId, MemoryKind, OwnerAccessPort, OwnerId, OwnerIdParseError, OwnerRoles,
-    Relation, ResourceKey, Role, SchemaId, ScopeKey, ScopeKeyError, ServedSurface, Setting,
-    SettingKind, SourceId, SpiiceRegistryFrozen, SpiiceServiceError, SpiiceServices, StorageError,
-    ToolName, ToolScope, UserId, provider_safe_tool_name,
+    AccessCeiling, AccessError, ActionName, AuthPath, AuthProvenance, Authenticator, AuthzContext,
+    CapabilitySet, DelegatedAuthorityError, DelegatedAuthorityService, DelegatedCommand,
+    DelegatedPhase, DelegationId, DelegationIssued, DelegationRevocation,
+    EmbeddingAnnObservability, EmbeddingJobBacklog, EmbeddingOrphanCounts,
+    EmbeddingOrphanSweepOutcome, EmbeddingRecallCanary, EmbeddingRuntimePolicy, Engine,
+    EngineAuthority, ForwardedReach, ForwarderRole, GoalAccess, GroupId, MemoryId, MemoryKind,
+    OwnerAccessPort, OwnerId, OwnerIdParseError, OwnerRoles, Relation, ResourceKey, Role, SchemaId,
+    ScopeKey, ScopeKeyError, ServedSurface, Setting, SettingKind, SourceId, SpiiceRegistryFrozen,
+    SpiiceServiceError, SpiiceServices, StorageError, ToolName, ToolScope, UserId,
+    provider_safe_tool_name,
 };
 #[cfg(feature = "openai-compat-embed")]
 pub use proxiima_llm_openai_compat::{OpenAiCompatConfig, OpenAiCompatEmbeddingClient};

@@ -12,8 +12,8 @@ use proxiima_core::embedding::{EmbeddingClient, LlmError};
 use proxiima_core::test_fixtures::ConstantEmbedding;
 use proxiima_core::{
     AgentNoteV1, AuthError, AuthPath, Authenticator, AuthzContext, Credentials, FactPayload,
-    MemoryId, OwnerId, PgIdent, Role, SchemaId, SchemaVersion, ServedSurface, SpiiceRegistry,
-    SpiiceRegistryError, SqlText, UserId,
+    MemoryId, OwnerId, OwnerRoles, PgIdent, Role, SchemaId, SchemaVersion, ServedSurface,
+    SpiiceRegistry, SpiiceRegistryError, SqlText, UserId,
 };
 use proxiima_pg_testkit::{
     admin_url, create_db, db_url, drop_db, provision_goal_reader, split_role_urls, unique_db_name,
@@ -371,7 +371,7 @@ async fn facade_owner_drop_proof_gates_personal_erase() {
     let result: Result<(), Box<dyn std::error::Error>> = async {
         let user = UserId::new(Uuid::now_v7());
         let owner = OwnerId::from(user);
-        let system = AuthzContext::for_subject(UserId::new(Uuid::now_v7()), AuthPath::System);
+        let operator = || OwnerRoles::empty_for_subject(UserId::new(Uuid::now_v7()));
 
         let without = Proxiima::<GoalTestApp>::app()
             .configure(|b| {
@@ -383,6 +383,7 @@ async fn facade_owner_drop_proof_gates_personal_erase() {
             })
             .build()
             .await?;
+        let system = AuthzContext::for_system(without.system_authority(), operator());
         let payload = drain_note("a dropped person's fact");
         without
             .host()
@@ -421,6 +422,7 @@ async fn facade_owner_drop_proof_gates_personal_erase() {
             })
             .build()
             .await?;
+        let system = AuthzContext::for_system(with.system_authority(), operator());
         let engine = with.host().engine();
         let outcome = engine
             .erase_personal_owner(&system, user, "drop-2".into())

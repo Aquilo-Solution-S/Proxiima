@@ -1,7 +1,8 @@
 use crate::MemoryKind;
 use crate::access::{EntityId, Relation};
 use crate::authz::{
-    AuthPath, AuthzContext, AuthzInput, AuthzOperation, AuthzOutcome, AuthzVeto, MembershipChange,
+    AuthProvenance, AuthzContext, AuthzInput, AuthzOperation, AuthzOutcome, AuthzVeto,
+    MembershipChange,
 };
 use crate::error::ProtocolError;
 use crate::owner_inverse::OwnerEraseTarget;
@@ -135,7 +136,10 @@ impl Engine {
             ));
         }
 
-        let bootstrap_member_authz = AuthzContext::for_subject(first_admin, AuthPath::System);
+        // Provenance for the hooks only: no witness sealed it, so it grants
+        // nothing a hook that keeps a clone could use.
+        let bootstrap_member_authz =
+            AuthzContext::unsealed_system(crate::OwnerRoles::empty_for_subject(first_admin));
         let group_owner = OwnerId::from(group);
         let member_principal = OwnerId::from(first_admin);
         self.veto_and_observe_access_admin(
@@ -681,7 +685,9 @@ impl Engine {
     ) -> Result<(), ProtocolError> {
         let refused = || ProtocolError::forbidden("requires manage on this owner");
         // Delegated grants decode with `manage = false`; stored membership cannot supply that bit.
-        if authz.auth_path() == AuthPath::Delegated || authz.verified_forwarded_owner().is_some() {
+        if authz.auth_path() == AuthProvenance::Delegated
+            || authz.verified_forwarded_owner().is_some()
+        {
             return Err(refused());
         }
         let subject = authz.subject();

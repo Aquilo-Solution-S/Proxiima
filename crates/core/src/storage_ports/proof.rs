@@ -74,10 +74,10 @@ struct TransferDestination {
 fn role_held_through_membership(authz: &crate::AuthzContext, owner: OwnerId) -> bool {
     owner != OwnerId::from(authz.subject())
         && match authz.auth_path() {
-            crate::AuthPath::HostBearer => authz.verified_forwarded_owner().is_none(),
+            crate::AuthProvenance::HostBearer => authz.verified_forwarded_owner().is_none(),
             // `Proxiima.OwnerAuthority.membership_roles_rechecked`.
-            crate::AuthPath::Delegated => true,
-            crate::AuthPath::System => false,
+            crate::AuthProvenance::Delegated => true,
+            crate::AuthProvenance::System => false,
         }
 }
 
@@ -305,7 +305,7 @@ impl HostStateWritePermit {
                 principal: authz.principal(),
             },
         );
-        if authz.auth_path() == crate::AuthPath::HostBearer
+        if authz.auth_path() == crate::AuthProvenance::HostBearer
             && authz.verified_forwarded_owner().is_none()
         {
             permit.authority_read_scope = authz.owner_scope().cloned();
@@ -770,13 +770,8 @@ mod tests {
         assert_eq!(rows.len(), 4);
         let subject = crate::UserId::new(uuid::Uuid::now_v7());
         let group = OwnerId::from(crate::GroupId::new(uuid::Uuid::now_v7()));
-        let context = |path| {
-            crate::AuthzContext::for_subject_with_role(
-                subject,
-                [(group, crate::Role::editor())],
-                path,
-            )
-        };
+        let roles = || crate::OwnerRoles::for_subject(subject, [(group, crate::Role::editor())]);
+        let context = |path| crate::AuthzContext::server_resolved(roles().unwrap(), path);
         for Vector {
             input: [source],
             out,
@@ -786,7 +781,10 @@ mod tests {
                 "personalSpace" => (context(crate::AuthPath::HostBearer), OwnerId::from(subject)),
                 "bearerMembership" => (context(crate::AuthPath::HostBearer), group),
                 "delegatedMembership" => (context(crate::AuthPath::Delegated), group),
-                "forwardedOrSystem" => (context(crate::AuthPath::System), group),
+                "forwardedOrSystem" => (
+                    crate::AuthzContext::unsealed_system_for_tests(roles().unwrap()),
+                    group,
+                ),
                 other => panic!("unknown ledger role source {other}"),
             };
             assert_eq!(role_held_through_membership(&authz, owner), out, "{source}");

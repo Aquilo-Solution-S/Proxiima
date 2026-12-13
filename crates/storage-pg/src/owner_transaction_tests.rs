@@ -10,7 +10,7 @@ async fn a_context_without_the_service_answers_unavailable() {
     let owner = owner_fixture();
     let ctx = tool_ctx(
         owner,
-        AuthzContext::single_owner(&owner, AuthPath::System),
+        AuthzContext::single_owner(&owner, AuthPath::HostBearer),
         Arc::new(
             SpiiceRegistry::new()
                 .try_freeze()

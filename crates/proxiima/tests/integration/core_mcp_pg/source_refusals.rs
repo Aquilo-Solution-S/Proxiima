@@ -272,13 +272,7 @@ impl World {
             )
             .await?,
         );
-        super::erased_targets::erase_group(
-            built.host().engine(),
-            split_db.name(),
-            group_id,
-            &member,
-        )
-        .await?;
+        super::erased_targets::erase_group(&built, split_db.name(), group_id, &member).await?;
 
         // A stranger's Abstraction, which the owner does not read.
         let stranger_authz = space_authz(stranger, vec![stranger], Role::admin());

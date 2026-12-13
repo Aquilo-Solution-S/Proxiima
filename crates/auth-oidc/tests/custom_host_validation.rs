@@ -26,9 +26,9 @@ use proxiima_auth_oidc::{
     ValidatedOidcToken,
 };
 use proxiima_core::{
-    AccessError, ActionName, AuthError, AuthPath, Authenticator, AuthzContext, Credentials,
-    GroupId, MemoryKind, OwnerAccessPort, OwnerId, OwnerRoles, Role, ScopeKey, ToolName, ToolScope,
-    UserId, WriterAttribution,
+    AccessError, ActionName, AuthError, AuthPath, AuthProvenance, Authenticator, AuthzContext,
+    Credentials, GroupId, MemoryKind, OwnerAccessPort, OwnerId, OwnerRoles, Role, ScopeKey,
+    ToolName, ToolScope, UserId, WriterAttribution,
 };
 use serde::Serialize;
 use uuid::Uuid;
@@ -203,7 +203,7 @@ async fn agent_audience_resolves_narrowed_tool_scope() {
         .await
         .expect("agent authenticates");
 
-    assert_eq!(ctx.auth_path(), AuthPath::HostBearer);
+    assert_eq!(ctx.auth_path(), AuthProvenance::HostBearer);
     assert!(ctx.may_write(
         &OwnerId::from(group),
         proxiima_core::MemoryKind::Perspective

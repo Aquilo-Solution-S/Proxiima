@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use proxiima::spiice::{NamedMigrator, SpiiceBundle, SpiiceRegistry, SpiiceRegistryError};
 use proxiima::{
-    AppInfo, AuthPath, AuthzContext, Feature, FeatureState, GroupId, OwnerId, Proxiima, Role,
-    RunningProxiima, ServedSurface, SpiiceApp, UserId,
+    AppInfo, AuthPath, AuthzContext, BuiltProxiima, Feature, FeatureState, GroupId, OwnerId,
+    OwnerRoles, Proxiima, Role, RunningProxiima, ServedSurface, SpiiceApp, UserId,
 };
 use proxiima_blob_s3::{CitedBlobUploadPrepareTs, S3KeyPair, S3RuntimeConfig};
 use proxiima_core::storage_ports::CitedBlobService;
@@ -146,6 +146,15 @@ where
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     Ok(())
+}
+
+/// A System context the runtime's witness sealed: the host's operator route
+/// to owner erase.
+fn system_context(built: &BuiltProxiima) -> AuthzContext {
+    AuthzContext::for_system(
+        built.system_authority(),
+        OwnerRoles::empty_for_subject(UserId::new(Uuid::now_v7())),
+    )
 }
 
 fn host_context(owner: OwnerId, path: AuthPath) -> AuthzContext {
@@ -299,7 +308,7 @@ async fn owe_an_erase(
     eraser
         .host()
         .engine()
-        .erase_group_owner(&host_context(owner, AuthPath::System), group)
+        .erase_group_owner(&system_context(&eraser), group)
         .await?;
     eraser.shutdown().await;
     assert!(debts(admin).await? > 0, "the erase owes its keys");

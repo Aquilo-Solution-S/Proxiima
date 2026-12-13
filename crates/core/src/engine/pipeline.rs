@@ -3,7 +3,7 @@ use crate::MemoryKind;
 use crate::OwnerId;
 use crate::access::EntityId;
 use crate::authz::{
-    AuthPath, AuthzContext, AuthzInput, AuthzOperation, AuthzOutcome, EngineAuthority,
+    AuthProvenance, AuthzContext, AuthzInput, AuthzOperation, AuthzOutcome, EngineAuthority,
 };
 use crate::error::ProtocolError;
 use crate::storage::StorageError;
@@ -285,7 +285,7 @@ impl Engine {
         redeemed_phase: bool,
         admits: Admits,
     ) -> Result<OwnerId, ProtocolError> {
-        if authz.auth_path() == AuthPath::Delegated && !redeemed_phase {
+        if authz.auth_path() == AuthProvenance::Delegated && !redeemed_phase {
             return Err(ProtocolError::forbidden(
                 "raw delegated authorization contexts are not Engine authority",
             ));
@@ -303,7 +303,7 @@ impl Engine {
         let writes = !matches!(operation, AuthzOperation::Read { .. });
         // System writes require a witness bound to this engine's boot.
         if writes
-            && authz.auth_path() == AuthPath::System
+            && authz.auth_path() == AuthProvenance::System
             && !authz.carries_system_authority(&self.system_authority_binding)
         {
             return refuse(

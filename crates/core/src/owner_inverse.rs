@@ -32,7 +32,7 @@ use crate::spiice::{
     TransferLeg, TransferRule,
 };
 use crate::storage_ports::StateSurfaceName;
-use crate::{AuthPath, GroupId, OwnerId, SourceId, UserId};
+use crate::{AuthProvenance, GroupId, OwnerId, SourceId, UserId};
 
 /// Every relation an owner-scoped erase or export has to answer for, read
 /// off the frozen spiice contracts.
@@ -849,7 +849,7 @@ pub struct OwnerEraseContext {
     /// Derived by `Engine` from `AuthzContext`; never caller-supplied.
     derived_requester: Option<UserId>,
     /// Derived by `Engine` from `AuthzContext`; never caller-supplied.
-    derived_auth_path: AuthPath,
+    derived_auth_path: AuthProvenance,
     requested_at: time::OffsetDateTime,
 }
 
@@ -870,7 +870,7 @@ impl OwnerEraseContext {
         operation_id: uuid::Uuid,
         target: OwnerEraseTarget,
         derived_requester: Option<UserId>,
-        derived_auth_path: AuthPath,
+        derived_auth_path: AuthProvenance,
         requested_at: time::OffsetDateTime,
     ) -> Self {
         Self {
@@ -902,7 +902,7 @@ impl OwnerEraseContext {
 
     /// Return the derived auth path.
     #[must_use]
-    pub fn derived_auth_path(&self) -> AuthPath {
+    pub fn derived_auth_path(&self) -> AuthProvenance {
         self.derived_auth_path
     }
 
@@ -922,7 +922,7 @@ pub struct OwnerExportContext {
     /// Derived by `Engine` from `AuthzContext`; never caller-supplied.
     derived_requester: Option<UserId>,
     /// Derived by `Engine` from `AuthzContext`; never caller-supplied.
-    derived_auth_path: AuthPath,
+    derived_auth_path: AuthProvenance,
     requested_at: time::OffsetDateTime,
 }
 
@@ -932,7 +932,7 @@ impl OwnerExportContext {
         operation_id: uuid::Uuid,
         target: OwnerExportTarget,
         derived_requester: Option<UserId>,
-        derived_auth_path: AuthPath,
+        derived_auth_path: AuthProvenance,
         requested_at: time::OffsetDateTime,
     ) -> Self {
         Self {
@@ -970,7 +970,7 @@ impl OwnerExportContext {
 
     /// Return the derived auth path.
     #[must_use]
-    pub fn derived_auth_path(&self) -> AuthPath {
+    pub fn derived_auth_path(&self) -> AuthProvenance {
         self.derived_auth_path
     }
 
@@ -1042,7 +1042,7 @@ impl EraseAuthorization {
                 uuid::Uuid::now_v7(),
                 target,
                 None,
-                AuthPath::HostBearer,
+                AuthProvenance::HostBearer,
                 time::OffsetDateTime::now_utc(),
             ),
             verified,
@@ -1082,7 +1082,7 @@ impl ExportAuthorization {
             uuid::Uuid::now_v7(),
             target,
             None,
-            AuthPath::HostBearer,
+            AuthProvenance::HostBearer,
             time::OffsetDateTime::now_utc(),
         ))
     }

@@ -5,7 +5,7 @@ use async_trait::async_trait;
 
 use super::Engine;
 use crate::access::AccessError;
-use crate::authz::{AuthPath, AuthzContext};
+use crate::authz::{AuthPath, AuthzContext, SystemAuthority};
 use crate::owner_inverse::{
     EraseAuthorization, ExportAuthorization, OwnerEraseCounts, OwnerEraseOutcome,
     OwnerEraseRefusal, OwnerExportRecord, OwnerExportTarget, OwnerExportTrailer,
@@ -14,7 +14,7 @@ use crate::storage::StorageError;
 use crate::storage_ports::{
     OwnerDropProofPort, OwnerEraseAuthorityPort, OwnerInversePort, StoragePorts,
 };
-use crate::{GroupId, OwnerId, SourceId, UserId};
+use crate::{GroupId, OwnerId, OwnerRoles, SourceId, UserId};
 
 #[derive(Debug, Default)]
 struct PermissiveAdmin {
@@ -193,8 +193,14 @@ impl OwnerDropProofPort for DropPortFails {
     }
 }
 
-fn system_authz() -> AuthzContext {
-    AuthzContext::for_subject(UserId::new(uuid::Uuid::now_v7()), AuthPath::System)
+fn someone() -> OwnerRoles {
+    OwnerRoles::empty_for_subject(UserId::new(uuid::Uuid::now_v7()))
+}
+
+/// A System context sealed with `engine`'s witness.
+fn system_authz(engine: &Engine) -> AuthzContext {
+    let witness = SystemAuthority::new(engine.system_authority_binding.clone());
+    AuthzContext::for_system(&witness, someone())
 }
 
 fn engine_with(erase: Arc<FixedOutcomeErase>, drop_proof: Option<Arc<DropVerified>>) -> Engine {
@@ -203,13 +209,16 @@ fn engine_with(erase: Arc<FixedOutcomeErase>, drop_proof: Option<Arc<DropVerifie
     Engine::compose_or_panic_for_tests(storage, |_| {})
 }
 
+/// Replays `Proxiima.ErasureExport.inverseAuthority`: only a System context
+/// this engine's witness sealed is granted
+/// (`Proxiima.ErasureExport.only_the_witness_grants_an_owner_inverse`).
 #[test]
 fn inverse_authority_matches_ledger_vectors() {
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
     enum Route {
         Delegated,
-        System,
+        System([bool; 1]),
         Host([bool; 1]),
     }
 
@@ -232,30 +241,42 @@ fn inverse_authority_matches_ledger_vectors() {
         serde_json::from_str(include_str!("../../tests/ledger_vectors.json")).unwrap();
     let rows: Vec<Vector> =
         serde_json::from_value(vectors["Proxiima.ErasureExport.inverseAuthority"].clone()).unwrap();
-    assert_eq!(rows.len(), 4);
+    assert_eq!(rows.len(), 5);
     let without_provider = engine_with(Arc::new(FixedOutcomeErase::completed()), None);
     let with_provider = Engine::compose_or_panic_for_tests(
         StoragePorts::rejecting_with_erase_authority(Arc::new(PermissiveAdmin::default())),
         |_| {},
     );
+    let foreign = engine_with(Arc::new(FixedOutcomeErase::completed()), None);
+    let caller = |path| AuthzContext::server_resolved(someone(), path);
+    let action = |engine: &Engine, authz: &AuthzContext| match engine.authority_for(authz) {
+        super::Authority::Settled(false) => Action::Refuse,
+        super::Authority::Settled(true) => Action::Grant,
+        super::Authority::Ask(_) => Action::AskHost,
+    };
     for Vector {
         route: [route],
         out,
     } in rows
     {
-        let (path, engine) = match route {
-            Route::Delegated => (AuthPath::Delegated, &with_provider),
-            Route::System => (AuthPath::System, &without_provider),
-            Route::Host([false]) => (AuthPath::HostBearer, &without_provider),
-            Route::Host([true]) => (AuthPath::HostBearer, &with_provider),
+        // Every context that stands for the route, each with what it asks.
+        let asked: Vec<(&Engine, AuthzContext)> = match route {
+            Route::Delegated => vec![(&with_provider, caller(AuthPath::Delegated))],
+            Route::System([true]) => vec![(&without_provider, system_authz(&without_provider))],
+            // Unsealed: core's own hook context, and another engine's seal.
+            Route::System([false]) => vec![
+                (
+                    &without_provider,
+                    AuthzContext::unsealed_system_for_tests(someone()),
+                ),
+                (&without_provider, system_authz(&foreign)),
+            ],
+            Route::Host([false]) => vec![(&without_provider, caller(AuthPath::HostBearer))],
+            Route::Host([true]) => vec![(&with_provider, caller(AuthPath::HostBearer))],
         };
-        let authz = AuthzContext::for_subject(UserId::new(uuid::Uuid::now_v7()), path);
-        let actual = match engine.authority_for(&authz) {
-            super::Authority::Settled(false) => Action::Refuse,
-            super::Authority::Settled(true) => Action::Grant,
-            super::Authority::Ask(_) => Action::AskHost,
-        };
-        assert_eq!(actual, out);
+        for (engine, authz) in asked {
+            assert_eq!(action(engine, &authz), out);
+        }
     }
 }
 
@@ -296,7 +317,7 @@ async fn owner_erase_reports_the_storage_verbs_cold_debt_verbatim() {
     );
 
     let outcome = engine
-        .erase_group_owner(&system_authz(), group)
+        .erase_group_owner(&system_authz(&engine), group)
         .await
         .expect("erase returns an outcome");
     assert!(matches!(
@@ -313,7 +334,7 @@ async fn owner_erase_reports_the_storage_verbs_cold_debt_verbatim() {
     );
     let outcome = engine
         .erase_personal_owner(
-            &system_authz(),
+            &system_authz(&engine),
             UserId::new(uuid::Uuid::now_v7()),
             "drop-1".into(),
         )
@@ -335,7 +356,7 @@ async fn completed_source_scope_erase_returns_a_completed_outcome() {
     let engine = engine_with(Arc::new(FixedOutcomeErase::completed()), None);
 
     let outcome = engine
-        .erase_group_source_scope(&system_authz(), group, source)
+        .erase_group_source_scope(&system_authz(&engine), group, source)
         .await
         .expect("source-scope erase completes");
 
@@ -422,7 +443,7 @@ async fn the_personal_scopes_refuse_before_storage_without_a_verified_drop() {
         let storage = StoragePorts::rejecting_with_owner_inverse(erase.clone(), drop_proof);
         let engine = Engine::compose_or_panic_for_tests(storage, |_| {});
 
-        let outcomes = attempt_every_scope(&engine, &system_authz()).await;
+        let outcomes = attempt_every_scope(&engine, &system_authz(&engine)).await;
 
         for outcome in [&outcomes[1], &outcomes[3]] {
             let OwnerEraseOutcome::Refused { reason, .. } = outcome else {
@@ -449,7 +470,7 @@ async fn owner_export_streams_into_the_callers_sink() {
     };
 
     let trailer = engine
-        .export_owner(&system_authz(), target, &mut sink)
+        .export_owner(&system_authz(&engine), target, &mut sink)
         .await
         .expect("system export reaches storage");
 

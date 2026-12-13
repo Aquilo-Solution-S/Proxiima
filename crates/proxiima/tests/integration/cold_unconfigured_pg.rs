@@ -4,7 +4,8 @@ use std::time::Duration;
 use proxiima::spiice::{NamedMigrator, SpiiceBundle, SpiiceRegistry, SpiiceRegistryError};
 use proxiima::{
     AppInfo, AuthPath, AuthzContext, BuiltProxiima, FactWrite, GetMemoriesReadRequest, GroupId,
-    MemoryId, OwnerEraseOutcome, OwnerId, Proxiima, Role, ServedSurface, SpiiceApp, UserId,
+    MemoryId, OwnerEraseOutcome, OwnerId, OwnerRoles, Proxiima, Role, ServedSurface, SpiiceApp,
+    UserId,
 };
 use proxiima_core::{AgentNoteV1, ProtocolError};
 use proxiima_pg_testkit::{create_db, db_url, drop_db, split_role_urls, unique_db_name};
@@ -208,7 +209,7 @@ async fn database_only_control(database: &str) -> TestResult<()> {
     let receipt = restarted
         .host()
         .engine()
-        .erase_group_owner(&host_context(owner, AuthPath::System), group)
+        .erase_group_owner(&system_context(&restarted), group)
         .await?;
     let after_erase = rows(restarted.host().pool_for_tests(), written.memory_id).await?;
     let debt: i64 = sqlx::query_scalar("SELECT count(*) FROM proxiima_core.cold_purge_pending")
@@ -277,6 +278,15 @@ async fn stop(runtime: BuiltProxiima) {
     let pool = runtime.host().pool_for_tests().clone();
     runtime.shutdown().await;
     pool.close().await;
+}
+
+/// A System context the runtime's witness sealed: the host's operator route
+/// to owner erase.
+fn system_context(built: &BuiltProxiima) -> AuthzContext {
+    AuthzContext::for_system(
+        built.system_authority(),
+        OwnerRoles::empty_for_subject(UserId::new(Uuid::now_v7())),
+    )
 }
 
 fn host_context(owner: OwnerId, path: AuthPath) -> AuthzContext {

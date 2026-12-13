@@ -1550,7 +1550,7 @@ async fn only_a_for_system_context_writes_as_system() -> TestResult {
             .ingest_fact(&system, FactWrite::new(group, "test/kind-rule", &written))
             .await?;
 
-        let forged = AuthzContext::server_resolved(roles, AuthPath::System);
+        let forged = AuthzContext::unsealed_system_for_tests(roles);
         let refused = note("forged");
         let error = engine
             .ingest_fact(&forged, FactWrite::new(group, "test/kind-rule", &refused))
@@ -1617,7 +1617,7 @@ async fn a_system_write_records_the_writer_its_seal_names() -> TestResult {
                 "witnessSubject" => {
                     AuthzContext::for_system(built.system_authority(), roles.clone())
                 }
-                "callerShaped" => AuthzContext::server_resolved(roles.clone(), AuthPath::System)
+                "callerShaped" => AuthzContext::unsealed_system_for_tests(roles.clone())
                     .with_attested_writer(attested)
                     .ok_or("an unsealed context takes a writer")?,
                 other => return Err(format!("unknown ledger source {other}").into()),

@@ -7,7 +7,7 @@ use aws_lc_rs::rsa::KeySize;
 use aws_lc_rs::signature::{KeyPair as _, RSA_PKCS1_SHA256, RsaKeyPair};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::DecodingKey;
-use proxiima_core::{AccessError, AuthPath, GroupId, OwnerId, OwnerRoles, Role, UserId};
+use proxiima_core::{AccessError, AuthProvenance, GroupId, OwnerId, OwnerRoles, Role, UserId};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -186,7 +186,7 @@ async fn accepted_token_uses_issuer_subject_map_and_owner_roles() {
         .await
         .expect("authenticate valid token");
 
-    assert_eq!(ctx.auth_path(), AuthPath::HostBearer);
+    assert_eq!(ctx.auth_path(), AuthProvenance::HostBearer);
     assert_eq!(ctx.subject(), subject);
     assert!(ctx.may_manage(&OwnerId::from(group)));
     assert!(ctx.expires_at().is_some());
@@ -364,7 +364,7 @@ async fn mapped_subject_authenticates_with_personal_owner_access() {
         .await
         .expect("authenticate valid token");
 
-    assert_eq!(ctx.auth_path(), AuthPath::HostBearer);
+    assert_eq!(ctx.auth_path(), AuthProvenance::HostBearer);
     assert_eq!(ctx.subject(), subject);
     assert_eq!(ctx.principal(), owner);
     assert!(ctx.can_access_owner(&owner));

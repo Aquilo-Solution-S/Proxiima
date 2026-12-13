@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use proxiima_core::{
-    AuthError, AuthPath, Authenticator, AuthzContext, Credentials, ForwardedBinding,
+    AuthError, AuthProvenance, Authenticator, AuthzContext, Credentials, ForwardedBinding,
     OwnerAccessPort, OwnerId, ServedSurface, authenticate,
 };
 
@@ -151,7 +151,7 @@ impl EdgeAuth {
     }
 
     /// Attach the host authenticator for bearer credentials.
-    /// Host output must carry `AuthPath::HostBearer`; owner binding is
+    /// Host output must carry `AuthProvenance::HostBearer`; owner binding is
     /// validated separately against the resolved role set.
     #[must_use]
     pub fn with_host(mut self, authenticator: Arc<dyn Authenticator>) -> Self {
@@ -246,7 +246,7 @@ impl EdgeAuth {
         let authenticator = self.host.as_ref().ok_or(AuthError::InvalidCredentials)?;
         let mut authz =
             authenticate(authenticator.as_ref(), &Credentials::Bearer(raw_bearer)).await?;
-        if authz.auth_path() != AuthPath::HostBearer {
+        if authz.auth_path() != AuthProvenance::HostBearer {
             return Err(AuthError::InvalidCredentials);
         }
         authz = authz.with_served_surface(self.served_surface.clone());

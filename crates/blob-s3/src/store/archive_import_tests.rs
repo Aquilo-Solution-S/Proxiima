@@ -25,7 +25,7 @@ use proxiima_core::verbs::goal_write::{
 use proxiima_core::{
     ArchiveEntry, ArchiveFiles, ArchiveImportError, AuthPath, AuthzContext, ColdObjectStore,
     Engine, GoalHandle, GoalPublicationInput, ImportLease, MemoryId, NotCarriedReason,
-    ObjectCallDeadline, ObjectStoreId, OwnerId, OwnerImportError, OwnerImportRefusal,
+    ObjectCallDeadline, ObjectStoreId, OwnerId, OwnerImportError, OwnerImportRefusal, OwnerRoles,
     PublicationUse, PurgeDeleted, SimpleTextGoalV1, SpiiceRegistry, UPLOADED_BLOB_SCHEMA_ID,
     UserId,
 };
@@ -263,7 +263,10 @@ impl Destination {
         source: &Source,
         files: &mut Files,
     ) -> Result<proxiima_core::OwnerImportReceipt, ArchiveImportError> {
-        let operator = AuthzContext::for_subject(UserId::new(Uuid::now_v7()), AuthPath::System);
+        let operator = AuthzContext::for_system(
+            &self.authority,
+            OwnerRoles::empty_for_subject(UserId::new(Uuid::now_v7())),
+        );
         let stream = OwnerExportStream::parse(&source.stream).expect("a stream");
         self.engine
             .import_owner_archive(&operator, stream, files)

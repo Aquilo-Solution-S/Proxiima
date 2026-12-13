@@ -162,7 +162,7 @@ fn wire_references_round_trip_through_a_transport_neutral_tool_ctx() {
     let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
     let ctx = ToolCtx::new(
         owner,
-        AuthzContext::single_owner(&owner, AuthPath::System)
+        AuthzContext::single_owner(&owner, AuthPath::HostBearer)
             .with_trusted_model_id("acme/runner-v3")
             .expect("a well-formed runner id binds"),
         SpiiceServices::new(),

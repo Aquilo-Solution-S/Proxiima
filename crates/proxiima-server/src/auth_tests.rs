@@ -4,8 +4,9 @@ use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use proxiima_core::{
-    AccessError, AuthError, Engine, ErrorCode, ForwarderRole, GetGraphReadRequest, GroupId,
-    MemoryKind, OwnerId, OwnerRoles, Relation, Role, ScopeKey, SpiiceRegistry, ToolScope, UserId,
+    AccessError, AuthError, AuthPath, Engine, ErrorCode, ForwarderRole, GetGraphReadRequest,
+    GroupId, MemoryKind, OwnerId, OwnerRoles, Relation, Role, ScopeKey, SpiiceRegistry, ToolScope,
+    UserId,
 };
 
 fn fake_owner() -> OwnerId {
@@ -311,7 +312,7 @@ async fn host_path_accepts_host_bearer_scoped_to_owner() {
         .resolve("host-token", owner)
         .await
         .expect("host resolves");
-    assert_eq!(ctx.authz.auth_path(), AuthPath::HostBearer);
+    assert_eq!(ctx.authz.auth_path(), AuthProvenance::HostBearer);
     assert_eq!(ctx.owner, owner);
     assert!(
         ctx.authz.owner_scope().is_some(),
@@ -460,7 +461,8 @@ async fn host_principal_cannot_narrow_to_unauthorized_personal_or_group() {
 #[tokio::test]
 async fn host_claiming_system_path_is_rejected() {
     let owner = fake_owner();
-    let authz = AuthzContext::single_owner(&owner, AuthPath::System);
+    let authz =
+        AuthzContext::unsealed_system_for_tests(OwnerRoles::empty_for_subject(owner.as_user()));
     let auth = EdgeAuth::headless().with_host(Arc::new(StubHostAuth { result: Ok(authz) }));
     assert!(auth.resolve("host-token", owner).await.is_err());
 }

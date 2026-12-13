@@ -257,21 +257,59 @@ impl CapabilitySet {
     }
 }
 
-/// Provenance of an authenticated context — recorded for audit.
+/// The path a context built from roles claims: what an authenticator, a
+/// host adapter or a test passes to [`AuthzContext::server_resolved`] and its
+/// siblings.
+///
+/// It has no System path. A System context is sealed by the runtime's
+/// [`SystemAuthority`] in [`AuthzContext::for_system`] or
+/// [`AuthzContext::for_system_with_writer`], never shaped by a caller, so
+/// code that holds an [`crate::Engine`] but not the witness, a spiice's
+/// worker included, cannot build one
+/// (`Proxiima.ErasureExport.inverseAuthority`):
+///
+/// ```compile_fail
+/// # use proxiima_core::{AuthPath, AuthzContext, UserId};
+/// fn forge(subject: UserId) -> AuthzContext {
+///     AuthzContext::for_subject(subject, AuthPath::System)
+/// }
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthPath {
     HostBearer,
     /// A durable, narrowly scoped grant redeemed by a background worker.
     Delegated,
+}
+
+/// Provenance of an authenticated context — recorded for audit: the
+/// [`AuthPath`] it was built with, or `System` when the runtime's
+/// [`SystemAuthority`] sealed it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthProvenance {
+    HostBearer,
+    /// A durable, narrowly scoped grant redeemed by a background worker.
+    Delegated,
+    /// Backend work the runtime's [`SystemAuthority`] sealed. Only core
+    /// builds a System context without that seal, and every System gate
+    /// refuses one.
     System,
 }
 
-/// Runtime-held witness for issuing owner-write permits from
-/// [`AuthPath::System`] contexts.
+impl From<AuthPath> for AuthProvenance {
+    fn from(path: AuthPath) -> Self {
+        match path {
+            AuthPath::HostBearer => Self::HostBearer,
+            AuthPath::Delegated => Self::Delegated,
+        }
+    }
+}
+
+/// Runtime-held witness that seals [`AuthProvenance::System`] contexts.
 ///
-/// Public `AuthzContext` constructors intentionally remain available for
-/// tests and trusted host adapters. Permit issuance is the containment line:
-/// a caller-shaped `System` context is not enough without this witness.
+/// [`AuthzContext::for_system`] and [`AuthzContext::for_system_with_writer`]
+/// are the only ways outside core to a System context, and they take this
+/// witness. Owner-write permits and the owner-inverse lanes accept a System
+/// context only with this engine's seal.
 #[derive(Debug)]
 pub struct SystemAuthority {
     binding: SystemAuthorityBinding,
@@ -498,7 +536,7 @@ struct ForwardedClaim {
 pub struct AuthzContext {
     identity: Identity,
     capabilities: CapabilitySet,
-    auth_path: AuthPath,
+    auth_path: AuthProvenance,
     owner_scope: OwnerScopeState,
     /// Mandatory owner and reach from a verified forwarding
     /// credential. It selects no ordinary membership and survives request
@@ -583,7 +621,7 @@ pub struct DelegatedPhase {
 
 impl DelegatedPhase {
     pub(crate) fn new(authz: AuthzContext, runtime_binding: DelegationRuntimeBinding) -> Self {
-        debug_assert_eq!(authz.auth_path(), AuthPath::Delegated);
+        debug_assert_eq!(authz.auth_path(), AuthProvenance::Delegated);
         Self {
             authz,
             runtime_binding,
@@ -609,7 +647,9 @@ impl std::fmt::Debug for DelegatedPhase {
 }
 
 mod engine_authority_seal {
-    use super::{AuthPath, AuthzContext, DelegatedPhase, EngineOperationAuthority, ProtocolError};
+    use super::{
+        AuthProvenance, AuthzContext, DelegatedPhase, EngineOperationAuthority, ProtocolError,
+    };
 
     pub(crate) trait Sealed {
         fn context_for_engine_operation(
@@ -621,7 +661,7 @@ mod engine_authority_seal {
         fn context_for_engine_operation(
             &self,
         ) -> Result<EngineOperationAuthority<'_>, ProtocolError> {
-            if self.auth_path() == AuthPath::Delegated {
+            if self.auth_path() == AuthProvenance::Delegated {
                 return Err(ProtocolError::forbidden(
                     "raw delegated authorization contexts are not Engine authority",
                 ));
@@ -720,7 +760,7 @@ impl AuthzContext {
         Ok(context.seal_verified_scope())
     }
 
-    /// A sealed [`AuthPath::System`] context for backend work that has no
+    /// A sealed [`AuthProvenance::System`] context for backend work that has no
     /// bearer to authenticate: scheduled jobs, projectors, host-internal
     /// writes.
     ///
@@ -729,10 +769,11 @@ impl AuthzContext {
     /// and empty bearer stand in for the missing caller. `owner_roles` are
     /// the roles the host resolved for the owners this work may touch; they
     /// are sealed into the [`OwnerScope`] exactly as an authenticator's
-    /// would be. The witness is not the only way to a System-path context
-    /// (`authenticate` seals whatever a trusted authenticator returns); the
-    /// Engine's write gates accept only a System context built here or by
-    /// [`Self::for_system_with_writer`], with that Engine's witness.
+    /// would be. Outside core this and [`Self::for_system_with_writer`] are
+    /// the only ways to a System context: [`AuthPath`] has no System, so no
+    /// authenticator or caller shapes one. The Engine's write gates and its
+    /// owner export, import and erase accept a System context only with that
+    /// Engine's witness.
     ///
     /// It writes as its subject, with no caller; [`Self::for_system_with_writer`]
     /// seals a writer the host attested instead.
@@ -758,10 +799,33 @@ impl AuthzContext {
         owner_roles: OwnerRoles,
         writer: WriterAttribution,
     ) -> Self {
-        let mut context = Self::server_resolved_with_writer(owner_roles, AuthPath::System, writer);
+        let mut context =
+            Self::server_resolved_with_writer(owner_roles, AuthProvenance::System, writer);
         context.owner_scope = context.owner_scope.sealed_by(writer);
         context.system_binding = Some(authority.binding());
         context
+    }
+
+    /// A System context no witness sealed. Core hands one to authorization
+    /// hooks as the provenance of the work it observes; it writes nothing
+    /// and grants no owner export, import or erase
+    /// (`Proxiima.ErasureExport.inverseAuthority`).
+    pub(crate) fn unsealed_system(owner_roles: OwnerRoles) -> Self {
+        let writer = WriterAttribution {
+            by: owner_roles.subject().into_inner(),
+            via: None,
+        };
+        Self::server_resolved_with_writer(owner_roles, AuthProvenance::System, writer)
+    }
+
+    /// A System context no witness sealed, for tests: the context code
+    /// outside core could shape before [`AuthPath`] lost its System path,
+    /// planted to show every System gate refuses it.
+    #[cfg(any(test, feature = "testkit"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn unsealed_system_for_tests(owner_roles: OwnerRoles) -> Self {
+        Self::unsealed_system(owner_roles)
     }
 
     /// Whether [`Self::for_system`] or [`Self::for_system_with_writer`] built
@@ -770,7 +834,7 @@ impl AuthzContext {
         self.system_binding.as_ref() == Some(binding)
     }
 
-    /// A sealed [`AuthPath::HostBearer`] context for an embedded host that
+    /// A sealed [`AuthProvenance::HostBearer`] context for an embedded host that
     /// explicitly opts into insecure single-owner access.
     ///
     /// The boot-held witness gates this credential-free path. Both the roles
@@ -790,7 +854,8 @@ impl AuthzContext {
             by: subject.into_inner(),
             via: None,
         };
-        let mut context = Self::server_resolved_with_writer(roles, AuthPath::HostBearer, writer);
+        let mut context =
+            Self::server_resolved_with_writer(roles, AuthProvenance::HostBearer, writer);
         // `Proxiima.Authentication.scopeSources`.
         context.owner_scope = context.owner_scope.sealed_by(writer);
         context
@@ -802,7 +867,7 @@ impl AuthzContext {
         let writer = self.writer();
         // `Proxiima.Authentication.scopeSources`.
         self.owner_scope = self.owner_scope.sealed_by(writer);
-        if self.auth_path == AuthPath::HostBearer
+        if self.auth_path == AuthProvenance::HostBearer
             && self.forwarded.is_none()
             && let OwnerScopeState::Sealed(scope) = self.owner_scope
         {
@@ -826,7 +891,7 @@ impl AuthzContext {
     }
 
     #[must_use]
-    pub const fn auth_path(&self) -> AuthPath {
+    pub const fn auth_path(&self) -> AuthProvenance {
         self.auth_path
     }
 
@@ -1016,7 +1081,8 @@ impl AuthzContext {
     pub fn may_work_goals(&self, owner: &OwnerId) -> bool {
         self.role_for_owner(owner).is_some_and(|role| {
             // `Proxiima.OwnerAuthority.goalWorkAdmitted`.
-            role.works_goals() && (self.auth_path == AuthPath::HostBearer || role.administers())
+            role.works_goals()
+                && (self.auth_path == AuthProvenance::HostBearer || role.administers())
         })
     }
 
@@ -1081,12 +1147,12 @@ impl AuthzContext {
             by: owner_roles.subject().into_inner(),
             via: None,
         };
-        Self::server_resolved_with_writer(owner_roles, auth_path, writer)
+        Self::server_resolved_with_writer(owner_roles, auth_path.into(), writer)
     }
 
     pub(crate) fn server_resolved_with_writer(
         owner_roles: OwnerRoles,
-        auth_path: AuthPath,
+        auth_path: AuthProvenance,
         writer: WriterAttribution,
     ) -> Self {
         let subject = owner_roles.subject();
@@ -1129,7 +1195,7 @@ impl AuthzContext {
     ) -> Self {
         let mut context = Self::server_resolved_with_writer(
             OwnerRoles::without_access(subject),
-            AuthPath::HostBearer,
+            AuthProvenance::HostBearer,
             writer,
         );
         context.forwarded = Some(ForwardedClaim { owner, reach });

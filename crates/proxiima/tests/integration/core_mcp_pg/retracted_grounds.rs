@@ -431,7 +431,7 @@ async fn retracted_grounds_counts_erased_without_naming_ids_and_mixes_with_forgo
             .await?,
         );
 
-        erase_group(built.host().engine(), split_db.name(), group_id, &authz).await?;
+        erase_group(&built, split_db.name(), group_id, &authz).await?;
         call("core_forget", serde_json::json!({"memory": f_forget})).await?;
 
         let debt = read("proxiima://memories/retracted-grounds".into()).await?;

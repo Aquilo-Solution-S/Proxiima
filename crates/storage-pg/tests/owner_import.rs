@@ -18,7 +18,8 @@ use proxiima_core::verbs::query::{
 };
 use proxiima_core::{
     AuthPath, AuthzContext, Engine, EntityKind, GetMemoryReadRequest, GroupId, KeepDays, MemoryId,
-    MemoryKind, OwnerId, Relation, SchemaId, SpiiceRegistry, UserId,
+    MemoryKind, OwnerId, OwnerRoles, Relation, SchemaId, SpiiceRegistry, SpiiceRegistryFrozen,
+    SystemAuthority, UserId,
 };
 use proxiima_pg_testkit::DbGuard;
 use proxiima_storage_pg::PgStorage;
@@ -30,23 +31,31 @@ use uuid::Uuid;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-/// One store and the engine over it.
+/// One store, the engine over it and that engine's System witness.
 struct Store {
     pg: PgStorage,
     engine: Arc<Engine>,
+    witness: SystemAuthority,
     _db: DbGuard,
+}
+
+/// An engine over `pg` with `registry`, and that engine's System witness:
+/// a store changes the two together.
+fn engine_over(pg: &PgStorage, registry: SpiiceRegistryFrozen) -> (Arc<Engine>, SystemAuthority) {
+    let (engine, witness) =
+        Engine::new_or_panic_for_tests(registry, Arc::new(pg.clone()).storage_ports())
+            .into_system_authority();
+    (Arc::new(engine), witness)
 }
 
 impl Store {
     async fn new(prefix: &str) -> Self {
         let (pg, db) = fresh_pg(prefix).await;
-        let engine = Engine::new_or_panic_for_tests(
-            SpiiceRegistry::new().freeze_or_panic_for_tests(),
-            Arc::new(pg.clone()).storage_ports(),
-        );
+        let (engine, witness) = engine_over(&pg, SpiiceRegistry::new().freeze_or_panic_for_tests());
         Self {
             pg,
-            engine: Arc::new(engine),
+            engine,
+            witness,
             _db: db,
         }
     }
@@ -64,7 +73,10 @@ impl Store {
     }
 
     async fn import(&self, stream: &[u8]) -> Result<OwnerImportReceipt, OwnerImportError> {
-        let operator = AuthzContext::for_subject(UserId::new(Uuid::now_v7()), AuthPath::System);
+        let operator = AuthzContext::for_system(
+            &self.witness,
+            OwnerRoles::empty_for_subject(UserId::new(Uuid::now_v7())),
+        );
         self.engine.import_owner(&operator, &mut { stream }).await
     }
 
@@ -534,10 +546,7 @@ async fn an_ownerless_series_head_only_refuses_an_import_on_a_handle_collision()
     let mut receiving = Store::new("ownerless_head_destination").await;
     let mut registry = SpiiceRegistry::new();
     registry.try_add_contract(&CONTRACT)?;
-    receiving.engine = Arc::new(Engine::new_or_panic_for_tests(
-        registry.try_freeze()?,
-        Arc::new(receiving.pg.clone()).storage_ports(),
-    ));
+    (receiving.engine, receiving.witness) = engine_over(&receiving.pg, registry.try_freeze()?);
     let mut tx = receiving.pg.platform_scope_for_host().begin().await?;
     sqlx::query("CREATE TABLE proxiima_core.ownerless_head_fixture (handle uuid PRIMARY KEY)")
         .execute(&mut *tx)

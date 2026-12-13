@@ -1436,7 +1436,7 @@ fn spiice_sdk_names_query_and_ingest_types() {
     assert_resolver::<dyn OwnerResolver>();
 
     let owner = proxiima::OwnerId::from(proxiima::UserId::new(uuid::Uuid::nil()));
-    let authz = proxiima::AuthzContext::single_owner(&owner, proxiima::AuthPath::System);
+    let authz = proxiima::AuthzContext::single_owner(&owner, proxiima::AuthPath::HostBearer);
     let input = proxiima::spiice::AuthzInput {
         authz: &authz,
         requested: &owner,
