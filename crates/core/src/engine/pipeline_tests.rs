@@ -215,22 +215,41 @@ async fn a_system_context_writes_only_when_for_system_built_it() {
     assert_eq!(error.code, ErrorCode::Forbidden);
     assert_eq!(
         error.message,
-        "System write authority requires a context from AuthzContext::for_system or AuthzContext::for_system_with_writer"
+        "System write authority requires a context from AuthzContext::for_system, AuthzContext::for_system_with_writer or a SystemContextSealer"
     );
+
+    // `Proxiima.Authentication.systemHoldGrants`: the witness's context
+    // sealer seals a System write too.
+    let permit = engine
+        .authorize_owner_write(
+            &authority.context_sealer().for_system(roles.clone()),
+            &owner,
+            MemoryKind::Fact,
+        )
+        .await
+        .expect("the witness's context sealer seals a System write");
+    assert_eq!(permit.owner(), &owner);
 
     let (_, foreign) = Engine::new_with_system_authority_or_panic_for_tests(
         SpiiceRegistry::new().freeze_or_panic_for_tests(),
         crate::StoragePorts::rejecting_for_tests(),
     );
-    let error = engine
-        .authorize_owner_write(
-            &AuthzContext::for_system(&foreign, roles),
-            &owner,
-            MemoryKind::Fact,
-        )
-        .await
-        .expect_err("another Engine's witness stays powerless");
-    assert_eq!(error.code, ErrorCode::Forbidden);
+    for (context, source) in [
+        (
+            AuthzContext::for_system(&foreign, roles.clone()),
+            "another Engine's witness",
+        ),
+        (
+            foreign.context_sealer().for_system(roles),
+            "another Engine's context sealer",
+        ),
+    ] {
+        let error = engine
+            .authorize_owner_write(&context, &owner, MemoryKind::Fact)
+            .await
+            .expect_err(source);
+        assert_eq!(error.code, ErrorCode::Forbidden, "{source} stays powerless");
+    }
 }
 
 #[tokio::test]

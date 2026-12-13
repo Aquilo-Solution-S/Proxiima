@@ -253,6 +253,91 @@ def check_sql_escape(findings: list[Finding]) -> None:
         )
 
 
+# The facade gives the system witness out by borrow only, so no host owns
+# one and a writer that outlives the boot handle holds a SystemContextSealer
+# (Proxiima.Authentication.systemHoldGrants). A text scan of public
+# signatures: a `pub fn` returns the witness as `&SystemAuthority` or not at
+# all, and no `pub` field or `pub type` names it. It reads the witness's own
+# name, so a wrapper type that hides the name passes it. `pub(crate)` items
+# are not read.
+WITNESS_ROOT = "crates/proxiima/src/"
+WITNESS_NAME = re.compile(r"\bSystemAuthority\b")
+WITNESS_BORROW = re.compile(r"&(?:'\w+)?(?:\w+::)*SystemAuthority")
+PUB_FN = re.compile(r"\bpub\s+(?:(?:const|async|unsafe)\s+)*fn\s+\w+")
+ITEM_KEYWORD = r"(?:struct|enum|union|fn|const|static|type|trait|mod|use|impl|async|unsafe|extern)\b"
+PUB_FIELD = re.compile(r"(?:\bpub\s+\w+\s*:|[(,]\s*pub\s+(?!\w+\s*:|" + ITEM_KEYWORD + r"))")
+PUB_ALIAS = re.compile(r"\bpub\s+type\s+\w+\s*(?:<[^>]*>\s*)?=")
+
+
+def rust_type_at(text: str, start: int) -> str:
+    """The Rust type spelled from `start` to a `,`, `;`, `=`, `{`, `}`, `where` or unmatched closing bracket at depth 0."""
+    depth = 0
+    index = start
+    while index < len(text):
+        if text.startswith("->", index):
+            index += 2
+            continue
+        char = text[index]
+        if char in "<([":
+            depth += 1
+        elif char in ">)]":
+            if depth == 0:
+                break
+            depth -= 1
+        elif depth == 0 and (char in ",;={}" or re.match(r"\bwhere\b", text[index:])):
+            break
+        index += 1
+    return text[start:index]
+
+
+def fn_return_type(text: str, start: int) -> str:
+    """The return type of the function whose parameter list is the first one after `start`, or ''."""
+    index = text.find("(", start)
+    depth = 0
+    while index < len(text):
+        depth += {"(": 1, ")": -1}.get(text[index], 0)
+        index += 1
+        if depth == 0:
+            break
+    arrow = re.compile(r"\s*->").match(text, index)
+    return rust_type_at(text, arrow.end()) if arrow else ""
+
+
+def owned_witness_handouts(files: dict[str, str]) -> list[tuple[str, int]]:
+    """Every public facade function, field or alias that gives the witness other than as `&SystemAuthority`."""
+    handouts: list[tuple[str, int]] = []
+    for rel, text in sorted(files.items()):
+        if not (rel.startswith(WITNESS_ROOT) and rel.endswith(".rs")):
+            continue
+        starts = [
+            match.start()
+            for match in PUB_FN.finditer(text)
+            if WITNESS_NAME.search(returned := fn_return_type(text, match.end()))
+            and not WITNESS_BORROW.fullmatch("".join(returned.split()))
+        ]
+        starts += [
+            match.start()
+            for pattern in (PUB_FIELD, PUB_ALIAS)
+            for match in pattern.finditer(text)
+            if WITNESS_NAME.search(rust_type_at(text, match.end()))
+        ]
+        handouts += [(rel, text.count("\n", 0, start) + 1) for start in sorted(starts)]
+    return handouts
+
+
+def check_owned_witness(findings: list[Finding]) -> None:
+    files = sql_escape_files(ROOT)
+    for rel, line_no in owned_witness_handouts(files):
+        findings.append(
+            Finding(
+                ROOT / rel,
+                line_no,
+                "a public facade item gives the system witness only as &SystemAuthority; a writer that outlives the boot handle takes a SystemContextSealer",
+                files[rel].splitlines()[line_no - 1],
+            )
+        )
+
+
 def run_self_test() -> int:
     """Assert each check's detector fires on its committed fixture or inline sample."""
     failures: list[str] = []
@@ -304,6 +389,38 @@ def run_self_test() -> int:
     ]
     if sql_escape_users(sql_files) != sql_expected:
         failures.append(f"sql text: flagged {sql_escape_users(sql_files)}, expected {sql_expected}")
+    witness_files = {
+        "crates/proxiima/src/borrow.rs": (
+            "pub fn system_authority(&self) -> &SystemAuthority {\n"
+            "pub fn named<'a>(&'a self) -> &'a proxiima_core::SystemAuthority {\n"
+        ),
+        "crates/proxiima/src/shared.rs": "pub fn system_authority_handle(&self) -> Arc<SystemAuthority> {\n",
+        "crates/proxiima/src/owned.rs": "pub const fn take(self)\n    -> SystemAuthority\nwhere\n    Self: Sized,\n{\n",
+        "crates/proxiima/src/field.rs": "pub struct Handle {\n    pub authority: HashMap<u8, Arc<SystemAuthority>>,\n}\n",
+        "crates/proxiima/src/tuple.rs": "pub struct Handle(u8, pub Arc<SystemAuthority>);\n",
+        "crates/proxiima/src/alias.rs": "pub type Shared = Arc<SystemAuthority>;\n",
+        "crates/proxiima/src/inside.rs": (
+            "pub(crate) fn shared(&self) -> Arc<SystemAuthority> {\n"
+            "pub(crate) authority: SystemAuthority,\n"
+            "pub struct Kept(pub(crate) Arc<SystemAuthority>);\n"
+            "    a: u8,\npub struct Next(SystemAuthority);\n"
+            "pub fn binding(&self) -> SystemAuthorityBinding {\n"
+            "pub fn seal(&self, authority: &SystemAuthority) -> AuthzContext {\n"
+            "pub fn sealer(&self) -> SystemContextSealer {\n"
+            "pub fn guard<F: Fn(&SystemAuthority) -> u8>(f: F) -> u8 {\n"
+            "pub use proxiima_core::authz::SystemAuthority;\n"
+        ),
+        "crates/core/src/engine/builder.rs": "pub fn into_system_authority(self) -> (Self, SystemAuthority) {\n",
+    }
+    witness_expected = [
+        ("crates/proxiima/src/alias.rs", 1),
+        ("crates/proxiima/src/field.rs", 2),
+        ("crates/proxiima/src/owned.rs", 1),
+        ("crates/proxiima/src/shared.rs", 1),
+        ("crates/proxiima/src/tuple.rs", 1),
+    ]
+    if owned_witness_handouts(witness_files) != witness_expected:
+        failures.append(f"owned witness: flagged {owned_witness_handouts(witness_files)}, expected {witness_expected}")
     with tempfile.TemporaryDirectory() as tmp:
         tree = Path(tmp)
         subprocess.run(["git", "init", "-q"], cwd=tree, check=True)
@@ -350,6 +467,7 @@ def main() -> int:
     check_memory_reads(findings)
     check_lifecycle_guc(findings)
     check_sql_escape(findings)
+    check_owned_witness(findings)
 
     if findings:
         print("architecture guardrail violations:", file=sys.stderr)

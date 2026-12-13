@@ -49,6 +49,9 @@ pub use crate::runtime_config::{
 ///
 /// `BlobError` comes with them because `from_env` returns it.
 pub use proxiima_blob_s3::{BlobError, CitedBlobStore, S3KeyPair, S3RuntimeConfig};
+/// The owned handle [`BuiltProxiima::system_context_sealer`] and
+/// [`RunningProxiima::system_context_sealer`] return.
+pub use proxiima_core::authz::SystemContextSealer;
 /// The node states a [`RemoteLineageNode`] carries, as a lineage walk reports them.
 pub use proxiima_core::catalog::core_tools::{NodeStatus, UnavailableReason};
 /// The Postgres schemas a frozen registry stores into, sorted. Boot derives

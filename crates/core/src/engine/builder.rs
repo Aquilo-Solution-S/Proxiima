@@ -4,9 +4,7 @@ use tokio::sync::RwLock;
 
 use super::Engine;
 use crate::SpiiceRegistryError;
-use crate::authz::{
-    DelegationRuntimeAuthority, DelegationRuntimeBinding, SystemAuthority, SystemAuthorityBinding,
-};
+use crate::authz::{DelegationRuntimeAuthority, DelegationRuntimeBinding, SystemAuthority};
 use crate::publication::{PublicationConfig, PublicationError};
 use crate::storage_ports::{EngineStoragePorts, StoragePorts};
 use crate::verbs::schema::SpiiceRegistryFrozen;
@@ -66,11 +64,11 @@ impl Engine {
         publication: PublicationConfig,
     ) -> Result<(Self, SystemAuthority, DelegationRuntimeAuthority), PublicationError> {
         publication.validate_against(registry.listenable_schema_ids())?;
-        let system = SystemAuthorityBinding::fresh();
+        let (system_authority, system) = SystemAuthority::issue();
         let delegation = DelegationRuntimeBinding::fresh();
         let engine = Self {
             registry,
-            system_authority_binding: system.clone(),
+            system_authority_binding: system,
             delegation_runtime_binding: delegation.clone(),
             storage: EngineStoragePorts::from(storage),
             embedding_router: None,
@@ -83,7 +81,7 @@ impl Engine {
         };
         Ok((
             engine,
-            SystemAuthority::new(system),
+            system_authority,
             DelegationRuntimeAuthority::new(delegation),
         ))
     }

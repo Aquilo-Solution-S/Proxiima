@@ -263,7 +263,8 @@ impl CapabilitySet {
 ///
 /// It has no System path. A System context is sealed by the runtime's
 /// [`SystemAuthority`] in [`AuthzContext::for_system`] or
-/// [`AuthzContext::for_system_with_writer`], never shaped by a caller, so
+/// [`AuthzContext::for_system_with_writer`], or by the
+/// [`SystemContextSealer`] it issues, never shaped by a caller, so
 /// code that holds an [`crate::Engine`] but not the witness, a spiice's
 /// worker included, cannot build one
 /// (`Proxiima.ErasureExport.inverseAuthority`):
@@ -283,15 +284,15 @@ pub enum AuthPath {
 
 /// Provenance of an authenticated context — recorded for audit: the
 /// [`AuthPath`] it was built with, or `System` when the runtime's
-/// [`SystemAuthority`] sealed it.
+/// [`SystemAuthority`] or its [`SystemContextSealer`] sealed it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthProvenance {
     HostBearer,
     /// A durable, narrowly scoped grant redeemed by a background worker.
     Delegated,
-    /// Backend work the runtime's [`SystemAuthority`] sealed. Only core
-    /// builds a System context without that seal, and every System gate
-    /// refuses one.
+    /// Backend work the runtime's [`SystemAuthority`] or its
+    /// [`SystemContextSealer`] sealed. Only core builds a System context
+    /// without a seal, and every System gate refuses one.
     System,
 }
 
@@ -307,23 +308,52 @@ impl From<AuthPath> for AuthProvenance {
 /// Runtime-held witness that seals [`AuthProvenance::System`] contexts.
 ///
 /// [`AuthzContext::for_system`] and [`AuthzContext::for_system_with_writer`]
-/// are the only ways outside core to a System context, and they take this
-/// witness. Owner-write permits and the owner-inverse lanes accept a System
-/// context only with this engine's seal.
+/// take this witness, and the [`SystemContextSealer`] it issues seals
+/// System contexts too: outside core these are the only ways to a System
+/// context. Owner-write permits accept a System context only with this
+/// engine's seal, and the owner-inverse lanes only with the seal of this
+/// witness itself (`Proxiima.Authentication.systemHoldGrants`).
 ///
 /// Only the engine's constructor issues it, to the host that builds the
 /// engine ([`crate::Engine::new_with_system_authority`]). No engine value
 /// yields it afterwards, shared or owned
 /// (`Proxiima.Authentication.only_construction_issues_the_witness`).
+///
+/// It is not cloned:
+///
+/// ```compile_fail,E0277
+/// fn cloned<T: Clone>(_: &T) {}
+/// fn clone_the_witness(authority: &proxiima_core::SystemAuthority) {
+///     cloned(authority);
+/// }
+/// ```
 #[derive(Debug)]
 pub struct SystemAuthority {
     binding: SystemAuthorityBinding,
 }
 
 impl SystemAuthority {
+    /// A witness and the binding it stands for, minted together, so no code
+    /// writes a witness for a binding that already exists. The engine's
+    /// constructor is its one caller outside tests.
     #[must_use]
-    pub(crate) const fn new(binding: SystemAuthorityBinding) -> Self {
-        Self { binding }
+    pub(crate) fn issue() -> (Self, SystemAuthorityBinding) {
+        let binding = SystemAuthorityBinding(uuid::Uuid::now_v7());
+        (
+            Self {
+                binding: binding.clone(),
+            },
+            binding,
+        )
+    }
+
+    /// An owned [`SystemContextSealer`] under this witness, for a host
+    /// writer that outlives a borrow of it.
+    #[must_use]
+    pub fn context_sealer(&self) -> SystemContextSealer {
+        SystemContextSealer {
+            binding: self.binding.clone(),
+        }
     }
 
     /// Opaque boot-instance binding for backend services assembled with this
@@ -343,14 +373,114 @@ impl SystemAuthority {
 }
 
 /// Opaque identity shared by one booted engine and its host-owned backends.
+/// [`SystemAuthority::issue`] mints it with its witness.
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SystemAuthorityBinding(uuid::Uuid);
 
-impl SystemAuthorityBinding {
-    pub(crate) fn fresh() -> Self {
-        Self(uuid::Uuid::now_v7())
+/// An owned, cloneable handle that seals [`AuthProvenance::System`] contexts
+/// for one engine, issued by [`SystemAuthority::context_sealer`].
+///
+/// For a host writer that outlives a borrow of the witness: a spawned task,
+/// or an object registered at boot. What its holder gains is a System-path
+/// write, as any writer and at any roles the host states. A context it seals
+/// passes this engine's System write gate and nothing else: owner export,
+/// import and erase, group-admin bootstrap and operator maintenance refuse
+/// it, because they take a System context only with the witness's own seal
+/// (`Proxiima.ErasureExport.inverseAuthority`). It holds the binding of the
+/// witness that issued it, not the witness, so it reaches no lane that takes
+/// the witness itself (`Proxiima.Authentication.systemHoldGrants`: the
+/// `Proxiima.Authentication.SystemHold` it is grants one
+/// `Proxiima.Authentication.SystemPower`,
+/// `Proxiima.Authentication.the_context_sealer_only_writes`).
+///
+/// Host API, and never a spiice's: keep it out of an `AppContext`,
+/// [`crate::SpiiceServices`] and a worker's services. The Spiice SDK does
+/// not name it.
+///
+/// A spawned task keeps it, and so does a shared object:
+///
+/// ```
+/// use proxiima_core::{AuthzContext, OwnerRoles, SystemContextSealer, UserId};
+/// fn shared<T: Send + Sync + 'static>() {}
+/// shared::<SystemContextSealer>();
+///
+/// fn spawn_writer(
+///     sealer: SystemContextSealer,
+///     subject: UserId,
+/// ) -> std::thread::JoinHandle<AuthzContext> {
+///     std::thread::spawn(move || sealer.for_system(OwnerRoles::empty_for_subject(subject)))
+/// }
+/// ```
+///
+/// It is not the witness. A lane that takes the witness refuses it:
+///
+/// ```compile_fail,E0308
+/// fn erase(engine: &proxiima_core::Engine, sealer: &proxiima_core::SystemContextSealer) {
+///     let _ = engine.system_unit_of_work(sealer);
+/// }
+/// ```
+#[derive(Clone)]
+pub struct SystemContextSealer {
+    binding: SystemAuthorityBinding,
+}
+
+impl std::fmt::Debug for SystemContextSealer {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SystemContextSealer")
+            .finish_non_exhaustive()
     }
+}
+
+impl SystemContextSealer {
+    /// [`AuthzContext::for_system`] for the sealer's engine, admitted to its
+    /// System write only.
+    #[must_use]
+    pub fn for_system(&self, owner_roles: OwnerRoles) -> AuthzContext {
+        let writer = WriterAttribution {
+            by: owner_roles.subject().into_inner(),
+            via: None,
+        };
+        self.for_system_with_writer(owner_roles, writer)
+    }
+
+    /// [`AuthzContext::for_system_with_writer`] for the sealer's engine,
+    /// admitted to its System write only.
+    #[must_use]
+    pub fn for_system_with_writer(
+        &self,
+        owner_roles: OwnerRoles,
+        writer: WriterAttribution,
+    ) -> AuthzContext {
+        AuthzContext::sealed_system(
+            SystemSeal {
+                binding: self.binding.clone(),
+                hold: SystemHold::ContextSealer,
+            },
+            owner_roles,
+            writer,
+        )
+    }
+}
+
+/// What sealed a System context: the form in which host code held the
+/// engine's system authority (`Proxiima.Authentication.SystemHold`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SystemHold {
+    /// The witness itself, through [`AuthzContext::for_system`] or
+    /// [`AuthzContext::for_system_with_writer`].
+    Witness,
+    /// A [`SystemContextSealer`] the witness issued.
+    ContextSealer,
+}
+
+/// The seal on a System context: the engine whose witness stands behind it,
+/// and the hold that sealed it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SystemSeal {
+    binding: SystemAuthorityBinding,
+    hold: SystemHold,
 }
 
 /// Uncloneable boot witness used only while composing the one delegated
@@ -571,14 +701,15 @@ pub struct AuthzContext {
     /// verbs whose admission depends on the calling tool's declaration
     /// ([`crate::UnitOfWork::erase_own_series`]).
     invoking_tool: Option<InvokingTool>,
-    /// The engine binding of the [`SystemAuthority`] [`Self::for_system`] or
-    /// [`Self::for_system_with_writer`] was given. A System context without
-    /// it, or with another engine's, passes no write gate and grants no
-    /// owner export, import or erase, no group-admin bootstrap and no
-    /// operator maintenance (`Proxiima.ErasureExport.inverseAuthority`).
-    /// Resolvers and hooks are shown the context without it
-    /// ([`Self::shown`]).
-    system_binding: Option<SystemAuthorityBinding>,
+    /// The seal [`Self::for_system`], [`Self::for_system_with_writer`] or a
+    /// [`SystemContextSealer`] put on a System context. A System context
+    /// without one, or with another engine's, passes no write gate and
+    /// grants no owner export, import or erase, no group-admin bootstrap and
+    /// no operator maintenance (`Proxiima.ErasureExport.inverseAuthority`);
+    /// a sealer's seal passes the write gate only
+    /// (`Proxiima.Authentication.systemHoldGrants`). Resolvers and hooks are
+    /// shown the context without it ([`Self::shown`]).
+    system_seal: Option<SystemSeal>,
 }
 
 /// A verified forwarded credential bound to its owner, by what the owner
@@ -780,11 +911,12 @@ impl AuthzContext {
     /// and empty bearer stand in for the missing caller. `owner_roles` are
     /// the roles the host resolved for the owners this work may touch; they
     /// are sealed into the [`OwnerScope`] exactly as an authenticator's
-    /// would be. Outside core this and [`Self::for_system_with_writer`] are
-    /// the only ways to a System context: [`AuthPath`] has no System, so no
-    /// authenticator or caller shapes one. The Engine's write gates and its
-    /// owner export, import and erase accept a System context only with that
-    /// Engine's witness.
+    /// would be. Outside core this, [`Self::for_system_with_writer`] and a
+    /// [`SystemContextSealer`] are the only ways to a System context:
+    /// [`AuthPath`] has no System, so no authenticator or caller shapes one.
+    /// The Engine's write gates accept a System context only with that
+    /// Engine's seal, and its owner export, import and erase only with the
+    /// seal of that Engine's witness itself.
     ///
     /// It writes as its subject, with no caller; [`Self::for_system_with_writer`]
     /// seals a writer the host attested instead.
@@ -810,10 +942,23 @@ impl AuthzContext {
         owner_roles: OwnerRoles,
         writer: WriterAttribution,
     ) -> Self {
+        Self::sealed_system(
+            SystemSeal {
+                binding: authority.binding(),
+                hold: SystemHold::Witness,
+            },
+            owner_roles,
+            writer,
+        )
+    }
+
+    /// The System context `seal` seals with `owner_roles` and `writer`: the
+    /// one place a context gets a seal.
+    fn sealed_system(seal: SystemSeal, owner_roles: OwnerRoles, writer: WriterAttribution) -> Self {
         let mut context =
             Self::server_resolved_with_writer(owner_roles, AuthProvenance::System, writer);
         context.owner_scope = context.owner_scope.sealed_by(writer);
-        context.system_binding = Some(authority.binding());
+        context.system_seal = Some(seal);
         context
     }
 
@@ -839,10 +984,13 @@ impl AuthzContext {
         Self::unsealed_system(owner_roles)
     }
 
-    /// Whether [`Self::for_system`] or [`Self::for_system_with_writer`] built
-    /// this context from the witness bound to `binding`.
-    pub(crate) fn carries_system_authority(&self, binding: &SystemAuthorityBinding) -> bool {
-        self.system_binding.as_ref() == Some(binding)
+    /// The hold that sealed this context under the witness bound to
+    /// `binding`; `None` when it carries no seal of that engine's.
+    pub(crate) fn system_hold(&self, binding: &SystemAuthorityBinding) -> Option<SystemHold> {
+        self.system_seal
+            .as_ref()
+            .filter(|seal| seal.binding == *binding)
+            .map(|seal| seal.hold)
     }
 
     /// A sealed [`AuthProvenance::HostBearer`] context for an embedded host that
@@ -1184,7 +1332,7 @@ impl AuthzContext {
             verified_claims: None,
             default_owner: None,
             invoking_tool: None,
-            system_binding: None,
+            system_seal: None,
         }
     }
 
