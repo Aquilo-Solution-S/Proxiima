@@ -99,7 +99,7 @@ async fn listing_and_query_exclude_schemas_before_limit_and_share_tag_filters()
         let mut docs = Vec::new();
         for _ in 0..4 {
             docs.push(
-                seed_docs_note(pool, owner, first, "quartz docs", &["shared", "selected"]).await?,
+                seed_docs_note(&pg, owner, first, "quartz docs", &["shared", "selected"]).await?,
             );
         }
         let foreign = seed_note(&pg, other, "Foreign", "quartz listing").await?;
