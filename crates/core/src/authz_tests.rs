@@ -156,6 +156,38 @@ fn a_system_context_is_sealed_from_the_witness_without_a_bearer() {
     );
 }
 
+/// The witness seals a writer the host attested into a System context, and
+/// that writer cannot be replaced after the seal.
+#[test]
+fn a_system_context_seals_the_writer_the_host_attested() {
+    let authority = SystemAuthority::new(SystemAuthorityBinding::fresh());
+    let subject = UserId::new(uuid::Uuid::now_v7());
+    let group = OwnerId::from(GroupId::new(uuid::Uuid::now_v7()));
+    let roles = OwnerRoles::for_subject(subject, [(group, Role::ingest())]).expect("roles");
+    let writer = WriterAttribution {
+        by: uuid::Uuid::now_v7(),
+        via: Some(uuid::Uuid::now_v7()),
+    };
+
+    let context = AuthzContext::for_system_with_writer(&authority, roles, writer);
+
+    assert_eq!(context.auth_path(), AuthPath::System);
+    assert_eq!(context.subject(), subject);
+    assert_eq!(context.writer(), writer);
+    assert_eq!(context.owner_scope().unwrap().writer(), writer);
+    assert!(context.may_write(&group, MemoryKind::Fact));
+    assert!(
+        context
+            .clone()
+            .with_attested_writer(WriterAttribution {
+                by: subject.into_inner(),
+                via: None,
+            })
+            .is_none(),
+        "a sealed System context takes no other writer"
+    );
+}
+
 #[test]
 fn insecure_single_owner_scope_cannot_expand_beyond_its_owner() {
     // With bare owner ids the synthetic subject's own id *is* the owner,

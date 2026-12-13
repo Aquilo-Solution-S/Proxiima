@@ -510,6 +510,18 @@
 - verifiedCredential
 - singleOwnerBoot
 
+**System writer source**: How a System-path context got the writer it would write as.
+
+- witnessAttested: The host gave a writer to the runtime witness, which sealed the context with it.
+- witnessSubject: The runtime witness sealed the context without a writer.
+- callerShaped: A writer attested on a System-path context the runtime witness did not seal.
+
+**System write record**: What a System write records as its writer.
+
+- attestedWriter: The writer the host gave the witness, caller included.
+- subject: The context's subject, with no caller.
+- refused: Nothing: the write is refused.
+
 **Engine permit**: Only engine gates construct read and write permits from their checked authority.
 
 - entryRead
@@ -814,6 +826,14 @@ stateDiagram-v2
 
 - forwarded goal limit: The limit a forwarded credential's required Goal claim sets: the role whose Goal access is `goals` and that limits nothing else. The edge meets the configured capped role with it beside the read limit, so a forwarded request names no Goal the party it acts for does not read.
 
+| system writer source | system write writer |
+| --- | --- |
+| witnessAttested | attestedWriter |
+| witnessSubject | subject |
+| callerShaped | refused |
+
+- system write writer: A System write keeps the writer the host attested when the runtime witness sealed the context, records the subject when the witness was given none, and commits nothing from a System-path context the witness did not seal.
+
 | attested | model claim | model label source |
 | --- | --- | --- |
 | yes | absent | credential |
@@ -863,6 +883,10 @@ stateDiagram-v2
 | ownerReconciliation | no |
 
 - delegate blob operation: Owner reconciliation requires owner authority.
+
+✓ **only the witness attests a system writer**: Only the runtime witness's seal attests a System write's writer.
+
+`∀ (source : Proxiima.Authentication.SystemWriterSource), Proxiima.Authentication.systemWriteWriter source = Proxiima.Authentication.SystemWriteRecord.attestedWriter → source = Proxiima.Authentication.SystemWriterSource.witnessAttested`
 
 ## Citations
 

@@ -2269,6 +2269,10 @@
   {"out": "alreadyExpired", "in": ["expired", "none"]},
   {"out": "wonPending", "in": ["expired", "one"]},
   {"out": "invalid", "in": ["expired", "many"]}],
+ "Proxiima.Authentication.systemWriteWriter":
+ [{"out": "attestedWriter", "in": ["witnessAttested"]},
+  {"out": "subject", "in": ["witnessSubject"]},
+  {"out": "refused", "in": ["callerShaped"]}],
  "Proxiima.Authentication.subjectAdmission":
  [{"out": "allow", "in": [true, true]},
   {"out": "refuse", "in": [true, false]},

@@ -254,6 +254,37 @@ inductive ScopeSource where
 /-- The verified-credential and personal-owner boot paths that seal owner authority. -/
 def scopeSources : List ScopeSource := [.verifiedCredential, .singleOwnerBoot]
 
+/-- How a System-path context got the writer it would write as. -/
+inductive SystemWriterSource where
+  /-- The host gave a writer to the runtime witness, which sealed the context with it. -/
+  | witnessAttested
+  /-- The runtime witness sealed the context without a writer. -/
+  | witnessSubject
+  /-- A writer attested on a System-path context the runtime witness did not seal. -/
+  | callerShaped
+  deriving DecidableEq
+
+/-- What a System write records as its writer. -/
+inductive SystemWriteRecord where
+  /-- The writer the host gave the witness, caller included. -/
+  | attestedWriter
+  /-- The context's subject, with no caller. -/
+  | subject
+  /-- Nothing: the write is refused. -/
+  | refused
+  deriving DecidableEq
+
+/-- A System write keeps the writer the host attested when the runtime witness sealed the context, records the subject when the witness was given none, and commits nothing from a System-path context the witness did not seal. -/
+def systemWriteWriter : SystemWriterSource → SystemWriteRecord
+  | .witnessAttested => .attestedWriter
+  | .witnessSubject => .subject
+  | .callerShaped => .refused
+
+/-- Only the runtime witness's seal attests a System write's writer. -/
+theorem only_the_witness_attests_a_system_writer (source : SystemWriterSource) :
+    systemWriteWriter source = .attestedWriter → source = .witnessAttested := by
+  cases source <;> simp [systemWriteWriter]
+
 /-- Only engine gates construct read and write permits from their checked authority. -/
 inductive EnginePermit where
   | entryRead | write
