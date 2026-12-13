@@ -231,15 +231,14 @@ impl Destination {
             }),
         };
         let new_engine = |pg: &PgStorage| {
-            Engine::new_or_panic_for_tests(
+            Engine::new_with_system_authority_or_panic_for_tests(
                 SpiiceRegistry::new().freeze_or_panic_for_tests(),
                 Arc::new(pg.clone()).storage_ports(),
             )
         };
-        let (engine, authority) = new_engine(&pg)
-            .with_import_object_store(objects)
-            .into_system_authority();
-        let (_, stranger) = new_engine(&pg).into_system_authority();
+        let (engine, authority) = new_engine(&pg);
+        let engine = engine.with_import_object_store(objects);
+        let (_, stranger) = new_engine(&pg);
         store
             .bind_system_authority(if wiring.stranger {
                 &stranger

@@ -176,7 +176,7 @@ async fn observe_reports(
             config.clone(),
             pg.platform_scope_for_host(),
         )?;
-        let engine = Engine::new_or_panic_for_tests(
+        let (engine, authority) = Engine::new_with_system_authority_or_panic_for_tests(
             SpiiceRegistry::new().freeze_or_panic_for_tests(),
             Arc::new(pg.clone()).storage_ports(),
         );
@@ -216,7 +216,6 @@ async fn observe_reports(
         if control.1 <= first.1 || extra_ids.iter().any(|id| *id >= control.0) {
             return Err("control must sort after shared group for both candidate cursors".into());
         }
-        let (_, authority) = engine.into_system_authority();
         store.bind_system_authority(&authority)?;
         let healthy_global = store
             .reconcile_all(&authority, UnnamedObjects::Keep)

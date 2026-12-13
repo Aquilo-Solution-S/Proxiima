@@ -34,6 +34,41 @@ use tokio_util::sync::CancellationToken;
 /// [`SpiiceBundle::spawn_workers`]: crate::SpiiceBundle::spawn_workers
 #[derive(Clone)]
 pub struct SpiiceWorkerContext {
+    /// The serving engine. Holding it grants no System authority, not even
+    /// once the host has shut the runtime down and dropped its own handles.
+    /// The engine's constructor issues the runtime's
+    /// [`SystemAuthority`](proxiima_core::SystemAuthority) to the host, and no
+    /// engine value yields it afterwards
+    /// (`Proxiima.Authentication.only_construction_issues_the_witness`). An
+    /// engine a spiice unwraps from this handle cannot mint the witness:
+    ///
+    /// ```compile_fail,E0599
+    /// fn mint(ctx: proxiima_spiice::SpiiceWorkerContext) {
+    ///     if let Some(engine) = std::sync::Arc::into_inner(ctx.engine) {
+    ///         let _ = engine.into_system_authority();
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// nor the delegation witness beside it:
+    ///
+    /// ```compile_fail,E0599
+    /// fn mint(ctx: proxiima_spiice::SpiiceWorkerContext) {
+    ///     if let Some(engine) = std::sync::Arc::into_inner(ctx.engine) {
+    ///         let _ = engine.into_runtime_authorities();
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// The unwrap itself compiles, and yields an engine and nothing else:
+    ///
+    /// ```
+    /// fn unwrap(ctx: proxiima_spiice::SpiiceWorkerContext) {
+    ///     if let Some(engine) = std::sync::Arc::into_inner(ctx.engine) {
+    ///         let _ = engine.registry();
+    ///     }
+    /// }
+    /// ```
     pub engine: Arc<Engine>,
     pub cancel: CancellationToken,
     services: SpiiceServices,

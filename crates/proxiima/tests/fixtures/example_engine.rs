@@ -12,7 +12,8 @@ use std::sync::{Arc, LazyLock};
 use proxiima::spiice::{PgSidecarRegistry, SpiiceBundle, register_core_pg_sidecars};
 use proxiima::testkit::{HostTemplate, SplitRoleDb, TemplateFamily, describe_connection_error};
 use proxiima_core::{
-    AuthzContext, Engine, OwnerId, SpiiceRegistry, SpiiceServices, ToolCaller, ToolCtx,
+    AuthzContext, Engine, OwnerId, SpiiceRegistry, SpiiceServices, SystemAuthority, ToolCaller,
+    ToolCtx,
 };
 use proxiima_example::ExampleSpiice;
 use proxiima_storage_pg::{PgMigrationStorage, PgPlatformScope, PgPoolConfig, PgStorage, PgTuning};
@@ -140,10 +141,12 @@ pub async fn initialize_store_number(db: &SplitRoleDb) -> Result<(), String> {
     described("store number", migration.initialize_store_number(0).await).await
 }
 
-/// One test's database and the Engine over it.
+/// One test's database, the Engine over it and the System witness its
+/// constructor issued.
 pub struct ExampleEngine {
     pub pool: sqlx::PgPool,
     pub engine: Arc<Engine>,
+    pub system: SystemAuthority,
     /// Dropped last: after a passing test the clone goes, after a panic it
     /// stays for inspection.
     pub db: SplitRoleDb,
@@ -161,12 +164,13 @@ impl ExampleEngine {
         initialize_store_number(&db)
             .await
             .unwrap_or_else(|why| panic!("{why}"));
-        let engine = compose(db.runtime_url(), db.platform_url(), extra).await;
+        let (engine, system) = compose(db.runtime_url(), db.platform_url(), extra).await;
         let pool =
             expect_described("admin connection", fixture_pool(&db.admin_url(), 2).await).await;
         Self {
             pool,
             engine: Arc::new(engine),
+            system,
             db,
         }
     }
@@ -265,13 +269,13 @@ pub async fn compose(
     runtime_url: &str,
     platform_url: &str,
     extra: impl FnOnce(&mut SpiiceRegistry),
-) -> Engine {
+) -> (Engine, SystemAuthority) {
     let mut registry = SpiiceRegistry::new();
     ExampleSpiice::register(&mut registry).expect("the example spiice registers");
     extra(&mut registry);
     let registry = registry.freeze_or_panic_for_tests();
     let pg = storage_over(runtime_url, platform_url, &registry).await;
-    Engine::new_or_panic_for_tests(registry, Arc::new(pg).storage_ports())
+    Engine::new_with_system_authority_or_panic_for_tests(registry, Arc::new(pg).storage_ports())
 }
 
 /// A clock barrier: returns the first instant in a later millisecond than

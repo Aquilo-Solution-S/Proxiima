@@ -25,11 +25,10 @@ struct RecoveryObserved {
 
 fn delivery_service(store: &CitedBlobStore) -> CitedBlobDeliveryService {
     let registry = SpiiceRegistry::new().freeze_or_panic_for_tests();
-    let (_, _, runtime_authority) = Engine::new_or_panic_for_tests(
+    let (_, _, runtime_authority) = Engine::new_with_runtime_authorities_or_panic_for_tests(
         registry.clone(),
         proxiima_core::StoragePorts::rejecting_for_tests(),
-    )
-    .into_runtime_authorities();
+    );
     CitedBlobDeliveryService::bind(
         CitedBlobReadService::new_runtime(Arc::new(store.clone()), &runtime_authority),
         &registry,
@@ -103,7 +102,7 @@ async fn observe_recovery(
             config.clone(),
             pg.platform_scope_for_host(),
         )?;
-        let engine = Engine::new_or_panic_for_tests(
+        let (engine, authority) = Engine::new_with_system_authority_or_panic_for_tests(
             SpiiceRegistry::new().freeze_or_panic_for_tests(),
             Arc::new(pg.clone()).storage_ports(),
         );
@@ -123,7 +122,6 @@ async fn observe_recovery(
             return Err("same-bytes repair changed the blob identity".into());
         }
         let control = upload(&engine, &service, &store, &authz, owner, CONTROL_BODY).await?;
-        let (_, authority) = engine.into_system_authority();
         store.bind_system_authority(&authority)?;
         let repaired = reports(&store, &authority, &authz, owner).await?;
         store.cold_store().delete(&canonical(control.0)).await?;
@@ -269,7 +267,7 @@ async fn observe_live_pages(database: &str, config: &S3RuntimeConfig) -> TestRes
             config.clone(),
             pg.platform_scope_for_host(),
         )?;
-        let engine = Engine::new_or_panic_for_tests(
+        let (engine, authority) = Engine::new_with_system_authority_or_panic_for_tests(
             SpiiceRegistry::new().freeze_or_panic_for_tests(),
             Arc::new(pg.clone()).storage_ports(),
         );
@@ -282,7 +280,6 @@ async fn observe_live_pages(database: &str, config: &S3RuntimeConfig) -> TestRes
         let mut ids: Vec<_> = (0..DISTINCT_LOSSES).map(|_| Uuid::now_v7()).collect();
         ids.sort_unstable();
         insert_distinct_lost_uploads(pg.pool_for_tests(), source.0, &ids).await?;
-        let (_, authority) = engine.into_system_authority();
         store.bind_system_authority(&authority)?;
         let reports = reports(&store, &authority, &authz, owner).await?;
         // Earlier UUIDs have newer timestamps; groups of ten share a
@@ -406,7 +403,7 @@ async fn observe_resolution_order(
             config.clone(),
             pg.platform_scope_for_host(),
         )?;
-        let engine = Engine::new_or_panic_for_tests(
+        let (engine, authority) = Engine::new_with_system_authority_or_panic_for_tests(
             SpiiceRegistry::new().freeze_or_panic_for_tests(),
             Arc::new(pg.clone()).storage_ports(),
         );
@@ -439,7 +436,6 @@ async fn observe_resolution_order(
         .execute(pg.pool_for_tests())
         .await?;
         store.cold_store().delete(&canonical(first.0)).await?;
-        let (_, authority) = engine.into_system_authority();
         store.bind_system_authority(&authority)?;
         let tied = reports(&store, &authority, &authz, owner).await?;
         let tied_read = selected_read(&store, &authz, owner, first.1, second.0).await?;

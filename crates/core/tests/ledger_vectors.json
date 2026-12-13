@@ -2419,6 +2419,10 @@
   {"out": "endpoint", "in": [true, false]},
   {"out": "inlineDocument", "in": [false, true]},
   {"out": "discovery", "in": [false, false]}],
+ "Proxiima.Authentication.issuesWitness":
+ [{"out": true, "in": ["construction"]},
+  {"out": false, "in": ["sharedEngine"]},
+  {"out": false, "in": ["ownedEngine"]}],
  "Proxiima.Authentication.issuerTransport":
  [{"out": true, "in": ["https"]},
   {"out": true, "in": ["loopbackHttp"]},

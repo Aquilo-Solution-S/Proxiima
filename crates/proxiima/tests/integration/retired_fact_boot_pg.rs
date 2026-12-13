@@ -350,10 +350,11 @@ impl Fixture {
                 .unwrap();
         }
         let owner = new_owner();
-        let engine = example_engine::compose(db.runtime_url(), db.platform_url(), |registry| {
-            BootApp::register(registry).unwrap();
-        })
-        .await;
+        let (engine, _) =
+            example_engine::compose(db.runtime_url(), db.platform_url(), |registry| {
+                BootApp::register(registry).unwrap();
+            })
+            .await;
         let authz = proxiima_core::test_fixtures::authenticated_context(AuthzContext::for_subject(
             owner.as_user(),
             AuthPath::HostBearer,

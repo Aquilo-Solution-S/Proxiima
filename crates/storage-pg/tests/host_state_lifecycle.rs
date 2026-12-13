@@ -1703,9 +1703,10 @@ async fn retired_page_holds_the_fact_fence_and_rolls_back_every_inverse_on_callb
                 .await?
                 .try_with_spiices(&registry)?,
         );
-        let (engine, system) =
-            proxiima_core::Engine::new_or_panic_for_tests(registry, retired_pg.storage_ports())
-                .into_system_authority();
+        let (engine, system) = proxiima_core::Engine::new_with_system_authority_or_panic_for_tests(
+            registry,
+            retired_pg.storage_ports(),
+        );
         let schema = SchemaId::new(RETIRED_SCHEMA.to_owned());
         let target = engine.retired_fact_erase(&system, RETIRED_SPIICE, &schema)?;
         for fault in [

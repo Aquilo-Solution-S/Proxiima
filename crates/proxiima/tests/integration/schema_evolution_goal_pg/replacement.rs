@@ -414,6 +414,8 @@ struct OldStore {
     authz: AuthzContext,
     basis: proxiima_core::MemoryId,
     created: Vec<GoalWriteOutcome>,
+    /// The witness the engine's constructor issued with it.
+    system: proxiima_core::SystemAuthority,
 }
 
 /// The registrations of the binary that writes an old store.
@@ -486,7 +488,10 @@ async fn old_store_of(name: &str, binary: OldBinary) -> (OldStore, proxiima_core
         .await
         .unwrap()
         .memory_id;
-    let engine = proxiima_core::Engine::new_or_panic_for_tests(ro, Arc::new(old).storage_ports());
+    let (engine, system) = proxiima_core::Engine::new_with_system_authority_or_panic_for_tests(
+        ro,
+        Arc::new(old).storage_ports(),
+    );
     let store = OldStore {
         db,
         pg,
@@ -495,6 +500,7 @@ async fn old_store_of(name: &str, binary: OldBinary) -> (OldStore, proxiima_core
         authz,
         basis,
         created: Vec::new(),
+        system,
     };
     (store, engine)
 }
@@ -1442,8 +1448,7 @@ async fn an_erased_evidence_target_stays_pinned() {
     let (goals, facts, engine) =
         evidence_goal("proxiima_goal_evidence_erased", &["stay"], &[0], None).await;
     let a = facts[0];
-    let (engine, authority) = engine.into_system_authority();
-    let mut erase = engine.system_unit_of_work(&authority).unwrap();
+    let mut erase = engine.system_unit_of_work(&goals.system).unwrap();
     erase
         .erase_own_series(
             SPIICE,

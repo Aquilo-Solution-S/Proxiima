@@ -504,10 +504,13 @@ async fn fixture(
         .with_sidecars(sidecars)
         .await?
         .with_spiices(&registry);
-    let engine =
-        proxiima::Engine::new_or_panic_for_tests(registry, Arc::new(storage).storage_ports());
+    let (engine, system) = proxiima::Engine::new_with_system_authority_or_panic_for_tests(
+        registry,
+        Arc::new(storage).storage_ports(),
+    );
     Ok(example_engine::ExampleEngine {
         engine: Arc::new(engine),
+        system,
         pool: admin,
         db,
     })

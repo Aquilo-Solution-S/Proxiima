@@ -218,7 +218,7 @@ pub(crate) async fn boot<A: SpiiceBundle>(
             .map_err(|error| ProxiimaError::Config(error.to_string()))?;
     }
 
-    let mut engine = compose_engine(
+    let (mut engine, system_authority, delegation_runtime_authority) = compose_engine(
         registry,
         &pg,
         config,
@@ -239,8 +239,6 @@ pub(crate) async fn boot<A: SpiiceBundle>(
     > = Arc::new(pg.clone());
     register_outbox_consumers(config, outbox_consumers.as_ref()).await?;
 
-    let (engine, system_authority, delegation_runtime_authority) =
-        engine.into_runtime_authorities();
     let host_state_maintenance_authority = engine
         .host_state_maintenance_authority(&system_authority)
         .map_err(|error| ProxiimaError::Engine(error.into()))?;
@@ -567,18 +565,29 @@ fn compose_engine(
     config: &RuntimeConfig,
     embedding_router: Option<Arc<dyn EmbeddingRouter>>,
     owner_drop_proof: Option<OwnerDropProofHandle>,
-) -> Result<Engine, ProxiimaError> {
+) -> Result<
+    (
+        Engine,
+        SystemAuthority,
+        proxiima_core::DelegationRuntimeAuthority,
+    ),
+    ProxiimaError,
+> {
     let mut storage_ports = Arc::new(pg.clone()).storage_ports_builder();
     if let Some(proof) = owner_drop_proof {
         storage_ports = storage_ports.owner_drop_proof(proof);
     }
-    let mut engine = Engine::new(registry, storage_ports.build(), config.publication.clone())
-        .map_err(|error| ProxiimaError::Config(error.to_string()))?
-        .with_embedding_runtime_policy(config.storage.embedding_runtime_policy);
+    let (engine, system, delegation) = Engine::new_with_runtime_authorities(
+        registry,
+        storage_ports.build(),
+        config.publication.clone(),
+    )
+    .map_err(|error| ProxiimaError::Config(error.to_string()))?;
+    let mut engine = engine.with_embedding_runtime_policy(config.storage.embedding_runtime_policy);
     if let Some(router) = embedding_router {
         engine = engine.with_embedding_router(router);
     }
-    Ok(engine)
+    Ok((engine, system, delegation))
 }
 
 /// The router the engine embeds through: the host's, or one client for
