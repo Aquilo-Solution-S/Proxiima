@@ -155,7 +155,7 @@ pub struct RecordUtteranceBatchTool;
 
 impl RecordUtteranceBatchTool {
     /// The `turns` keyword that serves the byte limit; the `extend` on
-    /// [`RecordUtteranceBatchArgs`]'s `turns` spells the same name, and
+    /// `RecordUtteranceBatchArgs`'s `turns` spells the same name, and
     /// `the_served_byte_limit_is_the_enforced_one` reads it through this one.
     pub const MAX_BYTES_KEYWORD: &'static str = "x-proxiima-max-bytes";
 
