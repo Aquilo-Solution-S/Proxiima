@@ -2,7 +2,7 @@
 # Native crypto dependencies require cmake and pkg-config.
 # The image carries rustup and the OS, not the compiler: rust-toolchain.toml
 # names that, and the layer below installs it, so its tag names no Rust version.
-FROM rust:1-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea AS builder
+FROM rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS builder
 RUN sed -i 's|http://|https://|g' /etc/apt/sources.list.d/*.sources \
     && apt-get update \
     && apt-get install -y --no-install-recommends cmake pkg-config \
