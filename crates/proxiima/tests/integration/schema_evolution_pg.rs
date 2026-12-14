@@ -21,10 +21,11 @@ use proxiima_core::spiice::{
     SpiiceContract, Surface, TransferRule,
 };
 use proxiima_core::test_fixtures::authenticated_context;
+use proxiima_core::verbs::idempotency::{ContentFingerprint, KeyScope, RequestKey};
 use proxiima_core::verbs::schema::PayloadKind;
 use proxiima_core::{
     AuthPath, AuthzContext, GoalHandle, GoalPublicationInput, GoalWorkBindingInput, OwnerId,
-    PublicationUse, SeriesHandle, SimpleTextGoalV1, UserId,
+    OwnerRoles, PublicationUse, Role, SeriesHandle, SimpleTextGoalV1, UserId,
 };
 use proxiima_storage_pg::{
     PgMigrationStorage, PgPlatformScope, PgPoolConfig, PgSidecarRegistry, PgStorage, PgTuning,
@@ -1063,6 +1064,117 @@ async fn fact_schema_evolution_preserves_receipt_and_replays_on_target() {
         &admin,
     )
     .await;
+}
+
+/// The one request key both writers send in
+/// `a_schema_evolution_keeps_each_facts_key_space`.
+fn evolved_request() -> RequestKey {
+    RequestKey::new(
+        KeyScope::Note,
+        IdempotencyKey::new("evolved-request").unwrap(),
+        ContentFingerprint::builder(KeyScope::Note)
+            .text("task", "finished")
+            .build(),
+    )
+}
+
+/// `Proxiima.Authentication.systemHoldGrants` at `sharedKeys` across a
+/// schema evolution. A context sealer and a bearer write the same Fact under
+/// the same request key, each landing in its own key space. The evolution
+/// claims each target's new receipt key in its source's space, so the two
+/// do not collide and it completes; afterwards each writer's retry on the
+/// new schema, by receipt and by request key, replays only its own Fact.
+#[tokio::test]
+async fn a_schema_evolution_keeps_each_facts_key_space() {
+    let db = split_core_db::clone_split_core_db("proxiima_evolution_key_space")
+        .await
+        .expect("PG required");
+    let runtime_url = db.runtime_url().to_owned();
+    let platform_url = db.platform_url().to_owned();
+    let mut r1 = SpiiceRegistry::new();
+    register_v1(&mut r1).unwrap();
+    let r1 = r1.try_freeze().unwrap();
+    let pg = PgMigrationStorage::connect_with_config(
+        &platform_url,
+        PgPoolConfig::default(),
+        PgTuning::default(),
+    )
+    .await
+    .unwrap();
+    let f1 = sidecars_v1().freeze_against(&r1).unwrap();
+    proxiima::run_core_and_spiice_migrations(&pg, AppV1::migrators(), &f1)
+        .await
+        .unwrap();
+    pg.initialize_store_number(0).await.unwrap();
+    let owner = proxiima_core::OwnerId::new(Uuid::now_v7());
+    let admin = sqlx::PgPool::connect(&db.admin_url()).await.unwrap();
+    proxiima_storage_pg::test_fixtures::create_user(&admin, UserId::new(owner.into_inner()))
+        .await
+        .unwrap();
+    let bearer = authenticated_context(AuthzContext::for_subject(
+        UserId::new(owner.into_inner()),
+        AuthPath::HostBearer,
+    ));
+    let roles =
+        OwnerRoles::for_subject(UserId::new(Uuid::now_v7()), [(owner, Role::admin())]).unwrap();
+    let v1 = FactV1 {
+        task_id: Uuid::now_v7(),
+        ended_at: 7,
+        text: "finished".into(),
+    };
+    let old = storage(&runtime_url, &platform_url, &r1, sidecars_v1()).await;
+    let (old_engine, old_authority) =
+        proxiima_core::Engine::new_with_system_authority_or_panic_for_tests(
+            r1,
+            Arc::new(old).storage_ports(),
+        );
+    let sealer = old_authority.context_sealer().for_system(roles.clone());
+    let mut written = Vec::new();
+    for authz in [&bearer, &sealer] {
+        let fact = FactWrite::new(owner, SOURCE_FEED, &v1).request_key(evolved_request());
+        written.push(old_engine.ingest_fact(authz, fact).await.unwrap().memory_id);
+    }
+    assert_ne!(written[0], written[1], "each key space holds its own Fact");
+
+    let mut r2 = SpiiceRegistry::new();
+    register_v2(&mut r2).unwrap();
+    let r2 = r2.try_freeze().unwrap();
+    let s2 = sidecars_v2();
+    let f2 = s2.clone().freeze_against(&r2).unwrap();
+    proxiima::run_core_and_spiice_migrations(&pg, AppV2::migrators(), &f2)
+        .await
+        .unwrap();
+
+    let new = storage(&runtime_url, &platform_url, &r2, s2).await;
+    let (new_engine, new_authority) =
+        proxiima_core::Engine::new_with_system_authority_or_panic_for_tests(
+            r2,
+            Arc::new(new).storage_ports(),
+        );
+    let sealer = new_authority.context_sealer().for_system(roles);
+    let v2 = FactV2 {
+        task_id: v1.task_id,
+        ended_at: v1.ended_at,
+        text: v1.text,
+    };
+    for (authz, own) in [(&bearer, written[0]), (&sealer, written[1])] {
+        let by_receipt = new_engine
+            .ingest_fact(authz, FactWrite::new(owner, SOURCE_FEED, &v2))
+            .await
+            .unwrap();
+        assert_eq!(
+            (by_receipt.memory_id, by_receipt.idempotent_replay),
+            (own, true)
+        );
+        let by_request = new_engine
+            .ingest_fact(
+                authz,
+                FactWrite::new(owner, SOURCE_FEED, &v2).request_key(evolved_request()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(by_request.memory_id, own);
+    }
 }
 
 #[tokio::test]
