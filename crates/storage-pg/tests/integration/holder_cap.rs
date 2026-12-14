@@ -1935,10 +1935,18 @@ async fn move_into_a_destination_at_its_cap() -> TestResult<MoveIntoCap> {
     })
 }
 
+/// Which commit ends a host's group-move transaction
+/// (`Proxiima.HolderCaps.CommittedBy`).
+#[derive(Clone, Copy)]
+enum MoveCommit {
+    HostsOwn,
+    WithHolderCaps,
+}
+
 impl MoveIntoCap {
-    /// The complete move and the emptying of the group on one platform
-    /// transaction, as a host redoes a committed move, left uncommitted.
-    async fn move_whole_group(&self) -> TestResult<Transaction<'static, Postgres>> {
+    /// The complete move and the emptying of the group on one host
+    /// transaction, as a host redoes a committed move, ended by `commit`.
+    async fn move_whole_group(&self, commit: MoveCommit) -> TestResult<Result<(), StorageError>> {
         let authz = authenticated_context(AuthzContext::for_subject_with_role(
             UserId::new(self.destination.into_inner()),
             [(OwnerId::from(self.group), Role::admin())],
@@ -1946,15 +1954,13 @@ impl MoveIntoCap {
         ));
         let movement = self.engine.prepare_group_move(&authz, self.group).await?;
         let platform = self.pg.platform_scope_for_host();
-        let mut tx = platform.begin().await?;
-        assert_eq!(
-            platform
-                .move_whole_group_to_personal_on(&mut tx, &movement)
-                .await?,
-            1
-        );
-        proxiima_storage_pg::empty_group(&mut tx, self.group).await?;
-        Ok(tx)
+        let mut moving = platform.begin_group_move(&movement).await?;
+        assert_eq!(moving.move_whole_group().await?, 1);
+        proxiima_storage_pg::empty_group(moving.transaction(), self.group).await?;
+        Ok(match commit {
+            MoveCommit::HostsOwn => moving.commit().await,
+            MoveCommit::WithHolderCaps => moving.commit_with_holder_caps().await,
+        })
     }
 }
 
@@ -1969,7 +1975,7 @@ impl MoveIntoCap {
 async fn a_hosts_own_commit_of_a_group_move_into_a_destination_at_its_cap_commits() -> TestResult {
     let w = move_into_a_destination_at_its_cap().await?;
 
-    w.move_whole_group().await?.commit().await?;
+    w.move_whole_group(MoveCommit::HostsOwn).await??;
 
     assert_eq!(
         held(&w.pg, w.destination).await?.memories,
@@ -1988,14 +1994,15 @@ async fn a_hosts_own_commit_of_a_group_move_into_a_destination_at_its_cap_commit
 /// The pair of the test above, for
 /// `Proxiima.HolderCaps.CommittedBy.theEnginesCommit`
 /// (`Proxiima.HolderCaps.commitDoes` refuses over the cap): the same move
-/// committed through [`commit_with_holder_caps`] is refused and leaves the
-/// group where it was.
+/// committed through the holder check is refused and leaves the group where
+/// it was.
 #[tokio::test]
 async fn the_same_group_move_committed_through_the_holder_check_is_refused() -> TestResult {
     let w = move_into_a_destination_at_its_cap().await?;
 
-    let refused = commit_with_holder_caps(w.move_whole_group().await?)
-        .await
+    let refused = w
+        .move_whole_group(MoveCommit::WithHolderCaps)
+        .await?
         .expect_err("a transfer in is an adding event for a destination at its cap");
 
     assert_eq!(refused_rule(&refused), &StorageRule::HolderCapMemories);

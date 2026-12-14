@@ -13,7 +13,8 @@ use super::upload_keys::{
 use crate::error::{map_err, with_bounded_retry};
 use crate::platform_scope::{MembershipRole, PgPlatformScope};
 use crate::verbs::fact_embeddings::{
-    RouteSpaces, enqueue_series_head_in_tx, purge_series_embedding_spaces_in_tx,
+    RouteAdmission, RouteSpaces, admit_route_revision_tx, enqueue_series_head_in_tx,
+    purge_series_embedding_spaces_in_tx,
 };
 use proxiima_core::authz::AuthzVeto;
 use proxiima_core::owner_inverse::OwnerSurfaces;
@@ -21,7 +22,7 @@ use proxiima_core::spiice::{TransferLeg, TransferRule};
 use proxiima_core::storage_ports::{GroupMovePermit, MemoryTransferVeto};
 use proxiima_core::{
     EntityId, EntityKind, GroupMoveCounts, MemoryId, OwnerId, PgIdent, PreparedGroupMove, SqlText,
-    StorageError,
+    StorageError, WriteSpaces,
 };
 use sqlx::{Acquire, PgPool, Postgres, Transaction};
 use std::collections::BTreeSet;
@@ -183,36 +184,93 @@ pub(crate) async fn move_group_to_personal(
 }
 
 impl PgPlatformScope {
-    /// Move the group's entire memory space into the caller's own space on
-    /// the host's read-committed platform transaction. Recheck the caller's
-    /// current Group role under fences held until the enclosing transaction
-    /// ends. This lets the host end the membership as part of the same write.
+    /// Begin the host's read-committed platform transaction for the complete
+    /// move of `movement`'s group into the caller's own space. Its first
+    /// statements take the move's first locks, a memory write's own first
+    /// two: the destination's embedding route revision, then both owner
+    /// fences exclusive (`Proxiima.OwnerAuthority.hostGroupMoveLockOrder`).
+    /// Waiting for them it holds nothing a write waits for, so the host's own
+    /// locks follow on [`PgGroupMoveTransaction::transaction`] and cross no
+    /// write admitted into either owner.
     ///
-    /// Commit the enclosing transaction through
-    /// [`crate::commit_with_holder_caps`] so the destination's holdings are
-    /// checked. A host that redoes a move it had already accepted commits the
-    /// transaction itself instead: that commit counts the move at the
-    /// destination through the `memory_head_holder` triggers and refuses
-    /// nothing (`Proxiima.HolderCaps.commitDoes`,
-    /// `Proxiima.HolderCaps.every_commit_counts`,
-    /// `Proxiima.HolderCaps.a_hosts_own_commit_refuses_nothing`), so the
-    /// destination may stand over its cap and its next adding write is
-    /// refused. A failure rolls back the move's savepoint. Retryable errors
-    /// require the host to retry the whole transaction.
+    /// # Errors
+    /// `Forbidden` when the preparation holds no stored Group role to
+    /// recheck; a removed owner or a destination route below its minimum;
+    /// storage errors from the locks.
+    pub async fn begin_group_move<'a>(
+        &self,
+        movement: &'a PreparedGroupMove<'a>,
+    ) -> Result<PgGroupMoveTransaction<'a>, StorageError> {
+        let membership = MembershipRole::for_group_move(self, movement)?;
+        let mut tx = self.begin().await?;
+        // An admission only locks and reads: the move admits the route again
+        // under the held lock and persists that admission once its rows moved.
+        let _ = take_group_move_first_locks(
+            &mut tx,
+            movement.group(),
+            movement.destination(),
+            movement.embedding_spaces(),
+        )
+        .await?;
+        Ok(PgGroupMoveTransaction {
+            tx,
+            platform: self.clone(),
+            membership,
+            movement,
+        })
+    }
+}
+
+/// A host's platform transaction that began with a complete group move's
+/// first locks ([`PgPlatformScope::begin_group_move`]). It borrows the
+/// preparation until it commits or rolls back, as the preparation's route
+/// guard must live.
+///
+/// ```compile_fail
+/// fn forge(moving: &proxiima_storage_pg::PgGroupMoveTransaction<'_>) {
+///     let _ = &moving.tx;
+/// }
+/// ```
+pub struct PgGroupMoveTransaction<'a> {
+    tx: Transaction<'static, Postgres>,
+    platform: PgPlatformScope,
+    membership: MembershipRole,
+    movement: &'a PreparedGroupMove<'a>,
+}
+
+impl std::fmt::Debug for PgGroupMoveTransaction<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PgGroupMoveTransaction")
+            .field("group", &self.movement.group())
+            .field("destination", &self.movement.destination())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PgGroupMoveTransaction<'_> {
+    /// The transaction, for the host's own locks and statements, before and
+    /// after the move. A [`StorageError::Retryable`] from any of them asks
+    /// the host to run its whole transaction again.
+    pub fn transaction(&mut self) -> &mut Transaction<'static, Postgres> {
+        &mut self.tx
+    }
+
+    /// Move the group's entire memory space into the caller's own space.
+    /// Recheck the caller's current Group role under membership fences held
+    /// until the transaction ends, so the host can end the membership in the
+    /// same transaction. A failure rolls back the move's savepoint and leaves
+    /// the host's own statements standing.
     ///
     /// # Errors
     /// The caller lost administration or management, a transfer veto was
     /// raised, any memory or Goal must stay, or storage refused the move.
-    pub async fn move_whole_group_to_personal_on(
-        &self,
-        tx: &mut Transaction<'_, Postgres>,
-        movement: &PreparedGroupMove<'_>,
-    ) -> Result<u64, StorageError> {
-        let membership = MembershipRole::for_group_move(self, movement)?;
-        let mut move_tx = tx.begin().await.map_err(map_err)?;
+    pub async fn move_whole_group(&mut self) -> Result<u64, StorageError> {
+        let movement = self.movement;
+        let mut move_tx = self.tx.begin().await.map_err(map_err)?;
         let result = async {
-            self.bind_transaction(&mut move_tx).await?;
-            let counts = move_group_rows(
+            self.platform.bind_transaction(&mut move_tx).await?;
+            move_group_rows(
                 &mut move_tx,
                 movement.group(),
                 movement.destination(),
@@ -222,10 +280,9 @@ impl PgPlatformScope {
                     non_embeddable_schemas: movement.non_embeddable_schemas(),
                 },
                 &|memory| movement.check_transfer(memory),
-                MoveExtent::Whole(&membership),
+                MoveExtent::Whole(&self.membership),
             )
-            .await?;
-            Ok::<_, StorageError>(counts)
+            .await
         }
         .await;
         let counts = match result {
@@ -238,6 +295,53 @@ impl PgPlatformScope {
         move_tx.commit().await.map_err(map_err)?;
         Ok(counts.moved)
     }
+
+    /// Commit after checking the destination's holdings against its caps
+    /// (`Proxiima.HolderCaps.CommittedBy.theEnginesCommit`), then wake the
+    /// drains for the embedding work the move enqueued.
+    ///
+    /// # Errors
+    /// As [`crate::commit_with_holder_caps`].
+    pub async fn commit_with_holder_caps(self) -> Result<(), StorageError> {
+        crate::write_wake::commit(self.tx).await
+    }
+
+    /// Commit without a cap check, as a host that redoes a move it had
+    /// already accepted commits: the commit counts the move at the
+    /// destination and refuses nothing
+    /// (`Proxiima.HolderCaps.a_hosts_own_commit_refuses_nothing`), so the
+    /// destination may stand over its cap and its next adding write is
+    /// refused.
+    ///
+    /// # Errors
+    /// The database's error from the commit.
+    pub async fn commit(self) -> Result<(), StorageError> {
+        proxiima_core::write_wake::commit_and_wake(async {
+            self.tx.commit().await.map_err(map_err)
+        })
+        .await
+    }
+
+    /// Roll back the move and every statement of the host's.
+    ///
+    /// # Errors
+    /// The database's error from the rollback.
+    pub async fn rollback(self) -> Result<(), StorageError> {
+        self.tx.rollback().await.map_err(map_err)
+    }
+}
+
+/// The complete move's first locks: the destination's route revision, then
+/// both owner fences exclusive, as a memory write takes its own.
+async fn take_group_move_first_locks(
+    tx: &mut Transaction<'_, Postgres>,
+    from_owner: OwnerId,
+    to_owner: OwnerId,
+    spaces: &WriteSpaces,
+) -> Result<RouteAdmission, StorageError> {
+    let route = admit_route_revision_tx(tx.as_mut(), &to_owner, spaces).await?;
+    lock_owner_fences_exclusive_tx(tx, &[from_owner, to_owner]).await?;
+    Ok(route)
 }
 
 #[derive(Clone, Copy)]
@@ -259,14 +363,7 @@ async fn move_group_rows(
         return Err(refuse_untransferable_entity(surfaces, MEMORY_SPINE));
     }
     let (from_id, to_id) = (from_owner.into_inner(), to_owner.into_inner());
-    // As for a transfer: the destination's route revision, then both fences.
-    let route = crate::verbs::fact_embeddings::admit_route_revision_tx(
-        tx.as_mut(),
-        &to_owner,
-        embeddings.spaces,
-    )
-    .await?;
-    lock_owner_fences_exclusive_tx(tx, &[from_owner, to_owner]).await?;
+    let route = take_group_move_first_locks(tx, from_owner, to_owner, embeddings.spaces).await?;
     // `Proxiima.OwnerAuthority.hostGroupMoveOrder`: an attached move checks the
     // role before exposing its census or invoking per-memory hooks. The
     // membership fences hold through the enclosing transaction's commit.

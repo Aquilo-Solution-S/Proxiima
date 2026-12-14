@@ -5769,6 +5769,13 @@ stateDiagram-v2
 - moveAdmittedSeries: In the same transaction, move every series `transferAdmitted` admits, and count the rest and the group's Goals, which stay.
 - recheckCurrentRole: Re-read a caller's stored Group role for administration and management under the membership fences before commit.
 
+**Host group move lock**: The locks of a host's transaction that runs a complete group move.
+
+- destinationRoute: The destination's embedding route revision lock, then its floor-write lock.
+- ownerFences: The group's and the destination's owner fences, exclusive.
+- hostsOwn: The host's own locks, its cap regime and group trees among them.
+- roleRecheck: The membership trees, then the caller's owner-kind and person-projection keys, exclusive.
+
 **current space key** = "current": The key selecting the session's current memory space.
 
 **space write order** = \[resolve, narrow, authorizeVerb]: The admission order of a write into a selected space.
@@ -5794,6 +5801,8 @@ stateDiagram-v2
 **host group move order** = \[authorizeSource, applyVetoes, resolveDestinationEmbeddings, recheckCurrentRole, vetoEachTransfer, moveAdmittedSeries]: A host-owned complete move checks the current Group role under the membership fences before it reads the census. It refuses records that cannot transfer. The host may end membership after the move in that same transaction.
 
 **group move fences** = \[lockBothOwners, compareHeadOwner]: Both owner fences, held exclusively, keep every writer off both owners' rows, so a group move takes no series lock and each head still moves by compare-and-set.
+
+**host group move lock order** = \[destinationRoute, ownerFences, hostsOwn, roleRecheck]: The transaction begins with the move's first locks, a memory write's own first two, so waiting for them it holds nothing a write waits for, and the host's own locks cross no write admitted into either owner. One crossing stays: a write held through Group membership by the caller holds the caller's owner-kind keys shared while it waits for a cap regime the host holds, and the role recheck asks them exclusively. PostgreSQL aborts one side as a deadlock, or the host's lock timeout refuses its wait first; either answers retryable, and the host runs its whole transaction again (`Proxiima.Admission.retryTransaction`).
 
 | access ceiling | rank |
 | --- | --- |

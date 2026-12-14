@@ -887,6 +887,28 @@ impl TestMemory {
         let permit = OwnerWritePermit::new_for_tests(owner, MemoryKind::Fact);
         pg.ingest_fact_atomic(&permit, &self.command, None).await
     }
+
+    /// Write the memory under `owner` in `session`, which holds the write's
+    /// locks until it commits.
+    ///
+    /// # Errors
+    ///
+    /// The storage error the write refuses with.
+    pub async fn create_in(
+        self,
+        session: &mut dyn proxiima_core::storage_ports::WriteSession,
+        owner: OwnerId,
+    ) -> Result<FactIngestOutcome, StorageError> {
+        let authorized = proxiima_core::verbs::fact_ingest::AuthorizedFactWrite::new_for_tests(
+            OwnerWritePermit::new_for_tests(owner, MemoryKind::Fact),
+            self.command,
+            None,
+            Vec::new(),
+        );
+        session
+            .ingest_authorized_fact(&authorized, &proxiima_core::WriteSpaces::declined())
+            .await
+    }
 }
 
 #[cfg(test)]

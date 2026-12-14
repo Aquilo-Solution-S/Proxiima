@@ -417,4 +417,19 @@ def hostGroupMoveOrder : List GroupMoveStep :=
 /-- Both owner fences, held exclusively, keep every writer off both owners' rows, so a group move takes no series lock and each head still moves by compare-and-set. -/
 def groupMoveFences : List TransferFence := [.lockBothOwners, .compareHeadOwner]
 
+/-- The locks of a host's transaction that runs a complete group move. -/
+inductive HostGroupMoveLock where
+  /-- The destination's embedding route revision lock, then its floor-write lock. -/
+  | destinationRoute
+  /-- The group's and the destination's owner fences, exclusive. -/
+  | ownerFences
+  /-- The host's own locks, its cap regime and group trees among them. -/
+  | hostsOwn
+  /-- The membership trees, then the caller's owner-kind and person-projection keys, exclusive. -/
+  | roleRecheck
+  deriving DecidableEq
+
+/-- The transaction begins with the move's first locks, a memory write's own first two, so waiting for them it holds nothing a write waits for, and the host's own locks cross no write admitted into either owner. One crossing stays: a write held through Group membership by the caller holds the caller's owner-kind keys shared while it waits for a cap regime the host holds, and the role recheck asks them exclusively. PostgreSQL aborts one side as a deadlock, or the host's lock timeout refuses its wait first; either answers retryable, and the host runs its whole transaction again (`Proxiima.Admission.retryTransaction`). -/
+def hostGroupMoveLockOrder : List HostGroupMoveLock := [.destinationRoute, .ownerFences, .hostsOwn, .roleRecheck]
+
 end Proxiima.OwnerAuthority

@@ -674,6 +674,9 @@ pub use proxiima_server::{
 /// One scope in [`ResourceServerMetadata::additional_scopes`], and why
 /// [`ScopeToken::parse`] refused one.
 pub use proxiima_server::{ScopeToken, ScopeTokenError};
+/// A host's transaction for a complete group move: it begins with the move's
+/// first locks ([`PgPlatformScope::begin_group_move`]).
+pub use proxiima_storage_pg::PgGroupMoveTransaction;
 /// What [`ProxiimaHost::host_state_erase_context_for_host`] returns. Opaque and
 /// authority-free: it grants no erase by itself.
 pub use proxiima_storage_pg::PgHostStateEraseContext;

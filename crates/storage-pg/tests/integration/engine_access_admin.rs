@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use proxiima_core::authz::{
     AuthorizationHook, AuthzInput, AuthzOperation, AuthzOutcome, MembershipChange,
 };
-use proxiima_core::test_fixtures::authenticated_context;
+use proxiima_core::test_fixtures::{authenticated_context, owner_scope_for_tests};
 use proxiima_core::{
     AccessCeiling, AuthPath, AuthzContext, Engine, EntityId, ErrorCode, GoalAccess, GroupId,
     MemoryId, OwnerId, Relation, Role, SpiiceRegistry, UserId,
@@ -591,26 +591,16 @@ async fn a_complete_group_move_commits_or_rolls_back_with_host_membership_edits(
     let movement = w.engine.prepare_group_move(&authz, group).await?;
     let platform = w.pg.platform_scope_for_host();
 
-    let mut rolled_back = platform.begin().await?;
-    assert_eq!(
-        platform
-            .move_whole_group_to_personal_on(&mut rolled_back, &movement)
-            .await?,
-        1
-    );
-    proxiima_storage_pg::empty_group(&mut rolled_back, group).await?;
+    let mut rolled_back = platform.begin_group_move(&movement).await?;
+    assert_eq!(rolled_back.move_whole_group().await?, 1);
+    proxiima_storage_pg::empty_group(rolled_back.transaction(), group).await?;
     rolled_back.rollback().await?;
     assert_eq!(w.owner_of(memory).await?, group_owner);
 
-    let mut committed = platform.begin().await?;
-    assert_eq!(
-        platform
-            .move_whole_group_to_personal_on(&mut committed, &movement)
-            .await?,
-        1
-    );
-    proxiima_storage_pg::empty_group(&mut committed, group).await?;
-    proxiima_storage_pg::commit_with_holder_caps(committed).await?;
+    let mut committed = platform.begin_group_move(&movement).await?;
+    assert_eq!(committed.move_whole_group().await?, 1);
+    proxiima_storage_pg::empty_group(committed.transaction(), group).await?;
+    committed.commit_with_holder_caps().await?;
     assert_eq!(w.owner_of(memory).await?, OwnerId::from(caller));
     let holdings =
         proxiima_storage_pg::holder_holdings(&platform, &[OwnerId::from(caller)]).await?;
@@ -634,15 +624,13 @@ async fn a_prepared_complete_group_move_refuses_a_former_admin() -> TestResult {
     proxiima_storage_pg::empty_group(&mut removed, group).await?;
     removed.commit().await?;
 
-    let mut tx = platform.begin().await?;
-    let result = platform
-        .move_whole_group_to_personal_on(&mut tx, &movement)
-        .await;
+    let mut moving = platform.begin_group_move(&movement).await?;
+    let result = moving.move_whole_group().await;
     assert!(
         matches!(result, Err(proxiima_core::StorageError::Forbidden(_))),
         "{result:?}"
     );
-    proxiima_storage_pg::commit_with_holder_caps(tx).await?;
+    moving.commit_with_holder_caps().await?;
     assert_eq!(w.owner_of(memory).await?, owner);
     Ok(())
 }
@@ -660,15 +648,104 @@ async fn a_complete_group_move_refuses_if_a_goal_must_stay() -> TestResult {
     let movement = w.engine.prepare_group_move(&authz, group).await?;
     let platform = w.pg.platform_scope_for_host();
 
-    let mut tx = platform.begin().await?;
-    let result = platform
-        .move_whole_group_to_personal_on(&mut tx, &movement)
-        .await;
+    let mut moving = platform.begin_group_move(&movement).await?;
+    let result = moving.move_whole_group().await;
     assert!(
         matches!(result, Err(proxiima_core::StorageError::Conflict(_))),
         "{result:?}"
     );
-    proxiima_storage_pg::commit_with_holder_caps(tx).await?;
+    moving.commit_with_holder_caps().await?;
     assert_eq!(w.owner_of(memory).await?, owner);
+    Ok(())
+}
+
+/// The waiters on `owner`'s fence in this test's database.
+async fn owner_fence_waiters(pool: &sqlx::PgPool, owner: OwnerId) -> TestResult<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT count(*)::bigint
+           FROM pg_locks l JOIN pg_stat_activity a USING (pid),
+                LATERAL (SELECT hashtextextended('proxiima-owner-fence:' || $1::text, 0) AS key) k
+          WHERE l.locktype = 'advisory' AND NOT l.granted
+            AND a.datname = current_database()
+            AND l.classid::bigint = ((k.key >> 32) & 4294967295)
+            AND l.objid::bigint = (k.key & 4294967295)",
+    )
+    .bind(owner.into_inner())
+    .fetch_one(pool)
+    .await?)
+}
+
+/// The deadlocks PostgreSQL has detected in this test's database.
+async fn database_deadlocks(pool: &sqlx::PgPool) -> TestResult<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT deadlocks FROM pg_stat_database WHERE datname = current_database()",
+    )
+    .fetch_one(pool)
+    .await?)
+}
+
+/// `Proxiima.OwnerAuthority.hostGroupMoveLockOrder`: a host's group-move
+/// transaction waits for a write admitted into the group before it holds
+/// anything that write waits for. The host then takes the cap regime, as its
+/// own cap write does, runs the move and commits, and the write commits
+/// first. Were the fences taken by the move after the regime, the write's
+/// commit would wait for the regime while the move waited for the write's
+/// fence, and PostgreSQL would abort one of the two as a deadlock.
+#[tokio::test]
+async fn a_host_group_move_waits_for_a_write_in_flight_and_both_commit() -> TestResult {
+    use proxiima_core::storage_ports::WriteSessionFactory as _;
+
+    let w = World::new("group_move_first_locks").await;
+    let pool = w.pg.pool_for_tests();
+    let group = w.group().await?;
+    let group_owner = OwnerId::from(group);
+    let caller = user();
+    let authz = holding(caller, [(group_owner, Role::admin())]);
+    create_user(pool, caller).await?;
+    add_member(pool, group, caller, Relation::Admin).await?;
+    let earlier = w.memory_of(group_owner).await?;
+    let movement = w.engine.prepare_group_move(&authz, group).await?;
+    let platform = w.pg.platform_scope_for_host();
+    let deadlocks = database_deadlocks(pool).await?;
+
+    let scope = owner_scope_for_tests(&[group_owner]);
+    let mut write = w.pg.begin(Some(&scope)).await?;
+    let written = TestMemory::fact()
+        .create_in(write.as_mut(), group_owner)
+        .await?
+        .memory_id;
+
+    let host = async {
+        let mut moving = platform.begin_group_move(&movement).await?;
+        sqlx::query("SELECT proxiima_core.set_holder_cap($1, 100, NULL)")
+            .bind(caller.into_inner())
+            .execute(moving.transaction().as_mut())
+            .await?;
+        let moved = moving.move_whole_group().await?;
+        proxiima_storage_pg::empty_group(moving.transaction(), group).await?;
+        moving.commit_with_holder_caps().await?;
+        TestResult::<u64>::Ok(moved)
+    };
+    let writer = async {
+        let mut waiting = false;
+        for _ in 0..400 {
+            waiting = owner_fence_waiters(pool, group_owner).await? > 0;
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(waiting, "the host waits for the fence the write holds");
+        write.commit().await?;
+        TestResult::<()>::Ok(())
+    };
+    let (moved, committed) = tokio::join!(host, writer);
+    committed?;
+    assert_eq!(moved?, 2, "the move takes the write's memory too");
+
+    for memory in [earlier, written] {
+        assert_eq!(w.owner_of(memory).await?, OwnerId::from(caller));
+    }
+    assert_eq!(database_deadlocks(pool).await?, deadlocks);
     Ok(())
 }

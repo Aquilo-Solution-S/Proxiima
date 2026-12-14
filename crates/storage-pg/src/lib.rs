@@ -79,6 +79,9 @@ pub mod test_fixtures;
 mod tuning;
 pub mod verbs;
 mod write_wake;
+/// A host's transaction for a complete group move, begun through
+/// [`PgPlatformScope::begin_group_move`].
+pub use access::PgGroupMoveTransaction;
 /// Stable, discoverable re-export of the exported `OwnerAccessPort` adapter
 /// (see [`access::PgOwnerAccessResolver`]) for embedding hosts.
 pub use access::PgOwnerAccessResolver;

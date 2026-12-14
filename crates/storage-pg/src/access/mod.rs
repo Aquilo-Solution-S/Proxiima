@@ -14,6 +14,7 @@ pub use authority::{
     AuthorityTargets, DirectGroupMembership, DirectUserMembership, GroupContainment,
     PgAuthorityGroup, PgAuthorityPerson, PgAuthoritySession, RegisteredOwner,
 };
+pub use transfer::PgGroupMoveTransaction;
 
 use async_trait::async_trait;
 use proxiima_core::{
