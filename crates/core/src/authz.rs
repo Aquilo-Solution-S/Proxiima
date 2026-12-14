@@ -327,11 +327,14 @@ pub struct SystemAuthorityBinding(uuid::Uuid);
 ///
 /// Committed state is an entry, a series, a natural key, a cited object or
 /// blob, or the owner's sidecar rows, cursors and host state. So a Fact's
-/// handle, natural key, references, pins, citation or blob is refused; so
-/// are a derived memory's series, revision prior or sources, a Goal's
-/// motivations, dependencies, evidence or author Perspective that the same
-/// unit of work did not write, any edit of an existing Goal, Goal-work host
-/// state, and a read set bound on the context. A forget, restore or
+/// handle, references, pins, citation or blob is refused. So is every Fact
+/// of a schema that declares a natural key, whatever its key's value,
+/// because storage may pick an existing series by it: that includes core's
+/// `AgentNoteV1`, which `core_remember` writes. So are a derived memory's
+/// series, revision prior or sources, a Goal's motivations, dependencies,
+/// evidence or author Perspective that the same unit of work did not write,
+/// any edit of an existing Goal, Goal-work host state, and a read set bound
+/// on the context. A forget, restore or
 /// embedding backfill, a sidecar or series-head read and a source cursor are
 /// refused too. An absent id is refused as a present one is
 /// (`Proxiima.Authentication.SystemPower`'s `cite`).
