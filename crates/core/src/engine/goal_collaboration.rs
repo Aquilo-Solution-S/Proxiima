@@ -1,5 +1,5 @@
 use super::Engine;
-use super::pipeline::Naming;
+use super::naming::Naming;
 use crate::authz::hooks::GoalCollaborationChange;
 use crate::authz::{AuthzContext, AuthzInput, AuthzOperation, AuthzOutcome};
 use crate::error::ProtocolError;

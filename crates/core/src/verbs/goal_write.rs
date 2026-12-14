@@ -463,6 +463,26 @@ impl GoalTopologyWrite {
         &self.motivated_by
     }
 
+    /// Whether this topology names committed state
+    /// (`Proxiima.Authentication.SystemPower`'s `cite`): a dependency, a
+    /// remote evidence pin, or a motivation or evidence item `written` does
+    /// not hold (the same unit wrote those).
+    pub(crate) fn names_committed(&self, written: &[MemoryId]) -> bool {
+        let Self {
+            motivated_by,
+            dependencies,
+            evidence,
+        } = self;
+        let unwritten = |memory: MemoryId| !written.contains(&memory);
+        !dependencies.is_empty()
+            || motivated_by
+                .iter()
+                .any(|motivation| unwritten(motivation.perspective_id()))
+            || evidence
+                .iter()
+                .any(|item| item.remote_origin().is_some() || unwritten(item.memory_id()))
+    }
+
     #[must_use]
     pub fn dependencies(&self) -> &[GoalDependencyRef] {
         &self.dependencies

@@ -1,6 +1,7 @@
 use super::{
     Engine,
-    pipeline::{Naming, WritePermit},
+    naming::{self, Naming},
+    pipeline::WritePermit,
 };
 use crate::MemoryKind;
 use crate::access::EntityId;
@@ -14,10 +15,9 @@ use crate::storage_ports::OwnerWritePermit;
 use crate::verbs::goal_write::{
     AchieveGoalAtomicRequest, ChildGoalDraft, ChildGoalDrafts, CreateGoalAtomicRequest,
     DecomposeGoalAtomicRequest, DecomposeGoalOutcome, GoalAtomicContext, GoalAuthorship,
-    GoalCreateRequest, GoalDraft, GoalEvidenceRef, GoalMotivationRef, GoalPayloadWrite,
-    GoalReplayOutcome, GoalReplayRequest, GoalTopologyWrite, GoalTransitionKind,
-    GoalWriteBuildError, GoalWriteOutcome, IdempotencyKey, ModifyGoalAtomicRequest,
-    TransitionGoalAtomicRequest,
+    GoalCreateRequest, GoalDraft, GoalEvidenceRef, GoalPayloadWrite, GoalReplayOutcome,
+    GoalReplayRequest, GoalTopologyWrite, GoalTransitionKind, GoalWriteBuildError,
+    GoalWriteOutcome, IdempotencyKey, ModifyGoalAtomicRequest, TransitionGoalAtomicRequest,
 };
 use crate::verbs::schema::PayloadKind;
 use crate::{EntityKind, FactPayload, GoalChangeV1, GoalPayload, MemoryId, SchemaVersion};
@@ -183,11 +183,7 @@ impl Engine {
         P: GoalPayload,
     {
         let permit = self
-            .authorize_goal_work(
-                authz,
-                &request.owner,
-                topology_naming(&request.topology, request.author_self_perspective_id, &[]),
-            )
+            .authorize_goal_work(authz, &request.owner, naming::goal_create(&request, &[]))
             .await?;
         let request = self.normalize_goal_request(request)?;
         self.create_goal_payload_authorized(authz, &permit, &request)
@@ -209,11 +205,7 @@ impl Engine {
         req: &GoalCreatePayloadWriteRequest,
     ) -> Result<GoalWriteOutcome, ProtocolError> {
         let permit = self
-            .authorize_goal_work(
-                authz,
-                &req.owner,
-                topology_naming(&req.topology, req.author_self_perspective_id, &[]),
-            )
+            .authorize_goal_work(authz, &req.owner, naming::goal_create_payload(req, &[]))
             .await?;
         let req = GoalCreatePayloadWriteRequest {
             payload: self.normalize_payload_write(req.payload.clone())?,
@@ -238,11 +230,7 @@ impl Engine {
         req: &GoalCreatePayloadWriteRequest,
     ) -> Result<Option<GoalWriteOutcome>, ProtocolError> {
         let permit = self
-            .authorize_goal_work(
-                authz,
-                &req.owner,
-                topology_naming(&req.topology, req.author_self_perspective_id, &[]),
-            )
+            .authorize_goal_work(authz, &req.owner, naming::goal_create_payload(req, &[]))
             .await?;
         let req = GoalCreatePayloadWriteRequest {
             payload: self.normalize_payload_write(req.payload.clone())?,
@@ -268,7 +256,8 @@ impl Engine {
             req.payload.clone(),
             req.topology.clone(),
             req.authorship.clone(),
-            req.request_id.clone(),
+            // `Proxiima.Authentication.systemHoldGrants` at `sharedKeys`.
+            permit.key_space().goal_request(req.request_id.clone()),
         );
         let context = self.goal_atomic_context(authz, req.author_self_perspective_id)?;
         Ok(CreateGoalAtomicRequest {
@@ -328,13 +317,7 @@ impl Engine {
                 authz,
                 req.owner,
                 req.prior_goal_id,
-                GoalEdit::Work(goal_naming(
-                    &[],
-                    false,
-                    &[],
-                    req.author_self_perspective_id,
-                    &[],
-                )),
+                GoalEdit::Work(naming::goal_transition(req)),
             )
             .await?;
         let context = self.goal_atomic_context(authz, req.author_self_perspective_id)?;
@@ -520,13 +503,7 @@ impl Engine {
                 authz,
                 req.owner,
                 req.prior_goal_id,
-                GoalEdit::Work(goal_naming(
-                    req.motivated_by.as_deref().unwrap_or_default(),
-                    false,
-                    req.evidence.as_deref().unwrap_or_default(),
-                    req.author_self_perspective_id,
-                    &[],
-                )),
+                GoalEdit::Work(naming::goal_modify(req)),
             )
             .await?;
         if matches!(permit, GoalEditAuthority::Goal(_)) && req.motivated_by.is_some() {
@@ -840,48 +817,6 @@ impl Engine {
         }
         Ok(())
     }
-}
-
-/// The [`Naming`] of a Goal request. The Goal it creates or works is its
-/// subject (`systemWrite`). Each motivation, evidence item or author
-/// Perspective it names that the same unit did not write, each remote
-/// evidence pin and each dependency is committed state it cites (`cite`).
-pub(in crate::engine) fn goal_naming(
-    motivated_by: &[GoalMotivationRef],
-    dependencies: bool,
-    evidence: &[GoalEvidenceRef],
-    author_self_perspective_id: Option<MemoryId>,
-    written: &[MemoryId],
-) -> Naming {
-    let unwritten = |memory: MemoryId| !written.contains(&memory);
-    let cites = dependencies
-        || author_self_perspective_id.is_some_and(unwritten)
-        || motivated_by
-            .iter()
-            .any(|motivation| unwritten(motivation.perspective_id()))
-        || evidence
-            .iter()
-            .any(|item| item.remote_origin().is_some() || unwritten(item.memory_id()));
-    if cites {
-        Naming::Committed
-    } else {
-        Naming::NewEntries
-    }
-}
-
-/// [`goal_naming`] of a Goal's declared topology.
-pub(in crate::engine) fn topology_naming(
-    topology: &GoalTopologyWrite,
-    author_self_perspective_id: Option<MemoryId>,
-    written: &[MemoryId],
-) -> Naming {
-    goal_naming(
-        topology.motivated_by(),
-        !topology.dependencies().is_empty(),
-        topology.evidence(),
-        author_self_perspective_id,
-        written,
-    )
 }
 
 fn map_goal_build_error(err: GoalWriteBuildError) -> ProtocolError {

@@ -274,12 +274,102 @@ impl ContentFingerprintBuilder {
     }
 }
 
-/// A keyed request: scope + key + content fingerprint.
+/// The replay keys a keyed write is judged among
+/// (`Proxiima.Authentication.systemHoldGrants` at `sharedKeys`). A context sealer's keys live
+/// apart from every other writer's, the witness's and a bearer's alike: it
+/// replays only an entry a context sealer wrote, and a conflict names only
+/// such an entry. Every context sealer shares one key space, across boots,
+/// so a retry after a restart replays; the host hands its engine's sealer
+/// out to the writers it trusts with that.
+///
+/// The engine scopes a write's request key, receipt key and Goal request id
+/// when the gate admits it, from the hold that sealed its context
+/// (`crate::engine`'s write permit). A context sealer's keys are derived in
+/// a BLAKE3 key-derivation context of their own, so no key another writer
+/// derives from its own request can equal one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum KeySpace {
+    /// Every writer but a context sealer.
+    Shared,
+    /// Every context sealer.
+    ContextSealer,
+}
+
+impl KeySpace {
+    /// The key space of a write from a context sealed under `hold`, or from
+    /// no System seal (`Proxiima.Authentication.systemHoldGrants` at `sharedKeys`).
+    pub(crate) const fn of(hold: Option<crate::authz::SystemHold>) -> Self {
+        match hold {
+            Some(crate::authz::SystemHold::ContextSealer) => Self::ContextSealer,
+            Some(crate::authz::SystemHold::Witness) | None => Self::Shared,
+        }
+    }
+
+    /// A BLAKE3 hasher for a key of this space, keyed by `purpose`.
+    fn hasher(self, purpose: SealerKey) -> blake3::Hasher {
+        match self {
+            Self::Shared => blake3::Hasher::new(),
+            Self::ContextSealer => blake3::Hasher::new_derive_key(purpose.context()),
+        }
+    }
+
+    /// A Fact receipt's `ingest_key` in this space.
+    pub(crate) fn receipt(self, ingest_key: String) -> String {
+        match self {
+            Self::Shared => ingest_key,
+            Self::ContextSealer => {
+                let mut hasher = self.hasher(SealerKey::Receipt);
+                hasher.update(ingest_key.as_bytes());
+                hex::encode(hasher.finalize().as_bytes())
+            }
+        }
+    }
+
+    /// A Goal create's `request_id` in this space.
+    pub(crate) fn goal_request(self, key: IdempotencyKey) -> IdempotencyKey {
+        match self {
+            Self::Shared => key,
+            Self::ContextSealer => {
+                let mut hasher = self.hasher(SealerKey::GoalRequest);
+                hasher.update(key.as_str().as_bytes());
+                IdempotencyKey(format!(
+                    "sealer:{}",
+                    hex::encode(hasher.finalize().as_bytes())
+                ))
+            }
+        }
+    }
+}
+
+/// What a context sealer's key is derived for. Each is a BLAKE3
+/// key-derivation context of its own.
+#[derive(Debug, Clone, Copy)]
+enum SealerKey {
+    Request,
+    Fingerprint,
+    Receipt,
+    GoalRequest,
+}
+
+impl SealerKey {
+    const fn context(self) -> &'static str {
+        match self {
+            Self::Request => "proxiima 2026-12-14 context sealer request key",
+            Self::Fingerprint => "proxiima 2026-12-14 context sealer request fingerprint",
+            Self::Receipt => "proxiima 2026-12-14 context sealer fact receipt",
+            Self::GoalRequest => "proxiima 2026-12-14 context sealer goal request",
+        }
+    }
+}
+
+/// A keyed request: scope + key + content fingerprint, judged in its
+/// writer's [`KeySpace`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestKey {
     scope: KeyScope,
     key: IdempotencyKey,
     fingerprint: ContentFingerprint,
+    space: KeySpace,
 }
 
 impl RequestKey {
@@ -289,7 +379,14 @@ impl RequestKey {
             scope,
             key,
             fingerprint,
+            space: KeySpace::Shared,
         }
+    }
+
+    /// This request judged in `space`.
+    #[must_use]
+    pub(crate) fn in_space(self, space: KeySpace) -> Self {
+        Self { space, ..self }
     }
 
     #[must_use]
@@ -310,7 +407,9 @@ impl RequestKey {
     /// `ingest_keys.ingest_key` for the request-id row: `r:<hex blake3(key)>`.
     #[must_use]
     pub fn request_row_key(&self) -> String {
-        let digest = blake3::hash(self.key.as_str().as_bytes());
+        let mut hasher = self.space.hasher(SealerKey::Request);
+        hasher.update(self.key.as_str().as_bytes());
+        let digest = hasher.finalize();
         let prefix = crate::ledger!(Proxiima.Admission.requestRowPrefix);
         format!("{prefix}{}", hex::encode(digest.as_bytes()))
     }
@@ -320,7 +419,7 @@ impl RequestKey {
     #[must_use]
     pub fn fingerprint_row_key(&self) -> String {
         let key = self.key.as_str().as_bytes();
-        let mut hasher = blake3::Hasher::new();
+        let mut hasher = self.space.hasher(SealerKey::Fingerprint);
         hasher.update(&(key.len() as u64).to_be_bytes());
         hasher.update(key);
         hasher.update(self.fingerprint.as_bytes());
@@ -559,5 +658,83 @@ mod tests {
         assert!(rk.request_row_key().starts_with("r:"));
         assert!(rk.fingerprint_row_key().starts_with("f:"));
         assert_eq!(rk.request_row_key(), rk.request_row_key());
+    }
+
+    /// `Proxiima.Authentication.systemHoldGrants` at `sharedKeys`: a context sealer's keys are
+    /// derived apart from the shared keys, which are what they were, and
+    /// fit the bounds the shared keys do.
+    #[test]
+    fn a_context_sealers_keys_live_apart() {
+        let key = IdempotencyKey::new("k".repeat(IdempotencyKey::MAX_CHARS)).unwrap();
+        let fp = ContentFingerprint::builder(KeyScope::Note)
+            .text("body", "b")
+            .build();
+        let shared = RequestKey::new(KeyScope::Note, key.clone(), fp);
+        let sealer = shared.clone().in_space(KeySpace::ContextSealer);
+        assert_eq!(
+            shared.request_row_key(),
+            format!(
+                "r:{}",
+                hex::encode(blake3::hash(key.as_str().as_bytes()).as_bytes())
+            )
+        );
+        assert_ne!(sealer.request_row_key(), shared.request_row_key());
+        assert_ne!(sealer.fingerprint_row_key(), shared.fingerprint_row_key());
+        assert!(sealer.request_row_key().starts_with("r:"));
+        assert!(sealer.fingerprint_row_key().starts_with("f:"));
+
+        let receipt = "receipt".to_string();
+        assert_eq!(KeySpace::Shared.receipt(receipt.clone()), receipt);
+        assert_ne!(KeySpace::ContextSealer.receipt(receipt.clone()), receipt);
+
+        assert_eq!(KeySpace::Shared.goal_request(key.clone()), key);
+        let goal = KeySpace::ContextSealer.goal_request(key.clone());
+        assert_ne!(goal, key);
+        assert_eq!(
+            IdempotencyKey::new(goal.as_str()).unwrap(),
+            goal,
+            "a valid key"
+        );
+    }
+
+    /// `KeySpace::of` answers `Proxiima.Authentication.systemHoldGrants` at
+    /// `sharedKeys`; a context without a System seal shares the keys.
+    #[test]
+    fn key_space_matches_ledger_vectors() {
+        use crate::authz::SystemHold;
+        #[derive(serde::Deserialize)]
+        struct Vector {
+            #[serde(rename = "in")]
+            input: [String; 2],
+            out: bool,
+        }
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/ledger_vectors.json")).unwrap();
+        let rows: Vec<Vector> =
+            serde_json::from_value(vectors["Proxiima.Authentication.systemHoldGrants"].clone())
+                .unwrap();
+        let mut replayed = 0;
+        for Vector {
+            input: [hold, power],
+            out,
+        } in rows
+        {
+            if power != "sharedKeys" {
+                continue;
+            }
+            let hold = match hold.as_str() {
+                "witness" => SystemHold::Witness,
+                "contextSealer" => SystemHold::ContextSealer,
+                other => panic!("unknown hold {other}"),
+            };
+            let shared = match KeySpace::of(Some(hold)) {
+                KeySpace::Shared => true,
+                KeySpace::ContextSealer => false,
+            };
+            assert_eq!(shared, out, "{hold:?}");
+            replayed += 1;
+        }
+        assert_eq!(replayed, 2);
+        assert_eq!(KeySpace::of(None), KeySpace::Shared);
     }
 }

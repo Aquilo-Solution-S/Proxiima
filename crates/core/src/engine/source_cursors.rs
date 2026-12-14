@@ -1,9 +1,6 @@
 use std::time::Duration;
 
-use super::{
-    Engine,
-    pipeline::{Naming, WritePermit},
-};
+use super::{Engine, naming::Naming, pipeline::WritePermit};
 use crate::MemoryKind;
 use crate::authz::AuthzContext;
 use crate::error::ProtocolError;

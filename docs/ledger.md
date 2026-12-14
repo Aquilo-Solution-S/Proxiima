@@ -535,12 +535,13 @@
 
 **System power**: What a hold on system authority lets its holder do.
 
-- systemWrite: Seal a System context that passes the System write gate, for memories and Goal work, with or without a writer the host attested. A write that cites or revises a committed entry needs `cite` as well.
+- systemWrite: Seal a System context that passes the System write gate, with or without a writer the host attested. A write that names committed state needs `cite` as well.
 - read: Seal a System context that passes the engine's read gates: an owner's memories and Goals at the roles it was sealed with.
-- cite: Seal a System context whose write names committed state: a Fact's references or a cited object named by reference, a derived memory's sources, revision prior or other-store pins, a Goal's motivations, dependencies, evidence or author Perspective, an edge to a Goal, a Goal edited through a grant on that Goal, a read set bound on the context, a forget, restore or embedding backfill, a sidecar or series-head read, a source cursor or host state. Without it the write is refused before storage is asked, so an absent id answers as a present one. An owner's Goal created or edited at the roles the context was sealed with is Goal work, `systemWrite`.
+- cite: Seal a System context whose write names committed state: an entry, a series, a natural key, a cited object or blob, or the owner's sidecar rows, cursors and host state. That is a Fact's handle, natural key, references, pins, citation or blob; a derived memory's series or revision prior and its sources; a Goal's motivations, dependencies, evidence or author Perspective that the same unit did not write; any edit of a Goal, by its roles or a grant on it, and any Goal-work host state; a read set bound on the context; a forget, restore or embedding backfill; a sidecar or series-head read; a source cursor or host state. Without it the write is refused before storage is asked, so an absent id answers as a present one. A context sealer's context therefore creates new entries and nothing else; it holds no `sharedKeys`.
 - administer: Seal a System context that passes the owner-admin gate: membership, transfers, group moves and Goal sharing.
 - ownerInverse: Seal a System context that owner export, import and erase, group-admin bootstrap and operator maintenance grant: `Proxiima.ErasureExport.inverseAuthority`'s sealed System route.
 - operate: Act through a lane whose signature takes the witness itself.
+- sharedKeys: Judge a keyed write's replay keys (a request key, a Fact receipt key, a Goal create's request id) among every writer's: the witness's and a bearer's alike. Without it they are judged among the keys of contexts sealed without it alone, those of every context sealer this engine's witness issues and of every clone of one, across boots: such a write replays only such an entry, and a conflict it meets names only such an entry.
 
 **Engine permit**: Only engine gates construct read and write permits from their checked authority.
 
@@ -870,14 +871,16 @@ stateDiagram-v2
 | witness | administer | yes |
 | witness | ownerInverse | yes |
 | witness | operate | yes |
+| witness | sharedKeys | yes |
 | contextSealer | systemWrite | yes |
 | contextSealer | read | no |
 | contextSealer | cite | no |
 | contextSealer | administer | no |
 | contextSealer | ownerInverse | no |
 | contextSealer | operate | no |
+| contextSealer | sharedKeys | no |
 
-- system hold grants: The witness holds every power. A context sealer's contexts make System writes that cite nothing and nothing else, and the sealer operates nothing.
+- system hold grants: The witness holds every power. A context sealer's contexts create new entries and nothing else, and the sealer operates nothing.
 
 | attested | model claim | model label source |
 | --- | --- | --- |
@@ -937,7 +940,7 @@ stateDiagram-v2
 
 `∀ (source : Proxiima.Authentication.WitnessSource), Proxiima.Authentication.issuesWitness source = true → source = Proxiima.Authentication.WitnessSource.construction`
 
-✓ **the context sealer only writes**: A context sealer reaches the System write and nothing else: a context it seals reads nothing through the engine's gates, so its writes cite and revise no committed entry they must read; it administers no owner and is granted no owner-inverse lane, and the sealer reaches no lane that takes the witness itself.
+✓ **the context sealer only writes**: A context sealer reaches the System write and nothing else: a context it seals reads nothing through the engine's gates and its writes name no committed state; it replays no key another writer wrote, administers no owner and is granted no owner-inverse lane, and the sealer reaches no lane that takes the witness itself.
 
 `∀ (power : Proxiima.Authentication.SystemPower), Proxiima.Authentication.systemHoldGrants Proxiima.Authentication.SystemHold.contextSealer power = true ↔ power = Proxiima.Authentication.SystemPower.systemWrite`
 

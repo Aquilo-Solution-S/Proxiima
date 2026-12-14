@@ -317,25 +317,32 @@ pub struct SystemAuthorityBinding(uuid::Uuid);
 /// for one engine, issued by [`SystemAuthority::context_sealer`].
 ///
 /// For a host writer that outlives a borrow of the witness: a spawned task,
-/// or an object registered at boot. What its holder gains is a System-path
-/// write of memories and Goal work, as any writer and at any roles the host
-/// states. A context it seals passes this engine's System write gate and
-/// nothing else. The read gates and the owner-admin gate refuse it, so it
-/// reads no memory or Goal and changes no membership, transfer, group move
-/// or Goal sharing.
+/// or an object registered at boot. A context it seals creates new entries
+/// and nothing else: everything that names committed state is refused before
+/// storage is asked, except replaying the sealer's own request keys. Its
+/// holder writes new memories and Goals as any writer and at any roles the
+/// host states. The read gates and the owner-admin gate refuse the context,
+/// so it reads no memory or Goal and changes no membership, transfer, group
+/// move or Goal sharing.
 ///
-/// Its writes create entries and cite or revise none. A write that names
-/// committed state is refused before storage is asked, so an absent id is
-/// refused as a present one is. That covers a Fact's references, a cited
-/// object named by reference, a derived memory's sources, revision prior or
-/// other-store pins, a Goal's motivations, dependencies, evidence or author
-/// Perspective, an edge to a Goal, and a read set bound on the context. It
-/// also covers a forget, a restore or an embedding backfill, a sidecar or
-/// series-head read, a source cursor and host state. So a derived memory it
-/// writes stands on entries the same unit of work wrote. It does Goal work
-/// on an owner's Goals at the roles it was sealed with: it creates them, and
-/// it transitions and modifies them, which reads no prior
+/// Committed state is an entry, a series, a natural key, a cited object or
+/// blob, or the owner's sidecar rows, cursors and host state. So a Fact's
+/// handle, natural key, references, pins, citation or blob is refused; so
+/// are a derived memory's series, revision prior or sources, a Goal's
+/// motivations, dependencies, evidence or author Perspective that the same
+/// unit of work did not write, any edit of an existing Goal, Goal-work host
+/// state, and a read set bound on the context. A forget, restore or
+/// embedding backfill, a sidecar or series-head read and a source cursor are
+/// refused too. An absent id is refused as a present one is
 /// (`Proxiima.Authentication.SystemPower`'s `cite`).
+///
+/// Its request keys, Fact receipt keys and Goal request ids live in a key
+/// space of their own, apart from the witness's and a bearer's: it replays
+/// only an entry a context sealer wrote, and a conflict names only such an
+/// entry. Every sealer this engine's witness issues, and every clone of one,
+/// shares that space across boots, so the host that hands them out trusts
+/// each holder with the others' replays
+/// (`Proxiima.Authentication.SystemPower`'s `sharedKeys`).
 ///
 /// Owner export, import and erase, group-admin bootstrap
 /// and operator maintenance refuse it too, because they take a System

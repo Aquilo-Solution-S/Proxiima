@@ -9,14 +9,19 @@ use crate::authz::{
 use crate::error::ProtocolError;
 use crate::storage::StorageError;
 use crate::storage_ports::{OwnerWritePermit, WriteAuthority};
+use crate::verbs::idempotency::KeySpace;
 
 use super::Engine;
+use super::naming::Naming;
 
 /// Proof that the resolved owner passed a write gate. Sealed: only this
 /// module's authorization gates can mint it.
 #[derive(Debug)]
 pub struct WritePermit {
     owner_write: OwnerWritePermit,
+    /// The replay keys the admitted write is judged among, from the hold
+    /// that sealed its context.
+    key_space: KeySpace,
 }
 
 impl WritePermit {
@@ -42,6 +47,11 @@ impl WritePermit {
         self.owner_write
     }
 
+    /// The replay keys the admitted write is judged among.
+    pub(crate) const fn key_space(&self) -> KeySpace {
+        self.key_space
+    }
+
     #[must_use]
     pub fn owner_scope(&self) -> Option<&crate::OwnerScope> {
         self.owner_write.owner_scope()
@@ -53,28 +63,16 @@ impl WritePermit {
     #[cfg(any(test, feature = "testkit"))]
     #[must_use]
     pub fn for_tests(owner_write: OwnerWritePermit) -> Self {
-        Self { owner_write }
+        Self {
+            owner_write,
+            key_space: KeySpace::Shared,
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn expire_delegated_write_for_test(&mut self) {
         self.owner_write.expire_delegated_for_test();
     }
-}
-
-/// Whether a write gate's caller names committed state, which a context
-/// sealer's write may not do (`Proxiima.Authentication.SystemPower`'s
-/// `cite`). Every caller of [`Engine::authorize_write`] states it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::engine) enum Naming {
-    /// The write creates its entries. Each committed entry it cites (a
-    /// reference, a source, a revision prior, a motivation, evidence) passes
-    /// a read gate of its own.
-    NewEntries,
-    /// The write names committed state by its id or key, with no read gate of
-    /// its own: a memory it forgets, restores or backfills, a cited object, a
-    /// sidecar row, a series head, a source cursor or host state.
-    Committed,
 }
 
 /// The uniform answer [`Engine::authorize_entry_read`] gives for both a
@@ -197,6 +195,7 @@ impl Engine {
         self.write_permit(authority, owner, WriteAuthority::GoalWork, naming)
             .map(|permit| WritePermit {
                 owner_write: permit.owner_write.for_goal_work(),
+                key_space: permit.key_space,
             })
     }
 
@@ -295,7 +294,10 @@ impl Engine {
             OwnerWritePermit::authorized(resolved, need, authz)
         };
         // `Proxiima.Authentication.enginePermits`.
-        Ok(WritePermit { owner_write })
+        Ok(WritePermit {
+            owner_write,
+            key_space: KeySpace::of(authz.system_hold(&self.system_authority_binding)),
+        })
     }
 
     /// Read gate for one owner: the rule for `kind`. Returns the resolved
@@ -379,10 +381,9 @@ impl Engine {
     /// engine's seal on a System context, or `None` when the seal admits it
     /// (`Proxiima.Authentication.systemHoldGrants`). The witness's own seal
     /// writes, reads and administers by the context's roles. A context
-    /// sealer's seal writes new entries and does Goal work, and nothing
-    /// else: a write through it that names committed state, by a field, a
-    /// read gate or a read set, is refused here before storage is asked
-    /// (`cite`). A System context without this engine's seal is admitted to
+    /// sealer's seal creates new entries and nothing else: a write through
+    /// it that names committed state, by a field, a read gate or a read set,
+    /// is refused here before storage is asked (`cite`). A System context without this engine's seal is admitted to
     /// nothing. A context that is not System-path is not asked.
     fn system_seal_refusal(
         &self,
@@ -394,7 +395,10 @@ impl Engine {
             return None;
         }
         let hold = authz.system_hold(&self.system_authority_binding);
-        let cites = naming == Naming::Committed || !authz.read_set().is_empty();
+        let cites = match naming {
+            Naming::NewEntries => !authz.read_set().is_empty(),
+            Naming::Committed => true,
+        };
         let refused = match operation {
             // `systemWrite`, and `cite` for what the write names.
             AuthzOperation::Write { .. } | AuthzOperation::GoalWork => match hold {
