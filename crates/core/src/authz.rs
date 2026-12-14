@@ -339,7 +339,9 @@ pub struct SystemAuthorityBinding(uuid::Uuid);
 /// Its request keys, Fact receipt keys and Goal request ids live in a key
 /// space of their own, apart from the witness's and a bearer's: it replays
 /// only an entry a context sealer wrote, and a conflict names only such an
-/// entry. Every sealer this engine's witness issues, and every clone of one,
+/// entry. Its Fact receipt keys and Goal request ids start with `sealer:`,
+/// which no writer's own key may, so no other writer claims one beforehand.
+/// Every sealer this engine's witness issues, and every clone of one,
 /// shares that space across boots, so the host that hands them out trusts
 /// each holder with the others' replays
 /// (`Proxiima.Authentication.SystemPower`'s `sharedKeys`).

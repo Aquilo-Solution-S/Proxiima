@@ -21,6 +21,7 @@ use proxiima::{
     ToolScope,
 };
 use proxiima_blob_s3::CitedBlobUploadPrepareTs;
+use proxiima_core::SidecarPayload;
 use proxiima_core::embedding::BoundEmbeddingClient;
 use proxiima_core::error::{ErrorCode, ProtocolError};
 use proxiima_core::storage_ports::{
@@ -1979,6 +1980,97 @@ fn keyed<'a>(
         .build();
     let request = RequestKey::new(KeyScope::Note, IdempotencyKey::new(key)?, fingerprint);
     Ok(FactWrite::new(group, "test/system-keys", note).request_key(request))
+}
+
+/// `Proxiima.Authentication.systemHoldGrants` at `sharedKeys`, the other
+/// way: no other writer claims a context sealer's derived key beforehand.
+/// The sealer's Goal request id and Fact receipt key for one owner are read
+/// back from storage. In another owner the witness cannot name the Goal id
+/// (its spring refuses the shape) and is refused the receipt key, and the
+/// sealer's own create and Fact there then land fresh.
+#[tokio::test]
+async fn no_writer_claims_a_context_sealers_key_beforehand() -> TestResult {
+    let split_db = clone_split_core_db("proxiima_kind_rule_sealer_keys").await?;
+    let database = split_db.name().to_owned();
+    let result: TestResult = async {
+        let first = OwnerId::from(GroupId::new(Uuid::now_v7()));
+        let second = OwnerId::from(GroupId::new(Uuid::now_v7()));
+        let built = boot(
+            &database,
+            first,
+            Arc::new(TestEmbeddingRouter::default()),
+            None,
+        )
+        .await?;
+        let admin = PgPool::connect(&db_url(&database)).await?;
+        test_fixtures::create_group(&admin, second.as_group()).await?;
+        let engine = built.host().engine();
+        let subject = UserId::new(Uuid::now_v7());
+        let roles =
+            OwnerRoles::for_subject(subject, [(first, Role::admin()), (second, Role::admin())])?;
+        let sealer = sealed_under(&built, "contextSealer", roles, None).await?;
+        let note = system_note();
+
+        let goal_first = engine
+            .create_goal(&sealer, goal(first, "k1", topology(None, None, None)?)?)
+            .await?;
+        let fact_first = engine
+            .ingest_fact(&sealer, FactWrite::new(first, "test/system-keys", &note))
+            .await?;
+        let derived_goal: String =
+            sqlx::query_scalar("SELECT request_id FROM proxiima_core.goal WHERE t=$1")
+                .bind(goal_first.goal_id.into_inner())
+                .fetch_one(&admin)
+                .await?;
+        let derived_receipt: String =
+            sqlx::query_scalar("SELECT ingest_key FROM proxiima_core.memory WHERE t=$1")
+                .bind(fact_first.memory_id.into_inner())
+                .fetch_one(&admin)
+                .await?;
+
+        // Narrowed to the second owner, so the draft's owner resolves.
+        let witness = AuthzContext::for_system(
+            built.system_authority(),
+            OwnerRoles::for_subject(subject, [(second, Role::admin())])?,
+        )
+        .narrowed_to_owner(second)
+        .ok_or("the witness writes the second owner")?;
+        let claimed = IdempotencyKey::new(derived_goal.as_str());
+        assert!(
+            claimed.is_err(),
+            "the Goal id spring refuses {derived_goal}"
+        );
+        let mut draft = proxiima::spiice::FactWriteCommand::from_payload("test/system-keys", &note);
+        draft.ingest_key = Some(derived_receipt.clone());
+        let refused = engine
+            .authorize_fact_ingest(&witness, draft, &[SidecarPayload::fact(note.clone())])
+            .await
+            .map(drop)
+            .expect_err("the receipt key is the sealer's");
+        assert_eq!(refused.code, ErrorCode::InvalidArgument, "{refused:?}");
+        assert!(
+            refused
+                .message
+                .contains("ingest_key must not start with `sealer:`"),
+            "{refused:?}"
+        );
+
+        let goal_second = engine
+            .create_goal(&sealer, goal(second, "k1", topology(None, None, None)?)?)
+            .await?;
+        assert!(!goal_second.idempotent_replay);
+        assert_ne!(goal_second.goal_id, goal_first.goal_id);
+        let fact_second = engine
+            .ingest_fact(&sealer, FactWrite::new(second, "test/system-keys", &note))
+            .await?;
+        assert!(!fact_second.idempotent_replay);
+        assert_ne!(fact_second.memory_id, fact_first.memory_id);
+        admin.close().await;
+        built.shutdown().await;
+        Ok(())
+    }
+    .await;
+    result
 }
 
 /// Whether `authz`'s keyed writes replay what `control` wrote under the same
