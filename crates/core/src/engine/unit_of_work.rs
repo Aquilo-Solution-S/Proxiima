@@ -3,7 +3,7 @@
 use super::Engine;
 use super::embeddings::WriteRouteGuard;
 use super::memory_authoring::PreparedDerived;
-use super::pipeline::Naming;
+use super::naming::{self, Naming};
 use crate::MemoryKind;
 use crate::authz::ToolEffect;
 use crate::authz::{AuthzContext, SystemAuthority, SystemAuthorityBinding};
@@ -45,6 +45,28 @@ pub struct FactWrite<'a, P: FactPayload> {
     refs: Vec<MemoryId>,
     reobserve_displaced: bool,
     request: Option<crate::verbs::idempotency::RequestKey>,
+}
+
+impl<P: FactPayload> FactWrite<'_, P> {
+    /// What this write names beside the Fact it creates
+    /// ([`naming::fact_draft`] for the typed builder). `natural_key` when
+    /// its schema declares one.
+    fn naming(&self, natural_key: bool) -> Naming {
+        let Self {
+            owner: _,
+            source_id: _,
+            payload: _,
+            observed_at: _,
+            citation,
+            handle,
+            lexical_language: _,
+            refs,
+            reobserve_displaced: _,
+            // Judged in the writer's key space.
+            request: _,
+        } = self;
+        Naming::of(natural_key || citation.is_some() || handle.is_some() || !refs.is_empty())
+    }
 }
 
 impl<P: FactPayload> std::fmt::Debug for FactWrite<'_, P> {
@@ -709,10 +731,10 @@ impl<'a> UnitOfWork<'a> {
             let session = match &self.authorization {
                 UnitAuthorization::GoalWork { authz, owner, goal } => {
                     let (authz, owner, goal) = (*authz, *owner, *goal);
-                    // A Goal work unit works its Goal; what it writes is new.
+                    // A Goal work unit works a committed Goal.
                     let permit = self
                         .engine
-                        .authorize_goal_work(authz, &owner, Naming::NewEntries)
+                        .authorize_goal_work(authz, &owner, Naming::Committed)
                         .await?;
                     self.engine
                         .validate_write_permit(permit.owner_write_permit())?;
@@ -1162,9 +1184,18 @@ impl<'a> UnitOfWork<'a> {
         spec: FactWrite<'_, P>,
     ) -> Result<FactIngestOutcome, ProtocolError> {
         let authz = self.authz()?;
+        let natural_key = self.engine.declares_natural_key(
+            &P::schema_id(),
+            crate::SchemaVersion::new(P::SCHEMA_VERSION),
+        );
         let permit = self
             .engine
-            .authorize_write(authz, &spec.owner, MemoryKind::Fact, Naming::NewEntries)
+            .authorize_write(
+                authz,
+                &spec.owner,
+                MemoryKind::Fact,
+                spec.naming(natural_key),
+            )
             .await?;
         self.ingest_fact_permitted(authz, permit, spec).await
     }
@@ -1320,11 +1351,7 @@ impl<'a> UnitOfWork<'a> {
             .authorize_goal_work(
                 self.authz()?,
                 &request.owner,
-                super::goal_write::topology_naming(
-                    &request.topology,
-                    request.author_self_perspective_id,
-                    &self.written,
-                ),
+                naming::goal_create(&request, &self.written),
             )
             .await?;
         let request = self.engine.normalize_goal_request(request)?;
@@ -1343,11 +1370,7 @@ impl<'a> UnitOfWork<'a> {
             .authorize_goal_work(
                 self.authz()?,
                 &req.owner,
-                super::goal_write::topology_naming(
-                    &req.topology,
-                    req.author_self_perspective_id,
-                    &self.written,
-                ),
+                naming::goal_create_payload(&req, &self.written),
             )
             .await?;
         let req = super::GoalCreatePayloadWriteRequest {
@@ -1372,11 +1395,7 @@ impl<'a> UnitOfWork<'a> {
             .authorize_goal_work(
                 self.authz()?,
                 &req.owner,
-                super::goal_write::topology_naming(
-                    &req.topology,
-                    req.author_self_perspective_id,
-                    &self.written,
-                ),
+                naming::goal_create_payload(req, &self.written),
             )
             .await?;
         let req = super::GoalCreatePayloadWriteRequest {
@@ -1398,7 +1417,8 @@ impl<'a> UnitOfWork<'a> {
             req.payload.clone(),
             req.topology.clone(),
             req.authorship.clone(),
-            req.request_id.clone(),
+            // `Proxiima.Authentication.systemHoldGrants` at `sharedKeys`.
+            permit.key_space().goal_request(req.request_id.clone()),
         );
         let context = self
             .engine
@@ -2005,7 +2025,7 @@ impl GoalWorkUnitOfWork<'_> {
         }
         let engine = self.inner.engine;
         let permit = engine
-            .authorize_goal_work(authz, &owner, Naming::NewEntries)
+            .authorize_goal_work(authz, &owner, Naming::Committed)
             .await?;
         engine.validate_write_permit(permit.owner_write_permit())?;
         let descriptor = engine
@@ -2036,7 +2056,7 @@ impl GoalWorkUnitOfWork<'_> {
             for fact in facts {
                 // `Causa.request_may_write_goal_work`.
                 let permit = engine
-                    .authorize_goal_work(authz, &owner, Naming::NewEntries)
+                    .authorize_goal_work(authz, &owner, Naming::Committed)
                     .await?;
                 written.push(
                     self.inner

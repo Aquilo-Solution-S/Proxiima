@@ -9,6 +9,7 @@ mod goal_collaboration;
 mod goal_write;
 mod ingest;
 mod memory_authoring;
+mod naming;
 mod owner_inverse;
 mod pin_read;
 mod pipeline;

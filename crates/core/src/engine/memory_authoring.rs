@@ -1,6 +1,6 @@
 use super::Engine;
 use super::embeddings::WriteRouteGuard;
-use super::pipeline::Naming;
+use super::naming::{self, Naming};
 use crate::authz::EngineAuthority;
 use crate::edge::{EdgeEndpoint, MemoryPinField};
 use crate::error::ProtocolError;
@@ -762,8 +762,12 @@ impl Engine {
         memory_id: MemoryId,
     ) -> Result<super::pipeline::WritePermit, ProtocolError> {
         self.operation_authority(authz)?;
-        // The memory is committed state: refused before its home is looked up.
-        self.admit_system_citation(authz)?;
+        // The memory is committed state: a context sealer's context is refused
+        // before its home is looked up. Any other context answers as before.
+        match authz.system_hold(&self.system_authority_binding) {
+            Some(crate::authz::SystemHold::ContextSealer) => self.admit_system_citation(authz)?,
+            Some(crate::authz::SystemHold::Witness) | None => {}
+        }
         let absent = || ProtocolError::not_found("memory not found");
         let write = authz.writable_owners(MemoryKind::Fact);
         let (owner, kind, _) = self
@@ -995,17 +999,8 @@ impl Engine {
                 "Goal work requires a standalone authoring transaction",
             ));
         };
-        // A pin to another store's memory passes no read gate here, so it
-        // is named at the write gate. Each local origin, reference, guide and
-        // revision prior passes a read gate of its own.
-        let naming = if memory.external_origins.is_empty() && memory.external_references.is_empty()
-        {
-            Naming::NewEntries
-        } else {
-            Naming::Committed
-        };
         let write_permit = self
-            .authorize_write(authority, &owner, kind, naming)
+            .authorize_write(authority, &owner, kind, naming::derived(&memory))
             .await?;
         let owner = *write_permit.owner();
         self.prepare_derived_with_permit(

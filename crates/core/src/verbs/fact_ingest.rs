@@ -230,6 +230,14 @@ impl AuthorizedFactCore {
         sidecar_payloads: Vec<SidecarPayload>,
         links: AuthorizedNodeLinks,
     ) -> Self {
+        // `Proxiima.Authentication.systemHoldGrants` at `sharedKeys`: the
+        // draft's replay keys are judged among its writer's keys.
+        let space = permit.key_space();
+        let draft = FactWriteCommand {
+            ingest_key: draft.ingest_key.map(|key| space.receipt(key)),
+            request: draft.request.map(|request| request.in_space(space)),
+            ..draft
+        };
         Self {
             permit,
             draft,

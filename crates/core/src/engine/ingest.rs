@@ -1,6 +1,6 @@
 use super::Engine;
 use super::embeddings::WriteRouteGuard;
-use super::pipeline::Naming;
+use super::naming::{self, Naming};
 use crate::MemoryKind;
 use crate::SchemaVersion;
 use crate::authz::EngineAuthority;
@@ -117,8 +117,12 @@ impl Engine {
     {
         // `Proxiima.Admission.factOwnerOrder`.
         let owner = self.single_fact_write_owner(authority)?;
+        let naming = naming::fact_draft(
+            &draft,
+            self.declares_natural_key(&draft.schema_id, draft.schema_version),
+        );
         let permit = self
-            .authorize_write(authority, &owner, MemoryKind::Fact, Naming::NewEntries)
+            .authorize_write(authority, &owner, MemoryKind::Fact, naming)
             .await?;
         self.authorize_fact_ingest_permitted_visible(
             authority,
@@ -226,8 +230,10 @@ impl Engine {
         A: EngineAuthority + ?Sized,
     {
         let owner = self.single_fact_write_owner(authority)?;
+        // A cited Fact names its cited object, as a draft citation does
+        // (`naming::fact_draft`).
         let permit = self
-            .authorize_write(authority, &owner, MemoryKind::Fact, Naming::NewEntries)
+            .authorize_write(authority, &owner, MemoryKind::Fact, Naming::Committed)
             .await?;
         normalize_fact_draft(&mut draft)?;
 
@@ -714,6 +720,19 @@ impl Engine {
             ),
             self.publication.limits,
         )))
+    }
+
+    /// Whether the Fact schema declares a natural key, by which storage may
+    /// pick an existing series from the payload (`bind_fact_natural_key`).
+    /// An unknown schema answers `false`; its write is refused as unknown.
+    pub(in crate::engine) fn declares_natural_key(
+        &self,
+        schema_id: &crate::SchemaId,
+        schema_version: SchemaVersion,
+    ) -> bool {
+        self.registry
+            .natural_key_declaration(PayloadKind::Fact, schema_id, schema_version)
+            .is_some_and(|declaration| !declaration.is_empty())
     }
 
     fn fact_schema_info(

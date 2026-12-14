@@ -10,7 +10,8 @@ use crate::error::ErrorCode;
 use crate::error::ProtocolError;
 use crate::{GroupId, MemoryId, OwnerId, OwnerRoles, SpiiceRegistry, UserId};
 
-use super::{Engine, Naming};
+use super::Engine;
+use crate::engine::naming::Naming;
 
 type ResolvedAuthz = AuthzContext;
 
