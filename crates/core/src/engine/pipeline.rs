@@ -62,6 +62,21 @@ impl WritePermit {
     }
 }
 
+/// Whether a write gate's caller names committed state, which a context
+/// sealer's write may not do (`Proxiima.Authentication.SystemPower`'s
+/// `cite`). Every caller of [`Engine::authorize_write`] states it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::engine) enum Naming {
+    /// The write creates its entries. Each committed entry it cites (a
+    /// reference, a source, a revision prior, a motivation, evidence) passes
+    /// a read gate of its own.
+    NewEntries,
+    /// The write names committed state by its id or key, with no read gate of
+    /// its own: a memory it forgets, restores or backfills, a cited object, a
+    /// sidecar row, a series head, a source cursor or host state.
+    Committed,
+}
+
 /// The uniform answer [`Engine::authorize_entry_read`] gives for both a
 /// nonexistent entity and one the caller may not see — existence is not
 /// disclosed to non-readers. Read verbs that want to present the case as
@@ -81,6 +96,9 @@ impl From<ProtocolError> for EntryRefusal {
         Self::Failed(err)
     }
 }
+
+/// The refusal of a context sealer's context that names committed state.
+pub(in crate::engine) const SEALER_CITES_NOTHING: &str = "a SystemContextSealer's context reads nothing, so its write cites no committed entry and revises none it must read; that requires a context from AuthzContext::for_system or AuthzContext::for_system_with_writer";
 
 /// Proof that one entry passed the read-scope predicate. Sealed: only this
 /// module's authorization gates can mint it.
@@ -127,12 +145,19 @@ impl Engine {
         owner: &OwnerId,
         kind: MemoryKind,
     ) -> Result<OwnerWritePermit, ProtocolError> {
+        // A spiice contract's permit reaches its own sidecar rows by key.
         Ok(self
-            .write_permit(authz, owner, WriteAuthority::Memory(kind))?
+            .write_permit(
+                authz,
+                owner,
+                WriteAuthority::Memory(kind),
+                Naming::Committed,
+            )?
             .owner_write)
     }
 
-    /// Write gate: the rule for `kind` on `owner`.
+    /// Write gate: the rule for `kind` on `owner`, for a write that names
+    /// what `naming` says.
     #[allow(
         clippy::unused_async,
         clippy::unused_async_trait_impl,
@@ -143,16 +168,18 @@ impl Engine {
         authority: &A,
         owner: &OwnerId,
         kind: MemoryKind,
+        naming: Naming,
     ) -> Result<WritePermit, ProtocolError>
     where
         A: EngineAuthority + ?Sized,
     {
-        self.write_permit(authority, owner, WriteAuthority::Memory(kind))
+        self.write_permit(authority, owner, WriteAuthority::Memory(kind), naming)
     }
 
     /// Goal work gate ([`Role::works_goals`]): set, modify and transition a
-    /// Goal of `owner`. The permit's scope names `owner` as its Goal work
-    /// and carries none of its memory writes.
+    /// Goal of `owner`, for a request that names what `naming` says beside
+    /// that Goal. The permit's scope names `owner` as its Goal work and
+    /// carries none of its memory writes.
     #[allow(
         clippy::unused_async,
         clippy::unused_async_trait_impl,
@@ -162,11 +189,12 @@ impl Engine {
         &self,
         authority: &A,
         owner: &OwnerId,
+        naming: Naming,
     ) -> Result<WritePermit, ProtocolError>
     where
         A: EngineAuthority + ?Sized,
     {
-        self.write_permit(authority, owner, WriteAuthority::GoalWork)
+        self.write_permit(authority, owner, WriteAuthority::GoalWork, naming)
             .map(|permit| WritePermit {
                 owner_write: permit.owner_write.for_goal_work(),
             })
@@ -194,7 +222,12 @@ impl Engine {
             .role_for_owner(owner)
             .and_then(|role| role.write_ceiling().top())
             .unwrap_or(MemoryKind::Fact);
-        self.write_permit(authority, owner, WriteAuthority::Memory(kind))
+        self.write_permit(
+            authority,
+            owner,
+            WriteAuthority::Memory(kind),
+            Naming::Committed,
+        )
     }
 
     /// The owner-admin gate ([`Role::administers`]): membership admin,
@@ -213,7 +246,12 @@ impl Engine {
     where
         A: EngineAuthority + ?Sized,
     {
-        self.write_permit(authority, owner, WriteAuthority::Administration)
+        self.write_permit(
+            authority,
+            owner,
+            WriteAuthority::Administration,
+            Naming::Committed,
+        )
     }
 
     /// One permit per admitted need: the gate judges the operation that
@@ -223,6 +261,7 @@ impl Engine {
         authority: &A,
         owner: &OwnerId,
         need: WriteAuthority,
+        naming: Naming,
     ) -> Result<WritePermit, ProtocolError>
     where
         A: EngineAuthority + ?Sized,
@@ -234,7 +273,13 @@ impl Engine {
             WriteAuthority::GoalWork => AuthzOperation::GoalWork,
             WriteAuthority::Administration => AuthzOperation::OwnerAdmin,
         };
-        let resolved = self.gate(authz, owner, operation, authority.redeemed_phase(), allows)?;
+        let resolved = self.gate(
+            authz,
+            owner,
+            (operation, naming),
+            authority.redeemed_phase(),
+            allows,
+        )?;
         let owner_write = if authority.redeemed_phase() {
             let expires_at = authz.expires_at().ok_or_else(|| {
                 ProtocolError::forbidden("delegated worker phase has no finite expiry")
@@ -273,7 +318,7 @@ impl Engine {
         self.gate(
             authority.authz(),
             owner,
-            AuthzOperation::Read { kind },
+            (AuthzOperation::Read { kind }, Naming::Committed),
             authority.redeemed_phase(),
             allows,
         )
@@ -283,7 +328,7 @@ impl Engine {
         &self,
         authz: &AuthzContext,
         owner: &OwnerId,
-        operation: AuthzOperation,
+        (operation, naming): (AuthzOperation, Naming),
         redeemed_phase: bool,
         admits: Admits,
     ) -> Result<OwnerId, ProtocolError> {
@@ -303,7 +348,7 @@ impl Engine {
             self.registry.run_authorization_observers(&input, outcome);
             Err(err)
         };
-        if let Some(refused) = self.system_seal_refusal(authz, &operation) {
+        if let Some(refused) = self.system_seal_refusal(authz, &operation, naming) {
             return refuse(owner, AuthzOutcome::DeniedGrant, refused);
         }
         // `Proxiima.OwnerAuthority.ownerGateOrder`. Host vetoes run in registration order.
@@ -330,28 +375,32 @@ impl Engine {
         Ok(resolved)
     }
 
-    /// The refusal of `operation` by this engine's seal on a System context,
-    /// or `None` when the seal admits it
+    /// The refusal of `operation`, naming what `naming` says, by this
+    /// engine's seal on a System context, or `None` when the seal admits it
     /// (`Proxiima.Authentication.systemHoldGrants`). The witness's own seal
     /// writes, reads and administers by the context's roles. A context
-    /// sealer's seal writes memories and Goal work and nothing else, so a
-    /// write through it that cites or revises a committed entry is refused
-    /// at that entry's read (`cite`). A System context without this engine's
-    /// seal is admitted to nothing. A context that is not System-path is not
-    /// asked.
+    /// sealer's seal writes new entries and does Goal work, and nothing
+    /// else: a write through it that names committed state, by a field, a
+    /// read gate or a read set, is refused here before storage is asked
+    /// (`cite`). A System context without this engine's seal is admitted to
+    /// nothing. A context that is not System-path is not asked.
     fn system_seal_refusal(
         &self,
         authz: &AuthzContext,
         operation: &AuthzOperation,
+        naming: Naming,
     ) -> Option<ProtocolError> {
         if authz.auth_path() != AuthProvenance::System {
             return None;
         }
         let hold = authz.system_hold(&self.system_authority_binding);
+        let cites = naming == Naming::Committed || !authz.read_set().is_empty();
         let refused = match operation {
-            // `systemWrite`.
+            // `systemWrite`, and `cite` for what the write names.
             AuthzOperation::Write { .. } | AuthzOperation::GoalWork => match hold {
-                Some(SystemHold::Witness | SystemHold::ContextSealer) => return None,
+                Some(SystemHold::Witness) => return None,
+                Some(SystemHold::ContextSealer) if !cites => return None,
+                Some(SystemHold::ContextSealer) => SEALER_CITES_NOTHING,
                 None => {
                     "System write authority requires a context from AuthzContext::for_system, AuthzContext::for_system_with_writer or a SystemContextSealer"
                 }
@@ -359,9 +408,7 @@ impl Engine {
             // `read` and `cite`.
             AuthzOperation::Read { .. } | AuthzOperation::GoalRead => match hold {
                 Some(SystemHold::Witness) => return None,
-                Some(SystemHold::ContextSealer) => {
-                    "a SystemContextSealer's context reads nothing, so its write cites no committed entry and revises none it must read; that requires a context from AuthzContext::for_system or AuthzContext::for_system_with_writer"
-                }
+                Some(SystemHold::ContextSealer) => SEALER_CITES_NOTHING,
                 None => {
                     "System read authority requires a context from AuthzContext::for_system or AuthzContext::for_system_with_writer"
                 }
@@ -381,22 +428,24 @@ impl Engine {
         Some(ProtocolError::forbidden(refused))
     }
 
-    /// Refuse a set or entry read by a System context whose seal admits no
-    /// read, with one `DeniedGrant` decision for its principal.
-    fn admit_system_read(
+    /// Refuse, before storage is asked, a System context whose seal admits
+    /// no citation of committed state: a set or entry read, or a write field
+    /// no read gate judges (a remote pin, a Goal dependency). One
+    /// `DeniedGrant` decision for its principal.
+    pub(in crate::engine) fn admit_system_citation(
         &self,
         authz: &AuthzContext,
-        shown: &ShownContext<'_>,
     ) -> Result<(), ProtocolError> {
         let operation = AuthzOperation::Read {
             kind: MemoryKind::Fact,
         };
-        let Some(refused) = self.system_seal_refusal(authz, &operation) else {
+        let Some(refused) = self.system_seal_refusal(authz, &operation, Naming::Committed) else {
             return Ok(());
         };
+        let shown = authz.shown();
         let principal = shown.principal();
         let input = AuthzInput {
-            authz: shown,
+            authz: &shown,
             requested: &principal,
             resolved: &principal,
             operation,
@@ -425,7 +474,7 @@ impl Engine {
     {
         let operation = self.operation_authority(authority)?;
         let shown = operation.authz().shown();
-        self.admit_system_read(operation.authz(), &shown)?;
+        self.admit_system_citation(operation.authz())?;
         let read = self.readable_set(&shown)?;
         Ok(read
             .into_iter()
@@ -450,7 +499,7 @@ impl Engine {
     {
         let operation = self.operation_authority(authority)?;
         let shown = operation.authz().shown();
-        self.admit_system_read(operation.authz(), &shown)?;
+        self.admit_system_citation(operation.authz())?;
         let candidates = self.row_read_candidates(&shown).await?;
         Ok(candidates
             .into_iter()
@@ -603,7 +652,7 @@ impl Engine {
         let operation = self.operation_authority(authority)?;
         let authz = operation.authz();
         let shown = authz.shown();
-        self.admit_system_read(authz, &shown)?;
+        self.admit_system_citation(authz)?;
         let read = self.row_read_candidates(&shown).await?;
         let homes = self
             .storage()

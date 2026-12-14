@@ -1760,13 +1760,15 @@ async fn each_system_hold_reaches_what_the_ledger_grants() -> TestResult {
     result
 }
 
-/// `Proxiima.Authentication.systemHoldGrants` at `cite`, once per path
-/// family: a Fact's references, a Goal's motivation, a Goal's local evidence
-/// and a derived memory's revision prior. Each write passes with the
-/// witness's context, and with a context sealer's at the same roles it is
-/// refused by the read of the committed entry it names, with a refusal that
-/// says so. The same sealer still writes a plain Fact, creates a plain Goal
-/// and starts it, Goal work at the roles it was sealed with.
+/// `Proxiima.Authentication.systemHoldGrants` at `cite`, once per family of
+/// write that names committed state: a Fact's references, the context's read
+/// set, a Goal's motivation, dependency and local evidence, a derived
+/// memory's revision prior, and a forget. Each passes with the witness's
+/// context. With a context sealer's at the same roles each is refused, with a
+/// refusal that says so, and an absent id is refused the same way, before
+/// storage could answer `NotFound`. The same sealer still writes a plain
+/// Fact, creates a plain Goal and starts it, Goal work at the roles it was
+/// sealed with.
 #[tokio::test]
 async fn a_context_sealers_write_cites_and_revises_nothing() -> TestResult {
     let split_db = clone_split_core_db("proxiima_kind_rule_system_cite").await?;
@@ -1784,18 +1786,6 @@ async fn a_context_sealers_write_cites_and_revises_nothing() -> TestResult {
         let roles = OwnerRoles::for_subject(UserId::new(Uuid::now_v7()), [(group, Role::admin())])?;
         let witness = AuthzContext::for_system(built.system_authority(), roles.clone());
         let sealer = sealed_under(&built, "contextSealer", roles, None).await?;
-        // The committed entries the writes name, written by the witness.
-        let fact = engine
-            .ingest_fact(
-                &witness,
-                FactWrite::new(group, "test/system-cite", &system_note()),
-            )
-            .await?
-            .memory_id;
-        let perspective = engine
-            .derive_memory(&witness, interpretation(new_series(), group, fact))
-            .await?
-            .memory_id;
         engine
             .ingest_fact(
                 &sealer,
@@ -1803,7 +1793,10 @@ async fn a_context_sealers_write_cites_and_revises_nothing() -> TestResult {
             )
             .await?;
         let plain = engine
-            .create_goal(&sealer, goal(group, "sealer-plain", (None, None))?)
+            .create_goal(
+                &sealer,
+                goal(group, "sealer-plain", topology(None, None, None)?)?,
+            )
             .await?;
         // Editing the owner's Goal at the sealed roles is Goal work, which reads no prior.
         engine
@@ -1819,46 +1812,118 @@ async fn a_context_sealers_write_cites_and_revises_nothing() -> TestResult {
                 },
             )
             .await?;
-        // The sealer first, so the witness's revision is the only one of its prior.
-        for (hold, authz, passes) in [
-            ("contextSealer", &sealer, false),
-            ("witness", &witness, true),
+        // The committed entries the writes name, written by the witness.
+        // Each write carries a note of its own, so none replays another.
+        let notes = (system_note(), system_note());
+        let cited_fact = engine
+            .ingest_fact(
+                &witness,
+                FactWrite::new(group, "test/system-cite", &notes.0),
+            )
+            .await?
+            .memory_id;
+        let forgettable = engine
+            .ingest_fact(
+                &witness,
+                FactWrite::new(group, "test/system-cite", &notes.1),
+            )
+            .await?
+            .memory_id;
+        let dependency = engine
+            .create_goal(
+                &witness,
+                goal(group, "dependency", topology(None, None, None)?)?,
+            )
+            .await?
+            .goal_id;
+        let perspective = engine
+            .derive_memory(&witness, interpretation(new_series(), group, cited_fact))
+            .await?
+            .memory_id;
+        let committed = Named {
+            fact: cited_fact,
+            perspective,
+            goal: dependency,
+            forgettable,
+        };
+        let absent = MemoryId::new(Uuid::now_v7());
+        let absent = Named {
+            fact: absent,
+            perspective: absent,
+            goal: proxiima_core::GoalId::new(Uuid::now_v7()),
+            forgettable: absent,
+        };
+        // The sealer first, so the witness's revision and forget come last.
+        for (hold, authz, named, passes) in [
+            ("contextSealer", &sealer, &committed, false),
+            ("absent", &sealer, &absent, false),
+            ("witness", &witness, &committed, true),
         ] {
-            let refs = engine
-                .ingest_fact(
-                    authz,
-                    FactWrite::new(group, "test/system-cite", &system_note()).refs([fact]),
-                )
-                .await;
-            assert_eq!(cited(refs)?, passes, "{hold} refs");
-            let motivated = goal(
-                group,
-                &format!("{hold}-motivated"),
-                (Some(perspective), None),
-            )?;
-            let motivated = engine.create_goal(authz, motivated).await;
-            assert_eq!(cited(motivated)?, passes, "{hold} motivation");
-            let evidenced = goal(group, &format!("{hold}-evidenced"), (None, Some(fact)))?;
-            let evidenced = engine.create_goal(authz, evidenced).await;
-            assert_eq!(cited(evidenced)?, passes, "{hold} evidence");
-            // The unit writes the revision's subject, so only its prior is read.
-            let mut unit = engine.unit_of_work(authz).await?;
-            let subject = unit
-                .ingest_fact(FactWrite::new(group, "test/system-cite", &system_note()))
-                .await?
-                .memory_id;
-            let revision = interpretation(MemoryTarget::Revision(perspective), group, subject);
-            let revised = cited(unit.derive_memory(revision).await)?;
-            if revised {
-                unit.commit().await?;
+            for (family, reached) in citing_writes(engine, authz, hold, group, named).await? {
+                assert_eq!(reached, passes, "{hold} {family}");
             }
-            assert_eq!(revised, passes, "{hold} revision prior");
         }
         built.shutdown().await;
         Ok(())
     }
     .await;
     result
+}
+
+/// The committed entries a citing write names.
+struct Named {
+    fact: MemoryId,
+    perspective: MemoryId,
+    goal: proxiima_core::GoalId,
+    forgettable: MemoryId,
+}
+
+/// Whether `authz` passes each family of write that names an entry of
+/// `named`, by family. A refusal other than a context sealer's fails.
+async fn citing_writes(
+    engine: &proxiima::Engine,
+    authz: &AuthzContext,
+    hold: &str,
+    group: OwnerId,
+    named: &Named,
+) -> TestResult<Vec<(&'static str, bool)>> {
+    // Each write carries a note of its own, so none replays another.
+    let notes = [system_note(), system_note(), system_note()];
+    let refs = FactWrite::new(group, "test/system-cite", &notes[0]).refs([named.fact]);
+    let pins = proxiima_core::ReadSet::new([proxiima_core::ReadPin::Local {
+        memory: named.fact,
+        space: group,
+    }])?;
+    let pinned = authz.clone().with_read_set(pins)?;
+    let read = FactWrite::new(group, "test/system-cite", &notes[1]);
+    let goals = [
+        ("motivation", topology(Some(named.perspective), None, None)?),
+        ("dependency", topology(None, Some(named.goal), None)?),
+        ("evidence", topology(None, None, Some(named.fact))?),
+    ];
+    let mut reached = vec![
+        ("refs", cited(engine.ingest_fact(authz, refs).await)?),
+        ("read set", cited(engine.ingest_fact(&pinned, read).await)?),
+    ];
+    for (family, topology) in goals {
+        let request = goal(group, &format!("{hold}-{family}"), topology)?;
+        reached.push((family, cited(engine.create_goal(authz, request).await)?));
+    }
+    // The unit writes the revision's subject, so only its prior is named.
+    let mut unit = engine.unit_of_work(authz).await?;
+    let subject = unit
+        .ingest_fact(FactWrite::new(group, "test/system-cite", &notes[2]))
+        .await?
+        .memory_id;
+    let revision = interpretation(MemoryTarget::Revision(named.perspective), group, subject);
+    let revised = cited(unit.derive_memory(revision).await)?;
+    if revised {
+        unit.commit().await?;
+    }
+    reached.push(("revision prior", revised));
+    let forget = engine.forget_memory(authz, group, named.forgettable).await;
+    reached.push(("forget", cited(forget)?));
+    Ok(reached)
 }
 
 /// Whether a write that names a committed entry passed. Its only accepted
@@ -1893,23 +1958,34 @@ fn interpretation(target: MemoryTarget, owner: OwnerId, subject: MemoryId) -> De
     )
 }
 
-/// A Goal for `owner`, motivated by the Perspective and evidenced by the
-/// Fact the pair names.
+/// A Goal topology that names the Perspective, the Goal and the Fact given.
+fn topology(
+    motivation: Option<MemoryId>,
+    dependency: Option<proxiima_core::GoalId>,
+    evidence: Option<MemoryId>,
+) -> TestResult<GoalTopologyWrite> {
+    Ok(GoalTopologyWrite::new(
+        motivation
+            .map(GoalMotivationRef::perspective)
+            .into_iter()
+            .collect(),
+        dependency
+            .map(proxiima_core::GoalDependencyRef::new)
+            .into_iter()
+            .collect(),
+        evidence.map(GoalEvidenceRef::new).into_iter().collect(),
+    )?)
+}
+
+/// A Goal for `owner` with `topology`.
 fn goal(
     owner: OwnerId,
     key: &str,
-    (motivation, evidence): (Option<MemoryId>, Option<MemoryId>),
+    topology: GoalTopologyWrite,
 ) -> TestResult<GoalCreateRequest<SimpleTextGoalV1>> {
     Ok(GoalCreateRequest {
         owner,
-        topology: GoalTopologyWrite::new(
-            motivation
-                .map(GoalMotivationRef::perspective)
-                .into_iter()
-                .collect(),
-            Vec::new(),
-            evidence.map(GoalEvidenceRef::new).into_iter().collect(),
-        )?,
+        topology,
         title: key.into(),
         text: key.into(),
         payload: SimpleTextGoalV1 {},

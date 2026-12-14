@@ -537,7 +537,7 @@
 
 - systemWrite: Seal a System context that passes the System write gate, for memories and Goal work, with or without a writer the host attested. A write that cites or revises a committed entry needs `cite` as well.
 - read: Seal a System context that passes the engine's read gates: an owner's memories and Goals at the roles it was sealed with.
-- cite: Seal a System context whose write cites or revises a committed entry it must read: a Fact's references, a derived memory's sources or revision prior, a Goal's motivations, local evidence or author Perspective, an edge to a Goal, or a Goal edited through a grant on that Goal. An owner's Goal edited at the roles the context was sealed with is Goal work, `systemWrite`.
+- cite: Seal a System context whose write names committed state: a Fact's references or a cited object named by reference, a derived memory's sources, revision prior or other-store pins, a Goal's motivations, dependencies, evidence or author Perspective, an edge to a Goal, a Goal edited through a grant on that Goal, a read set bound on the context, a forget, restore or embedding backfill, a sidecar or series-head read, a source cursor or host state. Without it the write is refused before storage is asked, so an absent id answers as a present one. An owner's Goal created or edited at the roles the context was sealed with is Goal work, `systemWrite`.
 - administer: Seal a System context that passes the owner-admin gate: membership, transfers, group moves and Goal sharing.
 - ownerInverse: Seal a System context that owner export, import and erase, group-admin bootstrap and operator maintenance grant: `Proxiima.ErasureExport.inverseAuthority`'s sealed System route.
 - operate: Act through a lane whose signature takes the witness itself.
