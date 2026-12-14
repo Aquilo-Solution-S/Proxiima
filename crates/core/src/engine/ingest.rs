@@ -12,6 +12,7 @@ use crate::verbs::fact_ingest::{
     AuthorizedNodeLinks, FactIngestOutcome, FactWriteCommand, InlineCitedObjectDraft,
     check_occurred_at,
 };
+use crate::verbs::idempotency::KeySpace;
 use crate::verbs::schema::{PayloadKind, ProtocolPayload, SchemaInfo};
 use crate::{EntityKind, MemoryId, OwnerId, SidecarPayload};
 
@@ -58,15 +59,29 @@ fn bind_fact_natural_key(
 }
 
 /// The one check every Fact authorization path runs on the draft before it
-/// mints a witness: the draft is a Fact, and its writer-given occurrence
-/// time is admitted against this host's clock and stored in the form
-/// storage keeps ([`check_occurred_at`]).
+/// mints a witness: the draft is a Fact, its receipt key does not take the
+/// shape of a context sealer's derived key (so no writer claims one
+/// beforehand), and its writer-given occurrence time is admitted against
+/// this host's clock and stored in the form storage keeps
+/// ([`check_occurred_at`]).
 fn normalize_fact_draft(draft: &mut FactWriteCommand) -> Result<(), ProtocolError> {
     if draft.kind != crate::MemoryKind::Fact {
         return Err(ProtocolError::invalid_argument(
             "kind",
             "Fact ingest requires a Fact source",
         ));
+    }
+    // `Proxiima.Authentication.systemHoldGrants` at `sharedKeys`.
+    if let Some(key) = &draft.ingest_key {
+        match KeySpace::of_stored(key) {
+            KeySpace::Shared => {}
+            KeySpace::ContextSealer => {
+                return Err(ProtocolError::invalid_argument(
+                    "ingest_key",
+                    KeySpace::reserved_reason("ingest_key"),
+                ));
+            }
+        }
     }
     if let Some(occurred_at) = draft.occurred_at {
         draft.occurred_at = Some(check_occurred_at(

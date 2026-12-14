@@ -15,13 +15,21 @@ impl IdempotencyKey {
 
     /// # Errors
     ///
-    /// Returns the rejection reason when the trimmed key is empty or longer
-    /// than `MAX_CHARS`.
+    /// Returns the rejection reason when the trimmed key is empty, longer
+    /// than `MAX_CHARS`, or starts with the prefix of the keys a context
+    /// sealer's writes derive, which no caller's key may claim.
     pub fn new(raw: impl Into<String>) -> Result<Self, String> {
         let raw = raw.into();
         match check_trimmed_len(&raw, Self::MAX_CHARS) {
-            Ok(trimmed) => Ok(Self(trimmed.to_string())),
+            Ok(trimmed) => Self::unreserved(trimmed),
             Err(violation) => Err(violation.reason("idempotency_key")),
+        }
+    }
+
+    fn unreserved(trimmed: &str) -> Result<Self, String> {
+        match KeySpace::of_stored(trimmed) {
+            KeySpace::Shared => Ok(Self(trimmed.to_string())),
+            KeySpace::ContextSealer => Err(KeySpace::reserved_reason("idempotency_key")),
         }
     }
 
@@ -31,12 +39,12 @@ impl IdempotencyKey {
     ///
     /// # Errors
     ///
-    /// Returns the rejection reason when the trimmed key is empty or longer
-    /// than `max`.
+    /// Returns the rejection reason when the trimmed key is empty, longer
+    /// than `max`, or reserved as [`Self::new`] says.
     pub fn new_bounded(raw: impl Into<String>, max: usize, hint: &str) -> Result<Self, String> {
         let raw = raw.into();
         match check_trimmed_len(&raw, max.min(Self::MAX_CHARS)) {
-            Ok(trimmed) => Ok(Self(trimmed.to_string())),
+            Ok(trimmed) => Self::unreserved(trimmed),
             Err(violation) => Err(format!("{} {hint}", violation.reason("idempotency_key"))),
         }
     }
@@ -286,7 +294,10 @@ impl ContentFingerprintBuilder {
 /// when the gate admits it, from the hold that sealed its context
 /// (`crate::engine`'s write permit). A context sealer's keys are derived in
 /// a BLAKE3 key-derivation context of their own, so no key another writer
-/// derives from its own request can equal one.
+/// derives from its own request can equal one. Its receipt keys and Goal
+/// request ids, which storage keeps as they are, also start with
+/// `SEALER_KEY_PREFIX`, which no writer's own key may: the spring of each
+/// refuses it, so no other writer claims a sealer's key beforehand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum KeySpace {
     /// Every writer but a context sealer.
@@ -295,7 +306,31 @@ pub(crate) enum KeySpace {
     ContextSealer,
 }
 
+/// The prefix of every Fact receipt key and Goal request id a context
+/// sealer's write derives. [`IdempotencyKey::new`] and the engine's Fact
+/// draft check refuse a writer's own key that starts with it.
+const SEALER_KEY_PREFIX: &str = "sealer:";
+
 impl KeySpace {
+    /// The key space a stored Fact receipt key or Goal request id was
+    /// written in, read from its shape: only a context sealer's derived key
+    /// starts with [`SEALER_KEY_PREFIX`].
+    pub(crate) fn of_stored(key: &str) -> Self {
+        if key.starts_with(SEALER_KEY_PREFIX) {
+            Self::ContextSealer
+        } else {
+            Self::Shared
+        }
+    }
+
+    /// Why a writer's own `field` is refused when it has a context sealer's
+    /// shape.
+    pub(crate) fn reserved_reason(field: &str) -> String {
+        format!(
+            "{field} must not start with `{SEALER_KEY_PREFIX}`, which marks the keys a context sealer's writes derive"
+        )
+    }
+
     /// The key space of a write from a context sealed under `hold`, or from
     /// no System seal (`Proxiima.Authentication.systemHoldGrants` at `sharedKeys`).
     pub(crate) const fn of(hold: Option<crate::authz::SystemHold>) -> Self {
@@ -320,7 +355,10 @@ impl KeySpace {
             Self::ContextSealer => {
                 let mut hasher = self.hasher(SealerKey::Receipt);
                 hasher.update(ingest_key.as_bytes());
-                hex::encode(hasher.finalize().as_bytes())
+                format!(
+                    "{SEALER_KEY_PREFIX}{}",
+                    hex::encode(hasher.finalize().as_bytes())
+                )
             }
         }
     }
@@ -333,7 +371,7 @@ impl KeySpace {
                 let mut hasher = self.hasher(SealerKey::GoalRequest);
                 hasher.update(key.as_str().as_bytes());
                 IdempotencyKey(format!(
-                    "sealer:{}",
+                    "{SEALER_KEY_PREFIX}{}",
                     hex::encode(hasher.finalize().as_bytes())
                 ))
             }
@@ -685,16 +723,36 @@ mod tests {
 
         let receipt = "receipt".to_string();
         assert_eq!(KeySpace::Shared.receipt(receipt.clone()), receipt);
-        assert_ne!(KeySpace::ContextSealer.receipt(receipt.clone()), receipt);
+        let derived = KeySpace::ContextSealer.receipt(receipt.clone());
+        assert_ne!(derived, receipt);
+        assert_eq!(KeySpace::of_stored(&derived), KeySpace::ContextSealer);
+        assert_eq!(KeySpace::of_stored(&receipt), KeySpace::Shared);
 
         assert_eq!(KeySpace::Shared.goal_request(key.clone()), key);
         let goal = KeySpace::ContextSealer.goal_request(key.clone());
         assert_ne!(goal, key);
-        assert_eq!(
-            IdempotencyKey::new(goal.as_str()).unwrap(),
-            goal,
-            "a valid key"
-        );
+        assert!(goal.as_str().chars().count() <= IdempotencyKey::MAX_CHARS);
+        assert_eq!(KeySpace::of_stored(goal.as_str()), KeySpace::ContextSealer);
+    }
+
+    /// No writer's own key takes a context sealer's shape, so none claims a
+    /// sealer's key beforehand.
+    #[test]
+    fn a_writers_own_key_cannot_take_a_sealers_shape() {
+        let derived = KeySpace::ContextSealer.goal_request(IdempotencyKey::new("k1").unwrap());
+        for raw in [derived.as_str(), "sealer:k1", "  sealer:k1"] {
+            assert_eq!(
+                IdempotencyKey::new(raw),
+                Err(KeySpace::reserved_reason("idempotency_key")),
+                "{raw}"
+            );
+            assert!(
+                IdempotencyKey::new_bounded(raw, 120, "hint").is_err(),
+                "{raw}"
+            );
+        }
+        assert!(IdempotencyKey::new("Sealer:k1").is_ok(), "another shape");
+        assert!(IdempotencyKey::new("k1:sealer:").is_ok(), "not a prefix");
     }
 
     /// `KeySpace::of` answers `Proxiima.Authentication.systemHoldGrants` at
