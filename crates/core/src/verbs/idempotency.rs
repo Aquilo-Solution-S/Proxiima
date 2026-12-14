@@ -312,6 +312,15 @@ pub(crate) enum KeySpace {
 const SEALER_KEY_PREFIX: &str = "sealer:";
 
 impl KeySpace {
+    /// Every key space, each once.
+    const ALL: [Self; 2] = {
+        // A new space stops this match compiling until `ALL` lists it.
+        match Self::Shared {
+            Self::Shared | Self::ContextSealer => {}
+        }
+        [Self::Shared, Self::ContextSealer]
+    };
+
     /// The key space a stored Fact receipt key or Goal request id was
     /// written in, read from its shape: only a context sealer's derived key
     /// starts with [`SEALER_KEY_PREFIX`].
@@ -474,6 +483,50 @@ impl RequestKey {
         hasher.update(self.fingerprint.as_bytes());
         let prefix = crate::ledger!(Proxiima.Admission.fingerprintRowPrefix);
         format!("{prefix}{}", hex::encode(hasher.finalize().as_bytes()))
+    }
+}
+
+/// A schema evolution's new fingerprint for a keyed request whose
+/// fingerprint encoding changed: the request `old` names keeps its key and
+/// replays under the `new` fingerprint as well.
+///
+/// The request ledger keeps no raw arguments and no column naming who wrote
+/// a row: a row records its key space only by the key it is stored under.
+/// So a remap names its row in every space, and the runner adds the new row
+/// beside each old one the store holds, in that row's space
+/// (`Proxiima.Authentication.systemHoldGrants` at `sharedKeys`): a context
+/// sealer's retry still replays only a context sealer's entry, and every
+/// other writer's retry only its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FingerprintRemap {
+    old: RequestKey,
+    new: ContentFingerprint,
+}
+
+impl FingerprintRemap {
+    #[must_use]
+    pub fn new(old: RequestKey, new: ContentFingerprint) -> Self {
+        Self { old, new }
+    }
+
+    /// `ingest_keys.source_id` of every row this remap names.
+    #[must_use]
+    pub fn source(&self) -> String {
+        self.old.scope.ledger_source()
+    }
+
+    /// The old and the new fingerprint row of this request in each key
+    /// space.
+    #[must_use]
+    pub fn rows(&self) -> [(String, String); 2] {
+        KeySpace::ALL.map(|space| {
+            let old = self.old.clone().in_space(space);
+            let new = RequestKey {
+                fingerprint: self.new,
+                ..old.clone()
+            };
+            (old.fingerprint_row_key(), new.fingerprint_row_key())
+        })
     }
 }
 

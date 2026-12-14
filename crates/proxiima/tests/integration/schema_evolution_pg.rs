@@ -21,7 +21,9 @@ use proxiima_core::spiice::{
     SpiiceContract, Surface, TransferRule,
 };
 use proxiima_core::test_fixtures::authenticated_context;
-use proxiima_core::verbs::idempotency::{ContentFingerprint, KeyScope, RequestKey};
+use proxiima_core::verbs::idempotency::{
+    ContentFingerprint, FingerprintRemap, KeyScope, RequestKey,
+};
 use proxiima_core::verbs::schema::PayloadKind;
 use proxiima_core::{
     AuthPath, AuthzContext, GoalHandle, GoalPublicationInput, GoalWorkBindingInput, OwnerId,
@@ -1067,23 +1069,40 @@ async fn fact_schema_evolution_preserves_receipt_and_replays_on_target() {
 }
 
 /// The one request key both writers send in
-/// `a_schema_evolution_keeps_each_facts_key_space`.
-fn evolved_request() -> RequestKey {
+/// `a_schema_evolution_keeps_each_facts_key_space`, with its fingerprint
+/// encoded under `field`: `task` before the evolution, `text` after it.
+fn evolved_request(field: &str) -> RequestKey {
     RequestKey::new(
         KeyScope::Note,
         IdempotencyKey::new("evolved-request").unwrap(),
         ContentFingerprint::builder(KeyScope::Note)
-            .text("task", "finished")
+            .text(field, "finished")
             .build(),
     )
+}
+
+/// [`evolve_retain`], and the remap of [`evolved_request`]'s fingerprint
+/// from its `task` to its `text` encoding.
+fn evolve_remapping_the_request(
+    input: &proxiima::spiice::MigrationInput,
+    plan: &mut proxiima::spiice::MigrationPlan,
+) -> Result<(), proxiima_core::StorageError> {
+    evolve_retain(input, plan)?;
+    plan.map_request_fingerprint(FingerprintRemap::new(
+        evolved_request("task"),
+        evolved_request("text").fingerprint(),
+    ));
+    Ok(())
 }
 
 /// `Proxiima.Authentication.systemHoldGrants` at `sharedKeys` across a
 /// schema evolution. A context sealer and a bearer write the same Fact under
 /// the same request key, each landing in its own key space. The evolution
 /// claims each target's new receipt key in its source's space, so the two
-/// do not collide and it completes; afterwards each writer's retry on the
-/// new schema, by receipt and by request key, replays only its own Fact.
+/// do not collide, and remaps the request's fingerprint in each space, so
+/// it completes; afterwards each writer's retry on the new schema, by
+/// receipt and by request key in either encoding, replays only its own
+/// Fact.
 #[tokio::test]
 async fn a_schema_evolution_keeps_each_facts_key_space() {
     let db = split_core_db::clone_split_core_db("proxiima_evolution_key_space")
@@ -1131,7 +1150,7 @@ async fn a_schema_evolution_keeps_each_facts_key_space() {
     let sealer = old_authority.context_sealer().for_system(roles.clone());
     let mut written = Vec::new();
     for authz in [&bearer, &sealer] {
-        let fact = FactWrite::new(owner, SOURCE_FEED, &v1).request_key(evolved_request());
+        let fact = FactWrite::new(owner, SOURCE_FEED, &v1).request_key(evolved_request("task"));
         written.push(old_engine.ingest_fact(authz, fact).await.unwrap().memory_id);
     }
     assert_ne!(written[0], written[1], "each key space holds its own Fact");
@@ -1139,9 +1158,13 @@ async fn a_schema_evolution_keeps_each_facts_key_space() {
     let mut r2 = SpiiceRegistry::new();
     register_v2(&mut r2).unwrap();
     let r2 = r2.try_freeze().unwrap();
-    let s2 = sidecars_v2();
+    let s2 = sidecars_v2_with(evolve_remapping_the_request);
     let f2 = s2.clone().freeze_against(&r2).unwrap();
-    proxiima::run_core_and_spiice_migrations(&pg, AppV2::migrators(), &f2)
+    let migrators = vec![NamedMigrator::new(
+        SPIICE,
+        migrator(evolve_remapping_the_request),
+    )];
+    proxiima::run_core_and_spiice_migrations(&pg, migrators, &f2)
         .await
         .unwrap();
 
@@ -1166,14 +1189,20 @@ async fn a_schema_evolution_keeps_each_facts_key_space() {
             (by_receipt.memory_id, by_receipt.idempotent_replay),
             (own, true)
         );
-        let by_request = new_engine
-            .ingest_fact(
-                authz,
-                FactWrite::new(owner, SOURCE_FEED, &v2).request_key(evolved_request()),
-            )
-            .await
-            .unwrap();
-        assert_eq!(by_request.memory_id, own);
+        for field in ["task", "text"] {
+            let by_request = new_engine
+                .ingest_fact(
+                    authz,
+                    FactWrite::new(owner, SOURCE_FEED, &v2).request_key(evolved_request(field)),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                (by_request.memory_id, by_request.idempotent_replay),
+                (own, true),
+                "{field}"
+            );
+        }
     }
 }
 
