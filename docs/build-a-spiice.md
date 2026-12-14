@@ -373,6 +373,17 @@ the caller cannot read, is refused as an unknown space. The example's
 [`tests/space_argument.rs`](https://github.com/Aquilo-Solution-S/proxiima/blob/main/spiices/example/tests/space_argument.rs)
 calls such a tool through the host.
 
+Clients read a tool's input schema as its `Args` type derives it. State a
+bound with a standard JSON Schema keyword where one exists: a base64 field of
+at most N decoded bytes carries `contentEncoding: "base64"` with
+`maxLength: 4 * ceil(N / 3)`, an encoded bound that admits up to two bytes
+more, so the tool still checks the decoded length. An annotation of your own goes under an `x-`
+keyword and is served unchanged, except under `x-proxiima-` in any letter
+case: clients read that prefix as a Proxiima contract, so registry freeze
+refuses it ([`wireExtensionAdmitted`](ledger.md#tool-surface)). A field that
+several dispatcher actions share is one field on the wire and carries the same
+keywords in every action; registration refuses one annotated differently.
+
 ### Argv dispatchers
 
 Declare command prefixes in `Tool::ARGV_ACTION_SPECS`. Clients send the full

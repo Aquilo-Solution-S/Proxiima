@@ -323,6 +323,145 @@ stub_tool!(
     NestedExtensionArgs,
     &[]
 );
+
+/// A spiice's `Args` carrying core's byte-limit keyword in another case.
+#[derive(schemars::JsonSchema, serde::Deserialize)]
+#[expect(
+    dead_code,
+    reason = "the derived schema is the subject, not the values"
+)]
+struct CasedExtensionArgs {
+    #[schemars(description = "a value", extend("X-Proxiima-Max-Bytes" = 1024))]
+    value: String,
+}
+
+stub_tool!(
+    CasedExtensionTool,
+    "proxiima-test_casedext",
+    CasedExtensionArgs,
+    &[]
+);
+
+/// A spiice's `Args` carrying its host's own annotations.
+#[derive(schemars::JsonSchema, serde::Deserialize)]
+#[schemars(extend("X-Reference" = "account"))]
+#[expect(
+    dead_code,
+    reason = "the derived schema is the subject, not the values"
+)]
+struct HostAnnotatedArgs {
+    #[schemars(description = "the customer", extend("x-reference" = "customer"))]
+    customer: String,
+    #[schemars(description = "the scan", extend("x-maxDecodedBytes" = 4096))]
+    scan: String,
+}
+
+stub_tool!(
+    HostAnnotatedTool,
+    "proxiima-test_hostannotated",
+    HostAnnotatedArgs,
+    &[]
+);
+
+/// An action whose fields are all required, as the fixtures' `String`s are.
+const fn shared_field_spec(action: &'static str, fields: &'static [&'static str]) -> ActionArgSpec {
+    ActionArgSpec {
+        action,
+        allowed_fields: fields,
+        required_fields: fields,
+        effect: ToolEffect::ReadOnly,
+        audience: ToolAudience::Shared,
+        need: OwnerNeed::Memory,
+        answer: ToolAnswer::Value,
+        title: "Test action",
+    }
+}
+
+/// A dispatcher whose two actions give a shared field one annotation.
+#[derive(schemars::JsonSchema, serde::Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+#[expect(
+    dead_code,
+    reason = "the derived schema is the subject, not the values"
+)]
+enum SharedAnnotationArgs {
+    Find {
+        #[schemars(description = "the customer", extend("x-reference" = "customer"))]
+        customer: String,
+    },
+    List {
+        #[schemars(description = "the customer", extend("x-reference" = "customer"))]
+        customer: String,
+        #[schemars(description = "how many", extend("x-page" = true))]
+        limit: u32,
+    },
+}
+
+stub_tool!(
+    SharedAnnotationTool,
+    "proxiima-test_sharedannotation",
+    SharedAnnotationArgs,
+    &[
+        shared_field_spec("find", &["customer"]),
+        shared_field_spec("list", &["customer", "limit"]),
+    ]
+);
+
+/// A dispatcher whose two actions annotate a shared field differently.
+#[derive(schemars::JsonSchema, serde::Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+#[expect(
+    dead_code,
+    reason = "the derived schema is the subject, not the values"
+)]
+enum ConflictingAnnotationArgs {
+    Find {
+        #[schemars(description = "the customer", extend("x-reference" = "customer"))]
+        customer: String,
+    },
+    List {
+        #[schemars(description = "the customer", extend("x-reference" = "account"))]
+        customer: String,
+    },
+}
+
+stub_tool!(
+    ConflictingAnnotationTool,
+    "proxiima-test_conflictingannotation",
+    ConflictingAnnotationArgs,
+    &[
+        shared_field_spec("find", &["customer"]),
+        shared_field_spec("list", &["customer"]),
+    ]
+);
+
+/// A dispatcher that annotates a shared field in one action alone.
+#[derive(schemars::JsonSchema, serde::Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+#[expect(
+    dead_code,
+    reason = "the derived schema is the subject, not the values"
+)]
+enum OneSidedAnnotationArgs {
+    Find {
+        #[schemars(description = "the customer", extend("x-reference" = "customer"))]
+        customer: String,
+    },
+    List {
+        #[schemars(description = "the customer")]
+        customer: String,
+    },
+}
+
+stub_tool!(
+    OneSidedAnnotationTool,
+    "proxiima-test_onesidedannotation",
+    OneSidedAnnotationArgs,
+    &[
+        shared_field_spec("find", &["customer"]),
+        shared_field_spec("list", &["customer"]),
+    ]
+);
 /// A hand-written `JsonSchema` carrying the retired `x-proxiima-actions`
 /// extension. Only a tagged enum's derived schema makes a dispatcher; the
 /// extension is an inert keyword now, so its specs describe nothing.
@@ -702,10 +841,11 @@ fn assert_invalid_argument_schema<T: Tool>(needle: &str) {
     assert!(err.to_string().contains(needle), "{err}");
 }
 
-/// A client would take a served `x-` keyword for a Proxiima contract, so a
-/// spiice serves none, not even the one core serves on its batch tool.
+/// A client takes a served keyword under `x-proxiima-` for a Proxiima
+/// contract, so a spiice serves none, in any letter case, not even the one
+/// core serves on its batch tool.
 #[test]
-fn a_spiice_schema_carrying_an_x_keyword_cannot_be_frozen() {
+fn a_spiice_schema_carrying_a_reserved_keyword_cannot_be_frozen() {
     for (err, tool, keyword) in [
         (
             freeze_error::<RootExtensionTool>(),
@@ -717,6 +857,11 @@ fn a_spiice_schema_carrying_an_x_keyword_cannot_be_frozen() {
             "proxiima-test_nestedext",
             "x-proxiima-max-bytes",
         ),
+        (
+            freeze_error::<CasedExtensionTool>(),
+            "proxiima-test_casedext",
+            "X-Proxiima-Max-Bytes",
+        ),
     ] {
         assert!(
             matches!(
@@ -726,7 +871,83 @@ fn a_spiice_schema_carrying_an_x_keyword_cannot_be_frozen() {
             ),
             "got {err:?}"
         );
+        assert!(err.to_string().contains("x-proxiima-"), "{err}");
     }
+}
+
+fn frozen_tool_schema<T: Tool>(
+    permitted: impl Fn(&str) -> bool,
+) -> (serde_json::Value, serde_json::Value) {
+    let mut registry = SpiiceRegistry::new();
+    registry.add_tool_or_panic_for_tests::<T>("proxiima-test");
+    let frozen = registry.try_freeze().expect("a host's own keywords freeze");
+    let descriptor = frozen.mcp_tool(T::NAME).expect("tool registered");
+    (
+        descriptor.args_schema.clone(),
+        descriptor.input_schema(permitted),
+    )
+}
+
+/// Any other `x-` keyword is the host's: freeze admits it and the served
+/// schema carries it where the spiice wrote it.
+#[test]
+fn a_spiice_serves_its_own_x_keywords_unchanged() {
+    let (schema, _) = frozen_tool_schema::<HostAnnotatedTool>(|_| true);
+    for (pointer, value) in [
+        ("/X-Reference", serde_json::json!("account")),
+        (
+            "/properties/customer/x-reference",
+            serde_json::json!("customer"),
+        ),
+        (
+            "/properties/scan/x-maxDecodedBytes",
+            serde_json::json!(4096),
+        ),
+    ] {
+        assert_eq!(
+            schema.pointer(pointer),
+            Some(&value),
+            "{pointer}: {schema:#}"
+        );
+    }
+}
+
+/// A dispatcher's field keeps its keyword in the flat schema and in the
+/// render for a caller permitted one action; a field of an action the
+/// caller may not run is not shown.
+#[test]
+fn a_dispatcher_serves_a_shared_fields_keyword_per_caller() {
+    let (all, find_only) = frozen_tool_schema::<SharedAnnotationTool>(|action| action == "find");
+    for schema in [&all, &find_only] {
+        assert_eq!(
+            schema.pointer("/properties/customer/x-reference"),
+            Some(&serde_json::json!("customer")),
+            "{schema:#}"
+        );
+    }
+    assert_eq!(
+        all.pointer("/properties/limit/x-page"),
+        Some(&serde_json::json!(true)),
+        "{all:#}"
+    );
+    assert!(
+        find_only.pointer("/properties/limit").is_none(),
+        "{find_only:#}"
+    );
+}
+
+/// A field shared across a dispatcher's actions is one field on the wire,
+/// so every action gives it the same keywords.
+#[test]
+#[should_panic(expected = "conflicting property")]
+fn a_dispatcher_field_annotated_differently_per_action_is_refused() {
+    SpiiceRegistry::new().add_tool_or_panic_for_tests::<ConflictingAnnotationTool>("proxiima-test");
+}
+
+#[test]
+#[should_panic(expected = "conflicting property")]
+fn a_dispatcher_field_annotated_in_one_action_alone_is_refused() {
+    SpiiceRegistry::new().add_tool_or_panic_for_tests::<OneSidedAnnotationTool>("proxiima-test");
 }
 
 #[test]

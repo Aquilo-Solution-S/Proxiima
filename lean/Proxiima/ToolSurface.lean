@@ -258,12 +258,15 @@ inductive SchemaPreparation where
 def schemaPreparation : List SchemaPreparation :=
   [.deriveInput, .inlineReferences, .normalizeInputRoot, .deriveOutputAsSerialized, .validateOutputRoot]
 
-/-- The one `x-` keyword a served input schema may carry: the byte limit of a conversation batch, a sum over every string that JSON Schema has no keyword for. -/
+/-- The head of every `x-` keyword Proxiima defines, matched ignoring ASCII case. No spiice or host tool serves a keyword under it. -/
+def reservedExtensionPrefix : String := "x-proxiima-"
+
+/-- The one `x-` keyword core serves, under the reserved prefix: the byte limit of a conversation batch, a sum over every string that JSON Schema has no keyword for. -/
 def batchByteLimitKeyword : String := "x-proxiima-max-bytes"
 
-/-- Who registered a served tool. -/
-inductive ToolOrigin where
-  | substrate | spiice
+/-- Where a served input schema comes from: core or a spiice in the frozen registry, or the host tool source. -/
+inductive SchemaSource where
+  | substrate | spiice | hostTool
   deriving DecidableEq
 
 /-- The tool whose input schema carries an `x-` keyword: the conversation batch tool, or any other. -/
@@ -271,23 +274,40 @@ inductive ServedTool where
   | recordUtteranceBatch | other
   deriving DecidableEq
 
-/-- An `x-` keyword in a served input schema: the batch byte limit, or any other. -/
+/-- An `x-` keyword in a served input schema: core's batch byte limit, another keyword under the reserved prefix, or one outside it. -/
 inductive WireExtension where
-  | batchByteLimit | other
+  | batchByteLimit | reserved | hostOwned
   deriving DecidableEq
 
-/-- Freeze serves the batch byte limit on the core batch tool and refuses every other `x-` keyword, so a client acts on no keyword a spiice declares. -/
-def wireExtensionAdmitted : ToolOrigin → ServedTool → WireExtension → Bool
+/-- Core serves its batch byte limit on the batch tool and no other `x-` keyword. A spiice or host tool serves the keywords outside the reserved prefix and none under it. -/
+def wireExtensionAdmitted : SchemaSource → ServedTool → WireExtension → Bool
   | .substrate, .recordUtteranceBatch, .batchByteLimit => true
-  | .substrate, .recordUtteranceBatch, .other
-  | .substrate, .other, .batchByteLimit | .substrate, .other, .other
-  | .spiice, .recordUtteranceBatch, .batchByteLimit | .spiice, .recordUtteranceBatch, .other
-  | .spiice, .other, .batchByteLimit | .spiice, .other, .other => false
+  | .substrate, .recordUtteranceBatch, .reserved | .substrate, .recordUtteranceBatch, .hostOwned
+  | .substrate, .other, .batchByteLimit | .substrate, .other, .reserved | .substrate, .other, .hostOwned => false
+  | .spiice, .recordUtteranceBatch, .hostOwned | .spiice, .other, .hostOwned
+  | .hostTool, .recordUtteranceBatch, .hostOwned | .hostTool, .other, .hostOwned => true
+  | .spiice, .recordUtteranceBatch, .batchByteLimit | .spiice, .recordUtteranceBatch, .reserved
+  | .spiice, .other, .batchByteLimit | .spiice, .other, .reserved
+  | .hostTool, .recordUtteranceBatch, .batchByteLimit | .hostTool, .recordUtteranceBatch, .reserved
+  | .hostTool, .other, .batchByteLimit | .hostTool, .other, .reserved => false
 
-/-- No `x-` keyword of a spiice's schema reaches the wire. -/
-theorem spiice_serves_no_wire_extension (tool : ServedTool) (extension : WireExtension) :
-    wireExtensionAdmitted .spiice tool extension = false := by
-  cases tool <;> cases extension <;> rfl
+/-- Core serves one keyword and no other. -/
+theorem core_serves_only_the_batch_byte_limit (tool : ServedTool) (extension : WireExtension) :
+    wireExtensionAdmitted .substrate tool extension = true
+      ↔ tool = .recordUtteranceBatch ∧ extension = .batchByteLimit := by
+  cases tool <;> cases extension <;> decide
+
+/-- A spiice's or a host tool's own keyword reaches the wire. -/
+theorem host_owned_extension_is_served (tool : ServedTool) :
+    wireExtensionAdmitted .spiice tool .hostOwned = true
+      ∧ wireExtensionAdmitted .hostTool tool .hostOwned = true := by
+  cases tool <;> decide
+
+/-- A served keyword under the reserved prefix is core's and one outside it is a spiice's or host tool's, so the prefix of a served keyword names who defines it. -/
+theorem served_extension_prefix_names_its_owner (source : SchemaSource) (tool : ServedTool)
+    (extension : WireExtension) :
+    wireExtensionAdmitted source tool extension = true → (extension = .hostOwned ↔ source ≠ .substrate) := by
+  cases source <;> cases tool <;> cases extension <;> decide
 
 /-- The registered vocabulary entries an authorization leaf can resolve. -/
 inductive ActionArgumentSource where

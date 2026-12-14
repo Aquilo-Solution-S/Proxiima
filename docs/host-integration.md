@@ -542,6 +542,12 @@ let (judged, reply) = host
     .await;
 ```
 
+A host tool's input schema goes to `tools/list` as written, its own `x-`
+keywords included. A keyword under `x-proxiima-`, in any letter case, is
+Proxiima's, so the listing leaves out a host tool whose schema carries one and
+logs a warning naming the tool and keyword
+([`wireExtensionAdmitted`](ledger.md#tool-surface)); calls are unaffected.
+
 Tools that return a small structured summary with follow-up MCP `resource_link`
 blocks answer `ToolReply::StructuredWithLinks` (using `ResourceLink`). JSON-only
 surfaces (`REST`, `CoreMcpTools`) unwrap the structured object; MCP emits

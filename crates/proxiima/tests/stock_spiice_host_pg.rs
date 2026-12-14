@@ -71,7 +71,9 @@ static SLOW_STARTED: AtomicBool = AtomicBool::new(false);
 
 // --- the test spiice -------------------------------------------------------
 
+/// Carries an annotation of the spiice's own, which `tools/list` serves.
 #[derive(serde::Deserialize, schemars::JsonSchema)]
+#[schemars(extend("x-spiice-hint" = "probe"))]
 struct ProbeArgs {}
 
 /// What one served call looked like from inside the tool.
@@ -648,7 +650,7 @@ async fn mcp_rpc(
         .await?;
     assert!(
         response.status().is_success(),
-        "tools/call: {}",
+        "{method}: {}",
         response.status()
     );
     sse_json(response).await
@@ -708,6 +710,24 @@ async fn a_forwarded_call_reaches_the_tool_with_its_ticket_under_the_fixed_role(
         let forwarder = stack.idp.bearer_for_owner(FORWARDER_SUB, group)?;
 
         let session = open_session(&client, &base, &forwarder, Some(&group_key(group))).await?;
+        let listed = mcp_rpc(
+            &client,
+            &base,
+            &forwarder,
+            &session,
+            "tools/list",
+            &json!({}),
+            &[],
+        )
+        .await?;
+        let probe = listed["result"]["tools"]
+            .as_array()
+            .and_then(|tools| tools.iter().find(|tool| tool["name"] == PROBE_TOOL))
+            .ok_or_else(|| format!("probe not listed: {listed}"))?;
+        assert_eq!(
+            probe["inputSchema"]["x-spiice-hint"], "probe",
+            "a spiice's own x- keyword is served: {probe}"
+        );
         let seen = call_probe(
             &client,
             &base,

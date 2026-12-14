@@ -8548,20 +8548,22 @@ stateDiagram-v2
 - deriveOutputAsSerialized
 - validateOutputRoot
 
-**Tool origin**: Who registered a served tool.
+**Schema source**: Where a served input schema comes from: core or a spiice in the frozen registry, or the host tool source.
 
 - substrate
 - spiice
+- hostTool
 
 **Served tool**: The tool whose input schema carries an `x-` keyword: the conversation batch tool, or any other.
 
 - recordUtteranceBatch
 - other
 
-**Wire extension**: An `x-` keyword in a served input schema: the batch byte limit, or any other.
+**Wire extension**: An `x-` keyword in a served input schema: core's batch byte limit, another keyword under the reserved prefix, or one outside it.
 
 - batchByteLimit
-- other
+- reserved
+- hostOwned
 
 **Action argument source**: The registered vocabulary entries an authorization leaf can resolve.
 
@@ -8619,7 +8621,9 @@ stateDiagram-v2
 
 **schema preparation** = \[deriveInput, inlineReferences, normalizeInputRoot, deriveOutputAsSerialized, validateOutputRoot]: Registration inlines input schemas, normalizes the MCP root and derives output for serialization.
 
-**batch byte limit keyword** = "x-proxiima-max-bytes": The one `x-` keyword a served input schema may carry: the byte limit of a conversation batch, a sum over every string that JSON Schema has no keyword for.
+**reserved extension prefix** = "x-proxiima-": The head of every `x-` keyword Proxiima defines, matched ignoring ASCII case. No spiice or host tool serves a keyword under it.
+
+**batch byte limit keyword** = "x-proxiima-max-bytes": The one `x-` keyword core serves, under the reserved prefix: the byte limit of a conversation batch, a sum over every string that JSON Schema has no keyword for.
 
 | dispatch | effect source | tool key form | action argument source |
 | --- | --- | --- | --- |
@@ -8694,22 +8698,40 @@ stateDiagram-v2
 
 - host resource scheme admitted: Host resource listings and reads admit only valid non-reserved schemes.
 
-| tool origin | served tool | wire extension | wire extension admitted |
+| schema source | served tool | wire extension | wire extension admitted |
 | --- | --- | --- | --- |
 | substrate | recordUtteranceBatch | batchByteLimit | yes |
-| substrate | recordUtteranceBatch | other | no |
+| substrate | recordUtteranceBatch | reserved | no |
+| substrate | recordUtteranceBatch | hostOwned | no |
 | substrate | other | batchByteLimit | no |
-| substrate | other | other | no |
+| substrate | other | reserved | no |
+| substrate | other | hostOwned | no |
 | spiice | recordUtteranceBatch | batchByteLimit | no |
-| spiice | recordUtteranceBatch | other | no |
+| spiice | recordUtteranceBatch | reserved | no |
+| spiice | recordUtteranceBatch | hostOwned | yes |
 | spiice | other | batchByteLimit | no |
-| spiice | other | other | no |
+| spiice | other | reserved | no |
+| spiice | other | hostOwned | yes |
+| hostTool | recordUtteranceBatch | batchByteLimit | no |
+| hostTool | recordUtteranceBatch | reserved | no |
+| hostTool | recordUtteranceBatch | hostOwned | yes |
+| hostTool | other | batchByteLimit | no |
+| hostTool | other | reserved | no |
+| hostTool | other | hostOwned | yes |
 
-- wire extension admitted: Freeze serves the batch byte limit on the core batch tool and refuses every other `x-` keyword, so a client acts on no keyword a spiice declares.
+- wire extension admitted: Core serves its batch byte limit on the batch tool and no other `x-` keyword. A spiice or host tool serves the keywords outside the reserved prefix and none under it.
 
-✓ **spiice serves no wire extension**: No `x-` keyword of a spiice's schema reaches the wire.
+✓ **core serves only the batch byte limit**: Core serves one keyword and no other.
 
-`∀ (tool : Proxiima.ToolSurface.ServedTool) (extension : Proxiima.ToolSurface.WireExtension), Proxiima.ToolSurface.wireExtensionAdmitted Proxiima.ToolSurface.ToolOrigin.spiice tool extension = false`
+`∀ (tool : Proxiima.ToolSurface.ServedTool) (extension : Proxiima.ToolSurface.WireExtension), Proxiima.ToolSurface.wireExtensionAdmitted Proxiima.ToolSurface.SchemaSource.substrate tool extension = true ↔ tool = Proxiima.ToolSurface.ServedTool.recordUtteranceBatch ∧ extension = Proxiima.ToolSurface.WireExtension.batchByteLimit`
+
+✓ **host owned extension is served**: A spiice's or a host tool's own keyword reaches the wire.
+
+`∀ (tool : Proxiima.ToolSurface.ServedTool), Proxiima.ToolSurface.wireExtensionAdmitted Proxiima.ToolSurface.SchemaSource.spiice tool Proxiima.ToolSurface.WireExtension.hostOwned = true ∧ Proxiima.ToolSurface.wireExtensionAdmitted Proxiima.ToolSurface.SchemaSource.hostTool tool Proxiima.ToolSurface.WireExtension.hostOwned = true`
+
+✓ **served extension prefix names its owner**: A served keyword under the reserved prefix is core's and one outside it is a spiice's or host tool's, so the prefix of a served keyword names who defines it.
+
+`∀ (source : Proxiima.ToolSurface.SchemaSource) (tool : Proxiima.ToolSurface.ServedTool) (extension : Proxiima.ToolSurface.WireExtension), Proxiima.ToolSurface.wireExtensionAdmitted source tool extension = true → (extension = Proxiima.ToolSurface.WireExtension.hostOwned ↔ source ≠ Proxiima.ToolSurface.SchemaSource.substrate)`
 
 ## Transport
 

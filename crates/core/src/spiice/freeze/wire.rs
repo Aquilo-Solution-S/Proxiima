@@ -1,21 +1,33 @@
-//! The freeze check over the `x-` keywords a served input schema carries:
-//! the one spring for every registered tool, core's and a spiice's alike.
+//! The `x-` keywords a served input schema carries
+//! (`Proxiima.ToolSurface.wireExtensionAdmitted`): one predicate, asked by
+//! freeze for every registered tool and by the host tool listing for a host
+//! tool. A keyword under `x-proxiima-` is Proxiima's; any other is its
+//! tool's own.
 
 use super::{SpiiceRegistry, SpiiceRegistryError};
 use crate::catalog::core_tools::RecordUtteranceBatchTool;
 use crate::catalog::schema::find_schema_keyword;
 use crate::{Tool, ToolOrigin};
 
+/// The head of every `x-` keyword Proxiima defines, matched ignoring ASCII
+/// case.
+const RESERVED_PREFIX: &str = crate::ledger!(Proxiima.ToolSurface.reservedExtensionPrefix);
+
 impl SpiiceRegistry {
-    /// Refuse a tool whose wire input schema carries an `x-` keyword
-    /// [`wire_extension_admitted`] does not admit, nested ones included.
+    /// Refuse a tool whose wire input schema carries an `x-` keyword its
+    /// source may not serve, nested ones included.
     pub(super) fn validate_wire_extensions(&self) -> Result<(), SpiiceRegistryError> {
         for tool in &self.mcp_tools {
-            let unowned = |keyword: &str| {
-                keyword.starts_with("x-")
-                    && !wire_extension_admitted(&tool.origin, tool.name, keyword)
+            let source = match tool.origin {
+                ToolOrigin::Substrate => SchemaSource::Substrate,
+                ToolOrigin::Spiice(_) => SchemaSource::Spiice,
             };
-            if let Some(keyword) = find_schema_keyword(&tool.args_schema, &unowned) {
+            let served = if tool.name == RecordUtteranceBatchTool::NAME {
+                ServedTool::RecordUtteranceBatch
+            } else {
+                ServedTool::Other
+            };
+            if let Some(keyword) = refused_keyword(source, served, &tool.args_schema) {
                 return Err(SpiiceRegistryError::UnownedWireExtension {
                     name: tool.name,
                     keyword: keyword.to_owned(),
@@ -26,25 +38,105 @@ impl SpiiceRegistry {
     }
 }
 
-/// Whether `tool` may serve the `x-` keyword `keyword`: only the batch byte
-/// limit, only on the core batch tool.
-fn wire_extension_admitted(origin: &ToolOrigin, tool: &str, keyword: &str) -> bool {
-    // `Proxiima.ToolSurface.wireExtensionAdmitted`.
-    matches!(origin, ToolOrigin::Substrate)
-        && tool == RecordUtteranceBatchTool::NAME
-        && keyword == RecordUtteranceBatchTool::MAX_BYTES_KEYWORD
+/// The first keyword under Proxiima's reserved `x-proxiima-` prefix, in any
+/// letter case, that a host tool's input schema carries, nested ones
+/// included. A client reads such a keyword as a Proxiima contract, so the
+/// host tool listing does not serve the schema. Any other `x-` keyword is
+/// the host's and is served unchanged.
+#[must_use]
+pub fn host_schema_reserved_keyword(schema: &serde_json::Value) -> Option<&str> {
+    refused_keyword(SchemaSource::HostTool, ServedTool::Other, schema)
+}
+
+fn refused_keyword(
+    source: SchemaSource,
+    tool: ServedTool,
+    schema: &serde_json::Value,
+) -> Option<&str> {
+    find_schema_keyword(schema, &|keyword| {
+        wire_extension(keyword)
+            .is_some_and(|extension| !wire_extension_admitted(source, tool, extension))
+    })
+}
+
+/// Where a served input schema comes from.
+#[derive(Clone, Copy, Debug)]
+enum SchemaSource {
+    Substrate,
+    Spiice,
+    HostTool,
+}
+
+/// The tool whose input schema carries the keyword.
+#[derive(Clone, Copy, Debug)]
+enum ServedTool {
+    RecordUtteranceBatch,
+    Other,
+}
+
+/// An `x-` keyword, by who defines it.
+#[derive(Clone, Copy, Debug)]
+enum WireExtension {
+    BatchByteLimit,
+    Reserved,
+    HostOwned,
+}
+
+/// Which `x-` keyword `keyword` is; `None` for one that does not start with
+/// `x-` in any letter case.
+fn wire_extension(keyword: &str) -> Option<WireExtension> {
+    let under = |prefix: &str| {
+        keyword
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    };
+    if keyword == RecordUtteranceBatchTool::MAX_BYTES_KEYWORD {
+        Some(WireExtension::BatchByteLimit)
+    } else if under(RESERVED_PREFIX) {
+        Some(WireExtension::Reserved)
+    } else if under("x-") {
+        Some(WireExtension::HostOwned)
+    } else {
+        None
+    }
+}
+
+/// `Proxiima.ToolSurface.wireExtensionAdmitted`, case by case. Core serves
+/// its batch byte limit on the batch tool and nothing else
+/// (`Proxiima.ToolSurface.core_serves_only_the_batch_byte_limit`); a spiice
+/// or host tool serves its own keywords
+/// (`Proxiima.ToolSurface.host_owned_extension_is_served`) and none under the
+/// reserved prefix, so the prefix names a keyword's owner
+/// (`Proxiima.ToolSurface.served_extension_prefix_names_its_owner`).
+fn wire_extension_admitted(
+    source: SchemaSource,
+    tool: ServedTool,
+    extension: WireExtension,
+) -> bool {
+    use {SchemaSource as S, ServedTool as T, WireExtension as E};
+    match (source, tool, extension) {
+        (S::Substrate, T::RecordUtteranceBatch, E::BatchByteLimit)
+        | (S::Spiice | S::HostTool, T::RecordUtteranceBatch | T::Other, E::HostOwned) => true,
+        (S::Substrate, T::RecordUtteranceBatch, E::Reserved | E::HostOwned)
+        | (S::Substrate, T::Other, E::BatchByteLimit | E::Reserved | E::HostOwned)
+        | (
+            S::Spiice | S::HostTool,
+            T::RecordUtteranceBatch | T::Other,
+            E::BatchByteLimit | E::Reserved,
+        ) => false,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
+    use super::{SchemaSource, ServedTool, WireExtension, wire_extension, wire_extension_admitted};
     use crate::catalog::core_tools::RecordUtteranceBatchTool;
     use crate::catalog::schema::find_schema_keyword;
-    use crate::{Tool, ToolOrigin};
 
-    /// `Proxiima.ToolSurface.spiice_serves_no_wire_extension` holds of the
-    /// model; this replays the model's table against the predicate freeze asks.
+    /// The ledger's table, replayed against the predicate freeze and the
+    /// host tool listing ask.
     #[test]
     fn wire_extension_admission_matches_ledger_vectors() {
         let vectors: serde_json::Value =
@@ -52,28 +144,56 @@ mod tests {
         let rows = vectors["Proxiima.ToolSurface.wireExtensionAdmitted"]
             .as_array()
             .unwrap();
-        assert_eq!(rows.len(), 8);
+        assert_eq!(rows.len(), 18);
         for row in rows {
-            let origin = match row["in"][0].as_str().unwrap() {
-                "substrate" => ToolOrigin::Substrate,
-                "spiice" => ToolOrigin::Spiice("proxiima-test".into()),
-                other => panic!("unknown origin {other}"),
+            let source = match row["in"][0].as_str().unwrap() {
+                "substrate" => SchemaSource::Substrate,
+                "spiice" => SchemaSource::Spiice,
+                "hostTool" => SchemaSource::HostTool,
+                other => panic!("unknown source {other}"),
             };
             let tool = match row["in"][1].as_str().unwrap() {
-                "recordUtteranceBatch" => RecordUtteranceBatchTool::NAME,
-                "other" => "core_goal",
+                "recordUtteranceBatch" => ServedTool::RecordUtteranceBatch,
+                "other" => ServedTool::Other,
                 other => panic!("unknown tool {other}"),
             };
             let keyword = match row["in"][2].as_str().unwrap() {
                 "batchByteLimit" => RecordUtteranceBatchTool::MAX_BYTES_KEYWORD,
-                "other" => "x-proxiima-other",
+                "reserved" => "x-proxiima-other",
+                "hostOwned" => "x-reference",
                 other => panic!("unknown extension {other}"),
             };
+            let extension = wire_extension(keyword).expect("an x- keyword");
             assert_eq!(
-                super::wire_extension_admitted(&origin, tool, keyword),
+                wire_extension_admitted(source, tool, extension),
                 row["out"].as_bool().unwrap(),
                 "{row}"
             );
+        }
+    }
+
+    /// The reserved prefix is matched ignoring ASCII case, the batch limit
+    /// only as core spells it, and a keyword outside `x-` is no extension.
+    #[test]
+    fn a_keyword_is_classified_by_its_prefix_in_any_letter_case() {
+        for (keyword, expected) in [
+            ("x-proxiima-max-bytes", Some("batch")),
+            ("X-Proxiima-Max-Bytes", Some("reserved")),
+            ("x-proxiima-other", Some("reserved")),
+            ("X-PROXIIMA-OTHER", Some("reserved")),
+            ("x-reference", Some("host")),
+            ("X-Reference", Some("host")),
+            ("x-proxiima", Some("host")),
+            ("reference", None),
+            ("type", None),
+            ("x", None),
+        ] {
+            let found = wire_extension(keyword).map(|extension| match extension {
+                WireExtension::BatchByteLimit => "batch",
+                WireExtension::Reserved => "reserved",
+                WireExtension::HostOwned => "host",
+            });
+            assert_eq!(found, expected, "{keyword}");
         }
     }
 

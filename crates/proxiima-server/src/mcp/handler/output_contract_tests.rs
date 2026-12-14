@@ -116,6 +116,64 @@ fn invalid_host_output_schemas_are_not_listed_and_warn_with_the_tool_name() {
     }
 }
 
+fn host_tool_with_input(args_schema: Value) -> HostTool {
+    HostTool::new(
+        "host_shapes",
+        "Input contract fixture",
+        args_schema,
+        proxiima_core::ToolEffect::ReadOnly,
+        false,
+    )
+}
+
+/// A keyword under `x-proxiima-` is Proxiima's, so a host tool that serves
+/// one is not listed, wherever it sits and however it is cased.
+#[test]
+fn a_host_tool_with_a_reserved_keyword_is_not_listed_and_warns_with_its_name() {
+    for (schema, keyword) in [
+        (
+            json!({"type": "object", "x-proxiima-max-bytes": 10}),
+            "x-proxiima-max-bytes",
+        ),
+        (
+            json!({"type": "object", "properties": {"a": {"type": "string", "x-proxiima-other": true}}}),
+            "x-proxiima-other",
+        ),
+        (
+            json!({"type": "object", "X-Proxiima-Max-Bytes": 10}),
+            "X-Proxiima-Max-Bytes",
+        ),
+    ] {
+        let logs = CapturedLogs::default();
+        tracing::subscriber::with_default(logs.clone(), || {
+            assert!(
+                host_tool_metadata(host_tool_with_input(schema.clone())).is_none(),
+                "{schema}"
+            );
+        });
+        let events = logs.0.lock().unwrap();
+        assert!(
+            events.iter().any(|event| event.contains("WARN")
+                && event.contains("tool=host_shapes")
+                && event.contains(keyword)),
+            "{events:?}"
+        );
+    }
+}
+
+/// Any other `x-` keyword is the host's and goes out where it was written.
+#[test]
+fn a_host_tool_serves_its_own_x_keywords_unchanged() {
+    let schema = json!({
+        "type": "object",
+        "x-host-note": "kept",
+        "properties": {"customer": {"type": "string", "x-reference": "customer"}},
+    });
+    let listed = host_tool_metadata(host_tool_with_input(schema.clone())).expect("listed");
+    let listed = serde_json::to_value(listed).unwrap();
+    assert_eq!(listed["inputSchema"], schema);
+}
+
 #[test]
 fn nonobject_tool_output_is_redacted_and_logs_only_the_tool_name() {
     for output in [

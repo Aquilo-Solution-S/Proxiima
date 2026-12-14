@@ -11,7 +11,7 @@
 //! | [`legs`] | is every declared surface reached by erase, transfer and forget? |
 //! | [`projection`] | is the search projection uniform, and can a query reach it? |
 //! | [`dispatcher`] | do a dispatcher tool's action specs match its argument schema? |
-//! | [`wire`] | does a tool's served schema carry only the `x-` keyword Proxiima owns? |
+//! | [`wire`] | does a tool's served schema leave Proxiima's `x-proxiima-` keywords to core? |
 //!
 
 use super::{
@@ -34,6 +34,7 @@ mod wire;
 mod tests;
 
 pub(crate) use schemas::schema_capability_map;
+pub use wire::host_schema_reserved_keyword;
 
 impl SpiiceRegistry {
     /// Validate the registry and seal it for runtime use.

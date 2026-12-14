@@ -56,6 +56,7 @@ pub use contract::{
 pub use descriptor::{SpiiceDescriptor, SpiiceProvenance};
 pub use error::{ProjectionRenderProperty, SpiiceRegistryError};
 pub use evolution::SchemaEvolution;
+pub use freeze::host_schema_reserved_keyword;
 pub use prefix::schema_id_has_prefix;
 pub use registry::SpiiceRegistry;
 pub use spiice0::SPIICE_0;

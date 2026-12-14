@@ -1313,7 +1313,11 @@ macro_rules! ledger {
     (Proxiima.ToolSurface.reservedResourceScheme) => {
         "proxiima"
     };
-    // The one `x-` keyword a served input schema may carry: the byte limit of a conversation batch, a sum over every string that JSON Schema has no keyword for.
+    // The head of every `x-` keyword Proxiima defines, matched ignoring ASCII case. No spiice or host tool serves a keyword under it.
+    (Proxiima.ToolSurface.reservedExtensionPrefix) => {
+        "x-proxiima-"
+    };
+    // The one `x-` keyword core serves, under the reserved prefix: the byte limit of a conversation batch, a sum over every string that JSON Schema has no keyword for.
     (Proxiima.ToolSurface.batchByteLimitKeyword) => {
         "x-proxiima-max-bytes"
     };

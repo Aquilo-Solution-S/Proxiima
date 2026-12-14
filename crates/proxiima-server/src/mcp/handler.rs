@@ -1524,7 +1524,11 @@ fn host_tool_allowed_for_auth(caller: Caller<'_>, tool: &HostTool) -> bool {
 }
 
 /// A host tool's `tools/list` entry; `None` (and a warning) when its
-/// input schema is not a JSON object or its output schema admits non-objects.
+/// input schema is not a JSON object or carries a keyword under Proxiima's
+/// reserved `x-proxiima-` prefix
+/// (`Proxiima.ToolSurface.wireExtensionAdmitted`), or its output schema
+/// admits non-objects. Any other `x-` keyword is the host's and goes out
+/// unchanged.
 /// Its output schema goes out as registered tools' do: validation only.
 /// Its hints are [`ToolAnnotations::host`] of its effect, plus the
 /// `openWorldHint` it declares; its `title` goes out as the tool's and the
@@ -1537,6 +1541,10 @@ fn host_tool_metadata(mut tool: HostTool) -> Option<Tool> {
             return None;
         }
     };
+    if let Some(keyword) = proxiima_core::spiice::host_schema_reserved_keyword(&tool.args_schema) {
+        tracing::warn!(tool = %tool.name, keyword, "host tool input schema carries a keyword under Proxiima's reserved `x-proxiima-` prefix; not listed");
+        return None;
+    }
     let serde_json::Value::Object(args) = tool.args_schema else {
         tracing::warn!(tool = %tool.name, "host tool input schema must be a JSON object; not listed");
         return None;

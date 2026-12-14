@@ -8,9 +8,10 @@
 //! 37f209b). They differ in the client-facing normalization applied
 //! afterwards; see `mcp_output_schema`.
 //!
-//! What reaches the wire is plain JSON Schema: no `x-` extension but the one
-//! freeze admits (`Proxiima.ToolSurface.wireExtensionAdmitted`), no `$schema`,
-//! no Rust type name as `title`, no non-standard `format`. A dispatcher's
+//! What reaches the wire is JSON Schema: no keyword under `x-proxiima-` but
+//! core's own, while a spiice's other `x-` keywords pass unchanged
+//! (`Proxiima.ToolSurface.wireExtensionAdmitted`); no `$schema`, no Rust type
+//! name as `title`, no non-standard `format`. A dispatcher's
 //! per-action contract is typed data ([`DispatcherSchema`]) the flat
 //! `inputSchema` is rendered from, so a caller shown a subset of actions is
 //! shown only their fields and prose.
