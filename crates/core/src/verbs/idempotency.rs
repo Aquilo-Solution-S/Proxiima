@@ -363,7 +363,7 @@ impl SealerKey {
 }
 
 /// A keyed request: scope + key + content fingerprint, judged in its
-/// writer's [`KeySpace`].
+/// writer's key space (`KeySpace`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestKey {
     scope: KeyScope,
