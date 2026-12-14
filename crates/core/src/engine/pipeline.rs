@@ -334,21 +334,54 @@ impl Engine {
         redeemed_phase: bool,
         admits: Admits,
     ) -> Result<OwnerId, ProtocolError> {
+        let decision = self.gate_decision(
+            authz,
+            owner,
+            (operation.clone(), naming),
+            redeemed_phase,
+            admits,
+        );
+        let shown = authz.shown();
+        let (resolved, outcome) = match &decision {
+            Ok(resolved) => (resolved, AuthzOutcome::Allowed),
+            Err(GateRefusal::Raw(_)) => return decision.map_err(GateRefusal::into_error),
+            Err(GateRefusal::Observed {
+                resolved, outcome, ..
+            }) => (resolved, *outcome),
+        };
+        let input = AuthzInput {
+            authz: &shown,
+            requested: owner,
+            resolved,
+            operation,
+        };
+        self.registry.run_authorization_observers(&input, outcome);
+        decision.map_err(GateRefusal::into_error)
+    }
+
+    /// What [`Self::gate`] decides, observed by no one: a read that says
+    /// whether a write would be admitted asks this, so it records no
+    /// decision the caller never requested.
+    pub(in crate::engine) fn gate_decision(
+        &self,
+        authz: &AuthzContext,
+        owner: &OwnerId,
+        (operation, naming): (AuthzOperation, Naming),
+        redeemed_phase: bool,
+        admits: Admits,
+    ) -> Result<OwnerId, GateRefusal> {
         if authz.auth_path() == AuthProvenance::Delegated && !redeemed_phase {
-            return Err(ProtocolError::forbidden(
+            return Err(GateRefusal::Raw(ProtocolError::forbidden(
                 "raw delegated authorization contexts are not Engine authority",
-            ));
+            )));
         }
         let shown = authz.shown();
-        let refuse = |resolved: &OwnerId, outcome, err| {
-            let input = AuthzInput {
-                authz: &shown,
-                requested: owner,
-                resolved,
-                operation: operation.clone(),
-            };
-            self.registry.run_authorization_observers(&input, outcome);
-            Err(err)
+        let refuse = |resolved: &OwnerId, outcome, error| {
+            Err(GateRefusal::Observed {
+                resolved: *resolved,
+                outcome,
+                error,
+            })
         };
         if let Some(refused) = self.system_seal_refusal(authz, &operation, naming) {
             return refuse(owner, AuthzOutcome::DeniedGrant, refused);
@@ -368,13 +401,33 @@ impl Engine {
             operation,
         };
         if let Err(err) = self.registry.run_authorization_vetoes(&input) {
-            self.registry
-                .run_authorization_observers(&input, AuthzOutcome::DeniedVeto);
-            return Err(err);
+            return refuse(&resolved, AuthzOutcome::DeniedVeto, err);
         }
-        self.registry
-            .run_authorization_observers(&input, AuthzOutcome::Allowed);
         Ok(resolved)
+    }
+
+    /// Whether the owner-admin gate admits `authz` on `owner` for a write
+    /// that names committed state, as [`Self::authorize_owner_admin`] would,
+    /// without observing a decision.
+    pub(in crate::engine) fn owner_admin_admitted(
+        &self,
+        authz: &AuthzContext,
+        owner: &OwnerId,
+    ) -> bool {
+        let Ok(authority) = self.operation_authority(authz) else {
+            return false;
+        };
+        let redeemed = authority.redeemed_phase();
+        (!redeemed || authz.expires_at().is_some())
+            && self
+                .gate_decision(
+                    authz,
+                    owner,
+                    (AuthzOperation::OwnerAdmin, Naming::Committed),
+                    redeemed,
+                    allows,
+                )
+                .is_ok()
     }
 
     /// The refusal of `operation`, naming what `naming` says, by this
@@ -699,6 +752,25 @@ impl Engine {
 
 /// Selects the effect gate for a resolved owner.
 type Admits = fn(&AuthzContext, &OwnerId, &AuthzOperation) -> bool;
+
+/// A refusal [`Engine::gate_decision`] reached: one before the gate observes
+/// anything, or one it observes with the owner it resolved.
+pub(in crate::engine) enum GateRefusal {
+    Raw(ProtocolError),
+    Observed {
+        resolved: OwnerId,
+        outcome: AuthzOutcome,
+        error: ProtocolError,
+    },
+}
+
+impl GateRefusal {
+    fn into_error(self) -> ProtocolError {
+        match self {
+            Self::Raw(error) | Self::Observed { error, .. } => error,
+        }
+    }
+}
 
 fn allows(authz: &AuthzContext, owner: &OwnerId, operation: &AuthzOperation) -> bool {
     match *operation {

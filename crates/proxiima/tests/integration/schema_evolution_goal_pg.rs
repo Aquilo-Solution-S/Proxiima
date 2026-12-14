@@ -21,7 +21,7 @@ use proxiima_core::verbs::goal_write::{
     GoalTopologyWrite, GoalTransitionKind, GoalWriteOutcome, IdempotencyKey,
 };
 use proxiima_core::{
-    AuthPath, AuthzContext, GoalDecomposeRequest, GoalId, OwnerId, PendingWork, Role, UserId,
+    AuthPath, AuthzContext, GoalDecomposeRequest, GoalId, OwnerId, PendingWork, UserId,
 };
 use proxiima_storage_pg::{
     PgMigrationStorage, PgPlatformScope, PgPoolConfig, PgSidecarRegistry, PgStorage, PgTuning,
@@ -740,6 +740,7 @@ async fn create_and_modify_old_goal(
         .modify_goal(
             authz,
             &GoalModifyRequest {
+                prerequisites: None,
                 owner,
                 prior_goal_id: first.goal_id,
                 replacement: GoalPayloadWrite::from_payload(
@@ -781,6 +782,7 @@ fn decomposition<P: GoalPayload>(
             CHILD_KEYS
                 .into_iter()
                 .map(|key| ChildGoalDraft {
+                    prerequisites: proxiima_core::GoalPrerequisites::default(),
                     payload: GoalPayloadWrite::from_payload(key, "child", payload(key)).unwrap(),
                     evidence: Vec::new(),
                     request_id: IdempotencyKey::new(key).unwrap(),
@@ -821,10 +823,10 @@ async fn goal_schema_evolution_preserves_ids_series_sidecars_and_replay() {
         .unwrap();
     pg.initialize_store_number(0).await.unwrap();
     let owner = OwnerId::new(Uuid::now_v7());
-    let user = UserId::new(Uuid::now_v7());
-    let authz = authenticated_context(AuthzContext::for_subject_with_role(
-        user,
-        [(owner, Role::admin())],
+    // The Owner is a person (`insert_owner`), who writes its own Goals: a
+    // role on another person's space is held through no stored membership.
+    let authz = authenticated_context(AuthzContext::for_subject(
+        UserId::new(owner.into_inner()),
         AuthPath::HostBearer,
     ));
     let admin = sqlx::PgPool::connect(&db.admin_url()).await.unwrap();

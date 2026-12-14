@@ -130,7 +130,12 @@ pub use verbs::fact_ingest::{
     AuthorizedCitation, AuthorizedFactWrite, FactIngestOutcome, FactReceiptDraft, FactWriteCommand,
     IngestReceipt, OCCURRED_AT_FUTURE_BOUND,
 };
+pub use verbs::goal_completion::{AchieveRoute, GoalCompletion};
 pub use verbs::goal_evidence::{DeclaredEvidence, EvidenceStatement, StoredEvidence};
+pub use verbs::goal_prerequisites::{
+    GoalHeadReadiness, GoalPrerequisites, GoalReadiness, PrerequisiteRefusal, PrerequisiteRelation,
+    prerequisite_declarable,
+};
 pub use verbs::goal_write::{
     GoalDependencyRef, GoalEvidenceRef, GoalMotivationRef, GoalTopologyWrite, IdempotencyKey,
 };

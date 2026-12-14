@@ -3299,9 +3299,18 @@ async fn a_goal_change_fact_is_no_pin_target() -> TestResult {
         )
         .await,
     )?;
+    // An administrator of both Groups through stored membership.
+    let both_member = stored_member(&admin_pool, group).await?;
+    test_fixtures::add_member(
+        &admin_pool,
+        other.as_group(),
+        both_member,
+        proxiima_core::Relation::Admin,
+    )
+    .await?;
     let both = proxiima_core::test_fixtures::authenticated_context(
         AuthzContext::for_subject_with_role(
-            UserId::new(Uuid::now_v7()),
+            both_member,
             [(group, Role::admin()), (other, Role::admin())],
             AuthPath::HostBearer,
         )

@@ -2533,6 +2533,7 @@ async fn visible_home_owners_answer_each_entity_in_order() {
             &reader,
             proxiima_storage_pg::test_fixtures::writer(),
             &GoalWriteCommand {
+                prerequisite_handles: Vec::new(),
                 handle: None,
                 schema_id: "core/task-goal-v1".into(),
                 title: "home owner".into(),
@@ -2605,6 +2606,7 @@ async fn transfer_refuses_goal_entities() {
             &owner,
             proxiima_storage_pg::test_fixtures::writer(),
             &GoalWriteCommand {
+                prerequisite_handles: Vec::new(),
                 handle: None,
                 schema_id: "core/task-goal-v1".into(),
                 title: "transfer me".into(),

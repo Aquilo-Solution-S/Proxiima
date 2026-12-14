@@ -324,6 +324,13 @@ stamp, is refused by name, with its table and
 the key, check or rule that refused it. A fault of the store's own stays a
 storage failure.
 
+The owner's Goal rows are judged as a whole before the import commits
+([`Proxiima.Goals.carriedHistory`](ledger.md#goals)). The heads the import
+leaves keep the prerequisite rule exactly, as a live write keeps it. The
+history the rows carry is held to necessary checks only: a refusal proves
+that no order of commits leaves those rows, and a pass certifies neither an
+order of past commits nor that a store wrote them.
+
 Each surface declares what an import does with it beside its export rule
 (`ImportRule`):
 - taken, with the owner bound where the export omits it;

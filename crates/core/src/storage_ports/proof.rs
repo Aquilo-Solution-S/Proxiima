@@ -71,7 +71,7 @@ struct TransferDestination {
 /// membership met with the grant's ceiling. A forwarded owner's and a
 /// system context's role come from no stored membership.
 /// `Proxiima.OwnerAuthority.recheckedAtCommit`.
-fn role_held_through_membership(authz: &crate::AuthzContext, owner: OwnerId) -> bool {
+pub(crate) fn role_held_through_membership(authz: &crate::AuthzContext, owner: OwnerId) -> bool {
     owner != OwnerId::from(authz.subject())
         && match authz.auth_path() {
             crate::AuthProvenance::HostBearer => authz.verified_forwarded_owner().is_none(),

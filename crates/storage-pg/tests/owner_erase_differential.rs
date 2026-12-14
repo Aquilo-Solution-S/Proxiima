@@ -773,7 +773,39 @@ pub const UNPAIRED_COLUMNS: &[(&str, &str)] = &[
     // 0095 marks a modify that supplied an empty evidence list;
     // `goal_evidence.rs` and `owner_import.rs` pin it and the replay.
     ("goal", "evidence_cleared"),
+    // 0096 holds the series a Goal waits on before it starts;
+    // `goal_prerequisites.rs` and `owner_import.rs` pin it.
+    ("goal", "prerequisite_handles"),
 ];
+
+/// 0097 records the change that wrote each Goal version and the series a
+/// set follows up. The corpus writes its Goals in SQL, as versions written
+/// before changes were recorded: each keeps all five columns unrecorded
+/// (null) through the export and the erase, and the version an erase
+/// removes takes them with it. `owner_import.rs` and
+/// `goal_closure_follow_up.rs` pin recorded values.
+pub const UNRECORDED_GOAL_COLUMNS: [&str; 5] = [
+    "change_kind",
+    "change_pending",
+    "change_reason",
+    "change_note",
+    "follows_handle",
+];
+
+/// Take [`UNRECORDED_GOAL_COLUMNS`] off a `goal` row, each present and null.
+pub fn take_unrecorded_change(table: &str, row: &mut Value) {
+    if !names_relation(table, "goal") {
+        return;
+    }
+    let object = row.as_object_mut().expect("a goal row is an object");
+    for column in UNRECORDED_GOAL_COLUMNS {
+        assert_eq!(
+            object.remove(column),
+            Some(Value::Null),
+            "a corpus Goal version keeps {column} unrecorded"
+        );
+    }
+}
 
 fn names_relation(table: &str, relation: &str) -> bool {
     table == relation || table.strip_prefix("proxiima_core.") == Some(relation)
@@ -823,6 +855,7 @@ pub async fn dump_database(pool: &PgPool) -> Result<String, Box<dyn std::error::
         out.push_str(&format!("## proxiima_core.{table} ({})\n", rows.len()));
         for row in rows {
             let mut row: Value = serde_json::from_str(&row)?;
+            take_unrecorded_change(&table, &mut row);
             for (unpaired_table, column) in UNPAIRED_COLUMNS {
                 if names_relation(&table, unpaired_table)
                     && let Some(object) = row.as_object_mut()
@@ -1003,6 +1036,7 @@ async fn export_dump(pg: &PgStorage, user: UserId) -> Result<String, Box<dyn std
         }
         out.push_str(&format!("## export {table} ({})\n", rows.len()));
         for mut row in rows {
+            take_unrecorded_change(&table, &mut row);
             for (unpaired_table, column) in UNPAIRED_COLUMNS {
                 if names_relation(&table, unpaired_table)
                     && let Some(object) = row.as_object_mut()

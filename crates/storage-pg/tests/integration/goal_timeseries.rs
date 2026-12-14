@@ -68,6 +68,7 @@ async fn goal_write_replay_terminal_and_write_act() {
             &owner,
             first_writer,
             &GoalWriteCommand {
+                prerequisite_handles: Vec::new(),
                 handle: None,
                 schema_id: "core/task-v1".into(),
                 title: "ship v008".into(),
@@ -122,6 +123,7 @@ async fn goal_write_replay_terminal_and_write_act() {
             &owner,
             next_writer,
             &GoalWriteCommand {
+                prerequisite_handles: Vec::new(),
                 handle: None,
                 schema_id: "core/task-v1".into(),
                 title: "ignored".into(),
@@ -153,6 +155,7 @@ async fn goal_write_replay_terminal_and_write_act() {
             &owner,
             next_writer,
             &GoalWriteCommand {
+                prerequisite_handles: Vec::new(),
                 handle: Some(created.handle),
                 schema_id: "core/task-v1".into(),
                 title: "ship v008".into(),
@@ -202,6 +205,7 @@ async fn goal_write_replay_terminal_and_write_act() {
             &owner,
             next_writer,
             &GoalWriteCommand {
+                prerequisite_handles: Vec::new(),
                 handle: Some(created.handle),
                 schema_id: "core/task-v1".into(),
                 title: "again".into(),
@@ -278,6 +282,7 @@ async fn goal_query_projects_motivation_and_evidence_filters() {
             &owner,
             proxiima_storage_pg::test_fixtures::writer(),
             &GoalWriteCommand {
+                prerequisite_handles: Vec::new(),
                 handle: None,
                 schema_id: "core/task-v1".into(),
                 title: "assigned".into(),
@@ -354,6 +359,7 @@ async fn goal_query_projects_motivation_and_evidence_filters() {
             &owner,
             proxiima_storage_pg::test_fixtures::writer(),
             &GoalWriteCommand {
+                prerequisite_handles: Vec::new(),
                 handle: None,
                 schema_id: "core/task-v1".into(),
                 title: "assigned elsewhere".into(),
@@ -423,6 +429,7 @@ async fn goal_query_projects_motivation_and_evidence_filters() {
             &owner,
             proxiima_storage_pg::test_fixtures::writer(),
             &GoalWriteCommand {
+                prerequisite_handles: Vec::new(),
                 handle: None,
                 schema_id: "core/task-v1".into(),
                 title: "unassigned".into(),

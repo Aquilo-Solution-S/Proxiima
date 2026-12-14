@@ -49,6 +49,8 @@ pub struct GoalMarkAchievedRequest {
     pub authorship: GoalAuthorship,
     pub request_id: IdempotencyKey,
     pub evidence: Vec<crate::verbs::goal_write::GoalEvidenceRef>,
+    /// Stored with the Achieved version; never evidence.
+    pub note: Option<crate::GoalNote>,
     pub author_self_perspective_id: Option<MemoryId>,
 }
 
@@ -61,6 +63,9 @@ pub struct GoalModifyRequest {
     pub request_id: IdempotencyKey,
     pub evidence: Option<Vec<crate::verbs::goal_write::GoalEvidenceRef>>,
     pub motivated_by: Option<Vec<crate::verbs::goal_write::GoalMotivationRef>>,
+    /// `Some` replaces the prerequisites, `[]` clears them; `None` keeps them
+    /// (`Proxiima.Goals.prerequisiteRevision`).
+    pub prerequisites: Option<crate::GoalPrerequisites>,
     pub author_self_perspective_id: Option<MemoryId>,
 }
 
@@ -419,6 +424,7 @@ impl Engine {
             request_id: req.request_id.clone(),
             context,
             evidence: req.evidence.clone(),
+            note: req.note.clone(),
         };
         Ok((permit, atomic))
     }
@@ -511,6 +517,13 @@ impl Engine {
                 "changing Goal motivations requires owner authority",
             ));
         }
+        // A prerequisite names other Goals of the owner, which a grant on
+        // this Goal does not read.
+        if matches!(permit, GoalEditAuthority::Goal(_)) && req.prerequisites.is_some() {
+            return Err(ProtocolError::forbidden(
+                "changing Goal prerequisites requires owner authority",
+            ));
+        }
         let replacement = self.normalize_payload_write(req.replacement.clone())?;
         let context = self.goal_atomic_context(authz, req.author_self_perspective_id)?;
         let atomic = ModifyGoalAtomicRequest {
@@ -522,6 +535,7 @@ impl Engine {
             context,
             evidence: req.evidence.clone(),
             motivated_by: req.motivated_by.clone(),
+            prerequisites: req.prerequisites.clone(),
         };
         Ok((permit, atomic))
     }
@@ -725,6 +739,7 @@ impl Engine {
         Ok(ChildGoalDraft {
             payload: self.normalize_payload_write(child.payload.clone())?,
             evidence: child.evidence.clone(),
+            prerequisites: child.prerequisites.clone(),
             request_id: child.request_id.clone(),
         })
     }
@@ -905,6 +920,11 @@ pub(in crate::engine) fn map_goal_storage_error(err: StorageError) -> ProtocolEr
     {
         return ProtocolError::not_found("evidence memory not found");
     }
+    if let StorageError::ConstraintViolation(message) = &err
+        && message == crate::verbs::goal_write::DECOMPOSE_PREREQUISITES_PER_CHILD
+    {
+        return ProtocolError::invalid_argument("prerequisites", message.clone());
+    }
     super::errors::map_write_storage_error(err, "goal", "goal write referenced row not found")
 }
 
@@ -1032,6 +1052,7 @@ mod tests {
             request_id: request_id("modify"),
             evidence: None,
             motivated_by: None,
+            prerequisites: None,
             author_self_perspective_id: None,
         };
         let err = engine()
@@ -1050,6 +1071,7 @@ mod tests {
             authorship: tool_authorship(),
             request_id: request_id("achieved"),
             evidence: vec![GoalEvidenceRef::new(memory_id())],
+            note: None,
             author_self_perspective_id: None,
         };
         let err = engine()
@@ -1071,6 +1093,7 @@ mod tests {
                 ChildGoalDraft {
                     payload: payload_write(),
                     evidence: Vec::new(),
+                    prerequisites: crate::GoalPrerequisites::default(),
                     request_id: request_id("decompose-child"),
                 },
             ])

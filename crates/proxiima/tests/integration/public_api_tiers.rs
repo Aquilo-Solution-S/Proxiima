@@ -45,11 +45,34 @@ fn host_api_names_the_connection_role_probes() {
     std::hint::black_box(probes);
 }
 
+/// A host that admits work on its own transaction reads a Goal's readiness
+/// there through the facade, with the held read the `start` guard makes.
+#[test]
+fn host_api_names_the_held_goal_readiness_read() {
+    async fn admit(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        owner: proxiima::OwnerId,
+        goal: proxiima::GoalHandle,
+    ) -> Result<bool, proxiima_core::StorageError> {
+        let held: Option<proxiima::host::GoalHeadReadiness> =
+            proxiima::host::goal_readiness(tx, &owner, goal).await?;
+        Ok(held.is_some_and(|held| {
+            matches!(held.readiness, proxiima::host::GoalReadiness::Ready)
+                && matches!(
+                    held.state,
+                    proxiima::GoalState::Active | proxiima::GoalState::InProgress
+                )
+        }))
+    }
+    std::hint::black_box(admit);
+}
+
 #[test]
 fn host_api_imports_from_root() {
     fn assert_send_sync<T: Send + Sync>() {}
     fn needs_host_state_command<T: proxiima::HostStateCommand>() {}
     fn needs_participant<T: proxiima::PgHostStateParticipant + ?Sized>() {}
+    fn needs_goal_head_port<T: proxiima::PgGoalHeadPort + ?Sized>() {}
     assert_send_sync::<proxiima::OwnerEraseCounts>();
     assert_send_sync::<proxiima::OwnerEraseOutcome>();
     assert_send_sync::<proxiima::OwnerEraseRefusal>();
@@ -90,6 +113,14 @@ fn host_api_imports_from_root() {
         proxiima::HostStateReply,
     )> = None;
     needs_participant::<dyn proxiima::PgHostStateParticipant>();
+    needs_goal_head_port::<dyn proxiima::PgGoalHeadPort>();
+    assert_send_sync::<proxiima::GoalHeadMove>();
+    let _: Option<(
+        proxiima::GoalHeadCause,
+        proxiima::GoalHeadChange,
+        proxiima::GoalHeadVersion,
+        proxiima::GoalHeadMoveShapeError,
+    )> = None;
     needs_host_state_command::<HostStateTierCommand>();
 }
 
@@ -1369,8 +1400,8 @@ fn host_api_names_a_projected_search_declaration() {
 #[allow(unused_imports)]
 fn host_state_participation_is_host_api() {
     use proxiima::{
-        AgreedCommand, CommandRegistrationError, HostStateCommand, HostStateHandler,
-        HostStatePayloadOwners, PgCommandDispatcher, PgHostStateParticipant,
+        AgreedCommand, CommandRegistrationError, GoalHeadMove, HostStateCommand, HostStateHandler,
+        HostStatePayloadOwners, PgCommandDispatcher, PgGoalHeadPort, PgHostStateParticipant,
     };
 }
 

@@ -20,7 +20,7 @@ pub(super) async fn targets(
     plan: &MigrationPlan,
 ) -> Result<(), StorageError> {
     materialize_memory_heads(tx, input, plan).await?;
-    materialize_goal_heads(tx, input, plan).await?;
+    materialize_goal_heads(tx, &registry.goal_heads, input, plan).await?;
 
     memory_targets(registry, program, tx, input, plan).await?;
     goal_targets(registry, program, tx, input, plan).await?;
@@ -104,13 +104,18 @@ async fn goal_targets(
     input: &MigrationInput,
     plan: &MigrationPlan,
 ) -> Result<(), StorageError> {
+    let successors = super::validate::GoalSeriesSuccessors::new(input, plan);
     let mut goals: Vec<_> = plan.goals.iter().collect();
     goals.sort_by_key(|target| target.id);
     for target in goals {
         if target.id == target.source.id().into_inner() {
             remove_replaced_goal_sidecars(tx, program, &target.source).await?;
         }
-        target_rows::goal(tx, target).await?;
+        // `validate::plan` compared every contributor's list already.
+        let prerequisites =
+            successors.prerequisites_of(input, &[target.source.id().into_inner()], target)?;
+        let follows = successors.follows_of(input, &[target.source.id().into_inner()], target)?;
+        target_rows::goal(tx, target, &prerequisites, follows).await?;
         if let Some(payload) = target.payload.sidecar_payload.as_ref() {
             let entry = memory_entry(registry, program, payload)?;
             registry
@@ -236,6 +241,7 @@ async fn materialize_memory_heads(
 
 async fn materialize_goal_heads(
     tx: &mut Transaction<'_, Postgres>,
+    heads: &crate::ports::goal_heads::GoalHeadPort,
     input: &MigrationInput,
     plan: &MigrationPlan,
 ) -> Result<(), StorageError> {
@@ -281,6 +287,8 @@ async fn materialize_goal_heads(
             .max(source_generation.unwrap_or(0))
             .max(target_head.map_or(0, |head| head.0));
     }
+    let series: Vec<Uuid> = groups.keys().copied().collect();
+    heads.note_evolution_priors(tx, &series).await?;
     for (handle, (schema, generation)) in groups {
         sqlx::query(
             "INSERT INTO proxiima_core.goal_head (handle, schema_id, owner_id, t, authority_generation)

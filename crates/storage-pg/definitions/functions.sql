@@ -1319,6 +1319,16 @@ BEGIN
         RAISE EXCEPTION 'goal series parent is fixed'
             USING ERRCODE = 'PX001', CONSTRAINT = 'series_identity_fixed';
     END IF;
+    -- `Proxiima.Goals.followRevision`: a series keeps the follow-up it was
+    -- set with, so a reverse read holds of every version, imports included.
+    IF EXISTS (
+        SELECT 1 FROM proxiima_core.goal g
+         WHERE g.handle = NEW.handle
+           AND g.follows_handle IS DISTINCT FROM NEW.follows_handle
+    ) THEN
+        RAISE EXCEPTION 'goal series follow-up is fixed'
+            USING ERRCODE = 'PX001', CONSTRAINT = 'series_identity_fixed';
+    END IF;
     RETURN NEW;
 END;
 $function$;
@@ -4957,16 +4967,40 @@ AS $function$
     )
 $function$;
 REVOKE ALL ON FUNCTION proxiima_core.goal_read_admitted(uuid) FROM PUBLIC;
+
+-- `Proxiima.Goals.closable`: whether a Goal series the caller reads has a
+-- child whose current head is open, children the caller cannot read
+-- included, as the closing writes' child guard reads them. It answers one
+-- bool and names no child; for a series the caller does not read (owner
+-- route or Goal route, as the `goal_head` row policy admits it) it answers
+-- false, so it says nothing about a Goal the caller cannot see.
+CREATE OR REPLACE FUNCTION proxiima_core.goal_children_open(parent uuid)
+RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path TO 'pg_catalog', 'pg_temp'
+AS $function$
+    SELECT EXISTS (
+        SELECT 1 FROM proxiima_core.goal_head p
+          JOIN proxiima_core.goal c ON c.parent_handle = p.handle AND c.owner_id = p.owner_id
+          JOIN proxiima_core.goal_head ch ON ch.handle = c.handle AND ch.t = c.t
+         WHERE p.handle = parent
+           AND c.state = ANY (ARRAY['Active', 'InProgress', 'Paused']::proxiima_core.goal_state[])
+           AND (p.owner_id = ANY (COALESCE(NULLIF(current_setting('app.read_goal', true), '')::uuid[], '{}'::uuid[]))
+                OR proxiima_core.goal_read_admitted(p.t))
+    )
+$function$;
+REVOKE ALL ON FUNCTION proxiima_core.goal_children_open(uuid) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION proxiima_core.goal_grants_held(),
     proxiima_core.goal_memory_read_routes(),
     proxiima_core.goal_visible_memory_ids(), proxiima_core.goal_visible_memory_heads(),
     proxiima_core.goal_memory_read_admitted(uuid),
-    proxiima_core.goal_read_admitted(uuid) TO proxiima_search;
+    proxiima_core.goal_read_admitted(uuid),
+    proxiima_core.goal_children_open(uuid) TO proxiima_search;
 -- The role's database-local default privileges supply the runtime EXECUTE
 -- grant, as for proxiima_search. No platform function becomes callable.
 DO $grant_goal_installer$
 BEGIN
-    EXECUTE format('GRANT EXECUTE ON FUNCTION proxiima_core.goal_grants_held(), proxiima_core.goal_memory_read_routes(), proxiima_core.goal_visible_memory_ids(), proxiima_core.goal_visible_memory_heads(), proxiima_core.goal_memory_read_admitted(uuid), proxiima_core.goal_read_admitted(uuid) TO %I', current_setting('app.goal_installer_role'));
+    EXECUTE format('GRANT EXECUTE ON FUNCTION proxiima_core.goal_grants_held(), proxiima_core.goal_memory_read_routes(), proxiima_core.goal_visible_memory_ids(), proxiima_core.goal_visible_memory_heads(), proxiima_core.goal_memory_read_admitted(uuid), proxiima_core.goal_read_admitted(uuid), proxiima_core.goal_children_open(uuid) TO %I', current_setting('app.goal_installer_role'));
 END
 $grant_goal_installer$;
 DO $restore_goal_role$ BEGIN EXECUTE format('SET LOCAL ROLE %I', current_setting('app.goal_installer_role')); END $restore_goal_role$;

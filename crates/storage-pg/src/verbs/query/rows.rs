@@ -39,6 +39,19 @@ pub(super) fn goal_row_from_db(r: GoalRowDb) -> Result<GoalRow, StorageError> {
             "replayed goal evidence and its declaring versions differ in length".into(),
         ));
     }
+    if r.prerequisites.len() != r.prerequisite_states.len() {
+        return Err(StorageError::Internal(
+            "goal prerequisites and their head states differ in length".into(),
+        ));
+    }
+    // A prerequisite the row policy hides reads as blocked and is not named.
+    let readiness = proxiima_core::GoalReadiness::of_heads(r.prerequisite_states.iter().copied());
+    let prerequisites = r
+        .prerequisites
+        .into_iter()
+        .zip(r.prerequisite_states)
+        .filter_map(|(handle, state)| state.map(|_| proxiima_core::GoalHandle::new(handle)))
+        .collect();
     let evidence = r
         .evidence
         .into_iter()
@@ -48,6 +61,15 @@ pub(super) fn goal_row_from_db(r: GoalRowDb) -> Result<GoalRow, StorageError> {
             declared_by: GoalId::new(declared_by),
         })
         .collect();
+    // `Proxiima.Goals.changeRecord`: a stored change that no change can be
+    // built from is a defect, refused here.
+    let change = proxiima_core::GoalRevisionChange::from_columns(
+        r.change_kind,
+        r.change_pending,
+        r.change_reason,
+        r.change_note,
+    )
+    .map_err(|error| StorageError::Internal(format!("goal {}: {error}", r.goal_id)))?;
     Ok(GoalRow {
         handle: r.handle,
         id: GoalId::new(r.goal_id),
@@ -65,6 +87,11 @@ pub(super) fn goal_row_from_db(r: GoalRowDb) -> Result<GoalRow, StorageError> {
         motivated_by: r.motivated_by.into_iter().map(MemoryId::new).collect(),
         evidence,
         parent_handle: r.parent_handle,
+        prerequisites,
+        readiness,
+        follows: r.follows.map(proxiima_core::GoalHandle::new),
+        change,
+        completion: proxiima_core::GoalCompletion::read(r.closable, r.grant_works),
         set_at: r.set_at,
         changed_at: r.created_at,
     })
@@ -99,6 +126,18 @@ pub(super) struct GoalRowDb {
     evidence: Vec<uuid::Uuid>,
     evidence_declared_by: Vec<uuid::Uuid>,
     parent_handle: Option<uuid::Uuid>,
+    /// This version's prerequisites, and beside each its current head's
+    /// state, `None` where the row policy shows none.
+    prerequisites: Vec<uuid::Uuid>,
+    prerequisite_states: Vec<Option<GoalState>>,
+    change_kind: Option<proxiima_core::GoalChangeKind>,
+    change_pending: Option<proxiima_core::PendingWork>,
+    change_reason: Option<String>,
+    change_note: Option<String>,
+    /// The followed series, NULL unless the row policy shows its head.
+    follows: Option<uuid::Uuid>,
+    closable: bool,
+    grant_works: bool,
 }
 
 #[derive(Debug, sqlx::FromRow)]

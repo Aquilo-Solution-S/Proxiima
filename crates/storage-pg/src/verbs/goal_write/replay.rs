@@ -6,7 +6,7 @@ use super::{
     TransitionGoalAtomicRequest, internal, map_err,
 };
 use crate::verbs::goal_timeseries::goal_request_join;
-use proxiima_core::goal_collaboration::GoalEditPermit;
+use proxiima_core::goal_collaboration::{GoalEditPermit, GoalHandle};
 use proxiima_core::verbs::goal_write::GoalTransitionKind;
 use proxiima_core::verbs::idempotency::{IdempotencyKey, KeyVerdict, judge};
 use serde::{Deserialize, Serialize, Serializer};
@@ -70,6 +70,10 @@ struct TransitionBody {
     pending: Option<ReplayPendingWork>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<proxiima_core::PauseReason>,
+    /// An abandon's note, absent when none, so a declaration an earlier
+    /// release stored compares as before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<proxiima_core::GoalNote>,
 }
 
 #[derive(Debug)]
@@ -85,7 +89,7 @@ impl Serialize for ReplayTransitionKind {
             GoalTransitionKind::Release => "release",
             GoalTransitionKind::Pause { .. } => "pause",
             GoalTransitionKind::Resume => "resume",
-            GoalTransitionKind::Abandon => "abandon",
+            GoalTransitionKind::Abandon { .. } => "abandon",
         })
     }
 }
@@ -95,6 +99,9 @@ struct PriorAuthorshipBody {
     prior_goal_id: uuid::Uuid,
     authorship: &'static str,
     evidence: Option<Vec<ReplayEvidenceRef>>,
+    /// Absent when none, as [`TransitionBody::note`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<proxiima_core::GoalNote>,
 }
 
 #[derive(Debug, Serialize)]
@@ -104,6 +111,10 @@ struct ModifyBody {
     authorship: &'static str,
     evidence: Option<Vec<ReplayEvidenceRef>>,
     motivated_by: Option<Vec<ReplayMotivationRef>>,
+    /// Absent when omitted, so a modify an earlier release declared, which
+    /// could name none, compares as before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prerequisites: Option<Vec<uuid::Uuid>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -115,6 +126,9 @@ struct DecomposeChildBody {
     batch: Vec<String>,
     payload: ReplayPayload,
     evidence: Vec<ReplayEvidenceRef>,
+    /// Absent when empty, as in [`ReplayTopology`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    prerequisites: Vec<uuid::Uuid>,
 }
 
 #[derive(Debug, Serialize)]
@@ -187,6 +201,13 @@ struct ReplayTopology {
     motivated_by: Vec<ReplayMotivationRef>,
     dependencies: Vec<ReplayDependencyRef>,
     evidence: Vec<ReplayEvidenceRef>,
+    /// Absent when empty: a declaration an earlier release stored names none
+    /// and still compares exactly, so this field takes no version.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    prerequisites: Vec<uuid::Uuid>,
+    /// The series a set follows up, absent when none, likewise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    follows: Option<uuid::Uuid>,
 }
 
 impl From<&proxiima_core::GoalTopologyWrite> for ReplayTopology {
@@ -213,8 +234,18 @@ impl From<&proxiima_core::GoalTopologyWrite> for ReplayTopology {
                     memory_id: reference.memory_id().into_inner(),
                 })
                 .collect(),
+            prerequisites: prerequisite_declaration(topology.prerequisites()),
+            follows: topology.follows().map(GoalHandle::into_inner),
         }
     }
+}
+
+fn prerequisite_declaration(prerequisites: &proxiima_core::GoalPrerequisites) -> Vec<uuid::Uuid> {
+    prerequisites
+        .handles()
+        .iter()
+        .map(|handle| handle.into_inner())
+        .collect()
 }
 
 impl From<proxiima_core::GoalEvidenceRef> for ReplayEvidenceRef {
@@ -264,7 +295,9 @@ impl ReplayVerb {
     /// conflict or a false replay. Revisions name their motivations and
     /// decomposition children their whole request since version 2; transitions
     /// name their transition kind since version 2 and pause `reason` since
-    /// version 3.
+    /// version 3. A field that is left out when it declares nothing, as
+    /// `prerequisites` is, takes no version: every earlier declaration
+    /// declared nothing there and compares exactly.
     const fn version(self) -> u8 {
         match self {
             Self::Create | Self::Achieve => 1,
@@ -422,6 +455,8 @@ struct StoredTransitionBody {
     pending: Option<StoredPendingWork>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<proxiima_core::PauseReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note: Option<proxiima_core::GoalNote>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -430,6 +465,8 @@ struct StoredPriorAuthorshipBody {
     prior_goal_id: uuid::Uuid,
     authorship: StoredAuthorship,
     evidence: Option<Vec<StoredEvidenceRef>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note: Option<proxiima_core::GoalNote>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -440,6 +477,8 @@ struct StoredModifyBody {
     authorship: StoredAuthorship,
     evidence: Option<Vec<StoredEvidenceRef>>,
     motivated_by: Option<Vec<StoredMotivationRef>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prerequisites: Option<Vec<uuid::Uuid>>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -452,6 +491,8 @@ struct StoredDecomposeChildBody {
     batch: Vec<String>,
     payload: StoredPayload,
     evidence: Vec<StoredEvidenceRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    prerequisites: Vec<uuid::Uuid>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -460,6 +501,10 @@ struct StoredTopology {
     motivated_by: Vec<StoredMotivationRef>,
     dependencies: Vec<StoredDependencyRef>,
     evidence: Vec<StoredEvidenceRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    prerequisites: Vec<uuid::Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    follows: Option<uuid::Uuid>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -484,7 +529,13 @@ fn rewrite_stored_topology(
     topology: &mut StoredTopology,
     map_memory: &dyn Fn(uuid::Uuid) -> Result<uuid::Uuid, StorageError>,
     map_goal: &dyn Fn(uuid::Uuid) -> Result<uuid::Uuid, StorageError>,
+    map_series: &dyn Fn(uuid::Uuid) -> Result<uuid::Uuid, StorageError>,
 ) -> Result<(), StorageError> {
+    rewrite_stored_prerequisites(&mut topology.prerequisites, map_series)?;
+    // The followed series is carried as the stored row's
+    // `follows_handle` is (`Proxiima.Goals.followRevision`), so a retry
+    // after the evolution compares against the same series.
+    topology.follows = topology.follows.map(map_series).transpose()?;
     for reference in &mut topology.motivated_by {
         reference.perspective_id = map_memory(reference.perspective_id)?;
     }
@@ -494,6 +545,17 @@ fn rewrite_stored_topology(
     for reference in &mut topology.evidence {
         reference.memory_id = map_memory(reference.memory_id)?;
     }
+    Ok(())
+}
+
+/// A declared prerequisite names a Goal series, so it follows the series the
+/// evolution moves it to (`Proxiima.Goals.prerequisiteRevision`).
+/// The list as the rewritten row stores it (`super::prerequisites::carry`).
+fn rewrite_stored_prerequisites(
+    prerequisites: &mut Vec<uuid::Uuid>,
+    map_series: &dyn Fn(uuid::Uuid) -> Result<uuid::Uuid, StorageError>,
+) -> Result<(), StorageError> {
+    *prerequisites = super::prerequisites::carry(prerequisites, map_series)?;
     Ok(())
 }
 
@@ -519,7 +581,9 @@ fn replacement_payload_value(
 /// Rewrite one persisted declaration at the database boundary. The stored
 /// sidecar remains opaque JSON; only typed replay structure and IDs are parsed.
 /// `replacement` is the payload of the declaration's result when that result
-/// moves, and `None` when only a version or memory it names moves.
+/// moves, and `None` when only a version or memory it names moves;
+/// `map_series` takes a prerequisite to the series its Goal is in after the
+/// evolution.
 /// An earlier release's declaration answers only its refusal
 /// ([`StorageError::ReplayStoredByEarlierRelease`]), so it stays as stored.
 pub(crate) fn rewrite_goal_replay(
@@ -527,6 +591,7 @@ pub(crate) fn rewrite_goal_replay(
     replacement: Option<&GoalPayloadWrite>,
     map_memory: &dyn Fn(uuid::Uuid) -> Result<uuid::Uuid, StorageError>,
     map_goal: &dyn Fn(uuid::Uuid) -> Result<uuid::Uuid, StorageError>,
+    map_series: &dyn Fn(uuid::Uuid) -> Result<uuid::Uuid, StorageError>,
 ) -> Result<Value, StorageError> {
     let head: StoredDeclarationHead = serde_json::from_value(raw.clone())
         .map_err(|error| internal(format!("invalid Goal replay declaration: {error}")))?;
@@ -555,7 +620,7 @@ pub(crate) fn rewrite_goal_replay(
             }
             body.draft.supersedes_goal_id =
                 body.draft.supersedes_goal_id.map(map_goal).transpose()?;
-            rewrite_stored_topology(&mut body.draft.topology, map_memory, map_goal)?;
+            rewrite_stored_topology(&mut body.draft.topology, map_memory, map_goal, map_series)?;
         }
         StoredReplayCommand::Transition(body) => {
             body.prior_goal_id = map_goal(body.prior_goal_id)?;
@@ -577,14 +642,18 @@ pub(crate) fn rewrite_goal_replay(
             for reference in body.motivated_by.iter_mut().flatten() {
                 reference.perspective_id = map_memory(reference.perspective_id)?;
             }
+            if let Some(prerequisites) = &mut body.prerequisites {
+                rewrite_stored_prerequisites(prerequisites, map_series)?;
+            }
         }
         StoredReplayCommand::DecomposeChild(body) => {
             body.parent_goal_id = map_goal(body.parent_goal_id)?;
             if let Some(replacement) = &replacement {
                 body.payload.clone_from(replacement);
             }
-            rewrite_stored_topology(&mut body.topology, map_memory, map_goal)?;
+            rewrite_stored_topology(&mut body.topology, map_memory, map_goal, map_series)?;
             rewrite_stored_evidence(&mut body.evidence, map_memory)?;
+            rewrite_stored_prerequisites(&mut body.prerequisites, map_series)?;
         }
     }
     serde_json::to_value(declaration).map_err(|error| {
@@ -655,12 +724,14 @@ pub(super) fn transition_replay_declaration(
     req: &TransitionGoalAtomicRequest<'_>,
 ) -> ReplayDeclaration {
     let prior = req.prior_goal_id.into_inner();
-    let (pending, reason) = match &req.transition {
-        GoalTransitionKind::Pause { pending, reason } => (Some(*pending), Some(reason.clone())),
-        GoalTransitionKind::Start
-        | GoalTransitionKind::Release
-        | GoalTransitionKind::Resume
-        | GoalTransitionKind::Abandon => (None, None),
+    let (pending, reason, note) = match &req.transition {
+        GoalTransitionKind::Pause { pending, reason } => {
+            (Some(*pending), Some(reason.clone()), None)
+        }
+        GoalTransitionKind::Abandon { note } => (None, None, note.clone()),
+        GoalTransitionKind::Start | GoalTransitionKind::Release | GoalTransitionKind::Resume => {
+            (None, None, None)
+        }
     };
     // `Proxiima.Goals.replayIdentity`. Only pause declares `pending` and `reason`;
     // `transition` distinguishes transitions that share a destination state (such as `resume` and
@@ -672,6 +743,7 @@ pub(super) fn transition_replay_declaration(
         authorship: authorship_declaration(&req.authorship),
         pending: pending.map(ReplayPendingWork),
         reason,
+        note,
     }))
 }
 
@@ -681,6 +753,7 @@ pub(super) fn achieve_replay_declaration(req: &AchieveGoalAtomicRequest<'_>) -> 
         prior_goal_id: prior,
         authorship: authorship_declaration(&req.authorship),
         evidence: Some(req.evidence.iter().copied().map(Into::into).collect()),
+        note: req.note.clone(),
     }))
 }
 
@@ -704,6 +777,7 @@ pub(super) fn modify_replay_declaration(
                 })
                 .collect()
         }),
+        prerequisites: req.prerequisites.as_ref().map(prerequisite_declaration),
     })))
 }
 
@@ -753,6 +827,7 @@ fn decompose_child_replay_declaration(
             batch: batch.to_vec(),
             payload: payload_declaration(&child.payload)?,
             evidence: child.evidence.iter().copied().map(Into::into).collect(),
+            prerequisites: prerequisite_declaration(&child.prerequisites),
         },
     )))
 }
@@ -760,9 +835,26 @@ fn decompose_child_replay_declaration(
 /// Every child declares the ordered keys of its whole request set, so
 /// children of different requests never replay together; each child's own row
 /// comparison covers its payload and evidence (`Proxiima.Goals.decomposeReplay`).
+///
+/// The shared topology is every child's, so it is refused here, before the
+/// replay lookup and the write that both start from these declarations, when
+/// it names what only a child or a set declares: a prerequisite, which each
+/// child declares on its own (`Proxiima.Goals.prerequisiteRevision`), or a
+/// follow-up, which a decomposed child never has
+/// (`Proxiima.Goals.followRevision`).
 pub(super) fn decompose_replay_declarations(
     req: &DecomposeGoalAtomicRequest<'_>,
 ) -> Result<Vec<ReplayDeclaration>, StorageError> {
+    if !req.topology.prerequisites().is_empty() {
+        return Err(StorageError::ConstraintViolation(
+            proxiima_core::verbs::goal_write::DECOMPOSE_PREREQUISITES_PER_CHILD.into(),
+        ));
+    }
+    if req.topology.follows().is_some() {
+        return Err(StorageError::ConstraintViolation(
+            "follows applies to a set, not to a decomposition's children".into(),
+        ));
+    }
     let batch = req
         .children
         .iter()

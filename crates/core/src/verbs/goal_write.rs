@@ -1,12 +1,13 @@
 //! Typed Goal write requests. PostgreSQL implements their persistence.
 
 use crate::ProtocolError;
+use crate::goal_collaboration::GoalHandle;
 use crate::publication::PublicationStamp;
 use crate::storage_ports::other_stores::ReadOrigin;
 use crate::text_bounds::{TrimmedLenViolation, check_trimmed_len};
 use crate::{
-    GoalChange, GoalId, GoalPayload, MemoryId, OwnerId, PauseReason, PendingWork, SchemaId,
-    SchemaVersion, SidecarPayload,
+    GoalChange, GoalId, GoalNote, GoalPayload, GoalPrerequisites, MemoryId, OwnerId, PauseReason,
+    PendingWork, SchemaId, SchemaVersion, SidecarPayload,
 };
 
 /// The in-transaction refusal of goal evidence whose memory row the owner
@@ -14,6 +15,24 @@ use crate::{
 /// since the entry gate. The engine answers it with the gate's `not_found`
 /// code; storage does not say which memory, so the answer names none.
 pub const EVIDENCE_DOES_NOT_EXIST: &str = "evidence does not exist";
+
+/// The refusal of a set whose `follows` names no Achieved Goal series of its
+/// owner. It does not say whether the series exists.
+pub const FOLLOWS_NOT_DECLARABLE: &str = "follows must name an Achieved goal of this space";
+
+/// The refusal of a decomposition whose shared topology declares
+/// prerequisites: each child declares its own
+/// (`Proxiima.Goals.prerequisiteRevision`).
+pub const DECOMPOSE_PREREQUISITES_PER_CHILD: &str =
+    "a decomposition declares prerequisites on each child";
+
+/// Whether a set may follow up a series whose current head, among its
+/// owner's Goals, is in `head` (`None` when there is none):
+/// `Proxiima.Goals.followDeclarable`.
+#[must_use]
+pub const fn follow_declarable(head: Option<GoalState>) -> bool {
+    matches!(head, Some(GoalState::Achieved))
+}
 
 /// The lifecycle state of a Goal version: `Proxiima.Goals.GoalState`.
 #[derive(
@@ -125,7 +144,8 @@ impl std::str::FromStr for GoalState {
 }
 
 /// A plain lifecycle transition. Pause alone carries a queued-work disposition
-/// and the caller's reason.
+/// and the caller's reason; abandon alone carries an optional note
+/// (`Proxiima.Goals.mayCarryNote`), which is never evidence.
 ///
 /// Achievement has a dedicated write that may carry evidence.
 ///
@@ -164,7 +184,8 @@ pub enum GoalTransitionKind {
     /// Paused to Active.
     Resume,
     /// Active, `InProgress`, or Paused to Abandoned; refused while a decompose child is open.
-    Abandon,
+    /// `note` says why, stored with the abandoned version.
+    Abandon { note: Option<GoalNote> },
 }
 
 impl GoalTransitionKind {
@@ -175,7 +196,7 @@ impl GoalTransitionKind {
             Self::Start => GoalState::InProgress,
             Self::Release | Self::Resume => GoalState::Active,
             Self::Pause { .. } => GoalState::Paused,
-            Self::Abandon => GoalState::Abandoned,
+            Self::Abandon { .. } => GoalState::Abandoned,
         }
     }
 
@@ -187,15 +208,20 @@ impl GoalTransitionKind {
             | (Self::Release, GoalState::InProgress)
             | (Self::Pause { .. }, GoalState::Active | GoalState::InProgress)
             | (Self::Resume, GoalState::Paused)
-            | (Self::Abandon, GoalState::Active | GoalState::InProgress | GoalState::Paused) => {
-                Some(self.next_state())
-            }
+            | (
+                Self::Abandon { .. },
+                GoalState::Active | GoalState::InProgress | GoalState::Paused,
+            ) => Some(self.next_state()),
             (Self::Start, GoalState::InProgress | GoalState::Paused)
             | (Self::Release, GoalState::Active | GoalState::Paused)
             | (Self::Pause { .. }, GoalState::Paused)
             | (Self::Resume, GoalState::Active | GoalState::InProgress)
             | (
-                Self::Start | Self::Release | Self::Pause { .. } | Self::Resume | Self::Abandon,
+                Self::Start
+                | Self::Release
+                | Self::Pause { .. }
+                | Self::Resume
+                | Self::Abandon { .. },
                 GoalState::Achieved | GoalState::Abandoned,
             ) => None,
         }
@@ -212,7 +238,7 @@ impl From<GoalTransitionKind> for GoalChange {
                 reason: Some(reason),
             },
             GoalTransitionKind::Resume => Self::Resume,
-            GoalTransitionKind::Abandon => Self::Abandon,
+            GoalTransitionKind::Abandon { .. } => Self::Abandon,
         }
     }
 }
@@ -390,12 +416,22 @@ impl GoalDependencyRef {
     }
 }
 
-/// The exact motivating Perspectives, dependency Goals and evidence a Goal declares.
+/// The exact motivating Perspectives, dependency Goals and evidence a Goal
+/// declares, and the Goal series it waits on before it starts.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct GoalTopologyWrite {
     motivated_by: Vec<GoalMotivationRef>,
     dependencies: Vec<GoalDependencyRef>,
     evidence: Vec<GoalEvidenceRef>,
+    /// Absent when empty, so a topology without prerequisites keeps the
+    /// bytes earlier releases stored for it.
+    #[serde(skip_serializing_if = "GoalPrerequisites::is_empty")]
+    prerequisites: GoalPrerequisites,
+    /// The Achieved Goal series a new Goal follows up
+    /// (`Proxiima.Goals.followRevision`). Only a set declares one; absent
+    /// when none, so a topology without it keeps its earlier bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    follows: Option<GoalHandle>,
 }
 
 #[derive(serde::Deserialize)]
@@ -403,6 +439,10 @@ struct GoalTopologyWire {
     motivated_by: Vec<GoalMotivationRef>,
     dependencies: Vec<GoalDependencyRef>,
     evidence: Vec<GoalEvidenceRef>,
+    #[serde(default)]
+    prerequisites: GoalPrerequisites,
+    #[serde(default)]
+    follows: Option<GoalHandle>,
 }
 
 impl<'de> serde::Deserialize<'de> for GoalTopologyWrite {
@@ -412,6 +452,11 @@ impl<'de> serde::Deserialize<'de> for GoalTopologyWrite {
     {
         let wire = GoalTopologyWire::deserialize(deserializer)?;
         Self::new(wire.motivated_by, wire.dependencies, wire.evidence)
+            .map(|topology| {
+                topology
+                    .with_prerequisites(wire.prerequisites)
+                    .with_follows(wire.follows)
+            })
             .map_err(serde::de::Error::custom)
     }
 }
@@ -455,7 +500,37 @@ impl GoalTopologyWrite {
             motivated_by: normalized_motivated_by,
             dependencies,
             evidence,
+            prerequisites: GoalPrerequisites::default(),
+            follows: None,
         })
+    }
+
+    /// The Achieved Goal series a new Goal follows up, replacing any named
+    /// (`Proxiima.Goals.followRevision`). Only a set may name one: storage
+    /// refuses it on a decomposition's children, and every later version of
+    /// the series keeps what its set named.
+    #[must_use]
+    pub fn with_follows(mut self, follows: Option<GoalHandle>) -> Self {
+        self.follows = follows;
+        self
+    }
+
+    #[must_use]
+    pub const fn follows(&self) -> Option<GoalHandle> {
+        self.follows
+    }
+
+    /// The Goal series this Goal waits on before it starts
+    /// (`Proxiima.Goals.prerequisiteRevision`), replacing any it held.
+    #[must_use]
+    pub fn with_prerequisites(mut self, prerequisites: GoalPrerequisites) -> Self {
+        self.prerequisites = prerequisites;
+        self
+    }
+
+    #[must_use]
+    pub const fn prerequisites(&self) -> &GoalPrerequisites {
+        &self.prerequisites
     }
 
     #[must_use]
@@ -465,16 +540,20 @@ impl GoalTopologyWrite {
 
     /// Whether this topology names committed state
     /// (`Proxiima.Authentication.SystemPower`'s `cite`): a dependency, a
-    /// remote evidence pin, or a motivation or evidence item `written` does
-    /// not hold (the same unit wrote those).
+    /// prerequisite or followed series, a remote evidence pin, or a motivation or
+    /// evidence item `written` does not hold (the same unit wrote those).
     pub(crate) fn names_committed(&self, written: &[MemoryId]) -> bool {
         let Self {
             motivated_by,
             dependencies,
             evidence,
+            prerequisites,
+            follows,
         } = self;
         let unwritten = |memory: MemoryId| !written.contains(&memory);
         !dependencies.is_empty()
+            || !prerequisites.is_empty()
+            || follows.is_some()
             || motivated_by
                 .iter()
                 .any(|motivation| unwritten(motivation.perspective_id()))
@@ -667,6 +746,9 @@ pub struct AchieveGoalAtomicRequest<'a> {
     pub request_id: IdempotencyKey,
     pub context: GoalAtomicContext<'a>,
     pub evidence: Vec<GoalEvidenceRef>,
+    /// What the achiever said, stored with the Achieved version. Never
+    /// evidence: it names nothing and pins nothing.
+    pub note: Option<GoalNote>,
 }
 
 #[derive(Debug, Clone)]
@@ -681,12 +763,18 @@ pub struct ModifyGoalAtomicRequest<'a> {
     /// (`Proxiima.Goals.evidenceStatement`).
     pub evidence: Option<Vec<GoalEvidenceRef>>,
     pub motivated_by: Option<Vec<GoalMotivationRef>>,
+    /// `Some` replaces the prerequisites, `[]` clears them; `None` keeps the
+    /// prior version's (`Proxiima.Goals.prerequisiteRevision`).
+    pub prerequisites: Option<GoalPrerequisites>,
 }
 
 #[derive(Debug)]
 pub struct ChildGoalDraft {
     pub payload: GoalPayloadWrite,
     pub evidence: Vec<GoalEvidenceRef>,
+    /// The Goal series this child waits on before it starts. A
+    /// decomposition's shared topology declares none.
+    pub prerequisites: GoalPrerequisites,
     pub request_id: IdempotencyKey,
 }
 
@@ -885,11 +973,33 @@ mod goal_state_matrix_tests {
         let rows: Vec<Vector> = serde_json::from_value(vectors["Proxiima.Goals.lifecycle"].clone())
             .expect("the ledger emits the lifecycle");
         let mut replayed = 0;
+        let mut recorded = 0;
         for Vector {
             input: (prior, event),
             out,
         } in rows
         {
+            let expected = match &out {
+                Outcome::Ok(next) => Some(*next),
+                Outcome::Error(Refusal::WrongState) => None,
+            };
+            // A recorded change after a version in `prior` of its series; a
+            // decomposition's step is its parent's, which no child records.
+            let change = match &event {
+                Event::Set => Some(crate::GoalChangeKind::Set),
+                Event::Decompose => None,
+                Event::Modify => Some(crate::GoalChangeKind::Modify),
+                Event::Start => Some(crate::GoalChangeKind::Start),
+                Event::Release => Some(crate::GoalChangeKind::Release),
+                Event::Pause(_) => Some(crate::GoalChangeKind::Pause),
+                Event::Resume => Some(crate::GoalChangeKind::Resume),
+                Event::Achieve => Some(crate::GoalChangeKind::Achieve),
+                Event::Abandon => Some(crate::GoalChangeKind::Abandon),
+            };
+            if let Some(change) = change {
+                assert_eq!(change.after(prior), expected, "{prior} recorded {change:?}");
+                recorded += 1;
+            }
             let kind = match event {
                 Event::Start => GoalTransitionKind::Start,
                 Event::Release => GoalTransitionKind::Release,
@@ -898,12 +1008,8 @@ mod goal_state_matrix_tests {
                     reason: PauseReason::new("blocked").expect("valid reason"),
                 },
                 Event::Resume => GoalTransitionKind::Resume,
-                Event::Abandon => GoalTransitionKind::Abandon,
+                Event::Abandon => GoalTransitionKind::Abandon { note: None },
                 Event::Set | Event::Decompose | Event::Modify | Event::Achieve => continue,
-            };
-            let expected = match out {
-                Outcome::Ok(next) => Some(next),
-                Outcome::Error(Refusal::WrongState) => None,
             };
             assert_eq!(kind.from_state(prior), expected, "{prior} {kind:?}");
             replayed += 1;
@@ -912,6 +1018,11 @@ mod goal_state_matrix_tests {
             replayed,
             ALL.len() * 6,
             "start, release, pause twice, resume and abandon per state"
+        );
+        assert_eq!(
+            recorded,
+            ALL.len() * 9,
+            "every event but a decomposition per state, pause twice"
         );
     }
 
@@ -1041,6 +1152,42 @@ mod goal_display_tests {
             if let Ok(reason) = reason_result {
                 assert_eq!(reason.as_str(), reason_text);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod follow_tests {
+    use super::{GoalState, follow_declarable};
+
+    // `Proxiima.Goals.followDeclarable`.
+    #[test]
+    fn follow_declaration_matches_ledger_vectors() {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        enum Head {
+            State([GoalState; 1]),
+            Unreadable,
+        }
+        #[derive(serde::Deserialize)]
+        struct Vector {
+            #[serde(rename = "in")]
+            heads: [Head; 1],
+            out: bool,
+        }
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/ledger_vectors.json"))
+                .expect("ledger vectors are valid JSON");
+        let rows: Vec<Vector> =
+            serde_json::from_value(vectors["Proxiima.Goals.followDeclarable"].clone())
+                .expect("the ledger emits every head");
+        assert_eq!(rows.len(), 6);
+        for Vector { heads: [head], out } in rows {
+            let head = match head {
+                Head::State([state]) => Some(state),
+                Head::Unreadable => None,
+            };
+            assert_eq!(follow_declarable(head), out, "{head:?}");
         }
     }
 }

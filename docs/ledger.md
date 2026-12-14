@@ -3634,6 +3634,39 @@ stateDiagram-v2
 - carry
 - replace
 
+**Prerequisite head**: What a prerequisite's current head shows its dependent's reader or writer: a state, or nothing for a series that is gone, of another owner, or that the reader cannot read.
+
+- state
+- unreadable
+
+**Readiness**: Whether explicit prerequisites let a Goal start, kept apart from its own lifecycle state.
+
+- ready: Every prerequisite is Achieved, or none is declared.
+- waiting: A prerequisite is still Active, InProgress or Paused.
+- blocked: A prerequisite is Abandoned, gone or unreadable: only a revision that removes or replaces it lets the Goal start.
+
+**Prerequisite relation**: How a declared prerequisite stands to the Goal that would wait on it, read from the owner's current heads: the Goal's own series, one of its descendants through decomposition, a series that reaches the Goal through what each series waits on (its prerequisites and its children), or none of these.
+
+- own
+- descendant
+- reachesWaiter
+- unrelated
+
+**Carried check**: What an owner import or a schema evolution checks of an owner's Goal rows, beside rows, references and pins.
+
+- heads: The heads the rows leave, exactly as a live write keeps them (`prerequisiteRelationAdmitted`).
+- revisions: Each version's recorded change against its state (`changeLeaves`).
+- lineage: Each version's series, parent and follow-up.
+- beforeFacts: Some order of commits meets the before-facts: what the rows prove committed before what.
+- endedWaits: While ended waits are held, one of them has predecessors that keep the heads rule, and is discarded (`Causa.Prerequisites.written_history_discards_every_end`).
+- starts: Each recorded start found its prerequisites Achieved (`startAdmitted`).
+- forest: No open head stands under an Achieved or Abandoned parent head (`Causa.GoalForestInv.noOpenUnderClosed`), read from the heads alone.
+
+**Achieve route**: The rule an achievement is admitted by for its writer: administration of the owner, which the write takes whenever the writer holds it, or else the writer's own Goal route.
+
+- owner
+- goal
+
 **Evidence statement**: What a Goal version states about the evidence of its series.
 
 - silent: Names nothing: the evidence in force stays.
@@ -3683,9 +3716,10 @@ stateDiagram-v2
 - conflict
 - retry
 
-**Admission step**: The steps of Goal revision persistence, from owner fencing to target revalidation.
+**Admission step**: The steps of Goal revision persistence, from owner fencing to target revalidation. The owner fence comes before a set, modify or decomposition admits the series it names as prerequisites, so a whole-owner erase either commits before the admission reads the heads or waits for the write's commit and erases what it wrote.
 
 - fenceOwners
+- admitRelations
 - reserveFactIdentity
 - lockMemoryHandles
 - lockLifecycleUnion
@@ -3710,6 +3744,19 @@ stateDiagram-v2
 - withinBound
 - oversized
 
+**Head cause**: Why a Goal series' current head moved, as the host's goal-head port receives it: an ordinary write names its event; an import, a schema evolution and an erasure are told apart from every write.
+
+- write
+- import
+- evolution
+- erasure
+
+**Head step**: How a head-moving step ends before its transaction commits.
+
+- moved: Admitted, with the head row written and every guard passed.
+- replay: An idempotent replay answers the original write and moves nothing.
+- refused: A guard refused the step, which rolls back.
+
 **birth state** = Active: Set and decomposition start each new series here.
 
 **title max** = 240: The largest trimmed Goal title in characters.
@@ -3724,13 +3771,19 @@ stateDiagram-v2
 
 **decompose child prefix** = "goal\_decompose": The prefix of each child request key, followed by the root key and zero-based index.
 
+**carried history** = \[heads, revisions, lineage, beforeFacts, endedWaits, starts, forest]: An owner import judges the owner it imports, and a schema evolution each owner it touches, by these checks in this order, the first refusal refusing the whole: the heads exactly, and the history the rows carry by checks necessary for some order of commits to have left them, the ended waits judged only once the heads passed; a refusal proves no order of commits leaves the rows, and a pass certifies neither an order nor that a store wrote them. An evolution first checks every Goal's parent and lifecycle, and that no open head stands under a closed one, over the whole store, a precondition beside these per-owner checks.
+
+**change note max** = 1000: The largest trimmed note on an achieve or an abandon in characters.
+
+**change record** = "goal.change\_kind": Each Goal version records the change that wrote it, with a pause's disposition and reason and a closing note, in its own row and in the transaction that writes it, whether or not a change Fact is published, so its history needs no event consumer. A version stored before this rule reads as unrecorded: its change is not guessed and no text is copied into it from elsewhere.
+
 **evidence declaration** = "goal.evidence\_t": Each Goal version's row pins only the evidence its own request declared, as `Causa.goal_evidence` and `Causa.goalDeclaredTargetIds` project it; a read of a version shows `Causa.replayEvidence` over its series up to that version.
 
 **motivation declaration** = "goal.motivated\_by": The authoritative field behind the reverse index, with targets governed by `Causa.goal_motivations_valid`.
 
 **operator authorship** = "system\_operator": Operators use their authorship category in the durable command and its replay identity.
 
-**admission order** = \[fenceOwners, reserveFactIdentity, lockMemoryHandles, lockLifecycleUnion, lockGoalHeads, revalidateTargets]: Goal revision persistence steps, in order.
+**admission order** = \[fenceOwners, admitRelations, reserveFactIdentity, lockMemoryHandles, lockLifecycleUnion, lockGoalHeads, revalidateTargets]: Goal revision persistence steps, in order.
 
 | goal state | is open | terminal | state label |
 | --- | --- | --- | --- |
@@ -3808,49 +3861,207 @@ stateDiagram-v2
 | Abandoned | achieve | refused: wrongState |
 | Abandoned | abandon | refused: wrongState |
 
-| event | command effect | prompt revision | parent revision | may declare evidence | change fields |
-| --- | --- | --- | --- | --- | --- |
-| set | additive (nonIdempotent) | replace | replace | yes | plain |
-| decompose | additive (idempotent) | replace | replace | yes | parent |
-| modify | additive (nonIdempotent) | replace | carry | yes | plain |
-| start | additive (nonIdempotent) | carry | carry | no | plain |
-| release | additive (nonIdempotent) | carry | carry | no | plain |
-| pause (keep) | destructive (nonIdempotent) | carry | carry | no | pause |
-| pause (discard) | destructive (nonIdempotent) | carry | carry | no | pause |
-| resume | additive (nonIdempotent) | carry | carry | no | plain |
-| achieve | additive (nonIdempotent) | carry | carry | yes | plain |
-| abandon | destructive (nonIdempotent) | carry | carry | no | plain |
+| event | command effect | prompt revision | parent revision | may carry note | follow revision | may declare evidence | change fields |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| set | additive (nonIdempotent) | replace | replace | no | replace | yes | plain |
+| decompose | additive (idempotent) | replace | replace | no | replace | yes | parent |
+| modify | additive (nonIdempotent) | replace | carry | no | carry | yes | plain |
+| start | additive (nonIdempotent) | carry | carry | no | carry | no | plain |
+| release | additive (nonIdempotent) | carry | carry | no | carry | no | plain |
+| pause (keep) | destructive (nonIdempotent) | carry | carry | no | carry | no | pause |
+| pause (discard) | destructive (nonIdempotent) | carry | carry | no | carry | no | pause |
+| resume | additive (nonIdempotent) | carry | carry | no | carry | no | plain |
+| achieve | additive (nonIdempotent) | carry | carry | yes | carry | yes | plain |
+| abandon | destructive (nonIdempotent) | carry | carry | yes | carry | no | plain |
 
 - command effect: The effect each Goal command declares as its own tool action: pause may drop queued work and abandon ends the series, so both are destructive; only decomposition, whose key is required, replays a keyless resend.
 - prompt revision: Declaring writes supply a prompt and lifecycle changes carry the stored prompt byte for byte.
 - parent revision: A child keeps the parent series chosen at birth alongside its exact parent dependency under `Causa.GoalStep`.
+- may carry note: Only an achieve or an abandon may carry a note. The note belongs to the version that change writes; it names nothing, pins nothing and is never evidence.
+- follow revision: A Goal follows up at most one Goal series, named at its set: a decomposition's child names none, and every later version keeps what the set named, so no change can add, move or drop it.
 - may declare evidence: Which Goal operations can supply an evidence statement, always optional.
 - change fields: Decomposition alone carries the parent revision and pause alone carries a pending disposition and reason.
 
-| event | supplied | evidence statement |
-| --- | --- | --- |
-| set | yes | revise |
-| set | no | revise |
-| decompose | yes | revise |
-| decompose | no | revise |
-| modify | yes | revise |
-| modify | no | silent |
-| start | yes | silent |
-| start | no | silent |
-| release | yes | silent |
-| release | no | silent |
-| pause (keep) | yes | silent |
-| pause (keep) | no | silent |
-| pause (discard) | yes | silent |
-| pause (discard) | no | silent |
-| resume | yes | silent |
-| resume | no | silent |
-| achieve | yes | append |
-| achieve | no | append |
-| abandon | yes | silent |
-| abandon | no | silent |
+| event | supplied | prerequisite revision | evidence statement |
+| --- | --- | --- | --- |
+| set | yes | replace | revise |
+| set | no | replace | revise |
+| decompose | yes | replace | revise |
+| decompose | no | replace | revise |
+| modify | yes | replace | revise |
+| modify | no | carry | silent |
+| start | yes | carry | silent |
+| start | no | carry | silent |
+| release | yes | carry | silent |
+| release | no | carry | silent |
+| pause (keep) | yes | carry | silent |
+| pause (keep) | no | carry | silent |
+| pause (discard) | yes | carry | silent |
+| pause (discard) | no | carry | silent |
+| resume | yes | carry | silent |
+| resume | no | carry | silent |
+| achieve | yes | carry | append |
+| achieve | no | carry | append |
+| abandon | yes | carry | silent |
+| abandon | no | carry | silent |
 
+- prerequisite revision: The Goal series a version waits on before it starts, named by stable series handles of its own owner: set and decomposition declare them at birth (none when omitted), a modify that supplies a list replaces them (`[]` clears), and a modify that omits them and every lifecycle change carry them.
 - evidence statement: The statement each Goal change makes; `supplied` says the request carries an evidence list, an empty one included.
+
+| prerequisite head | prerequisite readiness | prerequisite declarable | follow declarable |
+| --- | --- | --- | --- |
+| state (Active) | waiting | yes | no |
+| state (InProgress) | waiting | yes | no |
+| state (Paused) | waiting | yes | no |
+| state (Achieved) | ready | yes | yes |
+| state (Abandoned) | blocked | no | no |
+| unreadable | blocked | no | no |
+
+- prerequisite readiness: Only Achieved satisfies a prerequisite.
+- prerequisite declarable: A declaration may name a series whose head is open or Achieved; an Abandoned, gone or unreadable one is refused, so only a deliberate revision removes or replaces it.
+- follow declarable: A set may follow up a series of its own owner whose current head is Achieved, read in the set's admission before the series it waits on (`prerequisiteDeclarable`), so both hold at their later read; an open, Abandoned, gone or unreadable one is refused. Following up grants nothing, waits on nothing and reopens nothing.
+
+| readiness | readiness | combine readiness |
+| --- | --- | --- |
+| ready | ready | ready |
+| ready | waiting | waiting |
+| ready | blocked | blocked |
+| waiting | ready | waiting |
+| waiting | waiting | waiting |
+| waiting | blocked | blocked |
+| blocked | ready | blocked |
+| blocked | waiting | blocked |
+| blocked | blocked | blocked |
+
+- combine readiness: All-of readiness, folded from `ready` over each prerequisite's readiness: a blocked prerequisite outweighs a waiting one.
+
+| readiness | start admitted | readiness label |
+| --- | --- | --- |
+| ready | yes | "Ready" |
+| waiting | no | "Waiting" |
+| blocked | no | "Blocked" |
+
+- start admitted: `start` admits a Goal only when its prerequisites are ready, checked against current heads where the start commits; set, decompose, modify and the other changes ignore readiness.
+- readiness label: The readiness label projected on Goal reads.
+
+| prerequisite relation | prerequisite relation admitted |
+| --- | --- |
+| own | no |
+| descendant | no |
+| reachesWaiter | no |
+| unrelated | yes |
+
+- prerequisite relation admitted: A declaration names neither the Goal's own series, nor a series that reaches the Goal, which would close a cycle (an ancestor reaches it through its children), nor one through which the Goal, or a Goal already depending on it, would depend on its own descendant, directly or through other Goals (`Causa.Prerequisites.admitted_prerequisites_depend_on_no_descendant`); only an unrelated series is admitted.
+
+| event | goal state | change leaves |
+| --- | --- | --- |
+| set | Active | yes |
+| set | InProgress | no |
+| set | Paused | no |
+| set | Achieved | no |
+| set | Abandoned | no |
+| decompose | Active | yes |
+| decompose | InProgress | no |
+| decompose | Paused | no |
+| decompose | Achieved | no |
+| decompose | Abandoned | no |
+| modify | Active | yes |
+| modify | InProgress | yes |
+| modify | Paused | no |
+| modify | Achieved | no |
+| modify | Abandoned | no |
+| start | Active | no |
+| start | InProgress | yes |
+| start | Paused | no |
+| start | Achieved | no |
+| start | Abandoned | no |
+| release | Active | yes |
+| release | InProgress | no |
+| release | Paused | no |
+| release | Achieved | no |
+| release | Abandoned | no |
+| pause (keep) | Active | no |
+| pause (keep) | InProgress | no |
+| pause (keep) | Paused | yes |
+| pause (keep) | Achieved | no |
+| pause (keep) | Abandoned | no |
+| pause (discard) | Active | no |
+| pause (discard) | InProgress | no |
+| pause (discard) | Paused | yes |
+| pause (discard) | Achieved | no |
+| pause (discard) | Abandoned | no |
+| resume | Active | yes |
+| resume | InProgress | no |
+| resume | Paused | no |
+| resume | Achieved | no |
+| resume | Abandoned | no |
+| achieve | Active | no |
+| achieve | InProgress | no |
+| achieve | Paused | no |
+| achieve | Achieved | yes |
+| achieve | Abandoned | no |
+| abandon | Active | no |
+| abandon | InProgress | no |
+| abandon | Paused | no |
+| abandon | Achieved | no |
+| abandon | Abandoned | yes |
+
+- change leaves: The states a version a change wrote can stand in: those the lifecycle admits that change into from some state, a decomposition's being its child's. A stored change and its version's state agree on this wherever the version comes from, a write, an import or a schema evolution, so a recorded `start` stands only on an InProgress version and a recorded `pause` only on a Paused one. An unrecorded version names no change and is held to nothing here.
+
+| reads this | reads other | relation shown |
+| --- | --- | --- |
+| yes | yes | yes |
+| yes | no | no |
+| no | yes | no |
+| no | no | no |
+
+- relation shown: A relation between two Goal series reaches a reader only when the reader reads both ends: a read shows the other end of a follow-up, in either direction, only when it can read that series, and says nothing about one it cannot.
+
+| goal state | head | children closed | closable |
+| --- | --- | --- | --- |
+| Active | yes | yes | yes |
+| Active | yes | no | no |
+| Active | no | yes | no |
+| Active | no | no | no |
+| InProgress | yes | yes | yes |
+| InProgress | yes | no | no |
+| InProgress | no | yes | no |
+| InProgress | no | no | no |
+| Paused | yes | yes | no |
+| Paused | yes | no | no |
+| Paused | no | yes | no |
+| Paused | no | no | no |
+| Achieved | yes | yes | no |
+| Achieved | yes | no | no |
+| Achieved | no | yes | no |
+| Achieved | no | no | no |
+| Abandoned | yes | yes | no |
+| Abandoned | yes | no | no |
+| Abandoned | no | yes | no |
+| Abandoned | no | no | no |
+
+- closable: Whether a Goal version can be closed by achievement now: it is its series' current head, Active or InProgress, and every child series is closed, those its reader cannot see included.
+
+| closable | achieve route | admitted | grant works | completion offered |
+| --- | --- | --- | --- | --- |
+| yes | owner | yes | yes | yes |
+| yes | owner | yes | no | yes |
+| yes | owner | no | yes | no |
+| yes | owner | no | no | no |
+| yes | goal | yes | yes | yes |
+| yes | goal | yes | no | no |
+| yes | goal | no | yes | no |
+| yes | goal | no | no | no |
+| no | owner | yes | yes | no |
+| no | owner | yes | no | no |
+| no | owner | no | yes | no |
+| no | owner | no | no | no |
+| no | goal | yes | yes | no |
+| no | goal | yes | no | no |
+| no | goal | no | yes | no |
+| no | goal | no | no | no |
+
+- completion offered: A Goal read offers its reader the achievement of the exact version it shows when that version is closable and the route the write would take admits the reader: on the owner route the owner gate and, for a role held through stored Group membership, that membership met with the sealed role still administering the owner, as the write reads it again where it commits (`Proxiima.OwnerAuthority.recheckedAtCommit`); on the Goal route an admitted principal holding a current Goal grant that works the Goal. Nothing is read per Goal and no new right is made: `false` names no reason, no hidden child and no count, and `true` authorizes nothing, since the write checks every condition again where it commits.
 
 | achieved | non empty | cleared | row statement |
 | --- | --- | --- | --- |
@@ -3956,13 +4167,114 @@ stateDiagram-v2
 
 - recall active goal: Recall includes unmotivated Active or InProgress Goals and Active or InProgress Goals motivated by a recalled Perspective head.
 
+| head cause | prior | current | head move shape |
+| --- | --- | --- | --- |
+| write (set) | yes | yes | no |
+| write (set) | yes | no | no |
+| write (set) | no | yes | yes |
+| write (set) | no | no | no |
+| write (decompose) | yes | yes | no |
+| write (decompose) | yes | no | no |
+| write (decompose) | no | yes | yes |
+| write (decompose) | no | no | no |
+| write (modify) | yes | yes | yes |
+| write (modify) | yes | no | no |
+| write (modify) | no | yes | no |
+| write (modify) | no | no | no |
+| write (start) | yes | yes | yes |
+| write (start) | yes | no | no |
+| write (start) | no | yes | no |
+| write (start) | no | no | no |
+| write (release) | yes | yes | yes |
+| write (release) | yes | no | no |
+| write (release) | no | yes | no |
+| write (release) | no | no | no |
+| write (pause (keep)) | yes | yes | yes |
+| write (pause (keep)) | yes | no | no |
+| write (pause (keep)) | no | yes | no |
+| write (pause (keep)) | no | no | no |
+| write (pause (discard)) | yes | yes | yes |
+| write (pause (discard)) | yes | no | no |
+| write (pause (discard)) | no | yes | no |
+| write (pause (discard)) | no | no | no |
+| write (resume) | yes | yes | yes |
+| write (resume) | yes | no | no |
+| write (resume) | no | yes | no |
+| write (resume) | no | no | no |
+| write (achieve) | yes | yes | yes |
+| write (achieve) | yes | no | no |
+| write (achieve) | no | yes | no |
+| write (achieve) | no | no | no |
+| write (abandon) | yes | yes | yes |
+| write (abandon) | yes | no | no |
+| write (abandon) | no | yes | no |
+| write (abandon) | no | no | no |
+| import | yes | yes | no |
+| import | yes | no | no |
+| import | no | yes | yes |
+| import | no | no | no |
+| evolution | yes | yes | yes |
+| evolution | yes | no | yes |
+| evolution | no | yes | yes |
+| evolution | no | no | no |
+| erasure | yes | yes | no |
+| erasure | yes | no | yes |
+| erasure | no | yes | no |
+| erasure | no | no | no |
+
+- head move shape: Whether a head move of a cause may name a prior head and a current head. A set or a decomposition starts a series and an import brings one in, so neither has a prior; every other write moves a head that stays; an erasure removes whole series only, so it never leaves a head; an evolution replaces a head, starts a target series or retires a source one. No move names neither.
+
+| head step | head port called |
+| --- | --- |
+| moved | yes |
+| replay | no |
+| refused | no |
+
+- head port called: The goal-head port runs once for a step that moved a head, on that step's own transaction after its guards and before its commit, so its failure rolls back the move and the host's writes together; a replay or a refusal never calls it, and no outbox, delivery or clock stands between the move and the host. Moves of one series commit in a chain, each naming as prior the head the one before it left, so a host orders each against its own log by comparing its prior with the head it keeps (`Causa.HeadMoves.chained_append`, `Causa.HeadMoves.swapped_moves_do_not_chain`).
+
 ✗ **achieve needs an achieved child**, rejected: An abandoned child leaves the parent free to close.
 
 `Proxiima.Goals.GoalState.Abandoned.isOpen = false`
 
+✓ **abandoned prerequisite never starts**: An Abandoned prerequisite keeps its dependent from starting whatever the others say.
+
+`∀ (r : Proxiima.Goals.Readiness), Proxiima.Goals.startAdmitted (Proxiima.Goals.combineReadiness r (Proxiima.Goals.prerequisiteReadiness (Proxiima.Goals.PrerequisiteHead.state Proxiima.Goals.GoalState.Abandoned))) = false`
+
+✓ **noted changes are terminal**: A note closes its series: only a terminal change carries one.
+
+`∀ (e : Proxiima.Goals.Event), Proxiima.Goals.mayCarryNote e = true → e = Proxiima.Goals.Event.achieve ∨ e = Proxiima.Goals.Event.abandon`
+
+✓ **change leaves is lifecycle**: The table is the lifecycle's: a set stands where a series starts, and any other change in a state exactly when some state admits it into that one.
+
+`∀ (e : Proxiima.Goals.Event) (s : Proxiima.Goals.GoalState), Proxiima.Goals.changeLeaves e s = true ↔ e = Proxiima.Goals.Event.set ∧ s = Proxiima.Goals.birthState ∨ Proxiima.Goals.lifecycle Proxiima.Goals.GoalState.Active e = Except.ok s ∨ Proxiima.Goals.lifecycle Proxiima.Goals.GoalState.InProgress e = Except.ok s ∨ Proxiima.Goals.lifecycle Proxiima.Goals.GoalState.Paused e = Except.ok s ∨ Proxiima.Goals.lifecycle Proxiima.Goals.GoalState.Achieved e = Except.ok s ∨ Proxiima.Goals.lifecycle Proxiima.Goals.GoalState.Abandoned e = Except.ok s`
+
+✓ **start never leaves active**: A recorded `start` never stands on an Active version.
+
+`Proxiima.Goals.changeLeaves Proxiima.Goals.Event.start Proxiima.Goals.GoalState.Active = false`
+
+✓ **follow declarable outlasts lifecycle**: A follow-up read declarable stays so through any change its series can take, since Achieved takes none: a set that reads it before its prerequisites holds both where they are read.
+
+`∀ (s s' : Proxiima.Goals.GoalState) (e : Proxiima.Goals.Event), Proxiima.Goals.followDeclarable (Proxiima.Goals.PrerequisiteHead.state s) = true → Proxiima.Goals.lifecycle s e = Except.ok s' → Proxiima.Goals.followDeclarable (Proxiima.Goals.PrerequisiteHead.state s') = true`
+
+✓ **closable admits achieve**: A closable version is one the lifecycle lets an achieve close.
+
+`∀ (s : Proxiima.Goals.GoalState), Proxiima.Goals.closable s true true = true → Proxiima.Goals.lifecycle s Proxiima.Goals.Event.achieve = Except.ok Proxiima.Goals.GoalState.Achieved`
+
+✓ **paused never closable**: A paused Goal is never closable, whatever its children.
+
+`∀ (head childrenClosed : Bool), Proxiima.Goals.closable Proxiima.Goals.GoalState.Paused head childrenClosed = false`
+
+✓ **offered only when closable**: Completion is offered only for a closable version.
+
+`∀ (c : Bool) (r : Proxiima.Goals.AchieveRoute) (a g : Bool), Proxiima.Goals.completionOffered c r a g = true → c = true`
+
 ✓ **evidence stated only where declarable**: Only a change that may declare evidence states any.
 
 `∀ (e : Proxiima.Goals.Event) (supplied : Bool), Proxiima.Goals.evidenceStatement e supplied ≠ Proxiima.Goals.EvidenceStatement.silent → Proxiima.Goals.mayDeclareEvidence e = true`
+
+✓ **every head move names a head**: No admitted move names neither a prior nor a current head.
+
+`∀ (c : Proxiima.Goals.HeadCause), Proxiima.Goals.headMoveShape c false false = false`
 
 ## Holder caps
 
@@ -7723,6 +8035,8 @@ stateDiagram-v2
 - admissionTables
 - sortedSourceSchemaKeys
 - ownerRouteLocks
+- sourceGoalHeads
+- ownerRelationLocks
 
 **Erase fence**: The fences acquired by erase where it serializes with evolution, with a purge batch and with every holder of the Owner's fence.
 
@@ -7771,9 +8085,9 @@ stateDiagram-v2
 
 **collaboration checks** = \[sameAuthorityOnEveryMergeContributor, sameAuthorityOnEachSplitSuccessor, compatibleGeneration]: A cutover carries exact collaboration authority with its generation.
 
-**source fence order** = \[admissionTables, sortedSourceSchemaKeys, ownerRouteLocks]: Evolution locks the admission tables, then the ordered source schema keys, then tries each source Owner's route revision lock shared in ascending order without waiting, before it reads an Owner's rows. A purge holding the lock can wait on a transfer that waits on the admission tables, so a lock not taken rolls the whole migration transaction back to retry.
+**source fence order** = \[admissionTables, sortedSourceSchemaKeys, ownerRouteLocks, sourceGoalHeads, ownerRelationLocks]: Evolution locks the admission tables, then the ordered source schema keys, then tries each source Owner's route revision lock shared in ascending order without waiting, then the head lifecycle lock of each series with a version in a source schema, then each such Goal Owner's relation lock exclusive, each in ascending order without waiting, before it reads an Owner's rows. A purge holding a route lock can wait on a transfer that waits on the admission tables, and a Goal writer holding a head's lock or a relation lock waits on them too. A held readiness read holds its head's lock, and a declaration of a prerequisite or a follow-up holds its Owner's relation lock from before it reads the heads it admits against, each until its transaction ends, so the evolution can neither move a held head nor retire a series a declaration in flight names. A lock not taken rolls the whole migration transaction back to retry.
 
-**route lock retry attempts** = 5: The maximum attempts of a migration transaction whose schema evolution found a source Owner's route revision lock held.
+**route lock retry attempts** = 5: The maximum attempts of a migration transaction whose schema evolution found a source Owner's route revision lock, a source Goal head's lifecycle lock or a source Goal Owner's relation lock held.
 
 **route lock retry delay millis** = 100: The per-attempt multiplier of the route revision lock retry delay, in milliseconds.
 
@@ -9346,6 +9660,8 @@ Causa — Pins
 
 Causa — Goals
 
+### Goal head moves
+
 - Definition **goal text blank char**: Whitespace trimmed by the stored Goal text constraint.
 
 - Definition **goal text nonblank**: Admissibility of a present Goal prompt.
@@ -9516,6 +9832,90 @@ Causa — Goals
 
 `∀ {F : Causa.GoalForest} {h : Causa.Handle}, Causa.GoalForestInv F → ¬Causa.GoalDescends F h h`
 
+✓ **trans** (axioms: none)
+
+`∀ {α : Type} {edge : α → α → Prop} {a b c : α}, Causa.Prerequisites.Reaches edge a b → Causa.Prerequisites.Reaches edge b c → Causa.Prerequisites.Reaches edge a c`
+
+- Definition **with prerequisites**: The waits-on relation `edge` once the Goal `w` also waits on every series `declared` holds.
+
+✓ **through declaration** (axioms: none): A path that may use the new edges either avoids them or runs to `w` and on from one declared series.
+
+`∀ {α : Type} {edge : α → α → Prop} {w : α} {declared : α → Prop} {a b : α}, Causa.Prerequisites.Reaches (Causa.Prerequisites.withPrerequisites edge w declared) a b → Causa.Prerequisites.Reaches edge a b ∨ (a = w ∨ Causa.Prerequisites.Reaches edge a w) ∧ ∃ t, declared t ∧ (b = t ∨ Causa.Prerequisites.Reaches edge t b)`
+
+✓ **admitted prerequisites close no cycle** (axioms: none): `Proxiima.Goals.prerequisiteRelationAdmitted` as a graph property. A declaration the cycle walk admits closes no cycle: when what Goals wait on is acyclic and no declared series is the waiter or reaches it, the relation with the waiter's new prerequisites stays acyclic.
+
+`∀ {α : Type} {edge : α → α → Prop} {w : α} {declared : α → Prop}, (∀ (a : α), ¬Causa.Prerequisites.Reaches edge a a) → (∀ (t : α), declared t → t ≠ w ∧ ¬Causa.Prerequisites.Reaches edge t w) → ∀ (a : α), ¬Causa.Prerequisites.Reaches (Causa.Prerequisites.withPrerequisites edge w declared) a a`
+
+- Definition **depends on**: `a` depends on `d` when a path that starts with one of `a`'s prerequisites (`pre`) reaches `d` through what Goals wait on (`edge`): prerequisites and children. A path that starts with a child edge is not a dependency, so siblings may wait on each other.
+
+✓ **admitted prerequisites depend on no descendant** (axioms: none): `Proxiima.Goals.prerequisiteRelationAdmitted` for dependencies. When no Goal depends on its own descendant (`below d a`), and nothing a declared series reaches is a descendant of the waiter `w` or of a Goal that already depends on `w`, no Goal depends on its own descendant once `w` also waits on the declared series: every new dependency runs through `w`'s new edges.
+
+`∀ {α : Type} {edge pre below : α → α → Prop} {w : α} {declared : α → Prop}, (∀ (a d : α), Causa.Prerequisites.DependsOn edge pre a d → ¬below d a) → (∀ (a t d : α), a = w ∨ Causa.Prerequisites.DependsOn edge pre a w → declared t → d = t ∨ Causa.Prerequisites.Reaches edge t d → ¬below d a) → ∀ (a d : α), Causa.Prerequisites.DependsOn (Causa.Prerequisites.withPrerequisites edge w declared) (Causa.Prerequisites.withPrerequisites pre w declared) a d → ¬below d a`
+
+✓ **mono** (axioms: none): A walk over fewer edges reaches no more: a history judge that counts only the waits its order forces to stand where a declaration read reaches only what the writer's walk there reached, so its refusal is the writer's (`Proxiima.Goals.prerequisiteRelationAdmitted`).
+
+`∀ {α : Type} {fewer more : α → α → Prop}, (∀ (a b : α), fewer a b → more a b) → ∀ {a b : α}, Causa.Prerequisites.Reaches fewer a b → Causa.Prerequisites.Reaches more a b`
+
+✓ **mono** (axioms: none): A dependency over fewer edges is one over more: a declaration such a judge refuses for a Goal depending on its own descendant was refused where it was walked.
+
+`∀ {α : Type} {fewer more fewerPre morePre : α → α → Prop}, (∀ (a b : α), fewer a b → more a b) → (∀ (a b : α), fewerPre a b → morePre a b) → ∀ {a d : α}, Causa.Prerequisites.DependsOn fewer fewerPre a d → Causa.Prerequisites.DependsOn more morePre a d`
+
+- Definition **waits on**: What Goals wait on: their prerequisites `pre` and their children `child`.
+
+- Definition **drop list**: The prerequisites `pre` without the waiter `w`'s list; every child edge, `w`'s included, is in `child`.
+
+✓ **waits on with prerequisites** (axioms: none): Declared prerequisites join what Goals wait on as they join the prerequisites.
+
+`∀ {α : Type} {pre child : α → α → Prop} {w : α} {declared : α → Prop} {a b : α}, Causa.Prerequisites.waitsOn (Causa.Prerequisites.withPrerequisites pre w declared) child a b → Causa.Prerequisites.withPrerequisites (Causa.Prerequisites.waitsOn pre child) w declared a b`
+
+✓ **first** (axioms: none): A path starts with an edge out of its source.
+
+`∀ {α : Type} {edge : α → α → Prop} {a b : α}, Causa.Prerequisites.Reaches edge a b → ∃ c, edge a c`
+
+✓ **revised prerequisites close no cycle** (axioms: none): An edit replaces its waiter's list and nothing else: `w`'s prerequisites are dropped, its children stay and the declared series are added. Walked against what stood with `w`'s children and without its old list, it keeps what Goals wait on acyclic, so every committed state does.
+
+`∀ {α : Type} {pre child : α → α → Prop} {w : α} {declared : α → Prop}, (∀ (a : α), ¬Causa.Prerequisites.Reaches (Causa.Prerequisites.waitsOn pre child) a a) → (∀ (t : α), declared t → t ≠ w ∧ ¬Causa.Prerequisites.Reaches (Causa.Prerequisites.waitsOn (Causa.Prerequisites.dropList pre w) child) t w) → ∀ (a : α), ¬Causa.Prerequisites.Reaches (Causa.Prerequisites.waitsOn (Causa.Prerequisites.withPrerequisites (Causa.Prerequisites.dropList pre w) w declared) child) a a`
+
+✓ **revised prerequisites depend on no descendant** (axioms: none): An edit that keeps its waiter's children leaves no Goal depending on its own descendant (`below d a`) when its walk, against what stood with `w`'s children and without its old list, finds no descendant of `w` or of a Goal depending on `w` past a declared series.
+
+`∀ {α : Type} {pre child below : α → α → Prop} {w : α} {declared : α → Prop}, (∀ (a d : α), Causa.Prerequisites.DependsOn (Causa.Prerequisites.waitsOn pre child) pre a d → ¬below d a) → (∀ (a t d : α), a = w ∨ Causa.Prerequisites.DependsOn (Causa.Prerequisites.waitsOn (Causa.Prerequisites.dropList pre w) child) (Causa.Prerequisites.dropList pre w) a w → declared t → d = t ∨ Causa.Prerequisites.Reaches (Causa.Prerequisites.waitsOn (Causa.Prerequisites.dropList pre w) child) t d → ¬below d a) → ∀ (a d : α), Causa.Prerequisites.DependsOn (Causa.Prerequisites.waitsOn (Causa.Prerequisites.withPrerequisites (Causa.Prerequisites.dropList pre w) w declared) child) (Causa.Prerequisites.withPrerequisites (Causa.Prerequisites.dropList pre w) w declared) a d → ¬below d a`
+
+✓ **born child closes no cycle** (axioms: none): A Goal `k` born under `p` waits on nothing yet, so its parent's edge to it closes no cycle; its own list is then walked against what stands with that edge, through which every ancestor of `p` reaches `k`.
+
+`∀ {α : Type} {edge : α → α → Prop} {p k : α} {declared : α → Prop}, (∀ (a : α), ¬Causa.Prerequisites.Reaches edge a a) → (p ≠ k ∧ ∀ (b : α), ¬edge k b) → (∀ (t : α), declared t → t ≠ k ∧ ¬Causa.Prerequisites.Reaches (Causa.Prerequisites.withPrerequisites edge p fun x => x = k) t k) → ∀ (a : α), ¬Causa.Prerequisites.Reaches (Causa.Prerequisites.withPrerequisites (Causa.Prerequisites.withPrerequisites edge p fun x => x = k) k declared) a a`
+
+- Definition **held lists**: The prerequisites of the waits `held`.
+
+- Definition **held children**: The child edges of the waits `held`.
+
+- Definition **breaks heads**: The waits `held` break the rule every committed state keeps (`Proxiima.Goals.prerequisiteRelationAdmitted`): a cycle through prerequisites and children, or a Goal depending on its own descendant, which needs no cycle.
+
+✓ **mono** (axioms: none): More waits break the rule wherever fewer do (`Causa.Prerequisites.Reaches.mono`, `Causa.Prerequisites.DependsOn.mono`).
+
+`∀ {σ α : Type} {link : σ → Causa.Prerequisites.Wait α} {fewer more : σ → Prop}, (∀ (x : σ), fewer x → more x) → Causa.Prerequisites.BreaksHeads link fewer → Causa.Prerequisites.BreaksHeads link more`
+
+✓ **descendant dependency needs no cycle** (axioms: none): A Goal depends on its own descendant with no cycle: `0` is the parent of `2` and waits on `1`, which waits on `2`.
+
+`have held := fun x => x = Causa.Prerequisites.Wait.parent 0 2 ∨ x = Causa.Prerequisites.Wait.listed 0 1 ∨ x = Causa.Prerequisites.Wait.listed 1 2; Causa.Prerequisites.BreaksHeads id held ∧ ∀ (a : Nat), ¬Causa.Prerequisites.Reaches (Causa.Prerequisites.waitsOn (Causa.Prerequisites.heldLists id held) (Causa.Prerequisites.heldChildren id held)) a a`
+
+- Definition **stood before**: The wait `x` stood in the state the commit at `t` found.
+
+✓ **exists earliest** (axioms: `propext`): A nonempty list has an element whose `key` is least.
+
+`∀ {σ : Type} (key : σ → Nat) (l : List σ), l ≠ [] → ∃ e, e ∈ l ∧ ∀ (x : σ), x ∈ l → key e ≤ key x`
+
+✓ **earliest end is discarded** (axioms: `propext`): Among the ended waits still held, the one that ended first can be discarded: the waits the before-facts put before its end, never-ending ones included, all stood in the state that end found, which kept the rule, and fewer waits keep it too.
+
+`∀ {σ : Type} (h : Causa.Prerequisites.Placed σ) {Bad : (σ → Prop) → Prop}, (∀ (S T : σ → Prop), (∀ (x : σ), S x → T x) → Bad S → Bad T) → (∀ (t : Nat), ¬Bad fun x => h.stoodBefore x t) → ∀ {before : σ → σ → Prop}, (∀ (x e : σ) (t : Nat), before x e → h.stop e = some t → h.start x < t) → ∀ (R : σ → Prop) (ends : List σ), ends ≠ [] → (∀ (x : σ), x ∈ ends → ∃ t, h.stop x = some t) → (∀ (x : σ) (t : Nat), R x → h.stop x = some t → x ∈ ends) → ∃ e, e ∈ ends ∧ ¬Bad fun x => R x ∧ before x e`
+
+✓ **ended waits are discarded** (axioms: `propext`, `Classical.choice`, `Quot.sound`): Whatever was discarded before, a history some order of commits wrote lets the judge discard every ended wait it still holds, for any rule that more waits break wherever fewer do.
+
+`∀ {σ : Type} [inst : DecidableEq σ] (h : Causa.Prerequisites.Placed σ) {Bad : (σ → Prop) → Prop}, (∀ (S T : σ → Prop), (∀ (x : σ), S x → T x) → Bad S → Bad T) → (∀ (t : Nat), ¬Bad fun x => h.stoodBefore x t) → ∀ {before : σ → σ → Prop}, (∀ (x e : σ) (t : Nat), before x e → h.stop e = some t → h.start x < t) → ∀ (n : Nat) (ends : List σ) (R : σ → Prop), ends.length = n → (∀ (x : σ), x ∈ ends → ∃ t, h.stop x = some t) → (∀ (x : σ) (t : Nat), R x → h.stop x = some t → x ∈ ends) → Causa.Prerequisites.Discards Bad before R ends`
+
+✓ **written history discards every end** (axioms: `propext`, `Classical.choice`, `Quot.sound`): `Proxiima.Goals.carriedHistory`: a carried history that some order of commits wrote, each commit finding a state that kept the heads rule (`Causa.Prerequisites.revised_prerequisites_close_no_cycle`, `Causa.Prerequisites.revised_prerequisites_depend_on_no_descendant`, `Causa.Prerequisites.born_child_closes_no_cycle`), is never refused by discarding ended waits one by one, given before-facts that hold in that order: a refusal proves that no such order leaves the rows, and a pass certifies no order.
+
+`∀ {σ α : Type} [inst : DecidableEq σ] (link : σ → Causa.Prerequisites.Wait α) (h : Causa.Prerequisites.Placed σ), (∀ (t : Nat), ¬Causa.Prerequisites.BreaksHeads link fun x => h.stoodBefore x t) → ∀ (before : σ → σ → Prop), (∀ (x e : σ) (t : Nat), before x e → h.stop e = some t → h.start x < t) → ∀ (ends : List σ) (R : σ → Prop), (∀ (x : σ), x ∈ ends → ∃ t, h.stop x = some t) → (∀ (x : σ) (t : Nat), R x → h.stop x = some t → x ∈ ends) → Causa.Prerequisites.Discards (Causa.Prerequisites.BreaksHeads link) before R ends`
+
 - Definition **owner perspectives**: The candidate pool for situated Self.
 
 - Definition **cue touches**: The cue names the admission or one of its Memory pins, including read influence and fork lineage.
@@ -9559,6 +9959,18 @@ Causa — Goals
 ✓ **decoded first row replays as stated** (axioms: `propext`): A series' first row, decoded alone, replays exactly as the set or decompose it records states.
 
 `∀ {α : Type} [inst : DecidableEq α] (e : Proxiima.Goals.Event), e = Proxiima.Goals.Event.set ∨ e = Proxiima.Goals.Event.decompose → ∀ (declared : Option (List α)), Causa.replayStep [] (Causa.decodeRow (Causa.storedRow e declared)) = Causa.replayStep [] (Causa.versionOf e [] declared)`
+
+- Definition **chained**: Moves of one series in commit order chain: each names as prior the head the move before it left. The head row stays locked from the move to its commit (`Proxiima.Goals.headPortCalled`).
+
+- Definition **kept head**: The head a host keeps after applying moves in the order it saw them.
+
+✓ **chained append** (axioms: `propext`): Appending one move to a chained sequence keeps the chain exactly when the move names, as prior, the head a host keeps after the sequence: comparing a move's prior with the kept head orders it without a clock.
+
+`∀ {α : Type} [inst : DecidableEq α] (head : Option α) (ms : List (Causa.HeadMoves.HeadMove α)) (m : Causa.HeadMoves.HeadMove α), Causa.HeadMoves.chained head (ms ++ [m]) = (Causa.HeadMoves.chained head ms && decide (m.prior = Causa.HeadMoves.keptHead head ms))`
+
+✓ **swapped moves do not chain** (axioms: `propext`): Two moves of one series seen out of commit order do not chain, so a host sees the swap.
+
+`∀ (a b c : Nat), a ≠ b → Causa.HeadMoves.chained (some a) [{ prior := some b, current := some c }, { prior := some a, current := some b }] = false`
 
 Causa — Identity
 

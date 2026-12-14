@@ -154,6 +154,7 @@ pub(in crate::engine) fn goal_modify(request: &GoalModifyRequest) -> Naming {
         request_id: _,
         evidence: _,
         motivated_by: _,
+        prerequisites: _,
         author_self_perspective_id: _,
     } = request;
     Naming::Committed

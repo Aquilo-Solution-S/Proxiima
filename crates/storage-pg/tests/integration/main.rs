@@ -16,6 +16,8 @@ pub mod engine_goal_write;
 pub mod external_origin_reach;
 pub mod facade_reads_pg;
 pub mod goal_evidence;
+pub mod goal_heads;
+pub mod goal_prerequisites;
 pub mod goal_read_filters;
 pub mod goal_replay;
 pub mod goal_timeseries;

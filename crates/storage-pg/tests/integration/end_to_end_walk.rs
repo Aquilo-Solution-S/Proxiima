@@ -138,6 +138,7 @@ async fn walk_query_history_and_transfer_over_one_corpus() {
             &owner,
             proxiima_storage_pg::test_fixtures::writer(),
             &GoalWriteCommand {
+                prerequisite_handles: Vec::new(),
                 handle: None,
                 schema_id: "task".into(),
                 title: "review".into(),

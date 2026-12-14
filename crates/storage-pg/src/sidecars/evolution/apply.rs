@@ -221,6 +221,7 @@ async fn goal_replay(
         }
         input.mapped_one(id)
     };
+    let successors = super::validate::GoalSeriesSuccessors::new(input, plan);
     let sources: Vec<Uuid> = input
         .goals
         .iter()
@@ -275,6 +276,7 @@ async fn goal_replay(
             result.map(|target| &target.payload),
             &map,
             &map,
+            &|series| successors.successor(series),
         )?;
         sqlx::query("UPDATE proxiima_core.goal_replay_declaration SET goal_t=$1,declaration=$2,prior_goal_t=$3,prior_handle=$4 WHERE owner_id=$5 AND goal_t=$6 AND edit_request=$7 AND request_id=$8")
             .bind(result.map_or(goal_t, |target| target.id)).bind(rewritten).bind(prior).bind(series).bind(input.owner.into_inner()).bind(goal_t).bind(edit_request).bind(request).execute(&mut **tx).await.map_err(map_err)?;

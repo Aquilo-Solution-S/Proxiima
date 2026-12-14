@@ -38,6 +38,7 @@ impl OwnerInversePort for PgStorage {
             verbs::owner_erase::ErasePlan::owner(OwnerId::from(group_id)),
             tables,
             lifecycle,
+            self.goal_heads(),
         )
         .await
     }
@@ -61,6 +62,7 @@ impl OwnerInversePort for PgStorage {
             verbs::owner_erase::ErasePlan::owner(OwnerId::from(user_id)),
             tables,
             lifecycle,
+            self.goal_heads(),
         )
         .await
     }
@@ -85,6 +87,7 @@ impl OwnerInversePort for PgStorage {
             verbs::owner_erase::ErasePlan::source_scope(auth, source_id),
             tables,
             lifecycle,
+            self.goal_heads(),
         )
         .await
     }
@@ -109,6 +112,7 @@ impl OwnerInversePort for PgStorage {
             verbs::owner_erase::ErasePlan::source_scope(auth, source_id),
             tables,
             lifecycle,
+            self.goal_heads(),
         )
         .await
     }
@@ -145,6 +149,7 @@ impl OwnerInversePort for PgStorage {
             import,
             objects,
             tables,
+            &self.goal_heads(),
         )
         .await
     }

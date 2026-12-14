@@ -250,6 +250,7 @@ async fn decompose_goal_rejects_foreign_perspective_target() -> TestResult {
                 topology: topology(vec![GoalMotivationRef::perspective(foreign)]),
                 children: proxiima_core::verbs::goal_write::ChildGoalDrafts::new(vec![
                     ChildGoalDraft {
+                        prerequisites: proxiima_core::GoalPrerequisites::default(),
                         payload: payload_write("child"),
                         evidence: Vec::new(),
                         request_id: request_id("decompose-foreign-target"),
@@ -287,6 +288,7 @@ async fn a_hook_sees_each_goal_write_under_its_declared_need() -> TestResult {
         .modify_goal(
             &w.authz,
             &GoalModifyRequest {
+                prerequisites: None,
                 owner: w.owner,
                 prior_goal_id: created.goal_id,
                 replacement: payload_write("modified"),
@@ -326,6 +328,7 @@ async fn a_hook_sees_each_goal_write_under_its_declared_need() -> TestResult {
         .mark_goal_achieved(
             &w.authz,
             &GoalMarkAchievedRequest {
+                note: None,
                 owner: w.owner,
                 prior_goal_id: to_achieve.goal_id,
                 authorship: GoalAuthorship::User,
@@ -349,6 +352,7 @@ async fn a_hook_sees_each_goal_write_under_its_declared_need() -> TestResult {
                 topology: topology(Vec::new()),
                 children: proxiima_core::verbs::goal_write::ChildGoalDrafts::new(vec![
                     ChildGoalDraft {
+                        prerequisites: proxiima_core::GoalPrerequisites::default(),
                         payload: payload_write("child"),
                         evidence: Vec::new(),
                         request_id: request_id("need-decompose-child"),
@@ -369,6 +373,7 @@ async fn a_decomposition_replays_only_its_own_batch() -> TestResult {
     let w = World::new("engine_goal_decompose_batch").await;
     let parent = w.create_goal("batch-parent").await?;
     let child = |title: &str| ChildGoalDraft {
+        prerequisites: proxiima_core::GoalPrerequisites::default(),
         payload: payload_write(title),
         evidence: Vec::new(),
         request_id: request_id(title),
@@ -397,6 +402,60 @@ async fn a_decomposition_replays_only_its_own_batch() -> TestResult {
         .expect_err("children of two batches are no committed batch");
     assert_eq!(mixed.code, ErrorCode::IdempotencyConflict, "{mixed:?}");
     assert_eq!(w.goal_count().await?, goals, "nothing is written");
+    Ok(())
+}
+
+/// A decomposition whose shared topology waits on an unmet Goal, with a child
+/// that declares no prerequisite of its own, is refused as an invalid
+/// `prerequisites` argument and writes nothing; the same child under the same
+/// key then decomposes as a fresh write.
+#[tokio::test]
+async fn a_decomposition_shares_no_prerequisite() -> TestResult {
+    let w = World::new("engine_goal_decompose_shared_prerequisite").await;
+    let parent = w.create_goal("shared-parent").await?;
+    let unmet = w.create_goal("shared-unmet").await?;
+    let request = |shared: GoalTopologyWrite| GoalDecomposeRequest {
+        owner: w.owner,
+        parent_goal_id: parent.goal_id,
+        authorship: GoalAuthorship::User,
+        topology: shared,
+        children: proxiima_core::verbs::goal_write::ChildGoalDrafts::new(vec![ChildGoalDraft {
+            prerequisites: proxiima_core::GoalPrerequisites::default(),
+            payload: payload_write("shared-child"),
+            evidence: Vec::new(),
+            request_id: request_id("shared-child"),
+        }])
+        .expect("admitted children"),
+        author_self_perspective_id: None,
+    };
+    let goals = w.goal_count().await?;
+    let refused = w
+        .engine
+        .decompose_goal(
+            &w.authz,
+            &request(
+                topology(Vec::new()).with_prerequisites(
+                    proxiima_core::GoalPrerequisites::new(vec![unmet.goal_handle])
+                        .expect("one prerequisite"),
+                ),
+            ),
+        )
+        .await
+        .expect_err("a shared prerequisite is refused");
+    assert_eq!(refused.code, ErrorCode::InvalidArgument, "{refused:?}");
+    assert_eq!(
+        refused.message,
+        format!(
+            "invalid argument prerequisites: {}",
+            proxiima_core::verbs::goal_write::DECOMPOSE_PREREQUISITES_PER_CHILD
+        )
+    );
+    assert_eq!(w.goal_count().await?, goals, "nothing is written");
+    let written = w
+        .engine
+        .decompose_goal(&w.authz, &request(topology(Vec::new())))
+        .await?;
+    assert!(!written.idempotent_replay, "the refusal recorded no replay");
     Ok(())
 }
 
@@ -455,6 +514,7 @@ async fn a_modify_that_omits_evidence_authorizes_none_of_it() -> TestResult {
         )
         .await?;
     let modify = |prior, key: &str, evidence: Option<Vec<GoalEvidenceRef>>| GoalModifyRequest {
+        prerequisites: None,
         owner: w.owner,
         prior_goal_id: prior,
         replacement: payload_write("modified"),

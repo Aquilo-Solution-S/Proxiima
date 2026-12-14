@@ -127,8 +127,8 @@ pub use platform_scope::{PgPlatformScope, begin_migration_transaction};
 pub use pool_config::PgPoolConfig;
 pub use ports::{
     AgreedCommand, CommandRegistrationError, HostStateExportSink, HostStateHandler,
-    HostStateTableWriter, PgCommandDispatcher, PgHostStateLifecyclePort, PgHostStateParticipant,
-    PgHostStateSession, SubjectMemberships,
+    HostStateTableWriter, PgCommandDispatcher, PgGoalHeadPort, PgHostStateLifecyclePort,
+    PgHostStateParticipant, PgHostStateSession, SubjectMemberships,
 };
 pub use rls_guard::assert_runtime_rls;
 pub use session_admission::PgSessionAdmission;
@@ -144,8 +144,8 @@ pub use verbs::ingest_receipt::ingest_receipt;
 #[doc(hidden)]
 pub use verbs::owner_export::export_statement_sql_for_tests;
 pub use verbs::owner_reads::{
-    MemoryEmbedding, MemoryVersion, cited_objects_present, lexical_languages, lock_memory_shared,
-    memories_citing, memory_embeddings, memory_versions, series_versions,
+    MemoryEmbedding, MemoryVersion, cited_objects_present, goal_readiness, lexical_languages,
+    lock_memory_shared, memories_citing, memory_embeddings, memory_versions, series_versions,
 };
 
 /// Ledger namespace boundary between sequential core and dated spiice versions.
@@ -652,6 +652,9 @@ pub struct PgMigrationStorage {
     pool: PgPool,
     tuning: PgTuning,
     vectors: VectorStorage,
+    /// Told the Goal heads a schema evolution moves:
+    /// [`Self::with_host_state_participant`].
+    goal_heads: ports::goal_heads::GoalHeadPort,
 }
 
 #[cfg(any(test, feature = "testkit"))]
@@ -767,7 +770,27 @@ impl PgMigrationStorage {
             pool,
             tuning,
             vectors: VectorStorage::Local,
+            goal_heads: ports::goal_heads::GoalHeadPort::default(),
         })
+    }
+
+    /// Capture the goal-head port of the host-state participant the serving
+    /// storage registers ([`PgStorage::with_host_state_participant`]), so a
+    /// schema evolution tells it every Goal head it moves on the migration
+    /// transaction. A participant without one, or none, changes nothing.
+    #[must_use]
+    pub fn with_host_state_participant(
+        mut self,
+        participant: &dyn crate::PgHostStateParticipant,
+    ) -> Self {
+        self.goal_heads = ports::goal_heads::GoalHeadPort::new(participant.goal_head_port());
+        self
+    }
+
+    /// The goal-head port a schema evolution reports to, if any.
+    #[must_use]
+    pub fn goal_head_port(&self) -> Option<Arc<dyn crate::PgGoalHeadPort>> {
+        self.goal_heads.port()
     }
 
     /// Where this store keeps its vectors.
@@ -852,6 +875,7 @@ pub(crate) struct RegisteredHostStateParticipant {
     pub(crate) participant: Arc<dyn crate::PgHostStateParticipant>,
     pub(crate) descriptor: proxiima_core::storage_ports::HostStateParticipantDescriptor,
     pub(crate) lifecycle: Option<RegisteredHostStateLifecycle>,
+    pub(crate) goal_heads: ports::goal_heads::GoalHeadPort,
 }
 
 #[derive(Clone)]
@@ -1408,6 +1432,7 @@ impl PgStorage {
             participant.declared_tables(),
         );
         self.host_state = Some(RegisteredHostStateParticipant {
+            goal_heads: ports::goal_heads::GoalHeadPort::new(participant.goal_head_port()),
             lifecycle: participant.lifecycle_port().map(|port| {
                 let descriptor = proxiima_core::storage_ports::HostStateParticipantDescriptor::new(
                     port.participant_id(),
@@ -1419,6 +1444,20 @@ impl PgStorage {
             descriptor,
         });
         self
+    }
+
+    /// The goal-head port of the registered participant, if any.
+    #[must_use]
+    pub fn goal_head_port(&self) -> Option<Arc<dyn crate::PgGoalHeadPort>> {
+        self.goal_heads().port()
+    }
+
+    /// The registered participant's goal-head port, or none.
+    pub(crate) fn goal_heads(&self) -> ports::goal_heads::GoalHeadPort {
+        self.host_state
+            .as_ref()
+            .map(|registered| registered.goal_heads.clone())
+            .unwrap_or_default()
     }
 
     pub(crate) fn host_lifecycle_for_surfaces(

@@ -115,6 +115,7 @@ impl GoalWritePort for PgStorage {
         verbs::goal_write::decompose_goal_atomic(
             &self.pool,
             &self.sidecars,
+            &self.goal_heads(),
             req,
             permit,
             self.store_number,

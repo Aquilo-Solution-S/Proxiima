@@ -144,6 +144,10 @@ pub struct MigrationPins {
     pub blob_id: Option<Uuid>,
 }
 
+/// A version's prerequisites are no pin a plan sets: core carries each
+/// version's list along the series this transaction moves it to
+/// (`Proxiima.Goals.prerequisiteRevision`), and refuses a plan where it cannot
+/// say which series a prerequisite is in.
 #[derive(Debug, Clone, Default)]
 pub struct MigrationGoalPins {
     pub parent_handle: Option<Uuid>,

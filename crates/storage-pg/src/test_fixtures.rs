@@ -105,7 +105,8 @@ pub async fn ensure_core_template(vectors: VectorStorage) -> Result<String, sqlx
 /// baseline dropped and the type a later migration dropped are back, the
 /// post-baseline confidence constraint, `embedding_jobs.retry_position`
 /// column/index changes, the Goal edit key space, the Goal evidence cleared
-/// mark, the memory `via` index, an
+/// mark, the Goal prerequisites, each Goal version's change record and
+/// follow-up, the memory `via` index, an
 /// upload receipt's `not_carried` disposition and the purge queue's import
 /// lease and drain claim are absent, and the ledger is the previous head's, with its pgvector row
 /// when `vectors` is [`VectorStorage::Local`]. `pool` connects as the store's
@@ -226,6 +227,17 @@ pub async fn stage_previous_head(
         "ALTER TABLE proxiima_core.goal
              DROP CONSTRAINT goal_evidence_cleared_empty_chk,
              DROP COLUMN evidence_cleared",
+        "DROP INDEX proxiima_core.goal_prerequisite_gin",
+        "ALTER TABLE proxiima_core.goal
+             DROP CONSTRAINT goal_prerequisites_no_null_chk,
+             DROP CONSTRAINT goal_prerequisites_not_own_chk,
+             DROP COLUMN prerequisite_handles",
+        "ALTER TABLE proxiima_core.goal
+             DROP COLUMN change_kind,
+             DROP COLUMN change_pending,
+             DROP COLUMN change_reason,
+             DROP COLUMN change_note,
+             DROP COLUMN follows_handle",
         "ALTER TABLE proxiima_core.goal_replay_declaration
              DROP COLUMN edit_request,
              ADD CONSTRAINT goal_replay_declaration_pkey PRIMARY KEY (owner_id, request_id)",
@@ -1548,6 +1560,7 @@ impl TestGoal {
     pub fn new(request_id: &str) -> Self {
         Self {
             command: crate::verbs::goal_timeseries::GoalWriteCommand {
+                prerequisite_handles: Vec::new(),
                 handle: None,
                 schema_id: "core/task-v1".to_owned(),
                 title: "test goal".to_owned(),

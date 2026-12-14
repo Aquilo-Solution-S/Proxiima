@@ -170,6 +170,7 @@ pub(crate) async fn erase_with_lifecycle(
     plan: ErasePlan<'_>,
     surfaces: &OwnerSurfaces,
     lifecycle: Option<crate::RegisteredHostStateLifecycle>,
+    heads: crate::ports::goal_heads::GoalHeadPort,
 ) -> Result<OwnerEraseOutcome, StorageError> {
     const MAX_INTENT_INVALIDATION_ROUNDS: usize = 16;
 
@@ -181,6 +182,7 @@ pub(crate) async fn erase_with_lifecycle(
     validate_lifecycle_dispatch(surfaces, lifecycle.as_ref())?;
     erase_with_retry(pool, platform, cold, |pool| {
         let lifecycle = lifecycle.clone();
+        let heads = heads.clone();
         let refusal = refusal.clone();
         async move {
             for _ in 0..MAX_INTENT_INVALIDATION_ROUNDS {
@@ -197,6 +199,7 @@ pub(crate) async fn erase_with_lifecycle(
                     selection,
                     surfaces,
                     lifecycle.as_ref(),
+                    &heads,
                     vectors,
                 )
                 .await;
@@ -585,6 +588,7 @@ async fn erase_selected(
     scope: SelectionScope<'_>,
     surfaces: &OwnerSurfaces,
     lifecycle: Option<&crate::RegisteredHostStateLifecycle>,
+    heads: &crate::ports::goal_heads::GoalHeadPort,
     vectors: &crate::vector_index::StoreVectors,
 ) -> Result<(ColdPurgePlan, Vec<uuid::Uuid>), crate::vector_index::SettleDebtError> {
     // Core membership state is outside the spiice surface contract. Remove
@@ -606,6 +610,7 @@ async fn erase_selected(
             .map_err(map_err)?;
     }
     open_erase_bookkeeping(tx, surfaces, owner, scope).await?;
+    let heads_before = erased_goal_heads(tx, heads).await?;
     let settled_entities = if matches!(vectors, crate::vector_index::StoreVectors::Remote(_)) {
         let entities = lock_selected_embedding_keys(tx, owner, scope).await?;
         let in_flight = match scope {
@@ -675,6 +680,15 @@ async fn erase_selected(
     record_count(tx, "blob_uploads", blobs.uploads).await?;
     record_count(tx, "blobs", blobs.blobs).await?;
     sync_selected_heads(tx, owner.into_inner()).await?;
+    if let Some(before) = heads_before {
+        // `Proxiima.Goals.headPortCalled`: the heads the erase moved back
+        // or removed, after the repair and before the commit.
+        let after =
+            crate::ports::goal_heads::GoalHeadSnapshot::read(tx.as_mut(), &before.series()).await?;
+        let moves =
+            before.moves_to(&after, proxiima_core::storage_ports::GoalHeadCause::Erasure)?;
+        heads.record(tx, moves).await?;
+    }
     let mut entries = blobs.cold_purge.entries().to_vec();
     entries.sort_unstable_by(|a, b| a.object_key.cmp(&b.object_key));
     entries.dedup_by(|a, b| a.object_key == b.object_key);
@@ -1487,6 +1501,24 @@ async fn capture_selected_handles(tx: &mut Tx<'_>) -> Result<(), StorageError> {
     .await
     .map_err(map_err)?;
     Ok(())
+}
+
+/// The heads of the Goal series the erase selected, read before it deletes
+/// any version; none when no goal-head port is registered.
+async fn erased_goal_heads(
+    tx: &mut Tx<'_>,
+    heads: &crate::ports::goal_heads::GoalHeadPort,
+) -> Result<Option<crate::ports::goal_heads::GoalHeadSnapshot>, StorageError> {
+    if !heads.is_registered() {
+        return Ok(None);
+    }
+    let series: Vec<uuid::Uuid> = sqlx::query_scalar("SELECT handle FROM selected_goal_handles")
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(map_err)?;
+    Ok(Some(
+        crate::ports::goal_heads::GoalHeadSnapshot::read(tx.as_mut(), &series).await?,
+    ))
 }
 
 async fn sync_selected_heads(tx: &mut Tx<'_>, owner_id: uuid::Uuid) -> Result<(), StorageError> {
@@ -2344,6 +2376,7 @@ mod tests {
                 super::SelectionScope::Source(&source),
                 erase_pg.surfaces(),
                 None,
+                &crate::ports::goal_heads::GoalHeadPort::default(),
                 &vectors,
             )
             .await?;

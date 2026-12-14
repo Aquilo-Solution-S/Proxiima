@@ -3,6 +3,7 @@ use proxiima_core::{OwnerId, StorageError};
 
 mod embeddings;
 pub(crate) mod goal_collaboration;
+pub(crate) mod goal_heads;
 mod goals;
 mod host_state;
 mod host_state_dispatch;
@@ -15,6 +16,7 @@ mod read;
 mod search_continuations;
 mod write_session;
 
+pub use goal_heads::PgGoalHeadPort;
 pub use host_state::PgHostStateParticipant;
 pub use host_state_dispatch::{
     AgreedCommand, CommandRegistrationError, HostStateHandler, PgCommandDispatcher,

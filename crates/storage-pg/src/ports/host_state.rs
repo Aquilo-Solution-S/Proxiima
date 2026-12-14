@@ -30,6 +30,13 @@ pub trait PgHostStateParticipant: Send + Sync {
         None
     }
 
+    /// Optional port told, on the transaction that moves it, where a Goal
+    /// series' current head moves. Storage captures this once with the
+    /// participant descriptor at boot; none leaves every Goal step as it is.
+    fn goal_head_port(&self) -> Option<Arc<dyn super::PgGoalHeadPort>> {
+        None
+    }
+
     /// Run `request` on `session`. The write session has already checked the
     /// participant id and declared tables; SQL must stamp the permit's owner.
     ///

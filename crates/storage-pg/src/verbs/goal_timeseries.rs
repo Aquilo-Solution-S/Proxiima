@@ -141,6 +141,9 @@ pub struct GoalWriteCommand {
     pub write_act_t: Option<Uuid>,
     /// Parent series handle initially set by decompose.
     pub parent_handle: Option<Uuid>,
+    /// The Goal series this version waits on before it starts
+    /// (`Proxiima.Goals.prerequisiteRevision`): series handles, not pins.
+    pub prerequisite_handles: Vec<Uuid>,
 }
 
 #[derive(Debug, Clone)]
@@ -179,12 +182,34 @@ pub(crate) struct PreparedGoalWrite {
     close_fact_identity: Option<ReservedFactIdentity>,
     /// Joins the lock union. The `GoalChangeFact` owns the identity used for persistence.
     change_fact_identity: Option<ReservedFactIdentity>,
+    /// What this version records about the change that writes it
+    /// (`Proxiima.Goals.changeRecord`). A write the Goal verbs did not
+    /// prepare (a test fixture's) records none.
+    record: proxiima_core::GoalRevisionChange,
+    /// The series this version follows up (`Proxiima.Goals.followRevision`).
+    follows_handle: Option<Uuid>,
 }
 
 impl PreparedGoalWrite {
     /// The goal series this write appends to.
     pub(crate) const fn handle(&self) -> Uuid {
         self.handle
+    }
+
+    /// The version this write appends.
+    pub(crate) const fn t(&self) -> Uuid {
+        self.t
+    }
+
+    /// The change this version records (`Proxiima.Goals.changeRecord`).
+    pub(crate) const fn record(&self) -> &proxiima_core::GoalRevisionChange {
+        &self.record
+    }
+
+    /// The head this write replaces, as its compare-and-set requires it;
+    /// none when it starts the series.
+    pub(crate) const fn expected_head_t(&self) -> Option<Uuid> {
+        self.expected_head_t
     }
 
     /// Every Fact identity this write reserved: the write-act, the close
@@ -415,7 +440,26 @@ pub(crate) async fn prepare_goal_write(
         write_act_identity,
         close_fact_identity: None,
         change_fact_identity: None,
+        record: proxiima_core::GoalRevisionChange::Unrecorded,
+        follows_handle: None,
     })))
+}
+
+/// Record on the prepared version the change that writes it and the series
+/// it follows up, both stored in the version's own row.
+pub(crate) fn attach_goal_revision_record(
+    preparation: GoalWritePreparation,
+    record: proxiima_core::GoalRevisionChange,
+    follows_handle: Option<Uuid>,
+) -> GoalWritePreparation {
+    match preparation {
+        GoalWritePreparation::Replay(outcome) => GoalWritePreparation::Replay(outcome),
+        GoalWritePreparation::New(mut prepared) => {
+            prepared.record = record;
+            prepared.follows_handle = follows_handle;
+            GoalWritePreparation::New(prepared)
+        }
+    }
 }
 
 pub(crate) async fn lock_prepared_goal_write(
@@ -769,8 +813,10 @@ async fn insert_goal_revision(
         "INSERT INTO proxiima_core.goal
             (handle, t, owner_id, title, text, state, edit_request, request_id, close_fact_t,
             assignment_t, motivated_by, dependency_t, evidence_t, evidence_cleared, write_act_t,
-            \"by\", via, parent_handle)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULL, $10, $11, $12, $13, $14, $15, $16, $17)",
+            \"by\", via, parent_handle, prerequisite_handles, change_kind, change_pending,
+            change_reason, change_note, follows_handle)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULL, $10, $11, $12, $13, $14, $15, $16, $17,
+                 $18, $19, $20, $21, $22, $23)",
     )
     .bind(prepared.handle)
     .bind(prepared.t)
@@ -789,6 +835,12 @@ async fn insert_goal_revision(
     .bind(prepared.writer.by)
     .bind(prepared.writer.via)
     .bind(prepared.command.parent_handle)
+    .bind(&prepared.command.prerequisite_handles)
+    .bind(prepared.record.kind())
+    .bind(prepared.record.pause().map(|(pending, _)| pending))
+    .bind(prepared.record.pause().map(|(_, reason)| reason.as_str()))
+    .bind(prepared.record.note().map(proxiima_core::GoalNote::as_str))
+    .bind(prepared.follows_handle)
     .execute(tx.as_mut())
     .await
     .map_err(map_err)?;

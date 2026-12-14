@@ -96,7 +96,162 @@ pub(super) fn plan(
     validate_retained_state(input, plan, &referenced_targets)?;
     validate_goal_series(input, plan, &referenced_targets)?;
     validate_goal_evidence(input, plan)?;
+    let successors = GoalSeriesSuccessors::new(input, plan);
+    for target in &plan.goals {
+        successors.prerequisites_of(input, &referenced_targets[&target.id], target)?;
+        successors.follows_of(input, &referenced_targets[&target.id], target)?;
+    }
     Ok(())
+}
+
+/// Where each Goal series is after this step, for the prerequisites that
+/// name it: a series an earlier step or Owner moved is taken to its terminal
+/// series (`MigrationInput::mapped_series`), then each through the series
+/// this step places its versions in; a series no step moves stays.
+pub(super) struct GoalSeriesSuccessors<'a> {
+    earlier: &'a HashMap<Uuid, Vec<Uuid>>,
+    this_step: HashMap<Uuid, Vec<Uuid>>,
+}
+
+impl<'a> GoalSeriesSuccessors<'a> {
+    pub(super) fn new(input: &'a MigrationInput, plan: &MigrationPlan) -> Self {
+        let source_series = input
+            .goals
+            .iter()
+            .map(|goal| (goal.id().into_inner(), goal.series()))
+            .collect::<HashMap<_, _>>();
+        let target_series = plan
+            .goals
+            .iter()
+            .map(|target| (target.id, target.series))
+            .collect::<HashMap<_, _>>();
+        let mut this_step = HashMap::<Uuid, Vec<Uuid>>::new();
+        for (source, mapping) in &plan.mappings {
+            let Some(series) = source_series.get(source) else {
+                continue;
+            };
+            for target in mapping.targets() {
+                if let Some(target_series) = target_series.get(&target) {
+                    let placed = this_step.entry(*series).or_default();
+                    if !placed.contains(target_series) {
+                        placed.push(*target_series);
+                    }
+                }
+            }
+        }
+        Self {
+            earlier: &input.mapped_series,
+            this_step,
+        }
+    }
+
+    /// The series a prerequisite naming `series` names after this step: the
+    /// series itself while it keeps a version, else the one series its Goal
+    /// moved to. A series split into several new ones names none of them.
+    pub(super) fn successor(&self, series: Uuid) -> Result<Uuid, StorageError> {
+        let through_this_step = |id: Uuid| {
+            self.this_step
+                .get(&id)
+                .map_or_else(|| vec![id], Clone::clone)
+        };
+        let mut after = self
+            .earlier
+            .get(&series)
+            .map_or_else(|| vec![series], Clone::clone)
+            .into_iter()
+            .flat_map(through_this_step)
+            .collect::<Vec<_>>();
+        after.sort_unstable();
+        after.dedup();
+        if after.contains(&series) {
+            return Ok(series);
+        }
+        match after.as_slice() {
+            [one] => Ok(*one),
+            _ => Err(refused(format!(
+                "a Goal waits on series {series}, which this evolution splits into several \
+                 series: keep the series (MigrationSeries::Retain) for one of its parts"
+            ))),
+        }
+    }
+
+    /// The prerequisites a target version holds: its source's list, each
+    /// series where it is after this step, in the source's order and once.
+    /// Every contributor of a merged target must state the same list, and no
+    /// target may come to wait on its own series.
+    pub(super) fn prerequisites_of(
+        &self,
+        input: &MigrationInput,
+        contributors: &[Uuid],
+        target: &super::plan::GoalTarget,
+    ) -> Result<Vec<Uuid>, StorageError> {
+        let held = self.carried(&target.source.prerequisite_handles)?;
+        for contributor in input
+            .goals
+            .iter()
+            .filter(|goal| contributors.contains(&goal.id().into_inner()))
+        {
+            if self.carried(&contributor.prerequisite_handles)? != held {
+                return Err(refused(
+                    "schema migration cannot merge Goal versions that wait on different \
+                     prerequisites",
+                ));
+            }
+        }
+        if held.contains(&target.series) {
+            return Err(refused(format!(
+                "Goal version {} would wait on its own series: a series it waits on moves \
+                 into it",
+                target.id
+            )));
+        }
+        Ok(held)
+    }
+
+    /// The series a target version follows up: its source's, where that
+    /// series is after this step (`Proxiima.Goals.followRevision`), so the
+    /// row and a retry's declaration name the same series. Every contributor
+    /// of a merged target must follow up the same one, and no target may
+    /// come to follow up its own series.
+    pub(super) fn follows_of(
+        &self,
+        input: &MigrationInput,
+        contributors: &[Uuid],
+        target: &super::plan::GoalTarget,
+    ) -> Result<Option<Uuid>, StorageError> {
+        let held = target
+            .source
+            .follows_handle
+            .map(|series| self.successor(series))
+            .transpose()?;
+        for contributor in input
+            .goals
+            .iter()
+            .filter(|goal| contributors.contains(&goal.id().into_inner()))
+        {
+            let followed = contributor
+                .follows_handle
+                .map(|series| self.successor(series))
+                .transpose()?;
+            if followed != held {
+                return Err(refused(
+                    "schema migration cannot merge Goal versions that follow up different Goals",
+                ));
+            }
+        }
+        if held == Some(target.series) {
+            return Err(refused(format!(
+                "Goal version {} would follow up its own series: the series it follows up \
+                 moves into it",
+                target.id
+            )));
+        }
+        Ok(held)
+    }
+
+    fn carried(&self, handles: &[Uuid]) -> Result<Vec<Uuid>, StorageError> {
+        crate::verbs::goal_write::prerequisites::carry(handles, |series| self.successor(series))
+    }
 }
 
 /// Where the memory a Goal version's evidence `pin` names is after this step.
@@ -317,6 +472,19 @@ fn validate_retained_state(
         {
             return Err(refused(
                 "schema migration cannot merge Goal versions that state different evidence",
+            ));
+        }
+        // `Proxiima.Goals.changeRecord`: the target keeps one stored change,
+        // so its contributors must have stored the same one, an unrecorded
+        // change included; none is chosen over another.
+        if input
+            .goals
+            .iter()
+            .filter(|g| sources.contains(&g.id().into_inner()))
+            .any(|g| g.change != target.source.change)
+        {
+            return Err(refused(
+                "schema migration cannot merge Goal versions that record different changes",
             ));
         }
     }

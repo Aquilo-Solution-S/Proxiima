@@ -486,7 +486,7 @@ async fn setup_full_schema() -> (String, PgPool, PgPool, PgPool, String, String,
     let platform_connection = runtime_pool(&database, &platform, &password).await;
     execute(
         &admin,
-        ddl!("GRANT EXECUTE ON FUNCTION proxiima_core.goal_grants_held(), proxiima_core.goal_memory_read_routes(), proxiima_core.goal_visible_memory_ids(), proxiima_core.goal_visible_memory_heads(), proxiima_core.goal_memory_read_admitted(uuid), proxiima_core.goal_read_admitted(uuid) TO ", id(&runtime)),
+        ddl!("GRANT EXECUTE ON FUNCTION proxiima_core.goal_grants_held(), proxiima_core.goal_memory_read_routes(), proxiima_core.goal_visible_memory_ids(), proxiima_core.goal_visible_memory_heads(), proxiima_core.goal_memory_read_admitted(uuid), proxiima_core.goal_read_admitted(uuid), proxiima_core.goal_children_open(uuid) TO ", id(&runtime)),
     )
     .await;
     let runtime_connection = runtime_pool(&database, &runtime, &password).await;

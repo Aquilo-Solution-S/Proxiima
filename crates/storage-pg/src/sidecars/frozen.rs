@@ -32,9 +32,22 @@ pub struct PgSidecarRegistryFrozen {
     pub(super) retired_facts: Arc<[super::PgRetiredFactSidecar]>,
     pub(super) spiice_schema_names: Arc<[String]>,
     pub(super) search_definitions: SearchDefinitions,
+    /// Told the Goal heads a schema evolution moves; none unless the runner
+    /// attaches one ([`Self::with_goal_head_port`]).
+    pub(super) goal_heads: crate::ports::goal_heads::GoalHeadPort,
 }
 
 impl PgSidecarRegistryFrozen {
+    /// This registry with `port` told every Goal head its schema
+    /// evolutions move, on the migration transaction
+    /// (`Proxiima.Goals.headPortCalled`). Without one, an evolution notes
+    /// and reports nothing.
+    #[must_use]
+    pub fn with_goal_head_port(mut self, port: Option<Arc<dyn crate::PgGoalHeadPort>>) -> Self {
+        self.goal_heads = crate::ports::goal_heads::GoalHeadPort::new(port);
+        self
+    }
+
     /// Resolve the one registered typed memory schema by kind and schema id.
     pub(crate) fn memory_key_for(
         &self,
@@ -317,6 +330,7 @@ impl PgSidecarRegistryFrozen {
             active_schema_ids: self.active_schema_ids.clone(),
             evolutions: self.evolutions.clone(),
             evolution_programs: self.evolution_programs.clone(),
+            goal_heads: self.goal_heads.clone(),
         }
     }
 

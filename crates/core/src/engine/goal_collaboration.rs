@@ -133,6 +133,46 @@ impl Engine {
         Ok(GoalCommandPermit::new(scope.clone(), goal, controller))
     }
 
+    /// Whether the Goal route of an achievement would admit `authz` to edit
+    /// the Goal `goal` of `controller`, without observing a decision: a
+    /// direct Goal principal whom the host vetoes admit to read the Goal, as
+    /// the write's entry read asks them on its home owner
+    /// ([`Self::authorize_entry_read`]), and then to run the Goal command
+    /// ([`Self::goal_command_permit`]). Its grant is storage's to read.
+    pub(in crate::engine) fn goal_edit_route_admitted(
+        &self,
+        authz: &AuthzContext,
+        goal: GoalHandle,
+        controller: OwnerId,
+    ) -> bool {
+        if self.operation_authority(authz).is_err()
+            || authz
+                .owner_scope()
+                .is_none_or(|scope| scope.goal_principal().is_none())
+        {
+            return false;
+        }
+        let shown = authz.shown();
+        [
+            AuthzOperation::GoalRead,
+            AuthzOperation::GoalCollaboration {
+                goal,
+                change: GoalCollaborationChange::Edit,
+            },
+        ]
+        .into_iter()
+        .all(|operation| {
+            self.registry
+                .run_authorization_vetoes(&AuthzInput {
+                    authz: &shown,
+                    requested: &controller,
+                    resolved: &controller,
+                    operation,
+                })
+                .is_ok()
+        })
+    }
+
     /// The refusal for a handle that names no Goal head: when it is a Goal
     /// revision the caller can read, the answer names the field that carries
     /// the Goal's own handle.

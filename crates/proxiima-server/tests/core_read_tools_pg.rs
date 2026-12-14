@@ -480,13 +480,13 @@ async fn goal_resources_carry_text_set_at_and_changed_at() -> Result<(), Box<dyn
             Some(auth.clone()),
         )
         .await?;
-    // The single read also names the goal's children and bound work.
+    // The single read also names the goal's children, work, dependents and
+    // follow-ups.
     let mut listed_fields = single.clone();
-    let links = listed_fields
-        .as_object_mut()
-        .expect("goal read is an object");
-    assert_eq!(links.remove("children"), Some(serde_json::json!([])));
-    assert_eq!(links.remove("work"), Some(serde_json::json!([])));
+    let links = listed_fields.as_object_mut().expect("an object");
+    for link in ["children", "work", "dependents", "follow_ups"] {
+        assert_eq!(links.remove(link), Some(serde_json::json!([])), "{link}");
+    }
     assert_eq!(
         listed_fields, series,
         "the single read and the listing agree"

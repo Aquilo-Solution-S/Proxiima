@@ -30,6 +30,14 @@ use uuid::Uuid;
 
 type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
 type History = (String, String, i32, Option<Uuid>, Option<String>);
+/// A version and its stored change: kind, pending, reason and note.
+type Recorded = (
+    Uuid,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
 
 fn fact_draft(kind: MemoryKind) -> FactWriteCommand {
     FactWriteCommand {
@@ -202,6 +210,7 @@ impl Tree {
                         children
                             .iter()
                             .map(|request| ChildGoalDraft {
+                                prerequisites: proxiima_core::GoalPrerequisites::default(),
                                 payload: payload(request),
                                 evidence: vec![GoalEvidenceRef::new(self.fact)],
                                 request_id: key(request),
@@ -286,6 +295,7 @@ impl Tree {
             .pg
             .modify_goal_atomic(
                 &ModifyGoalAtomicRequest {
+                    prerequisites: None,
                     motivated_by: None,
                     owner: self.owner,
                     prior_goal_id: prior,
@@ -309,6 +319,7 @@ impl Tree {
         self.pg
             .achieve_goal_atomic(
                 &AchieveGoalAtomicRequest {
+                    note: None,
                     owner: self.owner,
                     prior_goal_id: prior,
                     authorship: GoalAuthorship::User,
@@ -331,7 +342,7 @@ impl Tree {
                 &TransitionGoalAtomicRequest {
                     owner: self.owner,
                     prior_goal_id: prior,
-                    transition: GoalTransitionKind::Abandon,
+                    transition: GoalTransitionKind::Abandon { note: None },
                     authorship: GoalAuthorship::User,
                     request_id: key(request),
                     context: self.context(),
@@ -464,10 +475,18 @@ async fn all_abandoned_children_admit_the_parent() {
     let result = async {
         let p = tree.create("f3-p", &[]).await?;
         let children = tree.decompose(p, &["f3-a", "f3-b"]).await?;
-        tree.transition(children[0], GoalTransitionKind::Abandon, "f3-a-abandon")
-            .await?;
-        tree.transition(children[1], GoalTransitionKind::Abandon, "f3-b-abandon")
-            .await?;
+        tree.transition(
+            children[0],
+            GoalTransitionKind::Abandon { note: None },
+            "f3-a-abandon",
+        )
+        .await?;
+        tree.transition(
+            children[1],
+            GoalTransitionKind::Abandon { note: None },
+            "f3-b-abandon",
+        )
+        .await?;
         tree.achieve(p, "f3-achieve").await?;
         Ok(())
     }
@@ -607,7 +626,11 @@ async fn decompose_sets_the_parent_edge_and_versions_carry_it() {
             .transition(paused, GoalTransitionKind::Resume, "f8-a-resume")
             .await?;
         let abandoned = tree
-            .transition(resumed, GoalTransitionKind::Abandon, "f8-a-abandon")
+            .transition(
+                resumed,
+                GoalTransitionKind::Abandon { note: None },
+                "f8-a-abandon",
+            )
             .await?;
         let p_edge: Option<Uuid> =
             sqlx::query_scalar("SELECT parent_handle FROM proxiima_core.goal WHERE t = $1")
@@ -701,8 +724,12 @@ async fn closed_children_or_none_admit_the_parent() {
         let p = tree.create("g3-p", &[]).await?;
         let children = tree.decompose(p, &["g3-a", "g3-b"]).await?;
         tree.achieve(children[0], "g3-a-achieve").await?;
-        tree.transition(children[1], GoalTransitionKind::Abandon, "g3-b-abandon")
-            .await?;
+        tree.transition(
+            children[1],
+            GoalTransitionKind::Abandon { note: None },
+            "g3-b-abandon",
+        )
+        .await?;
         tree.achieve(p, "g3-achieve").await?;
         Ok(())
     }
@@ -1648,4 +1675,373 @@ async fn concurrent_start_on_same_active_head_admits_exactly_one() {
     }
     .await;
     tree.finish(result, "CAS").await;
+}
+
+/// F-record: every write stores the change that made its version in the
+/// version's own row, in its transaction, on a host that publishes no
+/// change record.
+// `Proxiima.Goals.changeRecord`, `Proxiima.Goals.mayCarryNote`.
+#[tokio::test]
+async fn each_version_records_its_change_without_a_change_record() {
+    let tree = Tree::new().await.expect("fixture");
+    let result = async {
+        let p = tree.create("fr-p", &[]).await?;
+        let paused = tree.pause(p, "fr-pause").await?;
+        let resumed = tree
+            .transition(paused, GoalTransitionKind::Resume, "fr-resume")
+            .await?;
+        let note = proxiima_core::GoalNote::new("  dropped for a better plan ".to_owned())?;
+        let abandoned = tree
+            .pg
+            .transition_goal_atomic(
+                &TransitionGoalAtomicRequest {
+                    owner: tree.owner,
+                    prior_goal_id: resumed,
+                    transition: GoalTransitionKind::Abandon { note: Some(note) },
+                    authorship: GoalAuthorship::User,
+                    request_id: key("fr-abandon"),
+                    context: tree.context(),
+                },
+                GoalEditPermit::Owner(&tree.permit),
+            )
+            .await?
+            .goal_id;
+        let rows: Vec<Recorded> = sqlx::query_as(
+            "SELECT t, change_kind::text, change_pending::text, change_reason, change_note
+                   FROM proxiima_core.goal
+                  WHERE handle = (SELECT handle FROM proxiima_core.goal WHERE t = $1)
+                  ORDER BY t",
+        )
+        .bind(p.into_inner())
+        .fetch_all(tree.pg.pool_for_tests())
+        .await?;
+        let some = |s: &str| Some(s.to_owned());
+        assert_eq!(
+            rows,
+            vec![
+                (p.into_inner(), some("set"), None, None, None),
+                (
+                    paused.into_inner(),
+                    some("pause"),
+                    some("keep"),
+                    some("blocked"),
+                    None
+                ),
+                (resumed.into_inner(), some("resume"), None, None, None),
+                (
+                    abandoned.into_inner(),
+                    some("abandon"),
+                    None,
+                    None,
+                    some("dropped for a better plan"),
+                ),
+            ]
+        );
+        assert!(
+            tree.history(p).await?.is_empty(),
+            "no change record written"
+        );
+        Ok(())
+    }
+    .await;
+    tree.finish(result, "F-record").await;
+}
+
+/// F-shape: the stored change and the follow-up refuse what no write makes.
+/// Each row copies a live version and breaks one rule.
+// `Proxiima.Goals.changeRecord`, `Proxiima.Goals.mayCarryNote`,
+// `Proxiima.Goals.followRevision`.
+#[tokio::test]
+async fn a_planted_change_or_follow_up_is_refused() {
+    struct Planted {
+        label: &'static str,
+        state: &'static str,
+        close: bool,
+        kind: Option<&'static str>,
+        pending: Option<&'static str>,
+        reason: Option<&'static str>,
+        note: Option<&'static str>,
+        follows: bool,
+        refused_by: &'static str,
+    }
+    const fn planted(label: &'static str, refused_by: &'static str) -> Planted {
+        Planted {
+            label,
+            state: "Active",
+            close: false,
+            kind: Some("modify"),
+            pending: None,
+            reason: None,
+            note: None,
+            follows: false,
+            refused_by,
+        }
+    }
+    let tree = Tree::new().await.expect("fixture");
+    let result = async {
+        let p = tree.create("fs-p", &[]).await?;
+        let cases = [
+            Planted {
+                follows: true,
+                ..planted(
+                    "a later version follows another series",
+                    "series_identity_fixed",
+                )
+            },
+            Planted {
+                kind: Some("pause"),
+                pending: Some("keep"),
+                reason: Some("blocked"),
+                ..planted(
+                    "a pause that leaves the goal Active",
+                    "goal_change_state_chk",
+                )
+            },
+            Planted {
+                state: "Paused",
+                kind: Some("pause"),
+                pending: Some("keep"),
+                ..planted("a pause with no reason", "goal_change_pause_chk")
+            },
+            Planted {
+                state: "Paused",
+                kind: Some("pause"),
+                pending: Some("keep"),
+                reason: Some("blocked"),
+                note: Some("noted"),
+                ..planted("a noted pause", "goal_change_note_chk")
+            },
+            Planted {
+                kind: None,
+                reason: Some("blocked"),
+                ..planted(
+                    "an unrecorded change with a reason",
+                    "goal_change_unrecorded_chk",
+                )
+            },
+            Planted {
+                state: "Paused",
+                kind: Some("pause"),
+                pending: Some("keep"),
+                reason: Some(" blocked"),
+                ..planted("an untrimmed reason", "goal_change_reason_text_chk")
+            },
+            Planted {
+                state: "Abandoned",
+                close: true,
+                kind: Some("abandon"),
+                note: Some(""),
+                ..planted("a blank note", "goal_change_note_text_chk")
+            },
+        ];
+        for case in cases {
+            // Raw INSERT on purpose: a Goal version no write produces, which the schema must refuse
+            let err = sqlx::query(
+                "INSERT INTO proxiima_core.goal
+                    (handle, t, owner_id, title, state, request_id, close_fact_t,
+                     assignment_t, dependency_t, evidence_t, write_act_t, text, \"by\", via,
+                     parent_handle, change_kind, change_pending, change_reason, change_note,
+                     follows_handle)
+                 SELECT handle, $2, owner_id, title, $4::proxiima_core.goal_state, $3,
+                        CASE WHEN $5 THEN $11 ELSE close_fact_t END,
+                        assignment_t, dependency_t, evidence_t, write_act_t, text, \"by\", via,
+                        parent_handle, $6::proxiima_core.goal_change_kind,
+                        $7::proxiima_core.goal_pending_work, $8, $9,
+                        CASE WHEN $10 THEN gen_random_uuid() END
+                   FROM proxiima_core.goal WHERE t = $1",
+            )
+            .bind(p.into_inner())
+            .bind(Uuid::now_v7())
+            .bind(format!("fs-raw-{}", case.label))
+            .bind(case.state)
+            .bind(case.close)
+            .bind(case.kind)
+            .bind(case.pending)
+            .bind(case.reason)
+            .bind(case.note)
+            .bind(case.follows)
+            .bind(tree.fact.into_inner())
+            .execute(tree.pg.pool_for_tests())
+            .await
+            .expect_err(case.label);
+            let db = err.as_database_error().ok_or("database error")?;
+            assert_eq!(
+                db.constraint(),
+                Some(case.refused_by),
+                "{}: {db}",
+                case.label
+            );
+        }
+        // A fresh series that follows itself.
+        let fresh = Uuid::now_v7();
+        let mut own = tree.pg.pool_for_tests().begin().await?;
+        // Raw INSERT on purpose: the head of a series no write produces
+        sqlx::query(
+            "INSERT INTO proxiima_core.goal_head(handle,t,owner_id,schema_id)
+             SELECT $2,$2,owner_id,schema_id FROM proxiima_core.goal WHERE t=$1",
+        )
+        .bind(p.into_inner())
+        .bind(fresh)
+        .execute(&mut *own)
+        .await?;
+        // Raw INSERT on purpose: a Goal version no write produces, which the schema must refuse
+        let err = sqlx::query(
+            "INSERT INTO proxiima_core.goal
+                (handle, t, owner_id, title, state, request_id, close_fact_t,
+                 assignment_t, dependency_t, evidence_t, write_act_t, text, \"by\", via,
+                 change_kind, follows_handle)
+             SELECT $2, $2, owner_id, title, state, 'fs-raw-own', close_fact_t,
+                    assignment_t, '{}', evidence_t, write_act_t, text, \"by\", via, 'set', $2
+               FROM proxiima_core.goal WHERE t = $1",
+        )
+        .bind(p.into_inner())
+        .bind(fresh)
+        .execute(&mut *own)
+        .await
+        .expect_err("a series that follows itself");
+        let db = err.as_database_error().ok_or("database error")?;
+        assert_eq!(db.constraint(), Some("goal_follows_not_own_chk"), "{db}");
+        own.rollback().await?;
+        Ok(())
+    }
+    .await;
+    tree.finish(result, "F-shape").await;
+}
+
+/// F-leaves: `Proxiima.Goals.changeLeaves` replayed against the schema.
+/// Each recorded change is planted on a later version in each state, its
+/// other columns valid; the state check refuses exactly the pairs the
+/// ledger refuses, among them `Proxiima.Goals.start_never_leaves_active`,
+/// and admits the rest.
+#[tokio::test]
+async fn a_recorded_change_stands_only_where_the_lifecycle_leaves_it() {
+    let tree = Tree::new().await.expect("fixture");
+    let result = async {
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../../../core/tests/ledger_vectors.json"))?;
+        let rows = vectors["Proxiima.Goals.changeLeaves"]
+            .as_array()
+            .ok_or("the ledger emits changeLeaves")?;
+        assert_eq!(rows.len(), 50, "every change and state");
+        let p = tree.create("fl-p", &[]).await?;
+        let mut refused = 0;
+        for row in rows {
+            let (event, state) = (&row["in"][0], row["in"][1].as_str().ok_or("state")?);
+            let (kind, pending) = match event {
+                serde_json::Value::String(kind) if kind == "decompose" => ("decompose_child", None),
+                serde_json::Value::String(kind) => (kind.as_str(), None),
+                other => ("pause", other["pause"][0].as_str()),
+            };
+            let terminal = matches!(state, "Achieved" | "Abandoned");
+            let mut tx = tree.pg.pool_for_tests().begin().await?;
+            // Raw INSERT on purpose: a Goal version with a recorded change the write path may never produce
+            let planted = sqlx::query(
+                "INSERT INTO proxiima_core.goal
+                    (handle, t, owner_id, title, state, request_id, close_fact_t,
+                     assignment_t, dependency_t, evidence_t, write_act_t, text, \"by\", via,
+                     change_kind, change_pending, change_reason)
+                 SELECT handle, $2, owner_id, title, $3::proxiima_core.goal_state, $4,
+                        CASE WHEN $5 THEN $6 END, assignment_t, dependency_t, evidence_t,
+                        write_act_t, text, \"by\", via, $7::proxiima_core.goal_change_kind,
+                        $8::proxiima_core.goal_pending_work,
+                        CASE WHEN $8 IS NOT NULL THEN 'held' END
+                   FROM proxiima_core.goal WHERE t = $1",
+            )
+            .bind(p.into_inner())
+            .bind(Uuid::now_v7())
+            .bind(state)
+            .bind(format!("fl-{kind}-{state}-{}", pending.unwrap_or("")))
+            .bind(terminal)
+            .bind(tree.fact.into_inner())
+            .bind(kind)
+            .bind(pending)
+            .execute(&mut *tx)
+            .await;
+            let by_state = planted
+                .as_ref()
+                .err()
+                .and_then(sqlx::Error::as_database_error)
+                .and_then(|db| db.constraint().map(str::to_owned))
+                .is_some_and(|constraint| constraint == "goal_change_state_chk");
+            let admitted = row["out"].as_bool().ok_or("out")?;
+            assert_eq!(!by_state, admitted, "{row}: {planted:?}");
+            if admitted {
+                planted?;
+            } else {
+                refused += 1;
+            }
+            tx.rollback().await?;
+        }
+        assert_eq!(
+            refused, 39,
+            "the planted mismatches, `start` on Active among them"
+        );
+        Ok(())
+    }
+    .await;
+    tree.finish(result, "F-leaves").await;
+}
+
+/// F-child: a decomposition's child follows up nothing at any version
+/// (`Proxiima.Goals.followRevision`), even an Achieved series of its owner.
+/// A child series planted with such a link is refused; a root series with
+/// the same link, the control, is admitted.
+#[tokio::test]
+async fn a_decomposed_child_never_follows_up() {
+    let tree = Tree::new().await.expect("fixture");
+    let result = async {
+        let done = tree.create("fc-done", &[]).await?;
+        tree.achieve(done, "fc-done-achieve").await?;
+        let done_series = tree.handle_of(done).await?;
+        let p = tree.create("fc-p", &[]).await?;
+        let parent = tree.handle_of(p).await?;
+        for (parent_handle, refused_by) in [
+            (Some(parent), Some("goal_follows_root_chk")),
+            (None, None),
+        ] {
+            let fresh = Uuid::now_v7();
+            let mut tx = tree.pg.pool_for_tests().begin().await?;
+            // Raw INSERT on purpose: the head of a series no write produces
+            sqlx::query(
+                "INSERT INTO proxiima_core.goal_head(handle,t,owner_id,schema_id)
+                 SELECT $2,$2,owner_id,schema_id FROM proxiima_core.goal WHERE t=$1",
+            )
+            .bind(p.into_inner())
+            .bind(fresh)
+            .execute(&mut *tx)
+            .await?;
+            // Raw INSERT on purpose: a decomposed child carrying a follow-up, which no write produces
+            let planted = sqlx::query(
+                "INSERT INTO proxiima_core.goal
+                    (handle, t, owner_id, title, state, request_id, close_fact_t,
+                     assignment_t, dependency_t, evidence_t, write_act_t, text, \"by\", via,
+                     parent_handle, change_kind, follows_handle)
+                 SELECT $2, $2, owner_id, title, state, $3, close_fact_t,
+                        assignment_t, '{}', evidence_t, write_act_t, text, \"by\", via, $4,
+                        CASE WHEN $4 IS NULL THEN 'set' ELSE 'decompose_child' END::proxiima_core.goal_change_kind,
+                        $5
+                   FROM proxiima_core.goal WHERE t = $1",
+            )
+            .bind(p.into_inner())
+            .bind(fresh)
+            .bind(format!("fc-raw-{}", parent_handle.is_some()))
+            .bind(parent_handle)
+            .bind(done_series)
+            .execute(&mut *tx)
+            .await;
+            let constraint = planted
+                .as_ref()
+                .err()
+                .and_then(sqlx::Error::as_database_error)
+                .and_then(|db| db.constraint().map(str::to_owned));
+            assert_eq!(constraint.as_deref(), refused_by, "{planted:?}");
+            if refused_by.is_none() {
+                planted?;
+            }
+            tx.rollback().await?;
+        }
+        Ok(())
+    }
+    .await;
+    tree.finish(result, "F-child").await;
 }

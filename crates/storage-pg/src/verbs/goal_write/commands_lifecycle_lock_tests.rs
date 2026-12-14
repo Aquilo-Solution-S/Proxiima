@@ -82,6 +82,7 @@ async fn goal_motivations_require_same_owner_perspectives() {
         let other_perspective = grounded_perspective(&pg, &other_permit).await?;
         let pool = pg.pool_for_tests();
         let command = |request_id: &str, target: Uuid| GoalWriteCommand {
+            prerequisite_handles: Vec::new(),
             handle: None,
             schema_id: "core/task-v1".into(),
             title: request_id.into(),
@@ -214,6 +215,7 @@ async fn run_concurrent_successor_race(
     second_request_id: &str,
 ) -> Result<(StorageError, Uuid), Box<dyn std::error::Error>> {
     let successor = |request_id: &str| GoalWriteCommand {
+        prerequisite_handles: Vec::new(),
         handle: Some(handle),
         schema_id: "core/task-v1".into(),
         title: request_id.into(),
@@ -307,6 +309,7 @@ async fn decomposition_locks_the_union_before_first_goal_persist() {
         let pool = pg.pool_for_tests();
         let mut tx = pool.begin().await?;
         let command = |request_id: &str, evidence_t| GoalWriteCommand {
+            prerequisite_handles: Vec::new(),
             handle: None,
             schema_id: "core/task-v1".into(),
             title: request_id.into(),
@@ -417,6 +420,7 @@ async fn concurrent_successors_classify_stale_head_before_persisting() {
             &owner,
             crate::test_fixtures::writer(),
             &GoalWriteCommand {
+                prerequisite_handles: Vec::new(),
                 handle: None,
                 schema_id: "core/task-v1".into(),
                 title: "prior".into(),
@@ -488,6 +492,7 @@ async fn low_level_write_act_is_reserved_until_union_lock_release() {
             &owner,
             crate::test_fixtures::writer(),
             &GoalWriteCommand {
+                prerequisite_handles: Vec::new(),
                 handle: None,
                 schema_id: "core/task-v1".into(),
                 title: "reserved write-act".into(),
@@ -586,7 +591,9 @@ async fn terminal_close_fact_is_reserved_until_union_lock_release() {
             &draft,
             &crate::verbs::goal_timeseries::GoalRequestKey::Caller(draft.request_id.clone()),
             None,
-            GoalChange::Set,
+            // The row records the change its terminal state was reached by
+            // (`Proxiima.Goals.changeRecord`).
+            super::super::RevisionWrite::new(GoalChange::Abandon, None)?,
             GoalAtomicContext {
                 registry: &registry,
                 author_self_perspective_id: None,

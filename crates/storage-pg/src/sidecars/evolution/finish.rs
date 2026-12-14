@@ -19,6 +19,21 @@ pub(super) async fn finish(
         JOIN proxiima_core.schema_evolution_authority a ON a.source_id=g.t AND a.source_schema=g.schema_id
          AND a.record_kind='goal' AND a.xact=pg_current_xact_id()")
         .fetch_all(&mut **tx).await.map_err(map_err)?;
+    // Every source series' head, noted while its version still exists: the
+    // deletes below retire it.
+    if registry.goal_heads.is_registered() {
+        let sources: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT DISTINCT source_handle FROM proxiima_core.schema_evolution_authority
+              WHERE xact=pg_current_xact_id() AND record_kind='goal'",
+        )
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(map_err)?;
+        registry
+            .goal_heads
+            .note_evolution_priors(tx, &sources)
+            .await?;
+    }
     let blob_ids:Vec<Uuid>=sqlx::query_scalar("SELECT DISTINCT b.blob_id FROM proxiima_core.blob b
         JOIN proxiima_core.schema_evolution_authority a ON a.source_id=b.blob_id AND a.source_schema=b.schema_id
          AND a.record_kind='blob' AND a.xact=pg_current_xact_id()")

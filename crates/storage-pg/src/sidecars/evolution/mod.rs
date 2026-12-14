@@ -222,7 +222,9 @@ impl PgSidecarRegistryFrozen {
     /// [`crate::begin_migration_transaction`] begins it.
     ///
     /// [`StorageError::Retryable`] when an embedding purge holds a source
-    /// Owner's route revision lock: the caller rolls the whole transaction
+    /// Owner's route revision lock, a readiness read or Goal write holds a
+    /// source Goal head's lifecycle lock, or a Goal declaration holds a
+    /// source Goal Owner's relation lock: the caller rolls the whole transaction
     /// back, which releases the table locks the step took, before it runs
     /// the migration again. Another storage error when the typed migration
     /// cannot be applied.
@@ -248,7 +250,9 @@ impl PgSidecarRegistryFrozen {
         finish::checkpoint_data_constraints(self, transaction).await
     }
 
-    /// Verify the complete mapping closure before activating any target.
+    /// Verify the complete mapping closure before activating any target,
+    /// then tell the attached goal-head port every Goal head the evolutions
+    /// moved ([`Self::with_goal_head_port`]).
     ///
     /// # Errors
     ///

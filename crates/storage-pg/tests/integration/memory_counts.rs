@@ -69,6 +69,7 @@ async fn seed(pg: &PgStorage, owner: OwnerId, extra_facts: u64) -> TestResult<Se
         .await?;
 
     let goal = |handle, state, request_id: &str| GoalWriteCommand {
+        prerequisite_handles: Vec::new(),
         handle,
         schema_id: "core/task-v1".into(),
         title: request_id.into(),

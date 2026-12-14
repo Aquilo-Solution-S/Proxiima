@@ -367,6 +367,269 @@ impl GoalChange {
     }
 }
 
+/// The largest trimmed note on a Goal's closing change in characters
+/// (`Proxiima.Goals.changeNoteMax`).
+pub const MAX_GOAL_NOTE_CHARS: usize = crate::ledger!(Proxiima.Goals.changeNoteMax);
+
+/// Why a [`GoalNote`] could not be built (`Proxiima.Goals.displayAdmitted`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("{}", .0.reason("note"))]
+pub struct InvalidGoalNote(pub TrimmedLenViolation);
+
+/// What the person closing a Goal said about it: trimmed, non-blank and at
+/// most [`MAX_GOAL_NOTE_CHARS`] chars. A note belongs to the achieve or
+/// abandon that carries it; it names nothing and is never evidence.
+///
+/// ```
+/// use proxiima_core::GoalNote;
+///
+/// let note = GoalNote::new("  shipped with the second review  ").unwrap();
+/// assert_eq!(note.as_str(), "shipped with the second review");
+/// assert!(GoalNote::new("   ").is_err());
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct GoalNote(String);
+
+impl GoalNote {
+    /// Maximum trimmed character count (`Proxiima.Goals.changeNoteMax`).
+    pub const MAX_CHARS: usize = MAX_GOAL_NOTE_CHARS;
+
+    /// Trim and validate a note (`Proxiima.Goals.displayAdmitted`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidGoalNote`] when `raw` is blank after trimming or
+    /// exceeds [`Self::MAX_CHARS`] characters.
+    pub fn new(raw: impl Into<String>) -> Result<Self, InvalidGoalNote> {
+        let raw = raw.into();
+        let trimmed = check_trimmed_len(&raw, Self::MAX_CHARS).map_err(InvalidGoalNote)?;
+        Ok(Self(trimmed.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for GoalNote {
+    type Error = InvalidGoalNote;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        Self::new(raw)
+    }
+}
+
+impl std::fmt::Display for GoalNote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// What the write that made one Goal version did, as that version stores it
+/// in the transaction that writes it (`Proxiima.Goals.changeRecord`),
+/// whether or not a change Fact was published for it. Closed: a pause alone
+/// carries its pending work and reason, and only an achieve or an abandon
+/// carries a note (`Proxiima.Goals.mayCarryNote`), so a noted change closes
+/// the Goal (`Proxiima.Goals.noted_changes_are_terminal`).
+///
+/// A decomposed child's parent is the version's `parent_handle`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GoalRevisionChange {
+    /// The version was written before versions stored their change, or
+    /// imported from such a release: what it did is not known.
+    Unrecorded,
+    Set,
+    Modify,
+    DecomposeChild,
+    Start,
+    Release,
+    Pause {
+        pending: PendingWork,
+        #[schemars(with = "String")]
+        reason: PauseReason,
+    },
+    Resume,
+    Abandon {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "Option<String>")]
+        note: Option<GoalNote>,
+    },
+    Achieve {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "Option<String>")]
+        note: Option<GoalNote>,
+    },
+}
+
+/// A stored version's change columns that no [`GoalRevisionChange`] can be
+/// built from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum GoalRevisionColumnsError {
+    #[error("an unrecorded change row carries change details")]
+    UnrecordedDetail,
+    #[error("a pause change row needs `pending` and `reason`")]
+    MissingPause,
+    #[error("a {kind:?} change row must not carry pause details")]
+    UnexpectedPause { kind: GoalChangeKind },
+    #[error("a {kind:?} change row must not carry a note")]
+    UnexpectedNote { kind: GoalChangeKind },
+    #[error("a change row has an invalid reason: {0}")]
+    InvalidReason(InvalidPauseReason),
+    #[error("a change row has an invalid note: {0}")]
+    InvalidNote(InvalidGoalNote),
+}
+
+impl GoalRevisionChange {
+    /// The change a fresh write records, from what it did and the note its
+    /// request carried. A note on any change but an achieve or an abandon
+    /// is refused (`Proxiima.Goals.mayCarryNote`); a decomposed child
+    /// records its kind, its parent being the row's `parent_handle`.
+    ///
+    /// # Errors
+    ///
+    /// [`GoalRevisionColumnsError::UnexpectedNote`] for a note on another
+    /// change, and [`GoalRevisionColumnsError::MissingPause`] for a pause
+    /// without its reason, which no new write may store.
+    pub fn of_write(
+        change: &GoalChange,
+        note: Option<GoalNote>,
+    ) -> Result<Self, GoalRevisionColumnsError> {
+        let kind = change.kind();
+        let no_note = |recorded: Self| match note.clone() {
+            None => Ok(recorded),
+            Some(_) => Err(GoalRevisionColumnsError::UnexpectedNote { kind }),
+        };
+        match change {
+            GoalChange::Set => no_note(Self::Set),
+            GoalChange::Modify => no_note(Self::Modify),
+            GoalChange::DecomposeChild { .. } => no_note(Self::DecomposeChild),
+            GoalChange::Start => no_note(Self::Start),
+            GoalChange::Release => no_note(Self::Release),
+            GoalChange::Pause { pending, reason } => match reason {
+                Some(reason) => no_note(Self::Pause {
+                    pending: *pending,
+                    reason: reason.clone(),
+                }),
+                None => Err(GoalRevisionColumnsError::MissingPause),
+            },
+            GoalChange::Resume => no_note(Self::Resume),
+            GoalChange::Abandon => Ok(Self::Abandon { note }),
+            GoalChange::Achieve => Ok(Self::Achieve { note }),
+        }
+    }
+
+    /// The kind column, `None` for [`Self::Unrecorded`].
+    #[must_use]
+    pub const fn kind(&self) -> Option<GoalChangeKind> {
+        Some(match self {
+            Self::Unrecorded => return None,
+            Self::Set => GoalChangeKind::Set,
+            Self::Modify => GoalChangeKind::Modify,
+            Self::DecomposeChild => GoalChangeKind::DecomposeChild,
+            Self::Start => GoalChangeKind::Start,
+            Self::Release => GoalChangeKind::Release,
+            Self::Pause { .. } => GoalChangeKind::Pause,
+            Self::Resume => GoalChangeKind::Resume,
+            Self::Abandon { .. } => GoalChangeKind::Abandon,
+            Self::Achieve { .. } => GoalChangeKind::Achieve,
+        })
+    }
+
+    /// The pause's pending work and reason, as their columns store them.
+    #[must_use]
+    pub fn pause(&self) -> Option<(PendingWork, &PauseReason)> {
+        match self {
+            Self::Pause { pending, reason } => Some((*pending, reason)),
+            Self::Unrecorded
+            | Self::Set
+            | Self::Modify
+            | Self::DecomposeChild
+            | Self::Start
+            | Self::Release
+            | Self::Resume
+            | Self::Abandon { .. }
+            | Self::Achieve { .. } => None,
+        }
+    }
+
+    /// The closing note, as its column stores it.
+    #[must_use]
+    pub fn note(&self) -> Option<&GoalNote> {
+        match self {
+            Self::Abandon { note } | Self::Achieve { note } => note.as_ref(),
+            Self::Unrecorded
+            | Self::Set
+            | Self::Modify
+            | Self::DecomposeChild
+            | Self::Start
+            | Self::Release
+            | Self::Pause { .. }
+            | Self::Resume => None,
+        }
+    }
+
+    /// Rebuild a stored version's change from its four columns: the one
+    /// place a stored row becomes a [`GoalRevisionChange`]. No kind is
+    /// [`Self::Unrecorded`], and then nothing else may be stored.
+    ///
+    /// # Errors
+    ///
+    /// [`GoalRevisionColumnsError`] when a column is present on a kind that
+    /// cannot carry it, a pause lacks one, or a text fails its admission.
+    pub fn from_columns(
+        kind: Option<GoalChangeKind>,
+        pending: Option<PendingWork>,
+        reason: Option<String>,
+        note: Option<String>,
+    ) -> Result<Self, GoalRevisionColumnsError> {
+        let Some(kind) = kind else {
+            return match (pending, reason, note) {
+                (None, None, None) => Ok(Self::Unrecorded),
+                _ => Err(GoalRevisionColumnsError::UnrecordedDetail),
+            };
+        };
+        let note = note
+            .map(GoalNote::new)
+            .transpose()
+            .map_err(GoalRevisionColumnsError::InvalidNote)?;
+        let plain = |recorded: Self| match (pending, &reason, &note) {
+            (None, None, None) => Ok(recorded),
+            (Some(_), _, _) | (None, Some(_), _) => {
+                Err(GoalRevisionColumnsError::UnexpectedPause { kind })
+            }
+            (None, None, Some(_)) => Err(GoalRevisionColumnsError::UnexpectedNote { kind }),
+        };
+        let closing = |recorded: fn(Option<GoalNote>) -> Self| match (pending, &reason) {
+            (None, None) => Ok(recorded(note.clone())),
+            _ => Err(GoalRevisionColumnsError::UnexpectedPause { kind }),
+        };
+        match kind {
+            GoalChangeKind::Set => plain(Self::Set),
+            GoalChangeKind::Modify => plain(Self::Modify),
+            GoalChangeKind::DecomposeChild => plain(Self::DecomposeChild),
+            GoalChangeKind::Start => plain(Self::Start),
+            GoalChangeKind::Release => plain(Self::Release),
+            GoalChangeKind::Resume => plain(Self::Resume),
+            GoalChangeKind::Pause => match (pending, reason.clone(), &note) {
+                (Some(pending), Some(reason), None) => Ok(Self::Pause {
+                    pending,
+                    reason: PauseReason::new(reason)
+                        .map_err(GoalRevisionColumnsError::InvalidReason)?,
+                }),
+                (_, _, Some(_)) => Err(GoalRevisionColumnsError::UnexpectedNote { kind }),
+                (None, _, None) | (Some(_), None, None) => {
+                    Err(GoalRevisionColumnsError::MissingPause)
+                }
+            },
+            GoalChangeKind::Abandon => closing(|note| Self::Abandon { note }),
+            GoalChangeKind::Achieve => closing(|note| Self::Achieve { note }),
+        }
+    }
+}
+
 /// `core/goal-change-v1`: one goal write, as the event's `data`.
 ///
 /// `series` is the goal's series handle, the same on every version and
@@ -629,6 +892,30 @@ impl GoalChangeKind {
             Self::Achieve => "achieve",
         }
     }
+
+    /// `Proxiima.Goals.lifecycle`: the state of the version this change
+    /// writes after a version in `prior` of the same series, or `None` when
+    /// `prior` refuses it. A set and a decomposed child begin their series
+    /// and follow no version of it: a set is refused on every head, and a
+    /// decomposition's lifecycle step is its parent's.
+    #[must_use]
+    pub const fn after(self, prior: GoalState) -> Option<GoalState> {
+        use GoalState::{Abandoned, Achieved, Active, InProgress, Paused};
+        match (self, prior) {
+            (Self::Modify, Active | InProgress) => Some(prior),
+            (Self::Start, Active) => Some(InProgress),
+            (Self::Release, InProgress) | (Self::Resume, Paused) => Some(Active),
+            (Self::Pause, Active | InProgress) => Some(Paused),
+            (Self::Achieve, Active | InProgress) => Some(Achieved),
+            (Self::Abandon, Active | InProgress | Paused) => Some(Abandoned),
+            (Self::Set | Self::DecomposeChild, _)
+            | (Self::Modify | Self::Pause | Self::Achieve, Paused | Achieved | Abandoned)
+            | (Self::Start, InProgress | Paused | Achieved | Abandoned)
+            | (Self::Release, Active | Paused | Achieved | Abandoned)
+            | (Self::Resume, Active | InProgress | Achieved | Abandoned)
+            | (Self::Abandon, Achieved | Abandoned) => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -847,5 +1134,105 @@ mod tests {
                 error: InvalidPauseReason(TrimmedLenViolation::Blank),
             })
         );
+    }
+
+    /// `Proxiima.Goals.changeRecord`: every change a write records comes
+    /// back whole from its four columns, and each combination no write
+    /// stores is refused, never read as another change.
+    #[test]
+    fn a_revision_record_rebuilds_from_its_columns() {
+        use super::{GoalNote, GoalRevisionChange as R, GoalRevisionColumnsError as E};
+        let reason = PauseReason::new("waiting").unwrap();
+        let note = GoalNote::new("shipped").unwrap();
+        let writes = [
+            (C::Set, None),
+            (C::Modify, None),
+            (C::DecomposeChild { parent: id(1) }, None),
+            (C::Start, None),
+            (C::Release, None),
+            (
+                C::Pause {
+                    pending: PendingWork::Keep,
+                    reason: Some(reason.clone()),
+                },
+                None,
+            ),
+            (C::Resume, None),
+            (C::Abandon, None),
+            (C::Abandon, Some(note.clone())),
+            (C::Achieve, None),
+            (C::Achieve, Some(note.clone())),
+        ];
+        for (change, note) in writes {
+            let recorded = R::of_write(&change, note).unwrap();
+            let columns = (
+                recorded.kind(),
+                recorded.pause().map(|(pending, _)| pending),
+                recorded
+                    .pause()
+                    .map(|(_, reason)| reason.as_str().to_owned()),
+                recorded.note().map(|note| note.as_str().to_owned()),
+            );
+            assert_eq!(recorded.kind(), Some(change.kind()));
+            assert_eq!(
+                R::from_columns(columns.0, columns.1, columns.2, columns.3),
+                Ok(recorded)
+            );
+        }
+        assert_eq!(R::from_columns(None, None, None, None), Ok(R::Unrecorded));
+        assert_eq!(
+            R::of_write(
+                &C::Pause {
+                    pending: PendingWork::Keep,
+                    reason: None
+                },
+                None
+            ),
+            Err(E::MissingPause)
+        );
+        assert_eq!(
+            R::of_write(&C::Modify, Some(note)),
+            Err(E::UnexpectedNote { kind: K::Modify })
+        );
+        let text = |raw: &str| Some(raw.to_owned());
+        let keep = Some(PendingWork::Keep);
+        for (columns, refusal) in [
+            ((None, None, text("waiting"), None), E::UnrecordedDetail),
+            ((None, None, None, text("noted")), E::UnrecordedDetail),
+            ((Some(K::Pause), keep, None, None), E::MissingPause),
+            (
+                (Some(K::Pause), None, text("waiting"), None),
+                E::MissingPause,
+            ),
+            (
+                (Some(K::Pause), keep, text("waiting"), text("noted")),
+                E::UnexpectedNote { kind: K::Pause },
+            ),
+            (
+                (Some(K::Resume), None, None, text("noted")),
+                E::UnexpectedNote { kind: K::Resume },
+            ),
+            (
+                (Some(K::Achieve), keep, None, None),
+                E::UnexpectedPause { kind: K::Achieve },
+            ),
+            (
+                (Some(K::Modify), None, text("waiting"), None),
+                E::UnexpectedPause { kind: K::Modify },
+            ),
+        ] {
+            assert_eq!(
+                R::from_columns(columns.0, columns.1, columns.2, columns.3),
+                Err(refusal)
+            );
+        }
+        assert!(matches!(
+            R::from_columns(Some(K::Abandon), None, None, text("  ")),
+            Err(E::InvalidNote(_))
+        ));
+        assert!(matches!(
+            R::from_columns(Some(K::Pause), keep, text(""), None),
+            Err(E::InvalidReason(_))
+        ));
     }
 }

@@ -136,6 +136,9 @@ pub(super) fn test_goal(owner: OwnerId, series: Uuid, id: Uuid) -> MigrationGoal
         motivated_by: Vec::new(),
         write_act_t: None,
         parent_handle: None,
+        prerequisite_handles: Vec::new(),
+        follows_handle: None,
+        change: proxiima_core::GoalRevisionChange::Unrecorded,
         sidecar: None,
     }
 }
@@ -201,6 +204,14 @@ pub struct MigrationGoalRow {
     pub(crate) motivated_by: Vec<Uuid>,
     pub(crate) write_act_t: Option<Uuid>,
     pub(crate) parent_handle: Option<Uuid>,
+    pub(crate) prerequisite_handles: Vec<Uuid>,
+    /// The series this version follows up; core carries it along the series
+    /// it is moved to (`Proxiima.Goals.followRevision`).
+    pub(crate) follows_handle: Option<Uuid>,
+    /// The change this version recorded (`Proxiima.Goals.changeRecord`): a
+    /// rewritten or replacing version keeps it, as it keeps the source's
+    /// state and writer.
+    pub(crate) change: proxiima_core::GoalRevisionChange,
     pub(crate) sidecar: Option<SidecarPayload>,
 }
 

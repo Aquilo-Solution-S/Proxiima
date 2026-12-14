@@ -2810,6 +2810,7 @@ async fn a_goal_revision_that_omits_evidence_reads_no_other_store() {
             .modify_goal(
                 &authz,
                 &proxiima_core::GoalModifyRequest {
+                    prerequisites: None,
                     owner,
                     prior_goal_id: proxiima_core::GoalId::new(Uuid::parse_str(
                         revised["handle"].as_str().ok_or("handle")?,

@@ -24,6 +24,8 @@ mod edges;
 mod evidence;
 mod insert;
 mod lifecycle;
+mod order;
+pub(crate) mod prerequisites;
 mod prior;
 mod replay;
 mod types;
@@ -32,8 +34,8 @@ use children::ensure_goal_children_closed;
 use edges::assert_goal_topology_references;
 use evidence::validate_evidence_in_owner;
 use insert::{
-    PostLockGuard, PreparedGoalInsert, insert_or_replay_goal, persist_prepared_goal_insert,
-    prepare_goal_insert,
+    PostLockGuard, PreparedGoalInsert, RevisionWrite, insert_or_replay_goal,
+    persist_prepared_goal_insert, prepare_goal_insert,
 };
 use lifecycle::{LifecycleWrite, lifecycle_outcome};
 use prior::{
@@ -54,8 +56,9 @@ pub(crate) use crate::verbs::goal_timeseries::{
 };
 
 pub(crate) use commands::{
-    achieve_goal_atomic, create_goal_atomic, create_goal_in_tx, decompose_goal_atomic,
-    modify_goal_atomic, transition_goal_atomic,
+    CreatePermit, achieve_goal_atomic, create_goal_atomic, create_goal_in_tx,
+    decompose_goal_atomic, modify_goal_atomic, transition_goal_atomic,
 };
+pub(crate) use insert::owner_follows_refusal;
 pub(crate) use replay::resolve_goal_command_replay_on;
 pub(crate) use replay::rewrite_goal_replay;

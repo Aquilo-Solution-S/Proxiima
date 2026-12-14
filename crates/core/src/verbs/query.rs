@@ -859,6 +859,33 @@ pub struct GoalRow {
     // `Proxiima.Goals.parentRevision`.
     #[serde(default)]
     pub parent_handle: Option<uuid::Uuid>,
+    /// The Goal series this version waits on before it starts, in declared
+    /// order (`Proxiima.Goals.prerequisiteRevision`): those the caller can
+    /// read, with no count of the rest. Neither `parent_handle` nor a
+    /// dependency.
+    #[serde(default)]
+    pub prerequisites: Vec<crate::GoalHandle>,
+    /// Whether this version's prerequisites let the Goal start now, read
+    /// from their current heads apart from `state`; a prerequisite the caller
+    /// cannot read counts as blocked (`Proxiima.Goals.prerequisiteReadiness`).
+    pub readiness: crate::GoalReadiness,
+    /// The Achieved Goal series this one follows up, named at its set and
+    /// kept by every version (`Proxiima.Goals.followRevision`): `None` when
+    /// it follows none or the caller cannot read that series
+    /// (`Proxiima.Goals.relationShown`). Not a prerequisite, child,
+    /// dependency or evidence.
+    #[serde(default)]
+    pub follows: Option<crate::GoalHandle>,
+    /// What the write of this version did, as the version recorded it
+    /// (`Proxiima.Goals.changeRecord`), its pause reason and closing note
+    /// included; [`crate::GoalRevisionChange::Unrecorded`] for a version
+    /// stored before versions recorded it.
+    pub change: crate::GoalRevisionChange,
+    /// Whether the caller may mark this exact version achieved now
+    /// (`Proxiima.Goals.completionOffered`). A different or later version
+    /// takes its own answer; the write checks everything again.
+    #[serde(default)]
+    pub completion: crate::verbs::goal_completion::GoalCompletion,
     /// When the series was set: the time of its first version (the least `t`
     /// of its `handle`), the same on every version of the series.
     #[serde(with = "time::serde::rfc3339")]
@@ -1121,13 +1148,18 @@ pub struct EdgeReadResponse {
 }
 
 /// The series a Goal is linked to by structure rather than by a pin on its
-/// own row: its children (`parent_handle`, set by `decompose`) and the work
-/// bound to it by `core_goal bind_work`. Each is a series the caller's
-/// ordinary read returns, with the head that read returned.
+/// own row: its children (`parent_handle`, set by `decompose`), the work
+/// bound to it by `core_goal bind_work`, its dependents, whose current
+/// head names it as a prerequisite, and its follow-ups. Each is a series the caller's ordinary
+/// read returns, with the head that read returned.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GoalLinks {
     pub children: Vec<GoalLink>,
     pub work: Vec<GoalLink>,
+    pub dependents: Vec<GoalLink>,
+    /// The series that follow this one up (`Proxiima.Goals.followRevision`),
+    /// the reverse of [`GoalRow::follows`].
+    pub follow_ups: Vec<GoalLink>,
 }
 
 /// One linked series: its handle and the head version the caller's read
@@ -1143,11 +1175,14 @@ pub struct GoalLink {
 /// change when a version is written, so the engine's reads of them cannot
 /// miss a series that was updated meanwhile. The engine keeps only those the
 /// caller's memory and Goal reads return, so a forgotten or unreadable series
-/// never reaches an answer.
+/// never reaches an answer, and of the Goal series only those whose returned
+/// head still links the Goal, so a link holds at the version the answer names.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GoalLinkRows {
     pub children: Vec<uuid::Uuid>,
     pub work: Vec<uuid::Uuid>,
+    pub dependents: Vec<uuid::Uuid>,
+    pub follow_ups: Vec<uuid::Uuid>,
 }
 
 /// A declared pin incident on an entity. The source is readable; the target
@@ -1254,6 +1289,11 @@ mod tests {
                 motivated_by: Vec::new(),
                 evidence: Vec::new(),
                 parent_handle: None,
+                prerequisites: Vec::new(),
+                readiness: crate::GoalReadiness::Ready,
+                follows: None,
+                change: crate::GoalRevisionChange::Unrecorded,
+                completion: crate::GoalCompletion::undecided(),
                 set_at: time::OffsetDateTime::UNIX_EPOCH,
                 changed_at: time::OffsetDateTime::UNIX_EPOCH,
             };

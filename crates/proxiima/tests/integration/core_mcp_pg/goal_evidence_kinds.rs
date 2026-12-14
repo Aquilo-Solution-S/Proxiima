@@ -38,7 +38,11 @@ impl Env {
         .await
     }
 
-    async fn in_owner(prefix: &str, owner: OwnerId, subject: OwnerId) -> TestResult<Self> {
+    pub(super) async fn in_owner(
+        prefix: &str,
+        owner: OwnerId,
+        subject: OwnerId,
+    ) -> TestResult<Self> {
         Self::built(prefix, owner, subject, None).await
     }
 
@@ -106,6 +110,53 @@ impl Env {
     ) -> Result<serde_json::Value, CoreMcpError> {
         let authz = space_authz(subject, vec![subject], role);
         call_test_model_tool(&self.tools, authz, subject, tool, args).await
+    }
+
+    /// `subject`'s authority with `role` on the env's owner.
+    pub(super) fn member(&self, subject: OwnerId, role: Role) -> ResolvedAuthz {
+        space_authz(subject, vec![subject, self.owner], role)
+    }
+
+    /// [`Self::member`] on a Group owner, its membership stored as the
+    /// engine re-reads it at a write.
+    pub(super) async fn stored_member(
+        &self,
+        subject: OwnerId,
+        role: Role,
+    ) -> TestResult<ResolvedAuthz> {
+        super::stored(
+            self.split_db.name(),
+            space_authz(subject, vec![subject, self.owner], role),
+        )
+        .await
+    }
+
+    /// Remove the stored membership [`Self::stored_member`] wrote; the authority
+    /// sealed at authentication still claims it.
+    pub(super) async fn revoke(&self, authz: &ResolvedAuthz) -> TestResult<()> {
+        let admin = sqlx::PgPool::connect(&db_url(self.split_db.name())).await?;
+        proxiima::testkit::leave_sealed_memberships(&admin, authz).await?;
+        admin.close().await;
+        Ok(())
+    }
+
+    pub(super) async fn call_as_member(
+        &self,
+        subject: OwnerId,
+        authz: &ResolvedAuthz,
+        tool: &str,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, CoreMcpError> {
+        call_test_model_tool(&self.tools, authz.clone(), subject, tool, args).await
+    }
+
+    pub(super) async fn read_as_member(
+        &self,
+        subject: OwnerId,
+        authz: &ResolvedAuthz,
+        uri: &str,
+    ) -> Result<serde_json::Value, CoreMcpError> {
+        super::read_test_model_resource(&self.tools, authz.clone(), subject, uri).await
     }
 
     pub(super) async fn read_as(
@@ -267,7 +318,7 @@ impl Env {
         Ok(rows)
     }
 
-    async fn goal_rows(&self) -> TestResult<i64> {
+    pub(super) async fn goal_rows(&self) -> TestResult<i64> {
         let admin = self.admin().await?;
         let rows: i64 =
             sqlx::query_scalar("SELECT count(*) FROM proxiima_core.goal WHERE owner_id = $1")

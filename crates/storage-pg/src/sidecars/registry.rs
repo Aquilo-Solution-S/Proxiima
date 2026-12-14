@@ -318,6 +318,7 @@ impl PgSidecarRegistry {
             entries: Arc::new(self.entries),
             spiice_schema_names,
             search_definitions,
+            goal_heads: crate::ports::goal_heads::GoalHeadPort::default(),
         })
     }
 

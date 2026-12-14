@@ -144,6 +144,40 @@ const EVIDENCE_IN_FORCE: &str = " CROSS JOIN LATERAL (SELECT \
      COALESCE(array_agg(e.declared_by ORDER BY e.ordinal), '{}'::uuid[]) AS declared_by \
      FROM proxiima_core.goal_evidence_in_force(g.handle, g.t) e) ev";
 
+/// Each prerequisite's current head state, in declared order, as the row
+/// policy shows it (`Proxiima.Goals.PrerequisiteHead`).
+const PREREQUISITE_STATES: &str = concat!(
+    "ARRAY(SELECT ",
+    crate::verbs::goal_write::prerequisites::prerequisite_head_state!(
+        "g.owner_id",
+        "declared.handle"
+    ),
+    " FROM unnest(g.prerequisite_handles) WITH ORDINALITY AS declared(handle, ordinal) \
+     ORDER BY declared.ordinal)"
+);
+
+/// The followed series when the row policy shows its head, else NULL
+/// (`Proxiima.Goals.relationShown`).
+const FOLLOWS_SHOWN: &str = concat!(
+    "CASE WHEN ",
+    crate::verbs::goal_write::prerequisites::prerequisite_head_state!(
+        "g.owner_id",
+        "g.follows_handle"
+    ),
+    " IS NOT NULL THEN g.follows_handle END"
+);
+
+/// Whether `g` is the Active or `InProgress` head of its series with no open
+/// child, hidden children included (`Proxiima.Goals.closable`: the states
+/// `GoalState::may_achieve` admits, so a closable version may be achieved,
+/// `Proxiima.Goals.closable_admits_achieve`, and a paused one never is,
+/// `Proxiima.Goals.paused_never_closable`), and whether
+/// a Goal grant of the session's subject at the head's authority generation
+/// works it: the parts of `Proxiima.Goals.completionOffered` the engine
+/// cannot read. Evaluated inside the page statement, so a page of any size
+/// reads them with its rows.
+const COMPLETION_PARTS: &str = "(g.t = h.t      AND g.state = ANY (ARRAY['Active', 'InProgress']::proxiima_core.goal_state[])      AND NOT proxiima_core.goal_children_open(g.handle)) AS closable,      EXISTS (SELECT 1 FROM proxiima_core.goal_grants_held() held              WHERE held.goal_handle = g.handle                AND held.controller_generation = h.authority_generation                AND held.goal_access = 'works'::proxiima_core.goal_access) AS grant_works";
+
 /// The columns of a goal row, as [`GoalRowDb`] reads them. `g` is the goal
 /// version, `h` its series head and `ev` its [`EVIDENCE_IN_FORCE`].
 fn goal_columns() -> SqlText {
@@ -167,8 +201,17 @@ fn goal_columns() -> SqlText {
          g.motivated_by, \
          ev.memory_t AS evidence, \
          ev.declared_by AS evidence_declared_by, \
-         g.parent_handle",
-        );
+         g.parent_handle, \
+         g.prerequisite_handles AS prerequisites, ",
+        )
+        .push(PREREQUISITE_STATES)
+        .push(
+            " AS prerequisite_states, \
+         g.change_kind, g.change_pending, g.change_reason, g.change_note, ",
+        )
+        .push(FOLLOWS_SHOWN)
+        .push(" AS follows, ")
+        .push(COMPLETION_PARTS);
     sql
 }
 

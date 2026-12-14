@@ -261,6 +261,79 @@ async fn hold_source_owner_routes(
     Ok(())
 }
 
+/// Every source Goal series' head lifecycle lock and then every source Goal
+/// Owner's relation lock, each in ascending order and without waiting.
+/// A held readiness read and every Goal write hold their head's lock
+/// (`proxiima_core.lock_pin_targets`), and every write that declares a
+/// prerequisite or a follow-up holds its Owner's relation lock
+/// ([`crate::verbs::goal_write::prerequisites::lock_owner_relations`]) from
+/// before it reads the heads it admits against until its transaction ends.
+/// The evolution moves every source head and may retire a series such a
+/// write names, so it must not commit past either; waiting here, behind the
+/// table locks [`lock_sources`] took, would close a cycle with a writer that
+/// holds one and waits on those tables, so a lock not taken rolls the
+/// migration transaction back to retry. Once the evolution holds them, a
+/// readiness read or a declaration of a source Goal waits for its commit and
+/// then reads the series as it leaves it.
+/// `Proxiima.SchemaEvolution.sourceFenceOrder`.
+async fn hold_source_goals(
+    tx: &mut Transaction<'_, Postgres>,
+    source_ids: &[String],
+    source_kinds: &[&str],
+) -> Result<(), StorageError> {
+    let goal_schemas: Vec<&str> = source_ids
+        .iter()
+        .zip(source_kinds)
+        .filter(|(_, kind)| **kind == "goal")
+        .map(|(id, _)| id.as_str())
+        .collect();
+    if goal_schemas.is_empty() {
+        return Ok(());
+    }
+    let heads: bool = sqlx::query_scalar(
+        "SELECT COALESCE(bool_and(held), true) FROM (
+             SELECT pg_try_advisory_xact_lock(
+                        hashtextextended('proxiima-forget:' || h.t::text, 0)) AS held
+               FROM proxiima_core.goal_head h
+              WHERE EXISTS (SELECT 1 FROM proxiima_core.goal g
+                             WHERE g.handle = h.handle AND g.schema_id = ANY($1::text[]))
+              ORDER BY h.t
+         ) heads",
+    )
+    .bind(&goal_schemas)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(map_err)?;
+    if !heads {
+        return Err(StorageError::Retryable(
+            "a held readiness read or a Goal write holds a schema evolution source Goal's \
+             head; roll back and retry"
+                .into(),
+        ));
+    }
+    let relations: bool = sqlx::query_scalar(
+        "SELECT COALESCE(bool_and(held), true) FROM (
+             SELECT pg_try_advisory_xact_lock(hashtextextended($2 || o.owner_id::text, 0)) AS held
+               FROM (SELECT DISTINCT owner_id FROM proxiima_core.goal
+                      WHERE schema_id = ANY($1::text[])) o
+              ORDER BY o.owner_id
+         ) owners",
+    )
+    .bind(&goal_schemas)
+    .bind(crate::verbs::goal_write::prerequisites::OWNER_RELATIONS_KEY)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(map_err)?;
+    if relations {
+        return Ok(());
+    }
+    Err(StorageError::Retryable(
+        "a Goal write declares a relation to a schema evolution source Goal's Owner; roll \
+         back and retry"
+            .into(),
+    ))
+}
+
 /// The caller's transaction is the spring: under a snapshot isolation the
 /// rebuild would read the source Owners' retired spaces as of the
 /// transaction's first statement, not after the route locks it takes.
@@ -337,6 +410,7 @@ pub(super) async fn run(
         return apply::record_completion(tx, program).await;
     }
     hold_source_owner_routes(tx, &owners).await?;
+    hold_source_goals(tx, &source_ids, &source_kinds).await?;
     let store_number: i32 =
         sqlx::query_scalar("SELECT store_number FROM proxiima_core.store_identity WHERE singleton")
             .fetch_one(&mut **tx)
@@ -386,5 +460,11 @@ pub(super) async fn finish(
     tx: &mut Transaction<'_, Postgres>,
 ) -> Result<(), StorageError> {
     apply::finish(registry, tx).await?;
-    ensure(registry, &mut *tx).await
+    ensure(registry, &mut *tx).await?;
+    // `Proxiima.Goals.headPortCalled`: once every closure check passed.
+    if !registry.goal_heads.is_registered() {
+        return Ok(());
+    }
+    let moves = crate::ports::goal_heads::evolution_moves(tx).await?;
+    registry.goal_heads.record(tx, moves).await
 }

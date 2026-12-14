@@ -4,12 +4,15 @@ use super::{
 };
 use proxiima_core::verbs::goal_write::{GoalTransitionKind, IdempotencyKey};
 use proxiima_core::verbs::schema::PayloadKind;
+use proxiima_core::{GoalChangeKind, GoalPrerequisites};
 
 type PriorRow = (
+    uuid::Uuid,
     String,
     String,
     Option<String>,
     GoalState,
+    Vec<uuid::Uuid>,
     Vec<uuid::Uuid>,
     Vec<uuid::Uuid>,
 );
@@ -22,7 +25,8 @@ pub(super) async fn load_prior_goal(
 ) -> Result<StoredGoal, StorageError> {
     let owner_id = owner.into_inner();
     let row: Option<PriorRow> = sqlx::query_as(
-        "SELECT h.schema_id, g.title, g.text, g.state, g.dependency_t, g.motivated_by
+        "SELECT g.handle, h.schema_id, g.title, g.text, g.state, g.dependency_t, g.motivated_by,
+                    g.prerequisite_handles
                FROM proxiima_core.goal g
                JOIN proxiima_core.goal_head h ON h.handle = g.handle
               WHERE g.t = $1 AND g.owner_id = $2",
@@ -32,7 +36,9 @@ pub(super) async fn load_prior_goal(
     .fetch_optional(&mut **tx)
     .await
     .map_err(map_err)?;
-    let Some((schema_id, title, text, state, dependency_t, motivated_by)) = row else {
+    let Some((handle, schema_id, title, text, state, dependency_t, motivated_by, prerequisites)) =
+        row
+    else {
         return Err(StorageError::NotFound);
     };
     let schema_id = SchemaId::new(schema_id);
@@ -53,6 +59,7 @@ pub(super) async fn load_prior_goal(
         )));
     }
     Ok(StoredGoal {
+        handle,
         schema_id,
         schema_version: schema.schema_version,
         title,
@@ -61,6 +68,7 @@ pub(super) async fn load_prior_goal(
         state,
         motivated_by: motivated_by.into_iter().map(MemoryId::new).collect(),
         dependencies: dependency_t.into_iter().map(GoalId::new).collect(),
+        prerequisites: super::prerequisites::stored(prerequisites)?,
     })
 }
 
@@ -135,11 +143,14 @@ pub(super) fn validate_goal_achievement(prior: GoalState) -> Result<(), StorageE
 }
 
 /// The draft of a later version that keeps the prior's content: a transition
-/// or an achieve. It names no evidence; the row's evidence columns come from
-/// the change's own declaration (`RowColumns::evidence`), never from the prior.
+/// or an achieve (`change`). It names no evidence; the row's evidence columns
+/// come from the change's own declaration (`RowColumns::evidence`), never from
+/// the prior. Its prerequisites are the prior's
+/// (`Proxiima.Goals.prerequisiteRevision`).
 pub(super) fn draft_from_stored(
     owner: &OwnerId,
     stored: &StoredGoal,
+    change: GoalChangeKind,
     state: GoalState,
     supersedes: Option<GoalId>,
     authorship: GoalAuthorship,
@@ -172,7 +183,12 @@ pub(super) fn draft_from_stored(
                 .collect(),
             Vec::new(),
         )
-        .expect("stored topology has unique dependencies"),
+        .expect("stored topology has unique dependencies")
+        .with_prerequisites(GoalPrerequisites::revise(
+            change,
+            None,
+            &stored.prerequisites,
+        )),
         supersedes_goal_id: supersedes,
         authorship,
         request_id: request_id.clone(),
@@ -185,6 +201,7 @@ pub(super) struct DraftFromPayload<'a> {
     pub(super) state: GoalState,
     pub(super) motivated_by: Vec<MemoryId>,
     pub(super) dependencies: Vec<GoalId>,
+    pub(super) prerequisites: GoalPrerequisites,
     pub(super) supersedes: Option<GoalId>,
     pub(super) authorship: GoalAuthorship,
     pub(super) request_id: &'a IdempotencyKey,
@@ -213,7 +230,8 @@ pub(super) fn draft_from_payload(input: DraftFromPayload<'_>) -> GoalDraft {
                 .collect(),
             Vec::new(),
         )
-        .expect("stored topology has unique dependencies"),
+        .expect("stored topology has unique dependencies")
+        .with_prerequisites(input.prerequisites),
         supersedes_goal_id: input.supersedes,
         authorship: input.authorship,
         request_id: input.request_id.clone(),
@@ -234,7 +252,12 @@ pub(super) fn child_draft(
         dependencies,
         child.evidence.clone(),
     )
-    .map_err(|err| StorageError::ConstraintViolation(err.message))?;
+    .map_err(|err| StorageError::ConstraintViolation(err.message))?
+    .with_prerequisites(GoalPrerequisites::revise(
+        GoalChangeKind::DecomposeChild,
+        Some(child.prerequisites.clone()),
+        &GoalPrerequisites::default(),
+    ));
     Ok(GoalDraft::active_from_payload_write(
         *owner,
         child.payload.clone(),

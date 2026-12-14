@@ -37,10 +37,10 @@ impl Engine {
             .map_err(|error| super::errors::internal_storage_error("surrounding_pins", &error))
     }
 
-    /// Read the children and bound work of one Goal series. Storage names the
-    /// candidate series; each is kept only if the caller's ordinary Goal or memory
-    /// read returns it, with the head that read returned, so a forgotten, erased
-    /// or unreadable series is absent.
+    /// Read the children, bound work and dependents of one Goal series.
+    /// Storage names the candidate series; each is kept only if the caller's
+    /// ordinary Goal or memory read returns it, with the head that read
+    /// returned, so a forgotten, erased or unreadable series is absent.
     /// The caller has already read the Goal itself.
     ///
     /// # Errors
@@ -57,24 +57,25 @@ impl Engine {
             .goal_link_rows(authz.owner_scope(), goal)
             .await
             .map_err(|error| super::errors::internal_storage_error("goal_link_rows", &error))?;
-        let mut links = crate::verbs::query::GoalLinks::default();
-        if !rows.children.is_empty() {
-            let mut req = QueryRequest::readable();
-            req.entity_kind = Some(crate::EntityKind::Goal);
-            req.goal_handles = rows.children;
-            req.limit = u32::try_from(req.goal_handles.len()).unwrap_or(u32::MAX);
-            req.include_payloads = false;
-            links.children = self
-                .query(authz, &req)
-                .await?
-                .goals
-                .into_iter()
-                .map(|row| crate::verbs::query::GoalLink {
-                    handle: row.handle,
-                    head: row.id.into_inner(),
+        // Each link holds at the head the read returns: a head written after
+        // storage named its series may no longer name this Goal.
+        let named = crate::GoalHandle::new(goal);
+        let mut links = crate::verbs::query::GoalLinks {
+            children: self
+                .readable_goal_links(authz, rows.children, |row| row.parent_handle == Some(goal))
+                .await?,
+            dependents: self
+                .readable_goal_links(authz, rows.dependents, |row| {
+                    row.prerequisites.contains(&named)
                 })
-                .collect();
-        }
+                .await?,
+            // `Proxiima.Goals.relationShown`: a follow-up whose series the
+            // caller cannot read is not named.
+            follow_ups: self
+                .readable_goal_links(authz, rows.follow_ups, |row| row.follows == Some(named))
+                .await?,
+            ..crate::verbs::query::GoalLinks::default()
+        };
         if !rows.work.is_empty() {
             let mut req = QueryRequest::readable();
             req.limit = u32::try_from(rows.work.len()).unwrap_or(u32::MAX);
@@ -92,9 +93,41 @@ impl Engine {
                 .collect();
         }
         links.children.sort_unstable();
+        links.dependents.sort_unstable();
+        links.follow_ups.sort_unstable();
         links.work.sort_unstable();
         links.work.dedup();
         Ok(links)
+    }
+
+    /// The Goal series among `handles` the caller's ordinary Goal read
+    /// returns, each with the head it returned, where that head still
+    /// `links`.
+    async fn readable_goal_links(
+        &self,
+        authz: &AuthzContext,
+        handles: Vec<uuid::Uuid>,
+        links: impl Fn(&crate::verbs::query::GoalRow) -> bool,
+    ) -> Result<Vec<crate::verbs::query::GoalLink>, ProtocolError> {
+        if handles.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut req = QueryRequest::readable();
+        req.entity_kind = Some(crate::EntityKind::Goal);
+        req.limit = u32::try_from(handles.len()).unwrap_or(u32::MAX);
+        req.goal_handles = handles;
+        req.include_payloads = false;
+        Ok(self
+            .query(authz, &req)
+            .await?
+            .goals
+            .into_iter()
+            .filter(|row| links(row))
+            .map(|row| crate::verbs::query::GoalLink {
+                handle: row.handle,
+                head: row.id.into_inner(),
+            })
+            .collect())
     }
 
     /// docs/protocol.md
@@ -130,14 +163,17 @@ impl Engine {
     ) -> Result<QueryResponse, ProtocolError> {
         let read_owners = self.authorize_row_read(authz).await?;
         let schemas = self.memory_schema_specs();
-        query_authorized(
+        let mut response = query_authorized(
             &self.storage.query,
             authz.owner_scope(),
             &schemas,
             &read_owners,
             req,
         )
-        .await
+        .await?;
+        self.decide_goal_completion(authz, &mut response.goals)
+            .await?;
+        Ok(response)
     }
 
     /// Like [`Self::query`], restricted to rows owned by `owner` within the
@@ -158,14 +194,98 @@ impl Engine {
         let mut read_owners = self.authorize_row_read(authz).await?;
         read_owners.retain(|candidate| *candidate == owner);
         let schemas = self.memory_schema_specs();
-        query_authorized(
+        let mut response = query_authorized(
             &self.storage.query,
             authz.owner_scope(),
             &schemas,
             &read_owners,
             req,
         )
-        .await
+        .await?;
+        self.decide_goal_completion(authz, &mut response.goals)
+            .await?;
+        Ok(response)
+    }
+
+    /// Settle each Goal row's completion for the reader `authz`
+    /// (`Proxiima.Goals.completionOffered`) from what storage read with the
+    /// page, in bulk: the route the write would take is the owner route
+    /// whenever the reader administers the owner (one gate decision per
+    /// owner), and else the reader's Goal route. An owner route held
+    /// through the reader's stored Group membership admits it only while
+    /// that membership, met with the sealed role, still administers the
+    /// owner, as the write reads it again where it commits
+    /// (`Proxiima.OwnerAuthority.recheckedAtCommit`): one membership read
+    /// for the page, made only when such a route is open. No decision is
+    /// observed and nothing is read per Goal.
+    ///
+    /// # Errors
+    ///
+    /// `Internal` when the membership read fails.
+    async fn decide_goal_completion(
+        &self,
+        authz: &AuthzContext,
+        rows: &mut [crate::verbs::query::GoalRow],
+    ) -> Result<(), ProtocolError> {
+        // `Causa.goal_achieve_admitted`: the owner route is taken
+        // whenever the reader administers the owner.
+        let mut owner_route = std::collections::HashMap::new();
+        for row in rows.iter() {
+            if authz.may_administer(&row.owner) {
+                owner_route
+                    .entry(row.owner)
+                    .or_insert_with(|| self.owner_admin_admitted(authz, &row.owner));
+            }
+        }
+        let rechecked: Vec<OwnerId> = owner_route
+            .iter()
+            .filter(|&(owner, admitted)| {
+                *admitted && crate::storage_ports::role_held_through_membership(authz, *owner)
+            })
+            .map(|(owner, _)| *owner)
+            .collect();
+        if !rechecked.is_empty() {
+            // The write refuses a reader with no owner scope; it is
+            // offered nothing.
+            let stored = match authz.owner_scope() {
+                Some(scope) => Some((
+                    scope,
+                    self.storage()
+                        .access_admin
+                        .owner_access_read
+                        .resolve_membership(Some(scope), &OwnerId::from(scope.subject()))
+                        .await
+                        .map_err(|error| {
+                            super::errors::internal_storage_error("resolve_membership", &error)
+                        })?,
+                )),
+                None => None,
+            };
+            for owner in rechecked {
+                let current = stored.as_ref().is_some_and(|(scope, memberships)| {
+                    memberships
+                        .iter()
+                        .find(|row| OwnerId::from(row.group) == owner)
+                        .zip(scope.role_for_owner(&owner))
+                        .is_some_and(|(row, sealed)| sealed.meet(row.role).administers())
+                });
+                owner_route.insert(owner, current);
+            }
+        }
+        for row in rows {
+            let route = match owner_route.get(&row.owner) {
+                Some(&admitted) => crate::AchieveRoute::Owner { admitted },
+                None => crate::AchieveRoute::Goal {
+                    admitted: self.goal_edit_route_admitted(
+                        authz,
+                        crate::GoalHandle::new(row.handle),
+                        row.owner,
+                    ),
+                },
+            };
+            row.completion = row.completion.decide(route);
+        }
+        Ok(())
     }
 
     /// The read access set (`S_read`) this context resolves to, after the
@@ -528,6 +648,10 @@ pub(in crate::engine) async fn walk_memory_lineage_authorized(
         .await
         .map_err(|e| ProtocolError::internal(e.to_string()))
 }
+
+#[cfg(test)]
+#[path = "goal_links_tests.rs"]
+mod goal_links_tests;
 
 #[cfg(test)]
 mod tests {

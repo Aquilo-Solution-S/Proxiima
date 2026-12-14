@@ -51,7 +51,80 @@ pub(super) async fn validate(tx: &mut Transaction<'_, Postgres>) -> Result<(), S
         ));
     }
     validate_goal_pins(tx).await?;
-    validate_goal_parents(tx).await
+    validate_goal_parents(tx).await?;
+    validate_goal_prerequisites(tx).await?;
+    validate_goal_follows(tx).await
+}
+
+/// Every follow-up of an owner this transaction touched still names an
+/// Achieved series of its owner, judged as an import judges its heads
+/// (`crate::verbs::goal_write::owner_follows_refusal`): a step that retires
+/// or reopens a followed series, or leaves a follow-up it does not rewrite
+/// pointing at a series it moved, is refused.
+async fn validate_goal_follows(tx: &mut Transaction<'_, Postgres>) -> Result<(), StorageError> {
+    let owners: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT a.record_owner FROM proxiima_core.schema_evolution_authority a
+          WHERE a.xact = pg_current_xact_id() AND a.record_kind = 'goal'",
+    )
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(map_err)?;
+    if crate::verbs::goal_write::owner_follows_refusal(tx.as_mut(), &owners)
+        .await?
+        .is_some()
+    {
+        return Err(refused(
+            "a Goal follows up a series this evolution retires or leaves other than Achieved: \
+             keep the series (MigrationSeries::Retain) or evolve the follow-up in the same run",
+        ));
+    }
+    Ok(())
+}
+
+/// No Goal is left waiting on a series this transaction retired, which only
+/// a version the transaction rewrites could be re-pointed from, and the Goal
+/// history of every owner it touched keeps the rules an owner import judges
+/// it by (`crate::verbs::goal_write::prerequisites::owner_history_refusal`):
+/// a merge of two series can close a cycle no declaration was admitted with
+/// (`Proxiima.Goals.prerequisiteRelationAdmitted`), and a step that gives a
+/// recorded set a parent leaves a history no write stores
+/// (`Proxiima.Goals.parentRevision`), so what an evolution commits an
+/// export carries to another store.
+async fn validate_goal_prerequisites(
+    tx: &mut Transaction<'_, Postgres>,
+) -> Result<(), StorageError> {
+    let stranded: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM proxiima_core.goal g
+              WHERE g.prerequisite_handles && ARRAY(
+                  SELECT a.source_handle FROM proxiima_core.schema_evolution_authority a
+                   WHERE a.xact = pg_current_xact_id() AND a.record_kind = 'goal'
+                     AND a.source_handle IS NOT NULL
+                     AND NOT EXISTS (SELECT 1 FROM proxiima_core.goal_head h
+                                      WHERE h.handle = a.source_handle)))",
+    )
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(map_err)?;
+    if stranded {
+        return Err(refused(
+            "a Goal this evolution does not rewrite waits on a Goal series it retires: keep \
+             the series (MigrationSeries::Retain) or evolve the waiting Goal in the same run",
+        ));
+    }
+    let owners: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT record_owner FROM proxiima_core.schema_evolution_authority
+          WHERE xact = pg_current_xact_id() AND record_kind = 'goal'",
+    )
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(map_err)?;
+    match crate::verbs::goal_write::prerequisites::owner_history_refusal(tx, &owners).await? {
+        Some(refusal) => Err(refused(format!(
+            "migration target breaks a Goal rule: {refusal}"
+        ))),
+        None => Ok(()),
+    }
 }
 
 // `Proxiima.SchemaEvolution.goalPinRoles`.

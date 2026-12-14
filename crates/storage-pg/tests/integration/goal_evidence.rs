@@ -259,6 +259,7 @@ async fn perspective_evidence_is_rejected_in_tx() {
         let kept = pg
             .modify_goal_atomic(
                 &ModifyGoalAtomicRequest {
+                    prerequisites: None,
                     motivated_by: None,
                     owner,
                     prior_goal_id: stale_goal.goal_id,
@@ -292,6 +293,7 @@ async fn perspective_evidence_is_rejected_in_tx() {
 
         pg.achieve_goal_atomic(
             &AchieveGoalAtomicRequest {
+                note: None,
                 owner,
                 prior_goal_id: valid.goal_id,
                 authorship: GoalAuthorship::User,
@@ -384,6 +386,7 @@ async fn perspective_evidence_is_rejected_in_tx() {
 
         pg.achieve_goal_atomic(
             &AchieveGoalAtomicRequest {
+                note: None,
                 owner,
                 prior_goal_id: operator_goal.goal_id,
                 authorship: GoalAuthorship::User,
@@ -432,6 +435,7 @@ async fn perspective_evidence_is_rejected_in_tx() {
         let err = pg
             .achieve_goal_atomic(
                 &AchieveGoalAtomicRequest {
+                    note: None,
                     owner,
                     prior_goal_id: empty_goal.goal_id,
                     authorship: GoalAuthorship::User,
@@ -499,6 +503,7 @@ async fn perspective_evidence_is_rejected_in_tx() {
                     )?,
                     children: proxiima_core::verbs::goal_write::ChildGoalDrafts::new(vec![
                         ChildGoalDraft {
+                            prerequisites: proxiima_core::GoalPrerequisites::default(),
                             payload: GoalPayloadWrite {
                                 schema_id: SchemaId::new("core/simple-text-v1".into()),
                                 schema_version: SchemaVersion::new(1),
@@ -511,6 +516,7 @@ async fn perspective_evidence_is_rejected_in_tx() {
                             request_id: IdempotencyKey::new("d7-child-valid")?,
                         },
                         ChildGoalDraft {
+                            prerequisites: proxiima_core::GoalPrerequisites::default(),
                             payload: GoalPayloadWrite {
                                 schema_id: SchemaId::new("core/simple-text-v1".into()),
                                 schema_version: SchemaVersion::new(1),
@@ -667,6 +673,7 @@ impl Fixture {
         self.pg
             .modify_goal_atomic(
                 &ModifyGoalAtomicRequest {
+                    prerequisites: None,
                     motivated_by: None,
                     owner: self.owner,
                     prior_goal_id: prior,
@@ -726,6 +733,7 @@ impl Fixture {
             .pg
             .achieve_goal_atomic(
                 &AchieveGoalAtomicRequest {
+                    note: None,
                     owner: self.owner,
                     prior_goal_id: prior,
                     authorship: GoalAuthorship::User,
@@ -849,6 +857,7 @@ async fn operator_modify_and_decompose_accept_fact_evidence() {
                      evidence: Vec<proxiima_core::MemoryId>|
          -> Result<ChildGoalDraft, Box<dyn std::error::Error>> {
             Ok(ChildGoalDraft {
+                prerequisites: proxiima_core::GoalPrerequisites::default(),
                 payload: payload(key),
                 evidence: evidence.into_iter().map(GoalEvidenceRef::new).collect(),
                 request_id: IdempotencyKey::new(key)?,
@@ -976,6 +985,7 @@ async fn unassigned_operator_goals_allow_empty_evidence_through_successors() {
                     topology: GoalTopologyWrite::new(Vec::new(), Vec::new(), Vec::new())?,
                     children: proxiima_core::verbs::goal_write::ChildGoalDrafts::new(vec![
                         ChildGoalDraft {
+                            prerequisites: proxiima_core::GoalPrerequisites::default(),
                             payload: payload("unassigned child"),
                             evidence: Vec::new(),
                             request_id: IdempotencyKey::new("unassigned-child")?,
@@ -995,6 +1005,7 @@ async fn unassigned_operator_goals_allow_empty_evidence_through_successors() {
                 .pg
                 .achieve_goal_atomic(
                     &AchieveGoalAtomicRequest {
+                        note: None,
                         owner: fx.owner,
                         prior_goal_id: prior,
                         authorship: operator_authorship(),
@@ -1322,6 +1333,7 @@ async fn write_raw(
         &fx.owner,
         proxiima_storage_pg::test_fixtures::writer(),
         &proxiima_storage_pg::verbs::goal_timeseries::GoalWriteCommand {
+            prerequisite_handles: Vec::new(),
             handle,
             schema_id: "core/task-v1".into(),
             title: key.into(),

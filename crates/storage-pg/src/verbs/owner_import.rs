@@ -21,6 +21,7 @@ use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::error::map_err;
+use crate::ports::goal_heads::{GoalHeadPort, GoalHeadSnapshot};
 use crate::sidecars::PgSidecarRegistryFrozen;
 
 /// The setting the pin checks read the declared endpoints from
@@ -43,6 +44,7 @@ pub(crate) async fn import_owner(
     import: &OwnerImport,
     objects: &PlacedObjects<'_>,
     surfaces: &OwnerSurfaces,
+    heads: &GoalHeadPort,
 ) -> Result<OwnerImportOutcome, StorageError> {
     if auth.target() != import.target() {
         return Err(StorageError::ConstraintViolation(
@@ -50,7 +52,7 @@ pub(crate) async fn import_owner(
         ));
     }
     let mut tx = platform.begin().await?;
-    match write(&mut tx, sidecars, import, objects, surfaces).await? {
+    match write(&mut tx, sidecars, import, objects, surfaces, heads).await? {
         Ok(receipt) => {
             tx.commit().await.map_err(map_err)?;
             Ok(OwnerImportOutcome::Imported(receipt))
@@ -87,9 +89,10 @@ async fn write(
     import: &OwnerImport,
     objects: &PlacedObjects<'_>,
     surfaces: &OwnerSurfaces,
+    heads: &GoalHeadPort,
 ) -> Refusable<OwnerImportReceipt> {
     let checked = refuse_on!(read(tx, import, objects, surfaces).await?);
-    commit_rows(tx, sidecars, import, surfaces, checked).await
+    commit_rows(tx, sidecars, import, surfaces, checked, heads).await
 }
 
 /// Every check the import makes, before it writes anything: the locks, the
@@ -161,6 +164,41 @@ async fn read(
     Ok(Ok(Checked { runs }))
 }
 
+/// The first Goal rule the owner's imported rows break: the rules a
+/// declaration, a revision and a start are admitted by, and the follow-up
+/// rule.
+async fn goal_rule_refusal(
+    tx: &mut Transaction<'static, Postgres>,
+    owner: OwnerId,
+) -> Result<Option<OwnerImportRefusal>, StorageError> {
+    // The imported heads keep the rules a declaration is admitted by; a
+    // version that waits on a since abandoned Goal is history and stays.
+    if let Some(rule) = crate::verbs::goal_write::prerequisites::owner_history_refusal(
+        tx.as_mut(),
+        &[owner.into_inner()],
+    )
+    .await?
+    {
+        return Ok(Some(OwnerImportRefusal::BrokenRule {
+            table: crate::verbs::goal_write::prerequisites::PREREQUISITE_COLUMN
+                .0
+                .to_owned(),
+            rule,
+        }));
+    }
+    // `Proxiima.Goals.followDeclarable`: an imported follow-up names an
+    // Achieved series of the stream's owner.
+    if let Some(rule) =
+        crate::verbs::goal_write::owner_follows_refusal(tx.as_mut(), &[owner.into_inner()]).await?
+    {
+        return Ok(Some(OwnerImportRefusal::BrokenRule {
+            table: "proxiima_core.goal".to_owned(),
+            rule: rule.to_owned(),
+        }));
+    }
+    Ok(None)
+}
+
 /// Write what the read pass admitted. A row the database's constraints or
 /// triggers refuse is named ([`crate::error::import_row_refusal`]); anything
 /// else that fails is a storage fault. Either way the transaction rolls back
@@ -171,8 +209,14 @@ async fn commit_rows(
     import: &OwnerImport,
     surfaces: &OwnerSurfaces,
     checked: Checked,
+    heads: &GoalHeadPort,
 ) -> Refusable<OwnerImportReceipt> {
     let owner = import.owner();
+    let heads_before = if heads.is_registered() {
+        Some(GoalHeadSnapshot::read_owner(tx.as_mut(), owner).await?)
+    } else {
+        None
+    };
     if let OwnerExportTarget::PersonalOwner { .. } = import.target() {
         crate::access::owner_registry::ensure_owner_row(tx.as_mut(), &owner).await?;
     }
@@ -197,6 +241,20 @@ async fn commit_rows(
             Some(refusal) => Ok(Err(refusal)),
             None => Err(map_err(e)),
         };
+    }
+    if let Some(refusal) = goal_rule_refusal(tx, owner).await? {
+        return Ok(Err(refusal));
+    }
+    // `Proxiima.Goals.headPortCalled`: every series the import brought in,
+    // once nothing can refuse it.
+    if let Some(before) = heads_before {
+        let after = GoalHeadSnapshot::read_owner(tx.as_mut(), owner).await?;
+        heads
+            .record(
+                tx,
+                before.moves_to(&after, proxiima_core::storage_ports::GoalHeadCause::Import)?,
+            )
+            .await?;
     }
     Ok(Ok(OwnerImportReceipt {
         owner,
@@ -494,12 +552,43 @@ fn series_references_resolve(
             .collect::<BTreeSet<_>>();
         if rows
             .iter()
-            .filter_map(|row| row.get(*column).filter(|value| !value.is_null()))
+            .filter_map(|row| row.get(*column))
+            .flat_map(|named| match named {
+                Value::Array(each) => each.iter().collect(),
+                Value::Null => Vec::new(),
+                one => vec![one],
+            })
             .any(|named| !handles.contains(&named.to_string()))
         {
             return Err(OwnerImportRefusal::UnresolvedReference {
                 table: (*table).to_owned(),
                 column: (*column).to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Every Goal version names each prerequisite series once, as
+/// [`proxiima_core::GoalPrerequisites::new`] admits a declaration; a list
+/// that names one twice reads back as no Goal's.
+fn prerequisites_named_once(
+    tables: &[(Surface, Vec<Map<String, Value>>)],
+) -> Result<(), OwnerImportRefusal> {
+    let (table, column) = crate::verbs::goal_write::prerequisites::PREREQUISITE_COLUMN;
+    for row in rows_of(tables, table) {
+        let Some(named) = row.get(column) else {
+            continue;
+        };
+        let handles = serde_json::from_value::<Vec<proxiima_core::GoalHandle>>(named.clone())
+            .map_err(|_| OwnerImportRefusal::BadValue {
+                table: table.to_owned(),
+                column: column.to_owned(),
+            })?;
+        if let Err(refused) = proxiima_core::GoalPrerequisites::new(handles) {
+            return Err(OwnerImportRefusal::BrokenRule {
+                table: table.to_owned(),
+                rule: refused.message,
             });
         }
     }
@@ -569,6 +658,7 @@ async fn planned_writes(
     let keys = foreign_keys(tx, &written).await?;
     refuse_on!(references_resolve(&keys, &tables));
     refuse_on!(series_references_resolve(&tables));
+    refuse_on!(prerequisites_named_once(&tables));
     refuse_on!(staged_pins_agree(tx, import, surfaces, &tables).await?);
     let level = table_levels(surfaces, &names, &keys)?;
 

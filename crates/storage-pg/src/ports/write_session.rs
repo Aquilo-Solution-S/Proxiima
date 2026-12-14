@@ -90,6 +90,30 @@ impl<'connection> PgHostStateSession<'_, 'connection> {
             memberships,
         })
     }
+
+    /// Whether the permit owner's Goal series `goal` may start work now, for
+    /// a task this callback admits: its current head and that head's
+    /// readiness, read on this unit's transaction as the `start` guard reads
+    /// them (`Proxiima.Goals.startAdmitted`). The head is held until the unit
+    /// commits or rolls back, so no edit, start or other change of the series
+    /// commits between this read and the admission; a prerequisite read as
+    /// Achieved stays Achieved. Work may start only when the head is Active
+    /// or `InProgress` and its readiness admits a start. `None` when `goal`
+    /// is not one of the owner's Goals this transaction shows.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Refused`] with
+    /// [`proxiima_core::StorageRule::ReadCommittedRequired`] unless the unit
+    /// is `READ COMMITTED`; [`StorageError::Retryable`] when the head moved
+    /// before it was held; database errors.
+    pub async fn goal_readiness(
+        &mut self,
+        goal: proxiima_core::GoalHandle,
+    ) -> Result<Option<proxiima_core::GoalHeadReadiness>, StorageError> {
+        verbs::goal_write::prerequisites::held_goal_readiness(self.tx, self.permit.owner(), goal)
+            .await
+    }
 }
 
 /// A read-only snapshot of one authenticated subject's memberships.
@@ -141,9 +165,24 @@ struct PgWriteSession {
     /// The Group roles this session's memory writes were admitted on, which
     /// `commit` reads again (`Proxiima.OwnerAuthority.recheckedAtCommit`).
     membership: Vec<crate::platform_scope::MembershipRole>,
+    /// The head moves of this session's Goal writes, which `commit` hands
+    /// to the goal-head port after its last guard.
+    goal_head_moves: Vec<proxiima_core::storage_ports::GoalHeadMove>,
+    /// Whether the session began as a Goal work unit, which read the
+    /// caller's stored membership under the owner fence
+    /// (`verbs::goal_write::authority::begin_goal_work`); a set in any
+    /// other session reads it when it fences the owner.
+    role_read: bool,
 }
 
 impl PgWriteSession {
+    fn goal_heads(&self) -> crate::ports::goal_heads::GoalHeadPort {
+        self.host_state
+            .as_ref()
+            .map(|registered| registered.goal_heads.clone())
+            .unwrap_or_default()
+    }
+
     /// Keep what a memory write on `permit` needs of the caller's Group role
     /// when the session commits. A Goal work permit adds nothing: its unit
     /// read the membership when it began, under fences it holds through
@@ -320,8 +359,7 @@ impl WriteSessionFactory for PgStorage {
             memories: Vec::new(),
         };
         let scope = crate::owner_scope::require_owner_scope(permit.owner_scope())?;
-        let mut tx =
-            verbs::goal_write::authority::begin_goal_work(self, scope, owner, &named).await?;
+        let mut tx = verbs::goal_write::authority::begin_goal_work(self, permit, &named).await?;
         // The named Goal was read under the caller's scope; it must be the
         // unit owner's, so a Goal of another owner is not found.
         let of_owner: Option<i32> =
@@ -337,7 +375,9 @@ impl WriteSessionFactory for PgStorage {
         // The host-state dispatch and the declared Facts read whose Goal the
         // unit works from the transaction, under either scope.
         crate::owner_scope::bind_goal_work_owner(&mut tx, scope, owner).await?;
-        Ok(self.session_from_transaction(tx, true))
+        let mut session = self.write_session(tx, true);
+        session.role_read = true;
+        Ok(Box::new(session))
     }
 
     async fn retired_fact_owners(
@@ -422,6 +462,10 @@ impl WriteSessionFactory for PgStorage {
             fact_writes: verbs::fact_ingest::SessionWriteCache::default(),
             holds_locks: true,
             membership: Vec::new(),
+            goal_head_moves: Vec::new(),
+            // A maintenance transaction whose erase reads the caller's
+            // membership itself (`SeriesEraseState::membership`).
+            role_read: true,
         }))
     }
 }
@@ -453,6 +497,8 @@ impl PgStorage {
             fact_writes: verbs::fact_ingest::SessionWriteCache::default(),
             holds_locks,
             membership: Vec::new(),
+            goal_head_moves: Vec::new(),
+            role_read: false,
         }
     }
 }
@@ -711,11 +757,24 @@ impl WriteSession for PgWriteSession {
         permit: &OwnerWritePermit,
     ) -> Result<GoalWriteOutcome, StorageError> {
         self.hold_route_revision(*permit.owner(), None).await?;
+        let heads = self.goal_heads();
         let tx = self.tx.as_mut().ok_or_else(|| {
             StorageError::Internal("write session transaction is no longer open".into())
         })?;
-        verbs::goal_write::create_goal_in_tx(tx, &self.sidecars, req, permit, self.store_number)
-            .await
+        let (outcome, head) = verbs::goal_write::create_goal_in_tx(
+            tx,
+            &self.sidecars,
+            &heads,
+            req,
+            verbs::goal_write::CreatePermit {
+                permit,
+                role_read: self.role_read,
+            },
+            self.store_number,
+        )
+        .await?;
+        self.goal_head_moves.extend(head);
+        Ok(outcome)
     }
 
     async fn apply_host_state(
@@ -853,6 +912,7 @@ impl WriteSession for PgWriteSession {
 
     async fn commit(self: Box<Self>) -> Result<(), StorageError> {
         let session = *self;
+        let heads = session.goal_heads();
         let mut tx = session.tx.ok_or_else(|| {
             StorageError::Internal("write session transaction is no longer open".into())
         })?;
@@ -885,6 +945,8 @@ impl WriteSession for PgWriteSession {
         for membership in &session.membership {
             membership.admit(&mut tx).await?;
         }
+        // After the last guard: a unit that never commits never reaches the host.
+        heads.record(&mut tx, session.goal_head_moves).await?;
         crate::write_wake::commit(tx).await?;
         // After commit and never before: a rollback after an object delete
         // would restore the upload row over destroyed bytes. A failed

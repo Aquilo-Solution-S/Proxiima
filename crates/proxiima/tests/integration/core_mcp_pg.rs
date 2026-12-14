@@ -86,8 +86,20 @@ mod group_goal_work;
 #[path = "core_mcp_pg/unit_goal_work.rs"]
 mod unit_goal_work;
 
+#[path = "core_mcp_pg/goal_closure_follow_up.rs"]
+mod goal_closure_follow_up;
+
 #[path = "core_mcp_pg/goal_collaboration.rs"]
 mod goal_collaboration;
+
+#[path = "core_mcp_pg/goal_completion_veto.rs"]
+mod goal_completion_veto;
+
+#[path = "core_mcp_pg/goal_completion_membership.rs"]
+mod goal_completion_membership;
+
+#[path = "core_mcp_pg/goal_prerequisites_audience.rs"]
+mod goal_prerequisites_audience;
 
 #[path = "core_mcp_pg/goal_versions.rs"]
 mod goal_versions;

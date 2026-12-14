@@ -1,10 +1,11 @@
 //! Fresh authority for an edit to one existing Goal, without owner-role widening.
 
 use proxiima_core::goal_collaboration::GoalEditPermit;
+use proxiima_core::storage_ports::OwnerWritePermit;
 use proxiima_core::verbs::goal_write::GoalEvidenceRef;
 use proxiima_core::{
-    EdgeEndpoint, GoalCommandPermit, GoalId, MemoryId, MemoryKind, OwnerId, OwnerRoles, OwnerScope,
-    Role, StorageError,
+    EdgeEndpoint, GoalCommandPermit, GoalId, MemoryId, MemoryKind, OwnerId, OwnerRoles, Role,
+    StorageError,
 };
 use sqlx::{Postgres, Transaction};
 
@@ -23,6 +24,14 @@ pub(crate) struct GoalEditFence<'a> {
 }
 
 impl GoalEditFence<'_> {
+    /// Whether the caller's role on the controller reads its Goals now: the
+    /// authenticated role met with the membership this transaction re-read
+    /// under the owner and membership fences it holds through commit.
+    pub(crate) fn reads_controller_goals(&self) -> bool {
+        current_role(self.command.scope(), &self.roles, self.command.controller())
+            .is_some_and(Role::reads_goals)
+    }
+
     pub(crate) async fn revalidate(
         &self,
         storage: &PgStorage,
@@ -58,6 +67,28 @@ impl GoalEditFence<'_> {
     }
 }
 
+/// `Proxiima.Goals.admissionOrder`'s first step: hold `owner`'s fence, then
+/// read again, on the owner transaction `tx`, the stored Group role `unread`
+/// was admitted on, holding the membership fences through commit
+/// (`Proxiima.OwnerAuthority.recheckedAtCommit`). It comes before a write
+/// reads a Goal it names, so a caller whose stored role no longer admits
+/// the write is refused before it learns whether a named Goal exists or how
+/// it stands, and writes nothing. `unread` is `None` where the transaction
+/// already read the caller's membership under these fences
+/// ([`begin_goal_work`]); personal, forwarded and system authority are held
+/// through no stored role and are not read again.
+pub(super) async fn fence_owner(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: &OwnerId,
+    unread: Option<&OwnerWritePermit>,
+) -> Result<(), StorageError> {
+    crate::access::fences::lock_owner_fence_shared_tx(tx.as_mut(), owner).await?;
+    match unread.and_then(crate::platform_scope::MembershipRole::for_owner_write) {
+        Some(role) => role.admit(tx).await,
+        None => Ok(()),
+    }
+}
+
 /// What a Goal work write names besides its owner: its prior Goal and
 /// dependencies, its new evidence, motivations and author Perspective. No
 /// write names the evidence a prior version declared
@@ -68,8 +99,9 @@ pub(crate) struct GoalWorkSources<'a> {
     pub(crate) memories: Vec<MemoryId>,
 }
 
-/// Begin one Goal work write on `owner` (set, modify, transition). A scope
-/// that administers `owner` keeps its owner transaction. Goal work
+/// Begin one Goal work write on `permit`'s owner (set, modify, transition).
+/// A scope that administers the owner keeps its owner transaction, holding
+/// the owner fence and its stored role read again ([`fence_owner`]). Goal work
 /// by membership alone ([`Role::works_goals`]) writes under platform scope,
 /// as a Goal route does: every named source is first read under the
 /// caller's scope, then the owner fences of `owner` and every source owner
@@ -79,16 +111,19 @@ pub(crate) struct GoalWorkSources<'a> {
 /// caller cannot read enters the write.
 pub(crate) async fn begin_goal_work(
     storage: &PgStorage,
-    scope: &OwnerScope,
-    owner: OwnerId,
+    permit: &OwnerWritePermit,
     named: &GoalWorkSources<'_>,
 ) -> Result<Transaction<'static, Postgres>, StorageError> {
+    let scope = crate::owner_scope::require_owner_scope(permit.owner_scope())?;
+    let owner = *permit.owner();
     // An owner transaction registers the owner row, which takes a Fact write
     // limit; an administrator without one writes under platform scope too.
     if scope.goal_work() != Some(owner)
         || (scope.administers(&owner) && scope.may_write(&owner, MemoryKind::Fact))
     {
-        return crate::owner_scope::begin_owner_transaction(&storage.pool, scope).await;
+        let mut tx = crate::owner_scope::begin_owner_transaction(&storage.pool, scope).await?;
+        fence_owner(&mut tx, &owner, Some(permit)).await?;
+        return Ok(tx);
     }
     let mut tx = storage.platform_transaction().await?;
     crate::owner_scope::bind_owner_scope(&mut tx, scope).await?;
@@ -153,22 +188,16 @@ pub(crate) async fn begin_goal_edit<'a>(
     motivated_by: &[MemoryId],
     author_self: Option<MemoryId>,
 ) -> Result<(Transaction<'static, Postgres>, Option<GoalEditFence<'a>>), StorageError> {
-    let GoalEditPermit::Goal(command) = permit else {
-        let named = GoalWorkSources {
-            goals: vec![prior],
-            evidence,
-            memories: motivated_by.iter().copied().chain(author_self).collect(),
-        };
-        return Ok((
-            begin_goal_work(
-                storage,
-                crate::owner_scope::require_owner_scope(permit.scope())?,
-                permit.owner(),
-                &named,
-            )
-            .await?,
-            None,
-        ));
+    let command = match permit {
+        GoalEditPermit::Goal(command) => command,
+        GoalEditPermit::Owner(owner) => {
+            let named = GoalWorkSources {
+                goals: vec![prior],
+                evidence,
+                memories: motivated_by.iter().copied().chain(author_self).collect(),
+            };
+            return Ok((begin_goal_work(storage, owner, &named).await?, None));
+        }
     };
     let mut tx = storage.platform_transaction().await?;
     crate::owner_scope::bind_owner_scope(&mut tx, command.scope()).await?;

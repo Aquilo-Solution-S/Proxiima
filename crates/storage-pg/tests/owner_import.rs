@@ -1622,6 +1622,7 @@ async fn write_goal_version(
         &owner,
         proxiima_storage_pg::test_fixtures::writer(),
         &proxiima_storage_pg::verbs::goal_timeseries::GoalWriteCommand {
+            prerequisite_handles: Vec::new(),
             handle,
             schema_id: "core/task-v1".into(),
             title: key.into(),
@@ -1760,5 +1761,2610 @@ async fn goal_evidence_replays_the_same_after_an_import() -> TestResult {
     let receiving = Store::new("owner_import_goal_replay_b").await;
     receiving.import(&stream).await?;
     assert_eq!(goal_versions(&receiving, user, &versions).await?, there);
+    Ok(())
+}
+
+/// A person's Goals that wait on one another: `b` waits on `a`, which was
+/// abandoned since, so `b`'s versions keep naming an Abandoned Goal; `c`
+/// waits on `b`; `p` is decomposed into `x`.
+struct Waiting {
+    user: UserId,
+    a: proxiima_core::GoalHandle,
+    b: proxiima_core::GoalHandle,
+    c: proxiima_core::GoalHandle,
+    p: proxiima_core::GoalHandle,
+    x: proxiima_core::GoalHandle,
+}
+
+impl Waiting {
+    #[allow(clippy::many_single_char_names)]
+    async fn write(store: &Store) -> TestResult<Self> {
+        use proxiima_core::verbs::goal_write::{
+            ChildGoalDraft, ChildGoalDrafts, GoalAuthorship, GoalCreateRequest, GoalPayloadWrite,
+            GoalTopologyWrite, GoalTransitionKind, IdempotencyKey,
+        };
+        use proxiima_core::{GoalDecomposeRequest, GoalPrerequisites, GoalTransitionRequest};
+        let user = UserId::new(Uuid::now_v7());
+        let owner = OwnerId::from(user);
+        create_user(store.pg.pool_for_tests(), user).await?;
+        let authz = reader(user);
+        let set = |key: &str, waits_on: Vec<proxiima_core::GoalHandle>| GoalCreateRequest {
+            owner,
+            topology: GoalTopologyWrite::new(Vec::new(), Vec::new(), Vec::new())
+                .expect("empty topology")
+                .with_prerequisites(GoalPrerequisites::new(waits_on).expect("distinct")),
+            title: key.into(),
+            text: key.into(),
+            payload: proxiima_core::SimpleTextGoalV1 {},
+            request_id: IdempotencyKey::new(key).expect("key"),
+            authorship: GoalAuthorship::User,
+            author_self_perspective_id: None,
+        };
+        let a = store
+            .engine
+            .create_goal(&authz, set("import-a", Vec::new()))
+            .await?;
+        let b = store
+            .engine
+            .create_goal(&authz, set("import-b", vec![a.goal_handle]))
+            .await?;
+        store
+            .engine
+            .transition_goal(
+                &authz,
+                &GoalTransitionRequest {
+                    owner,
+                    prior_goal_id: a.goal_id,
+                    transition: GoalTransitionKind::Abandon { note: None },
+                    authorship: GoalAuthorship::User,
+                    request_id: IdempotencyKey::new("import-a-abandon").expect("key"),
+                    author_self_perspective_id: None,
+                },
+            )
+            .await?;
+        let c = store
+            .engine
+            .create_goal(&authz, set("import-c", vec![b.goal_handle]))
+            .await?;
+        let p = store
+            .engine
+            .create_goal(&authz, set("import-p", Vec::new()))
+            .await?;
+        let x = store
+            .engine
+            .decompose_goal(
+                &authz,
+                &GoalDecomposeRequest {
+                    owner,
+                    parent_goal_id: p.goal_id,
+                    authorship: GoalAuthorship::User,
+                    topology: GoalTopologyWrite::new(Vec::new(), Vec::new(), Vec::new())
+                        .expect("empty topology"),
+                    children: ChildGoalDrafts::new(vec![ChildGoalDraft {
+                        payload: GoalPayloadWrite::from_payload(
+                            "import-x",
+                            "import-x",
+                            proxiima_core::SimpleTextGoalV1 {},
+                        )
+                        .expect("payload"),
+                        evidence: Vec::new(),
+                        prerequisites: GoalPrerequisites::default(),
+                        request_id: IdempotencyKey::new("import-x").expect("key"),
+                    }])
+                    .expect("one child"),
+                    author_self_perspective_id: None,
+                },
+            )
+            .await?
+            .children[0]
+            .outcome
+            .goal_handle;
+        Ok(Self {
+            user,
+            a: a.goal_handle,
+            b: b.goal_handle,
+            c: c.goal_handle,
+            p: p.goal_handle,
+            x,
+        })
+    }
+
+    fn target(&self) -> OwnerExportTarget {
+        OwnerExportTarget::PersonalOwner { user_id: self.user }
+    }
+
+    /// The readiness the owner reads for the head of `goal`.
+    async fn readiness(
+        &self,
+        store: &Store,
+        goal: proxiima_core::GoalHandle,
+    ) -> TestResult<proxiima_core::GoalReadiness> {
+        let mut req = QueryRequest::readable();
+        req.entity_kind = Some(EntityKind::Goal);
+        req.goal_handles = vec![goal.into_inner()];
+        let page = store.engine.query(&reader(self.user), &req).await?;
+        Ok(page.goals.first().ok_or("the head reads")?.readiness)
+    }
+}
+
+/// `Proxiima.Goals.prerequisiteRevision` across an import: history that
+/// waits on a Goal abandoned since imports as it was, and reads as blocked
+/// as before.
+#[tokio::test]
+async fn goals_waiting_on_an_abandoned_goal_import_as_they_were() -> TestResult {
+    let source = Store::new("owner_import_waiting_a").await;
+    let waiting = Waiting::write(&source).await?;
+    let stream = source.export(waiting.target()).await?;
+    let receiving = Store::new("owner_import_waiting_b").await;
+    receiving.import(&stream).await?;
+    for goal in [waiting.b, waiting.c] {
+        assert_eq!(
+            waiting.readiness(&receiving, goal).await?,
+            waiting.readiness(&source, goal).await?,
+        );
+    }
+    assert_eq!(
+        waiting.readiness(&receiving, waiting.b).await?,
+        proxiima_core::GoalReadiness::Blocked
+    );
+    assert_eq!(
+        waiting.readiness(&receiving, waiting.c).await?,
+        proxiima_core::GoalReadiness::Waiting
+    );
+    Ok(())
+}
+
+/// A stream whose Goal rows break what a declaration is admitted by is
+/// refused whole: a series named twice by one version, a series the stream
+/// does not carry, a head waiting on its own descendant, directly or through
+/// another Goal, and a cycle through
+/// prerequisites and decomposition.
+#[tokio::test]
+async fn goal_prerequisites_that_a_declaration_would_refuse_are_refused() -> TestResult {
+    let source = Store::new("owner_import_prerequisites_a").await;
+    let waiting = Waiting::write(&source).await?;
+    let stream = source.export(waiting.target()).await?;
+    let receiving = Store::new("owner_import_prerequisites_b").await;
+    let goal = "proxiima_core.goal";
+    let of = |series: proxiima_core::GoalHandle| {
+        move |row: &serde_json::Value| row["handle"] == serde_json::json!(series)
+    };
+    let broken = |rule: &str| OwnerImportRefusal::BrokenRule {
+        table: goal.to_owned(),
+        rule: rule.to_owned(),
+    };
+
+    let twice = edited(&stream, goal, of(waiting.c), |row| {
+        row["prerequisite_handles"] = serde_json::json!([waiting.b, waiting.b]);
+    });
+    assert_eq!(
+        receiving.refused(&twice).await,
+        broken("invalid argument prerequisites: duplicate goal prerequisite")
+    );
+    let unresolved = edited(&stream, goal, of(waiting.c), |row| {
+        row["prerequisite_handles"] = serde_json::json!([Uuid::now_v7()]);
+    });
+    assert_eq!(
+        receiving.refused(&unresolved).await,
+        OwnerImportRefusal::UnresolvedReference {
+            table: goal.to_owned(),
+            column: "prerequisite_handles".to_owned()
+        }
+    );
+    let descendant = edited(&stream, goal, of(waiting.p), |row| {
+        row["prerequisite_handles"] = serde_json::json!([waiting.x]);
+    });
+    assert_eq!(
+        receiving.refused(&descendant).await,
+        broken(&proxiima_core::PrerequisiteRefusal::Descendant.to_string())
+    );
+    // P waits on C, which waits on P's child X: no cycle, a dependency on
+    // P's own descendant through another Goal.
+    let indirect = edited(&stream, goal, of(waiting.c), |row| {
+        row["prerequisite_handles"] = serde_json::json!([waiting.x]);
+    });
+    let indirect = edited(&indirect, goal, of(waiting.p), |row| {
+        row["prerequisite_handles"] = serde_json::json!([waiting.c]);
+    });
+    assert_eq!(
+        receiving.refused(&indirect).await,
+        broken(&proxiima_core::PrerequisiteRefusal::Descendant.to_string())
+    );
+    let cycle = edited(&stream, goal, of(waiting.x), |row| {
+        row["prerequisite_handles"] = serde_json::json!([waiting.c]);
+    });
+    let cycle = edited(&cycle, goal, of(waiting.c), |row| {
+        row["prerequisite_handles"] = serde_json::json!([waiting.p]);
+    });
+    assert_eq!(
+        receiving.refused(&cycle).await,
+        broken(&proxiima_core::PrerequisiteRefusal::Cycle.to_string())
+    );
+    // The untouched stream imports.
+    receiving.import(&stream).await?;
+    assert_eq!(
+        waiting.readiness(&receiving, waiting.a).await?,
+        proxiima_core::GoalReadiness::Ready
+    );
+    Ok(())
+}
+
+/// A person's closed Goals and a follow-up, written on a host that keeps no
+/// goal-change records: `done` achieved with a note, `held` paused with a
+/// reason, `dropped` abandoned with a note, `next` following up `done`
+/// and edited once, and `kid`, a decomposed child of `root` edited once.
+struct Following {
+    user: UserId,
+    done: proxiima_core::GoalHandle,
+    held: proxiima_core::GoalHandle,
+    dropped: proxiima_core::GoalHandle,
+    next: proxiima_core::GoalHandle,
+    root: proxiima_core::GoalHandle,
+    kid: proxiima_core::GoalHandle,
+}
+
+impl Following {
+    async fn write(store: &Store) -> TestResult<Self> {
+        use proxiima_core::verbs::goal_write::{ChildGoalDraft, ChildGoalDrafts};
+        use proxiima_core::verbs::goal_write::{
+            GoalAuthorship, GoalCreateRequest, GoalPayloadWrite, GoalTopologyWrite,
+            GoalTransitionKind, IdempotencyKey,
+        };
+        use proxiima_core::{
+            GoalDecomposeRequest, GoalMarkAchievedRequest, GoalModifyRequest, GoalNote,
+            GoalPrerequisites, GoalTransitionRequest, PauseReason, PendingWork,
+        };
+        let user = UserId::new(Uuid::now_v7());
+        let owner = OwnerId::from(user);
+        create_user(store.pg.pool_for_tests(), user).await?;
+        let authz = reader(user);
+        let key = |raw: &str| IdempotencyKey::new(raw).expect("key");
+        let set = |raw: &str, follows: Option<proxiima_core::GoalHandle>| GoalCreateRequest {
+            owner,
+            topology: GoalTopologyWrite::new(Vec::new(), Vec::new(), Vec::new())
+                .expect("empty topology")
+                .with_follows(follows),
+            title: raw.into(),
+            text: raw.into(),
+            payload: proxiima_core::SimpleTextGoalV1 {},
+            request_id: key(raw),
+            authorship: GoalAuthorship::User,
+            author_self_perspective_id: None,
+        };
+        let transition = |prior, transition, raw: &str| GoalTransitionRequest {
+            owner,
+            prior_goal_id: prior,
+            transition,
+            authorship: GoalAuthorship::User,
+            request_id: key(raw),
+            author_self_perspective_id: None,
+        };
+        let done = store
+            .engine
+            .create_goal(&authz, set("follow-done", None))
+            .await?;
+        store
+            .engine
+            .mark_goal_achieved(
+                &authz,
+                &GoalMarkAchievedRequest {
+                    owner,
+                    prior_goal_id: done.goal_id,
+                    authorship: GoalAuthorship::User,
+                    request_id: key("follow-done-achieve"),
+                    evidence: Vec::new(),
+                    note: Some(GoalNote::new("shipped")?),
+                    author_self_perspective_id: None,
+                },
+            )
+            .await?;
+        let held = store
+            .engine
+            .create_goal(&authz, set("follow-held", None))
+            .await?;
+        let pause = GoalTransitionKind::Pause {
+            pending: PendingWork::Keep,
+            reason: PauseReason::new("waiting on review")?,
+        };
+        store
+            .engine
+            .transition_goal(
+                &authz,
+                &transition(held.goal_id, pause, "follow-held-pause"),
+            )
+            .await?;
+        let dropped = store
+            .engine
+            .create_goal(&authz, set("follow-dropped", None))
+            .await?;
+        let abandon = GoalTransitionKind::Abandon {
+            note: Some(GoalNote::new("a better plan")?),
+        };
+        store
+            .engine
+            .transition_goal(
+                &authz,
+                &transition(dropped.goal_id, abandon, "follow-dropped-abandon"),
+            )
+            .await?;
+        let next = store
+            .engine
+            .create_goal(&authz, set("follow-next", Some(done.goal_handle)))
+            .await?;
+        let edit = |prior, raw: &str| -> TestResult<GoalModifyRequest> {
+            Ok(GoalModifyRequest {
+                prerequisites: None,
+                owner,
+                prior_goal_id: prior,
+                replacement: GoalPayloadWrite::from_payload(
+                    raw,
+                    "edited",
+                    proxiima_core::SimpleTextGoalV1 {},
+                )?,
+                authorship: GoalAuthorship::User,
+                request_id: key(&format!("{raw}-edit")),
+                author_self_perspective_id: None,
+                evidence: None,
+                motivated_by: None,
+            })
+        };
+        store
+            .engine
+            .modify_goal(&authz, &edit(next.goal_id, "follow-next")?)
+            .await?;
+        let root = store
+            .engine
+            .create_goal(&authz, set("follow-root", None))
+            .await?;
+        let kid = store
+            .engine
+            .decompose_goal(
+                &authz,
+                &GoalDecomposeRequest {
+                    owner,
+                    parent_goal_id: root.goal_id,
+                    authorship: GoalAuthorship::User,
+                    topology: GoalTopologyWrite::new(Vec::new(), Vec::new(), Vec::new())
+                        .expect("empty topology"),
+                    children: ChildGoalDrafts::new(vec![ChildGoalDraft {
+                        payload: GoalPayloadWrite::from_payload(
+                            "follow-kid",
+                            "follow-kid",
+                            proxiima_core::SimpleTextGoalV1 {},
+                        )?,
+                        evidence: Vec::new(),
+                        prerequisites: GoalPrerequisites::default(),
+                        request_id: key("follow-kid"),
+                    }])
+                    .expect("one child"),
+                    author_self_perspective_id: None,
+                },
+            )
+            .await?
+            .children
+            .remove(0)
+            .outcome;
+        store
+            .engine
+            .modify_goal(&authz, &edit(kid.goal_id, "follow-kid")?)
+            .await?;
+        Ok(Self {
+            user,
+            done: done.goal_handle,
+            held: held.goal_handle,
+            dropped: dropped.goal_handle,
+            next: next.goal_handle,
+            root: root.goal_handle,
+            kid: kid.goal_handle,
+        })
+    }
+
+    fn target(&self) -> OwnerExportTarget {
+        OwnerExportTarget::PersonalOwner { user_id: self.user }
+    }
+
+    /// Each of the person's Goal versions, in `t` order: its series, its
+    /// stored change and the series it follows up.
+    async fn versions(&self, store: &Store) -> TestResult<Vec<FollowingRow>> {
+        Ok(sqlx::query_as(
+            "SELECT t, handle, change_kind::text, change_pending::text, change_reason,
+                    change_note, follows_handle
+               FROM proxiima_core.goal WHERE owner_id = $1 ORDER BY t",
+        )
+        .bind(self.user.into_inner())
+        .fetch_all(store.pg.pool_for_tests())
+        .await?)
+    }
+
+    /// The owner's read of the head of `goal`.
+    async fn head(
+        &self,
+        store: &Store,
+        goal: proxiima_core::GoalHandle,
+    ) -> TestResult<proxiima_core::verbs::query::GoalRow> {
+        let mut req = QueryRequest::readable();
+        req.entity_kind = Some(EntityKind::Goal);
+        req.goal_handles = vec![goal.into_inner()];
+        let page = store.engine.query(&reader(self.user), &req).await?;
+        Ok(page.goals.into_iter().next().ok_or("the head reads")?)
+    }
+}
+
+/// A version's `t`, series, stored change columns and follow-up.
+type FollowingRow = (
+    Uuid,
+    Uuid,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<Uuid>,
+);
+
+/// `Proxiima.Goals.changeRecord` and `Proxiima.Goals.followRevision` across
+/// an import, on hosts that keep no goal-change record: every version keeps
+/// the change it stored and its follow-up, the receiving reads answer the
+/// same, and the link stays through a later write there.
+#[tokio::test]
+async fn goal_change_records_and_follow_ups_import_as_they_were() -> TestResult {
+    let source = Store::new("owner_import_following_a").await;
+    let following = Following::write(&source).await?;
+    let rows = following.versions(&source).await?;
+    let changes: Vec<(Uuid, Option<&str>)> =
+        rows.iter().map(|row| (row.1, row.2.as_deref())).collect();
+    assert!(changes.contains(&(following.done.into_inner(), Some("achieve"))));
+    assert!(rows.iter().any(|row| row.1 == following.held.into_inner()
+        && row.3.as_deref() == Some("keep")
+        && row.4.as_deref() == Some("waiting on review")));
+    assert!(
+        rows.iter()
+            .any(|row| row.1 == following.dropped.into_inner()
+                && row.5.as_deref() == Some("a better plan"))
+    );
+    let next: Vec<&FollowingRow> = rows
+        .iter()
+        .filter(|row| row.1 == following.next.into_inner())
+        .collect();
+    assert_eq!(next.len(), 2, "the set and the edit of next");
+    assert!(
+        next.iter()
+            .all(|row| row.6 == Some(following.done.into_inner()))
+    );
+    let stream = source.export(following.target()).await?;
+
+    let receiving = Store::new("owner_import_following_b").await;
+    receiving.import(&stream).await?;
+    assert_eq!(following.versions(&receiving).await?, rows);
+    for store in [&source, &receiving] {
+        let records: i64 = sqlx::query_scalar("SELECT count(*) FROM proxiima_core.goal_change_v1")
+            .fetch_one(store.pg.pool_for_tests())
+            .await?;
+        assert_eq!(records, 0, "no host keeps a change record");
+    }
+    for goal in [
+        following.done,
+        following.held,
+        following.dropped,
+        following.next,
+    ] {
+        let (there, here) = (
+            following.head(&source, goal).await?,
+            following.head(&receiving, goal).await?,
+        );
+        assert_eq!((&here.change, here.follows), (&there.change, there.follows));
+    }
+    assert_eq!(
+        following.head(&receiving, following.next).await?.follows,
+        Some(following.done)
+    );
+    // A later write on the receiving store keeps the link.
+    let head = following.head(&receiving, following.next).await?;
+    receiving
+        .engine
+        .modify_goal(
+            &reader(following.user),
+            &proxiima_core::GoalModifyRequest {
+                prerequisites: None,
+                owner: OwnerId::from(following.user),
+                prior_goal_id: head.id,
+                replacement: proxiima_core::verbs::goal_write::GoalPayloadWrite::from_payload(
+                    "follow-next",
+                    "edited there",
+                    proxiima_core::SimpleTextGoalV1 {},
+                )?,
+                authorship: proxiima_core::verbs::goal_write::GoalAuthorship::User,
+                request_id: proxiima_core::verbs::goal_write::IdempotencyKey::new(
+                    "follow-next-edit-there",
+                )?,
+                author_self_perspective_id: None,
+                evidence: None,
+                motivated_by: None,
+            },
+        )
+        .await?;
+    let after = following.versions(&receiving).await?;
+    assert_eq!(after.len(), rows.len() + 1);
+    assert!(
+        after
+            .iter()
+            .filter(|row| row.1 == following.next.into_inner())
+            .all(|row| row.6 == Some(following.done.into_inner()))
+    );
+    Ok(())
+}
+
+/// A stream whose follow-ups a set would refuse is refused whole, and the
+/// store is left as it was: a follow-up of a paused or an abandoned Goal,
+/// of its own series, of a series the stream does not carry, and one whose
+/// versions disagree on what they follow up.
+#[tokio::test]
+async fn follow_ups_a_set_would_refuse_are_refused() -> TestResult {
+    let source = Store::new("owner_import_follow_refused_a").await;
+    let following = Following::write(&source).await?;
+    let stream = source.export(following.target()).await?;
+    let receiving = Store::new("owner_import_follow_refused_b").await;
+    let goal = "proxiima_core.goal";
+    let next = following.next.into_inner();
+    let every_version = |stream: &[u8], follows: serde_json::Value| {
+        restream(
+            records(stream)
+                .into_iter()
+                .map(|record| match record {
+                    OwnerExportRecord::Row { table, mut row }
+                        if table == goal && row["handle"] == serde_json::json!(next) =>
+                    {
+                        row["follows_handle"] = follows.clone();
+                        OwnerExportRecord::Row { table, row }
+                    }
+                    other => other,
+                })
+                .collect(),
+        )
+    };
+    let not_declarable = OwnerImportRefusal::BrokenRule {
+        table: goal.to_owned(),
+        rule: proxiima_core::verbs::goal_write::FOLLOWS_NOT_DECLARABLE.to_owned(),
+    };
+    for (series, what) in [(following.held, "paused"), (following.dropped, "abandoned")] {
+        assert_eq!(
+            receiving
+                .refused(&every_version(&stream, serde_json::json!(series)))
+                .await,
+            not_declarable,
+            "a follow-up of a {what} Goal"
+        );
+    }
+    assert_eq!(
+        receiving
+            .refused(&every_version(&stream, serde_json::json!(Uuid::now_v7())))
+            .await,
+        OwnerImportRefusal::UnresolvedReference {
+            table: goal.to_owned(),
+            column: "follows_handle".to_owned()
+        }
+    );
+    assert_eq!(
+        receiving
+            .refused(&every_version(&stream, serde_json::json!(next)))
+            .await,
+        OwnerImportRefusal::BrokenRule {
+            table: goal.to_owned(),
+            rule: "goal_follows_not_own_chk".to_owned()
+        }
+    );
+    let disagreeing = edited(
+        &stream,
+        goal,
+        |row| row["handle"] == serde_json::json!(next),
+        |row| row["follows_handle"] = serde_json::Value::Null,
+    );
+    assert_eq!(
+        receiving.refused(&disagreeing).await,
+        OwnerImportRefusal::RowRefused {
+            table: goal.to_owned(),
+            by: proxiima_core::RowRefusal::Rule {
+                rule: proxiima_core::StorageRule::SeriesIdentityFixed
+            }
+        }
+    );
+    // The untouched stream imports.
+    receiving.import(&stream).await?;
+    assert_eq!(
+        following.head(&receiving, following.next).await?.follows,
+        Some(following.done)
+    );
+    Ok(())
+}
+
+/// A stream whose recorded changes or child links no write could store is
+/// refused whole, and the store is left as it was: a `start` recorded on an
+/// Active version (`Proxiima.Goals.start_never_leaves_active`), a `modify`
+/// on a Paused one and an `achieve` on an Active one
+/// (`Proxiima.Goals.changeLeaves`), and a decomposed child following up an
+/// Achieved Goal at every version (`Proxiima.Goals.followRevision`). The
+/// control, `held` written before changes were recorded, its set and its
+/// pause both blanked to unrecorded, imports and reads as unrecorded; a
+/// pause blanked alone after its recorded set is refused, as no history
+/// written before changes were recorded follows a recorded version.
+#[tokio::test]
+async fn changes_and_child_follow_ups_no_write_stores_are_refused() -> TestResult {
+    let source = Store::new("owner_import_change_refused_a").await;
+    let following = Following::write(&source).await?;
+    let stream = source.export(following.target()).await?;
+    let receiving = Store::new("owner_import_change_refused_b").await;
+    let goal = "proxiima_core.goal";
+    let broken = |rule: &str| OwnerImportRefusal::BrokenRule {
+        table: goal.to_owned(),
+        rule: rule.to_owned(),
+    };
+    let version = |series: proxiima_core::GoalHandle, kind: &'static str| {
+        move |row: &serde_json::Value| {
+            row["handle"] == serde_json::json!(series) && row["change_kind"] == kind
+        }
+    };
+    for (series, kind, planted) in [
+        (following.next, "set", "start"),
+        (following.held, "pause", "modify"),
+        (following.done, "set", "achieve"),
+    ] {
+        let tampered = edited(&stream, goal, version(series, kind), |row| {
+            row["change_kind"] = serde_json::json!(planted);
+            row["change_pending"] = serde_json::Value::Null;
+            row["change_reason"] = serde_json::Value::Null;
+        });
+        assert_eq!(
+            receiving.refused(&tampered).await,
+            broken("goal_change_state_chk"),
+            "{planted} recorded where a {kind} stood"
+        );
+    }
+    let kid = following.kid.into_inner();
+    let child_follows = restream(
+        records(&stream)
+            .into_iter()
+            .map(|record| match record {
+                OwnerExportRecord::Row { table, mut row }
+                    if table == goal && row["handle"] == serde_json::json!(kid) =>
+                {
+                    row["follows_handle"] = serde_json::json!(following.done);
+                    OwnerExportRecord::Row { table, row }
+                }
+                other => other,
+            })
+            .collect(),
+    );
+    assert_eq!(
+        receiving.refused(&child_follows).await,
+        broken("goal_follows_root_chk")
+    );
+
+    let blank = |row: &mut serde_json::Value| {
+        row["change_kind"] = serde_json::Value::Null;
+        row["change_pending"] = serde_json::Value::Null;
+        row["change_reason"] = serde_json::Value::Null;
+    };
+    let pause_alone = edited(&stream, goal, version(following.held, "pause"), blank);
+    assert_eq!(
+        receiving.refused(&pause_alone).await,
+        broken(
+            "a Goal version that records no change was written before changes, prerequisites and follow-ups were recorded"
+        )
+    );
+    let unrecorded = edited(&pause_alone, goal, version(following.held, "set"), blank);
+    receiving.import(&unrecorded).await?;
+    assert_eq!(
+        following.head(&receiving, following.held).await?.change,
+        proxiima_core::GoalRevisionChange::Unrecorded
+    );
+    Ok(())
+}
+
+/// A recorded change agrees with the operation it names, the first version
+/// of a series included (`Proxiima.Goals.lifecycle`,
+/// `Proxiima.Goals.parentRevision`). Each stream is refused whole and leaves
+/// the store, its heads included, as it was: `next`'s set, which names no
+/// parent and follows up the Achieved `done`, relabelled a decomposed child;
+/// `kid`'s decomposition, which names its parent, relabelled a set; and
+/// `next`'s edit, an Active version after an Active one, relabelled a
+/// release or a resume. The untouched stream imports.
+#[tokio::test]
+async fn a_change_recorded_as_another_operation_is_refused() -> TestResult {
+    let source = Store::new("owner_import_relabelled_a").await;
+    let following = Following::write(&source).await?;
+    let stream = source.export(following.target()).await?;
+    let receiving = Store::new("owner_import_relabelled_b").await;
+    let goal = "proxiima_core.goal";
+    let broken = |rule: &str| OwnerImportRefusal::BrokenRule {
+        table: goal.to_owned(),
+        rule: rule.to_owned(),
+    };
+    let birth = broken(
+        "a Goal version that records a set names no parent and a decomposed child names its parent",
+    );
+    let step =
+        broken("a Goal version's recorded change is the lifecycle step from the version before it");
+    for (series, kind, planted, refusal) in [
+        (following.next, "set", "decompose_child", &birth),
+        (following.kid, "decompose_child", "set", &birth),
+        (following.next, "modify", "release", &step),
+        (following.next, "modify", "resume", &step),
+    ] {
+        let relabelled = edited(
+            &stream,
+            goal,
+            |row| row["handle"] == serde_json::json!(series) && row["change_kind"] == kind,
+            |row| row["change_kind"] = serde_json::json!(planted),
+        );
+        assert_eq!(
+            &receiving.refused(&relabelled).await,
+            refusal,
+            "{planted} recorded where a {kind} stood"
+        );
+    }
+    receiving.import(&stream).await?;
+    Ok(())
+}
+
+/// A Goal `w` that waits on the open `q`, paused and resumed, and `m`, which
+/// waited on `q` until a modify cleared its list.
+struct Carried {
+    user: UserId,
+    q: proxiima_core::GoalHandle,
+    w: proxiima_core::GoalHandle,
+    w_head: proxiima_core::GoalId,
+    m: proxiima_core::GoalHandle,
+    m_head: proxiima_core::GoalId,
+}
+
+impl Carried {
+    async fn write(store: &Store) -> TestResult<Self> {
+        use proxiima_core::verbs::goal_write::{
+            GoalAuthorship, GoalCreateRequest, GoalPayloadWrite, GoalTopologyWrite,
+            GoalTransitionKind, IdempotencyKey,
+        };
+        use proxiima_core::{
+            GoalModifyRequest, GoalPrerequisites, GoalTransitionRequest, PauseReason, PendingWork,
+        };
+        let user = UserId::new(Uuid::now_v7());
+        let owner = OwnerId::from(user);
+        create_user(store.pg.pool_for_tests(), user).await?;
+        let authz = reader(user);
+        let key = |raw: &str| IdempotencyKey::new(raw).expect("key");
+        let set = |raw: &str, waits_on: Vec<proxiima_core::GoalHandle>| GoalCreateRequest {
+            owner,
+            topology: GoalTopologyWrite::new(Vec::new(), Vec::new(), Vec::new())
+                .expect("empty topology")
+                .with_prerequisites(GoalPrerequisites::new(waits_on).expect("distinct")),
+            title: raw.into(),
+            text: raw.into(),
+            payload: proxiima_core::SimpleTextGoalV1 {},
+            request_id: key(raw),
+            authorship: GoalAuthorship::User,
+            author_self_perspective_id: None,
+        };
+        let transition = |prior, transition, raw: &str| GoalTransitionRequest {
+            owner,
+            prior_goal_id: prior,
+            transition,
+            authorship: GoalAuthorship::User,
+            request_id: key(raw),
+            author_self_perspective_id: None,
+        };
+        let q = store
+            .engine
+            .create_goal(&authz, set("carry-q", Vec::new()))
+            .await?;
+        let w = store
+            .engine
+            .create_goal(&authz, set("carry-w", vec![q.goal_handle]))
+            .await?;
+        let paused = store
+            .engine
+            .transition_goal(
+                &authz,
+                &transition(
+                    w.goal_id,
+                    GoalTransitionKind::Pause {
+                        pending: PendingWork::Keep,
+                        reason: PauseReason::new("waiting on q")?,
+                    },
+                    "carry-w-pause",
+                ),
+            )
+            .await?;
+        let resumed = store
+            .engine
+            .transition_goal(
+                &authz,
+                &transition(paused.goal_id, GoalTransitionKind::Resume, "carry-w-resume"),
+            )
+            .await?;
+        let m = store
+            .engine
+            .create_goal(&authz, set("carry-m", vec![q.goal_handle]))
+            .await?;
+        let cleared = store
+            .engine
+            .modify_goal(
+                &authz,
+                &GoalModifyRequest {
+                    prerequisites: Some(GoalPrerequisites::default()),
+                    owner,
+                    prior_goal_id: m.goal_id,
+                    replacement: GoalPayloadWrite::from_payload(
+                        "carry-m",
+                        "no longer waits",
+                        proxiima_core::SimpleTextGoalV1 {},
+                    )?,
+                    authorship: GoalAuthorship::User,
+                    request_id: key("carry-m-clear"),
+                    author_self_perspective_id: None,
+                    evidence: None,
+                    motivated_by: None,
+                },
+            )
+            .await?;
+        Ok(Self {
+            user,
+            q: q.goal_handle,
+            w: w.goal_handle,
+            w_head: resumed.goal_id,
+            m: m.goal_handle,
+            m_head: cleared.goal_id,
+        })
+    }
+
+    fn target(&self) -> OwnerExportTarget {
+        OwnerExportTarget::PersonalOwner { user_id: self.user }
+    }
+
+    /// The owner's start of the Goal whose head is `head`.
+    async fn start(
+        &self,
+        store: &Store,
+        head: proxiima_core::GoalId,
+        raw: &str,
+    ) -> Result<proxiima_core::verbs::goal_write::GoalWriteOutcome, proxiima_core::ProtocolError>
+    {
+        store
+            .engine
+            .transition_goal(
+                &reader(self.user),
+                &proxiima_core::GoalTransitionRequest {
+                    owner: OwnerId::from(self.user),
+                    prior_goal_id: head,
+                    transition: proxiima_core::verbs::goal_write::GoalTransitionKind::Start,
+                    authorship: proxiima_core::verbs::goal_write::GoalAuthorship::User,
+                    request_id: proxiima_core::verbs::goal_write::IdempotencyKey::new(raw)
+                        .expect("key"),
+                    author_self_perspective_id: None,
+                },
+            )
+            .await
+    }
+}
+
+/// `Proxiima.Goals.prerequisiteRevision` across an import: a recorded
+/// lifecycle change carries the prerequisites of the version before it. A
+/// stream whose recorded resume of `w` holds an empty list, where `w` waited
+/// on the open `q`, is refused whole, so no start can skip `q`. So is the
+/// same row recording no change: history written before changes were
+/// recorded waits on nothing and follows no recorded version, so an
+/// unrecorded version after `w`'s recorded set cannot be such history. It
+/// imported before, and a start of `w` then committed with `q` still open;
+/// `a_legacy_set_takes_the_prerequisites_a_later_change_records` keeps the
+/// legacy history that is real. So is `w`'s set recording no change while it
+/// waits on `q`. The untouched stream imports, where `w` cannot start before
+/// `q` is achieved and `m`, whose modify cleared its list, starts.
+#[tokio::test]
+async fn a_lifecycle_change_that_drops_its_prerequisites_is_refused() -> TestResult {
+    let source = Store::new("owner_import_carry_a").await;
+    let carried = Carried::write(&source).await?;
+    let stream = source.export(carried.target()).await?;
+    let goal = "proxiima_core.goal";
+    let resume = |row: &serde_json::Value| {
+        row["handle"] == serde_json::json!(carried.w) && row["change_kind"] == "resume"
+    };
+    let dropped = edited(&stream, goal, resume, |row| {
+        row["prerequisite_handles"] = serde_json::json!([]);
+    });
+
+    let receiving = Store::new("owner_import_carry_b").await;
+    let before = receiving.tables().await;
+    match receiving.import(&dropped).await {
+        Err(OwnerImportError::Refused(OwnerImportRefusal::BrokenRule { table, .. }))
+            if table == goal => {}
+        other => {
+            let start = carried
+                .start(&receiving, carried.w_head, "carry-w-start")
+                .await;
+            panic!(
+                "the dropped list is not refused: {other:?}; a start of w then answers {start:?}"
+            );
+        }
+    }
+    assert_eq!(
+        receiving.tables().await,
+        before,
+        "the refusal changed nothing"
+    );
+
+    let not_legacy = OwnerImportRefusal::BrokenRule {
+        table: goal.to_owned(),
+        rule: "a Goal version that records no change was written before changes, prerequisites and follow-ups were recorded".to_owned(),
+    };
+    let unrecorded = edited(&dropped, goal, resume, |row| {
+        row["change_kind"] = serde_json::Value::Null;
+    });
+    assert_eq!(receiving.refused(&unrecorded).await, not_legacy);
+    let unrecorded_set = edited(
+        &stream,
+        goal,
+        |row| row["handle"] == serde_json::json!(carried.w) && row["change_kind"] == "set",
+        |row| row["change_kind"] = serde_json::Value::Null,
+    );
+    assert_eq!(receiving.refused(&unrecorded_set).await, not_legacy);
+
+    let control = Store::new("owner_import_carry_c").await;
+    control.import(&stream).await?;
+    assert!(
+        carried
+            .start(&control, carried.w_head, "carry-w-start")
+            .await
+            .is_err(),
+        "w waits on q"
+    );
+    carried
+        .start(&control, carried.m_head, "carry-m-start")
+        .await?;
+    Ok(())
+}
+
+/// History written before changes were recorded and the history after it
+/// import together under the rules a recorded change keeps: `m` set before
+/// changes were recorded, waiting on nothing, then modified to wait on the
+/// open `q`, keeps that list and refuses a start; the same set followed by
+/// the modify that cleared its list starts (`Proxiima.Goals.prerequisiteRevision`).
+#[tokio::test]
+async fn a_legacy_set_takes_the_prerequisites_a_later_change_records() -> TestResult {
+    let source = Store::new("owner_import_legacy_a").await;
+    let carried = Carried::write(&source).await?;
+    let stream = source.export(carried.target()).await?;
+    let goal = "proxiima_core.goal";
+    let version = |kind: &'static str| {
+        move |row: &serde_json::Value| {
+            row["handle"] == serde_json::json!(carried.m) && row["change_kind"] == kind
+        }
+    };
+    let legacy = edited(&stream, goal, version("set"), |row| {
+        row["change_kind"] = serde_json::Value::Null;
+        row["prerequisite_handles"] = serde_json::json!([]);
+    });
+    let cleared = Store::new("owner_import_legacy_b").await;
+    cleared.import(&legacy).await?;
+    carried
+        .start(&cleared, carried.m_head, "legacy-m-start")
+        .await?;
+
+    let waiting = edited(&legacy, goal, version("modify"), |row| {
+        row["prerequisite_handles"] = serde_json::json!([carried.q]);
+    });
+    let kept = Store::new("owner_import_legacy_c").await;
+    kept.import(&waiting).await?;
+    assert!(
+        carried
+            .start(&kept, carried.m_head, "legacy-m-start")
+            .await
+            .is_err(),
+        "m waits on q"
+    );
+    Ok(())
+}
+
+/// `Proxiima.Goals.lifecycle`: a set begins its series. The dropped-list
+/// stream above with `w`'s resume relabelled a set, which a set's own list
+/// would let hold no prerequisite, is refused whole with the store
+/// unchanged, so no second set clears what `w` waits on; so is the same set
+/// keeping `q`.
+#[tokio::test]
+async fn a_second_set_of_a_series_is_refused() -> TestResult {
+    let source = Store::new("owner_import_reborn_a").await;
+    let carried = Carried::write(&source).await?;
+    let stream = source.export(carried.target()).await?;
+    let goal = "proxiima_core.goal";
+    let resume = |row: &serde_json::Value| {
+        row["handle"] == serde_json::json!(carried.w) && row["change_kind"] == "resume"
+    };
+    let born_again = OwnerImportRefusal::BrokenRule {
+        table: goal.to_owned(),
+        rule: "a Goal version that records a set or a decomposed child begins its series"
+            .to_owned(),
+    };
+    let receiving = Store::new("owner_import_reborn_b").await;
+
+    let dropped = edited(&stream, goal, resume, |row| {
+        row["change_kind"] = serde_json::json!("set");
+        row["prerequisite_handles"] = serde_json::json!([]);
+    });
+    assert_eq!(receiving.refused(&dropped).await, born_again);
+    let kept = edited(&stream, goal, resume, |row| {
+        row["change_kind"] = serde_json::json!("set");
+    });
+    assert_eq!(receiving.refused(&kept).await, born_again);
+    Ok(())
+}
+
+/// A stream whose Goals form a cycle of parent edges alone, with no
+/// prerequisite on it, is refused whole: `p`, the parent `x` was decomposed
+/// under, names `x` as its own parent (`Proxiima.Goals.prerequisiteRelationAdmitted`).
+#[tokio::test]
+async fn a_cycle_of_parents_alone_is_refused() -> TestResult {
+    let source = Store::new("owner_import_parent_cycle_a").await;
+    let waiting = Waiting::write(&source).await?;
+    let stream = source.export(waiting.target()).await?;
+    let receiving = Store::new("owner_import_parent_cycle_b").await;
+    let goal = "proxiima_core.goal";
+    let cycle = edited(
+        &stream,
+        goal,
+        |row| row["handle"] == serde_json::json!(waiting.p),
+        |row| row["parent_handle"] = serde_json::json!(waiting.x),
+    );
+    assert_eq!(
+        receiving.refused(&cycle).await,
+        OwnerImportRefusal::BrokenRule {
+            table: goal.to_owned(),
+            rule: proxiima_core::PrerequisiteRefusal::Cycle.to_string(),
+        }
+    );
+    receiving.import(&stream).await?;
+    Ok(())
+}
+
+/// `q`, achieved, and `w`, which waited on it and was started; `r`, which
+/// stays Active.
+struct Started {
+    user: UserId,
+    w: proxiima_core::GoalHandle,
+    r: proxiima_core::GoalHandle,
+}
+
+impl Started {
+    async fn write(store: &Store) -> TestResult<Self> {
+        use proxiima_core::verbs::goal_write::{
+            GoalAuthorship, GoalCreateRequest, GoalTopologyWrite, GoalTransitionKind,
+            IdempotencyKey,
+        };
+        use proxiima_core::{GoalMarkAchievedRequest, GoalPrerequisites, GoalTransitionRequest};
+        let user = UserId::new(Uuid::now_v7());
+        let owner = OwnerId::from(user);
+        create_user(store.pg.pool_for_tests(), user).await?;
+        let authz = reader(user);
+        let key = |raw: &str| IdempotencyKey::new(raw).expect("key");
+        let set = |raw: &str, waits_on: Vec<proxiima_core::GoalHandle>| GoalCreateRequest {
+            owner,
+            topology: GoalTopologyWrite::new(Vec::new(), Vec::new(), Vec::new())
+                .expect("empty topology")
+                .with_prerequisites(GoalPrerequisites::new(waits_on).expect("distinct")),
+            title: raw.into(),
+            text: raw.into(),
+            payload: proxiima_core::SimpleTextGoalV1 {},
+            request_id: key(raw),
+            authorship: GoalAuthorship::User,
+            author_self_perspective_id: None,
+        };
+        let q = store
+            .engine
+            .create_goal(&authz, set("started-q", Vec::new()))
+            .await?;
+        store
+            .engine
+            .mark_goal_achieved(
+                &authz,
+                &GoalMarkAchievedRequest {
+                    owner,
+                    prior_goal_id: q.goal_id,
+                    authorship: GoalAuthorship::User,
+                    request_id: key("started-q-achieve"),
+                    evidence: Vec::new(),
+                    note: None,
+                    author_self_perspective_id: None,
+                },
+            )
+            .await?;
+        let w = store
+            .engine
+            .create_goal(&authz, set("started-w", vec![q.goal_handle]))
+            .await?;
+        store
+            .engine
+            .transition_goal(
+                &authz,
+                &GoalTransitionRequest {
+                    owner,
+                    prior_goal_id: w.goal_id,
+                    transition: GoalTransitionKind::Start,
+                    authorship: GoalAuthorship::User,
+                    request_id: key("started-w-start"),
+                    author_self_perspective_id: None,
+                },
+            )
+            .await?;
+        let r = store
+            .engine
+            .create_goal(&authz, set("started-r", Vec::new()))
+            .await?;
+        Ok(Self {
+            user,
+            w: w.goal_handle,
+            r: r.goal_handle,
+        })
+    }
+
+    fn target(&self) -> OwnerExportTarget {
+        OwnerExportTarget::PersonalOwner { user_id: self.user }
+    }
+
+    /// The stream with every version of `w` waiting on `r` instead, its
+    /// start recording `start_as` (`"start"` keeps it, null records none).
+    fn retargeted(&self, stream: &[u8], start_as: &serde_json::Value) -> Vec<u8> {
+        let w = serde_json::json!(self.w);
+        restream(
+            records(stream)
+                .into_iter()
+                .map(|record| match record {
+                    OwnerExportRecord::Row { table, mut row }
+                        if table == "proxiima_core.goal" && row["handle"] == w =>
+                    {
+                        row["prerequisite_handles"] = serde_json::json!([self.r]);
+                        if row["change_kind"] == "start" {
+                            row["change_kind"] = start_as.clone();
+                        }
+                        OwnerExportRecord::Row { table, row }
+                    }
+                    other => other,
+                })
+                .collect(),
+        )
+    }
+}
+
+/// `Proxiima.Goals.startAdmitted` across an import: a recorded start names
+/// prerequisites that were Achieved when it committed, and Achieved is
+/// terminal, so each is Achieved at its head now. A stream whose recorded
+/// set and start of `w` both wait on `r`, which was never achieved, is
+/// refused whole. So is the same start recording no change: history written
+/// before changes were recorded waits on nothing and follows no recorded
+/// version, and this one imported before with a start never admitted. The
+/// untouched stream imports.
+#[tokio::test]
+async fn a_recorded_start_on_a_prerequisite_never_achieved_is_refused() -> TestResult {
+    let source = Store::new("owner_import_started_a").await;
+    let started = Started::write(&source).await?;
+    let stream = source.export(started.target()).await?;
+    let receiving = Store::new("owner_import_started_b").await;
+    let refusal = receiving
+        .refused(&started.retargeted(&stream, &serde_json::json!("start")))
+        .await;
+    assert!(
+        matches!(
+            &refusal,
+            OwnerImportRefusal::BrokenRule { table, .. } if table == "proxiima_core.goal"
+        ),
+        "{refusal:?}"
+    );
+    assert_eq!(
+        receiving
+            .refused(&started.retargeted(&stream, &serde_json::Value::Null))
+            .await,
+        OwnerImportRefusal::BrokenRule {
+            table: "proxiima_core.goal".to_owned(),
+            rule: "a Goal version that records no change was written before changes, prerequisites and follow-ups were recorded".to_owned(),
+        }
+    );
+    let control = Store::new("owner_import_started_c").await;
+    control.import(&stream).await?;
+    Ok(())
+}
+
+/// `Proxiima.Goals.lifecycle` across an import: a recorded change is the
+/// lifecycle step from the version before it in its series. The stream above
+/// whose `w` waits on the never-achieved `r`, its start relabelled a modify,
+/// which keeps its state, now stands `InProgress` after an Active version: it
+/// is refused whole, with the store, its heads included, as it was, so no
+/// label lets a start skip its prerequisites.
+#[tokio::test]
+async fn a_start_recorded_as_a_modify_is_refused() -> TestResult {
+    let source = Store::new("owner_import_start_modify_a").await;
+    let started = Started::write(&source).await?;
+    let stream = source.export(started.target()).await?;
+    let receiving = Store::new("owner_import_start_modify_b").await;
+    assert_eq!(
+        receiving
+            .refused(&started.retargeted(&stream, &serde_json::json!("modify")))
+            .await,
+        OwnerImportRefusal::BrokenRule {
+            table: "proxiima_core.goal".to_owned(),
+            rule:
+                "a Goal version's recorded change is the lifecycle step from the version before it"
+                    .to_owned(),
+        }
+    );
+    Ok(())
+}
+
+/// `Causa.GoalStep` across an import: a series enters only by a birth, a set
+/// or a decomposed child in `Proxiima.Goals.birthState`, so the first
+/// version of a series that records its change records one of those. The
+/// stream above whose `w` waits on the never-achieved `r`, its set and its
+/// start both relabelled an `InProgress` modify, would stand started with no
+/// start ever admitted; it is refused whole, with the store as it was.
+#[tokio::test]
+async fn a_series_first_recorded_as_a_modify_is_refused() -> TestResult {
+    let source = Store::new("owner_import_born_modify_a").await;
+    let started = Started::write(&source).await?;
+    let stream = source.export(started.target()).await?;
+    let w = serde_json::json!(started.w);
+    let unborn = restream(
+        records(&started.retargeted(&stream, &serde_json::json!("modify")))
+            .into_iter()
+            .map(|record| match record {
+                OwnerExportRecord::Row { table, mut row }
+                    if table == "proxiima_core.goal"
+                        && row["handle"] == w
+                        && row["change_kind"] == "set" =>
+                {
+                    row["change_kind"] = serde_json::json!("modify");
+                    row["state"] = serde_json::json!("InProgress");
+                    OwnerExportRecord::Row { table, row }
+                }
+                other => other,
+            })
+            .collect(),
+    );
+    let receiving = Store::new("owner_import_born_modify_b").await;
+    assert_eq!(
+        receiving.refused(&unborn).await,
+        OwnerImportRefusal::BrokenRule {
+            table: "proxiima_core.goal".to_owned(),
+            rule: "a Goal series begins with a version that records a set or a decomposed child"
+                .to_owned(),
+        }
+    );
+    Ok(())
+}
+
+/// The rule a history no order of writes leaves breaks.
+const ORDER: &str = "a Goal version comes after every version its relations required before it";
+const OPEN_UNDER_CLOSED: &str = "an open Goal stands under an Achieved or Abandoned parent";
+
+/// The person's stream with `edit` applied to every version of `series` that
+/// `pick` chooses.
+fn edited_versions(
+    stream: &[u8],
+    series: proxiima_core::GoalHandle,
+    pick: impl Fn(&serde_json::Value) -> bool,
+    edit: impl Fn(&mut serde_json::Value),
+) -> Vec<u8> {
+    let series = serde_json::json!(series);
+    restream(
+        records(stream)
+            .into_iter()
+            .map(|record| match record {
+                OwnerExportRecord::Row { table, mut row }
+                    if table == "proxiima_core.goal" && row["handle"] == series && pick(&row) =>
+                {
+                    edit(&mut row);
+                    OwnerExportRecord::Row { table, row }
+                }
+                other => other,
+            })
+            .collect(),
+    )
+}
+
+/// Whether `row` is the version that began its series.
+fn is_birth(row: &serde_json::Value) -> bool {
+    row["change_kind"] == "set" || row["change_kind"] == "decompose_child"
+}
+
+/// A refusal of the Goal table by `rule`.
+fn goal_rule(rule: &str) -> OwnerImportRefusal {
+    OwnerImportRefusal::BrokenRule {
+        table: "proxiima_core.goal".to_owned(),
+        rule: rule.to_owned(),
+    }
+}
+
+/// `Proxiima.Goals.prerequisiteRelationAdmitted` over a whole history: `kid`
+/// born waiting on its own parent, its edit then clearing the list, leaves
+/// heads no declaration rule refuses, but its parent reached it through its
+/// children from its birth on, so no write declared it. The stream is
+/// refused whole, the store left as it was; the untouched stream imports.
+#[tokio::test]
+async fn a_child_born_waiting_on_its_parent_is_refused_though_its_edit_cleared_it() -> TestResult {
+    let source = Store::new("owner_import_born_on_parent_a").await;
+    let following = Following::write(&source).await?;
+    let stream = source.export(following.target()).await?;
+    let parent = records(&stream)
+        .into_iter()
+        .find_map(|record| match record {
+            OwnerExportRecord::Row { table, row }
+                if table == "proxiima_core.goal"
+                    && row["handle"] == serde_json::json!(following.kid) =>
+            {
+                Some(row["parent_handle"].clone())
+            }
+            _ => None,
+        })
+        .ok_or("the kid's rows")?;
+    let waiting = edited_versions(&stream, following.kid, is_birth, |row| {
+        row["prerequisite_handles"] = serde_json::json!([parent]);
+    });
+    let receiving = Store::new("owner_import_born_on_parent_b").await;
+    assert_eq!(
+        receiving.refused(&waiting).await,
+        goal_rule(&proxiima_core::PrerequisiteRefusal::Cycle.to_string())
+    );
+    receiving.import(&stream).await?;
+    Ok(())
+}
+
+/// `root`, its decomposed child `kid` and `kid`'s own child `grandkid`,
+/// each edited once after its birth.
+struct Lineage {
+    user: UserId,
+    root: proxiima_core::GoalHandle,
+    grandkid: proxiima_core::GoalHandle,
+}
+
+impl Lineage {
+    async fn write(store: &Store) -> TestResult<Self> {
+        use proxiima_core::verbs::goal_write::{
+            ChildGoalDraft, ChildGoalDrafts, GoalAuthorship, GoalCreateRequest, GoalPayloadWrite,
+            GoalTopologyWrite, IdempotencyKey,
+        };
+        use proxiima_core::{GoalDecomposeRequest, GoalModifyRequest, GoalPrerequisites};
+        let user = UserId::new(Uuid::now_v7());
+        let owner = OwnerId::from(user);
+        create_user(store.pg.pool_for_tests(), user).await?;
+        let authz = reader(user);
+        let key = |raw: &str| IdempotencyKey::new(raw).expect("key");
+        let topology =
+            || GoalTopologyWrite::new(Vec::new(), Vec::new(), Vec::new()).expect("empty topology");
+        let payload = |raw: &str| {
+            GoalPayloadWrite::from_payload(raw, raw, proxiima_core::SimpleTextGoalV1 {})
+        };
+        let root = store
+            .engine
+            .create_goal(
+                &authz,
+                GoalCreateRequest {
+                    owner,
+                    topology: topology(),
+                    title: "lineage-root".into(),
+                    text: "lineage-root".into(),
+                    payload: proxiima_core::SimpleTextGoalV1 {},
+                    request_id: key("lineage-root"),
+                    authorship: GoalAuthorship::User,
+                    author_self_perspective_id: None,
+                },
+            )
+            .await?;
+        let mut born = vec![root.clone()];
+        for raw in ["lineage-kid", "lineage-grandkid"] {
+            let parent = born.last().ok_or("a parent")?.goal_id;
+            let child = store
+                .engine
+                .decompose_goal(
+                    &authz,
+                    &GoalDecomposeRequest {
+                        owner,
+                        parent_goal_id: parent,
+                        authorship: GoalAuthorship::User,
+                        topology: topology(),
+                        children: ChildGoalDrafts::new(vec![ChildGoalDraft {
+                            payload: payload(raw)?,
+                            evidence: Vec::new(),
+                            prerequisites: GoalPrerequisites::default(),
+                            request_id: key(raw),
+                        }])
+                        .expect("one child"),
+                        author_self_perspective_id: None,
+                    },
+                )
+                .await?
+                .children
+                .remove(0)
+                .outcome;
+            born.push(child);
+        }
+        for (version, raw) in born
+            .iter()
+            .zip(["lineage-root", "lineage-kid", "lineage-grandkid"])
+        {
+            store
+                .engine
+                .modify_goal(
+                    &authz,
+                    &GoalModifyRequest {
+                        prerequisites: None,
+                        owner,
+                        prior_goal_id: version.goal_id,
+                        replacement: payload(raw)?,
+                        authorship: GoalAuthorship::User,
+                        request_id: key(&format!("{raw}-edit")),
+                        author_self_perspective_id: None,
+                        evidence: None,
+                        motivated_by: None,
+                    },
+                )
+                .await?;
+        }
+        Ok(Self {
+            user,
+            root: root.goal_handle,
+            grandkid: born.last().ok_or("a grandkid")?.goal_handle,
+        })
+    }
+
+    fn target(&self) -> OwnerExportTarget {
+        OwnerExportTarget::PersonalOwner { user_id: self.user }
+    }
+}
+
+/// A relation that no version of a series could have stood in, whatever
+/// other series wrote in between, is refused however deep the lineage, its
+/// edits clearing it or not, and the store is left as it was:
+/// `grandkid` born waiting on its grandparent `root`, and `root` born
+/// waiting on its own grandchild (`Proxiima.Goals.prerequisiteRelationAdmitted`).
+/// `root` following up `grandkid`, never Achieved, is refused by its head
+/// (`Proxiima.Goals.followDeclarable`). The untouched stream imports.
+#[tokio::test]
+async fn relations_no_version_of_a_lineage_could_stand_in_are_refused() -> TestResult {
+    let source = Store::new("owner_import_lineage_a").await;
+    let lineage = Lineage::write(&source).await?;
+    let stream = source.export(lineage.target()).await?;
+    let receiving = Store::new("owner_import_lineage_b").await;
+    let waits_on = |on: proxiima_core::GoalHandle| {
+        move |row: &mut serde_json::Value| row["prerequisite_handles"] = serde_json::json!([on])
+    };
+    assert_eq!(
+        receiving
+            .refused(&edited_versions(
+                &stream,
+                lineage.grandkid,
+                is_birth,
+                waits_on(lineage.root)
+            ))
+            .await,
+        goal_rule(&proxiima_core::PrerequisiteRefusal::Cycle.to_string()),
+        "a grandchild born waiting on its grandparent"
+    );
+    assert_eq!(
+        receiving
+            .refused(&edited_versions(
+                &stream,
+                lineage.root,
+                is_birth,
+                waits_on(lineage.grandkid)
+            ))
+            .await,
+        goal_rule(&proxiima_core::PrerequisiteRefusal::Descendant.to_string()),
+        "a root that once waited on its grandchild"
+    );
+    assert_eq!(
+        receiving
+            .refused(&edited_versions(
+                &stream,
+                lineage.root,
+                |_| true,
+                |row| {
+                    row["follows_handle"] = serde_json::json!(lineage.grandkid);
+                }
+            ))
+            .await,
+        goal_rule(proxiima_core::verbs::goal_write::FOLLOWS_NOT_DECLARABLE),
+        "a root following up its own grandchild"
+    );
+    receiving.import(&stream).await?;
+    Ok(())
+}
+
+/// `a`, `b` and `c`, three roots, each set, edited and achieved.
+struct Peers {
+    user: UserId,
+    a: proxiima_core::GoalHandle,
+    b: proxiima_core::GoalHandle,
+    c: proxiima_core::GoalHandle,
+}
+
+impl Peers {
+    async fn write(store: &Store) -> TestResult<Self> {
+        use proxiima_core::verbs::goal_write::{
+            GoalAuthorship, GoalCreateRequest, GoalPayloadWrite, GoalTopologyWrite, IdempotencyKey,
+        };
+        use proxiima_core::{GoalMarkAchievedRequest, GoalModifyRequest};
+        let user = UserId::new(Uuid::now_v7());
+        let owner = OwnerId::from(user);
+        create_user(store.pg.pool_for_tests(), user).await?;
+        let authz = reader(user);
+        let key = |raw: &str| IdempotencyKey::new(raw).expect("key");
+        let mut peers = Vec::new();
+        for raw in ["peer-a", "peer-b", "peer-c"] {
+            let set = store
+                .engine
+                .create_goal(
+                    &authz,
+                    GoalCreateRequest {
+                        owner,
+                        topology: GoalTopologyWrite::new(Vec::new(), Vec::new(), Vec::new())
+                            .expect("empty topology"),
+                        title: raw.into(),
+                        text: raw.into(),
+                        payload: proxiima_core::SimpleTextGoalV1 {},
+                        request_id: key(raw),
+                        authorship: GoalAuthorship::User,
+                        author_self_perspective_id: None,
+                    },
+                )
+                .await?;
+            let edit = store
+                .engine
+                .modify_goal(
+                    &authz,
+                    &GoalModifyRequest {
+                        prerequisites: None,
+                        owner,
+                        prior_goal_id: set.goal_id,
+                        replacement: GoalPayloadWrite::from_payload(
+                            raw,
+                            "edited",
+                            proxiima_core::SimpleTextGoalV1 {},
+                        )?,
+                        authorship: GoalAuthorship::User,
+                        request_id: key(&format!("{raw}-edit")),
+                        author_self_perspective_id: None,
+                        evidence: None,
+                        motivated_by: None,
+                    },
+                )
+                .await?;
+            store
+                .engine
+                .mark_goal_achieved(
+                    &authz,
+                    &GoalMarkAchievedRequest {
+                        owner,
+                        prior_goal_id: edit.goal_id,
+                        authorship: GoalAuthorship::User,
+                        request_id: key(&format!("{raw}-achieve")),
+                        evidence: Vec::new(),
+                        note: None,
+                        author_self_perspective_id: None,
+                    },
+                )
+                .await?;
+            peers.push(set.goal_handle);
+        }
+        Ok(Self {
+            user,
+            a: peers[0],
+            b: peers[1],
+            c: peers[2],
+        })
+    }
+
+    fn target(&self) -> OwnerExportTarget {
+        OwnerExportTarget::PersonalOwner { user_id: self.user }
+    }
+}
+
+/// A set follows up a series Achieved before it
+/// (`Proxiima.Goals.followDeclarable`), and a version waits on a series that
+/// existed before it (`Proxiima.Goals.prerequisiteDeclarable`), so no order
+/// of writes leaves, though every head is admitted: two Achieved Goals that
+/// follow each other up on every version; a follow-up chain back to its
+/// start; and two sets each born waiting on the other, both edits then
+/// clearing the lists. Each is refused whole. Read without an order the rows
+/// do not record, a chain of follow-ups imports; so does `b` following up
+/// `a` and waiting on it since its edit, and a Goal that waited at its birth
+/// on one that waits on it now, its own edit having cleared the list before.
+#[tokio::test]
+async fn follow_ups_and_births_no_order_admits_are_refused() -> TestResult {
+    let source = Store::new("owner_import_peers_a").await;
+    let peers = Peers::write(&source).await?;
+    let stream = source.export(peers.target()).await?;
+    let receiving = Store::new("owner_import_peers_b").await;
+    let follows = |stream: &[u8], from, to| {
+        edited_versions(
+            stream,
+            from,
+            |_| true,
+            |row| {
+                row["follows_handle"] = serde_json::json!(to);
+            },
+        )
+    };
+    let waits = |stream: &[u8], from, kind: &'static str, on: proxiima_core::GoalHandle| {
+        edited_versions(
+            stream,
+            from,
+            move |row| row["change_kind"] == kind,
+            |row| row["prerequisite_handles"] = serde_json::json!([on]),
+        )
+    };
+    let unordered = goal_rule(ORDER);
+    let two = follows(&follows(&stream, peers.a, peers.b), peers.b, peers.a);
+    assert_eq!(
+        receiving.refused(&two).await,
+        unordered,
+        "two follow each other"
+    );
+    let three = follows(
+        &follows(&follows(&stream, peers.a, peers.b), peers.b, peers.c),
+        peers.c,
+        peers.a,
+    );
+    assert_eq!(
+        receiving.refused(&three).await,
+        unordered,
+        "a chain of three"
+    );
+    let born_waiting = waits(
+        &waits(&stream, peers.a, "set", peers.b),
+        peers.b,
+        "set",
+        peers.a,
+    );
+    assert_eq!(
+        receiving.refused(&born_waiting).await,
+        unordered,
+        "two born waiting on each other"
+    );
+    let chain = follows(&follows(&stream, peers.b, peers.a), peers.c, peers.b);
+    Store::new("owner_import_peers_chain")
+        .await
+        .import(&chain)
+        .await?;
+    let follower_waiting = waits(
+        &waits(
+            &follows(&stream, peers.b, peers.a),
+            peers.b,
+            "modify",
+            peers.a,
+        ),
+        peers.b,
+        "achieve",
+        peers.a,
+    );
+    Store::new("owner_import_peers_follower_waiting")
+        .await
+        .import(&follower_waiting)
+        .await?;
+    let superseded = waits(
+        &waits(
+            &waits(&stream, peers.a, "set", peers.b),
+            peers.b,
+            "modify",
+            peers.a,
+        ),
+        peers.b,
+        "achieve",
+        peers.a,
+    );
+    Store::new("owner_import_peers_superseded")
+        .await
+        .import(&superseded)
+        .await?;
+    receiving.import(&stream).await?;
+    Ok(())
+}
+
+/// A version waits on a series that existed before it
+/// (`Proxiima.Goals.prerequisiteDeclarable`), and a set follows up a series
+/// Achieved before it (`Proxiima.Goals.followDeclarable`), so no order of
+/// writes leaves `b` following up `a` whose edit and achieve wait on `b`:
+/// `b` existed before `a` was Achieved and was set after. Nor `c` following
+/// up `b`, which follows up `a`, whose edit and achieve wait on `c`. No birth
+/// waits on anything and every head is admitted; each stream is refused
+/// whole, the store left as it was.
+#[tokio::test]
+async fn a_goal_achieved_waiting_on_its_own_follow_up_is_refused() -> TestResult {
+    let source = Store::new("owner_import_waited_follower_a").await;
+    let peers = Peers::write(&source).await?;
+    let stream = source.export(peers.target()).await?;
+    let receiving = Store::new("owner_import_waited_follower_b").await;
+    let follows = |stream: &[u8], from, to| {
+        edited_versions(
+            stream,
+            from,
+            |_| true,
+            |row| {
+                row["follows_handle"] = serde_json::json!(to);
+            },
+        )
+    };
+    let waits = |stream: &[u8], from, kind: &'static str, on: proxiima_core::GoalHandle| {
+        edited_versions(
+            stream,
+            from,
+            move |row| row["change_kind"] == kind,
+            |row| row["prerequisite_handles"] = serde_json::json!([on]),
+        )
+    };
+    let unordered = goal_rule(ORDER);
+    let waited_on_follower = waits(
+        &waits(
+            &follows(&stream, peers.b, peers.a),
+            peers.a,
+            "modify",
+            peers.b,
+        ),
+        peers.a,
+        "achieve",
+        peers.b,
+    );
+    assert_eq!(
+        receiving.refused(&waited_on_follower).await,
+        unordered,
+        "a Goal achieved waiting on its own follow-up"
+    );
+    let two_hops = follows(&follows(&stream, peers.b, peers.a), peers.c, peers.b);
+    let two_hops = waits(
+        &waits(&two_hops, peers.a, "modify", peers.c),
+        peers.a,
+        "achieve",
+        peers.c,
+    );
+    assert_eq!(
+        receiving.refused(&two_hops).await,
+        unordered,
+        "a Goal achieved waiting on the follow-up of its follow-up"
+    );
+
+    receiving.import(&stream).await?;
+    Ok(())
+}
+
+/// `Causa.GoalForestInv.noOpenUnderClosed` across an import: a parent closes
+/// only with every child closed, and a closed child stays closed, so a version
+/// that records an achieve or an abandon comes after a close of each child,
+/// and an open child leaves no order of writes. `kid`,
+/// open, moved on every version under the achieved `done` or the abandoned
+/// `dropped`, is refused whole. Under the paused `held` it imports: a child is
+/// born only under an open parent, but the rows do not record whether `kid`
+/// was born before the pause. A parent whose versions record no change leaves
+/// no order to judge, yet its head is closed: `kid` under the unrecorded
+/// `done` or `dropped` is refused by the heads, and under the unrecorded
+/// `held` or `root` it imports, as do those unrecorded series alone.
+#[tokio::test]
+async fn an_open_child_under_a_recorded_close_is_refused() -> TestResult {
+    let source = Store::new("owner_import_open_child_a").await;
+    let following = Following::write(&source).await?;
+    let stream = source.export(following.target()).await?;
+    let receiving = Store::new("owner_import_open_child_b").await;
+    let under = |parent: proxiima_core::GoalHandle| {
+        edited_versions(
+            &stream,
+            following.kid,
+            |_| true,
+            |row| {
+                row["parent_handle"] = serde_json::json!(parent);
+            },
+        )
+    };
+    for (parent, what) in [
+        (following.done, "achieved"),
+        (following.dropped, "abandoned"),
+    ] {
+        assert_eq!(
+            receiving.refused(&under(parent)).await,
+            goal_rule(ORDER),
+            "an open child under an {what} parent"
+        );
+    }
+    Store::new("owner_import_open_child_paused")
+        .await
+        .import(&under(following.held))
+        .await?;
+
+    let unrecorded = |stream: &[u8], parent: proxiima_core::GoalHandle| {
+        edited_versions(
+            stream,
+            parent,
+            |_| true,
+            |row| {
+                row["change_kind"] = serde_json::Value::Null;
+                row["change_note"] = serde_json::Value::Null;
+                row["change_pending"] = serde_json::Value::Null;
+                row["change_reason"] = serde_json::Value::Null;
+            },
+        )
+    };
+    for (parent, what) in [
+        (following.done, "achieved"),
+        (following.dropped, "abandoned"),
+    ] {
+        assert_eq!(
+            receiving.refused(&unrecorded(&under(parent), parent)).await,
+            goal_rule(OPEN_UNDER_CLOSED),
+            "an open child under an unrecorded {what} parent"
+        );
+    }
+    for (parent, what) in [(following.held, "paused"), (following.root, "active")] {
+        Store::new(&format!("owner_import_open_child_unrecorded_{what}"))
+            .await
+            .import(&unrecorded(&under(parent), parent))
+            .await?;
+    }
+    let legacy = [following.done, following.dropped, following.held]
+        .into_iter()
+        .fold(stream.clone(), |stream, parent| unrecorded(&stream, parent));
+    Store::new("owner_import_open_child_unrecorded_alone")
+        .await
+        .import(&legacy)
+        .await?;
+    receiving.import(&stream).await?;
+    Ok(())
+}
+
+/// `root` decomposed into `first` and `second` in one request, each edited
+/// once since.
+struct Siblings {
+    user: UserId,
+    first: proxiima_core::GoalHandle,
+    second: proxiima_core::GoalHandle,
+}
+
+impl Siblings {
+    async fn write(store: &Store) -> TestResult<Self> {
+        use proxiima_core::verbs::goal_write::{
+            ChildGoalDraft, ChildGoalDrafts, GoalAuthorship, GoalCreateRequest, GoalPayloadWrite,
+            GoalTopologyWrite, IdempotencyKey,
+        };
+        use proxiima_core::{GoalDecomposeRequest, GoalModifyRequest, GoalPrerequisites};
+        let user = UserId::new(Uuid::now_v7());
+        let owner = OwnerId::from(user);
+        create_user(store.pg.pool_for_tests(), user).await?;
+        let authz = reader(user);
+        let key = |raw: &str| IdempotencyKey::new(raw).expect("key");
+        let topology =
+            || GoalTopologyWrite::new(Vec::new(), Vec::new(), Vec::new()).expect("empty topology");
+        let payload = |raw: &str| {
+            GoalPayloadWrite::from_payload(raw, raw, proxiima_core::SimpleTextGoalV1 {})
+        };
+        let root = store
+            .engine
+            .create_goal(
+                &authz,
+                GoalCreateRequest {
+                    owner,
+                    topology: topology(),
+                    title: "siblings-root".into(),
+                    text: "siblings-root".into(),
+                    payload: proxiima_core::SimpleTextGoalV1 {},
+                    request_id: key("siblings-root"),
+                    authorship: GoalAuthorship::User,
+                    author_self_perspective_id: None,
+                },
+            )
+            .await?;
+        let names = ["siblings-first", "siblings-second"];
+        let drafts = names
+            .into_iter()
+            .map(|raw| -> TestResult<ChildGoalDraft> {
+                Ok(ChildGoalDraft {
+                    payload: payload(raw)?,
+                    evidence: Vec::new(),
+                    prerequisites: GoalPrerequisites::default(),
+                    request_id: key(raw),
+                })
+            })
+            .collect::<TestResult<Vec<_>>>()?;
+        let children = store
+            .engine
+            .decompose_goal(
+                &authz,
+                &GoalDecomposeRequest {
+                    owner,
+                    parent_goal_id: root.goal_id,
+                    authorship: GoalAuthorship::User,
+                    topology: topology(),
+                    children: ChildGoalDrafts::new(drafts).expect("two children"),
+                    author_self_perspective_id: None,
+                },
+            )
+            .await?
+            .children;
+        for (child, raw) in children.iter().zip(names) {
+            store
+                .engine
+                .modify_goal(
+                    &authz,
+                    &GoalModifyRequest {
+                        prerequisites: None,
+                        owner,
+                        prior_goal_id: child.outcome.goal_id,
+                        replacement: payload(raw)?,
+                        authorship: GoalAuthorship::User,
+                        request_id: key(&format!("{raw}-edit")),
+                        author_self_perspective_id: None,
+                        evidence: None,
+                        motivated_by: None,
+                    },
+                )
+                .await?;
+        }
+        Ok(Self {
+            user,
+            first: children[0].outcome.goal_handle,
+            second: children[1].outcome.goal_handle,
+        })
+    }
+
+    fn target(&self) -> OwnerExportTarget {
+        OwnerExportTarget::PersonalOwner { user_id: self.user }
+    }
+}
+
+/// `Proxiima.Goals.prerequisiteDeclarable` across a decomposition: its
+/// children's declarations are admitted against the owner's heads before any
+/// child is written, so no child is born waiting on a sibling of its own
+/// request. `first` and `second`, born in one decomposition each waiting on
+/// the other, both edits since clearing the lists, leave heads every rule
+/// admits but no order of writes: the stream is refused whole and the store
+/// left as it was. `second` edited to wait on `first` imports, as a writer
+/// admits it, and so does the untouched stream.
+#[tokio::test]
+async fn siblings_born_waiting_on_each_other_are_refused() -> TestResult {
+    let source = Store::new("owner_import_siblings_a").await;
+    let siblings = Siblings::write(&source).await?;
+    let stream = source.export(siblings.target()).await?;
+    let receiving = Store::new("owner_import_siblings_b").await;
+    let waits_on = |on: proxiima_core::GoalHandle| {
+        move |row: &mut serde_json::Value| row["prerequisite_handles"] = serde_json::json!([on])
+    };
+    let born_waiting = edited_versions(
+        &edited_versions(&stream, siblings.first, is_birth, waits_on(siblings.second)),
+        siblings.second,
+        is_birth,
+        waits_on(siblings.first),
+    );
+    assert_eq!(receiving.refused(&born_waiting).await, goal_rule(ORDER));
+    let edited = edited_versions(
+        &stream,
+        siblings.second,
+        |row| row["change_kind"] == "modify",
+        waits_on(siblings.first),
+    );
+    Store::new("owner_import_siblings_edited")
+        .await
+        .import(&edited)
+        .await?;
+    receiving.import(&stream).await?;
+    Ok(())
+}
+
+/// A set admits the series it follows up and the ones it waits on at one
+/// read (`Proxiima.Goals.followDeclarable`,
+/// `Proxiima.Goals.prerequisiteDeclarable`). `follower`, set following up
+/// `closer` after `closer`'s child `dropped` was abandoned and `closer`
+/// achieved, cannot have been born waiting on `dropped`: `closer` was
+/// Achieved only once `dropped` had closed. That stream is refused whole,
+/// the store left as it was. `waiter`, set waiting on `dropped` before both
+/// closes and edited since with its list carried, imports and reads
+/// blocked.
+#[tokio::test]
+async fn a_set_waiting_on_a_goal_closed_before_its_follow_up_is_refused() -> TestResult {
+    use proxiima_core::verbs::goal_write::{
+        ChildGoalDraft, ChildGoalDrafts, GoalAuthorship, GoalCreateRequest, GoalPayloadWrite,
+        GoalTopologyWrite, GoalTransitionKind, IdempotencyKey,
+    };
+    use proxiima_core::{
+        GoalDecomposeRequest, GoalMarkAchievedRequest, GoalModifyRequest, GoalPrerequisites,
+        GoalTransitionRequest,
+    };
+    let source = Store::new("owner_import_closed_wait_a").await;
+    let user = UserId::new(Uuid::now_v7());
+    let owner = OwnerId::from(user);
+    create_user(source.pg.pool_for_tests(), user).await?;
+    let authz = reader(user);
+    let key = |raw: &str| IdempotencyKey::new(raw).expect("key");
+    let set = |raw: &str, follows| GoalCreateRequest {
+        owner,
+        topology: GoalTopologyWrite::new(Vec::new(), Vec::new(), Vec::new())
+            .expect("empty topology")
+            .with_follows(follows),
+        title: raw.into(),
+        text: raw.into(),
+        payload: proxiima_core::SimpleTextGoalV1 {},
+        request_id: key(raw),
+        authorship: GoalAuthorship::User,
+        author_self_perspective_id: None,
+    };
+    let closer = source
+        .engine
+        .create_goal(&authz, set("race-closer", None))
+        .await?;
+    let dropped = source
+        .engine
+        .decompose_goal(
+            &authz,
+            &GoalDecomposeRequest {
+                owner,
+                parent_goal_id: closer.goal_id,
+                authorship: GoalAuthorship::User,
+                topology: GoalTopologyWrite::new(Vec::new(), Vec::new(), Vec::new())
+                    .expect("empty topology"),
+                children: ChildGoalDrafts::new(vec![ChildGoalDraft {
+                    payload: GoalPayloadWrite::from_payload(
+                        "race-dropped",
+                        "race-dropped",
+                        proxiima_core::SimpleTextGoalV1 {},
+                    )?,
+                    evidence: Vec::new(),
+                    prerequisites: GoalPrerequisites::default(),
+                    request_id: key("race-dropped"),
+                }])
+                .expect("one child"),
+                author_self_perspective_id: None,
+            },
+        )
+        .await?
+        .children
+        .remove(0)
+        .outcome;
+    let waits_on_dropped = GoalTopologyWrite::new(Vec::new(), Vec::new(), Vec::new())
+        .expect("empty topology")
+        .with_prerequisites(GoalPrerequisites::new(vec![dropped.goal_handle]).expect("one"));
+    let waiter = source
+        .engine
+        .create_goal(
+            &authz,
+            GoalCreateRequest {
+                topology: waits_on_dropped,
+                ..set("race-waiter", None)
+            },
+        )
+        .await?;
+    source
+        .engine
+        .transition_goal(
+            &authz,
+            &GoalTransitionRequest {
+                owner,
+                prior_goal_id: dropped.goal_id,
+                transition: GoalTransitionKind::Abandon { note: None },
+                authorship: GoalAuthorship::User,
+                request_id: key("race-dropped-abandon"),
+                author_self_perspective_id: None,
+            },
+        )
+        .await?;
+    source
+        .engine
+        .mark_goal_achieved(
+            &authz,
+            &GoalMarkAchievedRequest {
+                owner,
+                prior_goal_id: closer.goal_id,
+                authorship: GoalAuthorship::User,
+                request_id: key("race-closer-achieve"),
+                evidence: Vec::new(),
+                note: None,
+                author_self_perspective_id: None,
+            },
+        )
+        .await?;
+    source
+        .engine
+        .modify_goal(
+            &authz,
+            &GoalModifyRequest {
+                prerequisites: None,
+                owner,
+                prior_goal_id: waiter.goal_id,
+                replacement: GoalPayloadWrite::from_payload(
+                    "race-waiter",
+                    "edited",
+                    proxiima_core::SimpleTextGoalV1 {},
+                )?,
+                authorship: GoalAuthorship::User,
+                request_id: key("race-waiter-edit"),
+                author_self_perspective_id: None,
+                evidence: None,
+                motivated_by: None,
+            },
+        )
+        .await?;
+    let follower = source
+        .engine
+        .create_goal(&authz, set("race-follower", Some(closer.goal_handle)))
+        .await?;
+    let stream = source
+        .export(OwnerExportTarget::PersonalOwner { user_id: user })
+        .await?;
+    let waiting = edited_versions(&stream, follower.goal_handle, is_birth, |row| {
+        row["prerequisite_handles"] = serde_json::json!([dropped.goal_handle]);
+    });
+    let receiving = Store::new("owner_import_closed_wait_b").await;
+    assert_eq!(receiving.refused(&waiting).await, goal_rule(ORDER));
+    receiving.import(&stream).await?;
+    let mut req = QueryRequest::readable();
+    req.entity_kind = Some(EntityKind::Goal);
+    req.goal_handles = vec![waiter.goal_handle.into_inner()];
+    let page = receiving.engine.query(&reader(user), &req).await?;
+    assert_eq!(
+        page.goals.first().ok_or("the head reads")?.readiness,
+        proxiima_core::GoalReadiness::Blocked
+    );
+    Ok(())
+}
+
+/// One person's Goal writes through the engine, for the histories below.
+struct Writes<'a> {
+    store: &'a Store,
+    user: UserId,
+}
+
+impl<'a> Writes<'a> {
+    async fn new(store: &'a Store) -> TestResult<Self> {
+        let user = UserId::new(Uuid::now_v7());
+        create_user(store.pg.pool_for_tests(), user).await?;
+        Ok(Self { store, user })
+    }
+
+    fn owner(&self) -> OwnerId {
+        OwnerId::from(self.user)
+    }
+
+    fn target(&self) -> OwnerExportTarget {
+        OwnerExportTarget::PersonalOwner { user_id: self.user }
+    }
+
+    async fn set(
+        &self,
+        raw: &str,
+        follows: Option<proxiima_core::GoalHandle>,
+        waits_on: &[proxiima_core::GoalHandle],
+    ) -> TestResult<proxiima_core::verbs::goal_write::GoalWriteOutcome> {
+        let topology = proxiima_core::verbs::goal_write::GoalTopologyWrite::new(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("empty topology")
+        .with_follows(follows)
+        .with_prerequisites(proxiima_core::GoalPrerequisites::new(waits_on.to_vec())?);
+        self.set_with(raw, topology).await
+    }
+
+    /// A set whose dependencies pin each version of `pins`.
+    async fn set_pinning(
+        &self,
+        raw: &str,
+        pins: &[proxiima_core::GoalId],
+    ) -> TestResult<proxiima_core::verbs::goal_write::GoalWriteOutcome> {
+        use proxiima_core::verbs::goal_write::{GoalDependencyRef, GoalTopologyWrite};
+        let pins = pins.iter().copied().map(GoalDependencyRef::new).collect();
+        let topology = GoalTopologyWrite::new(Vec::new(), pins, Vec::new()).expect("distinct pins");
+        self.set_with(raw, topology).await
+    }
+
+    async fn set_with(
+        &self,
+        raw: &str,
+        topology: proxiima_core::verbs::goal_write::GoalTopologyWrite,
+    ) -> TestResult<proxiima_core::verbs::goal_write::GoalWriteOutcome> {
+        use proxiima_core::verbs::goal_write::{GoalAuthorship, GoalCreateRequest, IdempotencyKey};
+        Ok(self
+            .store
+            .engine
+            .create_goal(
+                &reader(self.user),
+                GoalCreateRequest {
+                    owner: self.owner(),
+                    topology,
+                    title: raw.into(),
+                    text: raw.into(),
+                    payload: proxiima_core::SimpleTextGoalV1 {},
+                    request_id: IdempotencyKey::new(raw).expect("key"),
+                    authorship: GoalAuthorship::User,
+                    author_self_perspective_id: None,
+                },
+            )
+            .await?)
+    }
+
+    async fn decompose(
+        &self,
+        parent: proxiima_core::GoalId,
+        raw: &str,
+    ) -> TestResult<proxiima_core::verbs::goal_write::GoalWriteOutcome> {
+        use proxiima_core::verbs::goal_write::{
+            ChildGoalDraft, ChildGoalDrafts, GoalAuthorship, GoalPayloadWrite, GoalTopologyWrite,
+            IdempotencyKey,
+        };
+        Ok(self
+            .store
+            .engine
+            .decompose_goal(
+                &reader(self.user),
+                &proxiima_core::GoalDecomposeRequest {
+                    owner: self.owner(),
+                    parent_goal_id: parent,
+                    authorship: GoalAuthorship::User,
+                    topology: GoalTopologyWrite::new(Vec::new(), Vec::new(), Vec::new())
+                        .expect("empty topology"),
+                    children: ChildGoalDrafts::new(vec![ChildGoalDraft {
+                        payload: GoalPayloadWrite::from_payload(
+                            raw,
+                            raw,
+                            proxiima_core::SimpleTextGoalV1 {},
+                        )?,
+                        evidence: Vec::new(),
+                        prerequisites: proxiima_core::GoalPrerequisites::default(),
+                        request_id: IdempotencyKey::new(raw).expect("key"),
+                    }])
+                    .expect("one child"),
+                    author_self_perspective_id: None,
+                },
+            )
+            .await?
+            .children
+            .remove(0)
+            .outcome)
+    }
+
+    /// An edit of `prior` that declares `waits_on`, or carries its list.
+    async fn modify(
+        &self,
+        prior: proxiima_core::GoalId,
+        raw: &str,
+        waits_on: Option<&[proxiima_core::GoalHandle]>,
+    ) -> TestResult<proxiima_core::verbs::goal_write::GoalWriteOutcome> {
+        use proxiima_core::verbs::goal_write::{GoalAuthorship, GoalPayloadWrite, IdempotencyKey};
+        Ok(self
+            .store
+            .engine
+            .modify_goal(
+                &reader(self.user),
+                &proxiima_core::GoalModifyRequest {
+                    prerequisites: waits_on
+                        .map(|handles| proxiima_core::GoalPrerequisites::new(handles.to_vec()))
+                        .transpose()?,
+                    owner: self.owner(),
+                    prior_goal_id: prior,
+                    replacement: GoalPayloadWrite::from_payload(
+                        raw,
+                        "edited",
+                        proxiima_core::SimpleTextGoalV1 {},
+                    )?,
+                    authorship: GoalAuthorship::User,
+                    request_id: IdempotencyKey::new(raw).expect("key"),
+                    author_self_perspective_id: None,
+                    evidence: None,
+                    motivated_by: None,
+                },
+            )
+            .await?)
+    }
+
+    async fn achieve(
+        &self,
+        prior: proxiima_core::GoalId,
+        raw: &str,
+    ) -> TestResult<proxiima_core::verbs::goal_write::GoalWriteOutcome> {
+        use proxiima_core::verbs::goal_write::{GoalAuthorship, IdempotencyKey};
+        Ok(self
+            .store
+            .engine
+            .mark_goal_achieved(
+                &reader(self.user),
+                &proxiima_core::GoalMarkAchievedRequest {
+                    owner: self.owner(),
+                    prior_goal_id: prior,
+                    authorship: GoalAuthorship::User,
+                    request_id: IdempotencyKey::new(raw).expect("key"),
+                    evidence: Vec::new(),
+                    note: None,
+                    author_self_perspective_id: None,
+                },
+            )
+            .await?)
+    }
+
+    async fn abandon(&self, prior: proxiima_core::GoalId, raw: &str) -> TestResult {
+        use proxiima_core::verbs::goal_write::{
+            GoalAuthorship, GoalTransitionKind, IdempotencyKey,
+        };
+        self.store
+            .engine
+            .transition_goal(
+                &reader(self.user),
+                &proxiima_core::GoalTransitionRequest {
+                    owner: self.owner(),
+                    prior_goal_id: prior,
+                    transition: GoalTransitionKind::Abandon { note: None },
+                    authorship: GoalAuthorship::User,
+                    request_id: IdempotencyKey::new(raw).expect("key"),
+                    author_self_perspective_id: None,
+                },
+            )
+            .await?;
+        Ok(())
+    }
+}
+
+/// An edit reads what it declares after the version it revises committed
+/// (`Proxiima.Goals.prerequisiteDeclarable`). `follower` was set following
+/// up `closer`, achieved only once its child `dropped` was abandoned, so no
+/// edit of `follower` read `dropped` open: the stream whose edit of
+/// `follower` waits on `dropped` is refused whole, the store left as it was.
+/// The same edit waiting on `open`, never closed, imports.
+#[tokio::test]
+async fn an_edit_waiting_on_a_goal_closed_before_its_series_was_set_is_refused() -> TestResult {
+    let source = Store::new("owner_import_edit_wait_a").await;
+    let w = Writes::new(&source).await?;
+    let closer = w.set("edit-wait-closer", None, &[]).await?;
+    let dropped = w.decompose(closer.goal_id, "edit-wait-dropped").await?;
+    let open = w.set("edit-wait-open", None, &[]).await?;
+    w.abandon(dropped.goal_id, "edit-wait-abandon").await?;
+    w.achieve(closer.goal_id, "edit-wait-achieve").await?;
+    let follower = w
+        .set("edit-wait-follower", Some(closer.goal_handle), &[])
+        .await?;
+    w.modify(follower.goal_id, "edit-wait-edit", None).await?;
+    let stream = source.export(w.target()).await?;
+    let edit_waiting_on = |series: proxiima_core::GoalHandle| {
+        edited_versions(
+            &stream,
+            follower.goal_handle,
+            |row| row["change_kind"] == "modify",
+            |row| row["prerequisite_handles"] = serde_json::json!([series]),
+        )
+    };
+    let receiving = Store::new("owner_import_edit_wait_b").await;
+    assert_eq!(
+        receiving
+            .refused(&edit_waiting_on(dropped.goal_handle))
+            .await,
+        goal_rule(ORDER)
+    );
+    receiving.import(&edit_waiting_on(open.goal_handle)).await?;
+    Ok(())
+}
+
+/// `a` born waiting on `b`; `b` edited and achieved; `c` set following up
+/// `b`; `a` edited to wait on `c`. With `cleared`, `a` was edited to wait on
+/// nothing before `b`'s edit, which then waits on `a`; otherwise `b`'s edit
+/// carries its list.
+async fn swapped_wait(
+    store: &Store,
+    cleared: bool,
+) -> TestResult<(
+    Writes<'_>,
+    proxiima_core::GoalHandle,
+    proxiima_core::GoalHandle,
+)> {
+    let w = Writes::new(store).await?;
+    let b = w.set("swap-b", None, &[]).await?;
+    let mut a = w.set("swap-a", None, &[b.goal_handle]).await?;
+    if cleared {
+        a = w.modify(a.goal_id, "swap-a-clear", Some(&[])).await?;
+    }
+    let waits_on_a = [a.goal_handle];
+    let b_edit = w
+        .modify(b.goal_id, "swap-b-edit", cleared.then_some(&waits_on_a[..]))
+        .await?;
+    w.achieve(b_edit.goal_id, "swap-b-achieve").await?;
+    let c = w.set("swap-c", Some(b.goal_handle), &[]).await?;
+    w.modify(a.goal_id, "swap-a-edit", Some(&[c.goal_handle]))
+        .await?;
+    Ok((w, a.goal_handle, b.goal_handle))
+}
+
+/// A declaration that adds an edge into existing Goals is admitted against
+/// the lists in force where it reads (`Proxiima.Goals.prerequisiteRelationAdmitted`).
+/// `b`'s edit waiting on `a` was read after `a` was born waiting on `b`, and
+/// before `a`'s edit swapped that wait for `c`, which follows up `b`,
+/// Achieved after the edit: it closed a cycle where it read. The stream is
+/// refused whole, though no head waits on `b`. Had `a` cleared its wait
+/// before, the same final lists import.
+#[tokio::test]
+async fn an_edit_closing_a_cycle_with_a_wait_in_force_is_refused() -> TestResult {
+    let source = Store::new("owner_import_swap_a").await;
+    let (w, a, b) = swapped_wait(&source, false).await?;
+    let stream = source.export(w.target()).await?;
+    let cycle = edited_versions(
+        &stream,
+        b,
+        |row| !is_birth(row),
+        |row| row["prerequisite_handles"] = serde_json::json!([a]),
+    );
+    let receiving = Store::new("owner_import_swap_b").await;
+    assert_eq!(receiving.refused(&cycle).await, goal_rule(ORDER));
+
+    let cleared = Store::new("owner_import_swap_cleared_a").await;
+    let (w, _, _) = swapped_wait(&cleared, true).await?;
+    receiving.import(&cleared.export(w.target()).await?).await?;
+    Ok(())
+}
+
+/// `a` and `b`, each edited (`a1`, `b1`); with `cleared`, `b` edited again;
+/// `c` set pinning `a1` and `b`'s last edit when `pinned`; then `a` and `b`
+/// edited to wait on `c`. Every edit before `c` carries its list.
+async fn pinned_edits(
+    store: &Store,
+    pinned: bool,
+    cleared: bool,
+) -> TestResult<(
+    Writes<'_>,
+    [proxiima_core::verbs::goal_write::GoalWriteOutcome; 2],
+)> {
+    let w = Writes::new(store).await?;
+    let a = w.set("pin-a", None, &[]).await?;
+    let b = w.set("pin-b", None, &[]).await?;
+    let a1 = w.modify(a.goal_id, "pin-a1", None).await?;
+    let b1 = w.modify(b.goal_id, "pin-b1", None).await?;
+    let b_last = if cleared {
+        w.modify(b1.goal_id, "pin-b1-again", None).await?
+    } else {
+        b1.clone()
+    };
+    let pins = [a1.goal_id, b_last.goal_id];
+    let c = w
+        .set_pinning("pin-c", if pinned { &pins[..] } else { &[] })
+        .await?;
+    w.modify(a1.goal_id, "pin-a2", Some(&[c.goal_handle]))
+        .await?;
+    w.modify(b_last.goal_id, "pin-b2", Some(&[c.goal_handle]))
+        .await?;
+    Ok((w, [a1, b1]))
+}
+
+/// `stream` with the edit `a1` waiting on `b1`'s series and `b1` on `a1`'s.
+fn edits_waiting_on_each_other(
+    stream: &[u8],
+    [a1, b1]: &[proxiima_core::verbs::goal_write::GoalWriteOutcome; 2],
+) -> Vec<u8> {
+    let at = |version: proxiima_core::GoalId| {
+        move |row: &serde_json::Value| row["t"] == serde_json::json!(version.into_inner())
+    };
+    let a_waits = edited_versions(stream, a1.goal_handle, at(a1.goal_id), |row| {
+        row["prerequisite_handles"] = serde_json::json!([b1.goal_handle]);
+    });
+    edited_versions(&a_waits, b1.goal_handle, at(b1.goal_id), |row| {
+        row["prerequisite_handles"] = serde_json::json!([a1.goal_handle]);
+    })
+}
+
+/// Every committed state keeps the heads rule
+/// (`Proxiima.Goals.prerequisiteRelationAdmitted`). `a`'s edit waiting on
+/// `b` and `b`'s on `a` both stood when `c`, pinning both, was set, and
+/// until each was edited to wait on `c`, whichever of them came first: the
+/// stream is refused whole, though every head is admitted and every
+/// version comes after what it required. The same lists import where `c`
+/// pins neither, and where `b`'s wait was edited away before `c`.
+#[tokio::test]
+async fn waits_that_stood_together_in_a_cycle_are_refused() -> TestResult {
+    let receiving = Store::new("owner_import_pinned_b").await;
+    let source = Store::new("owner_import_pinned_a").await;
+    let (w, edits) = pinned_edits(&source, true, false).await?;
+    let stream = source.export(w.target()).await?;
+    assert_eq!(
+        receiving
+            .refused(&edits_waiting_on_each_other(&stream, &edits))
+            .await,
+        goal_rule(ORDER)
+    );
+    for (name, pinned, cleared) in [
+        ("owner_import_unpinned_a", false, false),
+        ("owner_import_cleared_a", true, true),
+    ] {
+        let source = Store::new(name).await;
+        let (w, edits) = pinned_edits(&source, pinned, cleared).await?;
+        let stream = source.export(w.target()).await?;
+        receiving
+            .import(&edits_waiting_on_each_other(&stream, &edits))
+            .await?;
+    }
+    Ok(())
+}
+
+/// What [`crossed_pins`] wrote.
+struct Crossed<'a> {
+    w: Writes<'a>,
+    edits: [proxiima_core::verbs::goal_write::GoalWriteOutcome; 2],
+    a: proxiima_core::GoalHandle,
+    c: proxiima_core::verbs::goal_write::GoalWriteOutcome,
+    d: proxiima_core::verbs::goal_write::GoalWriteOutcome,
+}
+
+/// `a` and `b` edited (`a1`, `b1`, lists carried); `c` set pinning `a1` and
+/// `d` pinning `b1`; `a` edited to wait on `d`, and `b` on `c` when `cross`,
+/// else on nothing.
+async fn crossed_pins(store: &Store, cross: bool) -> TestResult<Crossed<'_>> {
+    let writes = Writes::new(store).await?;
+    let first = writes.set("cross-a", None, &[]).await?;
+    let second = writes.set("cross-b", None, &[]).await?;
+    let a1 = writes.modify(first.goal_id, "cross-a1", None).await?;
+    let b1 = writes.modify(second.goal_id, "cross-b1", None).await?;
+    let left_pin = writes.set_pinning("cross-c", &[a1.goal_id]).await?;
+    let right_pin = writes.set_pinning("cross-d", &[b1.goal_id]).await?;
+    writes
+        .modify(a1.goal_id, "cross-a2", Some(&[right_pin.goal_handle]))
+        .await?;
+    let b_waits = if cross {
+        vec![left_pin.goal_handle]
+    } else {
+        Vec::new()
+    };
+    writes
+        .modify(b1.goal_id, "cross-b2", Some(&b_waits))
+        .await?;
+    Ok(Crossed {
+        w: writes,
+        edits: [a1, b1],
+        a: first.goal_handle,
+        c: left_pin,
+        d: right_pin,
+    })
+}
+
+/// The Goal rows of `stream`, in `t` order.
+fn goal_rows(stream: &[u8]) -> Vec<serde_json::Value> {
+    let mut rows: Vec<serde_json::Value> = records(stream)
+        .into_iter()
+        .filter_map(|record| match record {
+            OwnerExportRecord::Row { table, row } if table == "proxiima_core.goal" => Some(row),
+            _ => None,
+        })
+        .collect();
+    rows.sort_by_key(|row| row["t"].to_string());
+    rows
+}
+
+/// A carried history is refused when some waits ended and none could have
+/// ended first (`Proxiima.Goals.carriedHistory`). `a`'s edit waiting on `b`
+/// and `b`'s on `a` each came before the other's replacement: `c` pins `a`'s
+/// edit and `b`'s replacement waits on `c`, `d` likewise the other way. No
+/// version stood inside both waits, yet the stream is refused whole, the
+/// store left as it was. Without the second cross it imports, re-exports
+/// the same Goal rows, and the live rule holds on it: `d` cannot then wait
+/// on `a`, which waits on `d`, while an unrelated edit is admitted.
+#[tokio::test]
+async fn waits_crossed_past_each_others_ends_are_refused() -> TestResult {
+    let receiving = Store::new("owner_import_crossed_b").await;
+    let source = Store::new("owner_import_crossed_a").await;
+    let crossed = crossed_pins(&source, true).await?;
+    let stream = source.export(crossed.w.target()).await?;
+    assert_eq!(
+        receiving
+            .refused(&edits_waiting_on_each_other(&stream, &crossed.edits))
+            .await,
+        goal_rule(ORDER)
+    );
+
+    let source = Store::new("owner_import_uncrossed_a").await;
+    let uncrossed = crossed_pins(&source, false).await?;
+    let stream = source.export(uncrossed.w.target()).await?;
+    let planted = edits_waiting_on_each_other(&stream, &uncrossed.edits);
+    receiving.import(&planted).await?;
+    let again = receiving.export(uncrossed.w.target()).await?;
+    assert_eq!(goal_rows(&again), goal_rows(&planted), "the same Goal rows");
+    let live = Writes {
+        store: &receiving,
+        user: uncrossed.w.user,
+    };
+    assert!(
+        live.modify(uncrossed.d.goal_id, "cross-d-waits", Some(&[uncrossed.a]))
+            .await
+            .is_err(),
+        "d waiting on a, which waits on d"
+    );
+    live.modify(uncrossed.c.goal_id, "cross-c-edit", None)
+        .await?;
     Ok(())
 }

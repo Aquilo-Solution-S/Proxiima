@@ -660,7 +660,7 @@ async fn definers(
                     THEN 'vector'
                 END AS candidate_kind,
                 (n.nspname = 'proxiima_core' AND (
-                    (p.proname IN ('goal_memory_read_admitted', 'goal_read_admitted')
+                    (p.proname IN ('goal_memory_read_admitted', 'goal_read_admitted', 'goal_children_open')
                      AND p.pronargs = 1 AND p.proargtypes[0] = 'uuid'::regtype
                      AND p.prorettype = 'boolean'::regtype AND NOT p.proretset)
                     OR (p.proname = 'goal_memory_read_routes' AND p.pronargs = 0

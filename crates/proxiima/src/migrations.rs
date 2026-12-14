@@ -16,6 +16,7 @@
 //! [`pending_migrations`] lists pending embedded SQL, core adoption and core definitions.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use proxiima_core::{PgIdent, SqlText};
@@ -23,7 +24,7 @@ use proxiima_core::{SchemaEvolution, StorageError};
 use proxiima_spiice::NamedMigrator;
 pub use proxiima_storage_pg::{MissingMigrationPolicy, VectorStorage};
 use proxiima_storage_pg::{
-    PgMigrationStorage, PgSidecarRegistryFrozen, PgStorage, core_migrator_for,
+    PgGoalHeadPort, PgMigrationStorage, PgSidecarRegistryFrozen, PgStorage, core_migrator_for,
     ensure_core_ledger_compatible_on_connection_with_policy, is_core_ledger, parse_ledger_name,
     parse_name_parts,
 };
@@ -42,6 +43,10 @@ pub trait MigrationStorage {
     /// Where the store keeps its vectors, which decides the core migrations
     /// and definitions it takes.
     fn vector_storage(&self) -> VectorStorage;
+
+    /// The port told every Goal head a schema evolution moves, on the
+    /// migration transaction (`Proxiima.Goals.headPortCalled`).
+    fn goal_head_port(&self) -> Option<Arc<dyn PgGoalHeadPort>>;
 }
 
 impl MigrationStorage for PgStorage {
@@ -52,6 +57,10 @@ impl MigrationStorage for PgStorage {
     fn vector_storage(&self) -> VectorStorage {
         PgStorage::vector_storage(self)
     }
+
+    fn goal_head_port(&self) -> Option<Arc<dyn PgGoalHeadPort>> {
+        PgStorage::goal_head_port(self)
+    }
 }
 
 impl MigrationStorage for PgMigrationStorage {
@@ -61,6 +70,10 @@ impl MigrationStorage for PgMigrationStorage {
 
     fn vector_storage(&self) -> VectorStorage {
         PgMigrationStorage::vector_storage(self)
+    }
+
+    fn goal_head_port(&self) -> Option<Arc<dyn PgGoalHeadPort>> {
+        PgMigrationStorage::goal_head_port(self)
     }
 }
 
@@ -367,7 +380,7 @@ async fn run_lineup_with_policy<P: MigrationStorage>(
     run_lineup_with_pool(
         pg.clone_migration_pool(),
         sources,
-        sidecars,
+        &sidecars.clone().with_goal_head_port(pg.goal_head_port()),
         policy,
         pg.vector_storage(),
     )
@@ -1101,7 +1114,9 @@ async fn run_sources_on_connection(
 }
 
 /// Total attempts of the evolution transaction while an embedding purge
-/// holds a source Owner's route revision lock.
+/// holds a source Owner's route revision lock, a readiness read or Goal
+/// write holds a source Goal head's lifecycle lock, or a Goal declaration
+/// holds a source Goal Owner's relation lock.
 const ROUTE_LOCK_ATTEMPTS: u32 =
     proxiima_core::ledger!(Proxiima.SchemaEvolution.routeLockRetryAttempts);
 
@@ -1112,9 +1127,11 @@ const ROUTE_LOCK_BACKOFF: Duration = Duration::from_millis(proxiima_core::ledger
 
 /// Run every source with its schema evolutions in one transaction, and run
 /// it again, a bounded number of times, when an evolution found a source
-/// Owner's route revision lock held. The transaction is rolled back before
-/// the wait, so the table locks it took no longer hold up the transfer the
-/// purge waits on. `Proxiima.SchemaEvolution.sourceFenceOrder`.
+/// Owner's route revision lock, a source Goal head's lifecycle lock or a
+/// source Goal Owner's relation lock held.
+/// The transaction is rolled back before the wait, so the table locks it
+/// took no longer hold up the transfer the purge waits on or the Goal write
+/// that holds the head. `Proxiima.SchemaEvolution.sourceFenceOrder`.
 async fn run_evolution_sources(
     conn: &mut PgConnection,
     sources: &[NamedMigrator],
@@ -1141,7 +1158,7 @@ async fn run_evolution_sources(
             return Err(err);
         }
         transaction.rollback().await.map_err(execute_error)?;
-        tracing::warn!(attempt, error = %err, "schema evolution waits for an embedding purge; retrying");
+        tracing::warn!(attempt, error = %err, "schema evolution waits for a held source lock; retrying");
         tokio::time::sleep(ROUTE_LOCK_BACKOFF * attempt).await;
         attempt += 1;
     }

@@ -465,8 +465,14 @@ const GOAL_PIN_SCALARS: &[(&str, OwnerExportPinKind)] = &[
 ];
 
 /// The series references no foreign key holds and no pin carries: a column
-/// naming another series of the same table by its handle.
-pub(crate) const SERIES_REFERENCES: &[(&str, &str)] = &[("proxiima_core.goal", "parent_handle")];
+/// naming another series of the same table by its handle, or an array of
+/// such handles.
+pub(crate) const SERIES_REFERENCES: &[(&str, &str)] = &[
+    ("proxiima_core.goal", "parent_handle"),
+    crate::verbs::goal_write::prerequisites::PREREQUISITE_COLUMN,
+    // `Proxiima.Goals.followRevision`.
+    ("proxiima_core.goal", "follows_handle"),
+];
 
 /// Which pins a pin statement selects, by its one parameter.
 #[derive(Clone, Copy)]

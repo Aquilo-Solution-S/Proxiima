@@ -84,13 +84,15 @@ inductive SourceFence where
   | admissionTables
   | sortedSourceSchemaKeys
   | ownerRouteLocks
+  | sourceGoalHeads
+  | ownerRelationLocks
   deriving DecidableEq
 
-/-- Evolution locks the admission tables, then the ordered source schema keys, then tries each source Owner's route revision lock shared in ascending order without waiting, before it reads an Owner's rows. A purge holding the lock can wait on a transfer that waits on the admission tables, so a lock not taken rolls the whole migration transaction back to retry. -/
+/-- Evolution locks the admission tables, then the ordered source schema keys, then tries each source Owner's route revision lock shared in ascending order without waiting, then the head lifecycle lock of each series with a version in a source schema, then each such Goal Owner's relation lock exclusive, each in ascending order without waiting, before it reads an Owner's rows. A purge holding a route lock can wait on a transfer that waits on the admission tables, and a Goal writer holding a head's lock or a relation lock waits on them too. A held readiness read holds its head's lock, and a declaration of a prerequisite or a follow-up holds its Owner's relation lock from before it reads the heads it admits against, each until its transaction ends, so the evolution can neither move a held head nor retire a series a declaration in flight names. A lock not taken rolls the whole migration transaction back to retry. -/
 def sourceFenceOrder : List SourceFence :=
-  [.admissionTables, .sortedSourceSchemaKeys, .ownerRouteLocks]
+  [.admissionTables, .sortedSourceSchemaKeys, .ownerRouteLocks, .sourceGoalHeads, .ownerRelationLocks]
 
-/-- The maximum attempts of a migration transaction whose schema evolution found a source Owner's route revision lock held. -/
+/-- The maximum attempts of a migration transaction whose schema evolution found a source Owner's route revision lock, a source Goal head's lifecycle lock or a source Goal Owner's relation lock held. -/
 def routeLockRetryAttempts : Nat := 5
 
 /-- The per-attempt multiplier of the route revision lock retry delay, in milliseconds. -/

@@ -748,6 +748,29 @@ pub async fn dump_database(
                 // the corpus writes no modify, and `goal_evidence.rs` and
                 // `owner_import.rs` pin it and the replay.
                 object.remove("evidence_cleared");
+                // 0096 holds the series a Goal waits on before it starts;
+                // the corpus declares none, and `goal_prerequisites.rs`
+                // pins the column.
+                object.remove("prerequisite_handles");
+                // 0097 records the change that wrote each version and the
+                // series a set follows up. The corpus writes its Goal in
+                // SQL, as a version written before changes were recorded:
+                // it stays unrecorded (null) through every transfer, and
+                // `owner_import.rs` and `goal_closure_follow_up.rs` pin
+                // recorded values.
+                for column in [
+                    "change_kind",
+                    "change_pending",
+                    "change_reason",
+                    "change_note",
+                    "follows_handle",
+                ] {
+                    assert_eq!(
+                        object.remove(column),
+                        Some(Value::Null),
+                        "a corpus Goal version keeps {column} unrecorded"
+                    );
+                }
             }
             if table == "memory"
                 && let Some(object) = row.as_object_mut()

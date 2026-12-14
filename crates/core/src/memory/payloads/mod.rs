@@ -9,7 +9,8 @@ pub mod write_act;
 pub use agent_derivation::AgentDerivationV1;
 pub use agent_note::AgentNoteV1;
 pub use goal_change::{
-    GoalChange, GoalChangeColumnsError, GoalChangeKind, GoalChangeV1, InvalidPauseReason,
+    GoalChange, GoalChangeColumnsError, GoalChangeKind, GoalChangeV1, GoalNote, GoalRevisionChange,
+    GoalRevisionColumnsError, InvalidGoalNote, InvalidPauseReason, MAX_GOAL_NOTE_CHARS,
     MAX_GOAL_PAUSE_REASON_CHARS, PauseReason, PendingWork, UNRECORDED_PAUSE_REASON,
 };
 pub use interpretation::{

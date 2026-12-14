@@ -13,7 +13,8 @@ use crate::verbs::goal_write::{
 };
 use crate::verbs::schema::PayloadKind;
 use crate::{
-    GoalHandle, MAX_GOAL_PAUSE_REASON_CHARS, PauseReason, PendingWork, SchemaId, SchemaVersion,
+    GoalHandle, GoalNote, GoalPrerequisites, MAX_GOAL_NOTE_CHARS, MAX_GOAL_PAUSE_REASON_CHARS,
+    PauseReason, PendingWork, SchemaId, SchemaVersion,
 };
 use crate::{Tool, ToolCtx, ToolError};
 use schemars::JsonSchema;
@@ -43,6 +44,9 @@ const EVIDENCE_DOC: &str =
 const MOTIVATED_BY_DOC: &str =
     "Perspective version UUIDs; modify: omit keeps the links, `[]` removes them.";
 const SPACE_DOC: &str = "Space key; omit for the default.";
+const PREREQUISITES_DOC: &str = "Series UUIDs (`goal_handle`) to be Achieved before `start`. Modify keeps them if omitted and `[]` clears them.";
+const FOLLOWS_DOC: &str = "Achieved series UUID (`goal_handle`) to follow up. Every version keeps it. It starts, grants or reopens nothing.";
+const NOTE_DOC: &str = "Why, stored trimmed with this change. Not evidence.";
 
 fn idempotency_key_doc() -> String {
     format!(
@@ -236,6 +240,12 @@ pub struct GoalSetArgs {
     #[schemars(description = MOTIVATED_BY_DOC)]
     pub motivated_by: Vec<String>,
     #[serde(default)]
+    #[schemars(description = PREREQUISITES_DOC)]
+    pub prerequisites: Vec<String>,
+    #[serde(default)]
+    #[schemars(description = FOLLOWS_DOC)]
+    pub follows: Option<String>,
+    #[serde(default)]
     #[schemars(description = SPACE_DOC)]
     pub space: Option<String>,
     #[schemars(description = idempotency_key_doc())]
@@ -270,7 +280,7 @@ pub enum CoreGoalArgs {
     /// Resume a goal.
     Resume(GoalLifecycleArgs),
     /// Abandon a goal.
-    Abandon(GoalLifecycleArgs),
+    Abandon(GoalAbandonArgs),
     /// Edit a goal.
     Modify(GoalModifyArgs),
     /// Achieve a goal.
@@ -318,6 +328,8 @@ impl Tool for CoreGoalTool {
                 "body",
                 "evidence",
                 "motivated_by",
+                "prerequisites",
+                "follows",
                 "space",
                 "idempotency_key",
             ],
@@ -438,7 +450,7 @@ impl Tool for CoreGoalTool {
         ActionArgSpec {
             action: "abandon",
             title: "Abandon a goal",
-            allowed_fields: &["goal", "space", "idempotency_key"],
+            allowed_fields: &["goal", "note", "space", "idempotency_key"],
             required_fields: &["goal"],
             effect: ToolEffect::Destructive(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
@@ -457,6 +469,7 @@ impl Tool for CoreGoalTool {
                 "body",
                 "evidence",
                 "motivated_by",
+                "prerequisites",
                 "space",
                 "idempotency_key",
             ],
@@ -469,7 +482,7 @@ impl Tool for CoreGoalTool {
         ActionArgSpec {
             action: "mark_achieved",
             title: "Mark a goal achieved",
-            allowed_fields: &["goal", "evidence", "space", "idempotency_key"],
+            allowed_fields: &["goal", "evidence", "note", "space", "idempotency_key"],
             required_fields: &["goal"],
             effect: ToolEffect::Additive(Replay::NonIdempotent),
             audience: ToolAudience::Shared,
@@ -546,7 +559,7 @@ impl Tool for CoreGoalTool {
                     ctx,
                     &args.goal,
                     args.space.as_deref(),
-                    GoalTransitionKind::Abandon,
+                    GoalTransitionKind::Abandon { note: args.note },
                     args.idempotency_key,
                 )
                 .await
@@ -592,8 +605,20 @@ async fn goal_set(ctx: ToolCtx, args: GoalSetArgs) -> Result<GoalWriteOutput, To
     let payload = encode_goal_payload(&ctx, args.payload)?;
     let (named, names_another_store) = local_evidence(&ctx, &args.evidence)?;
     let motivated_by = resolve_goal_motivations(&ctx, &args.motivated_by)?;
+    let prerequisites = goal_prerequisites(&args.prerequisites)?;
+    let follows = args
+        .follows
+        .as_deref()
+        .map(collaboration_goal)
+        .transpose()?;
     let topology = |evidence| {
-        GoalTopologyWrite::new(motivated_by.clone(), Vec::new(), evidence).map_err(ToolError::from)
+        GoalTopologyWrite::new(motivated_by.clone(), Vec::new(), evidence)
+            .map(|topology| {
+                topology
+                    .with_prerequisites(prerequisites.clone())
+                    .with_follows(follows)
+            })
+            .map_err(ToolError::from)
     };
     let request_id = IdempotencyKey::optional_or_generated("goal_set", args.idempotency_key)
         .map_err(ToolError::InvalidInput)?;
@@ -628,6 +653,16 @@ async fn goal_set(ctx: ToolCtx, args: GoalSetArgs) -> Result<GoalWriteOutput, To
 
 fn collaboration_goal(raw: &str) -> Result<GoalHandle, ToolError> {
     Ok(GoalHandle::new(crate::catalog::ids::parse_wire_uuid(raw)?))
+}
+
+/// The Goal series a write names as prerequisites, by handle; storage admits
+/// each against the Goal's own owner (`Proxiima.Goals.prerequisiteDeclarable`).
+fn goal_prerequisites(raw: &[String]) -> Result<GoalPrerequisites, ToolError> {
+    let handles = raw
+        .iter()
+        .map(|handle| collaboration_goal(handle))
+        .collect::<Result<Vec<_>, _>>()?;
+    GoalPrerequisites::new(handles).map_err(ToolError::from)
 }
 
 fn collaboration_subject(raw: &str) -> Result<crate::OwnerId, ToolError> {
@@ -814,7 +849,25 @@ pub struct GoalPauseArgs {
     pub idempotency_key: Option<String>,
 }
 
-/// Start, release, resume or abandon: a lifecycle step that carries nothing beside its Goal.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GoalAbandonArgs {
+    #[schemars(description = GOAL_HANDLE_DOC)]
+    pub goal: String,
+    #[serde(default)]
+    #[schemars(
+        with = "Option<String>",
+        length(min = 1, max = MAX_GOAL_NOTE_CHARS),
+        description = NOTE_DOC
+    )]
+    pub note: Option<GoalNote>,
+    #[serde(default)]
+    #[schemars(description = SPACE_DOC)]
+    pub space: Option<String>,
+    #[schemars(description = idempotency_key_doc())]
+    pub idempotency_key: Option<String>,
+}
+
+/// Start, release or resume: a lifecycle step that carries nothing beside its Goal.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GoalLifecycleArgs {
     #[schemars(description = GOAL_HANDLE_DOC)]
@@ -898,6 +951,13 @@ pub struct GoalMarkAchievedArgs {
     #[schemars(description = EVIDENCE_DOC)]
     pub evidence: Vec<String>,
     #[serde(default)]
+    #[schemars(
+        with = "Option<String>",
+        length(min = 1, max = MAX_GOAL_NOTE_CHARS),
+        description = NOTE_DOC
+    )]
+    pub note: Option<GoalNote>,
+    #[serde(default)]
     #[schemars(description = SPACE_DOC)]
     pub space: Option<String>,
     #[schemars(description = idempotency_key_doc())]
@@ -922,6 +982,7 @@ async fn goal_mark_achieved(
         authorship: GoalAuthorship::System(SystemOrigin::Tool),
         request_id,
         evidence,
+        note: args.note,
         author_self_perspective_id: ctx.caller_self_perspective(),
     };
     let engine = ctx.engine();
@@ -955,6 +1016,9 @@ pub struct GoalModifyArgs {
     #[schemars(description = MOTIVATED_BY_DOC)]
     pub motivated_by: Option<Vec<String>>,
     #[serde(default)]
+    #[schemars(description = PREREQUISITES_DOC)]
+    pub prerequisites: Option<Vec<String>>,
+    #[serde(default)]
     #[schemars(description = SPACE_DOC)]
     pub space: Option<String>,
     #[schemars(description = idempotency_key_doc())]
@@ -980,6 +1044,11 @@ async fn goal_modify(ctx: ToolCtx, args: GoalModifyArgs) -> Result<GoalWriteOutp
         Some(handles) => Some(resolve_goal_motivations(&ctx, handles)?),
         None => None,
     };
+    let prerequisites = args
+        .prerequisites
+        .as_deref()
+        .map(goal_prerequisites)
+        .transpose()?;
     let request_id = IdempotencyKey::optional_or_generated("goal_modify", args.idempotency_key)
         .map_err(ToolError::InvalidInput)?;
     let mut request = GoalModifyRequest {
@@ -992,6 +1061,7 @@ async fn goal_modify(ctx: ToolCtx, args: GoalModifyArgs) -> Result<GoalWriteOutp
             .as_ref()
             .map(|ids| ids.iter().copied().map(GoalEvidenceRef::new).collect()),
         motivated_by,
+        prerequisites,
         author_self_perspective_id: ctx.caller_self_perspective(),
     };
     let engine = ctx.engine();
@@ -1048,6 +1118,11 @@ pub struct ChildGoalInput {
     #[serde(default)]
     #[schemars(description = "Fact or Abstraction UUIDs.")]
     pub evidence: Vec<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Existing series UUIDs to be Achieved first. Exclude children in this request."
+    )]
+    pub prerequisites: Vec<String>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -1085,6 +1160,7 @@ async fn goal_decompose(
         children.push(ChildGoalDraft {
             payload: encode_goal_payload(&ctx, child.payload.clone())?,
             evidence,
+            prerequisites: goal_prerequisites(&child.prerequisites)?,
             // Cannot fail: the root bound leaves room for every child key.
             request_id: root_key
                 .child(DECOMPOSE_CHILD_PREFIX, index)
@@ -1306,6 +1382,7 @@ mod tests {
                     } else {
                         crate::new_memory_uuid(0).to_string()
                     }],
+                    prerequisites: Vec::new(),
                 })
                 .collect(),
             motivated_by: vec![target.into_inner().to_string()],

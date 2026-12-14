@@ -974,3 +974,95 @@ async fn a_previous_head_store_with_a_near_limit_goal_key_is_adopted() {
     assert_eq!(caller_rows, 2, "both rows stay in the callers' key space");
     admin.close().await;
 }
+
+/// A version's stored change columns and the series it follows up.
+type StoredChange = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<uuid::Uuid>,
+);
+
+/// `Proxiima.Goals.changeRecord`: a store an earlier release left, whose
+/// paused Goal version has a change record, is adopted with that version
+/// `unrecorded`. The migration reads nothing from change records, whose
+/// readers, retention and erasure are a Fact's, so no detail of one reaches
+/// the Goal's readers; the change record stays as it was.
+#[tokio::test]
+async fn an_earlier_releases_change_record_is_not_copied_into_its_version() {
+    let vectors = VectorStorage::HostIndex;
+    let Some((name, migration, _guard)) = migration_db("chg_record", vectors).await else {
+        return;
+    };
+    migration.run_migrations().await.expect("fresh migration");
+    let pool = migration.clone_pool_for_backend();
+    stage_previous_head(&pool, vectors)
+        .await
+        .expect("previous head");
+    let admin = sqlx::PgPool::connect(&proxiima_pg_testkit::db_url(&name))
+        .await
+        .expect("admin");
+    let mut tx = admin.begin().await.expect("transaction");
+    // The rows an earlier release stored, without the triggers and keys of
+    // their Goal series and change Fact, which the migration does not read.
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .expect("replica role");
+    let (goal, owner, fact) = (
+        uuid::Uuid::now_v7(),
+        uuid::Uuid::now_v7(),
+        uuid::Uuid::now_v7(),
+    );
+    sqlx::query(
+        "INSERT INTO proxiima_core.goal
+             (handle, t, owner_id, title, state, \"by\", request_id, schema_id)
+         VALUES ($1, $1, $2, 'paused', 'Paused',
+                 '00000000-0000-0000-0000-000000000509'::uuid, 'paused', 'core/goal-v1')",
+    )
+    .bind(goal)
+    .bind(owner)
+    .execute(&mut *tx)
+    .await
+    .expect("an earlier release's Goal version");
+    sqlx::query(
+        "INSERT INTO proxiima_core.goal_change_v1
+             (t, series, goal_t, revision, state, change_kind, pending)
+         VALUES ($1, $2, $2, 1, 'Paused', 'pause', 'keep')",
+    )
+    .bind(fact)
+    .bind(goal)
+    .execute(&mut *tx)
+    .await
+    .expect("its change record");
+    tx.commit().await.expect("commit");
+
+    migration
+        .run_migrations()
+        .await
+        .expect("adoption through 0097");
+    let stored: StoredChange = sqlx::query_as(
+        "SELECT change_kind::text, change_pending::text, change_reason, change_note,
+                follows_handle
+           FROM proxiima_core.goal WHERE t = $1",
+    )
+    .bind(goal)
+    .fetch_one(&admin)
+    .await
+    .expect("the version");
+    assert_eq!(
+        stored,
+        (None, None, None, None, None),
+        "the version is unrecorded"
+    );
+    let record: (String, Option<String>) = sqlx::query_as(
+        "SELECT change_kind::text, pending::text FROM proxiima_core.goal_change_v1 WHERE t = $1",
+    )
+    .bind(fact)
+    .fetch_one(&admin)
+    .await
+    .expect("the change record stays");
+    assert_eq!(record, ("pause".to_owned(), Some("keep".to_owned())));
+    admin.close().await;
+}

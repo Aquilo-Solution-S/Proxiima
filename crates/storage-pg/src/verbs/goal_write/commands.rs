@@ -4,7 +4,7 @@ use super::{
     DecomposeGoalOutcome, DecomposedGoalOutcome, DraftFromPayload, GoalAuthorship, GoalChange,
     GoalId, GoalRequestKey, GoalState, GoalWriteOutcome, LifecycleWrite, MemoryId,
     ModifyGoalAtomicRequest, OwnerWritePermit, PgPool, PgSidecarRegistryFrozen, PostLockGuard,
-    PreparedGoalInsert, ReplayDeclaration, RowColumns, StorageError, SystemOrigin,
+    PreparedGoalInsert, ReplayDeclaration, RevisionWrite, RowColumns, StorageError, SystemOrigin,
     TransitionGoalAtomicRequest, achieve_replay_declaration, child_draft,
     create_replay_declaration, decompose_replay_declarations, draft_from_payload,
     draft_from_stored, edit_request_key, insert_or_replay_goal, internal, lifecycle_outcome,
@@ -16,8 +16,11 @@ use super::{
 };
 use crate::PgStorage;
 use crate::error::with_bounded_retry;
-use proxiima_core::StoredEvidence;
+use crate::ports::goal_heads::GoalHeadPort;
 use proxiima_core::goal_collaboration::GoalEditPermit;
+use proxiima_core::storage_ports::GoalHeadMove;
+use proxiima_core::verbs::goal_write::GoalTransitionKind;
+use proxiima_core::{GoalPrerequisites, StoredEvidence};
 
 // Each goal `*_atomic` verb wraps its `_in_pool` body in `with_bounded_retry`,
 // so a transient deadlock or serialization failure re-runs the whole idempotent transaction.
@@ -73,12 +76,13 @@ pub(crate) async fn modify_goal_atomic(
 pub(crate) async fn decompose_goal_atomic(
     pool: &PgPool,
     sidecars: &PgSidecarRegistryFrozen,
+    heads: &GoalHeadPort,
     req: &DecomposeGoalAtomicRequest<'_>,
     permit: &OwnerWritePermit,
     store_number: u16,
 ) -> Result<DecomposeGoalOutcome, StorageError> {
     with_bounded_retry(move || async move {
-        decompose_goal_atomic_in_pool(pool, sidecars, req, permit, store_number).await
+        decompose_goal_atomic_in_pool(pool, sidecars, heads, req, permit, store_number).await
     })
     .await
 }
@@ -97,40 +101,87 @@ pub(crate) async fn create_goal_atomic_in_pool(
             .chain(req.context.author_self_perspective_id)
             .collect(),
     };
-    let mut tx = super::authority::begin_goal_work(
-        storage,
-        crate::owner_scope::require_owner_scope(permit.owner_scope())?,
-        *permit.owner(),
-        &named,
+    let mut tx = super::authority::begin_goal_work(storage, permit, &named).await?;
+    let heads = storage.goal_heads();
+    let (outcome, head) = create_goal_in_tx(
+        &mut tx,
+        &storage.sidecars,
+        &heads,
+        req,
+        CreatePermit {
+            permit,
+            role_read: true,
+        },
+        store_number,
     )
     .await?;
-    let outcome = create_goal_in_tx(&mut tx, &storage.sidecars, req, permit, store_number).await?;
+    heads.record(&mut tx, head.into_iter().collect()).await?;
     crate::write_wake::commit(tx).await?;
     Ok(outcome)
+}
+
+/// The permit a set is written on, and whether its transaction already read
+/// the caller's stored membership under the owner fence
+/// ([`super::authority::begin_goal_work`]); a write session that began as a
+/// plain owner transaction has not.
+#[derive(Clone, Copy)]
+pub(crate) struct CreatePermit<'a> {
+    pub(crate) permit: &'a OwnerWritePermit,
+    pub(crate) role_read: bool,
+}
+
+/// Admit what a set declares so that its follow-up target and its
+/// prerequisites hold together at one read (`Proxiima.Goals.followDeclarable`,
+/// `Proxiima.Goals.prerequisiteDeclarable`): the target first, since nothing
+/// takes Achieved back (`Proxiima.Goals.followDeclarable_outlasts_lifecycle`),
+/// then the prerequisites in one later statement, where both hold. A close
+/// takes no lock the set holds, so the other order could admit a
+/// prerequisite read open and a target achieved only once it had closed.
+async fn admit_set(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    owner: &proxiima_core::OwnerId,
+    topology: &proxiima_core::verbs::goal_write::GoalTopologyWrite,
+) -> Result<Option<super::insert::AdmittedFollow>, StorageError> {
+    let follows = match topology.follows() {
+        Some(followed) => Some(super::insert::admit_follows(tx, owner, followed).await?),
+        None => None,
+    };
+    super::prerequisites::admit_declared(
+        tx,
+        owner,
+        topology.prerequisites(),
+        super::prerequisites::Waiter::New,
+    )
+    .await?;
+    Ok(follows)
 }
 
 pub(crate) async fn create_goal_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     sidecars: &PgSidecarRegistryFrozen,
+    heads: &GoalHeadPort,
     req: &CreateGoalAtomicRequest<'_>,
-    permit: &OwnerWritePermit,
+    CreatePermit { permit, role_read }: CreatePermit<'_>,
     store_number: u16,
-) -> Result<GoalWriteOutcome, StorageError> {
+) -> Result<(GoalWriteOutcome, Option<GoalHeadMove>), StorageError> {
     let writer = crate::owner_scope::require_owner_scope(permit.owner_scope())?.writer();
     let owner = req.draft.owner();
     let declaration = create_replay_declaration(req)?;
     let key = GoalRequestKey::Caller(req.draft.request_id.clone());
+    super::insert::lock_goal_requests(tx, &owner, [&key]).await?;
     if let Some(replay) = resolve_goal_replay(tx.as_mut(), &owner, &key, &declaration).await? {
-        return Ok(replay);
+        return Ok((replay, None));
     }
-    let change = GoalChange::Set;
+    super::authority::fence_owner(tx, &owner, (!role_read).then_some(permit)).await?;
     let evidence = StoredEvidence::declare(
-        change.kind(),
+        GoalChange::Set.kind(),
         Some(validate_evidence_in_owner(tx, &owner, req.draft.topology.evidence()).await?),
     );
+    let change = RevisionWrite::set(admit_set(tx, &owner, &req.draft.topology).await?);
     let inserted = insert_or_replay_goal(
         tx,
         sidecars,
+        heads,
         &req.draft,
         &key,
         None,
@@ -147,10 +198,14 @@ pub(crate) async fn create_goal_in_tx(
     )
     .await?;
     if inserted.idempotent_replay {
-        return require_goal_replay(tx.as_mut(), &owner, &key, &declaration).await;
+        return Ok((
+            require_goal_replay(tx.as_mut(), &owner, &key, &declaration).await?,
+            None,
+        ));
     }
     let dependencies = draft_dependency_ids(&req.draft);
     let motivated_by = draft_motivation_ids(&req.draft);
+    let head = inserted.head;
     let outcome = lifecycle_outcome(
         tx,
         LifecycleWrite {
@@ -163,7 +218,7 @@ pub(crate) async fn create_goal_in_tx(
     )
     .await?;
     record_goal_replay_declaration(tx.as_mut(), &key, &declaration, &outcome).await?;
-    Ok(outcome)
+    Ok((outcome, head))
 }
 
 pub(crate) async fn transition_goal_atomic_in_pool(
@@ -204,21 +259,24 @@ pub(crate) async fn transition_goal_atomic_in_pool(
     let prior =
         load_prior_goal(&mut tx, &req.owner, req.prior_goal_id, req.context.registry).await?;
     let next_state = validate_goal_transition(prior.state, &req.transition)?;
+    let change = RevisionWrite::transition(&req.transition)?;
     let draft = draft_from_stored(
         &req.owner,
         &prior,
+        change.change().kind(),
         next_state,
         Some(req.prior_goal_id),
         req.authorship.clone(),
         &req.request_id,
     );
-    let change = GoalChange::from(req.transition.clone());
     // A transition carries no evidence list: its row stores none and states
     // nothing, so the evidence in force stays (`Proxiima.Goals.evidenceStatement`).
-    let evidence = StoredEvidence::declare(change.kind(), None);
+    let evidence = StoredEvidence::declare(change.change().kind(), None);
+    let guard = transition_guard(&req.transition, permit, fence.as_ref());
     let inserted = insert_or_replay_goal(
         &mut tx,
         sidecars,
+        &storage.goal_heads(),
         &draft,
         &key,
         Some(req.prior_goal_id),
@@ -232,15 +290,7 @@ pub(crate) async fn transition_goal_atomic_in_pool(
             write_act_t: None,
             evidence: &evidence,
         },
-        // Decompose takes the same parent lifecycle lock through the child dependency.
-        if matches!(
-            req.transition,
-            proxiima_core::verbs::goal_write::GoalTransitionKind::Abandon
-        ) {
-            PostLockGuard::NoOpenChildren
-        } else {
-            PostLockGuard::None
-        },
+        guard,
     )
     .await?;
     if inserted.idempotent_replay {
@@ -249,6 +299,7 @@ pub(crate) async fn transition_goal_atomic_in_pool(
         crate::write_wake::commit(tx).await?;
         return Ok(replay);
     }
+    let head = inserted.head;
     let outcome = lifecycle_outcome(
         &mut tx,
         LifecycleWrite {
@@ -262,8 +313,69 @@ pub(crate) async fn transition_goal_atomic_in_pool(
     .await?;
     record_goal_replay_declaration(tx.as_mut(), &key, &declaration, &outcome).await?;
     revalidate_goal_edit(storage, &mut tx, fence.as_ref()).await?;
+    recheck_prerequisite_reads(&mut tx, &req.owner, &draft, guard).await?;
+    // After the last guard: a refused edit never reaches the host.
+    storage
+        .goal_heads()
+        .record(&mut tx, head.into_iter().collect())
+        .await?;
     crate::write_wake::commit(tx).await?;
     Ok(outcome)
+}
+
+/// What a transition checks once it holds its lifecycle locks. An edit on
+/// the owner's own authority read the caller's stored membership when it
+/// began ([`super::authority::begin_goal_work`]).
+fn transition_guard(
+    transition: &GoalTransitionKind,
+    permit: &GoalEditPermit<'_>,
+    fence: Option<&super::authority::GoalEditFence<'_>>,
+) -> PostLockGuard {
+    match transition {
+        // Decompose takes the same parent lifecycle lock through the child dependency.
+        GoalTransitionKind::Abandon { .. } => PostLockGuard::NoOpenChildren,
+        GoalTransitionKind::Start => PostLockGuard::PrerequisitesReady {
+            // A Goal audience member reads the owner's Goals through its
+            // current role on the owner, as the fence read it under the
+            // fences this transaction holds, or each one through its Goal
+            // grants: a membership revoked since authentication reads none.
+            reader: match permit {
+                GoalEditPermit::Owner(_) => None,
+                GoalEditPermit::Goal(command) => (!fence
+                    .is_some_and(super::authority::GoalEditFence::reads_controller_goals))
+                .then(|| command.subject()),
+            },
+        },
+        GoalTransitionKind::Release
+        | GoalTransitionKind::Pause { .. }
+        | GoalTransitionKind::Resume => PostLockGuard::None,
+    }
+}
+
+/// A Goal grant can lapse with the clock alone, between the start guard's
+/// read and the final check: this reads every prerequisite again as the
+/// grants show them now, after the edit's own final authority check. The
+/// owner's and a member's reads hold through commit (a prerequisite read as
+/// Achieved stays Achieved; the fences hold the membership).
+async fn recheck_prerequisite_reads(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    owner: &proxiima_core::OwnerId,
+    draft: &proxiima_core::verbs::goal_write::GoalDraft,
+    guard: PostLockGuard,
+) -> Result<(), StorageError> {
+    if let PostLockGuard::PrerequisitesReady {
+        reader: reader @ Some(_),
+    } = guard
+    {
+        super::prerequisites::ensure_ready(
+            tx.as_mut(),
+            owner,
+            draft.topology.prerequisites(),
+            reader,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 pub(crate) async fn achieve_goal_atomic_in_pool(
@@ -291,11 +403,12 @@ pub(crate) async fn achieve_goal_atomic_in_pool(
         crate::write_wake::commit(tx).await?;
         return Ok(replay);
     }
-    let change = GoalChange::Achieve;
+    let change = RevisionWrite::new(GoalChange::Achieve, req.note.clone())?;
     // Achieve stores only its own completion list, which follows the
-    // evidence in force (`Proxiima.Goals.evidenceStatement`).
+    // evidence in force (`Proxiima.Goals.evidenceStatement`); its note is
+    // no part of it.
     let evidence = StoredEvidence::declare(
-        change.kind(),
+        change.change().kind(),
         Some(validate_evidence_in_owner(&mut tx, &req.owner, &req.evidence).await?),
     );
     let prior =
@@ -304,6 +417,7 @@ pub(crate) async fn achieve_goal_atomic_in_pool(
     let draft = draft_from_stored(
         &req.owner,
         &prior,
+        change.change().kind(),
         GoalState::Achieved,
         Some(req.prior_goal_id),
         req.authorship.clone(),
@@ -312,6 +426,7 @@ pub(crate) async fn achieve_goal_atomic_in_pool(
     let inserted = insert_or_replay_goal(
         &mut tx,
         sidecars,
+        &storage.goal_heads(),
         &draft,
         &key,
         Some(req.prior_goal_id),
@@ -334,6 +449,7 @@ pub(crate) async fn achieve_goal_atomic_in_pool(
         crate::write_wake::commit(tx).await?;
         return Ok(replay);
     }
+    let head = inserted.head;
     let outcome = lifecycle_outcome(
         &mut tx,
         LifecycleWrite {
@@ -347,6 +463,11 @@ pub(crate) async fn achieve_goal_atomic_in_pool(
     .await?;
     record_goal_replay_declaration(tx.as_mut(), &key, &declaration, &outcome).await?;
     revalidate_goal_edit(storage, &mut tx, fence.as_ref()).await?;
+    // After the last guard: a refused edit never reaches the host.
+    storage
+        .goal_heads()
+        .record(&mut tx, head.into_iter().collect())
+        .await?;
     crate::write_wake::commit(tx).await?;
     Ok(outcome)
 }
@@ -404,12 +525,29 @@ async fn prepare_modified_goal(
                 .collect()
         },
     );
+    // A supplied list is admitted against current heads, `[]` included; an
+    // omitted one keeps the prior's unread (`Proxiima.Goals.prerequisiteRevision`).
+    if let Some(declared) = &req.prerequisites {
+        super::prerequisites::admit_declared(
+            tx,
+            &req.owner,
+            declared,
+            super::prerequisites::Waiter::Series(prior.handle),
+        )
+        .await?;
+    }
+    let prerequisites = GoalPrerequisites::revise(
+        GoalChange::Modify.kind(),
+        req.prerequisites.clone(),
+        &prior.prerequisites,
+    );
     let draft = draft_from_payload(DraftFromPayload {
         owner: &req.owner,
         payload: &req.replacement,
         state: prior.state,
         motivated_by,
         dependencies: prior.dependencies,
+        prerequisites,
         supersedes: Some(req.prior_goal_id),
         authorship: req.authorship.clone(),
         request_id: &req.request_id,
@@ -426,6 +564,13 @@ pub(crate) async fn modify_goal_atomic_in_pool(
     if matches!(permit, GoalEditPermit::Goal(_)) && req.motivated_by.is_some() {
         return Err(StorageError::ConstraintViolation(
             "changing Goal motivations requires owner authority".into(),
+        ));
+    }
+    // A declaration is admitted against every Goal of the owner, which a Goal
+    // audience does not read; an omitted list carries what the owner declared.
+    if matches!(permit, GoalEditPermit::Goal(_)) && req.prerequisites.is_some() {
+        return Err(StorageError::ConstraintViolation(
+            "changing Goal prerequisites requires owner authority".into(),
         ));
     }
     let scope = crate::owner_scope::require_owner_scope(permit.scope())?;
@@ -447,20 +592,24 @@ pub(crate) async fn modify_goal_atomic_in_pool(
     )
     .await?;
     let key = edit_request_key(tx.as_mut(), permit, req.prior_goal_id, &req.request_id).await?;
+    super::insert::lock_goal_requests(&mut tx, &req.owner, [&key]).await?;
     let declaration = modify_replay_declaration(req)?;
     if let Some(replay) = resolve_goal_replay(tx.as_mut(), &req.owner, &key, &declaration).await? {
         revalidate_goal_edit(storage, &mut tx, fence.as_ref()).await?;
         crate::write_wake::commit(tx).await?;
         return Ok(replay);
     }
+    // `begin_goal_edit` read the caller's membership under this fence.
+    super::authority::fence_owner(&mut tx, &req.owner, None).await?;
     let (draft, evidence) = prepare_modified_goal(&mut tx, req).await?;
     let inserted = insert_or_replay_goal(
         &mut tx,
         sidecars,
+        &storage.goal_heads(),
         &draft,
         &key,
         Some(req.prior_goal_id),
-        GoalChange::Modify,
+        RevisionWrite::new(GoalChange::Modify, None)?,
         req.context,
         RowColumns {
             store_number,
@@ -480,6 +629,7 @@ pub(crate) async fn modify_goal_atomic_in_pool(
     }
     let dependencies = draft_dependency_ids(&draft);
     let motivated_by = draft_motivation_ids(&draft);
+    let head = inserted.head;
     let outcome = lifecycle_outcome(
         &mut tx,
         LifecycleWrite {
@@ -493,6 +643,11 @@ pub(crate) async fn modify_goal_atomic_in_pool(
     .await?;
     record_goal_replay_declaration(tx.as_mut(), &key, &declaration, &outcome).await?;
     revalidate_goal_edit(storage, &mut tx, fence.as_ref()).await?;
+    // After the last guard: a refused edit never reaches the host.
+    storage
+        .goal_heads()
+        .record(&mut tx, head.into_iter().collect())
+        .await?;
     crate::write_wake::commit(tx).await?;
     Ok(outcome)
 }
@@ -500,6 +655,7 @@ pub(crate) async fn modify_goal_atomic_in_pool(
 pub(crate) async fn decompose_goal_atomic_in_pool(
     pool: &PgPool,
     sidecars: &PgSidecarRegistryFrozen,
+    heads: &GoalHeadPort,
     req: &DecomposeGoalAtomicRequest<'_>,
     permit: &OwnerWritePermit,
     store_number: u16,
@@ -508,11 +664,18 @@ pub(crate) async fn decompose_goal_atomic_in_pool(
     let writer = scope.writer();
     let mut tx = crate::owner_scope::begin_owner_transaction(pool, scope).await?;
     let declarations = decompose_replay_declarations(req)?;
+    let keys = req
+        .children
+        .iter()
+        .map(|child| GoalRequestKey::Caller(child.request_id.clone()));
+    super::insert::lock_goal_requests(&mut tx, &req.owner, &keys.collect::<Vec<_>>()).await?;
     if let Some(replay) = resolve_decompose_replay_set(tx.as_mut(), req, &declarations).await? {
         crate::write_wake::commit(tx).await?;
         return Ok(replay);
     }
+    super::authority::fence_owner(&mut tx, &req.owner, Some(permit)).await?;
     validate_active_head(&mut tx, &req.owner, req.parent_goal_id).await?;
+    super::prerequisites::admit_children(&mut tx, req).await?;
 
     let mut prepared_children: Vec<(
         PreparedGoalInsert<'_>,
@@ -520,12 +683,11 @@ pub(crate) async fn decompose_goal_atomic_in_pool(
         &ReplayDeclaration,
         GoalRequestKey,
     )> = Vec::with_capacity(req.children.len());
+    let parent = req.parent_goal_id;
     for (child, declaration) in req.children.iter().zip(&declarations) {
-        let change = GoalChange::DecomposeChild {
-            parent: req.parent_goal_id,
-        };
+        let change = RevisionWrite::new(GoalChange::DecomposeChild { parent }, None)?;
         let evidence = StoredEvidence::declare(
-            change.kind(),
+            change.change().kind(),
             Some(validate_evidence_in_owner(&mut tx, &req.owner, &child.evidence).await?),
         );
         let draft = child_draft(
@@ -578,19 +740,19 @@ pub(crate) async fn decompose_goal_atomic_in_pool(
     validate_active_head(&mut tx, &req.owner, req.parent_goal_id).await?;
 
     let mut children = Vec::with_capacity(prepared_children.len());
+    let mut moves = Vec::with_capacity(prepared_children.len());
     for (prepared, evidence, declaration, key) in prepared_children {
         // A replayed child was already returned above; `lifecycle_outcome`
         // holds the single guard for the state that cannot happen here.
-        let inserted = persist_prepared_goal_insert(&mut tx, sidecars, &prepared).await?;
-        let dependencies = draft_dependency_ids(&prepared.draft);
-        let motivated_by = draft_motivation_ids(&prepared.draft);
+        let inserted = persist_prepared_goal_insert(&mut tx, sidecars, heads, &prepared).await?;
+        moves.extend(inserted.head);
         let outcome = lifecycle_outcome(
             &mut tx,
             LifecycleWrite {
                 owner: &req.owner,
                 inserted,
-                motivated_by: &motivated_by,
-                dependencies: &dependencies,
+                motivated_by: &draft_motivation_ids(&prepared.draft),
+                dependencies: &draft_dependency_ids(&prepared.draft),
                 evidence: evidence.list(),
             },
         )
@@ -599,6 +761,7 @@ pub(crate) async fn decompose_goal_atomic_in_pool(
         children.push(DecomposedGoalOutcome { outcome });
     }
 
+    heads.record(&mut tx, moves).await?;
     crate::write_wake::commit(tx).await?;
     Ok(DecomposeGoalOutcome {
         children,

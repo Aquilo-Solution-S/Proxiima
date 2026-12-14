@@ -1366,6 +1366,7 @@ async fn hard_erase_witnesses_each_hot_memory_kind() {
             &owner,
             crate::test_fixtures::writer(),
             &GoalWriteCommand {
+                prerequisite_handles: Vec::new(),
                 handle: None,
                 schema_id: "core/task-goal-v1".into(),
                 title: "witness me".into(),

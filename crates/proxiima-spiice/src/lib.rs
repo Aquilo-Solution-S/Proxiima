@@ -145,6 +145,8 @@ pub use proxiima_core::verbs::fact_ingest::{
 };
 /// A [`GoalRow`]'s evidence in force, each handle with the version that declared it.
 pub use proxiima_core::verbs::goal_evidence::DeclaredEvidence;
+/// A [`GoalRow`]'s prerequisites and whether they let it start.
+pub use proxiima_core::verbs::goal_prerequisites::{GoalPrerequisites, GoalReadiness};
 pub use proxiima_core::verbs::goal_write::{
     ChildGoalDraft, DecomposeGoalOutcome, GoalAuthorship, GoalCreateRequest, GoalDependencyRef,
     GoalEvidenceRef, GoalMotivationRef, GoalPayloadWrite, GoalState, GoalTopologyWrite,
@@ -238,6 +240,10 @@ pub use proxiima_core::{
 pub use proxiima_core::{
     EmbeddingJobDiagnostic, EmbeddingJobState, MAX_EMBEDDING_DIAGNOSTIC_UNITS,
 };
+/// What a [`GoalRow`] version did, the note an achieve or abandon carries
+/// ([`GoalTransitionKind::Abandon`]), and whether the row's reader may mark it
+/// achieved: the types of a [`GoalRow`]'s `change` and `completion`.
+pub use proxiima_core::{GoalCompletion, GoalNote, GoalRevisionChange, InvalidGoalNote};
 /// Shared argument rules for search and paged reads, so a spiice does not
 /// have to invent its own — and so the in-tree tools cannot drift apart.
 ///

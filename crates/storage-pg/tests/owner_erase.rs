@@ -503,6 +503,7 @@ async fn install_transfer_update_gate(pool: &PgPool, key: i64) -> Result<(), sql
 
 fn goal_draft(request_id: &str) -> GoalWriteCommand {
     GoalWriteCommand {
+        prerequisite_handles: Vec::new(),
         handle: None,
         schema_id: "core/task-goal-v1".into(),
         title: "late goal".into(),
@@ -2021,6 +2022,7 @@ async fn erase_group_owner_completes_when_abandoned() {
             &owner,
             proxiima_storage_pg::test_fixtures::writer(),
             &GoalWriteCommand {
+                prerequisite_handles: Vec::new(),
                 handle: None,
                 schema_id: "core/task-goal-v1".into(),
                 title: "erase me".into(),

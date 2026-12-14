@@ -276,7 +276,9 @@ async fn read_goals(
     let rows = sqlx::query(
         "SELECT g.handle,g.t,g.owner_id,g.schema_id,g.\"by\",g.title,g.text,g.state,
                 g.request_id,g.close_fact_t,g.assignment_t,g.dependency_t,g.evidence_t,
-                g.evidence_cleared,g.motivated_by,g.write_act_t,g.parent_handle,g.via
+                g.evidence_cleared,g.motivated_by,g.write_act_t,g.parent_handle,g.via,
+                g.prerequisite_handles,g.follows_handle,g.change_kind,g.change_pending,
+                g.change_reason,g.change_note
            FROM proxiima_core.goal g
            JOIN proxiima_core.goal_head h ON h.handle = g.handle
           WHERE g.owner_id = $1 AND g.schema_id = ANY($2::text[])
@@ -290,6 +292,15 @@ async fn read_goals(
     rows.into_iter()
         .map(|row| {
             let state = row.try_get("state").map_err(crate::error::map_err)?;
+            let change = proxiima_core::GoalRevisionChange::from_columns(
+                row.try_get("change_kind").map_err(crate::error::map_err)?,
+                row.try_get("change_pending")
+                    .map_err(crate::error::map_err)?,
+                row.try_get("change_reason")
+                    .map_err(crate::error::map_err)?,
+                row.try_get("change_note").map_err(crate::error::map_err)?,
+            )
+            .map_err(|error| StorageError::Internal(format!("stored Goal change: {error}")))?;
             Ok(MigrationGoal {
                 handle: row.try_get("handle").map_err(crate::error::map_err)?,
                 t: GoalId::new(row.try_get("t").map_err(crate::error::map_err)?),
@@ -313,6 +324,13 @@ async fn read_goals(
                 parent_handle: row
                     .try_get("parent_handle")
                     .map_err(crate::error::map_err)?,
+                prerequisite_handles: row
+                    .try_get("prerequisite_handles")
+                    .map_err(crate::error::map_err)?,
+                follows_handle: row
+                    .try_get("follows_handle")
+                    .map_err(crate::error::map_err)?,
+                change,
                 sidecar: None,
             })
         })

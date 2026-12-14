@@ -5,10 +5,16 @@ pub(super) struct InsertedGoal {
     pub(super) goal_id: GoalId,
     pub(super) handle: uuid::Uuid,
     pub(super) idempotent_replay: bool,
+    /// The head move a fresh write made, for the goal-head port; none for
+    /// a replay or when no port is registered. The command reports it once
+    /// its last guard passed, right before its commit.
+    pub(super) head: Option<proxiima_core::storage_ports::GoalHeadMove>,
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct StoredGoal {
+    /// The series this version belongs to.
+    pub(super) handle: uuid::Uuid,
     pub(super) schema_id: SchemaId,
     pub(super) schema_version: SchemaVersion,
     pub(super) title: String,
@@ -18,6 +24,8 @@ pub(super) struct StoredGoal {
     pub(super) state: GoalState,
     pub(super) motivated_by: Vec<MemoryId>,
     pub(super) dependencies: Vec<GoalId>,
+    /// The prerequisites in force at this version.
+    pub(super) prerequisites: proxiima_core::GoalPrerequisites,
 }
 
 #[derive(Debug, Clone, Copy)]

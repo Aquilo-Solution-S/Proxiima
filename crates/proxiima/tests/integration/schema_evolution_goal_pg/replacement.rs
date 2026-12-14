@@ -86,10 +86,10 @@ async fn seed_terminal_goal() -> ReplacementFixture {
         .unwrap();
     pg.initialize_store_number(0).await.unwrap();
     let owner = OwnerId::new(Uuid::now_v7());
-    let user = UserId::new(Uuid::now_v7());
-    let authz = authenticated_context(AuthzContext::for_subject_with_role(
-        user,
-        [(owner, Role::admin())],
+    // The Owner is a person (`insert_owner`), who writes its own Goals: a
+    // role on another person's space is held through no stored membership.
+    let authz = authenticated_context(AuthzContext::for_subject(
+        UserId::new(owner.into_inner()),
         AuthPath::HostBearer,
     ));
     let admin = sqlx::PgPool::connect(&db.admin_url()).await.unwrap();
@@ -106,7 +106,7 @@ async fn seed_terminal_goal() -> ReplacementFixture {
             &proxiima_core::GoalTransitionRequest {
                 owner,
                 prior_goal_id: modified.goal_id,
-                transition: GoalTransitionKind::Abandon,
+                transition: GoalTransitionKind::Abandon { note: None },
                 authorship: GoalAuthorship::User,
                 request_id: IdempotencyKey::new("goal-replacement-abandon").unwrap(),
                 author_self_perspective_id: None,
@@ -198,6 +198,186 @@ async fn terminal_goal_history_survives_new_admission_identity_replacement() {
             )
             .await
             .is_err()
+    );
+}
+
+/// The host's own log of the Goal heads a schema evolution moves; it writes
+/// before it answers, so a refusal must roll its rows back.
+struct HeadLog {
+    fail: bool,
+}
+
+#[async_trait::async_trait]
+impl proxiima::PgGoalHeadPort for HeadLog {
+    async fn goal_heads_moved(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Postgres>,
+        moves: &[proxiima::GoalHeadMove],
+    ) -> Result<(), proxiima_core::StorageError> {
+        for head in moves {
+            sqlx::query(
+                "INSERT INTO public.goal_head_log (series, prior_t, prior_state, current_t, current_state, cause)
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+            )
+            .bind(head.series.into_inner())
+            .bind(head.prior.map(|v| v.goal.into_inner()))
+            .bind(head.prior.map(|v| v.state.list_label()))
+            .bind(head.current.map(|v| v.goal.into_inner()))
+            .bind(head.current.map(|v| v.state.list_label()))
+            .bind(format!("{:?}", head.cause))
+            .execute(&mut **tx)
+            .await
+            .map_err(|error| proxiima_core::StorageError::Internal(error.to_string()))?;
+        }
+        if self.fail {
+            return Err(proxiima_core::StorageError::Internal(
+                "the host refused the move".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+struct HeadHost(Arc<HeadLog>);
+
+#[async_trait::async_trait]
+impl proxiima::PgHostStateParticipant for HeadHost {
+    fn participant_id(&self) -> proxiima::HostStateParticipantId {
+        proxiima::HostStateParticipantId::new("goal-head-log")
+    }
+
+    fn declared_tables(&self) -> &'static [proxiima::StateSurfaceName] {
+        &[]
+    }
+
+    fn goal_head_port(&self) -> Option<Arc<dyn proxiima::PgGoalHeadPort>> {
+        Some(self.0.clone())
+    }
+
+    async fn apply(
+        &self,
+        _: &mut proxiima::PgHostStateSession<'_, '_>,
+        _: &proxiima::HostStateWritePermit,
+        _: proxiima::HostStateRequest,
+    ) -> Result<proxiima::HostStateReply, proxiima_core::StorageError> {
+        Err(proxiima_core::StorageError::Internal(
+            "no host-state command here".into(),
+        ))
+    }
+}
+
+/// One logged move: series, prior version and state, current version and
+/// state, cause.
+type LoggedMove = (
+    Uuid,
+    Option<Uuid>,
+    Option<String>,
+    Option<Uuid>,
+    Option<String>,
+    String,
+);
+
+async fn create_head_log(admin: &sqlx::PgPool) {
+    sqlx::query(
+        "CREATE TABLE public.goal_head_log (
+            seq bigserial PRIMARY KEY, series uuid NOT NULL, prior_t uuid, prior_state text,
+            current_t uuid, current_state text, cause text NOT NULL)",
+    )
+    .execute(admin)
+    .await
+    .unwrap();
+    sqlx::query("GRANT ALL ON public.goal_head_log, public.goal_head_log_seq_seq TO PUBLIC")
+        .execute(admin)
+        .await
+        .unwrap();
+}
+
+async fn logged_moves(admin: &sqlx::PgPool) -> Vec<LoggedMove> {
+    sqlx::query_as(
+        "SELECT series, prior_t, prior_state, current_t, current_state, cause
+           FROM public.goal_head_log ORDER BY seq",
+    )
+    .fetch_all(admin)
+    .await
+    .unwrap()
+}
+
+/// Evolve the seeded store with a goal-head port that fails or not, and
+/// read back what it logged.
+async fn evolve_with_head_log(
+    fail: bool,
+) -> (
+    ReplacementFixture,
+    sqlx::PgPool,
+    Result<(), proxiima::MigrationError>,
+    Vec<LoggedMove>,
+) {
+    let fixture = seed_terminal_goal().await;
+    let admin = sqlx::PgPool::connect(&fixture.db.admin_url())
+        .await
+        .unwrap();
+    create_head_log(&admin).await;
+    let mut rn = SpiiceRegistry::new();
+    register(&mut rn, false).unwrap();
+    let rn = rn.try_freeze().unwrap();
+    let mut sn = PgSidecarRegistry::new();
+    register_core_pg_sidecars(&mut sn);
+    AppNewReplacement::register_pg_sidecars(&mut sn);
+    let fn_ = sn.freeze_against(&rn).unwrap();
+    let pg = fixture
+        .pg
+        .clone()
+        .with_host_state_participant(&HeadHost(Arc::new(HeadLog { fail })));
+    let ran = proxiima::run_core_and_spiice_migrations(&pg, AppNewReplacement::migrators(), &fn_)
+        .await
+        .map(drop);
+    let logged = logged_moves(&admin).await;
+    (fixture, admin, ran, logged)
+}
+
+// `Proxiima.Goals.headPortCalled`: a replacement that gives the head a new
+// id tells the host once, from the head it replaced, in the migration's
+// own transaction.
+#[tokio::test]
+async fn an_identity_replacement_tells_the_host_the_head_it_moved() {
+    let (fixture, admin, ran, logged) = evolve_with_head_log(false).await;
+    ran.expect("the evolution runs");
+    let terminal = assert_replacement_history(
+        &admin,
+        fixture.owner,
+        &fixture.first,
+        &fixture.modified,
+        &fixture.abandoned,
+    )
+    .await;
+    assert_eq!(
+        logged,
+        vec![(
+            fixture.first.goal_handle.into_inner(),
+            Some(fixture.abandoned.goal_id.into_inner()),
+            Some("Abandoned".to_owned()),
+            Some(terminal.into_inner()),
+            Some("Abandoned".to_owned()),
+            "Evolution".to_owned(),
+        )],
+        "one move of the one series, from the replaced head to its successor"
+    );
+}
+
+#[tokio::test]
+async fn a_failing_head_port_keeps_the_evolution_from_committing() {
+    let (fixture, admin, ran, logged) = evolve_with_head_log(true).await;
+    assert!(ran.is_err(), "the host's error refuses the evolution");
+    assert!(logged.is_empty(), "the host's rows roll back with it");
+    let head: Uuid = sqlx::query_scalar("SELECT t FROM proxiima_core.goal_head WHERE handle = $1")
+        .bind(fixture.first.goal_handle.into_inner())
+        .fetch_one(&admin)
+        .await
+        .unwrap();
+    assert_eq!(
+        head,
+        fixture.abandoned.goal_id.into_inner(),
+        "the head stays"
     );
 }
 
@@ -475,9 +655,10 @@ async fn old_store_of(name: &str, binary: OldBinary) -> (OldStore, proxiima_core
     .unwrap();
     pg.initialize_store_number(0).await.unwrap();
     let owner = OwnerId::new(Uuid::now_v7());
-    let authz = authenticated_context(AuthzContext::for_subject_with_role(
-        UserId::new(Uuid::now_v7()),
-        [(owner, Role::admin())],
+    // The Owner is a person (`insert_owner`), who writes its own Goals: a
+    // role on another person's space is held through no stored membership.
+    let authz = authenticated_context(AuthzContext::for_subject(
+        UserId::new(owner.into_inner()),
         AuthPath::HostBearer,
     ));
     let admin = sqlx::PgPool::connect(&db.admin_url()).await.unwrap();
@@ -677,15 +858,93 @@ async fn cut_over(
     goals: &OldStore,
     cutover: Cutover,
 ) -> Result<proxiima_core::Engine, proxiima::MigrationError> {
+    cut_over_on(goals, &goals.pg, cutover).await
+}
+
+/// The schemas and sidecars the binary after `cutover` serves.
+fn registries(cutover: &Cutover) -> (proxiima_core::SpiiceRegistryFrozen, PgSidecarRegistry) {
     let mut rn = SpiiceRegistry::new();
     (cutover.register)(&mut rn).unwrap();
     let rn = rn.try_freeze().unwrap();
     let mut sn = PgSidecarRegistry::new();
     register_core_pg_sidecars(&mut sn);
     (cutover.sidecars)(&mut sn, cutover.evolve);
+    (rn, sn)
+}
+
+/// The owner's export from the store `goals` holds once `cutover` ran.
+async fn exported(goals: &OldStore, cutover: &Cutover) -> Vec<u8> {
+    use proxiima_core::storage_ports::OwnerInversePort;
+    let (rn, sn) = registries(cutover);
+    let store = storage(goals.db.runtime_url(), goals.db.platform_url(), &rn, sn).await;
+    let mut bytes = Vec::new();
+    store
+        .export_owner(
+            &proxiima_core::owner_inverse::ExportAuthorization::new_for_tests(
+                proxiima_core::owner_inverse::OwnerExportTarget::PersonalOwner {
+                    user_id: UserId::new(goals.owner.into_inner()),
+                },
+            ),
+            store.surfaces(),
+            &mut bytes,
+        )
+        .await
+        .unwrap();
+    bytes
+}
+
+/// `stream` imported by an operator into a fresh store of the binary after
+/// `cutover`.
+async fn import_into_fresh(
+    name: &str,
+    cutover: &Cutover,
+    stream: &[u8],
+) -> Result<
+    proxiima_core::owner_inverse::OwnerImportReceipt,
+    proxiima_core::owner_inverse::OwnerImportError,
+> {
+    let db = split_core_db::clone_split_core_db(name)
+        .await
+        .expect("PG required");
+    let pg = PgMigrationStorage::connect_with_config(
+        db.platform_url(),
+        PgPoolConfig::default(),
+        PgTuning::default(),
+    )
+    .await
+    .unwrap();
+    let (rn, sn) = registries(cutover);
     let fn_ = sn.clone().freeze_against(&rn).unwrap();
     proxiima::run_core_and_spiice_migrations(
-        &goals.pg,
+        &pg,
+        vec![NamedMigrator::new(SPIICE, (cutover.migrator)())],
+        &fn_,
+    )
+    .await
+    .unwrap();
+    pg.initialize_store_number(0).await.unwrap();
+    let store = storage(db.runtime_url(), db.platform_url(), &rn, sn).await;
+    let (engine, system) = proxiima_core::Engine::new_with_system_authority_or_panic_for_tests(
+        rn,
+        Arc::new(store).storage_ports(),
+    );
+    let operator = AuthzContext::for_system(
+        &system,
+        proxiima_core::OwnerRoles::empty_for_subject(UserId::new(Uuid::now_v7())),
+    );
+    engine.import_owner(&operator, &mut { stream }).await
+}
+
+/// [`cut_over`] through `pg`, which may carry a host's participant.
+async fn cut_over_on(
+    goals: &OldStore,
+    pg: &PgMigrationStorage,
+    cutover: Cutover,
+) -> Result<proxiima_core::Engine, proxiima::MigrationError> {
+    let (rn, sn) = registries(&cutover);
+    let fn_ = sn.clone().freeze_against(&rn).unwrap();
+    proxiima::run_core_and_spiice_migrations(
+        pg,
         vec![NamedMigrator::new(SPIICE, (cutover.migrator)())],
         &fn_,
     )
@@ -1173,6 +1432,7 @@ async fn evidence_goal(
             .modify_goal(
                 &store.authz,
                 &GoalModifyRequest {
+                    prerequisites: None,
                     owner: store.owner,
                     prior_goal_id: prior,
                     replacement: GoalPayloadWrite::from_payload(
@@ -1511,6 +1771,7 @@ async fn a_repeat_the_stored_version_already_had_stays() {
         &goals.owner,
         proxiima_storage_pg::test_fixtures::writer(),
         &proxiima_storage_pg::verbs::goal_timeseries::GoalWriteCommand {
+            prerequisite_handles: Vec::new(),
             handle: None,
             schema_id: V1_ID.into(),
             title: "twice".into(),
@@ -1545,4 +1806,2110 @@ async fn a_repeat_the_stored_version_already_had_stays() {
         .await
         .expect("a repeat the source already had is admitted");
     assert_eq!(evidence_of(&goals).await, before);
+}
+
+/// Each Goal series, as `GoalV2`, moved whole into a fresh series of its own.
+fn evolve_each_whole(
+    input: &proxiima::spiice::MigrationInput,
+    plan: &mut proxiima::spiice::MigrationPlan,
+) -> Result<(), proxiima_core::StorageError> {
+    let mut moved = std::collections::HashMap::new();
+    for source in input.goals() {
+        let series = *moved
+            .entry(source.series())
+            .or_insert_with(|| plan.new_series());
+        let id = plan.goal(source, v2(source)?, new_admission_in(series), source.pins())?;
+        plan.map_goal(source, id, &[])?;
+    }
+    Ok(())
+}
+
+/// A `GoalV1` Goal under `key` that waits on `prerequisites`.
+async fn create_waiting(
+    engine: &proxiima_core::Engine,
+    store: &OldStore,
+    key: &str,
+    prerequisites: &[proxiima_core::GoalHandle],
+) -> GoalWriteOutcome {
+    engine
+        .create_goal(
+            &store.authz,
+            GoalCreateRequest {
+                owner: store.owner,
+                topology: GoalTopologyWrite::new(Vec::new(), Vec::new(), Vec::new())
+                    .unwrap()
+                    .with_prerequisites(
+                        proxiima_core::GoalPrerequisites::new(prerequisites.to_vec()).unwrap(),
+                    ),
+                title: "goal".into(),
+                text: "body".into(),
+                payload: GoalV1 { key: key.into() },
+                request_id: IdempotencyKey::new(format!("goal-waiting-{key}")).unwrap(),
+                authorship: GoalAuthorship::User,
+                author_self_perspective_id: None,
+            },
+        )
+        .await
+        .unwrap()
+}
+
+/// What each of the owner's Goal versions waits on, by its series, in `t`
+/// order.
+async fn prerequisite_rows(goals: &OldStore) -> Vec<(Uuid, Vec<Uuid>)> {
+    sqlx::query_as(
+        "SELECT handle, prerequisite_handles FROM proxiima_core.goal
+          WHERE owner_id=$1 ORDER BY t",
+    )
+    .bind(goals.owner.into_inner())
+    .fetch_all(&goals.admin)
+    .await
+    .unwrap()
+}
+
+/// `Proxiima.Goals.prerequisiteRevision` across a cutover: a prerequisite
+/// follows its Goal into the fresh series the cutover moves it to, at every
+/// version of the waiting Goal and in the replay declaration of its set, so
+/// the waiting Goal still waits on the moved one and starts once it is
+/// achieved.
+#[tokio::test]
+async fn a_prerequisite_follows_its_goal_into_a_new_series() {
+    let (mut goals, engine) = old_store("proxiima_goal_prerequisite_moved").await;
+    let a = create(&engine, &goals, "a", Vec::new()).await;
+    let b = create_waiting(&engine, &goals, "b", &[a.goal_handle]).await;
+    engine
+        .modify_goal(
+            &goals.authz,
+            &GoalModifyRequest {
+                prerequisites: None,
+                owner: goals.owner,
+                prior_goal_id: b.goal_id,
+                replacement: GoalPayloadWrite::from_payload(
+                    "goal",
+                    "edited",
+                    GoalV1 { key: "b".into() },
+                )
+                .unwrap(),
+                authorship: GoalAuthorship::User,
+                request_id: IdempotencyKey::new("goal-waiting-b-edit").unwrap(),
+                author_self_perspective_id: None,
+                evidence: None,
+                motivated_by: None,
+            },
+        )
+        .await
+        .unwrap();
+    goals.created.extend([a.clone(), b.clone()]);
+    let before = prerequisite_rows(&goals).await;
+    assert_eq!(
+        before.iter().filter(|(_, waits)| !waits.is_empty()).count(),
+        2,
+        "the set and the edit of b wait on a: {before:?}"
+    );
+
+    let engine = cut_over(&goals, to_v2(evolve_each_whole))
+        .await
+        .expect("a whole move per Goal is admitted");
+    let after = prerequisite_rows(&goals).await;
+    let [a_series] = after
+        .iter()
+        .filter(|(_, waits)| waits.is_empty())
+        .map(|(series, _)| *series)
+        .collect::<Vec<_>>()[..]
+    else {
+        panic!("one version of a: {after:?}");
+    };
+    assert_ne!(a_series, a.goal_handle.into_inner(), "a moved: {after:?}");
+    let b_rows = after
+        .iter()
+        .filter(|(series, _)| *series != a_series)
+        .collect::<Vec<_>>();
+    assert_eq!(b_rows.len(), 2, "{after:?}");
+    let b_series = b_rows[0].0;
+    assert_ne!(b_series, b.goal_handle.into_inner(), "b moved");
+    assert!(
+        b_rows
+            .iter()
+            .all(|(series, waits)| *series == b_series && *waits == [a_series]),
+        "every version of b waits on a where it is: {after:?}"
+    );
+    let declared: serde_json::Value = sqlx::query_scalar(
+        "SELECT declaration FROM proxiima_core.goal_replay_declaration
+          WHERE owner_id=$1 AND request_id=$2",
+    )
+    .bind(goals.owner.into_inner())
+    .bind("goal-waiting-b")
+    .fetch_one(&goals.admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        declared.pointer("/draft/topology/prerequisites"),
+        Some(&serde_json::json!([a_series])),
+        "the set's declaration names where a is: {declared}"
+    );
+
+    let mut read = proxiima_core::verbs::query::QueryRequest::readable();
+    read.entity_kind = Some(proxiima_core::EntityKind::Goal);
+    read.goal_handles = vec![b_series];
+    let read = engine.query(&goals.authz, &read).await.unwrap();
+    let [b_head] = &read.goals[..] else {
+        panic!("b's head: {read:?}");
+    };
+    assert_eq!(
+        b_head.prerequisites,
+        [proxiima_core::GoalHandle::new(a_series)]
+    );
+    assert_eq!(b_head.readiness, proxiima_core::GoalReadiness::Waiting);
+}
+
+/// A Goal of another schema, which the cutover does not rewrite, waits on a
+/// Goal the cutover moves to a fresh series: the move would strand it, so
+/// the cutover is refused whole. Keeping the series admits it, and the
+/// waiting Goal still waits on the same series.
+#[tokio::test]
+async fn a_move_that_strands_an_untouched_dependent_is_refused_whole() {
+    let (mut goals, engine) = old_store("proxiima_goal_prerequisite_stranded").await;
+    let a = create(&engine, &goals, "a", Vec::new()).await;
+    let waiting = engine
+        .create_goal(
+            &goals.authz,
+            GoalCreateRequest {
+                owner: goals.owner,
+                topology: GoalTopologyWrite::new(Vec::new(), Vec::new(), Vec::new())
+                    .unwrap()
+                    .with_prerequisites(
+                        proxiima_core::GoalPrerequisites::new(vec![a.goal_handle]).unwrap(),
+                    ),
+                title: "untouched".into(),
+                text: "another schema".into(),
+                payload: proxiima_core::SimpleTextGoalV1 {},
+                request_id: IdempotencyKey::new("goal-untouched-dependent").unwrap(),
+                authorship: GoalAuthorship::User,
+                author_self_perspective_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    goals.created.push(a.clone());
+    assert_refused_whole(
+        &goals,
+        to_v2(evolve_each_whole),
+        "a Goal this evolution does not rewrite waits on a Goal series it retires",
+    )
+    .await;
+
+    drop(
+        cut_over(&goals, to_v2(super::evolve))
+            .await
+            .expect("a cutover that keeps the series is admitted"),
+    );
+    let waits: Vec<Uuid> =
+        sqlx::query_scalar("SELECT prerequisite_handles FROM proxiima_core.goal WHERE t=$1")
+            .bind(waiting.goal_id.into_inner())
+            .fetch_one(&goals.admin)
+            .await
+            .unwrap();
+    assert_eq!(waits, [a.goal_handle.into_inner()]);
+}
+
+/// Each Goal series, as `GoalV2`, copied whole into two fresh series.
+fn evolve_split_each(
+    input: &proxiima::spiice::MigrationInput,
+    plan: &mut proxiima::spiice::MigrationPlan,
+) -> Result<(), proxiima_core::StorageError> {
+    let mut parts = std::collections::HashMap::new();
+    for source in input.goals() {
+        let (left, right) = *parts
+            .entry(source.series())
+            .or_insert_with(|| (plan.new_series(), plan.new_series()));
+        let primary = plan.goal(source, v2(source)?, new_admission_in(left), source.pins())?;
+        let copy = plan.goal(source, v2(source)?, new_admission_in(right), source.pins())?;
+        plan.map_goal(source, primary, &[copy])?;
+    }
+    Ok(())
+}
+
+/// A Goal split into two series leaves its waiting Goal no series to wait
+/// on that the plan can prove, and a merge of a Goal with the Goal waiting
+/// on it would merge two lists: both cutovers are refused whole.
+#[tokio::test]
+async fn a_split_or_merged_prerequisite_is_refused_whole() {
+    for (name, evolve, refusal) in [
+        (
+            "proxiima_goal_prerequisite_split",
+            evolve_split_each as proxiima::spiice::SchemaMigrationFn,
+            "which this evolution splits into several series",
+        ),
+        (
+            "proxiima_goal_prerequisite_merged",
+            evolve_merged_by_version,
+            "cannot merge Goal versions that wait on different prerequisites",
+        ),
+    ] {
+        let (mut goals, engine) = old_store(name).await;
+        let a = create(&engine, &goals, "a", Vec::new()).await;
+        let b = create_waiting(&engine, &goals, "b", &[a.goal_handle]).await;
+        goals.created.extend([a, b]);
+        assert_refused_whole(&goals, to_v2(evolve), refusal).await;
+    }
+}
+
+/// A `GoalV1` Goal under `key`, achieved with the note `shipped`.
+async fn create_achieved(
+    engine: &proxiima_core::Engine,
+    store: &OldStore,
+    key: &str,
+) -> GoalWriteOutcome {
+    let set = create(engine, store, key, Vec::new()).await;
+    engine
+        .mark_goal_achieved(
+            &store.authz,
+            &achieve_with(store, set.goal_id, key, "shipped"),
+        )
+        .await
+        .unwrap()
+}
+
+/// The owner's achieve of `prior` under `key`'s achieve key, noted `note`.
+fn achieve_with(
+    store: &OldStore,
+    prior: GoalId,
+    key: &str,
+    note: &str,
+) -> proxiima_core::GoalMarkAchievedRequest {
+    proxiima_core::GoalMarkAchievedRequest {
+        owner: store.owner,
+        prior_goal_id: prior,
+        authorship: GoalAuthorship::User,
+        request_id: IdempotencyKey::new(format!("goal-achieve-{key}")).unwrap(),
+        evidence: Vec::new(),
+        note: Some(proxiima_core::GoalNote::new(note).unwrap()),
+        author_self_perspective_id: None,
+    }
+}
+
+/// A `GoalV1` Goal under `key` that follows up `follows`.
+async fn create_following(
+    engine: &proxiima_core::Engine,
+    store: &OldStore,
+    key: &str,
+    follows: Option<proxiima_core::GoalHandle>,
+) -> GoalWriteOutcome {
+    engine
+        .create_goal(
+            &store.authz,
+            GoalCreateRequest {
+                owner: store.owner,
+                topology: GoalTopologyWrite::new(Vec::new(), Vec::new(), Vec::new())
+                    .unwrap()
+                    .with_follows(follows),
+                title: "goal".into(),
+                text: "body".into(),
+                payload: GoalV1 { key: key.into() },
+                request_id: IdempotencyKey::new(format!("goal-following-{key}")).unwrap(),
+                authorship: GoalAuthorship::User,
+                author_self_perspective_id: None,
+            },
+        )
+        .await
+        .unwrap()
+}
+
+/// Each of the owner's Goal versions in `t` order: its `t`, series, stored
+/// change kind and note, and the series it follows up.
+async fn follow_rows(
+    goals: &OldStore,
+) -> Vec<(Uuid, Uuid, Option<String>, Option<String>, Option<Uuid>)> {
+    sqlx::query_as(
+        "SELECT t, handle, change_kind::text, change_note, follows_handle
+           FROM proxiima_core.goal WHERE owner_id=$1 ORDER BY t",
+    )
+    .bind(goals.owner.into_inner())
+    .fetch_all(&goals.admin)
+    .await
+    .unwrap()
+}
+
+/// `Proxiima.Goals.followRevision` across a cutover: a follow-up follows its
+/// Goal into the fresh series the cutover moves it to, at every version and
+/// in its set's replay declaration, both through the one mapping of the
+/// step, so the follow-up still reads as following it. Each version keeps
+/// the change it stored, and the achieve's exact retry still replays once
+/// while a changed note under its key does not.
+#[tokio::test]
+async fn a_follow_up_follows_its_goal_into_a_new_series() {
+    let (mut goals, engine) = old_store("proxiima_goal_follow_moved").await;
+    let a = create_achieved(&engine, &goals, "a").await;
+    let b = create_following(&engine, &goals, "b", Some(a.goal_handle)).await;
+    goals.created.extend([a.clone(), b.clone()]);
+
+    let engine = cut_over(&goals, to_v2(evolve_each_whole))
+        .await
+        .expect("a whole move per Goal is admitted");
+    let rows = follow_rows(&goals).await;
+    let [
+        (a_set, a_series, Some(set_kind), None, None),
+        (a_achieved, achieved_series, Some(achieve_kind), Some(note), None),
+        (b_set, b_series, Some(b_kind), None, Some(followed)),
+    ] = &rows[..]
+    else {
+        panic!("a's set and achieve, then b's set: {rows:?}");
+    };
+    assert_eq!(
+        (set_kind.as_str(), achieve_kind.as_str(), b_kind.as_str()),
+        ("set", "achieve", "set")
+    );
+    assert_eq!(note, "shipped");
+    assert_eq!(a_series, achieved_series);
+    assert_ne!(*a_series, a.goal_handle.into_inner(), "a moved");
+    assert_ne!(*b_series, b.goal_handle.into_inner(), "b moved");
+    assert_eq!(followed, a_series, "b follows a where it is");
+    let declared: serde_json::Value = sqlx::query_scalar(
+        "SELECT declaration FROM proxiima_core.goal_replay_declaration
+          WHERE owner_id=$1 AND request_id=$2",
+    )
+    .bind(goals.owner.into_inner())
+    .bind("goal-following-b")
+    .fetch_one(&goals.admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        declared.pointer("/draft/topology/follows"),
+        Some(&serde_json::json!(a_series)),
+        "the set's declaration names what its row names: {declared}"
+    );
+    let mut read = proxiima_core::verbs::query::QueryRequest::readable();
+    read.entity_kind = Some(proxiima_core::EntityKind::Goal);
+    read.goal_handles = vec![*b_series];
+    let read = engine.query(&goals.authz, &read).await.unwrap();
+    let [b_head] = &read.goals[..] else {
+        panic!("b's head: {read:?}");
+    };
+    assert_eq!(b_head.id, GoalId::new(*b_set));
+    assert_eq!(
+        b_head.follows,
+        Some(proxiima_core::GoalHandle::new(*a_series))
+    );
+
+    let retried = engine
+        .mark_goal_achieved(
+            &goals.authz,
+            &achieve_with(&goals, GoalId::new(*a_set), "a", "shipped"),
+        )
+        .await
+        .expect("the exact retry replays");
+    assert!(retried.idempotent_replay, "{retried:?}");
+    assert_eq!(retried.goal_id, GoalId::new(*a_achieved));
+    engine
+        .mark_goal_achieved(
+            &goals.authz,
+            &achieve_with(&goals, GoalId::new(*a_set), "a", "other"),
+        )
+        .await
+        .expect_err("a changed note under the key is another request");
+    assert_eq!(follow_rows(&goals).await, rows, "nothing written");
+}
+
+/// A Goal of another schema, which the cutover does not rewrite, follows
+/// up a Goal the cutover moves to a fresh series: the move would strand it,
+/// so the cutover is refused whole. Keeping the series admits it, and the
+/// follow-up still follows up the same series.
+#[tokio::test]
+async fn a_move_that_strands_an_untouched_follow_up_is_refused_whole() {
+    let (mut goals, engine) = old_store("proxiima_goal_follow_stranded").await;
+    let a = create_achieved(&engine, &goals, "a").await;
+    let follow_up = engine
+        .create_goal(
+            &goals.authz,
+            GoalCreateRequest {
+                owner: goals.owner,
+                topology: GoalTopologyWrite::new(Vec::new(), Vec::new(), Vec::new())
+                    .unwrap()
+                    .with_follows(Some(a.goal_handle)),
+                title: "untouched".into(),
+                text: "another schema".into(),
+                payload: proxiima_core::SimpleTextGoalV1 {},
+                request_id: IdempotencyKey::new("goal-untouched-follow-up").unwrap(),
+                authorship: GoalAuthorship::User,
+                author_self_perspective_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    goals.created.push(a.clone());
+    assert_refused_whole(
+        &goals,
+        to_v2(evolve_each_whole),
+        "a Goal follows up a series this evolution retires",
+    )
+    .await;
+
+    drop(
+        cut_over(&goals, to_v2(super::evolve))
+            .await
+            .expect("a cutover that keeps the series is admitted"),
+    );
+    let follows: Option<Uuid> =
+        sqlx::query_scalar("SELECT follows_handle FROM proxiima_core.goal WHERE t=$1")
+            .bind(follow_up.goal_id.into_inner())
+            .fetch_one(&goals.admin)
+            .await
+            .unwrap();
+    assert_eq!(follows, Some(a.goal_handle.into_inner()));
+}
+
+/// Each Goal series moved whole, but the Goals keyed `b` and `c` merged
+/// into one fresh series, version for version.
+fn evolve_b_and_c_merged(
+    input: &proxiima::spiice::MigrationInput,
+    plan: &mut proxiima::spiice::MigrationPlan,
+) -> Result<(), proxiima_core::StorageError> {
+    evolve_merged(input, plan, ["b", "c"])
+}
+
+fn evolve_a_and_b_merged(
+    input: &proxiima::spiice::MigrationInput,
+    plan: &mut proxiima::spiice::MigrationPlan,
+) -> Result<(), proxiima_core::StorageError> {
+    evolve_merged(input, plan, ["a", "b"])
+}
+
+/// The Goals keyed `merging` merged version by version into one fresh
+/// series; every other Goal moved whole into a fresh series of its own.
+fn evolve_merged(
+    input: &proxiima::spiice::MigrationInput,
+    plan: &mut proxiima::spiice::MigrationPlan,
+    merging: [&str; 2],
+) -> Result<(), proxiima_core::StorageError> {
+    let mut moved = std::collections::HashMap::new();
+    let merged_series = plan.new_series();
+    let mut merged = Vec::<GoalId>::new();
+    let mut merged_seen = std::collections::HashMap::<Uuid, usize>::new();
+    for source in input.goals() {
+        let key = source
+            .payload::<GoalV1>()
+            .ok_or_else(|| proxiima_core::StorageError::Internal("missing GoalV1".into()))?
+            .key
+            .clone();
+        if merging.contains(&key.as_str()) {
+            let k = merged_seen.entry(source.series()).or_default();
+            let id = if let Some(id) = merged.get(*k) {
+                *id
+            } else {
+                let id = plan.goal(
+                    source,
+                    v2(source)?,
+                    new_admission_in(merged_series),
+                    source.pins(),
+                )?;
+                merged.push(id);
+                id
+            };
+            *k += 1;
+            plan.map_goal(source, id, &[])?;
+        } else {
+            let series = *moved
+                .entry(source.series())
+                .or_insert_with(|| plan.new_series());
+            let id = plan.goal(source, v2(source)?, new_admission_in(series), source.pins())?;
+            plan.map_goal(source, id, &[])?;
+        }
+    }
+    Ok(())
+}
+
+/// A followed Goal split into two series leaves its follow-up no series the
+/// plan can prove, and a merge of two Goals that follow up different Goals
+/// would merge two links: both cutovers are refused whole.
+#[tokio::test]
+async fn a_split_or_merged_follow_up_is_refused_whole() {
+    for (name, evolve, refusal) in [
+        (
+            "proxiima_goal_follow_split",
+            evolve_split_each as proxiima::spiice::SchemaMigrationFn,
+            "which this evolution splits into several series",
+        ),
+        (
+            "proxiima_goal_follow_merged",
+            evolve_b_and_c_merged,
+            "cannot merge Goal versions that follow up different Goals",
+        ),
+    ] {
+        let (mut goals, engine) = old_store(name).await;
+        let a = create_achieved(&engine, &goals, "a").await;
+        let b = create_following(&engine, &goals, "b", Some(a.goal_handle)).await;
+        let c = create_following(&engine, &goals, "c", None).await;
+        goals.created.extend([a, b, c]);
+        assert_refused_whole(&goals, to_v2(evolve), refusal).await;
+    }
+}
+
+/// The series the version a request wrote is in after the cutover.
+async fn series_of_request(goals: &OldStore, request: &str) -> Uuid {
+    sqlx::query_scalar(
+        "SELECT g.handle FROM proxiima_core.goal_replay_declaration d
+           JOIN proxiima_core.goal g ON g.t = d.goal_t
+          WHERE d.owner_id=$1 AND d.request_id=$2",
+    )
+    .bind(goals.owner.into_inner())
+    .bind(request)
+    .fetch_one(&goals.admin)
+    .await
+    .unwrap()
+}
+
+/// The set of `c`, waiting on `prerequisites`, as the cutover's `GoalV2`.
+fn waiting_c_v2(goals: &OldStore, prerequisites: &[Uuid]) -> GoalCreateRequest<GoalV2> {
+    GoalCreateRequest {
+        owner: goals.owner,
+        topology: GoalTopologyWrite::new(Vec::new(), Vec::new(), Vec::new())
+            .unwrap()
+            .with_prerequisites(
+                proxiima_core::GoalPrerequisites::new(
+                    prerequisites
+                        .iter()
+                        .copied()
+                        .map(proxiima_core::GoalHandle::new)
+                        .collect(),
+                )
+                .unwrap(),
+            ),
+        title: "goal".into(),
+        text: "body".into(),
+        payload: GoalV2 {
+            key: "c".into(),
+            label: "v2".into(),
+        },
+        request_id: IdempotencyKey::new("goal-waiting-c").unwrap(),
+        authorship: GoalAuthorship::User,
+        author_self_perspective_id: None,
+    }
+}
+
+/// Two Goals another waits on, with an unrelated one between them in its
+/// list, merge into one series: the waiting Goal's row and its set's replay
+/// declaration both name the merged series once, in its first place, and
+/// the unrelated one after it. The exact retry of the set replays; the same
+/// series in another order is another request.
+#[tokio::test]
+async fn a_merged_prerequisite_is_named_once_in_row_and_replay() {
+    let (mut goals, engine) = old_store("proxiima_goal_prerequisite_merged_once").await;
+    let a = create(&engine, &goals, "a", Vec::new()).await;
+    let u = create(&engine, &goals, "u", Vec::new()).await;
+    let b = create(&engine, &goals, "b", Vec::new()).await;
+    let c = create_waiting(
+        &engine,
+        &goals,
+        "c",
+        &[a.goal_handle, u.goal_handle, b.goal_handle],
+    )
+    .await;
+    goals.created.extend([a, u, b, c]);
+
+    let engine = cut_over(&goals, to_v2(evolve_a_and_b_merged))
+        .await
+        .expect("merging two Goals another waits on is admitted");
+    let merged = series_of_request(&goals, "goal-new-series-create-a").await;
+    assert_eq!(
+        merged,
+        series_of_request(&goals, "goal-new-series-create-b").await
+    );
+    let u_series = series_of_request(&goals, "goal-new-series-create-u").await;
+    let c_series = series_of_request(&goals, "goal-waiting-c").await;
+    let rows = prerequisite_rows(&goals).await;
+    assert!(
+        rows.contains(&(c_series, vec![merged, u_series])),
+        "the row names the merged series once, first: {rows:?}"
+    );
+    let declared: serde_json::Value = sqlx::query_scalar(
+        "SELECT declaration FROM proxiima_core.goal_replay_declaration
+          WHERE owner_id=$1 AND request_id=$2",
+    )
+    .bind(goals.owner.into_inner())
+    .bind("goal-waiting-c")
+    .fetch_one(&goals.admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        declared.pointer("/draft/topology/prerequisites"),
+        Some(&serde_json::json!([merged, u_series])),
+        "the set's declaration names what its row names: {declared}"
+    );
+
+    let retried = engine
+        .create_goal(&goals.authz, waiting_c_v2(&goals, &[merged, u_series]))
+        .await
+        .expect("the exact retry replays");
+    assert!(retried.idempotent_replay, "{retried:?}");
+    assert_eq!(retried.goal_handle.into_inner(), c_series);
+    engine
+        .create_goal(&goals.authz, waiting_c_v2(&goals, &[u_series, merged]))
+        .await
+        .expect_err("another order under the key is another request");
+    assert_eq!(prerequisite_rows(&goals).await, rows, "nothing written");
+}
+
+/// How each of two Goals is closed or paused before a merge: a pause with
+/// its disposition and reason, or an abandon with its note.
+#[derive(Clone, Copy)]
+enum Ending {
+    Pause(PendingWork, &'static str),
+    Abandon(&'static str),
+}
+
+/// Two `GoalV1` Goals, each set and then ended as `endings` says, each under
+/// its own keys.
+async fn two_ended(name: &str, endings: [Ending; 2]) -> OldStore {
+    let (mut store, engine) = old_store(name).await;
+    for (n, ending) in endings.into_iter().enumerate() {
+        let outcome = create(&engine, &store, &n.to_string(), Vec::new()).await;
+        let transition = match ending {
+            Ending::Pause(pending, reason) => GoalTransitionKind::Pause {
+                pending,
+                reason: proxiima_core::PauseReason::new(reason).unwrap(),
+            },
+            Ending::Abandon(note) => GoalTransitionKind::Abandon {
+                note: Some(proxiima_core::GoalNote::new(note).unwrap()),
+            },
+        };
+        engine
+            .transition_goal(
+                &store.authz,
+                &proxiima_core::GoalTransitionRequest {
+                    transition,
+                    request_id: IdempotencyKey::new(format!("goal-ended-{n}")).unwrap(),
+                    ..owner_pause(store.owner, outcome.goal_id)
+                },
+            )
+            .await
+            .unwrap();
+        store.created.push(outcome);
+    }
+    store
+}
+
+/// `Proxiima.Goals.changeRecord` across a merge: a target keeps one stored
+/// change, so a merge whose contributors stored different ones is refused
+/// whole, whether they differ in a pause's reason or disposition, in an
+/// abandon's note, or one is unrecorded. Contributors that stored the same
+/// change, the control, merge and the target keeps it.
+#[tokio::test]
+async fn a_merge_of_different_recorded_changes_is_refused_whole() {
+    let refusal = "cannot merge Goal versions that record different changes";
+    let waiting = Ending::Pause(PendingWork::Keep, "waiting");
+    for (name, endings) in [
+        (
+            "proxiima_goal_change_merge_reason",
+            [waiting, Ending::Pause(PendingWork::Keep, "blocked")],
+        ),
+        (
+            "proxiima_goal_change_merge_pending",
+            [waiting, Ending::Pause(PendingWork::Discard, "waiting")],
+        ),
+        (
+            "proxiima_goal_change_merge_note",
+            [Ending::Abandon("done"), Ending::Abandon("dropped")],
+        ),
+    ] {
+        let goals = two_ended(name, endings).await;
+        assert_refused_whole(&goals, to_v2(evolve_merged_by_version), refusal).await;
+    }
+
+    // One contributor's pause is unrecorded, as an earlier release stored it.
+    let goals = two_ended("proxiima_goal_change_merge_unrecorded", [waiting, waiting]).await;
+    let mut tx = goals.admin.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let blanked = sqlx::query(
+        "UPDATE proxiima_core.goal
+            SET change_kind = NULL, change_pending = NULL, change_reason = NULL
+          WHERE handle = $1 AND change_kind = 'pause'",
+    )
+    .bind(goals.created[1].goal_handle.into_inner())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(blanked.rows_affected(), 1, "the second Goal's pause");
+    tx.commit().await.unwrap();
+    assert_refused_whole(&goals, to_v2(evolve_merged_by_version), refusal).await;
+
+    let goals = two_ended("proxiima_goal_change_merge_same", [waiting, waiting]).await;
+    drop(
+        cut_over(&goals, to_v2(evolve_merged_by_version))
+            .await
+            .expect("the same stored change merges"),
+    );
+    let changes: Vec<(Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT change_kind::text, change_pending::text, change_reason
+           FROM proxiima_core.goal WHERE owner_id = $1 ORDER BY t",
+    )
+    .bind(goals.owner.into_inner())
+    .fetch_all(&goals.admin)
+    .await
+    .unwrap();
+    let pause = (
+        Some("pause".to_owned()),
+        Some("keep".to_owned()),
+        Some("waiting".to_owned()),
+    );
+    assert_eq!(changes, [(Some("set".to_owned()), None, None), pause]);
+}
+
+/// A one-version Goal and the store's head log, for a cutover through
+/// `MigrationPlacement::NEW`.
+async fn one_version_goal(name: &str) -> OldStore {
+    let (mut store, engine) = old_store(name).await;
+    let set = create(&engine, &store, "moved", Vec::new()).await;
+    store.created.push(set);
+    create_head_log(&store.admin).await;
+    store
+}
+
+fn with_head_log(store: &OldStore, fail: bool) -> PgMigrationStorage {
+    store
+        .pg
+        .clone()
+        .with_host_state_participant(&HeadHost(Arc::new(HeadLog { fail })))
+}
+
+// `Proxiima.Goals.headMoveShape`: `MigrationPlacement::NEW` retires the
+// source series and starts a target one; the host hears both, the source's
+// removal from the head it had before the source rows went.
+#[tokio::test]
+async fn a_new_series_placement_tells_the_host_both_series() {
+    let store = one_version_goal("proxiima_goal_head_new_series").await;
+    let source = &store.created[0];
+    drop(
+        cut_over_on(&store, &with_head_log(&store, false), to_v2(evolve_parted))
+            .await
+            .expect("a one-version Goal moves into a new series"),
+    );
+    let [(target_t, target, state)] = &versions(&store).await[..] else {
+        panic!("one migrated version");
+    };
+    assert_ne!(*target, source.goal_handle.into_inner());
+    let mut expected = vec![
+        (
+            source.goal_handle.into_inner(),
+            Some(source.goal_id.into_inner()),
+            Some("Active".to_owned()),
+            None,
+            None,
+            "Evolution".to_owned(),
+        ),
+        (
+            *target,
+            None,
+            None,
+            Some(*target_t),
+            Some(state.clone()),
+            "Evolution".to_owned(),
+        ),
+    ];
+    expected.sort_by_key(|row| row.0);
+    assert_eq!(logged_moves(&store.admin).await, expected);
+}
+
+#[tokio::test]
+async fn a_failing_port_keeps_a_new_series_placement_from_committing() {
+    let store = one_version_goal("proxiima_goal_head_new_series_refused").await;
+    let before = stored(&store).await;
+    assert!(
+        cut_over_on(&store, &with_head_log(&store, true), to_v2(evolve_parted))
+            .await
+            .is_err()
+    );
+    assert!(logged_moves(&store.admin).await.is_empty());
+    assert_eq!(stored(&store).await, before, "nothing moved");
+}
+
+/// Without a port an evolution keeps no note of heads, so a migration role
+/// that may not create temporary tables still evolves; with one, the note
+/// needs them and the cutover is refused whole.
+#[tokio::test]
+async fn an_evolution_without_a_port_needs_no_temporary_table() {
+    let store = one_version_goal("proxiima_goal_head_no_temp").await;
+    let migrator = sqlx::PgPool::connect(store.db.platform_url())
+        .await
+        .unwrap();
+    let role: String = sqlx::query_scalar("SELECT current_user::text")
+        .fetch_one(&migrator)
+        .await
+        .unwrap();
+    let mut revoke = proxiima_core::SqlText::new("REVOKE TEMPORARY ON DATABASE ");
+    revoke
+        .push_ident(&proxiima_core::PgIdent::name(store.db.name()).expect("a generated name"))
+        .push(" FROM PUBLIC, ")
+        .push_ident(&proxiima_core::PgIdent::name(&role).expect("a generated role"));
+    sqlx::query(revoke.into_sql_str())
+        .execute(&store.admin)
+        .await
+        .unwrap();
+    let (superuser, temporary): (bool, bool) = sqlx::query_as(
+        "SELECT r.rolsuper, has_database_privilege(current_database(), 'TEMPORARY')
+           FROM pg_roles r WHERE r.rolname = current_user",
+    )
+    .fetch_one(&migrator)
+    .await
+    .unwrap();
+    migrator.close().await;
+    assert!(!superuser && !temporary, "the migration role has no TEMP");
+
+    let before = stored(&store).await;
+    assert!(
+        cut_over_on(&store, &with_head_log(&store, false), to_v2(evolve_parted))
+            .await
+            .is_err(),
+        "a port's note needs a temporary table"
+    );
+    assert_eq!(stored(&store).await, before, "nothing moved");
+    drop(
+        cut_over(&store, to_v2(evolve_parted))
+            .await
+            .expect("no port, no temporary table"),
+    );
+    assert_ne!(stored(&store).await, before);
+}
+
+/// A set Goal of the old store, Active and with nothing to wait on: Ready.
+async fn ready_goal(name: &str) -> (OldStore, GoalWriteOutcome) {
+    let (mut goals, engine) = old_store(name).await;
+    let goal = create(&engine, &goals, "a", Vec::new()).await;
+    goals.created.push(goal.clone());
+    (goals, goal)
+}
+
+/// A host's own owner transaction on the runtime role, as
+/// [`proxiima::host::goal_readiness`] reads on it, and its backend.
+async fn host_transaction(
+    goals: &OldStore,
+    runtime: &sqlx::PgPool,
+) -> (sqlx::Transaction<'static, Postgres>, i32) {
+    let scope = goals.authz.owner_scope().expect("owner scope");
+    let mut tx = proxiima::testkit::begin_owner_transaction(runtime, scope)
+        .await
+        .unwrap();
+    let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    (tx, pid)
+}
+
+/// The held readiness of `goal` on `tx`, through the host's public route.
+async fn held(
+    goals: &OldStore,
+    tx: &mut sqlx::Transaction<'static, Postgres>,
+    goal: proxiima_core::GoalHandle,
+) -> Option<proxiima::host::GoalHeadReadiness> {
+    proxiima::host::goal_readiness(tx, &goals.owner, goal)
+        .await
+        .unwrap()
+}
+
+/// Whether backend `pid` waits on a lock. A barrier on PostgreSQL's own lock
+/// table, polled without a timer; the deadline only fails a wait that never
+/// comes.
+async fn waits(admin: &sqlx::PgPool, pid: i32) {
+    tokio::time::timeout(std::time::Duration::from_mins(1), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid = $1 AND NOT granted)",
+            )
+            .bind(pid)
+            .fetch_one(admin)
+            .await
+            .unwrap();
+            if waiting {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the backend waits on a lock");
+}
+
+/// The readiness of every current head of the owner, read fresh.
+async fn fresh_heads(
+    goals: &OldStore,
+    runtime: &sqlx::PgPool,
+) -> Vec<(Uuid, Option<proxiima::host::GoalHeadReadiness>)> {
+    let (mut tx, _) = host_transaction(goals, runtime).await;
+    let handles: Vec<Uuid> =
+        sqlx::query_scalar("SELECT handle FROM proxiima_core.goal_head ORDER BY handle")
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+    let mut heads = Vec::new();
+    for handle in handles {
+        let read = held(goals, &mut tx, proxiima_core::GoalHandle::new(handle)).await;
+        heads.push((handle, read));
+    }
+    tx.rollback().await.unwrap();
+    heads
+}
+
+/// A host holds a Goal's readiness on its transaction, then a one-version
+/// `MigrationPlacement::NEW` cutover retires that Goal's series. The
+/// cutover cannot commit while the read holds the head: it rolls back and
+/// is refused once its attempts run out, and the held head is still the
+/// head. Once the host's transaction ends, by commit or by rollback, the
+/// cutover commits; the old series then reads as no Goal, and its successor
+/// head reads Ready.
+#[tokio::test]
+async fn a_held_readiness_keeps_its_head_from_a_cutover_until_it_ends() {
+    for commit in [true, false] {
+        let (goals, goal) = ready_goal(if commit {
+            "proxiima_goal_ready_cutover_commit"
+        } else {
+            "proxiima_goal_ready_cutover_rollback"
+        })
+        .await;
+        let runtime = sqlx::PgPool::connect(goals.db.runtime_url()).await.unwrap();
+        let (mut tx, _) = host_transaction(&goals, &runtime).await;
+        let ready = held(&goals, &mut tx, goal.goal_handle)
+            .await
+            .expect("the owner's Goal");
+        assert_eq!(ready.head, goal.goal_id);
+        assert_eq!(ready.readiness, proxiima_core::GoalReadiness::Ready);
+
+        let refused = cut_over(&goals, to_v2(evolve_parted)).await;
+        assert!(
+            matches!(
+                refused,
+                Err(proxiima::MigrationError::SchemaEvolution(
+                    proxiima_core::StorageError::Retryable(_)
+                ))
+            ),
+            "the cutover does not commit while the read holds the head: {:?}",
+            refused.as_ref().map(|_| ())
+        );
+        let head: Uuid =
+            sqlx::query_scalar("SELECT t FROM proxiima_core.goal_head WHERE handle = $1")
+                .bind(goal.goal_handle.into_inner())
+                .fetch_one(&goals.admin)
+                .await
+                .unwrap();
+        assert_eq!(head, goal.goal_id.into_inner(), "the held head is the head");
+
+        if commit {
+            tx.commit().await.unwrap();
+        } else {
+            tx.rollback().await.unwrap();
+        }
+        cut_over(&goals, to_v2(evolve_parted))
+            .await
+            .expect("the cutover commits once the host's transaction ends");
+        let heads = fresh_heads(&goals, &runtime).await;
+        let [(successor, Some(read))] = &heads[..] else {
+            panic!("one successor head: {heads:?}");
+        };
+        assert_ne!(
+            *successor,
+            goal.goal_handle.into_inner(),
+            "the series moved"
+        );
+        assert_eq!(read.readiness, proxiima_core::GoalReadiness::Ready);
+        let (mut tx, _) = host_transaction(&goals, &runtime).await;
+        assert_eq!(
+            held(&goals, &mut tx, goal.goal_handle).await,
+            None,
+            "the retired series is no Goal"
+        );
+        tx.rollback().await.unwrap();
+        runtime.close().await;
+    }
+}
+
+/// The cutover goes first and is parked inside its transaction, at its
+/// first Goal write, by a gate trigger. A host's readiness read of the Goal
+/// it retires waits for it, and once the cutover commits reads no Goal: it
+/// never answers the retired head as Ready.
+#[tokio::test]
+async fn a_readiness_read_behind_a_cutover_reads_no_retired_head() {
+    const GATE: i64 = 2_026_121_400_890;
+    let (goals, goal) = ready_goal("proxiima_goal_ready_behind_cutover").await;
+    let runtime = sqlx::PgPool::connect(goals.db.runtime_url()).await.unwrap();
+    let mut gate = proxiima_core::SqlText::new(
+        "CREATE FUNCTION public.cutover_gate() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN PERFORM pg_advisory_xact_lock_shared(",
+    );
+    gate.push_i64(GATE);
+    gate.push(
+        "); RETURN NEW; END $$;
+         CREATE TRIGGER a0_cutover_gate BEFORE INSERT ON proxiima_core.goal
+         FOR EACH ROW EXECUTE FUNCTION public.cutover_gate();",
+    );
+    sqlx::raw_sql(gate).execute(&goals.admin).await.unwrap();
+    let mut holder = goals.admin.acquire().await.unwrap();
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(GATE)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let evolver: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+
+    let cutover = cut_over(&goals, to_v2(evolve_parted));
+    tokio::pin!(cutover);
+    tokio::select! {
+        biased;
+        done = &mut cutover => panic!("the cutover passed its gate: {:?}", done.map(|_| ())),
+        () = async {
+            tokio::time::timeout(std::time::Duration::from_mins(1), async {
+                loop {
+                    let parked: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                                         WHERE $1 = ANY(pg_blocking_pids(pid)))",
+                    )
+                    .bind(evolver)
+                    .fetch_one(&goals.admin)
+                    .await
+                    .unwrap();
+                    if parked {
+                        return;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the cutover reaches its gate");
+        } => {}
+    }
+    let (mut tx, reader) = host_transaction(&goals, &runtime).await;
+    let read = {
+        let reading = held(&goals, &mut tx, goal.goal_handle);
+        tokio::pin!(reading);
+        tokio::select! {
+            biased;
+            read = &mut reading => panic!("the read answered under the parked cutover: {read:?}"),
+            () = waits(&goals.admin, reader) => {}
+        }
+        sqlx::query("SELECT pg_advisory_unlock($1)")
+            .bind(GATE)
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        drop(holder);
+        let (migrated, read) = tokio::join!(&mut cutover, &mut reading);
+        migrated.expect("the cutover commits");
+        read
+    };
+    assert_eq!(read, None, "the retired series reads as no Goal");
+    tx.rollback().await.unwrap();
+    runtime.close().await;
+}
+
+/// A write of a core Goal that names the spiice Goal `a` as a relation: a
+/// Goal of a schema no cutover of the spiice rewrites.
+#[derive(Clone, Copy, Debug)]
+enum Naming {
+    /// A set that waits on `a`.
+    SetWaiting,
+    /// A set that follows up `a`, which is Achieved.
+    SetFollowing,
+    /// A modify of a core Goal that comes to wait on `a`.
+    ModifyWaiting,
+}
+
+impl Naming {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::SetWaiting => "set_waiting",
+            Self::SetFollowing => "set_following",
+            Self::ModifyWaiting => "modify_waiting",
+        }
+    }
+
+    /// The refusal of a cutover that would retire `a` under the committed
+    /// write.
+    const fn stranding(self) -> &'static str {
+        match self {
+            Self::SetWaiting | Self::ModifyWaiting => {
+                "a Goal this evolution does not rewrite waits on a Goal series it retires"
+            }
+            Self::SetFollowing => "a Goal follows up a series this evolution retires",
+        }
+    }
+}
+
+/// An old store with the spiice Goal `a` and, for a modify, the core Goal
+/// it revises.
+struct Named {
+    goals: OldStore,
+    engine: proxiima_core::Engine,
+    a: GoalWriteOutcome,
+    prior: Option<GoalWriteOutcome>,
+}
+
+async fn named(naming: Naming, name: &str) -> Named {
+    let (mut goals, engine) = old_store(name).await;
+    let a = match naming {
+        Naming::SetFollowing => create_achieved(&engine, &goals, "a").await,
+        Naming::SetWaiting | Naming::ModifyWaiting => {
+            create(&engine, &goals, "a", Vec::new()).await
+        }
+    };
+    goals.created.push(a.clone());
+    let prior = match naming {
+        Naming::ModifyWaiting => Some(
+            engine
+                .create_goal(
+                    &goals.authz,
+                    GoalCreateRequest {
+                        owner: goals.owner,
+                        topology: GoalTopologyWrite::new(Vec::new(), Vec::new(), Vec::new())
+                            .unwrap(),
+                        title: "core".into(),
+                        text: "another schema".into(),
+                        payload: proxiima_core::SimpleTextGoalV1 {},
+                        request_id: IdempotencyKey::new("goal-core-prior").unwrap(),
+                        authorship: GoalAuthorship::User,
+                        author_self_perspective_id: None,
+                    },
+                )
+                .await
+                .unwrap(),
+        ),
+        Naming::SetWaiting | Naming::SetFollowing => None,
+    };
+    Named {
+        goals,
+        engine,
+        a,
+        prior,
+    }
+}
+
+impl Named {
+    /// The write, through the engine's public verbs.
+    async fn name_a(&self, naming: Naming) -> Result<GoalWriteOutcome, String> {
+        let goals = &self.goals;
+        let a = self.a.goal_handle;
+        let written = match (naming, &self.prior) {
+            (Naming::SetWaiting | Naming::SetFollowing, _) => {
+                let topology = GoalTopologyWrite::new(
+                    Vec::new(),
+                    Vec::new(),
+                    vec![GoalEvidenceRef::new(goals.basis)],
+                )
+                .unwrap();
+                let topology = match naming {
+                    Naming::SetFollowing => topology.with_follows(Some(a)),
+                    Naming::SetWaiting | Naming::ModifyWaiting => topology.with_prerequisites(
+                        proxiima_core::GoalPrerequisites::new(vec![a]).unwrap(),
+                    ),
+                };
+                self.engine
+                    .create_goal(
+                        &goals.authz,
+                        GoalCreateRequest {
+                            owner: goals.owner,
+                            topology,
+                            title: "core".into(),
+                            text: "names a".into(),
+                            payload: proxiima_core::SimpleTextGoalV1 {},
+                            request_id: IdempotencyKey::new("goal-core-names-a").unwrap(),
+                            authorship: GoalAuthorship::User,
+                            author_self_perspective_id: None,
+                        },
+                    )
+                    .await
+            }
+            (Naming::ModifyWaiting, prior) => {
+                self.engine
+                    .modify_goal(
+                        &goals.authz,
+                        &GoalModifyRequest {
+                            prerequisites: Some(
+                                proxiima_core::GoalPrerequisites::new(vec![a]).unwrap(),
+                            ),
+                            owner: goals.owner,
+                            prior_goal_id: prior.as_ref().expect("a prior").goal_id,
+                            replacement: GoalPayloadWrite::from_payload(
+                                "core",
+                                "waits on a",
+                                proxiima_core::SimpleTextGoalV1 {},
+                            )
+                            .unwrap(),
+                            authorship: GoalAuthorship::User,
+                            request_id: IdempotencyKey::new("goal-core-modify-a").unwrap(),
+                            author_self_perspective_id: None,
+                            evidence: None,
+                            motivated_by: None,
+                        },
+                    )
+                    .await
+            }
+        };
+        written.map_err(|error| format!("{error:?}"))
+    }
+
+    /// A version lock the write takes after it admitted `a`: the set's
+    /// evidence, the modify's prior.
+    fn parked_on(&self) -> Uuid {
+        self.prior
+            .as_ref()
+            .map_or(self.goals.basis.into_inner(), |prior| {
+                prior.goal_id.into_inner()
+            })
+    }
+
+    /// The owner's Goal versions that name `a`'s series while it has no
+    /// head.
+    async fn stranded(&self) -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM proxiima_core.goal g
+              WHERE ($1 = ANY(g.prerequisite_handles) OR g.follows_handle = $1)
+                AND NOT EXISTS (SELECT 1 FROM proxiima_core.goal_head h WHERE h.handle = $1)",
+        )
+        .bind(self.a.goal_handle.into_inner())
+        .fetch_one(&self.goals.admin)
+        .await
+        .unwrap()
+    }
+}
+
+/// The backend that waits on a lock `holder` holds, polled on PostgreSQL's
+/// own lock table without a timer; the deadline only fails a wait that never
+/// comes.
+async fn parked_behind(admin: &sqlx::PgPool, holder: i32) -> i32 {
+    tokio::time::timeout(std::time::Duration::from_mins(1), async {
+        loop {
+            let waiter: Option<i32> = sqlx::query_scalar(
+                "SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) LIMIT 1",
+            )
+            .bind(holder)
+            .fetch_optional(admin)
+            .await
+            .unwrap();
+            if let Some(waiter) = waiter {
+                return waiter;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("a backend waits on the holder")
+}
+
+/// Whether a backend other than `except` waits on a lock.
+async fn another_waits(admin: &sqlx::PgPool, except: i32) {
+    tokio::time::timeout(std::time::Duration::from_mins(1), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid <> $1 AND NOT granted)",
+            )
+            .bind(except)
+            .fetch_one(admin)
+            .await
+            .unwrap();
+            if waiting {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("another backend waits on a lock");
+}
+
+/// The write goes first: it admits `a` and is parked on a version lock it
+/// takes after its admission. A cutover that moves `a` to a fresh series
+/// cannot commit past it; once the write commits, the cutover sees the
+/// committed relation and is refused whole, and `a` keeps its series.
+async fn admitted_before_a_cutover(naming: Naming) {
+    {
+        let named = named(
+            naming,
+            &format!("proxiima_goal_named_before_cutover_{}", naming.name()),
+        )
+        .await;
+        let admin = &named.goals.admin;
+        let mut park = admin.begin().await.unwrap();
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtextextended('proxiima-forget:' || $1::text, 0))",
+        )
+        .bind(named.parked_on())
+        .execute(&mut *park)
+        .await
+        .unwrap();
+        let parker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *park)
+            .await
+            .unwrap();
+        let write = named.name_a(naming);
+        tokio::pin!(write);
+        tokio::select! {
+            biased;
+            done = &mut write => panic!("{naming:?}: the write passed its park: {done:?}"),
+            _ = parked_behind(admin, parker) => {}
+        }
+        let refused = cut_over(&named.goals, to_v2(evolve_each_whole)).await;
+        assert!(
+            matches!(
+                refused,
+                Err(proxiima::MigrationError::SchemaEvolution(
+                    proxiima_core::StorageError::Retryable(_)
+                ))
+            ),
+            "{naming:?}: the cutover does not commit past the admitted write: {:?}",
+            refused.as_ref().map(|_| ())
+        );
+        park.commit().await.unwrap();
+        write.await.expect("the write commits");
+        assert_eq!(named.stranded().await, 0, "{naming:?}");
+        assert_refused_whole(&named.goals, to_v2(evolve_each_whole), naming.stranding()).await;
+    }
+}
+
+/// The cutover goes first and is parked inside its transaction, at its
+/// first Goal write, by a gate trigger. A write that names `a` waits for it,
+/// and once the cutover commits is refused: nothing is left naming the
+/// series the cutover retired.
+async fn named_behind_a_cutover(naming: Naming) {
+    const GATE: i64 = 2_026_121_500_890;
+    {
+        let named = named(
+            naming,
+            &format!("proxiima_goal_named_behind_cutover_{}", naming.name()),
+        )
+        .await;
+        let admin = &named.goals.admin;
+        let mut gate = proxiima_core::SqlText::new(
+            "CREATE FUNCTION public.cutover_gate() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN PERFORM pg_advisory_xact_lock_shared(",
+        );
+        gate.push_i64(GATE);
+        gate.push(
+            "); RETURN NEW; END $$;
+             CREATE TRIGGER a0_cutover_gate BEFORE INSERT ON proxiima_core.goal
+             FOR EACH ROW EXECUTE FUNCTION public.cutover_gate();",
+        );
+        sqlx::raw_sql(gate).execute(admin).await.unwrap();
+        let mut holder = admin.acquire().await.unwrap();
+        sqlx::query("SELECT pg_advisory_lock($1)")
+            .bind(GATE)
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *holder)
+            .await
+            .unwrap();
+        let cutover = cut_over(&named.goals, to_v2(evolve_each_whole));
+        tokio::pin!(cutover);
+        let evolver = tokio::select! {
+            biased;
+            done = &mut cutover => panic!("{naming:?}: the cutover passed its gate: {:?}", done.map(|_| ())),
+            evolver = parked_behind(admin, holder_pid) => evolver,
+        };
+        let write = named.name_a(naming);
+        tokio::pin!(write);
+        tokio::select! {
+            biased;
+            done = &mut write => panic!("{naming:?}: the write answered under the parked cutover: {done:?}"),
+            () = another_waits(admin, evolver) => {}
+        }
+        sqlx::query("SELECT pg_advisory_unlock($1)")
+            .bind(GATE)
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        drop(holder);
+        let (migrated, written) = tokio::join!(&mut cutover, &mut write);
+        drop(migrated.expect("the cutover commits"));
+        assert!(
+            written.is_err(),
+            "{naming:?}: the write is refused: {written:?}"
+        );
+        assert_eq!(named.stranded().await, 0, "{naming:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_prerequisite_set_before_a_cutover_keeps_its_series() {
+    Box::pin(admitted_before_a_cutover(Naming::SetWaiting)).await;
+}
+
+#[tokio::test]
+async fn a_follow_up_set_before_a_cutover_keeps_its_series() {
+    Box::pin(admitted_before_a_cutover(Naming::SetFollowing)).await;
+}
+
+#[tokio::test]
+async fn a_prerequisite_modified_before_a_cutover_keeps_its_series() {
+    Box::pin(admitted_before_a_cutover(Naming::ModifyWaiting)).await;
+}
+
+#[tokio::test]
+async fn a_prerequisite_set_behind_a_cutover_is_refused() {
+    Box::pin(named_behind_a_cutover(Naming::SetWaiting)).await;
+}
+
+#[tokio::test]
+async fn a_follow_up_set_behind_a_cutover_is_refused() {
+    Box::pin(named_behind_a_cutover(Naming::SetFollowing)).await;
+}
+
+#[tokio::test]
+async fn a_prerequisite_modified_behind_a_cutover_is_refused() {
+    Box::pin(named_behind_a_cutover(Naming::ModifyWaiting)).await;
+}
+
+/// Each Goal kept in place as `GoalV2`, every root after the first given
+/// the first as its parent.
+fn evolve_adopting(
+    input: &proxiima::spiice::MigrationInput,
+    plan: &mut proxiima::spiice::MigrationPlan,
+) -> Result<(), proxiima_core::StorageError> {
+    let mut first = None;
+    for source in input.goals() {
+        let mut pins = source.pins();
+        match first {
+            None => first = Some(source.series()),
+            Some(parent) if parent != source.series() => pins.parent_handle = Some(parent),
+            Some(_) => {}
+        }
+        let id = plan.goal(source, v2(source)?, MigrationPlacement::RETAIN, pins)?;
+        plan.map_goal(source, id, &[])?;
+    }
+    Ok(())
+}
+
+/// Two independent Active roots, each one recorded set.
+async fn two_roots(name: &str) -> OldStore {
+    let (mut goals, engine) = old_store(name).await;
+    for key in ["first", "second"] {
+        let created = create(&engine, &goals, key, Vec::new()).await;
+        goals.created.push(created);
+    }
+    goals
+}
+
+/// `Proxiima.Goals.parentRevision` across a cutover: a step that gives one of
+/// two independent roots the other as its parent leaves a recorded set with
+/// a parent, which no write stores and an import of the store's export
+/// refuses (`crate::verbs::goal_write::prerequisites::owner_history_refusal`
+/// judges both). It is refused whole: every version, head and declaration
+/// stays, and the host is told nothing.
+#[tokio::test]
+async fn a_cutover_that_gives_a_set_a_parent_is_refused_whole() {
+    let goals = two_roots("proxiima_goal_adopted_root").await;
+    create_head_log(&goals.admin).await;
+    let pg = goals
+        .pg
+        .clone()
+        .with_host_state_participant(&HeadHost(Arc::new(HeadLog { fail: false })));
+    let before = stored(&goals).await;
+    let refused = cut_over_on(&goals, &pg, to_v2(evolve_adopting))
+        .await
+        .expect_err("refused");
+    assert!(
+        matches!(
+            &refused,
+            proxiima::MigrationError::SchemaEvolution(
+                proxiima_core::StorageError::ConstraintViolation(message)
+            ) if message.contains(
+                "a Goal version that records a set names no parent and a decomposed child names its parent"
+            )
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(stored(&goals).await, before, "nothing moved");
+    assert!(
+        logged_moves(&goals.admin).await.is_empty(),
+        "the host is told nothing"
+    );
+}
+
+/// What an evolution commits, an export carries to another store of the
+/// same binary: a started Goal and a paused one, each moved whole into a
+/// fresh series with its recorded changes, import whole.
+#[tokio::test]
+async fn an_evolved_store_exports_what_another_store_imports() {
+    let goals = started_goal("proxiima_goal_evolved_round_trip_a", true).await;
+    cut_over(&goals, to_v2(evolve_each_whole))
+        .await
+        .expect("the evolution runs");
+    let stream = exported(&goals, &to_v2(evolve_each_whole)).await;
+    let receipt = import_into_fresh(
+        "proxiima_goal_evolved_round_trip_b",
+        &to_v2(evolve_each_whole),
+        &stream,
+    )
+    .await
+    .expect("the evolved history imports");
+    assert_eq!(receipt.owner, goals.owner);
+}
+
+/// A root decomposed into the two [`CHILD_KEYS`] children, and `waiter`, set
+/// waiting on the first child and then edited to wait on nothing.
+async fn once_waited_on_child(name: &str) -> OldStore {
+    let (mut goals, engine) = old_store(name).await;
+    let root = create(&engine, &goals, "root", Vec::new()).await;
+    let children = engine
+        .decompose_goal(
+            &goals.authz,
+            &decomposition(
+                goals.owner,
+                root.goal_id,
+                &GoalTopologyWrite::new(Vec::new(), Vec::new(), Vec::new()).unwrap(),
+                |key| GoalV1 { key: key.into() },
+            ),
+        )
+        .await
+        .unwrap()
+        .children;
+    let waiter = create_waiting(
+        &engine,
+        &goals,
+        "waiter",
+        &[children[0].outcome.goal_handle],
+    )
+    .await;
+    engine
+        .modify_goal(
+            &goals.authz,
+            &GoalModifyRequest {
+                prerequisites: Some(proxiima_core::GoalPrerequisites::default()),
+                owner: goals.owner,
+                prior_goal_id: waiter.goal_id,
+                replacement: GoalPayloadWrite::from_payload(
+                    "goal",
+                    "body",
+                    GoalV1 {
+                        key: "waiter".into(),
+                    },
+                )
+                .unwrap(),
+                authorship: GoalAuthorship::User,
+                request_id: IdempotencyKey::new("goal-waiter-cleared").unwrap(),
+                author_self_perspective_id: None,
+                evidence: None,
+                motivated_by: None,
+            },
+        )
+        .await
+        .unwrap();
+    goals.created.push(root);
+    goals.created.push(waiter);
+    goals
+}
+
+/// The key a `GoalV1` source carries.
+fn key_of(source: &proxiima::spiice::MigrationGoal) -> &str {
+    &source.payload::<GoalV1>().expect("a GoalV1 source").key
+}
+
+/// Each version retained, every version of the first child moved under the
+/// series whose versions carry `parent`.
+fn first_child_under(
+    input: &proxiima::spiice::MigrationInput,
+    plan: &mut proxiima::spiice::MigrationPlan,
+    parent: &str,
+) -> Result<(), proxiima_core::StorageError> {
+    let parent = input
+        .goals()
+        .iter()
+        .find(|source| key_of(source) == parent)
+        .map(proxiima::spiice::MigrationGoal::series);
+    for source in input.goals() {
+        let mut pins = source.pins();
+        if key_of(source) == CHILD_KEYS[0] {
+            pins.parent_handle = parent;
+        }
+        let id = plan.goal(source, v2(source)?, MigrationPlacement::RETAIN, pins)?;
+        plan.map_goal(source, id, &[])?;
+    }
+    Ok(())
+}
+
+fn evolve_child_under_waiter(
+    input: &proxiima::spiice::MigrationInput,
+    plan: &mut proxiima::spiice::MigrationPlan,
+) -> Result<(), proxiima_core::StorageError> {
+    first_child_under(input, plan, "waiter")
+}
+
+fn evolve_child_under_sibling(
+    input: &proxiima::spiice::MigrationInput,
+    plan: &mut proxiima::spiice::MigrationPlan,
+) -> Result<(), proxiima_core::StorageError> {
+    first_child_under(input, plan, CHILD_KEYS[1])
+}
+
+/// `Proxiima.Goals.prerequisiteRelationAdmitted` across a cutover: a step
+/// that moves a child under `waiter`, which waited on it at its set and
+/// cleared that list since, leaves a version waiting on its own descendant,
+/// which no write stores and an import of the store's export refuses
+/// (`crate::verbs::goal_write::prerequisites::owner_history_refusal` judges
+/// both), though every head is admitted. It is refused whole: every version,
+/// head and declaration stays, and the host is told nothing. The same child
+/// moved under its sibling, which never waited on it, evolves.
+#[tokio::test]
+async fn a_cutover_that_moves_a_goal_under_one_that_waited_on_it_is_refused_whole() {
+    let goals = once_waited_on_child("proxiima_goal_child_under_waiter").await;
+    create_head_log(&goals.admin).await;
+    let pg = goals
+        .pg
+        .clone()
+        .with_host_state_participant(&HeadHost(Arc::new(HeadLog { fail: false })));
+    let before = stored(&goals).await;
+    let refused = cut_over_on(&goals, &pg, to_v2(evolve_child_under_waiter))
+        .await
+        .expect_err("refused");
+    assert!(
+        matches!(
+            &refused,
+            proxiima::MigrationError::SchemaEvolution(
+                proxiima_core::StorageError::ConstraintViolation(message)
+            ) if message.contains("a goal cannot wait on its own descendant")
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(stored(&goals).await, before, "nothing moved");
+    assert!(
+        logged_moves(&goals.admin).await.is_empty(),
+        "the host is told nothing"
+    );
+
+    let control = once_waited_on_child("proxiima_goal_child_under_sibling").await;
+    cut_over(&control, to_v2(evolve_child_under_sibling))
+        .await
+        .expect("a move under the sibling evolves");
+}
+
+/// A root decomposed into the two [`CHILD_KEYS`] children; `closer`, set and
+/// achieved; `follower`, set following up `closer` and achieved; and the
+/// first child, edited to wait on `follower`, started and achieved.
+async fn child_achieved_after_a_follow_up(name: &str) -> OldStore {
+    let (mut goals, engine) = old_store(name).await;
+    let root = create(&engine, &goals, "root", Vec::new()).await;
+    let children = engine
+        .decompose_goal(
+            &goals.authz,
+            &decomposition(
+                goals.owner,
+                root.goal_id,
+                &GoalTopologyWrite::new(Vec::new(), Vec::new(), Vec::new()).unwrap(),
+                |key| GoalV1 { key: key.into() },
+            ),
+        )
+        .await
+        .unwrap()
+        .children;
+    let closer = create_achieved(&engine, &goals, "closer").await;
+    let follower = engine
+        .create_goal(
+            &goals.authz,
+            GoalCreateRequest {
+                owner: goals.owner,
+                topology: GoalTopologyWrite::new(Vec::new(), Vec::new(), Vec::new())
+                    .unwrap()
+                    .with_follows(Some(closer.goal_handle)),
+                title: "goal".into(),
+                text: "body".into(),
+                payload: GoalV1 {
+                    key: "follower".into(),
+                },
+                request_id: IdempotencyKey::new("goal-follower").unwrap(),
+                authorship: GoalAuthorship::User,
+                author_self_perspective_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    let follower = engine
+        .mark_goal_achieved(
+            &goals.authz,
+            &achieve_with(&goals, follower.goal_id, "follower", "shipped"),
+        )
+        .await
+        .unwrap();
+    let waiting = engine
+        .modify_goal(
+            &goals.authz,
+            &GoalModifyRequest {
+                prerequisites: Some(
+                    proxiima_core::GoalPrerequisites::new(vec![follower.goal_handle]).unwrap(),
+                ),
+                owner: goals.owner,
+                prior_goal_id: children[0].outcome.goal_id,
+                replacement: GoalPayloadWrite::from_payload(
+                    "goal",
+                    "body",
+                    GoalV1 {
+                        key: CHILD_KEYS[0].into(),
+                    },
+                )
+                .unwrap(),
+                authorship: GoalAuthorship::User,
+                request_id: IdempotencyKey::new("goal-child-waits").unwrap(),
+                author_self_perspective_id: None,
+                evidence: None,
+                motivated_by: None,
+            },
+        )
+        .await
+        .unwrap();
+    let started = engine
+        .transition_goal(
+            &goals.authz,
+            &proxiima_core::GoalTransitionRequest {
+                transition: GoalTransitionKind::Start,
+                request_id: IdempotencyKey::new("goal-child-start").unwrap(),
+                ..owner_pause(goals.owner, waiting.goal_id)
+            },
+        )
+        .await
+        .unwrap();
+    engine
+        .mark_goal_achieved(
+            &goals.authz,
+            &achieve_with(&goals, started.goal_id, CHILD_KEYS[0], "done"),
+        )
+        .await
+        .unwrap();
+    goals.created.push(root);
+    goals.created.push(closer);
+    goals.created.push(follower);
+    goals
+}
+
+fn evolve_child_under_closer(
+    input: &proxiima::spiice::MigrationInput,
+    plan: &mut proxiima::spiice::MigrationPlan,
+) -> Result<(), proxiima_core::StorageError> {
+    first_child_under(input, plan, "closer")
+}
+
+/// The order the writes committed in across a cutover: a step that moves
+/// the achieved first child under `closer` claims the child closed before
+/// `closer` was achieved (`Causa.GoalForestInv.noOpenUnderClosed`), but the
+/// child waited on and started on `follower`, set after `closer` was
+/// achieved (`Proxiima.Goals.followDeclarable`). Every head is admitted and
+/// each series is born after its parent and what it follows up; it is
+/// refused whole, every version, head and declaration stays, and the host is
+/// told nothing. The same child moved under its open sibling evolves.
+#[tokio::test]
+async fn a_cutover_that_closes_a_parent_before_its_child_is_refused_whole() {
+    let goals = child_achieved_after_a_follow_up("proxiima_goal_child_under_closer").await;
+    create_head_log(&goals.admin).await;
+    let pg = goals
+        .pg
+        .clone()
+        .with_host_state_participant(&HeadHost(Arc::new(HeadLog { fail: false })));
+    let before = stored(&goals).await;
+    let refused = cut_over_on(&goals, &pg, to_v2(evolve_child_under_closer))
+        .await
+        .expect_err("refused");
+    assert!(
+        matches!(
+            &refused,
+            proxiima::MigrationError::SchemaEvolution(
+                proxiima_core::StorageError::ConstraintViolation(message)
+            ) if message.contains(
+                "a Goal version comes after every version its relations required before it"
+            )
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(stored(&goals).await, before, "nothing moved");
+    assert!(
+        logged_moves(&goals.admin).await.is_empty(),
+        "the host is told nothing"
+    );
+
+    let control =
+        child_achieved_after_a_follow_up("proxiima_goal_achieved_child_under_sibling").await;
+    cut_over(&control, to_v2(evolve_child_under_sibling))
+        .await
+        .expect("a move under the sibling evolves");
+}
+
+/// A root decomposed into the two [`CHILD_KEYS`] children; `closer`, set and
+/// achieved; `follower`, set following up `closer` and edited to wait on the
+/// first child, which is then abandoned.
+async fn child_waited_on_by_a_follow_up(name: &str) -> OldStore {
+    let (mut goals, engine) = old_store(name).await;
+    let root = create(&engine, &goals, "root", Vec::new()).await;
+    let children = engine
+        .decompose_goal(
+            &goals.authz,
+            &decomposition(
+                goals.owner,
+                root.goal_id,
+                &GoalTopologyWrite::new(Vec::new(), Vec::new(), Vec::new()).unwrap(),
+                |key| GoalV1 { key: key.into() },
+            ),
+        )
+        .await
+        .unwrap()
+        .children;
+    let closer = create_achieved(&engine, &goals, "closer").await;
+    let follower = engine
+        .create_goal(
+            &goals.authz,
+            GoalCreateRequest {
+                owner: goals.owner,
+                topology: GoalTopologyWrite::new(Vec::new(), Vec::new(), Vec::new())
+                    .unwrap()
+                    .with_follows(Some(closer.goal_handle)),
+                title: "goal".into(),
+                text: "body".into(),
+                payload: GoalV1 {
+                    key: "follower".into(),
+                },
+                request_id: IdempotencyKey::new("goal-follower").unwrap(),
+                authorship: GoalAuthorship::User,
+                author_self_perspective_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    let follower = engine
+        .modify_goal(
+            &goals.authz,
+            &GoalModifyRequest {
+                prerequisites: Some(
+                    proxiima_core::GoalPrerequisites::new(vec![children[0].outcome.goal_handle])
+                        .unwrap(),
+                ),
+                owner: goals.owner,
+                prior_goal_id: follower.goal_id,
+                replacement: GoalPayloadWrite::from_payload(
+                    "goal",
+                    "body",
+                    GoalV1 {
+                        key: "follower".into(),
+                    },
+                )
+                .unwrap(),
+                authorship: GoalAuthorship::User,
+                request_id: IdempotencyKey::new("goal-follower-waits").unwrap(),
+                author_self_perspective_id: None,
+                evidence: None,
+                motivated_by: None,
+            },
+        )
+        .await
+        .unwrap();
+    engine
+        .transition_goal(
+            &goals.authz,
+            &proxiima_core::GoalTransitionRequest {
+                transition: GoalTransitionKind::Abandon { note: None },
+                request_id: IdempotencyKey::new("goal-child-abandon").unwrap(),
+                ..owner_pause(goals.owner, children[0].outcome.goal_id)
+            },
+        )
+        .await
+        .unwrap();
+    goals.created.push(root);
+    goals.created.push(closer);
+    goals.created.push(follower);
+    goals
+}
+
+/// An edit reads what it declares after the version it revises committed
+/// (`Proxiima.Goals.prerequisiteDeclarable`). A step that moves the
+/// abandoned first child under `closer` claims it closed before `closer` was
+/// achieved (`Causa.GoalForestInv.noOpenUnderClosed`), but `follower`, set
+/// after that achieve, was edited to wait on it, which reads it not
+/// Abandoned. It is refused whole and the host is told nothing; the same
+/// child moved under its open sibling evolves.
+#[tokio::test]
+async fn a_cutover_that_closes_a_wait_before_its_edit_is_refused_whole() {
+    let goals = child_waited_on_by_a_follow_up("proxiima_goal_wait_under_closer").await;
+    create_head_log(&goals.admin).await;
+    let pg = goals
+        .pg
+        .clone()
+        .with_host_state_participant(&HeadHost(Arc::new(HeadLog { fail: false })));
+    let before = stored(&goals).await;
+    let refused = cut_over_on(&goals, &pg, to_v2(evolve_child_under_closer))
+        .await
+        .expect_err("refused");
+    assert!(
+        matches!(
+            &refused,
+            proxiima::MigrationError::SchemaEvolution(
+                proxiima_core::StorageError::ConstraintViolation(message)
+            ) if message.contains(
+                "a Goal version comes after every version its relations required before it"
+            )
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(stored(&goals).await, before, "nothing moved");
+    assert!(
+        logged_moves(&goals.admin).await.is_empty(),
+        "the host is told nothing"
+    );
+
+    let control = child_waited_on_by_a_follow_up("proxiima_goal_wait_under_sibling").await;
+    cut_over(&control, to_v2(evolve_child_under_sibling))
+        .await
+        .expect("a move under the sibling evolves");
+}
+
+/// The owner's edit of `prior`, keyed `request`, to `GoalV1 { key }`
+/// waiting on `waits_on`.
+async fn edit_waiting(
+    engine: &proxiima_core::Engine,
+    goals: &OldStore,
+    prior: GoalId,
+    (key, request): (&str, &str),
+    waits_on: Vec<proxiima_core::GoalHandle>,
+) -> GoalWriteOutcome {
+    engine
+        .modify_goal(
+            &goals.authz,
+            &GoalModifyRequest {
+                prerequisites: Some(proxiima_core::GoalPrerequisites::new(waits_on).unwrap()),
+                owner: goals.owner,
+                prior_goal_id: prior,
+                replacement: GoalPayloadWrite::from_payload(
+                    "goal",
+                    "body",
+                    GoalV1 { key: key.into() },
+                )
+                .unwrap(),
+                authorship: GoalAuthorship::User,
+                request_id: IdempotencyKey::new(request).unwrap(),
+                author_self_perspective_id: None,
+                evidence: None,
+                motivated_by: None,
+            },
+        )
+        .await
+        .unwrap()
+}
+
+/// `holder` edited to wait on `middle`, `middle` edited to wait on the first
+/// of a root's two [`CHILD_KEYS`] children, `pin` set pinning both edits,
+/// and both edited since to wait on `pin`.
+async fn waits_pinned_past_a_child(name: &str) -> OldStore {
+    let (mut goals, engine) = old_store(name).await;
+    let holder = create(&engine, &goals, "holder", Vec::new()).await;
+    let middle = create(&engine, &goals, "middle", Vec::new()).await;
+    let root = create(&engine, &goals, "root", Vec::new()).await;
+    let children = engine
+        .decompose_goal(
+            &goals.authz,
+            &decomposition(
+                goals.owner,
+                root.goal_id,
+                &GoalTopologyWrite::new(Vec::new(), Vec::new(), Vec::new()).unwrap(),
+                |key| GoalV1 { key: key.into() },
+            ),
+        )
+        .await
+        .unwrap()
+        .children;
+    let held = edit_waiting(
+        &engine,
+        &goals,
+        holder.goal_id,
+        ("holder", "goal-holder-waits"),
+        vec![middle.goal_handle],
+    )
+    .await;
+    let waiting = edit_waiting(
+        &engine,
+        &goals,
+        middle.goal_id,
+        ("middle", "goal-middle-waits"),
+        vec![children[0].outcome.goal_handle],
+    )
+    .await;
+    let pins = [held.goal_id, waiting.goal_id]
+        .into_iter()
+        .map(proxiima_core::verbs::goal_write::GoalDependencyRef::new)
+        .collect();
+    let pin = engine
+        .create_goal(
+            &goals.authz,
+            GoalCreateRequest {
+                owner: goals.owner,
+                topology: GoalTopologyWrite::new(Vec::new(), pins, Vec::new()).unwrap(),
+                title: "goal".into(),
+                text: "body".into(),
+                payload: GoalV1 { key: "pin".into() },
+                request_id: IdempotencyKey::new("goal-pin").unwrap(),
+                authorship: GoalAuthorship::User,
+                author_self_perspective_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    for (prior, key) in [(held.goal_id, "holder"), (waiting.goal_id, "middle")] {
+        edit_waiting(
+            &engine,
+            &goals,
+            prior,
+            (key, &format!("goal-{key}-waits-on-pin")),
+            vec![pin.goal_handle],
+        )
+        .await;
+    }
+    goals.created.push(holder);
+    goals.created.push(middle);
+    goals.created.push(root);
+    goals.created.push(pin);
+    goals
+}
+
+fn evolve_child_under_holder(
+    input: &proxiima::spiice::MigrationInput,
+    plan: &mut proxiima::spiice::MigrationPlan,
+) -> Result<(), proxiima_core::StorageError> {
+    first_child_under(input, plan, "holder")
+}
+
+/// Every committed state keeps the heads rule
+/// (`Proxiima.Goals.prerequisiteRelationAdmitted`). A step that moves the
+/// first child under `holder` claims `holder` depended on its own child
+/// while `pin` was set: `holder` then waited on `middle` and `middle` on the
+/// child, as `pin` pins both edits and each was edited away only after. It
+/// is refused whole and the host is told nothing, though every head is
+/// admitted; the same child moved under its sibling evolves.
+#[tokio::test]
+async fn a_cutover_under_which_pinned_waits_reach_a_descendant_is_refused_whole() {
+    let goals = waits_pinned_past_a_child("proxiima_goal_pinned_under_holder").await;
+    create_head_log(&goals.admin).await;
+    let pg = goals
+        .pg
+        .clone()
+        .with_host_state_participant(&HeadHost(Arc::new(HeadLog { fail: false })));
+    let before = stored(&goals).await;
+    let refused = cut_over_on(&goals, &pg, to_v2(evolve_child_under_holder))
+        .await
+        .expect_err("refused");
+    assert!(
+        matches!(
+            &refused,
+            proxiima::MigrationError::SchemaEvolution(
+                proxiima_core::StorageError::ConstraintViolation(message)
+            ) if message.contains(
+                "a Goal version comes after every version its relations required before it"
+            )
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(stored(&goals).await, before, "nothing moved");
+    assert!(
+        logged_moves(&goals.admin).await.is_empty(),
+        "the host is told nothing"
+    );
+
+    let control = waits_pinned_past_a_child("proxiima_goal_pinned_under_sibling").await;
+    cut_over(&control, to_v2(evolve_child_under_sibling))
+        .await
+        .expect("a move under the sibling evolves");
 }

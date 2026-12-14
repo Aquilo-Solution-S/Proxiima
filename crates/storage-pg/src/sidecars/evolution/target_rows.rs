@@ -155,9 +155,17 @@ pub(super) async fn memory(
     Ok(())
 }
 
+/// Write one Goal target with the prerequisites and follow-up core carried
+/// along the series this transaction moves (`validate::GoalSeriesSuccessors`).
+#[expect(
+    clippy::too_many_lines,
+    reason = "one UPDATE and one INSERT each name every Goal column"
+)]
 pub(super) async fn goal(
     tx: &mut Transaction<'_, Postgres>,
     target: &GoalTarget,
+    prerequisites: &[Uuid],
+    follows: Option<Uuid>,
 ) -> Result<(), StorageError> {
     let source = &target.source;
     let dependencies: Vec<_> = target
@@ -183,7 +191,7 @@ pub(super) async fn goal(
             "UPDATE proxiima_core.goal
                 SET schema_id=$1,title=$2,text=$3,close_fact_t=$4,assignment_t=$5,dependency_t=$6,
                     evidence_t=$7,motivated_by=$8,write_act_t=$9,parent_handle=$10,handle=$13,
-                    evidence_cleared=$14
+                    evidence_cleared=$14,prerequisite_handles=$15,follows_handle=$16
               WHERE t=$11 AND owner_id=$12",
         )
         .bind(target.payload.schema_id.as_str())
@@ -215,6 +223,8 @@ pub(super) async fn goal(
         .bind(source.owner_id.into_inner())
         .bind(target.series)
         .bind(target.evidence_cleared())
+        .bind(prerequisites)
+        .bind(follows)
         .execute(&mut **tx)
         .await
         .map_err(map_err)?;
@@ -222,8 +232,11 @@ pub(super) async fn goal(
         sqlx::query(
             "INSERT INTO proxiima_core.goal
                 (handle,t,owner_id,schema_id,title,state,request_id,close_fact_t,assignment_t,dependency_t,
-                 evidence_t,write_act_t,text,by,via,parent_handle,motivated_by,evidence_cleared)
-             VALUES ($1,$2,$3,$4,$5,$6::proxiima_core.goal_state,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)",
+                 evidence_t,write_act_t,text,by,via,parent_handle,motivated_by,evidence_cleared,
+                 prerequisite_handles,follows_handle,change_kind,change_pending,change_reason,
+                 change_note)
+             VALUES ($1,$2,$3,$4,$5,$6::proxiima_core.goal_state,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,
+                     $19,$20,$21,$22,$23,$24)",
         )
         .bind(target.series)
         .bind(target.id)
@@ -243,6 +256,12 @@ pub(super) async fn goal(
         .bind(target.pins.parent_handle)
         .bind(target.pins.motivated_by.iter().map(|id| id.into_inner()).collect::<Vec<_>>())
         .bind(target.evidence_cleared())
+        .bind(prerequisites)
+        .bind(follows)
+        .bind(source.change.kind())
+        .bind(source.change.pause().map(|(pending, _)| pending))
+        .bind(source.change.pause().map(|(_, reason)| reason.as_str()))
+        .bind(source.change.note().map(proxiima_core::GoalNote::as_str))
         .execute(&mut **tx)
         .await
         .map_err(map_err)?;

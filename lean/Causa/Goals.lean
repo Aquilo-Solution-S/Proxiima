@@ -485,6 +485,314 @@ theorem goal_tree_acyclic :
   intro F h inv hdesc
   exact Nat.lt_irrefl _ (descends_born_lt inv hdesc)
 
+namespace Prerequisites
+
+/-- `b` is reached from `a` by one or more `edge` steps. -/
+inductive Reaches {α : Type} (edge : α → α → Prop) (a : α) : α → Prop where
+  | step {b : α} : edge a b → Reaches edge a b
+  | tail {b c : α} : Reaches edge a b → edge b c → Reaches edge a c
+
+theorem Reaches.trans {α : Type} {edge : α → α → Prop} {a b c : α}
+    (first : Reaches edge a b) (second : Reaches edge b c) : Reaches edge a c := by
+  induction second with
+  | step h => exact .tail first h
+  | tail _ h ih => exact .tail ih h
+
+/-- The waits-on relation `edge` once the Goal `w` also waits on every series `declared` holds. -/
+def withPrerequisites {α : Type} (edge : α → α → Prop) (w : α) (declared : α → Prop) : α → α → Prop :=
+  fun a b => edge a b ∨ (a = w ∧ declared b)
+
+/-- A path that may use the new edges either avoids them or runs to `w` and on from one declared series. -/
+theorem Reaches.through_declaration {α : Type} {edge : α → α → Prop} {w : α} {declared : α → Prop} {a b : α}
+    (path : Reaches (withPrerequisites edge w declared) a b) :
+    Reaches edge a b ∨
+      ((a = w ∨ Reaches edge a w) ∧ ∃ t, declared t ∧ (b = t ∨ Reaches edge t b)) := by
+  induction path with
+  | step h =>
+    rcases h with h | ⟨hw, ht⟩
+    · exact .inl (.step h)
+    · exact .inr ⟨.inl hw, _, ht, .inl rfl⟩
+  | tail _ h ih =>
+    rcases h with h | ⟨hw, ht⟩
+    · rcases ih with old | ⟨start, t, ht', reach⟩
+      · exact .inl (.tail old h)
+      · refine .inr ⟨start, t, ht', .inr ?_⟩
+        rcases reach with same | longer
+        · exact same ▸ .step h
+        · exact .tail longer h
+    · refine .inr ⟨?_, _, ht, .inl rfl⟩
+      rcases ih with old | ⟨start, _⟩
+      · exact .inr (hw ▸ old)
+      · exact start
+
+/-- `Proxiima.Goals.prerequisiteRelationAdmitted` as a graph property. A declaration the cycle walk admits closes no cycle: when what Goals wait on is acyclic and no declared series is the waiter or reaches it, the relation with the waiter's new prerequisites stays acyclic. -/
+theorem admitted_prerequisites_close_no_cycle {α : Type} {edge : α → α → Prop} {w : α} {declared : α → Prop}
+    (acyclic : ∀ a, ¬ Reaches edge a a)
+    (admitted : ∀ t, declared t → t ≠ w ∧ ¬ Reaches edge t w) :
+    ∀ a, ¬ Reaches (withPrerequisites edge w declared) a a := by
+  intro a cycle
+  rcases Reaches.through_declaration cycle with old | ⟨start, t, ht, back⟩
+  · exact acyclic a old
+  · have ⟨notOwn, notBack⟩ := admitted t ht
+    rcases start with aw | aw <;> rcases back with ta | ta
+    · exact notOwn (ta.symm.trans aw)
+    · exact notBack (aw ▸ ta)
+    · exact notBack (ta ▸ aw)
+    · exact notBack (ta.trans aw)
+
+/-- `a` depends on `d` when a path that starts with one of `a`'s prerequisites (`pre`) reaches `d` through what Goals wait on (`edge`): prerequisites and children. A path that starts with a child edge is not a dependency, so siblings may wait on each other. -/
+def DependsOn {α : Type} (edge pre : α → α → Prop) (a d : α) : Prop :=
+  ∃ t, pre a t ∧ (d = t ∨ Reaches edge t d)
+
+/-- `Proxiima.Goals.prerequisiteRelationAdmitted` for dependencies. When no Goal depends on its own descendant (`below d a`), and nothing a declared series reaches is a descendant of the waiter `w` or of a Goal that already depends on `w`, no Goal depends on its own descendant once `w` also waits on the declared series: every new dependency runs through `w`'s new edges. -/
+theorem admitted_prerequisites_depend_on_no_descendant {α : Type} {edge pre below : α → α → Prop}
+    {w : α} {declared : α → Prop}
+    (before : ∀ a d, DependsOn edge pre a d → ¬ below d a)
+    (admitted : ∀ a t d, (a = w ∨ DependsOn edge pre a w) → declared t →
+      (d = t ∨ Reaches edge t d) → ¬ below d a) :
+    ∀ a d, DependsOn (withPrerequisites edge w declared) (withPrerequisites pre w declared) a d →
+      ¬ below d a := by
+  intro a d ⟨t₀, first, rest⟩
+  -- What a path from `t₀` reaches once the declared edges exist: an old path, or
+  -- one that runs to `w` and on from one declared series.
+  have onward : d = t₀ ∨ Reaches edge t₀ d ∨
+      ((t₀ = w ∨ Reaches edge t₀ w) ∧ ∃ t, declared t ∧ (d = t ∨ Reaches edge t d)) := by
+    rcases rest with same | path
+    · exact .inl same
+    · rcases Reaches.through_declaration path with old | via
+      · exact .inr (.inl old)
+      · exact .inr (.inr via)
+  rcases first with old | ⟨aw, ht₀⟩
+  · rcases onward with same | path | ⟨toW, t, ht, fromT⟩
+    · exact before a d ⟨t₀, old, .inl same⟩
+    · exact before a d ⟨t₀, old, .inr path⟩
+    · exact admitted a t d (.inr ⟨t₀, old, toW.elim (fun e => .inl e.symm) .inr⟩) ht fromT
+  · rcases onward with same | path | ⟨_, t, ht, fromT⟩
+    · exact admitted a t₀ d (.inl aw) ht₀ (.inl same)
+    · exact admitted a t₀ d (.inl aw) ht₀ (.inr path)
+    · exact admitted a t d (.inl aw) ht fromT
+
+/-- A walk over fewer edges reaches no more: a history judge that counts only the waits its order forces to stand where a declaration read reaches only what the writer's walk there reached, so its refusal is the writer's (`Proxiima.Goals.prerequisiteRelationAdmitted`). -/
+theorem Reaches.mono {α : Type} {fewer more : α → α → Prop} (sub : ∀ a b, fewer a b → more a b)
+    {a b : α} (path : Reaches fewer a b) : Reaches more a b := by
+  induction path with
+  | step h => exact .step (sub _ _ h)
+  | tail _ h ih => exact .tail ih (sub _ _ h)
+
+/-- A dependency over fewer edges is one over more: a declaration such a judge refuses for a Goal depending on its own descendant was refused where it was walked. -/
+theorem DependsOn.mono {α : Type} {fewer more fewerPre morePre : α → α → Prop}
+    (sub : ∀ a b, fewer a b → more a b) (subPre : ∀ a b, fewerPre a b → morePre a b)
+    {a d : α} (dep : DependsOn fewer fewerPre a d) : DependsOn more morePre a d := by
+  obtain ⟨t, first, rest⟩ := dep
+  exact ⟨t, subPre _ _ first, rest.imp_right (Reaches.mono sub)⟩
+
+/-- What Goals wait on: their prerequisites `pre` and their children `child`. -/
+def waitsOn {α : Type} (pre child : α → α → Prop) : α → α → Prop :=
+  fun a b => pre a b ∨ child a b
+
+/-- The prerequisites `pre` without the waiter `w`'s list; every child edge, `w`'s included, is in `child`. -/
+def dropList {α : Type} (pre : α → α → Prop) (w : α) : α → α → Prop :=
+  fun a b => pre a b ∧ a ≠ w
+
+/-- Declared prerequisites join what Goals wait on as they join the prerequisites. -/
+theorem waitsOn_withPrerequisites {α : Type} {pre child : α → α → Prop} {w : α} {declared : α → Prop}
+    {a b : α} : waitsOn (withPrerequisites pre w declared) child a b →
+      withPrerequisites (waitsOn pre child) w declared a b
+  | .inl (.inl h) => .inl (.inl h)
+  | .inl (.inr h) => .inr h
+  | .inr h => .inl (.inr h)
+
+/-- A path starts with an edge out of its source. -/
+theorem Reaches.first {α : Type} {edge : α → α → Prop} {a b : α} (path : Reaches edge a b) :
+    ∃ c, edge a c := by
+  induction path with
+  | step h => exact ⟨_, h⟩
+  | tail _ _ ih => exact ih
+
+/-- An edit replaces its waiter's list and nothing else: `w`'s prerequisites are dropped, its children stay and the declared series are added. Walked against what stood with `w`'s children and without its old list, it keeps what Goals wait on acyclic, so every committed state does. -/
+theorem revised_prerequisites_close_no_cycle {α : Type} {pre child : α → α → Prop} {w : α}
+    {declared : α → Prop}
+    (acyclic : ∀ a, ¬ Reaches (waitsOn pre child) a a)
+    (admitted : ∀ t, declared t → t ≠ w ∧ ¬ Reaches (waitsOn (dropList pre w) child) t w) :
+    ∀ a, ¬ Reaches (waitsOn (withPrerequisites (dropList pre w) w declared) child) a a := by
+  intro a cycle
+  exact admitted_prerequisites_close_no_cycle
+    (fun a old => acyclic a (Reaches.mono (fun _ _ h => h.imp_left And.left) old)) admitted a
+    (Reaches.mono (fun _ _ h => waitsOn_withPrerequisites h) cycle)
+
+/-- An edit that keeps its waiter's children leaves no Goal depending on its own descendant (`below d a`) when its walk, against what stood with `w`'s children and without its old list, finds no descendant of `w` or of a Goal depending on `w` past a declared series. -/
+theorem revised_prerequisites_depend_on_no_descendant {α : Type} {pre child below : α → α → Prop}
+    {w : α} {declared : α → Prop}
+    (before : ∀ a d, DependsOn (waitsOn pre child) pre a d → ¬ below d a)
+    (admitted : ∀ a t d,
+      (a = w ∨ DependsOn (waitsOn (dropList pre w) child) (dropList pre w) a w) → declared t →
+      (d = t ∨ Reaches (waitsOn (dropList pre w) child) t d) → ¬ below d a) :
+    ∀ a d, DependsOn (waitsOn (withPrerequisites (dropList pre w) w declared) child)
+      (withPrerequisites (dropList pre w) w declared) a d → ¬ below d a := by
+  intro a d dep
+  exact admitted_prerequisites_depend_on_no_descendant
+    (edge := waitsOn (dropList pre w) child) (pre := dropList pre w)
+    (fun a d old =>
+      before a d (DependsOn.mono (fun _ _ h => h.imp_left And.left) (fun _ _ h => h.1) old))
+    admitted a d (DependsOn.mono (fun _ _ h => waitsOn_withPrerequisites h) (fun _ _ h => h) dep)
+
+/-- A Goal `k` born under `p` waits on nothing yet, so its parent's edge to it closes no cycle; its own list is then walked against what stands with that edge, through which every ancestor of `p` reaches `k`. -/
+theorem born_child_closes_no_cycle {α : Type} {edge : α → α → Prop} {p k : α} {declared : α → Prop}
+    (acyclic : ∀ a, ¬ Reaches edge a a)
+    (newborn : p ≠ k ∧ ∀ b, ¬ edge k b)
+    (admitted : ∀ t, declared t → t ≠ k ∧ ¬ Reaches (withPrerequisites edge p (· = k)) t k) :
+    ∀ a, ¬ Reaches (withPrerequisites (withPrerequisites edge p (· = k)) k declared) a a :=
+  admitted_prerequisites_close_no_cycle
+    (admitted_prerequisites_close_no_cycle acyclic fun t born => by
+      subst born
+      exact ⟨newborn.1.symm, fun path => (path.first.elim fun _ h => newborn.2 _ h)⟩)
+    admitted
+
+/-- A wait of a Goal history: `w` waits on `t` through its list, or `w` is the parent of its child `t`. -/
+inductive Wait (α : Type) where
+  | listed (w t : α)
+  | parent (w t : α)
+
+/-- The prerequisites of the waits `held`. -/
+def heldLists {σ α : Type} (link : σ → Wait α) (held : σ → Prop) (a b : α) : Prop :=
+  ∃ x, held x ∧ link x = .listed a b
+
+/-- The child edges of the waits `held`. -/
+def heldChildren {σ α : Type} (link : σ → Wait α) (held : σ → Prop) (a b : α) : Prop :=
+  ∃ x, held x ∧ link x = .parent a b
+
+/-- The waits `held` break the rule every committed state keeps (`Proxiima.Goals.prerequisiteRelationAdmitted`): a cycle through prerequisites and children, or a Goal depending on its own descendant, which needs no cycle. -/
+def BreaksHeads {σ α : Type} (link : σ → Wait α) (held : σ → Prop) : Prop :=
+  (∃ a, Reaches (waitsOn (heldLists link held) (heldChildren link held)) a a) ∨
+  ∃ a d, DependsOn (waitsOn (heldLists link held) (heldChildren link held)) (heldLists link held) a d ∧
+    Reaches (heldChildren link held) a d
+
+/-- More waits break the rule wherever fewer do (`Causa.Prerequisites.Reaches.mono`, `Causa.Prerequisites.DependsOn.mono`). -/
+theorem BreaksHeads.mono {σ α : Type} {link : σ → Wait α} {fewer more : σ → Prop}
+    (sub : ∀ x, fewer x → more x) (broken : BreaksHeads link fewer) : BreaksHeads link more := by
+  have lists : ∀ a b, heldLists link fewer a b → heldLists link more a b :=
+    fun _ _ ⟨x, held, linked⟩ => ⟨x, sub x held, linked⟩
+  have children : ∀ a b, heldChildren link fewer a b → heldChildren link more a b :=
+    fun _ _ ⟨x, held, linked⟩ => ⟨x, sub x held, linked⟩
+  have edges : ∀ a b, waitsOn (heldLists link fewer) (heldChildren link fewer) a b →
+      waitsOn (heldLists link more) (heldChildren link more) a b :=
+    fun _ _ h => h.imp (lists _ _) (children _ _)
+  rcases broken with ⟨a, cycle⟩ | ⟨a, d, dep, desc⟩
+  · exact .inl ⟨a, Reaches.mono edges cycle⟩
+  · exact .inr ⟨a, d, DependsOn.mono edges lists dep, Reaches.mono children desc⟩
+
+/-- A Goal depends on its own descendant with no cycle: `0` is the parent of `2` and waits on `1`, which waits on `2`. -/
+theorem descendant_dependency_needs_no_cycle :
+    let held := fun x : Wait Nat => x = .parent 0 2 ∨ x = .listed 0 1 ∨ x = .listed 1 2
+    BreaksHeads id held ∧
+      ∀ a, ¬ Reaches (waitsOn (heldLists id held) (heldChildren id held)) a a := by
+  intro held
+  have rising : ∀ a b, waitsOn (heldLists id held) (heldChildren id held) a b → a < b := by
+    intro a b edge
+    rcases edge with ⟨x, hx, linked⟩ | ⟨x, hx, linked⟩ <;>
+      rcases hx with rfl | rfl | rfl <;> cases linked <;> decide
+  refine ⟨.inr ⟨0, 2, ⟨1, ⟨_, .inr (.inl rfl), rfl⟩, .inr (.step (.inl ⟨_, .inr (.inr rfl), rfl⟩))⟩,
+    .step ⟨_, .inl rfl, rfl⟩⟩, fun a cycle => ?_⟩
+  have : ∀ b, Reaches (waitsOn (heldLists id held) (heldChildren id held)) a b → a < b := by
+    intro b path
+    induction path with
+    | step h => exact rising _ _ h
+    | tail _ h ih => exact Nat.lt_trans ih (rising _ _ h)
+  exact Nat.lt_irrefl a (this a cycle)
+
+/-- Where one order of commits placed each wait of a history: the commit that set it, and the commit that ended it, if any. A child edge, set at its child's birth, never ends. -/
+structure Placed (σ : Type) where
+  start : σ → Nat
+  stop : σ → Option Nat
+
+/-- The wait `x` stood in the state the commit at `t` found. -/
+def Placed.stoodBefore {σ : Type} (h : Placed σ) (x : σ) (t : Nat) : Prop :=
+  h.start x < t ∧ ∀ s, h.stop x = some s → t ≤ s
+
+/-- A nonempty list has an element whose `key` is least. -/
+theorem exists_earliest {σ : Type} (key : σ → Nat) :
+    ∀ (l : List σ), l ≠ [] → ∃ e, e ∈ l ∧ ∀ x, x ∈ l → key e ≤ key x
+  | [], h => absurd rfl h
+  | [a], _ => ⟨a, List.mem_cons_self .., fun x hx => by
+      rcases List.mem_cons.mp hx with rfl | hx
+      · exact Nat.le_refl _
+      · cases hx⟩
+  | a :: b :: rest, _ => by
+    obtain ⟨m, hm, hmin⟩ := exists_earliest key (b :: rest) (List.cons_ne_nil _ _)
+    by_cases h : key a ≤ key m
+    · refine ⟨a, List.mem_cons_self .., fun x hx => ?_⟩
+      rcases List.mem_cons.mp hx with rfl | hx
+      · exact Nat.le_refl _
+      · exact Nat.le_trans h (hmin x hx)
+    · refine ⟨m, List.mem_cons_of_mem _ hm, fun x hx => ?_⟩
+      rcases List.mem_cons.mp hx with rfl | hx
+      · exact Nat.le_of_lt (Nat.lt_of_not_le h)
+      · exact hmin x hx
+
+/-- What the history judge does: discard an ended wait whose predecessors among the waits still held keep the rule, until no ended wait is left. -/
+inductive Discards {σ : Type} [DecidableEq σ] (Bad : (σ → Prop) → Prop) (before : σ → σ → Prop) :
+    (σ → Prop) → List σ → Prop where
+  | done (R : σ → Prop) : Discards Bad before R []
+  | discard {R : σ → Prop} {ends : List σ} (e : σ) : e ∈ ends →
+      ¬ Bad (fun x => R x ∧ before x e) →
+      Discards Bad before (fun x => R x ∧ x ≠ e) (ends.erase e) → Discards Bad before R ends
+
+/-- Among the ended waits still held, the one that ended first can be discarded: the waits the before-facts put before its end, never-ending ones included, all stood in the state that end found, which kept the rule, and fewer waits keep it too. -/
+theorem earliest_end_is_discarded {σ : Type} (h : Placed σ) {Bad : (σ → Prop) → Prop}
+    (mono : ∀ S T : σ → Prop, (∀ x, S x → T x) → Bad S → Bad T)
+    (written : ∀ t, ¬ Bad (fun x => h.stoodBefore x t)) {before : σ → σ → Prop}
+    (forced : ∀ x e t, before x e → h.stop e = some t → h.start x < t)
+    (R : σ → Prop) (ends : List σ) (some_left : ends ≠ [])
+    (ended : ∀ x, x ∈ ends → ∃ t, h.stop x = some t)
+    (listed : ∀ x t, R x → h.stop x = some t → x ∈ ends) :
+    ∃ e, e ∈ ends ∧ ¬ Bad (fun x => R x ∧ before x e) := by
+  obtain ⟨e, he, earliest⟩ := exists_earliest (fun x => (h.stop x).getD 0) ends some_left
+  obtain ⟨te, hte⟩ := ended e he
+  refine ⟨e, he, fun bad => written te (mono _ _ ?_ bad)⟩
+  intro x ⟨held, precedes⟩
+  refine ⟨forced x e te precedes hte, fun s hs => ?_⟩
+  have := earliest x (listed x s held hs)
+  simpa [hte, hs] using this
+
+/-- Whatever was discarded before, a history some order of commits wrote lets the judge discard every ended wait it still holds, for any rule that more waits break wherever fewer do. -/
+theorem ended_waits_are_discarded {σ : Type} [DecidableEq σ] (h : Placed σ)
+    {Bad : (σ → Prop) → Prop} (mono : ∀ S T : σ → Prop, (∀ x, S x → T x) → Bad S → Bad T)
+    (written : ∀ t, ¬ Bad (fun x => h.stoodBefore x t)) {before : σ → σ → Prop}
+    (forced : ∀ x e t, before x e → h.stop e = some t → h.start x < t) :
+    ∀ (n : Nat) (ends : List σ) (R : σ → Prop), ends.length = n →
+      (∀ x, x ∈ ends → ∃ t, h.stop x = some t) →
+      (∀ x t, R x → h.stop x = some t → x ∈ ends) →
+      Discards Bad before R ends
+  | 0, ends, R, len, _, _ => by
+    have : ends = [] := List.length_eq_zero_iff.mp len
+    subst this
+    exact .done R
+  | n + 1, ends, R, len, ended, listed => by
+    have some_left : ends ≠ [] := by
+      intro empty
+      rw [empty] at len
+      cases len
+    obtain ⟨e, he, safe⟩ :=
+      earliest_end_is_discarded h mono written forced R ends some_left ended listed
+    refine .discard e he safe ?_
+    apply ended_waits_are_discarded h mono written forced n
+    · rw [List.length_erase_of_mem he, len]; rfl
+    · exact fun x hx => ended x (List.mem_of_mem_erase hx)
+    · intro x t ⟨held, ne⟩ hs
+      exact (List.mem_erase_of_ne ne).mpr (listed x t held hs)
+
+/-- `Proxiima.Goals.carriedHistory`: a carried history that some order of commits wrote, each commit finding a state that kept the heads rule (`Causa.Prerequisites.revised_prerequisites_close_no_cycle`, `Causa.Prerequisites.revised_prerequisites_depend_on_no_descendant`, `Causa.Prerequisites.born_child_closes_no_cycle`), is never refused by discarding ended waits one by one, given before-facts that hold in that order: a refusal proves that no such order leaves the rows, and a pass certifies no order. -/
+theorem written_history_discards_every_end {σ α : Type} [DecidableEq σ] (link : σ → Wait α)
+    (h : Placed σ) (written : ∀ t, ¬ BreaksHeads link (fun x => h.stoodBefore x t))
+    (before : σ → σ → Prop) (forced : ∀ x e t, before x e → h.stop e = some t → h.start x < t)
+    (ends : List σ) (R : σ → Prop) (ended : ∀ x, x ∈ ends → ∃ t, h.stop x = some t)
+    (listed : ∀ x t, R x → h.stop x = some t → x ∈ ends) :
+    Discards (BreaksHeads link) before R ends :=
+  ended_waits_are_discarded h (fun _ _ sub => BreaksHeads.mono sub) written forced _ ends R rfl
+    ended listed
+
+end Prerequisites
+
 /-- The candidate pool for situated Self. -/
 def ownerPerspectives (memories : Set Memory) (o : Owner) : Set Memory :=
   fun m => m ∈ memories ∧ memory_owner m = o ∧ memory_kind m = .Perspective
@@ -684,5 +992,40 @@ theorem decoded_first_row_replays_as_stated
         evidenceStatement, replayStep]
 
 end EvidenceReplay
+
+
+/-! ## Goal head moves -/
+
+namespace HeadMoves
+
+/-- One head move of one series, as prior and current version. -/
+structure HeadMove (α : Type) where
+  prior : Option α
+  current : Option α
+
+/-- Moves of one series in commit order chain: each names as prior the head the move before it left. The head row stays locked from the move to its commit (`Proxiima.Goals.headPortCalled`). -/
+def chained {α : Type} [DecidableEq α] : Option α → List (HeadMove α) → Bool
+  | _, [] => true
+  | head, m :: ms => decide (m.prior = head) && chained m.current ms
+
+/-- The head a host keeps after applying moves in the order it saw them. -/
+def keptHead {α : Type} : Option α → List (HeadMove α) → Option α
+  | head, [] => head
+  | _, m :: ms => keptHead m.current ms
+
+/-- Appending one move to a chained sequence keeps the chain exactly when the move names, as prior, the head a host keeps after the sequence: comparing a move's prior with the kept head orders it without a clock. -/
+theorem chained_append {α : Type} [DecidableEq α] (head : Option α) (ms : List (HeadMove α))
+    (m : HeadMove α) :
+    chained head (ms ++ [m]) = (chained head ms && decide (m.prior = keptHead head ms)) := by
+  induction ms generalizing head with
+  | nil => cases head <;> cases h : m.prior <;> simp [chained, keptHead, h]
+  | cons x xs ih => rw [List.cons_append, chained, ih, chained, keptHead, Bool.and_assoc]
+
+/-- Two moves of one series seen out of commit order do not chain, so a host sees the swap. -/
+theorem swapped_moves_do_not_chain (a b c : Nat) (hab : a ≠ b) :
+    chained (some a) [⟨some b, some c⟩, ⟨some a, some b⟩] = false := by
+  simp [chained, Ne.symm hab]
+
+end HeadMoves
 
 end Causa

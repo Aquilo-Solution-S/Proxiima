@@ -557,6 +557,14 @@ macro_rules! ledger {
     (Proxiima.Goals.decomposeChildPrefix) => {
         "goal_decompose"
     };
+    // The largest trimmed note on an achieve or an abandon in characters.
+    (Proxiima.Goals.changeNoteMax) => {
+        1000
+    };
+    // Each Goal version records the change that wrote it, with a pause's disposition and reason and a closing note, in its own row and in the transaction that writes it, whether or not a change Fact is published, so its history needs no event consumer. A version stored before this rule reads as unrecorded: its change is not guessed and no text is copied into it from elsewhere.
+    (Proxiima.Goals.changeRecord) => {
+        "goal.change_kind"
+    };
     // Each Goal version's row pins only the evidence its own request declared, as `Causa.goal_evidence` and `Causa.goalDeclaredTargetIds` project it; a read of a version shows `Causa.replayEvidence` over its series up to that version.
     (Proxiima.Goals.evidenceDeclaration) => {
         "goal.evidence_t"
@@ -1081,7 +1089,7 @@ macro_rules! ledger {
     (Proxiima.Repository.mcpDefaultDatabaseUrl) => {
         "postgres://postgres@localhost/proxiima_dev"
     };
-    // The maximum attempts of a migration transaction whose schema evolution found a source Owner's route revision lock held.
+    // The maximum attempts of a migration transaction whose schema evolution found a source Owner's route revision lock, a source Goal head's lifecycle lock or a source Goal Owner's relation lock held.
     (Proxiima.SchemaEvolution.routeLockRetryAttempts) => {
         5
     };

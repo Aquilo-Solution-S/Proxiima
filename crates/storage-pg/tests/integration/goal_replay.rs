@@ -128,11 +128,13 @@ fn decompose_request<'a>(
         )?,
         children: proxiima_core::verbs::goal_write::ChildGoalDrafts::new(vec![
             ChildGoalDraft {
+                prerequisites: proxiima_core::GoalPrerequisites::default(),
                 payload: simple_payload(first_title),
                 evidence: vec![GoalEvidenceRef::new(evidence)],
                 request_id: IdempotencyKey::new(first_request_id)?,
             },
             ChildGoalDraft {
+                prerequisites: proxiima_core::GoalPrerequisites::default(),
                 payload: simple_payload("replay child two"),
                 evidence: vec![GoalEvidenceRef::new(evidence)],
                 request_id: IdempotencyKey::new(second_request_id)?,
@@ -438,6 +440,7 @@ async fn every_goal_verb_writes_one_goal_change_fact_and_a_replay_writes_none() 
         let resumed = pg.transition_goal_atomic(&resume,
                 GoalEditPermit::Owner(&permit)).await?.goal_id;
         let modify = ModifyGoalAtomicRequest {
+                    prerequisites: None,
                     motivated_by: None,
             owner,
             prior_goal_id: resumed,
@@ -455,7 +458,7 @@ async fn every_goal_verb_writes_one_goal_change_fact_and_a_replay_writes_none() 
         let children = pg.decompose_goal_atomic(&decompose, &permit).await?.children;
         let [one, two] = [children[0].outcome.goal_id, children[1].outcome.goal_id];
         let abandoned = pg
-            .transition_goal_atomic(&step(one, GoalTransitionKind::Abandon, "feed-abandon"),
+            .transition_goal_atomic(&step(one, GoalTransitionKind::Abandon { note: None }, "feed-abandon"),
                 GoalEditPermit::Owner(&permit))
             .await?
             .goal_id;
@@ -463,6 +466,7 @@ async fn every_goal_verb_writes_one_goal_change_fact_and_a_replay_writes_none() 
         let two_achieved = pg
             .achieve_goal_atomic(
                 &AchieveGoalAtomicRequest {
+                    note: None,
                     owner,
                     prior_goal_id: two,
                     authorship: GoalAuthorship::User,
@@ -475,6 +479,7 @@ async fn every_goal_verb_writes_one_goal_change_fact_and_a_replay_writes_none() 
             .await?
             .goal_id;
         let achieve = AchieveGoalAtomicRequest {
+            note: None,
             owner,
             prior_goal_id: modified,
             authorship: GoalAuthorship::User,
@@ -727,7 +732,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
                 &TransitionGoalAtomicRequest {
                     owner,
                     prior_goal_id: transition_source.goal_id,
-                    transition: GoalTransitionKind::Abandon,
+                    transition: GoalTransitionKind::Abandon { note: None },
                     authorship: GoalAuthorship::User,
                     request_id: IdempotencyKey::new("replay-transition")?,
                     context: context(&registry),
@@ -842,6 +847,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
         let achieve_first = pg
             .achieve_goal_atomic(
                 &AchieveGoalAtomicRequest {
+                    note: None,
                     owner,
                     prior_goal_id: achieve_source.goal_id,
                     authorship: GoalAuthorship::User,
@@ -857,6 +863,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
         let achieve_replay = pg
             .achieve_goal_atomic(
                 &AchieveGoalAtomicRequest {
+                    note: None,
                     owner,
                     prior_goal_id: achieve_source.goal_id,
                     authorship: GoalAuthorship::User,
@@ -871,6 +878,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
         let changed = pg
             .achieve_goal_atomic(
                 &AchieveGoalAtomicRequest {
+                    note: None,
                     owner,
                     prior_goal_id: achieve_source.goal_id,
                     authorship: GoalAuthorship::User,
@@ -886,6 +894,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
         let fresh = pg
             .achieve_goal_atomic(
                 &AchieveGoalAtomicRequest {
+                    note: None,
                     owner,
                     prior_goal_id: achieve_fresh_source.goal_id,
                     authorship: GoalAuthorship::User,
@@ -926,6 +935,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
         let modify_first = pg
             .modify_goal_atomic(
                 &ModifyGoalAtomicRequest {
+                    prerequisites: None,
                     motivated_by: None,
                     owner,
                     prior_goal_id: modify_source.goal_id,
@@ -943,6 +953,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
         let modify_replay = pg
             .modify_goal_atomic(
                 &ModifyGoalAtomicRequest {
+                    prerequisites: None,
                     motivated_by: None,
                     owner,
                     prior_goal_id: modify_source.goal_id,
@@ -959,6 +970,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
         let changed = pg
             .modify_goal_atomic(
                 &ModifyGoalAtomicRequest {
+                    prerequisites: None,
                     motivated_by: None,
                     owner,
                     prior_goal_id: modify_source.goal_id,
@@ -976,6 +988,7 @@ async fn exact_goal_command_replays_precede_live_admission_for_every_verb() {
         let fresh = pg
             .modify_goal_atomic(
                 &ModifyGoalAtomicRequest {
+                    prerequisites: None,
                     motivated_by: None,
                     owner,
                     prior_goal_id: modify_first.goal_id,

@@ -1810,6 +1810,44 @@ short and do not hold it across network calls. The participant and
 transaction-scoped capability types own the API in rustdoc; facade PG tests
 exercise scope, atomicity, and both concurrency orders.
 
+A host that admits a task for a Goal calls
+`session.goal_readiness(goal).await?` on the same unit. It returns the
+series' current head, its lifecycle state and its prerequisite readiness, read
+as the `start` guard reads them
+([`Proxiima.Goals.startAdmitted`](ledger.md#goals)), or `None` when the series
+is not one of the permit owner's Goals the unit shows. The head is held until
+the unit commits or rolls back, so no edit, start or other change of that
+series commits in between, and an Achieved prerequisite stays Achieved. Admit
+work only when the head is Active or InProgress and `readiness` admits a
+start; a `Retryable` error means the head moved before it was held. A host
+that admits the task on an owner transaction it already holds calls
+`proxiima::host::goal_readiness(&mut tx, &owner, goal)` there instead: the
+same read and hold, under that transaction's row policy. Both reads need a
+`READ COMMITTED` transaction and refuse any other isolation with
+`read_committed_required`, since a snapshot taken before the hold could show
+a head an edit has already replaced. Proxiima schedules and starts nothing
+itself.
+
+A host that keeps its own log of Goal changes returns a `PgGoalHeadPort` from
+`PgHostStateParticipant::goal_head_port`. Each step that moves a series'
+current head tells it a `GoalHeadMove` on that step's own transaction, after
+every guard and before the commit
+([`Proxiima.Goals.headPortCalled`](ledger.md#goals)): Goal writes, owner
+imports, erases and schema evolutions. A move carries the owner, the series,
+the prior and current version with its state, and its cause, a pause with its
+pending-work choice; no title, prompt, evidence or note. A replay or a refused
+step calls nothing, and an error from the port rolls back the move with
+everything the port wrote. Moves of one series chain, each naming as prior
+the head the one before it left, so the host orders them against its own log
+without a clock, an outbox or a poll. An erase removes whole series, so its
+moves name no current head. The port writes with the step's own role and row
+scope: a guest's edit on its Goal grant holds no write on the owner's rows, so
+a table under ordinary owner row policies refuses a row for the owner there,
+and that refusal refuses the edit. A schema evolution keeps the heads it moves
+in a temporary table only when a port is registered. A host that migrates
+without `Proxiima::migrate` attaches its participant with
+`PgMigrationStorage::with_host_state_participant`.
+
 ## Erase and export callbacks
 
 Register lifecycle callbacks on the same boot-frozen participant when its

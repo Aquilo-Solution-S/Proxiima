@@ -13,6 +13,7 @@ mod cursors;
 pub(crate) mod delegated_authority;
 mod embeddings;
 mod fact;
+mod goal_heads;
 mod goals;
 mod handles;
 mod host_state;
@@ -77,6 +78,9 @@ pub use embeddings::{
     ReconcileUntilOutcome, RouteFloorsUntilOutcome, UnsettledBackends, check_diagnostic_unit_count,
 };
 pub use fact::FactIngestPort;
+pub use goal_heads::{
+    GoalHeadCause, GoalHeadChange, GoalHeadMove, GoalHeadMoveShapeError, GoalHeadVersion,
+};
 pub use goals::{GoalReadPort, GoalWritePort};
 pub use handles::{
     CitationHandle, EmbeddingJobHandle, EmbeddingMaintenanceHandle, EmbeddingTextHandle,
@@ -101,6 +105,7 @@ pub use memory::{
     MemoryReadPort, OperatorWriteProof, PinTargetKind,
 };
 pub use owner_inverse::{OwnerDropProofPort, OwnerEraseAuthorityPort, OwnerInversePort};
+pub(crate) use proof::role_held_through_membership;
 pub use proof::{
     GroupMovePermit, HostStateWriteOrigin, HostStateWritePermit, MembershipEndpointAuthority,
     MembershipMemberAuthority, MembershipWritePermit, OperatorMaintenanceProof, OwnerWritePermit,

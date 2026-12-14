@@ -95,6 +95,7 @@ async fn goal(
         &owner,
         proxiima_storage_pg::test_fixtures::writer(),
         &GoalWriteCommand {
+            prerequisite_handles: Vec::new(),
             handle,
             schema_id: "core/task-v1".into(),
             title: "goal read fixture".into(),

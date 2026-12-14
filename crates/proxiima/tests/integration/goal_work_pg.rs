@@ -760,6 +760,7 @@ async fn viewer_member_sets_a_group_goal_naming_only_what_it_reads() {
     // Achieving is administration. Goal work does not reach it, neither as
     // the owner's member nor through the Goal's own route.
     let achieve = |key: &str| proxiima_core::GoalMarkAchievedRequest {
+        note: None,
         owner: group,
         prior_goal_id: set.goal_id,
         authorship: GoalAuthorship::User,

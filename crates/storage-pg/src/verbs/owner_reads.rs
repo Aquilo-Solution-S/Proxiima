@@ -150,6 +150,34 @@ pub async fn lock_memory_shared(
     Ok(row.map(MemoryVersion::from_row))
 }
 
+/// Whether `owner`'s Goal series `goal` may start work now, for a task the
+/// caller admits on `tx`: its current head, the head's lifecycle state and
+/// its prerequisite readiness, read as the `start` guard reads them
+/// (`Proxiima.Goals.startAdmitted`). The head's lifecycle lock is held until
+/// the caller commits or rolls back, so no edit, start, pause or other change
+/// of the series commits in between, and a prerequisite read as Achieved
+/// stays Achieved. Work may start only when the head is Active or
+/// `InProgress` and its readiness admits a start.
+///
+/// Runs on `tx`, which the caller already holds. Owner row security applies:
+/// a series that is not one of `owner`'s Goals the transaction shows is
+/// `Ok(None)`, and a prerequisite it cannot read counts as blocked.
+///
+/// # Errors
+///
+/// [`StorageError::Refused`] with
+/// [`proxiima_core::StorageRule::ReadCommittedRequired`] unless `tx` is
+/// `READ COMMITTED`: a snapshot taken before the hold could show a replaced
+/// head. [`StorageError::Retryable`] when the head moved before it was held;
+/// storage errors from the read or the lock.
+pub async fn goal_readiness(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: &OwnerId,
+    goal: proxiima_core::GoalHandle,
+) -> Result<Option<proxiima_core::GoalHeadReadiness>, StorageError> {
+    crate::verbs::goal_write::prerequisites::held_goal_readiness(tx.as_mut(), owner, goal).await
+}
+
 /// Every memory of any kind of `owner` that cites the object
 /// `cited_object_id`, ordered by `t`.
 ///

@@ -181,7 +181,7 @@ impl Harness {
                 reason: proxiima_core::PauseReason::new("blocked").expect("valid reason"),
             },
             GoalState::Active => GoalTransitionKind::Resume,
-            GoalState::Abandoned => GoalTransitionKind::Abandon,
+            GoalState::Abandoned => GoalTransitionKind::Abandon { note: None },
             GoalState::Achieved => return Err("achieve goes through achieve_goal_atomic".into()),
         };
         Ok(self
@@ -211,6 +211,7 @@ impl Harness {
             .pg
             .modify_goal_atomic(
                 &ModifyGoalAtomicRequest {
+                    prerequisites: None,
                     motivated_by: None,
                     owner: self.owner,
                     prior_goal_id: prior,
@@ -239,6 +240,7 @@ impl Harness {
             .pg
             .achieve_goal_atomic(
                 &AchieveGoalAtomicRequest {
+                    note: None,
                     owner: self.owner,
                     prior_goal_id: prior,
                     authorship: GoalAuthorship::User,
@@ -263,6 +265,7 @@ impl Harness {
             .enumerate()
             .map(|(index, (title, text))| {
                 Ok(ChildGoalDraft {
+                    prerequisites: proxiima_core::GoalPrerequisites::default(),
                     payload: Self::payload(title, text),
                     evidence: Vec::new(),
                     request_id: IdempotencyKey::new(format!("{prefix}-{index}"))?,

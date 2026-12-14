@@ -1014,14 +1014,27 @@ async fn multi_space_goal_and_memory_lifecycle_uses_one_http_session()
     reader_handle.abort();
     let _ = reader_handle.await;
     let viewer_default = OwnerId::from(proxiima_core::GroupId::new(uuid::Uuid::now_v7()));
+    let catalog_subject = UserId::new(uuid::Uuid::now_v7());
     let catalog_auth = Arc::new(TestHostAuth::with_subject_roles(
         viewer_default,
-        UserId::new(uuid::Uuid::now_v7()),
+        catalog_subject,
         vec![
             (viewer_default, Role::viewer()),
             (shared_owner, Role::admin()),
         ],
     ));
+    // This subject's admin role on the shared group is stored membership
+    // too: the shared-space set re-reads it before it writes
+    // (`Proxiima.OwnerAuthority.recheckedAtCommit`).
+    let membership_pool = sqlx::PgPool::connect(&proxiima_pg_testkit::db_url(&db_name)).await?;
+    proxiima_storage_pg::test_fixtures::add_member(
+        &membership_pool,
+        proxiima_core::GroupId::new(shared_owner.into_inner()),
+        OwnerId::from(catalog_subject),
+        proxiima_core::Relation::Admin,
+    )
+    .await?;
+    membership_pool.close().await;
     let (catalog_handle, catalog_addr) =
         start_host_auth_server_on_db(catalog_auth, &db_name).await?;
     let catalog_url = format!("http://{catalog_addr}/mcp");
@@ -1052,7 +1065,8 @@ async fn multi_space_goal_and_memory_lifecycle_uses_one_http_session()
         json!({"action": "set", "space": shared_owner.to_string(), "schema_id": "core/simple-text-v1", "title": "catalog shared goal", "text": "catalog shared goal body", "body": {}, "idempotency_key": "issue-668-catalog-shared"}),
     )
     .await?;
-    assert!(tool_result(catalog_goal).is_ok());
+    let catalog_goal = tool_result(catalog_goal);
+    assert!(catalog_goal.is_ok(), "{catalog_goal:?}");
     let default_refused = call_tool_raw(
         &client,
         &catalog_url,

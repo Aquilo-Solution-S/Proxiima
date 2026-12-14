@@ -2610,6 +2610,7 @@ impl OracleWorld {
             )?,
             children: proxiima_core::verbs::goal_write::ChildGoalDrafts::new(vec![
                 ChildGoalDraft {
+                    prerequisites: proxiima_core::GoalPrerequisites::default(),
                     payload: GoalPayloadWrite {
                         schema_id: SchemaId::new("core/simple-text-v1".into()),
                         schema_version: SchemaVersion::new(1),
@@ -2668,6 +2669,7 @@ impl OracleWorld {
             .modify_goal(
                 &self.owners[idx].authz,
                 &GoalModifyRequest {
+                    prerequisites: None,
                     owner: self.owners[idx].owner,
                     prior_goal_id: goal.head_t,
                     replacement: GoalPayloadWrite {
@@ -2806,7 +2808,7 @@ impl OracleWorld {
             GoalTransitionKind::Release => self.coverage.goals_released += 1,
             GoalTransitionKind::Pause { .. } => self.coverage.goals_paused += 1,
             GoalTransitionKind::Resume => self.coverage.goals_resumed += 1,
-            GoalTransitionKind::Abandon => {}
+            GoalTransitionKind::Abandon { .. } => {}
         }
         Ok(())
     }
@@ -2833,7 +2835,7 @@ impl OracleWorld {
                     &GoalTransitionRequest {
                         owner: self.owners[idx].owner,
                         prior_goal_id: goal.head_t,
-                        transition: GoalTransitionKind::Abandon,
+                        transition: GoalTransitionKind::Abandon { note: None },
                         authorship: GoalAuthorship::User,
                         request_id: IdempotencyKey::new(format!("goal-ab-{seq}")).expect("key"),
                         author_self_perspective_id: None,
@@ -2850,6 +2852,7 @@ impl OracleWorld {
                 .mark_goal_achieved(
                     &self.owners[idx].authz,
                     &GoalMarkAchievedRequest {
+                        note: None,
                         owner: self.owners[idx].owner,
                         prior_goal_id: goal.head_t,
                         authorship: GoalAuthorship::User,

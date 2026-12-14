@@ -179,6 +179,11 @@ pub use proxiima_core::storage_ports::{
     VectorCandidatePage, VectorEntry, VectorEntryPage, VectorIndex, VectorIndexSweepOutcome,
     VectorKey, VectorMetadataTarget, VectorPut, VectorPutBatchError,
 };
+/// What a host's [`PgGoalHeadPort`] is told: each [`GoalHeadMove`] of a
+/// Goal series' current head, on the transaction that moves it.
+pub use proxiima_core::storage_ports::{
+    GoalHeadCause, GoalHeadChange, GoalHeadMove, GoalHeadMoveShapeError, GoalHeadVersion,
+};
 pub use proxiima_core::verbs::fact_ingest::{
     CitationSpec, FactIngestOutcome, FactReceiptDraft, FactWriteCommand, IngestReceipt,
     OCCURRED_AT_FUTURE_BOUND,
@@ -214,6 +219,8 @@ pub use proxiima_core::{ToolDescriptor, ToolOrigin};
 /// The migration sources [`SpiiceBundle::migrators`] returns and the
 /// migration functions take.
 pub use proxiima_spiice::{NamedMigrator, is_spiice_ledger_id, spiice_ledger_table};
+/// The optional port on [`PgHostStateParticipant`] told where Goal heads move.
+pub use proxiima_storage_pg::PgGoalHeadPort;
 /// The publication of newer embedding route revisions, by a host whose
 /// routes live in the store's database, in the transaction that writes them:
 /// a model-move call at an older revision writes nothing once it commits
@@ -606,6 +613,9 @@ pub use proxiima_core::{
     query::FactCitationCursor, query::GoalRow, query::MemoryLineageCursor, query::QueryCursor,
     query::QueryPage,
 };
+/// What [`goal_readiness`] answers: a Goal series' held head, its lifecycle
+/// state and its prerequisite readiness.
+pub use proxiima_core::{GoalHeadReadiness, GoalReadiness};
 /// What [`AuthzContext`] reports about its caller: the invoking tool
 /// [`AuthzContext::invoking_tool`] returns, and the refusal
 /// [`AuthzContext::with_trusted_model_id`] gives.
@@ -703,8 +713,8 @@ pub use proxiima_storage_pg::projection::{Artifact, ProjectionArtifacts, project
 /// Host names for the reads in [`crate::spiice`], run under the owner scope
 /// of the transaction the caller holds.
 pub use proxiima_storage_pg::{
-    MemoryEmbedding, MemoryVersion, cited_objects_present, lexical_languages, lock_memory_shared,
-    memories_citing, memory_embeddings, memory_versions, series_versions,
+    MemoryEmbedding, MemoryVersion, cited_objects_present, goal_readiness, lexical_languages,
+    lock_memory_shared, memories_citing, memory_embeddings, memory_versions, series_versions,
 };
 /// What [`HostOwnerTransactions::begin`] returns and what those transactions
 /// run. A spiice begins its transaction through [`crate::spiice::owner_transaction`].

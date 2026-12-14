@@ -116,7 +116,10 @@ pub(crate) async fn migrate<A: SpiiceBundle>(
         migrators,
         &pg_sidecars,
         vector_storage(parts),
-        SchemaStep::Migrate { grants },
+        SchemaStep::Migrate {
+            grants,
+            host_state_participant: parts.host_state_participant.clone(),
+        },
     )
     .await
 }
@@ -360,7 +363,11 @@ async fn publication_origin_ports(
 enum SchemaStep {
     /// Apply pending migrations, initialize the store number, then apply the
     /// planned runtime grants. Only [`migrate`] chooses it.
-    Migrate { grants: Option<RuntimeGrants> },
+    Migrate {
+        grants: Option<RuntimeGrants>,
+        /// Told every Goal head a schema evolution moves.
+        host_state_participant: Option<Arc<dyn proxiima_storage_pg::PgHostStateParticipant>>,
+    },
     /// Refuse a schema that is not current, issuing no DDL and writing
     /// nothing. Serving boot and maintenance choose it.
     Validate,
@@ -396,9 +403,20 @@ async fn connect_schema(
     .await
     .map_err(storage_error)?
     .with_vector_storage(vectors);
+    let migration_pg = match &step {
+        SchemaStep::Migrate {
+            host_state_participant: Some(participant),
+            ..
+        } => migration_pg.with_host_state_participant(participant.as_ref()),
+        SchemaStep::Migrate {
+            host_state_participant: None,
+            ..
+        }
+        | SchemaStep::Validate => migration_pg,
+    };
     // `Proxiima.Migrations.schemaWork`
     let stepped = match step {
-        SchemaStep::Migrate { grants } => {
+        SchemaStep::Migrate { grants, .. } => {
             migrate_schema(
                 config,
                 &migration_pg,

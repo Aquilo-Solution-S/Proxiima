@@ -306,8 +306,9 @@ accessible spaces (including guest-shared goals), optionally filtered by a
 comma-separated `state` union and/or a `space` key where the caller holds an
 owner role (`current` or an owner UUID from `core_memory_spaces`).
 `proxiima://goal/{id}` and `proxiima://goal/{id}/surroundings` also name the
-Goal's children and bound work, each as its series `handle` and the readable
-`head` version to read it by; their fields are in the answer schemas
+Goal's children, bound work, dependents (the Goals whose current head waits
+on it as a prerequisite) and follow-ups (the Goals that follow it up), each as its series `handle` and the readable `head`
+version to read it by; their fields are in the answer schemas
 (`proxiima://schemas`).
 
 `proxiima://goal/{id}/surroundings` reads the declarations around a Goal in both
@@ -329,9 +330,51 @@ they are `POST /v1/tools/core_goal/start`, `/release`, `/pause`, `/resume` and
 decompose child is open, with `InvalidArgument` on `goal` and the message
 prefix `goal has open children: ` followed by the open children's current
 version IDs in child series handle order. A Goal can close once none of its
-children are open, including when they are all Abandoned.
+children are open, including when they are all Abandoned. `abandon` and
+`mark_achieved` take an optional `note`, 1-1000 trimmed characters, stored
+with the version they write; a note is never evidence.
+
+Every Goal read, the `proxiima://goals` page included, says in
+`may_mark_achieved` whether its caller may mark that exact version achieved
+now: it is the series' head, Active or InProgress, no child is open (hidden
+and paused children included), and the caller administers the space or holds
+a current Goal grant that works the Goal
+([`Proxiima.Goals.completionOffered`](ledger.md#goals)). `false` gives no
+reason and no count. It grants nothing: `mark_achieved` checks again where it
+commits.
+
+A Goal's `prerequisites` name other Goal series of its space, by series
+handle, that must be Achieved before it can `start`. `set`, each decompose
+child and `modify` declare them; a `modify` that omits the field keeps the
+list, `[]` clears it, and every lifecycle action carries it. A declaration
+names only an open or Achieved series other than the Goal's own
+([`Proxiima.Goals.prerequisiteDeclarable`](ledger.md#goals)), closes no
+cycle through prerequisites and decomposition, so a child cannot wait on its
+ancestor, and names no descendant of the Goal
+([`Proxiima.Goals.prerequisiteRelationAdmitted`](ledger.md#goals)). A Goal
+audience's `modify` keeps the list and cannot supply one. Reads show the readable `prerequisites` and the Goal's `readiness`
+from their current heads: `Ready` when all are Achieved, `Waiting` while one
+is open, `Blocked` when one is Abandoned or unreadable
+([`Proxiima.Goals.prerequisiteReadiness`](ledger.md#goals)). `start` is
+refused unless the Goal is `Ready`, with the message prefix `goal
+prerequisites are not achieved: `; a Goal audience's `start` reads the
+prerequisites as its reads do, so one it cannot read keeps it `Blocked`. An Abandoned prerequisite stays until a
+`modify` removes it. `mark_achieved` does not wait on prerequisites.
+
+A `set` may name in `follows` the series handle of an Achieved Goal of its
+space that the new Goal follows up
+([`Proxiima.Goals.followDeclarable`](ledger.md#goals)); anything else is
+refused with the message `follows must name an Achieved goal of this space`,
+which does not say whether such a series exists. Every later version keeps it
+and none can change it ([`Proxiima.Goals.followRevision`](ledger.md#goals)).
+An owner import and a schema evolution hold the heads they leave to the same
+rule and are refused whole otherwise; an evolution carries a follow-up to the
+series its Goal moves to, in its rows and its replay alike.
+It waits on nothing and starts, grants, reopens or grounds nothing. Reads show
+`follows` and the reverse `follow_ups` only where the caller reads both Goals
+([`Proxiima.Goals.relationShown`](ledger.md#goals)).
 Pause takes a required non-blank `reason` (the caller's words for why, stored
-with the goal-change event) alongside `pending: keep|discard`, an instruction
+with the version it writes) alongside `pending: keep|discard`, an instruction
 for the host's queue. The host decides how to execute that instruction; Proxiima
 persists intent, reason, and state. Hard deletion uses the explicit host or
 spiice-scoped inverse paths in [data and erasure](data-and-erasure.md).
@@ -507,6 +550,14 @@ named (`version=exact`, the default); `?version=head` returns the newest
 version of its series the caller may read, from this store or from the store
 that issued the UUID, and the output's `handle` and `series` say which version
 and series that is.
+
+Each Goal version reads in `change` what its write did: `kind` (`set`,
+`modify`, `decompose_child`, `start`, `release`, `pause`, `resume`,
+`abandon`, `achieve`), with a pause's `pending` and `reason` and an achieve's
+or abandon's `note`, stored in the version's own row
+([`Proxiima.Goals.changeRecord`](ledger.md#goals)), so history needs no
+change event and travels with owner export. A version written before versions
+stored their change reads `unrecorded`.
 
 `proxiima://goal/{id}/versions{?limit,cursor}` lists a Goal series' versions,
 newest first, by its series `handle` or any version UUID. Each is the Goal as

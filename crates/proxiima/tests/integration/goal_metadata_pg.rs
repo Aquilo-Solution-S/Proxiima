@@ -91,6 +91,7 @@ async fn guest_metadata_edit_refuses_a_forgotten_motivation_but_not_kept_evidenc
         .await
         .unwrap();
     let edit = |target: proxiima_core::MemoryId| EngineGoalModifyRequest {
+        prerequisites: None,
         owner,
         prior_goal_id: goal.goal_id,
         replacement: GoalPayloadWrite::from_payload("edited", "progress", SimpleTextGoalV1 {})
@@ -389,6 +390,7 @@ async fn g4_guest_edits_metadata_and_revocation_rechecks_replay() {
         .modify_goal(
             &direct(viewer),
             &EngineGoalModifyRequest {
+                prerequisites: None,
                 owner,
                 prior_goal_id: prior,
                 replacement: GoalPayloadWrite::from_payload(
@@ -412,6 +414,7 @@ async fn g4_guest_edits_metadata_and_revocation_rechecks_replay() {
         .modify_goal(
             &guest_authz,
             &EngineGoalModifyRequest {
+                prerequisites: None,
                 owner,
                 prior_goal_id: prior,
                 replacement: GoalPayloadWrite::from_payload(
@@ -467,6 +470,7 @@ async fn g4_guest_edits_metadata_and_revocation_rechecks_replay() {
         .mark_goal_achieved(
             &guest_authz,
             &proxiima_core::GoalMarkAchievedRequest {
+                note: None,
                 owner,
                 prior_goal_id: resumed.goal_id,
                 authorship: GoalAuthorship::User,
@@ -487,6 +491,7 @@ async fn g4_guest_edits_metadata_and_revocation_rechecks_replay() {
         .modify_goal(
             &guest_authz,
             &EngineGoalModifyRequest {
+                prerequisites: None,
                 owner,
                 prior_goal_id: prior,
                 replacement: GoalPayloadWrite::from_payload(
@@ -537,6 +542,7 @@ async fn g4_guest_cannot_discover_open_child_on_achievement_or_abandonment() {
                 topology: GoalTopologyWrite::new(Vec::new(), Vec::new(), Vec::new()).unwrap(),
                 children: proxiima_core::verbs::goal_write::ChildGoalDrafts::new(vec![
                     ChildGoalDraft {
+                        prerequisites: proxiima_core::GoalPrerequisites::default(),
                         payload: GoalPayloadWrite::from_payload(
                             "private child title",
                             "private child progress",
@@ -572,6 +578,7 @@ async fn g4_guest_cannot_discover_open_child_on_achievement_or_abandonment() {
         .mark_goal_achieved(
             &guest_authz,
             &proxiima_core::GoalMarkAchievedRequest {
+                note: None,
                 owner,
                 prior_goal_id: parent_id,
                 authorship: GoalAuthorship::User,
@@ -591,7 +598,9 @@ async fn g4_guest_cannot_discover_open_child_on_achievement_or_abandonment() {
             &proxiima_core::GoalTransitionRequest {
                 owner,
                 prior_goal_id: parent_id,
-                transition: proxiima_core::verbs::goal_write::GoalTransitionKind::Abandon,
+                transition: proxiima_core::verbs::goal_write::GoalTransitionKind::Abandon {
+                    note: None,
+                },
                 authorship: GoalAuthorship::User,
                 request_id: IdempotencyKey::new("guest-abandon-parent").unwrap(),
                 author_self_perspective_id: None,
@@ -668,6 +677,7 @@ async fn g4_guest_cannot_create_decompose_edit_unrelated_or_change_motivation() 
                 topology: GoalTopologyWrite::new(Vec::new(), Vec::new(), Vec::new()).unwrap(),
                 children: proxiima_core::verbs::goal_write::ChildGoalDrafts::new(vec![
                     ChildGoalDraft {
+                        prerequisites: proxiima_core::GoalPrerequisites::default(),
                         payload: GoalPayloadWrite::from_payload(
                             "guest child",
                             "must not exist",
@@ -693,6 +703,7 @@ async fn g4_guest_cannot_create_decompose_edit_unrelated_or_change_motivation() 
         .modify_goal(
             &guest_authz,
             &EngineGoalModifyRequest {
+                prerequisites: None,
                 owner,
                 prior_goal_id: unrelated_id,
                 replacement: GoalPayloadWrite::from_payload(
@@ -719,6 +730,7 @@ async fn g4_guest_cannot_create_decompose_edit_unrelated_or_change_motivation() 
         .modify_goal(
             &guest_authz,
             &EngineGoalModifyRequest {
+                prerequisites: None,
                 owner,
                 prior_goal_id: parent_id,
                 replacement: GoalPayloadWrite::from_payload(

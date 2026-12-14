@@ -68,10 +68,17 @@ pub struct UnansweredSurroundings {
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct GoalSurroundingsOutput {
     pub goal: Uuid,
-    /// The Goal's children and bound work series. They are not pins, so they
-    /// are whole on every page and in no `nodes` or `edges` entry.
+    /// The Goal's children, bound work series and dependents. They are not
+    /// pins, so they are whole on every page and in no `nodes` or `edges`
+    /// entry.
     #[serde(flatten)]
     pub structure: GoalStructure,
+    /// The Goal series the Goal waits on before it starts, as
+    /// `proxiima://goal/{id}` reads them; not pins either.
+    // `Proxiima.Goals.prerequisiteRevision`.
+    pub prerequisites: Vec<String>,
+    /// Whether they let the Goal start now, as `proxiima://goal/{id}` reads it.
+    pub readiness: String,
     pub nodes: Vec<SurroundingsNode>,
     pub edges: Vec<SurroundingsEdge>,
     /// Distinct unreadable leaves on this page. Their ids, owners and kinds
@@ -292,13 +299,13 @@ async fn surroundings(
     } else {
         None
     };
-    project(ctx, root, read.structure, page, next_cursor).await
+    project(ctx, root, read, page, next_cursor).await
 }
 
 async fn project(
     ctx: &ToolCtx,
     root: EntityRef,
-    structure: GoalStructure,
+    read: super::goal_reads::GoalRead,
     mut page: WalkPage,
     next_cursor: Option<String>,
 ) -> Result<GoalSurroundingsOutput, ToolError> {
@@ -380,7 +387,9 @@ async fn project(
     unanswered.sort_by_key(|item| item.store);
     Ok(GoalSurroundingsOutput {
         goal: endpoint_id(root),
-        structure,
+        structure: read.structure,
+        prerequisites: read.goal.prerequisites,
+        readiness: read.goal.readiness,
         nodes,
         edges,
         unreadable,

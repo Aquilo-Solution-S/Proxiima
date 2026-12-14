@@ -19,6 +19,10 @@ pub(crate) struct ReadOnlyFake {
     pub(crate) searched_vectors: std::sync::Mutex<Vec<SearchedVectorRecord>>,
     pub(crate) inbound_pins_by_owner: std::collections::BTreeMap<OwnerId, Vec<crate::PinNode>>,
     pub(crate) neighbor_read_owners: std::sync::Mutex<Vec<Vec<OwnerId>>>,
+    /// The candidate links a Goal read names, and the Goal heads a read
+    /// returns by series.
+    pub(crate) goal_links: crate::verbs::query::GoalLinkRows,
+    pub(crate) goals: Vec<crate::verbs::query::GoalRow>,
 }
 
 #[async_trait::async_trait]
@@ -39,7 +43,7 @@ impl crate::MemoryReadPort for ReadOnlyFake {
         _scope: Option<&crate::OwnerScope>,
         _goal: uuid::Uuid,
     ) -> Result<crate::verbs::query::GoalLinkRows, crate::StorageError> {
-        Ok(crate::verbs::query::GoalLinkRows::default())
+        Ok(self.goal_links.clone())
     }
 
     fn store_number(&self) -> u16 {
@@ -59,12 +63,17 @@ impl crate::MemoryReadPort for ReadOnlyFake {
         &self,
         _scope: Option<&crate::OwnerScope>,
         _read_owners: &[OwnerId],
-        _req: &crate::verbs::query::QueryRequest,
+        req: &crate::verbs::query::QueryRequest,
         _schemas: &[crate::read_models::MemorySchemaSpec],
     ) -> Result<crate::verbs::query::QueryResponse, StorageError> {
         Ok(crate::verbs::query::QueryResponse {
             memories: Vec::new(),
-            goals: Vec::new(),
+            goals: self
+                .goals
+                .iter()
+                .filter(|goal| req.goal_handles.contains(&goal.handle))
+                .cloned()
+                .collect(),
             edges: Vec::new(),
             next_cursor: None,
         })

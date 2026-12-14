@@ -78,12 +78,44 @@ pub struct GoalItem {
     #[serde(with = "time::serde::rfc3339")]
     #[schemars(with = "String")]
     pub changed_at: time::OffsetDateTime,
-    /// Goals this one depends on (`<uuid>`), as declared on its own row.
+    /// Exact Goal versions this one depends on (`<uuid>`), as declared on its
+    /// own row; a decomposed child names its parent's version here. Not
+    /// `prerequisites`.
     pub dependencies: Vec<String>,
     /// The series this goal was split from by decompose, or null. A
-    /// prerequisite in `dependencies` is not this series.
+    /// version in `dependencies` is not this series.
     // `Proxiima.Goals.parentRevision`.
     pub parent_handle: Option<String>,
+    /// Goal series (`<uuid>` handles) this goal waits on before it starts,
+    /// in declared order: those the caller can read. A later version keeps
+    /// them until a modify replaces them. Read each with
+    /// `proxiima://goal/{id}`.
+    // `Proxiima.Goals.prerequisiteRevision`.
+    pub prerequisites: Vec<String>,
+    /// `Ready`, `Waiting` or `Blocked`: whether the prerequisites let the
+    /// goal start now, from their current heads. Only Achieved satisfies one;
+    /// an open one waits; an Abandoned or unreadable one blocks until a
+    /// modify removes or replaces it. Apart from `state`.
+    // `Proxiima.Goals.prerequisiteReadiness`.
+    pub readiness: String,
+    /// The Achieved goal's series (`<uuid>` handle) this goal follows up,
+    /// named when it was set and kept on every version; `null` when it
+    /// follows none or you cannot read that series. Read it with
+    /// `proxiima://goal/{id}`; it waits on nothing and grants nothing.
+    // `Proxiima.Goals.relationShown`.
+    pub follows: Option<String>,
+    /// What the write of this version did: its `kind`, with a pause's
+    /// `pending` and `reason` and an achieve's or abandon's `note`.
+    /// `unrecorded` for a version written before versions stored it. A note
+    /// is not evidence.
+    // `Proxiima.Goals.changeRecord`.
+    pub change: crate::GoalRevisionChange,
+    /// Whether you may mark this exact version (`goal`) achieved now: it is
+    /// the current head, Active or `InProgress`, every child is closed and
+    /// you hold the authority. `false` gives no reason. The write checks
+    /// again; another version needs its own answer.
+    // `Proxiima.Goals.completionOffered`.
+    pub may_mark_achieved: bool,
     /// The evidence in force at this version (`<uuid>`): the series'
     /// declarations replayed up to it, so a pause or a modify that omits
     /// evidence keeps it. One may be held by another store. Read each with
@@ -97,8 +129,9 @@ pub struct GoalItem {
 }
 
 /// What a goal's own row does not hold: the series it was decomposed into
-/// (`parent_handle`, not `dependencies`) and the series bound to it with
-/// `core_goal bind_work`. A goal that only depends on another is not its child.
+/// (`parent_handle`, not `dependencies`), the series bound to it with
+/// `core_goal bind_work`, and the goals that wait on it. A goal that only
+/// depends on another is not its child.
 /// Each list holds what the caller's ordinary Goal and memory reads return.
 #[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
 pub struct GoalStructure {
@@ -107,6 +140,12 @@ pub struct GoalStructure {
     /// Work series bound to the goal with `bind_work` that have a live version
     /// the caller can read.
     pub work: Vec<GoalLinkItem>,
+    /// Goals whose current version names this goal in `prerequisites`, that
+    /// the caller can read: the reverse of `prerequisites`.
+    pub dependents: Vec<GoalLinkItem>,
+    /// Goals that follow this one up, that the caller can read: the reverse
+    /// of `follows`.
+    pub follow_ups: Vec<GoalLinkItem>,
 }
 
 /// One linked series: its handle (`<uuid>`) and its head (`<uuid>`), the
@@ -132,6 +171,8 @@ impl From<crate::verbs::query::GoalLinks> for GoalStructure {
         Self {
             children: items(links.children),
             work: items(links.work),
+            dependents: items(links.dependents),
+            follow_ups: items(links.follow_ups),
         }
     }
 }
@@ -287,9 +328,10 @@ pub async fn list_goals(ctx: ToolCtx, args: ListGoalsArgs) -> Result<ListGoalsOu
 /// Read a Goal series' current head. `raw` names the series or any of its
 /// readable versions. Both Goal resources return the series as `handle`.
 /// Goal write results return it as `goal_handle` and the version as `handle`.
-/// Listed `dependencies` and Fact Goal references carry version ids.
-/// `children` and `work` name the series linked by `parent_handle` and by
-/// `bind_work`, each with its readable head.
+/// Listed `dependencies` and Fact Goal references carry version ids;
+/// `prerequisites` carry series handles. `children`, `work` and `dependents`
+/// name the series linked by `parent_handle`, by `bind_work` and by a
+/// prerequisite, each with its readable head.
 ///
 /// # Errors
 ///
@@ -444,6 +486,15 @@ fn project_goal(ctx: &ToolCtx, row: crate::verbs::query::GoalRow) -> GoalItem {
             .map(|id| id.into_inner().to_string())
             .collect(),
         parent_handle: row.parent_handle.map(|id| id.to_string()),
+        prerequisites: row
+            .prerequisites
+            .into_iter()
+            .map(|handle| handle.into_inner().to_string())
+            .collect(),
+        readiness: row.readiness.label().to_string(),
+        follows: row.follows.map(|handle| handle.into_inner().to_string()),
+        change: row.change,
+        may_mark_achieved: row.completion.may_mark_achieved(),
         evidence: row
             .evidence
             .into_iter()
@@ -548,6 +599,11 @@ mod tests {
                 motivated_by: Vec::new(),
                 evidence: Vec::new(),
                 parent_handle: None,
+                prerequisites: Vec::new(),
+                readiness: crate::GoalReadiness::Ready,
+                follows: None,
+                change: crate::GoalRevisionChange::Unrecorded,
+                completion: crate::GoalCompletion::undecided(),
                 set_at: time::OffsetDateTime::UNIX_EPOCH,
                 changed_at: time::OffsetDateTime::UNIX_EPOCH,
             })
@@ -595,6 +651,11 @@ mod tests {
                     motivated_by: Vec::new(),
                     evidence: Vec::new(),
                     parent_handle: None,
+                    prerequisites: Vec::new(),
+                    readiness: crate::GoalReadiness::Ready,
+                    follows: None,
+                    change: crate::GoalRevisionChange::Unrecorded,
+                    completion: crate::GoalCompletion::undecided(),
                     set_at: time::OffsetDateTime::UNIX_EPOCH,
                     changed_at: time::OffsetDateTime::UNIX_EPOCH,
                 },
@@ -602,6 +663,8 @@ mod tests {
             structure: crate::verbs::query::GoalLinks {
                 children: vec![link(5, 7)],
                 work: vec![link(6, 8)],
+                dependents: vec![link(9, 10)],
+                follow_ups: vec![link(11, 12)],
             }
             .into(),
         };
@@ -615,6 +678,15 @@ mod tests {
         };
         assert_eq!(wire["children"], entry(5, 7));
         assert_eq!(wire["work"], entry(6, 8));
+        assert_eq!(wire["dependents"], entry(9, 10));
+        assert_eq!(wire["follow_ups"], entry(11, 12));
+        assert_eq!(wire["prerequisites"], serde_json::json!([]));
+        assert_eq!(wire["readiness"], "Ready");
+        assert_eq!(wire["follows"], serde_json::Value::Null);
+        // A version stored before versions recorded their change says so.
+        assert_eq!(wire["change"], serde_json::json!({ "kind": "unrecorded" }));
+        // An answer nobody decided offers nothing.
+        assert_eq!(wire["may_mark_achieved"], false);
     }
 
     #[test]
