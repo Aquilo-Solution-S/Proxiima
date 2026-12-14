@@ -190,6 +190,76 @@ async fn get(url: &str) -> TestResult<reqwest::Response> {
     Ok(reqwest::Client::new().get(url).send().await?)
 }
 
+/// The link's lifetime, measured on the link's own signing time
+/// (`X-Amz-Date`, whole seconds) rather than on the caller's clock: the
+/// server reads its clock after the caller read its own, and truncates it to
+/// the second, so `expires_at - asked_at` is `300 s` plus however many whole
+/// seconds the server's clock sits past the caller's. The window holds when
+/// the link is signed during the call, lives `X-Amz-Expires` = 300 s, and
+/// the answered `expires_at` is the end of that signed window.
+fn assert_link_window(
+    read_url: &str,
+    expires_at: OffsetDateTime,
+    asked_at: OffsetDateTime,
+    answered_at: OffsetDateTime,
+) -> TestResult {
+    let query: HashMap<_, _> = reqwest::Url::parse(read_url)?
+        .query_pairs()
+        .into_owned()
+        .collect();
+    let format = time::format_description::parse_borrowed::<2>(
+        "[year][month][day]T[hour][minute][second]Z",
+    )?;
+    let signed_at =
+        time::PrimitiveDateTime::parse(query.get("X-Amz-Date").ok_or("X-Amz-Date")?, &format)?
+            .assume_utc();
+    let lifetime =
+        time::Duration::seconds(query.get("X-Amz-Expires").ok_or("X-Amz-Expires")?.parse()?);
+    if lifetime != time::Duration::seconds(300) {
+        return Err(format!("a link lives at most 300 s, signed for {lifetime}").into());
+    }
+    if expires_at != signed_at + lifetime {
+        return Err(format!(
+            "expires_at {expires_at} is not the signed window's end {signed_at} + {lifetime}"
+        )
+        .into());
+    }
+    if signed_at < asked_at.replace_nanosecond(0)? || signed_at > answered_at {
+        return Err(
+            format!("signed at {signed_at}, outside the call {asked_at}..{answered_at}").into(),
+        );
+    }
+    Ok(())
+}
+
+/// Planted clocks across a second boundary: the caller reads `08:00:00.9`,
+/// the server reads `08:00:01.1` and signs at `08:00:01`. The caller-clock
+/// span, `expires_at - asked_at`, is then 300.1 s and the old assertion
+/// fails on a correct link; the link's own window passes, and a link whose
+/// answered expiry disagrees with its signature, or that lives longer, does
+/// not.
+#[test]
+fn the_lifetime_is_measured_on_the_links_own_signing_time() {
+    let at = |seconds, millis| {
+        OffsetDateTime::from_unix_timestamp(1_800_000_000 + i64::from(seconds)).unwrap()
+            + time::Duration::milliseconds(millis)
+    };
+    let (asked_at, answered_at) = (at(0, 900), at(1, 200));
+    let expires_at = at(301, 0);
+    let url = |expires: u32| {
+        format!("https://files.example/b/k?X-Amz-Date=20270115T080001Z&X-Amz-Expires={expires}")
+    };
+
+    assert!(
+        expires_at - asked_at > time::Duration::seconds(300),
+        "the old caller-clock measure fails on this correct link"
+    );
+    assert_link_window(&url(300), expires_at, asked_at, answered_at).unwrap();
+    assert!(assert_link_window(&url(300), at(302, 0), asked_at, answered_at).is_err());
+    assert!(assert_link_window(&url(301), at(302, 0), asked_at, answered_at).is_err());
+    assert!(assert_link_window(&url(300), expires_at, at(2, 0), at(3, 0)).is_err());
+}
+
 /// A forwarded reader of the Group gets one signed GET of the cited file on
 /// the public endpoint; the GET returns the uploaded bytes as a download;
 /// the answer names the expiry, at most the ledger's lifetime away, and the
@@ -225,6 +295,7 @@ async fn a_forwarded_reader_gets_one_signed_download_of_the_cited_file() {
 
         let asked_at = OffsetDateTime::now_utc();
         let answer = ask(&client, &base, &reader, &session, cited, group).await?;
+        let answered_at = OffsetDateTime::now_utc();
         let link = link_of(answer.as_ref())?;
         assert_eq!(link["filename"], "page.html", "{link}");
         assert_eq!(link["mime"], "text/html", "{link}");
@@ -232,12 +303,9 @@ async fn a_forwarded_reader_gets_one_signed_download_of_the_cited_file() {
         let expires_at =
             OffsetDateTime::parse(link["expires_at"].as_str().ok_or("expires_at")?, &Rfc3339)?;
         assert!(expires_at > asked_at, "{link}");
-        assert!(
-            expires_at - asked_at <= time::Duration::seconds(300),
-            "a link lives at most 300 s: {link}"
-        );
 
         let read_url = link["read_url"].as_str().ok_or("read_url")?;
+        assert_link_window(read_url, expires_at, asked_at, answered_at)?;
         let url = reqwest::Url::parse(read_url)?;
         let public = reqwest::Url::parse(&std::env::var("PROXIIMA_S3_ENDPOINT_URL")?)?;
         assert_eq!(url.origin(), public.origin(), "on the public endpoint");
