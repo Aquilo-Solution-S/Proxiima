@@ -327,7 +327,7 @@ inductive SystemPower where
   | ownerInverse
   /-- Act through a lane whose signature takes the witness itself. -/
   | operate
-  /-- Judge a keyed write's replay keys (a request key, a Fact receipt key, a Goal create's request id) among every writer's: the witness's and a bearer's alike. Without it they are judged among the keys of contexts sealed without it alone, those of every context sealer this engine's witness issues and of every clone of one, across boots: such a write replays only such an entry, and a conflict it meets names only such an entry. No writer's own key takes the shape of a context sealer's derived key, so none claims one beforehand, and a schema evolution claims a Fact's new receipt key in the space its stored key was written in. -/
+  /-- Judge a keyed write's replay keys (a request key, a Fact receipt key, a Goal create's request id) among every writer's: the witness's and a bearer's alike. Without it they are judged among the keys of contexts sealed without it alone, those of every context sealer this engine's witness issues and of every clone of one, across boots: such a write replays only such an entry, and a conflict it meets names only such an entry. No writer's own key takes the shape of a context sealer's derived key, so none claims one beforehand, and a schema evolution claims a migrated entry's new replay key in the space its stored key was written in (a Fact's new receipt key, a request's remapped fingerprint row). -/
   | sharedKeys
   deriving DecidableEq
 

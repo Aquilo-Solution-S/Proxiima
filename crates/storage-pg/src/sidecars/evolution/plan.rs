@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use proxiima_core::spiice::SchemaRef;
 use proxiima_core::verbs::fact_ingest::FactWriteCommand;
 use proxiima_core::verbs::goal_write::{GoalPayloadWrite, GoalState};
-use proxiima_core::verbs::idempotency::evolved_receipt;
+use proxiima_core::verbs::idempotency::{FingerprintRemap, evolved_receipt};
 use proxiima_core::{
     AbstractionPayload, EntityKind, FactPayload, GoalId, MemoryId, OwnerId, PerspectivePayload,
     SidecarPayload, StorageError,
@@ -226,9 +226,9 @@ pub struct MigrationPlan {
     pub(crate) goals: Vec<GoalTarget>,
     pub(crate) blobs: Vec<BlobTarget>,
     pub(crate) mappings: HashMap<Uuid, IdentityMapping>,
-    /// Explicit old/new tool fingerprint pairs. Raw business arguments are
+    /// Explicit request fingerprint remaps. Raw business arguments are
     /// intentionally absent from core's durable request ledger.
-    pub(crate) fingerprints: Vec<(String, String, String)>,
+    pub(crate) fingerprints: Vec<FingerprintRemap>,
 }
 
 impl MigrationPlan {
@@ -476,16 +476,13 @@ impl MigrationPlan {
     ) -> Result<(), StorageError> {
         self.map(source.id(), primary, additional.to_vec())
     }
-    /// Supply an explicitly reconstructed tool fingerprint when its argument
-    /// encoding changes. The runner requires the old ledger entry to exist.
-    pub fn map_request_fingerprint(
-        &mut self,
-        source: impl Into<String>,
-        old: impl Into<String>,
-        new: impl Into<String>,
-    ) {
-        self.fingerprints
-            .push((source.into(), old.into(), new.into()));
+    /// Supply an explicitly reconstructed request fingerprint when its
+    /// argument encoding changes. The runner adds the new row beside each old
+    /// one in the key space it was written in ([`FingerprintRemap`]), and
+    /// refuses the evolution when no old row exists or one names a record
+    /// outside this migration.
+    pub fn map_request_fingerprint(&mut self, remap: FingerprintRemap) {
+        self.fingerprints.push(remap);
     }
 }
 

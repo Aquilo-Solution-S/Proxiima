@@ -146,8 +146,6 @@ async fn memory_replay(
     input: &MigrationInput,
     plan: &MigrationPlan,
 ) -> Result<(), StorageError> {
-    const SOURCE_PREFIX: &str = proxiima_core::ledger!(Proxiima.Admission.requestSourcePrefix);
-    const ROW_PREFIX: &str = proxiima_core::ledger!(Proxiima.Admission.fingerprintRowPrefix);
     for source in &input.memories {
         let mapping = &plan.mappings[&source.id().into_inner()];
         sqlx::query("UPDATE proxiima_core.ingest_keys SET t=$1 WHERE t=$2 AND owner_id=$3")
@@ -163,24 +161,32 @@ async fn memory_replay(
             claim_key(tx, input.owner, source, key, target.id).await?;
         }
     }
-    for (source, old, new) in &plan.fingerprints {
-        if !source.starts_with(SOURCE_PREFIX)
-            || !old.starts_with(ROW_PREFIX)
-            || !new.starts_with(ROW_PREFIX)
-        {
-            return Err(refused(
-                "a request fingerprint migration must name the request ledger's f: keys",
-            ));
+    for remap in &plan.fingerprints {
+        let source = remap.source();
+        let mut held = false;
+        for (old, new) in remap.rows() {
+            let id: Option<Uuid> = sqlx::query_scalar(
+                "SELECT t FROM proxiima_core.ingest_keys
+                  WHERE owner_id=$1 AND source_id=$2 AND ingest_key=$3",
+            )
+            .bind(input.owner.into_inner())
+            .bind(&source)
+            .bind(&old)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(map_err)?;
+            let Some(id) = id else { continue };
+            if !plan.memories.iter().any(|target| target.id == id) {
+                return Err(refused(
+                    "request fingerprint names a record outside this migration",
+                ));
+            }
+            claim_key(tx, input.owner, &source, &new, id).await?;
+            held = true;
         }
-        let id:Option<Uuid>=sqlx::query_scalar("SELECT t FROM proxiima_core.ingest_keys WHERE owner_id=$1 AND source_id=$2 AND ingest_key=$3")
-            .bind(input.owner.into_inner()).bind(source).bind(old).fetch_optional(&mut **tx).await.map_err(map_err)?;
-        let id = id.ok_or_else(|| refused("declared old request fingerprint is absent"))?;
-        if !plan.memories.iter().any(|target| target.id == id) {
-            return Err(refused(
-                "request fingerprint names a record outside this migration",
-            ));
+        if !held {
+            return Err(refused("declared old request fingerprint is absent"));
         }
-        claim_key(tx, input.owner, source, new, id).await?;
     }
     Ok(())
 }
