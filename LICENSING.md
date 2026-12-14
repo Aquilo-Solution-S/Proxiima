@@ -78,7 +78,7 @@ External contributions to this repository require signing the
 as part of open-source and commercial offerings. Mechanism:
 
 1. Automated [CLA Assistant workflow](.github/workflows/cla-assistant.yml) on
-   external pull requests
+   pull requests from forks
 2. CLA text: [`.github/cla/CLA.md`](.github/cla/CLA.md) (you retain your
    copyright and grant Aquilo Solution.S GmbH a non-exclusive, irrevocable
    license, including relicensing rights)

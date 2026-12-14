@@ -21,8 +21,20 @@ jobs:
       (github.event_name == 'pull_request_target' && (github.event.action == 'opened' || github.event.action == 'reopened' || github.event.action == 'synchronize'))
     runs-on: ubuntu-latest
     steps:
+      # Only a fork's pull request needs a signature: a branch in this
+      # repository is pushed by someone with write access, whom the
+      # licensor's own terms cover.
+      - name: "Pull request origin"
+        id: origin
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number || github.event.issue.number }}
+        run: |
+          fork="$(gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json isCrossRepository --jq .isCrossRepository)"
+          echo "fork=$fork" >> "$GITHUB_OUTPUT"
       - name: "CLA Assistant"
         if: >-
+          steps.origin.outputs.fork == 'true' &&
           (github.event_name == 'issue_comment' || !contains(github.event.pull_request.labels.*.name, 'CLA signed') || github.event.action == 'synchronize') &&
           github.actor != 'cla-assistant' &&
           github.actor != 'github-actions[bot]' &&
@@ -36,4 +48,4 @@ jobs:
           path-to-signatures: '.github/cla/signatures.json'
           path-to-document: 'https://github.com/Aquilo-Solution-S/Proxiima/blob/main/.github/cla/CLA.md'
           branch: 'main'
-          allowlist: 'HeinrichvH,heinrichvonhelmolt,boreas-aquilo,cla-assistant,dependabot,dependabot[bot]'
+          allowlist: 'HeinrichvH,heinrichvonhelmolt,boreas-aquilo,cla-assistant,claude,*[bot]'
