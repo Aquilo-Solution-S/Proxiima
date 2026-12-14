@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use proxiima_core::spiice::SchemaRef;
 use proxiima_core::verbs::fact_ingest::FactWriteCommand;
 use proxiima_core::verbs::goal_write::{GoalPayloadWrite, GoalState};
+use proxiima_core::verbs::idempotency::evolved_receipt;
 use proxiima_core::{
     AbstractionPayload, EntityKind, FactPayload, GoalId, MemoryId, OwnerId, PerspectivePayload,
     SidecarPayload, StorageError,
@@ -292,7 +293,10 @@ impl MigrationPlan {
         Ok(MemoryId::new(id))
     }
     /// Stage a target Fact, deriving its replay key through the ordinary typed
-    /// Fact constructor. The occurrence time and attribution come from source.
+    /// Fact constructor, in the key space the source's stored key was written
+    /// in, so a context sealer's Fact keeps a sealer key
+    /// ([`evolved_receipt`]). The occurrence time and attribution come from
+    /// source.
     /// # Errors
     ///
     /// Returns an error when the source is not a Fact or the admission clock is exhausted.
@@ -306,9 +310,15 @@ impl MigrationPlan {
         if source.kind() != EntityKind::Fact {
             return Err(refused("schema migration cannot change a memory's layer"));
         }
-        let key =
-            source.row.source_id.as_ref().and_then(|source_id| {
-                FactWriteCommand::from_payload(source_id, &payload).ingest_key
+        let row = &source.row;
+        let key = row
+            .source_id
+            .as_ref()
+            .zip(row.ingest_key.as_deref())
+            .and_then(|(source_id, stored)| {
+                FactWriteCommand::from_payload(source_id, &payload)
+                    .ingest_key
+                    .map(|receipt| evolved_receipt(stored, receipt))
             });
         self.memory(source, SidecarPayload::fact(payload), key, placement, pins)
     }

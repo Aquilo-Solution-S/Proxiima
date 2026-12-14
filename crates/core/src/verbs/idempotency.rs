@@ -379,6 +379,17 @@ impl KeySpace {
     }
 }
 
+/// A schema evolution's receipt key `receipt` for the target of a Fact
+/// whose stored receipt key is `stored`, in the key space `stored` was
+/// written in: a context sealer's Fact keeps a sealer key, so after the
+/// evolution it still replays only for a context sealer, and it claims no
+/// key a shared Fact of the same content claims
+/// (`Proxiima.Authentication.systemHoldGrants` at `sharedKeys`).
+#[must_use]
+pub fn evolved_receipt(stored: &str, receipt: String) -> String {
+    KeySpace::of_stored(stored).receipt(receipt)
+}
+
 /// What a context sealer's key is derived for. Each is a BLAKE3
 /// key-derivation context of its own.
 #[derive(Debug, Clone, Copy)]
@@ -733,6 +744,19 @@ mod tests {
         assert_ne!(goal, key);
         assert!(goal.as_str().chars().count() <= IdempotencyKey::MAX_CHARS);
         assert_eq!(KeySpace::of_stored(goal.as_str()), KeySpace::ContextSealer);
+    }
+
+    /// A schema evolution claims a Fact's new receipt key in the space its
+    /// stored key records.
+    #[test]
+    fn an_evolved_receipt_stays_in_its_key_space() {
+        let receipt = "new".to_string();
+        assert_eq!(evolved_receipt("old", receipt.clone()), receipt);
+        let sealed = KeySpace::ContextSealer.receipt("old".into());
+        assert_eq!(
+            evolved_receipt(&sealed, receipt.clone()),
+            KeySpace::ContextSealer.receipt(receipt)
+        );
     }
 
     /// No writer's own key takes a context sealer's shape, so none claims a
