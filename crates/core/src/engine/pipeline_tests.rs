@@ -10,7 +10,7 @@ use crate::error::ErrorCode;
 use crate::error::ProtocolError;
 use crate::{GroupId, MemoryId, OwnerId, OwnerRoles, SpiiceRegistry, UserId};
 
-use super::Engine;
+use super::{Engine, Naming};
 
 type ResolvedAuthz = AuthzContext;
 
@@ -150,14 +150,18 @@ async fn every_gate_follows_the_role_limit() {
         for kind in MemoryKind::ALL {
             let read = engine.authorize_owner_read(&authz, &group, kind).await;
             assert_eq!(read.is_ok(), role.may_read(kind), "{role:?} read {kind:?}");
-            let write = engine.authorize_write(&authz, &group, kind).await;
+            let write = engine
+                .authorize_write(&authz, &group, kind, Naming::NewEntries)
+                .await;
             assert_eq!(
                 write.is_ok(),
                 role.may_write(kind),
                 "{role:?} write {kind:?}"
             );
         }
-        let goal_work = engine.authorize_goal_work(&authz, &group).await;
+        let goal_work = engine
+            .authorize_goal_work(&authz, &group, Naming::NewEntries)
+            .await;
         assert_eq!(goal_work.is_ok(), role.works_goals(), "{role:?} Goal work");
         let admin = engine.authorize_owner_admin(&authz, &group).await;
         assert_eq!(admin.is_ok(), role.administers(), "{role:?} owner admin");
@@ -176,7 +180,7 @@ async fn authorize_write_allows_self_editor() {
     let authz = granted_context(&p);
 
     let permit = engine
-        .authorize_write(&authz, &p, MemoryKind::Perspective)
+        .authorize_write(&authz, &p, MemoryKind::Perspective, Naming::NewEntries)
         .await
         .expect("the personal owner writes every kind");
 
@@ -219,12 +223,13 @@ async fn a_system_context_writes_only_when_for_system_built_it() {
     );
 
     // `Proxiima.Authentication.systemHoldGrants`: the witness's context
-    // sealer seals a System write too.
+    // sealer seals a System write too, of new entries.
     let permit = engine
-        .authorize_owner_write(
+        .authorize_write(
             &authority.context_sealer().for_system(roles.clone()),
             &owner,
             MemoryKind::Fact,
+            Naming::NewEntries,
         )
         .await
         .expect("the witness's context sealer seals a System write");
@@ -305,7 +310,7 @@ async fn a_context_sealers_context_reads_nothing_and_administers_no_owner() {
         .await
         .expect("the witness's context administers");
     engine
-        .authorize_goal_work(&from_sealer, &group)
+        .authorize_goal_work(&from_sealer, &group, Naming::NewEntries)
         .await
         .expect("a context sealer's context does Goal work");
 
@@ -343,7 +348,7 @@ async fn authorize_write_denies_viewer_for_editor() {
     let authz = member_context(&p, g1, Relation::Viewer);
 
     let err = engine
-        .authorize_write(&authz, &g1_owner, MemoryKind::Fact)
+        .authorize_write(&authz, &g1_owner, MemoryKind::Fact, Naming::NewEntries)
         .await
         .expect_err("a viewer writes nothing");
 
@@ -359,7 +364,12 @@ async fn authorize_write_allows_editor_member_for_group() {
     let authz = member_context(&p, g1, Relation::Editor);
 
     let permit = engine
-        .authorize_write(&authz, &g1_owner, MemoryKind::Perspective)
+        .authorize_write(
+            &authz,
+            &g1_owner,
+            MemoryKind::Perspective,
+            Naming::NewEntries,
+        )
         .await
         .expect("an editor writes Perspectives");
 
@@ -375,7 +385,7 @@ async fn authorize_write_veto_denies() {
     let authz = granted_context(&p);
 
     let err = engine
-        .authorize_write(&authz, &p, MemoryKind::Fact)
+        .authorize_write(&authz, &p, MemoryKind::Fact, Naming::NewEntries)
         .await
         .expect_err("veto should deny otherwise-allowed write");
 
@@ -390,7 +400,7 @@ async fn authorize_write_refuses_a_context_without_access() {
     let authz = crate::test_fixtures::no_access_context();
 
     let err = engine
-        .authorize_write(&authz, &p, MemoryKind::Fact)
+        .authorize_write(&authz, &p, MemoryKind::Fact, Naming::NewEntries)
         .await
         .expect_err("a context without access should reject write authorization");
 
@@ -731,4 +741,103 @@ async fn observer_records_allowed_and_denied_outcomes() {
         *outcomes.lock().expect("recorder lock"),
         vec![AuthzOutcome::Allowed, AuthzOutcome::DeniedGrant],
     );
+}
+
+/// `Proxiima.Authentication.systemHoldGrants` at `cite`: a context sealer's
+/// write of new entries passes, and each write gate refuses one that names
+/// committed state, by its caller's naming or by a read set on the context,
+/// with the citation refusal. These storage ports refuse every call, so the
+/// refusal comes before storage is asked. The witness's context names the
+/// same state at the same roles.
+#[tokio::test]
+async fn a_context_sealers_write_names_no_committed_state() {
+    let (engine, authority) = Engine::new_with_system_authority_or_panic_for_tests(
+        SpiiceRegistry::new().freeze_or_panic_for_tests(),
+        crate::StoragePorts::rejecting_for_tests(),
+    );
+    let group = group_owner();
+    let roles =
+        OwnerRoles::for_subject(UserId::new(uuid::Uuid::now_v7()), [(group, Role::admin())])
+            .expect("roles");
+    let witness = AuthzContext::for_system(&authority, roles.clone());
+    let from_sealer = authority.context_sealer().for_system(roles);
+    let cite = super::SEALER_CITES_NOTHING;
+    engine
+        .authorize_write(&from_sealer, &group, MemoryKind::Fact, Naming::NewEntries)
+        .await
+        .expect("a context sealer's context writes a new Fact");
+
+    let pins = || {
+        crate::ReadSet::new([crate::ReadPin::Local {
+            memory: MemoryId::new(uuid::Uuid::now_v7()),
+            space: group,
+        }])
+        .expect("one pin")
+    };
+    let sealer_pinned = from_sealer.clone().with_read_set(pins()).expect("bound");
+    let witness_pinned = witness.clone().with_read_set(pins()).expect("bound");
+    for (refused, what) in [
+        (
+            engine
+                .authorize_write(&from_sealer, &group, MemoryKind::Fact, Naming::Committed)
+                .await
+                .map(drop),
+            "committed state",
+        ),
+        (
+            engine
+                .authorize_write_limit(&from_sealer, &group)
+                .await
+                .map(drop),
+            "a forget, restore or backfill",
+        ),
+        (
+            engine
+                .authorize_owner_write(&from_sealer, &group, MemoryKind::Fact)
+                .await
+                .map(drop),
+            "a spiice contract's permit",
+        ),
+        (
+            engine
+                .authorize_goal_work(&from_sealer, &group, Naming::Committed)
+                .await
+                .map(drop),
+            "a Goal request that cites",
+        ),
+        (
+            engine
+                .authorize_write(&sealer_pinned, &group, MemoryKind::Fact, Naming::NewEntries)
+                .await
+                .map(drop),
+            "a write with a read set",
+        ),
+        (
+            engine
+                .authorize_goal_work(&sealer_pinned, &group, Naming::NewEntries)
+                .await
+                .map(drop),
+            "Goal work with a read set",
+        ),
+        (engine.admit_system_citation(&from_sealer), "a remote pin"),
+    ] {
+        assert_eq!(refusal(refused, what), cite, "{what}");
+    }
+    engine
+        .authorize_write(&witness, &group, MemoryKind::Fact, Naming::Committed)
+        .await
+        .expect("the witness's context names committed state");
+    engine
+        .authorize_write_limit(&witness, &group)
+        .await
+        .expect("the witness's context forgets");
+    engine
+        .authorize_write(
+            &witness_pinned,
+            &group,
+            MemoryKind::Fact,
+            Naming::NewEntries,
+        )
+        .await
+        .expect("the witness's context writes with a read set");
 }

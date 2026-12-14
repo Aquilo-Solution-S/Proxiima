@@ -1,4 +1,5 @@
 use super::Engine;
+use super::pipeline::Naming;
 use crate::authz::hooks::GoalCollaborationChange;
 use crate::authz::{AuthzContext, AuthzInput, AuthzOperation, AuthzOutcome};
 use crate::error::ProtocolError;
@@ -49,7 +50,7 @@ impl Engine {
         }
         let destination = match request.destination {
             crate::MemoryDestination::Owner(owner) => crate::ForkDestinationPermit::Owner(
-                self.authorize_write(authz, &owner, kind)
+                self.authorize_write(authz, &owner, kind, Naming::Committed)
                     .await?
                     .into_owner_write(),
             ),

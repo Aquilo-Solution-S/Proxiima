@@ -324,14 +324,18 @@ pub struct SystemAuthorityBinding(uuid::Uuid);
 /// reads no memory or Goal and changes no membership, transfer, group move
 /// or Goal sharing.
 ///
-/// Its writes create entries and cite or revise none. A write that names a
-/// committed entry it must read is refused at that read: a Fact's
-/// references, a derived memory's sources or revision prior, a Goal's
-/// motivations, local evidence or author Perspective, and an edge to a Goal.
-/// So a derived memory it writes stands on entries the same unit of work
-/// wrote. It does Goal work on an owner's Goals at the roles it was sealed
-/// with: it creates them, and it transitions and modifies them, which reads
-/// no prior (`Proxiima.Authentication.SystemPower`'s `cite`).
+/// Its writes create entries and cite or revise none. A write that names
+/// committed state is refused before storage is asked, so an absent id is
+/// refused as a present one is. That covers a Fact's references, a cited
+/// object named by reference, a derived memory's sources, revision prior or
+/// other-store pins, a Goal's motivations, dependencies, evidence or author
+/// Perspective, an edge to a Goal, and a read set bound on the context. It
+/// also covers a forget, a restore or an embedding backfill, a sidecar or
+/// series-head read, a source cursor and host state. So a derived memory it
+/// writes stands on entries the same unit of work wrote. It does Goal work
+/// on an owner's Goals at the roles it was sealed with: it creates them, and
+/// it transitions and modifies them, which reads no prior
+/// (`Proxiima.Authentication.SystemPower`'s `cite`).
 ///
 /// Owner export, import and erase, group-admin bootstrap
 /// and operator maintenance refuse it too, because they take a System

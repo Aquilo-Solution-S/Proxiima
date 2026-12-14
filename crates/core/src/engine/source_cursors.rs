@@ -1,6 +1,9 @@
 use std::time::Duration;
 
-use super::{Engine, pipeline::WritePermit};
+use super::{
+    Engine,
+    pipeline::{Naming, WritePermit},
+};
 use crate::MemoryKind;
 use crate::authz::AuthzContext;
 use crate::error::ProtocolError;
@@ -23,7 +26,9 @@ impl Engine {
         source: &str,
     ) -> Result<Option<Cursor>, ProtocolError> {
         // `Proxiima.Admission.cursorRequiresFactWrite`.
-        let permit = self.authorize_write(authz, owner, MemoryKind::Fact).await?;
+        let permit = self
+            .authorize_write(authz, owner, MemoryKind::Fact, Naming::Committed)
+            .await?;
         self.load_source_cursor_authorized(&permit, source).await
     }
 
@@ -57,7 +62,9 @@ impl Engine {
         source: &str,
         cursor: &Cursor,
     ) -> Result<(), ProtocolError> {
-        let permit = self.authorize_write(authz, owner, MemoryKind::Fact).await?;
+        let permit = self
+            .authorize_write(authz, owner, MemoryKind::Fact, Naming::Committed)
+            .await?;
         self.store_source_cursor_authorized(&permit, source, cursor)
             .await
     }

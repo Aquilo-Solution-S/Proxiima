@@ -3,6 +3,7 @@
 use super::Engine;
 use super::embeddings::WriteRouteGuard;
 use super::memory_authoring::PreparedDerived;
+use super::pipeline::Naming;
 use crate::MemoryKind;
 use crate::authz::ToolEffect;
 use crate::authz::{AuthzContext, SystemAuthority, SystemAuthorityBinding};
@@ -708,7 +709,11 @@ impl<'a> UnitOfWork<'a> {
             let session = match &self.authorization {
                 UnitAuthorization::GoalWork { authz, owner, goal } => {
                     let (authz, owner, goal) = (*authz, *owner, *goal);
-                    let permit = self.engine.authorize_goal_work(authz, &owner).await?;
+                    // A Goal work unit works its Goal; what it writes is new.
+                    let permit = self
+                        .engine
+                        .authorize_goal_work(authz, &owner, Naming::NewEntries)
+                        .await?;
                     self.engine
                         .validate_write_permit(permit.owner_write_permit())?;
                     let session = factory
@@ -937,7 +942,7 @@ impl<'a> UnitOfWork<'a> {
     ) -> Result<Vec<serde_json::Value>, ProtocolError> {
         let write_permit = self
             .engine
-            .authorize_write(self.authz()?, &owner, MemoryKind::Fact)
+            .authorize_write(self.authz()?, &owner, MemoryKind::Fact, Naming::Committed)
             .await?;
         // `Proxiima.Admission.sidecarPreconditionOrder`.
         self.exclusive_session(key)
@@ -970,7 +975,7 @@ impl<'a> UnitOfWork<'a> {
     ) -> Result<Option<MemoryId>, ProtocolError> {
         let write_permit = self
             .engine
-            .authorize_write(self.authz()?, &owner, MemoryKind::Fact)
+            .authorize_write(self.authz()?, &owner, MemoryKind::Fact, Naming::Committed)
             .await?;
         self.ensure_session()
             .await?
@@ -1016,7 +1021,7 @@ impl<'a> UnitOfWork<'a> {
                 let owner = command.owner();
                 let permit = self
                     .engine
-                    .authorize_write(*authz, &owner, MemoryKind::Fact)
+                    .authorize_write(*authz, &owner, MemoryKind::Fact, Naming::Committed)
                     .await?;
                 self.engine
                     .validate_write_permit(permit.owner_write_permit())?;
@@ -1159,7 +1164,7 @@ impl<'a> UnitOfWork<'a> {
         let authz = self.authz()?;
         let permit = self
             .engine
-            .authorize_write(authz, &spec.owner, MemoryKind::Fact)
+            .authorize_write(authz, &spec.owner, MemoryKind::Fact, Naming::NewEntries)
             .await?;
         self.ingest_fact_permitted(authz, permit, spec).await
     }
@@ -1312,7 +1317,15 @@ impl<'a> UnitOfWork<'a> {
     {
         let permit = self
             .engine
-            .authorize_goal_work(self.authz()?, &request.owner)
+            .authorize_goal_work(
+                self.authz()?,
+                &request.owner,
+                super::goal_write::topology_naming(
+                    &request.topology,
+                    request.author_self_perspective_id,
+                    &self.written,
+                ),
+            )
             .await?;
         let request = self.engine.normalize_goal_request(request)?;
         self.create_goal_payload_authorized(request, None, &permit)
@@ -1327,7 +1340,15 @@ impl<'a> UnitOfWork<'a> {
     ) -> Result<GoalWriteOutcome, ProtocolError> {
         let permit = self
             .engine
-            .authorize_goal_work(self.authz()?, &req.owner)
+            .authorize_goal_work(
+                self.authz()?,
+                &req.owner,
+                super::goal_write::topology_naming(
+                    &req.topology,
+                    req.author_self_perspective_id,
+                    &self.written,
+                ),
+            )
             .await?;
         let req = super::GoalCreatePayloadWriteRequest {
             payload: self.engine.normalize_payload_write(req.payload)?,
@@ -1348,7 +1369,15 @@ impl<'a> UnitOfWork<'a> {
     ) -> Result<Option<GoalWriteOutcome>, ProtocolError> {
         let permit = self
             .engine
-            .authorize_goal_work(self.authz()?, &req.owner)
+            .authorize_goal_work(
+                self.authz()?,
+                &req.owner,
+                super::goal_write::topology_naming(
+                    &req.topology,
+                    req.author_self_perspective_id,
+                    &self.written,
+                ),
+            )
             .await?;
         let req = super::GoalCreatePayloadWriteRequest {
             payload: self.engine.normalize_payload_write(req.payload.clone())?,
@@ -1975,7 +2004,9 @@ impl GoalWorkUnitOfWork<'_> {
             ));
         }
         let engine = self.inner.engine;
-        let permit = engine.authorize_goal_work(authz, &owner).await?;
+        let permit = engine
+            .authorize_goal_work(authz, &owner, Naming::NewEntries)
+            .await?;
         engine.validate_write_permit(permit.owner_write_permit())?;
         let descriptor = engine
             .storage()
@@ -2004,7 +2035,9 @@ impl GoalWorkUnitOfWork<'_> {
             self.incomplete = true;
             for fact in facts {
                 // `Causa.request_may_write_goal_work`.
-                let permit = engine.authorize_goal_work(authz, &owner).await?;
+                let permit = engine
+                    .authorize_goal_work(authz, &owner, Naming::NewEntries)
+                    .await?;
                 written.push(
                     self.inner
                         .ingest_fact_permitted(authz, permit, fact)

@@ -1,5 +1,6 @@
 use super::Engine;
 use super::embeddings::WriteRouteGuard;
+use super::pipeline::Naming;
 use crate::MemoryKind;
 use crate::SchemaVersion;
 use crate::authz::EngineAuthority;
@@ -117,7 +118,7 @@ impl Engine {
         // `Proxiima.Admission.factOwnerOrder`.
         let owner = self.single_fact_write_owner(authority)?;
         let permit = self
-            .authorize_write(authority, &owner, MemoryKind::Fact)
+            .authorize_write(authority, &owner, MemoryKind::Fact, Naming::NewEntries)
             .await?;
         self.authorize_fact_ingest_permitted_visible(
             authority,
@@ -226,7 +227,7 @@ impl Engine {
     {
         let owner = self.single_fact_write_owner(authority)?;
         let permit = self
-            .authorize_write(authority, &owner, MemoryKind::Fact)
+            .authorize_write(authority, &owner, MemoryKind::Fact, Naming::NewEntries)
             .await?;
         normalize_fact_draft(&mut draft)?;
 
@@ -282,7 +283,7 @@ impl Engine {
     {
         let owner = self.single_fact_write_owner(authority)?;
         let permit = self
-            .authorize_write(authority, &owner, MemoryKind::Fact)
+            .authorize_write(authority, &owner, MemoryKind::Fact, Naming::Committed)
             .await?;
         normalize_fact_draft(&mut draft)?;
         let fact_info = self.fact_schema_info(&draft.schema_id, draft.schema_version)?;

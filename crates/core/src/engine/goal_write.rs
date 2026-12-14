@@ -1,4 +1,7 @@
-use super::{Engine, pipeline::WritePermit};
+use super::{
+    Engine,
+    pipeline::{Naming, WritePermit},
+};
 use crate::MemoryKind;
 use crate::access::EntityId;
 use crate::authz::{AuthzContext, EngineAuthority};
@@ -11,9 +14,10 @@ use crate::storage_ports::OwnerWritePermit;
 use crate::verbs::goal_write::{
     AchieveGoalAtomicRequest, ChildGoalDraft, ChildGoalDrafts, CreateGoalAtomicRequest,
     DecomposeGoalAtomicRequest, DecomposeGoalOutcome, GoalAtomicContext, GoalAuthorship,
-    GoalCreateRequest, GoalDraft, GoalEvidenceRef, GoalPayloadWrite, GoalReplayOutcome,
-    GoalReplayRequest, GoalTopologyWrite, GoalTransitionKind, GoalWriteBuildError,
-    GoalWriteOutcome, IdempotencyKey, ModifyGoalAtomicRequest, TransitionGoalAtomicRequest,
+    GoalCreateRequest, GoalDraft, GoalEvidenceRef, GoalMotivationRef, GoalPayloadWrite,
+    GoalReplayOutcome, GoalReplayRequest, GoalTopologyWrite, GoalTransitionKind,
+    GoalWriteBuildError, GoalWriteOutcome, IdempotencyKey, ModifyGoalAtomicRequest,
+    TransitionGoalAtomicRequest,
 };
 use crate::verbs::schema::PayloadKind;
 use crate::{EntityKind, FactPayload, GoalChangeV1, GoalPayload, MemoryId, SchemaVersion};
@@ -87,8 +91,9 @@ impl GoalEditAuthority {
 /// Which owner rule admits an edit to an existing Goal.
 #[derive(Clone, Copy)]
 enum GoalEdit {
-    /// Modify and transition: Goal work ([`crate::Role::works_goals`]).
-    Work,
+    /// Modify and transition: Goal work ([`crate::Role::works_goals`]),
+    /// for a request that names what the [`Naming`] says beside the Goal.
+    Work(Naming),
     /// Achieve: owner administration ([`crate::Role::administers`]).
     Achieve,
 }
@@ -103,12 +108,12 @@ impl Engine {
     ) -> Result<GoalEditAuthority, ProtocolError> {
         // `Causa.goal_edit_admitted` and `Causa.goal_achieve_admitted`.
         let owner_route = match edit {
-            GoalEdit::Work => authz.may_work_goals(&owner),
+            GoalEdit::Work(_) => authz.may_work_goals(&owner),
             GoalEdit::Achieve => authz.may_administer(&owner),
         };
         if owner_route {
             let permit = match edit {
-                GoalEdit::Work => self.authorize_goal_work(authz, &owner).await,
+                GoalEdit::Work(naming) => self.authorize_goal_work(authz, &owner, naming).await,
                 GoalEdit::Achieve => self.authorize_owner_admin(authz, &owner).await,
             };
             return permit.map(GoalEditAuthority::Owner);
@@ -177,7 +182,13 @@ impl Engine {
     where
         P: GoalPayload,
     {
-        let permit = self.authorize_goal_work(authz, &request.owner).await?;
+        let permit = self
+            .authorize_goal_work(
+                authz,
+                &request.owner,
+                topology_naming(&request.topology, request.author_self_perspective_id, &[]),
+            )
+            .await?;
         let request = self.normalize_goal_request(request)?;
         self.create_goal_payload_authorized(authz, &permit, &request)
             .await
@@ -197,7 +208,13 @@ impl Engine {
         authz: &AuthzContext,
         req: &GoalCreatePayloadWriteRequest,
     ) -> Result<GoalWriteOutcome, ProtocolError> {
-        let permit = self.authorize_goal_work(authz, &req.owner).await?;
+        let permit = self
+            .authorize_goal_work(
+                authz,
+                &req.owner,
+                topology_naming(&req.topology, req.author_self_perspective_id, &[]),
+            )
+            .await?;
         let req = GoalCreatePayloadWriteRequest {
             payload: self.normalize_payload_write(req.payload.clone())?,
             ..req.clone()
@@ -220,7 +237,13 @@ impl Engine {
         authz: &AuthzContext,
         req: &GoalCreatePayloadWriteRequest,
     ) -> Result<Option<GoalWriteOutcome>, ProtocolError> {
-        let permit = self.authorize_goal_work(authz, &req.owner).await?;
+        let permit = self
+            .authorize_goal_work(
+                authz,
+                &req.owner,
+                topology_naming(&req.topology, req.author_self_perspective_id, &[]),
+            )
+            .await?;
         let req = GoalCreatePayloadWriteRequest {
             payload: self.normalize_payload_write(req.payload.clone())?,
             ..req.clone()
@@ -301,7 +324,18 @@ impl Engine {
         req: &GoalTransitionRequest,
     ) -> Result<GoalWriteOutcome, ProtocolError> {
         let permit = self
-            .authorize_goal_edit(authz, req.owner, req.prior_goal_id, GoalEdit::Work)
+            .authorize_goal_edit(
+                authz,
+                req.owner,
+                req.prior_goal_id,
+                GoalEdit::Work(goal_naming(
+                    &[],
+                    false,
+                    &[],
+                    req.author_self_perspective_id,
+                    &[],
+                )),
+            )
             .await?;
         let context = self.goal_atomic_context(authz, req.author_self_perspective_id)?;
         let atomic = TransitionGoalAtomicRequest {
@@ -482,7 +516,18 @@ impl Engine {
         req: &GoalModifyRequest,
     ) -> Result<(GoalEditAuthority, ModifyGoalAtomicRequest<'a>), ProtocolError> {
         let permit = self
-            .authorize_goal_edit(authz, req.owner, req.prior_goal_id, GoalEdit::Work)
+            .authorize_goal_edit(
+                authz,
+                req.owner,
+                req.prior_goal_id,
+                GoalEdit::Work(goal_naming(
+                    req.motivated_by.as_deref().unwrap_or_default(),
+                    false,
+                    req.evidence.as_deref().unwrap_or_default(),
+                    req.author_self_perspective_id,
+                    &[],
+                )),
+            )
             .await?;
         if matches!(permit, GoalEditAuthority::Goal(_)) && req.motivated_by.is_some() {
             return Err(ProtocolError::forbidden(
@@ -795,6 +840,48 @@ impl Engine {
         }
         Ok(())
     }
+}
+
+/// The [`Naming`] of a Goal request. The Goal it creates or works is its
+/// subject (`systemWrite`). Each motivation, evidence item or author
+/// Perspective it names that the same unit did not write, each remote
+/// evidence pin and each dependency is committed state it cites (`cite`).
+pub(in crate::engine) fn goal_naming(
+    motivated_by: &[GoalMotivationRef],
+    dependencies: bool,
+    evidence: &[GoalEvidenceRef],
+    author_self_perspective_id: Option<MemoryId>,
+    written: &[MemoryId],
+) -> Naming {
+    let unwritten = |memory: MemoryId| !written.contains(&memory);
+    let cites = dependencies
+        || author_self_perspective_id.is_some_and(unwritten)
+        || motivated_by
+            .iter()
+            .any(|motivation| unwritten(motivation.perspective_id()))
+        || evidence
+            .iter()
+            .any(|item| item.remote_origin().is_some() || unwritten(item.memory_id()));
+    if cites {
+        Naming::Committed
+    } else {
+        Naming::NewEntries
+    }
+}
+
+/// [`goal_naming`] of a Goal's declared topology.
+pub(in crate::engine) fn topology_naming(
+    topology: &GoalTopologyWrite,
+    author_self_perspective_id: Option<MemoryId>,
+    written: &[MemoryId],
+) -> Naming {
+    goal_naming(
+        topology.motivated_by(),
+        !topology.dependencies().is_empty(),
+        topology.evidence(),
+        author_self_perspective_id,
+        written,
+    )
 }
 
 fn map_goal_build_error(err: GoalWriteBuildError) -> ProtocolError {
