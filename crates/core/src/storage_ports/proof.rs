@@ -358,9 +358,30 @@ impl OwnerWritePermit {
         Self::with_authority_for_tests(owner, WriteAuthority::Administration)
     }
 
+    /// [`Self::new_for_tests`] whose writer is `writer`, for a test that
+    /// asserts who wrote a version.
+    #[cfg(any(test, feature = "testkit"))]
+    #[must_use]
+    pub fn written_by_for_tests(
+        owner: OwnerId,
+        access_kind: MemoryKind,
+        writer: crate::UserId,
+    ) -> Self {
+        Self::with_writer_for_tests(owner, WriteAuthority::Memory(access_kind), writer)
+    }
+
     #[cfg(any(test, feature = "testkit"))]
     fn with_authority_for_tests(owner: OwnerId, authority: WriteAuthority) -> Self {
-        let subject = uuid::Uuid::now_v7();
+        Self::with_writer_for_tests(owner, authority, crate::UserId::new(uuid::Uuid::now_v7()))
+    }
+
+    #[cfg(any(test, feature = "testkit"))]
+    fn with_writer_for_tests(
+        owner: OwnerId,
+        authority: WriteAuthority,
+        writer: crate::UserId,
+    ) -> Self {
+        let subject = writer.into_inner();
         let roles =
             crate::OwnerRoles::scoped_to(crate::UserId::new(subject), owner, crate::Role::admin());
         Self {

@@ -260,6 +260,8 @@ fn removal_refusal(reason: &proxiima_core::OwnerEraseRefusal) -> &'static str {
         OwnerEraseRefusal::PersonalDropNotVerified => "the drop is not verified",
         OwnerEraseRefusal::DropProofPortUnavailable => "the drop proof is unavailable",
         OwnerEraseRefusal::NotAPerson => "the owner is a group, not a person",
+        OwnerEraseRefusal::WrittenAfterCutoff => "the owner wrote after the cutoff",
+        OwnerEraseRefusal::SeriesMovedSinceDecision => "a series moved since the decision",
     }
 }
 

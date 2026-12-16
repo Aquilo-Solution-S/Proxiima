@@ -2796,10 +2796,11 @@ stateDiagram-v2
 - exactOwner
 - erasedSubject
 
-**Bulk scope**: The scope of a bulk inverse.
+**Bulk scope**: The scope of a bulk inverse. `content` is every memory and goal of one person's own space and the files those memories cite, without the person (`PersonalErase.content`).
 
 - owner
 - source
+- content
 
 **Selection key**: The fields used to scope explicitly attributable bulk rows.
 
@@ -2951,6 +2952,46 @@ stateDiagram-v2
 - selectedPhysicalFacts
 - originalOwnerAndSource
 
+**Content admission**: A remote erase of a person's content must establish a verified forwarded owner and the content vouch, and storage must find a person, not a group. The owner need not be registered: a store that holds nothing of the person erases nothing.
+
+- forwardedOwner
+- signedContentVouch
+- personalOwner
+
+**Person row**: What a store holds of one person, by class.
+
+- ownSpaceMemory: A memory or goal version in the person's own space, of every kind and schema, core schemas included.
+- citedFile: A file an own-space memory cites: its rows, its stored object, and the embeddings and search entries derived from the memories.
+- uncitedUpload: An upload of the person no own-space memory cites, such as one staged and not yet cited.
+- otherSpaceMemory: A memory the person wrote into another owner's space.
+- registration: The person's owner row, which no erase deletes.
+- membership: The person's group memberships.
+- grant: Grants the person holds or issued: delegations and access to other owners' goals.
+- ownerSettings: Owner settings: retention rows and source cursors.
+- copyProvenanceElsewhere: The original attribution of the person's Facts copied into other spaces.
+
+**Personal erase**: The two erases of a whole person: `removal` erases the person and marks them removed, `content` erases the person's own-space content and keeps the person.
+
+- removal
+- content
+
+**Newest own write**: The newest memory or goal in the person's own space, against the cutoff the caller of a content erase decided on.
+
+- nothing
+- beforeCutoff
+- afterCutoff
+
+**Owner moves since**: Whether any memory series changed owner, anywhere in the store, since the caller read the store's count of owner moves for its decision. A series moved into the person's space keeps its earlier version ids, so its admission says nothing; the count does.
+
+- unchanged
+- changed
+
+**Content erase verdict**: What a content erase does, decided under the exclusive owner fence it holds to its commit.
+
+- erase
+- refuseWrittenAfterCutoff
+- refuseSeriesMoved
+
 **Erase declaration**: The erase declarations and evidence used to derive a physical leg.
 
 - keyed
@@ -3066,6 +3107,8 @@ stateDiagram-v2
 
 **drop event max chars** = 128: The longest drop event in characters.
 
+**owner content vouch** = "owner-content": The vouch value accepted for a verified forwarded erase of a person's content that keeps the person.
+
 **removed owner order** = \[holdExclusiveFence, eraseOwnedRows, markRemoved]: The erase marks the owner removed in the transaction that erased its rows.
 
 **erase receipt outcomes** = \[completed, notFound, unauthorized, refused]: The outcomes carrying the operation ID minted for the attempt.
@@ -3098,6 +3141,8 @@ stateDiagram-v2
 
 **publication copy selectors** = \[selectedPhysicalFacts, originalOwnerAndSource]: Both physical identity and original attribution select delivery copies, including copies that followed a transfer.
 
+**content admission** = \[forwardedOwner, signedContentVouch, personalOwner]: The remote content erase checks performed before the erase reads any owned row.
+
 **content collection order** = \[collectContentIds, deleteSelectedAdmissions, collectContentWithoutSurvivingAdmission]: Shared content is collected after the selected admissions are gone.
 
 **bulk inverse** = \[seedDeclaredCounters, applyDeclaredKeyedAndOwnedLegs, verifySelectedRowsDeleted, readDeclaredCounts]: Bulk erase uses registry-selected inverse legs and returns a complete tally only after the sealed rows are gone.
@@ -3123,13 +3168,15 @@ stateDiagram-v2
 - inverse authority: A System context this engine's witness sealed grants directly, the host route consults its provider when present, and delegated, unsealed System or unconfigured requests are refused.
 - shown route: The route of the context core shows an owner resolver or an authorization hook, which may keep a clone of it: the caller's own, with a System context's seal removed.
 
-| bulk scope | bulk selection key | grant selection |
-| --- | --- | --- |
-| owner | \[owner] | \[exactOwner, erasedSubject] |
-| source | \[owner, source] | \[] |
+| bulk scope | bulk selection key | grant selection | scope copy selectors |
+| --- | --- | --- | --- |
+| owner | \[owner] | \[exactOwner, erasedSubject] | \[selectedPhysicalFacts, originalOwnerAndSource] |
+| source | \[owner, source] | \[] | \[selectedPhysicalFacts, originalOwnerAndSource] |
+| content | \[owner] | \[] | \[selectedPhysicalFacts] |
 
 - bulk selection key: A source narrows the owner selection to rows attributable to it.
-- grant selection: Source erase leaves owner-level grants in place and owner erase removes exact owner and subject grants.
+- grant selection: Source and content erase leave owner-level grants in place and owner erase removes exact owner and subject grants.
+- scope copy selectors: The copy selectors of each scope. A content erase keeps the person, so the copies of the person's Facts that other owners hold keep their original attribution; it revokes the copies of the Facts it erases.
 
 | bulk scope | selected | retained citation | erase blob |
 | --- | --- | --- | --- |
@@ -3141,8 +3188,12 @@ stateDiagram-v2
 | source | yes | no | yes |
 | source | no | yes | no |
 | source | no | no | no |
+| content | yes | yes | no |
+| content | yes | no | yes |
+| content | no | yes | no |
+| content | no | no | no |
 
-- erase blob: Whether a blob belongs to the erase scope.
+- erase blob: Whether a blob belongs to the erase scope. Source and content erase select the blobs their erased memories cite, and keep one a surviving admission still cites.
 
 | series authority | series authority |
 | --- | --- |
@@ -3206,6 +3257,58 @@ stateDiagram-v2
 | erase | erase | yes |
 
 - compatible fence: The combinations admitted to run concurrently by the fence.
+
+| personal erase | scope |
+| --- | --- |
+| removal | owner |
+| content | content |
+
+- scope: The bulk scope each personal erase runs as.
+
+| personal erase | person row | erases |
+| --- | --- | --- |
+| removal | ownSpaceMemory | yes |
+| removal | citedFile | yes |
+| removal | uncitedUpload | yes |
+| removal | otherSpaceMemory | no |
+| removal | registration | no |
+| removal | membership | yes |
+| removal | grant | yes |
+| removal | ownerSettings | yes |
+| removal | copyProvenanceElsewhere | yes |
+| content | ownSpaceMemory | yes |
+| content | citedFile | yes |
+| content | uncitedUpload | no |
+| content | otherSpaceMemory | no |
+| content | registration | no |
+| content | membership | no |
+| content | grant | no |
+| content | ownerSettings | no |
+| content | copyProvenanceElsewhere | no |
+
+- erases: Which rows of the person each erase deletes. Both delete the own-space content; only a removal reaches what keeps the person a member, a grantee and an attributed publisher. Neither deletes the owner row or another owner's memories.
+
+| personal erase | removed owner step | takes |
+| --- | --- | --- |
+| removal | holdExclusiveFence | yes |
+| removal | eraseOwnedRows | yes |
+| removal | markRemoved | yes |
+| content | holdExclusiveFence | yes |
+| content | eraseOwnedRows | yes |
+| content | markRemoved | no |
+
+- takes: Which steps of `removedOwnerOrder` each personal erase takes under the exclusive owner fence. Only a removal marks the person removed, so a content erase leaves the person writable.
+
+| newest own write | owner moves since | content erase verdict |
+| --- | --- | --- |
+| nothing | unchanged | erase |
+| nothing | changed | refuseSeriesMoved |
+| beforeCutoff | unchanged | erase |
+| beforeCutoff | changed | refuseSeriesMoved |
+| afterCutoff | unchanged | refuseWrittenAfterCutoff |
+| afterCutoff | changed | refuseWrittenAfterCutoff |
+
+- content erase verdict: A content erase takes nothing from a person who wrote after its cutoff, nor once a series changed owner since the decision, which may have moved one into the person's space; it erases an own space written only before the cutoff or holding nothing, which is what a retry after a completed erase finds. A write after the cutoff is named first: the person came back.
 
 | erase declaration | classify erase |
 | --- | --- |
@@ -3331,6 +3434,22 @@ stateDiagram-v2
 ✓ **a shown context grants no owner inverse**: A context shown to a resolver or a hook grants no owner export, import or erase, no group-admin bootstrap and no operator maintenance.
 
 `∀ (route : Proxiima.ErasureExport.AuthorityRoute), Proxiima.ErasureExport.inverseAuthority (Proxiima.ErasureExport.shownRoute route) ≠ Proxiima.ErasureExport.AuthorityAction.grant`
+
+✓ **a content erase keeps the person and leaves no content**: #891: a content erase deletes exactly the person's own-space memories and the files they cite, every other row of the person stays (an upload no erased memory cites among them), and it does not mark the person removed, so the person goes on writing. A second run finds no such row left and erases nothing.
+
+`(∀ (row : Proxiima.ErasureExport.PersonRow), Proxiima.ErasureExport.PersonalErase.content.erases row = true ↔ row = Proxiima.ErasureExport.PersonRow.ownSpaceMemory ∨ row = Proxiima.ErasureExport.PersonRow.citedFile) ∧ Proxiima.ErasureExport.PersonalErase.content.takes Proxiima.ErasureExport.RemovedOwnerStep.markRemoved = false`
+
+✓ **a content erase takes nothing written after its cutoff**: #891: a write after the cutoff is never erased, so a retry after a lost reply leaves a returning person's new memories; a retry after a completed erase finds nothing and completes.
+
+`∀ (moves : Proxiima.ErasureExport.OwnerMovesSince), Proxiima.ErasureExport.contentEraseVerdict Proxiima.ErasureExport.NewestOwnWrite.afterCutoff moves ≠ Proxiima.ErasureExport.ContentEraseVerdict.erase ∧ Proxiima.ErasureExport.contentEraseVerdict Proxiima.ErasureExport.NewestOwnWrite.beforeCutoff Proxiima.ErasureExport.OwnerMovesSince.unchanged = Proxiima.ErasureExport.ContentEraseVerdict.erase ∧ Proxiima.ErasureExport.contentEraseVerdict Proxiima.ErasureExport.NewestOwnWrite.nothing Proxiima.ErasureExport.OwnerMovesSince.unchanged = Proxiima.ErasureExport.ContentEraseVerdict.erase`
+
+✓ **a content erase takes no series moved in since its decision**: #891: once a series changed owner since the decision, the erase takes nothing, so a series moved into the person's space between a lost reply and its retry survives.
+
+`∀ (newest : Proxiima.ErasureExport.NewestOwnWrite), Proxiima.ErasureExport.contentEraseVerdict newest Proxiima.ErasureExport.OwnerMovesSince.changed ≠ Proxiima.ErasureExport.ContentEraseVerdict.erase`
+
+✓ **only a removal marks the person removed**: Only a removal marks the person removed.
+
+`∀ (erase : Proxiima.ErasureExport.PersonalErase), erase.takes Proxiima.ErasureExport.RemovedOwnerStep.markRemoved = true ↔ erase = Proxiima.ErasureExport.PersonalErase.removal`
 
 ✓ **stores follows its rules**: `stores` is the three rules it lists, not a fourth: a named pin is kept as `admitSource` keeps it, a copied one where `pinAdmissionWitness` asks for the captured pin it holds, and an imported one unless `importEndpoint` refuses it.
 

@@ -254,6 +254,43 @@ storage refusal does; a retryable storage failure answers `503`. No answer
 carries a row's text. The person's memories in a group's space stay with the
 group.
 
+### A person's content
+
+A host that applies its own retention or inactivity policy to a person, and
+keeps the person, calls `Engine::erase_person_content` with a
+`VouchedContentErase`: built from a forwarded credential for the person that
+carries the signed claim `"vouch": "owner-content"`, never from a request
+body, and admitted by `OwnerEraseAuthorityPort` or this engine's system
+authority like every owner erase. The caller passes what its decision rests
+on: the cutoff, read from its own clock (the engine reads none), and the
+store's count of owner moves, read with `Engine::owner_moves` when it decided.
+One transaction erases every memory and
+Goal whose owner is the person, of every kind and schema, core schemas
+included, with the files they cite, their embeddings and search entries, and
+the host state of the erased Facts; the cited objects are destroyed after the
+commit or left as purge debt, as a whole erase leaves them. The person's owner
+row, memberships, grants, retention rows, source cursors and the memories they
+wrote into a group's space stay, and the person is not marked removed, so
+their next write succeeds. Under the exclusive owner fence it holds to its
+commit, the erase first asks whether the own space holds a memory or Goal
+admitted after the cutoff (one admitted in the cutoff's own millisecond
+counts as after it); if so it erases nothing and answers `WrittenAfterCutoff`.
+A retry after a lost reply reuses the original cutoff and move count both: it
+answers zero counts when the first call completed and nothing came into the
+space since, and is refused when the person wrote since. A
+series moved into the person's space keeps its earlier version ids, so its
+admission cannot date it; the move count does. When any series changed owner
+anywhere in the store since the decision, the erase erases nothing and answers
+`SeriesMovedSinceDecision`, and the caller decides again. A move elsewhere in
+the store refuses too: the count is store-wide. An owner import keeps the
+version ids of its bundle and moves no series, so neither the cutoff nor the
+count sees it: a host that imports into a person's space retires its
+outstanding decisions and decides anew after the import. The erase takes only the
+files its memories cite; an upload staged and not yet cited stays. An id
+the store holds as a group is refused (`NotAPerson`). The stock host serves no route for it: the verb is
+reached through the host facade
+([`Proxiima.ErasureExport`](ledger.md#erasure-and-export)).
+
 ## Receipts and export
 
 Receipts identify the operation and scope, counts derived from declared

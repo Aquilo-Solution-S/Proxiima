@@ -104,6 +104,20 @@ impl OwnerInversePort for FixedOutcomeErase {
         Ok(self.outcome.clone())
     }
 
+    async fn owner_moves(&self) -> Result<u64, StorageError> {
+        Ok(0)
+    }
+
+    async fn erase_personal_owner_content(
+        &self,
+        _auth: &EraseAuthorization,
+        _user_id: UserId,
+        _tables: &crate::owner_inverse::OwnerSurfaces,
+    ) -> Result<OwnerEraseOutcome, StorageError> {
+        self.erase_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(self.outcome.clone())
+    }
+
     async fn erase_group_source_scope(
         &self,
         _auth: &EraseAuthorization,
@@ -599,4 +613,52 @@ async fn a_refused_owner_export_writes_no_bytes() {
 
     assert_eq!(error.code, crate::ErrorCode::Forbidden);
     assert!(sink.is_empty());
+}
+
+/// A content erase is the engine's to admit: a context this engine's witness
+/// sealed reaches storage, and a delegated one is turned away before it.
+#[tokio::test]
+async fn a_vouched_content_erase_is_admitted_like_a_removal() {
+    let user = UserId::new(uuid::Uuid::now_v7());
+    let mut claims = serde_json::Map::new();
+    claims.insert("vouch".into(), serde_json::json!("owner-content"));
+    let forwarded = AuthzContext::from_verified_forwarded_owner(
+        UserId::new(uuid::Uuid::now_v7()),
+        OwnerId::from(user),
+        crate::ForwardedReach::WHOLE,
+        crate::WriterAttribution {
+            by: user.into_inner(),
+            via: None,
+        },
+    )
+    .with_verified_claims(claims);
+    let vouched = crate::VouchedContentErase::from_verified(
+        &forwarded,
+        time::OffsetDateTime::UNIX_EPOCH,
+        crate::OwnerMoves::for_tests(0),
+    )
+    .expect("the content vouch");
+
+    let erase = Arc::new(FixedOutcomeErase::completed());
+    let (engine, witness) = engine_with(erase.clone(), None);
+    let delegated = AuthzContext::server_resolved(someone(), AuthPath::Delegated);
+    let refused = engine
+        .erase_person_content(&delegated, vouched.clone())
+        .await
+        .expect("a refusal is an outcome");
+    assert!(
+        matches!(refused, OwnerEraseOutcome::Unauthorized { .. }),
+        "{refused:?}"
+    );
+    assert_eq!(erase.erase_calls.load(Ordering::SeqCst), 0);
+
+    let outcome = engine
+        .erase_person_content(&system_authz(&witness), vouched)
+        .await
+        .expect("the erase runs");
+    assert!(
+        matches!(outcome, OwnerEraseOutcome::Completed { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(erase.erase_calls.load(Ordering::SeqCst), 1);
 }

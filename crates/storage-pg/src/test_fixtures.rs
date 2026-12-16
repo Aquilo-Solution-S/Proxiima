@@ -1400,6 +1400,7 @@ pub struct TestNote {
     handle: Option<Uuid>,
     blob_id: Option<Uuid>,
     occurred_at: Option<time::OffsetDateTime>,
+    writer: Option<UserId>,
 }
 
 impl TestNote {
@@ -1419,7 +1420,15 @@ impl TestNote {
             handle: None,
             blob_id: None,
             occurred_at: None,
+            writer: None,
         }
+    }
+
+    /// Write the note as `writer`, where a test asserts who wrote it.
+    #[must_use]
+    pub fn written_by(mut self, writer: UserId) -> Self {
+        self.writer = Some(writer);
+        self
     }
 
     /// Append a version to this series instead of starting a new one.
@@ -1476,8 +1485,12 @@ impl TestNote {
         }
         command.handle = self.handle;
         command.blob_id = self.blob_id;
+        let permit = match self.writer {
+            Some(writer) => OwnerWritePermit::written_by_for_tests(owner, MemoryKind::Fact, writer),
+            None => OwnerWritePermit::new_for_tests(owner, MemoryKind::Fact),
+        };
         let authorized = proxiima_core::verbs::fact_ingest::AuthorizedFactWrite::new_for_tests(
-            OwnerWritePermit::new_for_tests(owner, MemoryKind::Fact),
+            permit,
             command,
             proxiima_core::AgentNoteV1::sidecar_table().map(str::to_owned),
             Vec::new(),

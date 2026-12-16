@@ -8,8 +8,8 @@ use crate::owner_inverse::{
     ExportAuthorization, FilePlacements, ImportAuthorization, ImportLease, OwnerEraseContext,
     OwnerEraseOutcome, OwnerEraseRefusal, OwnerEraseTarget, OwnerExportContext, OwnerExportStream,
     OwnerExportTarget, OwnerExportTrailer, OwnerImport, OwnerImportError, OwnerImportOutcome,
-    OwnerImportReceipt, OwnerSurfaces, PlacedObjects, RemovalError, StagedOwnerImport,
-    VouchedRemoval,
+    OwnerImportReceipt, OwnerMoves, OwnerSurfaces, PlacedObjects, RemovalError, StagedOwnerImport,
+    VouchedContentErase, VouchedRemoval,
 };
 use crate::storage_ports::{OperatorMaintenanceProof, OwnerEraseAuthorityHandle};
 use crate::{EmbeddingAnnObservability, EmbeddingOrphanSweepOutcome};
@@ -646,6 +646,103 @@ impl Engine {
         };
         self.erase_dropped_person(authz, target, DropEvidence::Vouched)
             .await
+    }
+
+    /// Erase a person's own-space content on the host's signed word and keep
+    /// the person: [`VouchedContentErase`] names them. Every memory and goal
+    /// whose owner is the person, of every kind and schema, core schemas
+    /// included, goes in one transaction with the files they cite, their
+    /// embeddings and search entries; stored objects are destroyed after the
+    /// commit or left as durable purge debt (`cold_object_purge_pending`).
+    /// The person's owner row, memberships, grants, settings and the
+    /// memories they wrote into other spaces stay, and the person is not
+    /// marked removed, so their next write succeeds. A retry after a lost
+    /// reply reuses the original vouch, cutoff and move count both; it
+    /// completes with zero counts when the first run completed and nothing
+    /// came into the space since. A host runs it for its own retention or
+    /// inactivity policy.
+    /// `Proxiima.ErasureExport.a_content_erase_keeps_the_person_and_leaves_no_content`.
+    ///
+    /// Requires `OwnerEraseAuthorityPort` approval or a System context sealed
+    /// by this engine's [`crate::SystemAuthority`]. The vouch carries the
+    /// caller's cutoff and the count of owner moves it read with
+    /// [`Self::owner_moves`] when it decided: when the own space holds
+    /// anything written after the cutoff the erase takes nothing and answers
+    /// [`OwnerEraseRefusal::WrittenAfterCutoff`], and when any series changed
+    /// owner since, which may have moved one into the space with its earlier
+    /// ids, it takes nothing and answers
+    /// [`OwnerEraseRefusal::SeriesMovedSinceDecision`]. A retry after a lost
+    /// reply passes the same vouch, so it erases neither a write nor a moved
+    /// series that came into the space since. An unrelated move refuses too;
+    /// the caller reads the count again and decides again. An owner import
+    /// keeps its bundle's version ids and moves no series, so neither check
+    /// sees it: a host that imports into the space retires its outstanding
+    /// decisions and decides anew after the import. An upload no erased
+    /// memory cites, such as one staged since, stays.
+    /// `Proxiima.ErasureExport.a_content_erase_takes_no_series_moved_in_since_its_decision`.
+    ///
+    /// # Errors
+    ///
+    /// [`RemovalError::Admission`] when the authority provider cannot be
+    /// asked, [`RemovalError::Storage`] when storage fails.
+    pub async fn erase_person_content(
+        &self,
+        authz: &AuthzContext,
+        vouched: VouchedContentErase,
+    ) -> Result<OwnerEraseOutcome, RemovalError> {
+        let user_id = vouched.user_id();
+        let target = OwnerEraseTarget::PersonalOwnerContent {
+            user_id,
+            cutoff: vouched.cutoff(),
+            owner_moves: vouched.moves().count(),
+        };
+        let auth = match self
+            .admit_erase(authz, target, DropEvidence::Vouched)
+            .await
+            .map_err(RemovalError::Admission)?
+        {
+            EraseAdmission::Admitted(auth) => auth,
+            EraseAdmission::Refused(outcome) => return Ok(outcome),
+        };
+        let surfaces = self.owner_surfaces();
+        self.storage
+            .owner_inverse
+            .owner_erase
+            .erase_personal_owner_content(&auth, user_id, &surfaces)
+            .await
+            .map_err(RemovalError::Storage)
+    }
+
+    /// The store's count of memory series whose owner a committed transfer or
+    /// group move changed, for a content erase's decision
+    /// ([`VouchedContentErase::from_verified`]). Read it when deciding, with
+    /// the cutoff, not when retrying.
+    ///
+    /// Requires a System context sealed by this engine's
+    /// [`crate::SystemAuthority`] or explicit operator-maintenance
+    /// authorization; owner-erase approval alone does not admit the read.
+    ///
+    /// # Errors
+    ///
+    /// [`RemovalError::Admission`] when the caller lacks that authority,
+    /// [`RemovalError::Storage`] when the read fails.
+    pub async fn owner_moves(&self, authz: &AuthzContext) -> Result<OwnerMoves, RemovalError> {
+        if !self
+            .operator_maintenance_authorized(authz)
+            .await
+            .map_err(RemovalError::Admission)?
+        {
+            return Err(RemovalError::Admission(ProtocolError::forbidden(
+                "the owner move count requires operator maintenance authorization",
+            )));
+        }
+        self.storage
+            .owner_inverse
+            .owner_erase
+            .owner_moves()
+            .await
+            .map(OwnerMoves::new)
+            .map_err(RemovalError::Storage)
     }
 
     /// The purge queue's rows that still name `owner`: the objects an erase

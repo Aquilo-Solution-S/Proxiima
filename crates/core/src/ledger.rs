@@ -533,6 +533,10 @@ macro_rules! ledger {
     (Proxiima.ErasureExport.dropEventMaxChars) => {
         128
     };
+    // The vouch value accepted for a verified forwarded erase of a person's content that keeps the person.
+    (Proxiima.ErasureExport.ownerContentVouch) => {
+        "owner-content"
+    };
     // The largest trimmed Goal title in characters.
     (Proxiima.Goals.titleMax) => {
         240

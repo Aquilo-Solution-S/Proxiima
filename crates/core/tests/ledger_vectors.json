@@ -1913,6 +1913,11 @@
   {"out": "newestIncludingForgotten", "in": ["occurredBefore"]},
   {"out": "oldestMatchingSidecar", "in": ["sidecarEquals"]},
   {"out": "newestWithDeclaredClock", "in": ["declaredBefore"]}],
+ "Proxiima.ErasureExport.scopeCopySelectors":
+ [{"out": ["selectedPhysicalFacts", "originalOwnerAndSource"], "in": ["owner"]},
+  {"out": ["selectedPhysicalFacts", "originalOwnerAndSource"],
+   "in": ["source"]},
+  {"out": ["selectedPhysicalFacts"], "in": ["content"]}],
  "Proxiima.ErasureExport.retentionAuthority":
  [{"out": "ownerEraseAdmin", "in": ["set"]},
   {"out": "ownerEraseAdmin", "in": ["clear"]},
@@ -1949,7 +1954,8 @@
   {"out": "refused", "in": ["heldOutsideStream"]}],
  "Proxiima.ErasureExport.grantSelection":
  [{"out": ["exactOwner", "erasedSubject"], "in": ["owner"]},
-  {"out": [], "in": ["source"]}],
+  {"out": [], "in": ["source"]},
+  {"out": [], "in": ["content"]}],
  "Proxiima.ErasureExport.eraseBlob":
  [{"out": true, "in": ["owner", true, true]},
   {"out": true, "in": ["owner", true, false]},
@@ -1958,7 +1964,11 @@
   {"out": false, "in": ["source", true, true]},
   {"out": true, "in": ["source", true, false]},
   {"out": false, "in": ["source", false, true]},
-  {"out": false, "in": ["source", false, false]}],
+  {"out": false, "in": ["source", false, false]},
+  {"out": false, "in": ["content", true, true]},
+  {"out": true, "in": ["content", true, false]},
+  {"out": false, "in": ["content", false, true]},
+  {"out": false, "in": ["content", false, false]}],
  "Proxiima.ErasureExport.declaredClockCandidate":
  [{"out": true, "in": ["newestWithTimestamp", true]},
   {"out": false, "in": ["newestWithTimestamp", false]},
@@ -1971,6 +1981,13 @@
   {"out": true, "in": [true, false]},
   {"out": true, "in": [false, true]},
   {"out": false, "in": [false, false]}],
+ "Proxiima.ErasureExport.contentEraseVerdict":
+ [{"out": "erase", "in": ["nothing", "unchanged"]},
+  {"out": "refuseSeriesMoved", "in": ["nothing", "changed"]},
+  {"out": "erase", "in": ["beforeCutoff", "unchanged"]},
+  {"out": "refuseSeriesMoved", "in": ["beforeCutoff", "changed"]},
+  {"out": "refuseWrittenAfterCutoff", "in": ["afterCutoff", "unchanged"]},
+  {"out": "refuseWrittenAfterCutoff", "in": ["afterCutoff", "changed"]}],
  "Proxiima.ErasureExport.compatibleFence":
  [{"out": true, "in": ["export", "export"]},
   {"out": false, "in": ["export", "erase"]},
@@ -2004,7 +2021,8 @@
   {"out": "retained", "in": ["retain"]}],
  "Proxiima.ErasureExport.bulkSelectionKey":
  [{"out": ["owner"], "in": ["owner"]},
-  {"out": ["owner", "source"], "in": ["source"]}],
+  {"out": ["owner", "source"], "in": ["source"]},
+  {"out": ["owner"], "in": ["content"]}],
  "Proxiima.ErasureExport.blockedSeed":
  [{"out": "returnEarlierPage", "in": [true, true]},
   {"out": "refuse", "in": [true, false]},
@@ -2076,6 +2094,34 @@
   {"out": false, "in": [{"imported": ["inStream"]}]},
   {"out": true, "in": [{"imported": ["nowhereInStore"]}]},
   {"out": false, "in": [{"imported": ["heldOutsideStream"]}]}],
+ "Proxiima.ErasureExport.PersonalErase.takes":
+ [{"out": true, "in": ["removal", "holdExclusiveFence"]},
+  {"out": true, "in": ["removal", "eraseOwnedRows"]},
+  {"out": true, "in": ["removal", "markRemoved"]},
+  {"out": true, "in": ["content", "holdExclusiveFence"]},
+  {"out": true, "in": ["content", "eraseOwnedRows"]},
+  {"out": false, "in": ["content", "markRemoved"]}],
+ "Proxiima.ErasureExport.PersonalErase.scope":
+ [{"out": "owner", "in": ["removal"]}, {"out": "content", "in": ["content"]}],
+ "Proxiima.ErasureExport.PersonalErase.erases":
+ [{"out": true, "in": ["removal", "ownSpaceMemory"]},
+  {"out": true, "in": ["removal", "citedFile"]},
+  {"out": true, "in": ["removal", "uncitedUpload"]},
+  {"out": false, "in": ["removal", "otherSpaceMemory"]},
+  {"out": false, "in": ["removal", "registration"]},
+  {"out": true, "in": ["removal", "membership"]},
+  {"out": true, "in": ["removal", "grant"]},
+  {"out": true, "in": ["removal", "ownerSettings"]},
+  {"out": true, "in": ["removal", "copyProvenanceElsewhere"]},
+  {"out": true, "in": ["content", "ownSpaceMemory"]},
+  {"out": true, "in": ["content", "citedFile"]},
+  {"out": false, "in": ["content", "uncitedUpload"]},
+  {"out": false, "in": ["content", "otherSpaceMemory"]},
+  {"out": false, "in": ["content", "registration"]},
+  {"out": false, "in": ["content", "membership"]},
+  {"out": false, "in": ["content", "grant"]},
+  {"out": false, "in": ["content", "ownerSettings"]},
+  {"out": false, "in": ["content", "copyProvenanceElsewhere"]}],
  "Proxiima.Embeddings.writeSpaces":
  [{"out": [], "in": ["absent"]},
   {"out": ["current"], "in": ["current"]},

@@ -482,6 +482,27 @@ pub enum OwnerEraseTarget {
         source_id: SourceId,
         drop_event_id: String,
     },
+    /// Erase every memory, goal and cited file in a person's own space and
+    /// keep the person: their owner row, memberships, grants, settings and
+    /// the memories they wrote into other spaces stay, and they are not
+    /// marked removed, so they go on writing. Requires the host's
+    /// [`VouchedContentErase`].
+    /// `Proxiima.ErasureExport.a_content_erase_keeps_the_person_and_leaves_no_content`.
+    ///
+    /// The erase takes nothing when the own space holds a memory or goal
+    /// written after `cutoff` ([`OwnerEraseRefusal::WrittenAfterCutoff`]),
+    /// or when the store's count of owner moves is no longer `owner_moves`
+    /// ([`OwnerEraseRefusal::SeriesMovedSinceDecision`]): the caller decided
+    /// on what it knew at `cutoff`, and a person who wrote since, or a series
+    /// moved in since with its earlier version ids, is not what it decided
+    /// on. Uploads no memory cites are not content and stay.
+    /// `Proxiima.ErasureExport.contentEraseVerdict`.
+    PersonalOwnerContent {
+        user_id: UserId,
+        #[serde(with = "time::serde::rfc3339")]
+        cutoff: time::OffsetDateTime,
+        owner_moves: u64,
+    },
 }
 
 /// A removed person's erase, vouched by the host's signed claims: a verified
@@ -558,6 +579,122 @@ impl VouchedRemoval {
     #[must_use]
     pub fn drop_event_id(&self) -> &str {
         &self.drop_event_id
+    }
+}
+
+/// An erase of a person's own-space content that keeps the person, vouched
+/// by the host's signed claims: a verified forwarded owner and
+/// `vouch = owner-content`. A host runs it for its own retention or
+/// inactivity policy; [`crate::Engine::erase_person_content`] takes it.
+///
+/// It is built only from a context's verified claims, never from a request
+/// body:
+///
+/// ```compile_fail
+/// let _: proxiima_core::VouchedContentErase = serde_json::from_str("{}").unwrap();
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VouchedContentErase {
+    user_id: UserId,
+    cutoff: time::OffsetDateTime,
+    moves: OwnerMoves,
+}
+
+/// The store's count of memory series whose owner a committed transfer or
+/// group move changed, as [`crate::Engine::owner_moves`] read it when the
+/// caller decided on a content erase. An owner import moves no series and
+/// does not count, though it keeps its bundle's version ids. Only the engine
+/// reads one, so a decision carries the count the store had, never a number
+/// the caller chose:
+///
+/// ```compile_fail
+/// let _ = proxiima_core::OwnerMoves { count: 0 };
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwnerMoves {
+    count: u64,
+}
+
+impl OwnerMoves {
+    pub(crate) const fn new(count: u64) -> Self {
+        Self { count }
+    }
+
+    /// Test-only: a count as the engine would have read it.
+    #[cfg(any(test, feature = "testkit"))]
+    #[must_use]
+    pub const fn for_tests(count: u64) -> Self {
+        Self::new(count)
+    }
+
+    /// The number of series moves the store had committed.
+    #[must_use]
+    pub const fn count(self) -> u64 {
+        self.count
+    }
+}
+
+/// Why a context's claims vouch for no content erase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum VouchedContentEraseError {
+    #[error("the credential names no forwarded owner")]
+    NoForwardedOwner,
+    #[error("the credential does not vouch for the erase of a person's content")]
+    NotVouched,
+}
+
+impl VouchedContentErase {
+    /// The content erase `authz`'s verified claims vouch for, of what the
+    /// person wrote up to `cutoff`: the instant the caller's own decision
+    /// rests on, read from the caller's clock, with the store's count of
+    /// owner moves `moves` it read for that decision
+    /// ([`crate::Engine::owner_moves`]). A retry passes the same `cutoff`
+    /// and `moves`, so a person who wrote since, or a series moved since, is
+    /// refused rather than erased.
+    ///
+    /// # Errors
+    ///
+    /// [`VouchedContentEraseError`] when the context has no verified
+    /// forwarded owner or its `vouch` is not `owner-content`.
+    pub fn from_verified(
+        authz: &crate::AuthzContext,
+        cutoff: time::OffsetDateTime,
+        moves: OwnerMoves,
+    ) -> Result<Self, VouchedContentEraseError> {
+        // `Proxiima.ErasureExport.contentAdmission`.
+        let owner = authz
+            .verified_forwarded_owner()
+            .ok_or(VouchedContentEraseError::NoForwardedOwner)?;
+        let vouch = authz
+            .verified_claims()
+            .and_then(|claims| claims.get(crate::ledger!(Proxiima.ErasureExport.vouchClaim)))
+            .and_then(serde_json::Value::as_str);
+        if vouch != Some(crate::ledger!(Proxiima.ErasureExport.ownerContentVouch)) {
+            return Err(VouchedContentEraseError::NotVouched);
+        }
+        Ok(Self {
+            user_id: owner.as_user(),
+            cutoff,
+            moves,
+        })
+    }
+
+    /// The person whose content is erased.
+    #[must_use]
+    pub const fn user_id(&self) -> UserId {
+        self.user_id
+    }
+
+    /// The instant after which nothing the person wrote may be erased.
+    #[must_use]
+    pub const fn cutoff(&self) -> time::OffsetDateTime {
+        self.cutoff
+    }
+
+    /// The store's count of owner moves the decision rests on.
+    #[must_use]
+    pub const fn moves(&self) -> OwnerMoves {
+        self.moves
     }
 }
 
@@ -838,6 +975,14 @@ pub enum OwnerEraseRefusal {
     DropProofPortUnavailable,
     /// A personal target names an owner the store holds as a group.
     NotAPerson,
+    /// The person's own space holds a memory or goal written after the
+    /// content erase's cutoff; nothing was erased. The person came back.
+    WrittenAfterCutoff,
+    /// A memory series changed owner since the content erase's decision read
+    /// the store's count of owner moves, and may have moved into the
+    /// person's space with its earlier version ids; nothing was erased. The
+    /// caller reads the count again and decides again.
+    SeriesMovedSinceDecision,
 }
 
 /// Internal audit context for a owner-erase operation.
@@ -861,7 +1006,8 @@ impl OwnerEraseContext {
             OwnerEraseTarget::GroupOwner { group_id }
             | OwnerEraseTarget::GroupSourceScope { group_id, .. } => OwnerId::from(*group_id),
             OwnerEraseTarget::PersonalOwner { user_id, .. }
-            | OwnerEraseTarget::PersonalSourceScope { user_id, .. } => OwnerId::from(*user_id),
+            | OwnerEraseTarget::PersonalSourceScope { user_id, .. }
+            | OwnerEraseTarget::PersonalOwnerContent { user_id, .. } => OwnerId::from(*user_id),
         }
     }
 
@@ -1010,7 +1156,9 @@ impl EraseAuthorization {
         &self.audit
     }
 
-    /// Whether the engine verified a host drop proof for the target id.
+    /// Whether the engine verified the host's proof for the target id: its
+    /// drop proof for a removal, its [`VouchedContentErase`] for a content
+    /// erase.
     ///
     /// Storage reads the registered kind of the target under lock: a user
     /// owner is erased only when this is `true`, whichever target shape the
@@ -1192,6 +1340,79 @@ mod export_record_tests {
         assert_eq!(
             empty.to_jsonl_line().unwrap(),
             b"{\"record\":\"empty_surface\",\"table\":\"t.y\"}\n"
+        );
+    }
+}
+
+#[cfg(test)]
+mod vouched_content_erase_tests {
+    use super::{OwnerMoves, VouchedContentErase, VouchedContentEraseError};
+    use crate::{AuthzContext, ForwardedReach, OwnerId, UserId, WriterAttribution};
+
+    fn cutoff() -> time::OffsetDateTime {
+        time::OffsetDateTime::from_unix_timestamp(1_767_225_600).expect("a representable instant")
+    }
+
+    fn forwarded(owner: UserId, vouch: Option<&str>) -> AuthzContext {
+        let context = AuthzContext::from_verified_forwarded_owner(
+            UserId::new(uuid::Uuid::now_v7()),
+            OwnerId::from(owner),
+            ForwardedReach::WHOLE,
+            WriterAttribution {
+                by: owner.into_inner(),
+                via: None,
+            },
+        );
+        let mut claims = serde_json::Map::new();
+        if let Some(vouch) = vouch {
+            claims.insert("vouch".into(), serde_json::json!(vouch));
+        }
+        context.with_verified_claims(claims)
+    }
+
+    /// The content vouch names the forwarded owner; another vouch, none, or
+    /// a context forwarding no owner names nobody.
+    #[test]
+    fn only_the_content_vouch_of_a_forwarded_owner_names_a_person() {
+        let user = UserId::new(uuid::Uuid::now_v7());
+        let vouched = VouchedContentErase::from_verified(
+            &forwarded(user, Some("owner-content")),
+            cutoff(),
+            OwnerMoves::for_tests(3),
+        )
+        .expect("the content vouch");
+        assert_eq!(
+            (vouched.user_id(), vouched.cutoff(), vouched.moves().count()),
+            (user, cutoff(), 3)
+        );
+        for vouch in [Some("owner-removal"), Some("retention"), None] {
+            assert_eq!(
+                VouchedContentErase::from_verified(
+                    &forwarded(user, vouch),
+                    cutoff(),
+                    OwnerMoves::for_tests(3)
+                ),
+                Err(VouchedContentEraseError::NotVouched),
+                "{vouch:?}"
+            );
+        }
+        let unforwarded = AuthzContext::server_resolved_with_writer(
+            crate::OwnerRoles::without_access(user),
+            crate::AuthProvenance::HostBearer,
+            WriterAttribution {
+                by: user.into_inner(),
+                via: None,
+            },
+        )
+        .with_verified_claims(
+            serde_json::json!({ "vouch": "owner-content" })
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+        );
+        assert_eq!(
+            VouchedContentErase::from_verified(&unforwarded, cutoff(), OwnerMoves::for_tests(3)),
+            Err(VouchedContentEraseError::NoForwardedOwner)
         );
     }
 }

@@ -1020,6 +1020,23 @@ impl OwnerInversePort for RejectingStorage {
         ))
     }
 
+    async fn owner_moves(&self) -> Result<u64, StorageError> {
+        Err(StorageError::Internal(
+            "RejectingStorage rejects writes".into(),
+        ))
+    }
+
+    async fn erase_personal_owner_content(
+        &self,
+        _auth: &crate::owner_inverse::EraseAuthorization,
+        _user_id: UserId,
+        _tables: &crate::owner_inverse::OwnerSurfaces,
+    ) -> Result<crate::owner_inverse::OwnerEraseOutcome, StorageError> {
+        Err(StorageError::Internal(
+            "RejectingStorage rejects writes".into(),
+        ))
+    }
+
     async fn erase_group_source_scope(
         &self,
         _auth: &crate::owner_inverse::EraseAuthorization,

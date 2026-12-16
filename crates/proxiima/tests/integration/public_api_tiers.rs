@@ -252,7 +252,7 @@ fn host_api_can_construct_every_owner_erase_target() {
     let source_id = proxiima::SourceId::new("proxiima-tier/scope/0");
     let user_id = proxiima::UserId::new(uuid::Uuid::nil());
 
-    let targets: [proxiima::OwnerEraseTarget; 4] = [
+    let targets: [proxiima::OwnerEraseTarget; 5] = [
         proxiima::OwnerEraseTarget::GroupOwner { group_id },
         proxiima::OwnerEraseTarget::PersonalOwner {
             user_id,
@@ -267,11 +267,41 @@ fn host_api_can_construct_every_owner_erase_target() {
             source_id,
             drop_event_id: "drop-1".to_owned(),
         },
+        proxiima::OwnerEraseTarget::PersonalOwnerContent {
+            user_id,
+            cutoff: time::OffsetDateTime::UNIX_EPOCH,
+            owner_moves: 0,
+        },
     ];
 
-    // Naming the count pins the enum's shape: a fifth variant has to be
+    // Naming the count pins the enum's shape: a sixth variant has to be
     // added here, which is the prompt to check it is constructible too.
-    assert_eq!(targets.len(), 4);
+    assert_eq!(targets.len(), 5);
+}
+
+#[test]
+fn host_api_can_vouch_for_and_run_a_content_erase() {
+    // `Engine::erase_person_content` takes a vouch only the facade's own
+    // types build and answers with an error the facade names; a host
+    // depending on `proxiima` alone compiles the whole call.
+    async fn erase_content(
+        engine: &proxiima::Engine,
+        system: &proxiima::AuthzContext,
+        forwarded: &proxiima::AuthzContext,
+        cutoff: time::OffsetDateTime,
+    ) -> Result<
+        Result<proxiima::OwnerEraseOutcome, proxiima::RemovalError>,
+        proxiima::VouchedContentEraseError,
+    > {
+        // The decision reads the store's count of owner moves with its cutoff.
+        let moves: proxiima::OwnerMoves = match engine.owner_moves(system).await {
+            Ok(moves) => moves,
+            Err(error) => return Ok(Err(error)),
+        };
+        let vouched = proxiima::VouchedContentErase::from_verified(forwarded, cutoff, moves)?;
+        Ok(engine.erase_person_content(system, vouched).await)
+    }
+    let _ = erase_content;
 }
 
 #[test]

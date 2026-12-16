@@ -40,6 +40,9 @@ def dropClaim : String := "drop"
 /-- The longest drop event in characters. -/
 def dropEventMaxChars : Nat := 128
 
+/-- The vouch value accepted for a verified forwarded erase of a person's content that keeps the person. -/
+def ownerContentVouch : String := "owner-content"
+
 /-- The evidence that a target owner may be erased. -/
 inductive OwnerEraseEvidence where
   | personal (dropVerified : Bool)
@@ -134,10 +137,11 @@ inductive AuthorityRows where
   | erasedSubject
   deriving DecidableEq
 
-/-- The scope of a bulk inverse. -/
+/-- The scope of a bulk inverse. `content` is every memory and goal of one person's own space and the files those memories cite, without the person (`PersonalErase.content`). -/
 inductive BulkScope where
   | owner
   | source
+  | content
   deriving DecidableEq
 
 /-- The fields used to scope explicitly attributable bulk rows. -/
@@ -148,20 +152,21 @@ inductive SelectionKey where
 
 /-- A source narrows the owner selection to rows attributable to it. -/
 def bulkSelectionKey : BulkScope → List SelectionKey
-  | .owner => [.owner]
+  | .owner | .content => [.owner]
   | .source => [.owner, .source]
 
-/-- Source erase leaves owner-level grants in place and owner erase removes exact owner and subject grants. -/
+/-- Source and content erase leave owner-level grants in place and owner erase removes exact owner and subject grants. -/
 def grantSelection : BulkScope → List AuthorityRows
   | .owner => [.exactOwner, .erasedSubject]
-  | .source => []
+  | .source | .content => []
 
-/-- Whether a blob belongs to the erase scope. -/
+/-- Whether a blob belongs to the erase scope. Source and content erase select the blobs their erased memories cite, and keep one a surviving admission still cites. -/
 def eraseBlob : BulkScope → (selected retainedCitation : Bool) → Bool
   | .owner, true, true | .owner, true, false => true
-  | .source, true, false => true
+  | .source, true, false | .content, true, false => true
   | .owner, false, true | .owner, false, false
-  | .source, true, true | .source, false, true | .source, false, false => false
+  | .source, true, true | .source, false, true | .source, false, false
+  | .content, true, true | .content, false, true | .content, false, false => false
 
 /-- Stages that turn an authorized physical erase into a completed receipt. -/
 inductive CompletionStep where
@@ -422,6 +427,122 @@ inductive PublicationCopySelector where
 /-- Both physical identity and original attribution select delivery copies, including copies that followed a transfer. -/
 def publicationCopySelectors : List PublicationCopySelector :=
   [.selectedPhysicalFacts, .originalOwnerAndSource]
+
+/-- The copy selectors of each scope. A content erase keeps the person, so the copies of the person's Facts that other owners hold keep their original attribution; it revokes the copies of the Facts it erases. -/
+def scopeCopySelectors : BulkScope → List PublicationCopySelector
+  | .owner | .source => publicationCopySelectors
+  | .content => [.selectedPhysicalFacts]
+
+/-- A remote erase of a person's content must establish a verified forwarded owner and the content vouch, and storage must find a person, not a group. The owner need not be registered: a store that holds nothing of the person erases nothing. -/
+inductive ContentAdmission where
+  | forwardedOwner
+  | signedContentVouch
+  | personalOwner
+  deriving DecidableEq
+
+/-- The remote content erase checks performed before the erase reads any owned row. -/
+def contentAdmission : List ContentAdmission :=
+  [.forwardedOwner, .signedContentVouch, .personalOwner]
+
+/-- What a store holds of one person, by class. -/
+inductive PersonRow where
+  /-- A memory or goal version in the person's own space, of every kind and schema, core schemas included. -/
+  | ownSpaceMemory
+  /-- A file an own-space memory cites: its rows, its stored object, and the embeddings and search entries derived from the memories. -/
+  | citedFile
+  /-- An upload of the person no own-space memory cites, such as one staged and not yet cited. -/
+  | uncitedUpload
+  /-- A memory the person wrote into another owner's space. -/
+  | otherSpaceMemory
+  /-- The person's owner row, which no erase deletes. -/
+  | registration
+  /-- The person's group memberships. -/
+  | membership
+  /-- Grants the person holds or issued: delegations and access to other owners' goals. -/
+  | grant
+  /-- Owner settings: retention rows and source cursors. -/
+  | ownerSettings
+  /-- The original attribution of the person's Facts copied into other spaces. -/
+  | copyProvenanceElsewhere
+  deriving DecidableEq
+
+/-- The two erases of a whole person: `removal` erases the person and marks them removed, `content` erases the person's own-space content and keeps the person. -/
+inductive PersonalErase where
+  | removal
+  | content
+  deriving DecidableEq
+
+/-- The bulk scope each personal erase runs as. -/
+def PersonalErase.scope : PersonalErase → BulkScope
+  | .removal => .owner
+  | .content => .content
+
+/-- Which rows of the person each erase deletes. Both delete the own-space content; only a removal reaches what keeps the person a member, a grantee and an attributed publisher. Neither deletes the owner row or another owner's memories. -/
+def PersonalErase.erases : PersonalErase → PersonRow → Bool
+  | .removal, .ownSpaceMemory | .removal, .citedFile | .removal, .uncitedUpload | .removal, .membership
+  | .removal, .grant | .removal, .ownerSettings | .removal, .copyProvenanceElsewhere => true
+  | .removal, .otherSpaceMemory | .removal, .registration => false
+  | .content, .ownSpaceMemory | .content, .citedFile => true
+  | .content, .uncitedUpload | .content, .otherSpaceMemory | .content, .registration
+  | .content, .membership
+  | .content, .grant | .content, .ownerSettings | .content, .copyProvenanceElsewhere => false
+
+/-- Which steps of `removedOwnerOrder` each personal erase takes under the exclusive owner fence. Only a removal marks the person removed, so a content erase leaves the person writable. -/
+def PersonalErase.takes : PersonalErase → RemovedOwnerStep → Bool
+  | .removal, .holdExclusiveFence | .removal, .eraseOwnedRows | .removal, .markRemoved => true
+  | .content, .holdExclusiveFence | .content, .eraseOwnedRows => true
+  | .content, .markRemoved => false
+
+/-- #891: a content erase deletes exactly the person's own-space memories and the files they cite, every other row of the person stays (an upload no erased memory cites among them), and it does not mark the person removed, so the person goes on writing. A second run finds no such row left and erases nothing. -/
+theorem a_content_erase_keeps_the_person_and_leaves_no_content :
+    (∀ row, PersonalErase.content.erases row = true ↔ (row = .ownSpaceMemory ∨ row = .citedFile))
+      ∧ PersonalErase.content.takes .markRemoved = false := by
+  refine ⟨?_, rfl⟩
+  intro row
+  cases row <;> simp [PersonalErase.erases]
+
+/-- The newest memory or goal in the person's own space, against the cutoff the caller of a content erase decided on. -/
+inductive NewestOwnWrite where
+  | nothing
+  | beforeCutoff
+  | afterCutoff
+  deriving DecidableEq
+
+/-- Whether any memory series changed owner, anywhere in the store, since the caller read the store's count of owner moves for its decision. A series moved into the person's space keeps its earlier version ids, so its admission says nothing; the count does. -/
+inductive OwnerMovesSince where
+  | unchanged
+  | changed
+  deriving DecidableEq
+
+/-- What a content erase does, decided under the exclusive owner fence it holds to its commit. -/
+inductive ContentEraseVerdict where
+  | erase
+  | refuseWrittenAfterCutoff
+  | refuseSeriesMoved
+  deriving DecidableEq
+
+/-- A content erase takes nothing from a person who wrote after its cutoff, nor once a series changed owner since the decision, which may have moved one into the person's space; it erases an own space written only before the cutoff or holding nothing, which is what a retry after a completed erase finds. A write after the cutoff is named first: the person came back. -/
+def contentEraseVerdict : NewestOwnWrite → OwnerMovesSince → ContentEraseVerdict
+  | .afterCutoff, .unchanged | .afterCutoff, .changed => .refuseWrittenAfterCutoff
+  | .nothing, .changed | .beforeCutoff, .changed => .refuseSeriesMoved
+  | .nothing, .unchanged | .beforeCutoff, .unchanged => .erase
+
+/-- #891: a write after the cutoff is never erased, so a retry after a lost reply leaves a returning person's new memories; a retry after a completed erase finds nothing and completes. -/
+theorem a_content_erase_takes_nothing_written_after_its_cutoff (moves : OwnerMovesSince) :
+    contentEraseVerdict .afterCutoff moves ≠ .erase
+      ∧ contentEraseVerdict .beforeCutoff .unchanged = .erase
+      ∧ contentEraseVerdict .nothing .unchanged = .erase := by
+  cases moves <;> decide
+
+/-- #891: once a series changed owner since the decision, the erase takes nothing, so a series moved into the person's space between a lost reply and its retry survives. -/
+theorem a_content_erase_takes_no_series_moved_in_since_its_decision (newest : NewestOwnWrite) :
+    contentEraseVerdict newest .changed ≠ .erase := by
+  cases newest <;> decide
+
+/-- Only a removal marks the person removed. -/
+theorem only_a_removal_marks_the_person_removed (erase : PersonalErase) :
+    erase.takes .markRemoved = true ↔ erase = .removal := by
+  cases erase <;> simp [PersonalErase.takes]
 
 /-- The erase declarations and evidence used to derive a physical leg. -/
 inductive EraseDeclaration where

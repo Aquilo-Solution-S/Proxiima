@@ -38,6 +38,17 @@ pub trait OwnerInversePort: Send + Sync {
         tables: &crate::owner_inverse::OwnerSurfaces,
     ) -> Result<crate::owner_inverse::OwnerEraseOutcome, StorageError>;
 
+    /// Erase every memory, goal and cited file in the person's own space
+    /// and keep the person, in one transaction. `auth` is sealed for
+    /// [`OwnerEraseTarget::PersonalOwnerContent`] of `user_id`.
+    /// `Proxiima.ErasureExport.PersonalErase.erases`.
+    async fn erase_personal_owner_content(
+        &self,
+        auth: &crate::owner_inverse::EraseAuthorization,
+        user_id: UserId,
+        tables: &crate::owner_inverse::OwnerSurfaces,
+    ) -> Result<crate::owner_inverse::OwnerEraseOutcome, StorageError>;
+
     async fn erase_group_source_scope(
         &self,
         auth: &crate::owner_inverse::EraseAuthorization,
@@ -87,6 +98,10 @@ pub trait OwnerInversePort: Send + Sync {
 
     /// The purge queue's rows that still name `owner`.
     async fn cold_objects_pending(&self, owner: crate::OwnerId) -> Result<u64, StorageError>;
+
+    /// The store's count of memory series whose owner a committed transfer
+    /// or group move changed, which only grows.
+    async fn owner_moves(&self) -> Result<u64, StorageError>;
 }
 
 /// THE provider seam for "who may erase an owner".

@@ -31,13 +31,60 @@ use proxiima_core::{PgIdent, SqlText};
 
 type Tx<'a> = Transaction<'a, Postgres>;
 
+/// Which rows an erase selects, `Proxiima.ErasureExport.BulkScope`.
 #[derive(Debug, Clone, Copy)]
 enum SelectionScope<'a> {
+    /// Every row of the owner, and the owner-level rows that make it a
+    /// member, a grantee and an attributed publisher.
     Owner,
+    /// The rows of one source.
     Source(&'a SourceId),
+    /// Every memory and goal of the owner and the files those memories cite,
+    /// and nothing that keeps the owner: no owner-level leg, and no upload no
+    /// erased memory cites.
+    Content,
+}
+
+/// The owner-level rows an erase may reach beyond its selected memories,
+/// goals and files, `Proxiima.ErasureExport.PersonRow`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnerLevel {
+    /// The owner's group memberships and its parent edge.
+    Membership,
+    /// Delegations issued to or by the owner, and its access to goals.
+    Grant,
+    /// The owner's source cursors.
+    OwnerSettings,
+    /// The original attribution of the owner's Facts that other owners hold.
+    CopyProvenanceElsewhere,
 }
 
 impl<'a> SelectionScope<'a> {
+    /// Whether this scope's erase deletes the owner-level rows `level` names.
+    /// A source erase reaches the cursors and copies of its source; a content
+    /// erase reaches none, so its owner stays a member, a grantee and an
+    /// attributed publisher (`Proxiima.ErasureExport.PersonalErase.erases`).
+    const fn reaches(self, level: OwnerLevel) -> bool {
+        match (self, level) {
+            (Self::Owner, _)
+            | (Self::Source(_), OwnerLevel::OwnerSettings | OwnerLevel::CopyProvenanceElsewhere) => {
+                true
+            }
+            (Self::Source(_), OwnerLevel::Membership | OwnerLevel::Grant) | (Self::Content, _) => {
+                false
+            }
+        }
+    }
+
+    /// Whether the erase takes every memory and goal of the owner under its
+    /// exclusive fence, as opposed to one source of it.
+    const fn whole_owner(self) -> bool {
+        match self {
+            Self::Owner | Self::Content => true,
+            Self::Source(_) => false,
+        }
+    }
+
     /// The source bind every scope-narrowed statement carries. A whole-owner
     /// erase binds `NULL`, which the `$n IS NULL` arm of each predicate admits
     /// unconditionally, so one statement serves both scopes instead of a
@@ -48,7 +95,7 @@ impl<'a> SelectionScope<'a> {
     /// erase exactly as the paired statements had them.
     fn source_bind(self) -> Option<&'a str> {
         match self {
-            Self::Owner => None,
+            Self::Owner | Self::Content => None,
             Self::Source(source_id) => Some(source_id.as_str()),
         }
     }
@@ -158,6 +205,30 @@ impl<'a> ErasePlan<'a> {
             selection: SelectionScope::Source(source_id),
         }
     }
+
+    /// Every memory, goal and file of the person `owner`, who stays. An id
+    /// with members is a group, never a person.
+    pub(crate) fn content(owner: OwnerId) -> Self {
+        Self {
+            owner,
+            refusal: OwnerEraseRefusal::NotAPerson,
+            selection: SelectionScope::Content,
+        }
+    }
+}
+
+/// Whether the erase `target` names marks its owner removed: a whole
+/// personal erase does, a content erase keeps the person.
+/// `Proxiima.ErasureExport.PersonalErase.takes`,
+/// `Proxiima.ErasureExport.only_a_removal_marks_the_person_removed`.
+const fn marks_removed(target: &OwnerEraseTarget) -> bool {
+    match target {
+        OwnerEraseTarget::PersonalOwner { .. } => true,
+        OwnerEraseTarget::PersonalOwnerContent { .. }
+        | OwnerEraseTarget::GroupOwner { .. }
+        | OwnerEraseTarget::GroupSourceScope { .. }
+        | OwnerEraseTarget::PersonalSourceScope { .. } => false,
+    }
 }
 
 #[allow(clippy::too_many_arguments)] // each erase names its store's pools, object store and vectors
@@ -191,6 +262,9 @@ pub(crate) async fn erase_with_lifecycle(
                 if let Some(reason) =
                     erase_precondition(&mut tx, auth, owner, refusal.clone()).await?
                 {
+                    return Ok(EraseAttempt::Refused(refused(auth, reason)));
+                }
+                if let Some(reason) = stale_content_decision(&mut tx, auth, owner).await? {
                     return Ok(EraseAttempt::Refused(refused(auth, reason)));
                 }
                 let selected = erase_selected(
@@ -235,7 +309,7 @@ pub(crate) async fn erase_with_lifecycle(
                     Err(crate::vector_index::SettleDebtError::Storage(error)) => return Err(error),
                 };
                 // Last, so nothing the erase does after it meets the mark.
-                if let OwnerEraseTarget::PersonalOwner { .. } = auth.audit().target() {
+                if marks_removed(auth.audit().target()) {
                     mark_removed(&mut tx, owner).await?;
                 }
                 tx.commit().await.map_err(map_err)?;
@@ -279,7 +353,7 @@ async fn complete(
 ) -> Result<OwnerEraseOutcome, crate::vector_index::SettleDebtError> {
     // The erase is done only once the index deleted the vectors (#519).
     match scope {
-        SelectionScope::Owner => {
+        SelectionScope::Owner | SelectionScope::Content => {
             crate::vector_index::settle_owner_debt(
                 tx.as_mut(),
                 vectors,
@@ -360,10 +434,12 @@ async fn erase_precondition(
             .fetch_optional(&mut **tx)
             .await
             .map_err(map_err)?;
-    let personal_target = matches!(
-        auth.audit().target(),
-        OwnerEraseTarget::PersonalOwner { .. } | OwnerEraseTarget::PersonalSourceScope { .. }
-    );
+    let personal_target = match auth.audit().target() {
+        OwnerEraseTarget::PersonalOwner { .. }
+        | OwnerEraseTarget::PersonalSourceScope { .. }
+        | OwnerEraseTarget::PersonalOwnerContent { .. } => true,
+        OwnerEraseTarget::GroupOwner { .. } | OwnerEraseTarget::GroupSourceScope { .. } => false,
+    };
     match kind.as_deref() {
         Some("personal") => {
             return Ok(
@@ -377,6 +453,84 @@ async fn erase_precondition(
         return Ok(Some(still_live));
     }
     Ok(None)
+}
+
+/// A content erase's decision, checked under the exclusive owner fence the
+/// erase holds to its commit, so nothing of the owner moves in or is written
+/// between the check and the delete. The own space holds a memory or goal
+/// written after the cutoff, or the store's count of owner moves is no longer
+/// the one the decision read: either way the erase takes nothing. A version's
+/// admission instant is the millisecond its id carries, and one admitted in
+/// the cutoff's own millisecond counts as after it. Every other target
+/// decided on nothing of the kind.
+/// `Proxiima.ErasureExport.contentEraseVerdict`,
+/// `Proxiima.ErasureExport.a_content_erase_takes_nothing_written_after_its_cutoff`,
+/// `Proxiima.ErasureExport.a_content_erase_takes_no_series_moved_in_since_its_decision`.
+async fn stale_content_decision(
+    tx: &mut Tx<'_>,
+    auth: &EraseAuthorization,
+    owner: OwnerId,
+) -> Result<Option<OwnerEraseRefusal>, StorageError> {
+    let (cutoff, decided_moves) = match auth.audit().target() {
+        OwnerEraseTarget::PersonalOwnerContent {
+            cutoff,
+            owner_moves,
+            ..
+        } => (*cutoff, *owner_moves),
+        OwnerEraseTarget::PersonalOwner { .. }
+        | OwnerEraseTarget::GroupOwner { .. }
+        | OwnerEraseTarget::GroupSourceScope { .. }
+        | OwnerEraseTarget::PersonalSourceScope { .. } => return Ok(None),
+    };
+    let written_after: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+                    SELECT 1 FROM proxiima_core.memory_including_forgotten
+                     WHERE owner_id = $1
+                       AND proxiima_core.memory_created_at(t)
+                           >= date_trunc('milliseconds', $2::timestamptz)
+                )
+             OR EXISTS (
+                    SELECT 1 FROM proxiima_core.goal
+                     WHERE owner_id = $1
+                       AND proxiima_core.memory_created_at(t)
+                           >= date_trunc('milliseconds', $2::timestamptz)
+                )",
+    )
+    .bind(owner.into_inner())
+    .bind(cutoff)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(map_err)?;
+    let moved = owner_moves(tx).await? != decided_moves;
+    Ok(content_verdict(written_after, moved))
+}
+
+/// What a content erase answers, `Proxiima.ErasureExport.contentEraseVerdict`:
+/// a write after the cutoff first, since the person came back, then a series
+/// moved since the decision.
+const fn content_verdict(written_after_cutoff: bool, moved: bool) -> Option<OwnerEraseRefusal> {
+    match (written_after_cutoff, moved) {
+        (true, true | false) => Some(OwnerEraseRefusal::WrittenAfterCutoff),
+        (false, true) => Some(OwnerEraseRefusal::SeriesMovedSinceDecision),
+        (false, false) => None,
+    }
+}
+
+/// The store's count of memory series whose owner a committed transfer or
+/// group move changed. Every change of a series head's owner adds to it as
+/// its transaction commits, and a move into an owner holds that owner's fence
+/// exclusively, so under the fence a content erase holds the count says
+/// whether anything moved in since a decision read it. Read in platform scope;
+/// no other caller sees the count.
+pub(crate) async fn owner_moves(tx: &mut Tx<'_>) -> Result<u64, StorageError> {
+    let moves: Option<i64> = sqlx::query_scalar("SELECT proxiima_core.memory_owner_moves()")
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(map_err)?;
+    let moves = moves.ok_or_else(|| {
+        StorageError::Internal("the owner move count is not visible to this transaction".into())
+    })?;
+    int_to_u64(moves, "memory_owner_moves")
 }
 
 async fn group_member_count(tx: &mut Tx<'_>, group_id: GroupId) -> Result<i64, StorageError> {
@@ -439,6 +593,65 @@ const fn keyed_set(key: KeyShape) -> Option<(KeyedSet, &'static str)> {
         // `UndeletableSurface` rather than this returning a guess.
         KeyShape::EntityT { .. } | KeyShape::OwnerId | KeyShape::Custom(_) => None,
     }
+}
+
+/// The key column of an owner-carrying surface a content erase reaches, and
+/// the selected ids it matches: every shape keyed on a memory, a goal or a
+/// file the erase selects. A surface keyed on the owner alone, or on a key
+/// this crate cannot read, is owner-level state (retention, cursors, route
+/// debt, a consent whose endpoints the erase deletes by [`delete_goal_links`])
+/// and the owner it describes stays. Matched shape by shape, so a new shape is
+/// a compile error here rather than a surface the erase silently skips.
+const fn content_key(key: KeyShape) -> Option<(&'static str, &'static str)> {
+    match key {
+        KeyShape::MemoryT { column } => Some((column, "SELECT memory_id FROM selected_memories")),
+        KeyShape::GoalT { column } => Some((column, "SELECT goal_id FROM selected_goals")),
+        KeyShape::GoalHandle { column, .. } => {
+            Some((column, "SELECT handle FROM selected_goal_handles"))
+        }
+        KeyShape::BlobId { column } => Some((column, "SELECT blob_id FROM selected_blobs")),
+        KeyShape::EntityT { column } => Some((
+            column,
+            "SELECT memory_id FROM selected_memories UNION ALL SELECT goal_id FROM selected_goals",
+        )),
+        KeyShape::OwnerId | KeyShape::Custom(_) => None,
+    }
+}
+
+/// The Goal publication consents and work bindings a content erase destroys:
+/// every row naming one of its memories, memory series or Goal series, which
+/// the deletes of those rows and heads would otherwise cascade away
+/// uncounted. Deleted here, before them, and tallied into the counter each
+/// surface declares. A consent or binding between endpoints the erase keeps
+/// stays.
+async fn delete_goal_links(tx: &mut Tx<'_>, surfaces: &OwnerSurfaces) -> Result<(), StorageError> {
+    for (table, statement) in [
+        (
+            "proxiima_core.goal_memory_publication",
+            "DELETE FROM proxiima_core.goal_memory_publication
+              WHERE memory_t IN (SELECT memory_id FROM selected_memories)
+                 OR goal_handle IN (SELECT handle FROM selected_goal_handles)",
+        ),
+        (
+            "proxiima_core.goal_work_binding",
+            "DELETE FROM proxiima_core.goal_work_binding
+              WHERE memory_handle IN (SELECT handle FROM selected_memory_handles)
+                 OR goal_handle IN (SELECT handle FROM selected_goal_handles)",
+        ),
+    ] {
+        let rows = sqlx::query(statement)
+            .execute(&mut **tx)
+            .await
+            .map_err(map_err)?
+            .rows_affected();
+        if let Some(counter) = surfaces
+            .surface(table)
+            .and_then(|surface| surface.counter.key())
+        {
+            record_count(tx, counter, rows).await?;
+        }
+    }
+    Ok(())
 }
 
 /// Delete every surface the contract keys on one selection set, tallying
@@ -519,6 +732,22 @@ async fn delete_owned_surfaces(
                     .push(" = $1");
                 sql
             }
+            SelectionScope::Content => match content_key(surface.key) {
+                Some((column, selection)) => {
+                    let key = PgIdent::column(column)?;
+                    let mut sql = SqlText::new("DELETE FROM ");
+                    sql.push_ident(&ident)
+                        .push(" a WHERE a.")
+                        .push_ident(&owner_column)
+                        .push(" = $1 AND a.")
+                        .push_ident(&key)
+                        .push(" IN (")
+                        .push(selection)
+                        .push(")");
+                    sql
+                }
+                None => continue,
+            },
             SelectionScope::Source(_) => {
                 let Some(column) = source_scoped else {
                     continue;
@@ -596,7 +825,7 @@ async fn erase_selected(
     // transaction; membership triggers maintain the projection. Their tree
     // and owner-kind locks come after the owner fence, as in every holder of
     // the owner's shared fence that reads its authority or moves it.
-    if matches!(scope, SelectionScope::Owner) {
+    if scope.reaches(OwnerLevel::Membership) {
         let owner_id = owner.into_inner();
         sqlx::query("DELETE FROM proxiima_core.group_memberships WHERE member_user_id = $1")
             .bind(owner_id)
@@ -614,7 +843,7 @@ async fn erase_selected(
     let settled_entities = if matches!(vectors, crate::vector_index::StoreVectors::Remote(_)) {
         let entities = lock_selected_embedding_keys(tx, owner, scope).await?;
         let in_flight = match scope {
-            SelectionScope::Owner => {
+            SelectionScope::Owner | SelectionScope::Content => {
                 crate::vector_index::find_in_flight_intents_for_owner(tx.as_mut(), owner, &entities)
                     .await?
             }
@@ -659,6 +888,9 @@ async fn erase_selected(
     let embeddings = delete_embeddings(tx, "proxiima_core.embeddings").await?;
     record_count(tx, "embeddings", embeddings.saturating_add(embedding_heads)).await?;
 
+    if let SelectionScope::Content = scope {
+        delete_goal_links(tx, surfaces).await?;
+    }
     delete_owned_surfaces(tx, surfaces, owner, scope).await?;
 
     let content_ids = selected_content_ids(tx, owner, scope).await?;
@@ -753,36 +985,39 @@ async fn invoke_host_lifecycle_erase(
     .map(proxiima_core::MemoryId::new)
     .collect();
     let owner_id = owner.into_inner();
-    let source_id = match scope {
-        SelectionScope::Owner => None,
-        SelectionScope::Source(source) => Some(source.as_str()),
+    // A content erase takes the person's Facts, not the person: the host
+    // state its exact Facts carry, and no copy another owner holds.
+    let original_copies = if scope.reaches(OwnerLevel::CopyProvenanceElsewhere) {
+        sqlx::query_as::<_, (uuid::Uuid, uuid::Uuid)>(
+            "SELECT origin.original_owner_id, origin.t
+               FROM proxiima_core.publication_origin origin
+              WHERE EXISTS (
+                        SELECT 1 FROM selected_memories sm
+                         WHERE sm.kind = 'fact' AND sm.memory_id = origin.t
+                    )
+                 OR (origin.original_owner_id = $1
+                     AND ($2::text IS NULL OR origin.source_id = $2))
+              ORDER BY origin.original_owner_id, origin.t",
+        )
+        .bind(owner_id)
+        .bind(scope.source_bind())
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(map_err)?
+        .into_iter()
+        .map(|(owner_id, t)| HostStateFactCopyLocator {
+            original_owner: OwnerId::new(owner_id),
+            fact_id: proxiima_core::MemoryId::new(t),
+        })
+        .collect()
+    } else {
+        Vec::new()
     };
-    let original_copies = sqlx::query_as::<_, (uuid::Uuid, uuid::Uuid)>(
-        "SELECT origin.original_owner_id, origin.t
-           FROM proxiima_core.publication_origin origin
-          WHERE EXISTS (
-                    SELECT 1 FROM selected_memories sm
-                     WHERE sm.kind = 'fact' AND sm.memory_id = origin.t
-                )
-             OR (origin.original_owner_id = $1
-                 AND ($2::text IS NULL OR origin.source_id = $2))
-          ORDER BY origin.original_owner_id, origin.t",
-    )
-    .bind(owner_id)
-    .bind(source_id)
-    .fetch_all(&mut **tx)
-    .await
-    .map_err(map_err)?
-    .into_iter()
-    .map(|(owner_id, t)| HostStateFactCopyLocator {
-        original_owner: OwnerId::new(owner_id),
-        fact_id: proxiima_core::MemoryId::new(t),
-    })
-    .collect();
     let selection = HostStateEraseSelection::new(selected_fact_ids, original_copies);
     let request_scope = match scope {
         SelectionScope::Owner => HostStateEraseScope::WholeOwner,
         SelectionScope::Source(source) => HostStateEraseScope::Source((*source).clone()),
+        SelectionScope::Content => HostStateEraseScope::ExactFacts,
     };
     let expected_tables = surfaces
         .host_lifecycle_surfaces()
@@ -992,7 +1227,9 @@ async fn fence_erased_owner(
     // discover that and handed the caller back a `Retryable` it could only
     // answer by starting over.
     match scope {
-        SelectionScope::Owner => lock_owner_fence_for_erase_tx(tx, &owner).await?,
+        SelectionScope::Owner | SelectionScope::Content => {
+            lock_owner_fence_for_erase_tx(tx, &owner).await?;
+        }
         SelectionScope::Source(source_id) => {
             lock_owner_fence_shared_for_erase_tx(tx, &owner).await?;
             lock_source_fence_exclusive_tx(tx, &owner, source_id.as_str()).await?;
@@ -1031,7 +1268,9 @@ async fn open_erase_bookkeeping(
         // nothing more on top of it. The origin check of a Fact transferred
         // away holds the original owner's fence, so it is excluded too. Only
         // a check that cannot see this owner's row needs a lock of its own.
-        SelectionScope::Owner => lock_received_published_facts(tx, owner).await?,
+        SelectionScope::Owner | SelectionScope::Content => {
+            lock_received_published_facts(tx, owner, scope).await?;
+        }
         // The owner fence is only shared here, so each selected row is locked.
         SelectionScope::Source(_) => {
             lock_selected_memory_handles(tx).await?;
@@ -1072,17 +1311,24 @@ async fn open_erase_bookkeeping(
 }
 
 /// The `t` of every publication record an erase reaches: the physical Facts
-/// it selected, and the records whose immutable original owner (and source,
-/// when narrowed) is the erased one. Bound `$1` = owner, `$2` = source or NULL.
+/// it selected, and, when the bound flag says the scope reaches them, the
+/// records whose immutable original owner (and source, when narrowed) is the
+/// erased one. Bound `$1` = owner, `$2` = source or NULL, the named
+/// placeholder = [`OwnerLevel::CopyProvenanceElsewhere`] reached.
 ///
 /// A `t IN (..)` over the union, not an `OR` of two conditions per row: the
 /// `OR` cannot become a join and reads the whole outbox of every owner.
+// `Proxiima.ErasureExport.scopeCopySelectors`.
 macro_rules! selected_origin_ts_sql {
-    () => {
-        "SELECT sm.memory_id FROM selected_memories sm WHERE sm.kind = 'fact'
+    ($copies:literal) => {
+        concat!(
+            "SELECT sm.memory_id FROM selected_memories sm WHERE sm.kind = 'fact'
          UNION ALL
          SELECT o.t FROM proxiima_core.publication_origin o
-          WHERE o.original_owner_id = $1 AND ($2::text IS NULL OR o.source_id = $2)"
+          WHERE ",
+            $copies,
+            " AND o.original_owner_id = $1 AND ($2::text IS NULL OR o.source_id = $2)"
+        )
     };
 }
 
@@ -1107,8 +1353,9 @@ async fn lock_selected_publication_origins(
 async fn lock_received_published_facts(
     tx: &mut Tx<'_>,
     owner: OwnerId,
+    scope: SelectionScope<'_>,
 ) -> Result<(), StorageError> {
-    lock_publication_origins(tx, owner, SelectionScope::Owner, true).await
+    lock_publication_origins(tx, owner, scope, true).await
 }
 
 async fn lock_publication_origins(
@@ -1122,7 +1369,7 @@ async fn lock_publication_origins(
         "SELECT origin.t
            FROM proxiima_core.publication_origin origin
           WHERE origin.t IN (",
-        selected_origin_ts_sql!(),
+        selected_origin_ts_sql!("$4"),
         ")
             AND (NOT $3 OR origin.original_owner_id <> $1)
           ORDER BY origin.t"
@@ -1130,6 +1377,7 @@ async fn lock_publication_origins(
     .bind(owner_id)
     .bind(scope.source_bind())
     .bind(received_only)
+    .bind(scope.reaches(OwnerLevel::CopyProvenanceElsewhere))
     .fetch_all(&mut **tx)
     .await
     .map_err(map_err)?;
@@ -1152,14 +1400,16 @@ async fn revoke_original_publications(
     let owner_id = owner.into_inner();
     let source = scope.source_bind();
     // `Proxiima.Publication.laneLifecycle`.
+    let copies = scope.reaches(OwnerLevel::CopyProvenanceElsewhere);
     let publications = sqlx::query(concat!(
         "DELETE FROM proxiima_core.publication_outbox outbox
           WHERE outbox.t IN (",
-        selected_origin_ts_sql!(),
+        selected_origin_ts_sql!("$3"),
         ")"
     ))
     .bind(owner_id)
     .bind(source)
+    .bind(copies)
     .execute(&mut **tx)
     .await
     .map_err(map_err)?
@@ -1167,11 +1417,12 @@ async fn revoke_original_publications(
     let origins = sqlx::query(concat!(
         "DELETE FROM proxiima_core.publication_origin origin
           WHERE origin.t IN (",
-        selected_origin_ts_sql!(),
+        selected_origin_ts_sql!("$3"),
         ")"
     ))
     .bind(owner_id)
     .bind(source)
+    .bind(copies)
     .execute(&mut **tx)
     .await
     .map_err(map_err)?
@@ -1231,7 +1482,7 @@ async fn lock_selected_embedding_keys(
 ) -> Result<Vec<uuid::Uuid>, StorageError> {
     let owner_id = owner.into_inner();
     match scope {
-        SelectionScope::Owner => {
+        SelectionScope::Owner | SelectionScope::Content => {
             let foreign_debt: Vec<(uuid::Uuid, String, i16)> = sqlx::query_as(
                 "SELECT d.entity_id, d.model_id, d.dim
                    FROM proxiima_core.vector_index_debt d
@@ -1357,7 +1608,7 @@ async fn lock_selected_object_keys(
         .fetch_all(&mut **tx)
         .await
         .map_err(map_err)?,
-        SelectionScope::Source(_) => sqlx::query_scalar(
+        SelectionScope::Source(_) | SelectionScope::Content => sqlx::query_scalar(
             "SELECT DISTINCT key FROM (
                  SELECT u.object_key AS key
                    FROM proxiima_core.blob_uploads u
@@ -1399,7 +1650,7 @@ async fn create_selected_sets(
         .map_err(map_err)?;
     // `Proxiima.ErasureExport.bulkSelectionKey`.
     match scope {
-        SelectionScope::Owner => {
+        SelectionScope::Owner | SelectionScope::Content => {
             sqlx::query(
                 "INSERT INTO selected_memories(memory_id, handle, kind)
                  SELECT t, handle, kind::text
@@ -1442,7 +1693,7 @@ async fn create_selected_sets(
             .await
             .map_err(map_err)?;
         }
-        SelectionScope::Source(_) => {
+        SelectionScope::Source(_) | SelectionScope::Content => {
             sqlx::query(
                 "INSERT INTO selected_blobs(blob_id)
                  SELECT DISTINCT m.blob_id
@@ -1460,7 +1711,7 @@ async fn create_selected_sets(
         .execute(&mut **tx)
         .await
         .map_err(map_err)?;
-    if matches!(scope, SelectionScope::Owner) {
+    if scope.whole_owner() {
         sqlx::query(
             "INSERT INTO selected_goals(goal_id, handle, kind)
              SELECT t, handle, 'goal'::text FROM proxiima_core.goal
@@ -1839,7 +2090,7 @@ async fn delete_delegated_authority_grants(
     owner: OwnerId,
     scope: SelectionScope<'_>,
 ) -> Result<u64, StorageError> {
-    if matches!(scope, SelectionScope::Source(_)) {
+    if !scope.reaches(OwnerLevel::Grant) {
         return Ok(0);
     }
     // A user's id is also the subject of the grants it was issued: erasing
@@ -1866,7 +2117,7 @@ async fn delete_goal_access_for_subject(
     owner: OwnerId,
     scope: SelectionScope<'_>,
 ) -> Result<(), StorageError> {
-    if matches!(scope, SelectionScope::Source(_)) {
+    if !scope.reaches(OwnerLevel::Grant) {
         return Ok(());
     }
     sqlx::query("DELETE FROM proxiima_core.goal_access_grant WHERE subject_id = $1")
@@ -1901,14 +2152,16 @@ struct BlobEraseCounts {
 /// Owner erase takes every blob row of the owner — the memory rows are
 /// already gone, so a surviving
 /// reference means the erase is wrong and the `NO ACTION` FK aborts it rather
-/// than letting the row survive quietly. Source-scope candidates are captured
-/// from the selected admissions before they are deleted. After those
-/// deletions, candidates still referenced by a surviving admission are
-/// removed from the set.
+/// than letting the row survive quietly. Source-scope and content candidates
+/// are captured from the selected admissions before they are deleted: a
+/// content erase takes the files its memories cite, never an upload the owner
+/// staged and no memory cites yet. After those deletions, candidates still
+/// referenced by a surviving admission are removed from the set.
 ///
 /// `blob_uploads` rows with a NULL `blob_id` are pending or aborted uploads
-/// attributable to the owner and to no source, so source-scope erase leaves
-/// them exactly as it leaves owner-level delegated-authority grants.
+/// attributable to the owner and to no source or memory, so source-scope and
+/// content erase leave them exactly as they leave owner-level
+/// delegated-authority grants.
 ///
 /// ROW deletion is unconditional; OBJECT deletion is not. `blob` rows are
 /// per-owner by `UNIQUE (owner_id, schema_id, content_hash)`, so deleting
@@ -1923,7 +2176,7 @@ async fn delete_blobs(
     surfaces: &OwnerSurfaces,
 ) -> Result<BlobEraseCounts, StorageError> {
     let owner_id = owner.into_inner();
-    if matches!(scope, SelectionScope::Source(_)) {
+    if !matches!(scope, SelectionScope::Owner) {
         sqlx::query(
             "DELETE FROM selected_blobs sb
               WHERE EXISTS (
@@ -1948,7 +2201,7 @@ async fn delete_blobs(
                 .map_err(map_err)?
                 .rows_affected()
         }
-        SelectionScope::Source(_) => {
+        SelectionScope::Source(_) | SelectionScope::Content => {
             delete_fixed_by_selected(
                 tx,
                 "proxiima_core.blob_uploads",
@@ -2026,7 +2279,7 @@ async fn enqueue_blob_object_keys(
         .fetch_all(&mut **tx)
         .await
         .map_err(map_err)?,
-        SelectionScope::Source(_) => sqlx::query_as(concat!(
+        SelectionScope::Source(_) | SelectionScope::Content => sqlx::query_as(concat!(
             "INSERT INTO proxiima_core.cold_purge_pending (object_key, owner_id, object_store)
              SELECT DISTINCT ON (u.object_store, k.object_key) k.object_key, u.owner_id, u.object_store
                FROM proxiima_core.blob_uploads u
@@ -2071,39 +2324,139 @@ async fn enqueue_blob_object_keys(
 /// erase transaction. Owner erase
 /// removes every cursor for the owner; source-scope erase removes only the
 /// matching `source`. Cursor bytes stay opaque — this is pure lawful cleanup so
-/// a re-provisioned owner/source does not resume from a stale offset.
+/// a re-provisioned owner/source does not resume from a stale offset. A
+/// content erase keeps them: its owner stays, and a source it ingested from
+/// does not hand back what the erase took.
 async fn delete_source_cursors(
     tx: &mut Tx<'_>,
     owner: OwnerId,
     scope: SelectionScope<'_>,
 ) -> Result<u64, StorageError> {
-    let owner_id = owner.into_inner();
-    let result = match scope {
-        SelectionScope::Owner => sqlx::query(
-            "DELETE FROM proxiima_core.source_cursors
-              WHERE owner_id = $1",
-        )
-        .bind(owner_id)
-        .execute(&mut **tx)
-        .await
-        .map_err(map_err)?,
-        SelectionScope::Source(source_id) => sqlx::query(
-            "DELETE FROM proxiima_core.source_cursors
-              WHERE owner_id = $1
-                AND source = $2",
-        )
-        .bind(owner_id)
-        .bind(source_id.as_str())
-        .execute(&mut **tx)
-        .await
-        .map_err(map_err)?,
-    };
+    if !scope.reaches(OwnerLevel::OwnerSettings) {
+        return Ok(0);
+    }
+    let result = sqlx::query(
+        "DELETE FROM proxiima_core.source_cursors
+          WHERE owner_id = $1
+            AND ($2::text IS NULL OR source = $2)",
+    )
+    .bind(owner.into_inner())
+    .bind(scope.source_bind())
+    .execute(&mut **tx)
+    .await
+    .map_err(map_err)?;
     Ok(result.rows_affected())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{KeyedSet, keyed_set, tallied};
+    use super::{
+        KeyedSet, OwnerLevel, SelectionScope, content_verdict, keyed_set, marks_removed, tallied,
+    };
+
+    /// The content erase answers what `contentEraseVerdict` decides for each
+    /// newest own write and move state.
+    #[test]
+    fn the_content_verdict_matches_the_ledger() {
+        use proxiima_core::OwnerEraseRefusal;
+
+        for vector in ledger_vectors("Proxiima.ErasureExport.contentEraseVerdict") {
+            let written_after = match vector["in"][0].as_str().expect("newest label") {
+                "nothing" | "beforeCutoff" => false,
+                "afterCutoff" => true,
+                other => panic!("unknown newest write {other}"),
+            };
+            let moved = match vector["in"][1].as_str().expect("moves label") {
+                "unchanged" => false,
+                "changed" => true,
+                other => panic!("unknown move state {other}"),
+            };
+            let expected = match vector["out"].as_str().expect("verdict label") {
+                "erase" => None,
+                "refuseWrittenAfterCutoff" => Some(OwnerEraseRefusal::WrittenAfterCutoff),
+                "refuseSeriesMoved" => Some(OwnerEraseRefusal::SeriesMovedSinceDecision),
+                other => panic!("unknown verdict {other}"),
+            };
+            assert_eq!(content_verdict(written_after, moved), expected, "{vector}");
+        }
+    }
+
+    fn ledger_vectors(name: &str) -> Vec<serde_json::Value> {
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../../../core/tests/ledger_vectors.json"))
+                .expect("ledger vectors parse");
+        vectors[name]
+            .as_array()
+            .unwrap_or_else(|| panic!("{name} has vectors"))
+            .clone()
+    }
+
+    /// The personal erase each Lean label names, as the storage verb runs it
+    /// (`Proxiima.ErasureExport.PersonalErase.scope`).
+    fn personal_scope(label: &str) -> SelectionScope<'static> {
+        match label {
+            "removal" => SelectionScope::Owner,
+            "content" => SelectionScope::Content,
+            other => panic!("unknown personal erase {other}"),
+        }
+    }
+
+    /// The owner-level legs reach what `PersonalErase.erases` says each
+    /// personal erase deletes. The own-space memories and files are the
+    /// selection both scopes share, checked at the transaction boundary by
+    /// the owner erase tests.
+    #[test]
+    fn owner_level_legs_match_the_ledger() {
+        for vector in ledger_vectors("Proxiima.ErasureExport.PersonalErase.erases") {
+            let scope = personal_scope(vector["in"][0].as_str().expect("erase label"));
+            let level = match vector["in"][1].as_str().expect("row label") {
+                "membership" => OwnerLevel::Membership,
+                "grant" => OwnerLevel::Grant,
+                "ownerSettings" => OwnerLevel::OwnerSettings,
+                "copyProvenanceElsewhere" => OwnerLevel::CopyProvenanceElsewhere,
+                "ownSpaceMemory" | "citedFile" | "uncitedUpload" | "otherSpaceMemory"
+                | "registration" => continue,
+                other => panic!("unknown person row {other}"),
+            };
+            assert_eq!(
+                scope.reaches(level),
+                vector["out"].as_bool().expect("bool"),
+                "{vector}"
+            );
+        }
+    }
+
+    /// Only the removal marks the person removed; both take the fence and
+    /// erase the rows.
+    #[test]
+    fn the_removed_mark_matches_the_ledger() {
+        use proxiima_core::UserId;
+        use proxiima_core::owner_inverse::OwnerEraseTarget;
+
+        let user_id = UserId::new(uuid::Uuid::now_v7());
+        for vector in ledger_vectors("Proxiima.ErasureExport.PersonalErase.takes") {
+            if vector["in"][1].as_str() != Some("markRemoved") {
+                continue;
+            }
+            let target = match vector["in"][0].as_str().expect("erase label") {
+                "removal" => OwnerEraseTarget::PersonalOwner {
+                    user_id,
+                    drop_event_id: "drop".into(),
+                },
+                "content" => OwnerEraseTarget::PersonalOwnerContent {
+                    user_id,
+                    cutoff: time::OffsetDateTime::UNIX_EPOCH,
+                    owner_moves: 0,
+                },
+                other => panic!("unknown personal erase {other}"),
+            };
+            assert_eq!(
+                marks_removed(&target),
+                vector["out"].as_bool().expect("bool"),
+                "{vector}"
+            );
+        }
+    }
 
     #[test]
     fn a_negative_tally_is_refused_not_reported_as_zero() {

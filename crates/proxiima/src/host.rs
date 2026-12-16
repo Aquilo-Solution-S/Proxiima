@@ -125,11 +125,17 @@ pub use proxiima_core::models::EmbedCaps;
 /// The import half reads that stream back: `Engine::import_owner` takes the
 /// bytes and answers an [`OwnerImportReceipt`], or an [`OwnerImportError`]
 /// whose refusals ([`OwnerImportRefusal`]) a host can match by name.
+///
+/// A content erase takes a [`VouchedContentErase`], built from a context's
+/// verified claims and the [`OwnerMoves`] count `Engine::owner_moves` read
+/// when the host decided, or refused with a [`VouchedContentEraseError`], and
+/// `Engine::erase_person_content` answers a [`RemovalError`] when it cannot.
 pub use proxiima_core::owner_inverse::{
     ImportFile, NotCarriedReason, NotCarriedReasonError, OwnerEraseCounts, OwnerEraseOutcome,
     OwnerEraseRefusal, OwnerEraseRequest, OwnerEraseTarget, OwnerExportHeader, OwnerExportPin,
     OwnerExportPinKind, OwnerExportRecord, OwnerExportRequest, OwnerExportTarget,
-    OwnerExportTrailer, OwnerImportError, OwnerImportReceipt, OwnerImportRefusal, RowRefusal,
+    OwnerExportTrailer, OwnerImportError, OwnerImportReceipt, OwnerImportRefusal, OwnerMoves,
+    RemovalError, RowRefusal, VouchedContentErase, VouchedContentEraseError,
 };
 pub use proxiima_core::read_models::MemorySnapshot;
 /// The disposition inside `EraseRule::HostState { whole_owner, source,

@@ -38,6 +38,7 @@ pub mod nested_groups_engine;
 pub mod nested_groups_erase;
 pub mod no_session_sql;
 pub mod owner_access_per_owner;
+pub mod owner_content_erase;
 pub mod owner_reads_pg;
 pub mod owner_transfer;
 pub mod query_tags;

@@ -67,6 +67,30 @@ impl OwnerInversePort for PgStorage {
         .await
     }
 
+    async fn erase_personal_owner_content(
+        &self,
+        auth: &EraseAuthorization,
+        user_id: UserId,
+        tables: &proxiima_core::owner_inverse::OwnerSurfaces,
+    ) -> Result<OwnerEraseOutcome, StorageError> {
+        sealed_target(
+            matches!(auth.audit().target(), OwnerEraseTarget::PersonalOwnerContent { user_id: authorized, .. } if *authorized == user_id),
+        )?;
+        let lifecycle = self.host_lifecycle_for_surfaces(tables)?;
+        verbs::owner_erase::erase_with_lifecycle(
+            &self.pool,
+            &self.platform_scope,
+            self.cold.as_ref(),
+            &self.vectors,
+            auth,
+            verbs::owner_erase::ErasePlan::content(OwnerId::from(user_id)),
+            tables,
+            lifecycle,
+            self.goal_heads(),
+        )
+        .await
+    }
+
     async fn erase_group_source_scope(
         &self,
         auth: &EraseAuthorization,
@@ -165,5 +189,12 @@ impl OwnerInversePort for PgStorage {
         .map_err(crate::error::map_err)?;
         tx.rollback().await.map_err(crate::error::map_err)?;
         crate::sidecars::int_to_u64(pending, "cold_purge_pending")
+    }
+
+    async fn owner_moves(&self) -> Result<u64, StorageError> {
+        let mut tx = self.platform_scope.begin().await?;
+        let moves = verbs::owner_erase::owner_moves(&mut tx).await?;
+        tx.rollback().await.map_err(crate::error::map_err)?;
+        Ok(moves)
     }
 }
