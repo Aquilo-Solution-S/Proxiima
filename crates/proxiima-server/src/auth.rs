@@ -30,8 +30,8 @@ impl AuthContext {
 }
 
 /// A verified forwarded credential for an owner the store does not hold. It
-/// holds no owner role, and the stock host hands it to the owner erase route
-/// alone (`Proxiima.Authentication.ownerEraseForwardingChecks`). It has no
+/// holds no owner role, and the stock host hands it to the owner erase and
+/// content routes alone (`Proxiima.Authentication.ownerEraseForwardingChecks`). It has no
 /// conversion into an [`AuthContext`]:
 ///
 /// ```compile_fail
@@ -59,8 +59,8 @@ impl UnregisteredOwner {
     }
 }
 
-/// The caller of the owner erase route, the one route that also takes a
-/// verified forwarded credential for an owner the store does not hold.
+/// The caller of the owner erase and content routes, the routes that also take
+/// a verified forwarded credential for an owner the store does not hold.
 #[derive(Debug, Clone)]
 pub enum EraseCaller {
     /// A request bound to its owner, as every other route takes it.
@@ -108,6 +108,11 @@ impl ResolvedAuth {
     /// The mandatory owner carried by a verified forwarding credential.
     pub(crate) const fn verified_forwarded_owner(&self) -> Option<OwnerId> {
         self.authz.verified_forwarded_owner()
+    }
+
+    /// The verified authorization context and claims before owner binding.
+    pub(crate) const fn authz(&self) -> &AuthzContext {
+        &self.authz
     }
 }
 
@@ -251,6 +256,59 @@ impl EdgeAuth {
         }
         authz = authz.with_served_surface(self.served_surface.clone());
         Ok(ResolvedAuth { authz })
+    }
+
+    /// [`Self::resolve_unbound`] for a forwarded-only vouched route: verifies
+    /// the bearer without resolving ordinary subject roles so ordinary callers
+    /// are refused before any role or owner-registry lookup.
+    pub(crate) async fn resolve_unbound_forwarded_only(
+        &self,
+        raw_bearer: String,
+    ) -> Result<ResolvedAuth, AuthError> {
+        let authenticator = self.host.as_ref().ok_or(AuthError::InvalidCredentials)?;
+        let mut authz = AuthzContext::authenticate_forwarded_only(
+            authenticator.as_ref(),
+            &Credentials::Bearer(raw_bearer),
+        )
+        .await?;
+        if authz.auth_path() != AuthProvenance::HostBearer {
+            return Err(AuthError::InvalidCredentials);
+        }
+        authz = authz.with_served_surface(self.served_surface.clone());
+        Ok(ResolvedAuth { authz })
+    }
+
+    /// Bind an already-vouched forwarded caller without consulting role or
+    /// owner-registry storage: only the in-memory forwarder policy and token
+    /// expiry are checked, and the caller carries no owner role.
+    pub(crate) fn bind_vouched_forwarded(
+        &self,
+        resolved: ResolvedAuth,
+        owner: OwnerId,
+    ) -> Result<EraseCaller, AuthError> {
+        let scope = resolved
+            .authz
+            .owner_scope()
+            .ok_or(AuthError::InvalidCredentials)?;
+        if resolved.authz.verified_forwarded_owner() != Some(owner) || scope.is_expired() {
+            return Err(AuthError::InvalidCredentials);
+        }
+        let port = self
+            .owner_access
+            .as_deref()
+            .ok_or(AuthError::InvalidCredentials)?;
+        if !port
+            .is_forwarder(resolved.authz.subject())
+            .inspect_err(|error| {
+                tracing::warn!(%error, "vouched forwarded route: forwarding policy resolution failed");
+            })?
+        {
+            return Err(AuthError::InvalidCredentials);
+        }
+        Ok(EraseCaller::Unregistered(UnregisteredOwner {
+            owner,
+            authz: resolved.authz,
+        }))
     }
 }
 

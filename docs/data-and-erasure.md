@@ -243,16 +243,16 @@ place of asking `OwnerDropProofPort`, erases under its own system authority,
 and answers `{owner, drop_event_id, counts, objects_pending}`, where
 `objects_pending` counts the purge queue's rows that still name the person. A
 second call answers zero counts, and so does a call for a person the store
-never held: this is the one route that admits a forwarded credential for an
-owner the store's registry does not hold, at no role
+never held: the owner erase and content routes admit a forwarded credential for
+an owner the store's registry does not hold, at no role
 ([forwarding checks](ledger.md#authentication)). An ordinary caller, a
-forwarded call without the vouch, the retention vouch, a vouch it does not
-know, a missing or oversized `drop` and a request bound to another owner are
-refused before anything is read; `vouch = owner-removal` on
-`/retention/erase` is refused the same way. A group answers `409`, as every
-storage refusal does; a retryable storage failure answers `503`. No answer
-carries a row's text. The person's memories in a group's space stay with the
-group.
+forwarded call without the vouch, the retention or content vouch, a vouch it
+does not know, a missing or oversized `drop` and a request bound to another
+owner are refused before anything is read; `vouch = owner-removal` and
+`vouch = owner-content` on `/retention/erase` are refused the same way. A group
+answers `409`, as every storage refusal does; a retryable storage failure
+answers `503`. No answer carries a row's text. The person's memories in a
+group's space stay with the group.
 
 ### A person's content
 
@@ -287,8 +287,51 @@ version ids of its bundle and moves no series, so neither the cutoff nor the
 count sees it: a host that imports into a person's space retires its
 outstanding decisions and decides anew after the import. The erase takes only the
 files its memories cite; an upload staged and not yet cited stays. An id
-the store holds as a group is refused (`NotAPerson`). The stock host serves no route for it: the verb is
-reached through the host facade
+the store holds as a group is refused (`NotAPerson`).
+
+To check or clear a person's own-space content in another store, the stock host
+serves two routes under the same verified forwarded credential carrying
+`"vouch": "owner-content"`, bound to the person
+(`Proxiima.ErasureExport.admitVouchedRoute`):
+
+- `GET /owner/content` (`OWNER_CONTENT_PATH`) answers `200` with
+  `{owner, memories, cited_files, decision}`: the logical counts of the
+  person's own-space content in this store — every memory and Goal version owned
+  by the person, of every kind and schema, forgotten versions included, and the
+  distinct files those memories cite — paired with an opaque `decision` string
+  bound to this store number and owner that encodes the store's count of owner
+  moves read in the same database snapshot.
+  Uncited uploads, memories the person wrote into another owner's space, and
+  pending external purge debt are not counted, so both counts reach `0` right
+  after an `"erased"` outcome even while `objects_pending` is `true`. An owner
+  the store has never held answers `200` with zero counts and a bound `decision`
+  carrying the store's current move count.
+- `POST /owner/content-erase` (`OWNER_CONTENT_ERASE_PATH`) with body
+  `{"cutoff": RFC 3339, "decision": <opaque string from GET /owner/content>}`
+  parses `decision` into a bound `ContentEraseDecision` and refuses a missing,
+  malformed, wrong-store, or wrong-owner `decision` or a cutoff ahead of the
+  host's clock (`400`) at the spring before touching storage. It builds
+  `VouchedContentErase` from the verified claims, `cutoff`, store number, and
+  bound decision, and calls
+  `Engine::erase_person_content` once under its own system authority with no
+  automatic retry (`Proxiima.ErasureExport.contentRouteOutcome`). It answers
+  `200` with `{owner, cutoff, outcome, objects_pending}`, where `outcome` is
+  `"erased"`, `"written_after_cutoff"`, or `"moved_since_decision"`, and
+  `objects_pending` is a boolean reporting whether external purge debt still
+  names the person across every completed outcome. A lost-reply retry resends
+  the identical body across restarts, multiple replicas, and overlapping
+  duplicate requests without in-process state; when a series changed owner
+  anywhere in the store after the decision was issued, the route answers
+  `"moved_since_decision"` without erasing so the caller reads `GET /owner/content`
+  again and decides anew. An owner the store has never held answers `"erased"`
+  without being marked removed.
+
+An ordinary caller, an unvouched forwarded call, `vouch = owner-removal`,
+`vouch = retention`, a vouch the host does not know, and a request bound to
+another owner are refused (`403`) on both routes before any role, registry, or
+content read. A registered group answers `409`, a malformed body, a malformed
+or mismatched-store/owner `decision`, or a future cutoff answers `400`, and a
+retryable storage failure answers `503`. No answer carries a row's text
 ([`Proxiima.ErasureExport`](ledger.md#erasure-and-export)).
 
 ## Receipts and export

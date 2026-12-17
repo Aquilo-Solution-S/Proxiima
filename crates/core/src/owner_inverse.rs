@@ -598,21 +598,171 @@ pub struct VouchedContentErase {
     user_id: UserId,
     cutoff: time::OffsetDateTime,
     moves: OwnerMoves,
+    bound_store: Option<u16>,
 }
 
 /// The store's count of memory series whose owner a committed transfer or
 /// group move changed, as [`crate::Engine::owner_moves`] read it when the
 /// caller decided on a content erase. An owner import moves no series and
 /// does not count, though it keeps its bundle's version ids. Only the engine
-/// reads one, so a decision carries the count the store had, never a number
-/// the caller chose:
+/// reads one directly, and the HTTP content-erase spring parses a
+/// store-and-owner-bound token into [`ContentEraseDecision`] via
+/// [`ContentEraseDecision::parse_for`] (the stock host's
+/// `POST /owner/content-erase` route is its only caller), so a decision
+/// carries the count the store issued rather than a struct literal the caller
+/// forged:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0451
 /// let _ = proxiima_core::OwnerMoves { count: 0 };
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OwnerMoves {
     count: u64,
+}
+
+/// Why an opaque HTTP `decision` token cannot be accepted for a content erase
+/// (`Proxiima.ErasureExport.DecisionMoveState`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum InvalidContentDecision {
+    #[error("invalid content decision token")]
+    Malformed,
+    #[error("content decision token does not match this store")]
+    WrongStore,
+    #[error("content decision token does not match this owner")]
+    WrongOwner,
+}
+
+/// An opaque HTTP `decision` token bound to the store number and owner it was
+/// issued for (`Proxiima.ErasureExport.DecisionMoveState`,
+/// `Proxiima.ErasureExport.contentRouteOutcome`).
+///
+/// The stock host's `GET /owner/content` route constructs one from the engine's
+/// `store_number`, the forwarded owner, and the [`OwnerMoves`] read in the same
+/// snapshot via [`Self::for_owner`] and encodes it with [`Self::encode`].
+/// `POST /owner/content-erase` parses the caller's token at the spring with
+/// [`Self::parse_for`], which rejects a malformed token, a different store, or
+/// a different owner before any storage call, and passes the bound decision to
+/// [`VouchedContentErase::from_verified_decision`]. Because the fields are
+/// private and no accessor hands out [`OwnerMoves`] directly, a mismatched HTTP
+/// decision cannot reach [`crate::Engine::erase_person_content`]:
+///
+/// ```compile_fail,E0451
+/// fn forge(owner: proxiima_core::OwnerId, moves: proxiima_core::OwnerMoves) {
+///     let _ = proxiima_core::ContentEraseDecision {
+///         store_number: 0,
+///         owner,
+///         moves,
+///     };
+/// }
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContentEraseDecision {
+    store_number: u16,
+    owner: OwnerId,
+    moves: OwnerMoves,
+}
+
+fn parse_canonical_u64(digits: &str) -> Result<u64, InvalidContentDecision> {
+    if digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+    {
+        return Err(InvalidContentDecision::Malformed);
+    }
+    digits
+        .parse::<u64>()
+        .map_err(|_| InvalidContentDecision::Malformed)
+}
+
+impl ContentEraseDecision {
+    /// Construct a decision bound to `store_number` and `owner` from an
+    /// engine-read [`OwnerMoves`].
+    ///
+    /// The stock host's `GET /owner/content` route is the production caller;
+    /// in-process callers pass [`OwnerMoves`] directly to
+    /// [`VouchedContentErase::from_verified`].
+    #[must_use]
+    pub const fn for_owner(store_number: u16, owner: OwnerId, moves: OwnerMoves) -> Self {
+        Self {
+            store_number,
+            owner,
+            moves,
+        }
+    }
+
+    /// Encode this bound decision as the opaque `decision` string returned by
+    /// `GET /owner/content`.
+    #[must_use]
+    pub fn encode(self) -> String {
+        format!(
+            "v1:{}:{}:{}",
+            self.store_number, self.owner, self.moves.count
+        )
+    }
+
+    /// Parse the opaque `decision` string issued by `GET /owner/content` at the
+    /// HTTP spring and verify that it matches `expected_store_number` and
+    /// `expected_owner`.
+    ///
+    /// The stock host's `POST /owner/content-erase` route is the only caller:
+    /// in-process callers pass the [`OwnerMoves`] returned by
+    /// [`crate::Engine::owner_moves`] or [`crate::Engine::person_content_counts`]
+    /// directly rather than formatting or parsing strings.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidContentDecision::Malformed`] when `decision` is not a
+    /// canonical token issued by [`Self::encode`],
+    /// [`InvalidContentDecision::WrongStore`] when the token names another
+    /// store number, or [`InvalidContentDecision::WrongOwner`] when it names
+    /// another owner.
+    pub fn parse_for(
+        decision: &str,
+        expected_store_number: u16,
+        expected_owner: OwnerId,
+    ) -> Result<Self, InvalidContentDecision> {
+        let Some(rest) = decision.strip_prefix("v1:") else {
+            return Err(InvalidContentDecision::Malformed);
+        };
+        let mut parts = rest.split(':');
+        let (Some(store_str), Some(owner_str), Some(moves_str), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(InvalidContentDecision::Malformed);
+        };
+        let store_number = u16::try_from(parse_canonical_u64(store_str)?)
+            .map_err(|_| InvalidContentDecision::Malformed)?;
+        let owner_uuid =
+            uuid::Uuid::parse_str(owner_str).map_err(|_| InvalidContentDecision::Malformed)?;
+        if owner_uuid.to_string() != owner_str {
+            return Err(InvalidContentDecision::Malformed);
+        }
+        let owner = OwnerId::new(owner_uuid);
+        let count = parse_canonical_u64(moves_str)?;
+        if store_number != expected_store_number {
+            return Err(InvalidContentDecision::WrongStore);
+        }
+        if owner != expected_owner {
+            return Err(InvalidContentDecision::WrongOwner);
+        }
+        Ok(Self {
+            store_number,
+            owner,
+            moves: OwnerMoves::new(count),
+        })
+    }
+
+    /// The store number this decision is bound to.
+    #[must_use]
+    pub const fn store_number(self) -> u16 {
+        self.store_number
+    }
+
+    /// The owner this decision is bound to.
+    #[must_use]
+    pub const fn owner(self) -> OwnerId {
+        self.owner
+    }
 }
 
 impl OwnerMoves {
@@ -632,6 +782,15 @@ impl OwnerMoves {
     pub const fn count(self) -> u64 {
         self.count
     }
+}
+
+/// Why a bound HTTP content decision cannot construct a [`VouchedContentErase`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum VouchedContentDecisionError {
+    #[error(transparent)]
+    Vouch(#[from] VouchedContentEraseError),
+    #[error(transparent)]
+    Decision(#[from] InvalidContentDecision),
 }
 
 /// Why a context's claims vouch for no content erase.
@@ -676,7 +835,43 @@ impl VouchedContentErase {
             user_id: owner.as_user(),
             cutoff,
             moves,
+            bound_store: None,
         })
+    }
+
+    /// Build a content erase from verified claims and a store-and-owner-bound
+    /// [`ContentEraseDecision`], checking that the decision matches both
+    /// `store_number` and the forwarded owner named by `authz`.
+    ///
+    /// The resulting [`VouchedContentErase`] carries `store_number` so
+    /// [`crate::Engine::erase_person_content`] also refuses if executed against
+    /// a different store.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VouchedContentDecisionError::Vouch`] when `authz` lacks a
+    /// verified forwarded owner or `owner-content` vouch, or
+    /// [`VouchedContentDecisionError::Decision`] when `decision` is bound to
+    /// another store or owner.
+    pub fn from_verified_decision(
+        authz: &crate::AuthzContext,
+        cutoff: time::OffsetDateTime,
+        store_number: u16,
+        decision: ContentEraseDecision,
+    ) -> Result<Self, VouchedContentDecisionError> {
+        let mut vouched = Self::from_verified(authz, cutoff, decision.moves)?;
+        if decision.store_number != store_number {
+            return Err(VouchedContentDecisionError::Decision(
+                InvalidContentDecision::WrongStore,
+            ));
+        }
+        if decision.owner != OwnerId::from(vouched.user_id) {
+            return Err(VouchedContentDecisionError::Decision(
+                InvalidContentDecision::WrongOwner,
+            ));
+        }
+        vouched.bound_store = Some(store_number);
+        Ok(vouched)
     }
 
     /// The person whose content is erased.
@@ -696,9 +891,61 @@ impl VouchedContentErase {
     pub const fn moves(&self) -> OwnerMoves {
         self.moves
     }
+
+    /// The store number this erase is bound to when built from an HTTP
+    /// [`ContentEraseDecision`], or `None` for an in-process [`Self::from_verified`].
+    #[must_use]
+    pub(crate) const fn bound_store(&self) -> Option<u16> {
+        self.bound_store
+    }
 }
 
-/// Why [`crate::Engine::erase_removed_person`] or
+/// Logical counts of a person's own-space content in this store: every memory
+/// and Goal version owned by the person (of every kind and schema, forgotten
+/// versions included) and the distinct files those memories cite. Matches the
+/// selection of [`crate::Engine::erase_person_content`]
+/// (`Proxiima.ErasureExport.PersonalErase.erases`): uncited uploads, memories
+/// the person wrote into another owner's space, and pending external purge
+/// debt (`cold_purge_pending`) are not counted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PersonContentCounts {
+    pub memories: u64,
+    pub cited_files: u64,
+}
+
+/// The answer to reading a person's own-space content counts together with the
+/// store's owner-move count from the same snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PersonContentOutcome {
+    /// The person's logical own-space counts (all zeros for an owner this
+    /// store has never held) paired with the store's owner-move count read in
+    /// the same snapshot for a subsequent [`VouchedContentErase`].
+    Counts {
+        counts: PersonContentCounts,
+        owner_moves: OwnerMoves,
+    },
+    /// The owner id is held by this store as a group, not a person.
+    NotAPerson,
+}
+
+/// Storage-layer answer to reading a person's own-space content counts and the
+/// store's owner-move count in the same read; [`crate::Engine::person_content_counts`]
+/// wraps `owner_moves` in [`OwnerMoves`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoredPersonContentOutcome {
+    /// Logical own-space counts and the raw `owner_moves` counter from one
+    /// database snapshot.
+    Counts {
+        counts: PersonContentCounts,
+        owner_moves: u64,
+    },
+    /// The owner id is held by this store as a group, not a person.
+    NotAPerson,
+}
+
+/// Why [`crate::Engine::erase_removed_person`],
+/// [`crate::Engine::erase_person_content`],
+/// [`crate::Engine::person_content_counts`], [`crate::Engine::owner_moves`] or
 /// [`crate::Engine::cold_objects_pending`] did not answer.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum RemovalError {
@@ -1413,6 +1660,93 @@ mod vouched_content_erase_tests {
         assert_eq!(
             VouchedContentErase::from_verified(&unforwarded, cutoff(), OwnerMoves::for_tests(3)),
             Err(VouchedContentEraseError::NoForwardedOwner)
+        );
+    }
+
+    /// The HTTP decision encoding binds store number and owner, round-trips
+    /// canonical values, refuses malformed strings, and refuses mismatched
+    /// store numbers or owners at the spring and at `VouchedContentErase`.
+    #[test]
+    fn http_decision_token_round_trips_and_enforces_store_and_owner_binding() {
+        let owner = OwnerId::new(uuid::Uuid::now_v7());
+        let other_owner = OwnerId::new(uuid::Uuid::now_v7());
+        for store_number in [0_u16, 1, u16::MAX] {
+            for count in [0_u64, 1, 42, u64::MAX] {
+                let moves = OwnerMoves::for_tests(count);
+                let decision = super::ContentEraseDecision::for_owner(store_number, owner, moves);
+                let encoded = decision.encode();
+                assert_eq!(
+                    super::ContentEraseDecision::parse_for(&encoded, store_number, owner),
+                    Ok(decision)
+                );
+                assert_eq!(
+                    super::ContentEraseDecision::parse_for(
+                        &encoded,
+                        store_number.wrapping_add(1),
+                        owner
+                    ),
+                    Err(super::InvalidContentDecision::WrongStore)
+                );
+                assert_eq!(
+                    super::ContentEraseDecision::parse_for(&encoded, store_number, other_owner),
+                    Err(super::InvalidContentDecision::WrongOwner)
+                );
+            }
+        }
+        let owner_upper = owner.to_string().to_uppercase();
+        let owner_simple = owner.into_inner().simple().to_string();
+        for bad in [
+            String::new(),
+            "0".into(),
+            "v1:0".into(),
+            format!("v2:0:{owner}:0"),
+            format!("v1::{owner}:0"),
+            format!("v1:00:{owner}:0"),
+            format!("v1:65536:{owner}:0"),
+            format!("v1:-1:{owner}:0"),
+            "v1:0:not-a-uuid:0".into(),
+            format!("v1:0:{owner_upper}:0"),
+            format!("v1:0:{owner_simple}:0"),
+            format!("v1:0:{owner}:"),
+            format!("v1:0:{owner}:00"),
+            format!("v1:0:{owner}:01"),
+            format!("v1:0:{owner}:+1"),
+            format!("v1:0:{owner}:-1"),
+            format!("v1:0:{owner}: 1"),
+            format!("v1:0:{owner}:1 "),
+            format!(" v1:0:{owner}:1"),
+            format!("v1:0:{owner}:abc"),
+            format!("v1:0:{owner}:18446744073709551616"),
+            format!("v1:0:{owner}:1:extra"),
+        ] {
+            assert_eq!(
+                super::ContentEraseDecision::parse_for(&bad, 0, owner),
+                Err(super::InvalidContentDecision::Malformed),
+                "expected refusal for {bad:?}"
+            );
+        }
+
+        // `VouchedContentErase::from_verified_decision` also refuses a bound
+        // decision carrying another store or another owner.
+        let authz = forwarded(owner.as_user(), Some("owner-content"));
+        let good = super::ContentEraseDecision::for_owner(2, owner, OwnerMoves::for_tests(5));
+        let vouched = VouchedContentErase::from_verified_decision(&authz, cutoff(), 2, good)
+            .expect("matching bound decision");
+        assert_eq!(vouched.bound_store(), Some(2));
+        assert_eq!(vouched.moves().count(), 5);
+        assert_eq!(
+            VouchedContentErase::from_verified_decision(&authz, cutoff(), 3, good),
+            Err(super::VouchedContentDecisionError::Decision(
+                super::InvalidContentDecision::WrongStore
+            ))
+        );
+        let wrong_owner =
+            super::ContentEraseDecision::for_owner(2, other_owner, OwnerMoves::for_tests(5));
+        assert_eq!(
+            VouchedContentErase::from_verified_decision(&authz, cutoff(), 2, wrong_owner),
+            Err(super::VouchedContentDecisionError::Decision(
+                super::InvalidContentDecision::WrongOwner
+            ))
         );
     }
 }

@@ -299,9 +299,18 @@ fn host_api_can_vouch_for_and_run_a_content_erase() {
             Err(error) => return Ok(Err(error)),
         };
         let vouched = proxiima::VouchedContentErase::from_verified(forwarded, cutoff, moves)?;
+        let _counts: Result<proxiima::PersonContentOutcome, proxiima::RemovalError> = engine
+            .person_content_counts(system, vouched.user_id())
+            .await;
+        let _empty = proxiima::PersonContentCounts::default();
         Ok(engine.erase_person_content(system, vouched).await)
     }
     let _ = erase_content;
+    assert_eq!(proxiima::host::OWNER_CONTENT_PATH, "/owner/content");
+    assert_eq!(
+        proxiima::host::OWNER_CONTENT_ERASE_PATH,
+        "/owner/content-erase"
+    );
 }
 
 #[test]

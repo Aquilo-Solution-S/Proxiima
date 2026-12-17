@@ -868,6 +868,22 @@ impl AuthzContext {
         Ok(context.seal_verified_scope())
     }
 
+    /// Authenticate credentials for a forwarded-only route without resolving
+    /// ordinary subject roles, sealing the verified context.
+    ///
+    /// # Errors
+    ///
+    /// Returns the host authentication error.
+    pub async fn authenticate_forwarded_only(
+        authenticator: &dyn Authenticator,
+        credentials: &Credentials,
+    ) -> Result<Self, AuthError> {
+        let context = authenticator
+            .authenticate_forwarded_only(credentials)
+            .await?;
+        Ok(context.seal_verified_scope())
+    }
+
     /// A sealed [`AuthProvenance::System`] context for backend work that has no
     /// bearer to authenticate: scheduled jobs, projectors, host-internal
     /// writes.
@@ -1724,6 +1740,22 @@ pub trait Authenticator: Send + Sync {
     /// expired, or revoked, and `AuthError::Unavailable` when verification
     /// depends on a temporarily unavailable service.
     async fn authenticate(&self, creds: &Credentials) -> Result<AuthzContext, AuthError>;
+
+    /// Authenticate credentials for a route that admits only verified
+    /// forwarded calls, without resolving ordinary subject roles.
+    ///
+    /// Implementors whose ordinary path reads role storage override this so
+    /// ordinary callers are refused before any role or registry read.
+    ///
+    /// # Errors
+    ///
+    /// Same error classes as [`Self::authenticate`].
+    async fn authenticate_forwarded_only(
+        &self,
+        creds: &Credentials,
+    ) -> Result<AuthzContext, AuthError> {
+        self.authenticate(creds).await
+    }
 }
 
 /// Authenticate through the host-owned verifier and mint the sole production

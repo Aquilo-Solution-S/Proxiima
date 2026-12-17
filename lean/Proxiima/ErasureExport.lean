@@ -43,6 +43,12 @@ def dropEventMaxChars : Nat := 128
 /-- The vouch value accepted for a verified forwarded erase of a person's content that keeps the person. -/
 def ownerContentVouch : String := "owner-content"
 
+/-- The route that receives a forwarded erase of a person's content that keeps the person. -/
+def ownerContentErasePath : String := "/owner/content-erase"
+
+/-- The route that reads the logical counts of a person's own content and issues the opaque decision token carrying the store's move count. -/
+def ownerContentPath : String := "/owner/content"
+
 /-- The evidence that a target owner may be erased. -/
 inductive OwnerEraseEvidence where
   | personal (dropVerified : Bool)
@@ -543,6 +549,132 @@ theorem a_content_erase_takes_no_series_moved_in_since_its_decision (newest : Ne
 theorem only_a_removal_marks_the_person_removed (erase : PersonalErase) :
     erase.takes .markRemoved = true ↔ erase = .removal := by
   cases erase <;> simp [PersonalErase.takes]
+
+/-- The stock host's forwarded routes that act under the home's signed vouch. -/
+inductive VouchedRoute where
+  | retentionErase
+  | ownerRemoval
+  | ownerContentErase
+  | ownerContentRead
+  deriving DecidableEq
+
+/-- The signed vouch claim presented by a caller to a forwarded route. -/
+inductive PresentedVouch where
+  | none
+  | retention
+  | ownerRemoval
+  | ownerContent
+  | unknown
+  deriving DecidableEq
+
+/-- The caller shape arriving at a forwarded vouched route: an ordinary caller, a forwarded call bound to another owner, or a verified forwarded call bound to the requested owner carrying `vouch`. -/
+inductive VouchedCaller where
+  | ordinary
+  | forwardedOtherOwner
+  | forwarded (vouch : PresentedVouch)
+  deriving DecidableEq
+
+/-- Whether `caller` is admitted to `route`. Each route admits only a verified forwarded owner matching the request with its own signed vouch; an ordinary caller, a call bound to another owner, an unvouched forwarded call, another route's vouch or an unknown vouch is refused before anything is read. -/
+def admitVouchedRoute : VouchedRoute → VouchedCaller → Bool
+  | .retentionErase, .forwarded .retention => true
+  | .ownerRemoval, .forwarded .ownerRemoval => true
+  | .ownerContentErase, .forwarded .ownerContent => true
+  | .ownerContentRead, .forwarded .ownerContent => true
+  | .retentionErase, .ordinary | .retentionErase, .forwardedOtherOwner
+  | .retentionErase, .forwarded .none | .retentionErase, .forwarded .ownerRemoval
+  | .retentionErase, .forwarded .ownerContent | .retentionErase, .forwarded .unknown
+  | .ownerRemoval, .ordinary | .ownerRemoval, .forwardedOtherOwner
+  | .ownerRemoval, .forwarded .none | .ownerRemoval, .forwarded .retention
+  | .ownerRemoval, .forwarded .ownerContent | .ownerRemoval, .forwarded .unknown
+  | .ownerContentErase, .ordinary | .ownerContentErase, .forwardedOtherOwner
+  | .ownerContentErase, .forwarded .none | .ownerContentErase, .forwarded .retention
+  | .ownerContentErase, .forwarded .ownerRemoval | .ownerContentErase, .forwarded .unknown
+  | .ownerContentRead, .ordinary | .ownerContentRead, .forwardedOtherOwner
+  | .ownerContentRead, .forwarded .none | .ownerContentRead, .forwarded .retention
+  | .ownerContentRead, .forwarded .ownerRemoval | .ownerContentRead, .forwarded .unknown => false
+
+/-- The personal erase each vouched route invokes, if any. -/
+def VouchedRoute.personalErase : VouchedRoute → Option PersonalErase
+  | .ownerRemoval => some .removal
+  | .ownerContentErase => some .content
+  | .retentionErase | .ownerContentRead => none
+
+/-- Both content routes admit only a verified forwarded owner bound to the request with `vouch = owner-content`; every other vouch, an unvouched call, a mismatched owner and an ordinary caller are refused. -/
+theorem the_content_routes_admit_only_owner_content (caller : VouchedCaller) :
+    (admitVouchedRoute .ownerContentErase caller = true ↔ caller = .forwarded .ownerContent)
+      ∧ (admitVouchedRoute .ownerContentRead caller = true ↔ caller = .forwarded .ownerContent) := by
+  cases caller with
+  | ordinary => decide
+  | forwardedOtherOwner => decide
+  | forwarded vouch => cases vouch <;> decide
+
+/-- No route's vouch is accepted on a route of another kind. -/
+theorem no_vouch_crosses_routes :
+    admitVouchedRoute .ownerRemoval (.forwarded .ownerContent) = false
+      ∧ admitVouchedRoute .retentionErase (.forwarded .ownerContent) = false
+      ∧ admitVouchedRoute .ownerContentErase (.forwarded .ownerRemoval) = false
+      ∧ admitVouchedRoute .ownerContentErase (.forwarded .retention) = false
+      ∧ admitVouchedRoute .ownerContentRead (.forwarded .ownerRemoval) = false
+      ∧ admitVouchedRoute .ownerContentRead (.forwarded .retention) = false := by
+  decide
+
+/-- The content-erase route runs only `PersonalErase.content`, which never marks the person removed. -/
+theorem the_content_erase_route_never_marks_removed :
+    VouchedRoute.ownerContentErase.personalErase = some .content
+      ∧ PersonalErase.content.takes .markRemoved = false := by
+  decide
+
+/-- Whether the caller's opaque `decision` parses cleanly, matches this store and owner, and carries a move count equal to the store's current count of owner moves. -/
+inductive DecisionMoveState where
+  | malformed
+  | wrongStore
+  | wrongOwner
+  | matchesStore
+  | stale
+  deriving DecidableEq
+
+/-- What the content-erase route answers for a decision and own-space write state, with no automatic retry. -/
+inductive ContentRouteOutcome where
+  | badRequest
+  | erased
+  | writtenAfterCutoff
+  | movedSinceDecision
+  deriving DecidableEq
+
+/-- The content-erase route rejects a malformed decision or one bound to another store or owner at the spring (`badRequest`) before touching storage; otherwise it passes the decision's move count once to the engine and answers the engine's verdict directly, with no retry. -/
+def contentRouteOutcome : DecisionMoveState → NewestOwnWrite → ContentRouteOutcome
+  | .malformed, .nothing | .malformed, .beforeCutoff | .malformed, .afterCutoff
+  | .wrongStore, .nothing | .wrongStore, .beforeCutoff | .wrongStore, .afterCutoff
+  | .wrongOwner, .nothing | .wrongOwner, .beforeCutoff | .wrongOwner, .afterCutoff => .badRequest
+  | .matchesStore, .afterCutoff | .stale, .afterCutoff => .writtenAfterCutoff
+  | .stale, .nothing | .stale, .beforeCutoff => .movedSinceDecision
+  | .matchesStore, .nothing | .matchesStore, .beforeCutoff => .erased
+
+/-- Exact specification of `contentRouteOutcome`: the route erases if and only if the decision is valid for this store and owner, its move count equals the store's count, and no own-space write occurred at or after the cutoff; a malformed, wrong-store, or wrong-owner decision always answers `badRequest`; a write at or after the cutoff answers `writtenAfterCutoff` for every valid bound decision; and a stale bound decision with no newer write answers `movedSinceDecision`. -/
+theorem content_route_erases_only_when_decision_matches_store
+    (decision : DecisionMoveState) (newest : NewestOwnWrite) :
+    (contentRouteOutcome decision newest = .erased
+      ↔ decision = .matchesStore ∧ newest ≠ .afterCutoff)
+    ∧ (contentRouteOutcome decision newest = .badRequest
+      ↔ decision = .malformed ∨ decision = .wrongStore ∨ decision = .wrongOwner)
+    ∧ (contentRouteOutcome decision newest = .writtenAfterCutoff
+      ↔ (decision = .matchesStore ∨ decision = .stale) ∧ newest = .afterCutoff)
+    ∧ (contentRouteOutcome decision newest = .movedSinceDecision
+      ↔ decision = .stale ∧ newest ≠ .afterCutoff) := by
+  cases decision <;> cases newest <;> decide
+
+/-- For every valid decision, `contentRouteOutcome` matches `contentEraseVerdict` one-to-one with no automatic retry. -/
+theorem content_route_matches_engine_verdict
+    (moves : OwnerMovesSince) (newest : NewestOwnWrite) :
+    let decision := match moves with
+      | .unchanged => DecisionMoveState.matchesStore
+      | .changed => DecisionMoveState.stale
+    (contentRouteOutcome decision newest = .erased ↔ contentEraseVerdict newest moves = .erase)
+    ∧ (contentRouteOutcome decision newest = .writtenAfterCutoff
+      ↔ contentEraseVerdict newest moves = .refuseWrittenAfterCutoff)
+    ∧ (contentRouteOutcome decision newest = .movedSinceDecision
+      ↔ contentEraseVerdict newest moves = .refuseSeriesMoved) := by
+  cases moves <;> cases newest <;> decide
 
 /-- The erase declarations and evidence used to derive a physical leg. -/
 inductive EraseDeclaration where

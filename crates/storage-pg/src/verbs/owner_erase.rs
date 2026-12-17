@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use proxiima_core::owner_inverse::{
     EraseAuthorization, OwnerEraseCounts, OwnerEraseOutcome, OwnerEraseRefusal, OwnerEraseTarget,
-    OwnerSurfaces,
+    OwnerSurfaces, PersonContentCounts, StoredPersonContentOutcome,
 };
 use proxiima_core::spiice::{EraseLeg, HostStateEraseDisposition, KeyShape};
 use proxiima_core::storage_ports::{
@@ -455,6 +455,33 @@ async fn erase_precondition(
     Ok(None)
 }
 
+/// Shared SQL definitions for a person's own-space content
+/// (`SelectionScope::Content`, `Proxiima.ErasureExport.PersonalErase.erases`)
+/// and group-membership check: both `person_content_counts` and
+/// `select_targets` / `group_member_count` derive their queries from these
+/// macros so the counted set and the erased set cannot drift.
+macro_rules! own_memories_from_sql {
+    () => {
+        "FROM proxiima_core.memory_including_forgotten WHERE owner_id = $1"
+    };
+}
+macro_rules! own_goals_from_sql {
+    () => {
+        "FROM proxiima_core.goal WHERE owner_id = $1"
+    };
+}
+macro_rules! own_cited_blobs_select_sql {
+    () => {
+        "SELECT DISTINCT blob_id FROM proxiima_core.memory_including_forgotten WHERE owner_id = $1 AND blob_id IS NOT NULL"
+    };
+}
+macro_rules! group_member_count_sql {
+    () => {
+        "(SELECT count(*) FROM proxiima_core.group_memberships WHERE group_id = $1) \
+         + (SELECT count(*) FROM proxiima_core.group_edges WHERE parent_group_id = $1)"
+    };
+}
+
 /// A content erase's decision, checked under the exclusive owner fence the
 /// erase holds to its commit, so nothing of the owner moves in or is written
 /// between the check and the delete. The own space holds a memory or goal
@@ -484,17 +511,17 @@ async fn stale_content_decision(
     };
     let written_after: bool = sqlx::query_scalar(
         "SELECT EXISTS (
-                    SELECT 1 FROM proxiima_core.memory_including_forgotten
-                     WHERE owner_id = $1
-                       AND proxiima_core.memory_created_at(t)
-                           >= date_trunc('milliseconds', $2::timestamptz)
-                )
-             OR EXISTS (
-                    SELECT 1 FROM proxiima_core.goal
-                     WHERE owner_id = $1
-                       AND proxiima_core.memory_created_at(t)
-                           >= date_trunc('milliseconds', $2::timestamptz)
-                )",
+             SELECT 1 FROM proxiima_core.memory_including_forgotten
+              WHERE owner_id = $1
+                AND proxiima_core.memory_created_at(t)
+                    >= date_trunc('milliseconds', $2::timestamptz)
+         )
+         OR EXISTS (
+             SELECT 1 FROM proxiima_core.goal
+              WHERE owner_id = $1
+                AND proxiima_core.memory_created_at(t)
+                    >= date_trunc('milliseconds', $2::timestamptz)
+         )",
     )
     .bind(owner.into_inner())
     .bind(cutoff)
@@ -533,15 +560,76 @@ pub(crate) async fn owner_moves(tx: &mut Tx<'_>) -> Result<u64, StorageError> {
     int_to_u64(moves, "memory_owner_moves")
 }
 
-async fn group_member_count(tx: &mut Tx<'_>, group_id: GroupId) -> Result<i64, StorageError> {
-    sqlx::query_scalar(
-        "SELECT (SELECT count(*) FROM proxiima_core.group_memberships WHERE group_id = $1)
-              + (SELECT count(*) FROM proxiima_core.group_edges WHERE parent_group_id = $1)",
-    )
-    .bind(group_id.into_inner())
+/// Logical counts of a person's own-space content and the store's owner-move
+/// count in one MVCC snapshot: every memory and Goal version owned by
+/// `user_id` (forgotten versions included, of every kind and schema), the
+/// distinct files those memories cite, and `memory_owner_moves()`. Derived
+/// from the same SQL definitions as `SelectionScope::Content`
+/// (`Proxiima.ErasureExport.PersonalErase.erases`), never counting uncited
+/// uploads or pending external purge debt. An owner this store has never held
+/// answers zero counts; an id held as a group answers
+/// [`StoredPersonContentOutcome::NotAPerson`].
+pub(crate) async fn person_content_counts(
+    tx: &mut Tx<'_>,
+    user_id: proxiima_core::UserId,
+) -> Result<StoredPersonContentOutcome, StorageError> {
+    let owner_id = user_id.into_inner();
+    let (kind, group_members, memory_rows, goal_rows, cited_files, moves): (
+        Option<String>,
+        i64,
+        i64,
+        i64,
+        i64,
+        Option<i64>,
+    ) = sqlx::query_as(concat!(
+        "SELECT
+             (SELECT kind::text FROM proxiima_core.owners WHERE owner_id = $1),
+             (",
+        group_member_count_sql!(),
+        "),
+             (SELECT count(*) ",
+        own_memories_from_sql!(),
+        "),
+             (SELECT count(*) ",
+        own_goals_from_sql!(),
+        "),
+             (SELECT count(*) FROM (",
+        own_cited_blobs_select_sql!(),
+        ") cited),
+             proxiima_core.memory_owner_moves()",
+    ))
+    .bind(owner_id)
     .fetch_one(&mut **tx)
     .await
-    .map_err(map_err)
+    .map_err(map_err)?;
+    if matches!(kind.as_deref(), Some(k) if k != "personal")
+        || (kind.is_none() && group_members > 0)
+    {
+        return Ok(StoredPersonContentOutcome::NotAPerson);
+    }
+    let memories = int_to_u64(memory_rows, "memory_including_forgotten")?
+        .checked_add(int_to_u64(goal_rows, "goal")?)
+        .ok_or_else(|| StorageError::Internal("person content memory count overflow".into()))?;
+    let cited_files = int_to_u64(cited_files, "cited_files")?;
+    let moves = moves.ok_or_else(|| {
+        StorageError::Internal("the owner move count is not visible to this transaction".into())
+    })?;
+    let owner_moves = int_to_u64(moves, "memory_owner_moves")?;
+    Ok(StoredPersonContentOutcome::Counts {
+        counts: PersonContentCounts {
+            memories,
+            cited_files,
+        },
+        owner_moves,
+    })
+}
+
+async fn group_member_count(tx: &mut Tx<'_>, group_id: GroupId) -> Result<i64, StorageError> {
+    sqlx::query_scalar(concat!("SELECT ", group_member_count_sql!()))
+        .bind(group_id.into_inner())
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(map_err)
 }
 
 /// Which selection set a generated `ByKey` statement joins.
@@ -1651,12 +1739,11 @@ async fn create_selected_sets(
     // `Proxiima.ErasureExport.bulkSelectionKey`.
     match scope {
         SelectionScope::Owner | SelectionScope::Content => {
-            sqlx::query(
+            sqlx::query(concat!(
                 "INSERT INTO selected_memories(memory_id, handle, kind)
-                 SELECT t, handle, kind::text
-                   FROM proxiima_core.memory_including_forgotten
-                  WHERE owner_id = $1",
-            )
+                 SELECT t, handle, kind::text ",
+                own_memories_from_sql!(),
+            ))
             .bind(owner_id)
             .execute(&mut **tx)
             .await
@@ -1693,7 +1780,17 @@ async fn create_selected_sets(
             .await
             .map_err(map_err)?;
         }
-        SelectionScope::Source(_) | SelectionScope::Content => {
+        SelectionScope::Content => {
+            sqlx::query(concat!(
+                "INSERT INTO selected_blobs(blob_id) ",
+                own_cited_blobs_select_sql!(),
+            ))
+            .bind(owner_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(map_err)?;
+        }
+        SelectionScope::Source(_) => {
             sqlx::query(
                 "INSERT INTO selected_blobs(blob_id)
                  SELECT DISTINCT m.blob_id
@@ -1712,11 +1809,11 @@ async fn create_selected_sets(
         .await
         .map_err(map_err)?;
     if scope.whole_owner() {
-        sqlx::query(
+        sqlx::query(concat!(
             "INSERT INTO selected_goals(goal_id, handle, kind)
-             SELECT t, handle, 'goal'::text FROM proxiima_core.goal
-              WHERE owner_id = $1",
-        )
+             SELECT t, handle, 'goal'::text ",
+            own_goals_from_sql!(),
+        ))
         .bind(owner_id)
         .execute(&mut **tx)
         .await

@@ -423,6 +423,15 @@ impl Authenticator for OidcAuthenticator {
         let token = self.binding.validator.verify_with(token).await?;
         self.binding.authz_for_token(token).await
     }
+
+    async fn authenticate_forwarded_only(
+        &self,
+        creds: &Credentials,
+    ) -> Result<AuthzContext, AuthError> {
+        let Credentials::Bearer(token) = creds;
+        let token = self.binding.validator.verify_with(token).await?;
+        self.binding.authz_for_token_with_roles(token, false).await
+    }
 }
 
 #[cfg(test)]

@@ -8,8 +8,9 @@ use crate::owner_inverse::{
     ExportAuthorization, FilePlacements, ImportAuthorization, ImportLease, OwnerEraseContext,
     OwnerEraseOutcome, OwnerEraseRefusal, OwnerEraseTarget, OwnerExportContext, OwnerExportStream,
     OwnerExportTarget, OwnerExportTrailer, OwnerImport, OwnerImportError, OwnerImportOutcome,
-    OwnerImportReceipt, OwnerMoves, OwnerSurfaces, PlacedObjects, RemovalError, StagedOwnerImport,
-    VouchedContentErase, VouchedRemoval,
+    OwnerImportReceipt, OwnerMoves, OwnerSurfaces, PersonContentOutcome, PlacedObjects,
+    RemovalError, StagedOwnerImport, StoredPersonContentOutcome, VouchedContentErase,
+    VouchedRemoval,
 };
 use crate::storage_ports::{OperatorMaintenanceProof, OwnerEraseAuthorityHandle};
 use crate::{EmbeddingAnnObservability, EmbeddingOrphanSweepOutcome};
@@ -690,6 +691,14 @@ impl Engine {
         authz: &AuthzContext,
         vouched: VouchedContentErase,
     ) -> Result<OwnerEraseOutcome, RemovalError> {
+        if let Some(bound_store) = vouched.bound_store()
+            && bound_store != self.store_number()
+        {
+            return Err(RemovalError::Admission(ProtocolError::invalid_argument(
+                "decision",
+                "content decision token does not match this store",
+            )));
+        }
         let user_id = vouched.user_id();
         let target = OwnerEraseTarget::PersonalOwnerContent {
             user_id,
@@ -743,6 +752,57 @@ impl Engine {
             .await
             .map(OwnerMoves::new)
             .map_err(RemovalError::Storage)
+    }
+
+    /// Logical counts of a person's own-space content in this store: every
+    /// memory and Goal version owned by `user_id` (of every kind and schema,
+    /// forgotten versions included) and the distinct files those memories cite.
+    /// Matches the exact set [`Self::erase_person_content`] removes
+    /// (`Proxiima.ErasureExport.PersonalErase.erases`), never counting uncited
+    /// uploads, memories written into another owner's space, or pending
+    /// external purge debt (`cold_purge_pending`). An owner this store has
+    /// never held answers zero counts; an id held as a group answers
+    /// [`PersonContentOutcome::NotAPerson`].
+    ///
+    /// Requires a System context sealed by this engine's
+    /// [`crate::SystemAuthority`] or explicit operator-maintenance
+    /// authorization; owner-erase approval alone does not admit the read.
+    ///
+    /// # Errors
+    ///
+    /// [`RemovalError::Admission`] when the caller lacks that authority,
+    /// [`RemovalError::Storage`] when the read fails.
+    pub async fn person_content_counts(
+        &self,
+        authz: &AuthzContext,
+        user_id: UserId,
+    ) -> Result<PersonContentOutcome, RemovalError> {
+        if !self
+            .operator_maintenance_authorized(authz)
+            .await
+            .map_err(RemovalError::Admission)?
+        {
+            return Err(RemovalError::Admission(ProtocolError::forbidden(
+                "person content counts require operator maintenance authorization",
+            )));
+        }
+        match self
+            .storage
+            .owner_inverse
+            .owner_erase
+            .person_content_counts(user_id)
+            .await
+            .map_err(RemovalError::Storage)?
+        {
+            StoredPersonContentOutcome::Counts {
+                counts,
+                owner_moves,
+            } => Ok(PersonContentOutcome::Counts {
+                counts,
+                owner_moves: OwnerMoves::new(owner_moves),
+            }),
+            StoredPersonContentOutcome::NotAPerson => Ok(PersonContentOutcome::NotAPerson),
+        }
     }
 
     /// The purge queue's rows that still name `owner`: the objects an erase

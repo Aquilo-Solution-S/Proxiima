@@ -202,6 +202,15 @@ impl StoragePorts {
         }
     }
 
+    /// Replace the `owner_erase` port for a test engine built from
+    /// [`Self::rejecting_for_tests`].
+    #[cfg(any(test, feature = "testkit"))]
+    #[must_use]
+    pub fn with_owner_inverse_for_tests(mut self, owner_erase: OwnerInverseHandle) -> Self {
+        self.owner_erase = owner_erase;
+        self
+    }
+
     /// All-rejecting ports except a caller-supplied `owner_erase` (and an
     /// optional `owner_drop_proof`), so the engine's owner-inverse verbs can be
     /// exercised against a fake erase backend without wiring 20+ ports.

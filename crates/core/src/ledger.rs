@@ -537,6 +537,14 @@ macro_rules! ledger {
     (Proxiima.ErasureExport.ownerContentVouch) => {
         "owner-content"
     };
+    // The route that receives a forwarded erase of a person's content that keeps the person.
+    (Proxiima.ErasureExport.ownerContentErasePath) => {
+        "/owner/content-erase"
+    };
+    // The route that reads the logical counts of a person's own content and issues the opaque decision token carrying the store's move count.
+    (Proxiima.ErasureExport.ownerContentPath) => {
+        "/owner/content"
+    };
     // The largest trimmed Goal title in characters.
     (Proxiima.Goals.titleMax) => {
         240

@@ -1077,6 +1077,15 @@ impl OwnerInversePort for RejectingStorage {
             "RejectingStorage rejects reads".into(),
         ))
     }
+
+    async fn person_content_counts(
+        &self,
+        _user_id: UserId,
+    ) -> Result<crate::owner_inverse::StoredPersonContentOutcome, StorageError> {
+        Err(StorageError::Internal(
+            "RejectingStorage rejects reads".into(),
+        ))
+    }
 }
 
 #[async_trait::async_trait]

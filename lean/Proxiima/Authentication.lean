@@ -232,7 +232,7 @@ def forwardedGoalLimit :
   | .reads => ⟨.perspective, .perspective, .reads, true, true, rfl⟩
   | .works => ⟨.perspective, .perspective, .works, true, true, rfl⟩
 
-/-- A forwarded request keeps its subject, verifies owner agreement and resolves only the claim's registered personal or group owner at the configured capped role, read no higher than its claimed ceiling and its claimed Goal access. The owner erase route alone also takes an owner the registry does not hold, at no role: `ownerEraseForwardingChecks`. -/
+/-- A forwarded request keeps its subject, verifies owner agreement and resolves only the claim's registered personal or group owner at the configured capped role, read no higher than its claimed ceiling and its claimed Goal access. The owner erase and content routes alone also take an owner the registry does not hold, at no role: `ownerEraseForwardingChecks`. -/
 inductive ForwardingCheck where
   | verifiedIdentityAndWriter | exactOwner | liveCredential | configuredCeiling | claimedReadCeiling
   | claimedGoalAccess | registeredOwner
@@ -242,7 +242,7 @@ def forwardingChecks : List ForwardingCheck :=
   [.verifiedIdentityAndWriter, .exactOwner, .liveCredential, .configuredCeiling,
     .claimedReadCeiling, .claimedGoalAccess, .registeredOwner]
 
-/-- The checks for a forwarded request to the owner erase route: every forwarding check except the registered owner, so a store that never held a removed person still marks them removed. -/
+/-- The checks for a forwarded request to the owner erase and content routes: every forwarding check except the registered owner, so a store that never held a person still marks a removed person removed, reads zero content counts and completes a content erase as a no-op. -/
 def ownerEraseForwardingChecks : List ForwardingCheck :=
   [.verifiedIdentityAndWriter, .exactOwner, .liveCredential, .configuredCeiling,
     .claimedReadCeiling, .claimedGoalAccess]

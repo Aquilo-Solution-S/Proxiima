@@ -27,8 +27,11 @@ pub use crate::migrations::{
 pub use crate::owner_access::{ForwarderPolicy, OwnerRegistry};
 pub use crate::proxiima_host::{HostMemoryForget, HostOwnerTransactions, ProxiimaHost};
 /// Retention rows ([`crate::RunningProxiima::retention`]) and the stock
-/// host's route that erases what a row's cutoff ages out.
-pub use crate::retention_http::{OWNER_ERASE_PATH, RETENTION_ERASE_PATH};
+/// host's forwarded routes for retention erase, removed-person erase, and
+/// own-space content read and erase.
+pub use crate::retention_http::{
+    OWNER_CONTENT_ERASE_PATH, OWNER_CONTENT_PATH, OWNER_ERASE_PATH, RETENTION_ERASE_PATH,
+};
 pub use crate::runtime::{
     BootedEngine, BuiltProxiima, Proxiima, RunningProxiima, StorageProxiima, layered_router,
     layered_router_with_revalidation, run, serve,
@@ -135,7 +138,8 @@ pub use proxiima_core::owner_inverse::{
     OwnerEraseRefusal, OwnerEraseRequest, OwnerEraseTarget, OwnerExportHeader, OwnerExportPin,
     OwnerExportPinKind, OwnerExportRecord, OwnerExportRequest, OwnerExportTarget,
     OwnerExportTrailer, OwnerImportError, OwnerImportReceipt, OwnerImportRefusal, OwnerMoves,
-    RemovalError, RowRefusal, VouchedContentErase, VouchedContentEraseError,
+    PersonContentCounts, PersonContentOutcome, RemovalError, RowRefusal, VouchedContentErase,
+    VouchedContentEraseError,
 };
 pub use proxiima_core::read_models::MemorySnapshot;
 /// The disposition inside `EraseRule::HostState { whole_owner, source,

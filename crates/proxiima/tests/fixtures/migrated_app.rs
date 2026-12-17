@@ -5,6 +5,14 @@ use proxiima_storage_pg::{PgMigrationStorage, PgPoolConfig, PgTuning};
 pub async fn migrate<A: SpiiceBundle>(
     platform_url: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    migrate_with_store_number::<A>(platform_url, 0).await
+}
+
+#[allow(dead_code)]
+pub async fn migrate_with_store_number<A: SpiiceBundle>(
+    platform_url: &str,
+    store_number: u16,
+) -> Result<(), Box<dyn std::error::Error>> {
     let pg = PgMigrationStorage::connect_with_config(
         platform_url,
         PgPoolConfig::default(),
@@ -19,7 +27,7 @@ pub async fn migrate<A: SpiiceBundle>(
     A::register_pg_sidecars(&mut sidecars);
     let sidecars = sidecars.freeze_against(&registry)?;
     run_core_and_spiice_migrations(&pg, A::migrators(), &sidecars).await?;
-    pg.initialize_store_number(0).await?;
+    pg.initialize_store_number(store_number).await?;
     pg.clone_pool_for_backend().close().await;
     Ok(())
 }

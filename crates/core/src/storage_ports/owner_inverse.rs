@@ -102,6 +102,25 @@ pub trait OwnerInversePort: Send + Sync {
     /// The store's count of memory series whose owner a committed transfer
     /// or group move changed, which only grows.
     async fn owner_moves(&self) -> Result<u64, StorageError>;
+
+    /// Logical counts of a person's own-space content (every memory and Goal
+    /// version owned by `user_id`, forgotten versions included, and the
+    /// distinct files those memories cite) together with the store's owner-move
+    /// count from the same snapshot, matching
+    /// [`Self::erase_personal_owner_content`]'s selection, or
+    /// [`crate::owner_inverse::StoredPersonContentOutcome::NotAPerson`] when
+    /// `user_id` is held as a group. An owner the store has never held answers
+    /// zero counts.
+    ///
+    /// Defaults to failing, so a backend without it says so.
+    async fn person_content_counts(
+        &self,
+        _user_id: UserId,
+    ) -> Result<crate::owner_inverse::StoredPersonContentOutcome, StorageError> {
+        Err(StorageError::Internal(
+            "storage backend does not implement person content counts".into(),
+        ))
+    }
 }
 
 /// THE provider seam for "who may erase an owner".

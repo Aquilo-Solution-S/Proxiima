@@ -153,12 +153,14 @@ fn signed_uuid_claim(value: &serde_json::Value) -> Result<uuid::Uuid, AuthError>
         .ok_or(AuthError::InvalidCredentials)
 }
 
-/// Resolve ordinary memberships, or carry a forwarder's verified owner to
-/// the edge without resolving that owner before header agreement.
+/// Resolve ordinary memberships (when `resolve_ordinary_roles` is true), or
+/// carry a forwarder's verified owner to the edge without resolving that owner
+/// before header agreement.
 async fn context_for_verified_token(
     owner_access: &dyn OwnerAccessPort,
     subject: UserId,
     token: &ValidatedOidcToken<OidcClaimMap>,
+    resolve_ordinary_roles: bool,
 ) -> Result<AuthzContext, AuthError> {
     let is_forwarder = owner_access.is_forwarder(subject).inspect_err(|error| {
         tracing::warn!(%error, "oidc auth: forwarding policy resolution failed");
@@ -202,7 +204,7 @@ async fn context_for_verified_token(
             reach,
             WriterAttribution { by, via },
         )
-    } else {
+    } else if resolve_ordinary_roles {
         let roles = owner_access
             .resolve_roles_for_subject(subject)
             .await
@@ -210,6 +212,11 @@ async fn context_for_verified_token(
                 tracing::warn!(%error, "oidc auth: owner-access resolution failed");
             })?;
         AuthzContext::server_resolved(roles, AuthPath::HostBearer)
+    } else {
+        AuthzContext::server_resolved(
+            proxiima_core::OwnerRoles::empty_for_subject(subject),
+            AuthPath::HostBearer,
+        )
     };
     Ok(context.with_expires_at(Some(token.claims.expires_at)))
 }
@@ -306,6 +313,14 @@ impl OidcBinding {
         &self,
         token: ValidatedOidcToken<OidcClaimMap>,
     ) -> Result<AuthzContext, AuthError> {
+        self.authz_for_token_with_roles(token, true).await
+    }
+
+    pub(crate) async fn authz_for_token_with_roles(
+        &self,
+        token: ValidatedOidcToken<OidcClaimMap>,
+        resolve_ordinary_roles: bool,
+    ) -> Result<AuthzContext, AuthError> {
         let claims = &token.claims;
         // Subject policy applies to the verified subject before principal mapping.
         self.validator.check_subject(claims)?;
@@ -322,7 +337,13 @@ impl OidcBinding {
             return Err(AuthError::InvalidCredentials);
         };
         let ctx = bind_trusted_model_id(
-            context_for_verified_token(self.owner_access.as_ref(), binding.user_id, &token).await?,
+            context_for_verified_token(
+                self.owner_access.as_ref(),
+                binding.user_id,
+                &token,
+                resolve_ordinary_roles,
+            )
+            .await?,
             binding.trusted_model_id,
         )?;
         let ctx = self.role_shape.apply(ctx, &token)?;
@@ -413,6 +434,23 @@ impl OidcBindingSet {
 #[async_trait]
 impl Authenticator for OidcBindingSet {
     async fn authenticate(&self, creds: &Credentials) -> Result<AuthzContext, AuthError> {
+        self.authenticate_with_roles(creds, true).await
+    }
+
+    async fn authenticate_forwarded_only(
+        &self,
+        creds: &Credentials,
+    ) -> Result<AuthzContext, AuthError> {
+        self.authenticate_with_roles(creds, false).await
+    }
+}
+
+impl OidcBindingSet {
+    async fn authenticate_with_roles(
+        &self,
+        creds: &Credentials,
+        resolve_ordinary_roles: bool,
+    ) -> Result<AuthzContext, AuthError> {
         let Credentials::Bearer(token) = creds;
         let mut matches = Vec::new();
         let mut unavailable = false;
@@ -445,7 +483,9 @@ impl Authenticator for OidcBindingSet {
             0 => Err(AuthError::InvalidCredentials),
             1 => {
                 let (binding, validated) = matches.pop().expect("one match");
-                binding.authz_for_token(validated).await
+                binding
+                    .authz_for_token_with_roles(validated, resolve_ordinary_roles)
+                    .await
             }
             _ => {
                 tracing::warn!(

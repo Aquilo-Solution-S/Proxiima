@@ -197,4 +197,14 @@ impl OwnerInversePort for PgStorage {
         tx.rollback().await.map_err(crate::error::map_err)?;
         Ok(moves)
     }
+
+    async fn person_content_counts(
+        &self,
+        user_id: UserId,
+    ) -> Result<proxiima_core::owner_inverse::StoredPersonContentOutcome, StorageError> {
+        let mut tx = self.platform_scope.begin().await?;
+        let outcome = verbs::owner_erase::person_content_counts(&mut tx, user_id).await?;
+        tx.rollback().await.map_err(crate::error::map_err)?;
+        Ok(outcome)
+    }
 }

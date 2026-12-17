@@ -79,7 +79,10 @@ agree with the current token's claim. The policy role, read no higher than the
 claimed ceiling and with no more Goal access than claimed, reaches that one registered
 personal or group owner, while the
 authenticated subject and session principal remain the forwarder. Ordinary
-subjects gain no selection or authority from this claim.
+subjects gain no selection or authority from this claim. The stock host's
+vouched owner routes (`POST /retention/erase`, `POST /owner/erase`,
+`POST /owner/content-erase`, and `GET /owner/content`) are documented in
+[data and erasure](data-and-erasure.md#retention).
 
 Enforcers: [`AuthzContext`](https://github.com/Aquilo-Solution-S/proxiima/blob/main/crates/core/src/authz.rs),
 the engine command ports, and PostgreSQL owner RLS. See the

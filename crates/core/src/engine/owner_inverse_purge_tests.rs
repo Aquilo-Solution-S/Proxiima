@@ -160,6 +160,16 @@ impl OwnerInversePort for FixedOutcomeErase {
     async fn cold_objects_pending(&self, _owner: crate::OwnerId) -> Result<u64, StorageError> {
         Ok(0)
     }
+
+    async fn person_content_counts(
+        &self,
+        _user_id: UserId,
+    ) -> Result<crate::owner_inverse::StoredPersonContentOutcome, StorageError> {
+        Ok(crate::owner_inverse::StoredPersonContentOutcome::Counts {
+            counts: crate::owner_inverse::PersonContentCounts::default(),
+            owner_moves: 0,
+        })
+    }
 }
 
 /// `OwnerDropProofPort` that always verifies the drop (personal-owner path).

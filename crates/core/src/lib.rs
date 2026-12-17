@@ -98,12 +98,14 @@ pub use operator_proofs::*;
 pub use owner::*;
 pub use owner_inverse::{
     ArchiveEntry, ArchiveFileDigest, ArchiveFileError, ArchiveFiles, ArchiveImportError,
-    ImportFile, ImportLease, ImportObjectStore, NotCarriedReason, OwnerEraseCounts,
-    OwnerEraseOutcome, OwnerEraseRefusal, OwnerEraseRequest, OwnerEraseTarget, OwnerExportHeader,
-    OwnerExportPin, OwnerExportPinKind, OwnerExportRecord, OwnerExportRequest, OwnerExportTarget,
-    OwnerExportTrailer, OwnerImportError, OwnerImportOutcome, OwnerImportReceipt,
-    OwnerImportRefusal, OwnerMoves, RemovalError, RowRefusal, VouchedContentErase,
-    VouchedContentEraseError, VouchedRemoval, VouchedRemovalError,
+    ContentEraseDecision, ImportFile, ImportLease, ImportObjectStore, InvalidContentDecision,
+    NotCarriedReason, OwnerEraseCounts, OwnerEraseOutcome, OwnerEraseRefusal, OwnerEraseRequest,
+    OwnerEraseTarget, OwnerExportHeader, OwnerExportPin, OwnerExportPinKind, OwnerExportRecord,
+    OwnerExportRequest, OwnerExportTarget, OwnerExportTrailer, OwnerImportError,
+    OwnerImportOutcome, OwnerImportReceipt, OwnerImportRefusal, OwnerMoves, PersonContentCounts,
+    PersonContentOutcome, RemovalError, RowRefusal, StoredPersonContentOutcome,
+    VouchedContentDecisionError, VouchedContentErase, VouchedContentEraseError, VouchedRemoval,
+    VouchedRemovalError,
 };
 pub use owner_scope::OwnerScope;
 pub use payload::*;

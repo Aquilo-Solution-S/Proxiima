@@ -47,6 +47,9 @@ use uuid::Uuid;
 #[path = "fixtures/migrated_app.rs"]
 mod migrated_app;
 
+#[path = "stock_spiice_host_pg/owner_content.rs"]
+mod owner_content;
+
 #[path = "stock_spiice_host_pg/read_url.rs"]
 mod read_url;
 
@@ -342,6 +345,18 @@ impl Idp {
             via: None,
         };
         self.bearer_with_claims(FORWARDER_SUB, Some((owner, writer)), &[("vouch", vouch)])
+    }
+
+    /// A forwarder's credential for `owner` that vouches for `owner-content`,
+    /// with `extra` claims beside it.
+    fn bearer_content(&self, owner: Uuid, extra: &[(&str, Value)]) -> TestResult<String> {
+        let writer = proxiima_core::WriterAttribution {
+            by: owner,
+            via: None,
+        };
+        let mut claims = vec![("vouch", json!("owner-content"))];
+        claims.extend(extra.iter().cloned());
+        self.bearer_with_claims(FORWARDER_SUB, Some((owner, writer)), &claims)
     }
 
     fn bearer_with_claims(

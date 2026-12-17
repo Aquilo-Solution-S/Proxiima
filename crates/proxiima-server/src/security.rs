@@ -558,6 +558,7 @@ pub struct AuthLayerState {
     sessions: McpSessionBindings,
     revalidation: RevalidationConfig,
     challenges: Option<ResourceChallenges>,
+    required_vouch: Option<&'static str>,
 }
 
 /// Bearer-token middleware that resolves `Authorization: Bearer
@@ -612,16 +613,19 @@ pub(crate) fn auth_layer_with_sessions(
             sessions,
             revalidation,
             challenges: metadata.and_then(ResourceChallenges::new),
+            required_vouch: None,
         },
         dispatch as fn(_, _, _) -> _,
     )
 }
 
-/// The owner erase route's bearer middleware: as [`auth_layer_with_metadata`],
-/// except that it also admits a verified forwarded credential for an owner the
-/// store does not hold, so the erase can mark a person the store never held
-/// as removed. It injects an [`crate::EraseCaller`], which no other route takes
-/// (`Proxiima.Authentication.ownerEraseForwardingChecks`).
+/// The owner erase route's bearer middleware: as
+/// [`auth_layer_with_metadata`], except that it also admits a verified
+/// forwarded credential for an owner the store does not hold, so the route
+/// can mark an unseen removed person removed. It injects an
+/// [`crate::EraseCaller`], which only forwarded erase and content routes take
+/// (`Proxiima.Authentication.ownerEraseForwardingChecks`). The owner content
+/// routes use [`vouched_forwarded_auth_layer`] instead.
 #[must_use = "apply the returned layer to the owner erase router"]
 pub fn owner_erase_auth_layer<H>(
     service: &McpStreamableService<H>,
@@ -642,9 +646,89 @@ pub fn owner_erase_auth_layer<H>(
             sessions: service.sessions().clone(),
             revalidation,
             challenges: metadata.and_then(ResourceChallenges::new),
+            required_vouch: None,
         },
         dispatch as fn(_, _, _) -> _,
     )
+}
+
+/// Bearer middleware for forwarded routes that admit only a verified forwarded
+/// owner carrying a required signed `"vouch"` claim (such as `"owner-content"`
+/// on `GET /owner/content` and `POST /owner/content-erase`).
+///
+/// Checks verified forwarding, `X-Proxiima-Owner` agreement, and the required
+/// signed `"vouch"` claim before any role or owner-registry lookup, refusing
+/// ordinary callers, mismatched headers, and wrong or missing vouches with
+/// `403 Forbidden` without touching role or registry storage
+/// (`Proxiima.ErasureExport.admitVouchedRoute`,
+/// `Proxiima.Authentication.ownerEraseForwardingChecks`).
+#[must_use = "apply the returned layer to the vouched forwarded router"]
+pub fn vouched_forwarded_auth_layer<H>(
+    service: &McpStreamableService<H>,
+    auth: Arc<EdgeAuth>,
+    revalidation: RevalidationConfig,
+    metadata: Option<&ResourceServerMetadata>,
+    required_vouch: &'static str,
+) -> AuthLayer {
+    fn dispatch(
+        state: State<AuthLayerState>,
+        request: Request,
+        next: Next,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Response> + Send>> {
+        Box::pin(vouched_forwarded_auth(state, request, next))
+    }
+    middleware::from_fn_with_state(
+        AuthLayerState {
+            auth,
+            sessions: service.sessions().clone(),
+            revalidation,
+            challenges: metadata.and_then(ResourceChallenges::new),
+            required_vouch: Some(required_vouch),
+        },
+        dispatch as fn(_, _, _) -> _,
+    )
+}
+
+async fn vouched_forwarded_auth(
+    State(state): State<AuthLayerState>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let path = request.uri().path().to_owned();
+    let Some(token) = extract_bearer(&request) else {
+        return auth_refusal(&AuthError::AuthRequired, &state, &path);
+    };
+    let resolved = match state.auth.resolve_unbound_forwarded_only(token).await {
+        Ok(resolved) => resolved,
+        Err(error) => return auth_refusal(&error, &state, &path),
+    };
+    let Some(forwarded_owner) = resolved.verified_forwarded_owner() else {
+        return Problem::owner_selection_refused(&path).into_response();
+    };
+    let owner_header = request
+        .headers()
+        .get(PROXIIMA_OWNER_HEADER)
+        .map(|raw| raw.to_str().ok().and_then(parse_owner_key));
+    if owner_header.is_some_and(|requested| requested != Some(forwarded_owner)) {
+        return Problem::owner_selection_refused(&path).into_response();
+    }
+    if let Some(expected_vouch) = state.required_vouch {
+        let vouch_claim = proxiima_core::ledger!(Proxiima.ErasureExport.vouchClaim);
+        let presented = resolved
+            .authz()
+            .verified_claims()
+            .and_then(|claims| claims.get(vouch_claim))
+            .and_then(serde_json::Value::as_str);
+        if presented != Some(expected_vouch) {
+            return Problem::owner_selection_refused(&path).into_response();
+        }
+    }
+    let caller = match state.auth.bind_vouched_forwarded(resolved, forwarded_owner) {
+        Ok(caller) => caller,
+        Err(error) => return auth_refusal(&error, &state, &path),
+    };
+    request.extensions_mut().insert(caller);
+    next.run(request).await
 }
 
 async fn erase_auth(

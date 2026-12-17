@@ -48,6 +48,6 @@ pub use request_scope::RequestHeaderAllowlist;
 pub use security::{
     AuthLayer, CorsLayer, HostAllowlist, HostGuardLayer, OriginAllowlist, assert_loopback,
     auth_layer_with_config, auth_layer_with_metadata, cors_layer, default_allowlist,
-    host_guard_layer, owner_erase_auth_layer,
+    host_guard_layer, owner_erase_auth_layer, vouched_forwarded_auth_layer,
 };
 pub use server::{MAX_HOST_TOOL_NAME_CHARS, ToolHost, ToolInvocationError, reject_nul_in_args};

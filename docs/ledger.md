@@ -495,7 +495,7 @@
 - ingest
 - editor
 
-**Forwarding check**: A forwarded request keeps its subject, verifies owner agreement and resolves only the claim's registered personal or group owner at the configured capped role, read no higher than its claimed ceiling and its claimed Goal access. The owner erase route alone also takes an owner the registry does not hold, at no role: `ownerEraseForwardingChecks`.
+**Forwarding check**: A forwarded request keeps its subject, verifies owner agreement and resolves only the claim's registered personal or group owner at the configured capped role, read no higher than its claimed ceiling and its claimed Goal access. The owner erase and content routes alone also take an owner the registry does not hold, at no role: `ownerEraseForwardingChecks`.
 
 - verifiedIdentityAndWriter
 - exactOwner
@@ -679,7 +679,7 @@
 
 **forwarding checks** = \[verifiedIdentityAndWriter, exactOwner, liveCredential, configuredCeiling, claimedReadCeiling, claimedGoalAccess, registeredOwner]: The identity, owner, time, role, read, Goal and registry checks for a forwarded request.
 
-**owner erase forwarding checks** = \[verifiedIdentityAndWriter, exactOwner, liveCredential, configuredCeiling, claimedReadCeiling, claimedGoalAccess]: The checks for a forwarded request to the owner erase route: every forwarding check except the registered owner, so a store that never held a removed person still marks them removed.
+**owner erase forwarding checks** = \[verifiedIdentityAndWriter, exactOwner, liveCredential, configuredCeiling, claimedReadCeiling, claimedGoalAccess]: The checks for a forwarded request to the owner erase and content routes: every forwarding check except the registered owner, so a store that never held a person still marks a removed person removed, reads zero content counts and completes a content erase as a no-op.
 
 **scope sources** = \[verifiedCredential, singleOwnerBoot]: The verified-credential and personal-owner boot paths that seal owner authority.
 
@@ -2992,6 +2992,42 @@ stateDiagram-v2
 - refuseWrittenAfterCutoff
 - refuseSeriesMoved
 
+**Vouched route**: The stock host's forwarded routes that act under the home's signed vouch.
+
+- retentionErase
+- ownerRemoval
+- ownerContentErase
+- ownerContentRead
+
+**Presented vouch**: The signed vouch claim presented by a caller to a forwarded route.
+
+- none
+- retention
+- ownerRemoval
+- ownerContent
+- unknown
+
+**Vouched caller**: The caller shape arriving at a forwarded vouched route: an ordinary caller, a forwarded call bound to another owner, or a verified forwarded call bound to the requested owner carrying `vouch`.
+
+- ordinary
+- forwardedOtherOwner
+- forwarded
+
+**Decision move state**: Whether the caller's opaque `decision` parses cleanly, matches this store and owner, and carries a move count equal to the store's current count of owner moves.
+
+- malformed
+- wrongStore
+- wrongOwner
+- matchesStore
+- stale
+
+**Content route outcome**: What the content-erase route answers for a decision and own-space write state, with no automatic retry.
+
+- badRequest
+- erased
+- writtenAfterCutoff
+- movedSinceDecision
+
 **Erase declaration**: The erase declarations and evidence used to derive a physical leg.
 
 - keyed
@@ -3108,6 +3144,10 @@ stateDiagram-v2
 **drop event max chars** = 128: The longest drop event in characters.
 
 **owner content vouch** = "owner-content": The vouch value accepted for a verified forwarded erase of a person's content that keeps the person.
+
+**owner content erase path** = "/owner/content-erase": The route that receives a forwarded erase of a person's content that keeps the person.
+
+**owner content path** = "/owner/content": The route that reads the logical counts of a person's own content and issues the opaque decision token carrying the store's move count.
 
 **removed owner order** = \[holdExclusiveFence, eraseOwnedRows, markRemoved]: The erase marks the owner removed in the transaction that erased its rows.
 
@@ -3310,6 +3350,68 @@ stateDiagram-v2
 
 - content erase verdict: A content erase takes nothing from a person who wrote after its cutoff, nor once a series changed owner since the decision, which may have moved one into the person's space; it erases an own space written only before the cutoff or holding nothing, which is what a retry after a completed erase finds. A write after the cutoff is named first: the person came back.
 
+| vouched route | vouched caller | admit vouched route |
+| --- | --- | --- |
+| retentionErase | ordinary | no |
+| retentionErase | forwardedOtherOwner | no |
+| retentionErase | forwarded (none) | no |
+| retentionErase | forwarded (retention) | yes |
+| retentionErase | forwarded (ownerRemoval) | no |
+| retentionErase | forwarded (ownerContent) | no |
+| retentionErase | forwarded (unknown) | no |
+| ownerRemoval | ordinary | no |
+| ownerRemoval | forwardedOtherOwner | no |
+| ownerRemoval | forwarded (none) | no |
+| ownerRemoval | forwarded (retention) | no |
+| ownerRemoval | forwarded (ownerRemoval) | yes |
+| ownerRemoval | forwarded (ownerContent) | no |
+| ownerRemoval | forwarded (unknown) | no |
+| ownerContentErase | ordinary | no |
+| ownerContentErase | forwardedOtherOwner | no |
+| ownerContentErase | forwarded (none) | no |
+| ownerContentErase | forwarded (retention) | no |
+| ownerContentErase | forwarded (ownerRemoval) | no |
+| ownerContentErase | forwarded (ownerContent) | yes |
+| ownerContentErase | forwarded (unknown) | no |
+| ownerContentRead | ordinary | no |
+| ownerContentRead | forwardedOtherOwner | no |
+| ownerContentRead | forwarded (none) | no |
+| ownerContentRead | forwarded (retention) | no |
+| ownerContentRead | forwarded (ownerRemoval) | no |
+| ownerContentRead | forwarded (ownerContent) | yes |
+| ownerContentRead | forwarded (unknown) | no |
+
+- admit vouched route: Whether `caller` is admitted to `route`. Each route admits only a verified forwarded owner matching the request with its own signed vouch; an ordinary caller, a call bound to another owner, an unvouched forwarded call, another route's vouch or an unknown vouch is refused before anything is read.
+
+| vouched route | personal erase |
+| --- | --- |
+| retentionErase | — |
+| ownerRemoval | removal |
+| ownerContentErase | content |
+| ownerContentRead | — |
+
+- personal erase: The personal erase each vouched route invokes, if any.
+
+| decision move state | newest own write | content route outcome |
+| --- | --- | --- |
+| malformed | nothing | badRequest |
+| malformed | beforeCutoff | badRequest |
+| malformed | afterCutoff | badRequest |
+| wrongStore | nothing | badRequest |
+| wrongStore | beforeCutoff | badRequest |
+| wrongStore | afterCutoff | badRequest |
+| wrongOwner | nothing | badRequest |
+| wrongOwner | beforeCutoff | badRequest |
+| wrongOwner | afterCutoff | badRequest |
+| matchesStore | nothing | erased |
+| matchesStore | beforeCutoff | erased |
+| matchesStore | afterCutoff | writtenAfterCutoff |
+| stale | nothing | movedSinceDecision |
+| stale | beforeCutoff | movedSinceDecision |
+| stale | afterCutoff | writtenAfterCutoff |
+
+- content route outcome: The content-erase route rejects a malformed decision or one bound to another store or owner at the spring (`badRequest`) before touching storage; otherwise it passes the decision's move count once to the engine and answers the engine's verdict directly, with no retry.
+
 | erase declaration | classify erase |
 | --- | --- |
 | keyed (yes, yes) | bespoke |
@@ -3450,6 +3552,26 @@ stateDiagram-v2
 ✓ **only a removal marks the person removed**: Only a removal marks the person removed.
 
 `∀ (erase : Proxiima.ErasureExport.PersonalErase), erase.takes Proxiima.ErasureExport.RemovedOwnerStep.markRemoved = true ↔ erase = Proxiima.ErasureExport.PersonalErase.removal`
+
+✓ **the content routes admit only owner content**: Both content routes admit only a verified forwarded owner bound to the request with `vouch = owner-content`; every other vouch, an unvouched call, a mismatched owner and an ordinary caller are refused.
+
+`∀ (caller : Proxiima.ErasureExport.VouchedCaller), (Proxiima.ErasureExport.admitVouchedRoute Proxiima.ErasureExport.VouchedRoute.ownerContentErase caller = true ↔ caller = Proxiima.ErasureExport.VouchedCaller.forwarded Proxiima.ErasureExport.PresentedVouch.ownerContent) ∧ (Proxiima.ErasureExport.admitVouchedRoute Proxiima.ErasureExport.VouchedRoute.ownerContentRead caller = true ↔ caller = Proxiima.ErasureExport.VouchedCaller.forwarded Proxiima.ErasureExport.PresentedVouch.ownerContent)`
+
+✓ **no vouch crosses routes**: No route's vouch is accepted on a route of another kind.
+
+`Proxiima.ErasureExport.admitVouchedRoute Proxiima.ErasureExport.VouchedRoute.ownerRemoval (Proxiima.ErasureExport.VouchedCaller.forwarded Proxiima.ErasureExport.PresentedVouch.ownerContent) = false ∧ Proxiima.ErasureExport.admitVouchedRoute Proxiima.ErasureExport.VouchedRoute.retentionErase (Proxiima.ErasureExport.VouchedCaller.forwarded Proxiima.ErasureExport.PresentedVouch.ownerContent) = false ∧ Proxiima.ErasureExport.admitVouchedRoute Proxiima.ErasureExport.VouchedRoute.ownerContentErase (Proxiima.ErasureExport.VouchedCaller.forwarded Proxiima.ErasureExport.PresentedVouch.ownerRemoval) = false ∧ Proxiima.ErasureExport.admitVouchedRoute Proxiima.ErasureExport.VouchedRoute.ownerContentErase (Proxiima.ErasureExport.VouchedCaller.forwarded Proxiima.ErasureExport.PresentedVouch.retention) = false ∧ Proxiima.ErasureExport.admitVouchedRoute Proxiima.ErasureExport.VouchedRoute.ownerContentRead (Proxiima.ErasureExport.VouchedCaller.forwarded Proxiima.ErasureExport.PresentedVouch.ownerRemoval) = false ∧ Proxiima.ErasureExport.admitVouchedRoute Proxiima.ErasureExport.VouchedRoute.ownerContentRead (Proxiima.ErasureExport.VouchedCaller.forwarded Proxiima.ErasureExport.PresentedVouch.retention) = false`
+
+✓ **the content erase route never marks removed**: The content-erase route runs only `PersonalErase.content`, which never marks the person removed.
+
+`Proxiima.ErasureExport.VouchedRoute.ownerContentErase.personalErase = some Proxiima.ErasureExport.PersonalErase.content ∧ Proxiima.ErasureExport.PersonalErase.content.takes Proxiima.ErasureExport.RemovedOwnerStep.markRemoved = false`
+
+✓ **content route erases only when decision matches store**: Exact specification of `contentRouteOutcome`: the route erases if and only if the decision is valid for this store and owner, its move count equals the store's count, and no own-space write occurred at or after the cutoff; a malformed, wrong-store, or wrong-owner decision always answers `badRequest`; a write at or after the cutoff answers `writtenAfterCutoff` for every valid bound decision; and a stale bound decision with no newer write answers `movedSinceDecision`.
+
+`∀ (decision : Proxiima.ErasureExport.DecisionMoveState) (newest : Proxiima.ErasureExport.NewestOwnWrite), (Proxiima.ErasureExport.contentRouteOutcome decision newest = Proxiima.ErasureExport.ContentRouteOutcome.erased ↔ decision = Proxiima.ErasureExport.DecisionMoveState.matchesStore ∧ newest ≠ Proxiima.ErasureExport.NewestOwnWrite.afterCutoff) ∧ (Proxiima.ErasureExport.contentRouteOutcome decision newest = Proxiima.ErasureExport.ContentRouteOutcome.badRequest ↔ decision = Proxiima.ErasureExport.DecisionMoveState.malformed ∨ decision = Proxiima.ErasureExport.DecisionMoveState.wrongStore ∨ decision = Proxiima.ErasureExport.DecisionMoveState.wrongOwner) ∧ (Proxiima.ErasureExport.contentRouteOutcome decision newest = Proxiima.ErasureExport.ContentRouteOutcome.writtenAfterCutoff ↔ (decision = Proxiima.ErasureExport.DecisionMoveState.matchesStore ∨ decision = Proxiima.ErasureExport.DecisionMoveState.stale) ∧ newest = Proxiima.ErasureExport.NewestOwnWrite.afterCutoff) ∧ (Proxiima.ErasureExport.contentRouteOutcome decision newest = Proxiima.ErasureExport.ContentRouteOutcome.movedSinceDecision ↔ decision = Proxiima.ErasureExport.DecisionMoveState.stale ∧ newest ≠ Proxiima.ErasureExport.NewestOwnWrite.afterCutoff)`
+
+✓ **content route matches engine verdict**: For every valid decision, `contentRouteOutcome` matches `contentEraseVerdict` one-to-one with no automatic retry.
+
+`∀ (moves : Proxiima.ErasureExport.OwnerMovesSince) (newest : Proxiima.ErasureExport.NewestOwnWrite), have decision := match moves with | Proxiima.ErasureExport.OwnerMovesSince.unchanged => Proxiima.ErasureExport.DecisionMoveState.matchesStore | Proxiima.ErasureExport.OwnerMovesSince.changed => Proxiima.ErasureExport.DecisionMoveState.stale; (Proxiima.ErasureExport.contentRouteOutcome decision newest = Proxiima.ErasureExport.ContentRouteOutcome.erased ↔ Proxiima.ErasureExport.contentEraseVerdict newest moves = Proxiima.ErasureExport.ContentEraseVerdict.erase) ∧ (Proxiima.ErasureExport.contentRouteOutcome decision newest = Proxiima.ErasureExport.ContentRouteOutcome.writtenAfterCutoff ↔ Proxiima.ErasureExport.contentEraseVerdict newest moves = Proxiima.ErasureExport.ContentEraseVerdict.refuseWrittenAfterCutoff) ∧ (Proxiima.ErasureExport.contentRouteOutcome decision newest = Proxiima.ErasureExport.ContentRouteOutcome.movedSinceDecision ↔ Proxiima.ErasureExport.contentEraseVerdict newest moves = Proxiima.ErasureExport.ContentEraseVerdict.refuseSeriesMoved)`
 
 ✓ **stores follows its rules**: `stores` is the three rules it lists, not a fourth: a named pin is kept as `admitSource` keeps it, a copied one where `pinAdmissionWitness` asks for the captured pin it holds, and an imported one unless `importEndpoint` refuses it.
 
