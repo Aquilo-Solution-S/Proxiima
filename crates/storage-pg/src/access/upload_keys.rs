@@ -26,8 +26,9 @@ macro_rules! completed_upload_order_sql {
     };
 }
 
-/// Every object key the upload row `u` implies, as rows of
+/// Every object key the upload row `u` owes when it ends, as rows of
 /// `k(object_key, key_kind, key_id)`; filter on `k.object_key IS NOT NULL`.
+/// `Proxiima.ObjectMaintenance.owesAtEnd`.
 ///
 /// What an upload row owes is derived from its own ids, not read from the
 /// key it happens to record: a row records `pending/<u>` until its stage
@@ -35,10 +36,16 @@ macro_rules! completed_upload_order_sql {
 /// that record leaves both objects behind one recorded key.
 ///
 /// - `objects/<m>` with `m = coalesce(mounted_from_upload_id, upload_id)`,
-///   the object the row's bytes live in (`key_kind = 'objects'`).
-/// - `pending/<u>`, the transfer key, unless the row is a mount, which never
-///   had one (`key_kind = 'pending'`).
-/// - the recorded `object_key` when it is neither (`key_kind = 'recorded'`).
+///   the object the row's bytes live in (`key_kind = 'objects'`,
+///   `key_id = m`).
+/// - `objects/<u>`, the row's own canonical object, when the row is reused:
+///   it staged that object here and gave it up for an earlier upload's
+///   (`key_kind = 'objects'`, `key_id = u`). For any other row it is either
+///   `objects/<m>` itself or was never published.
+/// - `pending/<u>`, the transfer key, unless the row is a transfer mount,
+///   which never had one (`key_kind = 'pending'`).
+/// - the recorded `object_key` when it is none of these
+///   (`key_kind = 'recorded'`).
 ///
 /// Key text matches `proxiima_core::citations::uploaded_blob_object_key` and
 /// `upload_transfer_key`: `PostgreSQL`'s `uuid::text` is the same lower-case
@@ -51,7 +58,11 @@ macro_rules! upload_implied_keys_sql {
             $canonical,
             "::text || coalesce(u.mounted_from_upload_id, u.upload_id)::text,
              'objects', coalesce(u.mounted_from_upload_id, u.upload_id)),
-            (CASE WHEN u.mounted_from_upload_id IS NULL
+            (CASE WHEN u.reused_here THEN $",
+            $canonical,
+            "::text || u.upload_id::text END,
+             'objects', u.upload_id),
+            (CASE WHEN u.mounted_from_upload_id IS NULL OR u.reused_here
                   THEN $",
             $transfer,
             "::text || u.upload_id::text END,
@@ -70,15 +81,25 @@ macro_rules! upload_implied_keys_sql {
 }
 pub(crate) use upload_implied_keys_sql;
 
-/// True when the upload row `other` implies the key `k` (see
+/// True when the upload row `other` claims the key `k` (see
 /// [`upload_implied_keys_sql`]) in `u`'s store: the refcount an erase asks
-/// before it owes `k`. Each arm is an index condition.
+/// before it owes `k`. `Proxiima.ObjectMaintenance.claims`.
+///
+/// A row claims the canonical object of its mint and the key it records,
+/// and a row that is not a mount its own transfer key. A mount claims
+/// nothing by its own id: a reused row's own canonical object is owed when
+/// the row completes, and kept by nothing after
+/// (`Proxiima.ObjectMaintenance.a_reused_receipt_owes_but_does_not_claim_its_own_key`).
+/// Whatever a row claims it also owes when it ends
+/// (`Proxiima.ObjectMaintenance.a_claimed_key_is_owed_at_end`). Each arm is
+/// an index condition.
 macro_rules! other_upload_implies_key_sql {
     () => {
         "other.object_store = u.object_store
          AND (other.object_key = k.object_key
               OR (k.key_kind = 'objects'
-                  AND (other.upload_id = k.key_id OR other.mounted_from_upload_id = k.key_id))
+                  AND (other.mounted_from_upload_id = k.key_id
+                       OR (other.upload_id = k.key_id AND other.mounted_from_upload_id IS NULL)))
               OR (k.key_kind = 'pending'
                   AND other.upload_id = k.key_id AND other.mounted_from_upload_id IS NULL))"
     };
@@ -86,14 +107,19 @@ macro_rules! other_upload_implies_key_sql {
 pub(crate) use other_upload_implies_key_sql;
 
 /// The object keys an erase of these upload rows must fence: every
-/// `objects/<minting>` they imply and every key they record. Transfer keys
-/// need no fence: exactly one row ever implies one.
+/// `objects/<minting>` they imply, every key they record, and a reused row's
+/// own canonical object, which a late stage of that upload repairs under the
+/// same fence. Transfer keys need no fence: exactly one row ever implies
+/// one.
 const UPLOAD_FENCE_KEYS_SQL: &str = "\
 SELECT DISTINCT key FROM (
     SELECT object_key AS key FROM proxiima_core.blob_uploads WHERE blob_id = ANY($1::uuid[])
     UNION
     SELECT $2::text || coalesce(mounted_from_upload_id, upload_id)::text
       FROM proxiima_core.blob_uploads WHERE blob_id = ANY($1::uuid[])
+    UNION
+    SELECT $2::text || upload_id::text
+      FROM proxiima_core.blob_uploads WHERE blob_id = ANY($1::uuid[]) AND reused_here
 ) keys
 ORDER BY key";
 
@@ -255,3 +281,7 @@ pub(crate) async fn first_unleased_key(
     .await
     .map_err(map_err)
 }
+
+#[cfg(test)]
+#[path = "upload_keys_pg_tests.rs"]
+mod upload_keys_pg_tests;

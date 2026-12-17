@@ -3064,3 +3064,174 @@ async fn forget_overlapping_drain_leaves_no_orphan_head() {
     let _ = drop_db(&db_name).await;
     result.expect("forget overlapping drain failed");
 }
+
+/// One completed receipt row in `store`, raw: the drain's backstop is
+/// tested against states no write path leaves, such as a debt on a key a
+/// live receipt still claims.
+async fn planted_receipt(
+    pool: &sqlx::PgPool,
+    owner: Uuid,
+    store: &str,
+    status: &str,
+    mounted_from: Option<Uuid>,
+    reused: bool,
+) -> Uuid {
+    let upload_id = Uuid::now_v7();
+    let blob_id: Option<Uuid> = if reused {
+        Some(
+            sqlx::query_scalar(
+                "INSERT INTO proxiima_core.blob (owner_id, schema_id, content_hash)
+                 VALUES ($1, 'core/uploaded-blob-v1', $2) RETURNING blob_id",
+            )
+            .bind(owner)
+            .bind(upload_id.as_bytes().repeat(2))
+            .fetch_one(pool)
+            .await
+            .expect("blob"),
+        )
+    } else {
+        None
+    };
+    sqlx::query(
+        "INSERT INTO proxiima_core.blob_uploads
+             (upload_id, owner_id, bucket, object_key, filename, mime, expected_byte_len,
+              status, blob_id, sha256, content_hash, expires_at, completed_at, aborted_at,
+              mounted_from_upload_id, object_store, reused_here)
+         VALUES ($1, $2, 'b', 'objects/' || coalesce($5, $1)::text, 'f', 'text/plain', 3,
+                 $3::proxiima_core.blob_upload_status, $4, $6, $6, now() + interval '1 day',
+                 CASE WHEN $3 = 'completed' THEN now() END,
+                 CASE WHEN $3 = 'aborted' THEN now() END,
+                 $5, $7, $8)",
+    )
+    .bind(upload_id)
+    .bind(owner)
+    .bind(status)
+    .bind(blob_id)
+    .bind(mounted_from)
+    .bind([3_u8; 32].as_slice())
+    .bind(store)
+    .bind(reused.then_some(true))
+    .execute(pool)
+    .await
+    .expect("receipt");
+    upload_id
+}
+
+/// `Proxiima.ObjectMaintenance.a_claimed_key_is_not_deleted`: a debt on a
+/// key a pending or completed receipt of the store still claims is kept,
+/// backed off and reported, never deleted. Planted violations: a debt on a
+/// keeper's key, and on a key a transfer mount claims after its minting row
+/// is gone. Controls that drain: a reused receipt's own key, an aborted
+/// upload's key, and a key claimed only in another store. A running import
+/// lease on a claimed key waits as before, unreported.
+#[tokio::test]
+async fn a_debt_on_a_claimed_key_is_kept_and_reported() {
+    let db_name = format!("proxiima_test_{}", Uuid::now_v7().simple());
+    if let Err(e) = create_core_db(&db_name).await {
+        panic!("PG required for tests but admin connect failed: {e}");
+    }
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let pg = PgStorage::connect_for_tests(db_url(&db_name)).await?;
+        let pool = pg.pool_for_tests();
+        let cold = PurgeRecordingCold::default();
+        let store = cold.store_id().as_str().to_owned();
+        let holder = UserId::new(Uuid::now_v7());
+        let other = UserId::new(Uuid::now_v7());
+        crate::test_fixtures::create_user(pool, holder).await?;
+        crate::test_fixtures::create_user(pool, other).await?;
+        let (holder, other) = (
+            OwnerId::from(holder).into_inner(),
+            OwnerId::from(other).into_inner(),
+        );
+
+        let keeper = planted_receipt(pool, holder, &store, "completed", None, false).await;
+        let reused = planted_receipt(pool, holder, &store, "completed", Some(keeper), true).await;
+        let ended = planted_receipt(pool, holder, &store, "aborted", None, false).await;
+        let elsewhere = planted_receipt(pool, holder, "obj:other", "completed", None, false).await;
+        let gone_mint = Uuid::now_v7();
+        planted_receipt(pool, other, &store, "completed", Some(gone_mint), false).await;
+        let leased = planted_receipt(pool, holder, &store, "completed", None, false).await;
+        // An upload in flight: prepared, its bytes still at the transfer key.
+        let in_flight = planted_receipt(pool, holder, &store, "pending", None, false).await;
+        sqlx::query(
+            "UPDATE proxiima_core.blob_uploads SET object_key = 'pending/' || upload_id::text
+              WHERE upload_id = $1",
+        )
+        .bind(in_flight)
+        .execute(pool)
+        .await?;
+
+        let key = |id: Uuid| format!("objects/{id}");
+        let transfer = |id: Uuid| format!("pending/{id}");
+        // A reused receipt's transfer key is released at its completion.
+        let contested = [key(keeper), key(gone_mint), transfer(in_flight)];
+        let drained = [key(reused), key(ended), key(elsewhere), transfer(reused)];
+        let mut entries = Vec::new();
+        for object_key in contested.iter().chain(&drained).chain([&key(leased)]) {
+            cold.put(object_key, b"abc");
+            // Raw INSERT on purpose: the planted debts are the states under test.
+            sqlx::query(
+                "INSERT INTO proxiima_core.cold_purge_pending
+                     (object_key, owner_id, object_store, import_lease, lease_until)
+                 VALUES ($1, NULL, $2,
+                         CASE WHEN $3 THEN uuidv7() END,
+                         CASE WHEN $3 THEN now() + interval '1 hour' END)",
+            )
+            .bind(object_key)
+            .bind(&store)
+            .bind(*object_key == key(leased))
+            .execute(pool)
+            .await?;
+            entries.push(ColdPurgeEntry {
+                object_key: object_key.clone(),
+                object_store: store.clone(),
+            });
+        }
+
+        let platform = pg.platform_scope_for_host();
+        let plan = ColdPurgePlan::from_entries(entries);
+        let outcome = purge_cold_objects_after_commit(pool, &platform, &cold, &plan).await;
+        assert_eq!(
+            (
+                outcome.attempted,
+                outcome.purged,
+                outcome.failed,
+                outcome.pending
+            ),
+            (8, 4, 3, true),
+            "four drained, three contested and reported, one leased"
+        );
+        let mut deleted = cold.deletes.lock().expect("deletes").clone();
+        deleted.sort();
+        let mut expected = drained.to_vec();
+        expected.sort();
+        assert_eq!(deleted, expected, "only unclaimed keys reach the provider");
+        for object_key in contested.iter().chain([&key(leased)]) {
+            assert_eq!(
+                cold.get(object_key)?,
+                b"abc",
+                "{object_key} keeps its bytes"
+            );
+        }
+        let left: Vec<(String, i32, Option<String>)> = sqlx::query_as(
+            "SELECT object_key, attempts, last_error FROM proxiima_core.cold_purge_pending
+              ORDER BY object_key",
+        )
+        .fetch_all(pool)
+        .await?;
+        let mut expected: Vec<(String, i32, Option<String>)> = contested
+            .iter()
+            .map(|k| (k.clone(), 1, Some(super::CONTESTED_DEBT_ERROR.to_owned())))
+            .chain([(key(leased), 0, None)])
+            .collect();
+        expected.sort();
+        assert_eq!(
+            left, expected,
+            "contested debts stay, backed off and explained"
+        );
+        Ok(())
+    }
+    .await;
+    let _ = drop_db(&db_name).await;
+    result.expect("claimed-key drain test failed");
+}

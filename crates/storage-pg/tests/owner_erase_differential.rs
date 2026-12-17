@@ -732,6 +732,9 @@ pub const UNPAIRED_COLUMNS: &[(&str, &str)] = &[
     // 0087 added each receipt's disposition after this frozen baseline; the
     // owner import and read-back tests pin its values directly.
     ("blob_uploads", "not_carried"),
+    // 0098 marks a receipt that completed as a mount of an earlier upload of
+    // the same file; the corpus has none, and the payload reuse tests pin it.
+    ("blob_uploads", "reused_here"),
     ("cold_purge_pending", "compliance_operation_id"),
     // 0025 added the Goal prompt text after this frozen baseline; the
     // export and erase of it are asserted directly in `goal_text.rs`.

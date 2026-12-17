@@ -345,4 +345,66 @@ def commandSucceeded : CommandCompletion → Bool
   | .completed | .leaseContended => true
   | .foreignDebtLeft | .failed => false
 
+/-- How a receipt came to name its bytes: it staged its own object, a transfer mounted another receipt's object, or it staged its own object and completed as a mount of an earlier upload of the same file by the same owner in the same store. -/
+inductive ReceiptShape where
+  | prepared
+  | transferMount
+  | reused
+  deriving DecidableEq
+
+/-- A key relative to one receipt: the canonical object of its mint, its own canonical object, and its own transfer key. For a prepared receipt the first two are one key. -/
+inductive ReceiptKey where
+  | mintCanonical
+  | ownCanonical
+  | ownTransfer
+  deriving DecidableEq
+
+/-- The keys a receipt owes when it ends, each only if no other receipt claims it. A reused receipt still owes the two keys it signed and published here: a late stage or the presigned transfer can put bytes there after their debt drained. -/
+def owesAtEnd : ReceiptShape → ReceiptKey → Bool
+  | .prepared, .mintCanonical | .prepared, .ownCanonical | .prepared, .ownTransfer
+  | .transferMount, .mintCanonical
+  | .reused, .mintCanonical | .reused, .ownCanonical | .reused, .ownTransfer => true
+  | .transferMount, .ownCanonical | .transferMount, .ownTransfer => false
+
+/-- The keys a live receipt claims, which keep another receipt's debt on them from being owed: its mint's canonical object, and a prepared receipt's own keys. A mount claims nothing by its own id. -/
+def claims : ReceiptShape → ReceiptKey → Bool
+  | .prepared, .mintCanonical | .prepared, .ownCanonical | .prepared, .ownTransfer
+  | .transferMount, .mintCanonical | .reused, .mintCanonical => true
+  | .transferMount, .ownCanonical | .transferMount, .ownTransfer
+  | .reused, .ownCanonical | .reused, .ownTransfer => false
+
+/-- A reused receipt owes its own canonical object when it ends and does not keep it while it lives, so the copy it gave up is reclaimed. -/
+theorem a_reused_receipt_owes_but_does_not_claim_its_own_key :
+    owesAtEnd .reused .ownCanonical = true ∧ claims .reused .ownCanonical = false := by
+  decide
+
+/-- Every key a receipt claims is a key it owes when it ends: no claimed object outlives its last receipt unowed. -/
+theorem a_claimed_key_is_owed_at_end (shape : ReceiptShape) (key : ReceiptKey) :
+    claims shape key = true → owesAtEnd shape key = true := by
+  cases shape <;> cases key <;> decide
+
+/-- What one drain does with a debt under its lock. -/
+inductive DrainDecision where
+  | defer
+  | keep
+  | contest
+  | delete
+  deriving DecidableEq
+
+/-- A debt not yet due, or under a running import lease, waits. An import's lease that ended on a key a receipt names is cleared and the object kept. A debt whose key a live receipt still claims is deferred and reported: the enqueue that wrote it was wrong, and deleting would remove readable bytes. Only then is the key deleted. -/
+def drainDebt : (due : Bool) → (leaseRunning : Bool) → (leaseEndedOnNamedKey : Bool) → (liveClaim : Bool) → DrainDecision
+  | false, false, false, false | false, false, false, true | false, false, true, false
+  | false, false, true, true | false, true, false, false | false, true, false, true
+  | false, true, true, false | false, true, true, true
+  | true, true, false, false | true, true, false, true
+  | true, true, true, false | true, true, true, true => .defer
+  | true, false, true, false | true, false, true, true => .keep
+  | true, false, false, true => .contest
+  | true, false, false, false => .delete
+
+/-- A drain never deletes a key a live receipt claims. -/
+theorem a_claimed_key_is_not_deleted (due leaseRunning leaseEnded : Bool) :
+    drainDebt due leaseRunning leaseEnded true ≠ .delete := by
+  cases due <;> cases leaseRunning <;> cases leaseEnded <;> decide
+
 end Proxiima.ObjectMaintenance

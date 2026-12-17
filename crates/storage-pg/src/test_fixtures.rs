@@ -107,7 +107,7 @@ pub async fn ensure_core_template(vectors: VectorStorage) -> Result<String, sqlx
 /// column/index changes, the Goal edit key space, the Goal evidence cleared
 /// mark, the Goal prerequisites, each Goal version's change record and
 /// follow-up, the memory `via` index, an
-/// upload receipt's `not_carried` disposition and the purge queue's import
+/// upload receipt's `not_carried` disposition and reuse mark, the purge queue's import
 /// lease and drain claim are absent, and the ledger is the previous head's, with its pgvector row
 /// when `vectors` is [`VectorStorage::Local`]. `pool` connects as the store's
 /// migration role.
@@ -241,6 +241,7 @@ pub async fn stage_previous_head(
         "ALTER TABLE proxiima_core.goal_replay_declaration
              DROP COLUMN edit_request,
              ADD CONSTRAINT goal_replay_declaration_pkey PRIMARY KEY (owner_id, request_id)",
+        "ALTER TABLE proxiima_core.blob_uploads DROP COLUMN reused_here",
         "ALTER TABLE proxiima_core.blob_uploads DROP COLUMN not_carried",
         "ALTER TABLE proxiima_core.cold_purge_pending
              DROP COLUMN import_lease,

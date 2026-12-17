@@ -749,3 +749,41 @@ async fn expiry_owes_both_keys_of_a_crash_window_row() {
         f.finish().await;
     }
 }
+
+/// A debt on the transfer key of an upload still in flight contradicts the
+/// receipt that claims it (`Proxiima.ObjectMaintenance.claims`): the drain
+/// keeps the bytes and reports the debt, and the upload stages.
+#[tokio::test]
+#[ignore = "needs the S3 lane: set PROXIIMA_S3_*"]
+async fn a_debt_on_a_transfer_in_flight_is_contested() {
+    let f = fixture_in_own_bucket().await;
+    let (upload_id, transfer_key) = prepare_and_put_upload(
+        &f.pool,
+        &f.store,
+        &f.config,
+        &f.ctx,
+        f.owner,
+        "in-flight.pdf",
+        "application/pdf",
+        b"in flight",
+    )
+    .await;
+    // Raw INSERT on purpose: the contradicting debt is the state under test.
+    sqlx::query(
+        "INSERT INTO proxiima_core.cold_purge_pending (object_key, owner_id, object_store)
+         VALUES ($1, $2, $3)",
+    )
+    .bind(&transfer_key)
+    .bind(f.owner.into_inner())
+    .bind(f.store.store_id().as_str())
+    .execute(&f.pool)
+    .await
+    .expect("a debt on the transfer key");
+    let drained = f.drain().await;
+    assert_eq!((drained.purged, drained.failed), (0, 1), "contested");
+    assert_eq!(versions_left(&f.config, &transfer_key).await, 1);
+    CitedBlobPort::stage_upload(&f.store, &f.ctx, f.owner, &upload_id)
+        .await
+        .expect("the upload stages");
+    f.finish().await;
+}

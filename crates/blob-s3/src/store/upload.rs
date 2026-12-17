@@ -767,10 +767,13 @@ impl CitedBlobStore {
     /// claim from which to queue the object.
     ///
     /// The question is a refcount, asked while holding the key: does any
-    /// `blob_uploads` row under ANY owner name this object — by key, by being
-    /// the upload that minted it, or by mounting it? The `mounted_from_upload_id`
+    /// `blob_uploads` row of this store under ANY owner claim this object —
+    /// by key, by being the upload that minted it, or by mounting it
+    /// (`Proxiima.ObjectMaintenance.claims`)? The `mounted_from_upload_id`
     /// arm and the `object_key` arm are both needed: a mount records the
-    /// MINTING id, and an in-place move keeps the original row.
+    /// MINTING id, and an in-place move keeps the original row. A row that
+    /// is itself a mount claims nothing by its own id: a reused row gave
+    /// this object up when it completed.
     ///
     /// The "yes" branch IS reachable, contrary to what #271's
     /// `assert_no_unpublished_upload` alone would suggest. That check refuses
@@ -802,9 +805,10 @@ impl CitedBlobStore {
             "SELECT EXISTS (
                  SELECT 1
                    FROM proxiima_core.blob_uploads
-                  WHERE (object_key = $1 AND object_store = $3)
-                     OR upload_id = $2
-                     OR mounted_from_upload_id = $2
+                  WHERE object_store = $3
+                    AND (object_key = $1
+                         OR mounted_from_upload_id = $2
+                         OR (upload_id = $2 AND mounted_from_upload_id IS NULL))
              )",
         )
         .bind(canonical_key)

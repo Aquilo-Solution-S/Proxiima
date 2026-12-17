@@ -1090,6 +1090,15 @@ stateDiagram-v2
 - bucket
 - canonicalMintingKey
 
+**Reuse field**: What two receipts must share for one to mount the other's bytes.
+
+- owner
+- citedBlob
+- objectStore
+- bucket
+- sha256
+- byteLength
+
 **inline key** = \[owner, schema, contentHash]: The owner, schema and content hash deduplicate an inline cited object.
 
 **citing fact order** = \[createdAtDescending, memoryIdDescending]: Citing Facts page strictly beyond the last row in this order.
@@ -1129,6 +1138,8 @@ stateDiagram-v2
 **verified read order** = \[authorizeAndResolveExactRecord, checkDeclaredLengthAgainstCeiling, streamWithinDeclaredLength, verifyLengthAndDigests, endOnVerdict]: Verified reads admit before provider access, stream no byte past the declared length, and end only on the length and digest verdict: a chunk is unverified until the stream ends, and a collecting read returns bytes only then.
 
 **locator fields** = \[store, bucket, canonicalMintingKey]: Require the configured store and bucket and the canonical key of the upload that minted the bytes.
+
+**reuse fields** = \[owner, citedBlob, objectStore, bucket, sha256, byteLength]: An upload mounts an earlier receipt's bytes only within one owner, one cited file (owner, schema and BLAKE3), one object store and bucket, and equal SHA-256 and length. Filename, media type and writer never select bytes.
 
 | kind | citation allowed |
 | --- | --- |
@@ -5520,6 +5531,25 @@ stateDiagram-v2
 - foreignDebtLeft
 - failed
 
+**Receipt shape**: How a receipt came to name its bytes: it staged its own object, a transfer mounted another receipt's object, or it staged its own object and completed as a mount of an earlier upload of the same file by the same owner in the same store.
+
+- prepared
+- transferMount
+- reused
+
+**Receipt key**: A key relative to one receipt: the canonical object of its mint, its own canonical object, and its own transfer key. For a prepared receipt the first two are one key.
+
+- mintCanonical
+- ownCanonical
+- ownTransfer
+
+**Drain decision**: What one drain does with a debt under its lock.
+
+- defer
+- keep
+- contest
+- delete
+
 **store id max bytes** = 512: Maximum bytes in a stored object-store identity.
 
 **operator id max bytes** = 64: Maximum ASCII bytes in an operator-selected object-store name.
@@ -5727,6 +5757,54 @@ stateDiagram-v2
 | failed | no |
 
 - command succeeded: Completion and lease contention exit successfully. Foreign debt left by a drain and command failures exit non-zero.
+
+| receipt shape | receipt key | owes at end | claims |
+| --- | --- | --- | --- |
+| prepared | mintCanonical | yes | yes |
+| prepared | ownCanonical | yes | yes |
+| prepared | ownTransfer | yes | yes |
+| transferMount | mintCanonical | yes | yes |
+| transferMount | ownCanonical | no | no |
+| transferMount | ownTransfer | no | no |
+| reused | mintCanonical | yes | yes |
+| reused | ownCanonical | yes | no |
+| reused | ownTransfer | yes | no |
+
+- owes at end: The keys a receipt owes when it ends, each only if no other receipt claims it. A reused receipt still owes the two keys it signed and published here: a late stage or the presigned transfer can put bytes there after their debt drained.
+- claims: The keys a live receipt claims, which keep another receipt's debt on them from being owed: its mint's canonical object, and a prepared receipt's own keys. A mount claims nothing by its own id.
+
+| due | lease running | lease ended on named key | live claim | drain debt |
+| --- | --- | --- | --- | --- |
+| yes | yes | yes | yes | defer |
+| yes | yes | yes | no | defer |
+| yes | yes | no | yes | defer |
+| yes | yes | no | no | defer |
+| yes | no | yes | yes | keep |
+| yes | no | yes | no | keep |
+| yes | no | no | yes | contest |
+| yes | no | no | no | delete |
+| no | yes | yes | yes | defer |
+| no | yes | yes | no | defer |
+| no | yes | no | yes | defer |
+| no | yes | no | no | defer |
+| no | no | yes | yes | defer |
+| no | no | yes | no | defer |
+| no | no | no | yes | defer |
+| no | no | no | no | defer |
+
+- drain debt: A debt not yet due, or under a running import lease, waits. An import's lease that ended on a key a receipt names is cleared and the object kept. A debt whose key a live receipt still claims is deferred and reported: the enqueue that wrote it was wrong, and deleting would remove readable bytes. Only then is the key deleted.
+
+✓ **a reused receipt owes but does not claim its own key**: A reused receipt owes its own canonical object when it ends and does not keep it while it lives, so the copy it gave up is reclaimed.
+
+`Proxiima.ObjectMaintenance.owesAtEnd Proxiima.ObjectMaintenance.ReceiptShape.reused Proxiima.ObjectMaintenance.ReceiptKey.ownCanonical = true ∧ Proxiima.ObjectMaintenance.claims Proxiima.ObjectMaintenance.ReceiptShape.reused Proxiima.ObjectMaintenance.ReceiptKey.ownCanonical = false`
+
+✓ **a claimed key is owed at end**: Every key a receipt claims is a key it owes when it ends: no claimed object outlives its last receipt unowed.
+
+`∀ (shape : Proxiima.ObjectMaintenance.ReceiptShape) (key : Proxiima.ObjectMaintenance.ReceiptKey), Proxiima.ObjectMaintenance.claims shape key = true → Proxiima.ObjectMaintenance.owesAtEnd shape key = true`
+
+✓ **a claimed key is not deleted**: A drain never deletes a key a live receipt claims.
+
+`∀ (due leaseRunning leaseEnded : Bool), Proxiima.ObjectMaintenance.drainDebt due leaseRunning leaseEnded true ≠ Proxiima.ObjectMaintenance.DrainDecision.delete`
 
 ## Operations
 
@@ -10366,6 +10444,28 @@ Causa — Memory
 ✓ **purge retry delay saturates** (axioms: `propext`, `Quot.sound`): Additional failures past the exponent cap do not increase the delay.
 
 `∀ (attempts base ceiling : Nat), Proxiima.ObjectMaintenance.purgeBackoffExponentMax ≤ attempts → Causa.purgeRetryDelay attempts base ceiling = Causa.purgeRetryDelay Proxiima.ObjectMaintenance.purgeBackoffExponentMax base ceiling`
+
+- Definition **key**: The physical object a receipt claims: its mint's canonical key in its store.
+
+- Definition **key set**: Keys, each once.
+
+✓ **mem key set** (axioms: `propext`, `Quot.sound`)
+
+`∀ {key : Nat × Nat} {keys : List (Nat × Nat)}, key ∈ Causa.keySet keys ↔ key ∈ keys`
+
+✓ **key set nodup** (axioms: `propext`, `Quot.sound`)
+
+`∀ (keys : List (Nat × Nat)), (Causa.keySet keys).Nodup`
+
+- Definition **release**: The debts a removal owes, in one transaction: each object a leaving receipt claims, once, unless a receipt of any owner that stays claims it. `Proxiima.ObjectMaintenance.owesAtEnd` and `Proxiima.ObjectMaintenance.claims` say which keys a receipt owes and claims.
+
+✓ **a survivor blocks the debt** (axioms: `propext`, `Classical.choice`, `Quot.sound`): A receipt that stays, whoever holds it, keeps its object unowed.
+
+`∀ (receipts : List Causa.Receipt) (leaves : Causa.Receipt → Bool) (survivor : Causa.Receipt), survivor ∈ receipts → leaves survivor = false → ¬survivor.key ∈ Causa.release receipts leaves`
+
+✓ **the last release owes once** (axioms: `propext`, `Quot.sound`): An object is owed exactly when its last claiming receipts leave, and once even when several leave together.
+
+`∀ (receipts : List Causa.Receipt) (leaves : Causa.Receipt → Bool) (key : Nat × Nat), (Causa.release receipts leaves).Nodup ∧ (key ∈ Causa.release receipts leaves ↔ (∃ r, r ∈ receipts ∧ leaves r = true ∧ r.key = key) ∧ ∀ (s : Causa.Receipt), s ∈ receipts → leaves s = false → s.key ≠ key)`
 
 Causa — Operators
 

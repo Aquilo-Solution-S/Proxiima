@@ -310,4 +310,17 @@ inductive LocatorField where
 /-- Require the configured store and bucket and the canonical key of the upload that minted the bytes. -/
 def locatorFields : List LocatorField := [.store, .bucket, .canonicalMintingKey]
 
+/-- What two receipts must share for one to mount the other's bytes. -/
+inductive ReuseField where
+  | owner
+  | citedBlob
+  | objectStore
+  | bucket
+  | sha256
+  | byteLength
+  deriving DecidableEq
+
+/-- An upload mounts an earlier receipt's bytes only within one owner, one cited file (owner, schema and BLAKE3), one object store and bucket, and equal SHA-256 and length. Filename, media type and writer never select bytes. -/
+def reuseFields : List ReuseField := [.owner, .citedBlob, .objectStore, .bucket, .sha256, .byteLength]
+
 end Proxiima.Citations

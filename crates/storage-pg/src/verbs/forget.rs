@@ -183,6 +183,9 @@ enum Discharged {
     /// Not this drain's to take yet: an import's lease still runs, another
     /// drain's deletion is in flight, or the debt is not due.
     Deferred,
+    /// A live receipt still claims the key: the debt stays, backed off, and
+    /// is reported rather than deleted.
+    Contested,
 }
 
 pub(crate) async fn purge_cold_objects_with_backoff(
@@ -215,6 +218,14 @@ pub(crate) async fn purge_cold_objects_with_backoff(
             }
             Ok(Discharged::Absent) => outcome.absent = outcome.absent.saturating_add(1),
             Ok(Discharged::Deferred) => {}
+            Ok(Discharged::Contested) => {
+                outcome.failed = outcome.failed.saturating_add(1);
+                tracing::error!(
+                    key,
+                    store = %cold.store_id(),
+                    "purge debt names an object a live receipt still claims; it is kept and not deleted"
+                );
+            }
             Err(error) => {
                 outcome.failed = outcome.failed.saturating_add(1);
                 tracing::warn!(
@@ -249,6 +260,46 @@ struct ColdPurgeVersion {
 /// end, and the next drain deletes again.
 const PURGE_CLAIM_DEADLINES: u32 = 3;
 
+/// What one drain does with a debt under its lock.
+/// `Proxiima.ObjectMaintenance.drainDebt`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrainDecision {
+    /// Not due, or an import's lease still runs, which the debt then waits
+    /// out.
+    Defer { lease_running: bool },
+    /// An import's lease ended on a key a receipt names: clear the debt and
+    /// keep the object.
+    Keep,
+    /// A live receipt claims the key: keep the debt, back it off, report it.
+    Contest,
+    /// Claim the debt and delete the key.
+    Delete,
+}
+
+// `Proxiima.ObjectMaintenance.drainDebt`.
+#[allow(
+    clippy::fn_params_excessive_bools,
+    reason = "the four observations the ledger decision takes"
+)]
+const fn drain_debt(
+    due: bool,
+    lease_running: bool,
+    lease_ended_on_named_key: bool,
+    live_claim: bool,
+) -> DrainDecision {
+    match (due, lease_running, lease_ended_on_named_key, live_claim) {
+        (false, lease_running, _, _) | (true, lease_running @ true, _, _) => {
+            DrainDecision::Defer { lease_running }
+        }
+        (true, false, true, _) => DrainDecision::Keep,
+        (true, false, false, true) => DrainDecision::Contest,
+        (true, false, false, false) => DrainDecision::Delete,
+    }
+}
+
+/// The failure a contested debt records.
+const CONTESTED_DEBT_ERROR: &str = "a live receipt still claims this object; not deleted";
+
 /// What a drain finds on a debt's row, under its lock.
 enum DebtClaim {
     Settled(Discharged),
@@ -266,12 +317,21 @@ enum DebtClaim {
 /// its leases' rows until the receipts it writes are visible, and another
 /// drain's claim is on the row this one reads. An import's lease that ended
 /// on a key a receipt names is cleared and its object kept.
+///
+/// A debt whose key a pending or completed receipt of the store still
+/// claims, by its mint, is kept, backed off and reported instead of
+/// deleted: the enqueue is the liveness decision, and this is its backstop
+/// (`Proxiima.ObjectMaintenance.drainDebt`,
+/// `Proxiima.ObjectMaintenance.a_claimed_key_is_not_deleted`). The
+/// question runs under the platform scope, so it sees every owner's
+/// receipts.
 async fn claim_cold_debt(
     pool: &PgPool,
     platform: &crate::PgPlatformScope,
     store: &ObjectStoreId,
     object_key: &str,
     deadline: ObjectCallDeadline,
+    backoff: PurgeBackoff,
 ) -> Result<DebtClaim, StorageError> {
     let claim = deadline.get() * PURGE_CLAIM_DEADLINES;
     let ends = tokio::time::Instant::now() + claim;
@@ -295,32 +355,21 @@ async fn claim_cold_debt(
         tx.commit().await.map_err(map_err)?;
         return Ok(DebtClaim::Settled(Discharged::Retired));
     }
-    // Due and free of any other drain's claim; under a running lease; kept
-    // by a receipt that names the key.
-    let state: Option<(bool, bool, bool)> = sqlx::query_as(
-        "SELECT p.next_attempt_at <= clock_timestamp()
-                    AND (p.purge_claimed_until IS NULL
-                         OR p.purge_claimed_until <= clock_timestamp()),
-                COALESCE(p.lease_until > clock_timestamp(), false),
-                p.import_lease IS NOT NULL AND EXISTS (
-                    SELECT 1 FROM proxiima_core.blob_uploads u
-                     WHERE u.object_store = p.object_store
-                       AND u.object_key = p.object_key
-                )
-           FROM proxiima_core.cold_purge_pending p
-          WHERE p.object_store = $1 AND p.object_key = $2",
-    )
-    .bind(store.as_str())
-    .bind(object_key)
-    .fetch_optional(tx.as_mut())
-    .await
-    .map_err(map_err)?;
-    let settled = match state {
+    let decision = read_drain_decision(&mut tx, store, object_key).await?;
+    let settled = match decision {
         // The locked row cannot have gone; read as retired all the same.
         None => Discharged::Retired,
-        Some((false, _, _)) => Discharged::Deferred,
+        Some(DrainDecision::Defer {
+            lease_running: false,
+        }) => Discharged::Deferred,
+        Some(DrainDecision::Contest) => {
+            contest_debt(&mut tx, store, object_key, backoff).await?;
+            Discharged::Contested
+        }
         // A running lease is waited for: its writes may still land.
-        Some((true, true, _)) => {
+        Some(DrainDecision::Defer {
+            lease_running: true,
+        }) => {
             sqlx::query(
                 "UPDATE proxiima_core.cold_purge_pending
                     SET next_attempt_at = lease_until
@@ -333,7 +382,7 @@ async fn claim_cold_debt(
             .map_err(map_err)?;
             Discharged::Deferred
         }
-        Some((true, false, true)) => {
+        Some(DrainDecision::Keep) => {
             sqlx::query(
                 "DELETE FROM proxiima_core.cold_purge_pending
                   WHERE object_store = $1 AND object_key = $2",
@@ -345,7 +394,7 @@ async fn claim_cold_debt(
             .map_err(map_err)?;
             Discharged::Kept
         }
-        Some((true, false, false)) => {
+        Some(DrainDecision::Delete) => {
             let version: ColdPurgeVersion = sqlx::query_as(
                 "UPDATE proxiima_core.cold_purge_pending
                     SET purge_claimed_until = clock_timestamp() + make_interval(secs => $3),
@@ -366,6 +415,106 @@ async fn claim_cold_debt(
     };
     tx.commit().await.map_err(map_err)?;
     Ok(DebtClaim::Settled(settled))
+}
+
+/// What a drain does with the locked debt on `object_key`, read under its
+/// lock: whether it is due and free of any other drain's claim, under a
+/// running import lease, kept by a receipt that names the key after its
+/// lease, or claimed by a live receipt (`Proxiima.ObjectMaintenance.claims`, the
+/// same rule an erase asks): its mint's canonical object, the key it records,
+/// and an unmounted receipt's own keys, its transfer key in flight included.
+/// `None` when the row is gone.
+async fn read_drain_decision(
+    tx: &mut Transaction<'static, Postgres>,
+    store: &ObjectStoreId,
+    object_key: &str,
+) -> Result<Option<DrainDecision>, StorageError> {
+    let (key_kind, key_id) = claimed_key(object_key);
+    let state: Option<(bool, bool, bool, bool)> = sqlx::query_as(concat!(
+        "SELECT p.next_attempt_at <= clock_timestamp()
+                    AND (p.purge_claimed_until IS NULL
+                         OR p.purge_claimed_until <= clock_timestamp()),
+                COALESCE(p.lease_until > clock_timestamp(), false),
+                p.import_lease IS NOT NULL AND EXISTS (
+                    SELECT 1 FROM proxiima_core.blob_uploads u
+                     WHERE u.object_store = p.object_store
+                       AND u.object_key = p.object_key
+                ),
+                EXISTS (
+                    SELECT 1
+                      FROM proxiima_core.blob_uploads other
+                     CROSS JOIN (SELECT p.object_store AS object_store) u
+                     CROSS JOIN (VALUES (p.object_key, $3::text, $4::uuid))
+                                AS k(object_key, key_kind, key_id)
+                     WHERE other.status IN ('pending', 'completed')
+                       AND other.not_carried IS NULL
+                       AND ",
+        other_upload_implies_key_sql!(),
+        "
+                )
+           FROM proxiima_core.cold_purge_pending p
+          WHERE p.object_store = $1 AND p.object_key = $2"
+    ))
+    .bind(store.as_str())
+    .bind(object_key)
+    .bind(key_kind)
+    .bind(key_id)
+    .fetch_optional(tx.as_mut())
+    .await
+    .map_err(map_err)?;
+    Ok(state.map(
+        |(due, lease_running, lease_ended_on_named_key, live_claim)| {
+            drain_debt(due, lease_running, lease_ended_on_named_key, live_claim)
+        },
+    ))
+}
+
+/// A debt's key as the claims rule reads it: a canonical or a transfer key
+/// with the upload it names, or a key some receipt may only record.
+fn claimed_key(object_key: &str) -> (&'static str, Option<Uuid>) {
+    let named = |prefix: &str| {
+        object_key
+            .strip_prefix(prefix)
+            .and_then(|id| Uuid::parse_str(id).ok())
+    };
+    match (named(CANONICAL_PREFIX), named(TRANSFER_PREFIX)) {
+        (Some(id), _) => ("objects", Some(id)),
+        (None, Some(id)) => ("pending", Some(id)),
+        (None, None) => ("recorded", None),
+    }
+}
+
+/// Keep a debt whose key a live receipt claims, record why, and back it
+/// off like a failed delete: it is reported every time it comes due, and an
+/// operator resolves it.
+async fn contest_debt(
+    tx: &mut Transaction<'static, Postgres>,
+    store: &ObjectStoreId,
+    object_key: &str,
+    backoff: PurgeBackoff,
+) -> Result<(), StorageError> {
+    sqlx::query(
+        "UPDATE proxiima_core.cold_purge_pending
+            SET attempts = attempts + 1,
+                last_attempt_at = now(),
+                last_error = $3,
+                next_attempt_at = now() + make_interval(secs => LEAST(
+                    $4::double precision * power(2::double precision, LEAST(attempts, $6::integer)),
+                    $5::double precision))
+          WHERE object_store = $1 AND object_key = $2",
+    )
+    .bind(store.as_str())
+    .bind(object_key)
+    .bind(CONTESTED_DEBT_ERROR)
+    .bind(backoff.base.as_secs_f64())
+    .bind(backoff.max.as_secs_f64())
+    .bind(proxiima_core::ledger!(
+        Proxiima.ObjectMaintenance.purgeBackoffExponentMax
+    ))
+    .execute(tx.as_mut())
+    .await
+    .map_err(map_err)?;
+    Ok(())
 }
 
 /// End this drain's claim on `object_key`, if it still holds it.
@@ -400,11 +549,19 @@ async fn purge_current_cold_debt(
     backoff: PurgeBackoff,
 ) -> Result<Discharged, StorageError> {
     let deadline = cold.deadline();
-    let (version, ends) =
-        match claim_cold_debt(pool, platform, cold.store_id(), object_key, deadline).await? {
-            DebtClaim::Settled(discharged) => return Ok(discharged),
-            DebtClaim::Claimed { version, ends } => (version, ends),
-        };
+    let (version, ends) = match claim_cold_debt(
+        pool,
+        platform,
+        cold.store_id(),
+        object_key,
+        deadline,
+        backoff,
+    )
+    .await?
+    {
+        DebtClaim::Settled(discharged) => return Ok(discharged),
+        DebtClaim::Claimed { version, ends } => (version, ends),
+    };
     // No database transaction or connection remains held during provider I/O.
     // The claim keeps every other drain and every import's lease off the key
     // until it is settled. A producer may publish bytes and renew this debt
@@ -1850,6 +2007,38 @@ pub(crate) mod forget_pg_tests;
 #[cfg(test)]
 #[path = "forget_marks_pg_tests.rs"]
 mod forget_marks_pg_tests;
+
+#[cfg(test)]
+mod drain_tests {
+    use super::{DrainDecision, drain_debt};
+
+    /// `Proxiima.ObjectMaintenance.drainDebt`, replayed over every input.
+    #[test]
+    fn drain_decisions_match_ledger_vectors() {
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../../../core/tests/ledger_vectors.json"))
+                .expect("ledger vectors are valid JSON");
+        let rows = vectors["Proxiima.ObjectMaintenance.drainDebt"]
+            .as_array()
+            .expect("drain vectors");
+        assert_eq!(rows.len(), 16);
+        for row in rows {
+            let input: Vec<bool> = row["in"]
+                .as_array()
+                .expect("inputs")
+                .iter()
+                .map(|v| v.as_bool().expect("a boolean input"))
+                .collect();
+            let decided = match drain_debt(input[0], input[1], input[2], input[3]) {
+                DrainDecision::Defer { .. } => "defer",
+                DrainDecision::Keep => "keep",
+                DrainDecision::Contest => "contest",
+                DrainDecision::Delete => "delete",
+            };
+            assert_eq!(row["out"], decided, "{input:?}");
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

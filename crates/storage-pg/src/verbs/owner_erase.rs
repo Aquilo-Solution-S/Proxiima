@@ -1705,6 +1705,11 @@ async fn lock_selected_object_keys(
                  SELECT $1::text || coalesce(u.mounted_from_upload_id, u.upload_id)::text
                    FROM proxiima_core.blob_uploads u
                    JOIN selected_blobs sb ON sb.blob_id = u.blob_id
+                 UNION
+                 SELECT $1::text || u.upload_id::text
+                   FROM proxiima_core.blob_uploads u
+                   JOIN selected_blobs sb ON sb.blob_id = u.blob_id
+                  WHERE u.reused_here
              ) keys
              ORDER BY key",
         )

@@ -836,6 +836,9 @@ pub async fn dump_database(
                 // `cited_blobs_pg_tests::a_mounted_receipt_keeps_its_declared_reason`
                 // asserts that a transfer carries the column.
                 object.remove("not_carried");
+                // 0098 marks a reused receipt; the corpus has none, and the
+                // payload reuse tests assert a transfer keeps or clears it.
+                object.remove("reused_here");
             }
             if table == "cold_purge_pending"
                 && let Some(object) = row.as_object_mut()

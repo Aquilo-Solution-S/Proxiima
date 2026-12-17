@@ -1066,3 +1066,198 @@ async fn an_earlier_releases_change_record_is_not_copied_into_its_version() {
     assert_eq!(record, ("pause".to_owned(), Some("keep".to_owned())));
     admin.close().await;
 }
+
+/// 0098 adds the reuse mark to upload receipts without rewriting one: every
+/// receipt an earlier release left (pending unstaged and staged, aborted,
+/// expired, mounted, and two completed copies of one file) and every purge
+/// debt read the same after the upgrade, with the mark null. The constraint
+/// then refuses the mark on a pending, an unmounted, a not-carried and a
+/// digest-less receipt, and a false mark, and takes it on a well-formed
+/// mount.
+#[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one upgrade: the rows planted, the snapshot and the constraint's refusals"
+)]
+async fn the_reuse_mark_upgrade_rewrites_no_receipt() {
+    let vectors = VectorStorage::HostIndex;
+    let Some((name, migration, _guard)) = migration_db("reuse_mark", vectors).await else {
+        return;
+    };
+    migration.run_migrations().await.expect("fresh migration");
+    let pool = migration.clone_pool_for_backend();
+    stage_previous_head(&pool, vectors)
+        .await
+        .expect("previous head");
+    let admin = sqlx::PgPool::connect(&proxiima_pg_testkit::db_url(&name))
+        .await
+        .expect("admin");
+    let owner = uuid::Uuid::now_v7();
+    let blob = uuid::Uuid::now_v7();
+    let mut tx = admin.begin().await.expect("transaction");
+    // Rows an earlier release stored, without their owner and blob rows,
+    // which the migration does not read.
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .expect("replica role");
+    let mut planted = BTreeMap::new();
+    let mint = uuid::Uuid::now_v7();
+    for (label, status, mounted, digests, key_prefix) in [
+        ("pending", "pending", false, false, "pending/"),
+        ("staged", "pending", false, true, "objects/"),
+        ("aborted", "aborted", false, true, "objects/"),
+        ("expired", "expired", false, false, "pending/"),
+        ("keeper", "completed", false, true, "objects/"),
+        ("duplicate", "completed", false, true, "objects/"),
+        ("mount", "completed", true, true, "objects/"),
+        ("digestless_mount", "completed", true, false, "objects/"),
+        ("sha_less_mount", "completed", true, true, "objects/"),
+        ("carried_mount", "completed", true, true, "objects/"),
+    ] {
+        let upload_id = if label == "keeper" {
+            mint
+        } else {
+            uuid::Uuid::now_v7()
+        };
+        let named = if mounted { mint } else { upload_id };
+        sqlx::query(
+            "INSERT INTO proxiima_core.blob_uploads
+                 (upload_id, owner_id, bucket, object_key, filename, mime, expected_byte_len,
+                  status, blob_id, sha256, content_hash, expires_at, completed_at, aborted_at,
+                  mounted_from_upload_id, object_store)
+             VALUES ($1, $2, 'b', $3 || $4::text, $5, 'text/plain', 3,
+                     $6::proxiima_core.blob_upload_status,
+                     CASE WHEN $6 = 'completed' THEN $7::uuid END,
+                     CASE WHEN $8 THEN sha256('abc'::bytea) END,
+                     CASE WHEN $8 THEN sha256('abc'::bytea) END,
+                     now() + interval '1 day',
+                     CASE WHEN $6 = 'completed' THEN now() END,
+                     CASE WHEN $6 IN ('aborted', 'expired') THEN now() END,
+                     CASE WHEN $9 THEN $10::uuid END, 'obj:one')",
+        )
+        .bind(upload_id)
+        .bind(owner)
+        .bind(key_prefix)
+        .bind(named)
+        .bind(label)
+        .bind(status)
+        .bind(blob)
+        .bind(digests)
+        .bind(mounted)
+        .bind(mint)
+        .execute(&mut *tx)
+        .await
+        .expect("an earlier release's receipt");
+        planted.insert(label, upload_id);
+    }
+    sqlx::query(
+        "INSERT INTO proxiima_core.cold_purge_pending (object_key, owner_id, object_store)
+         VALUES ('objects/' || $1::text, NULL, 'obj:one')",
+    )
+    .bind(planted["aborted"])
+    .execute(&mut *tx)
+    .await
+    .expect("a debt");
+    tx.commit().await.expect("commit");
+    let snapshot = |sql: &'static str| {
+        let admin = admin.clone();
+        async move {
+            sqlx::query_scalar::<_, serde_json::Value>(sql)
+                .fetch_all(&admin)
+                .await
+                .expect("snapshot")
+        }
+    };
+    let receipts_before =
+        snapshot("SELECT to_jsonb(u) FROM proxiima_core.blob_uploads u ORDER BY upload_id").await;
+    let debts_before =
+        snapshot("SELECT to_jsonb(p) FROM proxiima_core.cold_purge_pending p ORDER BY object_key")
+            .await;
+
+    migration
+        .run_migrations()
+        .await
+        .expect("adoption through 0098");
+    let receipts_after = snapshot(
+        "SELECT to_jsonb(u) - 'not_carried' - 'reused_here'
+           FROM proxiima_core.blob_uploads u ORDER BY upload_id",
+    )
+    .await;
+    let debts_after = snapshot(
+        "SELECT to_jsonb(p) - 'import_lease' - 'lease_until' - 'purge_claimed_until'
+           FROM proxiima_core.cold_purge_pending p ORDER BY object_key",
+    )
+    .await;
+    assert_eq!(receipts_after, receipts_before, "no receipt is rewritten");
+    assert_eq!(debts_after, debts_before, "no debt is rewritten");
+    let marked: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM proxiima_core.blob_uploads WHERE reused_here IS NOT NULL",
+    )
+    .fetch_one(&admin)
+    .await
+    .expect("marks");
+    assert_eq!(marked, 0, "every existing receipt reads as not reused");
+
+    sqlx::query("UPDATE proxiima_core.blob_uploads SET not_carried = 'lost' WHERE upload_id = $1")
+        .bind(planted["carried_mount"])
+        .execute(&admin)
+        .await
+        .expect("a not-carried mount");
+    // A BLAKE3 without a SHA-256: the mark needs the SHA-256 on its own.
+    sqlx::query("UPDATE proxiima_core.blob_uploads SET sha256 = NULL WHERE upload_id = $1")
+        .bind(planted["sha_less_mount"])
+        .execute(&admin)
+        .await
+        .expect("a mount without a SHA-256");
+    for (label, mark, refused) in [
+        ("pending", true, true),
+        ("staged", true, true),
+        ("keeper", true, true),
+        ("digestless_mount", true, true),
+        ("sha_less_mount", true, true),
+        ("carried_mount", true, true),
+        ("mount", false, true),
+        ("mount", true, false),
+    ] {
+        let mut tx = admin.begin().await.expect("transaction");
+        let outcome = sqlx::query(
+            "UPDATE proxiima_core.blob_uploads SET reused_here = $2 WHERE upload_id = $1",
+        )
+        .bind(planted[label])
+        .bind(mark)
+        .execute(&mut *tx)
+        .await;
+        match (refused, outcome) {
+            (true, Err(sqlx::Error::Database(error))) => {
+                assert_eq!(error.code().as_deref(), Some("23514"), "{label}");
+                assert_eq!(
+                    error.constraint(),
+                    Some("blob_uploads_reused_here_chk"),
+                    "{label}"
+                );
+            }
+            (false, Ok(done)) => assert_eq!(done.rows_affected(), 1, "{label}"),
+            (refused, outcome) => panic!("{label}: refused {refused}, got {outcome:?}"),
+        }
+        tx.rollback().await.expect("rollback");
+    }
+    // A marked receipt keeps its SHA-256.
+    let mut tx = admin.begin().await.expect("transaction");
+    sqlx::query("UPDATE proxiima_core.blob_uploads SET reused_here = true WHERE upload_id = $1")
+        .bind(planted["mount"])
+        .execute(&mut *tx)
+        .await
+        .expect("a marked mount");
+    let cleared =
+        sqlx::query("UPDATE proxiima_core.blob_uploads SET sha256 = NULL WHERE upload_id = $1")
+            .bind(planted["mount"])
+            .execute(&mut *tx)
+            .await;
+    assert!(
+        matches!(&cleared, Err(sqlx::Error::Database(error)) if error.constraint() == Some("blob_uploads_reused_here_chk")),
+        "{cleared:?}"
+    );
+    tx.rollback().await.expect("rollback");
+    admin.close().await;
+}

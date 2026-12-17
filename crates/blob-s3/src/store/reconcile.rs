@@ -67,6 +67,9 @@ struct ClaimRow {
     live: bool,
     /// Still pending and inside its TTL: its transfer key is in flight.
     in_flight: bool,
+    /// Completed as a mount of an earlier upload after staging its own
+    /// object here, which it gave up.
+    reused: bool,
 }
 
 /// A canonical object only ended uploads imply: the upload id the key is
@@ -335,9 +338,11 @@ impl CitedBlobStore {
     }
 
     /// Claim every key a live upload row of this store implies: the
-    /// canonical object for a pending or completed row, the transfer key for
-    /// an in-flight one. Returns the listed canonical objects only ended
-    /// rows imply.
+    /// canonical object of its mint for a pending or completed row, the
+    /// transfer key for an in-flight one. Returns the listed canonical
+    /// objects only ended rows imply, and a live reused row's own canonical
+    /// object, which it gave up and claims no longer
+    /// (`Proxiima.ObjectMaintenance.a_reused_receipt_owes_but_does_not_claim_its_own_key`).
     async fn claim_row_keys(
         &self,
         objects: &mut BTreeSet<String>,
@@ -352,7 +357,8 @@ impl CitedBlobStore {
             let page = sqlx::query_as::<_, ClaimRow>(
                 "SELECT owner_id, upload_id, mounted_from_upload_id,
                         status IN ('pending', 'completed') AS live,
-                        (status = 'pending' AND expires_at > now()) AS in_flight
+                        (status = 'pending' AND expires_at > now()) AS in_flight,
+                        reused_here IS TRUE AS reused
                    FROM proxiima_core.blob_uploads
                   WHERE object_store = $3 AND bucket = $4
                     AND ($1::uuid IS NULL OR upload_id > $1)
@@ -384,6 +390,15 @@ impl CitedBlobStore {
                         implied,
                         owner_id: row.owner_id,
                     });
+                }
+                if row.live && row.reused {
+                    let own = canonical_object_key(row.upload_id);
+                    if objects.contains(&own) {
+                        ended.entry(own).or_insert(EndedClaim {
+                            implied: row.upload_id,
+                            owner_id: row.owner_id,
+                        });
+                    }
                 }
                 if row.in_flight {
                     transfers.remove(&pending_object_key(row.upload_id));
@@ -419,9 +434,10 @@ impl CitedBlobStore {
                   WHERE EXISTS (
                         SELECT 1 FROM proxiima_core.blob_uploads
                          WHERE owner_id = $2 AND object_store = $3
-                           AND status IN ('aborted', 'expired')
-                           AND ((upload_id = $4 AND mounted_from_upload_id IS NULL)
-                                OR mounted_from_upload_id = $4))
+                           AND ((status IN ('aborted', 'expired')
+                                 AND ((upload_id = $4 AND mounted_from_upload_id IS NULL)
+                                      OR mounted_from_upload_id = $4))
+                                OR (upload_id = $4 AND reused_here)))
                     AND NOT EXISTS (
                         SELECT 1 FROM proxiima_core.blob_uploads
                          WHERE object_store = $3
@@ -480,8 +496,9 @@ impl CitedBlobStore {
                     AND NOT EXISTS (
                         SELECT 1 FROM proxiima_core.blob_uploads
                          WHERE object_store = $2
-                           AND (object_key = $1 OR upload_id = $5
-                                OR mounted_from_upload_id = $5))
+                           AND (object_key = $1
+                                OR mounted_from_upload_id = $5
+                                OR (upload_id = $5 AND mounted_from_upload_id IS NULL)))
                  ON CONFLICT (object_store, object_key) DO NOTHING",
             )
             .bind(&key)

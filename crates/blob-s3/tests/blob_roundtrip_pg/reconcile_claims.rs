@@ -277,3 +277,104 @@ async fn an_ended_uploads_late_canonical_object_is_owed_and_drained() {
     );
     f.finish().await;
 }
+
+/// A reused receipt claims its mint's object and not its own: a stray own
+/// object it left behind (the stage's PUT, or a late one) is owed by
+/// reconcile and drained, and the keeper's object, which an ordinary
+/// receipt claims, is retained
+/// (`Proxiima.ObjectMaintenance.a_reused_receipt_owes_but_does_not_claim_its_own_key`).
+/// The reuse is planted on a completed receipt so the case stands apart
+/// from the write path.
+#[tokio::test]
+#[ignore = "needs the S3 lane: set PROXIIMA_S3_*"]
+async fn a_reused_receipts_own_object_is_owed_and_the_keepers_retained() {
+    let f = fixture_in_own_bucket().await;
+    let authority = bound_authority(&f.store);
+    let keeper = upload_one_object(
+        &f.pg,
+        &f.store,
+        &f.config,
+        &f.pool,
+        &f.ctx,
+        f.owner,
+        b"keeper-bytes",
+    )
+    .await
+    .expect("keeper upload");
+    let (second, _) = prepare_and_put_upload(
+        &f.pool,
+        &f.store,
+        &f.config,
+        &f.ctx,
+        f.owner,
+        "second.pdf",
+        "application/pdf",
+        b"second-bytes",
+    )
+    .await;
+    complete_via_engine(&f.pg, &f.store, &f.ctx, f.owner, &second)
+        .await
+        .expect("second upload");
+    let second = Uuid::parse_str(&second).expect("upload id");
+    let own = format!("objects/{second}");
+    let keeper_mint: Uuid = sqlx::query_scalar(
+        "SELECT upload_id FROM proxiima_core.blob_uploads WHERE object_key = $1",
+    )
+    .bind(&keeper.object_key)
+    .fetch_one(&f.pool)
+    .await
+    .expect("keeper receipt");
+    // Raw UPDATE: the planted reuse; no write path turns a completed
+    // receipt into a reused one.
+    sqlx::query(
+        "UPDATE proxiima_core.blob_uploads
+            SET mounted_from_upload_id = $2, object_key = $3, reused_here = true
+          WHERE upload_id = $1",
+    )
+    .bind(second)
+    .bind(keeper_mint)
+    .bind(&keeper.object_key)
+    .execute(&f.pool)
+    .await
+    .expect("plant the reuse");
+    assert_eq!(
+        versions_left(&f.config, &own).await,
+        1,
+        "the stray own object"
+    );
+
+    let outcome = f
+        .store
+        .reconcile_all(&authority, UnnamedObjects::Keep)
+        .await
+        .expect("reconcile");
+    assert_eq!(
+        (
+            outcome.newly_owed_objects,
+            outcome.orphan_objects,
+            outcome.missing_objects
+        ),
+        (1, 0, 0),
+        "{outcome:?}"
+    );
+    assert_eq!(f.owed_keys().await, vec![own.clone()]);
+    let drained = f.drain().await;
+    assert_eq!((drained.purged, drained.failed), (1, 0));
+    assert_eq!(versions_left(&f.config, &own).await, 0);
+    assert_eq!(
+        versions_left(&f.config, &keeper.object_key).await,
+        1,
+        "the keeper's object is claimed by both receipts"
+    );
+    let again = f
+        .store
+        .reconcile_all(&authority, UnnamedObjects::Keep)
+        .await
+        .expect("reconcile");
+    assert_eq!(
+        (again.newly_owed_objects, again.missing_objects),
+        (0, 0),
+        "{again:?}"
+    );
+    f.finish().await;
+}
