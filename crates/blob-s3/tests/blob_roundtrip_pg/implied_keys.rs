@@ -145,7 +145,7 @@ async fn fixture_in(config: S3RuntimeConfig) -> Fixture {
 
 impl Fixture {
     /// Same endpoint and bucket, so the same store; every request is refused.
-    fn refusing_store(&self) -> CitedBlobStore {
+    pub(super) fn refusing_store(&self) -> CitedBlobStore {
         let refusing = CitedBlobStore::new(
             self.pg.clone_pool_for_backend(),
             S3RuntimeConfig {

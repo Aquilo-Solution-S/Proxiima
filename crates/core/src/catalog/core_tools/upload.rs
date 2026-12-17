@@ -387,6 +387,7 @@ mod tests {
                     uploaded_at: time::OffsetDateTime::UNIX_EPOCH,
                 },
                 already_completed: None,
+                reuse: crate::storage_ports::ReuseProposal::own_object(),
             })
         }
 
@@ -399,6 +400,17 @@ mod tests {
         ) -> Result<(), StorageError> {
             self.record("finish", authz, owner);
             Ok(())
+        }
+
+        async fn propose_reuse(
+            &self,
+            authz: &crate::AuthzContext,
+            owner: crate::OwnerId,
+            upload_id: &str,
+        ) -> Result<crate::storage_ports::ReuseProposal, StorageError> {
+            let _ = upload_id;
+            self.record("propose", authz, owner);
+            Ok(crate::storage_ports::ReuseProposal::own_object())
         }
 
         async fn abort_upload(

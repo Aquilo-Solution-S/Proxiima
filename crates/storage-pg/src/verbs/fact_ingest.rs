@@ -540,15 +540,20 @@ where
         } => {
             reject_unstamped_memory_tables(sidecars, input.sidecar_tables)?;
             // Admission replays can return before the ordinary owner fence.
-            // Fence both new writes and replays before any corpus row locks.
-            if let Some(upload_id) = upload_completion {
+            // Fence both new writes and replays before any corpus row locks:
+            // the owner, then the upload's own canonical key and any payload
+            // it mounts (`Proxiima.Citations.publicationLockOrder`).
+            if let Some(settlement) = upload_completion {
                 if !cache.fences.holds_owner(owner) {
                     crate::access::fences::lock_owner_fence_shared_tx(tx, owner).await?;
                 }
-                let key = proxiima_core::citations::uploaded_blob_object_key(*upload_id);
-                crate::access::fences::lock_object_keys_tx(tx, std::slice::from_ref(&key)).await?;
+                let keys = crate::access::upload_completion::completion_fence_keys(
+                    settlement.upload_id(),
+                    settlement.reuse(),
+                );
+                crate::access::fences::lock_object_keys_tx(tx, &keys).await?;
             }
-            (CITED_CONTENT, *upload_completion)
+            (CITED_CONTENT, upload_completion.as_ref())
         }
         AuthorizedCitation::Reference(_) => {
             reject_unstamped_memory_tables(sidecars, input.sidecar_tables)?;
@@ -574,15 +579,16 @@ where
     )
     .await?;
     // `Proxiima.Citations.uploadPublicationOrder`.
-    if let Some(upload_id) = upload {
+    if let Some(settlement) = upload {
         let cited_object_id = outcome.cited_object_id.ok_or_else(|| {
             StorageError::Internal("upload completion requires a cited object".into())
         })?;
         crate::access::upload_completion::complete_upload_in_tx(
             tx,
             owner,
-            upload_id,
+            settlement.upload_id(),
             cited_object_id,
+            settlement.reuse(),
         )
         .await?;
     }

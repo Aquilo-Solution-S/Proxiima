@@ -55,9 +55,14 @@ impl CitedBlobStore {
         mounted_from_upload_id: Option<Uuid>,
     ) -> bool {
         // `Proxiima.Citations.locatorFields`.
-        object_store == self.store_id.as_str()
-            && bucket == self.config.bucket
+        self.is_this_store(object_store, bucket)
             && locator_was_minted_here(object_key, upload_id, mounted_from_upload_id)
+    }
+
+    /// Whether a row's object store and bucket are the ones this store's
+    /// client reads and deletes in.
+    pub(super) fn is_this_store(&self, object_store: &str, bucket: &str) -> bool {
+        object_store == self.store_id.as_str() && bucket == self.config.bucket
     }
 }
 

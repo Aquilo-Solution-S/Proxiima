@@ -197,6 +197,10 @@ macro_rules! ledger {
     (Proxiima.Citations.readUrlOperation) => {
         "core_fact:citation_of_fact"
     };
+    // How many times one completion proposes again after finding its proposal stale. After the last it proposes `keepOwn`, which settles (`keeping_the_own_object_never_refreshes`).
+    (Proxiima.Citations.reuseRefreshMax) => {
+        3
+    };
     // The case-insensitive boolean words that read as true after trimming.
     (Proxiima.Configuration.trueWords) => {
         ["1", "true", "yes", "on"]

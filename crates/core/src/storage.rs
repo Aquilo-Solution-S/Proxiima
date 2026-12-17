@@ -224,6 +224,12 @@ pub enum StorageRule {
     SidecarStampWithoutRow,
     /// A row written under a schema names a blank schema id.
     SchemaIdBlank,
+    /// An upload's completion found what its reuse proposal rested on
+    /// changed under its locks: a payload of the file completed since, or the
+    /// payload it would mount is gone (`Proxiima.Citations.settleProposal`).
+    /// Nothing was written; the caller proposes again and retries. Raised by
+    /// the storage backend, not by SQL.
+    ReuseProposalStale,
     /// A rule name this release does not know, kept as raised.
     Unknown(String),
 }
@@ -242,7 +248,9 @@ pub enum RuleClass {
 }
 
 impl StorageRule {
-    /// Every known rule; [`StorageRule::Unknown`] is not among them.
+    /// Every rule SQL raises; [`StorageRule::Unknown`] and
+    /// [`StorageRule::ReuseProposalStale`], which the backend raises, are
+    /// not among them.
     pub const ALL: [Self; 35] = [
         Self::SchemaEvolutionCompleted,
         Self::SidecarNotDeclared,
@@ -320,6 +328,7 @@ impl StorageRule {
             Self::SidecarRowUnstamped => "sidecar_row_unstamped",
             Self::SidecarStampWithoutRow => "sidecar_stamp_without_row",
             Self::SchemaIdBlank => "schema_id_blank",
+            Self::ReuseProposalStale => "reuse_proposal_stale",
             Self::Unknown(name) => name,
         }
     }
@@ -364,7 +373,8 @@ impl StorageRule {
             | Self::OwnerRemoved
             | Self::VersionTaken
             | Self::ReadPinMissing
-            | Self::TerminalGoalLater => RuleClass::Conflict,
+            | Self::TerminalGoalLater
+            | Self::ReuseProposalStale => RuleClass::Conflict,
             Self::MigrationLaneRequired
             | Self::AuthoritySubjectNotPerson
             | Self::SearchScopeNotAuthorized

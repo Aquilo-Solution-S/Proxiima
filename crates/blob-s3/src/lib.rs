@@ -11,6 +11,8 @@ mod store;
 
 pub use config::{S3KeyPair, S3RuntimeConfig};
 pub use error::BlobError;
+#[cfg(feature = "testkit")]
+pub use store::PublicationPause;
 pub use store::{
     CitedBlobStore, CitedBlobUploadAbortOutcomeTs, CitedBlobUploadAbortTs,
     CitedBlobUploadCompleteTs, CitedBlobUploadPrepareOutcomeTs, CitedBlobUploadPrepareTs,

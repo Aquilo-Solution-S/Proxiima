@@ -31,6 +31,8 @@ mod worker;
 
 pub use bundle::SpiiceBundle;
 pub use migrator::{NamedMigrator, is_spiice_ledger_id, spiice_ledger_table};
+/// The object store a [`VerifiedPayload`] names as the one its read went to.
+pub use proxiima_core::ObjectStoreId;
 /// The owner a call's optional `space` argument names. A tool declares a
 /// top-level `space: Option<String>` argument and resolves it here: for a
 /// read with [`resolve_space_for_read`], for a write with
@@ -130,8 +132,8 @@ pub use proxiima_core::storage_ports::{
     CitedBlobOwnerReconcileOutcome, CitedBlobOwnerReconcilePort, CitedBlobOwnerReconcileService,
     CitedBlobPort, CitedBlobReadError, CitedBlobReadPort, CitedBlobReadService, CitedBlobService,
     CitedBlobStaged, CitedBlobUploadAborted, CitedBlobUploadCompleted, CitedBlobUploadHeader,
-    CitedBlobUploadPrepared, MAX_HELD_BLOB_DIGESTS, VerifiedBlobRead, VerifiedBlobStream,
-    VerifiedCitedBlob, VerifiedCitedBlobRead,
+    CitedBlobUploadPrepared, MAX_HELD_BLOB_DIGESTS, ReuseProposal, VerifiedBlobRead,
+    VerifiedBlobStream, VerifiedCitedBlob, VerifiedCitedBlobRead, VerifiedPayload,
 };
 /// Transaction-scoped, owner-stamped sidecar precondition reads.
 pub use proxiima_core::storage_ports::{SIDECAR_SESSION_READ_MAX_ROWS, SidecarSessionRead};
@@ -141,7 +143,7 @@ pub use proxiima_core::storage_ports::{SIDECAR_SESSION_READ_MAX_ROWS, SidecarSes
 /// `CitationSpec` (opaque hash) or take `proxiima-core`.
 pub use proxiima_core::verbs::fact_ingest::{
     AuthorizedCitation, AuthorizedFactWrite, CitationSpec, FactIngestOutcome, FactWriteCommand,
-    IngestReceipt, InlineCitedObjectDraft,
+    IngestReceipt, InlineCitedObjectDraft, UploadSettlement,
 };
 /// A [`GoalRow`]'s evidence in force, each handle with the version that declared it.
 pub use proxiima_core::verbs::goal_evidence::DeclaredEvidence;

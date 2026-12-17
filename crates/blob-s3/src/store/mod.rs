@@ -33,6 +33,7 @@ mod port;
 mod read;
 mod read_link;
 mod reconcile;
+mod reuse;
 mod rows;
 mod sweep;
 mod transitions;
@@ -41,6 +42,11 @@ mod verified_read;
 
 #[cfg(test)]
 mod testkit;
+
+#[cfg(feature = "testkit")]
+mod publication_pause;
+#[cfg(feature = "testkit")]
+pub use publication_pause::PublicationPause;
 
 pub use cold::S3ColdStore;
 pub use dto::{
@@ -83,6 +89,9 @@ pub struct CitedBlobStore {
     /// How long one object-store operation may run: the client abandons it
     /// then, and placement and deletion are fenced for longer.
     call_deadline: proxiima_core::ObjectCallDeadline,
+    /// A test holds the next stage between its read and its publication.
+    #[cfg(feature = "testkit")]
+    publication_pause: publication_pause::PauseSlot,
 }
 
 /// How many uploads one store stages at once; later stages wait for a slot.
@@ -135,6 +144,8 @@ impl CitedBlobStore {
             platform_scope,
             stage_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_STAGES)),
             call_deadline: proxiima_core::ObjectCallDeadline::DEFAULT,
+            #[cfg(feature = "testkit")]
+            publication_pause: publication_pause::PauseSlot::default(),
         })
     }
 

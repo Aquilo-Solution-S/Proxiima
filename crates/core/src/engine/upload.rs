@@ -1,17 +1,20 @@
 //! Upload completion through the optional host-wired blob port.
 
 use super::Engine;
-use super::errors::map_write_storage_error;
+use super::errors::{map_fact_ingest_error, map_write_storage_error};
 use crate::authz::EngineAuthority;
 use crate::citations::{UPLOADED_BLOB_SCHEMA_ID, UploadedBlobPayload};
 use crate::error::ProtocolError;
-use crate::storage_ports::{CitedBlobService, CitedBlobStaged, CitedBlobUploadCompleted};
+use crate::storage_ports::{
+    CitedBlobService, CitedBlobStaged, CitedBlobUploadCompleted, ReuseProposal,
+};
 use crate::verbs::fact_ingest::{
     AuthorizedCitation, AuthorizedFactWrite, FactWriteCommand, InlineCitedObjectDraft,
+    UploadSettlement,
 };
 use crate::{
     CitedObjectPayload, FactIngestOutcome, OwnerId, SchemaId, SchemaVersion, SidecarPayload,
-    UploadV1,
+    StorageError, StorageRule, UploadV1,
 };
 
 /// Provenance of every upload Fact. Constant, not per-call: the source is
@@ -259,14 +262,16 @@ impl Engine {
         let upload_id = uuid::Uuid::parse_str(upload_id).map_err(|err| {
             ProtocolError::invalid_argument("upload_id", format!("invalid upload id: {err}"))
         })?;
-        let authorized = AuthorizedFactWrite::new(
+        let mut authorized = AuthorizedFactWrite::new(
             core,
             AuthorizedCitation::Inline {
                 object: Box::new(object),
-                upload_completion: Some(upload_id),
+                upload_completion: Some(UploadSettlement::new(upload_id, staged.reuse.clone())),
             },
         );
-        let fact = self.ingest_authorized_fact(&authorized).await?;
+        let fact = self
+            .ingest_settling_upload(blobs, authority, owner, upload_id, &mut authorized)
+            .await?;
 
         // Present on every citation-bearing write, including a replay,
         // where it is read back from the Fact that already exists.
@@ -300,6 +305,63 @@ impl Engine {
         Ok(UploadCompleted { blob, fact })
     }
 }
+
+impl Engine {
+    /// Write the upload Fact, completing its upload in the same transaction.
+    /// When the completion finds the reuse proposal stale under its locks, it
+    /// wrote nothing; the object store proposes again from the rows and the
+    /// same command is retried, a bounded number of times
+    /// (`Proxiima.Citations.settleProposal`,
+    /// `Proxiima.Citations.reuseRefreshMax`). After the last refresh the
+    /// completion keeps its own object, which settles
+    /// (`Proxiima.Citations.keeping_the_own_object_never_refreshes`): an
+    /// extra copy of the bytes, never a failed upload.
+    async fn ingest_settling_upload<A>(
+        &self,
+        blobs: &CitedBlobService,
+        authority: &A,
+        owner: OwnerId,
+        upload_id: uuid::Uuid,
+        authorized: &mut AuthorizedFactWrite,
+    ) -> Result<FactIngestOutcome, ProtocolError>
+    where
+        A: EngineAuthority + ?Sized,
+    {
+        let mut refreshes = 0;
+        loop {
+            match self.ingest_authorized_fact_in_storage(authorized).await? {
+                Ok(fact) => return Ok(fact),
+                Err(StorageError::Refused {
+                    rule: StorageRule::ReuseProposalStale,
+                    detail,
+                }) => {
+                    let reuse = match refreshes.cmp(&REUSE_REFRESH_MAX) {
+                        std::cmp::Ordering::Less => blobs
+                            .propose_reuse(authority, owner, &upload_id.to_string())
+                            .await
+                            .map_err(|err| {
+                                map_write_storage_error(err, "upload_id", "upload not found")
+                            })?,
+                        std::cmp::Ordering::Equal => ReuseProposal::KeepOwn,
+                        // A kept own object settles; the ledger proves it.
+                        std::cmp::Ordering::Greater => {
+                            return Err(map_fact_ingest_error(StorageError::Internal(format!(
+                                "a completion that kept its own object was refused: {detail}"
+                            ))));
+                        }
+                    };
+                    refreshes += 1;
+                    authorized.refresh_upload_proposal(reuse);
+                }
+                Err(other) => return Err(map_fact_ingest_error(other)),
+            }
+        }
+    }
+}
+
+/// How many times one completion proposes again after finding its proposal
+/// stale.
+const REUSE_REFRESH_MAX: u32 = crate::ledger!(Proxiima.Citations.reuseRefreshMax);
 
 fn validate_staged_payload(
     expectation: &UploadCompletionExpectation,
@@ -417,6 +479,16 @@ mod tests {
             Err(StorageError::Internal("test port: unused".to_owned()))
         }
 
+        async fn propose_reuse(
+            &self,
+            authz: &crate::AuthzContext,
+            owner: crate::OwnerId,
+            upload_id: &str,
+        ) -> Result<crate::storage_ports::ReuseProposal, StorageError> {
+            let _ = (authz, owner, upload_id);
+            Err(StorageError::Internal("test port: unused".to_owned()))
+        }
+
         async fn abort_upload(
             &self,
             _authz: &crate::AuthzContext,
@@ -446,6 +518,7 @@ mod tests {
             staged: CitedBlobStaged {
                 payload: staged_payload(),
                 already_completed: None,
+                reuse: crate::storage_ports::ReuseProposal::own_object(),
             },
             stage_calls: Arc::clone(&stage_calls),
             finish_calls: Arc::clone(&finish_calls),

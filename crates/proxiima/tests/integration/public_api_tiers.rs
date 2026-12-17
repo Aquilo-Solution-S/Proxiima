@@ -840,7 +840,8 @@ fn spiice_sdk_exposes_the_cited_blob_lane() {
         CitedBlobOwnerReconcileService, CitedBlobPort, CitedBlobReadError, CitedBlobReadPort,
         CitedBlobReadService, CitedBlobService, CitedBlobStaged, CitedBlobUploadAborted,
         CitedBlobUploadCompleted, CitedBlobUploadHeader, CitedBlobUploadPrepared,
-        MAX_HELD_BLOB_DIGESTS, UploadCompletionExpectation, UploadedBlobPayload, VerifiedCitedBlob,
+        MAX_HELD_BLOB_DIGESTS, ObjectStoreId, ReuseProposal, UploadCompletionExpectation,
+        UploadSettlement, UploadedBlobPayload, VerifiedCitedBlob, VerifiedPayload,
     };
     fn _needs_port<T: CitedBlobPort>() {}
     fn _needs_verified_read_port<T: CitedBlobReadPort>() {}
@@ -911,8 +912,21 @@ fn spiice_sdk_exposes_the_cited_blob_lane() {
             uploaded_at: time::OffsetDateTime::UNIX_EPOCH,
         },
         already_completed: None,
+        // A store that does not reuse proposes this, and leaves
+        // `propose_reuse` to its default (docs/operate.md).
+        reuse: ReuseProposal::KeepOwn,
     };
     assert!(staged.already_completed.is_none());
+    // A store that reuses builds the evidence of its read, naming itself.
+    let mount = ReuseProposal::Mount(VerifiedPayload::read_and_hashed(
+        ObjectStoreId::memory(),
+        "bucket".to_owned(),
+        uuid::Uuid::nil(),
+        uuid::Uuid::nil(),
+        None,
+    ));
+    assert!(mount.mounted_key().is_some());
+    let _: Option<&UploadSettlement> = None;
 
     // CONSTRUCTED FOR THE SAME REASON. `find_held_blobs` is a REQUIRED
     // method, so an out-of-tree fake must be able to build its outcome, not
@@ -1692,4 +1706,16 @@ fn spiice_api_names_plaintext_hosts_and_the_host_tier_carries_them() {
     }
     assert!(PlaintextHosts::parse("*").is_err());
     let _: proxiima::host::PlaintextHosts = PlaintextHosts::none();
+}
+
+#[test]
+fn the_host_tier_names_the_reuse_proposal_types() {
+    let _: Option<(
+        &proxiima::ReuseProposal,
+        &proxiima::VerifiedPayload,
+        &proxiima::UploadSettlement,
+        &proxiima::ObjectStoreId,
+    )> = None;
+    let keep: proxiima::ReuseProposal = proxiima::spiice::ReuseProposal::KeepOwn;
+    assert!(keep.mounted_key().is_none());
 }

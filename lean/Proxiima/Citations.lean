@@ -323,4 +323,332 @@ inductive ReuseField where
 /-- An upload mounts an earlier receipt's bytes only within one owner, one cited file (owner, schema and BLAKE3), one object store and bucket, and equal SHA-256 and length. Filename, media type and writer never select bytes. -/
 def reuseFields : List ReuseField := [.owner, .citedBlob, .objectStore, .bucket, .sha256, .byteLength]
 
+/-- What a completing upload does with one earlier receipt. -/
+inductive ReuseAction where
+  | mount
+  | keepOwn
+  | refuseIntegrity
+  deriving DecidableEq
+
+/-- Mount an earlier receipt's bytes exactly when it is this owner's, of this cited file, in this object store and bucket, records the same SHA-256 and length, holds its bytes, and those bytes were read and hashed equal. A receipt of the same cited file, and so the same BLAKE3, holding bytes under another SHA-256 or length is a contradiction the completion refuses. -/
+def reuseAction : (owner citedBlob objectStore bucket sha256 byteLength held verified : Bool) → ReuseAction
+  | true, true, true, true, true, true, true, true => .mount
+  | true, true, true, true, true, false, true, true
+  | true, true, true, true, true, false, true, false
+  | true, true, true, true, false, true, true, true
+  | true, true, true, true, false, true, true, false
+  | true, true, true, true, false, false, true, true
+  | true, true, true, true, false, false, true, false
+  | true, true, true, false, true, false, true, true
+  | true, true, true, false, true, false, true, false
+  | true, true, true, false, false, true, true, true
+  | true, true, true, false, false, true, true, false
+  | true, true, true, false, false, false, true, true
+  | true, true, true, false, false, false, true, false
+  | true, true, false, true, true, false, true, true
+  | true, true, false, true, true, false, true, false
+  | true, true, false, true, false, true, true, true
+  | true, true, false, true, false, true, true, false
+  | true, true, false, true, false, false, true, true
+  | true, true, false, true, false, false, true, false
+  | true, true, false, false, true, false, true, true
+  | true, true, false, false, true, false, true, false
+  | true, true, false, false, false, true, true, true
+  | true, true, false, false, false, true, true, false
+  | true, true, false, false, false, false, true, true
+  | true, true, false, false, false, false, true, false => .refuseIntegrity
+  | true, true, true, true, true, true, true, false
+  | true, true, true, true, true, true, false, true
+  | true, true, true, true, true, true, false, false
+  | true, true, true, true, true, false, false, true
+  | true, true, true, true, true, false, false, false
+  | true, true, true, true, false, true, false, true
+  | true, true, true, true, false, true, false, false
+  | true, true, true, true, false, false, false, true
+  | true, true, true, true, false, false, false, false
+  | true, true, true, false, true, true, true, true
+  | true, true, true, false, true, true, true, false
+  | true, true, true, false, true, true, false, true
+  | true, true, true, false, true, true, false, false
+  | true, true, true, false, true, false, false, true
+  | true, true, true, false, true, false, false, false
+  | true, true, true, false, false, true, false, true
+  | true, true, true, false, false, true, false, false
+  | true, true, true, false, false, false, false, true
+  | true, true, true, false, false, false, false, false
+  | true, true, false, true, true, true, true, true
+  | true, true, false, true, true, true, true, false
+  | true, true, false, true, true, true, false, true
+  | true, true, false, true, true, true, false, false
+  | true, true, false, true, true, false, false, true
+  | true, true, false, true, true, false, false, false
+  | true, true, false, true, false, true, false, true
+  | true, true, false, true, false, true, false, false
+  | true, true, false, true, false, false, false, true
+  | true, true, false, true, false, false, false, false
+  | true, true, false, false, true, true, true, true
+  | true, true, false, false, true, true, true, false
+  | true, true, false, false, true, true, false, true
+  | true, true, false, false, true, true, false, false
+  | true, true, false, false, true, false, false, true
+  | true, true, false, false, true, false, false, false
+  | true, true, false, false, false, true, false, true
+  | true, true, false, false, false, true, false, false
+  | true, true, false, false, false, false, false, true
+  | true, true, false, false, false, false, false, false
+  | true, false, true, true, true, true, true, true
+  | true, false, true, true, true, true, true, false
+  | true, false, true, true, true, true, false, true
+  | true, false, true, true, true, true, false, false
+  | true, false, true, true, true, false, true, true
+  | true, false, true, true, true, false, true, false
+  | true, false, true, true, true, false, false, true
+  | true, false, true, true, true, false, false, false
+  | true, false, true, true, false, true, true, true
+  | true, false, true, true, false, true, true, false
+  | true, false, true, true, false, true, false, true
+  | true, false, true, true, false, true, false, false
+  | true, false, true, true, false, false, true, true
+  | true, false, true, true, false, false, true, false
+  | true, false, true, true, false, false, false, true
+  | true, false, true, true, false, false, false, false
+  | true, false, true, false, true, true, true, true
+  | true, false, true, false, true, true, true, false
+  | true, false, true, false, true, true, false, true
+  | true, false, true, false, true, true, false, false
+  | true, false, true, false, true, false, true, true
+  | true, false, true, false, true, false, true, false
+  | true, false, true, false, true, false, false, true
+  | true, false, true, false, true, false, false, false
+  | true, false, true, false, false, true, true, true
+  | true, false, true, false, false, true, true, false
+  | true, false, true, false, false, true, false, true
+  | true, false, true, false, false, true, false, false
+  | true, false, true, false, false, false, true, true
+  | true, false, true, false, false, false, true, false
+  | true, false, true, false, false, false, false, true
+  | true, false, true, false, false, false, false, false
+  | true, false, false, true, true, true, true, true
+  | true, false, false, true, true, true, true, false
+  | true, false, false, true, true, true, false, true
+  | true, false, false, true, true, true, false, false
+  | true, false, false, true, true, false, true, true
+  | true, false, false, true, true, false, true, false
+  | true, false, false, true, true, false, false, true
+  | true, false, false, true, true, false, false, false
+  | true, false, false, true, false, true, true, true
+  | true, false, false, true, false, true, true, false
+  | true, false, false, true, false, true, false, true
+  | true, false, false, true, false, true, false, false
+  | true, false, false, true, false, false, true, true
+  | true, false, false, true, false, false, true, false
+  | true, false, false, true, false, false, false, true
+  | true, false, false, true, false, false, false, false
+  | true, false, false, false, true, true, true, true
+  | true, false, false, false, true, true, true, false
+  | true, false, false, false, true, true, false, true
+  | true, false, false, false, true, true, false, false
+  | true, false, false, false, true, false, true, true
+  | true, false, false, false, true, false, true, false
+  | true, false, false, false, true, false, false, true
+  | true, false, false, false, true, false, false, false
+  | true, false, false, false, false, true, true, true
+  | true, false, false, false, false, true, true, false
+  | true, false, false, false, false, true, false, true
+  | true, false, false, false, false, true, false, false
+  | true, false, false, false, false, false, true, true
+  | true, false, false, false, false, false, true, false
+  | true, false, false, false, false, false, false, true
+  | true, false, false, false, false, false, false, false
+  | false, true, true, true, true, true, true, true
+  | false, true, true, true, true, true, true, false
+  | false, true, true, true, true, true, false, true
+  | false, true, true, true, true, true, false, false
+  | false, true, true, true, true, false, true, true
+  | false, true, true, true, true, false, true, false
+  | false, true, true, true, true, false, false, true
+  | false, true, true, true, true, false, false, false
+  | false, true, true, true, false, true, true, true
+  | false, true, true, true, false, true, true, false
+  | false, true, true, true, false, true, false, true
+  | false, true, true, true, false, true, false, false
+  | false, true, true, true, false, false, true, true
+  | false, true, true, true, false, false, true, false
+  | false, true, true, true, false, false, false, true
+  | false, true, true, true, false, false, false, false
+  | false, true, true, false, true, true, true, true
+  | false, true, true, false, true, true, true, false
+  | false, true, true, false, true, true, false, true
+  | false, true, true, false, true, true, false, false
+  | false, true, true, false, true, false, true, true
+  | false, true, true, false, true, false, true, false
+  | false, true, true, false, true, false, false, true
+  | false, true, true, false, true, false, false, false
+  | false, true, true, false, false, true, true, true
+  | false, true, true, false, false, true, true, false
+  | false, true, true, false, false, true, false, true
+  | false, true, true, false, false, true, false, false
+  | false, true, true, false, false, false, true, true
+  | false, true, true, false, false, false, true, false
+  | false, true, true, false, false, false, false, true
+  | false, true, true, false, false, false, false, false
+  | false, true, false, true, true, true, true, true
+  | false, true, false, true, true, true, true, false
+  | false, true, false, true, true, true, false, true
+  | false, true, false, true, true, true, false, false
+  | false, true, false, true, true, false, true, true
+  | false, true, false, true, true, false, true, false
+  | false, true, false, true, true, false, false, true
+  | false, true, false, true, true, false, false, false
+  | false, true, false, true, false, true, true, true
+  | false, true, false, true, false, true, true, false
+  | false, true, false, true, false, true, false, true
+  | false, true, false, true, false, true, false, false
+  | false, true, false, true, false, false, true, true
+  | false, true, false, true, false, false, true, false
+  | false, true, false, true, false, false, false, true
+  | false, true, false, true, false, false, false, false
+  | false, true, false, false, true, true, true, true
+  | false, true, false, false, true, true, true, false
+  | false, true, false, false, true, true, false, true
+  | false, true, false, false, true, true, false, false
+  | false, true, false, false, true, false, true, true
+  | false, true, false, false, true, false, true, false
+  | false, true, false, false, true, false, false, true
+  | false, true, false, false, true, false, false, false
+  | false, true, false, false, false, true, true, true
+  | false, true, false, false, false, true, true, false
+  | false, true, false, false, false, true, false, true
+  | false, true, false, false, false, true, false, false
+  | false, true, false, false, false, false, true, true
+  | false, true, false, false, false, false, true, false
+  | false, true, false, false, false, false, false, true
+  | false, true, false, false, false, false, false, false
+  | false, false, true, true, true, true, true, true
+  | false, false, true, true, true, true, true, false
+  | false, false, true, true, true, true, false, true
+  | false, false, true, true, true, true, false, false
+  | false, false, true, true, true, false, true, true
+  | false, false, true, true, true, false, true, false
+  | false, false, true, true, true, false, false, true
+  | false, false, true, true, true, false, false, false
+  | false, false, true, true, false, true, true, true
+  | false, false, true, true, false, true, true, false
+  | false, false, true, true, false, true, false, true
+  | false, false, true, true, false, true, false, false
+  | false, false, true, true, false, false, true, true
+  | false, false, true, true, false, false, true, false
+  | false, false, true, true, false, false, false, true
+  | false, false, true, true, false, false, false, false
+  | false, false, true, false, true, true, true, true
+  | false, false, true, false, true, true, true, false
+  | false, false, true, false, true, true, false, true
+  | false, false, true, false, true, true, false, false
+  | false, false, true, false, true, false, true, true
+  | false, false, true, false, true, false, true, false
+  | false, false, true, false, true, false, false, true
+  | false, false, true, false, true, false, false, false
+  | false, false, true, false, false, true, true, true
+  | false, false, true, false, false, true, true, false
+  | false, false, true, false, false, true, false, true
+  | false, false, true, false, false, true, false, false
+  | false, false, true, false, false, false, true, true
+  | false, false, true, false, false, false, true, false
+  | false, false, true, false, false, false, false, true
+  | false, false, true, false, false, false, false, false
+  | false, false, false, true, true, true, true, true
+  | false, false, false, true, true, true, true, false
+  | false, false, false, true, true, true, false, true
+  | false, false, false, true, true, true, false, false
+  | false, false, false, true, true, false, true, true
+  | false, false, false, true, true, false, true, false
+  | false, false, false, true, true, false, false, true
+  | false, false, false, true, true, false, false, false
+  | false, false, false, true, false, true, true, true
+  | false, false, false, true, false, true, true, false
+  | false, false, false, true, false, true, false, true
+  | false, false, false, true, false, true, false, false
+  | false, false, false, true, false, false, true, true
+  | false, false, false, true, false, false, true, false
+  | false, false, false, true, false, false, false, true
+  | false, false, false, true, false, false, false, false
+  | false, false, false, false, true, true, true, true
+  | false, false, false, false, true, true, true, false
+  | false, false, false, false, true, true, false, true
+  | false, false, false, false, true, true, false, false
+  | false, false, false, false, true, false, true, true
+  | false, false, false, false, true, false, true, false
+  | false, false, false, false, true, false, false, true
+  | false, false, false, false, true, false, false, false
+  | false, false, false, false, false, true, true, true
+  | false, false, false, false, false, true, true, false
+  | false, false, false, false, false, true, false, true
+  | false, false, false, false, false, true, false, false
+  | false, false, false, false, false, false, true, true
+  | false, false, false, false, false, false, true, false
+  | false, false, false, false, false, false, false, true
+  | false, false, false, false, false, false, false, false => .keepOwn
+
+/-- An upload mounts an earlier receipt only on a verified match of every field of `reuseFields` that holds its bytes. -/
+theorem reuse_iff_verified_local_match (owner citedBlob objectStore bucket sha256 byteLength held verified : Bool) :
+    reuseAction owner citedBlob objectStore bucket sha256 byteLength held verified = .mount ↔
+      owner = true ∧ citedBlob = true ∧ objectStore = true ∧ bucket = true ∧ sha256 = true ∧
+        byteLength = true ∧ held = true ∧ verified = true := by
+  cases owner <;> cases citedBlob <;> cases objectStore <;> cases bucket <;> cases sha256 <;>
+    cases byteLength <;> cases held <;> cases verified <;> decide
+
+/-- Reuse never crosses an owner, a cited file or an object store. -/
+theorem reuse_stays_in_one_owner_store_and_file (bucket sha256 byteLength held verified : Bool) :
+    reuseAction false true true bucket sha256 byteLength held verified ≠ .mount ∧
+      reuseAction true false true bucket sha256 byteLength held verified ≠ .mount ∧
+        reuseAction true true false bucket sha256 byteLength held verified ≠ .mount := by
+  cases bucket <;> cases sha256 <;> cases byteLength <;> cases held <;> cases verified <;> decide
+
+/-- What the object store proposed before the completing transaction. `keepOwn` keeps the upload's own object whatever the locks show: a store that does not reuse proposes it, and so does a completion whose refreshes ran out. -/
+inductive ProposalKind where
+  | mount
+  | own
+  | keepOwn
+  deriving DecidableEq
+
+/-- How the completing transaction settles a proposal. -/
+inductive ProposalSettlement where
+  | mount
+  | own
+  | refresh
+  deriving DecidableEq
+
+/-- Under its locks the completion re-reads what the proposal rested on. A mount needs its witness receipt still holding the proposed bytes. Keeping its own object needs every earlier payload it now finds to be one the proposal saw fail. Otherwise nothing is written and a new proposal is made. -/
+def settleProposal : ProposalKind → (witnessHolds : Bool) → (unseenPayload : Bool) → ProposalSettlement
+  | .mount, true, false | .mount, true, true => .mount
+  | .mount, false, false | .mount, false, true => .refresh
+  | .own, false, false | .own, true, false => .own
+  | .own, false, true | .own, true, true => .refresh
+  | .keepOwn, false, false | .keepOwn, false, true | .keepOwn, true, false | .keepOwn, true, true => .own
+
+/-- A payload committed since the proposal, or a witness gone since, refreshes: two uploads that both proposed their own object cannot both keep it unless one gives up on reuse. -/
+theorem a_changed_observation_refreshes (witnessHolds unseenPayload : Bool) :
+    settleProposal .own witnessHolds true = .refresh ∧
+      settleProposal .mount false unseenPayload = .refresh := by
+  cases witnessHolds <;> cases unseenPayload <;> decide
+
+/-- A completion that keeps its own object never refreshes: an extra copy of the bytes, never a failed upload. -/
+theorem keeping_the_own_object_never_refreshes (witnessHolds unseenPayload : Bool) :
+    settleProposal .keepOwn witnessHolds unseenPayload = .own := by
+  cases witnessHolds <;> cases unseenPayload <;> decide
+
+/-- How many times one completion proposes again after finding its proposal stale. After the last it proposes `keepOwn`, which settles (`keeping_the_own_object_never_refreshes`). -/
+def reuseRefreshMax : Nat := 3
+
+/-- Locks a completing upload takes. -/
+inductive PublicationLock where
+  | owner
+  | canonicalKeys
+  | uploadRow
+  | citedBlob
+  deriving DecidableEq
+
+/-- Completion takes the owner fence, then the sorted canonical keys of its own upload and of the payload it mounts, then its upload row, then its cited file's row, which serializes completions of one file. Abort and expiry keep `settlementLockOrder`. -/
+def publicationLockOrder : List PublicationLock := [.owner, .canonicalKeys, .uploadRow, .citedBlob]
+
 end Proxiima.Citations

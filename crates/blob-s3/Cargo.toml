@@ -25,8 +25,13 @@ blake3 = { workspace = true }
 sha2 = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "sync"] }
 
+[features]
+# Test seams for this crate's integration tests; never enabled by a host.
+testkit = []
+
 [dev-dependencies]
 aws-smithy-runtime-api = "1.12.3"
+proxiima-blob-s3 = { path = ".", features = ["testkit"] }
 proxiima-core = { path = "../core", features = ["testkit"] }
 proxiima-pg-testkit = { path = "../pg-testkit" }
 proxiima-storage-pg = { path = "../storage-pg", features = ["testkit"] }

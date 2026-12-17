@@ -7,7 +7,7 @@
 
 use proxiima_core::storage_ports::{
     CitedBlobHeld, CitedBlobPort, CitedBlobStaged, CitedBlobUploadAborted, CitedBlobUploadHeader,
-    CitedBlobUploadPrepared,
+    CitedBlobUploadPrepared, ReuseProposal,
 };
 use proxiima_core::{AuthzContext, OwnerId, StorageError};
 use time::OffsetDateTime;
@@ -112,6 +112,17 @@ impl CitedBlobPort for CitedBlobStore {
         cited_object_id: Uuid,
     ) -> Result<(), StorageError> {
         Self::finish_upload(self, authz, owner, upload_id, cited_object_id)
+            .await
+            .map_err(blob_error_to_storage)
+    }
+
+    async fn propose_reuse(
+        &self,
+        authz: &AuthzContext,
+        owner: OwnerId,
+        upload_id: &str,
+    ) -> Result<ReuseProposal, StorageError> {
+        Self::propose_reuse(self, authz, owner, upload_id)
             .await
             .map_err(blob_error_to_storage)
     }

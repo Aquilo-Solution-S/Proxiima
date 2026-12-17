@@ -743,6 +743,7 @@ impl CitedBlobPort for StagedBlobs {
                 uploaded_at: time::OffsetDateTime::now_utc(),
             },
             already_completed: None,
+            reuse: proxiima_core::storage_ports::ReuseProposal::own_object(),
         })
     }
 
@@ -754,6 +755,16 @@ impl CitedBlobPort for StagedBlobs {
         _: Uuid,
     ) -> Result<(), StorageError> {
         Ok(())
+    }
+
+    async fn propose_reuse(
+        &self,
+        authz: &AuthzContext,
+        owner: OwnerId,
+        upload_id: &str,
+    ) -> Result<proxiima_core::storage_ports::ReuseProposal, StorageError> {
+        let _ = (authz, owner, upload_id);
+        Ok(proxiima_core::storage_ports::ReuseProposal::own_object())
     }
 
     async fn abort_upload(

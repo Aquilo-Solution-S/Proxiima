@@ -2377,6 +2377,7 @@ dependencies = [
  "aws-sdk-s3",
  "aws-smithy-runtime-api",
  "blake3",
+ "proxiima-blob-s3",
  "proxiima-core",
  "proxiima-pg-testkit",
  "proxiima-storage-pg",

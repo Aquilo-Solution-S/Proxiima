@@ -177,6 +177,15 @@ impl CitedBlobPort for FaultAfterCorpusCommit {
         ))
     }
 
+    async fn propose_reuse(
+        &self,
+        authz: &AuthzContext,
+        owner: OwnerId,
+        upload_id: &str,
+    ) -> Result<proxiima_core::storage_ports::ReuseProposal, StorageError> {
+        CitedBlobPort::propose_reuse(&self.inner, authz, owner, upload_id).await
+    }
+
     async fn abort_upload(
         &self,
         authz: &AuthzContext,

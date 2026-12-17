@@ -3,6 +3,7 @@ use super::embeddings::WriteRouteGuard;
 use super::naming::{self, Naming};
 use crate::MemoryKind;
 use crate::SchemaVersion;
+use crate::StorageError;
 use crate::authz::EngineAuthority;
 use crate::edge::EdgeEndpoint;
 use crate::error::ProtocolError;
@@ -597,16 +598,27 @@ impl Engine {
         &self,
         authorized: &AuthorizedFactWrite,
     ) -> Result<FactIngestOutcome, ProtocolError> {
+        self.ingest_authorized_fact_in_storage(authorized)
+            .await?
+            .map_err(super::errors::map_fact_ingest_error)
+    }
+
+    /// [`Self::ingest_authorized_fact`] with the storage refusal unmapped, for
+    /// the upload verb, which refreshes a stale reuse proposal.
+    pub(in crate::engine) async fn ingest_authorized_fact_in_storage(
+        &self,
+        authorized: &AuthorizedFactWrite,
+    ) -> Result<Result<FactIngestOutcome, StorageError>, ProtocolError> {
         self.validate_write_permit(authorized.owner_write_permit())?;
         let (embedding_spaces, _write_guard) = self
             .embedding_spaces_for_fact(authorized.owner_write_permit(), authorized.draft(), None)
             .await?;
-        self.storage()
+        Ok(self
+            .storage()
             .ingest
             .fact_ingest
             .ingest_authorized_fact(authorized, &embedding_spaces)
-            .await
-            .map_err(super::errors::map_fact_ingest_error)
+            .await)
     }
 
     fn authorize_inline_citation(

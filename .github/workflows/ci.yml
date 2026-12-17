@@ -229,6 +229,15 @@ jobs:
           RUSTFS_SECRET_KEY: proxiima-dev
         ports:
           - 9000:9000
+      # A second endpoint over the same database: a store configured for
+      # another endpoint than an upload's must not settle it.
+      s3second:
+        image: rustfs/rustfs:1.0.0-beta.11@sha256:84ce557a0245a06a9aae5516f55ee0f007fca78d41df356f419306fdc0cb168c
+        env:
+          RUSTFS_ACCESS_KEY: proxiima
+          RUSTFS_SECRET_KEY: proxiima-dev
+        ports:
+          - 9001:9000
       # The Qdrant vector index's live tests (`crates/vector-qdrant`), on the
       # oldest release the index accepts. Apache-2.0.
       qdrant:
@@ -246,6 +255,7 @@ jobs:
       PROXIIMA_S3_REGION: us-east-1
       PROXIIMA_S3_ACCESS_KEY_ID: proxiima
       PROXIIMA_S3_SECRET_ACCESS_KEY: proxiima-dev
+      PROXIIMA_TEST_S3_SECOND_ENDPOINT_URL: http://localhost:9001
     steps:
       # actions/checkout@v7
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -280,9 +290,11 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ env.PROXIIMA_S3_SECRET_ACCESS_KEY }}
         run: |
           # A healthy listener can return HTTP 403 to the unsigned probe.
-          for _ in $(seq 1 30); do
-            curl -s -o /dev/null http://localhost:9000 && break
-            sleep 2
+          for port in 9000 9001; do
+            for _ in $(seq 1 30); do
+              curl -s -o /dev/null "http://localhost:$port" && break
+              sleep 2
+            done
           done
           aws --endpoint-url http://localhost:9000 s3 mb s3://proxiima-cited-blobs
           aws --endpoint-url http://localhost:9000 s3api put-bucket-versioning \

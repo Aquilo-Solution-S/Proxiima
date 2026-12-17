@@ -413,7 +413,12 @@ async fn observe_resolution_order(
             AuthzContext::single_owner(&owner, AuthPath::HostBearer),
         );
         let first = upload(&engine, &service, &store, &authz, owner, SHARED_BODY).await?;
+        // Two receipts of one file, each with its own object, as uploads
+        // before reuse left them: with the first payload unreadable, the
+        // second upload keeps its own object.
+        store.cold_store().delete(&canonical(first.0)).await?;
         let second = upload(&engine, &service, &store, &authz, owner, SHARED_BODY).await?;
+        put_one(client, &config.bucket, &canonical(first.0), SHARED_BODY).await?;
         if first.0 >= second.0 || first.1 != second.1 {
             return Err("same-bytes uploads must share a blob and have increasing ids".into());
         }

@@ -1099,6 +1099,31 @@ stateDiagram-v2
 - sha256
 - byteLength
 
+**Reuse action**: What a completing upload does with one earlier receipt.
+
+- mount
+- keepOwn
+- refuseIntegrity
+
+**Proposal kind**: What the object store proposed before the completing transaction. `keepOwn` keeps the upload's own object whatever the locks show: a store that does not reuse proposes it, and so does a completion whose refreshes ran out.
+
+- mount
+- own
+- keepOwn
+
+**Proposal settlement**: How the completing transaction settles a proposal.
+
+- mount
+- own
+- refresh
+
+**Publication lock**: Locks a completing upload takes.
+
+- owner
+- canonicalKeys
+- uploadRow
+- citedBlob
+
 **inline key** = \[owner, schema, contentHash]: The owner, schema and content hash deduplicate an inline cited object.
 
 **citing fact order** = \[createdAtDescending, memoryIdDescending]: Citing Facts page strictly beyond the last row in this order.
@@ -1140,6 +1165,10 @@ stateDiagram-v2
 **locator fields** = \[store, bucket, canonicalMintingKey]: Require the configured store and bucket and the canonical key of the upload that minted the bytes.
 
 **reuse fields** = \[owner, citedBlob, objectStore, bucket, sha256, byteLength]: An upload mounts an earlier receipt's bytes only within one owner, one cited file (owner, schema and BLAKE3), one object store and bucket, and equal SHA-256 and length. Filename, media type and writer never select bytes.
+
+**reuse refresh max** = 3: How many times one completion proposes again after finding its proposal stale. After the last it proposes `keepOwn`, which settles (`keeping_the_own_object_never_refreshes`).
+
+**publication lock order** = \[owner, canonicalKeys, uploadRow, citedBlob]: Completion takes the owner fence, then the sorted canonical keys of its own upload and of the payload it mounts, then its upload row, then its cited file's row, which serializes completions of one file. Abort and expiry keep `settlementLockOrder`.
 
 | kind | citation allowed |
 | --- | --- |
@@ -1282,6 +1311,300 @@ stateDiagram-v2
 | goalPublication | expired | — |
 
 - select upload: Owner reads choose the latest completed upload; Goal reads use the captured upload.
+
+| owner | cited blob | object store | bucket | sha256 | byte length | held | verified | reuse action |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| yes | yes | yes | yes | yes | yes | yes | yes | mount |
+| yes | yes | yes | yes | yes | yes | yes | no | keepOwn |
+| yes | yes | yes | yes | yes | yes | no | yes | keepOwn |
+| yes | yes | yes | yes | yes | yes | no | no | keepOwn |
+| yes | yes | yes | yes | yes | no | yes | yes | refuseIntegrity |
+| yes | yes | yes | yes | yes | no | yes | no | refuseIntegrity |
+| yes | yes | yes | yes | yes | no | no | yes | keepOwn |
+| yes | yes | yes | yes | yes | no | no | no | keepOwn |
+| yes | yes | yes | yes | no | yes | yes | yes | refuseIntegrity |
+| yes | yes | yes | yes | no | yes | yes | no | refuseIntegrity |
+| yes | yes | yes | yes | no | yes | no | yes | keepOwn |
+| yes | yes | yes | yes | no | yes | no | no | keepOwn |
+| yes | yes | yes | yes | no | no | yes | yes | refuseIntegrity |
+| yes | yes | yes | yes | no | no | yes | no | refuseIntegrity |
+| yes | yes | yes | yes | no | no | no | yes | keepOwn |
+| yes | yes | yes | yes | no | no | no | no | keepOwn |
+| yes | yes | yes | no | yes | yes | yes | yes | keepOwn |
+| yes | yes | yes | no | yes | yes | yes | no | keepOwn |
+| yes | yes | yes | no | yes | yes | no | yes | keepOwn |
+| yes | yes | yes | no | yes | yes | no | no | keepOwn |
+| yes | yes | yes | no | yes | no | yes | yes | refuseIntegrity |
+| yes | yes | yes | no | yes | no | yes | no | refuseIntegrity |
+| yes | yes | yes | no | yes | no | no | yes | keepOwn |
+| yes | yes | yes | no | yes | no | no | no | keepOwn |
+| yes | yes | yes | no | no | yes | yes | yes | refuseIntegrity |
+| yes | yes | yes | no | no | yes | yes | no | refuseIntegrity |
+| yes | yes | yes | no | no | yes | no | yes | keepOwn |
+| yes | yes | yes | no | no | yes | no | no | keepOwn |
+| yes | yes | yes | no | no | no | yes | yes | refuseIntegrity |
+| yes | yes | yes | no | no | no | yes | no | refuseIntegrity |
+| yes | yes | yes | no | no | no | no | yes | keepOwn |
+| yes | yes | yes | no | no | no | no | no | keepOwn |
+| yes | yes | no | yes | yes | yes | yes | yes | keepOwn |
+| yes | yes | no | yes | yes | yes | yes | no | keepOwn |
+| yes | yes | no | yes | yes | yes | no | yes | keepOwn |
+| yes | yes | no | yes | yes | yes | no | no | keepOwn |
+| yes | yes | no | yes | yes | no | yes | yes | refuseIntegrity |
+| yes | yes | no | yes | yes | no | yes | no | refuseIntegrity |
+| yes | yes | no | yes | yes | no | no | yes | keepOwn |
+| yes | yes | no | yes | yes | no | no | no | keepOwn |
+| yes | yes | no | yes | no | yes | yes | yes | refuseIntegrity |
+| yes | yes | no | yes | no | yes | yes | no | refuseIntegrity |
+| yes | yes | no | yes | no | yes | no | yes | keepOwn |
+| yes | yes | no | yes | no | yes | no | no | keepOwn |
+| yes | yes | no | yes | no | no | yes | yes | refuseIntegrity |
+| yes | yes | no | yes | no | no | yes | no | refuseIntegrity |
+| yes | yes | no | yes | no | no | no | yes | keepOwn |
+| yes | yes | no | yes | no | no | no | no | keepOwn |
+| yes | yes | no | no | yes | yes | yes | yes | keepOwn |
+| yes | yes | no | no | yes | yes | yes | no | keepOwn |
+| yes | yes | no | no | yes | yes | no | yes | keepOwn |
+| yes | yes | no | no | yes | yes | no | no | keepOwn |
+| yes | yes | no | no | yes | no | yes | yes | refuseIntegrity |
+| yes | yes | no | no | yes | no | yes | no | refuseIntegrity |
+| yes | yes | no | no | yes | no | no | yes | keepOwn |
+| yes | yes | no | no | yes | no | no | no | keepOwn |
+| yes | yes | no | no | no | yes | yes | yes | refuseIntegrity |
+| yes | yes | no | no | no | yes | yes | no | refuseIntegrity |
+| yes | yes | no | no | no | yes | no | yes | keepOwn |
+| yes | yes | no | no | no | yes | no | no | keepOwn |
+| yes | yes | no | no | no | no | yes | yes | refuseIntegrity |
+| yes | yes | no | no | no | no | yes | no | refuseIntegrity |
+| yes | yes | no | no | no | no | no | yes | keepOwn |
+| yes | yes | no | no | no | no | no | no | keepOwn |
+| yes | no | yes | yes | yes | yes | yes | yes | keepOwn |
+| yes | no | yes | yes | yes | yes | yes | no | keepOwn |
+| yes | no | yes | yes | yes | yes | no | yes | keepOwn |
+| yes | no | yes | yes | yes | yes | no | no | keepOwn |
+| yes | no | yes | yes | yes | no | yes | yes | keepOwn |
+| yes | no | yes | yes | yes | no | yes | no | keepOwn |
+| yes | no | yes | yes | yes | no | no | yes | keepOwn |
+| yes | no | yes | yes | yes | no | no | no | keepOwn |
+| yes | no | yes | yes | no | yes | yes | yes | keepOwn |
+| yes | no | yes | yes | no | yes | yes | no | keepOwn |
+| yes | no | yes | yes | no | yes | no | yes | keepOwn |
+| yes | no | yes | yes | no | yes | no | no | keepOwn |
+| yes | no | yes | yes | no | no | yes | yes | keepOwn |
+| yes | no | yes | yes | no | no | yes | no | keepOwn |
+| yes | no | yes | yes | no | no | no | yes | keepOwn |
+| yes | no | yes | yes | no | no | no | no | keepOwn |
+| yes | no | yes | no | yes | yes | yes | yes | keepOwn |
+| yes | no | yes | no | yes | yes | yes | no | keepOwn |
+| yes | no | yes | no | yes | yes | no | yes | keepOwn |
+| yes | no | yes | no | yes | yes | no | no | keepOwn |
+| yes | no | yes | no | yes | no | yes | yes | keepOwn |
+| yes | no | yes | no | yes | no | yes | no | keepOwn |
+| yes | no | yes | no | yes | no | no | yes | keepOwn |
+| yes | no | yes | no | yes | no | no | no | keepOwn |
+| yes | no | yes | no | no | yes | yes | yes | keepOwn |
+| yes | no | yes | no | no | yes | yes | no | keepOwn |
+| yes | no | yes | no | no | yes | no | yes | keepOwn |
+| yes | no | yes | no | no | yes | no | no | keepOwn |
+| yes | no | yes | no | no | no | yes | yes | keepOwn |
+| yes | no | yes | no | no | no | yes | no | keepOwn |
+| yes | no | yes | no | no | no | no | yes | keepOwn |
+| yes | no | yes | no | no | no | no | no | keepOwn |
+| yes | no | no | yes | yes | yes | yes | yes | keepOwn |
+| yes | no | no | yes | yes | yes | yes | no | keepOwn |
+| yes | no | no | yes | yes | yes | no | yes | keepOwn |
+| yes | no | no | yes | yes | yes | no | no | keepOwn |
+| yes | no | no | yes | yes | no | yes | yes | keepOwn |
+| yes | no | no | yes | yes | no | yes | no | keepOwn |
+| yes | no | no | yes | yes | no | no | yes | keepOwn |
+| yes | no | no | yes | yes | no | no | no | keepOwn |
+| yes | no | no | yes | no | yes | yes | yes | keepOwn |
+| yes | no | no | yes | no | yes | yes | no | keepOwn |
+| yes | no | no | yes | no | yes | no | yes | keepOwn |
+| yes | no | no | yes | no | yes | no | no | keepOwn |
+| yes | no | no | yes | no | no | yes | yes | keepOwn |
+| yes | no | no | yes | no | no | yes | no | keepOwn |
+| yes | no | no | yes | no | no | no | yes | keepOwn |
+| yes | no | no | yes | no | no | no | no | keepOwn |
+| yes | no | no | no | yes | yes | yes | yes | keepOwn |
+| yes | no | no | no | yes | yes | yes | no | keepOwn |
+| yes | no | no | no | yes | yes | no | yes | keepOwn |
+| yes | no | no | no | yes | yes | no | no | keepOwn |
+| yes | no | no | no | yes | no | yes | yes | keepOwn |
+| yes | no | no | no | yes | no | yes | no | keepOwn |
+| yes | no | no | no | yes | no | no | yes | keepOwn |
+| yes | no | no | no | yes | no | no | no | keepOwn |
+| yes | no | no | no | no | yes | yes | yes | keepOwn |
+| yes | no | no | no | no | yes | yes | no | keepOwn |
+| yes | no | no | no | no | yes | no | yes | keepOwn |
+| yes | no | no | no | no | yes | no | no | keepOwn |
+| yes | no | no | no | no | no | yes | yes | keepOwn |
+| yes | no | no | no | no | no | yes | no | keepOwn |
+| yes | no | no | no | no | no | no | yes | keepOwn |
+| yes | no | no | no | no | no | no | no | keepOwn |
+| no | yes | yes | yes | yes | yes | yes | yes | keepOwn |
+| no | yes | yes | yes | yes | yes | yes | no | keepOwn |
+| no | yes | yes | yes | yes | yes | no | yes | keepOwn |
+| no | yes | yes | yes | yes | yes | no | no | keepOwn |
+| no | yes | yes | yes | yes | no | yes | yes | keepOwn |
+| no | yes | yes | yes | yes | no | yes | no | keepOwn |
+| no | yes | yes | yes | yes | no | no | yes | keepOwn |
+| no | yes | yes | yes | yes | no | no | no | keepOwn |
+| no | yes | yes | yes | no | yes | yes | yes | keepOwn |
+| no | yes | yes | yes | no | yes | yes | no | keepOwn |
+| no | yes | yes | yes | no | yes | no | yes | keepOwn |
+| no | yes | yes | yes | no | yes | no | no | keepOwn |
+| no | yes | yes | yes | no | no | yes | yes | keepOwn |
+| no | yes | yes | yes | no | no | yes | no | keepOwn |
+| no | yes | yes | yes | no | no | no | yes | keepOwn |
+| no | yes | yes | yes | no | no | no | no | keepOwn |
+| no | yes | yes | no | yes | yes | yes | yes | keepOwn |
+| no | yes | yes | no | yes | yes | yes | no | keepOwn |
+| no | yes | yes | no | yes | yes | no | yes | keepOwn |
+| no | yes | yes | no | yes | yes | no | no | keepOwn |
+| no | yes | yes | no | yes | no | yes | yes | keepOwn |
+| no | yes | yes | no | yes | no | yes | no | keepOwn |
+| no | yes | yes | no | yes | no | no | yes | keepOwn |
+| no | yes | yes | no | yes | no | no | no | keepOwn |
+| no | yes | yes | no | no | yes | yes | yes | keepOwn |
+| no | yes | yes | no | no | yes | yes | no | keepOwn |
+| no | yes | yes | no | no | yes | no | yes | keepOwn |
+| no | yes | yes | no | no | yes | no | no | keepOwn |
+| no | yes | yes | no | no | no | yes | yes | keepOwn |
+| no | yes | yes | no | no | no | yes | no | keepOwn |
+| no | yes | yes | no | no | no | no | yes | keepOwn |
+| no | yes | yes | no | no | no | no | no | keepOwn |
+| no | yes | no | yes | yes | yes | yes | yes | keepOwn |
+| no | yes | no | yes | yes | yes | yes | no | keepOwn |
+| no | yes | no | yes | yes | yes | no | yes | keepOwn |
+| no | yes | no | yes | yes | yes | no | no | keepOwn |
+| no | yes | no | yes | yes | no | yes | yes | keepOwn |
+| no | yes | no | yes | yes | no | yes | no | keepOwn |
+| no | yes | no | yes | yes | no | no | yes | keepOwn |
+| no | yes | no | yes | yes | no | no | no | keepOwn |
+| no | yes | no | yes | no | yes | yes | yes | keepOwn |
+| no | yes | no | yes | no | yes | yes | no | keepOwn |
+| no | yes | no | yes | no | yes | no | yes | keepOwn |
+| no | yes | no | yes | no | yes | no | no | keepOwn |
+| no | yes | no | yes | no | no | yes | yes | keepOwn |
+| no | yes | no | yes | no | no | yes | no | keepOwn |
+| no | yes | no | yes | no | no | no | yes | keepOwn |
+| no | yes | no | yes | no | no | no | no | keepOwn |
+| no | yes | no | no | yes | yes | yes | yes | keepOwn |
+| no | yes | no | no | yes | yes | yes | no | keepOwn |
+| no | yes | no | no | yes | yes | no | yes | keepOwn |
+| no | yes | no | no | yes | yes | no | no | keepOwn |
+| no | yes | no | no | yes | no | yes | yes | keepOwn |
+| no | yes | no | no | yes | no | yes | no | keepOwn |
+| no | yes | no | no | yes | no | no | yes | keepOwn |
+| no | yes | no | no | yes | no | no | no | keepOwn |
+| no | yes | no | no | no | yes | yes | yes | keepOwn |
+| no | yes | no | no | no | yes | yes | no | keepOwn |
+| no | yes | no | no | no | yes | no | yes | keepOwn |
+| no | yes | no | no | no | yes | no | no | keepOwn |
+| no | yes | no | no | no | no | yes | yes | keepOwn |
+| no | yes | no | no | no | no | yes | no | keepOwn |
+| no | yes | no | no | no | no | no | yes | keepOwn |
+| no | yes | no | no | no | no | no | no | keepOwn |
+| no | no | yes | yes | yes | yes | yes | yes | keepOwn |
+| no | no | yes | yes | yes | yes | yes | no | keepOwn |
+| no | no | yes | yes | yes | yes | no | yes | keepOwn |
+| no | no | yes | yes | yes | yes | no | no | keepOwn |
+| no | no | yes | yes | yes | no | yes | yes | keepOwn |
+| no | no | yes | yes | yes | no | yes | no | keepOwn |
+| no | no | yes | yes | yes | no | no | yes | keepOwn |
+| no | no | yes | yes | yes | no | no | no | keepOwn |
+| no | no | yes | yes | no | yes | yes | yes | keepOwn |
+| no | no | yes | yes | no | yes | yes | no | keepOwn |
+| no | no | yes | yes | no | yes | no | yes | keepOwn |
+| no | no | yes | yes | no | yes | no | no | keepOwn |
+| no | no | yes | yes | no | no | yes | yes | keepOwn |
+| no | no | yes | yes | no | no | yes | no | keepOwn |
+| no | no | yes | yes | no | no | no | yes | keepOwn |
+| no | no | yes | yes | no | no | no | no | keepOwn |
+| no | no | yes | no | yes | yes | yes | yes | keepOwn |
+| no | no | yes | no | yes | yes | yes | no | keepOwn |
+| no | no | yes | no | yes | yes | no | yes | keepOwn |
+| no | no | yes | no | yes | yes | no | no | keepOwn |
+| no | no | yes | no | yes | no | yes | yes | keepOwn |
+| no | no | yes | no | yes | no | yes | no | keepOwn |
+| no | no | yes | no | yes | no | no | yes | keepOwn |
+| no | no | yes | no | yes | no | no | no | keepOwn |
+| no | no | yes | no | no | yes | yes | yes | keepOwn |
+| no | no | yes | no | no | yes | yes | no | keepOwn |
+| no | no | yes | no | no | yes | no | yes | keepOwn |
+| no | no | yes | no | no | yes | no | no | keepOwn |
+| no | no | yes | no | no | no | yes | yes | keepOwn |
+| no | no | yes | no | no | no | yes | no | keepOwn |
+| no | no | yes | no | no | no | no | yes | keepOwn |
+| no | no | yes | no | no | no | no | no | keepOwn |
+| no | no | no | yes | yes | yes | yes | yes | keepOwn |
+| no | no | no | yes | yes | yes | yes | no | keepOwn |
+| no | no | no | yes | yes | yes | no | yes | keepOwn |
+| no | no | no | yes | yes | yes | no | no | keepOwn |
+| no | no | no | yes | yes | no | yes | yes | keepOwn |
+| no | no | no | yes | yes | no | yes | no | keepOwn |
+| no | no | no | yes | yes | no | no | yes | keepOwn |
+| no | no | no | yes | yes | no | no | no | keepOwn |
+| no | no | no | yes | no | yes | yes | yes | keepOwn |
+| no | no | no | yes | no | yes | yes | no | keepOwn |
+| no | no | no | yes | no | yes | no | yes | keepOwn |
+| no | no | no | yes | no | yes | no | no | keepOwn |
+| no | no | no | yes | no | no | yes | yes | keepOwn |
+| no | no | no | yes | no | no | yes | no | keepOwn |
+| no | no | no | yes | no | no | no | yes | keepOwn |
+| no | no | no | yes | no | no | no | no | keepOwn |
+| no | no | no | no | yes | yes | yes | yes | keepOwn |
+| no | no | no | no | yes | yes | yes | no | keepOwn |
+| no | no | no | no | yes | yes | no | yes | keepOwn |
+| no | no | no | no | yes | yes | no | no | keepOwn |
+| no | no | no | no | yes | no | yes | yes | keepOwn |
+| no | no | no | no | yes | no | yes | no | keepOwn |
+| no | no | no | no | yes | no | no | yes | keepOwn |
+| no | no | no | no | yes | no | no | no | keepOwn |
+| no | no | no | no | no | yes | yes | yes | keepOwn |
+| no | no | no | no | no | yes | yes | no | keepOwn |
+| no | no | no | no | no | yes | no | yes | keepOwn |
+| no | no | no | no | no | yes | no | no | keepOwn |
+| no | no | no | no | no | no | yes | yes | keepOwn |
+| no | no | no | no | no | no | yes | no | keepOwn |
+| no | no | no | no | no | no | no | yes | keepOwn |
+| no | no | no | no | no | no | no | no | keepOwn |
+
+- reuse action: Mount an earlier receipt's bytes exactly when it is this owner's, of this cited file, in this object store and bucket, records the same SHA-256 and length, holds its bytes, and those bytes were read and hashed equal. A receipt of the same cited file, and so the same BLAKE3, holding bytes under another SHA-256 or length is a contradiction the completion refuses.
+
+| proposal kind | witness holds | unseen payload | settle proposal |
+| --- | --- | --- | --- |
+| mount | yes | yes | mount |
+| mount | yes | no | mount |
+| mount | no | yes | refresh |
+| mount | no | no | refresh |
+| own | yes | yes | refresh |
+| own | yes | no | own |
+| own | no | yes | refresh |
+| own | no | no | own |
+| keepOwn | yes | yes | own |
+| keepOwn | yes | no | own |
+| keepOwn | no | yes | own |
+| keepOwn | no | no | own |
+
+- settle proposal: Under its locks the completion re-reads what the proposal rested on. A mount needs its witness receipt still holding the proposed bytes. Keeping its own object needs every earlier payload it now finds to be one the proposal saw fail. Otherwise nothing is written and a new proposal is made.
+
+✓ **reuse iff verified local match**: An upload mounts an earlier receipt only on a verified match of every field of `reuseFields` that holds its bytes.
+
+`∀ (owner citedBlob objectStore bucket sha256 byteLength held verified : Bool), Proxiima.Citations.reuseAction owner citedBlob objectStore bucket sha256 byteLength held verified = Proxiima.Citations.ReuseAction.mount ↔ owner = true ∧ citedBlob = true ∧ objectStore = true ∧ bucket = true ∧ sha256 = true ∧ byteLength = true ∧ held = true ∧ verified = true`
+
+✓ **reuse stays in one owner store and file**: Reuse never crosses an owner, a cited file or an object store.
+
+`∀ (bucket sha256 byteLength held verified : Bool), Proxiima.Citations.reuseAction false true true bucket sha256 byteLength held verified ≠ Proxiima.Citations.ReuseAction.mount ∧ Proxiima.Citations.reuseAction true false true bucket sha256 byteLength held verified ≠ Proxiima.Citations.ReuseAction.mount ∧ Proxiima.Citations.reuseAction true true false bucket sha256 byteLength held verified ≠ Proxiima.Citations.ReuseAction.mount`
+
+✓ **a changed observation refreshes**: A payload committed since the proposal, or a witness gone since, refreshes: two uploads that both proposed their own object cannot both keep it unless one gives up on reuse.
+
+`∀ (witnessHolds unseenPayload : Bool), Proxiima.Citations.settleProposal Proxiima.Citations.ProposalKind.own witnessHolds true = Proxiima.Citations.ProposalSettlement.refresh ∧ Proxiima.Citations.settleProposal Proxiima.Citations.ProposalKind.mount false unseenPayload = Proxiima.Citations.ProposalSettlement.refresh`
+
+✓ **keeping the own object never refreshes**: A completion that keeps its own object never refreshes: an extra copy of the bytes, never a failed upload.
+
+`∀ (witnessHolds unseenPayload : Bool), Proxiima.Citations.settleProposal Proxiima.Citations.ProposalKind.keepOwn witnessHolds unseenPayload = Proxiima.Citations.ProposalSettlement.own`
 
 ## Composition
 
@@ -10466,6 +10789,40 @@ Causa — Memory
 ✓ **the last release owes once** (axioms: `propext`, `Quot.sound`): An object is owed exactly when its last claiming receipts leave, and once even when several leave together.
 
 `∀ (receipts : List Causa.Receipt) (leaves : Causa.Receipt → Bool) (key : Nat × Nat), (Causa.release receipts leaves).Nodup ∧ (key ∈ Causa.release receipts leaves ↔ (∃ r, r ∈ receipts ∧ leaves r = true ∧ r.key = key) ∧ ∀ (s : Causa.Receipt), s ∈ receipts → leaves s = false → s.key ≠ key)`
+
+- Definition **holds same file**: A completed receipt holding the same file as `p` in the same owner and store.
+
+- Definition **propose reuse**: The proposal made from the receipts the store sees: the first held payload of the file, else its own object.
+
+- Definition **settle reuse**: Settle `p` under the locks: a completed receipt is a replay and changes nothing; a mount needs a held payload with that mint; keeping its own object needs every held payload to be one the proposal saw fail. `none` is the refresh.
+
+- Definition **complete**: Complete with the proposal in hand, and on a refresh with a fresh one.
+
+- Definition **completion debt**: The debt a completion owes: its own object, once it mounted another payload.
+
+✓ **settle keeps identity** (axioms: `propext`, `Quot.sound`)
+
+`∀ {held : List Causa.Receipt} {p done : Causa.Receipt} {proposal : Causa.ReuseProposal}, Causa.settleReuse held p proposal = some done → done.id = p.id ∧ done.owner = p.owner ∧ done.store = p.store ∧ done.blob = p.blob ∧ (done.mint = p.mint ∨ ∃ r, r ∈ held ∧ r.owner = p.owner ∧ r.store = p.store ∧ r.mint = done.mint)`
+
+✓ **complete keeps identity** (axioms: `propext`, `Quot.sound`)
+
+`∀ (held : List Causa.Receipt) (p : Causa.Receipt) (proposal : Causa.ReuseProposal), have done := Causa.complete held p proposal; done.id = p.id ∧ done.owner = p.owner ∧ done.store = p.store ∧ done.blob = p.blob ∧ (done.mint = p.mint ∨ ∃ r, r ∈ held ∧ r.owner = p.owner ∧ r.store = p.store ∧ r.mint = done.mint)`
+
+✓ **two completions share one mint** (axioms: `propext`, `Classical.choice`, `Quot.sound`): Two pending uploads of one file by one owner into one store, with no payload yet, both proposing their own object: whichever completes first keeps its own, the second refreshes and mounts it. Both receipts remain, and they name one payload.
+
+`∀ (p₁ p₂ : Causa.Receipt), p₂.owner = p₁.owner → p₂.store = p₁.store → p₂.blob = p₁.blob → p₁.completed = false → p₂.completed = false → have first := Causa.complete [] p₁ (Causa.ReuseProposal.own []); have second := Causa.complete [first] p₂ (Causa.ReuseProposal.own []); first.id = p₁.id ∧ second.id = p₂.id ∧ first.completed = true ∧ second.completed = true ∧ second.mint = first.mint`
+
+✓ **a replayed completion changes nothing** (axioms: `propext`, `Classical.choice`, `Quot.sound`): A completion replayed on a completed receipt writes nothing and owes nothing.
+
+`∀ (held : List Causa.Receipt) (p : Causa.Receipt) (proposal : Causa.ReuseProposal), p.completed = true → Causa.complete held p proposal = p ∧ Causa.completionDebt p (Causa.complete held p proposal) = []`
+
+✓ **reuse adds no owner** (axioms: `propext`, `Quot.sound`): A completion mounts only a payload a receipt of the same owner already holds in the same store: reuse adds no owner to an object.
+
+`∀ (held : List Causa.Receipt) (p : Causa.Receipt) (proposal : Causa.ReuseProposal), (Causa.complete held p proposal).mint = p.mint ∨ ∃ r, r ∈ held ∧ r.owner = p.owner ∧ r.store = p.store ∧ r.mint = (Causa.complete held p proposal).mint`
+
+✓ **reuse keeps charges** (axioms: `propext`, `Quot.sound`): Reuse keeps what quota counts: the receipt's id, owner, store and cited file are those of a completion with its own object.
+
+`∀ (held : List Causa.Receipt) (p : Causa.Receipt) (proposal : Causa.ReuseProposal), have done := Causa.complete held p proposal; done.id = p.id ∧ done.owner = p.owner ∧ done.store = p.store ∧ done.blob = p.blob`
 
 Causa — Operators
 

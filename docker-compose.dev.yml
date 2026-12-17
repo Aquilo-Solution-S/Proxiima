@@ -76,6 +76,22 @@ services:
       timeout: 3s
       retries: 30
 
+  # A second endpoint for the S3 lane: a store configured for another
+  # endpoint than an upload's must not settle it. Its buckets are made by
+  # the test and kept nowhere.
+  s3-second:
+    image: rustfs/rustfs:1.0.0-beta.11@sha256:84ce557a0245a06a9aae5516f55ee0f007fca78d41df356f419306fdc0cb168c
+    environment:
+      RUSTFS_ACCESS_KEY: proxiima
+      RUSTFS_SECRET_KEY: proxiima-dev
+    ports:
+      - "127.0.0.1:${PROXIIMA_DEV_S3_SECOND_PORT:-9101}:9000"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -o /dev/null http://localhost:9000"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
   # Creates the dev bucket with versioning on — compliance erase
   # (`purge_owner_objects`) deletes every version, so a non-versioned bucket
   # would not exercise it.

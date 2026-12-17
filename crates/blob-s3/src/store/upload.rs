@@ -29,6 +29,10 @@ use super::transitions::{
 };
 use crate::error::BlobError;
 
+/// How many times one direct finish proposes again after finding its
+/// proposal stale.
+const REUSE_REFRESH_MAX: u32 = proxiima_core::ledger!(Proxiima.Citations.reuseRefreshMax);
+
 /// Retry a fresh transaction within the shared attempt budget after a transient
 /// conflict. Keep provider I/O outside the replayed operation.
 async fn with_retried_tx<T, F, Fut>(mut op: F) -> Result<T, BlobError>
@@ -70,7 +74,7 @@ enum AbortCommit {
     Decide(UploadStatus, u64, Vec<ColdPurgeEntry>),
 }
 
-enum ObjectReadError {
+pub(super) enum ObjectReadError {
     Missing,
     Other(BlobError),
 }
@@ -86,7 +90,7 @@ impl ObjectReadError {
 
 /// Read one bounded response and derive both digests, its true length, and
 /// the exact bytes used for a later conditional publication.
-async fn read_hashed_object(
+pub(super) async fn read_hashed_object(
     client: &aws_sdk_s3::Client,
     bucket: &str,
     key: &str,
@@ -457,6 +461,9 @@ impl CitedBlobStore {
         let row = self
             .load_upload_scoped(ctx.owner_scope(), &owner, upload_id)
             .await?;
+        // Before any read or publication: this store's client reaches only
+        // its own endpoint and bucket.
+        self.ensure_receipt_here(upload_id, &row.object_store, &row.bucket)?;
         if let Some(replay) = self
             .stage_entry_shortcut(ctx.owner_scope(), &owner, upload_id, &row)
             .await?
@@ -514,6 +521,8 @@ impl CitedBlobStore {
         let canonical_key = canonical_object_key(upload_id);
         // `Proxiima.Citations.stageSource`.
         let (canonical_key, etag) = if source_object_key == pending_key {
+            #[cfg(feature = "testkit")]
+            self.wait_if_publication_paused().await;
             let body = streamed.take_bytes();
             publish_canonical(
                 client,
@@ -531,18 +540,51 @@ impl CitedBlobStore {
             (source_object_key.clone(), source_etag)
         };
 
-        self.record_stage_locator(
-            ctx.owner_scope(),
-            &owner,
-            upload_id,
-            &row,
-            StageLocatorInput {
-                canonical_key,
-                etag,
-                streamed,
-            },
-        )
-        .await
+        let mut staged = self
+            .record_stage_locator(
+                ctx.owner_scope(),
+                &owner,
+                upload_id,
+                &row,
+                StageLocatorInput {
+                    canonical_key,
+                    etag,
+                    streamed,
+                },
+            )
+            .await?;
+        // Still inside the stage slot. A replay completes nothing.
+        if staged.already_completed.is_none() {
+            staged.reuse = self
+                .propose_reuse_in_slot(ctx.owner_scope(), &owner, upload_id)
+                .await?;
+        }
+        Ok(staged)
+    }
+
+    /// Propose again what the staged upload's completion attaches its
+    /// receipt to, in a stage slot of its own.
+    ///
+    /// # Errors
+    /// Returns `BlobError` when the upload is missing for `owner`, an
+    /// earlier receipt of its file records other bytes, or a database read
+    /// fails.
+    pub async fn propose_reuse(
+        &self,
+        ctx: &AuthzContext,
+        owner: OwnerId,
+        upload_id: &str,
+    ) -> Result<proxiima_core::storage_ports::ReuseProposal, BlobError> {
+        ensure_owner_write_access(ctx, &owner)?;
+        let upload_id = parse_opaque_identifier(upload_id)?;
+        // `Proxiima.ObjectMaintenance.stagesPerStore`.
+        let _slot = self
+            .stage_slots
+            .acquire()
+            .await
+            .map_err(|_| BlobError::State("stage slots closed".into()))?;
+        self.propose_reuse_in_slot(ctx.owner_scope(), &owner, upload_id)
+            .await
     }
 
     /// The row states a stage can answer before it touches the object store.
@@ -638,6 +680,7 @@ impl CitedBlobStore {
                 uploaded_at: OffsetDateTime::now_utc(),
             },
             already_completed: None,
+            reuse: proxiima_core::storage_ports::ReuseProposal::own_object(),
         };
         let decision = with_retried_tx(|| {
             self.commit_stage_locator(owner_scope, owner, upload_id, row, &staged.payload)
@@ -730,6 +773,20 @@ impl CitedBlobStore {
             if let Some(observed) =
                 super::rows::load_upload_optional_for_update(&mut tx, owner, upload_id).await?
             {
+                if observed.reused {
+                    // The receipt completed as a mount of an earlier payload
+                    // and gave this key up; its debt may have drained before
+                    // this stage's PUT landed. Owe what this stage published
+                    // again, under the key fence held here
+                    // (`Proxiima.ObjectMaintenance.owesAtEnd`).
+                    proxiima_storage_pg::access::upload_keys::owe_terminal_upload_keys_tx(
+                        &mut tx,
+                        &self.store_id,
+                        owner,
+                        upload_id,
+                    )
+                    .await?;
+                }
                 stage_locator_decision(observed.status, observed.blob_id, rows_affected)?
             } else {
                 tx.commit().await.map_err(BlobError::Db)?;
@@ -989,9 +1046,50 @@ impl CitedBlobStore {
     ) -> Result<(), BlobError> {
         ensure_owner_write_access(ctx, &owner)?;
         let upload_id = parse_opaque_identifier(upload_id)?;
-        let bucket =
-            with_retried_tx(|| self.commit_finish(ctx.owner_scope(), &owner, upload_id, blob_id))
-                .await?;
+        // A completed replay reads no proposal, so the first attempt proposes
+        // the upload's own object without reading anything; a pending row
+        // that finds an earlier payload refuses it as stale, and the store
+        // proposes from the rows (`Proxiima.Citations.settleProposal`).
+        let mut reuse = proxiima_core::storage_ports::ReuseProposal::own_object();
+        let mut refreshes = 0;
+        let bucket = loop {
+            match with_retried_tx(|| {
+                self.commit_finish(ctx.owner_scope(), &owner, upload_id, blob_id, &reuse)
+            })
+            .await
+            {
+                Ok(bucket) => break bucket,
+                Err(BlobError::Storage(StorageError::Refused {
+                    rule: StorageRule::ReuseProposalStale,
+                    detail,
+                })) => {
+                    // After the last refresh the upload keeps its own
+                    // object, which settles
+                    // (`Proxiima.Citations.keeping_the_own_object_never_refreshes`).
+                    reuse = match refreshes.cmp(&REUSE_REFRESH_MAX) {
+                        std::cmp::Ordering::Less => {
+                            let _slot = self
+                                .stage_slots
+                                .acquire()
+                                .await
+                                .map_err(|_| BlobError::State("stage slots closed".into()))?;
+                            self.propose_reuse_in_slot(ctx.owner_scope(), &owner, upload_id)
+                                .await?
+                        }
+                        std::cmp::Ordering::Equal => {
+                            proxiima_core::storage_ports::ReuseProposal::KeepOwn
+                        }
+                        std::cmp::Ordering::Greater => {
+                            return Err(BlobError::Storage(StorageError::Internal(format!(
+                                "a completion that kept its own object was refused: {detail}"
+                            ))));
+                        }
+                    };
+                    refreshes += 1;
+                }
+                Err(other) => return Err(other),
+            }
+        };
 
         // The pending transfer copy is expendable only after the transition
         // decision has been resolved. Replays run this too, so provider
@@ -1009,15 +1107,28 @@ impl CitedBlobStore {
         owner: &OwnerId,
         upload_id: Uuid,
         blob_id: Uuid,
+        reuse: &proxiima_core::storage_ports::ReuseProposal,
     ) -> Result<String, BlobError> {
         let mut tx = self.begin_owner_tx(owner_scope).await?;
-        let bucket = proxiima_storage_pg::access::upload_completion::complete_upload_in_tx(
-            &mut tx, owner, upload_id, blob_id,
+        let placed: Option<(String, String)> = sqlx::query_as(
+            "SELECT object_store, bucket FROM proxiima_core.blob_uploads
+              WHERE owner_id = $1 AND upload_id = $2",
+        )
+        .bind(owner.into_inner())
+        .bind(upload_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(BlobError::Db)?;
+        if let Some((object_store, bucket)) = placed {
+            self.ensure_receipt_here(upload_id, &object_store, &bucket)?;
+        }
+        let completion = proxiima_storage_pg::access::upload_completion::complete_upload_in_tx(
+            &mut tx, owner, upload_id, blob_id, reuse,
         )
         .await
         .map_err(BlobError::from)?;
         tx.commit().await.map_err(BlobError::Db)?;
-        Ok(bucket)
+        Ok(completion.bucket)
     }
 
     /// Abort a pending upload.

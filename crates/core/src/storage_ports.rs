@@ -42,7 +42,7 @@ pub use bundle::{StoragePorts, StoragePortsBuildError, StoragePortsBuilder};
 pub use cited_blob::{
     CitedBlobHeld, CitedBlobPort, CitedBlobService, CitedBlobStaged, CitedBlobUploadAborted,
     CitedBlobUploadCompleted, CitedBlobUploadHeader, CitedBlobUploadPrepared,
-    MAX_HELD_BLOB_DIGESTS,
+    MAX_HELD_BLOB_DIGESTS, ReuseProposal, VerifiedPayload,
 };
 pub use cited_blob_delivery::{
     AdmittedCitedBlobDelivery, CitedBlobDeliveryBindingError, CitedBlobDeliveryPermit,

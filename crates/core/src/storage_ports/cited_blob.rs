@@ -84,6 +84,125 @@ pub struct CitedBlobStaged {
     /// artefact is in the corpus under this id, and staging only retried
     /// cleanup of the expendable pending key. `None` on the first completion.
     pub already_completed: Option<uuid::Uuid>,
+    /// What the completing transaction is to attach the receipt to. A
+    /// completed replay writes nothing and does not read it.
+    pub reuse: ReuseProposal,
+}
+
+/// What the object store proposes the transaction that completes an upload
+/// attach its receipt to, decided before that transaction and checked again
+/// under its locks (`Proxiima.Citations.settleProposal`).
+///
+/// Reuse saves storage and never costs availability: an earlier payload
+/// that cannot be read, or reads other bytes, leaves the upload its own
+/// object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReuseProposal {
+    /// Mount the payload of an earlier upload of the same file by the same
+    /// owner in the same object store and bucket, read and hashed equal to
+    /// the staged bytes (`Proxiima.Citations.reuseAction`).
+    Mount(VerifiedPayload),
+    /// Keep the upload's own object. `failed` names, by the upload that
+    /// minted them, the earlier payloads whose bytes could not be read or
+    /// did not hash equal; the completion keeps its own object only while
+    /// every earlier payload it finds is one of them.
+    Own { failed: Vec<uuid::Uuid> },
+    /// Keep the upload's own object whatever the completion finds, and
+    /// never refresh (`Proxiima.Citations.keeping_the_own_object_never_refreshes`).
+    /// A store that does not reuse proposes it, and so does a completion
+    /// whose refreshes ran out: an extra copy of the bytes, never a failed
+    /// upload. A receipt of the file that records other bytes is still
+    /// refused.
+    KeepOwn,
+}
+
+impl ReuseProposal {
+    /// Keep the upload's own object, having seen no earlier payload. The
+    /// completing transaction refreshes it if it finds one.
+    #[must_use]
+    pub const fn own_object() -> Self {
+        Self::Own { failed: Vec::new() }
+    }
+
+    /// The canonical key of the payload a mount attaches to, which the
+    /// completing transaction fences beside the upload's own.
+    #[must_use]
+    pub fn mounted_key(&self) -> Option<String> {
+        match self {
+            Self::Mount(payload) => Some(crate::citations::uploaded_blob_object_key(payload.mint)),
+            Self::Own { .. } | Self::KeepOwn => None,
+        }
+    }
+}
+
+/// An earlier upload's payload whose bytes the object store read through
+/// to the end and hashed equal to a staged upload's: BLAKE3, SHA-256 and
+/// length. A row or a `HEAD` is not enough; only the reading store names
+/// one, and it names itself: the object store and bucket the read went to.
+/// The completing transaction settles the payload only on a receipt of
+/// that store and bucket, so bytes verified at one endpoint never stand in
+/// for an object another endpoint gives up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedPayload {
+    object_store: crate::ObjectStoreId,
+    bucket: String,
+    mint: uuid::Uuid,
+    witness: uuid::Uuid,
+    etag: Option<String>,
+}
+
+impl VerifiedPayload {
+    /// The payload minted by upload `mint`, read in `bucket` of
+    /// `object_store`, whose completed receipt `witness` the store found
+    /// claiming it, and the `etag` its read returned. Only the store that
+    /// read the bytes, configured for `object_store` and `bucket`, builds
+    /// one.
+    #[must_use]
+    pub const fn read_and_hashed(
+        object_store: crate::ObjectStoreId,
+        bucket: String,
+        mint: uuid::Uuid,
+        witness: uuid::Uuid,
+        etag: Option<String>,
+    ) -> Self {
+        Self {
+            object_store,
+            bucket,
+            mint,
+            witness,
+            etag,
+        }
+    }
+
+    /// The object store the verifying read went to.
+    #[must_use]
+    pub const fn object_store(&self) -> &crate::ObjectStoreId {
+        &self.object_store
+    }
+
+    /// The bucket the verifying read went to.
+    #[must_use]
+    pub fn bucket(&self) -> &str {
+        &self.bucket
+    }
+
+    /// The upload that minted the payload, whose canonical key holds it.
+    #[must_use]
+    pub const fn mint(&self) -> uuid::Uuid {
+        self.mint
+    }
+
+    /// The completed receipt found claiming the payload.
+    #[must_use]
+    pub const fn witness(&self) -> uuid::Uuid {
+        self.witness
+    }
+
+    /// The entity tag the verifying read returned.
+    #[must_use]
+    pub fn etag(&self) -> Option<&str> {
+        self.etag.as_deref()
+    }
 }
 
 /// Abort outcome; `aborted == false` means the upload had already
@@ -197,6 +316,33 @@ pub trait CitedBlobPort: Send + Sync {
         upload_id: &str,
         cited_object_id: uuid::Uuid,
     ) -> Result<(), StorageError>;
+
+    /// Propose again what a staged upload's completion is to attach its
+    /// receipt to, without staging again: the completing transaction found
+    /// the proposal [`stage_upload`](Self::stage_upload) returned stale
+    /// (`Proxiima.Citations.a_changed_observation_refreshes`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::ConstraintViolation`] when the upload is
+    /// absent for `owner` or contradicts an earlier receipt of its file, and
+    /// [`StorageError::Unavailable`] for database faults. An earlier payload
+    /// the object store cannot read is no error: the proposal keeps the
+    /// upload's own object. A store asked about an upload of another object
+    /// store or bucket refuses with [`StorageError::ConstraintViolation`]
+    /// before it reads anything.
+    ///
+    /// A store that does not reuse leaves this as it is, proposes
+    /// [`ReuseProposal::KeepOwn`] from [`stage_upload`](Self::stage_upload)
+    /// too, and so never refreshes.
+    async fn propose_reuse(
+        &self,
+        _authz: &AuthzContext,
+        _owner: OwnerId,
+        _upload_id: &str,
+    ) -> Result<ReuseProposal, StorageError> {
+        Ok(ReuseProposal::KeepOwn)
+    }
 
     /// Abort a pending upload; idempotent across replays and races.
     ///
@@ -381,6 +527,25 @@ impl CitedBlobService {
         self.port
             .finish_upload(authz, owner, upload_id, cited_object_id)
             .await
+    }
+
+    /// Delegated-capable reuse proposal entrypoint.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid/expired/foreign authority before forwarding backend
+    /// proposal errors.
+    pub async fn propose_reuse<A>(
+        &self,
+        authority: &A,
+        owner: OwnerId,
+        upload_id: &str,
+    ) -> Result<ReuseProposal, StorageError>
+    where
+        A: EngineAuthority + ?Sized,
+    {
+        let authz = self.operation_context(authority)?;
+        self.port.propose_reuse(authz, owner, upload_id).await
     }
 
     /// Delegated-capable abort entrypoint.

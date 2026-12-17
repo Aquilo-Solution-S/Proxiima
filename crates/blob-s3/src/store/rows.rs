@@ -20,6 +20,8 @@ use proxiima_core::CompletedBlobDigests;
 
 #[derive(Debug, Clone)]
 pub(super) struct UploadRow {
+    /// The store the upload was prepared in.
+    pub(super) object_store: String,
     pub(super) bucket: String,
     pub(super) object_key: String,
     pub(super) filename: String,
@@ -28,12 +30,16 @@ pub(super) struct UploadRow {
     pub(super) status: UploadStatus,
     pub(super) blob_id: Option<Uuid>,
     pub(super) expires_at: OffsetDateTime,
+    /// Completed as a mount of an earlier upload of the same file after
+    /// staging its own object here.
+    pub(super) reused: bool,
 }
 
 impl UploadRow {
     /// The one decoder of the columns both upload reads select.
     fn from_pg_row(row: &sqlx::postgres::PgRow) -> Result<Self, BlobError> {
         Ok(Self {
+            object_store: row.get("object_store"),
             bucket: row.get("bucket"),
             object_key: row.get("object_key"),
             filename: row.get("filename"),
@@ -42,6 +48,7 @@ impl UploadRow {
             status: row.get("status"),
             blob_id: row.get("blob_id"),
             expires_at: row.get("expires_at"),
+            reused: row.get("reused"),
         })
     }
 }
@@ -101,8 +108,8 @@ pub(super) async fn load_upload_optional_on_connection(
 ) -> Result<Option<UploadRow>, BlobError> {
     let owner_id = owner.into_inner();
     let row = sqlx::query(
-        "SELECT bucket, object_key, filename, mime, expected_byte_len, \
-                status, blob_id, expires_at \
+        "SELECT object_store, bucket, object_key, filename, mime, expected_byte_len, \
+                status, blob_id, expires_at, reused_here IS TRUE AS reused \
            FROM proxiima_core.blob_uploads \
           WHERE owner_id = $1 \
             AND upload_id = $2",
@@ -143,8 +150,8 @@ pub(super) async fn load_upload_optional_for_update(
 ) -> Result<Option<UploadRow>, BlobError> {
     let owner_id = owner.into_inner();
     let row = sqlx::query(
-        "SELECT bucket, object_key, filename, mime, expected_byte_len, \
-                status, blob_id, expires_at \
+        "SELECT object_store, bucket, object_key, filename, mime, expected_byte_len, \
+                status, blob_id, expires_at, reused_here IS TRUE AS reused \
            FROM proxiima_core.blob_uploads \
           WHERE owner_id = $1 \
             AND upload_id = $2 \
@@ -262,6 +269,7 @@ pub(super) async fn load_staged_payload_on_connection(
             uploaded_at,
         },
         already_completed: Some(blob_id),
+        reuse: proxiima_core::storage_ports::ReuseProposal::own_object(),
     })
 }
 

@@ -57,6 +57,9 @@ mod goal_publication;
 #[path = "blob_roundtrip_pg/fork_citation.rs"]
 mod fork_citation;
 
+#[path = "blob_roundtrip_pg/payload_reuse.rs"]
+mod payload_reuse;
+
 /// The transfer's registry-resolved legs, exactly as the engine assembles
 /// them. Passing a hand-built set here would test a registry production
 /// never sees.
@@ -184,6 +187,15 @@ impl CitedBlobPort for CountingBlobPort {
     ) -> Result<(), StorageError> {
         self.counters.finish_calls.fetch_add(1, Ordering::SeqCst);
         CitedBlobPort::finish_upload(&self.inner, authz, owner, upload_id, cited_object_id).await
+    }
+
+    async fn propose_reuse(
+        &self,
+        authz: &AuthzContext,
+        owner: OwnerId,
+        upload_id: &str,
+    ) -> Result<proxiima_core::storage_ports::ReuseProposal, StorageError> {
+        CitedBlobPort::propose_reuse(&self.inner, authz, owner, upload_id).await
     }
 
     async fn abort_upload(

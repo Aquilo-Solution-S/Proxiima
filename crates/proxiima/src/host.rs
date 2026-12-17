@@ -569,12 +569,13 @@ pub use proxiima_core::{AuthError, Credentials, OwnerScope, WriterAttribution, a
 pub use proxiima_core::{
     AuthorizedCitation, AuthorizedFactWrite, OperatorMaintenanceProof, WritePermit,
     fact_ingest::AuthorizedInlineCitedObject, fact_ingest::AuthorizedNodeLinks,
-    owner_inverse::EraseAuthorization, owner_inverse::ExportAuthorization,
-    owner_inverse::OwnerEraseContext, owner_inverse::OwnerExportContext,
-    storage_ports::EmbeddingWriteProof, storage_ports::GroupMovePermit,
-    storage_ports::MembershipEndpointAuthority, storage_ports::MembershipMemberAuthority,
-    storage_ports::MembershipWritePermit, storage_ports::OperatorWriteProof,
-    storage_ports::OwnerWritePermit, storage_ports::WriteAuthority,
+    fact_ingest::UploadSettlement, owner_inverse::EraseAuthorization,
+    owner_inverse::ExportAuthorization, owner_inverse::OwnerEraseContext,
+    owner_inverse::OwnerExportContext, storage_ports::EmbeddingWriteProof,
+    storage_ports::GroupMovePermit, storage_ports::MembershipEndpointAuthority,
+    storage_ports::MembershipMemberAuthority, storage_ports::MembershipWritePermit,
+    storage_ports::OperatorWriteProof, storage_ports::OwnerWritePermit,
+    storage_ports::WriteAuthority,
 };
 /// The memories a session read before it writes
 /// ([`AuthzContext::with_read_set`], #677): the set, one named memory, and
@@ -650,6 +651,7 @@ pub use proxiima_core::{
     storage_ports::CitedBlobService, storage_ports::CitedBlobStaged,
     storage_ports::CitedBlobUploadAborted, storage_ports::CitedBlobUploadCompleted,
     storage_ports::CitedBlobUploadHeader, storage_ports::CitedBlobUploadPrepared,
+    storage_ports::ReuseProposal, storage_ports::VerifiedPayload,
 };
 /// The Fact-with-citation write path: [`FactWriteCommand`],
 /// [`Engine::authorize_fact_with_citation`],

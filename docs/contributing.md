@@ -126,20 +126,23 @@ filters for the storage suites and the host boot test. Without the pooler URL,
 ### S3 integration tests
 
 Start the local S3 service on Compose port 9100 and initialize the versioned
-`proxiima-dev` bucket. Set the five S3 variables before running nextest.
+`proxiima-dev` bucket, and start the second endpoint on port 9101. Set the
+five S3 variables and the second endpoint before running nextest.
 
 ```sh
-docker compose -f docker-compose.dev.yml up -d --wait s3
+docker compose -f docker-compose.dev.yml up -d --wait s3 s3-second
 docker compose -f docker-compose.dev.yml --profile init run --rm s3-init
 export PROXIIMA_S3_ENDPOINT_URL=http://127.0.0.1:9100
 export PROXIIMA_S3_BUCKET=proxiima-dev
 export PROXIIMA_S3_REGION=us-east-1
 export PROXIIMA_S3_ACCESS_KEY_ID=proxiima
 export PROXIIMA_S3_SECRET_ACCESS_KEY=proxiima-dev
+export PROXIIMA_TEST_S3_SECOND_ENDPOINT_URL=http://127.0.0.1:9101
 cargo nextest run --workspace --all-targets --all-features --locked --run-ignored all
 ```
 
-If you set `PROXIIMA_DEV_S3_PORT`, use that port in the endpoint URL. Report
+If you set `PROXIIMA_DEV_S3_PORT` or `PROXIIMA_DEV_S3_SECOND_PORT`, use that
+port in the endpoint URL. Report
 a run without `--run-ignored all` as not running the S3 lane.
 
 ### Settings
@@ -156,6 +159,7 @@ a shipped host, so they are not on the operator page.
 | Setting | Purpose | Reader |
 |---|---|---|
 | `PROXIIMA_TEST_PG_URL` | admin URL of an owned test Postgres server | `pg-testkit` and the schema script fallback |
+| `PROXIIMA_TEST_S3_SECOND_ENDPOINT_URL` | a second S3 endpoint with the lane's credentials, for the test that a store at another endpoint cannot settle an upload | `blob-s3` S3 lane |
 | `PROXIIMA_TEST_PGBOUNCER_URL` | transaction-mode PgBouncer in front of the test server; the storage fixtures route serving pools through it | `pg-testkit` |
 | `PROXIIMA_PG_TESTKIT_CHILD` | child-process marker | `pg-testkit` split-template and admin URL tests |
 | `PROXIIMA_PG_TESTKIT_TEMPLATE` | template database name | `pg-testkit` split-template test |
@@ -163,6 +167,7 @@ a shipped host, so they are not on the operator page.
 | `PROXIIMA_SCALE_EMBEDDINGS`, `PROXIIMA_SCALE_QUERIES`, `PROXIIMA_SCALE_ERASE_MEMORIES` | size of the scale harness run ([operate](operate.md)) | `crates/storage-pg/tests/scale_run.rs` |
 | `PROXIIMA_DEV_POSTGRES_PORT` | host port of the Compose Postgres | `docker-compose.dev.yml` |
 | `PROXIIMA_DEV_S3_PORT` | host port of the Compose S3 store | `docker-compose.dev.yml` |
+| `PROXIIMA_DEV_S3_SECOND_PORT` | host port of the Compose second S3 endpoint | `docker-compose.dev.yml` |
 | `PROXIIMA_SCHEMA_PG_URL` | admin URL of the schema dump | `scripts/regen-schema-sql.sh` |
 | `PROXIIMA_PG_DUMP` | `pg_dump` command of the schema dump | `scripts/regen-schema-sql.sh` |
 | `PROXIIMA_RESET_CONFIRM` | reset confirmation token, spelled exactly `reset-my-dev-db` | `tools/dev-migrate --reset` (declared in its own `settings!` block) |

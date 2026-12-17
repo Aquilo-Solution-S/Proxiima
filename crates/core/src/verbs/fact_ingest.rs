@@ -340,15 +340,44 @@ pub enum AuthorizedCitation {
     /// on `(owner, schema, content_hash)`.
     Inline {
         object: Box<AuthorizedInlineCitedObject>,
-        /// The upload row completed atomically with this Fact; only the
-        /// Engine's upload verb sets it.
-        upload_completion: Option<Uuid>,
+        /// The upload row completed atomically with this Fact, and what its
+        /// receipt is proposed to attach to; only the Engine's upload verb
+        /// sets it.
+        upload_completion: Option<UploadSettlement>,
     },
     /// An already-stored cited object, by id. Storage checks its existence
     /// and owner in the transaction that writes the Fact. The citation is
     /// not receipt key material, so a receipt replay short-circuits before
     /// any citation is checked or written, as on the inline path.
     Reference(Uuid),
+}
+
+/// The upload an inline citation completes in the Fact's transaction, and
+/// the object store's proposal for its receipt
+/// (`Proxiima.Citations.settleProposal`). Only the Engine's upload verb
+/// makes one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UploadSettlement {
+    upload_id: Uuid,
+    reuse: crate::storage_ports::ReuseProposal,
+}
+
+impl UploadSettlement {
+    pub(crate) const fn new(upload_id: Uuid, reuse: crate::storage_ports::ReuseProposal) -> Self {
+        Self { upload_id, reuse }
+    }
+
+    /// The upload the Fact's transaction completes.
+    #[must_use]
+    pub const fn upload_id(&self) -> Uuid {
+        self.upload_id
+    }
+
+    /// What the completion is proposed to attach the receipt to.
+    #[must_use]
+    pub const fn reuse(&self) -> &crate::storage_ports::ReuseProposal {
+        &self.reuse
+    }
 }
 
 /// The index rows a node write is admitted to assert, resolved and
@@ -487,6 +516,19 @@ impl AuthorizedFactWrite {
     #[must_use]
     pub const fn citation(&self) -> &AuthorizedCitation {
         &self.citation
+    }
+
+    /// Replace the reuse proposal of the upload this write completes, after
+    /// its completion found the earlier one stale. A write that completes no
+    /// upload is unchanged.
+    pub(crate) fn refresh_upload_proposal(&mut self, reuse: crate::storage_ports::ReuseProposal) {
+        if let AuthorizedCitation::Inline {
+            upload_completion: Some(settlement),
+            ..
+        } = &mut self.citation
+        {
+            settlement.reuse = reuse;
+        }
     }
 
     /// Carry [`crate::engine::FactWrite::reobserve_if_displaced`] to storage.
