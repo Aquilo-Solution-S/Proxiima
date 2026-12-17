@@ -2863,10 +2863,8 @@ async fn discover_serves_2026_07_28_with_instructions() {
     assert_eq!(message["result"]["cacheScope"], "private", "{message}");
 }
 
-/// The call Centauri's direct forwarder sends a pack (aquilo
-/// `serve_forward/direct/mcp_wire.rs`, contract `serve-mcp-forward-v1`
-/// `mcpTransport`): one standalone `tools/call`, no `initialize`,
-/// `MCP-Protocol-Version: 2026-07-28`, SEP-2243 headers and the two
+/// A direct forward of one standalone `tools/call`, with no `initialize`,
+/// `MCP-Protocol-Version: 2026-07-28`, the SEP-2243 headers and the two
 /// required `_meta` keys. rmcp checks that `_meta` version against the
 /// handler's supported revisions, so a ceiling below `2026-07-28` would
 /// refuse every such call with -32022.

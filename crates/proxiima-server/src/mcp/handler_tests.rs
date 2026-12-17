@@ -261,8 +261,8 @@ fn trusted_auth(trusted_model_id: &str) -> AuthContext {
 /// Fails when an rmcp upgrade knows a revision newer than the one
 /// Proxiima serves: implement the new revision's server obligations
 /// (list cache hints, lifecycle, headers, errors), then raise
-/// `MAX_PROTOCOL_VERSION`. Admitting it by default is how AQS/aquilo#9484
-/// happened.
+/// `MAX_PROTOCOL_VERSION`. A newer revision is not admitted by default:
+/// this host would advertise a protocol it does not implement.
 #[test]
 fn the_protocol_ceiling_is_rmcps_newest_revision() {
     const IMPLEMENTED_REVISION: &str = proxiima_core::ledger!(Proxiima.Transport.maxMcpRevision);
