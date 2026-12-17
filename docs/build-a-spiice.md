@@ -269,8 +269,9 @@ catalogs, readers and writers. `retired_fact_surface(table)` resolves only
 declared inverse tables; stored table names alone grant no capability.
 Restore refuses a retired schema.
 
-The declaration performs no erase. The lifecycle and rollout order are
-defined in the [retired-Fact decision](https://git.aquilo-cloud.com/AQS/uniiverse/src/branch/factory/docs/decisions/2026-11-04-5213-a-retired-fact-is-erased-before-its-schema-is-dropped.md).
+The declaration performs no erase. A retired Fact schema's stored data must
+be erased before the schema is dropped; the rollout is in
+[Contributing](contributing.md#migrations).
 
 Each schema in the example contract declares kind,
 sidecar, search projection, embedding recipe, provenance, and transfer behavior.
