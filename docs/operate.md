@@ -279,6 +279,33 @@ debt for another store. The error names the configured store, the store found
 and the count: fix the `PROXIIMA_S3_*` settings, or drain that debt with
 `maintain-storage` configured for the store it names.
 
+An instance finishes an upload, or proposes what it may reuse, only for an
+upload of its own store and bucket. One configured for another endpoint or
+bucket is refused before it reads anything, so bytes verified at one
+endpoint never stand in for an object given up at another.
+
+### Upgrading to upload reuse
+
+From migration 0098 a completion can attach a repeated upload of a file to
+the payload its owner already holds in the same store, and mark the new
+receipt as reused ([`Proxiima.Citations.reuseAction`](ledger.md#citations)).
+A release before reuse does not read that mark. Its erase drops a reused
+receipt without owing the receipt's own canonical object and transfer key
+([`Proxiima.ObjectMaintenance.owesAtEnd`](ledger.md#objectmaintenance)), so
+bytes that a late stage or a presigned transfer puts there outlive the
+erase. Upgrade in two phases:
+
+1. Run readers, erasers and maintenance that know the mark everywhere
+   before any instance completes an upload with reuse. With the stock host,
+   that means stopping every earlier instance before a new one serves:
+   do not roll this release in beside an earlier one. A library host that
+   composes its own object store can first deploy with a store that
+   proposes `proxiima::ReuseProposal::KeepOwn`, which never reuses, and enable reuse
+   in a second rollout.
+2. Once one receipt is marked, never run an earlier release's erase or
+   maintenance against the database again, including binaries restored with
+   an older backup.
+
 ## Probes and shutdown
 
 With health endpoints enabled, anonymous `/healthz` is liveness and `/readyz`
@@ -553,9 +580,12 @@ does not replay table inserts.
 After restoring either store, run `proxiima-mcp maintain-blobs`. It reports
 missing referenced objects and unclaimed objects; it does not repair or delete
 them, with one exception. Every pending or completed upload row claims the
-canonical object its id implies, whatever key it records, so a staged upload's
-object is never an orphan. A canonical object that only an aborted or expired
-upload implies was put after that upload ended. The command owes it as purge
+canonical object of the upload that minted its bytes, whatever key it records,
+so a staged upload's object is never an orphan. A canonical object that only
+an aborted or expired upload implies was put after that upload ended, and one
+a completed upload gave up for an earlier copy of the same file
+([`Proxiima.ObjectMaintenance.claims`](ledger.md#objectmaintenance)) was put
+after its debt drained. The command owes it as purge
 debt and counts it as `newly-owed`, and the drain removes it. A canonical
 object that no row and no debt names is reported as an orphan and left in
 place. `maintain-blobs --sweep-unnamed-objects` also owes each such object
@@ -563,7 +593,10 @@ once it is older than a day (an owner import's lease), and the drain removes
 it: a placement the store applied after its import's lease was drained, or
 bytes whose rows were erased from PostgreSQL alone. Do not run the sweep
 after restoring PostgreSQL alone: it deletes every object uploaded since the
-restored point that is older than a day. Objects with purge
+restored point that is older than a day. A snapshot taken after a repeated
+upload completed holds the debt on its own object, and one taken before holds
+the pending upload; restoring both stores to the same point keeps either
+consistent. Objects with purge
 debt are reported as `owed` (the drain removes them), and transfer keys under
 `pending/` that no in-flight upload claims as `stale-transfers`. Restore
 missing objects from the backup, rerun reconciliation, and keep the restored

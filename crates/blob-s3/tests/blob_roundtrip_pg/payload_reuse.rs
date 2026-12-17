@@ -30,7 +30,7 @@ async fn receipts(pool: &sqlx::PgPool) -> Vec<Receipt> {
 
 /// Prepare, PUT and complete one upload of `body` named `filename` through
 /// the engine with `service`.
-async fn upload_with(
+pub(super) async fn upload_with(
     f: &Fixture,
     service: &CitedBlobService,
     ctx: &AuthzContext,
@@ -59,11 +59,16 @@ async fn upload_with(
     (Uuid::parse_str(&upload_id).expect("upload id"), completed)
 }
 
-fn service_of(store: &CitedBlobStore) -> CitedBlobService {
+pub(super) fn service_of(store: &CitedBlobStore) -> CitedBlobService {
     CitedBlobService::new(Arc::new(store.clone()))
 }
 
-async fn read_bytes(f: &Fixture, ctx: &AuthzContext, owner: OwnerId, cited: &str) -> Vec<u8> {
+pub(super) async fn read_bytes(
+    f: &Fixture,
+    ctx: &AuthzContext,
+    owner: OwnerId,
+    cited: &str,
+) -> Vec<u8> {
     f.store
         .open_verified(
             ctx,
@@ -310,13 +315,16 @@ async fn reuse_leaves_quota_unchanged() {
 
 /// A stage that proposes through `proposer`, which may differ from the
 /// store that stages, then blocks until `peers` stages have proposed, and
-/// counts the proposals made again. Refreshes may wait in rounds, and the
-/// next finish may fail after its completion committed.
+/// counts the proposals made again. A holding stage blocks a second time,
+/// so a peer can act on its proposal in between ([`Self::meet`]). Refreshes
+/// may wait in rounds, and the next finish may fail after its completion
+/// committed.
 pub(super) struct BarrierPort {
     inner: CitedBlobStore,
     proposer: CitedBlobStore,
     barrier: tokio::sync::Barrier,
     pub(super) refreshes: AtomicUsize,
+    hold: bool,
     /// Each round's last refresh, counted from the first, and its barrier.
     refresh_rounds: Vec<(usize, tokio::sync::Barrier)>,
     fail_next_finish: std::sync::atomic::AtomicBool,
@@ -329,9 +337,20 @@ impl BarrierPort {
             proposer,
             barrier: tokio::sync::Barrier::new(peers),
             refreshes: AtomicUsize::new(0),
+            hold: false,
             refresh_rounds: Vec::new(),
             fail_next_finish: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    pub(super) fn holding(mut self) -> Self {
+        self.hold = true;
+        self
+    }
+
+    /// Meet a stage at its barrier, as one of its `peers`.
+    pub(super) async fn meet(&self) {
+        self.barrier.wait().await;
     }
 
     /// Refreshes wait in rounds of `sizes`, each until all of its round
@@ -357,7 +376,7 @@ impl BarrierPort {
         !self.fail_next_finish.load(Ordering::SeqCst)
     }
 
-    fn service(self: &Arc<Self>) -> CitedBlobService {
+    pub(super) fn service(self: &Arc<Self>) -> CitedBlobService {
         CitedBlobService::new(self.clone())
     }
 }
@@ -385,6 +404,9 @@ impl CitedBlobPort for BarrierPort {
         staged.reuse =
             CitedBlobPort::propose_reuse(&self.proposer, authz, owner, upload_id).await?;
         self.barrier.wait().await;
+        if self.hold {
+            self.barrier.wait().await;
+        }
         Ok(staged)
     }
 

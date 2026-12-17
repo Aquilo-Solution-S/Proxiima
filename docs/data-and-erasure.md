@@ -118,6 +118,19 @@ same way. A server with an object store runs the sweep and the purge drain in
 its own process; a debt that keeps failing stays queued, never dropped, and is
 counted in the readiness answer (see [operate](operate.md)).
 
+An owner who uploads a file again into the same object store keeps one copy of
+its bytes. The new upload is its own receipt, with its own name, and it is
+charged as before. When the earlier copy reads back with the same digests and
+length, the transaction that completes the new upload mounts that copy and
+owes the new upload's own object, which the drain then removes. A copy that is
+missing, damaged or unreadable is not reused: the new upload keeps its own
+object. Reuse never crosses an owner, a cited file or an object store
+([`Proxiima.Citations.reuseAction`](ledger.md#citations)). Receipts that share
+a copy leave together with their file, so erasing one admission that cites
+the file keeps the copy for the others, and the last removal owes it once
+([`Proxiima.ObjectMaintenance.owesAtEnd`](ledger.md#objectmaintenance)).
+Copies made before this release stay separate until their references go.
+
 Each erased target leaves a payload-free, owner-free identity/kind witness.
 Retained source pins stay byte-for-byte. A pin or lineage edge to an erased
 memory renders as `erased target` for a reader who can read a memory that

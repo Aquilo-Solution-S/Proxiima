@@ -1797,3 +1797,149 @@ async fn the_owner_content_decision_refuses_cross_owner_and_cross_store_reuse() 
     stack.cleanup();
     result.expect("owner content decision binding");
 }
+
+/// Seed `owner`'s receipt for the file `seed` in `store`, reading
+/// `objects/<mint>`, with the blob it completes when the owner has none.
+async fn seed_receipt(
+    pool: &sqlx::PgPool,
+    owner: Uuid,
+    seed: u8,
+    store: &str,
+    upload_id: Uuid,
+    mint: Uuid,
+    reused_here: Option<bool>,
+) -> TestResult {
+    let blob_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO proxiima_core.blob (owner_id, schema_id, content_hash)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (owner_id, schema_id, content_hash)
+            DO UPDATE SET owner_id = EXCLUDED.owner_id
+         RETURNING blob_id",
+    )
+    .bind(owner)
+    .bind(UPLOADED_BLOB_SCHEMA_ID)
+    .bind(vec![seed; 32])
+    .fetch_one(pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO proxiima_core.blob_uploads
+             (upload_id, owner_id, bucket, object_store, object_key, filename, mime,
+              expected_byte_len, status, blob_id, sha256, etag, expires_at, completed_at,
+              content_hash, mounted_from_upload_id, reused_here)
+         VALUES ($1, $2, 'bucket', $3, $4, 'cited.pdf', 'application/pdf', 1,
+                 'completed', $5, $6, 'etag-1', now() + interval '1 hour', now(), $6, $7, $8)",
+    )
+    .bind(upload_id)
+    .bind(owner)
+    .bind(store)
+    .bind(format!("objects/{mint}"))
+    .bind(blob_id)
+    .bind(vec![seed; 32])
+    .bind((upload_id != mint).then_some(mint))
+    .bind(reused_here)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// The keys owed in `store`, sorted.
+async fn owed_in(pool: &sqlx::PgPool, store: &str) -> TestResult<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT object_key FROM proxiima_core.cold_purge_pending
+          WHERE object_store = $1 ORDER BY object_key",
+    )
+    .bind(store)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Read `owner`'s content, one cited file, and erase it through the route,
+/// leaving debts pending.
+async fn erase_every_file(
+    stack: &Stack,
+    client: &reqwest::Client,
+    base: &str,
+    owner: Uuid,
+) -> TestResult {
+    let bearer = stack.idp.bearer_content(owner, &[])?;
+    let (status, body) = owner_content_read(client, base, &bearer, None).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["cited_files"], 1, "{body}");
+    let decision = decision_of(&body);
+    let cutoff = cutoff_now().await;
+    let (status, body) =
+        owner_content_erase(client, base, &bearer, cutoff, &decision, None).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["outcome"], "erased", "{body}");
+    assert_eq!(body["objects_pending"], true, "{body}");
+    Ok(())
+}
+
+/// A person uploaded one file twice and the second receipt reuses the
+/// first's object; another person's receipt mounts that object, as a
+/// transfer's mount leaves it. Erasing the first person's content through
+/// the route owes each of their receipts' own keys and leaves the shared
+/// object to the surviving reference; erasing the second person's content
+/// then owes it once (`Proxiima.ObjectMaintenance.owesAtEnd`). The store is
+/// one this host does not serve, so the debts stay to be read.
+#[tokio::test]
+async fn the_owner_content_erase_leaves_a_shared_payload_to_its_last_reference() {
+    const STORE: &str = "s3:aws/bucket";
+    let stack = Stack::new().await;
+    migrated_app::migrate_app::<(SpiiceHost, proxiima_example::ExampleSpiice)>(
+        stack.database.platform_url(),
+    )
+    .await;
+    let result: TestResult = async {
+        let (running, base) = stack
+            .boot_app::<(SpiiceHost, proxiima_example::ExampleSpiice)>(&[])
+            .await?;
+        let client = reqwest::Client::new();
+        let person = stack.new_person().await?;
+        let survivor = stack.new_person().await?;
+        let (first, second, mount) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let admin_pool = sqlx::PgPool::connect(&stack.database.admin_url()).await?;
+        seed_receipt(&admin_pool, person, 44, STORE, first, first, None).await?;
+        seed_receipt(&admin_pool, person, 44, STORE, second, first, Some(true)).await?;
+        seed_receipt(&admin_pool, survivor, 44, STORE, mount, first, None).await?;
+        seed_cited_fact(&stack, &running, person, "shared", 44, Some(STORE)).await?;
+        let kept = seed_cited_fact(&stack, &running, survivor, "kept", 44, Some(STORE)).await?;
+
+        erase_every_file(&stack, &client, &base, person).await?;
+        let mut owed = vec![
+            format!("objects/{second}"),
+            format!("pending/{first}"),
+            format!("pending/{second}"),
+        ];
+        owed.sort();
+        assert_eq!(
+            owed_in(&admin_pool, STORE).await?,
+            owed,
+            "the shared object stays with its surviving reference"
+        );
+        let surviving: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM proxiima_core.blob_uploads WHERE upload_id = $1",
+        )
+        .bind(mount)
+        .fetch_one(&admin_pool)
+        .await?;
+        assert_eq!(surviving, 1, "the surviving receipt stays");
+        assert!(present(&stack, kept).await?, "the surviving Fact stays");
+
+        erase_every_file(&stack, &client, &base, survivor).await?;
+        owed.push(format!("objects/{first}"));
+        owed.sort();
+        assert_eq!(
+            owed_in(&admin_pool, STORE).await?,
+            owed,
+            "the last reference owes the shared object once"
+        );
+        admin_pool.close().await;
+
+        running.shutdown().await;
+        Ok(())
+    }
+    .await;
+    stack.cleanup();
+    result.expect("a shared payload through the content route");
+}

@@ -60,6 +60,9 @@ mod fork_citation;
 #[path = "blob_roundtrip_pg/payload_reuse.rs"]
 mod payload_reuse;
 
+#[path = "blob_roundtrip_pg/payload_reuse_boundaries.rs"]
+mod payload_reuse_boundaries;
+
 /// The transfer's registry-resolved legs, exactly as the engine assembles
 /// them. Passing a hand-built set here would test a registry production
 /// never sees.

@@ -164,7 +164,7 @@ impl Fixture {
         refusing
     }
 
-    fn deferred(&self) -> PgStorage {
+    pub(super) fn deferred(&self) -> PgStorage {
         self.pg
             .clone()
             .with_cold(Arc::new(DeferPurge(Arc::new(self.store.cold_store()))))
@@ -194,7 +194,7 @@ impl Fixture {
         .expect("read debts")
     }
 
-    async fn erase_owner_deferred(&self) {
+    pub(super) async fn erase_owner_deferred(&self) {
         let auth = EraseAuthorization::new_for_tests(OwnerEraseTarget::PersonalOwner {
             user_id: self.user,
             drop_event_id: "implied-keys".into(),
@@ -238,7 +238,7 @@ impl Fixture {
         .expect("source erase")
     }
 
-    async fn erase_source_deferred(&self, source: &str) {
+    pub(super) async fn erase_source_deferred(&self, source: &str) {
         let outcome = self.erase_source_with_deferred_purge(source).await;
         assert!(
             matches!(
@@ -253,6 +253,12 @@ impl Fixture {
     }
 
     async fn erase_series(&self, memory: proxiima_core::MemoryId) {
+        let owed = self.erase_series_owing(memory).await;
+        assert_eq!(owed.len(), 2, "{owed:?}");
+    }
+
+    /// Erase one series and return the objects the erase owes, sorted.
+    pub(super) async fn erase_series_owing(&self, memory: proxiima_core::MemoryId) -> Vec<String> {
         let context = proxiima_storage_pg::PgHostStateEraseContext::for_surfaces_for_tests(
             transfer_surfaces(),
         )
@@ -269,7 +275,9 @@ impl Fixture {
         .expect("series erase");
         tx.commit().await.expect("commit series erase");
         assert_eq!(erased, 1);
-        assert_eq!(plan.object_keys().len(), 2, "{:?}", plan.object_keys());
+        let mut owed = plan.object_keys();
+        owed.sort();
+        owed
     }
 
     pub(super) async fn finish(self) {
