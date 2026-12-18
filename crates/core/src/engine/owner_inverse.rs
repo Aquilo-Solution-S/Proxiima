@@ -178,7 +178,9 @@ impl Engine {
 
     /// Owner-agnostic embedding ANN health signals.
     ///
-    /// Requires system or owner-erase or operator-maintenance authority.
+    /// Requires a System context sealed by this engine's
+    /// [`crate::SystemAuthority`] or explicit operator-maintenance
+    /// authorization; owner-erase approval alone does not admit the read.
     ///
     /// # Errors
     ///
@@ -808,7 +810,9 @@ impl Engine {
     /// The purge queue's rows that still name `owner`: the objects an erase
     /// owes and the store has not yet deleted.
     ///
-    /// Requires system, owner-erase or operator-maintenance authority.
+    /// Requires a System context sealed by this engine's
+    /// [`crate::SystemAuthority`] or explicit operator-maintenance
+    /// authorization; owner-erase approval alone does not admit the read.
     ///
     /// # Errors
     ///
