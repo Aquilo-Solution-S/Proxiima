@@ -18,7 +18,7 @@ pub(crate) use route_revision::{
 };
 mod spaces;
 pub(crate) use spaces::{
-    RouteSpaces, embedding_coverage, enqueue_series_head_in_tx, purge_embedding_spaces,
+    RouteSpaces, embedding_coverage, enqueue_series_heads_in_tx, purge_embedding_spaces,
     purge_series_embedding_spaces_in_tx,
 };
 #[cfg(test)]

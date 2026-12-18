@@ -456,9 +456,10 @@ WITH vectors AS (
         (SELECT count(*) FROM heads)::bigint AS heads,
         (SELECT count(*) FROM jobs)::bigint AS jobs";
 
-/// A transfer's leg: after the series' rows moved to `owner_id`, drop its
-/// vectors, heads and jobs in spaces the destination's route does not name,
-/// a `processing` claim among them ([`JobsPurged::Series`]).
+/// A transfer's leg: after the rows of the series whose versions are `ts`
+/// moved to `owner_id`, drop their vectors, heads and jobs in spaces the
+/// destination's route does not name, a `processing` claim among them
+/// ([`JobsPurged::Series`]).
 pub(crate) async fn purge_series_embedding_spaces_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     owner_id: uuid::Uuid,
@@ -568,7 +569,7 @@ enum JobsPurged<'a> {
     /// records the claim's space as retired, so a schema evolution queues no
     /// successor there, and a later batch deletes the claim once it settled.
     Owner,
-    /// One transferred series' versions, a `processing` claim included: the
+    /// The transferred series' versions, a `processing` claim included: the
     /// claim stays fenced by the Owner and token it was taken under, so its
     /// publisher meets `Conflict` and drops its vector, and the destination,
     /// whose retired spaces a transfer does not record, keeps no job in a
@@ -601,14 +602,14 @@ async fn purge_jobs_in_tx(
     int_to_u64(jobs, "purged job")
 }
 
-/// Queue a series' hot head for every route space it has no vector in: a
-/// transfer's other leg, so the moved memory is embedded under the
-/// destination's route. A head under a non-embeddable schema, or one whose
-/// row is forgotten, queues nothing.
-pub(crate) async fn enqueue_series_head_in_tx(
+/// Queue the hot head of every series of `handles` for every route space it
+/// has no vector in: a transfer's other leg, so the moved memories are
+/// embedded under the destination's route. A head under a non-embeddable
+/// schema, or one whose row is forgotten, queues nothing.
+pub(crate) async fn enqueue_series_heads_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     owner_id: uuid::Uuid,
-    handle: uuid::Uuid,
+    handles: &[uuid::Uuid],
     route: RouteSpaces<'_>,
 ) -> Result<(), StorageError> {
     if route.spaces.is_empty() {
@@ -621,7 +622,7 @@ pub(crate) async fn enqueue_series_head_in_tx(
            FROM proxiima_core.memory_head mh
            JOIN proxiima_core.live_memory m ON m.handle = mh.handle AND m.t = mh.t
           CROSS JOIN unnest($3::text[], $4::smallint[]) AS r(model_id, dim)
-          WHERE mh.handle = $1
+          WHERE mh.handle = ANY($1::uuid[])
             AND mh.schema_id <> ALL($5::text[])
             AND NOT EXISTS (
                 SELECT 1
@@ -632,7 +633,7 @@ pub(crate) async fn enqueue_series_head_in_tx(
             )
          ON CONFLICT (owner_id, entity_id, model_id, dim) DO NOTHING",
     )
-    .bind(handle)
+    .bind(handles)
     .bind(owner_id)
     .bind(&models)
     .bind(&dims)

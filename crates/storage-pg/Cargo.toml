@@ -42,3 +42,4 @@ proxiima-pg-testkit = { path = "../pg-testkit" }
 sha2 = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 time = { workspace = true }
+tracing-subscriber = { workspace = true }

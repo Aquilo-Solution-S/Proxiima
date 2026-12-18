@@ -13,7 +13,7 @@ use super::upload_keys::{
 use crate::error::{map_err, with_bounded_retry};
 use crate::platform_scope::{MembershipRole, PgPlatformScope};
 use crate::verbs::fact_embeddings::{
-    RouteAdmission, RouteSpaces, admit_route_revision_tx, enqueue_series_head_in_tx,
+    RouteAdmission, RouteSpaces, admit_route_revision_tx, enqueue_series_heads_in_tx,
     purge_series_embedding_spaces_in_tx,
 };
 use proxiima_core::authz::AuthzVeto;
@@ -392,29 +392,14 @@ async fn move_group_rows(
     ensure_owner_row(tx.as_mut(), &to_owner).await?;
     let handles: Vec<uuid::Uuid> = moving.iter().map(|series| series.handle).collect();
     move_cited_objects(tx, surfaces, &handles, from_id, to_id).await?;
-    for series in &moving {
-        let locked = LockedSeries {
-            handle: series.handle,
-            ts: &series.ts,
-            head_t: series.head_t,
-        };
-        if !move_series_rows(tx, surfaces, locked, from_id, to_id, embeddings).await? {
-            return Err(StorageError::Retryable(
-                "a series left the group while the move held its owner fence".into(),
-            ));
-        }
-        counts.moved += 1;
+    if !move_series_rows(tx, surfaces, &moving, from_id, to_id, embeddings).await? {
+        return Err(StorageError::Retryable(
+            "a series left the group while the move held its owner fence".into(),
+        ));
     }
+    counts.moved = proxiima_core::count_u64(moving.len());
     route.persist(tx.as_mut()).await?;
     Ok(counts)
-}
-
-/// One series of a group, as the census read it under the group's fence.
-#[derive(Debug)]
-struct GroupSeries {
-    handle: uuid::Uuid,
-    head_t: uuid::Uuid,
-    ts: Vec<uuid::Uuid>,
 }
 
 /// Every series of `from_id` in handle order, split by
@@ -425,7 +410,7 @@ async fn group_series(
     tx: &mut Transaction<'_, Postgres>,
     surfaces: &OwnerSurfaces,
     from_id: uuid::Uuid,
-) -> Result<(Vec<GroupSeries>, GroupMoveCounts), StorageError> {
+) -> Result<(Vec<LockedSeries>, GroupMoveCounts), StorageError> {
     let rows: Vec<(uuid::Uuid, uuid::Uuid, String, Vec<uuid::Uuid>)> = sqlx::query_as(
         "SELECT h.handle, h.t, h.schema_id, array_agg(m.t ORDER BY m.t)
            FROM proxiima_core.memory_head h
@@ -449,7 +434,7 @@ async fn group_series(
         } else if linked.contains(&handle) {
             counts.linked_to_goal += 1;
         } else {
-            moving.push(GroupSeries { handle, head_t, ts });
+            moving.push(LockedSeries { handle, head_t, ts });
         }
     }
     Ok((moving, counts))
@@ -644,36 +629,54 @@ async fn transfer_memory_handle(
     move_cited_objects(tx, surfaces, std::slice::from_ref(&handle), from_id, to_id).await?;
     let series = LockedSeries {
         handle,
-        ts: &ts,
         head_t: expected_head_t,
+        ts,
     };
-    move_series_rows(tx, surfaces, series, from_id, to_id, embeddings).await
+    move_series_rows(
+        tx,
+        surfaces,
+        std::slice::from_ref(&series),
+        from_id,
+        to_id,
+        embeddings,
+    )
+    .await
 }
 
 /// One series whose versions `ts` and head `head_t` its caller holds still:
 /// a transfer by its handle and version locks, a group move by both
 /// owners' exclusive fences.
-#[derive(Debug, Clone, Copy)]
-struct LockedSeries<'a> {
+#[derive(Debug)]
+struct LockedSeries {
     handle: uuid::Uuid,
-    ts: &'a [uuid::Uuid],
     head_t: uuid::Uuid,
+    ts: Vec<uuid::Uuid>,
 }
 
-/// Move one series' rows from `from_id` to `to_id`, after its cited objects
-/// moved ([`move_cited_objects`]): its content, every generated leg, the
-/// head, its publication position and its embeddings. Returns `false` when
-/// the head compare-and-set finds the series gone from `from_id`, after legs
-/// that already wrote: the caller rolls back.
+/// Move the rows of every series of `series` from `from_id` to `to_id`,
+/// after their cited objects moved ([`move_cited_objects`]): their content,
+/// every generated leg, the heads, their publication positions and their
+/// embeddings. Each step is one statement over the whole set, so a group
+/// move costs the same round trips as a transfer of one series. Returns
+/// `false` when the head compare-and-set finds a series gone from `from_id`,
+/// after legs that already wrote: the caller rolls back.
 async fn move_series_rows(
     tx: &mut Transaction<'_, Postgres>,
     surfaces: &OwnerSurfaces,
-    series: LockedSeries<'_>,
+    series: &[LockedSeries],
     from_id: uuid::Uuid,
     to_id: uuid::Uuid,
     embeddings: RouteSpaces<'_>,
 ) -> Result<bool, StorageError> {
-    let LockedSeries { handle, ts, head_t } = series;
+    if series.is_empty() {
+        return Ok(true);
+    }
+    let handles: Vec<uuid::Uuid> = series.iter().map(|series| series.handle).collect();
+    let heads: Vec<uuid::Uuid> = series.iter().map(|series| series.head_t).collect();
+    let ts: Vec<uuid::Uuid> = series
+        .iter()
+        .flat_map(|series| series.ts.iter().copied())
+        .collect();
     // Order, and all of it load-bearing.
     //
     // The two dedupe surfaces run FIRST, the cited objects before this
@@ -694,79 +697,82 @@ async fn move_series_rows(
     // shape: a false persist rolls the whole thing back, which is why
     // `transfer_to_owner` and `move_group_to_personal` roll back rather than
     // commit on a `false`.
-    transfer_content_for_handle(tx, surfaces, handle, from_id, to_id).await?;
-    run_generated_transfer_legs(tx, surfaces, from_id, to_id, ts).await?;
-    if !persist_series_head_transfer(tx, handle, from_id, to_id, head_t).await? {
+    transfer_content_for_handles(tx, surfaces, &handles, from_id, to_id).await?;
+    run_generated_transfer_legs(tx, surfaces, from_id, to_id, &ts).await?;
+    if !persist_series_head_transfer(tx, &handles, &heads, from_id, to_id).await? {
         return Ok(false);
     }
-    // The series' publication position follows it, so the destination's
+    // The series' publication positions follow them, so the destination's
     // next capture continues above every position already handed out.
     sqlx::query(
         "UPDATE proxiima_core.publication_counter
             SET owner_id = $3
-          WHERE handle = $1 AND owner_id = $2",
+          WHERE handle = ANY($1::uuid[]) AND owner_id = $2",
     )
-    .bind(handle)
+    .bind(&handles)
     .bind(from_id)
     .bind(to_id)
     .execute(&mut **tx)
     .await
     .map_err(map_err)?;
     // `Proxiima.Embeddings.transferCoverage`. The vectors moved with the series, but they are the destination's
-    // only in spaces its route names: the rest go, and the head is queued
+    // only in spaces its route names: the rest go, and each head is queued
     // for each route space it has no vector in.
-    purge_series_embedding_spaces_in_tx(tx, to_id, embeddings.spaces.spaces(), ts).await?;
-    enqueue_series_head_in_tx(tx, to_id, handle, embeddings).await?;
+    purge_series_embedding_spaces_in_tx(tx, to_id, embeddings.spaces.spaces(), &ts).await?;
+    enqueue_series_heads_in_tx(tx, to_id, &handles, embeddings).await?;
     Ok(true)
 }
 
-/// The head compare-and-set that DECIDES whether the transfer happened.
+/// The head compare-and-set that DECIDES whether the transfer happened:
+/// each head of `handles` moves only while it is still `heads`' version
+/// under `from_id`.
 ///
 /// This is why `memory_head` is a declared bespoke transfer leg and not a
-/// generated one: `rows_affected` carries the question. Zero means either
-/// the head advanced under us — a retryable race — or the series left the
-/// owner entirely, which is the clean `false`. No generated
+/// generated one: `rows_affected` carries the question. Fewer heads than
+/// series means either a head advanced under us — a retryable race — or a
+/// series left the owner entirely, which is the clean `false`. No generated
 /// `UPDATE ... WHERE key = ANY($1)` can carry that question, and the two
 /// races that hang off the answer are the ones `owner_transfer.rs` pins.
 async fn persist_series_head_transfer(
     tx: &mut Transaction<'_, Postgres>,
-    handle: uuid::Uuid,
+    handles: &[uuid::Uuid],
+    heads: &[uuid::Uuid],
     from_id: uuid::Uuid,
     to_id: uuid::Uuid,
-    expected_head_t: uuid::Uuid,
 ) -> Result<bool, StorageError> {
-    let head = sqlx::query(
-        "UPDATE proxiima_core.memory_head
+    let moved = sqlx::query(
+        "UPDATE proxiima_core.memory_head h
             SET owner_id = $3
-          WHERE handle = $1 AND owner_id = $2 AND t = $4",
+           FROM unnest($1::uuid[], $4::uuid[]) AS s(handle, t)
+          WHERE h.handle = s.handle AND h.t = s.t AND h.owner_id = $2",
     )
-    .bind(handle)
+    .bind(handles)
     .bind(from_id)
     .bind(to_id)
-    .bind(expected_head_t)
+    .bind(heads)
     .execute(&mut **tx)
     .await
     .map_err(map_err)?;
-    if head.rows_affected() == 0 {
-        let owner_still_matches: bool = sqlx::query_scalar(
-            "SELECT EXISTS (
-                 SELECT 1 FROM proxiima_core.memory_head
-                  WHERE handle = $1 AND owner_id = $2
-             )",
-        )
-        .bind(handle)
-        .bind(from_id)
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(map_err)?;
-        if owner_still_matches {
-            return Err(StorageError::Retryable(
-                "series head advanced before transfer could persist".into(),
-            ));
-        }
-        return Ok(false);
+    if moved.rows_affected() == proxiima_core::count_u64(handles.len()) {
+        return Ok(true);
     }
-    Ok(true)
+    let owner_still_matches: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM proxiima_core.memory_head
+              WHERE handle = ANY($1::uuid[]) AND owner_id = $2
+         )",
+    )
+    .bind(handles)
+    .bind(from_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(map_err)?;
+    if owner_still_matches {
+        return Err(StorageError::Retryable(
+            "series head advanced before transfer could persist".into(),
+        ));
+    }
+    Ok(false)
 }
 
 /// ONE loop over the declarations, in table order.
@@ -1088,8 +1094,9 @@ pub(super) fn dedupe_lookup_sql(
     Ok(sql)
 }
 
-/// One referring column repointed from the old row to the new one,
-/// generated from the surface's declared `remaps`.
+/// One referring column repointed from old rows to new ones, generated from
+/// the surface's declared `remaps`: `$1` = the series' handles, `$2` and `$3`
+/// = each old row with the new row it becomes, in the same position.
 ///
 /// Scoped by `handle` and not by owner: the memory rows have not changed hands
 /// at this point in the transfer; they change hands in the generated re-home
@@ -1104,11 +1111,14 @@ fn remap_sql(entry: &str) -> Result<SqlText, StorageError> {
     let column = PgIdent::column(column)?;
     let mut sql = SqlText::new("UPDATE ");
     sql.push_ident(&table)
-        .push(" SET ")
+        .push(" AS r SET ")
         .push_ident(&column)
-        .push(" = $3 WHERE handle = ANY($1::uuid[]) AND ")
+        .push(
+            " = m.to_id FROM unnest($2::uuid[], $3::uuid[]) AS m(from_id, to_id) \
+             WHERE r.handle = ANY($1::uuid[]) AND r.",
+        )
         .push_ident(&column)
-        .push(" = $2");
+        .push(" = m.from_id");
     Ok(sql)
 }
 
@@ -1141,7 +1151,7 @@ async fn transfer_one_cited_blob(
     if let Some(dest_blob_id) = existing {
         if dest_blob_id != blob_id {
             mount_upload_rows(tx, to_id, dest_blob_id, source, MountedRows::BytesItLacks).await?;
-            remap_handle_refs(tx, remaps, handles, blob_id, dest_blob_id).await?;
+            remap_handle_refs(tx, remaps, handles, &[(blob_id, dest_blob_id)]).await?;
         }
         return Ok(());
     }
@@ -1152,11 +1162,11 @@ async fn transfer_one_cited_blob(
     }
 
     let dest_blob_id = mount_blob_for_destination(tx, to_id, source).await?;
-    remap_handle_refs(tx, remaps, handles, blob_id, dest_blob_id).await
+    remap_handle_refs(tx, remaps, handles, &[(blob_id, dest_blob_id)]).await
 }
 
-/// Repoint the referring columns of the series of `handles` from one row to
-/// another.
+/// Repoint the referring columns of the series of `handles` from each old
+/// row of `remapped` to the new row beside it.
 ///
 /// `remaps` IS the loop. The declaration lists the referring columns
 /// this crate can see; a column that points at the row by convention rather
@@ -1168,14 +1178,14 @@ async fn remap_handle_refs(
     tx: &mut Transaction<'_, Postgres>,
     remaps: &'static [&'static str],
     handles: &[uuid::Uuid],
-    from_id: uuid::Uuid,
-    to_id: uuid::Uuid,
+    remapped: &[(uuid::Uuid, uuid::Uuid)],
 ) -> Result<(), StorageError> {
+    let (old_ids, new_ids): (Vec<uuid::Uuid>, Vec<uuid::Uuid>) = remapped.iter().copied().unzip();
     for entry in remaps {
         sqlx::query(remap_sql(entry)?)
             .bind(handles)
-            .bind(from_id)
-            .bind(to_id)
+            .bind(&old_ids)
+            .bind(&new_ids)
             .execute(&mut **tx)
             .await
             .map_err(map_err)?;
@@ -1183,53 +1193,71 @@ async fn remap_handle_refs(
     Ok(())
 }
 
+/// The Content the series of `$1` under `$2` name, each with the
+/// destination `$3`'s row of the same schema and hash, minted where `$3`
+/// holds none, for every row that is not already `$3`'s.
+///
+/// The minted rows come back from the insert, the rows `$3` already held
+/// from the join: a statement reads the snapshot it started with, which
+/// holds no row its own insert wrote. No other writer adds Content for `$3`
+/// meanwhile, since every one holds `$3`'s owner fence and the transfer holds
+/// it exclusively.
+const CONTENT_REHOME_SQL: &str = "
+WITH series_content AS (
+     SELECT c.content_id, c.schema_id, c.content_hash
+       FROM proxiima_core.content c
+      WHERE c.content_id IN (
+                SELECT m.content_id
+                  FROM proxiima_core.memory_including_forgotten m
+                 WHERE m.handle = ANY($1::uuid[]) AND m.owner_id = $2
+                   AND m.content_id IS NOT NULL)
+ ),
+ minted AS (
+     INSERT INTO proxiima_core.content (owner_id, schema_id, content_hash)
+     SELECT DISTINCT $3::uuid, s.schema_id, s.content_hash
+       FROM series_content s
+     ON CONFLICT (owner_id, schema_id, content_hash) DO NOTHING
+     RETURNING content_id, schema_id, content_hash
+ ),
+ rehomed AS (
+     SELECT s.content_id AS old_id, COALESCE(m.content_id, d.content_id) AS new_id
+       FROM series_content s
+       LEFT JOIN minted m
+         ON m.schema_id = s.schema_id AND m.content_hash = s.content_hash
+       LEFT JOIN proxiima_core.content d
+         ON d.owner_id = $3 AND d.schema_id = s.schema_id AND d.content_hash = s.content_hash
+ )
+ SELECT old_id, new_id FROM rehomed WHERE old_id IS DISTINCT FROM new_id ORDER BY old_id";
+
 /// Re-home Content under the destination so `Memory.owner = Content.owner`
-/// after the transfer. Shared payloads stay on the origin owner; only this
-/// series is remapped.
-async fn transfer_content_for_handle(
+/// after the transfer: the series of `handles` name the destination's row of
+/// the same bytes instead of the source's, and a source row no memory names
+/// any more goes. Shared payloads stay on the origin owner; only these
+/// series are remapped.
+async fn transfer_content_for_handles(
     tx: &mut Transaction<'_, Postgres>,
     surfaces: &OwnerSurfaces,
-    handle: uuid::Uuid,
+    handles: &[uuid::Uuid],
     from_id: uuid::Uuid,
     to_id: uuid::Uuid,
 ) -> Result<(), StorageError> {
     let DedupeLeg { remaps, .. } = dedupe_leg(surfaces, CONTENT_SURFACE)?;
-    let rows: Vec<(uuid::Uuid, String, Vec<u8>)> = sqlx::query_as(
-        "SELECT DISTINCT c.content_id, c.schema_id, c.content_hash
-           FROM proxiima_core.content c
-           JOIN (
-                 SELECT DISTINCT content_id
-                   FROM proxiima_core.memory_including_forgotten
-                  WHERE handle = $1 AND owner_id = $2 AND content_id IS NOT NULL
-                ) series_content ON series_content.content_id = c.content_id
-          ORDER BY c.content_id",
-    )
-    .bind(handle)
-    .bind(from_id)
-    .fetch_all(&mut **tx)
-    .await
-    .map_err(map_err)?;
-    for (old_id, schema_id, hash) in rows {
-        let hash: [u8; 32] = hash
-            .try_into()
-            .map_err(|_| StorageError::Internal("content hash is not 32 bytes".into()))?;
-        let new_id = crate::verbs::content::ensure_content(tx, to_id, &schema_id, &hash).await?;
-        if new_id == old_id {
-            sqlx::query("UPDATE proxiima_core.content SET owner_id = $2 WHERE content_id = $1")
-                .bind(old_id)
-                .bind(to_id)
-                .execute(&mut **tx)
-                .await
-                .map_err(map_err)?;
-        } else {
-            // The same generated remap the blob arm runs, off `content`'s
-            // own declared `remaps`. No owner filter is needed: this runs
-            // BEFORE the generated re-home, so every row of the handle is
-            // still the source's.
-            remap_handle_refs(tx, remaps, std::slice::from_ref(&handle), old_id, new_id).await?;
-            crate::verbs::content::gc_unreferenced_content(tx, old_id).await?;
-        }
+    let remapped: Vec<(uuid::Uuid, uuid::Uuid)> = sqlx::query_as(CONTENT_REHOME_SQL)
+        .bind(handles)
+        .bind(from_id)
+        .bind(to_id)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(map_err)?;
+    if remapped.is_empty() {
+        return Ok(());
     }
+    // The same generated remap the blob arm runs, off `content`'s own
+    // declared `remaps`. No owner filter is needed: this runs BEFORE the
+    // generated re-home, so every row of the handles is still the source's.
+    remap_handle_refs(tx, remaps, handles, &remapped).await?;
+    let old_ids: Vec<uuid::Uuid> = remapped.iter().map(|(old_id, _)| *old_id).collect();
+    crate::verbs::content::gc_unreferenced_content_batch(tx, &old_ids).await?;
     Ok(())
 }
 
@@ -1404,8 +1432,9 @@ mod tests {
             remap_sql("memory.blob_id")
                 .expect("a remap generates")
                 .as_str(),
-            "UPDATE proxiima_core.memory SET blob_id = $3 \
-             WHERE handle = ANY($1::uuid[]) AND blob_id = $2"
+            "UPDATE proxiima_core.memory AS r SET blob_id = m.to_id \
+             FROM unnest($2::uuid[], $3::uuid[]) AS m(from_id, to_id) \
+             WHERE r.handle = ANY($1::uuid[]) AND r.blob_id = m.from_id"
         );
         assert!(
             remap_sql("blob_id").is_err(),

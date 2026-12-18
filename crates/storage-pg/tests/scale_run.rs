@@ -1,14 +1,14 @@
-//! Scale measurements: filtered vector search under owner scope, and
-//! whole-owner erase. Each test prints one JSON line and measures; it is not a
-//! benchmark gate.
+//! Scale measurements: filtered vector search under owner scope, whole-owner
+//! erase and whole-group move. Each test prints one JSON line and measures; it
+//! is not a benchmark gate.
 //!
-//! Both tests run SMALL by default (seconds), so the gates exercise the
+//! The tests run SMALL by default (seconds), so the gates exercise the
 //! harness and it cannot rot. The real scale run sets the size through the
 //! environment and runs outside the gates (nextest kills a test after 300 s):
 //!
 //! ```text
 //! PROXIIMA_SCALE_EMBEDDINGS=200000 PROXIIMA_SCALE_QUERIES=50 \
-//! PROXIIMA_SCALE_ERASE_MEMORIES=11000 \
+//! PROXIIMA_SCALE_ERASE_MEMORIES=11000 PROXIIMA_SCALE_GROUP_MOVE_MEMORIES=10000 \
 //!   cargo test -p proxiima-storage-pg --test scale_run --all-features \
 //!     -- --nocapture --test-threads=1
 //! ```
@@ -18,6 +18,7 @@
 //! | `PROXIIMA_SCALE_EMBEDDINGS` | 3000 | embeddings in the search corpus |
 //! | `PROXIIMA_SCALE_QUERIES` | 5 | queries per owner and tuning setting |
 //! | `PROXIIMA_SCALE_ERASE_MEMORIES` | 500 | Facts of the owner that is erased |
+//! | `PROXIIMA_SCALE_GROUP_MOVE_MEMORIES` | 500 | Facts of the group that is moved |
 //!
 //! The search vectors are SYNTHETIC: a few fixed cluster centers plus seeded
 //! noise, normalized. They are not text embeddings, so a recall figure here
@@ -766,6 +767,127 @@ async fn whole_owner_erase_lock_use_and_wall_time() -> TestResult {
             "max_connections": max_connections,
             "max_prepared_transactions": max_prepared_transactions,
             "nominal_lock_table_capacity": capacity,
+        })
+    );
+    Ok(())
+}
+
+// ---- test C: whole-group move ----------------------------------------------
+
+/// Counts the statements sqlx sends while it is the thread's subscriber.
+#[derive(Clone, Default)]
+struct Statements(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Statements {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _context: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if event.metadata().target() == "sqlx::query" {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// One move of a group of `memories` Facts, each with a vector in the space
+/// the caller's route names, into the caller's own space. Returns the
+/// statements the move sent and its wall time.
+async fn move_group_of(memories: usize) -> Result<(usize, u128), Box<dyn std::error::Error>> {
+    use proxiima_core::storage_ports::{GroupMovePermit, OwnerTransferPort as _};
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let (pg, _database) = fresh_pg("scale_run_group_move").await;
+    let admin = pg.pool_for_tests().clone();
+    let group_id = proxiima_core::GroupId::new(Uuid::now_v7());
+    let group = OwnerId::from(group_id);
+    proxiima_storage_pg::test_fixtures::create_group(&admin, group_id).await?;
+    let (caller, personal) = new_owner();
+    create_user(&admin, caller).await?;
+    let facts = seed_facts(&admin, group, memories, Shape::Plain).await?;
+    seed_embeddings(
+        &admin,
+        group,
+        &facts,
+        &mut Rng::new(CORPUS_SEED),
+        &centers(),
+    )
+    .await?;
+    let surfaces = OwnerSurfaces::for_registry(
+        &proxiima_core::SpiiceRegistry::new().freeze_or_panic_for_tests(),
+    );
+    let route = proxiima_core::WriteSpaces::new(
+        personal,
+        vec![EmbeddingSpace::new(MODEL, EmbeddingDim::D384)],
+        None,
+    );
+
+    let statements = Statements::default();
+    let counting =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(statements.clone()));
+    let started = Instant::now();
+    let counts = pg
+        .move_group_to_personal(
+            &GroupMovePermit::for_tests(group_id, caller),
+            &surfaces,
+            &route,
+            &|_| Ok(()),
+        )
+        .await?;
+    let wall_ms = started.elapsed().as_millis();
+    drop(counting);
+    assert_eq!(counts.moved, u64::try_from(memories)?, "every series moved");
+
+    let held: (i64, i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM proxiima_core.memory_including_forgotten WHERE owner_id = $1),
+                (SELECT count(*) FROM proxiima_core.memory_head WHERE owner_id = $1),
+                (SELECT count(*) FROM proxiima_core.embeddings WHERE owner_id = $1),
+                (SELECT count(*) FROM proxiima_core.embedding_heads WHERE owner_id = $1),
+                (SELECT count(*) FROM proxiima_core.embedding_jobs WHERE owner_id = $1)",
+    )
+    .bind(personal.into_inner())
+    .fetch_one(&admin)
+    .await?;
+    let moved = i64::try_from(memories)?;
+    assert_eq!(
+        held,
+        (moved, moved, moved, moved, 0),
+        "the caller holds every memory and its vector in the route's space, and owes no job"
+    );
+    let left: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM proxiima_core.memory_including_forgotten WHERE owner_id = $1)
+              + (SELECT count(*) FROM proxiima_core.embeddings WHERE owner_id = $1)",
+    )
+    .bind(group.into_inner())
+    .fetch_one(&admin)
+    .await?;
+    assert_eq!(left, 0, "the group keeps nothing");
+    Ok((
+        statements.0.load(std::sync::atomic::Ordering::Relaxed),
+        wall_ms,
+    ))
+}
+
+#[tokio::test]
+async fn whole_group_move_statements_and_wall_time() -> TestResult {
+    let memories = env_count("PROXIIMA_SCALE_GROUP_MOVE_MEMORIES", 500);
+    let tenth = (memories / 10).max(1);
+    let (small_statements, small_ms) = move_group_of(tenth).await?;
+    let (statements, wall_ms) = move_group_of(memories).await?;
+    assert_eq!(
+        statements, small_statements,
+        "the move sends {statements} statements for {memories} memories and \
+         {small_statements} for {tenth}: the count must not grow with the group"
+    );
+    println!(
+        "SCALE_RUN_GROUP_MOVE {}",
+        serde_json::json!({
+            "memories": memories,
+            "statements": statements,
+            "wall_ms": wall_ms,
+            "tenth_memories": tenth,
+            "statements_at_tenth": small_statements,
+            "wall_ms_at_tenth": small_ms,
         })
     );
     Ok(())
