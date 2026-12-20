@@ -213,22 +213,7 @@ impl PgSidecarRegistryFrozen {
     }
 
     /// Execute one declared step on the runner's already-held transaction.
-    ///
-    /// # Errors
-    ///
-    /// [`StorageError::Refused`] with
-    /// [`proxiima_core::StorageRule::ReadCommittedRequired`] when the
-    /// transaction is not `READ COMMITTED`, as
-    /// [`crate::begin_migration_transaction`] begins it.
-    ///
-    /// [`StorageError::Retryable`] when an embedding purge holds a source
-    /// Owner's route revision lock, a readiness read or Goal write holds a
-    /// source Goal head's lifecycle lock, or a Goal declaration holds a
-    /// source Goal Owner's relation lock: the caller rolls the whole transaction
-    /// back, which releases the table locks the step took, before it runs
-    /// the migration again. Another storage error when the typed migration
-    /// cannot be applied.
-    pub async fn run_schema_evolution(
+    pub(crate) async fn run_schema_evolution_in_tx(
         &self,
         transaction: &mut Transaction<'_, Postgres>,
         declaration: &SchemaEvolution,
@@ -238,12 +223,7 @@ impl PgSidecarRegistryFrozen {
 
     /// Flush completed-step data constraints while retaining the authority
     /// permits and deferred mode needed by the next migration step.
-    ///
-    /// # Errors
-    ///
-    /// Returns a storage error when a deferred data constraint cannot be
-    /// validated or restored.
-    pub async fn checkpoint_schema_evolution(
+    pub(crate) async fn checkpoint_schema_evolution_in_tx(
         &self,
         transaction: &mut Transaction<'_, Postgres>,
     ) -> Result<(), StorageError> {
@@ -254,14 +234,7 @@ impl PgSidecarRegistryFrozen {
     /// then ask the attached goal-head port about every Goal head the
     /// evolutions moved and run the rows it answers on `transaction`
     /// ([`Self::with_goal_heads`]).
-    ///
-    /// # Errors
-    ///
-    /// Returns a storage error when the mapping closure or activation state is invalid,
-    /// [`proxiima_core::StorageRule::GoalHeadRefused`] when the port refuses the moves,
-    /// or the store's error when the port's rows cannot be inserted. On `Err` the
-    /// caller rolls `transaction` back; it is not committed.
-    pub async fn finish_schema_evolutions(
+    pub(crate) async fn finish_schema_evolutions_in_tx(
         &self,
         transaction: &mut Transaction<'_, Postgres>,
     ) -> Result<(), StorageError> {

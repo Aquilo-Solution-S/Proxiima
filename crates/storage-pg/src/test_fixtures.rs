@@ -76,17 +76,14 @@ pub async fn ensure_core_template(vectors: VectorStorage) -> Result<String, sqlx
         let (_runtime_url, platform_url) = roles_for(&database, vectors).await?;
         pool.close().await;
         let mut connection = sqlx::PgConnection::connect(&platform_url).await?;
-        let mut transaction = proxiima_storage_pg::begin_migration_transaction(&mut connection)
+        let session = proxiima_storage_pg::PgMigrationSession::begin(&mut connection)
             .await
             .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
-        proxiima_storage_pg::run_core_schema(
-            &mut transaction,
-            proxiima_storage_pg::MissingMigrationPolicy::Reject,
-            vectors,
-        )
-        .await
-        .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
-        transaction.commit().await
+        let session = session
+            .run_core_schema(proxiima_storage_pg::MissingMigrationPolicy::Reject, vectors)
+            .await
+            .map_err(|refused| sqlx::Error::Protocol(refused.into_error().to_string()))?;
+        session.commit().await
     };
     match vectors {
         VectorStorage::Local => ensure_template(&template, build).await?,
@@ -101,7 +98,7 @@ pub async fn ensure_core_template(vectors: VectorStorage) -> Result<String, sqlx
 }
 
 /// Turn a store freshly installed from this tree into one at the previous
-/// head, the shape [`crate::run_core_migrations`] adopts: the column the
+/// head, the shape [`crate::PgMigrationSession::run_core_migrations`] adopts: the column the
 /// baseline dropped and the type a later migration dropped are back, the
 /// post-baseline confidence constraint, `embedding_jobs.retry_position`
 /// column/index changes, the Goal edit key space, the Goal evidence cleared
@@ -1766,6 +1763,19 @@ pub async fn create_external_origin(
         .map_err(|err| StorageError::Unavailable(err.to_string()))
 }
 
+/// Open an independent raw migration-scoped transaction for tests that run
+/// raw SQL directly. A live [`crate::PgMigrationSession`] has no raw exit.
+///
+/// # Errors
+///
+/// Refuses enforcing databases unless the migration connection has effective
+/// ownership of every application table and view and obeys `FORCE RLS` itself.
+pub async fn begin_migration_transaction_for_tests(
+    connection: &mut sqlx::PgConnection,
+) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, StorageError> {
+    crate::platform_scope::begin_migration_transaction_raw(connection).await
+}
+
 /// Install `schema.table` as a memory sidecar of `spiice_id`, keyed to the
 /// memory by `memory_key`, the way a spiice migration does
 /// (`proxiima_core.install_sidecar`): the foreign key, the surface row, the
@@ -1786,7 +1796,7 @@ pub async fn install_sidecar(
         .acquire()
         .await
         .map_err(|err| StorageError::Unavailable(err.to_string()))?;
-    let mut tx = crate::begin_migration_transaction(&mut conn).await?;
+    let mut tx = begin_migration_transaction_for_tests(&mut conn).await?;
     sqlx::query("SELECT proxiima_core.install_sidecar($1, $2, $3, memory_key => $4)")
         .bind(schema)
         .bind(table)

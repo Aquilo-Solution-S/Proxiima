@@ -889,52 +889,19 @@ async fn whitespace_around_the_parts_of_a_ledger_name_is_accepted() {
 }
 
 #[test]
-fn a_ledger_select_splices_the_resolved_quoted_name() {
-    let sql = |ledger: &str| super::ledger_select_sql(ledger).map(|s| s.as_str().to_owned());
-    let select = |table: &str| {
-        Some(format!(
-            "SELECT version, checksum, success FROM {table} ORDER BY version"
-        ))
-    };
-    for (ledger, table) in [
-        (
-            "public._sqlx_migrations_host",
-            "\"public\".\"_sqlx_migrations_host\"",
-        ),
-        ("public.\"Host\"", "\"public\".\"Host\""),
-        ("\"a\"\"b\"", "\"public\".\"a\"\"b\""),
-        (
-            "PUBLIC._SQLX_MIGRATIONS_HOST",
-            "\"public\".\"_sqlx_migrations_host\"",
-        ),
-        ("public . x", "\"public\".\"x\""),
-    ] {
-        assert_eq!(sql(ledger), select(table), "{ledger:?}");
+fn migrate_future_is_send() {
+    fn assert_send<T: Send>(_: T) {}
+    fn check(
+        pg: &proxiima_storage_pg::PgMigrationStorage,
+        sidecars: &proxiima_storage_pg::PgSidecarRegistryFrozen,
+    ) {
+        assert_send(super::run_core_and_spiice_migrations(
+            pg,
+            std::iter::empty(),
+            sidecars,
+        ));
     }
-    for ledger in ["a.b.c", "x y", "", "\"\""] {
-        assert_eq!(sql(ledger), None, "{ledger:?}");
-    }
-}
-
-#[test]
-fn a_create_schema_splices_the_resolved_quoted_name() {
-    let sql = |schema: &str| super::create_schema_sql(schema).map(|s| s.as_str().to_owned());
-    for (schema, quoted) in [
-        ("host", "\"host\""),
-        ("Host", "\"host\""),
-        ("\"My Schema\"", "\"My Schema\""),
-        ("\"Host\"", "\"Host\""),
-        ("\"a\"\"b\"", "\"a\"\"b\""),
-    ] {
-        assert_eq!(
-            sql(schema),
-            Some(format!("CREATE SCHEMA IF NOT EXISTS {quoted}")),
-            "{schema:?}"
-        );
-    }
-    for schema in ["a.b", "", "x y"] {
-        assert_eq!(sql(schema), None, "{schema:?}");
-    }
+    let _ = check;
 }
 
 #[test]

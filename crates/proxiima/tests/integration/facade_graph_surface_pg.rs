@@ -1886,19 +1886,21 @@ async fn composed_search_definition_application_rolls_back_with_transaction() {
     let stale = lexical_body(&platform).await;
     assert_ne!(stale, original);
 
-    let mut transaction = platform.begin().await.expect("definition transaction");
-    facade_sidecars()
-        .apply_search_definitions(&mut transaction)
+    let mut conn = platform.acquire().await.expect("platform connection");
+    let session = proxiima_storage_pg::PgMigrationSession::begin(&mut conn)
         .await
-        .expect("apply definitions in transaction");
-    let repaired_in_transaction: String =
-        sqlx::query_scalar("SELECT p.prosrc FROM pg_proc p WHERE p.oid = to_regprocedure($1)")
-            .bind(FACADE_LEXICAL_SIGNATURE)
-            .fetch_one(&mut *transaction)
-            .await
-            .expect("repaired body in transaction");
+        .expect("definition session");
+    let session = session
+        .apply_search_definitions(&facade_sidecars())
+        .await
+        .expect("apply definitions in session");
+    let (session, repaired_in_transaction) = session
+        .procedure_body_for_tests(FACADE_LEXICAL_SIGNATURE)
+        .await
+        .expect("repaired body in transaction");
     assert_ne!(repaired_in_transaction, stale);
-    transaction.rollback().await.expect("rollback definitions");
+    session.rollback().await.expect("rollback definitions");
+    drop(conn);
 
     assert_eq!(lexical_body(&platform).await, stale);
     platform.close().await;

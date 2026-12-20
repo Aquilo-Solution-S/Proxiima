@@ -18,15 +18,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use proxiima_core::{PgIdent, SqlText};
 use proxiima_core::{SchemaEvolution, StorageError};
 use proxiima_spiice::NamedMigrator;
-pub use proxiima_storage_pg::{MissingMigrationPolicy, VectorStorage};
 use proxiima_storage_pg::{
-    PgGoalHeadRegistration, PgMigrationStorage, PgSidecarRegistryFrozen, PgStorage,
-    core_migrator_for, ensure_core_ledger_compatible_on_connection_with_policy, is_core_ledger,
-    parse_ledger_name, parse_name_parts,
+    LedgerRow, PgGoalHeadRegistration, PgMigrationRefused, PgMigrationSession, PgMigrationStorage,
+    PgSidecarRegistryFrozen, PgStorage, core_migrator_for,
+    ensure_core_ledger_compatible_on_connection_with_policy, is_core_ledger, parse_ledger_name,
+    prepare_ledger as prepare_ledger_on_connection, read_ledger as read_ledger_on_connection,
 };
+pub use proxiima_storage_pg::{MissingMigrationPolicy, VectorStorage};
 use sqlx::migrate::{MigrateError, Migration};
 use sqlx::pool::PoolConnection;
 use sqlx::{Connection, PgConnection, PgPool, Postgres, Transaction};
@@ -1098,20 +1098,20 @@ async fn run_sources_on_connection(
         }
     }
     // `Proxiima.Migrations.schemaWork`. Generated Follows and search state are reconciled even with zero pending SQL.
-    let mut transaction = sync_owner_follows(conn, sidecars).await?;
-    sidecars
-        .apply_search_definitions(&mut transaction)
+    let session = sync_owner_follows(conn, sidecars).await?;
+    let session = session
+        .apply_search_definitions(sidecars)
         .await
-        .map_err(MigrationError::SearchDefinitions)?;
-    sidecars
-        .reinstall_owner_rls(&mut transaction)
+        .map_err(|refused| MigrationError::SearchDefinitions(refused.into_error()))?;
+    let session = session
+        .reinstall_owner_rls(sidecars)
         .await
-        .map_err(MigrationError::SidecarOwnerRls)?;
-    sidecars
-        .ensure_owner_rls(&mut transaction)
+        .map_err(|refused| MigrationError::SidecarOwnerRls(refused.into_error()))?;
+    let session = session
+        .ensure_owner_rls(sidecars)
         .await
-        .map_err(MigrationError::SidecarOwnerRls)?;
-    transaction.commit().await.map_err(execute_error)
+        .map_err(|refused| MigrationError::SidecarOwnerRls(refused.into_error()))?;
+    session.commit().await.map_err(execute_error)
 }
 
 /// Total attempts of the evolution transaction while an embedding purge
@@ -1143,13 +1143,14 @@ async fn run_evolution_sources(
     let schedule = schema_evolution_schedule(&source_refs, sidecars.schema_evolutions())?;
     let mut attempt = 1;
     loop {
-        let mut transaction = proxiima_storage_pg::begin_migration_transaction(&mut *conn)
+        let session = PgMigrationSession::begin(&mut *conn)
             .await
             .map_err(MigrationError::CorePreflight)?;
-        let result = evolve_sources(&mut transaction, sources, &schedule, sidecars, vectors).await;
-        let Err(err) = result else {
-            return transaction.commit().await.map_err(execute_error);
+        let refused = match evolve_sources(session, sources, &schedule, sidecars, vectors).await {
+            Ok(session) => return session.commit().await.map_err(execute_error),
+            Err(refused) => *refused,
         };
+        let (err, rollback) = refused.into_parts();
         if attempt >= ROUTE_LOCK_ATTEMPTS
             || !matches!(
                 err,
@@ -1158,58 +1159,75 @@ async fn run_evolution_sources(
         {
             return Err(err);
         }
-        transaction.rollback().await.map_err(execute_error)?;
+        rollback.map_err(execute_error)?;
         tracing::warn!(attempt, error = %err, "schema evolution waits for a held source lock; retrying");
         tokio::time::sleep(ROUTE_LOCK_BACKOFF * attempt).await;
         attempt += 1;
     }
 }
 
-async fn evolve_sources(
-    transaction: &mut Transaction<'_, Postgres>,
+fn boxed_refusal<E>(
+    refused: PgMigrationRefused<E>,
+    map: impl FnOnce(E) -> MigrationError,
+) -> Box<PgMigrationRefused<MigrationError>> {
+    Box::new(refused.map(map))
+}
+
+async fn evolve_sources<'c>(
+    session: PgMigrationSession<'c>,
     sources: &[NamedMigrator],
     schedule: &[&SchemaEvolution],
     sidecars: &PgSidecarRegistryFrozen,
     vectors: VectorStorage,
-) -> Result<(), MigrationError> {
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(MIGRATION_LOCK_KEY)
-        .execute(&mut **transaction)
+) -> Result<PgMigrationSession<'c>, Box<PgMigrationRefused<MigrationError>>> {
+    let mut session = session
+        .lock()
         .await
-        .map_err(execute_error)?;
+        .map_err(|refused| boxed_refusal(refused, execute_error))?;
     if sources.iter().any(|source| source.source() == CORE_SOURCE) {
-        proxiima_storage_pg::run_core_migrations(
-            transaction,
-            MissingMigrationPolicy::Allow,
-            vectors,
-        )
-        .await
-        .map_err(MigrationError::CorePreflight)?;
+        session = session
+            .run_core_migrations(MissingMigrationPolicy::Allow, vectors)
+            .await
+            .map_err(|refused| boxed_refusal(refused, MigrationError::CorePreflight))?;
     }
     // Core creates the ledger on a first install. Spiice ledgers derive their
     // shape from it, and their preparation belongs to this same transaction.
     for source in sources {
-        prepare_ledger(transaction.as_mut(), source).await?;
+        let table_name = source.migrator().table_name.as_ref();
+        let create_schemas = &source.migrator().create_schemas;
+        session = session
+            .prepare_ledger(table_name, create_schemas)
+            .await
+            .map_err(|refused| {
+                boxed_refusal(refused, |err| MigrationError::SpiiceLedgerPreparation {
+                    source: source.source(),
+                    err,
+                })
+            })?;
     }
     let mut applied = BTreeMap::<&'static str, i64>::new();
-    sidecars
-        .sync_owner_follows(transaction)
+    session = session
+        .sync_owner_follows(sidecars)
         .await
-        .map_err(MigrationError::SidecarOwnerRls)?;
+        .map_err(|refused| boxed_refusal(refused, MigrationError::SidecarOwnerRls))?;
     for evolution in schedule.iter().copied() {
         // check_lineup rejects duplicate versions across all source ledgers,
         // so this anchor identifies exactly one owning source.
         let Some(source) = sources.iter().find(|source| {
             source.source() != CORE_SOURCE && source.has_version(evolution.after_migration)
         }) else {
-            return Err(MigrationError::EvolutionAnchorMissing {
-                evolution_id: evolution.id,
-                after_migration: evolution.after_migration,
-            });
+            return Err(Box::new(
+                session
+                    .refuse(MigrationError::EvolutionAnchorMissing {
+                        evolution_id: evolution.id,
+                        after_migration: evolution.after_migration,
+                    })
+                    .await,
+            ));
         };
         let previous = applied.get(source.source()).copied().unwrap_or(i64::MIN);
-        run_source_range(
-            transaction,
+        session = run_source_range(
+            session,
             source,
             vectors,
             previous,
@@ -1217,52 +1235,52 @@ async fn evolve_sources(
         )
         .await?;
         applied.insert(source.source(), evolution.after_migration);
-        sidecars
-            .run_schema_evolution(transaction, evolution)
+        session = session
+            .run_schema_evolution(sidecars, evolution)
             .await
-            .map_err(MigrationError::SchemaEvolution)?;
-        sidecars
-            .checkpoint_schema_evolution(transaction)
+            .map_err(|refused| boxed_refusal(refused, MigrationError::SchemaEvolution))?;
+        session = session
+            .checkpoint_schema_evolution(sidecars)
             .await
-            .map_err(MigrationError::SchemaEvolution)?;
+            .map_err(|refused| boxed_refusal(refused, MigrationError::SchemaEvolution))?;
     }
-    sidecars
-        .finish_schema_evolutions(transaction)
+    session = session
+        .finish_schema_evolutions(sidecars)
         .await
-        .map_err(MigrationError::SchemaEvolution)?;
+        .map_err(|refused| boxed_refusal(refused, MigrationError::SchemaEvolution))?;
     // `Proxiima.SchemaEvolution.cutoverOrder`.
     for source in sources
         .iter()
         .filter(|source| source.source() != CORE_SOURCE)
     {
         let previous = applied.get(source.source()).copied().unwrap_or(i64::MIN);
-        run_source_range(transaction, source, vectors, previous, i64::MAX).await?;
+        session = run_source_range(session, source, vectors, previous, i64::MAX).await?;
     }
-    sidecars
-        .sync_owner_follows(transaction)
+    session = session
+        .sync_owner_follows(sidecars)
         .await
-        .map_err(MigrationError::SidecarOwnerRls)?;
-    sidecars
-        .apply_search_definitions(transaction)
+        .map_err(|refused| boxed_refusal(refused, MigrationError::SidecarOwnerRls))?;
+    session = session
+        .apply_search_definitions(sidecars)
         .await
-        .map_err(MigrationError::SearchDefinitions)?;
-    sidecars
-        .reinstall_owner_rls(transaction)
+        .map_err(|refused| boxed_refusal(refused, MigrationError::SearchDefinitions))?;
+    session = session
+        .reinstall_owner_rls(sidecars)
         .await
-        .map_err(MigrationError::SidecarOwnerRls)?;
-    sidecars
-        .ensure_owner_rls(transaction)
+        .map_err(|refused| boxed_refusal(refused, MigrationError::SidecarOwnerRls))?;
+    session
+        .ensure_owner_rls(sidecars)
         .await
-        .map_err(MigrationError::SidecarOwnerRls)
+        .map_err(|refused| boxed_refusal(refused, MigrationError::SidecarOwnerRls))
 }
 
-async fn run_source_range(
-    transaction: &mut Transaction<'_, Postgres>,
+async fn run_source_range<'c>(
+    session: PgMigrationSession<'c>,
     source: &NamedMigrator,
     _vectors: VectorStorage,
     lower_exclusive: i64,
     upper_inclusive: i64,
-) -> Result<(), MigrationError> {
+) -> Result<PgMigrationSession<'c>, Box<PgMigrationRefused<MigrationError>>> {
     let migrations = source.migrator();
     let selected = migrations
         .iter()
@@ -1272,7 +1290,7 @@ async fn run_source_range(
         .cloned()
         .collect::<Vec<_>>();
     if selected.is_empty() {
-        return Ok(());
+        return Ok(session);
     }
     let filtered = sqlx::migrate::Migrator {
         migrations: std::borrow::Cow::Owned(selected),
@@ -1282,24 +1300,23 @@ async fn run_source_range(
         table_name: migrations.table_name.clone(),
         create_schemas: migrations.create_schemas.clone(),
     };
-    filtered
-        .run_direct(None, transaction.as_mut(), false)
+    session
+        .run_migrator(&filtered)
         .await
-        .map_err(|error| source.run_error(error))
+        .map_err(|refused| boxed_refusal(refused, |error| source.run_error(error)))
 }
 
 async fn sync_owner_follows<'c>(
     conn: &'c mut PgConnection,
     sidecars: &PgSidecarRegistryFrozen,
-) -> Result<Transaction<'c, Postgres>, MigrationError> {
-    let mut transaction = proxiima_storage_pg::begin_migration_transaction(conn)
+) -> Result<PgMigrationSession<'c>, MigrationError> {
+    let session = PgMigrationSession::begin(conn)
         .await
         .map_err(MigrationError::SidecarOwnerRls)?;
-    sidecars
-        .sync_owner_follows(&mut transaction)
+    session
+        .sync_owner_follows(sidecars)
         .await
-        .map_err(MigrationError::SidecarOwnerRls)?;
-    Ok(transaction)
+        .map_err(|refused| MigrationError::SidecarOwnerRls(refused.into_error()))
 }
 
 /// Total attempts for one source when shared-catalog contention is the only
@@ -1328,12 +1345,14 @@ const CATALOG_CONTENTION_BACKOFF: Duration = Duration::from_millis(proxiima_core
 /// updated` (raised by Postgres' non-MVCC catalog update path).
 ///
 /// Retrying the whole source run is safe: each migration applies inside its
-/// own transaction together with its ledger row, so a failed run recorded
-/// nothing for the failing version, and the retry skips already-recorded
-/// versions and re-executes only the loser. A failed attempt also leaves this
-/// session's migrator advisory lock stacked (`run_direct` skips its unlock on
-/// error, and re-locking on retry stacks); that is contained because the
-/// facade never returns the migration connection to the pool.
+/// own savepoint together with its ledger row, and rolling back the outer
+/// session undoes every pending version applied in that attempt, so the next
+/// attempt re-executes all pending versions of the source from a clean ledger
+/// state. A `run_direct` failure leaves this session's migrator advisory lock
+/// stacked (`run_direct` skips its unlock on error, and re-locking on retry
+/// stacks), whereas a commit failure can follow a successful unlock; any
+/// stacked lock is contained because the facade never returns the migration
+/// connection to the pool.
 ///
 /// A spiice's ledger is checked against its lane ([`LedgerConflict`]) under
 /// the same lock, so no replica booting alongside changes it in between.
@@ -1345,62 +1364,68 @@ async fn run_source_with_contention_retry(
     let mut attempt = 1;
     loop {
         source.require_transactional()?;
-        let mut transaction = proxiima_storage_pg::begin_migration_transaction(conn)
+        let session = PgMigrationSession::begin(&mut *conn)
             .await
             .map_err(|error| {
                 source.run_error(MigrateError::Execute(sqlx::Error::Protocol(
                     error.to_string(),
                 )))
             })?;
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(MIGRATION_LOCK_KEY)
-            .execute(&mut *transaction)
+        let session = session
+            .lock()
             .await
-            .map_err(|error| source.run_error(MigrateError::Execute(error)))?;
-        if !is_core_ledger(&source.migrator().table_name) {
-            let recorded = ledger_versions(
-                &read_ledger(&mut transaction, source, &source.ledger(), false).await?,
-            );
+            .map_err(|refused| source.run_error(MigrateError::Execute(refused.into_error())))?;
+        let session = if is_core_ledger(&source.migrator().table_name) {
+            session
+        } else {
+            let ledger = source.ledger();
+            let (session, rows) = session
+                .ledger_rows(&ledger, false)
+                .await
+                .map_err(|refused| MigrationError::LedgerRead {
+                    source: source.source(),
+                    ledger,
+                    err: MigrateError::Execute(refused.into_error()),
+                })?;
+            let recorded = ledger_versions(&rows);
             if let Some(conflict) = ledger_conflict(&source.lane_versions(), &recorded) {
-                transaction
-                    .rollback()
-                    .await
-                    .map_err(|error| source.run_error(MigrateError::Execute(error)))?;
+                let (conflict, rollback) = session.refuse(conflict).await.into_parts();
+                rollback.map_err(|error| source.run_error(MigrateError::Execute(error)))?;
                 return Err(source.ledger_error(conflict));
             }
-        }
+            session
+        };
         if source.source() == CORE_SOURCE {
-            ensure_core_ledger_compatible_on_connection_with_policy(
-                &mut transaction,
-                MissingMigrationPolicy::Allow,
-            )
-            .await
-            .map_err(MigrationError::CorePreflight)?;
-            let rows = read_ledger(&mut transaction, source, &source.ledger(), true).await?;
-            unrecorded(&source.lane(), &rows).map_err(|err| source.run_error(err))?;
-            proxiima_storage_pg::run_core_migrations(
-                &mut transaction,
-                MissingMigrationPolicy::Allow,
-                vectors,
-            )
-            .await
-            .map_err(MigrationError::CorePreflight)?;
-            return transaction
+            let session = session
+                .ensure_core_ledger_compatible(MissingMigrationPolicy::Allow)
+                .await
+                .map_err(|refused| MigrationError::CorePreflight(refused.into_error()))?;
+            let ledger = source.ledger();
+            let (session, rows) = session
+                .ledger_rows(&ledger, true)
+                .await
+                .map_err(|refused| MigrationError::LedgerRead {
+                    source: source.source(),
+                    ledger,
+                    err: MigrateError::Execute(refused.into_error()),
+                })?;
+            if let Err(err) = unrecorded(&source.lane(), &rows) {
+                return Err(session.refuse(source.run_error(err)).await.into_error());
+            }
+            let session = session
+                .run_core_migrations(MissingMigrationPolicy::Allow, vectors)
+                .await
+                .map_err(|refused| MigrationError::CorePreflight(refused.into_error()))?;
+            return session
                 .commit()
                 .await
                 .map_err(|err| source.run_error(MigrateError::Execute(err)));
         }
-        let result = source
-            .migrator()
-            .run_direct(None, &mut *transaction, false)
-            .await;
-        let result = match result {
-            Ok(()) => transaction.commit().await.map_err(MigrateError::Execute),
-            Err(error) => {
-                transaction
-                    .rollback()
-                    .await
-                    .map_err(|error| source.run_error(MigrateError::Execute(error)))?;
+        let result = match session.run_migrator(source.migrator()).await {
+            Ok(session) => session.commit().await.map_err(MigrateError::Execute),
+            Err(refused) => {
+                let (error, rollback) = refused.into_parts();
+                rollback.map_err(|error| source.run_error(MigrateError::Execute(error)))?;
                 Err(error)
             }
         };
@@ -1456,125 +1481,27 @@ fn is_shared_catalog_contention(err: &MigrateError) -> bool {
         )
 }
 
-/// `CREATE SCHEMA IF NOT EXISTS` for a `create_schemas` entry, which is one
-/// identifier part in Postgres' spelling rules. `None` for a spelling that is
-/// not one such part.
-fn create_schema_sql(schema: &str) -> Option<SqlText> {
-    let [part] = <[String; 1]>::try_from(parse_name_parts(schema)?).ok()?;
-    let mut sql = SqlText::new("CREATE SCHEMA IF NOT EXISTS ");
-    sql.push_ident(&PgIdent::quoted(&part).ok()?);
-    Some(sql)
-}
-
-/// Prepare a spiice's own ledger before its migrator first reads it: create
-/// it and leave it read-only for every role but its owner. Runs on every migration
-/// run; every step is idempotent. Core's ledger, which `SQLx` creates on
-/// core's first run, gets the read-only step alone, after core migrates.
-///
-/// - Serialized. Pods booting together race on `CREATE SCHEMA`, `CREATE
-///   TABLE` (`pg_type` unique index) and the ledger's ACL ("tuple
-///   concurrently updated"), all before `SQLx`'s own migrator lock; the
-///   transaction takes [`MIGRATION_LOCK_KEY`] first.
-/// - Read-only. The platform role's default privileges hand every new
-///   table's DML to the runtime role, and a runtime role that can delete a
-///   ledger row makes the next boot re-run that migration — a destructive
-///   baseline included. Every non-owner INSERT/UPDATE/DELETE/TRUNCATE grant
-///   on the ledger is revoked (`CASCADE`, so grants passed on go too); SELECT
-///   stays. A role that owns the ledger then refuses the boot if any such
-///   grant is left; one that does not can revoke only what it granted.
-// `Proxiima.Migrations.ledgerProtection`
+/// Prepare a spiice's own ledger (or tighten core's) in its own transaction,
+/// mapping database errors to [`MigrationError::SpiiceLedgerPreparation`].
 async fn prepare_ledger(
     conn: &mut PgConnection,
     source: &NamedMigrator,
 ) -> Result<(), MigrationError> {
-    let table_name = source.migrator().table_name.clone();
-    let map_err = |err: sqlx::Error| MigrationError::SpiiceLedgerPreparation {
+    prepare_ledger_on_connection(
+        conn,
+        source.migrator().table_name.as_ref(),
+        &source.migrator().create_schemas,
+    )
+    .await
+    .map_err(|err| MigrationError::SpiiceLedgerPreparation {
         source: source.source(),
         err,
-    };
-    let mut tx = conn.begin().await.map_err(map_err)?;
-    // Prepare the ledger under the same lock as the run and read snapshots.
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(MIGRATION_LOCK_KEY)
-        .execute(tx.as_mut())
-        .await
-        .map_err(map_err)?;
-    let schemas = if is_core_ledger(&table_name) {
-        &[][..]
-    } else {
-        &source.migrator().create_schemas[..]
-    };
-    for schema in schemas {
-        // The entry is resolved by Postgres' identifier rules and spliced
-        // quoted, so any spelling the parser reads names the schema it names
-        // in SQL.
-        let create = create_schema_sql(schema).ok_or_else(|| {
-            map_err(sqlx::Error::Protocol(format!(
-                "unreadable schema name: {schema:?}"
-            )))
-        })?;
-        sqlx::query(create)
-            .execute(tx.as_mut())
-            .await
-            .map_err(map_err)?;
-    }
-    sqlx::query("SELECT set_config('proxiima.spiice_ledger', $1, true)")
-        .bind(&table_name)
-        .execute(tx.as_mut())
-        .await
-        .map_err(map_err)?;
-    sqlx::query(PREPARE_LEDGER)
-        .execute(tx.as_mut())
-        .await
-        .map_err(map_err)?;
-    tx.commit().await.map_err(map_err)
+    })
 }
 
-/// `pg_advisory_xact_lock` key taken first in every transaction this module
-/// opens — each source's run and each ledger's preparation: ASCII
-/// `proxmigr`, beside `runtime_grants`' `proxgrnt`. `SQLx`'s own migrator lock
-/// is session-level and released inside `run_direct`, before the enclosing
-/// transaction commits; alone, it let a replica booting alongside read the
-/// ledger before the first one's rows were visible and re-apply them
-/// (`schema "proxiima_core" already exists`). The wait is bounded by
-/// [`DEFAULT_LOCK_TIMEOUT`], as `SQLx`'s is.
+/// `pg_advisory_lock` key taken by [`SessionLock`]: ASCII `proxmigr`, beside
+/// `runtime_grants`' `proxgrnt`. The wait is bounded by [`DEFAULT_LOCK_TIMEOUT`].
 const MIGRATION_LOCK_KEY: i64 = proxiima_core::ledger!(Proxiima.Migrations.lockKey);
-
-/// [`prepare_ledger`]'s statement. The ledger name arrives through a
-/// transaction-local setting, so the statement text is fixed; it is the
-/// spiice migrator's compiled-in table name, interpolated as `SQLx` itself
-/// interpolates it in `ensure_migrations_table`.
-const PREPARE_LEDGER: &str = r"DO $prepare_ledger$
-DECLARE
-    ledger text := current_setting('proxiima.spiice_ledger');
-    ledger_oid regclass;
-    grantee oid;
-BEGIN
-    IF to_regclass('public._sqlx_migrations') IS NULL THEN
-        RAISE EXCEPTION 'core ledger public._sqlx_migrations is missing; core migrates first';
-    END IF;
-    IF to_regclass(ledger) IS DISTINCT FROM 'public._sqlx_migrations'::regclass THEN
-        EXECUTE format('CREATE TABLE IF NOT EXISTS %s (LIKE public._sqlx_migrations INCLUDING ALL)', ledger);
-    END IF;
-    ledger_oid := ledger::regclass;
-    FOR grantee IN
-        SELECT DISTINCT acl.grantee
-          FROM pg_class AS c, aclexplode(c.relacl) AS acl
-         WHERE c.oid = ledger_oid AND acl.grantee <> c.relowner
-           AND acl.privilege_type IN ('INSERT', 'UPDATE', 'DELETE', 'TRUNCATE')
-    LOOP
-        EXECUTE format('REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON %s FROM %s CASCADE', ledger_oid,
-            CASE WHEN grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(grantee)) END);
-    END LOOP;
-    IF EXISTS (SELECT 1
-                 FROM pg_class AS c, aclexplode(c.relacl) AS acl
-                WHERE c.oid = ledger_oid AND pg_has_role(c.relowner, 'USAGE')
-                  AND acl.grantee <> c.relowner
-                  AND acl.privilege_type IN ('INSERT', 'UPDATE', 'DELETE', 'TRUNCATE')) THEN
-        RAISE EXCEPTION 'migration ledger % is still writable by a role other than its owner', ledger_oid;
-    END IF;
-END
-$prepare_ledger$";
 
 /// What the migration runner reads of a [`NamedMigrator`]: its errors, its
 /// ledger and the lane it applies. Private to the runner.
@@ -1704,27 +1631,6 @@ impl std::fmt::Display for LedgerIdentity {
     }
 }
 
-/// `SELECT` of a ledger's rows. The spelling is resolved by
-/// [`parse_ledger_name`] and spliced quoted. `None` for a spelling it does
-/// not read.
-fn ledger_select_sql(ledger: &str) -> Option<SqlText> {
-    let (schema, table) = parse_ledger_name(ledger)?;
-    let mut sql = SqlText::new("SELECT version, checksum, success FROM ");
-    sql.push_ident(&PgIdent::quoted(&schema).ok()?)
-        .push(".")
-        .push_ident(&PgIdent::quoted(&table).ok()?)
-        .push(" ORDER BY version");
-    Some(sql)
-}
-
-/// One row of a migration ledger, as `SQLx` writes it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct LedgerRow {
-    version: i64,
-    checksum: Vec<u8>,
-    success: bool,
-}
-
 fn ledger_versions(rows: &[LedgerRow]) -> Vec<i64> {
     rows.iter().map(|row| row.version).collect()
 }
@@ -1743,40 +1649,13 @@ async fn read_ledger(
     ledger: &str,
     may_be_absent: bool,
 ) -> Result<Vec<LedgerRow>, MigrationError> {
-    let read_error = |err| MigrationError::LedgerRead {
-        source: source.source(),
-        ledger: ledger.to_owned(),
-        err: MigrateError::Execute(err),
-    };
-    if may_be_absent {
-        let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
-            .bind(ledger)
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(read_error)?;
-        if !exists {
-            return Ok(Vec::new());
-        }
-    }
-    // The migrator's table name is resolved by Postgres' identifier rules and
-    // spliced quoted; a spelling the parser does not read is refused.
-    let select = ledger_select_sql(ledger).ok_or_else(|| {
-        read_error(sqlx::Error::Protocol(format!(
-            "unreadable ledger name: {ledger:?}"
-        )))
-    })?;
-    let rows: Vec<(i64, Vec<u8>, bool)> = sqlx::query_as(select)
-        .fetch_all(&mut *conn)
+    read_ledger_on_connection(conn, ledger, may_be_absent)
         .await
-        .map_err(read_error)?;
-    Ok(rows
-        .into_iter()
-        .map(|(version, checksum, success)| LedgerRow {
-            version,
-            checksum,
-            success,
+        .map_err(|err| MigrationError::LedgerRead {
+            source: source.source(),
+            ledger: ledger.to_owned(),
+            err: MigrateError::Execute(err),
         })
-        .collect())
 }
 
 /// A ledger and every version its composed sources ship. The first source

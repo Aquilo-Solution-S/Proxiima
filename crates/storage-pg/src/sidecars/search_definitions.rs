@@ -188,10 +188,7 @@ fn has_safe_search_path(config: Option<&[String]>) -> bool {
 
 impl PgSidecarRegistryFrozen {
     /// Install generated spiice candidate functions in the caller's migration transaction.
-    ///
-    /// # Errors
-    /// Refuses unexpected signatures and propagates catalog or installation failures.
-    pub async fn apply_search_definitions(
+    pub(crate) async fn apply_search_definitions_in_tx(
         &self,
         transaction: &mut Transaction<'_, Postgres>,
     ) -> Result<(), StorageError> {

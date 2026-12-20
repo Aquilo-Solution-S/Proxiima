@@ -7,11 +7,13 @@ use proxiima_core::owner_inverse::OwnerSurfaces;
 use proxiima_core::test_fixtures::owner_scope_for_tests;
 use proxiima_core::{OwnerId, SpiiceRegistry, StorageError, StorageRule, UserId};
 use proxiima_pg_testkit::SplitRoleDb;
-use proxiima_storage_pg::test_fixtures::create_user;
+use proxiima_storage_pg::test_fixtures::{
+    begin_migration_transaction_for_tests as begin_migration_transaction, create_user,
+};
 use proxiima_storage_pg::verbs::forget::erase_memory_series;
 use proxiima_storage_pg::{
-    PgHostStateEraseContext, PgMigrationStorage, PgPoolConfig, PgTuning,
-    begin_migration_transaction, begin_owner_transaction, core_pg_sidecars, map_err,
+    PgHostStateEraseContext, PgMigrationStorage, PgPoolConfig, PgTuning, begin_owner_transaction,
+    core_pg_sidecars, map_err,
 };
 use sqlx::migrate::{Migration, MigrationType, Migrator};
 use sqlx::postgres::PgPoolOptions;

@@ -377,13 +377,14 @@ pub(crate) async fn begin_platform_transaction(
     platform.begin().await
 }
 
-/// Open the transaction enclosing one migration source. `SQLx`'s per-file
-/// transactions become savepoints; scope and DDL/data changes commit together.
+/// Open the raw transaction enclosing one migration session or a raw-SQL test
+/// fixture. `SQLx`'s per-file transactions become savepoints; scope and
+/// DDL/data changes commit together.
 ///
 /// # Errors
 /// Refuses enforcing databases unless the migration connection has effective
 /// ownership of every application table and view and obeys FORCE RLS itself.
-pub async fn begin_migration_transaction(
+pub(crate) async fn begin_migration_transaction_raw(
     connection: &mut sqlx::PgConnection,
 ) -> Result<Transaction<'_, Postgres>, StorageError> {
     use sqlx::Connection;

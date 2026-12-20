@@ -9,7 +9,7 @@ use proxiima_core::spiice::{
 use proxiima_core::verbs::schema::PayloadKind;
 use proxiima_core::{StorageError, StorageRule};
 use proxiima_pg_testkit::{drop_db, split_role_urls};
-use sqlx::PgPool;
+use sqlx::{Connection, PgConnection, PgPool};
 use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -199,9 +199,13 @@ async fn cited_object_replacement_preserves_bytes_and_moves_only_primary_upload(
         let metadata: serde_json::Value = sqlx::query_scalar("SELECT to_jsonb(upload)-'blob_id' FROM proxiima_core.blob_uploads upload WHERE upload_id=$1")
             .bind(upload).fetch_one(&mut *tx).await?;
         let registry = frozen_registry();
-        registry.run_schema_evolution(&mut tx, &EVOLUTION).await
+        registry
+            .run_schema_evolution_in_tx(&mut tx, &EVOLUTION)
+            .await
             .map_err(|error| sqlx::Error::Protocol(format!("schema evolution run failed: {error}")))?;
-        registry.finish_schema_evolutions(&mut tx).await
+        registry
+            .finish_schema_evolutions_in_tx(&mut tx)
+            .await
             .map_err(|error| sqlx::Error::Protocol(format!("schema evolution finish failed: {error}")))?;
 
         let moved: Option<Uuid> = sqlx::query_scalar("SELECT blob_id FROM proxiima_core.blob_uploads WHERE upload_id=$1")
@@ -261,7 +265,7 @@ async fn an_evolution_outside_the_migration_lane_is_refused() {
         // The same runner on a transaction that never entered the platform scope.
         let mut outside = platform.begin().await?;
         let refused = frozen_registry()
-            .run_schema_evolution(&mut outside, &EVOLUTION)
+            .run_schema_evolution_in_tx(&mut outside, &EVOLUTION)
             .await
             .expect_err("only the migration lane runs an evolution");
         assert!(
@@ -307,7 +311,7 @@ async fn an_evolution_on_a_repeatable_read_transaction_is_refused() {
         sqlx::query("INSERT INTO proxiima_core.blob(owner_id,schema_id,content_hash) VALUES($1,$2,decode(repeat('01',32),'hex'))")
             .bind(owner).bind(SOURCE_SCHEMA).execute(&mut *tx).await?;
         let refused = frozen_registry()
-            .run_schema_evolution(&mut tx, &EVOLUTION)
+            .run_schema_evolution_in_tx(&mut tx, &EVOLUTION)
             .await
             .expect_err("an evolution runs only under READ COMMITTED");
         assert!(
@@ -357,13 +361,19 @@ async fn cited_object_chain_moves_upload_to_terminal_primary() {
         let metadata: serde_json::Value = sqlx::query_scalar("SELECT to_jsonb(upload)-'blob_id' FROM proxiima_core.blob_uploads upload WHERE upload_id=$1")
             .bind(upload).fetch_one(&mut *tx).await?;
         let registry = frozen_chain_registry();
-        registry.run_schema_evolution(&mut tx, &EVOLUTION).await
+        registry
+            .run_schema_evolution_in_tx(&mut tx, &EVOLUTION)
+            .await
             .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
         let intermediate: Uuid = sqlx::query_scalar("SELECT blob_id FROM proxiima_core.blob WHERE owner_id=$1 AND schema_id=$2")
             .bind(owner).bind(TARGET_SCHEMA).fetch_one(&mut *tx).await?;
-        registry.run_schema_evolution(&mut tx, &EVOLUTION_CHAIN).await
+        registry
+            .run_schema_evolution_in_tx(&mut tx, &EVOLUTION_CHAIN)
+            .await
             .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
-        registry.finish_schema_evolutions(&mut tx).await
+        registry
+            .finish_schema_evolutions_in_tx(&mut tx)
+            .await
             .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
         let terminal: Uuid = sqlx::query_scalar("SELECT blob_id FROM proxiima_core.blob WHERE owner_id=$1 AND schema_id=$2")
             .bind(owner).bind(TARGET_CHAIN_SCHEMA).fetch_one(&mut *tx).await?;
@@ -388,4 +398,286 @@ async fn cited_object_chain_moves_upload_to_terminal_primary() {
     }.await;
     drop_db(&database).await.expect("drop test database");
     result.expect("cited-object chained replacement acceptance");
+}
+
+/// Step 1 of the migration-session observer: probe whether another transaction
+/// currently holds a conflicting lock on `proxiima_core.schema_evolution`.
+/// Only SQLSTATE `55P03` (`lock_not_available`) means held; success means
+/// released; any other error fails the test. Always rolls back the observer
+/// transaction before either connection continues.
+async fn observer_lock_held(observer: &mut PgConnection) -> Result<bool, sqlx::Error> {
+    let mut tx = observer.begin().await?;
+    let probe =
+        sqlx::query("LOCK TABLE proxiima_core.schema_evolution IN ACCESS EXCLUSIVE MODE NOWAIT")
+            .execute(tx.as_mut())
+            .await;
+    tx.rollback().await?;
+    match probe {
+        Ok(_) => Ok(false),
+        Err(error)
+            if error
+                .as_database_error()
+                .and_then(sqlx::error::DatabaseError::code)
+                .as_deref()
+                == Some("55P03") =>
+        {
+            Ok(true)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Step 3 of the observer: count completion rows for `evolution_id` in a fresh
+/// platform-scoped transaction on the second connection.
+async fn observer_completion_rows(
+    observer: &mut PgConnection,
+    evolution_id: &str,
+) -> Result<i64, sqlx::Error> {
+    let mut tx = crate::platform_scope::begin_migration_transaction_raw(observer)
+        .await
+        .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM proxiima_core.schema_evolution WHERE evolution_id = $1",
+    )
+    .bind(evolution_id)
+    .fetch_one(tx.as_mut())
+    .await?;
+    tx.rollback().await?;
+    Ok(count)
+}
+
+/// Exercise a refused `finish_schema_evolutions` through the public
+/// [`crate::PgMigrationSession`] and assert the observer sees the lock
+/// released before the connection is reused and zero committed rows after raw
+/// `COMMIT`. Returns the observed `Proxiima.Migrations.TransactionState` name.
+async fn run_refused_finish_scenario(prefix: &str) -> &'static str {
+    let database = format!("{prefix}_{}", Uuid::now_v7().simple());
+    create_core_db(&database)
+        .await
+        .expect("PG required for test");
+    let result = async {
+        let (_, platform_url) = split_role_urls(&database).await?;
+        let mut conn_c = PgConnection::connect(&platform_url).await?;
+        let mut conn_b = PgConnection::connect(&platform_url).await?;
+        let registry = frozen_chain_registry();
+
+        let session = crate::PgMigrationSession::begin(&mut conn_c)
+            .await
+            .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+        let session = session
+            .run_schema_evolution(&registry, &EVOLUTION)
+            .await
+            .map_err(|refused| sqlx::Error::Protocol(refused.into_error().to_string()))?;
+        assert!(
+            observer_lock_held(&mut conn_b).await?,
+            "running the first evolution step must hold a lock on schema_evolution"
+        );
+
+        let refused = session
+            .finish_schema_evolutions(&registry)
+            .await
+            .expect_err("finishing with a pending chain step must refuse");
+        let (error, rollback) = refused.into_parts();
+        assert!(
+            matches!(
+                &error,
+                StorageError::MigrationRequired { details } if details.contains(EVOLUTION_CHAIN.id)
+            ),
+            "expected MigrationRequired naming {}, got {error:?}",
+            EVOLUTION_CHAIN.id
+        );
+        rollback.expect("refused step must roll back cleanly");
+
+        // Before conn_c is reused: the lock must already be released.
+        assert!(
+            !observer_lock_held(&mut conn_b).await?,
+            "refused finish must release table locks before returning"
+        );
+        // Raw COMMIT on conn_c: wire form of ignoring the refusal and committing.
+        sqlx::raw_sql("COMMIT").execute(&mut conn_c).await?;
+        assert_eq!(
+            observer_completion_rows(&mut conn_b, EVOLUTION.id).await?,
+            0,
+            "raw COMMIT after a refused finish must leave zero completion rows"
+        );
+        conn_c.close().await?;
+        conn_b.close().await?;
+        Ok::<&'static str, sqlx::Error>("closed")
+    }
+    .await;
+    drop_db(&database).await.expect("drop test database");
+    result.expect("refused finish leaves nothing to commit")
+}
+
+/// Exercise both chain steps, `finish_schema_evolutions`, and `commit` through
+/// the public [`crate::PgMigrationSession`], asserting the observer sees both
+/// completion rows. Returns the observed `Proxiima.Migrations.TransactionState`
+/// name.
+async fn run_completed_chain_scenario(prefix: &str) -> &'static str {
+    let database = format!("{prefix}_{}", Uuid::now_v7().simple());
+    create_core_db(&database)
+        .await
+        .expect("PG required for test");
+    let result = async {
+        let (_, platform_url) = split_role_urls(&database).await?;
+        let mut conn_c = PgConnection::connect(&platform_url).await?;
+        let mut conn_b = PgConnection::connect(&platform_url).await?;
+        let registry = frozen_chain_registry();
+
+        let session = crate::PgMigrationSession::begin(&mut conn_c)
+            .await
+            .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+        let session = session
+            .run_schema_evolution(&registry, &EVOLUTION)
+            .await
+            .map_err(|refused| sqlx::Error::Protocol(refused.into_error().to_string()))?;
+        let session = session
+            .run_schema_evolution(&registry, &EVOLUTION_CHAIN)
+            .await
+            .map_err(|refused| sqlx::Error::Protocol(refused.into_error().to_string()))?;
+        let session = session
+            .finish_schema_evolutions(&registry)
+            .await
+            .map_err(|refused| sqlx::Error::Protocol(refused.into_error().to_string()))?;
+        session.commit().await?;
+
+        assert!(
+            !observer_lock_held(&mut conn_b).await?,
+            "commit must release table locks"
+        );
+        assert_eq!(
+            observer_completion_rows(&mut conn_b, EVOLUTION.id).await?,
+            1,
+            "committed chain must record the first evolution row"
+        );
+        assert_eq!(
+            observer_completion_rows(&mut conn_b, EVOLUTION_CHAIN.id).await?,
+            1,
+            "committed chain must record the second evolution row"
+        );
+        conn_c.close().await?;
+        conn_b.close().await?;
+        Ok::<&'static str, sqlx::Error>("open")
+    }
+    .await;
+    drop_db(&database).await.expect("drop test database");
+    result.expect("completed chain commits both rows")
+}
+
+#[tokio::test]
+async fn a_refused_finish_leaves_nothing_to_commit() {
+    assert_eq!(
+        run_refused_finish_scenario("proxiima_test_ref").await,
+        "closed"
+    );
+}
+
+#[tokio::test]
+async fn a_completed_evolution_chain_commits_both_rows() {
+    assert_eq!(
+        run_completed_chain_scenario("proxiima_test_done").await,
+        "open"
+    );
+}
+
+/// Planted control: the internal executor on a raw platform transaction without
+/// rollback leaves the lock held and lets the raw transaction commit the first
+/// completion row, which the observer detects.
+#[tokio::test]
+async fn the_observer_rejects_a_refusal_that_did_not_roll_back() {
+    let database = format!("proxiima_test_ctrl_{}", Uuid::now_v7().simple());
+    create_core_db(&database)
+        .await
+        .expect("PG required for test");
+    let result = async {
+        let (_, platform_url) = split_role_urls(&database).await?;
+        let mut conn_c = PgConnection::connect(&platform_url).await?;
+        let mut conn_b = PgConnection::connect(&platform_url).await?;
+        let registry = frozen_chain_registry();
+
+        let mut tx = crate::platform_scope::begin_migration_transaction_raw(&mut conn_c)
+            .await
+            .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+        super::execute::run(&registry, &mut tx, &EVOLUTION)
+            .await
+            .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+        let error = super::execute::finish(&registry, &mut tx)
+            .await
+            .expect_err("finishing with a pending chain step must refuse");
+        assert!(
+            matches!(
+                &error,
+                StorageError::MigrationRequired { details } if details.contains(EVOLUTION_CHAIN.id)
+            ),
+            "expected MigrationRequired naming {}, got {error:?}",
+            EVOLUTION_CHAIN.id
+        );
+        // No rollback: the observer must see the lock still held, and commit
+        // must persist the first step's completion row.
+        assert!(
+            observer_lock_held(&mut conn_b).await?,
+            "without rollback the observer must detect the held lock"
+        );
+        tx.commit().await?;
+        assert_eq!(
+            observer_completion_rows(&mut conn_b, EVOLUTION.id).await?,
+            1,
+            "without rollback a commit must persist the first completion row"
+        );
+        conn_c.close().await?;
+        conn_b.close().await?;
+        Ok::<(), sqlx::Error>(())
+    }
+    .await;
+    drop_db(&database).await.expect("drop test database");
+    result.expect("planted no-rollback control");
+}
+
+/// Replay `Proxiima.Migrations.transactionAfter` against real PostgreSQL
+/// through [`crate::PgMigrationSession`].
+///
+/// The two `open` rows run on Postgres (`done` and `refused`). The two `closed`
+/// rows have no Rust receiver once the session is consumed; they are held by
+/// `Causa.migration_closed_is_terminal`,
+/// `Causa.migration_stays_open_iff_no_step_refused` and the moved-value doctest
+/// on [`crate::PgMigrationSession::finish_schema_evolutions`].
+#[tokio::test]
+async fn transaction_after_matches_ledger_vectors() {
+    #[derive(serde::Deserialize)]
+    struct Vector {
+        #[serde(rename = "in")]
+        inputs: [String; 2],
+        out: String,
+    }
+
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../core/tests/ledger_vectors.json"))
+            .expect("ledger vectors are valid JSON");
+    let rows: Vec<Vector> =
+        serde_json::from_value(vectors["Proxiima.Migrations.transactionAfter"].clone())
+            .expect("the ledger emits transactionAfter decisions");
+    let mut replayed = 0;
+    for Vector { inputs, out } in rows {
+        let [state, answer] = inputs.each_ref().map(String::as_str);
+        match (state, answer) {
+            ("open", "done") => {
+                // `Proxiima.Migrations.StepAnswer`, `Proxiima.Migrations.TransactionState`,
+                // `Proxiima.Migrations.transactionAfter`,
+                // `Proxiima.Migrations.transaction_open_only_past_a_step_that_ran`.
+                let observed = run_completed_chain_scenario("proxiima_test_v_done").await;
+                assert_eq!(observed, out, "{inputs:?}");
+                replayed += 1;
+            }
+            ("open", "refused") => {
+                let observed = run_refused_finish_scenario("proxiima_test_v_ref").await;
+                assert_eq!(observed, out, "{inputs:?}");
+                replayed += 1;
+            }
+            ("closed", "done" | "refused") => {
+                // Consumed by value: no runtime receiver exists in Rust.
+            }
+            _ => panic!("unknown transactionAfter vector inputs: {inputs:?}"),
+        }
+    }
+    assert_eq!(replayed, 2);
 }

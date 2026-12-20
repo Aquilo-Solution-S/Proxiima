@@ -50,6 +50,7 @@ mod json_rows;
 mod ledger_name;
 mod lifecycle_scope;
 mod maintenance_lease;
+mod migration_session;
 mod owner_scope;
 mod owner_transaction;
 #[cfg(test)]
@@ -119,12 +120,15 @@ pub use holder_cap::{
     HolderCap, HolderHoldings, commit_with_holder_caps, empty_group, holder_holdings, holder_of,
     move_group, set_group_account, set_holder_cap, set_space_cap,
 };
-pub use ledger_name::{is_core_ledger, parse_ledger_name, parse_name_parts};
+pub use ledger_name::{
+    LedgerRow, is_core_ledger, parse_ledger_name, parse_name_parts, prepare_ledger, read_ledger,
+};
+pub use migration_session::{PgMigrationRefused, PgMigrationSession};
 pub use owner_scope::begin_owner_transaction;
 pub use owner_transaction::{
     HostOwnerTransactions, OwnerStatement, OwnerTransaction, owner_transaction,
 };
-pub use platform_scope::{PgPlatformScope, begin_migration_transaction};
+pub use platform_scope::PgPlatformScope;
 pub use pool_config::PgPoolConfig;
 pub use ports::{
     AgreedCommand, CommandRegistrationError, GoalHeadRecording, GoalHeadRefusal, GoalHeadStep,
@@ -361,11 +365,7 @@ pub async fn pending_core_schema(
 /// the migration lock: classify the core ledger, adopt a store at the previous
 /// head into the baseline, apply the core migrations a store of this kind
 /// applies, then its definitions.
-///
-/// # Errors
-///
-/// Refuses incompatible ledgers or definitions and propagates SQL failures.
-pub async fn run_core_migrations(
+pub(crate) async fn run_core_migrations_in_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     policy: MissingMigrationPolicy,
     vectors: VectorStorage,
@@ -380,40 +380,6 @@ pub async fn run_core_migrations(
         .await
         .map_err(migrate_fault)?;
     definitions::apply(connection, policy, vectors).await
-}
-
-/// [`run_core_migrations`] under the migration lock it takes itself. The
-/// transaction holds the lock until commit.
-///
-/// This is test support: a deployment migrates through the facade's migrate
-/// step.
-///
-/// ```compile_fail,E0308
-/// fn migrate(connection: &mut sqlx::PgConnection) {
-///     let _ = proxiima_storage_pg::run_core_schema(
-///         connection,
-///         proxiima_storage_pg::MissingMigrationPolicy::Reject,
-///         proxiima_storage_pg::VectorStorage::Local,
-///     );
-/// }
-/// ```
-///
-/// # Errors
-///
-/// Refuses incompatible ledgers or definitions and propagates SQL failures.
-#[cfg(any(test, feature = "testkit"))]
-pub async fn run_core_schema(
-    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    policy: MissingMigrationPolicy,
-    vectors: VectorStorage,
-) -> Result<(), StorageError> {
-    const MIGRATION_LOCK_KEY: i64 = proxiima_core::ledger!(Proxiima.Migrations.lockKey);
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(MIGRATION_LOCK_KEY)
-        .execute(transaction.as_mut())
-        .await
-        .map_err(boot_fault)?;
-    run_core_migrations(transaction, policy, vectors).await
 }
 
 /// Check core ledger compatibility on the caller's connection and policy.
@@ -437,6 +403,38 @@ pub async fn ensure_core_ledger_compatible_on_connection_with_policy(
     CoreSchemaState::read(connection, policy).await.map(|_| ())
 }
 
+#[cfg(any(test, feature = "testkit"))]
+pub(crate) async fn ensure_core_schema_current_in_tx(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    policy: MissingMigrationPolicy,
+    vectors: VectorStorage,
+) -> Result<(), StorageError> {
+    let state = CoreSchemaState::read(transaction.as_mut(), policy).await?;
+    if let baseline::CoreLedger::PreviousHead(_) = state.ledger {
+        return Err(StorageError::MigrationRequired {
+            details: format!(
+                "the core ledger is the head of {}; a migration run adopts it",
+                baseline::PASS_THROUGH_RELEASE
+            ),
+        });
+    }
+    let pending: Vec<i64> = state
+        .pending(vectors)
+        .map(|migration| migration.version)
+        .collect();
+    if !pending.is_empty() {
+        return Err(StorageError::MigrationRequired {
+            details: format!("core migrations {pending:?} are not applied"),
+        });
+    }
+    if !definitions::current_matches_with_policy(transaction.as_mut(), policy, vectors).await? {
+        return Err(StorageError::MigrationRequired {
+            details: "database core definitions are not current".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 /// Require every embedded core version and the current definitions checksum.
 ///
 /// This is test support: a deployment validates through the facade, which
@@ -453,38 +451,12 @@ pub async fn ensure_core_schema_current(
     vectors: VectorStorage,
 ) -> Result<(), StorageError> {
     let mut connection = pool.acquire().await.map_err(boot_fault)?.detach();
-    let mut transaction = begin_migration_transaction(&mut connection).await?;
-    let result = async {
-        let state = CoreSchemaState::read(&mut transaction, policy).await?;
-        if let baseline::CoreLedger::PreviousHead(_) = state.ledger {
-            return Err(StorageError::MigrationRequired {
-                details: format!(
-                    "the core ledger is the head of {}; a migration run adopts it",
-                    baseline::PASS_THROUGH_RELEASE
-                ),
-            });
-        }
-        let pending: Vec<i64> = state
-            .pending(vectors)
-            .map(|migration| migration.version)
-            .collect();
-        if !pending.is_empty() {
-            return Err(StorageError::MigrationRequired {
-                details: format!("core migrations {pending:?} are not applied"),
-            });
-        }
-        if !definitions::current_matches_with_policy(&mut transaction, policy, vectors).await? {
-            return Err(StorageError::MigrationRequired {
-                details: "database core definitions are not current".to_owned(),
-            });
-        }
-        Ok(())
-    }
-    .await;
-    if result.is_ok() {
-        transaction.commit().await.map_err(boot_fault)?;
-    }
-    result
+    let session = PgMigrationSession::begin(&mut connection).await?;
+    let session = session
+        .ensure_core_schema_current_step(policy, vectors)
+        .await
+        .map_err(PgMigrationRefused::into_error)?;
+    session.commit().await.map_err(boot_fault)
 }
 
 fn parse_pgvector_version(version: &str) -> Option<(u32, u32, u32)> {
@@ -672,9 +644,12 @@ async fn run_migrations_on_pool(
         .await
         .map_err(boot_fault)?;
     let migrated = async {
-        let mut transaction = begin_migration_transaction(&mut conn).await?;
-        run_core_schema(&mut transaction, MissingMigrationPolicy::Reject, vectors).await?;
-        transaction.commit().await.map_err(boot_fault)
+        let session = PgMigrationSession::begin(&mut conn).await?;
+        let session = session
+            .run_core_schema(MissingMigrationPolicy::Reject, vectors)
+            .await
+            .map_err(PgMigrationRefused::into_error)?;
+        session.commit().await.map_err(boot_fault)
     }
     .await;
     conn.detach();
@@ -826,23 +801,12 @@ impl PgMigrationStorage {
     /// Refuses a number different from the database's immutable identity.
     pub async fn initialize_store_number(&self, store_number: u16) -> Result<(), StorageError> {
         let mut connection = self.pool.acquire().await.map_err(error::map_err)?;
-        let mut tx = begin_migration_transaction(&mut connection).await?;
-        // `Proxiima.Identity.storeNumberLifecycle`.
-        sqlx::query(
-            "INSERT INTO proxiima_core.store_identity (singleton, store_number) VALUES (true, $1) ON CONFLICT (singleton) DO NOTHING",
-        )
-        .bind(i32::from(store_number))
-        .execute(tx.as_mut())
-        .await
-        .map_err(error::map_err)?;
-        let persisted = sqlx::query_scalar(
-            "SELECT store_number FROM proxiima_core.store_identity WHERE singleton",
-        )
-        .fetch_optional(tx.as_mut())
-        .await
-        .map_err(error::map_err)?;
-        validate_store_number(persisted, store_number)?;
-        tx.commit().await.map_err(error::map_err)
+        let session = PgMigrationSession::begin(&mut connection).await?;
+        let session = session
+            .initialize_store_number(store_number)
+            .await
+            .map_err(PgMigrationRefused::into_error)?;
+        session.commit().await.map_err(error::map_err)
     }
 
     /// The migration runner's pool. Serving code cannot use this as a

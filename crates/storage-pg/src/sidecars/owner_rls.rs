@@ -9,11 +9,7 @@ impl PgSidecarRegistryFrozen {
     ///
     /// The database helper owns marker replacement, owner RLS and owner indexes;
     /// it touches only the schemas derived from this frozen composition.
-    ///
-    /// # Errors
-    ///
-    /// Refuses a transaction outside platform scope and propagates database errors.
-    pub async fn sync_owner_follows(
+    pub(crate) async fn sync_owner_follows_in_tx(
         &self,
         tx: &mut Transaction<'_, Postgres>,
     ) -> Result<(), StorageError> {
@@ -29,12 +25,7 @@ impl PgSidecarRegistryFrozen {
 
     /// Reinstall the generated owner policies of every recorded table in the
     /// caller's migration transaction, as the last step of a migration run.
-    ///
-    /// # Errors
-    ///
-    /// Refuses a transaction outside platform scope and propagates database
-    /// errors, including a recorded table whose shape no longer fits its class.
-    pub async fn reinstall_owner_rls(
+    pub(crate) async fn reinstall_owner_rls_in_tx(
         &self,
         tx: &mut Transaction<'_, Postgres>,
     ) -> Result<(), StorageError> {
