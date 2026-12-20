@@ -176,7 +176,7 @@ struct PgWriteSession {
 }
 
 impl PgWriteSession {
-    fn goal_heads(&self) -> crate::ports::goal_heads::GoalHeadPort {
+    fn goal_heads(&self) -> crate::ports::goal_heads::PgGoalHeadRegistration {
         self.host_state
             .as_ref()
             .map(|registered| registered.goal_heads.clone())

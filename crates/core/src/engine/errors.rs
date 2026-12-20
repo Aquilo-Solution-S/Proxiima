@@ -85,6 +85,20 @@ pub(crate) fn cap_refusal(err: &StorageError) -> Option<ProtocolError> {
     Some(ProtocolError::cap_reached(code, detail.clone()))
 }
 
+/// The refusal of a host's goal-head port, when `err` is one
+/// (`Proxiima.Goals.headRefusalAnswer`). Paths that would otherwise flatten a
+/// storage error to `Internal` answer through here.
+pub(crate) fn goal_head_refusal(err: &StorageError) -> Option<ProtocolError> {
+    let StorageError::Refused {
+        rule: StorageRule::GoalHeadRefused,
+        detail,
+    } = err
+    else {
+        return None;
+    };
+    Some(ProtocolError::invalid_argument("goal", detail))
+}
+
 pub(crate) fn map_write_storage_error(
     err: StorageError,
     field: &str,
@@ -236,5 +250,39 @@ mod tests {
             assert_eq!(tool.kind(), ToolErrorKind::InvalidRequest);
             assert_eq!(tool.client_message(), tool.to_string());
         }
+    }
+
+    /// `Proxiima.Goals.no_head_refusal_is_internal`: a Goal write answers a
+    /// port's refusal with the host's sentence on `goal`, through the write
+    /// mapping and through the paths that would otherwise answer Internal.
+    #[test]
+    fn a_goal_head_refusal_is_never_an_internal_answer() {
+        let reason = "the host keeps this series closed";
+        let refusal = StorageError::Refused {
+            rule: StorageRule::GoalHeadRefused,
+            detail: reason.into(),
+        };
+        let expected = ProtocolError::invalid_argument("goal", reason);
+        let written = map_write_storage_error(refusal.clone(), "goal", "missing");
+        assert_eq!(
+            (written.code, written.message.as_str()),
+            (expected.code, expected.message.as_str())
+        );
+        let lifted = goal_head_refusal(&refusal).expect("the rule is a goal-head refusal");
+        assert_eq!(
+            (lifted.code, lifted.message.as_str()),
+            (expected.code, expected.message.as_str())
+        );
+        assert_eq!(
+            goal_head_refusal(&StorageError::Refused {
+                rule: StorageRule::OwnerRemoved,
+                detail: reason.into(),
+            }),
+            None
+        );
+        assert_eq!(
+            goal_head_refusal(&StorageError::Internal(reason.into())),
+            None
+        );
     }
 }

@@ -159,6 +159,19 @@ pub(crate) fn migrate_fault(e: sqlx::migrate::MigrateError) -> StorageError {
     StorageError::Internal(e.to_string())
 }
 
+/// A statement storage ran for a host's goal-head port that the database
+/// refused or failed: [`StorageError::Unavailable`] with the SQLSTATE alone,
+/// whatever the class. The port's caller meets it as a fault, neither retried
+/// as a conflict nor read as the caller's input, and never as the host's
+/// refusal ([`proxiima_core::StorageRule::GoalHeadRefused`]).
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "passed to Result::map_err by name"
+)]
+pub(crate) fn goal_head_store_fault(e: sqlx::Error) -> StorageError {
+    StorageError::Unavailable(database_fault(&e))
+}
+
 /// A database fault as it travels on: its SQLSTATE, never the server's or
 /// the driver's sentence, which can carry statement positions, values and
 /// identifiers. The full error is logged here, where it enters.

@@ -603,9 +603,125 @@ inductive HeadStep where
   | refused
   deriving DecidableEq
 
-/-- The goal-head port runs once for a step that moved a head, on that step's own transaction after its guards and before its commit, so its failure rolls back the move and the host's writes together; a replay or a refusal never calls it, and no outbox, delivery or clock stands between the move and the host. Moves of one series commit in a chain, each naming as prior the head the one before it left, so a host orders each against its own log by comparing its prior with the head it keeps (`Causa.HeadMoves.chained_append`, `Causa.HeadMoves.swapped_moves_do_not_chain`). -/
+/-- The goal-head port runs once for a step that moved a head, on that step's own transaction after its guards and before its commit, so a refusal, inserts the engine cannot run or a later failure roll back the move and the host's rows together (`Proxiima.Goals.headPortEnd`); a replay or a guard's refusal never asks it, while a port's refusal ends a step that had moved, and no outbox, delivery or clock stands between the move and the host. Moves of one series commit in a chain, each naming as prior the head the one before it left, so a host orders each against its own log by comparing its prior with the head it keeps (`Causa.HeadMoves.chained_append`, `Causa.HeadMoves.swapped_moves_do_not_chain`). -/
 def headPortCalled : HeadStep → Bool
   | .moved => true
   | .replay | .refused => false
+
+/-- The course of a step that moved a head once its goal-head port was asked. The port is handed the step's moves alone, a value only storage builds, and holds no transaction; it answers with rows for the engine to insert or with a refusal. -/
+inductive HeadPortAnswer where
+  /-- The port accepted, the engine ran every insert it asked for, and the rest of the step and its commit succeeded. -/
+  | recorded
+  /-- The port accepted and the engine ran every insert, then a later check of the step or its commit failed. -/
+  | rolledBack
+  /-- The port accepted and the engine could not run the inserts: a table the participant does not declare, or a statement the store refused or failed. -/
+  | unrecorded
+  /-- The port refused the step from its moves; it asks for no row. -/
+  | refused
+  deriving DecidableEq
+
+/-- How a step that asked its goal-head port ends. -/
+inductive HeadStepEnd where
+  /-- The head move and the host's rows commit together. -/
+  | committed
+  /-- Nothing commits and the step's caller is refused by name. -/
+  | refused
+  /-- Nothing commits and the step's caller meets the failure, never the host's refusal: inserts the engine could not run as an unavailable store naming their SQLSTATE alone, which no step retries; a later check or the commit with its own error. -/
+  | failed
+  deriving DecidableEq
+
+/-- A step commits only when the port accepted, the engine ran every insert and nothing after it failed; a refusal ends it refused; inserts the engine could not run, or a later failure, fail it. A lost reply to the commit leaves the outcome unknown to the caller and is outside this decision. -/
+def headPortEnd : HeadPortAnswer → HeadStepEnd
+  | .recorded => .committed
+  | .rolledBack | .unrecorded => .failed
+  | .refused => .refused
+
+/-- Whether a step's end commits its head move. -/
+def HeadStepEnd.commits : HeadStepEnd → Bool
+  | .committed => true
+  | .refused | .failed => false
+
+/-- The transaction a write of a head-moving step runs on. -/
+inductive HeadTransaction where
+  /-- The transaction that moves the head. -/
+  | step
+  /-- Any other transaction, connection or store. -/
+  | elsewhere
+  deriving DecidableEq
+
+/-- The engine runs an accepted answer's inserts itself, on the transaction that moves the head; a refusal runs none. -/
+def headRecordingRuns : HeadPortAnswer → Option HeadTransaction
+  | .recorded | .rolledBack | .unrecorded => some .step
+  | .refused => none
+
+/-- Whether a write is durable once the step ends: on the step's transaction it shares the step's fate, elsewhere it outlives a rollback. -/
+def survivesStep : HeadTransaction → (stepCommits : Bool) → Bool
+  | .step, true => true
+  | .step, false => false
+  | .elsewhere, true | .elsewhere, false => true
+
+/-- The recording never leaves the step's transaction. -/
+theorem head_recording_stays_on_the_step (a : HeadPortAnswer) :
+    headRecordingRuns a ≠ some .elsewhere := by
+  cases a <;> simp [headRecordingRuns]
+
+/-- Every accepted answer's inserts run; only a refusal runs none. -/
+theorem only_a_head_refusal_records_nothing (a : HeadPortAnswer) :
+    headRecordingRuns a = none ↔ a = .refused := by
+  cases a <;> simp [headRecordingRuns]
+
+/-- What the host's inserts wrote is durable exactly when the head move is, so nothing of them survives a refused or failed step. -/
+theorem head_recording_shares_the_moves_fate (a : HeadPortAnswer) (t : HeadTransaction)
+    (h : headRecordingRuns a = some t) :
+    survivesStep t (headPortEnd a).commits = (headPortEnd a).commits := by
+  cases a <;> simp [headRecordingRuns] at h <;> subst h <;> rfl
+
+/-- A write elsewhere would outlive a step that rolled back after recording, which is what the theorems above exclude. -/
+theorem a_write_elsewhere_outlives_a_rolled_back_step :
+    survivesStep .elsewhere (headPortEnd .rolledBack).commits = true := rfl
+
+/-- A step commits exactly when the port accepted, every insert ran and nothing after it failed. -/
+theorem a_head_step_commits_only_recorded (a : HeadPortAnswer) :
+    (headPortEnd a).commits = true ↔ a = .recorded := by
+  cases a <;> simp [headPortEnd, HeadStepEnd.commits]
+
+/-- The caller is refused by name exactly when the port refused: a store failure never reads as the host's refusal, and the host's refusal never as a store failure. -/
+theorem only_a_head_refusal_ends_refused (a : HeadPortAnswer) :
+    headPortEnd a = .refused ↔ a = .refused := by
+  cases a <;> simp [headPortEnd]
+
+/-- What storage answers the caller of a step whose port refused. -/
+inductive HeadRefusalAnswer where
+  /-- The storage rule `goal_head_refused` with the host's sentence, which the protocol answers as `invalid_argument`. -/
+  | rule
+  /-- The import's own named refusal, carrying the host's sentence. -/
+  | importRefusal
+  /-- An internal storage fault, which no step answers a refusal with. -/
+  | internal
+  deriving DecidableEq
+
+/-- A port's refusal reaches the caller of every head-moving step by name: an import names it among its own refusals, and a Goal write, a schema evolution and an erasure answer the storage rule. -/
+def headRefusalAnswer : HeadCause → HeadRefusalAnswer
+  | .write .set | .write .decompose | .write .modify | .write .start | .write .release => .rule
+  | .write (.pause .keep) | .write (.pause .discard) | .write .resume | .write .achieve | .write .abandon => .rule
+  | .evolution | .erasure => .rule
+  | .import => .importRefusal
+
+/-- No step answers a port's refusal as an internal fault. -/
+theorem no_head_refusal_is_internal (c : HeadCause) : headRefusalAnswer c ≠ .internal := by
+  cases c with
+  | write e => cases e with
+    | pause pending => cases pending <;> simp [headRefusalAnswer]
+    | _ => simp [headRefusalAnswer]
+  | _ => simp [headRefusalAnswer]
+
+/-- An import, and only an import, answers in the import's own refusals. -/
+theorem only_an_import_names_the_refusal_its_own (c : HeadCause) :
+    headRefusalAnswer c = .importRefusal ↔ c = .import := by
+  cases c with
+  | write e => cases e with
+    | pause pending => cases pending <;> simp [headRefusalAnswer]
+    | _ => simp [headRefusalAnswer]
+  | _ => simp [headRefusalAnswer]
 
 end Proxiima.Goals

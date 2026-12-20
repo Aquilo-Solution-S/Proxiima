@@ -1391,6 +1391,11 @@
   {"out": true, "in": [true, "other"]},
   {"out": true, "in": [false, "endOrLowerAdmin"]},
   {"out": true, "in": [false, "other"]}],
+ "Proxiima.Goals.survivesStep":
+ [{"out": true, "in": ["step", true]},
+  {"out": false, "in": ["step", false]},
+  {"out": true, "in": ["elsewhere", true]},
+  {"out": true, "in": ["elsewhere", false]}],
  "Proxiima.Goals.stateLabel":
  [{"out": "Active", "in": ["Active"]},
   {"out": "InProgress", "in": ["InProgress"]},
@@ -1585,6 +1590,30 @@
   {"out": {"error": "wrongState"}, "in": ["Abandoned", "resume"]},
   {"out": {"error": "wrongState"}, "in": ["Abandoned", "achieve"]},
   {"out": {"error": "wrongState"}, "in": ["Abandoned", "abandon"]}],
+ "Proxiima.Goals.headRefusalAnswer":
+ [{"out": "rule", "in": [{"write": ["set"]}]},
+  {"out": "rule", "in": [{"write": ["decompose"]}]},
+  {"out": "rule", "in": [{"write": ["modify"]}]},
+  {"out": "rule", "in": [{"write": ["start"]}]},
+  {"out": "rule", "in": [{"write": ["release"]}]},
+  {"out": "rule", "in": [{"write": [{"pause": ["keep"]}]}]},
+  {"out": "rule", "in": [{"write": [{"pause": ["discard"]}]}]},
+  {"out": "rule", "in": [{"write": ["resume"]}]},
+  {"out": "rule", "in": [{"write": ["achieve"]}]},
+  {"out": "rule", "in": [{"write": ["abandon"]}]},
+  {"out": "importRefusal", "in": ["import"]},
+  {"out": "rule", "in": ["evolution"]},
+  {"out": "rule", "in": ["erasure"]}],
+ "Proxiima.Goals.headRecordingRuns":
+ [{"out": "step", "in": ["recorded"]},
+  {"out": "step", "in": ["rolledBack"]},
+  {"out": "step", "in": ["unrecorded"]},
+  {"out": null, "in": ["refused"]}],
+ "Proxiima.Goals.headPortEnd":
+ [{"out": "committed", "in": ["recorded"]},
+  {"out": "failed", "in": ["rolledBack"]},
+  {"out": "failed", "in": ["unrecorded"]},
+  {"out": "refused", "in": ["refused"]}],
  "Proxiima.Goals.headPortCalled":
  [{"out": true, "in": ["moved"]},
   {"out": false, "in": ["replay"]},
@@ -1822,6 +1851,10 @@
   {"out": false, "in": [true, false]},
   {"out": false, "in": [false, true]},
   {"out": false, "in": [false, false]}],
+ "Proxiima.Goals.HeadStepEnd.commits":
+ [{"out": true, "in": ["committed"]},
+  {"out": false, "in": ["refused"]},
+  {"out": false, "in": ["failed"]}],
  "Proxiima.Goals.GoalState.terminal":
  [{"out": false, "in": ["Active"]},
   {"out": false, "in": ["InProgress"]},

@@ -114,7 +114,19 @@ fn host_api_imports_from_root() {
     )> = None;
     needs_participant::<dyn proxiima::PgHostStateParticipant>();
     needs_goal_head_port::<dyn proxiima::PgGoalHeadPort>();
+    let _ports: [Box<dyn proxiima::PgGoalHeadPort>; 2] = [
+        Box::new(TierGoalHeadPort { refuse: false }),
+        Box::new(TierGoalHeadPort { refuse: true }),
+    ];
     assert_send_sync::<proxiima::GoalHeadMove>();
+    assert_send_sync::<proxiima::GoalHeadStep>();
+    assert_send_sync::<proxiima::GoalHeadRecording>();
+    assert_send_sync::<proxiima::GoalHeadRefusal>();
+    assert_send_sync::<proxiima::PgGoalHeadRegistration>();
+    assert!(goal_head_refused(&proxiima::StorageError::Refused {
+        rule: proxiima::StorageRule::GoalHeadRefused,
+        detail: "declined".into(),
+    }));
     let _: Option<(
         proxiima::GoalHeadCause,
         proxiima::GoalHeadChange,
@@ -1446,6 +1458,43 @@ fn host_api_names_a_projected_search_declaration() {
     ));
 }
 
+/// A goal-head port written against `proxiima` alone, as the `Upgrade:` note
+/// of the port's breaking change tells a host to write it: one row for each
+/// move into its declared table, or a refusal made from the step.
+struct TierGoalHeadPort {
+    refuse: bool,
+}
+
+impl proxiima::PgGoalHeadPort for TierGoalHeadPort {
+    fn goal_heads_moved(
+        &self,
+        step: &proxiima::GoalHeadStep,
+    ) -> Result<proxiima::GoalHeadRecording, proxiima::GoalHeadRefusal> {
+        if self.refuse {
+            return Err(step.refuse("this host keeps the series closed"));
+        }
+        let mut recording = proxiima::GoalHeadRecording::new();
+        for head in step.moves() {
+            let mut row = serde_json::Map::new();
+            row.insert("series".into(), serde_json::json!(head.series.into_inner()));
+            recording.row(proxiima::StateSurfaceName::new("host.goal_head_log"), row);
+        }
+        Ok(recording)
+    }
+}
+
+/// A host tells the port's refusal from every other storage failure by its
+/// rule.
+fn goal_head_refused(error: &proxiima::StorageError) -> bool {
+    matches!(
+        error,
+        proxiima::StorageError::Refused {
+            rule: proxiima::StorageRule::GoalHeadRefused,
+            ..
+        }
+    )
+}
+
 /// Host-state participation is host API. The names are nameable from the host
 /// tier; the SDK's refusal to name `PgHostStateParticipant` and
 /// `HostStateCommand` is held by the `compile_fail` doctests in the crate docs.
@@ -1453,8 +1502,10 @@ fn host_api_names_a_projected_search_declaration() {
 #[allow(unused_imports)]
 fn host_state_participation_is_host_api() {
     use proxiima::{
-        AgreedCommand, CommandRegistrationError, GoalHeadMove, HostStateCommand, HostStateHandler,
-        HostStatePayloadOwners, PgCommandDispatcher, PgGoalHeadPort, PgHostStateParticipant,
+        AgreedCommand, CommandRegistrationError, GoalHeadMove, GoalHeadRecording, GoalHeadRefusal,
+        GoalHeadStep, HostStateCommand, HostStateHandler, HostStatePayloadOwners,
+        PgCommandDispatcher, PgGoalHeadPort, PgGoalHeadRegistration, PgHostStateParticipant,
+        StorageRule,
     };
 }
 

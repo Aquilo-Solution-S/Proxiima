@@ -230,6 +230,10 @@ pub enum StorageRule {
     /// Nothing was written; the caller proposes again and retries. Raised by
     /// the storage backend, not by SQL.
     ReuseProposalStale,
+    /// The host's goal-head port refused a step that moved a Goal head
+    /// (`Proxiima.Goals.headRefusalAnswer`). Nothing was written. Raised by
+    /// the storage backend, not by SQL.
+    GoalHeadRefused,
     /// A rule name this release does not know, kept as raised.
     Unknown(String),
 }
@@ -248,9 +252,10 @@ pub enum RuleClass {
 }
 
 impl StorageRule {
-    /// Every rule SQL raises; [`StorageRule::Unknown`] and
-    /// [`StorageRule::ReuseProposalStale`], which the backend raises, are
-    /// not among them.
+    /// Every rule SQL raises; [`StorageRule::Unknown`],
+    /// [`StorageRule::ReuseProposalStale`] and
+    /// [`StorageRule::GoalHeadRefused`], which the backend raises, are not
+    /// among them.
     pub const ALL: [Self; 35] = [
         Self::SchemaEvolutionCompleted,
         Self::SidecarNotDeclared,
@@ -329,6 +334,7 @@ impl StorageRule {
             Self::SidecarStampWithoutRow => "sidecar_stamp_without_row",
             Self::SchemaIdBlank => "schema_id_blank",
             Self::ReuseProposalStale => "reuse_proposal_stale",
+            Self::GoalHeadRefused => "goal_head_refused",
             Self::Unknown(name) => name,
         }
     }
@@ -374,7 +380,8 @@ impl StorageRule {
             | Self::VersionTaken
             | Self::ReadPinMissing
             | Self::TerminalGoalLater
-            | Self::ReuseProposalStale => RuleClass::Conflict,
+            | Self::ReuseProposalStale
+            | Self::GoalHeadRefused => RuleClass::Conflict,
             Self::MigrationLaneRequired
             | Self::AuthoritySubjectNotPerson
             | Self::SearchScopeNotAuthorized

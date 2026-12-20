@@ -16,7 +16,6 @@
 //! [`pending_migrations`] lists pending embedded SQL, core adoption and core definitions.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 use std::time::Duration;
 
 use proxiima_core::{PgIdent, SqlText};
@@ -24,9 +23,9 @@ use proxiima_core::{SchemaEvolution, StorageError};
 use proxiima_spiice::NamedMigrator;
 pub use proxiima_storage_pg::{MissingMigrationPolicy, VectorStorage};
 use proxiima_storage_pg::{
-    PgGoalHeadPort, PgMigrationStorage, PgSidecarRegistryFrozen, PgStorage, core_migrator_for,
-    ensure_core_ledger_compatible_on_connection_with_policy, is_core_ledger, parse_ledger_name,
-    parse_name_parts,
+    PgGoalHeadRegistration, PgMigrationStorage, PgSidecarRegistryFrozen, PgStorage,
+    core_migrator_for, ensure_core_ledger_compatible_on_connection_with_policy, is_core_ledger,
+    parse_ledger_name, parse_name_parts,
 };
 use sqlx::migrate::{MigrateError, Migration};
 use sqlx::pool::PoolConnection;
@@ -44,9 +43,11 @@ pub trait MigrationStorage {
     /// and definitions it takes.
     fn vector_storage(&self) -> VectorStorage;
 
-    /// The port told every Goal head a schema evolution moves, on the
-    /// migration transaction (`Proxiima.Goals.headPortCalled`).
-    fn goal_head_port(&self) -> Option<Arc<dyn PgGoalHeadPort>>;
+    /// The goal-head registration asked about every Goal head a schema
+    /// evolution moves, on the migration transaction
+    /// (`Proxiima.Goals.headPortCalled`). A custom implementation forwards
+    /// its store's.
+    fn goal_heads(&self) -> PgGoalHeadRegistration;
 }
 
 impl MigrationStorage for PgStorage {
@@ -58,8 +59,8 @@ impl MigrationStorage for PgStorage {
         PgStorage::vector_storage(self)
     }
 
-    fn goal_head_port(&self) -> Option<Arc<dyn PgGoalHeadPort>> {
-        PgStorage::goal_head_port(self)
+    fn goal_heads(&self) -> PgGoalHeadRegistration {
+        PgStorage::goal_heads(self)
     }
 }
 
@@ -72,8 +73,8 @@ impl MigrationStorage for PgMigrationStorage {
         PgMigrationStorage::vector_storage(self)
     }
 
-    fn goal_head_port(&self) -> Option<Arc<dyn PgGoalHeadPort>> {
-        PgMigrationStorage::goal_head_port(self)
+    fn goal_heads(&self) -> PgGoalHeadRegistration {
+        PgMigrationStorage::goal_heads(self)
     }
 }
 
@@ -380,7 +381,7 @@ async fn run_lineup_with_policy<P: MigrationStorage>(
     run_lineup_with_pool(
         pg.clone_migration_pool(),
         sources,
-        &sidecars.clone().with_goal_head_port(pg.goal_head_port()),
+        &sidecars.clone().with_goal_heads(pg.goal_heads()),
         policy,
         pg.vector_storage(),
     )

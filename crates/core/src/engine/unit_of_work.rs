@@ -1747,6 +1747,9 @@ fn commit_storage_error(err: crate::storage::StorageError) -> ProtocolError {
     if let Some(refusal) = super::errors::cap_refusal(&err) {
         return refusal;
     }
+    if let Some(refusal) = super::errors::goal_head_refusal(&err) {
+        return refusal;
+    }
     match err {
         crate::storage::StorageError::Retryable(message) => ProtocolError::capacity_exhausted(
             format!("the unit conflicted with another writer; run the unit again: {message}"),
@@ -2528,5 +2531,21 @@ mod commit_error_tests {
         );
         let other = StorageError::Internal("boom".into());
         assert_eq!(commit_storage_error(other).code, ErrorCode::Internal);
+    }
+
+    /// `Proxiima.Goals.headRefusalAnswer`: a unit whose Goal write the host's
+    /// port refused answers the host's sentence, not an internal fault.
+    #[test]
+    fn a_goal_head_refusal_at_commit_is_invalid_argument() {
+        let reason = "the host keeps this series closed";
+        let refused = commit_storage_error(StorageError::Refused {
+            rule: StorageRule::GoalHeadRefused,
+            detail: reason.into(),
+        });
+        let expected = crate::error::ProtocolError::invalid_argument("goal", reason);
+        assert_eq!(
+            (refused.code, refused.message.as_str()),
+            (expected.code, expected.message.as_str())
+        );
     }
 }

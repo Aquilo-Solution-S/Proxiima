@@ -591,7 +591,7 @@ impl Engine {
             .owner_erase
             .erase_group_owner(&auth, group_id, &surfaces)
             .await
-            .map_err(|e| ProtocolError::internal(format!("erase_group_owner: {e}")))
+            .map_err(|e| erase_storage_error("erase_group_owner", &e))
     }
 
     /// Erase a dropped personal owner and all its owned rows.
@@ -620,9 +620,7 @@ impl Engine {
             .await
             .map_err(|err| match err {
                 RemovalError::Admission(err) => err,
-                RemovalError::Storage(e) => {
-                    ProtocolError::internal(format!("erase_personal_owner: {e}"))
-                }
+                RemovalError::Storage(e) => erase_storage_error("erase_personal_owner", &e),
             })
     }
 
@@ -932,6 +930,45 @@ impl Engine {
     }
 }
 
+/// What an owner erasure answers for a storage failure: a host goal-head
+/// port's refusal by name (`Proxiima.Goals.headRefusalAnswer`), anything else
+/// as an internal fault of `verb`.
+fn erase_storage_error(verb: &str, err: &crate::StorageError) -> ProtocolError {
+    super::errors::goal_head_refusal(err)
+        .unwrap_or_else(|| ProtocolError::internal(format!("{verb}: {err}")))
+}
+
 #[cfg(test)]
 #[path = "owner_inverse_purge_tests.rs"]
 mod purge_tests;
+
+#[cfg(test)]
+mod erase_error_tests {
+    use super::erase_storage_error;
+    use crate::error::{ErrorCode, ProtocolError};
+    use crate::{StorageError, StorageRule};
+
+    #[test]
+    fn an_erase_answers_a_goal_head_refusal_by_name() {
+        let reason = "the host keeps this series";
+        let refused = erase_storage_error(
+            "erase_group_owner",
+            &StorageError::Refused {
+                rule: StorageRule::GoalHeadRefused,
+                detail: reason.into(),
+            },
+        );
+        let expected = ProtocolError::invalid_argument("goal", reason);
+        assert_eq!(
+            (refused.code, refused.message.as_str()),
+            (expected.code, expected.message.as_str())
+        );
+        let boom = StorageError::Internal("boom".into());
+        let fault = erase_storage_error("erase_personal_owner", &boom);
+        assert_eq!(fault.code, ErrorCode::Internal);
+        assert_eq!(
+            fault.message,
+            ProtocolError::internal(format!("erase_personal_owner: {boom}")).message
+        );
+    }
+}

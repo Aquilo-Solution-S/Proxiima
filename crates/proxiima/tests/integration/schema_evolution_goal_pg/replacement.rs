@@ -201,40 +201,43 @@ async fn terminal_goal_history_survives_new_admission_identity_replacement() {
     );
 }
 
-/// The host's own log of the Goal heads a schema evolution moves; it writes
-/// before it answers, so a refusal must roll its rows back.
+/// The host's own log of the Goal heads a schema evolution moves: one row
+/// per move, which storage inserts on the migration transaction, or the
+/// evolution refused.
 struct HeadLog {
-    fail: bool,
+    refuse: bool,
 }
 
-#[async_trait::async_trait]
+/// The table the host records into, the one its participant declares.
+const HEAD_LOG: proxiima::StateSurfaceName =
+    proxiima::StateSurfaceName::new("public.goal_head_log");
+
+/// What a refusing host tells the migration.
+const HEAD_REFUSAL: &str = "the host keeps its log closed to this evolution";
+
 impl proxiima::PgGoalHeadPort for HeadLog {
-    async fn goal_heads_moved(
+    fn goal_heads_moved(
         &self,
-        tx: &mut sqlx::Transaction<'_, Postgres>,
-        moves: &[proxiima::GoalHeadMove],
-    ) -> Result<(), proxiima_core::StorageError> {
-        for head in moves {
-            sqlx::query(
-                "INSERT INTO public.goal_head_log (series, prior_t, prior_state, current_t, current_state, cause)
-                 VALUES ($1, $2, $3, $4, $5, $6)",
-            )
-            .bind(head.series.into_inner())
-            .bind(head.prior.map(|v| v.goal.into_inner()))
-            .bind(head.prior.map(|v| v.state.list_label()))
-            .bind(head.current.map(|v| v.goal.into_inner()))
-            .bind(head.current.map(|v| v.state.list_label()))
-            .bind(format!("{:?}", head.cause))
-            .execute(&mut **tx)
-            .await
-            .map_err(|error| proxiima_core::StorageError::Internal(error.to_string()))?;
+        step: &proxiima::GoalHeadStep,
+    ) -> Result<proxiima::GoalHeadRecording, proxiima::GoalHeadRefusal> {
+        if self.refuse {
+            return Err(step.refuse(HEAD_REFUSAL));
         }
-        if self.fail {
-            return Err(proxiima_core::StorageError::Internal(
-                "the host refused the move".into(),
-            ));
+        let mut recording = proxiima::GoalHeadRecording::new();
+        for head in step.moves() {
+            let serde_json::Value::Object(row) = serde_json::json!({
+                "series": head.series.into_inner(),
+                "prior_t": head.prior.map(|v| v.goal.into_inner()),
+                "prior_state": head.prior.map(|v| v.state.list_label()),
+                "current_t": head.current.map(|v| v.goal.into_inner()),
+                "current_state": head.current.map(|v| v.state.list_label()),
+                "cause": format!("{:?}", head.cause),
+            }) else {
+                unreachable!("a JSON object literal");
+            };
+            recording.row(HEAD_LOG, row);
         }
-        Ok(())
+        Ok(recording)
     }
 }
 
@@ -247,7 +250,7 @@ impl proxiima::PgHostStateParticipant for HeadHost {
     }
 
     fn declared_tables(&self) -> &'static [proxiima::StateSurfaceName] {
-        &[]
+        &[HEAD_LOG]
     }
 
     fn goal_head_port(&self) -> Option<Arc<dyn proxiima::PgGoalHeadPort>> {
@@ -302,10 +305,10 @@ async fn logged_moves(admin: &sqlx::PgPool) -> Vec<LoggedMove> {
     .unwrap()
 }
 
-/// Evolve the seeded store with a goal-head port that fails or not, and
+/// Evolve the seeded store with a goal-head port that refuses or not, and
 /// read back what it logged.
 async fn evolve_with_head_log(
-    fail: bool,
+    refuse: bool,
 ) -> (
     ReplacementFixture,
     sqlx::PgPool,
@@ -327,7 +330,7 @@ async fn evolve_with_head_log(
     let pg = fixture
         .pg
         .clone()
-        .with_host_state_participant(&HeadHost(Arc::new(HeadLog { fail })));
+        .with_host_state_participant(&HeadHost(Arc::new(HeadLog { refuse })));
     let ran = proxiima::run_core_and_spiice_migrations(&pg, AppNewReplacement::migrators(), &fn_)
         .await
         .map(drop);
@@ -364,11 +367,38 @@ async fn an_identity_replacement_tells_the_host_the_head_it_moved() {
     );
 }
 
+/// A port's refusal fails the evolution by name, and nothing of it commits
+/// (`Proxiima.Goals.headRefusalAnswer`, its `evolution` row).
 #[tokio::test]
-async fn a_failing_head_port_keeps_the_evolution_from_committing() {
+async fn a_refusing_head_port_fails_the_evolution_by_name() {
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../core/tests/ledger_vectors.json"))
+            .expect("ledger vectors");
+    let rows: Vec<&serde_json::Value> = vectors["Proxiima.Goals.headRefusalAnswer"]
+        .as_array()
+        .expect("the head refusal table")
+        .iter()
+        .filter(|row| row["in"] == serde_json::json!(["evolution"]))
+        .collect();
+    let [row] = rows[..] else {
+        panic!("one evolution row: {rows:?}");
+    };
     let (fixture, admin, ran, logged) = evolve_with_head_log(true).await;
-    assert!(ran.is_err(), "the host's error refuses the evolution");
-    assert!(logged.is_empty(), "the host's rows roll back with it");
+    let answer = match ran {
+        Err(proxiima::MigrationError::SchemaEvolution(proxiima::StorageError::Refused {
+            rule: proxiima::StorageRule::GoalHeadRefused,
+            detail,
+        })) => {
+            assert_eq!(detail, HEAD_REFUSAL);
+            "rule"
+        }
+        Err(proxiima::MigrationError::SchemaEvolution(proxiima::StorageError::Internal(_))) => {
+            "internal"
+        }
+        other => panic!("the evolution is refused by the storage rule: {other:?}"),
+    };
+    assert_eq!(answer, row["out"]);
+    assert!(logged.is_empty(), "the host recorded nothing");
     let head: Uuid = sqlx::query_scalar("SELECT t FROM proxiima_core.goal_head WHERE handle = $1")
         .bind(fixture.first.goal_handle.into_inner())
         .fetch_one(&admin)
@@ -2566,11 +2596,11 @@ async fn one_version_goal(name: &str) -> OldStore {
     store
 }
 
-fn with_head_log(store: &OldStore, fail: bool) -> PgMigrationStorage {
+fn with_head_log(store: &OldStore, refuse: bool) -> PgMigrationStorage {
     store
         .pg
         .clone()
-        .with_host_state_participant(&HeadHost(Arc::new(HeadLog { fail })))
+        .with_host_state_participant(&HeadHost(Arc::new(HeadLog { refuse })))
 }
 
 // `Proxiima.Goals.headMoveShape`: `MigrationPlacement::NEW` retires the
@@ -3304,7 +3334,7 @@ async fn a_cutover_that_gives_a_set_a_parent_is_refused_whole() {
     let pg = goals
         .pg
         .clone()
-        .with_host_state_participant(&HeadHost(Arc::new(HeadLog { fail: false })));
+        .with_host_state_participant(&HeadHost(Arc::new(HeadLog { refuse: false })));
     let before = stored(&goals).await;
     let refused = cut_over_on(&goals, &pg, to_v2(evolve_adopting))
         .await
@@ -3458,7 +3488,7 @@ async fn a_cutover_that_moves_a_goal_under_one_that_waited_on_it_is_refused_whol
     let pg = goals
         .pg
         .clone()
-        .with_host_state_participant(&HeadHost(Arc::new(HeadLog { fail: false })));
+        .with_host_state_participant(&HeadHost(Arc::new(HeadLog { refuse: false })));
     let before = stored(&goals).await;
     let refused = cut_over_on(&goals, &pg, to_v2(evolve_child_under_waiter))
         .await
@@ -3603,7 +3633,7 @@ async fn a_cutover_that_closes_a_parent_before_its_child_is_refused_whole() {
     let pg = goals
         .pg
         .clone()
-        .with_host_state_participant(&HeadHost(Arc::new(HeadLog { fail: false })));
+        .with_host_state_participant(&HeadHost(Arc::new(HeadLog { refuse: false })));
     let before = stored(&goals).await;
     let refused = cut_over_on(&goals, &pg, to_v2(evolve_child_under_closer))
         .await
@@ -3730,7 +3760,7 @@ async fn a_cutover_that_closes_a_wait_before_its_edit_is_refused_whole() {
     let pg = goals
         .pg
         .clone()
-        .with_host_state_participant(&HeadHost(Arc::new(HeadLog { fail: false })));
+        .with_host_state_participant(&HeadHost(Arc::new(HeadLog { refuse: false })));
     let before = stored(&goals).await;
     let refused = cut_over_on(&goals, &pg, to_v2(evolve_child_under_closer))
         .await
@@ -3886,7 +3916,7 @@ async fn a_cutover_under_which_pinned_waits_reach_a_descendant_is_refused_whole(
     let pg = goals
         .pg
         .clone()
-        .with_host_state_participant(&HeadHost(Arc::new(HeadLog { fail: false })));
+        .with_host_state_participant(&HeadHost(Arc::new(HeadLog { refuse: false })));
     let before = stored(&goals).await;
     let refused = cut_over_on(&goals, &pg, to_v2(evolve_child_under_holder))
         .await
