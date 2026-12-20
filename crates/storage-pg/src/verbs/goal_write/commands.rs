@@ -16,7 +16,7 @@ use super::{
 };
 use crate::PgStorage;
 use crate::error::with_bounded_retry;
-use crate::ports::goal_heads::GoalHeadPort;
+use crate::ports::goal_heads::PgGoalHeadRegistration;
 use proxiima_core::goal_collaboration::GoalEditPermit;
 use proxiima_core::storage_ports::GoalHeadMove;
 use proxiima_core::verbs::goal_write::GoalTransitionKind;
@@ -76,7 +76,7 @@ pub(crate) async fn modify_goal_atomic(
 pub(crate) async fn decompose_goal_atomic(
     pool: &PgPool,
     sidecars: &PgSidecarRegistryFrozen,
-    heads: &GoalHeadPort,
+    heads: &PgGoalHeadRegistration,
     req: &DecomposeGoalAtomicRequest<'_>,
     permit: &OwnerWritePermit,
     store_number: u16,
@@ -159,7 +159,7 @@ async fn admit_set(
 pub(crate) async fn create_goal_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     sidecars: &PgSidecarRegistryFrozen,
-    heads: &GoalHeadPort,
+    heads: &PgGoalHeadRegistration,
     req: &CreateGoalAtomicRequest<'_>,
     CreatePermit { permit, role_read }: CreatePermit<'_>,
     store_number: u16,
@@ -655,7 +655,7 @@ pub(crate) async fn modify_goal_atomic_in_pool(
 pub(crate) async fn decompose_goal_atomic_in_pool(
     pool: &PgPool,
     sidecars: &PgSidecarRegistryFrozen,
-    heads: &GoalHeadPort,
+    heads: &PgGoalHeadRegistration,
     req: &DecomposeGoalAtomicRequest<'_>,
     permit: &OwnerWritePermit,
     store_number: u16,

@@ -46,6 +46,7 @@ pub mod definitions;
 mod delegated_authority;
 mod error;
 mod holder_cap;
+mod json_rows;
 mod ledger_name;
 mod lifecycle_scope;
 mod maintenance_lease;
@@ -126,9 +127,10 @@ pub use owner_transaction::{
 pub use platform_scope::{PgPlatformScope, begin_migration_transaction};
 pub use pool_config::PgPoolConfig;
 pub use ports::{
-    AgreedCommand, CommandRegistrationError, HostStateExportSink, HostStateHandler,
-    HostStateTableWriter, PgCommandDispatcher, PgGoalHeadPort, PgHostStateLifecyclePort,
-    PgHostStateParticipant, PgHostStateSession, SubjectMemberships,
+    AgreedCommand, CommandRegistrationError, GoalHeadRecording, GoalHeadRefusal, GoalHeadStep,
+    HostStateExportSink, HostStateHandler, HostStateTableWriter, PgCommandDispatcher,
+    PgGoalHeadPort, PgGoalHeadRegistration, PgHostStateLifecyclePort, PgHostStateParticipant,
+    PgHostStateSession, SubjectMemberships,
 };
 pub use rls_guard::assert_runtime_rls;
 pub use session_admission::PgSessionAdmission;
@@ -654,7 +656,7 @@ pub struct PgMigrationStorage {
     vectors: VectorStorage,
     /// Told the Goal heads a schema evolution moves:
     /// [`Self::with_host_state_participant`].
-    goal_heads: ports::goal_heads::GoalHeadPort,
+    goal_heads: ports::goal_heads::PgGoalHeadRegistration,
 }
 
 #[cfg(any(test, feature = "testkit"))]
@@ -770,27 +772,35 @@ impl PgMigrationStorage {
             pool,
             tuning,
             vectors: VectorStorage::Local,
-            goal_heads: ports::goal_heads::GoalHeadPort::default(),
+            goal_heads: ports::goal_heads::PgGoalHeadRegistration::default(),
         })
     }
 
     /// Capture the goal-head port of the host-state participant the serving
-    /// storage registers ([`PgStorage::with_host_state_participant`]), so a
-    /// schema evolution tells it every Goal head it moves on the migration
-    /// transaction. A participant without one, or none, changes nothing.
+    /// storage registers ([`PgStorage::with_host_state_participant`]), with
+    /// its declared tables, so a schema evolution asks it about every Goal
+    /// head it moves on the migration transaction. A participant without
+    /// one, or none, changes nothing.
     #[must_use]
     pub fn with_host_state_participant(
         mut self,
         participant: &dyn crate::PgHostStateParticipant,
     ) -> Self {
-        self.goal_heads = ports::goal_heads::GoalHeadPort::new(participant.goal_head_port());
+        self.goal_heads = ports::goal_heads::PgGoalHeadRegistration::capture(
+            participant.goal_head_port(),
+            proxiima_core::storage_ports::HostStateParticipantDescriptor::new(
+                participant.participant_id(),
+                participant.declared_tables(),
+            ),
+        );
         self
     }
 
-    /// The goal-head port a schema evolution reports to, if any.
+    /// The goal-head registration a schema evolution asks, empty when none
+    /// was captured.
     #[must_use]
-    pub fn goal_head_port(&self) -> Option<Arc<dyn crate::PgGoalHeadPort>> {
-        self.goal_heads.port()
+    pub fn goal_heads(&self) -> PgGoalHeadRegistration {
+        self.goal_heads.clone()
     }
 
     /// Where this store keeps its vectors.
@@ -875,7 +885,7 @@ pub(crate) struct RegisteredHostStateParticipant {
     pub(crate) participant: Arc<dyn crate::PgHostStateParticipant>,
     pub(crate) descriptor: proxiima_core::storage_ports::HostStateParticipantDescriptor,
     pub(crate) lifecycle: Option<RegisteredHostStateLifecycle>,
-    pub(crate) goal_heads: ports::goal_heads::GoalHeadPort,
+    pub(crate) goal_heads: ports::goal_heads::PgGoalHeadRegistration,
 }
 
 #[derive(Clone)]
@@ -1432,7 +1442,10 @@ impl PgStorage {
             participant.declared_tables(),
         );
         self.host_state = Some(RegisteredHostStateParticipant {
-            goal_heads: ports::goal_heads::GoalHeadPort::new(participant.goal_head_port()),
+            goal_heads: ports::goal_heads::PgGoalHeadRegistration::capture(
+                participant.goal_head_port(),
+                descriptor,
+            ),
             lifecycle: participant.lifecycle_port().map(|port| {
                 let descriptor = proxiima_core::storage_ports::HostStateParticipantDescriptor::new(
                     port.participant_id(),
@@ -1446,14 +1459,11 @@ impl PgStorage {
         self
     }
 
-    /// The goal-head port of the registered participant, if any.
+    /// The registered participant's goal-head registration, empty when it
+    /// has no port or none is registered. A migration registry takes it
+    /// ([`PgSidecarRegistryFrozen::with_goal_heads`]).
     #[must_use]
-    pub fn goal_head_port(&self) -> Option<Arc<dyn crate::PgGoalHeadPort>> {
-        self.goal_heads().port()
-    }
-
-    /// The registered participant's goal-head port, or none.
-    pub(crate) fn goal_heads(&self) -> ports::goal_heads::GoalHeadPort {
+    pub fn goal_heads(&self) -> PgGoalHeadRegistration {
         self.host_state
             .as_ref()
             .map(|registered| registered.goal_heads.clone())

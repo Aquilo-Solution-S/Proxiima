@@ -16,7 +16,9 @@ mod read;
 mod search_continuations;
 mod write_session;
 
-pub use goal_heads::PgGoalHeadPort;
+pub use goal_heads::{
+    GoalHeadRecording, GoalHeadRefusal, GoalHeadStep, PgGoalHeadPort, PgGoalHeadRegistration,
+};
 pub use host_state::PgHostStateParticipant;
 pub use host_state_dispatch::{
     AgreedCommand, CommandRegistrationError, HostStateHandler, PgCommandDispatcher,

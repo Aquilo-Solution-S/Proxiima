@@ -241,7 +241,7 @@ pub(crate) async fn erase_with_lifecycle(
     plan: ErasePlan<'_>,
     surfaces: &OwnerSurfaces,
     lifecycle: Option<crate::RegisteredHostStateLifecycle>,
-    heads: crate::ports::goal_heads::GoalHeadPort,
+    heads: crate::ports::goal_heads::PgGoalHeadRegistration,
 ) -> Result<OwnerEraseOutcome, StorageError> {
     const MAX_INTENT_INVALIDATION_ROUNDS: usize = 16;
 
@@ -905,7 +905,7 @@ async fn erase_selected(
     scope: SelectionScope<'_>,
     surfaces: &OwnerSurfaces,
     lifecycle: Option<&crate::RegisteredHostStateLifecycle>,
-    heads: &crate::ports::goal_heads::GoalHeadPort,
+    heads: &crate::ports::goal_heads::PgGoalHeadRegistration,
     vectors: &crate::vector_index::StoreVectors,
 ) -> Result<(ColdPurgePlan, Vec<uuid::Uuid>), crate::vector_index::SettleDebtError> {
     // Core membership state is outside the spiice surface contract. Remove
@@ -1860,7 +1860,7 @@ async fn capture_selected_handles(tx: &mut Tx<'_>) -> Result<(), StorageError> {
 /// any version; none when no goal-head port is registered.
 async fn erased_goal_heads(
     tx: &mut Tx<'_>,
-    heads: &crate::ports::goal_heads::GoalHeadPort,
+    heads: &crate::ports::goal_heads::PgGoalHeadRegistration,
 ) -> Result<Option<crate::ports::goal_heads::GoalHeadSnapshot>, StorageError> {
     if !heads.is_registered() {
         return Ok(None);
@@ -2831,7 +2831,7 @@ mod tests {
                 super::SelectionScope::Source(&source),
                 erase_pg.surfaces(),
                 None,
-                &crate::ports::goal_heads::GoalHeadPort::default(),
+                &crate::ports::goal_heads::PgGoalHeadRegistration::default(),
                 &vectors,
             )
             .await?;

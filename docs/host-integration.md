@@ -1830,23 +1830,46 @@ itself.
 
 A host that keeps its own log of Goal changes returns a `PgGoalHeadPort` from
 `PgHostStateParticipant::goal_head_port`. Each step that moves a series'
-current head tells it a `GoalHeadMove` on that step's own transaction, after
-every guard and before the commit
+current head asks it once, after every guard and before the commit
 ([`Proxiima.Goals.headPortCalled`](ledger.md#goals)): Goal writes, owner
-imports, erases and schema evolutions. A move carries the owner, the series,
-the prior and current version with its state, and its cause, a pause with its
-pending-work choice; no title, prompt, evidence or note. A replay or a refused
-step calls nothing, and an error from the port rolls back the move with
-everything the port wrote. Moves of one series chain, each naming as prior
-the head the one before it left, so the host orders them against its own log
-without a clock, an outbox or a poll. An erase removes whole series, so its
-moves name no current head. The port writes with the step's own role and row
-scope: a guest's edit on its Goal grant holds no write on the owner's rows, so
-a table under ordinary owner row policies refuses a row for the owner there,
-and that refusal refuses the edit. A schema evolution keeps the heads it moves
-in a temporary table only when a port is registered. A host that migrates
-without `Proxiima::migrate` attaches its participant with
-`PgMigrationStorage::with_host_state_participant`.
+imports, erases and schema evolutions. The port receives a `GoalHeadStep`,
+which only storage builds, and reads its `GoalHeadMove`s: the owner, the
+series, the prior and current version with its state, and its cause, a pause
+with its pending-work choice; no title, prompt, evidence or note. It holds no
+connection and no transaction. It answers with a value: a
+`GoalHeadRecording` of rows, each a JSON object of column values for one of
+the participant's `declared_tables`, or a refusal made with `step.refuse`.
+Storage inserts the rows in order on the step's own transaction, with the
+step's role and row scope, so they commit with the move or not at all
+([`Proxiima.Goals.headPortEnd`](ledger.md#goals),
+[`Proxiima.Goals.headRecordingRuns`](ledger.md#goals)). A column a row leaves
+out takes its default, and the table's triggers and policies run as for any
+insert; a table may keep no row at all, as a request table whose trigger
+performs the write does. A row for a table the participant does not declare
+fails the step. A refusal rolls the step back and reaches its caller by name
+with the host's sentence, as `StorageRule::GoalHeadRefused` at the storage
+level and in each caller's own words
+([`Proxiima.Goals.headRefusalAnswer`](ledger.md#goals)). An insert the
+database refuses or fails, by a constraint, a trigger's exception or a
+deadlock alike, fails the step as `StorageError::Unavailable` naming its
+SQLSTATE alone: the step is not retried, and its caller does not read it as
+its own input or as a refusal. A deferred constraint on a recorded table is
+checked at the step's commit like any other. A row key is the column's
+lowercase name; any other spelling fails the step. The port cannot read its tables inside
+the step, and a step retried after a deadlock asks it again, so it decides
+from the moves alone and has no effect of its own; a decision that needs the
+host's state belongs in a constraint or trigger on the recorded table. A
+replay or a refused step asks nothing. Moves of one series chain, each naming
+as prior the head the one before it left, so the host orders them against
+its own log without a clock, an outbox or a poll. An erase removes whole
+series, so its moves name no current head. A guest's edit on its Goal grant
+holds no write on the owner's rows, so a table under ordinary owner row
+policies refuses a row for the owner there, and that refusal fails the edit.
+A schema evolution keeps the heads it moves in a temporary table only when a
+port is registered. A host that migrates without `Proxiima::migrate`
+attaches its participant with
+`PgMigrationStorage::with_host_state_participant`, or passes a store's
+`goal_heads()` to `PgSidecarRegistryFrozen::with_goal_heads`.
 
 ## Erase and export callbacks
 

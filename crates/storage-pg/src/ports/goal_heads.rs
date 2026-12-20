@@ -1,62 +1,313 @@
-//! The host's goal-head port and the one place storage calls it.
+//! The host's goal-head port, what it is handed and answers, and the one
+//! place storage asks it.
 
 use std::sync::Arc;
 
-use proxiima_core::StorageError;
-use proxiima_core::storage_ports::GoalHeadMove;
+use proxiima_core::storage_ports::{
+    GoalHeadMove, HostStateParticipantDescriptor, StateSurfaceName,
+};
+use proxiima_core::{PgIdent, StorageError, StorageRule};
+use serde_json::{Map, Value};
 use sqlx::{Postgres, Transaction};
 
+/// One head-moving step's moves, as storage hands them to the host's
+/// [`PgGoalHeadPort`] (`Proxiima.Goals.headPortCalled`,
+/// `Proxiima.Goals.headPortEnd`). Storage builds it; a port only borrows it,
+/// so nothing outside storage can ask a port about a step storage did not
+/// make.
+///
+/// A port reads it:
+///
+/// ```
+/// use proxiima_storage_pg::GoalHeadStep;
+///
+/// fn read(step: &GoalHeadStep) -> usize {
+///     step.moves().len()
+/// }
+/// ```
+///
+/// and cannot build one:
+///
+/// ```compile_fail,E0451
+/// let _ = proxiima_storage_pg::GoalHeadStep { moves: Vec::new() };
+/// ```
+#[derive(Debug)]
+pub struct GoalHeadStep {
+    moves: Vec<GoalHeadMove>,
+}
+
+impl GoalHeadStep {
+    /// `None` when nothing moved. Sorted by (owner, series).
+    fn new(mut moves: Vec<GoalHeadMove>) -> Option<Self> {
+        if moves.is_empty() {
+            return None;
+        }
+        moves.sort_by_key(|head| (head.owner, head.series.into_inner()));
+        Some(Self { moves })
+    }
+
+    /// Never empty; at most one move per series; ascending (owner, series).
+    /// Moves of one series commit in a chain: each names as prior the head
+    /// the one before it left, so a host orders each against its own log by
+    /// comparing that prior with the head it keeps.
+    #[must_use]
+    pub fn moves(&self) -> &[GoalHeadMove] {
+        &self.moves
+    }
+
+    /// Refuse this step. The only way to make a [`GoalHeadRefusal`].
+    /// `reason` is shown to the step's caller: no row value, no database
+    /// text.
+    #[must_use]
+    pub fn refuse(&self, reason: impl Into<String>) -> GoalHeadRefusal {
+        GoalHeadRefusal {
+            reason: reason.into(),
+        }
+    }
+}
+
+/// A host's refusal of one head-moving step, made only from that step
+/// ([`GoalHeadStep::refuse`]). The step rolls back and its caller is refused
+/// with the reason (`Proxiima.Goals.headRefusalAnswer`).
+///
+/// A port refuses through the step:
+///
+/// ```
+/// use proxiima_storage_pg::{GoalHeadRecording, GoalHeadRefusal, GoalHeadStep, PgGoalHeadPort};
+///
+/// struct Declines;
+///
+/// impl PgGoalHeadPort for Declines {
+///     fn goal_heads_moved(
+///         &self,
+///         step: &GoalHeadStep,
+///     ) -> Result<GoalHeadRecording, GoalHeadRefusal> {
+///         Err(step.refuse("declined"))
+///     }
+/// }
+/// ```
+///
+/// and cannot build a refusal without one:
+///
+/// ```compile_fail,E0451
+/// let _ = proxiima_storage_pg::GoalHeadRefusal { reason: String::new() };
+/// ```
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{reason}")]
+pub struct GoalHeadRefusal {
+    reason: String,
+}
+
+impl GoalHeadRefusal {
+    /// The sentence the step's caller reads.
+    #[must_use]
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
+}
+
+/// The inserts a port asks the engine to run for a step it accepts, in
+/// order. Storage runs them itself, on the transaction that moves the head
+/// (`Proxiima.Goals.headRecordingRuns`), so they commit with the move or not
+/// at all.
+#[derive(Debug, Default)]
+pub struct GoalHeadRecording {
+    rows: Vec<(StateSurfaceName, Map<String, Value>)>,
+}
+
+impl GoalHeadRecording {
+    /// A recording with no row: the port accepts the step and asks for
+    /// nothing.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// One insert into `table`, which the participant declares
+    /// ([`crate::PgHostStateParticipant::declared_tables`]); a row for any
+    /// other table fails the step. Keys are column names in the lowercase
+    /// spelling an unquoted identifier names; a key with an uppercase letter
+    /// fails the step before any statement. A column the row
+    /// leaves out takes its default; a key with JSON `null` inserts NULL.
+    /// The table's triggers and row policies run as for any insert, under
+    /// the step's role. Whether the table keeps the row is its own business:
+    /// a request table whose trigger performs the write and stores nothing
+    /// accepts the step. An insert the database refuses or fails, a
+    /// constraint, a trigger's exception or a deadlock alike, fails the step
+    /// as [`StorageError::Unavailable`] naming only its SQLSTATE: it is not
+    /// retried and does not read as the caller's input or as a refusal. A
+    /// deferred constraint on a recorded table is checked at the step's
+    /// commit and answered like any commit-time failure, not as
+    /// `Unavailable`.
+    pub fn row(&mut self, table: StateSurfaceName, row: Map<String, Value>) -> &mut Self {
+        self.rows.push((table, row));
+        self
+    }
+
+    /// Run the inserts on `tx`, the step's transaction
+    /// (`Proxiima.Goals.head_recording_stays_on_the_step`): what they wrote
+    /// is durable exactly when the head move is
+    /// (`Proxiima.Goals.head_recording_shares_the_moves_fate`). A table
+    /// outside `declared` or a bad identifier fails before the first
+    /// statement as `Internal`; a statement the database refuses or fails is
+    /// `Unavailable` with its SQLSTATE alone
+    /// ([`crate::error::goal_head_store_fault`]), so it is neither retried
+    /// nor read as the caller's input or as the host's refusal.
+    async fn store(
+        self,
+        tx: &mut Transaction<'_, Postgres>,
+        declared: &'static [StateSurfaceName],
+    ) -> Result<(), StorageError> {
+        struct Planned {
+            table: StateSurfaceName,
+            ident: PgIdent,
+            columns: Vec<PgIdent>,
+            row: Map<String, Value>,
+        }
+        let mut planned = Vec::with_capacity(self.rows.len());
+        for (table, row) in self.rows {
+            if !declared.contains(&table) {
+                return Err(StorageError::Internal(format!(
+                    "goal-head recording names {}, which the participant does not declare",
+                    table.as_str()
+                )));
+            }
+            // A key is spliced unquoted, so PostgreSQL folds it to lowercase,
+            // while `jsonb_populate_record` matches keys exactly: any other
+            // spelling would store NULL in the column it names.
+            if let Some(key) = row
+                .keys()
+                .find(|key| key.bytes().any(|byte| byte.is_ascii_uppercase()))
+            {
+                return Err(StorageError::Internal(format!(
+                    "goal-head recording names the column {key} of {}, which is not the \
+                     lowercase spelling its unquoted identifier names",
+                    table.as_str()
+                )));
+            }
+            let mut columns = row
+                .keys()
+                .map(|key| PgIdent::column(key))
+                .collect::<Result<Vec<_>, _>>()?;
+            columns.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+            planned.push(Planned {
+                table,
+                ident: PgIdent::table(table.as_str())?,
+                columns,
+                row,
+            });
+        }
+        // A run is a maximal sequence of rows with one table and one key
+        // set, so a key a row leaves out takes its default rather than the
+        // NULL a wider column list would give it.
+        let mut planned = planned.into_iter().peekable();
+        while let Some(Planned {
+            table,
+            ident,
+            columns,
+            row,
+        }) = planned.next()
+        {
+            let mut run = vec![row];
+            while let Some(next) =
+                planned.next_if(|next| next.table == table && next.columns == columns)
+            {
+                run.push(next.row);
+            }
+            if columns.is_empty() {
+                for _ in &run {
+                    crate::json_rows::insert_defaults(tx.as_mut(), &ident)
+                        .await
+                        .map_err(crate::error::goal_head_store_fault)?;
+                }
+            } else {
+                crate::json_rows::insert(tx.as_mut(), &ident, &columns, &run)
+                    .await
+                    .map_err(crate::error::goal_head_store_fault)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Registered on the host's [`crate::PgHostStateParticipant`] to record
-/// where a Goal series' current head moves, on the transaction that moves it
-/// (`Proxiima.Goals.headPortCalled`).
+/// where a Goal series' current head moves (`Proxiima.Goals.headPortCalled`).
 ///
-/// Storage calls it after the head row is written and every guard of the
+/// Storage asks it after the head row is written and every guard of the
 /// step has passed, before the commit; never for an idempotent replay or a
-/// refused step (`Proxiima.Goals.HeadStep`). `Err` rolls back the move and
-/// everything the callback wrote. Per call, at most one move per series, in ascending
-/// (owner, series) order. Moves of one series commit in a chain: each names
-/// as prior the head the one before it left, so a host orders each against
-/// its own log by comparing that prior with the head it keeps.
+/// refused step (`Proxiima.Goals.HeadStep`). It reads the step and answers
+/// with a value: the rows storage inserts for it on the step's transaction,
+/// or a refusal. It is handed no connection and no transaction, and it must
+/// have no effect of its own, since a step retried after a deadlock asks it
+/// again. A host that decides from its own state does so in the database,
+/// in a constraint or trigger on the table it records into; a row the
+/// database refuses there, by any SQLSTATE, fails the step as
+/// [`StorageError::Unavailable`] naming the SQLSTATE alone, which is neither
+/// retried nor read as the caller's input. A deferred constraint on a
+/// recorded table is checked at the step's commit and answered like any
+/// commit-time failure, not as `Unavailable`. Only [`GoalHeadStep::refuse`]
+/// refuses the step by name.
 ///
-/// As with [`crate::PgHostStateLifecyclePort`], the callback runs
-/// transaction-local SQL on the host's declared tables only, on the role
-/// and fences the step already holds; it must not perform external effects
-/// or wait for external operations. A Goal write holds the series' head row
-/// until it commits, so a slow callback stalls that series' writers.
-#[async_trait::async_trait]
+/// A port is asked only with a step storage made:
+///
+/// ```
+/// use proxiima_storage_pg::{GoalHeadStep, PgGoalHeadPort};
+///
+/// fn call(port: &dyn PgGoalHeadPort, step: &GoalHeadStep) {
+///     let _ = port.goal_heads_moved(step);
+/// }
+/// ```
+///
+/// never with moves its caller holds:
+///
+/// ```compile_fail,E0308
+/// use proxiima_core::storage_ports::GoalHeadMove;
+/// use proxiima_storage_pg::PgGoalHeadPort;
+///
+/// fn call(port: &dyn PgGoalHeadPort, moves: &[GoalHeadMove]) {
+///     let _ = port.goal_heads_moved(moves);
+/// }
+/// ```
 pub trait PgGoalHeadPort: Send + Sync {
-    /// Record `moves`, which is never empty.
+    /// Answer `step`, which moved at least one head.
     ///
     /// # Errors
     ///
-    /// Any error rolls back the step that moved the heads.
-    async fn goal_heads_moved(
-        &self,
-        tx: &mut Transaction<'_, Postgres>,
-        moves: &[GoalHeadMove],
-    ) -> Result<(), StorageError>;
+    /// A [`GoalHeadRefusal`] rolls back the step that moved the heads; its
+    /// caller is refused with the reason
+    /// (`Proxiima.Goals.headRefusalAnswer`).
+    fn goal_heads_moved(&self, step: &GoalHeadStep) -> Result<GoalHeadRecording, GoalHeadRefusal>;
 }
 
-/// The goal-head port captured at registration, or none: the steps that
-/// move heads carry this, and do no extra read when it is empty.
+/// The goal-head port captured at registration with the participant's
+/// declared tables, or none: the steps that move heads carry this, and do
+/// no extra read when it is empty. Opaque outside storage; a host passes it
+/// from its store to its migration registry
+/// ([`crate::PgSidecarRegistryFrozen::with_goal_heads`]).
 #[derive(Clone, Default)]
-pub(crate) struct GoalHeadPort(Option<Arc<dyn PgGoalHeadPort>>);
+pub struct PgGoalHeadRegistration(Option<Registered>);
 
-impl std::fmt::Debug for GoalHeadPort {
+#[derive(Clone)]
+struct Registered {
+    port: Arc<dyn PgGoalHeadPort>,
+    descriptor: HostStateParticipantDescriptor,
+}
+
+impl std::fmt::Debug for PgGoalHeadRegistration {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("GoalHeadPort")
+        f.debug_tuple("PgGoalHeadRegistration")
             .field(&self.0.is_some())
             .finish()
     }
 }
 
-impl GoalHeadPort {
-    pub(crate) fn new(port: Option<Arc<dyn PgGoalHeadPort>>) -> Self {
-        Self(port)
-    }
-
-    pub(crate) fn port(&self) -> Option<Arc<dyn PgGoalHeadPort>> {
-        self.0.clone()
+impl PgGoalHeadRegistration {
+    /// The port with the descriptor captured at the same registration.
+    pub(crate) fn capture(
+        port: Option<Arc<dyn PgGoalHeadPort>>,
+        descriptor: HostStateParticipantDescriptor,
+    ) -> Self {
+        Self(port.map(|port| Registered { port, descriptor }))
     }
 
     pub(crate) const fn is_registered(&self) -> bool {
@@ -93,21 +344,36 @@ impl GoalHeadPort {
         Ok(())
     }
 
-    /// Hand `moves` to the port, sorted by (owner, series); nothing when no
-    /// port is registered or nothing moved.
+    /// Ask the port about `moves` and run what it answers on `tx`; nothing
+    /// when no port is registered or nothing moved. A refusal is
+    /// [`StorageRule::GoalHeadRefused`] with the host's reason, and the
+    /// caller's step ends refused; inserts storage could not run fail it as
+    /// `Unavailable`, and a later failure of the step with that failure
+    /// (`Proxiima.Goals.headPortEnd` over `Proxiima.Goals.HeadPortAnswer`,
+    /// ending in a `Proxiima.Goals.HeadStepEnd` that commits per
+    /// `Proxiima.Goals.HeadStepEnd.commits`). Only a recorded answer commits
+    /// (`Proxiima.Goals.a_head_step_commits_only_recorded`), and only a
+    /// refusal ends refused (`Proxiima.Goals.only_a_head_refusal_ends_refused`).
     pub(crate) async fn record(
         &self,
         tx: &mut Transaction<'_, Postgres>,
-        mut moves: Vec<GoalHeadMove>,
+        moves: Vec<GoalHeadMove>,
     ) -> Result<(), StorageError> {
-        let Some(port) = &self.0 else {
+        let Some(registered) = &self.0 else {
             return Ok(());
         };
-        if moves.is_empty() {
+        let Some(step) = GoalHeadStep::new(moves) else {
             return Ok(());
-        }
-        moves.sort_by_key(|head| (head.owner, head.series.into_inner()));
-        port.goal_heads_moved(tx, &moves).await
+        };
+        let recording =
+            registered
+                .port
+                .goal_heads_moved(&step)
+                .map_err(|refusal| StorageError::Refused {
+                    rule: StorageRule::GoalHeadRefused,
+                    detail: refusal.reason,
+                })?;
+        recording.store(tx, registered.descriptor.tables()).await
     }
 }
 

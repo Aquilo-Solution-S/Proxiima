@@ -21,7 +21,7 @@ use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::error::map_err;
-use crate::ports::goal_heads::{GoalHeadPort, GoalHeadSnapshot};
+use crate::ports::goal_heads::{GoalHeadSnapshot, PgGoalHeadRegistration};
 use crate::sidecars::PgSidecarRegistryFrozen;
 
 /// The setting the pin checks read the declared endpoints from
@@ -44,7 +44,7 @@ pub(crate) async fn import_owner(
     import: &OwnerImport,
     objects: &PlacedObjects<'_>,
     surfaces: &OwnerSurfaces,
-    heads: &GoalHeadPort,
+    heads: &PgGoalHeadRegistration,
 ) -> Result<OwnerImportOutcome, StorageError> {
     if auth.target() != import.target() {
         return Err(StorageError::ConstraintViolation(
@@ -89,7 +89,7 @@ async fn write(
     import: &OwnerImport,
     objects: &PlacedObjects<'_>,
     surfaces: &OwnerSurfaces,
-    heads: &GoalHeadPort,
+    heads: &PgGoalHeadRegistration,
 ) -> Refusable<OwnerImportReceipt> {
     let checked = refuse_on!(read(tx, import, objects, surfaces).await?);
     commit_rows(tx, sidecars, import, surfaces, checked, heads).await
@@ -209,7 +209,7 @@ async fn commit_rows(
     import: &OwnerImport,
     surfaces: &OwnerSurfaces,
     checked: Checked,
-    heads: &GoalHeadPort,
+    heads: &PgGoalHeadRegistration,
 ) -> Refusable<OwnerImportReceipt> {
     let owner = import.owner();
     let heads_before = if heads.is_registered() {
@@ -246,15 +246,18 @@ async fn commit_rows(
         return Ok(Err(refusal));
     }
     // `Proxiima.Goals.headPortCalled`: every series the import brought in,
-    // once nothing can refuse it.
+    // once nothing else can refuse it. The host's refusal is one of the
+    // import's own (`Proxiima.Goals.only_an_import_names_the_refusal_its_own`).
     if let Some(before) = heads_before {
         let after = GoalHeadSnapshot::read_owner(tx.as_mut(), owner).await?;
-        heads
-            .record(
-                tx,
-                before.moves_to(&after, proxiima_core::storage_ports::GoalHeadCause::Import)?,
-            )
-            .await?;
+        let moves = before.moves_to(&after, proxiima_core::storage_ports::GoalHeadCause::Import)?;
+        match heads.record(tx, moves).await {
+            Err(StorageError::Refused {
+                rule: StorageRule::GoalHeadRefused,
+                detail,
+            }) => return Ok(Err(OwnerImportRefusal::GoalHeadsRefused { detail })),
+            recorded => recorded?,
+        }
     }
     Ok(Ok(OwnerImportReceipt {
         owner,
@@ -924,27 +927,8 @@ async fn insert_rows(
         .map(|column| PgIdent::column(&column))
         .collect::<Result<Vec<_>, _>>()?;
     columns.sort_by(|left, right| left.as_str().cmp(right.as_str()));
-    let mut sql = SqlText::new("INSERT INTO ");
-    sql.push_ident(table).push(" (");
-    for (index, column) in columns.iter().enumerate() {
-        if index > 0 {
-            sql.push(", ");
-        }
-        sql.push_ident(column);
-    }
-    sql.push(") SELECT ");
-    for (index, column) in columns.iter().enumerate() {
-        if index > 0 {
-            sql.push(", ");
-        }
-        sql.push("r.").push_ident(column);
-    }
-    sql.push(" FROM jsonb_populate_recordset(NULL::")
-        .push_ident(table)
-        .push(", $1) WITH ORDINALITY AS r ORDER BY r.ordinality");
-    let rows = Value::Array(rows.iter().cloned().map(Value::Object).collect());
-    match sqlx::query(sql).bind(rows).execute(tx.as_mut()).await {
-        Ok(done) => Ok(Ok(done.rows_affected())),
+    match crate::json_rows::insert(tx.as_mut(), table, &columns, rows).await {
+        Ok(count) => Ok(Ok(count)),
         Err(e) => match crate::error::import_row_refusal(&e, table.as_str()) {
             Some(refusal) => Ok(Err(refusal)),
             None => Err(map_err(e)),

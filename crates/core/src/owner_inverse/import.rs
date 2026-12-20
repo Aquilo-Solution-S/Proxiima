@@ -64,6 +64,10 @@ pub enum OwnerImportRefusal {
     PinsDisagree,
     #[error("owner {owner} was removed from this store")]
     OwnerRemoved { owner: OwnerId },
+    /// The host's goal-head port refused the Goal series the import brings
+    /// (`Proxiima.Goals.headRefusalAnswer`).
+    #[error("the host refused the imported Goal heads: {detail}")]
+    GoalHeadsRefused { detail: String },
     #[error("this store holds no owner {owner} of the stream's kind")]
     OwnerKindDiffers { owner: OwnerId },
     #[error("a row of {table} names {column}, a column this store does not have")]

@@ -33,18 +33,20 @@ pub struct PgSidecarRegistryFrozen {
     pub(super) spiice_schema_names: Arc<[String]>,
     pub(super) search_definitions: SearchDefinitions,
     /// Told the Goal heads a schema evolution moves; none unless the runner
-    /// attaches one ([`Self::with_goal_head_port`]).
-    pub(super) goal_heads: crate::ports::goal_heads::GoalHeadPort,
+    /// attaches one ([`Self::with_goal_heads`]).
+    pub(super) goal_heads: crate::ports::goal_heads::PgGoalHeadRegistration,
 }
 
 impl PgSidecarRegistryFrozen {
-    /// This registry with `port` told every Goal head its schema
+    /// This registry with `heads` asked about every Goal head its schema
     /// evolutions move, on the migration transaction
-    /// (`Proxiima.Goals.headPortCalled`). Without one, an evolution notes
-    /// and reports nothing.
+    /// (`Proxiima.Goals.headPortCalled`): the registration of the store that
+    /// serves ([`crate::PgStorage::goal_heads`],
+    /// [`crate::PgMigrationStorage::goal_heads`]). Without a port, an
+    /// evolution notes and reports nothing.
     #[must_use]
-    pub fn with_goal_head_port(mut self, port: Option<Arc<dyn crate::PgGoalHeadPort>>) -> Self {
-        self.goal_heads = crate::ports::goal_heads::GoalHeadPort::new(port);
+    pub fn with_goal_heads(mut self, heads: crate::PgGoalHeadRegistration) -> Self {
+        self.goal_heads = heads;
         self
     }
 

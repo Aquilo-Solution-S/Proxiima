@@ -251,12 +251,16 @@ impl PgSidecarRegistryFrozen {
     }
 
     /// Verify the complete mapping closure before activating any target,
-    /// then tell the attached goal-head port every Goal head the evolutions
-    /// moved ([`Self::with_goal_head_port`]).
+    /// then ask the attached goal-head port about every Goal head the
+    /// evolutions moved and run the rows it answers on `transaction`
+    /// ([`Self::with_goal_heads`]).
     ///
     /// # Errors
     ///
-    /// Returns a storage error when the mapping closure or activation state is invalid.
+    /// Returns a storage error when the mapping closure or activation state is invalid,
+    /// [`proxiima_core::StorageRule::GoalHeadRefused`] when the port refuses the moves,
+    /// or the store's error when the port's rows cannot be inserted. On `Err` the
+    /// caller rolls `transaction` back; it is not committed.
     pub async fn finish_schema_evolutions(
         &self,
         transaction: &mut Transaction<'_, Postgres>,

@@ -189,8 +189,8 @@ pub use proxiima_core::storage_ports::{
     VectorCandidatePage, VectorEntry, VectorEntryPage, VectorIndex, VectorIndexSweepOutcome,
     VectorKey, VectorMetadataTarget, VectorPut, VectorPutBatchError,
 };
-/// What a host's [`PgGoalHeadPort`] is told: each [`GoalHeadMove`] of a
-/// Goal series' current head, on the transaction that moves it.
+/// What a host's [`PgGoalHeadPort`] reads from a [`GoalHeadStep`]: each
+/// [`GoalHeadMove`] of a Goal series' current head the step moved.
 pub use proxiima_core::storage_ports::{
     GoalHeadCause, GoalHeadChange, GoalHeadMove, GoalHeadMoveShapeError, GoalHeadVersion,
 };
@@ -229,8 +229,6 @@ pub use proxiima_core::{ToolDescriptor, ToolOrigin};
 /// The migration sources [`SpiiceBundle::migrators`] returns and the
 /// migration functions take.
 pub use proxiima_spiice::{NamedMigrator, is_spiice_ledger_id, spiice_ledger_table};
-/// The optional port on [`PgHostStateParticipant`] told where Goal heads move.
-pub use proxiima_storage_pg::PgGoalHeadPort;
 /// The publication of newer embedding route revisions, by a host whose
 /// routes live in the store's database, in the transaction that writes them:
 /// a model-move call at an older revision writes nothing once it commits
@@ -243,6 +241,13 @@ pub use proxiima_storage_pg::publish_embedding_route_revisions;
 /// at boot. Host API only; Spiice SDK does not export them.
 pub use proxiima_storage_pg::{
     AgreedCommand, CommandRegistrationError, HostStateHandler, PgCommandDispatcher,
+};
+/// The optional port on [`PgHostStateParticipant`] asked where Goal heads
+/// move: it reads a [`GoalHeadStep`] and answers a [`GoalHeadRecording`] of
+/// rows for its declared tables or a [`GoalHeadRefusal`]. A migration
+/// registry takes a store's [`PgGoalHeadRegistration`].
+pub use proxiima_storage_pg::{
+    GoalHeadRecording, GoalHeadRefusal, GoalHeadStep, PgGoalHeadPort, PgGoalHeadRegistration,
 };
 /// The Postgres pool and query-tuning blocks.
 ///
@@ -349,7 +354,7 @@ pub use proxiima_core::{
     EngineAuthority, ForwardedReach, ForwarderRole, GoalAccess, GroupId, MemoryId, MemoryKind,
     OwnerAccessPort, OwnerId, OwnerIdParseError, OwnerRoles, Relation, ResourceKey, Role, SchemaId,
     ScopeKey, ScopeKeyError, ServedSurface, Setting, SettingKind, SourceId, SpiiceRegistryFrozen,
-    SpiiceServiceError, SpiiceServices, StorageError, ToolName, ToolScope, UserId,
+    SpiiceServiceError, SpiiceServices, StorageError, StorageRule, ToolName, ToolScope, UserId,
     provider_safe_tool_name,
 };
 #[cfg(feature = "openai-compat-embed")]

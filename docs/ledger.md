@@ -4332,6 +4332,30 @@ stateDiagram-v2
 - replay: An idempotent replay answers the original write and moves nothing.
 - refused: A guard refused the step, which rolls back.
 
+**Head port answer**: The course of a step that moved a head once its goal-head port was asked. The port is handed the step's moves alone, a value only storage builds, and holds no transaction; it answers with rows for the engine to insert or with a refusal.
+
+- recorded: The port accepted, the engine ran every insert it asked for, and the rest of the step and its commit succeeded.
+- rolledBack: The port accepted and the engine ran every insert, then a later check of the step or its commit failed.
+- unrecorded: The port accepted and the engine could not run the inserts: a table the participant does not declare, or a statement the store refused or failed.
+- refused: The port refused the step from its moves; it asks for no row.
+
+**Head step end**: How a step that asked its goal-head port ends.
+
+- committed: The head move and the host's rows commit together.
+- refused: Nothing commits and the step's caller is refused by name.
+- failed: Nothing commits and the step's caller meets the failure, never the host's refusal: inserts the engine could not run as an unavailable store naming their SQLSTATE alone, which no step retries; a later check or the commit with its own error.
+
+**Head transaction**: The transaction a write of a head-moving step runs on.
+
+- step: The transaction that moves the head.
+- elsewhere: Any other transaction, connection or store.
+
+**Head refusal answer**: What storage answers the caller of a step whose port refused.
+
+- rule: The storage rule `goal_head_refused` with the host's sentence, which the protocol answers as `invalid_argument`.
+- importRefusal: The import's own named refusal, carrying the host's sentence.
+- internal: An internal storage fault, which no step answers a refusal with.
+
 **birth state** = Active: Set and decomposition start each new series here.
 
 **title max** = 240: The largest trimmed Goal title in characters.
@@ -4805,7 +4829,52 @@ stateDiagram-v2
 | replay | no |
 | refused | no |
 
-- head port called: The goal-head port runs once for a step that moved a head, on that step's own transaction after its guards and before its commit, so its failure rolls back the move and the host's writes together; a replay or a refusal never calls it, and no outbox, delivery or clock stands between the move and the host. Moves of one series commit in a chain, each naming as prior the head the one before it left, so a host orders each against its own log by comparing its prior with the head it keeps (`Causa.HeadMoves.chained_append`, `Causa.HeadMoves.swapped_moves_do_not_chain`).
+- head port called: The goal-head port runs once for a step that moved a head, on that step's own transaction after its guards and before its commit, so a refusal, inserts the engine cannot run or a later failure roll back the move and the host's rows together (`Proxiima.Goals.headPortEnd`); a replay or a guard's refusal never asks it, while a port's refusal ends a step that had moved, and no outbox, delivery or clock stands between the move and the host. Moves of one series commit in a chain, each naming as prior the head the one before it left, so a host orders each against its own log by comparing its prior with the head it keeps (`Causa.HeadMoves.chained_append`, `Causa.HeadMoves.swapped_moves_do_not_chain`).
+
+| head port answer | head port end | head recording runs |
+| --- | --- | --- |
+| recorded | committed | step |
+| rolledBack | failed | step |
+| unrecorded | failed | step |
+| refused | refused | — |
+
+- head port end: A step commits only when the port accepted, the engine ran every insert and nothing after it failed; a refusal ends it refused; inserts the engine could not run, or a later failure, fail it. A lost reply to the commit leaves the outcome unknown to the caller and is outside this decision.
+- head recording runs: The engine runs an accepted answer's inserts itself, on the transaction that moves the head; a refusal runs none.
+
+| head step end | commits |
+| --- | --- |
+| committed | yes |
+| refused | no |
+| failed | no |
+
+- commits: Whether a step's end commits its head move.
+
+| head transaction | step commits | survives step |
+| --- | --- | --- |
+| step | yes | yes |
+| step | no | no |
+| elsewhere | yes | yes |
+| elsewhere | no | yes |
+
+- survives step: Whether a write is durable once the step ends: on the step's transaction it shares the step's fate, elsewhere it outlives a rollback.
+
+| head cause | head refusal answer |
+| --- | --- |
+| write (set) | rule |
+| write (decompose) | rule |
+| write (modify) | rule |
+| write (start) | rule |
+| write (release) | rule |
+| write (pause (keep)) | rule |
+| write (pause (discard)) | rule |
+| write (resume) | rule |
+| write (achieve) | rule |
+| write (abandon) | rule |
+| import | importRefusal |
+| evolution | rule |
+| erasure | rule |
+
+- head refusal answer: A port's refusal reaches the caller of every head-moving step by name: an import names it among its own refusals, and a Goal write, a schema evolution and an erasure answer the storage rule.
 
 ✗ **achieve needs an achieved child**, rejected: An abandoned child leaves the parent free to close.
 
@@ -4850,6 +4919,38 @@ stateDiagram-v2
 ✓ **every head move names a head**: No admitted move names neither a prior nor a current head.
 
 `∀ (c : Proxiima.Goals.HeadCause), Proxiima.Goals.headMoveShape c false false = false`
+
+✓ **head recording stays on the step**: The recording never leaves the step's transaction.
+
+`∀ (a : Proxiima.Goals.HeadPortAnswer), Proxiima.Goals.headRecordingRuns a ≠ some Proxiima.Goals.HeadTransaction.elsewhere`
+
+✓ **only a head refusal records nothing**: Every accepted answer's inserts run; only a refusal runs none.
+
+`∀ (a : Proxiima.Goals.HeadPortAnswer), Proxiima.Goals.headRecordingRuns a = none ↔ a = Proxiima.Goals.HeadPortAnswer.refused`
+
+✓ **head recording shares the moves fate**: What the host's inserts wrote is durable exactly when the head move is, so nothing of them survives a refused or failed step.
+
+`∀ (a : Proxiima.Goals.HeadPortAnswer) (t : Proxiima.Goals.HeadTransaction), Proxiima.Goals.headRecordingRuns a = some t → Proxiima.Goals.survivesStep t (Proxiima.Goals.headPortEnd a).commits = (Proxiima.Goals.headPortEnd a).commits`
+
+✓ **a write elsewhere outlives a rolled back step**: A write elsewhere would outlive a step that rolled back after recording, which is what the theorems above exclude.
+
+`Proxiima.Goals.survivesStep Proxiima.Goals.HeadTransaction.elsewhere (Proxiima.Goals.headPortEnd Proxiima.Goals.HeadPortAnswer.rolledBack).commits = true`
+
+✓ **a head step commits only recorded**: A step commits exactly when the port accepted, every insert ran and nothing after it failed.
+
+`∀ (a : Proxiima.Goals.HeadPortAnswer), (Proxiima.Goals.headPortEnd a).commits = true ↔ a = Proxiima.Goals.HeadPortAnswer.recorded`
+
+✓ **only a head refusal ends refused**: The caller is refused by name exactly when the port refused: a store failure never reads as the host's refusal, and the host's refusal never as a store failure.
+
+`∀ (a : Proxiima.Goals.HeadPortAnswer), Proxiima.Goals.headPortEnd a = Proxiima.Goals.HeadStepEnd.refused ↔ a = Proxiima.Goals.HeadPortAnswer.refused`
+
+✓ **no head refusal is internal**: No step answers a port's refusal as an internal fault.
+
+`∀ (c : Proxiima.Goals.HeadCause), Proxiima.Goals.headRefusalAnswer c ≠ Proxiima.Goals.HeadRefusalAnswer.internal`
+
+✓ **only an import names the refusal its own**: An import, and only an import, answers in the import's own refusals.
+
+`∀ (c : Proxiima.Goals.HeadCause), Proxiima.Goals.headRefusalAnswer c = Proxiima.Goals.HeadRefusalAnswer.importRefusal ↔ c = Proxiima.Goals.HeadCause.import`
 
 ## Holder caps
 

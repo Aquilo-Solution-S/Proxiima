@@ -5,7 +5,7 @@ use super::{
     StorageError, Transaction, lock_prepared_goal_write, persist_prepared_goal_write,
     prepare_goal_write,
 };
-use crate::ports::goal_heads::GoalHeadPort;
+use crate::ports::goal_heads::PgGoalHeadRegistration;
 use crate::verbs::goal_timeseries::{
     GoalChangeFact, GoalWriteCommand, attach_goal_change_fact_reservation,
     attach_goal_close_fact_reservation, attach_goal_revision_record, load_goal_by_request_id,
@@ -112,7 +112,7 @@ pub(super) enum PostLockGuard {
 pub(super) async fn insert_or_replay_goal(
     tx: &mut Transaction<'_, Postgres>,
     sidecars: &PgSidecarRegistryFrozen,
-    heads: &GoalHeadPort,
+    heads: &PgGoalHeadRegistration,
     draft: &GoalDraft,
     key: &GoalRequestKey,
     expected_prior: Option<GoalId>,
@@ -476,7 +476,7 @@ fn goal_change_stamp(
 pub(super) async fn persist_prepared_goal_insert(
     tx: &mut Transaction<'_, Postgres>,
     sidecars: &PgSidecarRegistryFrozen,
-    heads: &GoalHeadPort,
+    heads: &PgGoalHeadRegistration,
     prepared: &PreparedGoalInsert<'_>,
 ) -> Result<InsertedGoal, StorageError> {
     let out = match &prepared.preparation {
@@ -520,7 +520,7 @@ pub(super) async fn persist_prepared_goal_insert(
 /// head the write locked and compared, so the move chains.
 async fn head_move(
     tx: &mut Transaction<'_, Postgres>,
-    heads: &GoalHeadPort,
+    heads: &PgGoalHeadRegistration,
     prepared: &PreparedGoalInsert<'_>,
     write: &crate::verbs::goal_timeseries::PreparedGoalWrite,
 ) -> Result<Option<GoalHeadMove>, StorageError> {

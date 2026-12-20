@@ -241,7 +241,7 @@ async fn materialize_memory_heads(
 
 async fn materialize_goal_heads(
     tx: &mut Transaction<'_, Postgres>,
-    heads: &crate::ports::goal_heads::GoalHeadPort,
+    heads: &crate::ports::goal_heads::PgGoalHeadRegistration,
     input: &MigrationInput,
     plan: &MigrationPlan,
 ) -> Result<(), StorageError> {
