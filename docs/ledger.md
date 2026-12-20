@@ -5693,6 +5693,16 @@ stateDiagram-v2
 - uniqueViolationOnRoleCatalog
 - other
 
+**Step answer**: How one step on the migration transaction answers.
+
+- done: The step ran; the transaction stays open for the next step or the commit.
+- refused: The step refused, with or without a failed statement.
+
+**Transaction state**: Whether the caller of a migration transaction may still run a step on it or commit it.
+
+- open: Every step so far ran; the caller may run another step or commit.
+- closed: A step refused: the caller holds nothing to run a step on or to commit. The step asked for the rollback before it answered; a retry begins a new transaction.
+
 **preflight checks** = \[ledgerIntegrity, coreBaselineAndDefinitions, allNonCoreMigrationsApplied, sidecarOwnerRls, candidateDefinitions, schemaEvolutions]: Schema readiness checks.
 
 **core version ceiling** = 9999: The largest sequential version attributable to the core lane.
@@ -5807,6 +5817,22 @@ stateDiagram-v2
 | other | no |
 
 - retry catalog: Only shared-catalog contention is eligible for the migration retry budget.
+
+**transaction after**: A refused step closes the migration transaction to its caller, so no later step or commit runs on it; only a step that ran leaves it open. A run of steps stays open exactly when none refused (`Causa.migration_stays_open_iff_no_step_refused`).
+
+```mermaid
+stateDiagram-v2
+  state "open" as s0
+  state "closed" as s1
+  s0 --> s0 : done
+  s0 --> s1 : refused
+  s1 --> s1 : done
+  s1 --> s1 : refused
+```
+
+✓ **transaction open only past a step that ran**: A migration transaction is open after a step only when it was open before and the step ran.
+
+`∀ (s : Proxiima.Migrations.TransactionState) (a : Proxiima.Migrations.StepAnswer), Proxiima.Migrations.transactionAfter s a = Proxiima.Migrations.TransactionState.open ↔ s = Proxiima.Migrations.TransactionState.open ∧ a = Proxiima.Migrations.StepAnswer.done`
 
 ## ObjectMaintenance
 
@@ -10860,6 +10886,16 @@ Causa — Memory
 - Premise **fact empty**: Causa.memory\_kind m = Proxiima.Memory.Kind.Fact → Causa.memory\_origins m = \[]
 - Premise **abs fact or abs**: Causa.memory\_kind m = Proxiima.Memory.Kind.Abstraction → ∀ (id : Causa.MemoryId), id ∈ Causa.memory\_origins m → Causa.pinKindFactOrAbstraction memories id
 - Premise **persp abs or empty**: Causa.memory\_kind m = Proxiima.Memory.Kind.Perspective → Causa.memory\_origins m = \[] ∨ ∀ (id : Causa.MemoryId), id ∈ Causa.memory\_origins m → Causa.pinKindIs memories id Proxiima.Memory.Kind.Abstraction
+
+Causa — Migrations
+
+✓ **migration closed is terminal** (axioms: none): Once closed, a migration transaction stays closed whatever steps follow.
+
+`∀ (answers : List Proxiima.Migrations.StepAnswer), List.foldl Proxiima.Migrations.transactionAfter Proxiima.Migrations.TransactionState.closed answers = Proxiima.Migrations.TransactionState.closed`
+
+✓ **migration stays open iff no step refused** (axioms: `propext`): From its begin, a migration transaction is still open, and so may commit, exactly when none of its steps refused.
+
+`∀ (answers : List Proxiima.Migrations.StepAnswer), List.foldl Proxiima.Migrations.transactionAfter Proxiima.Migrations.TransactionState.open answers = Proxiima.Migrations.TransactionState.open ↔ ¬Proxiima.Migrations.StepAnswer.refused ∈ answers`
 
 ## Object maintenance retry arithmetic
 

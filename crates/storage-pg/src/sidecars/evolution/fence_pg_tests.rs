@@ -323,17 +323,19 @@ async fn migration_constraint_checkpoint_scopes_and_restores_modes() {
         let mut invalid = tx.begin().await?;
         sqlx::query("INSERT INTO composed_constraints.\"MixedDeferredChild\"(parent_id) VALUES (9)")
             .execute(&mut *invalid).await?;
-        let error = registry.checkpoint_schema_evolution(&mut invalid).await
+        let error = registry
+            .checkpoint_schema_evolution_in_tx(&mut invalid)
+            .await
             .expect_err("the composed quoted constraint must actually be checked");
         assert!(error.to_string().contains("MixedDeferred")
             && error.to_string().contains("foreign key"), "{error}");
         invalid.rollback().await?;
         registry
-            .checkpoint_schema_evolution(&mut tx)
+            .checkpoint_schema_evolution_in_tx(&mut tx)
             .await
             .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
         registry
-            .finish_schema_evolutions(&mut tx)
+            .finish_schema_evolutions_in_tx(&mut tx)
             .await
             .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
         // These writes are in the SAME transaction after finish; a new

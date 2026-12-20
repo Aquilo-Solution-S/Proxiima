@@ -438,21 +438,18 @@ async fn setup_full_schema() -> (String, PgPool, PgPool, PgPool, String, String,
     let mut spiice_migrations = sqlx::migrate!("../../spiices/example/migrations");
     spiice_migrations.dangerous_set_table_name("public._sqlx_migrations_proxiima_example");
     let mut connection = platform_pool.acquire().await.unwrap();
-    let mut transaction = proxiima_storage_pg::begin_migration_transaction(&mut connection)
+    let session = proxiima_storage_pg::PgMigrationSession::begin(&mut connection)
         .await
         .unwrap();
-    proxiima_storage_pg::run_core_migrations(
-        &mut transaction,
-        proxiima_storage_pg::MissingMigrationPolicy::Reject,
-        proxiima_storage_pg::VectorStorage::Local,
-    )
-    .await
-    .unwrap();
-    spiice_migrations
-        .run_direct(None, transaction.as_mut(), false)
+    let session = session
+        .run_core_migrations(
+            proxiima_storage_pg::MissingMigrationPolicy::Reject,
+            proxiima_storage_pg::VectorStorage::Local,
+        )
         .await
         .unwrap();
-    transaction.commit().await.unwrap();
+    let session = session.run_migrator(&spiice_migrations).await.unwrap();
+    session.commit().await.unwrap();
     drop(connection);
     platform_pool.close().await;
     platform_storage.initialize_store_number(1).await.unwrap();

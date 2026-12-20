@@ -761,9 +761,14 @@ async fn refuses_sync_outside_composed_schemas() {
         assert!(message.contains(refusal), "{refusal}: {message}");
     }
     let mut tx = conn.begin().await.expect("unscoped transaction");
-    let refused = example_engine::frozen_sidecars()
-        .sync_owner_follows(&mut tx)
-        .await;
+    let sidecars = example_engine::frozen_sidecars();
+    let refused = sqlx::query(SYNC_SQL)
+        .bind(sidecars.spiice_schema_names())
+        .bind(sidecars.owner_follows_memory_sidecar_tables())
+        .execute(&mut *tx)
+        .await
+        .map(|_| ())
+        .map_err(proxiima_storage_pg::map_err);
     assert!(
         matches!(
             refused,
@@ -827,14 +832,14 @@ async fn automatic_follows_installation_precedes_spiice_lanes_and_serves_skip_bo
         .expect("runner registers Follows before spiice lanes and installs it afterwards");
     let pool = pg.clone_pool_for_backend();
     let mut connection = pool.acquire().await.expect("connection");
-    let mut transaction = proxiima_storage_pg::begin_migration_transaction(&mut connection)
+    let session = proxiima_storage_pg::PgMigrationSession::begin(&mut connection)
         .await
-        .expect("platform transaction");
-    sidecars
-        .ensure_owner_rls(&mut transaction)
+        .expect("platform session");
+    let session = session
+        .ensure_owner_rls(&sidecars)
         .await
         .expect("post-lane owner index and marks exist");
-    transaction.rollback().await.expect("rollback");
+    session.rollback().await.expect("rollback");
     drop(connection);
     pg.clone_pool_for_backend().close().await;
 
@@ -880,7 +885,10 @@ async fn preflight_refuses_missing_follows_state_and_empty_sql_run_repairs_it() 
     ] {
         let pool = pg.clone_pool_for_backend();
         let mut connection = pool.acquire().await.expect("connection");
-        let mut transaction = proxiima_storage_pg::begin_migration_transaction(&mut connection)
+        let mut transaction =
+            proxiima_storage_pg::test_fixtures::begin_migration_transaction_for_tests(
+                &mut connection,
+            )
             .await
             .expect("platform transaction");
         mutation
@@ -962,9 +970,10 @@ async fn preflight_refuses_an_absent_follows_table_without_asking_for_migrate() 
     .expect("migration storage");
     let pool = pg.clone_pool_for_backend();
     let mut connection = pool.acquire().await.expect("connection");
-    let mut transaction = proxiima_storage_pg::begin_migration_transaction(&mut connection)
-        .await
-        .expect("platform transaction");
+    let mut transaction =
+        proxiima_storage_pg::test_fixtures::begin_migration_transaction_for_tests(&mut connection)
+            .await
+            .expect("platform transaction");
     sqlx::query("DROP TABLE proxiima_example.stamp_v1 CASCADE")
         .execute(&mut *transaction)
         .await
@@ -1029,9 +1038,10 @@ async fn empty_sql_run_replaces_an_owner_only_follows_policy() {
     // Recreate the pre-200fe438 state: no mark, spiice-installed owner_id class.
     let pool = pg.clone_pool_for_backend();
     let mut connection = pool.acquire().await.expect("connection");
-    let mut transaction = proxiima_storage_pg::begin_migration_transaction(&mut connection)
-        .await
-        .expect("platform transaction");
+    let mut transaction =
+        proxiima_storage_pg::test_fixtures::begin_migration_transaction_for_tests(&mut connection)
+            .await
+            .expect("platform transaction");
     sqlx::query(
         "DELETE FROM proxiima_core.owner_follows WHERE table_name = 'proxiima_example.stamp_v1'",
     )

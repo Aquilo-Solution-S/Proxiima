@@ -303,4 +303,31 @@ def retryCatalog : CatalogFailure → Bool
   | .concurrentTupleChange | .uniqueViolationOnRoleCatalog => true
   | .other => false
 
+/-- How one step on the migration transaction answers. -/
+inductive StepAnswer where
+  /-- The step ran; the transaction stays open for the next step or the commit. -/
+  | done
+  /-- The step refused, with or without a failed statement. -/
+  | refused
+  deriving DecidableEq
+
+/-- Whether the caller of a migration transaction may still run a step on it or commit it. -/
+inductive TransactionState where
+  /-- Every step so far ran; the caller may run another step or commit. -/
+  | open
+  /-- A step refused: the caller holds nothing to run a step on or to commit. The step asked for the rollback before it answered; a retry begins a new transaction. -/
+  | closed
+  deriving DecidableEq
+
+/-- A refused step closes the migration transaction to its caller, so no later step or commit runs on it; only a step that ran leaves it open. A run of steps stays open exactly when none refused (`Causa.migration_stays_open_iff_no_step_refused`). -/
+def transactionAfter : TransactionState → StepAnswer → TransactionState
+  | .open, .done => .open
+  | .open, .refused => .closed
+  | .closed, .done | .closed, .refused => .closed
+
+/-- A migration transaction is open after a step only when it was open before and the step ran. -/
+theorem transaction_open_only_past_a_step_that_ran (s : TransactionState) (a : StepAnswer) :
+    transactionAfter s a = .open ↔ s = .open ∧ a = .done := by
+  cases s <;> cases a <;> simp [transactionAfter]
+
 end Proxiima.Migrations

@@ -10,9 +10,9 @@ use proxiima_core::{GroupId, OwnerId, Relation, Role, StorageError, StorageRule,
 use proxiima_pg_testkit::{DbGuard, create_db, db_url, split_role_urls};
 use proxiima_storage_pg::test_fixtures::{create_group, create_user};
 use proxiima_storage_pg::{
-    AuthorityTargets, PgPlatformScope, PgStorage, add_group_member, begin_migration_transaction,
-    bootstrap_group_admin, group_role, map_err, register_group, remove_group_member,
-    remove_group_member_relation, replace_group_member_relation,
+    AuthorityTargets, PgMigrationRefused, PgMigrationSession, PgPlatformScope, PgStorage,
+    add_group_member, bootstrap_group_admin, group_role, map_err, register_group,
+    remove_group_member, remove_group_member_relation, replace_group_member_relation,
 };
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -46,14 +46,15 @@ impl Harness {
         let runtime = PgPool::connect(&runtime_url).await?;
         let pool = PgPool::connect(&db_url(&name)).await?;
         let mut conn = platform.acquire().await?;
-        let mut tx = begin_migration_transaction(&mut conn).await?;
-        proxiima_storage_pg::run_core_schema(
-            &mut tx,
-            proxiima_storage_pg::MissingMigrationPolicy::Reject,
-            proxiima_storage_pg::VectorStorage::Local,
-        )
-        .await?;
-        tx.commit().await?;
+        let session = PgMigrationSession::begin(&mut conn).await?;
+        let session = session
+            .run_core_schema(
+                proxiima_storage_pg::MissingMigrationPolicy::Reject,
+                proxiima_storage_pg::VectorStorage::Local,
+            )
+            .await
+            .map_err(PgMigrationRefused::into_error)?;
+        session.commit().await?;
         drop(conn);
         Ok(Self {
             pool,

@@ -1188,6 +1188,11 @@
  [{"out": true, "in": ["disabled"]},
   {"out": true, "in": ["withinTtl"]},
   {"out": false, "in": ["exceedsTtl"]}],
+ "Proxiima.Migrations.transactionAfter":
+ [{"out": "open", "in": ["open", "done"]},
+  {"out": "closed", "in": ["open", "refused"]},
+  {"out": "closed", "in": ["closed", "done"]},
+  {"out": "closed", "in": ["closed", "refused"]}],
  "Proxiima.Migrations.schemaWork":
  [{"out": "apply", "in": ["explicitMigrate"]},
   {"out": "validate", "in": ["serving"]},
