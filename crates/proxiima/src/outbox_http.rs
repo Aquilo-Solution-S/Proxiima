@@ -111,11 +111,13 @@ impl HttpIntake {
         if url.host_str().is_none() {
             return Err(ProxiimaError::Config(format!("{ENV_URL} has no host")));
         }
-        let mut builder = reqwest::Client::builder()
-            .timeout(REQUEST_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none());
+        let builder = || {
+            reqwest::Client::builder()
+                .timeout(REQUEST_TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none())
+        };
         // Refuse an unreadable or malformed configured CA bundle and use system roots if none is set.
-        if let Some(ca_file) = ca_file {
+        let client = if let Some(ca_file) = ca_file {
             let pem = std::fs::read(ca_file).map_err(|err| {
                 ProxiimaError::Config(format!("{ENV_CA_FILE} could not be read: {err}"))
             })?;
@@ -128,10 +130,32 @@ impl HttpIntake {
                 )));
             }
             // Exclusively the configured CA: no built-in or platform roots.
-            builder = builder.tls_certs_only(certs);
+            builder().tls_certs_only(certs).build()
+        } else {
+            builder().build().or_else(|err| {
+                if url.scheme() == "http" {
+                    // A plaintext receiver needs no root, so a host without any
+                    // still starts. Any TLS, as to an HTTPS proxy, then fails.
+                    builder().tls_certs_only([]).build()
+                } else {
+                    Err(err)
+                }
+            })
         }
-        let client = builder.build().map_err(|err| {
-            ProxiimaError::Config(format!("outbox HTTP client could not be built: {err}"))
+        .map_err(|err| {
+            // `Display` names only the kind of failure; the sources say why.
+            let causes =
+                std::iter::successors(Some(&err as &dyn std::error::Error), |err| (*err).source())
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(": ");
+            let way_out = match ca_file {
+                Some(_) => "check",
+                None => "install root certificates or set",
+            };
+            ProxiimaError::Config(format!(
+                "outbox HTTP client could not be built: {causes}; {way_out} {ENV_CA_FILE}"
+            ))
         })?;
         Ok(Self {
             client,

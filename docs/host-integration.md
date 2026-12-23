@@ -1777,8 +1777,9 @@ to that receiver without following redirects. The receiver returns 2xx, 400 or
 422 only after committing its decision, because each of those statuses settles
 the lane. Plaintext HTTP requires loopback
 or an exact host entry in `PROXIIMA_PLAINTEXT_HOSTS`, whether or not a token is
-configured. See [configuration](configuration.md) for the token-file and CA
-settings.
+configured. A host without root certificates still starts with an `http://`
+receiver; an `https://` receiver needs them or a CA file. See
+[configuration](configuration.md) for the token-file and CA settings.
 
 ## Host-state participant
 
