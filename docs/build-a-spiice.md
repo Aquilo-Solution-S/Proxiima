@@ -164,6 +164,12 @@ proxiima_spiice::pg_sidecar! {
 }
 ```
 
+Each field takes a column kind, such as `(text)`. The rustdoc of
+[`pg_sidecar!`](https://github.com/Aquilo-Solution-S/proxiima/blob/main/crates/storage-pg/src/sidecars/macros.rs)
+lists every kind with its SQL type and its Rust type, and shows how to write
+an optional, a date and an enum column. The link opens the source; search it
+for `macro_rules! pg_sidecar {`. `cargo doc` renders the same text.
+
 Omit the owner token when the sidecar has no `owner_id` and reaches its owner
 through the memory. Use `owner_pinned: true` when the row stamps `owner_id` at
 insert and stays with that owner on transfer (`RetainAtSource`). Use
