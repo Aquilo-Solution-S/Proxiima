@@ -1,7 +1,8 @@
-use crate::MemoryId;
 use crate::ToolCtx;
 use crate::ToolError;
 use crate::verbs::goal_write::IdempotencyKey;
+use crate::verbs::idempotency::ContentFingerprintBuilder;
+use crate::{MemoryId, RevisedVersion};
 
 /// Parse the authoring destination once for source resolution and admission.
 pub(super) fn resolve_destination(
@@ -83,6 +84,48 @@ pub(crate) fn parse_idempotency_key(
         .map_err(ToolError::InvalidInput)
 }
 
+/// Parse `supersedes` and `if_head` into the version a write revises.
+///
+/// # Errors
+///
+/// Returns [`ToolError::InvalidInput`] for an id that is no UUID, and for
+/// `if_head` with no version to compare.
+pub(crate) fn parse_revised_version(
+    supersedes: Option<&str>,
+    if_head: bool,
+) -> Result<Option<RevisedVersion>, ToolError> {
+    let Some(raw) = supersedes else {
+        return if if_head {
+            Err(ToolError::InvalidInput(
+                "if_head requires supersedes, the version it compares with the head".into(),
+            ))
+        } else {
+            Ok(None)
+        };
+    };
+    let version = MemoryId::new(crate::catalog::ids::parse_wire_uuid(raw)?);
+    Ok(Some(if if_head {
+        RevisedVersion::Head(version)
+    } else {
+        RevisedVersion::Live(version)
+    }))
+}
+
+/// Add the revised version to a request fingerprint. `if_head` enters only
+/// when it is set: stored keys were fingerprinted without it.
+pub(super) fn fingerprint_revised_version(
+    fp: ContentFingerprintBuilder,
+    supersedes: Option<RevisedVersion>,
+) -> ContentFingerprintBuilder {
+    match supersedes {
+        None => fp.absent_uuid_set("supersedes"),
+        Some(RevisedVersion::Live(version)) => fp.uuid_set("supersedes", [version.into_inner()]),
+        Some(RevisedVersion::Head(version)) => fp
+            .uuid_set("supersedes", [version.into_inner()])
+            .bytes("if_head", &[1]),
+    }
+}
+
 /// Parse an optional caller-supplied `observed_at` backdate (RFC3339).
 /// Historical import writes the original observation time as the Fact's
 /// `occurred_at`, which every read returns. It does not alter `created_at`,
@@ -156,11 +199,11 @@ mod tests {
     use super::super::super::memory_spaces::test_ctx::ctx_for;
     use super::{
         MAX_TAGS, ToolError, dedup_resolved, normalize_tags, parse_idempotency_key,
-        parse_observed_at,
+        parse_observed_at, parse_revised_version,
     };
     use crate::catalog::MAX_OPERATOR_LABEL_CHARS;
     use crate::verbs::goal_write::IdempotencyKey;
-    use crate::{MemoryId, ToolCtx, UserId};
+    use crate::{MemoryId, RevisedVersion, ToolCtx, UserId};
     use uuid::Uuid;
 
     fn test_ctx() -> ToolCtx {
@@ -326,6 +369,45 @@ mod tests {
             .await
             .is_err()
         );
+    }
+
+    #[test]
+    fn if_head_without_a_version_to_compare_is_rejected() {
+        let id = Uuid::now_v7();
+        let version = MemoryId::new(id);
+        let raw = id.to_string();
+        let parse = |supersedes, if_head| {
+            parse_revised_version(supersedes, if_head).expect("a well-formed pair")
+        };
+        assert_eq!(parse(None, false), None);
+        assert_eq!(
+            parse(Some(&raw), false),
+            Some(RevisedVersion::Live(version))
+        );
+        assert_eq!(parse(Some(&raw), true), Some(RevisedVersion::Head(version)));
+        assert!(matches!(
+            parse_revised_version(None, true),
+            Err(ToolError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            parse_revised_version(Some("F:1"), true),
+            Err(ToolError::InvalidInput(_))
+        ));
+    }
+
+    /// The fields a stored key was fingerprinted with, spelled out.
+    #[test]
+    fn if_head_adds_a_field_only_when_it_is_set() {
+        let version = MemoryId::new(Uuid::now_v7());
+        let builder =
+            || crate::ContentFingerprint::builder(crate::KeyScope::Note).text("title", "t");
+        let added = |revised| super::fingerprint_revised_version(builder(), revised).build();
+        let live = builder()
+            .uuid_set("supersedes", [version.into_inner()])
+            .build();
+        assert_eq!(added(None), builder().absent_uuid_set("supersedes").build());
+        assert_eq!(added(Some(RevisedVersion::Live(version))), live);
+        assert_ne!(added(Some(RevisedVersion::Head(version))), live);
     }
 
     #[test]

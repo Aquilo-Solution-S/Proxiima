@@ -65,6 +65,7 @@ impl ToolError {
                 | crate::error::ErrorCode::UnknownSchema
                 | crate::error::ErrorCode::AlreadyIngested
                 | crate::error::ErrorCode::IdempotencyConflict
+                | crate::error::ErrorCode::HeadMoved
                 | crate::error::ErrorCode::ToolNotRegistered
                 | crate::error::ErrorCode::TriggerConflict
                 | crate::error::ErrorCode::DuplicateTriggerInRequest
@@ -95,6 +96,7 @@ impl ToolError {
                 | crate::StorageError::Conflict(_)
                 | crate::StorageError::Suppressed(_)
                 | crate::StorageError::IdempotencyConflict { .. }
+                | crate::StorageError::HeadMoved { .. }
                 | crate::StorageError::ReplayChanged(_) => ToolErrorKind::InvalidRequest,
                 // A refused publication capture keeps the split the write
                 // path already draws: an oversized or unexportable payload

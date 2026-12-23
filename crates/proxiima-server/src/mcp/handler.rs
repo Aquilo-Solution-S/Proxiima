@@ -742,7 +742,6 @@ const STORE_UNAVAILABLE_CODE: &str = "store_unavailable";
 /// with their keys as `data.unsearched_spaces`, and, when the provider of the
 /// spaces it kept failed on the query, the failure as `data.provider_failure`.
 const SPACES_UNSEARCHED_CODE: &str = "spaces_unsearched";
-const IDEMPOTENCY_CONFLICT_CODE: &str = "idempotency_conflict";
 
 /// `error.data.code` of a blob over the store's cap, with the cap in bytes as `data.max_bytes`.
 const BLOB_TOO_LARGE_CODE: &str = "blob_too_large";
@@ -765,7 +764,7 @@ pub fn mcp_tool_error_to_error_data(err: &ToolError) -> ErrorData {
             ErrorData::invalid_params(err.client_message(), blob_too_large_data(err))
         }
         ToolErrorKind::InvalidRequest => {
-            if let Some(data) = idempotency_conflict_data(err)
+            if let Some(data) = version_conflict_data(err)
                 .or_else(|| cap_data(err))
                 .or_else(|| spaces_unsearched_data(err))
             {
@@ -851,22 +850,33 @@ fn blob_too_large_data(err: &ToolError) -> Option<serde_json::Value> {
     }
 }
 
-fn idempotency_conflict_data(err: &ToolError) -> Option<serde_json::Value> {
-    let existing = match err {
+/// `error.data` of a write that met another version: `idempotency_conflict`
+/// with the one its key already wrote, or `head_moved` with the head, as
+/// `data.existing`.
+fn version_conflict_data(err: &ToolError) -> Option<serde_json::Value> {
+    use proxiima_core::StorageError;
+    use proxiima_core::error::ErrorCode;
+    let (code, existing) = match err {
         ToolError::Protocol(inner)
-            if inner.code == proxiima_core::error::ErrorCode::IdempotencyConflict =>
+            if matches!(
+                inner.code,
+                ErrorCode::IdempotencyConflict | ErrorCode::HeadMoved
+            ) =>
         {
-            inner.existing
+            (inner.code, inner.existing)
         }
-        ToolError::Storage(proxiima_core::StorageError::IdempotencyConflict {
-            existing, ..
-        }) => *existing,
+        ToolError::Storage(StorageError::IdempotencyConflict { existing, .. }) => {
+            (ErrorCode::IdempotencyConflict, *existing)
+        }
+        ToolError::Storage(StorageError::HeadMoved { head, .. }) => {
+            (ErrorCode::HeadMoved, Some(head.into_inner()))
+        }
         _ => return None,
     };
     let mut data = serde_json::Map::new();
     data.insert(
         "code".into(),
-        serde_json::Value::String(IDEMPOTENCY_CONFLICT_CODE.to_string()),
+        serde_json::Value::String(code.as_str().to_string()),
     );
     if let Some(existing) = existing {
         data.insert(

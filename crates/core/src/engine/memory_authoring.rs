@@ -22,7 +22,7 @@ pub(super) struct PreparedDerived<P = super::pipeline::WritePermit> {
     pub(super) schema_id: SchemaId,
     pub(super) schema_version: SchemaVersion,
     pub(super) sidecar_payload: SidecarPayload,
-    pub(super) supersedes: Option<MemoryId>,
+    pub(super) supersedes: Option<RevisedVersion>,
     pub(super) lexical_language: Option<String>,
     pub(super) queued_spaces: crate::WriteSpaces,
     pub(super) origins: Vec<EdgeEndpoint>,
@@ -59,7 +59,7 @@ struct RawDerivedTestRequest<'a> {
     /// Prior `t` of the series this write revises. The engine hands it to
     /// storage, which appends this write to the prior row's `handle` — a
     /// later `t` on the same series is what supersession is.
-    pub supersedes: Option<MemoryId>,
+    pub supersedes: Option<RevisedVersion>,
     /// Text-search configuration to stamp on the derived row, resolved
     /// by [`crate::lexical_language::resolve_lexical_language`].
     /// [`crate::lexical_language::LEXICAL_LANGUAGE_DEPLOYMENT_DEFAULT`]
@@ -86,7 +86,7 @@ impl RawDerivedTestRequest<'_> {
         Ok(DerivedMemory {
             target: self.supersedes.map_or(
                 MemoryTarget::Series(SeriesHandle::new(self.memory_id.into_inner())),
-                MemoryTarget::Revision,
+                MemoryTarget::from,
             ),
             destination: self.owner.into(),
             text: self.text,
@@ -297,6 +297,58 @@ pub enum MemoryTarget {
     /// Append to the prior row's series. Repeating a revision appends another version;
     /// it has no separate persisted request key. Origins remain required for derivations.
     Revision(MemoryId),
+    /// As [`Self::Revision`], but only while the named version is the head of
+    /// its series; otherwise nothing is written and the refusal,
+    /// [`crate::ErrorCode::HeadMoved`], names the head.
+    HeadRevision(MemoryId),
+}
+
+impl MemoryTarget {
+    /// The version a revision names; `None` for a series.
+    #[must_use]
+    pub const fn revised(self) -> Option<RevisedVersion> {
+        match self {
+            Self::Series(_) => None,
+            Self::Revision(version) => Some(RevisedVersion::Live(version)),
+            Self::HeadRevision(version) => Some(RevisedVersion::Head(version)),
+        }
+    }
+}
+
+impl From<RevisedVersion> for MemoryTarget {
+    fn from(revised: RevisedVersion) -> Self {
+        match revised {
+            RevisedVersion::Live(version) => Self::Revision(version),
+            RevisedVersion::Head(version) => Self::HeadRevision(version),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The version a revision names, and what it must be when the write commits.
+pub enum RevisedVersion {
+    /// Any live version of the series.
+    Live(MemoryId),
+    /// The head of the series (`Proxiima.Memory.RevisionAction`).
+    Head(MemoryId),
+}
+
+impl RevisedVersion {
+    #[must_use]
+    pub const fn memory_id(self) -> MemoryId {
+        match self {
+            Self::Live(version) | Self::Head(version) => version,
+        }
+    }
+
+    /// The version that must still be the head, when the revision requires it.
+    #[must_use]
+    pub const fn required_head(self) -> Option<MemoryId> {
+        match self {
+            Self::Live(_) => None,
+            Self::Head(version) => Some(version),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1031,16 +1083,17 @@ impl Engine {
     {
         let memory_kind = memory.output_kind()?;
         let kind = memory_kind.entity_kind();
-        let (memory_id, supersedes) = match memory.target {
-            MemoryTarget::Series(handle) => (MemoryId::new(handle.into_inner()), None),
+        let supersedes = memory.target.revised();
+        let prior = supersedes.map(RevisedVersion::memory_id);
+        let memory_id = match memory.target {
+            MemoryTarget::Series(handle) => MemoryId::new(handle.into_inner()),
             // Storage resolves the prior row's handle. This private draft key is
             // unused for series selection and must not pretend to be the prior t.
-            MemoryTarget::Revision(prior) => (
-                MemoryId::new(crate::new_memory_uuid(self.store_number())),
-                Some(prior),
-            ),
+            MemoryTarget::Revision(_) | MemoryTarget::HeadRevision(_) => {
+                MemoryId::new(crate::new_memory_uuid(self.store_number()))
+            }
         };
-        let retained_pins = if let Some(prior) = supersedes {
+        let retained_pins = if let Some(prior) = prior {
             let scope = self
                 .operation_authority(authority)?
                 .authz()
@@ -1057,7 +1110,7 @@ impl Engine {
         } else {
             None
         };
-        if let Some(prior) = supersedes {
+        if let Some(prior) = prior {
             self.validate_derived_revision(
                 authority,
                 owner,

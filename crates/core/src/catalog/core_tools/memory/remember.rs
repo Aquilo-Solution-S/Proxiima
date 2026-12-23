@@ -3,14 +3,16 @@ use crate::catalog::validate_trimmed_len;
 use crate::catalog::{Replay, ToolEffect};
 use crate::protocol::tool as protocol_tool;
 use crate::verbs::fact_ingest::{FactWriteCommand, InlineCitedObjectDraft};
+use crate::{MemoryId, RevisedVersion, Tool, ToolCtx, ToolError};
 use crate::{SchemaId, SchemaVersion, canonical_json_bytes};
-use crate::{Tool, ToolCtx, ToolError};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{AgentNoteV1, FactPayload, SidecarPayload};
 
-use super::util::{normalize_tags, parse_idempotency_key};
+use super::util::{
+    fingerprint_revised_version, normalize_tags, parse_idempotency_key, parse_revised_version,
+};
 
 pub(crate) const SOURCE_ID: &str = crate::ledger!(Proxiima.Admission.rememberedNoteSource);
 pub(crate) const NOTE_NAMESPACE: uuid::Uuid = uuid::Uuid::from_bytes([
@@ -46,6 +48,9 @@ pub struct RememberArgs {
         description = "Revise this live note with a new idempotency_key. The new version replaces it in default search."
     )]
     pub supersedes: Option<String>,
+    #[serde(default)]
+    #[schemars(description = super::IF_HEAD_DOC)]
+    pub if_head: bool,
     #[serde(default)]
     #[schemars(
         description = "Cite an artifact by cited_object_id or supply all three object_* fields inline."
@@ -130,7 +135,7 @@ impl Tool for RememberTool {
                     body: &args.body,
                     tags: args.tags,
                     idempotency_key: parse_idempotency_key(args.idempotency_key.as_deref())?,
-                    supersedes: args.supersedes.as_deref(),
+                    supersedes: parse_revised_version(args.supersedes.as_deref(), args.if_head)?,
                     citation: args.citation,
                     space: args.space.as_deref(),
                     observed_at: args.observed_at.as_deref(),
@@ -155,7 +160,7 @@ pub(crate) struct NoteWriteInput<'a> {
     pub body: &'a str,
     pub tags: Vec<String>,
     pub idempotency_key: Option<crate::IdempotencyKey>,
-    pub supersedes: Option<&'a str>,
+    pub supersedes: Option<RevisedVersion>,
     pub citation: Option<RememberCitation>,
     pub space: Option<&'a str>,
     pub observed_at: Option<&'a str>,
@@ -165,6 +170,8 @@ pub(crate) struct NoteWriteInput<'a> {
 pub(crate) struct PreparedNoteWrite {
     pub authz: crate::AuthzContext,
     pub draft: FactWriteCommand,
+    /// The version that must still be the head of the draft's series.
+    pub required_head: Option<MemoryId>,
     pub payload: AgentNoteV1,
     pub citation: Option<RememberCitation>,
 }
@@ -180,12 +187,12 @@ pub(crate) async fn prepare_note_write(
     let (space, authz) = super::super::memory_spaces::resolve_space_for_write(ctx, input.space)?;
     let tags = normalize_tags(input.tags)?;
 
-    let (note_id, series_handle, supersedes_id) = resolve_note_identity(
+    let (note_id, series_handle) = resolve_note_identity(
         ctx,
         &authz,
         space.owner,
         idempotency_key.as_ref().map(crate::IdempotencyKey::as_str),
-        input.supersedes,
+        input.supersedes.map(RevisedVersion::memory_id),
     )
     .await?;
 
@@ -221,10 +228,7 @@ pub(crate) async fn prepare_note_write(
             None => fp.absent_bytes("citation"),
             Some(citation) => fingerprint_citation(fp, citation)?,
         };
-        fp = match supersedes_id {
-            Some(id) => fp.uuid_set("supersedes", [id]),
-            None => fp.absent_uuid_set("supersedes"),
-        };
+        fp = fingerprint_revised_version(fp, input.supersedes);
         draft = draft.request_key(crate::RequestKey::new(
             crate::KeyScope::Note,
             key,
@@ -239,6 +243,7 @@ pub(crate) async fn prepare_note_write(
     Ok(PreparedNoteWrite {
         authz,
         draft,
+        required_head: input.supersedes.and_then(RevisedVersion::required_head),
         payload,
         citation: input.citation,
     })
@@ -249,15 +254,14 @@ async fn resolve_note_identity(
     authz: &crate::AuthzContext,
     write_owner: crate::OwnerId,
     idempotency_key: Option<&str>,
-    supersedes: Option<&str>,
-) -> Result<(uuid::Uuid, Option<uuid::Uuid>, Option<uuid::Uuid>), ToolError> {
-    let Some(raw) = supersedes else {
+    supersedes: Option<MemoryId>,
+) -> Result<(uuid::Uuid, Option<uuid::Uuid>), ToolError> {
+    let Some(prior_id) = supersedes else {
         let note_id = idempotency_key.map_or_else(uuid::Uuid::now_v7, |key| {
             uuid::Uuid::new_v5(&NOTE_NAMESPACE, key.as_bytes())
         });
-        return Ok((note_id, None, None));
+        return Ok((note_id, None));
     };
-    let prior_id = ctx.resolve_memory(raw)?;
     let engine = ctx.engine();
     let response = engine
         .get_memory(
@@ -271,7 +275,8 @@ async fn resolve_note_identity(
         .await?;
     let snapshot = response.memory.ok_or_else(|| {
         ToolError::InvalidInput(format!(
-            "supersedes must name a live core/agent-note-v1 Fact; {raw} was not found"
+            "supersedes must name a live core/agent-note-v1 Fact; {} was not found",
+            prior_id.into_inner()
         ))
     })?;
     if snapshot.kind != crate::EntityKind::Fact
@@ -306,7 +311,7 @@ async fn resolve_note_identity(
         .ok_or_else(|| {
             ToolError::InvalidInput("supersedes must name a live core/agent-note-v1 Fact".into())
         })?;
-    Ok((note.note_id, Some(series), Some(prior_id.into_inner())))
+    Ok((note.note_id, Some(series)))
 }
 
 fn fingerprint_citation(
@@ -334,6 +339,7 @@ pub(crate) async fn execute_note_write(
     let PreparedNoteWrite {
         authz,
         draft,
+        required_head,
         payload,
         citation,
     } = prepared;
@@ -354,7 +360,8 @@ pub(crate) async fn execute_note_write(
                 .authorize_fact_with_citation_by_ref(&authz, draft, cited_object_id, &sidecars)
                 .await?
         }
-    };
+    }
+    .requiring_head(required_head);
     Ok(engine.ingest_authorized_fact(&authorized).await?)
 }
 

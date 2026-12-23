@@ -5,7 +5,8 @@ use crate::catalog::{Replay, ToolEffect};
 use crate::memory::payloads::interpretation::{CONFIDENCE_DEFAULT, CONFIDENCE_MAX};
 use crate::protocol::tool as protocol_tool;
 use crate::{
-    DerivedMemory, InterpretationConfidence, InterpretationV1, MemoryId, MemoryKind, SeriesHandle,
+    DerivedMemory, InterpretationConfidence, InterpretationV1, MemoryId, MemoryKind,
+    RevisedVersion, SeriesHandle,
 };
 use crate::{Tool, ToolCtx, ToolError};
 use schemars::JsonSchema;
@@ -61,6 +62,9 @@ pub struct InterpretArgs {
         description = "Optional live Perspective version to revise in its existing series; a Goal working binding may retain its hidden grounding pins."
     )]
     pub supersedes: Option<String>,
+    #[serde(default)]
+    #[schemars(description = super::IF_HEAD_DOC)]
+    pub if_head: bool,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -121,7 +125,7 @@ impl Tool for InterpretTool {
                     DerivedMemory::guided_interpretation(
                         prepared.supersedes.map_or(
                             crate::MemoryTarget::Series(SeriesHandle::new(memory_id.into_inner())),
-                            crate::MemoryTarget::Revision,
+                            crate::MemoryTarget::from,
                         ),
                         prepared.destination,
                         prepared.claim,
@@ -154,7 +158,7 @@ struct PreparedInterpretation {
     subjects: Vec<(MemoryId, MemoryKind)>,
     read_subjects: Vec<crate::storage_ports::other_stores::ReadOrigin>,
     external: Vec<uuid::Uuid>,
-    supersedes: Option<MemoryId>,
+    supersedes: Option<RevisedVersion>,
 }
 
 async fn prepare_interpretation(
@@ -176,20 +180,16 @@ async fn prepare_interpretation(
     }
     let model_id = ctx.operator_label(args.model_id.as_deref())?;
     let guided_by = resolve_guided_goals(ctx, &args.guided_by)?;
-    let supersedes = if let Some(raw) = args.supersedes.as_deref() {
-        Some(MemoryId::new(crate::catalog::ids::parse_wire_uuid(raw)?))
-    } else {
-        None
-    };
+    let supersedes = super::util::parse_revised_version(args.supersedes.as_deref(), args.if_head)?;
     let destination =
         super::util::resolve_destination(ctx, args.space.as_deref(), args.working_goal.as_deref())?;
     let retained = match supersedes {
-        Some(prior) => ctx
+        Some(revised) => ctx
             .engine()
             .retained_revision_sources(
                 ctx.authz(),
                 destination,
-                prior,
+                revised.memory_id(),
                 crate::EntityKind::Perspective,
             )
             .await?
@@ -347,6 +347,7 @@ mod tests {
             space: None,
             working_goal: None,
             supersedes: None,
+            if_head: false,
             guided_by: Vec::new(),
         }
     }

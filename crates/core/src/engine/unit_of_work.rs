@@ -41,6 +41,7 @@ pub struct FactWrite<'a, P: FactPayload> {
     observed_at: Option<time::OffsetDateTime>,
     citation: Option<CitationSpec>,
     handle: Option<crate::SeriesHandle>,
+    required_head: Option<MemoryId>,
     lexical_language: Option<String>,
     refs: Vec<MemoryId>,
     reobserve_displaced: bool,
@@ -59,13 +60,20 @@ impl<P: FactPayload> FactWrite<'_, P> {
             observed_at: _,
             citation,
             handle,
+            required_head,
             lexical_language: _,
             refs,
             reobserve_displaced: _,
             // Judged in the writer's key space.
             request: _,
         } = self;
-        Naming::of(natural_key || citation.is_some() || handle.is_some() || !refs.is_empty())
+        Naming::of(
+            natural_key
+                || citation.is_some()
+                || handle.is_some()
+                || required_head.is_some()
+                || !refs.is_empty(),
+        )
     }
 }
 
@@ -101,6 +109,7 @@ impl<'a, P: FactPayload> FactWrite<'a, P> {
             observed_at: None,
             citation: None,
             handle: None,
+            required_head: None,
             lexical_language: Some(
                 crate::lexical_language::LEXICAL_LANGUAGE_DEPLOYMENT_DEFAULT.to_owned(),
             ),
@@ -130,6 +139,13 @@ impl<'a, P: FactPayload> FactWrite<'a, P> {
     #[must_use]
     pub const fn handle(mut self, handle: crate::SeriesHandle) -> Self {
         self.handle = Some(handle);
+        self
+    }
+
+    /// Refuse the write unless `required_head` heads this Fact's series.
+    #[must_use]
+    pub(crate) const fn requiring_head(mut self, required_head: Option<MemoryId>) -> Self {
+        self.required_head = required_head;
         self
     }
 
@@ -179,6 +195,7 @@ struct OwnedFactWrite<P: FactPayload> {
     observed_at: Option<time::OffsetDateTime>,
     citation: Option<CitationSpec>,
     handle: Option<crate::SeriesHandle>,
+    required_head: Option<MemoryId>,
     lexical_language: Option<String>,
     refs: Vec<MemoryId>,
     reobserve_displaced: bool,
@@ -194,6 +211,7 @@ impl<P: FactPayload + Clone> FactWrite<'_, P> {
             observed_at: self.observed_at,
             citation: self.citation.clone(),
             handle: self.handle,
+            required_head: self.required_head,
             lexical_language: self.lexical_language.clone(),
             refs: self.refs.clone(),
             reobserve_displaced: self.reobserve_displaced,
@@ -211,6 +229,7 @@ impl<P: FactPayload> OwnedFactWrite<P> {
             observed_at: self.observed_at,
             citation: self.citation.clone(),
             handle: self.handle,
+            required_head: self.required_head,
             lexical_language: self.lexical_language.clone(),
             refs: self.refs.clone(),
             reobserve_displaced: self.reobserve_displaced,
@@ -1238,7 +1257,8 @@ impl<'a> UnitOfWork<'a> {
                 &self.written_kinds,
             )
             .await?
-            .reobserving_displaced(spec.reobserve_displaced);
+            .reobserving_displaced(spec.reobserve_displaced)
+            .requiring_head(spec.required_head);
         self.engine
             .validate_write_permit(authorized.owner_write_permit())?;
         // A session already open holds a connection, which may be the

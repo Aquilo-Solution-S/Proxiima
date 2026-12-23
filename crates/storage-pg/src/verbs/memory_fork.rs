@@ -241,6 +241,7 @@ async fn admit_fork(
         super::memory_timeseries::PreparationOptions {
             identity: Some((identity, identity)),
             extra_targets: &[request.source.into_inner()],
+            required_head: None,
             guided_by: &[],
             forked_from: Some(request.source.into_inner()),
             held: super::memory_timeseries::FencesHeld::default(),

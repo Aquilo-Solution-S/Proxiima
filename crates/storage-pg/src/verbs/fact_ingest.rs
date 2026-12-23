@@ -181,21 +181,21 @@ struct AuthorizedFactInput<'a> {
     draft: &'a FactWriteCommand,
     links: &'a AuthorizedNodeLinks,
     reads: &'a proxiima_core::BoundReadSet,
+    /// The version that must still be the head of the draft's series.
+    required_head: Option<MemoryId>,
 }
 
 impl<'a> AuthorizedFactInput<'a> {
-    fn new(
-        permit: &'a proxiima_core::storage_ports::OwnerWritePermit,
-        draft: &'a FactWriteCommand,
-        links: &'a AuthorizedNodeLinks,
-    ) -> Result<Self, StorageError> {
+    fn new(authorized: &'a AuthorizedFactWrite) -> Result<Self, StorageError> {
+        let permit = authorized.owner_write_permit();
         let scope = crate::owner_scope::require_owner_scope(permit.owner_scope())?;
         Ok(Self {
             owner: permit.owner(),
             writer: scope.writer(),
-            draft,
-            links,
+            draft: authorized.draft(),
+            links: authorized.links(),
             reads: permit.reads(),
+            required_head: authorized.required_head(),
         })
     }
 }
@@ -283,11 +283,7 @@ pub(crate) async fn ingest_fact_command_in_tx(
     let outcome = ingest_core(
         tx,
         &mut HeldOwnerFences::default(),
-        AuthorizedFactInput::new(
-            authorized.owner_write_permit(),
-            authorized.draft(),
-            authorized.links(),
-        )?,
+        AuthorizedFactInput::new(authorized)?,
         options,
         FactAdmissionInput {
             store_number,
@@ -567,11 +563,7 @@ where
     let outcome = ingest_core(
         tx,
         &mut cache.fences,
-        AuthorizedFactInput::new(
-            authorized.owner_write_permit(),
-            authorized.draft(),
-            authorized.links(),
-        )?,
+        AuthorizedFactInput::new(authorized)?,
         options,
         input,
         content,
@@ -706,6 +698,7 @@ async fn admit_fact(
         draft,
         links,
         reads,
+        required_head,
     } = authorized;
     let prepared = super::memory_timeseries::prepare_memory_admission(
         tx,
@@ -721,6 +714,7 @@ async fn admit_fact(
             scopes: input.scopes,
             reads,
         },
+        required_head,
         held,
     )
     .await?;

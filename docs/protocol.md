@@ -285,6 +285,18 @@ handle; with changed content it fails with `idempotency_conflict` naming
 that handle; write a new version with a new key and `supersedes`. See
 the [admission rules](ledger.md#admission) in `Proxiima.Admission`.
 
+`supersedes` names any live version of a series and the new version becomes the
+head. With `if_head: true` beside it, the write is admitted only while the named
+version is the head. Otherwise nothing is written and the answer is a conflict
+that names the head as `existing`: over MCP a JSON-RPC error with `data.code`
+`head_moved`, over REST `409` with type `head-moved`. A repeat with its
+`idempotency_key` replays even when the head has moved on; `core_interpret`
+takes no key, so its repeat is refused and `existing` can be the version the
+first call wrote ([`Proxiima.Memory.revisionAction`](ledger.md#memory)). In
+`core_episode_commit`, a flagged item on a series that an earlier item of the
+same call revised is refused as invalid input without `existing`, because that
+head rolls back with the call.
+
 An episode or explicit `UnitOfWork` commits its declared operations atomically.
 Authoring derived content carries declared-input provenance. An interpretation
 Perspective declares references without claiming a derivation. No operation
@@ -476,7 +488,7 @@ own fallback.
 | Missing or invisible entity / route; unknown or expired MCP session | 404 |
 | Invalid input or unknown schema; malformed Host or CORS preflight | 400 |
 | Tool input requires unchanged admission (`input-not-admitted`) | 400 |
-| Idempotency, storage, or suppression conflict; a host's holder or space cap refused the write (`holder-cap-memories`, `holder-cap-cited-bytes`, `space-cap-memories`) | 409 |
+| Idempotency, moved-head, storage, or suppression conflict; a host's holder or space cap refused the write (`holder-cap-memories`, `holder-cap-cited-bytes`, `space-cap-memories`) | 409 |
 | Request body over the listener's limit | 413 |
 | Layering violation | 422 |
 | Tool failure (`tool-failure`, the tool's text) | 422 |

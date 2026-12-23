@@ -50,6 +50,33 @@ def versionAction : VersionChange → VersionAction
   | .ownerTransfer => .updateOwnerAndEquivalentPointers
   | .capturedSchemaEvolution => .applyCapturedMapping
 
+/-- What a revision that names a version of its series does. -/
+inductive RevisionAction where
+  | replayStoredVersion
+  /-- Write nothing and name the version that is the head. -/
+  | refuseMovedHead
+  | appendVersion
+  deriving DecidableEq
+
+/-- A committed request key replays its answer, whatever the head is now. Otherwise a revision that requires the head is refused when the version it names is not the head, and every other revision appends. The head is compared under its lock. -/
+def revisionAction : (keyCommitted : Bool) → (requiresHead : Bool) → (namedIsHead : Bool) →
+    RevisionAction
+  | true, false, false | true, false, true | true, true, false | true, true, true =>
+    .replayStoredVersion
+  | false, true, false => .refuseMovedHead
+  | false, false, false | false, false, true | false, true, true => .appendVersion
+
+/-- A lost reply is safe to repeat: the key answers however far the head has moved. -/
+theorem a_committed_key_replays (requiresHead namedIsHead : Bool) :
+    revisionAction true requiresHead namedIsHead = .replayStoredVersion := by
+  cases requiresHead <;> cases namedIsHead <;> rfl
+
+/-- A revision is refused only when it requires the head and names another version. -/
+theorem only_a_required_head_refuses (keyCommitted requiresHead namedIsHead : Bool) :
+    revisionAction keyCommitted requiresHead namedIsHead = .refuseMovedHead →
+      requiresHead = true ∧ namedIsHead = false := by
+  cases keyCommitted <;> cases requiresHead <;> cases namedIsHead <;> decide
+
 /-- The action for a deterministic derived-series head probe. -/
 inductive DerivedHeadAction where
   | replayStoredVersion

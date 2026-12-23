@@ -211,7 +211,8 @@ pub use proxiima_core::verbs::own_erase::{
     SeriesEraseReceipt, SeriesEraseRefusal, SeriesEraseRefusalKind, SeriesSelection,
 };
 pub use proxiima_core::{
-    DerivationIdentity, DerivedMemory, DerivedMemoryOutcome, MemoryTarget, SeriesHandle,
+    DerivationIdentity, DerivedMemory, DerivedMemoryOutcome, MemoryTarget, RevisedVersion,
+    SeriesHandle,
 };
 pub use proxiima_core::{FeatureControlError, FeatureStatus};
 pub use proxiima_core::{

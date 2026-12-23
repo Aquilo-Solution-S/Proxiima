@@ -7,7 +7,8 @@ pub struct ProtocolError {
     pub message: String,
     pub request_id: Option<String>,
     /// When `code` is [`ErrorCode::IdempotencyConflict`], the handle the
-    /// key already names. Skipped when absent so older clients keep working.
+    /// key already names; when it is [`ErrorCode::HeadMoved`], the head of
+    /// the series. Skipped when absent so older clients keep working.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub existing: Option<uuid::Uuid>,
     /// The memory a write named that its caller does not read, set only by
@@ -37,6 +38,9 @@ pub enum ErrorCode {
     UnknownSchema,
     AlreadyIngested,
     IdempotencyConflict,
+    /// A revision required the version it names to be the head of its series,
+    /// and it is not (`Proxiima.Memory.revisionAction`).
+    HeadMoved,
     NotFound,
     InvalidArgument,
     ToolNotRegistered,
@@ -65,6 +69,7 @@ impl ErrorCode {
             Self::UnknownSchema => "unknown_schema",
             Self::AlreadyIngested => "already_ingested",
             Self::IdempotencyConflict => "idempotency_conflict",
+            Self::HeadMoved => "head_moved",
             Self::NotFound => "not_found",
             Self::InvalidArgument => "invalid_argument",
             Self::ToolNotRegistered => "tool_not_registered",
@@ -131,6 +136,21 @@ impl ProtocolError {
         Self {
             existing,
             ..Self::with(ErrorCode::IdempotencyConflict, message)
+        }
+    }
+
+    /// A revision required `named` to be the head of its series, and `head` is.
+    #[must_use]
+    pub fn head_moved(named: crate::MemoryId, head: crate::MemoryId) -> Self {
+        let (named, head) = (named.into_inner(), head.into_inner());
+        Self {
+            existing: Some(head),
+            ..Self::with(
+                ErrorCode::HeadMoved,
+                format!(
+                    "version {named} is not the head of its series, {head} is; nothing was written; read {head} before you revise it"
+                ),
+            )
         }
     }
 

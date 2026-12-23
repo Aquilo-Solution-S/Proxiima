@@ -321,7 +321,7 @@ async fn a_node_write_hands_storage_its_origins_and_references() {
         MemoryId::new(uuid::Uuid::now_v7()),
     )];
     let mut req = request(owner, &origins);
-    req.supersedes = Some(prior);
+    req.supersedes = Some(crate::RevisedVersion::Head(prior));
     engine
         .author_derived(&permit, req, &references)
         .await
@@ -331,14 +331,14 @@ async fn a_node_write_hands_storage_its_origins_and_references() {
     let seen = seen.as_ref().expect("one write recorded");
     assert_eq!(seen.origins, origins);
     assert_eq!(seen.references, references);
-    assert_eq!(seen.supersedes, Some(prior));
+    assert_eq!(seen.supersedes, Some(crate::RevisedVersion::Head(prior)));
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RecordedWrite {
     origins: Vec<EdgeEndpoint>,
     references: Vec<EdgeEndpoint>,
-    supersedes: Option<MemoryId>,
+    supersedes: Option<crate::RevisedVersion>,
 }
 
 #[derive(Debug, Default)]

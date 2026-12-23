@@ -129,6 +129,24 @@ def memory_blob_id : Memory → Option BlobId := Memory.blob_id
 def memory_tick : Memory → Instant := Memory.tick
 def memory_forgotten : Memory → Bool := Memory.forgotten
 
+/-- A revision that requires the head displaces only the version it names, so its writer never replaces a version it did not see. -/
+theorem required_head_is_the_version_displaced {Version : Type} [DecidableEq Version]
+    (named head : Version)
+    (appends : Proxiima.Memory.revisionAction false true (decide (named = head)) =
+      .appendVersion) :
+    named = head := by
+  by_cases same : named = head
+  · exact same
+  · simp [same, Proxiima.Memory.revisionAction] at appends
+
+/-- Of two revisions that require the same head one appends: its new version is the head the other meets under the lock. -/
+theorem one_revision_of_a_required_head_appends {Version : Type} [DecidableEq Version]
+    (named appended : Version) (new : appended ≠ named) :
+    Proxiima.Memory.revisionAction false true (decide (named = named)) = .appendVersion ∧
+      Proxiima.Memory.revisionAction false true (decide (named = appended)) =
+        .refuseMovedHead := by
+  simp [Proxiima.Memory.revisionAction, new.symm]
+
 /-- Uniqueness of Memory version identities in a store. -/
 def MemoryIdUnique (memories : Set Memory) : Prop :=
   ∀ m1 m2 : Memory,

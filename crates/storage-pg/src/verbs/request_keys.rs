@@ -1,10 +1,11 @@
 //! Tool `idempotency_key` request ledger, stored in `proxiima_core.ingest_keys`
 //! under source `core/key/<scope>`.
 
+use proxiima_core::verbs::fact_ingest::FactIngestOutcome;
 use proxiima_core::verbs::idempotency::{
     ExistingHandle, KeyConflict, KeyVerdict, RequestKey, judge,
 };
-use proxiima_core::{OwnerId, StorageError};
+use proxiima_core::{MemoryId, OwnerId, StorageError};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
@@ -18,6 +19,20 @@ pub(crate) struct RequestReplay {
     /// Series handle.
     pub handle: Uuid,
     pub forgotten: bool,
+}
+
+impl From<RequestReplay> for FactIngestOutcome {
+    fn from(replay: RequestReplay) -> Self {
+        Self {
+            receipt_id: None,
+            memory_id: MemoryId::new(replay.memory_id),
+            handle: replay.handle,
+            idempotent_replay: true,
+            cited_object_id: None,
+            forgotten: replay.forgotten,
+            displaced: None,
+        }
+    }
 }
 
 impl ExistingHandle for RequestReplay {

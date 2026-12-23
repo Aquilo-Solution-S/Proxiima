@@ -85,7 +85,9 @@ pub(in crate::engine) fn derived(memory: &DerivedMemory) -> Naming {
         request: _,
     } = memory;
     match target {
-        MemoryTarget::Series(_) | MemoryTarget::Revision(_) => Naming::Committed,
+        MemoryTarget::Series(_) | MemoryTarget::Revision(_) | MemoryTarget::HeadRevision(_) => {
+            Naming::Committed
+        }
     }
 }
 

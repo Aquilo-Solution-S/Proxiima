@@ -138,6 +138,9 @@ mod forget_by_handle;
 #[path = "core_mcp_pg/retracted_grounds.rs"]
 mod retracted_grounds;
 
+#[path = "core_mcp_pg/conditional_revision.rs"]
+mod conditional_revision;
+
 mod embedding_failure_regressions {
     use super::*;
     use proxiima::host::{EmbedCaps, OpenAiCompatConfig, OpenAiCompatEmbeddingClient};

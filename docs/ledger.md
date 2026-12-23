@@ -5403,6 +5403,12 @@ stateDiagram-v2
 - updateOwnerAndEquivalentPointers
 - applyCapturedMapping
 
+**Revision action**: What a revision that names a version of its series does.
+
+- replayStoredVersion
+- refuseMovedHead: Write nothing and name the version that is the head.
+- appendVersion
+
 **Derived head action**: The action for a deterministic derived-series head probe.
 
 - replayStoredVersion
@@ -5473,6 +5479,19 @@ stateDiagram-v2
 
 - version action: Observations and revisions append, and in-place changes are limited to the lifecycle, transfer and captured-evolution paths.
 
+| key committed | requires head | named is head | revision action |
+| --- | --- | --- | --- |
+| yes | yes | yes | replayStoredVersion |
+| yes | yes | no | replayStoredVersion |
+| yes | no | yes | replayStoredVersion |
+| yes | no | no | replayStoredVersion |
+| no | yes | yes | appendVersion |
+| no | yes | no | refuseMovedHead |
+| no | no | yes | appendVersion |
+| no | no | no | appendVersion |
+
+- revision action: A committed request key replays its answer, whatever the head is now. Otherwise a revision that requires the head is refused when the version it names is not the head, and every other revision appends. The head is compared under its lock.
+
 | origins match | references match | guidance matches | derived head action |
 | --- | --- | --- | --- |
 | yes | yes | yes | replayStoredVersion |
@@ -5530,6 +5549,14 @@ stateDiagram-v2
 | AtoGoal | Goal |
 
 - operator output: The layer or spine of each operator phase's output.
+
+✓ **a committed key replays**: A lost reply is safe to repeat: the key answers however far the head has moved.
+
+`∀ (requiresHead namedIsHead : Bool), Proxiima.Memory.revisionAction true requiresHead namedIsHead = Proxiima.Memory.RevisionAction.replayStoredVersion`
+
+✓ **only a required head refuses**: A revision is refused only when it requires the head and names another version.
+
+`∀ (keyCommitted requiresHead namedIsHead : Bool), Proxiima.Memory.revisionAction keyCommitted requiresHead namedIsHead = Proxiima.Memory.RevisionAction.refuseMovedHead → requiresHead = true ∧ namedIsHead = false`
 
 ## Migrations
 
@@ -10824,6 +10851,14 @@ Causa — Memory
 - Definition **memory tick**: `Causa.Memory → Causa.Instant`
 
 - Definition **memory forgotten**: `Causa.Memory → Bool`
+
+✓ **required head is the version displaced** (axioms: `propext`): A revision that requires the head displaces only the version it names, so its writer never replaces a version it did not see.
+
+`∀ {Version : Type} [inst : DecidableEq Version] (named head : Version), Proxiima.Memory.revisionAction false true (decide (named = head)) = Proxiima.Memory.RevisionAction.appendVersion → named = head`
+
+✓ **one revision of a required head appends** (axioms: `propext`): Of two revisions that require the same head one appends: its new version is the head the other meets under the lock.
+
+`∀ {Version : Type} [inst : DecidableEq Version] (named appended : Version), appended ≠ named → Proxiima.Memory.revisionAction false true (decide (named = named)) = Proxiima.Memory.RevisionAction.appendVersion ∧ Proxiima.Memory.revisionAction false true (decide (named = appended)) = Proxiima.Memory.RevisionAction.refuseMovedHead`
 
 - Definition **memory id unique**: Uniqueness of Memory version identities in a store.
 

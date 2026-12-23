@@ -189,8 +189,8 @@ async fn validate_goal_work_target(
                 }
             }
         }
-        MemoryTarget::Revision(prior) => {
-            if req.supersedes != Some(prior) {
+        MemoryTarget::Revision(prior) | MemoryTarget::HeadRevision(prior) => {
+            if req.supersedes != permit.target().revised() {
                 return Err(StorageError::ConstraintViolation(
                     "Goal work revision mismatch".into(),
                 ));

@@ -14,7 +14,7 @@ use proxiima_core::storage_ports::OwnerWritePermit;
 use proxiima_core::verbs::fact_ingest::FactIngestOutcome;
 use proxiima_core::{
     EdgeEndpoint, EdgeKind, EntityKind, MemoryId, MemoryPinField, OperatorPhase, OwnerId,
-    ReplayDrift, SchemaId, SchemaVersion, SidecarPayload, StorageError,
+    ReplayDrift, RevisedVersion, SchemaId, SchemaVersion, SidecarPayload, StorageError,
 };
 use sqlx::{Acquire, Postgres, Row, Transaction};
 
@@ -37,7 +37,7 @@ pub(crate) struct DerivedDraft<'a> {
     /// transaction so the write lands as a later `t` on the same series —
     /// that later `t` *is* the supersession. No column records it and no
     /// edge is written. `None` mints a new series.
-    pub supersedes: Option<MemoryId>,
+    pub supersedes: Option<RevisedVersion>,
     /// Resolved text-search configuration name. The deployment-default
     /// sentinel resolves to `proxiima_core.lexical_config()`; `None` is no
     /// language at all, which a `LanguagePolicy::PerRow` schema refuses
@@ -235,9 +235,12 @@ pub(crate) async fn validate_retained_pins_in_tx(
     let Some(retained) = retained else {
         return Ok(());
     };
-    let prior = draft.supersedes.ok_or_else(|| {
-        StorageError::ConstraintViolation("retained pins require a revision prior".into())
-    })?;
+    let prior = draft
+        .supersedes
+        .map(RevisedVersion::memory_id)
+        .ok_or_else(|| {
+            StorageError::ConstraintViolation("retained pins require a revision prior".into())
+        })?;
     if retained.prior() != prior
         || retained.owner() != draft.owner
         || retained.kind().entity_kind() != draft.kind
@@ -349,7 +352,7 @@ async fn admit_derived(
 ) -> Result<DerivedOutcome, StorageError> {
     let kind = derived_kind(draft)?;
     // Supersession takes the target version's existing series handle and writes no supersession pin.
-    let handle = if let Some(prior) = draft.supersedes {
+    let handle = if let Some(prior) = draft.supersedes.map(RevisedVersion::memory_id) {
         let prior_handle: Option<uuid::Uuid> = sqlx::query_scalar(
             "SELECT handle FROM proxiima_core.live_memory
               WHERE t = $1 AND owner_id = $2",
@@ -388,12 +391,7 @@ async fn admit_derived(
     if let Some(request) = draft.request.as_ref() {
         cmd = cmd.request_key(request.clone());
     }
-    let supersedes_targets = draft
-        .supersedes
-        .map(MemoryId::into_inner)
-        .into_iter()
-        .collect::<Vec<_>>();
-    let prepared = super::memory_timeseries::prepare_memory_admission_with_extra_targets(
+    let prepared = super::memory_timeseries::prepare_derived_memory_admission(
         tx,
         super::memory_timeseries::MemoryAdmissionDraft {
             store_number: draft.store_number,
@@ -407,7 +405,7 @@ async fn admit_derived(
             scopes: input.scopes,
             reads,
         },
-        &supersedes_targets,
+        draft.supersedes,
         draft.guided_by,
     )
     .await?;
