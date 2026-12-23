@@ -276,9 +276,16 @@ pub struct McpTransportConfig {
     /// SSE ping interval; `None` disables pings.
     pub sse_keep_alive: Option<Duration>,
     /// Close a session after this long without session traffic; `None`
-    /// never closes it (rmcp's `SessionConfig::keep_alive`). SSE pings are
-    /// not traffic and neither is a tool call still running: the progress
-    /// heartbeat is, for a call that carries a progress token.
+    /// never closes it for being idle (rmcp's `SessionConfig::keep_alive`).
+    /// This timeout does not close a session while a request is unanswered
+    /// with its response stream connected, or while a GET stream is
+    /// connected. Those streams still end at the stream lifetime or the
+    /// token's expiry. The session's owner binding, which only requests
+    /// refresh, expires after an hour idle, and a later `initialize` or
+    /// request on it then closes the session. SSE pings are not traffic;
+    /// progress notifications are, even after the client has disconnected.
+    /// With pings off, a client that vanished silently may go unnoticed, and
+    /// its stream then stays until one of those limits.
     pub session_idle_timeout: Option<SessionIdleTimeout>,
     /// SSE priming-event retry interval; `None` sends none.
     pub sse_retry: Option<Duration>,
@@ -315,8 +322,11 @@ impl Default for McpTransportConfig {
 impl McpTransportConfig {
     /// How often a running tool call that carries a progress token sends
     /// `notifications/progress`: [`DEFAULT_PROGRESS_HEARTBEAT`], or half the
-    /// session idle timeout when that is shorter, so the session never sits
-    /// idle for a whole timeout while the call runs.
+    /// session idle timeout when that is shorter. The beats show the client
+    /// that the call runs, and some clients restart their request timeout on
+    /// each one. A connected call keeps its session without them; the cap is
+    /// for a disconnected one, whose session the beats keep open so that the
+    /// client can resume the call's stream.
     #[must_use]
     pub fn progress_heartbeat(&self) -> Duration {
         // `Causa.heartbeat_before_idle`.

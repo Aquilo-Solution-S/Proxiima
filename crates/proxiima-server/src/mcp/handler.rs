@@ -75,8 +75,8 @@ impl DynamicHandler {
         }
     }
 
-    /// Set the progress heartbeat interval; keep it under the session idle
-    /// timeout ([`crate::McpTransportConfig::progress_heartbeat`]).
+    /// Set the progress heartbeat interval. The stock transport uses
+    /// [`crate::McpTransportConfig::progress_heartbeat`].
     #[must_use]
     pub const fn with_progress_heartbeat(mut self, interval: Duration) -> Self {
         self.progress_heartbeat = interval;
@@ -600,8 +600,9 @@ impl ServerHandler for DynamicHandler {
 /// Await `call`, sending `notifications/progress` for the request's token
 /// every interval until it finishes.
 ///
-/// rmcp counts progress notifications as session traffic. The beat count
-/// increases with each notification and omits a total.
+/// The beats tell a waiting client that the call still runs. rmcp counts them
+/// as session traffic. The beat count increases with each notification and
+/// omits a total.
 async fn with_progress_heartbeat<F: Future>(
     call: F,
     heartbeat: Option<(ProgressToken, Peer<RoleServer>, Duration)>,

@@ -419,7 +419,14 @@ sequenceDiagram
 An MCP session binds a transport session id to the authenticated principal and
 default owner; the credential's effective roles are kept unless the host
 confined them. It is routing state with an idle lifetime, not a new role
-grant. `WriterAttribution.via` is separate write provenance: `null` means a
+grant. The transport session closes after `PROXIIMA_MCP_SESSION_IDLE_SECS`
+(`0` turns this off) without session traffic, which includes a running call's
+progress notifications; this idle timeout does not close it while a request on
+it is unanswered with its response stream connected, or while a GET stream is
+connected. Those streams still end at the limits below, and the owner binding,
+which only requests refresh, expires after an hour idle; the next
+`initialize` or request on the session then closes it.
+`WriterAttribution.via` is separate write provenance: `null` means a
 direct principal call; a UUID names the caller/session attested by the
 credential. Subsequent MCP requests reauthenticate and recheck the binding.
 Long-lived streams begin their final drain at token expiry or the maximum
