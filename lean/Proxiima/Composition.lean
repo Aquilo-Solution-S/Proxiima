@@ -169,13 +169,14 @@ def ingressParserCount : Proxiima.Payloads.IngressShape → Nat
 /-- Schema declarations the bundle macro may carry. -/
 inductive BundleSchema where
   | entity (kind : Proxiima.Memory.EntityKind)
+  | factWithoutTable
   | typedCitation
   | opaqueCitation
   deriving DecidableEq
 
-/-- The bundle macro generates sidecar registrations from the entity schema lists. -/
+/-- The bundle macro generates sidecar registrations from the entity schema lists; a Fact listed without a table has none. -/
 def registersBundleSidecar : BundleSchema → Bool
   | .entity .Fact | .entity .Abstraction | .entity .Perspective | .entity .Goal => true
-  | .typedCitation | .opaqueCitation => false
+  | .factWithoutTable | .typedCitation | .opaqueCitation => false
 
 end Proxiima.Composition

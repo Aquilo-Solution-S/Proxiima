@@ -552,9 +552,16 @@ pub trait FactPayload:
     fn scope_id(&self) -> Option<uuid::Uuid> {
         None
     }
-    /// Per-schema typed Fact sidecar table, or `None` when the Fact
-    /// carries no sidecar of its own (its typed payload lives elsewhere,
-    /// e.g. in a citation cited-object). Defaults to `None`.
+    /// Per-schema typed Fact sidecar table, or `None`, the default, when the
+    /// Fact has no table of its own.
+    ///
+    /// A Fact without a table is written, replayed, published, forgotten and
+    /// erased like any other, but its typed fields are not stored: a read
+    /// returns the memory's one-line sketch and no payload. A listenable
+    /// schema's event still carries them. A field that is read later needs a
+    /// table from the first write on: giving the Fact one takes a new schema
+    /// version, and the fields of earlier rows are not recoverable. Registry
+    /// freeze refuses a natural key or a search projection without a table.
     #[must_use]
     fn sidecar_table() -> Option<&'static str> {
         None

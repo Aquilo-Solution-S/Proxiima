@@ -25,6 +25,7 @@ pub mod erase_own_series_pg;
 pub mod facade_goalwrite_surface;
 pub mod facade_graph_surface_pg;
 pub mod facade_one_dependency;
+pub mod fact_without_table_pg;
 pub mod feature_control_pg;
 pub mod forget_note_pg;
 pub mod forwarded_transfer_pg;

@@ -29,6 +29,8 @@ pub struct PgSidecarRegistryFrozen {
     pub(super) evolutions: Arc<[proxiima_core::spiice::SchemaEvolution]>,
     pub(super) evolution_programs: Arc<HashMap<&'static str, super::PgSchemaEvolution>>,
     pub(super) entries: Arc<HashMap<PgSidecarKey, PgSidecarEntry>>,
+    /// The composed Fact schemas that declare no table of their own.
+    pub(super) facts_without_table: Arc<HashSet<PgSidecarKey>>,
     pub(super) retired_facts: Arc<[super::PgRetiredFactSidecar]>,
     pub(super) spiice_schema_names: Arc<[String]>,
     pub(super) search_definitions: SearchDefinitions,
@@ -196,37 +198,52 @@ impl PgSidecarRegistryFrozen {
         self.entries.contains_key(key)
     }
 
-    /// Tables actually inserted for these payloads, in name order.
+    /// The registration a typed write stores this payload through, or `None`
+    /// for a Fact whose composed schema declares no table.
     ///
     /// # Errors
     ///
-    /// `ConstraintViolation` when a payload has no PG memory sidecar.
+    /// `ConstraintViolation` when the payload's schema is neither: a
+    /// missing registration never reads as a Fact without a table.
+    fn entry_for_write(
+        &self,
+        payload: &SidecarPayload,
+    ) -> Result<Option<&PgSidecarEntry>, StorageError> {
+        // `Proxiima.Payloads.factPayloadWrite`.
+        let key = PgSidecarKey::new(
+            payload.kind,
+            payload.schema_id.clone(),
+            payload.schema_version,
+        );
+        match self.entries.get(&key) {
+            Some(entry) => Ok(Some(entry)),
+            None if self.facts_without_table.contains(&key) => Ok(None),
+            None => Err(StorageError::ConstraintViolation(format!(
+                "no PG sidecar registered for {} v{} {:?}",
+                key.schema_id.as_str(),
+                key.schema_version.into_inner(),
+                key.kind
+            ))),
+        }
+    }
+
+    /// Tables actually inserted for these payloads, in name order. A Fact
+    /// whose schema declares no table adds none.
+    ///
+    /// # Errors
+    ///
+    /// `ConstraintViolation` when a payload's schema declares a table that
+    /// has no PG registration, or is not composed at all.
     pub fn tables_for_payloads(
         &self,
         payloads: &[SidecarPayload],
     ) -> Result<Vec<String>, StorageError> {
         let mut tables = Vec::new();
         for payload in payloads {
-            let key = PgSidecarKey::new(
-                payload.kind,
-                payload.schema_id.clone(),
-                payload.schema_version,
-            );
-            let table = self
-                .entries
-                .get(&key)
-                .ok_or_else(|| {
-                    StorageError::ConstraintViolation(format!(
-                        "no PG sidecar registered for {} v{} {:?}",
-                        key.schema_id.as_str(),
-                        key.schema_version.into_inner(),
-                        key.kind
-                    ))
-                })?
-                .sidecar_table
-                .clone();
-            if !tables.contains(&table) {
-                tables.push(table);
+            if let Some(entry) = self.entry_for_write(payload)?
+                && !tables.contains(&entry.sidecar_table)
+            {
+                tables.push(entry.sidecar_table.clone());
             }
         }
         tables.sort();
@@ -326,6 +343,7 @@ impl PgSidecarRegistryFrozen {
         );
         Self {
             entries: Arc::new(entries),
+            facts_without_table: self.facts_without_table.clone(),
             retired_facts: self.retired_facts.clone(),
             spiice_schema_names: self.spiice_schema_names.clone(),
             search_definitions: self.search_definitions.clone(),
@@ -1032,7 +1050,8 @@ pub(crate) struct PgSidecarWriter {
 
 impl PgSidecarWriter {
     /// Insert a typed sidecar row for an already-created Memory row, and
-    /// the projection row that follows it.
+    /// the projection row that follows it. A Fact whose schema declares no
+    /// table has neither.
     ///
     /// Crate-private: this is the one write that maintains the projection
     /// row alongside the sidecar row, and a public door onto it — even the
@@ -1053,19 +1072,10 @@ impl PgSidecarWriter {
         memory_id: MemoryId,
         payload: &SidecarPayload,
     ) -> Result<(), StorageError> {
-        let key = PgSidecarKey::new(
-            payload.kind,
-            payload.schema_id.clone(),
-            payload.schema_version,
-        );
-        let entry = self.registry.entries.get(&key).ok_or_else(|| {
-            StorageError::ConstraintViolation(format!(
-                "no PG sidecar registered for {} v{} {:?}",
-                key.schema_id.as_str(),
-                key.schema_version.into_inner(),
-                key.kind,
-            ))
-        })?;
+        let Some(entry) = self.registry.entry_for_write(payload)? else {
+            return Ok(());
+        };
+        let key = &entry.key;
         let insert = entry.memory_insert.ok_or_else(|| {
             StorageError::ConstraintViolation(format!(
                 "PG sidecar for {} v{} {:?} is not a memory sidecar",
@@ -1076,7 +1086,7 @@ impl PgSidecarWriter {
         })?;
         insert(tx, memory_id, payload, super::SidecarInsertPermit::new()).await?;
         if let Some(sql) = entry.projection_insert.clone() {
-            let language = self.language_bind(entry, &key)?;
+            let language = self.language_bind(entry, key)?;
             sqlx::query(sql)
                 .bind(memory_id.into_inner())
                 .bind(language)

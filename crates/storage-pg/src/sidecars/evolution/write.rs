@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use proxiima_core::verbs::schema::PayloadKind;
 use proxiima_core::{MemoryId, PgIdent, SqlText, StorageError};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
@@ -44,40 +45,16 @@ async fn memory_targets(
     memories.sort_by_key(|target| target.id);
     for target in memories {
         let entry = memory_entry(registry, program, &target.payload)?;
-        let tables = vec![entry.sidecar_table.clone()];
+        let tables: Vec<_> = entry
+            .iter()
+            .map(|entry| entry.sidecar_table.clone())
+            .collect();
         target_rows::memory(tx, target, &tables).await?;
         if target.id == target.source.id().into_inner() {
             remove_replaced_memory_sidecars(tx, registry, program, target).await?;
         }
-        registry
-            .insert_migration_memory_sidecar_entry(
-                tx,
-                MemoryId::new(target.id),
-                &target.payload,
-                entry,
-            )
-            .await?;
-        // `Proxiima.SchemaEvolution.rebuildParts`.
-        remove_stale_projection(
-            tx,
-            target.id,
-            target.payload.schema_id.as_str(),
-            entry.projection_table.as_deref(),
-        )
-        .await?;
-        // Forget keeps the typed sidecar for restore, but its derived search
-        // projection is intentionally absent.  Do not recreate that state
-        // while replaying the forgotten source row into a new schema.
-        if target.source.row.forgotten_at.is_none() && entry.projection_insert.is_some() {
-            registry
-                .rebuild_projection_for_table(
-                    tx,
-                    MemoryId::new(target.id),
-                    &entry.sidecar_table,
-                    target.payload.schema_id.as_str(),
-                    Some(target.source.row.lexical_language.as_str()),
-                )
-                .await?;
+        if let Some(entry) = entry {
+            memory_sidecar(registry, tx, target, entry).await?;
         }
         let sketch = crate::verbs::sketch::sketch_line(
             PgSketchKind::from(target.source.kind()),
@@ -94,6 +71,41 @@ async fn memory_targets(
         .await?;
     }
 
+    Ok(())
+}
+
+/// The typed row of one memory target and the projection derived from it.
+async fn memory_sidecar(
+    registry: &PgSidecarRegistryFrozen,
+    tx: &mut Transaction<'_, Postgres>,
+    target: &super::plan::MemoryTarget,
+    entry: &PgSidecarEntry,
+) -> Result<(), StorageError> {
+    registry
+        .insert_migration_memory_sidecar_entry(tx, MemoryId::new(target.id), &target.payload, entry)
+        .await?;
+    // `Proxiima.SchemaEvolution.rebuildParts`.
+    remove_stale_projection(
+        tx,
+        target.id,
+        target.payload.schema_id.as_str(),
+        entry.projection_table.as_deref(),
+    )
+    .await?;
+    // Forget keeps the typed sidecar for restore, but its derived search
+    // projection is intentionally absent.  Do not recreate that state
+    // while replaying the forgotten source row into a new schema.
+    if target.source.row.forgotten_at.is_none() && entry.projection_insert.is_some() {
+        registry
+            .rebuild_projection_for_table(
+                tx,
+                MemoryId::new(target.id),
+                &entry.sidecar_table,
+                target.payload.schema_id.as_str(),
+                Some(target.source.row.lexical_language.as_str()),
+            )
+            .await?;
+    }
     Ok(())
 }
 
@@ -117,7 +129,7 @@ async fn goal_targets(
         let follows = successors.follows_of(input, &[target.source.id().into_inner()], target)?;
         target_rows::goal(tx, target, &prerequisites, follows).await?;
         if let Some(payload) = target.payload.sidecar_payload.as_ref() {
-            let entry = memory_entry(registry, program, payload)?;
+            let entry = registered_entry(registry, program, payload).ok_or_else(no_entry)?;
             registry
                 .insert_migration_goal_sidecar_entry(
                     tx,
@@ -351,11 +363,41 @@ fn goal_head_t(plan: &MigrationPlan, handle: Uuid) -> Result<Uuid, StorageError>
         .ok_or_else(|| refused("Goal target series has no target row"))
 }
 
+/// The registration a memory target's typed row goes through, or `None` for
+/// a Fact this step declares without a table. The step's own declaration
+/// decides, because a target a later step consumes is not composed.
 fn memory_entry<'a>(
     registry: &'a PgSidecarRegistryFrozen,
     program: &'a PgSchemaEvolution,
     payload: &proxiima_core::SidecarPayload,
-) -> Result<&'a PgSidecarEntry, StorageError> {
+) -> Result<Option<&'a PgSidecarEntry>, StorageError> {
+    // `Proxiima.Payloads.factPayloadWrite`.
+    if let Some(entry) = registered_entry(registry, program, payload) {
+        return Ok(Some(entry));
+    }
+    let without_table = program.declaration.targets.iter().any(|schema| {
+        schema.kind == PayloadKind::Fact
+            && schema.kind == payload.kind
+            && schema.schema_id() == payload.schema_id
+            && schema.schema_version() == payload.schema_version
+            && schema.sidecar_table.is_none()
+    });
+    if without_table {
+        Ok(None)
+    } else {
+        Err(no_entry())
+    }
+}
+
+fn no_entry() -> StorageError {
+    refused("migration target has no typed sidecar entry")
+}
+
+fn registered_entry<'a>(
+    registry: &'a PgSidecarRegistryFrozen,
+    program: &'a PgSchemaEvolution,
+    payload: &proxiima_core::SidecarPayload,
+) -> Option<&'a PgSidecarEntry> {
     let key = crate::sidecars::PgSidecarKey::new(
         payload.kind,
         payload.schema_id.clone(),
@@ -365,7 +407,6 @@ fn memory_entry<'a>(
         .entries
         .get(&key)
         .or_else(|| program.schemas.registry.entries.get(&key))
-        .ok_or_else(|| refused("migration target has no typed sidecar entry"))
 }
 
 async fn remove_replaced_goal_sidecars(

@@ -210,6 +210,39 @@ let storage = storage.with_sidecars(sidecars).await?;
 Await and propagate this `Result` during host boot; a sidecar registry is not
 installed until its key columns, SQL types, and nullability pass validation.
 
+### A Fact without a table
+
+A Fact that only records or announces that something happened needs no table.
+Leave out `sidecar_table()`, `pg_sidecar!` and the migration, declare
+`sidecar_table: None` and `surfaces: &[]` in its `SchemaContract`, and list the
+type apart from the Facts that have a table:
+
+```rust
+proxiima_spiice::spiice_bundle! {
+    bundle = MySpiice,
+    name = "my-spiice",
+    fact_schemas = [DocumentFiledV1],
+    facts_without_table = [RunStartedV1],
+    contract = &contract::MY_SPIICE_CONTRACT,
+    migrations = sqlx::migrate!("./migrations"),
+}
+```
+
+Its typed fields are not stored. A read returns the memory's one-line sketch
+and no payload; the event of a listenable schema carries the full payload.
+Registry freeze refuses a Fact without a table whose declarations need one: a
+natural key, a search projection, or a contract that names a table
+([`factPayloadWrite`](ledger.md#payloads)).
+
+A field that is read later needs a table from the first write on. To give the
+Fact a table afterwards, or to drop the one it has, declare a new schema version
+and [evolve the stored rows](#evolve-a-persisted-schema). Adding a table under
+the same version makes every row already written fail on read. The fields of
+rows written without a table are not recoverable.
+
+A `RetiredFactContract` needs a sidecar, so a Fact without a table cannot be
+retired that way: keep its schema declared, or erase its series while it is.
+
 ## 3. Declare and register the contract
 
 ### Evolve a persisted schema
@@ -227,7 +260,8 @@ Bind the declaration, codecs, and transformation with `PgSchemaEvolution::new`,
 then include that executable in `spiice_bundle!`'s `evolutions = [...]` list.
 The ordinary schema lists contain the target types. Intermediate types stay in
 the migration codecs. Registry freeze checks that the declarations, typed
-sidecars, executable steps, and dependency graph agree.
+sidecars, executable steps, and dependency graph agree. A Fact without a table
+has no codec to bind: its memory reaches the transformation without a payload.
 
 The transformation receives `MigrationInput` and a `MigrationPlan`. It reads
 typed source payloads and stages typed targets; core owns the transaction.

@@ -49,6 +49,8 @@ mod references;
 mod retained;
 #[path = "schema_evolution_pg/rollback.rs"]
 mod rollback;
+#[path = "schema_evolution_pg/without_table.rs"]
+mod without_table;
 
 const SPIICE: &str = "evolution-test";
 const SOURCE_FEED: &str = "evolution-test/task-completions";
