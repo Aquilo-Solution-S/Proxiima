@@ -7,6 +7,7 @@ use super::{
     PgGoalSidecar, PgMemoryPayload, PgMemorySidecar, PgSidecarEntry, PgSidecarKey,
     PgSidecarRegistryFrozen, SchemaId, SchemaVersion, StorageError,
 };
+use std::collections::HashSet;
 
 #[derive(Debug, Clone, Default)]
 pub struct PgSidecarRegistry {
@@ -63,39 +64,45 @@ impl PgSidecarRegistry {
     ///
     /// # Panics
     ///
-    /// Panics if the same Fact schema/version is registered twice.
+    /// Panics if the same Fact schema/version is registered twice, or if the
+    /// Fact's `sidecar_table()` is `None`: a Fact without a table has nothing
+    /// to register, and its typed fields would be dropped.
     pub fn add_fact<P: FactPayload + PgMemorySidecar + PgMemoryPayload>(&mut self) {
-        if let Some(table) = P::sidecar_table() {
-            let key = PgSidecarKey::new(
-                PayloadKind::Fact,
-                P::schema_id(),
-                SchemaVersion::new(P::SCHEMA_VERSION),
-            );
-            let prior = self.entries.insert(
-                key.clone(),
-                PgSidecarEntry {
-                    key,
-                    sidecar_table: table.to_string(),
-                    owner: <P as PgMemoryPayload>::OWNER,
-                    fork: <P as PgMemoryPayload>::FORK,
-                    memory_key_column: Some(<P as PgMemoryPayload>::MEMORY_KEY_COLUMN),
-                    natural_key_declaration: proxiima_core::NaturalKeyDeclaration::of::<P>(),
-                    memory_insert: Some(insert_memory_sidecar::<P>),
-                    memory_load: Some(load_memory_payload::<P>),
-                    memory_load_batch: Some(load_memory_payload_batch::<P>),
-                    goal_insert: None,
-                    goal_copy: None,
-                    projection_insert: None,
-                    projection_table: None,
-                    projection_language: None,
-                },
-            );
-            assert!(
-                prior.is_none(),
-                "duplicate PG sidecar registration for {:?}",
-                prior.map(|entry| entry.key),
-            );
-        }
+        let table = P::sidecar_table().unwrap_or_else(|| {
+            panic!(
+                "Fact {} has a PG sidecar but its sidecar_table() is None",
+                P::SCHEMA_ID
+            )
+        });
+        let key = PgSidecarKey::new(
+            PayloadKind::Fact,
+            P::schema_id(),
+            SchemaVersion::new(P::SCHEMA_VERSION),
+        );
+        let prior = self.entries.insert(
+            key.clone(),
+            PgSidecarEntry {
+                key,
+                sidecar_table: table.to_string(),
+                owner: <P as PgMemoryPayload>::OWNER,
+                fork: <P as PgMemoryPayload>::FORK,
+                memory_key_column: Some(<P as PgMemoryPayload>::MEMORY_KEY_COLUMN),
+                natural_key_declaration: proxiima_core::NaturalKeyDeclaration::of::<P>(),
+                memory_insert: Some(insert_memory_sidecar::<P>),
+                memory_load: Some(load_memory_payload::<P>),
+                memory_load_batch: Some(load_memory_payload_batch::<P>),
+                goal_insert: None,
+                goal_copy: None,
+                projection_insert: None,
+                projection_table: None,
+                projection_language: None,
+            },
+        );
+        assert!(
+            prior.is_none(),
+            "duplicate PG sidecar registration for {:?}",
+            prior.map(|entry| entry.key),
+        );
     }
 
     /// Register one Abstraction sidecar with a typed memory inserter.
@@ -216,7 +223,8 @@ impl PgSidecarRegistry {
     /// an insert-capable kind has no typed inserter, a registration's
     /// `OWNER` mode contradicts its schema's declared transfer / Keep rule,
     /// or its `pg_sidecar!(key: …)` column contradicts the `Surface` that
-    /// declares the same table.
+    /// declares the same table. A Fact schema without a table is refused when
+    /// something it declares needs one.
     // `Proxiima.Payloads.sidecarAgreement`.
     pub fn freeze_against(
         mut self,
@@ -286,6 +294,7 @@ impl PgSidecarRegistry {
                 )));
             }
         }
+        let facts_without_table = Self::facts_without_table(registry)?;
         self.check_owner_pinned_against_contracts(registry)?;
         self.check_keep_is_owner_pinned(registry)?;
         self.check_memory_key_against_contracts(registry)?;
@@ -316,10 +325,67 @@ impl PgSidecarRegistry {
             evolution_programs,
             retired_facts: retired_facts.into(),
             entries: Arc::new(self.entries),
+            facts_without_table: Arc::new(facts_without_table),
             spiice_schema_names,
             search_definitions,
             goal_heads: crate::ports::goal_heads::PgGoalHeadRegistration::default(),
         })
+    }
+
+    /// The Fact schemas a typed write admits without a sidecar row.
+    ///
+    /// Such a write does not store the payload's typed fields, so freeze
+    /// refuses every declaration that needs them: a contract that names a
+    /// table the payload type's `sidecar_table()` leaves out, a natural key,
+    /// which selects its series by the table's columns, and a search
+    /// projection, which is derived from the table's row.
+    fn facts_without_table(
+        registry: &proxiima_core::SpiiceRegistryFrozen,
+    ) -> Result<HashSet<PgSidecarKey>, StorageError> {
+        // `Proxiima.Payloads.composesFactSchema`,
+        // `Proxiima.Payloads.composes_iff_written`.
+        let mut facts = HashSet::new();
+        for schema in registry
+            .schemas()
+            .iter()
+            .filter(|schema| schema.kind == PayloadKind::Fact && schema.sidecar_table.is_none())
+        {
+            let contract = registry
+                .contracts()
+                .iter()
+                .flat_map(|contract| contract.schemas)
+                .find(|declared| {
+                    declared.kind == PayloadKind::Fact
+                        && declared.schema_id() == schema.schema_id
+                        && declared.schema_version() == schema.schema_version
+                });
+            let needed_for = if let Some(table) = contract.and_then(|c| c.sidecar_table) {
+                Some(format!("its contract declares {table}"))
+            } else if !schema.natural_key_columns.is_empty() {
+                Some(format!(
+                    "it declares the natural key ({})",
+                    schema.natural_key_columns.join(", ")
+                ))
+            } else if contract.is_some_and(|c| c.search.is_projected()) {
+                Some("it declares a search projection".to_owned())
+            } else {
+                None
+            };
+            if let Some(needed_for) = needed_for {
+                return Err(StorageError::ConstraintViolation(format!(
+                    "Fact {} v{} needs a sidecar table because {needed_for}, but its payload \
+                     type's sidecar_table() is None",
+                    schema.schema_id.as_str(),
+                    schema.schema_version.into_inner(),
+                )));
+            }
+            facts.insert(PgSidecarKey::new(
+                schema.kind,
+                schema.schema_id.clone(),
+                schema.schema_version,
+            ));
+        }
+        Ok(facts)
     }
 
     /// Generate each projected schema's maintenance statement, once, here.

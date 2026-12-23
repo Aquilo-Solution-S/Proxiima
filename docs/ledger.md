@@ -1693,6 +1693,7 @@ stateDiagram-v2
 **Bundle schema**: Schema declarations the bundle macro may carry.
 
 - entity
+- factWithoutTable
 - typedCitation
 - opaqueCitation
 
@@ -1791,10 +1792,11 @@ stateDiagram-v2
 | entity (Abstraction) | yes |
 | entity (Perspective) | yes |
 | entity (Goal) | yes |
+| factWithoutTable | no |
 | typedCitation | no |
 | opaqueCitation | no |
 
-- registers bundle sidecar: The bundle macro generates sidecar registrations from the entity schema lists.
+- registers bundle sidecar: The bundle macro generates sidecar registrations from the entity schema lists; a Fact listed without a table has none.
 
 ## Configuration
 
@@ -7274,6 +7276,19 @@ stateDiagram-v2
 - typedRow
 - derivedProjection
 
+**Fact table**: What a Fact schema declares about a table of its own, against what storage has registered.
+
+- registered
+- unregistered
+- none
+- noneButNeeded
+
+**Fact payload write**: What storage does with the typed payload of a Fact write.
+
+- writeRow
+- admitWithoutRow
+- refuse
+
 **Export projection**: The data a surface contributes to an owner export.
 
 - allFields
@@ -7500,6 +7515,20 @@ stateDiagram-v2
 | containsWhitespace | no |
 
 - schema id spelling: A declared schema ID must be lowercase without whitespace.
+
+| fact table | composes fact schema | fact payload write |
+| --- | --- | --- |
+| registered | yes | writeRow |
+| unregistered | no | refuse |
+| none | yes | admitWithoutRow |
+| noneButNeeded | no | refuse |
+
+- composes fact schema: A Fact schema composes with a registered table, or without a table when nothing it declares needs one; a natural key and a search projection both read the table.
+- fact payload write: A Fact without a table is admitted and its typed fields are not stored; a declared table without a registration refuses the write.
+
+✓ **composes iff written**: Composition and write give one answer: a Fact schema composes exactly when storage does not refuse its typed payload.
+
+`∀ (table : Proxiima.Payloads.FactTable), Proxiima.Payloads.composesFactSchema table = true ↔ Proxiima.Payloads.factPayloadWrite table ≠ Proxiima.Payloads.FactPayloadWrite.refuse`
 
 ## Publication
 

@@ -424,6 +424,37 @@ inductive SidecarWriteLeg where
 /-- The two legs of a sidecar write. -/
 def sidecarWrite : List SidecarWriteLeg := [.typedRow, .derivedProjection]
 
+/-- What a Fact schema declares about a table of its own, against what storage has registered. -/
+inductive FactTable where
+  | registered
+  | unregistered
+  | none
+  | noneButNeeded
+  deriving DecidableEq
+
+/-- A Fact schema composes with a registered table, or without a table when nothing it declares needs one; a natural key and a search projection both read the table. -/
+def composesFactSchema : FactTable → Bool
+  | .registered | .none => true
+  | .unregistered | .noneButNeeded => false
+
+/-- What storage does with the typed payload of a Fact write. -/
+inductive FactPayloadWrite where
+  | writeRow
+  | admitWithoutRow
+  | refuse
+  deriving DecidableEq
+
+/-- A Fact without a table is admitted and its typed fields are not stored; a declared table without a registration refuses the write. -/
+def factPayloadWrite : FactTable → FactPayloadWrite
+  | .registered => .writeRow
+  | .none => .admitWithoutRow
+  | .unregistered | .noneButNeeded => .refuse
+
+/-- Composition and write give one answer: a Fact schema composes exactly when storage does not refuse its typed payload. -/
+theorem composes_iff_written (table : FactTable) :
+    composesFactSchema table = true ↔ factPayloadWrite table ≠ .refuse := by
+  cases table <;> decide
+
 /-- The data a surface contributes to an owner export. -/
 inductive ExportProjection where
   | allFields

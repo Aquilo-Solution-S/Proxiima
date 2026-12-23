@@ -36,6 +36,8 @@ mod sql;
 mod traits;
 
 #[cfg(test)]
+mod fact_table_tests;
+#[cfg(test)]
 mod insert_row_pg_tests;
 #[cfg(test)]
 mod tests;

@@ -149,20 +149,22 @@ impl_spiice_bundle_tuple!(A, B, C, D, E, F, G, H);
 /// [`SpiiceBundle`] impl. A host serves the bundle as an app through
 /// `proxiima::spiice_app!`, a host-tier macro.
 ///
-/// Keys are [`proxiima_spiice!`](crate::proxiima_spiice)'s, in its order, framed by the bundle's own:
+/// Keys are [`proxiima_spiice!`](crate::proxiima_spiice)'s, in its order, with the bundle's own:
 ///
 /// | Key | Emits |
 /// |---|---|
 /// | `bundle = Name` (first) | `pub struct Name;` implementing [`SpiiceBundle`] |
 /// | `name` … `contract` | `pub fn register` via `proxiima_spiice!` |
 /// | (derived) | `pub fn register_pg_sidecars`: `add_fact` / `add_abstraction` / `add_perspective` / `add_goal` for every fact, abstraction, perspective and goal schema listed |
+/// | `facts_without_table = [..]` (after `fact_schemas`) | the same registration for each Fact whose `sidecar_table()` is `None`, and no PG sidecar |
 /// | `migrations = expr` | `migrators()` = `[NamedMigrator::spiice(name, expr)]`, ledger `public._sqlx_migrations_<name>`; absent: none |
 /// | `workers = path` | `spawn_workers` = `path(ctx)` |
 ///
 /// Every listed fact, abstraction, perspective and goal schema must implement
 /// its PG sidecar trait (`pg_sidecar!` emits them); citation schemas are
-/// opaque and have none. A spiice whose sidecars differ from its
-/// schema lists keeps hand-written impls.
+/// opaque and have none. A Fact listed in `facts_without_table` has none
+/// either, and its typed fields are not stored. A spiice whose sidecars
+/// differ from its schema lists keeps hand-written impls.
 ///
 /// ```ignore
 /// proxiima_spiice::spiice_bundle! {
@@ -180,6 +182,7 @@ macro_rules! spiice_bundle {
         name = $name:literal
         $(, display_name = $display_name:literal)?
         $(, fact_schemas = [ $($fact:ty),* $(,)? ])?
+        $(, facts_without_table = [ $($tableless:ty),* $(,)? ])?
         $(, abstraction_schemas = [ $($abs:ty),* $(,)? ])?
         $(, perspective_schemas = [ $($persp:ty),* $(,)? ])?
         $(, goal_schemas = [ $($goal:ty),* $(,)? ])?
@@ -196,7 +199,7 @@ macro_rules! spiice_bundle {
         $crate::proxiima_spiice! {
             name = $name
             $(, display_name = $display_name)?
-            $(, fact_schemas = [ $($fact),* ])?
+            , fact_schemas = [ $($($fact,)*)? $($($tableless,)*)? ]
             $(, abstraction_schemas = [ $($abs),* ])?
             $(, perspective_schemas = [ $($persp),* ])?
             $(, goal_schemas = [ $($goal),* ])?

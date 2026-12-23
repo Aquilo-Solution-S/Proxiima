@@ -191,6 +191,18 @@ async fn data_constraints(
 ) -> Result<Vec<DataConstraint>, StorageError> {
     let mut schemas = registry.spiice_schema_names().to_vec();
     schemas.push("proxiima_core".to_owned());
+    // A step also deletes from the tables it leaves behind, whose database
+    // schema the composition may not name any more. A check left pending there
+    // blocks the `ALTER TABLE` of the owner-RLS install that follows.
+    schemas.extend(
+        registry
+            .evolutions
+            .iter()
+            .flat_map(|step| step.sources.iter().chain(step.targets))
+            .flat_map(|schema| schema.surfaces)
+            .filter_map(|surface| surface.table.split_once('.'))
+            .map(|(schema, _)| schema.to_owned()),
+    );
     let rows: Vec<(String, String, bool)> = sqlx::query_as(
         "SELECT DISTINCT n.nspname, c.conname, c.condeferred
            FROM pg_constraint c

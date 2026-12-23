@@ -19,6 +19,10 @@ pub enum ForkPolicy {
 /// [`SidecarInsertPermit`] argument is what separates the two — an
 /// implementor names the type, a caller has to mint one, and the mint is
 /// crate-private. See [`SidecarInsertPermit`] for the invariant that buys.
+#[diagnostic::on_unimplemented(
+    note = "`pg_sidecar!` implements it for a payload with a table",
+    note = "a Fact whose `sidecar_table()` is `None` goes in `facts_without_table` of `spiice_bundle!`"
+)]
 pub trait PgMemorySidecar: Send + Sync + 'static {
     fn insert_memory_sidecar<'t>(
         &'t self,

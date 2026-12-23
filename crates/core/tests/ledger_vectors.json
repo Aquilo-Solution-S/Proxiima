@@ -750,6 +750,11 @@
   {"out": "reuse", "in": ["compatible"]},
   {"out": "refuse", "in": ["incompatible"]},
   {"out": "refuse", "in": ["secondCascadingMemoryParent"]}],
+ "Proxiima.Payloads.factPayloadWrite":
+ [{"out": "writeRow", "in": ["registered"]},
+  {"out": "refuse", "in": ["unregistered"]},
+  {"out": "admitWithoutRow", "in": ["none"]},
+  {"out": "refuse", "in": ["noneButNeeded"]}],
  "Proxiima.Payloads.exportProjection":
  [{"out": "allFields", "in": ["rows"]},
   {"out": "declaredFields", "in": ["allowlist"]},
@@ -784,6 +789,11 @@
   {"out": "trimPadding", "in": ["paddedText"]},
   {"out": "refuse", "in": ["null"]},
   {"out": "refuse", "in": ["unsupported"]}],
+ "Proxiima.Payloads.composesFactSchema":
+ [{"out": true, "in": ["registered"]},
+  {"out": false, "in": ["unregistered"]},
+  {"out": true, "in": ["none"]},
+  {"out": false, "in": ["noneButNeeded"]}],
  "Proxiima.OwnerAuthority.transferConsent":
  [{"out": "administer", "in": ["source", "personalRole"]},
   {"out": "administerAndManage", "in": ["source", "groupRole"]},
@@ -2653,6 +2663,7 @@
   {"out": true, "in": [{"entity": ["Abstraction"]}]},
   {"out": true, "in": [{"entity": ["Perspective"]}]},
   {"out": true, "in": [{"entity": ["Goal"]}]},
+  {"out": false, "in": ["factWithoutTable"]},
   {"out": false, "in": ["typedCitation"]},
   {"out": false, "in": ["opaqueCitation"]}],
  "Proxiima.Composition.profileDenial":
