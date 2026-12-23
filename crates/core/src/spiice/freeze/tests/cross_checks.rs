@@ -14,9 +14,9 @@ use super::leg_fixtures::{
     DERIVED_FROM_NOWHERE, DERIVED_FROM_THE_EXCLUDED, ERASED_BUT_EXCLUDED,
     FOLLOW_WITH_NOTHING_TO_SET, HOST_MANAGED_EXPORTS, HOST_STATE_WITHOUT_OWNER_COLUMN,
     IMPORT_OF_UNCARRIED_ROWS, NON_CORE_BESPOKE_ERASE_LEG, NON_CORE_BESPOKE_TRANSFER_LEG,
-    NON_CORE_DEDUPE, PER_ROW_ON_THE_WRONG_COLUMN, SERIES_HEAD_OF_A_DERIVED_SURFACE,
-    UNDELETABLE_SURFACE, UNFORGETTABLE_SURFACE, UNMOVABLE_SURFACE,
-    UNREACHABLE_ALLOWLIST_EXPORT_SURFACE, UNREACHABLE_EXPORT_SURFACE,
+    NON_CORE_DEDUPE, OWNED_WITHOUT_OWNER_COLUMN, PER_ROW_ON_THE_WRONG_COLUMN,
+    SERIES_HEAD_OF_A_DERIVED_SURFACE, UNDELETABLE_SURFACE, UNFORGETTABLE_SURFACE,
+    UNMOVABLE_SURFACE, UNREACHABLE_ALLOWLIST_EXPORT_SURFACE, UNREACHABLE_EXPORT_SURFACE,
 };
 use super::projection_fixtures::{
     BANDS_NOT_UNIFORM, DUPLICATE_NATURAL_KEY, EMBEDDED_SIDECAR_RIGHT_KEY,
@@ -973,6 +973,24 @@ fn a_core_bespoke_leg_list_that_names_nothing_it_could_own_is_refused() {
             ..
         })
     ));
+}
+
+/// A surface erased by its owner column names that column, or the freeze
+/// refuses it and says which spiice and table.
+#[test]
+fn freeze_refuses_an_owned_erase_without_an_owner_column() {
+    let mut registry = SpiiceRegistry::new();
+    registry.contracts.push(&OWNED_WITHOUT_OWNER_COLUMN);
+    let Err(err) = registry.try_freeze() else {
+        panic!("ByOwner without an owner column must not freeze");
+    };
+    let message = err.to_string();
+    assert!(
+        matches!(err, SpiiceRegistryError::UndeletableSurface { .. }),
+        "{message}"
+    );
+    assert!(message.contains(FIXTURE_SPIICE), "{message}");
+    assert!(message.contains("test_spiice.thing_v1"), "{message}");
 }
 
 /// The two "no leg can perform" refusals name what a spiice MAY declare,

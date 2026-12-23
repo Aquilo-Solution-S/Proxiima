@@ -948,7 +948,8 @@ pub enum HostStateEraseDisposition {
 pub enum EraseRule {
     /// Deleted through the selection set for its key.
     ByKey,
-    /// Deleted by the surface's own `owner_id`.
+    /// Deleted by the surface's own [`Surface::owner_column`], which it
+    /// must declare.
     ByOwner,
     /// A constraint removes it; erase emits no statement.
     Cascade {
@@ -969,10 +970,10 @@ pub enum EraseRule {
 
 /// Which leg destroys a surface's rows when its owner is erased.
 ///
-/// Derived from [`Surface::erase`] × [`Surface::key`] × the spiice's
-/// declared bespoke-leg table list, and derived in ONE place so the boot
-/// check and the erase itself cannot hold different opinions about which
-/// table is covered.
+/// Derived from [`Surface::erase`] × [`Surface::key`] ×
+/// [`Surface::owner_column`] × the spiice's declared bespoke-leg table
+/// list, and derived in ONE place so the boot check and the erase itself
+/// cannot hold different opinions about which table is covered.
 ///
 /// There are five real answers. [`Self::Unreachable`] is the sixth — the
 /// silence — turned into a value so freeze can refuse it.
@@ -981,10 +982,14 @@ pub enum EraseLeg {
     /// Generated: join the selection set the key's home table fills. The
     /// carried shape is always one of the three homed variants.
     Keyed(KeyShape),
-    /// Generated: filter the surface's own owner column. `source_scoped`
-    /// carries the memory-key column when a source scope can reach the
-    /// surface, and `None` when a source scope cannot reach it at all.
-    Owned { source_scoped: Option<&'static str> },
+    /// Generated: filter `owner_column`, the surface's own.
+    /// `source_scoped` carries the memory-key column when a source scope can
+    /// reach the surface, and `None` when a source scope cannot reach it at
+    /// all.
+    Owned {
+        owner_column: &'static str,
+        source_scoped: Option<&'static str>,
+    },
     /// A hand-written statement, claimed by the spiice's exemption list.
     Bespoke,
     /// A constraint removes it with its parent; erase emits no statement.
@@ -1010,41 +1015,41 @@ impl EraseLeg {
             EraseRule::Cascade { .. } => Self::Cascade,
             EraseRule::HostState { .. } => Self::HostState,
             EraseRule::Never { why } => Self::Never { why },
-            EraseRule::ByKey | EraseRule::ByOwner => {
-                if bespoke.contains(&surface.table) {
-                    return Self::Bespoke;
+            EraseRule::ByKey | EraseRule::ByOwner if bespoke.contains(&surface.table) => {
+                Self::Bespoke
+            }
+            EraseRule::ByKey => match surface.key {
+                KeyShape::MemoryT { .. }
+                | KeyShape::GoalT { .. }
+                | KeyShape::GoalHandle { .. }
+                | KeyShape::BlobId { .. } => Self::Keyed(surface.key),
+                // Keyed on nothing the erase builds a selection set for,
+                // and no bespoke leg claimed it. The generator has no
+                // statement for this shape, so nothing at all would delete
+                // these rows.
+                KeyShape::EntityT { .. } | KeyShape::OwnerId | KeyShape::Custom(_) => {
+                    Self::Unreachable
                 }
-                match surface.erase {
-                    EraseRule::ByKey => match surface.key {
-                        KeyShape::MemoryT { .. }
-                        | KeyShape::GoalT { .. }
-                        | KeyShape::GoalHandle { .. }
-                        | KeyShape::BlobId { .. } => Self::Keyed(surface.key),
-                        // Keyed on nothing the erase builds a selection set
-                        // for, and no bespoke leg claimed it. The generator
-                        // has no statement for this shape, so nothing at all
-                        // would delete these rows.
-                        KeyShape::EntityT { .. } | KeyShape::OwnerId | KeyShape::Custom(_) => {
-                            Self::Unreachable
+            },
+            EraseRule::ByOwner => {
+                // `Proxiima.ErasureExport.an_owned_erase_without_an_owner_column_is_unreachable`.
+                let Some(owner_column) = surface.owner_column else {
+                    return Self::Unreachable;
+                };
+                // A surface that keeps its rows on transfer and is keyed on
+                // a memory is the owner-pinned shape: erased by its own
+                // owner column, and asked which source the memory belonged
+                // to when the scope is a source. Everything else owned is
+                // owner-scope only, exactly as the grants are: a source
+                // scope is a partial owner, and a row with no source
+                // attribution belongs to neither half of it.
+                Self::Owned {
+                    owner_column,
+                    source_scoped: match surface.key {
+                        KeyShape::MemoryT { column } if surface.transfer.retains_at_source() => {
+                            Some(column)
                         }
-                    },
-                    // A surface that keeps its rows on transfer and is keyed
-                    // on a memory is the owner-pinned shape: erased by its
-                    // OWN owner_id, and asked which source the memory
-                    // belonged to when the scope is a source. Everything
-                    // else owned is owner-scope only, exactly as
-                    // the grants are: a source scope is a
-                    // partial owner, and a row with no source attribution
-                    // belongs to neither half of it.
-                    _ => Self::Owned {
-                        source_scoped: match surface.key {
-                            KeyShape::MemoryT { column }
-                                if surface.transfer.retains_at_source() =>
-                            {
-                                Some(column)
-                            }
-                            _ => None,
-                        },
+                        _ => None,
                     },
                 }
             }

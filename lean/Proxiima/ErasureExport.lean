@@ -679,7 +679,7 @@ theorem content_route_matches_engine_verdict
 /-- The erase declarations and evidence used to derive a physical leg. -/
 inductive EraseDeclaration where
   | keyed (hasSingleHome bespoke : Bool)
-  | owned (sourceAttributed bespoke : Bool)
+  | owned (hasOwnerColumn sourceAttributed bespoke : Bool)
   | cascade
   | hostState
   | retain
@@ -697,16 +697,22 @@ inductive EraseLeg where
   | unreachable
   deriving DecidableEq
 
-/-- A keyed erase needs a single selected home or a bespoke leg, while generated owner erase narrows by source only for source-attributable surfaces. -/
+/-- A keyed erase needs a single selected home or a bespoke leg and an owned erase needs an owner column or a bespoke leg, while generated owner erase narrows by source only for source-attributable surfaces. -/
 def classifyErase : EraseDeclaration → EraseLeg
-  | .keyed true true | .keyed false true | .owned true true | .owned false true => .bespoke
+  | .keyed true true | .keyed false true
+  | .owned true true true | .owned true false true | .owned false true true | .owned false false true => .bespoke
   | .keyed true false => .keyed
-  | .keyed false false => .unreachable
-  | .owned true false => .ownerAndSource
-  | .owned false false => .ownerOnly
+  | .keyed false false | .owned false true false | .owned false false false => .unreachable
+  | .owned true true false => .ownerAndSource
+  | .owned true false false => .ownerOnly
   | .cascade => .cascade
   | .hostState => .hostState
   | .retain => .retained
+
+/-- #909: without an owner column, an owned erase that no bespoke leg claims has no leg. -/
+theorem an_owned_erase_without_an_owner_column_is_unreachable (sourceAttributed : Bool) :
+    classifyErase (.owned false sourceAttributed false) = .unreachable := by
+  cases sourceAttributed <;> rfl
 
 /-- The policy and key evidence used to derive a transfer leg. -/
 inductive TransferDeclaration where

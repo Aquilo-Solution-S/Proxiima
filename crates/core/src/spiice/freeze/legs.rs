@@ -20,7 +20,8 @@ impl SpiiceRegistry {
     /// reason. There is no sixth answer; the sixth shape is silence —
     /// `ByKey` on a key the erase builds no selection set for falls through
     /// both generic loops, leaving only an exemption list between that and a
-    /// table nothing ever deletes.
+    /// table nothing ever deletes. `ByOwner` with no owner column is silent
+    /// the same way: there is no column to filter by.
     ///
     /// The partition lives here rather than in `proxiima-storage-pg` because
     /// that crate depends on no spiice and can only ever see spiice #0. An

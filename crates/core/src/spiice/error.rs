@@ -387,15 +387,15 @@ pub enum SpiiceRegistryError {
          must publish one"
     )]
     ListenableWithoutSchema { schema_id: SchemaId },
-    /// A surface declares an erase no leg can perform: keyed on something
-    /// the erase builds no selection set for (and, for core only, claimed
-    /// by no bespoke leg). The erase would skip it in silence and report `Completed` over
-    /// rows that survived the owner they belong to.
+    /// A surface declares an erase no leg can perform: `ByKey` on something
+    /// the erase builds no selection set for, or `ByOwner` with no owner
+    /// column (and, for core only, claimed by no bespoke leg). The erase has
+    /// no statement for it, so the rows would outlive the owner they belong
+    /// to.
     #[error(
-        "spiice {spiice_id} declares an erase for {table} that no leg can perform, so an \
-         owner erase would skip it and still report success: key it on a memory, goal or \
-         blob, give it an owner column with EraseRule::ByOwner, or declare \
-         EraseRule::Cascade or EraseRule::Never"
+        "spiice {spiice_id} declares an erase for {table} that no leg can perform: declare \
+         EraseRule::ByKey on a memory, goal or blob key, EraseRule::ByOwner with an \
+         owner_column, EraseRule::Cascade or EraseRule::Never"
     )]
     UndeletableSurface {
         spiice_id: &'static str,
