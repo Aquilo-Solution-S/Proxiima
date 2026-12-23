@@ -1267,6 +1267,15 @@
   {"out": true, "in": ["latestReadableTombstone"]},
   {"out": false, "in": ["forgotten"]},
   {"out": false, "in": ["olderReadable"]}],
+ "Proxiima.Memory.revisionAction":
+ [{"out": "replayStoredVersion", "in": [true, true, true]},
+  {"out": "replayStoredVersion", "in": [true, true, false]},
+  {"out": "replayStoredVersion", "in": [true, false, true]},
+  {"out": "replayStoredVersion", "in": [true, false, false]},
+  {"out": "appendVersion", "in": [false, true, true]},
+  {"out": "refuseMovedHead", "in": [false, true, false]},
+  {"out": "appendVersion", "in": [false, false, true]},
+  {"out": "appendVersion", "in": [false, false, false]}],
  "Proxiima.Memory.operatorOutput":
  [{"out": "Abstraction", "in": ["ToA"]},
   {"out": "Perspective", "in": ["AtoP"]},

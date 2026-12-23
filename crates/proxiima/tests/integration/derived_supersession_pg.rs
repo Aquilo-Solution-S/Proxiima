@@ -5,8 +5,9 @@ use crate::example_engine;
 use example_engine::ExampleEngine;
 use proxiima_core::memory::payloads::AgentDerivationV1;
 use proxiima_core::{
-    AuthPath, AuthzContext, DerivationIdentity, DerivedMemory, ErrorCode, FactWrite,
-    InputContractId, MemoryId, MemoryTarget, OperatorId, OwnerId, SeriesHandle, UserId,
+    AuthPath, AuthzContext, ContentFingerprint, DerivationIdentity, DerivedMemory,
+    DerivedMemoryOutcome, ErrorCode, FactWrite, IdempotencyKey, InputContractId, KeyScope,
+    MemoryId, MemoryTarget, OperatorId, OwnerId, ProtocolError, RequestKey, SeriesHandle, UserId,
 };
 use proxiima_example::{DigestV1, NoteV1};
 use uuid::Uuid;
@@ -273,4 +274,173 @@ async fn revision_validation_preserves_caller_error_classes() {
             .contains("retain the prior memory kind")
     );
     h.pool.close().await;
+}
+
+/// A series with one version, and what a revision of it is written with.
+struct RevisedSeries {
+    h: ExampleEngine,
+    authz: AuthzContext,
+    owner: OwnerId,
+    source: MemoryId,
+    handle: SeriesHandle,
+    head: MemoryId,
+}
+
+impl RevisedSeries {
+    async fn new(prefix: &str) -> Self {
+        let h = ExampleEngine::new(prefix, |_| {}).await;
+        let user = UserId::new(Uuid::now_v7());
+        let owner = OwnerId::from(user);
+        let authz = proxiima_core::test_fixtures::authenticated_context(AuthzContext::for_subject(
+            user,
+            AuthPath::HostBearer,
+        ));
+        let notebook = h.notebook(&owner).await;
+        let source = note(&h, &authz, owner, notebook, "source").await;
+        let mut series = Self {
+            h,
+            authz,
+            owner,
+            source,
+            handle: SeriesHandle::new(Uuid::now_v7()),
+            head: source,
+        };
+        let first = series.version(MemoryTarget::Series(series.handle), "version 1");
+        series.head = series
+            .h
+            .engine
+            .derive_memory(&series.authz, first)
+            .await
+            .expect("version 1")
+            .memory_id;
+        series
+    }
+
+    /// One version under the request key `text`.
+    fn version(&self, target: MemoryTarget, text: &str) -> DerivedMemory {
+        DerivedMemory::abstraction(
+            target,
+            self.owner,
+            text,
+            AgentDerivationV1 {
+                title: text.into(),
+                body: text.into(),
+                tags: Vec::new(),
+                idempotency_key: Some(text.into()),
+                model_id: "fixture".into(),
+                client_name: "fixture".into(),
+                client_version: "1".into(),
+            },
+            [self.source],
+            identity(),
+        )
+        .expect("typed version")
+        .request_key(RequestKey::new(
+            KeyScope::Abstraction,
+            IdempotencyKey::new(text).expect("a request key"),
+            ContentFingerprint::builder(KeyScope::Abstraction)
+                .text("body", text)
+                .build(),
+        ))
+    }
+
+    /// Run two writes in two transactions that certainly overlap: `second`
+    /// has read the head and waits for the series lock `first` holds before
+    /// `first` commits. A unit of work is not retried, so its answer is the
+    /// one storage gave.
+    async fn overlap(
+        &self,
+        first: DerivedMemory,
+        second: DerivedMemory,
+    ) -> (
+        DerivedMemoryOutcome,
+        Result<DerivedMemoryOutcome, ProtocolError>,
+    ) {
+        let engine = &self.h.engine;
+        let mut holder = engine.unit_of_work(&self.authz).await.expect("first unit");
+        let written = holder.derive_memory(first).await.expect("first write");
+        let waiter = async {
+            let mut unit = engine.unit_of_work(&self.authz).await?;
+            let outcome = unit.derive_memory(second).await?;
+            unit.commit().await?;
+            Ok(outcome)
+        };
+        let release = async {
+            self.wait_for_series_lock_waiter().await;
+            holder.commit().await.expect("first commit");
+        };
+        let (answer, ()) = tokio::join!(waiter, release);
+        (written, answer)
+    }
+
+    async fn wait_for_series_lock_waiter(&self) {
+        let waited = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "WITH series AS (
+                         SELECT hashtextextended('proxiima-memory-handle:' || $1::text, 0) AS key)
+                     SELECT EXISTS (
+                         SELECT 1 FROM pg_locks l CROSS JOIN series s
+                          WHERE l.locktype = 'advisory' AND NOT l.granted
+                            AND l.classid::bigint = ((s.key >> 32) & 4294967295)
+                            AND l.objid::bigint = (s.key & 4294967295))",
+                )
+                .bind(self.handle.into_inner())
+                .fetch_one(&self.h.pool)
+                .await
+                .expect("lock table");
+                if waiting {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        });
+        waited
+            .await
+            .expect("the second writer waits for the series lock");
+    }
+
+    async fn versions(&self) -> Vec<Uuid> {
+        sqlx::query_scalar("SELECT t FROM proxiima_core.memory WHERE handle = $1 ORDER BY t")
+            .bind(self.handle.into_inner())
+            .fetch_all(&self.h.pool)
+            .await
+            .expect("versions")
+    }
+}
+
+/// `Causa.one_revision_of_a_required_head_appends`, with two transactions.
+#[tokio::test]
+async fn of_two_concurrent_writers_that_require_one_head_one_is_admitted() {
+    let series = RevisedSeries::new("proxiima_required_head_race").await;
+    let target = MemoryTarget::HeadRevision(series.head);
+    let (admitted, refused) = series
+        .overlap(
+            series.version(target, "first writer"),
+            series.version(target, "second writer"),
+        )
+        .await;
+    let refused = refused.expect_err("the head moved while the second writer waited");
+    assert_eq!(refused.code, ErrorCode::HeadMoved, "{refused}");
+    assert_eq!(refused.existing, Some(admitted.memory_id.into_inner()));
+    assert_eq!(
+        series.versions().await,
+        [series.head.into_inner(), admitted.memory_id.into_inner()]
+    );
+    series.h.pool.close().await;
+}
+
+/// A client that lost the reply repeats the call while its first try still
+/// runs: the repeat waits, finds its own key committed and replays, although
+/// the head has moved to the version it wrote itself.
+#[tokio::test]
+async fn a_repeat_that_waits_for_its_first_try_replays_it() {
+    let series = RevisedSeries::new("proxiima_required_head_repeat").await;
+    let request = series.version(MemoryTarget::HeadRevision(series.head), "one request");
+    let (admitted, repeated) = series.overlap(request.clone(), request).await;
+    let repeated = repeated.expect("a committed key answers");
+    assert!(repeated.idempotent_replay);
+    assert_eq!(repeated.memory_id, admitted.memory_id);
+    assert_eq!(series.versions().await.len(), 2);
+    series.h.pool.close().await;
 }

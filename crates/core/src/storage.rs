@@ -68,6 +68,11 @@ pub enum StorageError {
         request_id: String,
         existing: Option<uuid::Uuid>,
     },
+    /// A revision required the version it names to be the head of its series,
+    /// and `head` is. Nothing was written, and running the same write again
+    /// does not help.
+    #[error("version {} is not the head of its series, {} is", named.into_inner(), head.into_inner())]
+    HeadMoved { named: MemoryId, head: MemoryId },
     #[error(
         "database schema does not match this release lane; export/reset is required: {details}"
     )]
@@ -689,7 +694,7 @@ pub struct AuthorDerivedRequest<'a> {
     /// prior row's `handle` and appends this write to that series, so
     /// there is no lineage pointer and no edge. With `None`, storage
     /// selects the provided series handle.
-    pub supersedes: Option<MemoryId>,
+    pub supersedes: Option<crate::RevisedVersion>,
     /// Resolved text-search configuration name to stamp on the row;
     /// `None` applies the database default. Storage verifies the name
     /// against the catalog inside the write transaction.

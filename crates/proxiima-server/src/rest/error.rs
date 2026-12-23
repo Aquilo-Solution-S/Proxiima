@@ -90,16 +90,19 @@ fn tool_problem(err: &ToolError, instance: &str) -> Problem {
     // to a generic string here; nothing else in this module may reach for
     // `Display`.
     let mut problem = Problem::new(status, slug, title, err.client_message(), instance);
-    if let Some(existing) = idempotency_existing(err) {
+    if let Some(existing) = conflicting_version(err) {
         problem = problem.with_existing(existing);
     }
     problem
 }
 
-fn idempotency_existing(err: &ToolError) -> Option<uuid::Uuid> {
+/// The version a conflict names: the one a request key already wrote, or the
+/// head of the series.
+fn conflicting_version(err: &ToolError) -> Option<uuid::Uuid> {
     match err {
         ToolError::Protocol(inner) => inner.existing,
         ToolError::Storage(StorageError::IdempotencyConflict { existing, .. }) => *existing,
+        ToolError::Storage(StorageError::HeadMoved { head, .. }) => Some(head.into_inner()),
         _ => None,
     }
 }
@@ -126,6 +129,7 @@ const fn protocol_status(code: ErrorCode) -> (Status, &'static str, &'static str
             "idempotency-conflict",
             "Idempotency conflict",
         ),
+        ErrorCode::HeadMoved => (Status::CONFLICT, "head-moved", "Head moved"),
         ErrorCode::TriggerConflict => (Status::CONFLICT, "trigger-conflict", "Trigger conflict"),
         ErrorCode::DuplicateTriggerInRequest => (
             Status::CONFLICT,
@@ -208,6 +212,7 @@ fn storage_status(err: &StorageError) -> (Status, &'static str, &'static str) {
             "idempotency-conflict",
             "Idempotency conflict",
         ),
+        StorageError::HeadMoved { .. } => protocol_status(ErrorCode::HeadMoved),
         StorageError::Suppressed(_) => (Status::CONFLICT, "suppressed", "Suppressed"),
         // A refused publication capture keeps the write path's own split:
         // an unexportable or oversized payload and a listenable write on
@@ -282,6 +287,7 @@ mod tests {
             (ErrorCode::ToolNotRegistered, StatusCode::NOT_FOUND),
             (ErrorCode::AlreadyIngested, StatusCode::CONFLICT),
             (ErrorCode::IdempotencyConflict, StatusCode::CONFLICT),
+            (ErrorCode::HeadMoved, StatusCode::CONFLICT),
             (ErrorCode::TriggerConflict, StatusCode::CONFLICT),
             (ErrorCode::DuplicateTriggerInRequest, StatusCode::CONFLICT),
             (ErrorCode::Suppressed, StatusCode::CONFLICT),
@@ -295,6 +301,23 @@ mod tests {
             (ErrorCode::Internal, StatusCode::INTERNAL_SERVER_ERROR),
         ] {
             assert_eq!(status_of(&protocol(code)), expected, "protocol {code:?}");
+        }
+    }
+
+    /// Raw from storage or through the engine, a moved head is one answer.
+    #[test]
+    fn a_moved_head_is_a_409_that_names_the_head() {
+        let [named, head] =
+            [1, 2].map(|id| proxiima_core::MemoryId::new(uuid::Uuid::from_u128(id)));
+        for err in [
+            ToolError::Storage(StorageError::HeadMoved { named, head }),
+            ToolError::Protocol(ProtocolError::head_moved(named, head)),
+        ] {
+            let problem =
+                problem_for(&ToolInvocationError::Tool(err), "/v1/tools/core_derive").to_json();
+            assert_eq!(problem["status"], 409);
+            assert_eq!(problem["type"], "https://proxiima.dev/errors/head-moved");
+            assert_eq!(problem["existing"], head.into_inner().to_string());
         }
     }
 

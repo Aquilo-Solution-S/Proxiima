@@ -51,8 +51,8 @@ problem_statuses! {
     NOT_FOUND => "No such tool, action, resource, or memory, or an unknown or expired \
          `Mcp-Session-Id`.",
     #[cfg(feature = "rest")]
-    CONFLICT => "Idempotency conflict, duplicate ingest, trigger conflict, or a \
-         suppressed subject.",
+    CONFLICT => "Idempotency conflict, a revision whose required head has moved, duplicate \
+         ingest, trigger conflict, or a suppressed subject.",
     #[cfg(feature = "rest")]
     UNPROCESSABLE_ENTITY => "The write would violate F/A/P layering, or the tool ran and failed \
          (`tool-failure`, the tool's text as detail).",
@@ -85,7 +85,8 @@ pub struct Problem {
     /// `Allow` for a `405`. Emitted by hand because the generated routes use
     /// `any()`, which calls `skip_allow_header()` and suppresses axum's own.
     allow: Option<&'static str>,
-    /// RFC 9457 extension: existing handle for an idempotency conflict.
+    /// RFC 9457 extension: existing handle for an idempotency conflict, or
+    /// the head for a moved one.
     existing: Option<uuid::Uuid>,
 }
 

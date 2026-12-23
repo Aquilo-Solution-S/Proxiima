@@ -44,7 +44,8 @@ pub use goal_write::{
     GoalModifyRequest, GoalTransitionRequest,
 };
 pub use memory_authoring::{
-    DerivationIdentity, DerivedMemory, DerivedMemoryOutcome, MemoryTarget, SeriesHandle,
+    DerivationIdentity, DerivedMemory, DerivedMemoryOutcome, MemoryTarget, RevisedVersion,
+    SeriesHandle,
 };
 pub use pipeline::WritePermit;
 pub(crate) use read_verbs::{AuthorizedSearchOwner, SearchReadError};

@@ -4,7 +4,8 @@ use crate::catalog::validate_trimmed_len;
 use crate::catalog::{Replay, ToolEffect};
 use crate::protocol::tool as protocol_tool;
 use crate::{
-    DerivationIdentity, DerivedMemory, InputContractId, MemoryId, OperatorId, SeriesHandle,
+    DerivationIdentity, DerivedMemory, InputContractId, MemoryId, OperatorId, RevisedVersion,
+    SeriesHandle,
 };
 use crate::{Tool, ToolCtx, ToolError};
 use schemars::JsonSchema;
@@ -14,7 +15,9 @@ use crate::AgentDerivationV1;
 
 use super::super::other_stores::{self, ResolvedMemory};
 
-use super::util::{normalize_tags, parse_idempotency_key};
+use super::util::{
+    fingerprint_revised_version, normalize_tags, parse_idempotency_key, parse_revised_version,
+};
 
 pub(crate) const MAX_SOURCE_HANDLES: usize = crate::ledger!(Proxiima.Edges.maxDeriveSources);
 const DERIVED_NAMESPACE: uuid::Uuid = uuid::Uuid::from_bytes([
@@ -119,6 +122,9 @@ pub struct DeriveArgs {
         description = "Optional memory handle of a live Abstraction or Perspective of the same kind to revise. Requires a new `idempotency_key`."
     )]
     pub supersedes: Option<String>,
+    #[serde(default)]
+    #[schemars(description = super::IF_HEAD_DOC)]
+    pub if_head: bool,
     #[serde(default)]
     #[schemars(
         description = "Memory space key from core_memory_spaces. The new memory is authored in this space; source handles may be in other readable spaces."
@@ -294,7 +300,7 @@ async fn derive_call(ctx: ToolCtx, args: DeriveArgs) -> Result<DeriveOutput, Too
         &ctx,
         args.kind,
         args.idempotency_key.as_deref(),
-        args.supersedes.as_deref(),
+        parse_revised_version(args.supersedes.as_deref(), args.if_head)?,
     )
     .await?;
     let destination = super::util::resolve_destination(
@@ -303,11 +309,11 @@ async fn derive_call(ctx: ToolCtx, args: DeriveArgs) -> Result<DeriveOutput, Too
         args.working_goal.as_deref(),
     )?;
     let retained = match supersedes {
-        Some(prior) => engine
+        Some(revised) => engine
             .retained_revision_sources(
                 ctx.authz(),
                 destination,
-                prior,
+                revised.memory_id(),
                 match args.kind {
                     DerivedKind::Abstraction => crate::EntityKind::Abstraction,
                     DerivedKind::Perspective => crate::EntityKind::Perspective,
@@ -347,7 +353,7 @@ async fn derive_call(ctx: ToolCtx, args: DeriveArgs) -> Result<DeriveOutput, Too
         &authored,
         &origins,
         &external_ids,
-        supersedes.map(MemoryId::into_inner),
+        supersedes,
         &guided_by,
     )?;
     let planning_namespace = match destination {
@@ -365,7 +371,7 @@ async fn derive_call(ctx: ToolCtx, args: DeriveArgs) -> Result<DeriveOutput, Too
     let memory_id = plan.memory_id;
     let target = supersedes.map_or(
         crate::MemoryTarget::Series(SeriesHandle::new(memory_id.into_inner())),
-        crate::MemoryTarget::Revision,
+        crate::MemoryTarget::from,
     );
     let memory = build_derived_memory(
         args.kind,
@@ -540,9 +546,9 @@ pub(crate) async fn resolve_supersedes(
     ctx: &ToolCtx,
     kind: DerivedKind,
     idempotency_key: Option<&str>,
-    supersedes: Option<&str>,
-) -> Result<Option<MemoryId>, ToolError> {
-    let Some(raw) = supersedes else {
+    supersedes: Option<RevisedVersion>,
+) -> Result<Option<RevisedVersion>, ToolError> {
+    let Some(revised) = supersedes else {
         return Ok(None);
     };
     if idempotency_key.is_none() {
@@ -550,7 +556,7 @@ pub(crate) async fn resolve_supersedes(
             "supersedes requires a new idempotency_key".into(),
         ));
     }
-    let (prior, class) = ctx.resolve_memory_with_kind(raw).await?;
+    let (_, class) = ctx.resolve_memory_id_with_kind(revised.memory_id()).await?;
     let expected = match kind {
         DerivedKind::Abstraction => MemoryKind::Abstraction,
         DerivedKind::Perspective => MemoryKind::Perspective,
@@ -561,7 +567,7 @@ pub(crate) async fn resolve_supersedes(
             kind.as_str()
         )));
     }
-    Ok(Some(prior))
+    Ok(Some(revised))
 }
 
 pub(crate) fn derive_request_key(
@@ -569,7 +575,7 @@ pub(crate) fn derive_request_key(
     authored: &AuthoredDerivation,
     origins: &[MemoryId],
     external_origins: &[uuid::Uuid],
-    supersedes_id: Option<uuid::Uuid>,
+    supersedes: Option<RevisedVersion>,
     guided_by: &[crate::GoalId],
 ) -> Result<crate::RequestKey, ToolError> {
     let scope = match kind {
@@ -581,7 +587,7 @@ pub(crate) fn derive_request_key(
         authored,
         origins,
         external_origins,
-        supersedes_id,
+        supersedes,
         guided_by,
     );
     // An explicit request key wins over the content fingerprint.
@@ -601,20 +607,17 @@ fn fingerprint_derivation(
     authored: &AuthoredDerivation,
     origins: &[MemoryId],
     external_origins: &[uuid::Uuid],
-    supersedes_id: Option<uuid::Uuid>,
+    supersedes: Option<RevisedVersion>,
     guided_by: &[crate::GoalId],
 ) -> crate::ContentFingerprint {
-    let mut fp = crate::ContentFingerprint::builder(scope)
+    let fp = crate::ContentFingerprint::builder(scope)
         .text("title", &authored.title)
         .text("body", &authored.body)
         .tags(authored.tags.iter().map(String::as_str))
         .bytes("kind", scope.as_str().as_bytes())
         .uuid_set("origins", origins.iter().map(|id| id.into_inner()))
         .uuid_set("external_origins", external_origins.iter().copied());
-    fp = match supersedes_id {
-        Some(id) => fp.uuid_set("supersedes", [id]),
-        None => fp.absent_uuid_set("supersedes"),
-    };
+    let fp = fingerprint_revised_version(fp, supersedes);
     let fp = if guided_by.is_empty() {
         fp.absent_uuid_set("guided_by")
     } else {
@@ -716,6 +719,32 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "{bad} must be refused");
         }
+    }
+
+    /// Stored keys replay only while a request without `if_head` keeps this
+    /// value.
+    #[test]
+    fn if_head_enters_the_fingerprint_only_when_it_is_set() {
+        let [origin, prior] = [1, 2].map(|id| crate::MemoryId::new(Uuid::from_u128(id)));
+        let fingerprint = |supersedes| {
+            super::fingerprint_derivation(
+                crate::KeyScope::Abstraction,
+                &golden_authored(Some("explicit-key")),
+                &[origin],
+                &[],
+                supersedes,
+                &[],
+            )
+            .to_hex()
+        };
+        assert_eq!(
+            fingerprint(Some(crate::RevisedVersion::Live(prior))),
+            "f6e5c77286ee25b09fd39d499032d2a973933ab6723c8bd805f5092376a0365d"
+        );
+        assert_ne!(
+            fingerprint(Some(crate::RevisedVersion::Head(prior))),
+            fingerprint(Some(crate::RevisedVersion::Live(prior)))
+        );
     }
 
     /// Pins the exact sidecar field set. `idempotency_key` holds the

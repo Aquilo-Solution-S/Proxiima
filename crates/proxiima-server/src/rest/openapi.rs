@@ -584,7 +584,8 @@ fn components() -> Value {
                         "type": "string",
                         "format": "uuid",
                         "description":
-                            "Handle the idempotency_key already names, when type is idempotency-conflict.",
+                            "When type is idempotency-conflict, the handle the idempotency_key \
+                             already names; when type is head-moved, the head of the series.",
                     },
                 },
                 "required": ["type", "title", "status"],
@@ -877,6 +878,13 @@ mod tests {
                 Some("#/components/schemas/ProblemDetails"),
                 "{document:#}",
             );
+        }
+        let existing = document
+            .pointer("/components/schemas/ProblemDetails/properties/existing/description")
+            .and_then(Value::as_str)
+            .expect("`existing` is described");
+        for conflict in ["idempotency-conflict", "head-moved"] {
+            assert!(existing.contains(conflict), "{conflict}: {existing}");
         }
     }
 

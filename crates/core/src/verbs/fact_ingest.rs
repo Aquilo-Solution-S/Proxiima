@@ -212,6 +212,8 @@ pub(crate) struct AuthorizedFactCore {
     /// [`crate::engine::FactWrite::reobserve_if_displaced`]. Only the typed Fact
     /// write sets it; both citing authorizations leave it `false`.
     reobserve_displaced: bool,
+    /// The version that must still be the head of the draft's series.
+    required_head: Option<MemoryId>,
     sidecar_payloads: Vec<SidecarPayload>,
     links: AuthorizedNodeLinks,
     /// The publication record this admission captures, resolved by the
@@ -245,6 +247,7 @@ impl AuthorizedFactCore {
             fact_natural_key_columns,
             fact_natural_key_values: None,
             reobserve_displaced: false,
+            required_head: None,
             sidecar_payloads,
             links,
             publication: None,
@@ -537,6 +540,12 @@ impl AuthorizedFactWrite {
         self
     }
 
+    /// Refuse the write unless `required_head` heads the draft's series.
+    pub(crate) const fn requiring_head(mut self, required_head: Option<MemoryId>) -> Self {
+        self.core.required_head = required_head;
+        self
+    }
+
     /// Index rows storage must assert alongside the Fact row, in the
     /// same transaction.
     #[must_use]
@@ -593,6 +602,13 @@ impl AuthorizedFactWrite {
     #[must_use]
     pub const fn reobserves_displaced(&self) -> bool {
         self.core.reobserve_displaced
+    }
+
+    /// The version storage must find at the head of the draft's series, under
+    /// the head's lock (`Proxiima.Memory.revisionAction`).
+    #[must_use]
+    pub const fn required_head(&self) -> Option<MemoryId> {
+        self.core.required_head
     }
 
     #[must_use]

@@ -603,6 +603,33 @@ async fn goal_guest_revises_forked_perspective_without_hidden_ancestors() {
             .map_err(|error| std::io::Error::other(format!("derive hidden revision: {error}")))?;
         let derived_id = handle_of(&derived)?;
 
+        // The revision above moved the bound work's head past the fork.
+        let admin = env.admin().await?;
+        let rows = "SELECT count(*) FROM proxiima_core.memory";
+        let before_stale: i64 = sqlx::query_scalar(rows).fetch_one(&admin).await?;
+        let stale = env
+            .call_as(
+                guest,
+                "core_derive",
+                serde_json::json!({
+                    "kind": "Perspective", "title": "stale revision",
+                    "body": "stale revision body", "tags": [],
+                    "source_handles": [abstraction], "model_id": "test-model",
+                    "working_goal": goal_handle, "supersedes": fork_two_id, "if_head": true,
+                    "idempotency_key": "hidden-revision-stale",
+                }),
+            )
+            .await
+            .expect_err("the fork is not the head of the bound work")
+            .to_string();
+        assert!(
+            stale.contains("HeadMoved:") && stale.contains(&format!("{derived_id} is;")),
+            "{stale}"
+        );
+        let after_stale: i64 = sqlx::query_scalar(rows).fetch_one(&admin).await?;
+        assert_eq!(after_stale, before_stale, "nothing is written");
+        admin.close().await;
+
         let new_private_abstraction = env.derive("new unreadable pin", &fact).await?;
         let rejected_fork = env
             .call_as(

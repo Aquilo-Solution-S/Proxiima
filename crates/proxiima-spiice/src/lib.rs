@@ -208,7 +208,8 @@ pub use proxiima_core::{
 };
 /// Typed derived-memory writes. `DerivedMemory` infers kind/schema from its payload;
 /// `Engine::derive_memory` resolves actual origin kinds and validates provenance.
-/// `MemoryTarget` distinguishes a new series from a revision. Always retain the returned row ID.
+/// `MemoryTarget` distinguishes a new series, a revision, and a revision that requires the version
+/// it names to be the head. Always retain the returned row ID.
 /// Derived writes queue embedding jobs in the same transaction as the memory.
 /// Admission never calls the provider; `DerivedMemoryOutcome` reports queued work.
 pub use proxiima_core::{

@@ -18,7 +18,7 @@ use super::memory::interpret::{
     reject_self_subject,
 };
 use super::memory::remember::{self, NoteWriteInput};
-use super::memory::util::{dedup_resolved, parse_idempotency_key};
+use super::memory::util::{dedup_resolved, parse_idempotency_key, parse_revised_version};
 use crate::MemoryKind;
 use crate::catalog::validate_trimmed_len;
 use crate::engine::GoalCreatePayloadWriteRequest;
@@ -61,6 +61,11 @@ pub struct EpisodeRememberItem {
     #[serde(default)]
     #[schemars(description = "Agent-note Fact to revise; needs a new `idempotency_key`.")]
     pub supersedes: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Write only while `supersedes` is the head of its series, else the call fails with `head_moved`. Also refused when an earlier item revised that series."
+    )]
+    pub if_head: bool,
 }
 
 fn episode_source_description() -> String {
@@ -98,6 +103,11 @@ pub struct EpisodeDeriveItem {
     #[serde(default)]
     #[schemars(description = "Abstraction to revise; needs a new `idempotency_key`.")]
     pub supersedes: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Write only while `supersedes` is the head of its series, else the call fails with `head_moved`."
+    )]
+    pub if_head: bool,
     #[serde(default)]
     #[schemars(description = "Text-search config, ISO 639 / BCP-47 code or 'auto'.")]
     pub language: Option<String>,
@@ -222,6 +232,19 @@ impl EpisodeSlots {
         }
         self.superseded
             .extend(displaced.map(|head| head.into_inner().to_string()));
+    }
+
+    /// The remember item whose own write is the head `err` names. That head
+    /// rolls back with the call, so the refusal must not send the caller to
+    /// it. A replayed item's version was committed before the call.
+    fn revised_earlier(&self, err: &crate::error::ProtocolError) -> Option<usize> {
+        let head = err
+            .existing
+            .filter(|_| err.code == ErrorCode::HeadMoved)
+            .map(MemoryId::new)?;
+        self.remember
+            .iter()
+            .position(|slot| slot.id == head && !self.replayed.contains(&slot.handle))
     }
 }
 
@@ -376,7 +399,7 @@ impl EpisodeWrite<'_> {
                     body: &item.body,
                     tags: item.tags.clone(),
                     idempotency_key,
-                    supersedes: item.supersedes.as_deref(),
+                    supersedes: parse_revised_version(item.supersedes.as_deref(), item.if_head)?,
                     citation: None,
                     space: self.space,
                     observed_at: None,
@@ -392,6 +415,7 @@ impl EpisodeWrite<'_> {
             if let Some(handle) = draft.handle {
                 spec = spec.handle(crate::SeriesHandle::new(handle));
             }
+            spec = spec.requiring_head(prepared.required_head);
             if let Some(request) = draft.request.clone() {
                 spec = spec.request_key(request);
             }
@@ -402,7 +426,12 @@ impl EpisodeWrite<'_> {
                 .uow
                 .ingest_fact(spec)
                 .await
-                .map_err(|err| map_bound_fact_error(err, "remember", pin))?;
+                .map_err(|err| match self.slots.revised_earlier(&err) {
+                    Some(earlier) => ToolError::InvalidInput(format!(
+                        "remember:{idx} sets if_head on a series that remember:{earlier} revises in this call; revise a series once per call, or leave if_head out"
+                    )),
+                    None => map_bound_fact_error(err, "remember", pin),
+                })?;
             reject_bound_replay(pin, outcome.idempotent_replay, "remember")?;
             let handle = outcome.memory_id.into_inner().to_string();
             self.slots.admitted(
@@ -423,10 +452,6 @@ impl EpisodeWrite<'_> {
         Ok(())
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the episode's derive keeps its revision, admission and slot together"
-    )]
     async fn write_derive(
         &mut self,
         item: &EpisodeDeriveItem,
@@ -473,17 +498,10 @@ impl EpisodeWrite<'_> {
                 .idempotency_key
                 .as_ref()
                 .map(IdempotencyKey::as_str),
-            item.supersedes.as_deref(),
+            parse_revised_version(item.supersedes.as_deref(), item.if_head)?,
         )
         .await?;
-        let request = derive::derive_request_key(
-            kind,
-            &authored,
-            &origins,
-            &[],
-            supersedes.map(MemoryId::into_inner),
-            &[],
-        )?;
+        let request = derive::derive_request_key(kind, &authored, &origins, &[], supersedes, &[])?;
         let derive::DerivationPlan {
             memory_id,
             sidecar,
@@ -496,7 +514,7 @@ impl EpisodeWrite<'_> {
         );
         let target = supersedes.map_or(
             crate::MemoryTarget::Series(SeriesHandle::new(memory_id.into_inner())),
-            crate::MemoryTarget::Revision,
+            crate::MemoryTarget::from,
         );
         let outcome = self
             .uow

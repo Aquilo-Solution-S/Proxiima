@@ -14,9 +14,11 @@
 
 use proxiima_core::edge::EdgeEndpoint;
 use proxiima_core::verbs::fact_ingest::{FactIngestOutcome, FactWriteCommand};
+use proxiima_core::verbs::idempotency::KeyVerdict;
 use proxiima_core::verbs::query::SidecarAtom;
 use proxiima_core::{
-    BoundReadSet, MemoryId, NaturalKeySnapshot, OwnerId, ReplayDrift, SidecarPayload, StorageError,
+    BoundReadSet, MemoryId, NaturalKeySnapshot, OwnerId, ReplayDrift, RevisedVersion,
+    SidecarPayload, StorageError,
 };
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
@@ -215,6 +217,9 @@ pub(crate) struct PreparedMemoryAdmissionNew {
     /// The Fact timestamp passed unchanged to the row and outbox, supplied or read from `t`.
     occurred_at: Option<time::OffsetDateTime>,
     expected_head_t: Option<Uuid>,
+    /// The version its writer requires to be the head, whatever head
+    /// preparation read.
+    required_head: Option<Uuid>,
     targets: Vec<Uuid>,
     pub(crate) forked_from: Option<Uuid>,
 }
@@ -231,7 +236,7 @@ pub(crate) async fn ingest_fact_timeseries(
     content_id: Option<Uuid>,
 ) -> Result<FactIngestOutcome, StorageError> {
     let blob_id = admission.draft.blob_id;
-    let prepared = prepare_memory_admission(tx, admission, FencesHeld::default()).await?;
+    let prepared = prepare_memory_admission(tx, admission, None, FencesHeld::default()).await?;
     let locked = lock_prepared_memory_admission(tx, prepared).await?;
     let locked = claim_prepared_memory_admission(tx, locked).await?;
     materialize_locked_memory_admission(tx, locked, blob_id, content_id).await
@@ -240,11 +245,13 @@ pub(crate) async fn ingest_fact_timeseries(
 /// Prepare ordinary Memory admission without touching content, blob, head, or
 /// Memory rows. Replay lookup runs first; a new admission arbitrates owner
 /// identity, reserves its real identity, and snapshots its lifecycle footprint
-/// before locking that footprint. `held` names the fences an earlier
+/// before locking that footprint. `required_head` is the version the writer
+/// requires to be the head of its series. `held` names the fences an earlier
 /// admission already committed into this transaction.
 pub(crate) async fn prepare_memory_admission(
     tx: &mut Transaction<'_, Postgres>,
     admission: MemoryAdmissionDraft<'_>,
+    required_head: Option<MemoryId>,
     held: FencesHeld,
 ) -> Result<PreparedMemoryAdmission, StorageError> {
     prepare_memory_admission_at(
@@ -253,6 +260,7 @@ pub(crate) async fn prepare_memory_admission(
         PreparationOptions {
             identity: None,
             extra_targets: &[],
+            required_head,
             guided_by: &[],
             forked_from: None,
             held,
@@ -261,20 +269,22 @@ pub(crate) async fn prepare_memory_admission(
     .await
 }
 
-/// Prepare a derived admission with its explicit supersedes target included
-/// in the lifecycle set without persisting that target as a pin.
-pub(crate) async fn prepare_memory_admission_with_extra_targets(
+/// Prepare a derived admission with the version it revises included in the
+/// lifecycle set without persisting that version as a pin.
+pub(crate) async fn prepare_derived_memory_admission(
     tx: &mut Transaction<'_, Postgres>,
     admission: MemoryAdmissionDraft<'_>,
-    extra_targets: &[Uuid],
+    supersedes: Option<RevisedVersion>,
     guided_by: &[proxiima_core::GoalId],
 ) -> Result<PreparedMemoryAdmission, StorageError> {
+    let revised = supersedes.map(|revised| revised.memory_id().into_inner());
     prepare_memory_admission_at(
         tx,
         admission,
         PreparationOptions {
             identity: None,
-            extra_targets,
+            extra_targets: revised.as_slice(),
+            required_head: supersedes.and_then(RevisedVersion::required_head),
             guided_by,
             forked_from: None,
             held: FencesHeld::default(),
@@ -314,6 +324,7 @@ pub(crate) async fn ingest_unpinned_fact_at(
         PreparationOptions {
             identity: Some(identity),
             extra_targets: &[],
+            required_head: None,
             guided_by: &[],
             forked_from: None,
             held: FencesHeld::default(),
@@ -370,6 +381,8 @@ async fn fence_declared_scopes(
 pub(crate) struct PreparationOptions<'a> {
     pub(crate) identity: Option<(Uuid, Uuid)>,
     pub(crate) extra_targets: &'a [Uuid],
+    /// The version that must be the head under its lock.
+    pub(crate) required_head: Option<MemoryId>,
     pub(crate) guided_by: &'a [proxiima_core::GoalId],
     pub(crate) forked_from: Option<Uuid>,
     /// The fences an earlier admission already committed into this
@@ -395,18 +408,8 @@ async fn decide_admission_replay(
     if let Some(request) = draft.request.as_ref() {
         return Ok(
             match super::request_keys::judge_request(tx, owner, request).await? {
-                proxiima_core::verbs::idempotency::KeyVerdict::Replay(replay) => {
-                    AdmissionReplay::Replay(FactIngestOutcome {
-                        receipt_id: None,
-                        memory_id: MemoryId::new(replay.memory_id),
-                        handle: replay.handle,
-                        idempotent_replay: true,
-                        cited_object_id: None,
-                        forgotten: replay.forgotten,
-                        displaced: None,
-                    })
-                }
-                proxiima_core::verbs::idempotency::KeyVerdict::Fresh => AdmissionReplay::Admit,
+                KeyVerdict::Replay(replay) => AdmissionReplay::Replay(replay.into()),
+                KeyVerdict::Fresh => AdmissionReplay::Admit,
             },
         );
     }
@@ -535,6 +538,7 @@ pub(crate) async fn prepare_memory_admission_at(
             t,
             occurred_at,
             expected_head_t,
+            required_head: options.required_head.map(MemoryId::into_inner),
             targets,
             forked_from: inherited_fork_anchor,
         },
@@ -951,18 +955,8 @@ async fn claim_replay(
             match super::request_keys::claim_request(tx, &prepared.owner, request, prepared.t)
                 .await?
             {
-                proxiima_core::verbs::idempotency::KeyVerdict::Fresh => None,
-                proxiima_core::verbs::idempotency::KeyVerdict::Replay(replay) => {
-                    Some(FactIngestOutcome {
-                        receipt_id: None,
-                        memory_id: MemoryId::new(replay.memory_id),
-                        handle: replay.handle,
-                        idempotent_replay: true,
-                        cited_object_id: None,
-                        forgotten: replay.forgotten,
-                        displaced: None,
-                    })
-                }
+                KeyVerdict::Fresh => None,
+                KeyVerdict::Replay(replay) => Some(replay.into()),
             },
         );
     }
@@ -1013,7 +1007,9 @@ pub(crate) async fn lock_prepared_memory_admission(
         }
     };
     lock_prepared_memory_targets(tx, &prepared).await?;
-    validate_prepared_memory_head(tx, &prepared).await?;
+    if let Some(replay) = validate_prepared_memory_head(tx, &prepared).await? {
+        return Ok(LockedPreparedMemoryAdmission::Replay(replay));
+    }
     Ok(LockedPreparedMemoryAdmission::New(LockedMemoryAdmission(
         prepared,
     )))
@@ -1046,14 +1042,42 @@ async fn lock_prepared_memory_targets(
     crate::verbs::forget::lock_lifecycle_targets_tx(tx, &prepared.targets).await
 }
 
+/// What a revision does once its series head is locked, with the replay its
+/// request key already names.
+#[derive(Debug, PartialEq, Eq)]
+enum RevisionAction<R> {
+    ReplayStoredVersion(R),
+    RefuseMovedHead { named: Uuid },
+    AppendVersion,
+}
+
+/// `Proxiima.Memory.revisionAction`. A committed key answers first
+/// (`Proxiima.Memory.a_committed_key_replays`), and a write that names no
+/// `required_head` is never refused here
+/// (`Proxiima.Memory.only_a_required_head_refuses`).
+fn revision_action<R>(
+    committed: Option<R>,
+    required_head: Option<Uuid>,
+    head: Option<Uuid>,
+) -> RevisionAction<R> {
+    match (committed, required_head) {
+        (Some(replay), _) => RevisionAction::ReplayStoredVersion(replay),
+        (None, Some(named)) if head != Some(named) => RevisionAction::RefuseMovedHead { named },
+        (None, _) => RevisionAction::AppendVersion,
+    }
+}
+
 /// Also used by materialization callers that acquire the locks themselves.
+/// Answers the replay a write that requires the head found for its request
+/// key: the first try of a repeated request may have committed while this one
+/// waited for the lock.
 /// A minted handle has no head another transaction could have moved.
 async fn validate_prepared_memory_head(
     tx: &mut Transaction<'_, Postgres>,
     prepared: &PreparedMemoryAdmissionNew,
-) -> Result<(), StorageError> {
-    if prepared.handle_origin == HandleOrigin::Minted {
-        return Ok(());
+) -> Result<Option<FactIngestOutcome>, StorageError> {
+    if prepared.handle_origin == HandleOrigin::Minted && prepared.required_head.is_none() {
+        return Ok(None);
     }
     let current_head: Option<Uuid> =
         sqlx::query_scalar("SELECT t FROM proxiima_core.memory_head WHERE handle = $1 FOR UPDATE")
@@ -1061,13 +1085,37 @@ async fn validate_prepared_memory_head(
             .fetch_optional(tx.as_mut())
             .await
             .map_err(map_err)?;
+    // The version the writer named comes before the head preparation read: a
+    // retry cannot make it the head again.
+    let committed = match (prepared.required_head, prepared.draft.request.as_ref()) {
+        (Some(_), Some(request)) => {
+            match super::request_keys::judge_request(tx, &prepared.owner, request).await? {
+                KeyVerdict::Replay(replay) => Some(replay),
+                KeyVerdict::Fresh => None,
+            }
+        }
+        _ => None,
+    };
+    match revision_action(committed, prepared.required_head, current_head) {
+        RevisionAction::ReplayStoredVersion(replay) => return Ok(Some(replay.into())),
+        RevisionAction::RefuseMovedHead { named } => {
+            return Err(match current_head {
+                Some(head) => StorageError::HeadMoved {
+                    named: MemoryId::new(named),
+                    head: MemoryId::new(head),
+                },
+                None => StorageError::NotFound,
+            });
+        }
+        RevisionAction::AppendVersion => {}
+    }
     // Retry if the locked head moved since reservation so a stale version is never materialized.
     if current_head != prepared.expected_head_t {
         return Err(StorageError::Retryable(
             "memory series head changed while preparing admission".into(),
         ));
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Materialize an admission [`lock_prepared_memory_admission`] locked and
@@ -1093,7 +1141,9 @@ pub(crate) async fn materialize_prepared_memory_admission_after_locks(
     blob_id: Option<Uuid>,
     content_id: Option<Uuid>,
 ) -> Result<FactIngestOutcome, StorageError> {
-    validate_prepared_memory_head(tx, &prepared).await?;
+    if let Some(replay) = validate_prepared_memory_head(tx, &prepared).await? {
+        return Ok(replay);
+    }
     materialize_validated(tx, prepared, blob_id, content_id).await
 }
 
@@ -1450,6 +1500,40 @@ pub(crate) async fn read_memory_head(
     .fetch_optional(tx.as_mut())
     .await
     .map_err(map_err)
+}
+
+#[cfg(test)]
+mod revision_tests {
+    use super::{RevisionAction, Uuid, revision_action};
+
+    #[test]
+    fn revision_action_matches_ledger_vectors() {
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../../../core/tests/ledger_vectors.json"))
+                .expect("ledger vectors are valid JSON");
+        let rows = vectors["Proxiima.Memory.revisionAction"]
+            .as_array()
+            .expect("revision action vectors");
+        assert_eq!(rows.len(), 8);
+        let named = Uuid::now_v7();
+        for row in rows {
+            let [key_committed, requires_head, named_is_head] =
+                [0, 1, 2].map(|at| row["in"][at].as_bool().expect("a decision input"));
+            let head = if named_is_head { named } else { Uuid::now_v7() };
+            let action = revision_action(
+                key_committed.then_some(()),
+                requires_head.then_some(named),
+                Some(head),
+            );
+            let expected = match row["out"].as_str().expect("an action") {
+                "replayStoredVersion" => RevisionAction::ReplayStoredVersion(()),
+                "refuseMovedHead" => RevisionAction::RefuseMovedHead { named },
+                "appendVersion" => RevisionAction::AppendVersion,
+                other => panic!("unknown revision action {other}"),
+            };
+            assert_eq!(action, expected, "{row}");
+        }
+    }
 }
 
 // The admission-row suite. Crate-internal for the same reason the verb is:

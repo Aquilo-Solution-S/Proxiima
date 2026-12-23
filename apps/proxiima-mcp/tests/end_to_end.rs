@@ -843,10 +843,11 @@ async fn sse_json(
 }
 
 /// #477: a changed-content replay returns `idempotency_conflict` with
-/// `error.data.existing` on MCP and `existing` on the REST problem body.
+/// `error.data.existing` on MCP and `existing` on the REST problem body, and
+/// so does a revision whose required head has moved, as `head_moved`.
 #[allow(clippy::too_many_lines)]
 #[tokio::test]
-async fn idempotency_conflict_names_existing_on_mcp_and_rest()
+async fn a_version_conflict_names_existing_on_mcp_and_rest()
 -> Result<(), Box<dyn std::error::Error>> {
     if proxiima_pg_testkit::admin_url_or_skip().is_none() {
         return Ok(());
@@ -979,6 +980,60 @@ async fn idempotency_conflict_names_existing_on_mcp_and_rest()
             "type={ty}, body={problem}"
         );
         assert_eq!(problem["existing"], handle, "{problem}");
+    }
+
+    // A revision that requires the head and names an older version.
+    let revise = |id: u64, key: &str, if_head: bool| {
+        json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {
+                "name": "core_remember",
+                "arguments": {
+                    "title": "idem e2e", "body": key, "tags": [],
+                    "idempotency_key": key, "supersedes": handle, "if_head": if_head,
+                },
+            },
+        })
+    };
+    let revised = post_rpc(
+        &client,
+        &mcp_url,
+        Some(&session_id),
+        &bearer,
+        revise(12, "e2e-revised", false),
+    )
+    .await?;
+    let head = revised["result"]["structuredContent"]["handle"].clone();
+    assert!(head.is_string(), "{revised}");
+    let stale = revise(13, "e2e-stale", true);
+    let moved = post_rpc(&client, &mcp_url, Some(&session_id), &bearer, stale.clone()).await?;
+    let err = &moved["error"];
+    assert_eq!(err["code"], -32600, "{moved}");
+    assert_eq!(
+        err["data"],
+        json!({"code": "head_moved", "existing": head}),
+        "{moved}"
+    );
+
+    #[cfg(feature = "rest")]
+    {
+        let rest = client
+            .post(format!("http://{addr}/v1/tools/core_remember"))
+            .header("Origin", "http://localhost")
+            .header("Authorization", &bearer)
+            .header("X-Proxiima-Owner", &owner_key)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/problem+json, application/json")
+            .json(&stale["params"]["arguments"])
+            .send()
+            .await?;
+        assert_eq!(rest.status(), reqwest::StatusCode::CONFLICT);
+        let problem: serde_json::Value = rest.json().await?;
+        assert_eq!(
+            problem["type"], "https://proxiima.dev/errors/head-moved",
+            "{problem}"
+        );
+        assert_eq!(problem["existing"], head, "{problem}");
     }
 
     running.shutdown().await;
