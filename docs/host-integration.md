@@ -338,7 +338,8 @@ sidecars and the bundle's sidecars in a `PgSidecarRegistry`, then call
 owned frozen sidecars as its fourth argument and includes the composition in
 its template identity. The runner itself, `run_core_and_spiice_migrations`,
 is test support, exported only with the `testkit` feature; test templates use
-`proxiima::testkit`.
+`proxiima::testkit`. To test a host's `runtime_grants(true)` step, make its
+database with `proxiima::testkit::SplitRoleDb::create_ungranted`.
 
 The runner derives Follows owner RLS from this registry before and after the
 spiice migration lanes, including runs with no pending SQL. Serving
