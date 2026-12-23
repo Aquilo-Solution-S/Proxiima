@@ -1,6 +1,6 @@
-//! Source-owned pins incident on one typed endpoint.
+//! Source-owned pins incident on one star.
 
-use proxiima_core::verbs::query::SurroundingPin;
+use proxiima_core::verbs::query::{PinStar, SurroundingPin};
 use proxiima_core::{
     EntityRef, GoalId, MemoryId, MemoryPinField, OwnerId, PinShape, PinTargetKind, SqlText,
     StorageError,
@@ -11,19 +11,26 @@ use crate::error::map_err;
 use crate::pin_fields;
 use crate::verbs::query::goals::materialized_goal_candidates;
 
+/// The version bound at `$1`, as the array an incoming pin is matched with.
+const THIS_VERSION: &str = "ARRAY[$1::uuid]";
+
+/// Every version of the Goal series whose version is bound at `$1`.
+const EVERY_VERSION: &str = "ARRAY(SELECT v.t FROM proxiima_core.goal asked \
+     JOIN proxiima_core.goal v ON v.handle = asked.handle WHERE asked.t = $1)";
+
 pub(crate) async fn surrounding_pins_on_connection(
     connection: &mut PgConnection,
     read_owners: &[OwnerId],
-    endpoint: EntityRef,
+    star: PinStar,
     offset: u32,
     limit: u32,
 ) -> Result<Vec<SurroundingPin>, StorageError> {
     if read_owners.is_empty() {
         return Ok(Vec::new());
     }
-    let (id, endpoint_kind) = match endpoint {
-        EntityRef::Memory(id) => (id.into_inner(), PinTargetKind::Memory),
-        EntityRef::Goal(id) => (id.into_inner(), PinTargetKind::Goal),
+    let id = match star {
+        PinStar::Version(EntityRef::Memory(id)) => id.into_inner(),
+        PinStar::Version(EntityRef::Goal(id)) | PinStar::GoalSeries(id) => id.into_inner(),
     };
     let owners: Vec<uuid::Uuid> = read_owners.iter().map(|id| id.into_inner()).collect();
     let rows: Vec<(
@@ -33,7 +40,7 @@ pub(crate) async fn surrounding_pins_on_connection(
         bool,
         String,
         Option<uuid::Uuid>,
-    )> = sqlx::query_as(surrounding_pins_sql(endpoint_kind))
+    )> = sqlx::query_as(surrounding_pins_sql(star))
         .bind(id)
         .bind(owners)
         .bind(i64::from(offset))
@@ -54,14 +61,14 @@ pub(crate) async fn surrounding_pins_on_connection(
         .collect())
 }
 
-/// The statement [`surrounding_pins_on_connection`] runs around an endpoint of
-/// `endpoint_kind`: `$1` is the endpoint, `$2` the owner list, `$3` and `$4`
-/// the offset and the limit.
+/// The statement [`surrounding_pins_on_connection`] runs around `star`: `$1`
+/// is the star's version, `$2` the owner list, `$3` and `$4` the offset and
+/// the limit.
 #[cfg(any(test, feature = "testkit"))]
 #[doc(hidden)]
 #[must_use]
-pub fn surrounding_pins_sql_for_tests(endpoint_kind: PinTargetKind) -> SqlText {
-    surrounding_pins_sql(endpoint_kind)
+pub fn surrounding_pins_sql_for_tests(star: PinStar) -> SqlText {
+    surrounding_pins_sql(star)
 }
 
 fn endpoint_of(id: uuid::Uuid, goal: bool) -> EntityRef {
@@ -72,12 +79,26 @@ fn endpoint_of(id: uuid::Uuid, goal: bool) -> EntityRef {
     }
 }
 
-fn surrounding_pins_sql(endpoint_kind: PinTargetKind) -> SqlText {
+/// What `star` is around, and the versions of it a memory's pin may name. Only
+/// `guided_by` and `goal_refs` are matched by series. A Goal whose
+/// `dependency_t` names an earlier version is not matched by that pin;
+/// children, dependents by prerequisite and follow-ups are linked by series in
+/// `goal_link_rows`.
+fn named_by_memories(star: PinStar) -> (PinTargetKind, &'static str) {
+    match star {
+        PinStar::Version(EntityRef::Memory(_)) => (PinTargetKind::Memory, THIS_VERSION),
+        PinStar::Version(EntityRef::Goal(_)) => (PinTargetKind::Goal, THIS_VERSION),
+        PinStar::GoalSeries(_) => (PinTargetKind::Goal, EVERY_VERSION),
+    }
+}
+
+fn surrounding_pins_sql(star: PinStar) -> SqlText {
+    let (endpoint_kind, named) = named_by_memories(star);
     let mut branches = Vec::new();
     for field in MemoryPinField::ALL {
         let outgoing = endpoint_kind == PinTargetKind::Memory;
-        let incoming = endpoint_kind == field.target();
-        if !outgoing && !incoming {
+        let incoming = (endpoint_kind == field.target()).then_some(named);
+        if !outgoing && incoming.is_none() {
             continue;
         }
         let column = field.spec().column;
@@ -130,8 +151,8 @@ fn surrounding_pins_sql(endpoint_kind: PinTargetKind) -> SqlText {
         ("motivated_by", PinTargetKind::Memory),
     ] {
         let outgoing = endpoint_kind == PinTargetKind::Goal;
-        let incoming = endpoint_kind == target_kind;
-        if !outgoing && !incoming {
+        let incoming = (endpoint_kind == target_kind).then_some(THIS_VERSION);
+        if !outgoing && incoming.is_none() {
             continue;
         }
         let mut branch = SqlText::new("SELECT g.t AS source, p.target, true AS source_goal, ");
@@ -214,40 +235,50 @@ fn goal_evidence_branch(endpoint_kind: PinTargetKind) -> SqlText {
     }
 }
 
+/// The rows that can hold a pin of the star: the star's own row where
+/// `outgoing`, and the rows whose `column` names one of the `incoming` versions.
 fn append_candidates(
     sql: &mut SqlText,
     row: &'static str,
     column: &'static str,
     shape: PinShape,
     outgoing: bool,
-    incoming: bool,
+    incoming: Option<&'static str>,
 ) {
     if outgoing {
         sql.push(row).push("t = $1");
     }
-    if incoming {
+    if let Some(versions) = incoming {
         if outgoing {
             sql.push(" OR ");
         }
-        sql.push(row).push(column).push(match shape {
-            PinShape::Array => " @> ARRAY[$1::uuid]",
-            PinShape::Scalar => " = $1",
-        });
+        sql.push(row).push(column);
+        match shape {
+            PinShape::Array => sql.push(" && ").push(versions),
+            PinShape::Scalar => sql.push(" = ANY(").push(versions).push(")"),
+        };
     }
 }
 
-fn append_incidence(sql: &mut SqlText, source: PinTargetKind, outgoing: bool, incoming: bool) {
+/// Which pins `p` of those rows touch the star. An incoming one counts only
+/// from its source's head.
+fn append_incidence(
+    sql: &mut SqlText,
+    source: PinTargetKind,
+    outgoing: bool,
+    incoming: Option<&'static str>,
+) {
     if outgoing {
         sql.push(match source {
             PinTargetKind::Memory => "m.t = $1",
             PinTargetKind::Goal => "g.t = $1",
         });
     }
-    if incoming {
+    if let Some(versions) = incoming {
         if outgoing {
             sql.push(" OR ");
         }
-        sql.push("(p.target = $1 AND ");
+        sql.push("(p.target = ANY(").push(versions).push(") AND ");
         append_heads(sql, source);
         sql.push(")");
     }

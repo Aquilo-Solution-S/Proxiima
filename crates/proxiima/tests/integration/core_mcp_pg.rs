@@ -104,6 +104,9 @@ mod goal_prerequisites_audience;
 #[path = "core_mcp_pg/goal_versions.rs"]
 mod goal_versions;
 
+#[path = "core_mcp_pg/goal_surroundings_versions.rs"]
+mod goal_surroundings_versions;
+
 #[path = "core_mcp_pg/unassigned_goals.rs"]
 mod unassigned_goals;
 

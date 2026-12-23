@@ -225,7 +225,7 @@ impl MemoryReadPort for FakePins {
         &self,
         _scope: Option<&crate::OwnerScope>,
         _owners: &[crate::OwnerId],
-        _endpoint: crate::EntityRef,
+        _star: crate::verbs::query::PinStar,
         _offset: u32,
         _limit: u32,
     ) -> Result<Vec<crate::verbs::query::SurroundingPin>, StorageError> {

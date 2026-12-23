@@ -346,7 +346,7 @@ impl MemoryReadPort for PgStorage {
         &self,
         owner_scope: Option<&proxiima_core::OwnerScope>,
         read_owners: &[OwnerId],
-        endpoint: proxiima_core::EntityRef,
+        star: proxiima_core::verbs::query::PinStar,
         offset: u32,
         limit: u32,
     ) -> Result<Vec<proxiima_core::verbs::query::SurroundingPin>, StorageError> {
@@ -355,14 +355,9 @@ impl MemoryReadPort for PgStorage {
             crate::owner_scope::require_owner_scope(owner_scope)?,
         )
         .await?;
-        let result = verbs::query::surrounding_pins_on_connection(
-            &mut tx,
-            read_owners,
-            endpoint,
-            offset,
-            limit,
-        )
-        .await;
+        let result =
+            verbs::query::surrounding_pins_on_connection(&mut tx, read_owners, star, offset, limit)
+                .await;
         crate::owner_scope::finish_transaction(tx, result).await
     }
 

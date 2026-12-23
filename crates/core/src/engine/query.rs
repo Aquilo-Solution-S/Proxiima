@@ -12,7 +12,7 @@ use crate::verbs::schema::{SchemaRequest, SchemaResponse};
 use crate::{OwnerId, OwnerScope, SchemaId};
 
 impl Engine {
-    /// Read declared pins both ways around one entity under the ordinary
+    /// Read declared pins both ways around one star under the ordinary
     /// row-read authority. Targets remain unadmitted internal selectors.
     ///
     /// # Errors
@@ -21,7 +21,7 @@ impl Engine {
     pub(crate) async fn surrounding_pins(
         &self,
         authz: &AuthzContext,
-        endpoint: crate::EntityRef,
+        star: crate::verbs::query::PinStar,
         offset: u32,
         limit: u32,
     ) -> Result<Vec<crate::verbs::query::SurroundingPin>, ProtocolError> {
@@ -32,7 +32,7 @@ impl Engine {
         self.storage
             .query
             .memory_read
-            .surrounding_pins(authz.owner_scope(), &owners, endpoint, offset, limit)
+            .surrounding_pins(authz.owner_scope(), &owners, star, offset, limit)
             .await
             .map_err(|error| super::errors::internal_storage_error("surrounding_pins", &error))
     }
