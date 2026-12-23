@@ -1,5 +1,5 @@
 //! Runtime grants of the migrate step (`PROXIIMA_RUNTIME_GRANTS`): the
-//! platform role grants a FRESH runtime role — no privileges at all — what it
+//! platform role grants a runtime role with no grants beyond `public` what it
 //! needs to serve under owner RLS, and nothing that escalates. Serving never
 //! grants.
 
@@ -12,11 +12,9 @@ use proxiima_core::{
     AgentNoteV1, AuthPath, AuthzContext, OwnerId, PgIdent, Role, SpiiceRegistry,
     SpiiceRegistryError, SqlText, UserId,
 };
-use proxiima_pg_testkit::{
-    admin_url, create_db, db_url, drop_db, provision_goal_reader, unique_db_name,
-};
+use proxiima_pg_testkit::SplitRoleDb;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use sqlx::{ConnectOptions, PgPool, SqlSafeStr};
+use sqlx::{PgPool, SqlSafeStr};
 use std::str::FromStr;
 use uuid::Uuid;
 
@@ -57,114 +55,48 @@ impl SpiiceApp for ExampleGrantsApp {
 }
 
 struct Fixture {
-    database: String,
     admin: PgPool,
+    /// The runtime role's name.
     runtime: String,
-    platform: String,
-    password: String,
-    runtime_url: String,
-    platform_url: String,
+    db: SplitRoleDb,
 }
 
-/// A generated fixture name as quoted SQL text.
+/// A fixture role name as quoted SQL text.
 fn quoted(name: &str) -> SqlText {
-    SqlText::from(&PgIdent::quoted(name).expect("a generated fixture name"))
+    SqlText::from(&PgIdent::quoted(name).expect("a fixture role name"))
 }
 
 async fn exec(pool: &PgPool, sql: impl SqlSafeStr) {
     sqlx::raw_sql(sql).execute(pool).await.expect("fixture SQL");
 }
 
-fn role_url(database: &str, role: &str, password: &str) -> String {
-    PgConnectOptions::from_str(&db_url(database))
-        .expect("database URL")
-        .username(role)
-        .password(password)
-        .to_url_lossy()
-        .to_string()
-}
-
-async fn role_pool(fixture: &Fixture, role: &str) -> PgPool {
-    let options = PgConnectOptions::from_str(&db_url(&fixture.database))
-        .expect("database URL")
-        .username(role)
-        .password(&fixture.password);
+async fn role_pool(url: &str) -> PgPool {
     PgPoolOptions::new()
         .max_connections(1)
-        .connect_with(options)
+        .connect(url)
         .await
         .expect("role connection")
 }
 
-/// A fresh database; a platform role that creates (so owns) every object via
-/// a dedicated migration; a runtime role granted NOTHING.
-async fn setup() -> Fixture {
-    let database = unique_db_name("proxiima_runtime_grants");
-    create_db(&database).await.expect("create database");
-    let admin = PgPool::connect(&db_url(&database)).await.expect("admin");
-    exec(
-        &admin,
-        "CREATE EXTENSION IF NOT EXISTS vector; CREATE EXTENSION IF NOT EXISTS btree_gin; CREATE EXTENSION IF NOT EXISTS pg_trgm",
-    )
-    .await;
-    let suffix = Uuid::now_v7().simple().to_string();
-    let platform = format!("rtg_platform_{suffix}");
-    let runtime = format!("rtg_runtime_{suffix}");
-    let password = format!("pw_{suffix}");
-    let mut password_literal = SqlText::new("");
-    password_literal
-        .push_literal(&password)
-        .expect("a generated fixture password");
-    let create_roles = SqlText::fill(
-        "CREATE ROLE {platform} LOGIN PASSWORD {password} NOSUPERUSER NOBYPASSRLS NOINHERIT; \
-         CREATE ROLE {runtime} LOGIN PASSWORD {password} NOSUPERUSER NOBYPASSRLS NOINHERIT",
-        &[
-            ("{platform}", &quoted(&platform)),
-            ("{runtime}", &quoted(&runtime)),
-            ("{password}", &password_literal),
-        ],
-    );
-    exec(&admin, create_roles).await;
-    let grants = SqlText::fill(
-        "GRANT CREATE ON DATABASE {database} TO {p}; GRANT USAGE, CREATE ON SCHEMA public TO {p}; \
-         GRANT USAGE ON SCHEMA public TO proxiima_search; \
-         GRANT proxiima_search TO {p} WITH INHERIT FALSE, SET TRUE",
-        &[
-            ("{database}", &quoted(&database)),
-            ("{p}", &quoted(&platform)),
-        ],
-    );
-    exec(&admin, grants).await;
-    provision_goal_reader(&admin, &platform, &runtime)
+/// A database on which the runtime role holds no grants, not yet migrated.
+async fn unmigrated() -> Fixture {
+    let db = SplitRoleDb::create_ungranted("proxiima_runtime_grants")
         .await
-        .expect("goal reader fixture role");
-    migrated_app::migrate_app::<ExampleGrantsApp>(&role_url(&database, &platform, &password)).await;
-    Fixture {
-        runtime_url: role_url(&database, &runtime, &password),
-        platform_url: role_url(&database, &platform, &password),
-        database,
-        admin,
-        runtime,
-        platform,
-        password,
-    }
+        .expect("ungranted split-role database");
+    let admin = PgPool::connect(&db.admin_url()).await.expect("admin");
+    let runtime = PgConnectOptions::from_str(db.runtime_url())
+        .expect("runtime URL")
+        .get_username()
+        .to_owned();
+    Fixture { admin, runtime, db }
 }
 
-async fn cleanup(fixture: Fixture) {
-    fixture.admin.close().await;
-    drop_db(&fixture.database).await.expect("drop database");
-    let control = PgPool::connect(&admin_url())
-        .await
-        .expect("control connection");
-    let drop_roles = SqlText::fill(
-        "DROP ROLE IF EXISTS {runtime}; DROP ROLE IF EXISTS {platform}",
-        &[
-            ("{runtime}", &quoted(&fixture.runtime)),
-            ("{platform}", &quoted(&fixture.platform)),
-        ],
-    );
-    exec(&control, drop_roles).await;
-    control.close().await;
+/// [`unmigrated`], then a migration that grants nothing: the platform role
+/// creates (so owns) every object.
+async fn setup() -> Fixture {
+    let fixture = unmigrated().await;
+    migrated_app::migrate_app::<ExampleGrantsApp>(fixture.db.platform_url()).await;
+    fixture
 }
 
 /// The facade app over the fixture, the path `PROXIIMA_RUNTIME_GRANTS` takes:
@@ -175,9 +107,9 @@ fn app(
     runtime_grants: bool,
 ) -> Proxiima<'static, ExampleGrantsApp> {
     Proxiima::<ExampleGrantsApp>::app().configure(|b| {
-        b.database_url(fixture.runtime_url.clone())
+        b.database_url(fixture.db.runtime_url().to_owned())
             .store_number(0)
-            .platform_database_url(fixture.platform_url.clone())
+            .platform_database_url(fixture.db.platform_url().to_owned())
             .owner(owner)
             .served_surface(ServedSurface::All)
             .runtime_grants(runtime_grants)
@@ -329,7 +261,7 @@ async fn assert_runtime_serves(
             .iter()
             .any(|memory| memory.id == outcome.memory_id)
     );
-    let runtime_pool = role_pool(fixture, &fixture.runtime).await;
+    let runtime_pool = role_pool(fixture.db.runtime_url()).await;
     proxiima_storage_pg::assert_runtime_rls(&runtime_pool, &SCHEMAS)
         .await
         .expect("composed runtime RLS guard");
@@ -355,7 +287,7 @@ async fn assert_default_privileges(fixture: &Fixture, platform_pool: &PgPool) {
 async fn runtime_grants_migrate_grants_a_fresh_runtime_role_and_serving_does_not() {
     let fixture = setup().await;
     let owner = company_owner(Uuid::now_v7());
-    let platform_pool = role_pool(&fixture, &fixture.platform).await;
+    let platform_pool = role_pool(fixture.db.platform_url()).await;
     // A platform-owned host table in `public` must stay out of runtime reach.
     exec(
         &platform_pool,
@@ -368,7 +300,7 @@ async fn runtime_grants_migrate_grants_a_fresh_runtime_role_and_serving_does_not
         .await
         .expect_err("a runtime role holding no grants must not boot");
     // The first read that needs a privilege fails; which one is storage's
-    // business (today: the projection census, blind without schema USAGE).
+    // business.
     assert!(matches!(refused, ProxiimaError::Storage(_)), "{refused}");
     assert!(
         !has(
@@ -429,7 +361,40 @@ async fn runtime_grants_migrate_grants_a_fresh_runtime_role_and_serving_does_not
     }
     assert_default_privileges(&fixture, &platform_pool).await;
     platform_pool.close().await;
-    cleanup(fixture).await;
+}
+
+/// The host's own migrate step takes an empty ungranted database to a serving
+/// host only when asked to grant: it then makes the ledgers and grants them.
+#[tokio::test]
+async fn an_empty_database_serves_only_a_host_with_runtime_grants() {
+    let fixture = unmigrated().await;
+    let owner = company_owner(Uuid::now_v7());
+    app(&fixture, owner, false)
+        .storage()
+        .migrate()
+        .await
+        .expect("migrate step without runtime grants");
+    let refused = build(&fixture, owner, false)
+        .await
+        .expect_err("a host that never asked for grants must not boot");
+    assert!(
+        matches!(refused, ProxiimaError::Storage(_))
+            && refused
+                .to_string()
+                .contains("permission denied for schema proxiima_core"),
+        "{refused}"
+    );
+
+    // A second empty database: the granting step migrates it from nothing.
+    let fixture = unmigrated().await;
+    app(&fixture, owner, true)
+        .storage()
+        .migrate()
+        .await
+        .expect("migrate step with runtime grants");
+    let booted = build(&fixture, owner, true).await.expect("boot");
+    assert_runtime_serves(&fixture, &booted, owner).await;
+    booted.shutdown().await;
 }
 
 #[tokio::test]
@@ -455,7 +420,6 @@ async fn boot_refuses_unsafe_runtime_privileges_in_a_composed_spiice_schema() {
             && message.contains("TRUNCATE"),
         "{message}"
     );
-    cleanup(fixture).await;
 }
 
 /// (5) Refused before any SQL: the endpoint below is unreachable, so reaching

@@ -261,3 +261,62 @@ async fn no_spiice_schema_passed_grants_only_core() {
     );
     platform.close().await.expect("close platform");
 }
+
+/// What the platform role creates later is open to the runtime role on a
+/// `create` database and closed on a `create_ungranted` one.
+#[tokio::test]
+async fn an_ungranted_database_gives_later_platform_objects_to_nobody_else() {
+    let granted = SplitRoleDb::create("proxiima_test_split_granted", &[])
+        .await
+        .expect("granted database");
+    let ungranted = SplitRoleDb::create_ungranted("proxiima_test_split_ungranted")
+        .await
+        .expect("ungranted database");
+
+    for (db, open) in [(&granted, true), (&ungranted, false)] {
+        let mut platform = PgConnection::connect(db.platform_url())
+            .await
+            .expect("platform");
+        sqlx::raw_sql(
+            "CREATE TABLE public.later_table (id integer);
+             CREATE SEQUENCE public.later_sequence",
+        )
+        .execute(&mut platform)
+        .await
+        .expect("platform creates later objects");
+        platform.close().await.expect("close platform");
+
+        let mut runtime = PgConnection::connect(db.runtime_url())
+            .await
+            .expect("runtime");
+        // A comma list asks for any one of the privileges.
+        let reach: (bool, bool, bool, bool, bool) = sqlx::query_as(
+            "SELECT has_table_privilege('public.later_table',
+                        'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER'),
+                    has_sequence_privilege('public.later_sequence', 'USAGE, SELECT, UPDATE'),
+                    has_schema_privilege('public', 'USAGE'),
+                    has_schema_privilege('public', 'CREATE'),
+                    has_database_privilege(current_database(), 'CREATE')",
+        )
+        .fetch_one(&mut runtime)
+        .await
+        .expect("runtime reach");
+        runtime.close().await.expect("close runtime");
+        assert_eq!(
+            reach,
+            (open, open, true, false, false),
+            "{}: (table, sequence, public USAGE, public CREATE, database CREATE)",
+            db.name()
+        );
+    }
+
+    let mut admin = PgConnection::connect(&ungranted.admin_url())
+        .await
+        .expect("admin");
+    let default_acls: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_default_acl")
+        .fetch_one(&mut admin)
+        .await
+        .expect("default privilege census");
+    assert_eq!(default_acls, 0, "no default privileges at all");
+    admin.close().await.expect("close admin");
+}

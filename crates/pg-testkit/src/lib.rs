@@ -67,6 +67,8 @@ macro_rules! prepared_schemas {
         "string_to_array(current_setting('proxiima_test.schemas'), ',')"
     };
 }
+/// The extensions of a split-role database that keeps its vectors itself.
+const SPLIT_EXTENSIONS: [&str; 3] = ["vector", "btree_gin", "pg_trgm"];
 const SPLIT_PLATFORM_ROLE: &str = split_platform_role!();
 const SPLIT_RUNTIME_ROLE: &str = split_runtime_role!();
 const SPLIT_ROLE_PASSWORD: &str = "proxiima_test_fixture_password";
@@ -440,7 +442,7 @@ pub async fn split_role_urls_for(
     split_roles(
         database,
         spiice_schemas,
-        &["vector", "btree_gin", "pg_trgm"],
+        &SPLIT_EXTENSIONS,
         &try_admin_url()?,
     )
     .await
@@ -487,9 +489,7 @@ async fn split_roles(
         }
     }
     ensure_split_roles(admin).await?;
-    let target_url = db_url_from_admin(admin, database)
-        .map_err(|error| sqlx::Error::Configuration(Box::new(error)))?;
-    let mut conn = PgConnection::connect(target_url.as_str()).await?;
+    let mut conn = connect_target(admin, database).await?;
     // The readiness read must see the previous lock holder's commit.
     let mut target = conn
         .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
@@ -497,9 +497,73 @@ async fn split_roles(
     prepare_split_database(&mut target, database, &schemas, extensions).await?;
     target.commit().await?;
     conn.close().await?;
+    split_role_url_pair(admin, database)
+}
+
+/// [`split_roles`] for a fresh database on which the runtime role gets no
+/// privilege beyond `USAGE` on `public`: no default privileges, and no
+/// ledger made in advance.
+async fn split_roles_ungranted(
+    database: &str,
+    admin: &str,
+) -> Result<(String, String), sqlx::Error> {
+    ensure_split_roles(admin).await?;
+    let mut conn = connect_target(admin, database).await?;
+    grant_platform_create(&mut conn, database).await?;
+    prepare_extensions_and_public(&mut conn, &SPLIT_EXTENSIONS).await?;
+    conn.close().await?;
+    split_role_url_pair(admin, database)
+}
+
+/// An admin connection to `database`.
+async fn connect_target(admin: &str, database: &str) -> Result<PgConnection, sqlx::Error> {
+    let url = db_url_from_admin(admin, database)
+        .map_err(|error| sqlx::Error::Configuration(Box::new(error)))?;
+    PgConnection::connect(url.as_str()).await
+}
+
+/// The runtime and platform URLs of `database`.
+fn split_role_url_pair(admin: &str, database: &str) -> Result<(String, String), sqlx::Error> {
     let runtime = role_url_from_admin(admin, database, SPLIT_RUNTIME_ROLE)?;
     let platform = role_url_from_admin(admin, database, SPLIT_PLATFORM_ROLE)?;
     Ok((runtime.to_string(), platform.to_string()))
+}
+
+/// Let the platform role create schemas in `database`.
+async fn grant_platform_create(
+    target: &mut PgConnection,
+    database: &str,
+) -> Result<(), sqlx::Error> {
+    let mut statement = SqlText::new("GRANT CREATE ON DATABASE ");
+    statement
+        .push_ident(&ident(database)?)
+        .push(" TO ")
+        .push_ident(&ident(SPLIT_PLATFORM_ROLE)?);
+    sqlx::raw_sql(statement).execute(target).await?;
+    Ok(())
+}
+
+/// Install `extensions` and open the schema `public`: to every fixture role,
+/// and for new objects to the platform role.
+async fn prepare_extensions_and_public(
+    target: &mut PgConnection,
+    extensions: &[&str],
+) -> Result<(), sqlx::Error> {
+    for extension in extensions.iter().copied() {
+        let mut statement = SqlText::new("CREATE EXTENSION IF NOT EXISTS ");
+        statement.push_ident(&ident(extension)?);
+        sqlx::raw_sql(statement).execute(&mut *target).await?;
+    }
+    let public_grants = SqlText::fill(
+        "GRANT USAGE ON SCHEMA public TO {runtime}, {platform}, proxiima_search, proxiima_goal_reader;
+         GRANT CREATE ON SCHEMA public TO {platform}",
+        &[
+            ("{runtime}", &SqlText::from(&ident(SPLIT_RUNTIME_ROLE)?)),
+            ("{platform}", &SqlText::from(&ident(SPLIT_PLATFORM_ROLE)?)),
+        ],
+    );
+    sqlx::raw_sql(public_grants).execute(target).await?;
+    Ok(())
 }
 
 #[expect(
@@ -522,12 +586,7 @@ async fn prepare_split_database(
         .bind(advisory_lock_key("_proxiima_test.prepare_split_roles"))
         .execute(&mut *target)
         .await?;
-    let mut statement = SqlText::new("GRANT CREATE ON DATABASE ");
-    statement
-        .push_ident(&ident(database)?)
-        .push(" TO ")
-        .push_ident(&platform);
-    sqlx::raw_sql(statement).execute(&mut *target).await?;
+    grant_platform_create(target, database).await?;
 
     sqlx::query(
         "SELECT set_config('proxiima_test.schemas', $1, true),
@@ -574,20 +633,7 @@ async fn prepare_split_database(
         .await?;
         return Ok(());
     }
-    for extension in extensions.iter().copied() {
-        let mut statement = SqlText::new("CREATE EXTENSION IF NOT EXISTS ");
-        statement.push_ident(&ident(extension)?);
-        sqlx::raw_sql(statement).execute(&mut *target).await?;
-    }
-    let public_grants = SqlText::fill(
-        "GRANT USAGE ON SCHEMA public TO {runtime}, {platform}, proxiima_search, proxiima_goal_reader;
-         GRANT CREATE ON SCHEMA public TO {platform}",
-        &[
-            ("{runtime}", &SqlText::from(&runtime)),
-            ("{platform}", &SqlText::from(&platform)),
-        ],
-    );
-    sqlx::raw_sql(public_grants).execute(&mut *target).await?;
+    prepare_extensions_and_public(target, extensions).await?;
     let global_defaults = SqlText::fill(
         "ALTER DEFAULT PRIVILEGES FOR ROLE {platform}
            GRANT USAGE ON SCHEMAS TO {runtime};
@@ -879,8 +925,10 @@ fn role_url_from_admin(admin: &str, database: &str, role: &str) -> Result<url::U
 /// Boot the host with [`Self::runtime_url`] as its database URL and
 /// [`Self::platform_url`] as its platform URL: migrations then run as the
 /// NOSUPERUSER NOBYPASSRLS platform role, which owns every schema and ledger
-/// it creates, and the runtime role reaches them through the platform
-/// role's default privileges — the shape the runtime RLS guard requires.
+/// it creates. On a database of [`Self::create`] or [`Self::from_template`]
+/// the runtime role reaches them through the platform role's default
+/// privileges — the shape the runtime RLS guard requires. On one of
+/// [`Self::create_ungranted`] it reaches them once the migrate step grants it.
 #[derive(Debug)]
 #[must_use]
 pub struct SplitRoleDb {
@@ -901,6 +949,27 @@ impl SplitRoleDb {
         create_db(&name).await?;
         let guard = DbGuard::adopt(name);
         let (runtime_url, platform_url) = split_role_urls_for(guard.name(), spiice_schemas).await?;
+        Ok(Self {
+            guard,
+            runtime_url,
+            platform_url,
+        })
+    }
+
+    /// [`Self::create`] without the default privileges, to test a host's
+    /// grant step (`runtime_grants(true)`): until the migrate step grants it,
+    /// the runtime role may use the schema `public` and nothing else. The
+    /// migration ledgers and spiice schemas are the migrate step's to make.
+    ///
+    /// # Errors
+    /// Returns database creation or role provisioning errors; a database
+    /// created before the failure is dropped.
+    pub async fn create_ungranted(prefix: &str) -> Result<Self, sqlx::Error> {
+        let name = unique_db_name(prefix);
+        create_db(&name).await?;
+        let guard = DbGuard::adopt(name);
+        let (runtime_url, platform_url) =
+            split_roles_ungranted(guard.name(), &try_admin_url()?).await?;
         Ok(Self {
             guard,
             runtime_url,
