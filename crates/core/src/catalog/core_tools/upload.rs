@@ -524,9 +524,8 @@ mod tests {
 
     /// A group Viewer's write denial carries the exact error `core_remember`
     /// raises for the same refusal (forbidden -> `invalid_request`), not
-    /// model-fixable invalid input: a client that re-prompts on
-    /// `invalid_params` must not retry a permissions failure. The port is
-    /// never reached.
+    /// invalid input: that goes to the model as a result to correct, and no
+    /// other argument lifts a permissions failure. The port is never reached.
     #[tokio::test]
     async fn viewer_write_denial_matches_core_remember_error_class() {
         let subject = UserId::new(uuid::Uuid::now_v7());

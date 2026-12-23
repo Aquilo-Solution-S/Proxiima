@@ -324,7 +324,7 @@ fn strip_call_context_args_removes_reserved_model_id() {
 }
 
 #[test]
-fn a_model_id_that_is_not_a_string_is_invalid_params() {
+fn a_model_id_that_is_not_a_string_is_invalid_input() {
     for claimed in [
         serde_json::json!(123),
         serde_json::json!({}),
@@ -337,8 +337,12 @@ fn a_model_id_that_is_not_a_string_is_invalid_params() {
             "0",
         )
         .expect_err("a label that is not a string is refused, not read as absent");
-        assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
-        assert!(err.message.contains("model_id"), "{}", err.message);
+        assert_eq!(err.kind(), ToolErrorKind::InvalidInput);
+        assert!(
+            err.client_message().contains("model_id"),
+            "{}",
+            err.client_message()
+        );
     }
     let author = author_from_args(
         &serde_json::json!({ "model_id": null }),
@@ -376,7 +380,7 @@ fn a_matching_model_id_argument_is_accepted() {
 }
 
 #[test]
-fn a_differing_model_id_argument_is_invalid_params() {
+fn a_differing_model_id_argument_is_invalid_input() {
     let auth = trusted_auth("runner/pinned");
     let err = author_from_args(
         &serde_json::json!({ "model_id": "claimed/model" }),
@@ -386,12 +390,17 @@ fn a_differing_model_id_argument_is_invalid_params() {
     )
     .expect_err("a caller may not relabel an authenticated runner");
 
-    assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
-    assert!(err.message.contains("model_id"), "{}", err.message);
+    assert_eq!(err.kind(), ToolErrorKind::InvalidInput);
     assert!(
-        err.message.contains("authenticated token already binds"),
+        err.client_message().contains("model_id"),
         "{}",
-        err.message
+        err.client_message()
+    );
+    assert!(
+        err.client_message()
+            .contains("authenticated token already binds"),
+        "{}",
+        err.client_message()
     );
 }
 
@@ -734,16 +743,16 @@ fn an_unsearched_refusal_after_a_provider_failure_carries_the_failure() {
 }
 
 #[test]
-fn caller_self_perspective_metadata_errors_are_invalid_params() {
+fn caller_self_perspective_metadata_errors_are_invalid_input() {
     let args = serde_json::json!({
         "caller_self_perspective": 42,
     });
     let err = author_from_args(&args, None, "unknown", "0").expect_err("non-string metadata fails");
-    assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+    assert_eq!(err.kind(), ToolErrorKind::InvalidInput);
     assert!(
-        err.message.contains("caller_self_perspective"),
+        err.client_message().contains("caller_self_perspective"),
         "message: {}",
-        err.message
+        err.client_message()
     );
 
     let args = serde_json::json!({
@@ -751,11 +760,12 @@ fn caller_self_perspective_metadata_errors_are_invalid_params() {
     });
     let err =
         author_from_args(&args, None, "unknown", "0").expect_err("invalid uuid metadata fails");
-    assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+    assert_eq!(err.kind(), ToolErrorKind::InvalidInput);
     assert!(
-        err.message.contains("current_root_perspective_memory_id"),
+        err.client_message()
+            .contains("current_root_perspective_memory_id"),
         "message: {}",
-        err.message
+        err.client_message()
     );
 }
 
@@ -769,22 +779,57 @@ fn tool_output_serialization_errors_are_internal_and_redacted() {
     assert!(!err.message.contains("fixture secret"));
 }
 
-/// A missing entity is a `resource_not_found` on the resource path but
-/// an argument fault on the tool path — the same `ToolError` maps
-/// to different JSON-RPC codes by surface.
+/// A missing entity is a `resource_not_found` on the resource path and a
+/// result the model reads on the tool path.
 #[test]
 fn not_found_maps_by_surface() {
-    let not_found = || ToolError::NotFound("memory F:018f not found".into());
+    let not_found = || ToolInvocationError::from(ToolError::memory_not_found("F:018f"));
 
-    let resource = resource_invocation_error_to_error_data(
-        crate::server::ToolInvocationError::Tool(not_found()),
-    );
+    let resource = resource_invocation_error_to_error_data(not_found());
     assert_eq!(resource.code, rmcp::model::ErrorCode::RESOURCE_NOT_FOUND);
     assert_eq!(resource.message, "memory F:018f not found");
 
-    let tool = mcp_tool_error_to_error_data(&not_found());
-    assert_eq!(tool.code, rmcp::model::ErrorCode::INVALID_PARAMS);
-    assert_eq!(tool.message, "memory F:018f not found");
+    let registry = proxiima_core::SpiiceRegistry::new().freeze_or_panic_for_tests();
+    let tool = failed_call(&registry, not_found(), None).expect("a result");
+    assert_eq!(tool.is_error, Some(true));
+    assert_eq!(
+        tool.content,
+        vec![ContentBlock::text("memory F:018f not found")]
+    );
+}
+
+#[test]
+fn failed_calls_match_ledger_vectors() {
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("../../../core/tests/ledger_vectors.json")).unwrap();
+    let registry = proxiima_core::SpiiceRegistry::new().freeze_or_panic_for_tests();
+    for row in vectors["Proxiima.ToolSurface.callFailureAnswer"]
+        .as_array()
+        .unwrap()
+    {
+        let failure = match row["in"][0].as_str().unwrap() {
+            "unresolved" => ToolInvocationError::ToolNotFound("x".into()),
+            "notAuthorized" => ToolError::NotAuthorized("x".into()).into(),
+            "invalidInput" => ToolError::InvalidInput("x".into()).into(),
+            "notFound" => ToolError::NotFound("x".into()).into(),
+            "invalidRequest" => ToolError::Unavailable("x".into()).into(),
+            "capacityExhausted" => {
+                ToolError::Protocol(proxiima_core::error::ProtocolError::capacity_exhausted("x"))
+                    .into()
+            }
+            "storeUnavailable" => ToolError::StoreUnavailable { store: 1 }.into(),
+            "internal" => ToolError::Other("x".into()).into(),
+            name => panic!("unknown call failure vector input {name}"),
+        };
+        let answer = match failed_call(&registry, failure, None) {
+            Ok(result) => {
+                assert_eq!(result.is_error, Some(true), "{row}");
+                "toolError"
+            }
+            Err(_) => "protocolError",
+        };
+        assert_eq!(answer, row["out"], "{row}");
+    }
 }
 
 #[test]
@@ -1321,8 +1366,8 @@ fn the_deepest_reachable_argument_tree_is_walked() {
     );
 }
 
-/// A blob over the store's cap stays -32602 and carries the cap in bytes as typed data, so a
-/// client never reads it out of the message.
+/// As a JSON-RPC error, a blob over the store's cap is -32602 and carries the cap in bytes as
+/// typed data, so a client never reads it out of the message.
 #[test]
 fn a_blob_over_the_cap_names_the_cap_in_the_error_data() {
     let err = mcp_tool_error_to_error_data(&ToolError::Storage(

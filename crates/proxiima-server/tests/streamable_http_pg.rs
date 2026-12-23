@@ -597,6 +597,12 @@ fn tool_error(value: serde_json::Value) -> String {
         .to_owned()
 }
 
+/// An id of `memory`'s store that names nothing: its last bit flipped.
+fn same_store_absent_id(memory: &str) -> Result<String, uuid::Error> {
+    let id = uuid::Uuid::parse_str(memory)?;
+    Ok(uuid::Uuid::from_u128(id.as_u128() ^ 1).to_string())
+}
+
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
@@ -999,18 +1005,45 @@ async fn multi_space_goal_and_memory_lifecycle_uses_one_http_session()
         json!([private_id]),
         "shared-space reader sees the goal's declared private evidence UUID"
     );
-    let private_read = read_resource_without_owner(
-        &client,
-        &reader_url,
-        &reader_session,
-        bearer,
-        &format!("proxiima://memory/{private_id}"),
-    )
-    .await?;
-    assert!(
-        private_read.get("error").is_some(),
-        "shared-space reader cannot read private evidence: {private_read}"
-    );
+    let absent_id = same_store_absent_id(&private_id)?;
+    for memory in [&private_id, &absent_id] {
+        let read = read_resource_without_owner(
+            &client,
+            &reader_url,
+            &reader_session,
+            bearer,
+            &format!("proxiima://memory/{memory}"),
+        )
+        .await?;
+        assert_eq!(read["error"]["code"], -32002, "{read}");
+        assert_eq!(
+            read["error"]["message"],
+            format!("memory {memory} not found"),
+            "shared-space reader cannot read private evidence: {read}"
+        );
+    }
+    // A tool call says no more: the same answer as for a memory that was never there.
+    let mut answers = Vec::new();
+    for (id, memory) in [(94, &private_id), (95, &absent_id)] {
+        let answer = call_tool_raw(
+            &client,
+            &reader_url,
+            &reader_session,
+            bearer,
+            id,
+            "core_think",
+            json!({"seeds": [memory]}),
+        )
+        .await?;
+        assert_eq!(answer["result"]["isError"], true, "{answer}");
+        assert_eq!(
+            answer["result"]["content"],
+            json!([{"type": "text", "text": format!("memory {memory} not found")}]),
+            "{answer}"
+        );
+        answers.push(answer["result"].to_string().replace(memory.as_str(), "ID"));
+    }
+    assert_eq!(answers[0], answers[1], "invisible and missing answer alike");
     reader_handle.abort();
     let _ = reader_handle.await;
     let viewer_default = OwnerId::from(proxiima_core::GroupId::new(uuid::Uuid::now_v7()));

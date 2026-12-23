@@ -782,11 +782,16 @@ def _later(said: str) -> TryLater:
     return TryLater(_words(said))
 
 
+# How a result marked `isError` begins when it refuses what was asked.
+REFUSED = re.compile(r"(malformed|invalid[ _]input|invalid_params|InvalidArgument|NotFound|memory \S+ not found)\b",
+                     re.IGNORECASE)
+
+
 def answer_of(reply: dict) -> dict:
     """What a tool call answered. A server refuses in one of two shapes. A reply that is an error
     names its kind in `error.data.code` or by the JSON-RPC code, of which invalid params is the
-    refusal of what was asked. A result marked `isError` begins with a word, of which
-    `malformed` is. Every other answer that is none is `TryLater`, since it is not about what
+    refusal of what was asked. A result marked `isError` begins with its kind, of which those
+    in `REFUSED` are. Every other answer that is none is `TryLater`, since it is not about what
     was asked: the store is busy or down, the sign-in may not do it, the person's space is full."""
     if "error" in reply:
         error = reply["error"] if isinstance(reply["error"], dict) else {}
@@ -807,7 +812,7 @@ def answer_of(reply: dict) -> dict:
         word = re.match(r"[A-Za-z_]*", text).group(0).lower()
         if word == "conflict" or "idempotency_conflict" in text:
             raise Conflict(_words(text))
-        if word in ("malformed", "invalid_input", "invalid_params"):
+        if REFUSED.match(text):
             raise Declined(_words(text))
         raise _later(text) if _words(text) else TryLater("a refusal without a reason")
     answer = result.get("structuredContent")

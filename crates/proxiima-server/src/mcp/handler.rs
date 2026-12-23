@@ -88,6 +88,9 @@ impl DynamicHandler {
     /// success or refusal. `None` when the request failed before its context
     /// existed or the gate derived no key.
     ///
+    /// `Ok` is not success: a tool's failure and a refused argument are
+    /// results with `is_error` set.
+    ///
     /// # Errors
     ///
     /// The result holds the same errors as [`ServerHandler::call_tool`].
@@ -115,35 +118,42 @@ impl DynamicHandler {
             let mut args = request
                 .arguments
                 .map_or_else(|| serde_json::json!({}), serde_json::Value::Object);
-            let caller = match author_from_args(&args, auth.as_ref(), &client_name, &client_version)
-            {
-                Ok(caller) => caller,
-                Err(err) => return (None, Err(err)),
-            };
-            strip_call_context_args(&mut args);
             let error_auth = auth.clone();
             let call = async {
+                let unresolved = |err| {
+                    let auth = error_auth.as_ref();
+                    tool_invocation_error_to_error_data(server.registry(), err, auth)
+                };
                 let Some(auth) = auth else {
                     let name = canonical_tool_name(&server, &request_name)
                         .unwrap_or_else(|| request_name.clone());
-                    return (None, Err(ToolInvocationError::NotAuthorized(name)));
+                    let err = ToolInvocationError::NotAuthorized(name);
+                    return (None, Err(unresolved(err)));
                 };
                 let target = match server.resolve_tool(&auth, &request_name).await {
                     Ok(target) => target,
-                    Err(err) => return (None, Err(err)),
+                    Err(err) => return (None, Err(unresolved(err))),
                 };
-                server
+                let caller =
+                    match author_from_args(&args, Some(&auth), &client_name, &client_version) {
+                        Ok(caller) => caller,
+                        Err(err) => {
+                            let auth = error_auth.as_ref();
+                            return (None, failed_call(server.registry(), err.into(), auth));
+                        }
+                    };
+                strip_call_context_args(&mut args);
+                let (judged, reply) = server
                     .call_resolved(target, args, caller, auth, request_services)
-                    .await
+                    .await;
+                let outcome = match reply {
+                    Ok(reply) => wire_reply(&request_name, reply),
+                    Err(err) => failed_call(server.registry(), err, error_auth.as_ref()),
+                };
+                (judged, outcome)
             };
-            let (judged, reply) = with_progress_heartbeat(Box::pin(call), heartbeat).await;
-            let outcome = reply
-                .map_err(|err| {
-                    tool_invocation_error_to_error_data(server.registry(), err, error_auth.as_ref())
-                })
-                .and_then(|reply| wire_reply(&request_name, reply))
-                .map(Into::into);
-            (judged, outcome)
+            let (judged, outcome) = with_progress_heartbeat(Box::pin(call), heartbeat).await;
+            (judged, outcome.map(Into::into))
         })
     }
 
@@ -627,10 +637,42 @@ async fn with_progress_heartbeat<F: Future>(
     }
 }
 
+/// What `tools/call` answers when the call of a resolved tool fails: the
+/// reason as a result the model reads for a refused argument or a reference to
+/// nothing the caller can see, else a JSON-RPC error.
+fn failed_call(
+    registry: &SpiiceRegistryFrozen,
+    err: ToolInvocationError,
+    auth: Option<&AuthContext>,
+) -> Result<CallToolResult, ErrorData> {
+    // `Proxiima.ToolSurface.callFailureAnswer`.
+    match err {
+        ToolInvocationError::Tool(inner) => match inner.kind() {
+            // `Proxiima.ToolSurface.only_correctable_arguments_are_tool_errors`.
+            ToolErrorKind::InvalidInput | ToolErrorKind::NotFound => {
+                let mut result =
+                    CallToolResult::error(vec![ContentBlock::text(inner.client_message())]);
+                result.meta = blob_too_large_data(&inner).map(|data| {
+                    MetaObject(JsonObject::from_iter([(ERROR_META_KEY.to_owned(), data)]))
+                });
+                Ok(result)
+            }
+            ToolErrorKind::InvalidRequest
+            | ToolErrorKind::CapacityExhausted
+            | ToolErrorKind::StoreUnavailable
+            | ToolErrorKind::Internal => Err(mcp_tool_error_to_error_data(&inner)),
+        },
+        err @ (ToolInvocationError::NotAuthorized(_) | ToolInvocationError::ToolNotFound(_)) => {
+            Err(tool_invocation_error_to_error_data(registry, err, auth))
+        }
+    }
+}
+
 /// Map a tool-invocation failure to a typed JSON-RPC error so external
 /// agents can tell bad input from a server fault, instead of every failure
-/// collapsing to `internal_error` (-32603). The mapping `tools/call` uses;
-/// a not-authorized message lists the caller's still-allowed actions.
+/// collapsing to `internal_error` (-32603). A not-authorized message lists
+/// the caller's still-allowed actions. `tools/call` does not use it for the
+/// arguments a resolved tool refuses: those go out as a result.
 #[must_use]
 pub fn tool_invocation_error_to_error_data(
     registry: &SpiiceRegistryFrozen,
@@ -713,8 +755,8 @@ fn resource_invocation_error_to_error_data(err: ToolInvocationError) -> ErrorDat
             ErrorData::resource_not_found(format!("unknown resource: {name}"), None)
         }
         // A missing entity behind a well-formed resource URI is a
-        // `resource_not_found` (-32002), unlike the tool path where the
-        // same fault is an argument problem.
+        // `resource_not_found` (-32002), unlike a tool call, which answers
+        // the same fault as a result.
         ToolInvocationError::Tool(inner) if inner.kind() == ToolErrorKind::NotFound => {
             ErrorData::resource_not_found(inner.client_message(), None)
         }
@@ -747,8 +789,14 @@ const IDEMPOTENCY_CONFLICT_CODE: &str = "idempotency_conflict";
 /// `error.data.code` of a blob over the store's cap, with the cap in bytes as `data.max_bytes`.
 const BLOB_TOO_LARGE_CODE: &str = "blob_too_large";
 
-/// Classify an [`ToolError`] by JSON-RPC code: caller-input faults —
-/// including references to missing entities — → `invalid_params` (-32602);
+/// The `_meta` key under which a refusal answered as a result carries what
+/// `error.data` carries on a JSON-RPC error. Not `structuredContent`, which
+/// a client checks against the tool's output schema.
+const ERROR_META_KEY: &str = "dev.proxiima/error";
+
+/// Classify an [`ToolError`] by JSON-RPC code, for a listing, a resource
+/// read and a tool call that is not answered as a result: caller-input
+/// faults, including references to missing entities, → `invalid_params` (-32602);
 /// well-formed-but-illegal requests → `invalid_request` (-32600), a semantic
 /// search that could not search its spaces with `data.code`
 /// `spaces_unsearched` and their keys as `data.unsearched_spaces`; declared
@@ -1422,34 +1470,33 @@ pub const SELF_PERSPECTIVE_ARGS: [&str; 3] = [
 ///
 /// The reserved `model_id` argument is a caller *claim*. When the token
 /// binds a model identity, that identity wins and a differing claim is
-/// refused as invalid params — the same error class this function already
-/// returns for malformed reserved metadata. Precedence itself lives in
-/// [`resolve_operator_label`], shared with the REST surface so the two
-/// transports cannot drift.
+/// refused as invalid input, like malformed reserved metadata. Precedence
+/// itself lives in [`resolve_operator_label`], shared with the REST surface so
+/// the two transports cannot drift.
 ///
 /// # Errors
 ///
-/// `invalid_params` when `model_id` contradicts the token's bound model, or
-/// a caller-self-perspective argument is not a UUID string.
+/// [`ToolError::InvalidInput`] when `model_id` is not a string or contradicts
+/// the token's bound model, or a caller-self-perspective argument is not a
+/// UUID string.
 pub fn author_from_args(
     args: &serde_json::Value,
     auth: Option<&AuthContext>,
     client_name: &str,
     client_version: &str,
-) -> Result<ToolCaller, ErrorData> {
+) -> Result<ToolCaller, ToolError> {
     let trusted = trusted_model_id(auth);
     let claimed = match args.get(MODEL_ID_ARG) {
         None | Some(serde_json::Value::Null) => None,
         Some(serde_json::Value::String(label)) => Some(label.as_str()),
         Some(_) => {
-            return Err(ErrorData::invalid_params(
-                format!("{MODEL_ID_ARG} must be a string"),
-                None,
-            ));
+            return Err(ToolError::InvalidInput(format!(
+                "{MODEL_ID_ARG} must be a string"
+            )));
         }
     };
     let model_id = resolve_operator_label(trusted.as_deref(), claimed)
-        .map_err(|conflict| ErrorData::invalid_params(conflict.detail("model_id"), None))?;
+        .map_err(|conflict| ToolError::InvalidInput(conflict.detail("model_id")))?;
     let caller_self_perspective = caller_self_perspective_from_args(args)?;
     Ok(ToolCaller::new(model_id, client_name, client_version)
         .with_self_perspective(caller_self_perspective))
@@ -1457,7 +1504,7 @@ pub fn author_from_args(
 
 fn caller_self_perspective_from_args(
     args: &serde_json::Value,
-) -> Result<Option<MemoryId>, ErrorData> {
+) -> Result<Option<MemoryId>, ToolError> {
     let Some((field, raw)) = SELF_PERSPECTIVE_ARGS
         .into_iter()
         .find_map(|field| args.get(field).map(|raw| (field, raw)))
@@ -1465,14 +1512,12 @@ fn caller_self_perspective_from_args(
         return Ok(None);
     };
     let Some(raw) = raw.as_str() else {
-        return Err(ErrorData::invalid_params(
-            format!("{field} must be a UUID string"),
-            None,
-        ));
+        return Err(ToolError::InvalidInput(format!(
+            "{field} must be a UUID string"
+        )));
     };
-    let id = proxiima_core::catalog::parse_wire_uuid(raw).map_err(|err| {
-        ErrorData::invalid_params(format!("{field} must be a valid UUID: {err}"), None)
-    })?;
+    let id = proxiima_core::catalog::parse_wire_uuid(raw)
+        .map_err(|_| ToolError::InvalidInput(format!("{field} must be a hyphenated UUID")))?;
     Ok(Some(MemoryId::new(id)))
 }
 

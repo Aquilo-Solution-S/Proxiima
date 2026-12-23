@@ -139,6 +139,15 @@
    "in": [{"destructive": ["idempotent"]}]},
   {"out": {"readOnly": false, "idempotent": false, "destructive": true},
    "in": [{"destructive": ["nonIdempotent"]}]}],
+ "Proxiima.ToolSurface.callFailureAnswer":
+ [{"out": "protocolError", "in": ["unresolved"]},
+  {"out": "protocolError", "in": ["notAuthorized"]},
+  {"out": "toolError", "in": ["invalidInput"]},
+  {"out": "toolError", "in": ["notFound"]},
+  {"out": "protocolError", "in": ["invalidRequest"]},
+  {"out": "protocolError", "in": ["capacityExhausted"]},
+  {"out": "protocolError", "in": ["storeUnavailable"]},
+  {"out": "protocolError", "in": ["internal"]}],
  "Proxiima.ToolSurface.actionArgumentSource":
  [{"out": "flatEnvelope", "in": ["flat"]},
   {"out": "selectedTaggedFields", "in": ["taggedAction"]},

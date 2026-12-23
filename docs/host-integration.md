@@ -527,6 +527,9 @@ let (judged, reply) = handler.call_tool_observed(request, &context).await;
 // `judged: Option<ScopeKey>`, also when `reply` is `Err`.
 ```
 
+A tool's failure and a refused argument are `Ok` with `is_error` set, so a host
+that counts outcomes reads that field too.
+
 Such a host mounts its handler with `McpEdge::mcp_service_wrapping`, which
 builds the same service as `McpEdge::mcp_service` and passes each session's
 native handler to the host's closure. The service owns its sessions either

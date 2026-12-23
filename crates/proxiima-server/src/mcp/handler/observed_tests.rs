@@ -147,6 +147,12 @@ fn request(name: &str, args: &Value) -> CallToolRequestParams {
     serde_json::from_value(json!({"name": name, "arguments": args})).expect("tool request")
 }
 
+/// Whether a call went out as a success: neither a JSON-RPC error nor a
+/// result marked as an error.
+fn succeeded(reply: &Result<CallToolResponse, ErrorData>) -> bool {
+    matches!(reply, Ok(CallToolResponse::Complete(result)) if result.is_error != Some(true))
+}
+
 fn key(value: &str) -> ScopeKey {
     ScopeKey::parse(value).expect("fixture key")
 }
@@ -166,7 +172,7 @@ async fn observed_flat_and_action_calls_report_the_gate_key() {
             .handler
             .call_tool_observed(request(name, &args), &fixture.context(Some(ToolScope::All)))
             .await;
-        assert!(reply.is_ok());
+        assert!(succeeded(&reply));
         assert_eq!(judged, Some(key(expected)));
     }
     assert_eq!(
@@ -207,7 +213,7 @@ async fn observed_invalid_actions_have_no_judged_key() {
                 &fixture.context(Some(ToolScope::All)),
             )
             .await;
-        assert!(reply.is_err());
+        assert!(!succeeded(&reply), "{reply:?}");
         assert_eq!(judged, None);
     }
 }
@@ -224,7 +230,7 @@ async fn observed_early_refusals_have_no_judged_key() {
             .handler
             .call_tool_observed(request(name, &args), &fixture.context(scope))
             .await;
-        assert!(reply.is_err());
+        assert!(!succeeded(&reply), "{reply:?}");
         assert_eq!(judged, None);
     }
 }
@@ -241,11 +247,11 @@ async fn observations_are_isolated_even_when_another_call_is_pending() {
         &fixture.context(Some(ToolScope::All)),
     );
     let (flat_key, flat_reply) = flat_call.await;
-    assert!(flat_reply.is_ok());
+    assert!(succeeded(&flat_reply));
     assert_eq!(flat_key, Some(key(FLAT)));
     let retained = fixture.seen.0.lock().expect("seen")[0].clone();
     let (action_key, action_reply) = action_call.await;
-    assert!(action_reply.is_ok());
+    assert!(succeeded(&action_reply));
     assert_eq!(action_key, Some(key("observed_dispatch:look")));
     assert_eq!(flat_key, Some(key(FLAT)));
     assert_eq!(retained.judged(), flat_key);
@@ -256,7 +262,7 @@ async fn observations_are_isolated_even_when_another_call_is_pending() {
             &fixture.context(Some(ToolScope::All)),
         )
         .await;
-    assert!(invalid_reply.is_err());
+    assert!(!succeeded(&invalid_reply), "{invalid_reply:?}");
     assert_eq!(invalid_key, None);
     assert_eq!(retained.judged(), Some(key(FLAT)));
 }

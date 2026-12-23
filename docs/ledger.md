@@ -9604,6 +9604,22 @@ stateDiagram-v2
 - failure
 - structuredFailure
 
+**Call failure**: Why an MCP tool call ends without the tool's own reply: no tool was resolved, or a resolved tool's call was refused or failed for this reason.
+
+- unresolved
+- notAuthorized
+- invalidInput
+- notFound
+- invalidRequest
+- capacityExhausted
+- storeUnavailable
+- internal
+
+**Call failure answer**: How MCP carries a failed tool call: a result marked as an error, whose text the model reads, or a JSON-RPC error, which the client handles.
+
+- toolError
+- protocolError
+
 **Resource scheme**: Whether a resource URI scheme is reserved by the substrate, host-defined, or invalid.
 
 - reserved
@@ -9782,6 +9798,19 @@ stateDiagram-v2
 - json reply: Structured success variants can become a JSON-only answer.
 - reply with output schema: Which reply form a tool with an output schema may return successfully.
 
+| call failure | call failure answer |
+| --- | --- |
+| unresolved | protocolError |
+| notAuthorized | protocolError |
+| invalidInput | toolError |
+| notFound | toolError |
+| invalidRequest | protocolError |
+| capacityExhausted | protocolError |
+| storeUnavailable | protocolError |
+| internal | protocolError |
+
+- call failure answer: A refused argument and a reference to nothing the caller can see are results, so the model reads the reason and corrects the call. Every other failure is a protocol error.
+
 | resource scheme | host resource scheme admitted |
 | --- | --- |
 | reserved | no |
@@ -9812,6 +9841,10 @@ stateDiagram-v2
 | hostTool | other | hostOwned | yes |
 
 - wire extension admitted: Core serves its batch byte limit on the batch tool and no other `x-` keyword. A spiice or host tool serves the keywords outside the reserved prefix and none under it.
+
+✓ **only correctable arguments are tool errors**: The failures answered as a result are exactly `invalidInput` and `notFound`.
+
+`∀ (failure : Proxiima.ToolSurface.CallFailure), Proxiima.ToolSurface.callFailureAnswer failure = Proxiima.ToolSurface.CallFailureAnswer.toolError ↔ failure = Proxiima.ToolSurface.CallFailure.invalidInput ∨ failure = Proxiima.ToolSurface.CallFailure.notFound`
 
 ✓ **core serves only the batch byte limit**: Core serves one keyword and no other.
 
