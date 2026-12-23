@@ -525,6 +525,201 @@ macro_rules! __sidecar_fork_policy {
     };
 }
 
+/// Connect the fields of a payload to the columns of its sidecar table.
+///
+/// Use it for a payload that has one row for each memory. It writes the insert
+/// and the read, as the `PgMemorySidecar` and `PgMemoryPayload` impls. Import it
+/// as `proxiima_spiice::pg_sidecar` or `proxiima::spiice::pg_sidecar`.
+///
+/// # Arguments
+///
+/// Write them in this order.
+///
+/// - `payload`: your payload struct. List every one of its fields in `fields`.
+/// - `row`: a name for a private struct that the macro creates.
+/// - `kinds`: a list in brackets of what the payload is, such as `[Fact]`. It
+///   can name more than one of `Fact`, `Abstraction` and `Perspective`.
+/// - `table`: the sidecar table, with its schema.
+/// - `key`: the `uuid` column that holds the memory `t`.
+/// - `owner_pinned: true` or `owner: follows`: optional, for a table with an
+///   `owner_id` column. See "Build a spiice" in the guide.
+/// - `fork: copy`: optional. It allows an independent copy of the memory.
+/// - `fields`: one `field => column: (kind)` for each field. Use the same name
+///   for the field and the column. The macro does not check this.
+///
+/// # Column kinds
+///
+/// The migration creates the column with the SQL type. Your struct declares the
+/// field with the Rust type. `Uuid`, `Decimal`, `Date`, `OffsetDateTime` and
+/// `Value` come from the crates `uuid`, `rust_decimal`, `time` and `serde_json`.
+/// Add the ones you use to your own dependencies.
+///
+/// | Kind | SQL type | Rust type |
+/// |---|---|---|
+/// | `(uuid)` | `uuid` | `Uuid` |
+/// | `(opt_uuid)` | `uuid` | `Option<Uuid>` |
+/// | `(uuid_array)` | `uuid[]` | `Vec<Uuid>` |
+/// | `(text)` | `text` | `String` |
+/// | `(opt_text)` | `text` | `Option<String>` |
+/// | `(text_array)` | `text[]` | `Vec<String>` |
+/// | `(bool)` | `boolean` | `bool` |
+/// | `(i16)` | `smallint` | `i16` |
+/// | `(i32)` | `integer` | `i32` |
+/// | `(opt_i32)` | `integer` | `Option<i32>` |
+/// | `(i64)` | `bigint` | `i64` |
+/// | `(f32)` | `real` | `f32` |
+/// | `(decimal)` | `numeric` | `Decimal` |
+/// | `(opt_decimal)` | `numeric` | `Option<Decimal>` |
+/// | `(u32_as_i32)` | `integer` | `u32` |
+/// | `(opt_u32_as_i32)` | `integer` | `Option<u32>` |
+/// | `(u32_as_i32_saturating)` | `integer` | `u32` |
+/// | `(u32_as_i64)` | `bigint` | `u32` |
+/// | `(opt_u32_as_i64)` | `bigint` | `Option<u32>` |
+/// | `(u64_as_i64)` | `bigint` | `u64` |
+/// | `(opt_u64_as_i64)` | `bigint` | `Option<u64>` |
+/// | `(u64_as_i64_saturating)` | `bigint` | `u64` |
+/// | `(naive_date)` | `date` | `Date` |
+/// | `(opt_naive_date)` | `date` | `Option<Date>` |
+/// | `(timestamptz)` | `timestamptz` | `OffsetDateTime` |
+/// | `(opt_timestamptz)` | `timestamptz` | `Option<OffsetDateTime>` |
+/// | `(jsonb)` | `jsonb` | `Value` |
+/// | `(opt_jsonb)` | `jsonb` | `Option<Value>` |
+/// | `(bytea32)` | `bytea` | `[u8; 32]` |
+/// | `(enum { … })` | the type in `pg_type` | your enum |
+/// | `(enum_copy { … })` | the type in `pg_type` | your `Copy` enum |
+///
+/// ## Optional columns
+///
+/// A kind that starts with `opt_` takes an `Option`. `None` writes SQL `NULL`,
+/// so the column must allow `NULL`. Declare every other column `NOT NULL`: the
+/// read fails on a `NULL`.
+///
+/// `bool`, `i16`, `i64`, `f32`, the arrays, `bytea32`, the `_saturating` kinds
+/// and the enums have no `opt_` kind.
+///
+/// In an `(opt_jsonb)` column, `None` is SQL `NULL` and `Some(Value::Null)` is
+/// the JSON value `null`.
+///
+/// ## What a kind refuses
+///
+/// PostgreSQL has no unsigned integers, so the `u32` and `u64` kinds store a
+/// signed one.
+///
+/// A refused read is a `StorageError::Internal`. An enum gives the error that
+/// its `from_str` returns.
+///
+/// - `u32_as_i32`, `u64_as_i64` and their `opt_` forms refuse to write a value
+///   that is too large for the column (`StorageError::ConstraintViolation`).
+/// - The `_saturating` kinds do not refuse it. They write the largest value of
+///   the column, and the original value is lost.
+/// - `u32_as_i64` holds every `u32`.
+/// - All of them refuse to read a negative value. The `u32` kinds also refuse to
+///   read a value above `u32::MAX`.
+/// - `bytea32` refuses to read a value that is not 32 bytes long.
+/// - An enum refuses to read what its `from_str` refuses.
+///
+/// ## Enums
+///
+/// `enum` and `enum_copy` take three arguments, in this order, with no comma
+/// after the last one:
+///
+/// - `to_str`: the path of a function that gives the label to store. `enum`
+///   calls it with `&YourEnum`. `enum_copy` calls it with the value, so the enum
+///   must be `Copy`.
+/// - `pg_type`: the SQL type of the column. It is your PostgreSQL enum type with
+///   its schema, or `"text"` for a `text` column.
+/// - `from_str`: a function from `&str` to `Result<YourEnum, StorageError>`.
+///
+/// # Example
+///
+/// This table has an optional column, a date and an enum:
+///
+/// ```sql
+/// CREATE TYPE my_spiice.task_status AS ENUM ('open', 'done');
+/// CREATE TABLE my_spiice.task_filed_v1 (
+///     t uuid PRIMARY KEY,
+///     title text NOT NULL,
+///     note text,
+///     due date NOT NULL,
+///     status my_spiice.task_status NOT NULL
+/// );
+/// ```
+///
+/// The migration must also call `install_sidecar` for the table. The guide shows
+/// how.
+///
+/// Besides `use proxiima_spiice::{pg_sidecar, StorageError};`, the example
+/// leaves out the payload's `FactPayload` and `PayloadProjection` impls and
+/// their imports; "Build a spiice", section 1, shows them.
+///
+/// ```
+/// # use proxiima_core::{
+/// #     DurablePayload, DurablePayloadBuilder, FactPayload, KeyField, PayloadDisplay,
+/// #     PayloadProjection, StorageError,
+/// # };
+/// # use proxiima_storage_pg::pg_sidecar;
+/// #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+/// struct TaskFiledV1 {
+///     title: String,
+///     note: Option<String>,
+///     due: time::Date,
+///     status: Status,
+/// }
+///
+/// #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+/// enum Status {
+///     Open,
+///     Done,
+/// }
+///
+/// impl Status {
+///     fn as_str(&self) -> &'static str {
+///         match self {
+///             Self::Open => "open",
+///             Self::Done => "done",
+///         }
+///     }
+///
+///     fn parse(label: &str) -> Result<Self, StorageError> {
+///         match label {
+///             "open" => Ok(Self::Open),
+///             "done" => Ok(Self::Done),
+///             other => Err(StorageError::Internal(format!("unknown status {other}"))),
+///         }
+///     }
+/// }
+/// # impl FactPayload for TaskFiledV1 {
+/// #     const SCHEMA_ID: &'static str = "my-spiice/task-filed-v1";
+/// #     const SCHEMA_VERSION: u32 = 1;
+/// #     fn receipt_key(&self) -> Vec<u8> { Vec::new() }
+/// #     fn render(&self) -> String { String::new() }
+/// # }
+/// # impl PayloadProjection for TaskFiledV1 {
+/// #     const KEY_FIELDS: &'static [KeyField<Self>] = &[];
+/// #     fn display(&self) -> PayloadDisplay { PayloadDisplay::default() }
+/// #     fn durable(&self) -> Result<DurablePayload, String> {
+/// #         Ok(DurablePayloadBuilder::new().finish())
+/// #     }
+/// # }
+///
+/// pg_sidecar! {
+///     payload: TaskFiledV1,
+///     row: TaskFiledRow,
+///     kinds: [Fact],
+///     table: "my_spiice.task_filed_v1",
+///     key: t,
+///     fields: {
+///         title => title: (text),
+///         note => note: (opt_text),
+///         due => due: (naive_date),
+///         status => status: (enum {
+///             to_str: Status::as_str,
+///             pg_type: "my_spiice.task_status",
+///             from_str: Status::parse
+///         }),
+///     },
+/// }
+/// ```
 #[macro_export]
 macro_rules! pg_sidecar {
     (
