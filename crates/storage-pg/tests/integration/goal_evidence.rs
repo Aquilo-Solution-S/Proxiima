@@ -1718,9 +1718,10 @@ async fn memory_surroundings_replay_only_their_goal_candidates() {
         sqlx::query("ANALYZE proxiima_core.goal, proxiima_core.goal_head")
             .execute(fx.pg.pool_for_tests())
             .await?;
-        let sql = proxiima_storage_pg::verbs::query::surrounding_pins_sql_for_tests(
-            proxiima_core::PinTargetKind::Memory,
-        );
+        let star = proxiima_core::verbs::query::PinStar::Version(proxiima_core::EntityRef::Memory(
+            fx.fact,
+        ));
+        let sql = proxiima_storage_pg::verbs::query::surrounding_pins_sql_for_tests(star);
         let mut explained = proxiima_core::SqlText::new("EXPLAIN (ANALYZE, FORMAT JSON) ");
         explained.push_text(&sql);
         let mut tx = proxiima_storage_pg::begin_owner_transaction(
@@ -1747,7 +1748,7 @@ async fn memory_surroundings_replay_only_their_goal_candidates() {
             .surrounding_pins(
                 Some(&owner_scope_for_tests(&[fx.owner])),
                 &[fx.owner],
-                proxiima_core::EntityRef::Memory(fx.fact),
+                star,
                 0,
                 100,
             )

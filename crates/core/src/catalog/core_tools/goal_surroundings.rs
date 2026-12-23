@@ -8,8 +8,8 @@ use uuid::Uuid;
 
 use crate::catalog::cursor as wire_cursor;
 use crate::storage_ports::other_stores::UnavailableReason;
-use crate::verbs::query::{QueryRequest, SurroundingPin};
-use crate::{EntityKind, EntityRef, ToolCtx, ToolError};
+use crate::verbs::query::{PinStar, QueryRequest, SurroundingPin};
+use crate::{EntityKind, EntityRef, GoalId, ToolCtx, ToolError};
 
 use super::ancestry::{self, Unread};
 use super::goal_reads::GoalStructure;
@@ -43,12 +43,15 @@ pub struct SurroundingsNode {
     pub kind: String,
     pub store: u16,
     pub owner: String,
+    /// Pins between this node and the Goal; 0 for every version of the Goal.
     pub distance: u8,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct SurroundingsEdge {
     pub source: Uuid,
+    /// The exact version the source declared. For a memory that names the Goal
+    /// this may be an earlier version of it.
     pub target: Uuid,
     /// The declaring pin field; no new relation is stored by this read.
     pub field: String,
@@ -119,12 +122,16 @@ fn remote(ctx: &ToolCtx, endpoint: EntityRef) -> bool {
 }
 
 type Nodes = HashMap<EntityRef, Option<SurroundingsNode>>;
+type Distances = HashMap<EntityRef, u8>;
 
 /// Hydrate selectors through the same authorized query as ordinary reads.
 /// A missing local endpoint is an anonymous leaf, never a frontier member.
+/// Every version of the Goal `series` is the asked Goal, at distance 0.
 async fn load_nodes(
     ctx: &ToolCtx,
+    series: Uuid,
     nodes: &mut Nodes,
+    distances: &mut Distances,
     endpoints: &[EntityRef],
 ) -> Result<(), ToolError> {
     let missing: HashSet<_> = endpoints
@@ -162,6 +169,9 @@ async fn load_nodes(
             );
         }
         for row in answer.goals {
+            if row.handle == series {
+                distances.insert(EntityRef::Goal(row.id), 0);
+            }
             nodes.insert(
                 EntityRef::Goal(row.id),
                 Some(SurroundingsNode {
@@ -183,32 +193,38 @@ async fn load_nodes(
 struct WalkPage {
     pins: Vec<SurroundingPin>,
     nodes: Nodes,
-    distances: HashMap<EntityRef, u8>,
+    distances: Distances,
     has_more: bool,
 }
 
 /// Replay deterministic breadth-first declarations through the requested
 /// page plus one pin. Only the numeric consumed-pin count is put in the
 /// cursor: even a page ending on an unreadable pin cannot reveal its id.
+///
+/// The walk starts at the head `root`, which the memories naming any version
+/// of its `series` surround. It goes on from no earlier version, so the pins
+/// that version declared are not listed as the Goal's.
 async fn walk(
     ctx: &ToolCtx,
-    root: EntityRef,
+    root: GoalId,
+    series: Uuid,
     depth: u8,
     skip: u32,
     limit: u32,
 ) -> Result<WalkPage, ToolError> {
     let mut nodes = Nodes::new();
-    load_nodes(ctx, &mut nodes, &[root]).await?;
-    if !matches!(nodes.get(&root), Some(Some(_))) {
+    let mut distances = Distances::new();
+    let root_ref = EntityRef::Goal(root);
+    load_nodes(ctx, series, &mut nodes, &mut distances, &[root_ref]).await?;
+    if !matches!(nodes.get(&root_ref), Some(Some(_))) {
         return Err(ToolError::NotFound("goal not found".into()));
     }
-    let mut distances = HashMap::from([(root, 0)]);
-    let mut queue = VecDeque::from([(root, 0)]);
+    let mut queue = VecDeque::from([(PinStar::GoalSeries(root), 0)]);
     let mut seen = HashSet::new();
     let mut consumed = 0_u32;
     let mut pins = Vec::new();
     let mut has_more = false;
-    'walk: while let Some((endpoint, distance)) = queue.pop_front() {
+    'walk: while let Some((star, distance)) = queue.pop_front() {
         if distance == depth {
             continue;
         }
@@ -216,14 +232,14 @@ async fn walk(
         loop {
             let batch = ctx
                 .engine()
-                .surrounding_pins(ctx.authz(), endpoint, offset, limit)
+                .surrounding_pins(ctx.authz(), star, offset, limit)
                 .await?;
             let count = u32::try_from(batch.len()).unwrap_or(u32::MAX);
             let endpoints: Vec<_> = batch
                 .iter()
                 .flat_map(|pin| [pin.source, pin.target])
                 .collect();
-            load_nodes(ctx, &mut nodes, &endpoints).await?;
+            load_nodes(ctx, series, &mut nodes, &mut distances, &endpoints).await?;
             for pin in batch {
                 if !seen.insert(pin.clone()) {
                     continue;
@@ -233,7 +249,7 @@ async fn walk(
                     {
                         entry.insert(distance + 1);
                         if matches!(nodes.get(&other), Some(Some(_))) {
-                            queue.push_back((other, distance + 1));
+                            queue.push_back((PinStar::Version(other), distance + 1));
                         }
                     }
                 }
@@ -281,8 +297,9 @@ async fn surroundings(
             .expect("the remote origin budget fits a page limit");
     let limit = super::resolve_page_limit(Some(args.limit))?.min(remote_limit);
     let read = super::goal_reads::get_goal(ctx.clone(), &args.goal).await?;
-    let root = EntityRef::Goal(ctx.resolve_goal(&read.goal.goal)?);
-    let root_id = endpoint_id(root);
+    let root = ctx.resolve_goal(&read.goal.goal)?;
+    let series = ctx.resolve_goal(&read.goal.handle)?.into_inner();
+    let root_id = root.into_inner();
     let fingerprint = wire_cursor::fingerprint(&format!("{root_id}:{}", args.depth));
     let skip = args
         .cursor
@@ -290,7 +307,7 @@ async fn surroundings(
         .map(|raw| CURSOR.decode::<u32>(&fingerprint, raw))
         .transpose()?
         .unwrap_or(0);
-    let page = walk(ctx, root, args.depth, skip, limit).await?;
+    let page = walk(ctx, root, series, args.depth, skip, limit).await?;
     let next_cursor = if page.has_more {
         let next = skip
             .checked_add(limit)
@@ -299,7 +316,7 @@ async fn surroundings(
     } else {
         None
     };
-    project(ctx, root, read, page, next_cursor).await
+    project(ctx, EntityRef::Goal(root), read, page, next_cursor).await
 }
 
 async fn project(

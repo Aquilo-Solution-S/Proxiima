@@ -1185,6 +1185,18 @@ pub struct GoalLinkRows {
     pub follow_ups: Vec<uuid::Uuid>,
 }
 
+/// What a read of declared pins is around.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinStar {
+    /// Exactly this Memory or Goal version.
+    Version(EntityRef),
+    /// A Goal read by its series: the pins this version declares, the Goals
+    /// whose `dependency_t` names exactly this version, and the memories whose
+    /// `guided_by` or `goal_refs` names any version of its series, each with
+    /// the version it names as the target.
+    GoalSeries(GoalId),
+}
+
 /// A declared pin incident on an entity. The source is readable; the target
 /// still needs admission before its identity leaves the read implementation.
 /// `field` is the declaring column, not a separately authored relation.

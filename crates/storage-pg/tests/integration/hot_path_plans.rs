@@ -205,7 +205,7 @@ fn predicates(node: &serde_json::Value) -> String {
 
 /// The `Index Cond` of the first scan of `index` in an
 /// `EXPLAIN (FORMAT JSON)` tree, or `None` when the plan never reaches it.
-fn gin_index_cond(plan: &serde_json::Value, index: &str) -> Option<String> {
+pub(super) fn gin_index_cond(plan: &serde_json::Value, index: &str) -> Option<String> {
     match plan {
         serde_json::Value::Array(items) => {
             items.iter().find_map(|item| gin_index_cond(item, index))

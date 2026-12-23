@@ -316,12 +316,14 @@ version to read it by; their fields are in the answer schemas
 
 `proxiima://goal/{id}/surroundings` reads the declarations around a Goal in both
 directions, including dependencies, evidence, motivation, guidance and memory
-pins. It reports distances from the Goal and pages the declarations without a
-client-side walk. Other-store memories are leaves read there as the caller.
-Unreadable leaves contribute only an anonymous count; an unanswered store is
-reported separately. Its continuation identifies the read and position,
-never an unreadable endpoint. Like other pages, later calls see current data
-rather than a retained snapshot.
+pins. The memories that name any version of the Goal are listed, and an edge's
+`target` is the version the memory named; an earlier version is a node at
+distance 0, and its own declarations are not listed. The read reports distances
+from the Goal and pages the declarations without a client-side walk. Other-store
+memories are leaves read there as the caller. Unreadable leaves contribute only
+an anonymous count; an unanswered store is reported separately. Its continuation
+identifies the read and position, never an unreadable endpoint. Like other
+pages, later calls see current data rather than a retained snapshot.
 
 Goal lifecycle actions append a later version: `start` claims an Active goal
 as InProgress, `release` returns an InProgress goal to Active, `pause` takes an

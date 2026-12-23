@@ -324,6 +324,80 @@ async fn fact_goal_series_filters_match_all_versions_before_paging_and_respect_s
     Ok(())
 }
 
+/// Around a Goal read by its series, a memory that names any version is listed
+/// with the version it names, and both Goal pin columns are matched through
+/// their GIN index. Around one version, only a memory that names it is.
+///
+/// The plan is measured without row-level security, on the administrator's
+/// connection. `&&` is not `LEAKPROOF`, so under forced row-level security
+/// PostgreSQL may not use the indexes.
+#[tokio::test]
+async fn a_goal_series_star_matches_every_version_through_the_pin_indexes() -> Result<(), TestError>
+{
+    use super::hot_path_plans::{gin_index_cond, seed_projection_corpus};
+    use proxiima_core::EntityRef;
+    use proxiima_core::verbs::query::PinStar;
+
+    let (pg, _db) = fresh_pg("proxiima_goal_series_star").await;
+    let reader = owner();
+    let scope = owner_scope_for_tests(&[reader]);
+    let first = goal(&pg, reader, None, GoalState::Active).await;
+    let head = goal(&pg, reader, Some(first.handle), GoalState::Paused).await;
+    let other = goal(&pg, reader, None, GoalState::Active).await;
+    let on_first = fact(&pg, reader, FACT_SCHEMA, &[first.t]).await;
+    let on_both = fact(&pg, reader, FACT_SCHEMA, &[first.t, head.t, other.t]).await;
+    fact(&pg, reader, FACT_SCHEMA, &[other.t]).await;
+    fact(&pg, owner(), FACT_SCHEMA, &[first.t]).await;
+
+    let series = PinStar::GoalSeries(GoalId::new(head.t));
+    let version = PinStar::Version(EntityRef::Goal(GoalId::new(head.t)));
+    let every = vec![(on_first, first.t), (on_both, first.t), (on_both, head.t)];
+    for (star, expected) in [(series, every), (version, vec![(on_both, head.t)])] {
+        let named: Vec<_> = pg
+            .surrounding_pins(Some(&scope), &[reader], star, 0, 100)
+            .await?
+            .into_iter()
+            .map(|pin| (pin.source, pin.target, pin.field))
+            .collect();
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|(memory, goal)| {
+                (
+                    EntityRef::Memory(memory),
+                    EntityRef::Goal(GoalId::new(goal)),
+                    "goal_refs".to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(named, expected, "{star:?}");
+    }
+
+    let pool = pg.pool_for_tests();
+    seed_projection_corpus(pool, reader, "haystack", 5000).await?;
+    // Flush the GIN pending lists and count the rows the planner weighs.
+    sqlx::query("VACUUM (ANALYZE) proxiima_core.memory, proxiima_core.memory_head")
+        .execute(pool)
+        .await?;
+    let mut explained = proxiima_core::SqlText::new("EXPLAIN (FORMAT JSON) ");
+    explained.push_text(&proxiima_storage_pg::verbs::query::surrounding_pins_sql_for_tests(series));
+    let plan: serde_json::Value = sqlx::query_scalar(explained)
+        .bind(head.t)
+        .bind(vec![reader.into_inner()])
+        .bind(0_i64)
+        .bind(100_i64)
+        .fetch_one(pool)
+        .await?;
+    for (index, column) in [
+        ("memory_goal_refs_gin", "goal_refs &&"),
+        ("memory_guided_by_gin", "guided_by &&"),
+    ] {
+        let cond = gin_index_cond(&plan, index)
+            .unwrap_or_else(|| panic!("the plan never reaches {index}: {plan}"));
+        assert!(cond.contains(column), "{index}: {cond}");
+    }
+    Ok(())
+}
+
 struct Verifier(proxiima_core::OwnerRoles);
 
 #[async_trait::async_trait]

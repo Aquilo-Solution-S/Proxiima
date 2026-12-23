@@ -176,7 +176,7 @@ impl MemoryReadPort for RejectingStorage {
         &self,
         _scope: Option<&crate::OwnerScope>,
         _owners: &[OwnerId],
-        _endpoint: crate::EntityRef,
+        _star: crate::verbs::query::PinStar,
         _offset: u32,
         _limit: u32,
     ) -> Result<Vec<crate::verbs::query::SurroundingPin>, StorageError> {

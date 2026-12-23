@@ -31,7 +31,7 @@ impl crate::MemoryReadPort for ReadOnlyFake {
         &self,
         _scope: Option<&crate::OwnerScope>,
         _owners: &[crate::OwnerId],
-        _endpoint: crate::EntityRef,
+        _star: crate::verbs::query::PinStar,
         _offset: u32,
         _limit: u32,
     ) -> Result<Vec<crate::verbs::query::SurroundingPin>, crate::StorageError> {
