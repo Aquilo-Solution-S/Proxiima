@@ -204,6 +204,28 @@ def replyWithOutputSchema : Reply → Bool
   | .structured | .structuredWithLinks | .failure => true
   | .content | .structuredFailure => false
 
+/-- Why an MCP tool call ends without the tool's own reply: no tool was resolved, or a resolved tool's call was refused or failed for this reason. -/
+inductive CallFailure where
+  | unresolved | notAuthorized | invalidInput | notFound | invalidRequest
+  | capacityExhausted | storeUnavailable | internal
+  deriving DecidableEq
+
+/-- How MCP carries a failed tool call: a result marked as an error, whose text the model reads, or a JSON-RPC error, which the client handles. -/
+inductive CallFailureAnswer where
+  | toolError | protocolError
+  deriving DecidableEq
+
+/-- A refused argument and a reference to nothing the caller can see are results, so the model reads the reason and corrects the call. Every other failure is a protocol error. -/
+def callFailureAnswer : CallFailure → CallFailureAnswer
+  | .invalidInput | .notFound => .toolError
+  | .unresolved | .notAuthorized | .invalidRequest
+  | .capacityExhausted | .storeUnavailable | .internal => .protocolError
+
+/-- The failures answered as a result are exactly `invalidInput` and `notFound`. -/
+theorem only_correctable_arguments_are_tool_errors (failure : CallFailure) :
+    callFailureAnswer failure = .toolError ↔ failure = .invalidInput ∨ failure = .notFound := by
+  cases failure <;> decide
+
 /-- The URI scheme reserved for core substrate resources. -/
 def reservedResourceScheme : String := "proxiima"
 

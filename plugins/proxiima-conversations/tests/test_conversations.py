@@ -465,6 +465,9 @@ class Writes(unittest.TestCase):
             self.assertEqual(conversations.outcome_of(conflict), (Outcome.CONFLICT, ""))
         self.assertEqual(conversations.outcome_of(failed(-32602, "Text too long: 20001")), (Outcome.REFUSED, "text too long 20001"))
         self.assertEqual(conversations.outcome_of(said("malformed: the speaker is unknown", True)), (Outcome.REFUSED, "malformed the speaker is unknown"))
+        for refused in ("invalid input: turns[1]: text too long", "InvalidArgument: turns[1]: text too long", "NotFound: entity not found",
+                        "memory 018f0000-0000-7000-8000-000000000001 not found"):
+            self.assertEqual(conversations.outcome_of(said(refused, True))[0], Outcome.REFUSED, msg=refused)
 
     def test_an_answer_that_is_not_about_the_turn_is_tried_later(self):
         failed = lambda number, message, **data: {"error": {"code": number, "message": message, **({"data": data} if data else {})}}
@@ -478,7 +481,9 @@ class Writes(unittest.TestCase):
                             (failed(-32600, "full", code="holder_cap_cited_bytes"), "holder_cap_cited_bytes"),
                             (said("refused: " + "the write was not taken " * 4 + "holder_cap_memories"), "this person may keep no more memories"),
                             ({"error": "odd"}, "error none"), (said("unavailable: the store is down"), "unavailable the store is down"),
-                            (said("refused: this way may not write"), "refused this way may not write"), (said(""), "without a reason"),
+                            (said("refused: this way may not write"), "refused this way may not write"),
+                            (said("storage: retryable storage error: SQLSTATE 40001"), "storage retryable storage error"),
+                            (said("invalid session: sign in again"), "invalid session sign in again"), (said(""), "without a reason"),
                             ({"result": None}, "without a result"), ({}, "without a result")):
             with self.assertRaisesRegex(TryLater, why, msg=answer):
                 conversations.outcome_of(answer)
@@ -851,12 +856,15 @@ class Calls(unittest.TestCase):
             "speaker": "user", "conversation_id": "claude-code/s-1", "text": "one", "idempotency_key": "k-one", "space": "s-9"}}])
 
     def test_a_refused_batch_goes_again_one_write_a_call_to_learn_which_is_refused(self):
-        refused = {"jsonrpc": "2.0", "id": 1, "error": {"code": -32602, "message": "turns[1]: text too long"}}
-        server = self.signed_in((200, {}, refused), reply(2, structuredContent={"handle": "h-1"}),
-                                (200, {}, {"jsonrpc": "2.0", "id": 3, "error": {"code": -32602, "message": "text too long"}}))
-        self.assertEqual(server.write(self.writes("one", "two")), [(Outcome.WRITTEN, ""), (Outcome.REFUSED, "text too long")])
-        self.assertEqual([call["name"] for call in self.called()],
-                         ["core_record_utterance_batch", "core_record_utterance", "core_record_utterance"])
+        failed = lambda number, message: (200, {}, {"jsonrpc": "2.0", "id": number, "error": {"code": -32602, "message": message}})
+        said = lambda number, text: reply(number, isError=True, content=[{"type": "text", "text": text}])
+        for batch, single, why in ((failed(1, "turns[1]: text too long"), failed(3, "text too long"), "text too long"),
+                                   (said(1, "invalid input: turns[1]: text too long"), said(3, "invalid input: text too long"),
+                                    "invalid input text too long")):
+            server = self.signed_in(batch, reply(2, structuredContent={"handle": "h-1"}), single)
+            self.assertEqual(server.write(self.writes("one", "two")), [(Outcome.WRITTEN, ""), (Outcome.REFUSED, why)])
+            self.assertEqual([call["name"] for call in self.called()],
+                             ["core_record_utterance_batch", "core_record_utterance", "core_record_utterance"])
 
     def test_a_batch_too_large_for_the_server_is_split_down_to_a_write_that_is_refused(self):
         too_large = (413, {}, b"")

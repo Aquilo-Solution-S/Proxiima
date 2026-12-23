@@ -115,8 +115,8 @@ impl ResourceLink {
 ///
 /// A tool that ran answers with a variant; a call that could not run (the
 /// scope gate's refusal, authentication, an unknown tool, invalid input, a
-/// host's [`ToolError`](crate::ToolError)) answers with that error,
-/// which the transport reports as a protocol error. The one error that
+/// host's [`ToolError`](crate::ToolError)) answers with that error, and
+/// each transport says how it reports it. The one error that
 /// becomes a reply is the tool's own failure,
 /// [`ToolError::Failure`](crate::ToolError::Failure) (a registry
 /// tool's [`ToolError::Failure`](crate::ToolError::Failure)): its text,

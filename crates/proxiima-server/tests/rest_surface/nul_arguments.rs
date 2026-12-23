@@ -19,7 +19,7 @@ mod common;
 
 const TOOL: &str = "proxiima-nul_echo";
 static INVOCATIONS: AtomicUsize = AtomicUsize::new(0);
-type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
+pub(super) type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 struct EchoArgs {
@@ -96,39 +96,83 @@ struct Observation {
     rest: Vec<(Method, Answer, usize)>,
 }
 
-async fn observe_transports() -> TestResult<Vec<Observation>> {
-    let mut registry = SpiiceRegistry::new();
-    registry.add_tool_or_panic_for_tests::<EchoTool>("proxiima-nul");
-    let host = ToolHost::from_engine(
-        proxiima_core::test_fixtures::rejecting_engine(Arc::new(
-            registry.freeze_or_panic_for_tests(),
-        )),
-        SpiiceServices::default(),
-    );
-    let owner = common::nil_owner();
-    let authz = AuthzContext::single_owner(&owner, AuthPath::HostBearer);
-    let ctx = AuthContext {
-        owner,
-        authz: authz.clone(),
-    };
-    let router = app(host.clone());
-    let auth = EdgeAuth::headless().with_host(Arc::new(FixtureAuth(authz)));
-    let (task, address) = common::serve_loopback(
-        host,
-        Arc::new(auth),
-        proxiima_core::RevalidationConfig::default(),
-    )
-    .await?;
-    let server = ServerGuard(Some(task));
-    let result = async {
+/// One host behind both transports: a real `/mcp` session over HTTP and the
+/// REST router.
+pub(super) struct Surfaces {
+    server: ServerGuard,
+    client: reqwest::Client,
+    url: String,
+    session: String,
+    router: axum::Router,
+    ctx: AuthContext,
+}
+
+impl Surfaces {
+    pub(super) async fn start(registry: SpiiceRegistry) -> TestResult<Self> {
+        let host = ToolHost::from_engine(
+            proxiima_core::test_fixtures::rejecting_engine(Arc::new(
+                registry.freeze_or_panic_for_tests(),
+            )),
+            SpiiceServices::default(),
+        );
+        let owner = common::nil_owner();
+        let authz = AuthzContext::single_owner(&owner, AuthPath::HostBearer);
+        let ctx = AuthContext {
+            owner,
+            authz: authz.clone(),
+        };
+        let router = app(host.clone());
+        let auth = EdgeAuth::headless().with_host(Arc::new(FixtureAuth(authz)));
+        let (task, address) = common::serve_loopback(
+            host,
+            Arc::new(auth),
+            proxiima_core::RevalidationConfig::default(),
+        )
+        .await?;
+        let server = ServerGuard(Some(task));
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
             .build()?;
         let url = format!("http://{address}/mcp");
         let session = common::initialize(&client, &url, "Bearer host-token").await?;
         common::initialized(&client, &url, &session, "Bearer host-token").await?;
+        Ok(Self {
+            server,
+            client,
+            url,
+            session,
+            router,
+            ctx,
+        })
+    }
+
+    pub(super) async fn mcp(&self, method: &str, params: Value) -> TestResult<Value> {
+        common::post_rpc(
+            &self.client,
+            &self.url,
+            Some(&self.session),
+            "Bearer host-token",
+            json!({"jsonrpc": "2.0", "id": 2, "method": method, "params": params}),
+        )
+        .await
+    }
+
+    pub(super) async fn rest(&self, method: Method, path: &str, body: Option<Value>) -> Answer {
+        call(&self.router, method, path, &self.ctx, body).await
+    }
+
+    pub(super) async fn stop(self) {
+        self.server.stop().await;
+    }
+}
+
+async fn observe_transports() -> TestResult<Vec<Observation>> {
+    let mut registry = SpiiceRegistry::new();
+    registry.add_tool_or_panic_for_tests::<EchoTool>("proxiima-nul");
+    let surfaces = Surfaces::start(registry).await?;
+    let result = async {
         let mut observations = Vec::new();
-        for (index, (name, invalid, payload)) in [
+        for (name, invalid, payload) in [
             ("string", true, json!("before\0after")),
             (
                 "array",
@@ -146,35 +190,23 @@ async fn observe_transports() -> TestResult<Vec<Observation>> {
                 false,
                 json!([true, false, 1, 1.5, null, {"nested": ["ok"]}]),
             ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        ] {
             let args = json!({"payload": payload});
             let before = INVOCATIONS.load(Ordering::SeqCst);
-            let mcp = common::post_rpc(
-                &client,
-                &url,
-                Some(&session),
-                "Bearer host-token",
-                json!({
-                    "jsonrpc": "2.0", "id": index + 2, "method": "tools/call",
-                    "params": {"name": TOOL, "arguments": args}
-                }),
-            )
-            .await?;
+            let mcp = surfaces
+                .mcp("tools/call", json!({"name": TOOL, "arguments": args}))
+                .await?;
             let mcp_calls = INVOCATIONS.load(Ordering::SeqCst) - before;
             let mut rest = Vec::new();
             for method in [Method::POST, Method::QUERY] {
                 let before = INVOCATIONS.load(Ordering::SeqCst);
-                let answer = call(
-                    &router,
-                    method.clone(),
-                    &format!("/v1/tools/{TOOL}"),
-                    &ctx,
-                    Some(args.clone()),
-                )
-                .await;
+                let answer = surfaces
+                    .rest(
+                        method.clone(),
+                        &format!("/v1/tools/{TOOL}"),
+                        Some(args.clone()),
+                    )
+                    .await;
                 rest.push((method, answer, INVOCATIONS.load(Ordering::SeqCst) - before));
             }
             observations.push(Observation {
@@ -189,7 +221,7 @@ async fn observe_transports() -> TestResult<Vec<Observation>> {
         Ok(observations)
     }
     .await;
-    server.stop().await;
+    surfaces.stop().await;
     result
 }
 
@@ -212,12 +244,12 @@ async fn rest_and_mcp_reject_nul_arguments_before_tool_invocation() {
         );
         if observed.invalid {
             assert_eq!(
-                observed.mcp["error"]["code"], -32602,
+                observed.mcp["result"]["isError"], true,
                 "{} MCP class",
                 observed.name
             );
             assert!(
-                observed.mcp["error"]["message"]
+                observed.mcp["result"]["content"][0]["text"]
                     .as_str()
                     .is_some_and(|message| message.contains("NUL (U+0000)"))
             );

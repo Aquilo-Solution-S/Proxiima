@@ -426,14 +426,13 @@ forwarder policy.
 
 ## Errors
 
-MCP tools return the shared structured tool error; resource parameter errors
-name the parameter. An unknown resource and a missing or invisible entity
-return a resource-not-found error. The negotiated MCP revision controls wire
-error-code compatibility. Internal errors redact source chains and credentials.
-No PostgreSQL or driver sentence reaches a caller: a constraint refusal names
-the constraint and its SQLSTATE, a core SQL refusal or backstop keeps core's own
-sentence, any other database fault only its SQLSTATE, and the server logs the
-full error.
+Resource parameter errors name the parameter. A read of an unknown resource or
+of a missing or invisible entity returns a resource-not-found error. The
+negotiated MCP revision controls wire error-code compatibility. Internal errors
+redact source chains and credentials. No PostgreSQL or driver sentence reaches
+a caller: a constraint refusal names the constraint and its SQLSTATE, a core
+SQL refusal or backstop keeps core's own sentence, any other database fault
+only its SQLSTATE, and the server logs the full error.
 
 PostgreSQL stores U+0000 in neither `text` nor `jsonb`. A tool argument
 holding it in any string or key is refused as invalid input naming the string's
@@ -445,9 +444,20 @@ A tool that ran and failed answers MCP's tool-execution error, not a JSON-RPC
 error: a result with `isError: true` whose content is the tool's own text. A
 typed tool returns `ToolError::Failure(text)`; a host tool answers
 `ToolReply::Failure` or `ToolReply::StructuredFailure`. Proxiima neither
-redacts nor rewords that text. Every other `ToolError` stays a JSON-RPC error.
-REST answers a tool failure as `422` with type `tool-failure` and the text as
-`detail`. A successful tool that returns a compact summary alongside follow-up
+redacts nor rewords that text. REST answers a tool failure as `422` with type
+`tool-failure` and the text as `detail`.
+
+Arguments a tool refuses are answered the same way, so the model can read the
+reason and correct the call: arguments that do not parse, that are refused
+before the tool runs, or that the tool refuses with `ToolError::InvalidInput`,
+and a reference to a memory or another entity that is missing or invisible. A
+blob over the store's cap adds `{"code": "blob_too_large", "max_bytes": N}` to
+the result's `_meta` under `dev.proxiima/error`. An unknown tool (`-32602`), a
+malformed request, a refused authorization and every other `ToolError` stay
+JSON-RPC errors ([`callFailureAnswer`](ledger.md#tool-surface)). REST keeps its
+own status for each, listed below.
+
+A successful tool that returns a compact summary alongside follow-up
 MCP `resource_link` blocks answers `ToolReply::StructuredWithLinks`; JSON-only
 surfaces unwrap its structured object.
 

@@ -680,8 +680,9 @@ impl ToolTarget<'_> {
 }
 
 /// A tool's own failure ([`ToolError::Failure`]) is a result the caller
-/// reads, `isError: true` with the tool's text unchanged; every other error
-/// stays a protocol error. Applied at the terminal, so the behaviors see the
+/// reads, `isError: true` with the tool's text unchanged. Every other error
+/// stays an error here, refused arguments too: the behaviors see a refusal,
+/// and REST its status. Applied at the terminal, so the behaviors see the
 /// failure as the reply it is.
 fn tool_failure_as_reply(result: Result<ToolReply, ToolError>) -> Result<ToolReply, ToolError> {
     match result {

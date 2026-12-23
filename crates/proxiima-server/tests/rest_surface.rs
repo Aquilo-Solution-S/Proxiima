@@ -12,6 +12,8 @@
 mod listener_refusals;
 #[path = "rest_surface/nul_arguments.rs"]
 mod nul_arguments;
+#[path = "rest_surface/refused_arguments.rs"]
+mod refused_arguments;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;

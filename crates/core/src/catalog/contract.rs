@@ -627,18 +627,27 @@ pub fn validate_search_query(query: &str) -> Result<&str, ToolError> {
     validate_trimmed_len("query", query, MAX_QUERY_CHARS)
 }
 
+/// Why a call did not answer.
+///
+/// Over MCP an error of kind [`InvalidInput`](crate::ToolErrorKind::InvalidInput)
+/// or [`NotFound`](crate::ToolErrorKind::NotFound), and a [`Self::Failure`],
+/// answers `tools/call` with a result marked `isError: true` whose text is
+/// the message, so the model can correct the call. Every other error is a
+/// JSON-RPC error, as is every error of a resource read.
 #[derive(Debug, thiserror::Error)]
 pub enum ToolError {
     /// The terminal requires the admitted tool, owner and arguments.
     #[error("tool name, owner or arguments were not admitted unchanged")]
     InputNotAdmitted,
+    /// An argument the tool does not take. Say what is wrong with it: the
+    /// model reads this text. REST answers 400.
     #[error("invalid input: {0}")]
     InvalidInput(String),
     /// A well-formed reference to an entity that does not exist or is not
     /// visible to the caller (deliberately indistinguishable). Resource
-    /// reads surface this as JSON-RPC `resource_not_found`; tool calls as
-    /// `invalid_params`; REST as 404. The message names the wire handle,
-    /// e.g. `memory <uuid> not found`.
+    /// reads surface this as JSON-RPC `resource_not_found`; tool calls as a
+    /// result with `isError: true`; REST as 404. The message names the wire
+    /// handle, e.g. `memory <uuid> not found`.
     #[error("{0}")]
     NotFound(String),
     #[error("tool not authorized: {0}")]

@@ -1764,11 +1764,11 @@ async fn host_content_and_failure_replies_go_out_as_content_blocks() {
     );
 }
 
-/// A call that cannot be answered stays a JSON-RPC error: a host's
-/// `Err`, a refusal by the palette, an unknown tool, a catalog that
-/// cannot be read. None becomes a `Failure` result.
+/// A host tool's `InvalidInput` is a result the model reads; a refusal by the
+/// palette, an unknown tool and a catalog that cannot be read stay JSON-RPC
+/// errors.
 #[tokio::test]
-async fn refusals_and_host_errors_stay_json_rpc_errors() {
+async fn only_a_host_tools_refused_input_is_a_result() {
     let owner = personal_owner();
     let mut host_fixture = HostFixture::new(
         vec![write_host_tool("host_erring")],
@@ -1782,9 +1782,7 @@ async fn refusals_and_host_errors_stay_json_rpc_errors() {
         tools_call("host_erring", owner),
     )
     .await;
-    assert!(message.get("result").is_none(), "{message}");
-    assert_eq!(message["error"]["code"], -32602, "{message}");
-    assert_eq!(message["error"]["message"], "invalid input: bad host input");
+    assert_refused(&message, "invalid input: bad host input");
 
     let message = first_message(
         mcp_service_for(host.clone()),
@@ -1817,6 +1815,17 @@ async fn refusals_and_host_errors_stay_json_rpc_errors() {
     }
 }
 
+/// The call was answered with a result that is an error and says `text`.
+fn assert_refused(message: &serde_json::Value, text: &str) {
+    assert!(message.get("error").is_none(), "{message}");
+    assert_eq!(message["result"]["isError"], true, "{message}");
+    assert!(message["result"].get("structuredContent").is_none());
+    assert_eq!(
+        message["result"]["content"],
+        serde_json::json!([{"type": "text", "text": text}])
+    );
+}
+
 /// A typed tool that answers how its call went: done, failed in its own
 /// words, or refused its input.
 struct SendTool;
@@ -1827,6 +1836,7 @@ enum SendOutcome {
     Done,
     Failed,
     Invalid,
+    TooLarge,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -1866,6 +1876,9 @@ impl proxiima_core::Tool for SendTool {
                 SendOutcome::Invalid => Err(proxiima_core::ToolError::InvalidInput(
                     "no recipient".into(),
                 )),
+                SendOutcome::TooLarge => Err(proxiima_core::ToolError::Storage(
+                    proxiima_core::StorageError::BlobTooLarge { max_bytes: 1024 },
+                )),
             }
         })
     }
@@ -1873,8 +1886,8 @@ impl proxiima_core::Tool for SendTool {
 
 /// A typed tool's failure is MCP's tool-execution error: a result with
 /// `isError: true` and the tool's text as its content, unchanged, never
-/// a JSON-RPC error. Its success and its other errors keep their wire
-/// forms, and a JSON-only surface gets the failure back with its text.
+/// a JSON-RPC error. A refused input goes out the same way, a success keeps
+/// its wire form, and a JSON-only surface gets the failure back with its text.
 #[tokio::test]
 async fn a_typed_tool_failure_goes_out_as_is_error_with_its_text() {
     let mut registry = proxiima_core::SpiiceRegistry::new();
@@ -1916,9 +1929,21 @@ async fn a_typed_tool_failure_goes_out_as_is_error_with_its_text() {
     );
 
     let message = send("invalid").await;
-    assert!(message.get("result").is_none(), "{message}");
-    assert_eq!(message["error"]["code"], -32602, "{message}");
-    assert_eq!(message["error"]["message"], "invalid input: no recipient");
+    assert_refused(&message, "invalid input: no recipient");
+    assert!(
+        message["result"]
+            .get("_meta")
+            .is_none_or(|meta| meta.get("dev.proxiima/error").is_none())
+    );
+
+    // The cap is typed data beside the text, so a client never parses it out.
+    let message = send("too_large").await;
+    assert_refused(&message, "storage: byte_len exceeds max blob size 1024");
+    assert_eq!(
+        message["result"]["_meta"]["dev.proxiima/error"],
+        serde_json::json!({"code": "blob_too_large", "max_bytes": 1024}),
+        "{message}"
+    );
 
     let json = host
         .call_tool(

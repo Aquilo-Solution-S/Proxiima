@@ -469,9 +469,9 @@ async fn multi_owner_core_transfer_needs_admin_on_both_owners_through_the_http_e
             }),
         )
         .await?;
-        let message = rpc_error_message(&refused)?;
+        assert_eq!(refused["result"]["isError"], true, "{refused}");
         assert_eq!(
-            message, "NotFound: entity not found",
+            refused["result"]["content"][0]["text"], "NotFound: entity not found",
             "manage on the destination alone must not move another owner's memory, got: {refused}"
         );
 

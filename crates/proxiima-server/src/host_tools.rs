@@ -211,15 +211,16 @@ pub trait HostTools: Send + Sync + std::fmt::Debug {
     /// A tool that ran answers with a [`ToolReply`]: [`ToolReply::Failure`]
     /// for a failure the model should read and retry, or
     /// [`ToolReply::StructuredFailure`] when the failure also carries an
-    /// object a program reads. The `Err` side is for a call that cannot be
-    /// answered at all, and maps to a JSON-RPC error. The one exception is
-    /// [`ToolError::Failure`], answered as a [`ToolReply::Failure`] of its
-    /// text, as a registry tool's is.
+    /// object a program reads. The `Err` side is for a call the tool refuses
+    /// or cannot answer. An error of kind
+    /// [`InvalidInput`](proxiima_core::ToolErrorKind::InvalidInput) or
+    /// [`NotFound`](proxiima_core::ToolErrorKind::NotFound) reaches the model
+    /// as a result too; [`ToolError`] says how MCP answers each error, a
+    /// registry tool's and a host tool's alike.
     ///
     /// # Errors
     ///
-    /// Any [`ToolError`]; it maps to the same JSON-RPC error a registry
-    /// tool's would. A [`ToolReply::Structured`] value must be a JSON
+    /// Any [`ToolError`]. A [`ToolReply::Structured`] value must be a JSON
     /// object, and a [`ToolReply::Content`] or
     /// [`ToolReply::StructuredFailure`] reply is refused from a tool that
     /// declared an output schema; either is logged and returned as a

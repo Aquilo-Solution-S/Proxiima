@@ -915,7 +915,7 @@ async fn remember_and_read_writer(
         &[],
     )
     .await?;
-    assert_eq!(refused["error"]["code"], -32602, "{refused}");
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
     let remembered = call_tool(
         client,
         base,
