@@ -354,6 +354,7 @@ pub fn how_to_markdown(
         out.push_str("## Importing conversations\n\nUse `core_record_utterance_batch` to import conversation history into one space. Give each turn a distinct stable key and its original `observed_at` when known. Results follow input order. If a turn fails, the whole batch rolls back. After a lost reply, retry with the same keys even if you regroup the turns.\n\n");
     }
     push_idempotency(&mut out, s);
+    push_conditional_revision(&mut out, s);
     push_worked_example(&mut out, s);
     push_goals(&mut out, s, advertised_tools);
     push_episode_commit(&mut out, s);
@@ -556,6 +557,17 @@ fn push_idempotency(out: &mut String, s: Surface) {
         out.push_str(" (");
         out.push_str(&named.join(", "));
         out.push_str(").\n\n");
+    }
+}
+
+fn push_conditional_revision(out: &mut String, s: Surface) {
+    if s.remember || s.derive || s.interpret || s.episode_commit {
+        out.push_str(
+            "## Conditional revision\n\n`if_head: true` beside `supersedes` admits the write only \
+             while the version named there is the head, the newest live version of its series. \
+             Otherwise nothing is written and `head_moved` names the head: read it before you \
+             revise it.\n\n",
+        );
     }
 }
 
@@ -831,8 +843,9 @@ fn push_episode_commit(out: &mut String, s: Surface) {
     out.push_str(
         "Each item's `idempotency_key` is unique among items of its kind and follows the rules \
          under Idempotency; `supersedes` revises a live agent-note Fact (`remember`) or a live \
-         Abstraction (`derive`) and requires a new `idempotency_key`. Tags are stored \
-         lowercase. A stance's `confidence` defaults to 80. `model_id` omitted records the \
+         Abstraction (`derive`) and requires a new `idempotency_key`; with `if_head`, an item \
+         whose series an earlier item of the call revises is refused as invalid input. Tags are \
+         stored lowercase. A stance's `confidence` defaults to 80. `model_id` omitted records the \
          host-supplied one. `derive`'s `language` is a PostgreSQL text-search config (e.g. \
          `german`), an ISO 639 / BCP-47 code (e.g. `de`) or `auto`; omitted, the database \
          default. `space` applies to every item; omitted, the current owner.\n\n",
@@ -1345,6 +1358,23 @@ mod tests {
     /// The whole surface, every nameable tool advertised.
     fn whole_surface() -> BTreeSet<&'static str> {
         with_actions(NAMEABLE_TOOLS.into_iter().collect())
+    }
+
+    #[test]
+    fn if_head_is_taught_only_beside_a_tool_that_takes_it() {
+        let taught = |tool| {
+            let tools = with_actions(BTreeSet::from([tool]));
+            how_to_markdown(&tools, &full_resource_set()).contains("`if_head: true`")
+        };
+        for tool in [
+            RememberTool::NAME,
+            DeriveTool::NAME,
+            InterpretTool::NAME,
+            EpisodeCommitTool::NAME,
+        ] {
+            assert!(taught(tool), "{tool}");
+        }
+        assert!(!taught(SearchMemoriesTool::NAME));
     }
 
     /// An action the caller may not run is taught nowhere, and a resource

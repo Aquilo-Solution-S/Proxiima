@@ -2,7 +2,7 @@
 
 mod bind;
 
-use super::memory::{AUTHORING_BODY_MAX, AUTHORING_TITLE_MAX};
+use super::memory::{AUTHORING_BODY_MAX, AUTHORING_TITLE_MAX, IF_HEAD_DOC};
 use crate::catalog::{Replay, ToolEffect};
 use futures::future::BoxFuture;
 use schemars::JsonSchema;
@@ -62,9 +62,7 @@ pub struct EpisodeRememberItem {
     #[schemars(description = "Agent-note Fact to revise; needs a new `idempotency_key`.")]
     pub supersedes: Option<String>,
     #[serde(default)]
-    #[schemars(
-        description = "Write only while `supersedes` is the head of its series, else the call fails with `head_moved`. Also refused when an earlier item revised that series."
-    )]
+    #[schemars(description = IF_HEAD_DOC)]
     pub if_head: bool,
 }
 
@@ -104,9 +102,7 @@ pub struct EpisodeDeriveItem {
     #[schemars(description = "Abstraction to revise; needs a new `idempotency_key`.")]
     pub supersedes: Option<String>,
     #[serde(default)]
-    #[schemars(
-        description = "Write only while `supersedes` is the head of its series, else the call fails with `head_moved`."
-    )]
+    #[schemars(description = IF_HEAD_DOC)]
     pub if_head: bool,
     #[serde(default)]
     #[schemars(description = "Text-search config, ISO 639 / BCP-47 code or 'auto'.")]

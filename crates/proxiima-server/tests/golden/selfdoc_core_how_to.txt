@@ -71,6 +71,10 @@ Use `core_record_utterance_batch` to import conversation history into one space.
 
 An `idempotency_key` names one request: the same key with the same content replays and returns the same handle; with changed content it fails with `idempotency_conflict` naming that handle; write a new version with a new key and `supersedes` (`core_remember`, `core_derive`, episode remember).
 
+## Conditional revision
+
+`if_head: true` beside `supersedes` admits the write only while the version named there is the head, the newest live version of its series. Otherwise nothing is written and `head_moved` names the head: read it before you revise it.
+
 ## Worked example: turning the wheel
 
 1. **Observe.** `core_remember(title=..., body=...)` for each distinct thing that happened → Facts `fact-a`, `fact-b`, `fact-c`. Tag consistently (domain + kind).
@@ -112,7 +116,7 @@ Reading goals uses MCP resources, not `core_goal`:
 
 `core_episode_commit` writes one episode in a call: Facts (`remember`), an optional Abstraction (`derive`), interpretation Perspectives (`stance`, each a `claim` over `subjects`) and Active Goals (`goal`). Items in the call name each other by 0-based keys: `remember:N`, `derive`, `stance:N`, `goal:N`. `derive`'s `source_handles` take Facts or Abstractions by UUID, or a `remember:N` key; a stance's `subjects` take memory UUIDs, `remember:N`, `derive` or an earlier `stance:N`; a goal's `evidence` takes a Fact or Abstraction `<uuid>`, `remember:N` or `derive`, and its `motivated_by` exact Perspective versions. `bind` links items to the call's write-act Fact by those keys; a bound item must be new, and one that replays an existing write fails the call.
 
-Each item's `idempotency_key` is unique among items of its kind and follows the rules under Idempotency; `supersedes` revises a live agent-note Fact (`remember`) or a live Abstraction (`derive`) and requires a new `idempotency_key`. Tags are stored lowercase. A stance's `confidence` defaults to 80. `model_id` omitted records the host-supplied one. `derive`'s `language` is a PostgreSQL text-search config (e.g. `german`), an ISO 639 / BCP-47 code (e.g. `de`) or `auto`; omitted, the database default. `space` applies to every item; omitted, the current owner.
+Each item's `idempotency_key` is unique among items of its kind and follows the rules under Idempotency; `supersedes` revises a live agent-note Fact (`remember`) or a live Abstraction (`derive`) and requires a new `idempotency_key`; with `if_head`, an item whose series an earlier item of the call revises is refused as invalid input. Tags are stored lowercase. A stance's `confidence` defaults to 80. `model_id` omitted records the host-supplied one. `derive`'s `language` is a PostgreSQL text-search config (e.g. `german`), an ISO 639 / BCP-47 code (e.g. `de`) or `auto`; omitted, the database default. `space` applies to every item; omitted, the current owner.
 
 ## Consolidating
 
