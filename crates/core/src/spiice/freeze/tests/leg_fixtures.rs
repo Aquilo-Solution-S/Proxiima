@@ -32,6 +32,21 @@ pub(super) static UNDELETABLE_SURFACE: SpiiceContract = erase_fixture(
     &[],
 );
 
+/// `ByOwner` with no owner column: the owner erase has no column to filter
+/// by.
+pub(super) static OWNED_WITHOUT_OWNER_COLUMN: SpiiceContract = erase_fixture(
+    &[Surface {
+        owner_column: None,
+        ..state_surface(
+            "test_spiice.thing_v1",
+            KeyShape::MemoryT { column: "t" },
+            EraseRule::ByOwner,
+            ExportRule::Rows,
+        )
+    }],
+    &[],
+);
+
 /// A bespoke leg claiming a table the spiice does not declare — the
 /// stale name that let the hand-written lists rot.
 pub(super) static BESPOKE_LEG_FOR_NOTHING: SpiiceContract = erase_fixture_at(
@@ -598,7 +613,7 @@ fn erase_legs_match_ledger_vectors() {
     #[serde(rename_all = "camelCase")]
     enum Declaration {
         Keyed([bool; 2]),
-        Owned([bool; 2]),
+        Owned([bool; 3]),
         Cascade,
         HostState,
         Retain,
@@ -628,7 +643,7 @@ fn erase_legs_match_ledger_vectors() {
         serde_json::from_str(include_str!("../../../../tests/ledger_vectors.json")).unwrap();
     let rows: Vec<Row> =
         serde_json::from_value(vectors["Proxiima.ErasureExport.classifyErase"].clone()).unwrap();
-    assert_eq!(rows.len(), 11);
+    assert_eq!(rows.len(), 15);
     let table = "fixture.surface";
     let single_home = KeyShape::MemoryT { column: "t" };
     let entity = KeyShape::EntityT { column: "t" };
@@ -637,6 +652,7 @@ fn erase_legs_match_ledger_vectors() {
         out,
     } in rows
     {
+        let mut owner_column = Some("owner_id");
         let (key, erase, bespoke, source_attributed) = match declaration {
             Declaration::Keyed([home, bespoke]) => (
                 if home { single_home } else { entity },
@@ -644,7 +660,8 @@ fn erase_legs_match_ledger_vectors() {
                 bespoke,
                 false,
             ),
-            Declaration::Owned([attributed, bespoke]) => {
+            Declaration::Owned([has_column, attributed, bespoke]) => {
+                owner_column = owner_column.filter(|_| has_column);
                 (single_home, EraseRule::ByOwner, bespoke, attributed)
             }
             Declaration::Cascade => (
@@ -671,18 +688,16 @@ fn erase_legs_match_ledger_vectors() {
             Declaration::Retain => (entity, EraseRule::Never { why: "fixture" }, false, false),
         };
         let mut surface = state_surface(table, key, erase, ExportRule::Rows);
+        surface.owner_column = owner_column;
         if source_attributed {
             surface.transfer = TransferRule::RetainAtSource { why: "fixture" };
         }
         let bespoke_tables: &[&str] = if bespoke { &[table] } else { &[] };
         let actual = match EraseLeg::derive(&surface, bespoke_tables) {
             EraseLeg::Keyed(_) => Leg::Keyed,
-            EraseLeg::Owned {
-                source_scoped: None,
-            } => Leg::OwnerOnly,
-            EraseLeg::Owned {
-                source_scoped: Some(_),
-            } => Leg::OwnerAndSource,
+            EraseLeg::Owned { source_scoped, .. } => {
+                source_scoped.map_or(Leg::OwnerOnly, |_| Leg::OwnerAndSource)
+            }
             EraseLeg::Bespoke => Leg::Bespoke,
             EraseLeg::Cascade => Leg::Cascade,
             EraseLeg::HostState => Leg::HostState,

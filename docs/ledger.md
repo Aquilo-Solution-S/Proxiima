@@ -3752,15 +3752,19 @@ stateDiagram-v2
 | keyed (yes, no) | keyed |
 | keyed (no, yes) | bespoke |
 | keyed (no, no) | unreachable |
-| owned (yes, yes) | bespoke |
-| owned (yes, no) | ownerAndSource |
-| owned (no, yes) | bespoke |
-| owned (no, no) | ownerOnly |
+| owned (yes, yes, yes) | bespoke |
+| owned (yes, yes, no) | ownerAndSource |
+| owned (yes, no, yes) | bespoke |
+| owned (yes, no, no) | ownerOnly |
+| owned (no, yes, yes) | bespoke |
+| owned (no, yes, no) | unreachable |
+| owned (no, no, yes) | bespoke |
+| owned (no, no, no) | unreachable |
 | cascade | cascade |
 | hostState | hostState |
 | retain | retained |
 
-- classify erase: A keyed erase needs a single selected home or a bespoke leg, while generated owner erase narrows by source only for source-attributable surfaces.
+- classify erase: A keyed erase needs a single selected home or a bespoke leg and an owned erase needs an owner column or a bespoke leg, while generated owner erase narrows by source only for source-attributable surfaces.
 
 | transfer declaration | classify transfer |
 | --- | --- |
@@ -3906,6 +3910,10 @@ stateDiagram-v2
 ✓ **content route matches engine verdict**: For every valid decision, `contentRouteOutcome` matches `contentEraseVerdict` one-to-one with no automatic retry.
 
 `∀ (moves : Proxiima.ErasureExport.OwnerMovesSince) (newest : Proxiima.ErasureExport.NewestOwnWrite), have decision := match moves with | Proxiima.ErasureExport.OwnerMovesSince.unchanged => Proxiima.ErasureExport.DecisionMoveState.matchesStore | Proxiima.ErasureExport.OwnerMovesSince.changed => Proxiima.ErasureExport.DecisionMoveState.stale; (Proxiima.ErasureExport.contentRouteOutcome decision newest = Proxiima.ErasureExport.ContentRouteOutcome.erased ↔ Proxiima.ErasureExport.contentEraseVerdict newest moves = Proxiima.ErasureExport.ContentEraseVerdict.erase) ∧ (Proxiima.ErasureExport.contentRouteOutcome decision newest = Proxiima.ErasureExport.ContentRouteOutcome.writtenAfterCutoff ↔ Proxiima.ErasureExport.contentEraseVerdict newest moves = Proxiima.ErasureExport.ContentEraseVerdict.refuseWrittenAfterCutoff) ∧ (Proxiima.ErasureExport.contentRouteOutcome decision newest = Proxiima.ErasureExport.ContentRouteOutcome.movedSinceDecision ↔ Proxiima.ErasureExport.contentEraseVerdict newest moves = Proxiima.ErasureExport.ContentEraseVerdict.refuseSeriesMoved)`
+
+✓ **an owned erase without an owner column is unreachable**: #909: without an owner column, an owned erase that no bespoke leg claims has no leg.
+
+`∀ (sourceAttributed : Bool), Proxiima.ErasureExport.classifyErase (Proxiima.ErasureExport.EraseDeclaration.owned false sourceAttributed false) = Proxiima.ErasureExport.EraseLeg.unreachable`
 
 ✓ **stores follows its rules**: `stores` is the three rules it lists, not a fourth: a named pin is kept as `admitSource` keeps it, a copied one where `pinAdmissionWitness` asks for the captured pin it holds, and an imported one unless `importEndpoint` refuses it.
 
