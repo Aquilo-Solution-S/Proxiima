@@ -59,7 +59,9 @@ const OUTPUT_SCHEMA_URL: &str = "https://proxiima.test/core-fact-output.json";
 /// 34,470 when `core_recall` says its question search leaves out schemas
 /// declared out of recall, such as conversation turns, prose trimmed.
 /// 34,480 when `core_search_memories` names a listing's larger page maximum.
-const TOOLS_LIST_BUDGET: usize = 34_480;
+/// 35,125 when the five inputs that take `supersedes` added `if_head`, one
+/// line for all, the teaching in `proxiima://how-to`.
+const TOOLS_LIST_BUDGET: usize = 35_125;
 
 #[test]
 fn an_explicit_object_root_constrains_every_union_branch() {
