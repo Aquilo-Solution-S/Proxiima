@@ -1,4 +1,5 @@
 import Proxiima.Memory
+import Proxiima.Query
 
 /-! # Search -/
 
@@ -40,6 +41,15 @@ lists a whole window takes a few pages, not one per `pageSizeMax` rows.
 
 /-- The maximum number of memories in one page of a queryless recency listing. -/
 def listingPageSizeMax : Nat := 1000
+
+/-- The most conversation turns a search answers apart from the memories. -/
+def conversationHitsMax : Nat := 8
+
+/-- The most conversation turns a recall answers apart from its sketches. -/
+def recallConversationsMax : Nat := 3
+
+/-- Turns read for each one shown, so that copies are merged before the list is cut. -/
+def copiesReadPerHit : Nat := 4
 
 /-!
 ## Why `spacesMax` bounds a list and not a reader
@@ -286,6 +296,16 @@ def vectorSchemaEligible : (kindEligible : Bool) → VectorSchema → Bool
 theorem excluded_schema_never_ranked (kindEligible : Bool) :
     vectorSchemaEligible kindEligible .excluded = false := by
   cases kindEligible <;> decide
+
+/-- How the statement for the memories sees the turns' schema. -/
+def turnVector : Proxiima.Query.TurnPlace → VectorSchema
+  | .memories => .participating
+  | .conversations | .absent => .excluded
+
+/-- Turns that stand apart spend no candidate place of the memories, so the number of stored turns cannot move a note. -/
+theorem ranked_turn_spends_no_candidate (kindEligible admitted continuation : Bool) :
+    vectorSchemaEligible kindEligible (turnVector (Proxiima.Query.turnPlace true false admitted continuation)) = false := by
+  cases kindEligible <;> cases admitted <;> cases continuation <;> decide
 
 /-- An unlabelled vector cannot bypass a known kind mismatch. -/
 theorem excluded_kind_never_ranked (schema : VectorSchema) :
