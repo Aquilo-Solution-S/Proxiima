@@ -498,6 +498,25 @@ impl Engine {
         })
     }
 
+    /// [`UnitOfWork::replay_or`] for a write of its own. Only a replay is
+    /// committed.
+    pub(crate) async fn replay_or<E: From<ProtocolError>>(
+        &self,
+        authz: &AuthzContext,
+        owner: &OwnerId,
+        kind: MemoryKind,
+        request: Option<&crate::RequestKey>,
+        refusal: E,
+    ) -> Result<crate::DerivedMemoryOutcome, E> {
+        let mut unit = self.unit_of_work(authz).await?;
+        let replay = unit.replay_or(owner, kind, request, refusal).await?;
+        // The commit reads the caller's stored role again, so a removed
+        // member gets no replay. A conflict is answered without it, as the
+        // conflict of an ordinary write is.
+        unit.commit().await?;
+        Ok(replay)
+    }
+
     /// Open a unit under the host's system authority.
     ///
     /// It admits exactly one verb, [`UnitOfWork::erase_own_series`]: the
@@ -826,6 +845,55 @@ impl<'a> UnitOfWork<'a> {
             .ok_or_else(|| ProtocolError::internal("unit of work session missing after begin"))?;
         self.poisoned = true;
         Ok((session, MutationLatch(&mut self.poisoned)))
+    }
+
+    /// Answer a keyed write that was refused with `refusal`: with the first
+    /// call's answer when `owner`'s request ledger holds `request`, else with
+    /// the refusal. A repeat must replay whatever has happened since to the
+    /// memories it names, and the write reads those before storage judges the
+    /// key. Asked after the write, so a key claimed meanwhile counts.
+    ///
+    /// The refusal also stands for a caller who may not write `kind` on
+    /// `owner`, and when the unit can no longer be read. The unit then knows
+    /// the kind of a forgotten replay, as it does after its own writes.
+    pub(crate) async fn replay_or<E: From<ProtocolError>>(
+        &mut self,
+        owner: &OwnerId,
+        kind: MemoryKind,
+        request: Option<&crate::RequestKey>,
+        refusal: E,
+    ) -> Result<crate::DerivedMemoryOutcome, E> {
+        let Some(request) = request else {
+            return Err(refusal);
+        };
+        let authz = self.authz()?;
+        let Ok(permit) = self
+            .engine
+            .authorize_write(authz, owner, kind, Naming::Committed)
+            .await
+        else {
+            return Err(refusal);
+        };
+        let request = request.clone().in_space(permit.key_space());
+        let Ok(session) = self.ensure_session().await else {
+            return Err(refusal);
+        };
+        let read = session
+            .replayed_request(&request, permit.owner_write_permit())
+            .await;
+        match read {
+            Ok(Some(replay)) => {
+                if replay.forgotten {
+                    self.replayed_forgotten
+                        .push((replay.memory_id, kind.entity_kind()));
+                }
+                Ok(replay.into())
+            }
+            Err(conflict @ crate::storage::StorageError::IdempotencyConflict { .. }) => {
+                Err(super::memory_authoring::map_derived_storage_error(conflict).into())
+            }
+            Ok(None) | Err(_) => Err(refusal),
+        }
     }
 
     /// Append a typed derived row in this transaction, inferring its phase from readable origins.

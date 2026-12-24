@@ -1,9 +1,10 @@
+use super::super::memory_spaces::ResolvedMemorySpace;
 use super::{AUTHORING_BODY_MAX, AUTHORING_TITLE_MAX};
 use crate::catalog::validate_trimmed_len;
 use crate::catalog::{Replay, ToolEffect};
 use crate::protocol::tool as protocol_tool;
 use crate::verbs::fact_ingest::{FactWriteCommand, InlineCitedObjectDraft};
-use crate::{MemoryId, RevisedVersion, Tool, ToolCtx, ToolError};
+use crate::{MemoryId, MemoryKind, RevisedVersion, Tool, ToolCtx, ToolError};
 use crate::{SchemaId, SchemaVersion, canonical_json_bytes};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -128,7 +129,7 @@ impl Tool for RememberTool {
         args: RememberArgs,
     ) -> futures::future::BoxFuture<'static, Result<RememberOutput, ToolError>> {
         Box::pin(async move {
-            let prepared = prepare_note_write(
+            let note = parse_note_write(
                 &ctx,
                 NoteWriteInput {
                     title: &args.title,
@@ -141,15 +142,35 @@ impl Tool for RememberTool {
                     observed_at: args.observed_at.as_deref(),
                     language: args.language.as_deref(),
                 },
-            )
-            .await?;
-            let outcome = execute_note_write(&ctx, prepared).await?;
-            Ok(RememberOutput {
-                handle: outcome.memory_id.into_inner().to_string(),
-                idempotent_replay: outcome.idempotent_replay,
-                forgotten: outcome.forgotten,
-                superseded: outcome.displaced.map(|head| head.into_inner().to_string()),
-            })
+            )?;
+            let authz = note.authz.clone();
+            let owner = note.space.owner;
+            let request = note.request.clone();
+            let written = async {
+                let prepared = prepare_note_write(&ctx, note).await?;
+                execute_note_write(&ctx, prepared).await
+            }
+            .await;
+            match written {
+                Ok(outcome) => Ok(RememberOutput {
+                    handle: outcome.memory_id.into_inner().to_string(),
+                    idempotent_replay: outcome.idempotent_replay,
+                    forgotten: outcome.forgotten,
+                    superseded: outcome.displaced.map(|head| head.into_inner().to_string()),
+                }),
+                Err(refusal) => {
+                    let replay = ctx
+                        .engine()
+                        .replay_or(&authz, &owner, MemoryKind::Fact, request.as_ref(), refusal)
+                        .await?;
+                    Ok(RememberOutput {
+                        handle: replay.memory_id.into_inner().to_string(),
+                        idempotent_replay: true,
+                        forgotten: replay.forgotten,
+                        superseded: None,
+                    })
+                }
+            }
         })
     }
 }
@@ -176,23 +197,92 @@ pub(crate) struct PreparedNoteWrite {
     pub citation: Option<RememberCitation>,
 }
 
-/// Validate and assemble one agent-note write for remember or episode.
-pub(crate) async fn prepare_note_write(
+/// One agent-note write as its arguments alone say it.
+pub(crate) struct ParsedNote<'a> {
+    pub space: ResolvedMemorySpace,
+    pub authz: crate::AuthzContext,
+    title: &'a str,
+    body: &'a str,
+    tags: Vec<String>,
+    /// What the request ledger judges; `None` without an `idempotency_key`.
+    pub request: Option<crate::RequestKey>,
+    supersedes: Option<RevisedVersion>,
+    citation: Option<RememberCitation>,
+    observed_at: Option<&'a str>,
+    language: Option<&'a str>,
+}
+
+/// Validate one agent-note write for remember or episode. It reads no memory,
+/// so the request key is known whatever has happened to the ones it names.
+pub(crate) fn parse_note_write<'a>(
     ctx: &ToolCtx,
-    input: NoteWriteInput<'_>,
-) -> Result<PreparedNoteWrite, ToolError> {
+    input: NoteWriteInput<'a>,
+) -> Result<ParsedNote<'a>, ToolError> {
     let title = validate_trimmed_len("title", input.title, AUTHORING_TITLE_MAX)?;
     let body = validate_trimmed_len("body", input.body, AUTHORING_BODY_MAX)?;
-    let idempotency_key = input.idempotency_key;
     let (space, authz) = super::super::memory_spaces::resolve_space_for_write(ctx, input.space)?;
     let tags = normalize_tags(input.tags)?;
 
+    let request = input
+        .idempotency_key
+        .map(|key| {
+            let mut fp = crate::ContentFingerprint::builder(crate::KeyScope::Note)
+                .text("title", title)
+                .text("body", body)
+                .tags(tags.iter().map(String::as_str));
+            fp = match &input.citation {
+                None => fp.absent_bytes("citation"),
+                Some(citation) => fingerprint_citation(fp, citation)?,
+            };
+            fp = fingerprint_revised_version(fp, input.supersedes);
+            Ok::<_, ToolError>(crate::RequestKey::new(
+                crate::KeyScope::Note,
+                key,
+                fp.build(),
+            ))
+        })
+        .transpose()?;
+
+    Ok(ParsedNote {
+        space,
+        authz,
+        title,
+        body,
+        tags,
+        request,
+        supersedes: input.supersedes,
+        citation: input.citation,
+        observed_at: input.observed_at,
+        language: input.language,
+    })
+}
+
+/// Assemble the write of a parsed note, reading the version it revises.
+pub(crate) async fn prepare_note_write(
+    ctx: &ToolCtx,
+    note: ParsedNote<'_>,
+) -> Result<PreparedNoteWrite, ToolError> {
+    let ParsedNote {
+        space,
+        authz,
+        title,
+        body,
+        tags,
+        request,
+        supersedes,
+        citation,
+        observed_at,
+        language,
+    } = note;
+    let idempotency_key = request
+        .as_ref()
+        .map(|request| request.key().as_str().to_owned());
     let (note_id, series_handle) = resolve_note_identity(
         ctx,
         &authz,
         space.owner,
-        idempotency_key.as_ref().map(crate::IdempotencyKey::as_str),
-        input.supersedes.map(RevisedVersion::memory_id),
+        idempotency_key.as_deref(),
+        supersedes.map(RevisedVersion::memory_id),
     )
     .await?;
 
@@ -200,15 +290,13 @@ pub(crate) async fn prepare_note_write(
         note_id,
         title: title.to_string(),
         body: body.to_string(),
-        tags: tags.clone(),
-        idempotency_key: idempotency_key.as_ref().map(|key| key.as_str().to_owned()),
+        tags,
+        idempotency_key,
     };
-    let occurred_at = super::util::parse_observed_at(input.observed_at)?;
-    let lexical_language = crate::lexical_language::resolve_lexical_language(
-        input.language,
-        &format!("{title}\n{body}"),
-    )
-    .map_err(|err| ToolError::InvalidInput(err.to_string()))?;
+    let occurred_at = super::util::parse_observed_at(observed_at)?;
+    let lexical_language =
+        crate::lexical_language::resolve_lexical_language(language, &format!("{title}\n{body}"))
+            .map_err(|err| ToolError::InvalidInput(err.to_string()))?;
 
     let mut draft = FactWriteCommand {
         occurred_at,
@@ -219,22 +307,9 @@ pub(crate) async fn prepare_note_write(
         draft = draft.with_handle(Some(series));
     }
 
-    if let Some(key) = idempotency_key {
-        let mut fp = crate::ContentFingerprint::builder(crate::KeyScope::Note)
-            .text("title", title)
-            .text("body", body)
-            .tags(tags.iter().map(String::as_str));
-        fp = match &input.citation {
-            None => fp.absent_bytes("citation"),
-            Some(citation) => fingerprint_citation(fp, citation)?,
-        };
-        fp = fingerprint_revised_version(fp, input.supersedes);
-        draft = draft.request_key(crate::RequestKey::new(
-            crate::KeyScope::Note,
-            key,
-            fp.build(),
-        ));
-    } else if input.supersedes.is_some() {
+    if let Some(request) = request {
+        draft = draft.request_key(request);
+    } else if supersedes.is_some() {
         return Err(ToolError::InvalidInput(
             "supersedes requires a new idempotency_key".into(),
         ));
@@ -243,9 +318,9 @@ pub(crate) async fn prepare_note_write(
     Ok(PreparedNoteWrite {
         authz,
         draft,
-        required_head: input.supersedes.and_then(RevisedVersion::required_head),
+        required_head: supersedes.and_then(RevisedVersion::required_head),
         payload,
-        citation: input.citation,
+        citation,
     })
 }
 

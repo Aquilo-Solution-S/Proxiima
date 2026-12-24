@@ -736,6 +736,15 @@ impl WriteSession for PgWriteSession {
         })
     }
 
+    async fn replayed_request(
+        &mut self,
+        request: &proxiima_core::RequestKey,
+        permit: &OwnerWritePermit,
+    ) -> Result<Option<AuthorDerivedOutcome>, StorageError> {
+        self.keep_membership_needs(permit);
+        verbs::derive_append::stored_replay_in_tx(self.tx_mut()?, permit.owner(), request).await
+    }
+
     /// Check the permit before probing replay on this session’s transaction.
     async fn resolve_goal_replay(
         &mut self,
