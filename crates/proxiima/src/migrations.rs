@@ -623,11 +623,10 @@ pub enum PendingMigration {
 
 /// Pending embedded SQL and core definitions, applying nothing.
 ///
-/// `sources` is what `spiices` is to [`run_core_and_spiice_migrations`]; core
-/// is always first. Core's adoption of a previous-head ledger, its migrations
-/// and its definitions come first, then each source's migrations, with
-/// pending schema evolutions placed where a run applies them. Inside a ledger
-/// the run walks
+/// `sources` are the spiice and host migrators. Core is not among them and is
+/// always first: its adoption of a previous-head ledger, its migrations and
+/// its definitions come before each source's migrations, with pending schema
+/// evolutions placed where a run applies them. Inside a ledger the run walks
 /// the migrator (ascending by version for `sqlx::migrate!`). It follows the
 /// runner's rules, from the runner's helpers:
 ///

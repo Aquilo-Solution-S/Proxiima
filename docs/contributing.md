@@ -97,6 +97,9 @@ cargo clippy --workspace --all-targets --locked
 cargo nextest run --workspace --all-targets --all-features --locked
 cargo nextest run -p proxiima-mcp --all-targets --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked
+# Default features, one package at a time: a workspace build unifies features.
+cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[].name' \
+  | RUSTDOCFLAGS="-D warnings" xargs -I{} cargo doc -p {} --no-deps --locked
 cargo test --doc --workspace --all-features --locked
 (cd lean && lake build && lake exe ledger check)
 python3 scripts/check-migrations.py --self-test
