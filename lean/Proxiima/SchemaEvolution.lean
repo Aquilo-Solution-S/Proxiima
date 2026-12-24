@@ -142,7 +142,7 @@ inductive RebuildPart where
   | discardObsoleteVectorsAndClaims
   deriving DecidableEq
 
-/-- Generated payload state is rebuilt and embedding spaces follow the mapping without carrying old vectors or claims. Host vector publication and this rebuild serialize on the admission tables. A publication that follows the rebuild must still match the live schema before it commits its head. -/
+/-- Generated payload state is rebuilt and embedding spaces follow the mapping without carrying old vectors or claims. A memory keeps the search projection of its current schema and no other: the source schema's row goes also where the target has no projection or no table. Host vector publication and this rebuild serialize on the admission tables. A publication that follows the rebuild must still match the live schema before it commits its head. -/
 def rebuildParts : List RebuildPart :=
   [.projections, .sketches, .embeddingJobsForMappedSpaces, .discardObsoleteVectorsAndClaims]
 

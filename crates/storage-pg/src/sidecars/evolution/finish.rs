@@ -317,13 +317,7 @@ async fn remove_source_sidecars(
         let proxiima_core::spiice::KeyShape::MemoryT { column } = surface.key else {
             return Err(refused("source sidecar lacks a declared Memory key"));
         };
-        let table = PgIdent::table(&table)?;
-        let column = PgIdent::column(column)?;
-        sqlx::query(delete_by_key_sql(&table, &column))
-            .bind(memories)
-            .execute(&mut **tx)
-            .await
-            .map_err(map_err)?;
+        delete_rows(tx, &table, column, memories).await?;
     }
     Ok(())
 }
@@ -392,25 +386,35 @@ async fn remove_goal_sidecars(
             let proxiima_core::spiice::KeyShape::GoalT { column } = surface.key else {
                 continue;
             };
-            let table = PgIdent::table(surface.table)?;
-            let column = PgIdent::column(column)?;
-            sqlx::query(delete_by_key_sql(&table, &column))
-                .bind(&ids)
-                .execute(&mut **tx)
-                .await
-                .map_err(map_err)?;
+            delete_rows(tx, surface.table, column, &ids).await?;
         }
     }
     Ok(())
 }
 
-fn delete_by_key_sql(table: &PgIdent, column: &PgIdent) -> SqlText {
+/// Delete the source rows keyed by `ids`. A migration between two pending
+/// steps can have dropped the table of the first, and its rows with it.
+async fn delete_rows(
+    tx: &mut Transaction<'_, Postgres>,
+    table: &str,
+    column: &str,
+    ids: &[Uuid],
+) -> Result<(), StorageError> {
+    let table = PgIdent::table(table)?;
+    if !super::table_exists(tx, &table).await? {
+        return Ok(());
+    }
     let mut sql = SqlText::new("DELETE FROM ");
-    sql.push_ident(table)
+    sql.push_ident(&table)
         .push(" WHERE ")
-        .push_ident(column)
+        .push_ident(&PgIdent::column(column)?)
         .push("=ANY($1::uuid[])");
-    sql
+    sqlx::query(sql)
+        .bind(ids)
+        .execute(&mut **tx)
+        .await
+        .map_err(map_err)?;
+    Ok(())
 }
 
 #[cfg(test)]

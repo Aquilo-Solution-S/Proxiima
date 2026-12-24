@@ -262,6 +262,9 @@ The ordinary schema lists contain the target types. Intermediate types stay in
 the migration codecs. Registry freeze checks that the declarations, typed
 sidecars, executable steps, and dependency graph agree. A Fact without a table
 has no codec to bind: its memory reaches the transformation without a payload.
+Declare a target without a table only when its payload type has none. A step
+that leaves out the table of its payload type is refused before it changes a
+row ([`factPayloadWrite`](ledger.md#payloads)).
 
 The transformation receives `MigrationInput` and a `MigrationPlan`. It reads
 typed source payloads and stages typed targets; core owns the transaction.
@@ -287,9 +290,33 @@ owner's mapping only for a target already referenced by its input records.
 The migration changes persisted representation without admitting another
 business occurrence. Previously captured publication bytes remain unchanged.
 Search projections and sketches are rebuilt; obsolete embeddings are discarded
-and existing embedding spaces are queued again. Run the composed host's
+and existing embedding spaces are queued again. When the target schema is not
+searchable, the old projection row goes and none follows it. Run the composed host's
 dedicated migration command before starting the new serving composition.
 Serving reads the completed target representation and validates completion.
+
+An evolution empties the source schema's memory table and leaves the table
+itself. A host refuses to start while a memory table that no active or retired
+schema registers still has its triggers. So the release that carries the
+evolution also drops the table, whether the target has another table or none:
+
+1. The migration `after_migration` names runs first. It creates the target's
+   table, if there is one, and leaves the old table alone.
+2. The evolution moves the stored rows.
+3. A migration with a higher version drops what is left, in this order:
+
+```sql
+DROP TRIGGER memory_declares_my_spiice_document_filed_v1 ON proxiima_core.memory;
+DROP TABLE my_spiice.document_filed_v1;
+DELETE FROM proxiima_core.spiice_surface
+ WHERE table_name = 'my_spiice.document_filed_v1';
+```
+
+`install_sidecar` put that trigger on the core table and named it
+`memory_declares_<schema>_<table>`, so it does not go with the table. A table
+with its own owner column that does not follow its memory has no such trigger;
+use `DROP TRIGGER IF EXISTS` there. Keep a table another registered schema
+still stores in.
 
 For a removed Fact, put a `RetiredFactContract` in the contract's
 `retired_facts` slice and remove its type from the active schema lists.

@@ -172,6 +172,8 @@ pub(crate) struct MemoryTarget {
     pub id: Uuid,
     pub series: Uuid,
     pub payload: SidecarPayload,
+    /// The payload type's own `sidecar_table()`.
+    pub payload_table: Option<&'static str>,
     pub ingest_key: Option<String>,
     pub pins: MigrationPins,
 }
@@ -281,6 +283,7 @@ impl MigrationPlan {
         &mut self,
         source: &MigrationMemory,
         payload: SidecarPayload,
+        payload_table: Option<&'static str>,
         key: Option<String>,
         placement: MigrationPlacement,
         pins: MigrationPins,
@@ -291,6 +294,7 @@ impl MigrationPlan {
             id,
             series,
             payload,
+            payload_table,
             ingest_key: key,
             pins,
         });
@@ -324,7 +328,14 @@ impl MigrationPlan {
                     .ingest_key
                     .map(|receipt| evolved_receipt(stored, receipt))
             });
-        self.memory(source, SidecarPayload::fact(payload), key, placement, pins)
+        self.memory(
+            source,
+            SidecarPayload::fact(payload),
+            P::sidecar_table(),
+            key,
+            placement,
+            pins,
+        )
     }
     /// # Errors
     ///
@@ -342,6 +353,7 @@ impl MigrationPlan {
         self.memory(
             source,
             SidecarPayload::abstraction(payload),
+            Some(P::sidecar_table()),
             None,
             placement,
             pins,
@@ -363,6 +375,7 @@ impl MigrationPlan {
         self.memory(
             source,
             SidecarPayload::perspective(payload),
+            Some(P::sidecar_table()),
             None,
             placement,
             pins,

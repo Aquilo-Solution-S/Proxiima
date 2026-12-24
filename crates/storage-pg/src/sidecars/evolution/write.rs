@@ -1,15 +1,20 @@
 use std::collections::HashMap;
 
-use proxiima_core::verbs::schema::PayloadKind;
+use proxiima_core::spiice::PROJECTION_MEMORY_COLUMN;
 use proxiima_core::{MemoryId, PgIdent, SqlText, StorageError};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
+use super::plan::MemoryTarget;
 use super::target_rows;
 use super::{MigrationInput, MigrationPlan, PgSchemaEvolution, refused};
 use crate::error::map_err;
 use crate::pg_enums::{PgMemoryKind, PgSketchKind};
 use crate::sidecars::{PgSidecarEntry, PgSidecarRegistryFrozen};
+
+/// A memory target and the registration its typed row goes through, `None`
+/// for a Fact without a table.
+type MemoryWrite<'a> = (&'a MemoryTarget, Option<&'a PgSidecarEntry>);
 
 /// Materialize one owner's target records after the authority rows for the
 /// plan have been installed in the current transaction.
@@ -19,11 +24,12 @@ pub(super) async fn targets(
     tx: &mut Transaction<'_, Postgres>,
     input: &MigrationInput,
     plan: &MigrationPlan,
+    memories: &[MemoryWrite<'_>],
 ) -> Result<(), StorageError> {
     materialize_memory_heads(tx, input, plan).await?;
     materialize_goal_heads(tx, &registry.goal_heads, input, plan).await?;
 
-    memory_targets(registry, program, tx, input, plan).await?;
+    memory_targets(registry, program, tx, input, memories).await?;
     goal_targets(registry, program, tx, input, plan).await?;
 
     let mut blobs: Vec<_> = plan.blobs.iter().collect();
@@ -39,19 +45,17 @@ async fn memory_targets(
     program: &PgSchemaEvolution,
     tx: &mut Transaction<'_, Postgres>,
     input: &MigrationInput,
-    plan: &MigrationPlan,
+    memories: &[MemoryWrite<'_>],
 ) -> Result<(), StorageError> {
-    let mut memories: Vec<_> = plan.memories.iter().collect();
-    memories.sort_by_key(|target| target.id);
-    for target in memories {
-        let entry = memory_entry(registry, program, &target.payload)?;
+    let projection_table = existing_projection_table(tx, program).await?;
+    for &(target, entry) in memories {
         let tables: Vec<_> = entry
             .iter()
             .map(|entry| entry.sidecar_table.clone())
             .collect();
         target_rows::memory(tx, target, &tables).await?;
         if target.id == target.source.id().into_inner() {
-            remove_replaced_memory_sidecars(tx, registry, program, target).await?;
+            remove_source_rows(tx, registry, program, target, projection_table.as_ref()).await?;
         }
         if let Some(entry) = entry {
             memory_sidecar(registry, tx, target, entry).await?;
@@ -78,20 +82,12 @@ async fn memory_targets(
 async fn memory_sidecar(
     registry: &PgSidecarRegistryFrozen,
     tx: &mut Transaction<'_, Postgres>,
-    target: &super::plan::MemoryTarget,
+    target: &MemoryTarget,
     entry: &PgSidecarEntry,
 ) -> Result<(), StorageError> {
     registry
         .insert_migration_memory_sidecar_entry(tx, MemoryId::new(target.id), &target.payload, entry)
         .await?;
-    // `Proxiima.SchemaEvolution.rebuildParts`.
-    remove_stale_projection(
-        tx,
-        target.id,
-        target.payload.schema_id.as_str(),
-        entry.projection_table.as_deref(),
-    )
-    .await?;
     // Forget keeps the typed sidecar for restore, but its derived search
     // projection is intentionally absent.  Do not recreate that state
     // while replaying the forgotten source row into a new schema.
@@ -129,7 +125,8 @@ async fn goal_targets(
         let follows = successors.follows_of(input, &[target.source.id().into_inner()], target)?;
         target_rows::goal(tx, target, &prerequisites, follows).await?;
         if let Some(payload) = target.payload.sidecar_payload.as_ref() {
-            let entry = registered_entry(registry, program, payload).ok_or_else(no_entry)?;
+            let entry = registered_entry(registry, program, payload)
+                .ok_or_else(|| refused("migration Goal target has no typed sidecar entry"))?;
             registry
                 .insert_migration_goal_sidecar_entry(
                     tx,
@@ -363,34 +360,37 @@ fn goal_head_t(plan: &MigrationPlan, handle: Uuid) -> Result<Uuid, StorageError>
         .ok_or_else(|| refused("Goal target series has no target row"))
 }
 
-/// The registration a memory target's typed row goes through, or `None` for
-/// a Fact this step declares without a table. The step's own declaration
-/// decides, because a target a later step consumes is not composed.
-fn memory_entry<'a>(
+/// Every memory target with the registration it is written through, in id
+/// order.
+///
+/// The payload type decides whether a target has a table, not the step's
+/// declaration: a target a later step consumes is not composed, so nothing
+/// else compares the two.
+pub(super) fn memory_writes<'a>(
     registry: &'a PgSidecarRegistryFrozen,
     program: &'a PgSchemaEvolution,
-    payload: &proxiima_core::SidecarPayload,
-) -> Result<Option<&'a PgSidecarEntry>, StorageError> {
+    plan: &'a MigrationPlan,
+) -> Result<Vec<MemoryWrite<'a>>, StorageError> {
     // `Proxiima.Payloads.factPayloadWrite`.
-    if let Some(entry) = registered_entry(registry, program, payload) {
-        return Ok(Some(entry));
-    }
-    let without_table = program.declaration.targets.iter().any(|schema| {
-        schema.kind == PayloadKind::Fact
-            && schema.kind == payload.kind
-            && schema.schema_id() == payload.schema_id
-            && schema.schema_version() == payload.schema_version
-            && schema.sidecar_table.is_none()
-    });
-    if without_table {
-        Ok(None)
-    } else {
-        Err(no_entry())
-    }
-}
-
-fn no_entry() -> StorageError {
-    refused("migration target has no typed sidecar entry")
+    let mut writes = plan
+        .memories
+        .iter()
+        .map(|target| {
+            let entry = registered_entry(registry, program, &target.payload);
+            match (entry, target.payload_table) {
+                (None, Some(table)) => Err(refused(format!(
+                    "evolution {} declares no table for its target {}, but the payload type \
+                     stores its fields in {table}: name the table in the target's \
+                     SchemaContract and add the type to the step's PgMigrationSchemas",
+                    program.declaration.id,
+                    target.payload.schema_id.as_str(),
+                ))),
+                (entry, _) => Ok((target, entry)),
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    writes.sort_by_key(|(target, _)| target.id);
+    Ok(writes)
 }
 
 fn registered_entry<'a>(
@@ -450,11 +450,15 @@ fn delete_where_eq(table: &PgIdent, column: &PgIdent) -> SqlText {
     sql
 }
 
-async fn remove_replaced_memory_sidecars(
+/// Remove what a retained memory holds under its source schema: its typed rows
+/// and its search projection. The target's own rows are written after it.
+/// A memory that gets a new id loses both with its old row.
+async fn remove_source_rows(
     tx: &mut Transaction<'_, Postgres>,
     registry: &PgSidecarRegistryFrozen,
     program: &PgSchemaEvolution,
-    target: &super::plan::MemoryTarget,
+    target: &MemoryTarget,
+    projection_table: Option<&PgIdent>,
 ) -> Result<(), StorageError> {
     for table in &target.source.row.sidecar_tables {
         let table = PgIdent::table(table)?;
@@ -477,29 +481,29 @@ async fn remove_replaced_memory_sidecars(
             .await
             .map_err(map_err)?;
     }
+    // `Proxiima.SchemaEvolution.rebuildParts`.
+    if let Some(table) = projection_table {
+        let column = PgIdent::column(PROJECTION_MEMORY_COLUMN)?;
+        sqlx::query(delete_where_eq(table, &column))
+            .bind(target.id)
+            .execute(&mut **tx)
+            .await
+            .map_err(map_err)?;
+    }
     Ok(())
 }
 
-async fn remove_stale_projection(
+/// The spiice's projection table, or `None` while the migration that creates
+/// it is still ahead of this step.
+async fn existing_projection_table(
     tx: &mut Transaction<'_, Postgres>,
-    memory_id: Uuid,
-    schema_id: &str,
-    projection_table: Option<&str>,
-) -> Result<(), StorageError> {
-    let Some(projection_table) = projection_table else {
-        return Ok(());
+    program: &PgSchemaEvolution,
+) -> Result<Option<PgIdent>, StorageError> {
+    let Some(table) = program.projection_table else {
+        return Ok(None);
     };
-    let table = PgIdent::table(projection_table)?;
-    let mut sql = SqlText::new("DELETE FROM ");
-    sql.push_ident(&table)
-        .push(" WHERE memory_id=$1 AND schema_id<>$2");
-    sqlx::query(sql)
-        .bind(memory_id)
-        .bind(schema_id)
-        .execute(&mut **tx)
-        .await
-        .map_err(map_err)?;
-    Ok(())
+    let table = PgIdent::table(table)?;
+    Ok(super::table_exists(tx, &table).await?.then_some(table))
 }
 
 #[cfg(test)]
