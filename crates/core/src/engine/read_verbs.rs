@@ -12,7 +12,7 @@ use crate::storage_ports::ReadVerbStoragePorts;
 use crate::storage_ports::other_stores::ReadAt;
 use crate::verbs::query::{
     FactCitationReadback, FactCitations, MAX_RELEVANCE_SEARCH_DEPTH, MemorySearchRequest,
-    MemorySearchResult, SearchCursor, SearchMode, SearchOrder,
+    MemorySearchResult, SearchCursor, SearchMode, SearchOrder, SearchTimeBasis,
 };
 use crate::verbs::schema::{MemorySearchProjection, payload_entity_kind};
 use crate::{MemoryId, OwnerId, SchemaId, SchemaVersion};
@@ -742,11 +742,38 @@ impl Engine {
     }
 }
 
+/// The filter for one conversation narrows Facts only
+/// (`Proxiima.Query.acceptsExactFilter`,
+/// `Proxiima.Query.a_conversation_selects_only_facts`), on the one listing
+/// that reads it.
+fn validate_conversation_listing(search: &MemorySearchRequest) -> Result<(), ProtocolError> {
+    if search.conversation.is_none() {
+        return Ok(());
+    }
+    if search.kind != Some(crate::EntityKind::Fact) {
+        return Err(ProtocolError::invalid_argument(
+            "conversation",
+            "requires kind Fact",
+        ));
+    }
+    if search.query.is_some()
+        || search.time_basis != SearchTimeBasis::Observed
+        || search.after.is_some()
+        || search.skip > 0
+    {
+        return Err(ProtocolError::invalid_argument(
+            "conversation",
+            "a conversation is a listing on the observation clock, paged by its own position",
+        ));
+    }
+    Ok(())
+}
+
 /// Admission check for caller-supplied search knobs, shared by every
 /// entry into the search verb: bounds, the cursor/order pairing, and
 /// the modes each knob is meaningful in. Storage re-validates the
 /// cursor/order pairing as defense in depth for direct port callers.
-fn validate_search_request(search: &MemorySearchRequest) -> Result<(), ProtocolError> {
+pub(super) fn validate_search_request(search: &MemorySearchRequest) -> Result<(), ProtocolError> {
     search
         .time_basis
         .search_kind(search.kind)
@@ -783,6 +810,7 @@ fn validate_search_request(search: &MemorySearchRequest) -> Result<(), ProtocolE
             ));
         }
     }
+    validate_conversation_listing(search)?;
     if search.skip > 0 {
         if search.query.is_some() {
             return Err(ProtocolError::invalid_argument(
@@ -863,7 +891,7 @@ pub(in crate::engine) async fn search_authorized(
         }
         err => SearchReadError::Protocol(storage_error("search_memories", &err)),
     })?;
-    let memories = page.results;
+    let mut memories = page.results;
 
     let identities = memories
         .iter()
@@ -888,6 +916,13 @@ pub(in crate::engine) async fn search_authorized(
         .await
         .map_err(|err| storage_error("load_memory_graph_payloads", &err))?
     };
+    // A memory forgotten since the search has no payload row, and leaves the
+    // page as it would have left the search.
+    let stored = payloads
+        .iter()
+        .map(|payload| payload.memory_id)
+        .collect::<std::collections::HashSet<_>>();
+    memories.retain(|row| stored.contains(&row.memory_id));
     let facts = memories
         .iter()
         .filter(|row| row.kind == crate::EntityKind::Fact)

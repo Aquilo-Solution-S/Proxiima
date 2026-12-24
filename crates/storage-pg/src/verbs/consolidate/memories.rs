@@ -149,14 +149,14 @@ pub(crate) async fn load_memory_graph_payloads_on_connection(
         .into_iter()
         .map(|(id, kind, schema_id, tables)| (id, (EntityKind::from(kind), schema_id, tables)))
         .collect::<HashMap<_, _>>();
+    // Admission was an earlier read: a memory forgotten since has no row.
+    let identities = identities
+        .iter()
+        .filter(|identity| by_id.contains_key(&identity.memory_id.into_inner()))
+        .collect::<Vec<_>>();
     let mut ids_by_key = HashMap::new();
-    for identity in identities {
-        let Some((kind, schema_id, tables)) = by_id.get(&identity.memory_id.into_inner()) else {
-            return Err(StorageError::ConstraintViolation(format!(
-                "admitted memory {:?} disappeared during graph hydration",
-                identity.memory_id
-            )));
-        };
+    for identity in &identities {
+        let (kind, schema_id, tables) = &by_id[&identity.memory_id.into_inner()];
         if *kind != identity.kind || schema_id != identity.schema_id.as_str() {
             return Err(StorageError::ConstraintViolation(format!(
                 "admitted memory {:?} changed identity during graph hydration",
@@ -174,7 +174,7 @@ pub(crate) async fn load_memory_graph_payloads_on_connection(
     let payloads =
         load_memory_sidecar_payloads_batch_on_connection(connection, pg_sidecars, ids_by_key)
             .await?;
-    for identity in identities {
+    for identity in &identities {
         let spec = resolve_memory_schema(schemas, identity.kind, &identity.schema_id)?;
         if spec.sidecar_table.as_deref().is_some_and(|table| {
             !payloads.contains_key(&identity.memory_id)
@@ -218,6 +218,7 @@ pub(crate) async fn load_memory_graph_payloads_on_connection(
                 body: include_body
                     .then(|| spec.display_body(payload, sketch.map(String::as_str)))
                     .flatten(),
+                turn: display.as_ref().and_then(|display| display.turn.clone()),
                 fields: display.map(|display| display.fields).unwrap_or_default(),
             })
         })

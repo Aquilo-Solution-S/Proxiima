@@ -61,10 +61,11 @@ pub(crate) use search::{
 pub(crate) use search::{SEARCH_OWNERS_SQL, search_memories_on_connection};
 #[cfg(any(test, feature = "testkit"))]
 pub use search::{
-    goal_visible_memories_sql_for_tests, ranked_candidate_sql_for_tests,
-    ranked_projection_sql_for_tests, search_admit_sql_for_tests, search_owners_sql_for_tests,
-    semantic_candidate_admission_sql_for_tests, staged_candidate_sql_for_tests,
-    staged_probe_sql_for_tests, substring_candidate_sql_for_tests, substring_sql_for_tests,
+    conversation_listing_sql_for_tests, goal_visible_memories_sql_for_tests,
+    ranked_candidate_sql_for_tests, ranked_projection_sql_for_tests, search_admit_sql_for_tests,
+    search_owners_sql_for_tests, semantic_candidate_admission_sql_for_tests,
+    staged_candidate_sql_for_tests, staged_probe_sql_for_tests, substring_candidate_sql_for_tests,
+    substring_sql_for_tests,
 };
 #[cfg(any(test, feature = "testkit"))]
 pub use series_handle::explain_owned_head_handle_for_tests;

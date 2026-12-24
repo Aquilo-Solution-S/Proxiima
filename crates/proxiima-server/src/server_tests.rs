@@ -533,6 +533,41 @@ fn parse_resource_uri_serves_memories_batch_and_counts() {
     );
 }
 
+/// A query is split as written and then percent-decoded once: an encoded
+/// separator stays in its value, `+` stays `+`, and a malformed code is
+/// refused.
+#[test]
+fn parse_resource_uri_percent_decodes_query_values_once() {
+    for (query, id) in [
+        ("id=codex%2Fa%26b%3Dc", "codex/a&b=c"),
+        ("id=100%25+%2541", "100%+%41"),
+        ("id=%C3%BC ü", "ü ü"),
+        ("%69d=plain", "plain"),
+    ] {
+        let parsed = parse_resource_uri(&format!("proxiima://conversation?{query}"))
+            .unwrap_or_else(|err| panic!("{query}: {err}"));
+        assert_eq!(parsed.scope_key(), protocol_resource::CONVERSATION);
+        assert!(
+            matches!(&parsed, ParsedResource::Conversation(args) if args.id.as_deref() == Some(id)),
+            "{query}: {parsed:?}"
+        );
+    }
+    let batch = parse_resource_uri("proxiima://memories?ids=a%2Cb").expect("an encoded comma");
+    assert!(matches!(
+        batch,
+        ParsedResource::Memories(GetMemoriesArgs { memories }) if memories == ["a", "b"]
+    ));
+    for bad in ["%", "%4", "%zz", "%+1", "%C3", "a%00"] {
+        assert!(
+            matches!(
+                parse_resource_uri(&format!("proxiima://conversation?id={bad}")),
+                Err(ResourceUriError::InvalidParam { ref param, .. }) if param == "id"
+            ),
+            "{bad}"
+        );
+    }
+}
+
 #[test]
 fn memory_counts_tail_is_the_contract_template() {
     assert_eq!(

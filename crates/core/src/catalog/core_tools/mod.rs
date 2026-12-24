@@ -12,6 +12,7 @@ pub mod recall;
 pub mod search_memories;
 pub mod think;
 
+pub mod get_conversation;
 pub mod get_graph;
 pub mod get_memories;
 pub mod get_memory;
@@ -29,6 +30,7 @@ pub(crate) mod other_stores;
 pub mod retention;
 pub mod retracted_grounds;
 pub mod transfer;
+pub mod turn;
 pub mod upload;
 pub mod walk_memory_lineage;
 pub(crate) mod wire_ref;

@@ -103,7 +103,7 @@ pub async fn ensure_core_template(vectors: VectorStorage) -> Result<String, sqlx
 /// post-baseline confidence constraint, `embedding_jobs.retry_position`
 /// column/index changes, the Goal edit key space, the Goal evidence cleared
 /// mark, the Goal prerequisites, each Goal version's change record and
-/// follow-up, the memory `via` index, an
+/// follow-up, the memory `via` index, the turns' conversation index, an
 /// upload receipt's `not_carried` disposition and reuse mark, the purge queue's import
 /// lease and drain claim are absent, and the ledger is the previous head's, with its pgvector row
 /// when `vectors` is [`VectorStorage::Local`]. `pool` connects as the store's
@@ -212,6 +212,7 @@ pub async fn stage_previous_head(
         "DROP INDEX proxiima_core.projection_owner_id_schema_id_memory_id_idx",
         "DROP INDEX proxiima_core.memory_via_idx",
         "DROP INDEX proxiima_core.memory_forgotten_owner_t_idx",
+        "DROP INDEX proxiima_core.utterance_v1_conversation_idx",
         "ALTER TABLE proxiima_core.goal_replay_declaration
              DROP COLUMN prior_goal_t,
              DROP COLUMN prior_handle",

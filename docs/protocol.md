@@ -223,6 +223,39 @@ intakes. Delivery is separate from the client response; consumers deduplicate
 by event identity. Host routing and execution stay in the host. See
 [host integration](host-integration.md#fact-publication-outbox).
 
+## Reading one conversation
+
+`proxiima://conversation` returns the turns of one conversation in the order
+they were said, oldest first: by occurrence, then by admission, which keeps
+the parts of a long turn in order. A turn sent without a time takes its place
+by the time it was stored. There are two ways in:
+
+- `?from=<memory>` names a turn, takes the conversation and space from it and
+  starts there, that turn included.
+- `?id=<conversation_id>`, with an optional `space`, starts at the beginning.
+
+The query is percent-decoded once, so write `&` as `%26` and `%` as `%25`;
+`+` stays `+`. A page holds 20 turns, or `limit` up to 50; follow
+`next_cursor` as `cursor` while `has_more` is true. A page can hold fewer
+turns, or none, and still say so: a turn forgotten during the read is left out.
+A turn stored late with an earlier place is missed by a reader who is already
+past it. Either way in needs read access to the space: a turn that a Goal
+publishes to a guest does not open the rest of its conversation. A conversation
+with no readable turn answers an empty `turns`. The read covers this store.
+
+Every read of a turn (a search hit, a read by handle, a batch read and this
+one) carries the object `turn`:
+
+```json
+{"speaker": "user", "conversation_id": "codex/0198c2f4-6d1e-7a3b-9c55-2f4e8a1b7d90",
+ "tool": "codex", "said_at": "2026-12-16T09:04:00Z"}
+```
+
+All four members are present. `tool` is the listed tool that the ID names
+before its first `/` ([`Proxiima.Memory`](ledger.md#memory)), and `said_at`
+the time sent with the turn. `null` means not known. A memory that is no turn
+has no `turn`; another store's search hit carries none either.
+
 ## Search across stores
 
 `core_search_memories` also lists memories newest first when `query` is omitted

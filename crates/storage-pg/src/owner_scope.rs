@@ -28,6 +28,24 @@ pub async fn begin_owner_transaction(
     Ok(transaction)
 }
 
+/// [`begin_owner_transaction`] for a read whose statements must see one state
+/// of the store.
+///
+/// # Errors
+///
+/// Returns the database's error, or the refusal of an expired scope.
+pub(crate) async fn begin_owner_snapshot(
+    pool: &PgPool,
+    scope: &OwnerScope,
+) -> Result<Transaction<'static, Postgres>, StorageError> {
+    let mut transaction = pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await
+        .map_err(map_err)?;
+    bind_owner_scope(&mut transaction, scope).await?;
+    Ok(transaction)
+}
+
 fn owner_ids(owners: Vec<OwnerId>) -> Vec<Uuid> {
     owners.into_iter().map(OwnerId::into_inner).collect()
 }

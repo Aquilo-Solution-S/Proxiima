@@ -64,6 +64,7 @@ struct Surface {
     retracted_grounds: bool,
     lineage: bool,
     impact: bool,
+    conversation: bool,
     get_goals: bool,
     get_goal: bool,
     goal_surroundings: bool,
@@ -103,6 +104,7 @@ impl Surface {
             retracted_grounds: has_resource(protocol_resource::MEMORY_RETRACTED_GROUNDS),
             lineage: has_resource(protocol_resource::MEMORY_LINEAGE),
             impact: has_resource(protocol_resource::MEMORY_IMPACT),
+            conversation: has_resource(protocol_resource::CONVERSATION),
             get_goals: has_resource(protocol_resource::GOALS),
             get_goal: has_resource(protocol_resource::GOAL),
             goal_surroundings: has_resource(protocol_resource::GOAL_SURROUNDINGS),
@@ -958,7 +960,7 @@ fn push_upload(out: &mut String, s: Surface, advertised: &BTreeSet<&str>) {
 }
 
 fn push_reading(out: &mut String, s: Surface) {
-    if !s.search && !s.recall && !s.has_goal_reads() && !s.impact {
+    if !s.search && !s.recall && !s.has_goal_reads() && !s.impact && !s.conversation {
         return;
     }
     out.push_str("## Reading: which surface first\n\n");
@@ -993,6 +995,16 @@ fn push_reading(out: &mut String, s: Surface) {
             out,
             "{n}. `proxiima://memory/{{id}}` — fetch one entity after search locates it; add \
              `?neighbor_edges=structural` for immediate authored edges (`all` adds `read` pins)."
+        );
+        n += 1;
+    }
+    if s.conversation {
+        let _ = writeln!(
+            out,
+            "{n}. `proxiima://conversation?from=<memory>` — one conversation's turns in the \
+             order they were said, from that turn on; `?id=<conversation_id>` starts at the \
+             beginning (percent-encode `&` and `%`). Each turn's `turn` names the speaker, the \
+             `tool` and `said_at`; `null` means not known. Follow `next_cursor` as `cursor`."
         );
         n += 1;
     }

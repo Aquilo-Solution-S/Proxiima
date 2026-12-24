@@ -360,3 +360,122 @@ async fn lineage_think_and_recall_name_each_memorys_own_space() {
 
     result.expect("walk and recall space test failed");
 }
+
+/// Every read of a turn carries the same `turn`; a time nobody sent and a
+/// tool the ID does not name read `null`, and a note has no `turn` at all.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // three turns, each through every read
+async fn every_read_of_a_turn_carries_the_same_turn() {
+    let split_db = clone_split_core_db("proxiima_core_turn_reads_alike")
+        .await
+        .expect("PG required for tests");
+    let (runtime_url, platform_url) = (
+        split_db.runtime_url().to_owned(),
+        split_db.platform_url().to_owned(),
+    );
+
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let personal = OwnerId::from(UserId::new(Uuid::now_v7()));
+        let built = Proxiima::<AgentMemoryApp>::app()
+            .configure(|b| {
+                b.database_url(runtime_url.clone())
+                    .store_number(0)
+                    .platform_database_url(platform_url.clone())
+                    .owner(personal)
+                    .served_surface(proxiima_core::ServedSurface::All)
+            })
+            .build()
+            .await?;
+        let tools = built.host().core_mcp_tools();
+        let authz = space_authz(personal, vec![personal], Role::admin());
+        let call = |name: &'static str, args: serde_json::Value| {
+            call_test_model_tool(&tools, authz.clone(), personal, name, args)
+        };
+        let read = |uri: String| {
+            let (tools, authz) = (&tools, authz.clone());
+            async move { read_test_model_resource(tools, authz, personal, &uri).await }
+        };
+
+        let said = "2026-11-02T08:15:00Z";
+        let cases = [
+            ("codex/alike-one", Some(said), serde_json::json!("codex")),
+            ("codex/alike-two", None, serde_json::json!("codex")),
+            ("export-november", Some(said), serde_json::Value::Null),
+        ];
+        let mut recorded = Vec::new();
+        for (conversation, sent, tool) in cases {
+            let mut args = serde_json::json!({"speaker": "agent",
+                "conversation_id": conversation,
+                "text": format!("turnneedle in {conversation}")});
+            if let Some(sent) = sent {
+                args["observed_at"] = serde_json::json!(sent);
+            }
+            let handle = call("core_record_utterance", args).await?["handle"]
+                .as_str()
+                .ok_or("handle")?
+                .to_owned();
+            let expected = serde_json::json!({"speaker": "agent",
+                "conversation_id": conversation, "tool": tool, "said_at": sent});
+            recorded.push((conversation, handle, expected));
+        }
+        let note = call(
+            "core_remember",
+            serde_json::json!({"title": "turnneedle note", "body": "turnneedle note",
+                "tags": []}),
+        )
+        .await?["handle"]
+            .as_str()
+            .ok_or("handle")?
+            .to_owned();
+
+        let ranked = call(
+            "core_search_memories",
+            serde_json::json!({"query": "turnneedle", "mode": "lexical", "limit": 10}),
+        )
+        .await?;
+        let listed = call(
+            "core_search_memories",
+            serde_json::json!({"order": "recency", "limit": 10}),
+        )
+        .await?;
+        let ids = recorded
+            .iter()
+            .map(|(_, handle, _)| handle.as_str())
+            .chain([note.as_str()])
+            .collect::<Vec<_>>()
+            .join(",");
+        let batch = read(format!("proxiima://memories?ids={ids}")).await?;
+        for (conversation, handle, expected) in &recorded {
+            let by_handle = read(format!("proxiima://memory/{handle}")).await?;
+            serde_json::from_value::<GetMemoryOutput>(by_handle.clone())?;
+            let id = conversation.replace('/', "%2F");
+            let by_id = read(format!("proxiima://conversation?id={id}")).await?;
+            let from = read(format!("proxiima://conversation?from={handle}")).await?;
+            for (name, turn) in [
+                ("ranked", &find(&ranked, "memories", handle)["turn"]),
+                ("listed", &find(&listed, "memories", handle)["turn"]),
+                ("by handle", &by_handle["turn"]),
+                ("batch", &find(&batch, "memories", handle)["turn"]),
+                ("by id", &find(&by_id, "turns", handle)["turn"]),
+                ("from", &find(&from, "turns", handle)["turn"]),
+            ] {
+                assert_eq!(turn, expected, "{name} read of {conversation}");
+            }
+        }
+        let by_handle = read(format!("proxiima://memory/{note}")).await?;
+        for row in [
+            find(&ranked, "memories", &note),
+            find(&listed, "memories", &note),
+            find(&batch, "memories", &note),
+            &by_handle,
+        ] {
+            assert_eq!(row.get("turn"), None, "{row}");
+        }
+
+        built.shutdown().await;
+        Ok(())
+    }
+    .await;
+
+    result.expect("turn read parity test failed");
+}

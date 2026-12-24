@@ -60,6 +60,7 @@ pub mod resource {
     pub const HOW_TO: &str = crate::ledger!(Proxiima.ToolSurface.guideScopeKey);
     pub const MEMORY: &str = "resource:memory";
     pub const MEMORIES: &str = "resource:memories";
+    pub const CONVERSATION: &str = "resource:conversation";
     pub const MEMORY_IMPACT: &str = "resource:memory-impact";
     pub const MEMORY_LINEAGE: &str = "resource:memory-lineage";
     pub const MEMORY_COUNTS: &str = "resource:memory-counts";

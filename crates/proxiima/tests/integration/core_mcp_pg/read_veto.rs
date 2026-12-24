@@ -434,3 +434,76 @@ async fn a_read_veto_on_cited_evidence_refuses_no_lifecycle_change() {
 
     result.expect("read veto over goal evidence test failed");
 }
+
+/// A veto on a space closes its conversations from both ways in.
+#[tokio::test]
+async fn a_host_read_veto_closes_a_spaces_conversations() {
+    let split_db = clone_split_core_db("proxiima_core_conversation_veto")
+        .await
+        .expect("PG required for tests");
+    let (runtime_url, platform_url) = (
+        split_db.runtime_url().to_owned(),
+        split_db.platform_url().to_owned(),
+    );
+
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let personal = OwnerId::from(UserId::new(Uuid::now_v7()));
+        let group = OwnerId::from(GroupId::new(Uuid::now_v7()));
+        let built = Proxiima::<ReadVetoApp>::app()
+            .configure(|b| {
+                b.database_url(runtime_url.clone())
+                    .store_number(0)
+                    .platform_database_url(platform_url.clone())
+                    .owner(personal)
+                    .served_surface(proxiima_core::ServedSurface::All)
+            })
+            .build()
+            .await?;
+        let tools = built.host().core_mcp_tools();
+        let authz = super::stored(
+            split_db.name(),
+            space_authz(personal, vec![personal, group], Role::admin()),
+        )
+        .await?;
+        let shared = server_issued_group_space_selector(&tools, authz.clone(), personal).await;
+        let turn = call_test_model_tool(
+            &tools,
+            authz.clone(),
+            personal,
+            "core_record_utterance",
+            serde_json::json!({"space": shared.clone(), "conversation_id": "vetoed-walk",
+                "speaker": "user", "text": "said in the group"}),
+        )
+        .await?["handle"]
+            .as_str()
+            .ok_or("handle")?
+            .to_owned();
+        let read = |uri: String| {
+            let (tools, authz) = (&tools, authz.clone());
+            async move { read_test_model_resource(tools, authz, personal, &uri).await }
+        };
+        let by_id = format!("proxiima://conversation?id=vetoed-walk&space={shared}");
+        let from = |memory: &str| format!("proxiima://conversation?from={memory}");
+        for uri in [by_id.clone(), from(&turn)] {
+            let page = read(uri).await?;
+            assert_eq!(handles(&page, "turns", "memory"), [turn.as_str()], "{page}");
+        }
+
+        VETOED.lock().expect("veto set").push(group);
+        assert!(read(by_id).await.is_err(), "a vetoed space is refused");
+        let absent = absent_local_id(&turn)?;
+        let vetoed = read(from(&turn))
+            .await
+            .expect_err("a vetoed turn is no start");
+        let missing = read(from(&absent))
+            .await
+            .expect_err("an absent turn is no start");
+        assert_eq!(observed(&vetoed, &turn), observed(&missing, &absent));
+
+        built.shutdown().await;
+        Ok(())
+    }
+    .await;
+
+    result.expect("conversation veto test failed");
+}
