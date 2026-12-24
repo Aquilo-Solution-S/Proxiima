@@ -701,10 +701,11 @@ fn checked_reply(
     declares_output_schema: bool,
     reply: ToolReply,
 ) -> Result<ToolReply, ToolError> {
-    // `Proxiima.ToolSurface.replyWithOutputSchema`.
+    // `Proxiima.ToolSurface.replyWithOutputSchema`, and what follows from it:
+    // `Proxiima.ToolSurface.an_output_schema_admits_structured_successes_and_plain_failures`.
     match &reply {
         ToolReply::Structured(output)
-        | ToolReply::StructuredWithLinks {
+        | ToolReply::StructuredWithContent {
             structured: output, ..
         } if !output.is_object() => {
             tracing::error!(tool = %tool, "tool output after request behaviors must be a JSON object");
@@ -726,8 +727,11 @@ fn checked_reply(
         | ToolReply::Content(_)
         | ToolReply::Failure(_)
         | ToolReply::StructuredFailure { .. } => Ok(reply),
-        ToolReply::StructuredWithLinks { links, .. } => {
-            for link in links {
+        ToolReply::StructuredWithContent { content, .. } => {
+            for block in content {
+                let ToolContent::ResourceLink(link) = block else {
+                    continue;
+                };
                 if let Some(reason) = resource_link_refusal(&link.uri, &link.name) {
                     tracing::error!(
                         tool = %tool,

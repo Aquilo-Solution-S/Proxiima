@@ -1508,10 +1508,13 @@ fn replies_with_an_output_schema_match_ledger_vectors() {
     {
         let reply = match row["in"][0].as_str().unwrap() {
             "structured" => ToolReply::Structured(serde_json::json!({})),
-            "structuredWithLinks" => ToolReply::structured_with_links(
-                serde_json::json!({}),
-                vec![proxiima_core::ResourceLink::new("app://x", "x")],
-            ),
+            "structuredWithContent" => ToolReply::StructuredWithContent {
+                structured: serde_json::json!({}),
+                content: vec![
+                    ToolContent::image([1_u8], "image/png"),
+                    ToolContent::ResourceLink(proxiima_core::ResourceLink::new("app://x", "x")),
+                ],
+            },
             "content" => ToolReply::Content(Vec::new()),
             "failure" => ToolReply::Failure(Vec::new()),
             "structuredFailure" => ToolReply::StructuredFailure {
@@ -1684,7 +1687,7 @@ async fn structured_with_links_passes_output_schema_and_unwraps_on_json_surface(
             SpiiceServices::default(),
         )
         .await
-        .expect("StructuredWithLinks satisfies declared output_schema");
+        .expect("StructuredWithContent satisfies declared output_schema");
     assert_eq!(
         reply,
         ToolReply::structured_with_links(payload.clone(), links)
@@ -1693,7 +1696,7 @@ async fn structured_with_links_passes_output_schema_and_unwraps_on_json_surface(
     let json = server
         .call_tool("host_linked", serde_json::json!({}), author(), Some(auth))
         .await
-        .expect("JSON-only surface unwraps StructuredWithLinks");
+        .expect("JSON-only surface unwraps StructuredWithContent");
     assert_eq!(json, payload);
 }
 

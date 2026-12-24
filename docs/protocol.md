@@ -485,9 +485,12 @@ says what to change, and `_meta` holds under `dev.proxiima/error`:
 ([`callFailureAnswer`](ledger.md#tool-surface)). REST keeps its own status for
 each, listed below.
 
-A successful tool that returns a compact summary alongside follow-up
-MCP `resource_link` blocks answers `ToolReply::StructuredWithLinks`; JSON-only
-surfaces unwrap its structured object.
+A successful tool that sends content blocks beside its object, such as an
+image or follow-up `resource_link` blocks, answers
+`ToolReply::StructuredWithContent`. It may declare an output schema, which
+describes the object ([`replyWithOutputSchema`](ledger.md#tool-surface)). MCP
+sends the object as `structuredContent` and as a text block, then the blocks.
+JSON-only surfaces answer the object without the blocks.
 
 REST returns `application/problem+json`: machine-readable `type`, `title`,
 `status`, safe `detail`, and request `instance`. Its exhaustive variant map is

@@ -561,10 +561,12 @@ Proxiima's, so the listing leaves out a host tool whose schema carries one and
 logs a warning naming the tool and keyword
 ([`wireExtensionAdmitted`](ledger.md#tool-surface)); calls are unaffected.
 
-Tools that return a small structured summary with follow-up MCP `resource_link`
-blocks answer `ToolReply::StructuredWithLinks` (using `ResourceLink`). JSON-only
-surfaces (`REST`, `CoreMcpTools`) unwrap the structured object; MCP emits
-`structuredContent`, the JSON text block, and each trailing `resource_link`.
+Tools that return a small structured object with an image or with follow-up MCP
+`resource_link` blocks answer `ToolReply::StructuredWithContent`;
+`ToolReply::structured_with_links` builds it from `ResourceLink`s. What each
+surface sends of it is in the [protocol](protocol.md#errors). Put an image's
+bytes in its block alone: MCP sends the object twice, as `structuredContent`
+and as text.
 
 A host may also expose its own non-`proxiima://` MCP resources and URI templates
 beside the substrate catalog by implementing `HostResources` and wiring it with

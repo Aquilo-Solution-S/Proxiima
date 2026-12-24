@@ -1662,12 +1662,12 @@ async fn host_content_and_failure_replies_go_out_as_content_blocks() {
         ToolContent::text("hello"),
         ToolContent::image([1_u8, 2, 3], "image/png"),
         ToolContent::audio([4_u8, 5], "audio/wav"),
-        ToolContent::ResourceLink {
-            uri: "file:///a.txt".into(),
-            name: "a".into(),
-            description: Some("the a file".into()),
-            mime_type: Some("text/plain".into()),
-        },
+        ToolContent::ResourceLink(
+            proxiima_core::ResourceLink::new("file:///a.txt", "a")
+                .with_title("File a")
+                .with_description("the a file")
+                .with_mime_type("text/plain"),
+        ),
         ToolContent::TextResource {
             uri: "file:///b.txt".into(),
             mime_type: Some("text/plain".into()),
@@ -1711,6 +1711,7 @@ async fn host_content_and_failure_replies_go_out_as_content_blocks() {
     assert_eq!(content[1]["mimeType"], "image/png");
     assert_eq!(content[2]["data"], "BAU=");
     assert_eq!(content[3]["uri"], "file:///a.txt");
+    assert_eq!(content[3]["title"], "File a");
     assert_eq!(content[3]["description"], "the a file");
     assert_eq!(content[4]["resource"]["text"], "bee");
     assert_eq!(content[4]["resource"]["mimeType"], "text/plain");
@@ -3261,6 +3262,51 @@ fn read_resource_rpc(uri: &str, auth: crate::AuthContext) -> Request<Body> {
         .insert("Mcp-Name", uri.parse().unwrap());
     request.extensions_mut().insert(auth);
     request
+}
+
+/// A tool with an output schema sends an image beside its structured answer:
+/// the blocks follow the object's text in their order, and the image's bytes
+/// are in its block alone.
+#[tokio::test]
+async fn a_structured_answer_carries_its_image_once_over_mcp() {
+    use proxiima_core::{ResourceLink, ToolContent, ToolReply};
+
+    let words = serde_json::json!({"width": 2, "height": 1});
+    let image = ToolContent::image(b"the image's bytes", "image/png");
+    let ToolContent::Image { data, .. } = image.clone() else {
+        panic!("an image block");
+    };
+    let host = stub_host().with_host_tools(Arc::new(HostFixture::new(
+        vec![host_tool("host_picture")],
+        ToolReply::StructuredWithContent {
+            structured: words.clone(),
+            content: vec![
+                image,
+                ToolContent::ResourceLink(ResourceLink::new("app://picture/1", "picture-1")),
+            ],
+        },
+    )));
+    let message = first_message(
+        mcp_service_for(host),
+        tools_call("host_picture", personal_owner()),
+    )
+    .await;
+    let result = &message["result"];
+    assert_eq!(result["isError"], false, "{message}");
+    assert_eq!(result["structuredContent"], words, "{message}");
+    let content = result["content"].as_array().expect("content blocks");
+    assert_eq!(content.len(), 3, "{message}");
+    assert_eq!(content[0]["type"], "text");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(content[0]["text"].as_str().unwrap()).unwrap(),
+        words
+    );
+    assert_eq!(
+        content[1],
+        serde_json::json!({"type": "image", "data": data, "mimeType": "image/png"})
+    );
+    assert_eq!(content[2]["type"], "resource_link");
+    assert_eq!(message.to_string().matches(&data).count(), 1, "{message}");
 }
 
 /// A host tool can return `structuredContent` alongside MCP `resource_link`

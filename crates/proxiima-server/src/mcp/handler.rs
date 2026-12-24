@@ -52,7 +52,7 @@ const LIST_CACHE_SCOPE: CacheScope = CacheScope::Private;
 use crate::auth::AuthContext;
 use crate::host_resources::{
     HostResource, HostResourceBody, HostResourceContent, HostResourceTemplate,
-    is_reserved_resource_uri, resource_link_refusal,
+    is_reserved_resource_uri,
 };
 use crate::host_tools::HostTool;
 use crate::server::{ToolHost, ToolInvocationError};
@@ -997,13 +997,14 @@ fn wire_reply(tool: &str, reply: ToolReply) -> Result<CallToolResult, ErrorData>
             result.structured_content = Some(output);
             Ok(result)
         }
-        ToolReply::StructuredWithLinks { structured, links } => {
+        ToolReply::StructuredWithContent {
+            structured,
+            content,
+        } => {
             let (output, text) = structured_tool_output(tool, structured)?;
-            let mut blocks = Vec::with_capacity(1 + links.len());
+            let mut blocks = Vec::with_capacity(1 + content.len());
             blocks.push(ContentBlock::text(text));
-            for link in links {
-                blocks.push(resource_link_block(tool, link)?);
-            }
+            blocks.extend(content.into_iter().map(content_block));
             let mut result = CallToolResult::success(blocks);
             result.structured_content = Some(output);
             Ok(result)
@@ -1027,11 +1028,7 @@ fn wire_reply(tool: &str, reply: ToolReply) -> Result<CallToolResult, ErrorData>
     }
 }
 
-fn resource_link_block(tool: &str, link: ResourceLink) -> Result<ContentBlock, ErrorData> {
-    if let Some(reason) = resource_link_refusal(&link.uri, &link.name) {
-        tracing::error!(tool = %tool, uri = %link.uri, reason, "mcp resource link is invalid");
-        return Err(ErrorData::internal_error("internal server error", None));
-    }
+fn resource_link_block(link: ResourceLink) -> ContentBlock {
     let mut resource = Resource::new(link.uri, link.name);
     if let Some(title) = link.title {
         resource = resource.with_title(title);
@@ -1042,7 +1039,7 @@ fn resource_link_block(tool: &str, link: ResourceLink) -> Result<ContentBlock, E
     if let Some(mime_type) = link.mime_type {
         resource = resource.with_mime_type(mime_type);
     }
-    Ok(ContentBlock::resource_link(resource))
+    ContentBlock::resource_link(resource)
 }
 
 fn host_resource_entry(resource: HostResource) -> Resource {
@@ -1092,21 +1089,7 @@ fn content_block(content: ToolContent) -> ContentBlock {
         ToolContent::Text(text) => ContentBlock::text(text),
         ToolContent::Image { data, mime_type } => ContentBlock::image(data, mime_type),
         ToolContent::Audio { data, mime_type } => ContentBlock::audio(data, mime_type),
-        ToolContent::ResourceLink {
-            uri,
-            name,
-            description,
-            mime_type,
-        } => {
-            let mut link = Resource::new(uri, name);
-            if let Some(description) = description {
-                link = link.with_description(description);
-            }
-            if let Some(mime_type) = mime_type {
-                link = link.with_mime_type(mime_type);
-            }
-            ContentBlock::resource_link(link)
-        }
+        ToolContent::ResourceLink(link) => resource_link_block(link),
         ToolContent::TextResource {
             uri,
             mime_type,
