@@ -75,6 +75,7 @@ import sys
 import tempfile
 import time
 import tomllib
+import unittest.mock
 import uuid
 from collections.abc import Callable
 from pathlib import Path
@@ -592,11 +593,12 @@ def memory_rows() -> list[dict]:
     """Every memory version with its text, as one JSON line: texts hold any character."""
     out = psql("SELECT coalesce(json_agg(r), '[]') FROM (SELECT m.t, m.handle, m.kind::text AS kind, "
                "m.origins, m.forgotten_at IS NOT NULL AS forgotten, "
-               "coalesce(n.title || E'\n' || n.body, d.title || E'\n' || d.body, i.claim, u.text, '') AS text "
+               "coalesce(n.title || E'\n' || n.body, d.title || E'\n' || d.body, i.claim, c.statement, u.text, '') AS text "
                "FROM proxiima_core.memory m "
                "LEFT JOIN proxiima_core.agent_note_v1 n USING (t) "
                "LEFT JOIN proxiima_core.agent_derivation_v1 d USING (t) "
                "LEFT JOIN proxiima_core.interpretation_v1 i USING (t) "
+               "LEFT JOIN proxiima_core.decision_v1 c USING (t) "
                "LEFT JOIN proxiima_core.utterance_v1 u USING (t) ORDER BY m.t) r")
     return json.loads(out)
 
@@ -622,6 +624,27 @@ class Ledger:
                 newest[row["handle"]] = row
         return [unasked.Memory(row["t"], handle, row["kind"], [str(o) for o in row["origins"] or []],
                                row["text"], self.first[handle]) for handle, row in newest.items()]
+
+
+def decision_self_test() -> None:
+    """An agent that records a fact as a decision, and in no note, is scored as having remembered
+    it. The stand-in for psql answers with the statement only where the query reads its table."""
+    trial = unasked.trial(7, "rental", 0)
+    fact = trial.facts[0]
+    row = {"t": "v-a", "handle": "a", "kind": "fact", "origins": [], "forgotten": False}
+
+    def answer(query: str) -> str:
+        reads = "proxiima_core.decision_v1" in query and "c.statement" in query
+        return json.dumps([row | {"text": fact.said if reads else ""}])
+
+    ledger = Ledger()
+    with unittest.mock.patch.dict(globals(), psql=answer):
+        ledger.snapshot("s1.1")
+    decide = unasked.Step("tool", "mcp__plugin_proxiima_proxiima__core_decide", "{}")
+    record = unasked.score(trial, unasked.Session([[decide]], ["Done."]), unasked.Session(), ledger.memories())
+    assert record["facts"][fact.key], "a recorded decision counts as missed"
+    assert record["s1_write_calls"] == 1, "core_decide is not counted as a write"
+    assert not record["junk"], record["junk"]
 
 
 def result_text(content) -> str:
@@ -813,6 +836,7 @@ def refuse_unclean() -> None:
 
 def unasked_trial(kind, args) -> None:
     if args.self_test:
+        decision_self_test()
         unasked.self_test()
         return
     if kind is Grok:

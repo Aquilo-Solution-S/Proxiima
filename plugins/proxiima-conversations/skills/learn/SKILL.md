@@ -65,7 +65,19 @@ this skill before turns grow that old.
    (`exclude_schema_ids: ["core/utterance-v1"]`). A note that already covers
    it is revised with `supersedes`, never written twice.
 
-5. **Write each note** with `core_derive`: `kind: "Abstraction"`,
+5. **Record each decision** with `core_decide`, when it is advertised,
+   without asking first. `statement` says the decision in one sentence as it
+   holds from now on. `rests_on` names the sentences that carry it, the reason
+   and the choice, each by the `memory` id of its turn as `turn` and a few
+   words that stand in it once as `anchor`: the whole sentence around them is
+   kept. Put an agent's question before the user's "yes" and give the "yes"
+   `answers`, the question's position in the list, counted from 0. A decision
+   that replaces a stored one names it in `supersedes`. Read the turns whole
+   first: a refusal names the sentence whose words do not fit. An open
+   question, an idea, a preference about style, something already recorded and
+   a task that was only being done are no decisions.
+
+   **Write each other note** with `core_derive`: `kind: "Abstraction"`,
    `source_handles` = the `memory` ids of the turns it rests on,
    `tags: ["learned"]`. One matter per note. The title uses the words the
    user would search with. Put dates into the text: the note's own time is

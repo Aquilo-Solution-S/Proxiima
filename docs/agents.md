@@ -40,6 +40,7 @@ change with the host build, so this page does not copy their schemas. See the
 | Situation | Use | Why |
 |---|---|---|
 | External event or observed result | Fact admission | Records what entered through a source |
+| A decision the user made | `core_decide`, in the turn it is made | Keeps the exact sentences it rests on |
 | Pattern over admitted material | Abstraction derivation | Makes inputs and re-derivation explicit |
 | Causal or situated interpretation | Perspective derivation | Keeps claims in the interpretation layer |
 | Desired future state | Goal write | [`Proxiima.Goals`](ledger.md#goals) |

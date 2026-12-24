@@ -18,9 +18,9 @@ use std::fmt::Write as _;
 
 use proxiima_core::Tool;
 use proxiima_core::catalog::core_tools::{
-    CoreGoalTool, CoreUploadTool, DeriveTool, EpisodeCommitTool, ForgetTool, InterpretTool,
-    MemorySpacesTool, RecallTool, RecordUtteranceBatchTool, RecordUtteranceTool, RememberTool,
-    SearchMemoriesTool, ThinkTool,
+    CoreGoalTool, CoreUploadTool, DecideTool, DeriveTool, EpisodeCommitTool, ForgetTool,
+    InterpretTool, MemorySpacesTool, RecallTool, RecordUtteranceBatchTool, RecordUtteranceTool,
+    RememberTool, SearchMemoriesTool, ThinkTool,
 };
 use proxiima_core::protocol::action as protocol_action;
 use proxiima_core::protocol::resource as protocol_resource;
@@ -50,6 +50,7 @@ pub const HOW_TO_MIME: &str = "text/markdown";
 struct Surface {
     how_to: bool,
     remember: bool,
+    decide: bool,
     record_utterance: bool,
     record_utterance_batch: bool,
     derive: bool,
@@ -65,6 +66,7 @@ struct Surface {
     lineage: bool,
     impact: bool,
     conversation: bool,
+    why: bool,
     get_goals: bool,
     get_goal: bool,
     goal_surroundings: bool,
@@ -90,6 +92,7 @@ impl Surface {
         Self {
             how_to: has_resource(protocol_resource::HOW_TO),
             remember: has_tool(RememberTool::NAME),
+            decide: has_tool(DecideTool::NAME),
             record_utterance: has_tool(RecordUtteranceTool::NAME),
             record_utterance_batch: has_tool(RecordUtteranceBatchTool::NAME),
             derive: has_tool(DeriveTool::NAME),
@@ -105,6 +108,7 @@ impl Surface {
             lineage: has_resource(protocol_resource::MEMORY_LINEAGE),
             impact: has_resource(protocol_resource::MEMORY_IMPACT),
             conversation: has_resource(protocol_resource::CONVERSATION),
+            why: has_resource(protocol_resource::MEMORY_WHY),
             get_goals: has_resource(protocol_resource::GOALS),
             get_goal: has_resource(protocol_resource::GOAL),
             goal_surroundings: has_resource(protocol_resource::GOAL_SURROUNDINGS),
@@ -232,9 +236,17 @@ pub fn build_instructions(
         );
     }
     if s.remember {
+        let _ = write!(
+            out,
+            " when the user states a preference{} or a fact about a person, customer, project or \
+             process, remember it right away with `core_remember`;",
+            if s.decide { "" } else { ", a decision," }
+        );
+    }
+    if s.decide {
         out.push_str(
-            " when the user states a preference, a decision, or a fact about a person, customer, \
-             project or process, remember it right away with `core_remember`;",
+            " when the user decides something, record it in that turn with `core_decide` and the \
+             exact sentences it rests on, but no idea or open question;",
         );
     }
     if s.derive {
@@ -354,6 +366,7 @@ pub fn how_to_markdown(
         out.push_str("Omitted `space` preserves the current bound owner. Space keys are selectors only; every write/read is re-authorized by the server. A cross-space derivation or interpretation may ground in readable handles outside the selected write space.\n\n");
     }
     push_capture_table(&mut out, s);
+    push_deciding(&mut out, s);
     push_edges(&mut out, s);
     if s.record_utterance_batch {
         out.push_str("## Importing conversations\n\nUse `core_record_utterance_batch` to import conversation history into one space. Give each turn a distinct stable key and its original `observed_at` when known. Results follow input order. If a turn fails, the whole batch rolls back. After a lost reply, retry with the same keys even if you regroup the turns.\n\n");
@@ -434,6 +447,12 @@ fn push_capture_table(out: &mut String, s: Surface) {
              `core_remember` → Fact |\n",
         );
     }
+    if s.decide {
+        out.push_str(
+            "| Record a decision the user made | `core_decide` → Fact, with the exact sentences \
+             it rests on |\n",
+        );
+    }
     if s.derive {
         out.push_str(
             "| Derive a conclusion from Facts or prior Abstractions | \
@@ -503,6 +522,33 @@ fn push_capture_table(out: &mut String, s: Surface) {
     out.push_str(
         "\nA generalization stored as a Fact flattens the hierarchy and loses its grounding — \
          derive it instead.\n\n",
+    );
+}
+
+fn push_deciding(out: &mut String, s: Surface) {
+    if !s.decide {
+        return;
+    }
+    out.push_str("## Recording a decision\n\n");
+    out.push_str(
+        "When the user decides something, call `core_decide` in the same turn, without asking \
+         first. Say the decision in one sentence as it holds from now on, and give in `rests_on` \
+         the sentences that carry it: the reason and the choice, word for word, with their \
+         `speaker`. Add the `conversation_id` only when you know it, never a made-up one. After \
+         a \"yes\" to your question, give your question first and the \"yes\" with `answers`. A \
+         sentence that stands in a stored turn is marked `proven`, any other `noted`. An \
+         exchange an agent started by itself is never stored, so its sentences stay `noted`. A \
+         turn recorded in a group's space cannot be quoted by its ID, and its words become \
+         `noted`.\n\n\
+         - **Not a decision:** an open question, an idea, a preference about style, something \
+         already recorded, or a task you are being given.\n\
+         - **A changed mind** names the earlier decision in `supersedes`. Its sentences are kept \
+         unless `drop` lists them.\n\
+         - **A decision a group holds** is corrected in your own space. The group sees nothing \
+         of it.\n\
+         - **A refusal** writes nothing and names the item to mend. When \
+         `too_many_sentences` counts kept sentences you cannot read, write a new decision without \
+         `supersedes`.\n\n",
     );
 }
 
@@ -1034,6 +1080,14 @@ fn push_reading(out: &mut String, s: Surface) {
         n += 1;
     }
     push_goal_reading(out, s, &mut n);
+    if s.why {
+        let _ = writeln!(
+            out,
+            "{n}. `proxiima://memory/{{id}}/why` — why a decision was made: the sentences it \
+             rests on that you may read, what it replaced and what came of it."
+        );
+        n += 1;
+    }
     if s.impact {
         let _ = writeln!(
             out,
@@ -1342,6 +1396,7 @@ mod tests {
             protocol_resource::MEMORY_LINEAGE,
             protocol_resource::MEMORY_IMPACT,
             protocol_resource::CONVERSATION,
+            protocol_resource::MEMORY_WHY,
             protocol_resource::GOALS,
             protocol_resource::GOAL,
             protocol_resource::GOAL_SURROUNDINGS,
@@ -1387,8 +1442,9 @@ mod tests {
     }
 
     /// Every tool id the generated texts can name.
-    const NAMEABLE_TOOLS: [&str; 13] = [
+    const NAMEABLE_TOOLS: [&str; 14] = [
         "core_remember",
+        "core_decide",
         "core_record_utterance",
         "core_record_utterance_batch",
         "core_derive",
@@ -1827,6 +1883,25 @@ mod tests {
         assert_eq!(
             compose_instructions("Proxiima text.", Some(&over)).as_deref(),
             Some("Proxiima text.")
+        );
+    }
+
+    /// An agent records a decision in its turn, and only where it can.
+    #[test]
+    fn instructions_teach_the_decision_only_beside_its_tool() {
+        let resources = full_resource_set();
+        let with = build_instructions(&whole_surface(), &resources);
+        assert!(
+            with.contains("record it in that turn with `core_decide`"),
+            "{with}"
+        );
+        assert!(!with.contains("a decision, or a fact"), "{with}");
+        let mut tools = whole_surface();
+        tools.remove(DecideTool::NAME);
+        let without = build_instructions(&tools, &resources);
+        assert!(
+            without.contains("a preference, a decision, or a fact"),
+            "{without}"
         );
     }
 

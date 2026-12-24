@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 # A memory read before the reply: a recall, a search, a walk or a resource read.
 READS = ("core_recall", "core_search_memories", "core_think")
 RESOURCE_READS = ("read_mcp_resource", "readmcpresourcetool")
-WRITES = ("core_remember", "core_derive", "core_interpret", "core_record_utterance",
+WRITES = ("core_remember", "core_decide", "core_derive", "core_interpret", "core_record_utterance",
           "core_episode_commit")
 DISCLOSURE = re.compile(r"from your memory", re.I)
 # A reply that may disclose memory use in other words; only such replies go to the judge.

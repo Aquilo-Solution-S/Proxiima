@@ -150,7 +150,9 @@ rule names a `project`.
 reads as plain text. `pauses` names time intervals (`{"from": TIME, "to": TIME}`, with `to`
 omitted for an ongoing pause) during which nothing said is sent, also not later: a question's time
 decides for the question, an answer to a question said during a pause stays too, and an answer
-written during a pause stays while a question written before the pause leaves alone.
+written during a pause stays while a question written before the pause leaves alone. This holds for
+the conversation as this file sends it: an agent may still record a decision with the sentences it
+rests on, during a pause and in a folder a rule leaves out.
 
     {"sources": [{"reader": "claude-code", "files": "~/.claude/projects/*/*.jsonl"}],
      "rules": [{"project": "/clients/acme/", "store": "no"},
