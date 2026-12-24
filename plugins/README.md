@@ -69,9 +69,11 @@ decides on:
 - **When:** nothing until the person turns it on through the `conversations`
   skill. From then the end of a turn (`Stop`) and the next prompt
   (`UserPromptSubmit`) start a send in a process of its own. The hook returns
-  at once and adds nothing to the model's context. What was said before it
-  was turned on, or while it was off, is sent only when the person asks for
-  what was written since a day.
+  at once and adds nothing to the model's context. Each app starts when it is
+  chosen: what it wrote before, or while it or the stream was off, is sent
+  only when the person asks for what was written since a day. A turn whose
+  file gives no time is left out then, unless the person asks for those too,
+  and the stream leaves it out where the app wrote its file anew.
 - **Sign-in:** its own, by OAuth device grant (RFC 8628), found through the
   server's [OAuth discovery](../docs/host-integration.md#oauth-discovery).
   The issuer must offer a device authorization endpoint and dynamic client
@@ -79,11 +81,18 @@ decides on:
   follows no redirect, and refuses a description that is about another
   address than the one the person gave. The sign-in is kept in a file only
   its owner can read.
-- **Rules:** a `settings.json` of regular expressions says which turns are
-  left out, which count as an agent's, what else is replaced and where
-  session files are. None is built in.
+- **Which apps and folders:** a `settings.json` lists the apps that are read.
+  Without a list each app is read at its usual place; an empty list means
+  none. Rules there, regular expressions on a turn's text or folder, say
+  which turns are left out, which count as an agent's and what else is
+  replaced. A turn is left out for the folder its session started in and
+  those it was in since the typed prompt, whatever rule by text stands
+  before, and held where a rule names a folder and the app's file does not.
+  No rule is built in.
 - **Another agent app** is a `Reader` subclass in the processor: its name,
-  where the app keeps its files, and how one line becomes a turn.
+  where the app keeps its files, how one line becomes a turn, and which lines
+  name a folder. Whoever turned the stream on without naming apps does not
+  get a new one until they choose it.
 
 Its tests need no CLI and no server:
 

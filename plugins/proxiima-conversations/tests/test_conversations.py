@@ -45,6 +45,11 @@ def codex(item_type="UserMessage", text="fix the build", block="text", **item):
             "payload": {"type": "item_completed", "thread_id": "t-1", "turn_id": "turn-1", "item": body}}
 
 
+def codex_folder(folder, kind="turn_context"):
+    """A Codex rollout line that names a folder: the session's first line, or a turn's."""
+    return {"type": kind, "timestamp": "2026-12-11T09:00:00.000Z", "payload": {"cwd": folder}}
+
+
 def grok(kind="user", content="fix the build", **more):
     """A line of a Grok chat history: a typed prompt, or what the agent wrote."""
     line = {"type": kind, "content": [{"type": "text", "text": content}] if kind == "user" else content}
@@ -118,18 +123,13 @@ class CodexLines(unittest.TestCase):
         self.assertIs(codex_turn(line), Skip.MALFORMED)
         self.assertIs(codex_turn(codex(content="text")), Skip.MALFORMED)
 
-    def test_the_project_comes_from_the_sessions_first_line(self):
+    def test_the_project_is_the_folder_of_the_turn_or_else_of_the_session(self):
         reader = conversations.Codex("rollout.jsonl")
-        self.assertIs(codex_turn({"type": "session_meta", "payload": {"cwd": "/work/app"}}, reader), Skip.NOT_A_TURN)
-        self.assertEqual(codex_turn(codex(), reader).project, "/work/app")
-
-    def test_a_read_that_starts_further_down_still_knows_the_project(self):
-        with tempfile.TemporaryDirectory() as folder:
-            path = os.path.join(folder, "rollout.jsonl")
-            with open(path, "w") as file:
-                file.write(json.dumps({"type": "session_meta", "payload": {"cwd": "/work/clients/acme"}}) + "\n")
-            self.assertEqual(conversations.Codex(path).turn(codex(), 90).project, "/work/clients/acme")
-        self.assertIsNone(conversations.Codex("gone.jsonl").turn(codex(), 90).project)
+        self.assertIsNone(reader.read(codex(), 0).project)
+        self.assertIs(reader.read(codex_folder("/work/app", "session_meta"), 0), Skip.NOT_A_TURN)
+        self.assertEqual(reader.read(codex(), 0).project, "/work/app")
+        self.assertIs(reader.read(codex_folder("/work/clients/acme"), 0), Skip.NOT_A_TURN)
+        self.assertEqual(reader.read(codex(), 0).project, "/work/clients/acme")
 
 
 class GrokLines(unittest.TestCase):
@@ -139,6 +139,16 @@ class GrokLines(unittest.TestCase):
     def test_a_typed_prompt_is_keyed_by_where_its_line_starts(self):
         self.assertEqual(self.read(grok(content="<user_query>\nfix the build\n</user_query>"), 412),
                          Turn("grok/5e55-10/412", "grok/5e55-10", "user", "fix the build", None, "/work/app"))
+
+    def test_a_folder_too_long_for_a_name_is_read_from_beside_the_sessions(self):
+        with tempfile.TemporaryDirectory() as home:
+            group = Path(home, "work-app-3f9c")
+            (group / "5e55-10").mkdir(parents=True)
+            project = lambda: conversations.Grok(str(group / "5e55-10" / "chat_history.jsonl")).turn(grok(), 0).project
+            self.assertIsNone(project())
+            for kept, folder in ((b"/work/a long one\n", "/work/a long one"), (b"work/app", None), (b"", None), (b"/\xff", None)):
+                (group / ".cwd").write_bytes(kept)
+                self.assertEqual(project(), folder)
 
     def test_an_answer_is_a_turn_and_what_precedes_a_tool_call_is_not(self):
         answer = self.read(grok("assistant", "Done."))
@@ -173,7 +183,10 @@ class Readers(unittest.TestCase):
 
     def test_the_apps_this_reads_have_their_usual_places_and_a_turn_file_has_none(self):
         self.assertEqual({name for name, _ in conversations.usual_places()}, {"claude-code", "codex", "grok"})
-        self.assertEqual(conversations.read_settings({}).sources, ())
+
+    def test_no_sources_and_an_empty_list_of_sources_are_two_things(self):
+        self.assertIsNone(conversations.read_settings({}).sources)
+        self.assertEqual(conversations.read_settings({"sources": []}).sources, ())
 
 
 class TurnFiles(unittest.TestCase):
@@ -190,9 +203,13 @@ class TurnFiles(unittest.TestCase):
                          Turn("file/p1-s03/4", "p1-s03", "user", "call Mrs Adler", "2026-11-20T09:14:00Z", None))
 
     def test_a_line_of_another_shape_is_refused(self):
-        for bad in ({"speaker": "assistant"}, {"conversation": ""}, {"id": None}, {"text": 7}, {"id": 4}):
+        for bad in ({"speaker": "assistant"}, {"conversation": ""}, {"id": None}, {"text": 7}, {"id": 4}, {"project": 7}):
             self.assertIs(self.read(self.line(**bad)), Skip.MALFORMED)
         self.assertIs(self.read(self.line(text="  ")), Skip.NO_TEXT)
+
+    def test_a_line_may_name_its_folder(self):
+        for given, folder in ((None, None), ("", None), ("/work/app", "/work/app")):
+            self.assertEqual(self.read(self.line(project=given)).project, folder)
 
 
 def said(text, speaker="user", conversation="claude-code/s-1"):
@@ -236,6 +253,39 @@ class UsersSeat(unittest.TestCase):
         self.assertIs(conversations.seat(client, rules({"project": "/clients/acme/", "store": "no"})), Skip.RULE)
         self.assertEqual(conversations.seat(said("the offer"), rules({"project": "/clients/acme/", "store": "no"})), said("the offer"))
 
+    def test_only_a_no_rule_looks_at_every_folder_of_a_turn_and_at_the_folder_it_names_itself(self):
+        inside, outside = said("the offer"), said("the offer")
+        inside = dataclasses.replace(inside, project="/clients/acme", folders=("/clients/acme",))
+        outside = dataclasses.replace(outside, project="/work/app", folders=("/clients/acme", "/work/app"))
+        for turn in (inside, outside):
+            self.assertIs(conversations.seat(turn, rules({"project": "/clients/acme/", "store": "no"})), Skip.RULE)
+            self.assertEqual(conversations.seat(turn, rules({"project": "/clients/acme/", "store": "agent"})), turn)
+
+    def test_a_folder_left_out_stays_whatever_rule_by_text_stands_before(self):
+        folder, public = {"project": "/clients/acme/", "store": "no"}, {"project": "/clients/acme/public", "store": "user"}
+        relayed = dataclasses.replace(said("[Host: agent lead] rebase first"), project="/clients/acme/app")
+        applied = collections.Counter()
+        self.assertIs(conversations.seat(relayed, rules(self.RELAYED, folder), applied), Skip.RULE)
+        self.assertEqual(applied, collections.Counter({"/clients/acme/": 1}))
+        shown = dataclasses.replace(relayed, project="/clients/acme/public")
+        self.assertEqual(conversations.seat(shown, rules(public, folder)), shown)
+        self.assertEqual(conversations.seat(shown, rules(self.RELAYED, public, folder)).speaker, "agent")
+        self.assertIs(conversations.seat(shown, rules(self.NOTICE | {"text": "^\\[Host: agent"}, public, folder)), Skip.RULE)
+        self.assertIs(conversations.seat(shown, rules(folder, public)), Skip.RULE)
+        self.assertIs(conversations.seat(relayed, rules(public, folder)), Skip.RULE)
+        each = [{"project": "/clients/acme/public", "speaker": speaker, "store": speaker} for speaker in ("user", "agent")]
+        for turn in (shown, dataclasses.replace(shown, speaker="agent")):
+            self.assertEqual(conversations.seat(turn, rules(*each, folder)), turn)
+
+    def test_the_documented_rule_sends_these_folders_and_no_other(self):
+        """The example in the processor's first lines, as they hold it."""
+        (only,) = [line for line in conversations.__doc__.splitlines() if '"^(?!' in line]
+        only = json.loads(only.strip())
+        for project, folders, stays in (("/work/app", (), False), ("/work/app/web", (), False), ("/work/notes", (), False),
+                                        ("/work/app-old", (), True), ("/work", (), True), ("/clients/acme", (), True),
+                                        ("/work/app", ("/clients/acme", "/work/app"), True)):
+            seated = conversations.seat(dataclasses.replace(said("hello"), project=project, folders=folders), rules(only))
+            self.assertEqual(seated is Skip.RULE, stays, (project, folders))
 
 
 class Blocks(unittest.TestCase):
@@ -276,9 +326,18 @@ class SettingsFile(unittest.TestCase):
                          ({"blocks": [{"find": "(x)"}]}, "holds find and lines"), ({"blocks": [{"find": "x", "lines": ["{a}"]}]}, "needs a group"),
                          ({"blocks": [{"find": "(x)", "lines": []}]}, "list of templates"), ({"blocks": [{"find": "(x)", "lines": ["{a.b}"]}]}, "nothing more"),
                          ({"blocks": [{"find": "(x)", "lines": ["{a!r}"]}]}, "nothing more"), ({"blocks": [{"find": "(x)", "lines": ["{"]}]}, "no template"),
-                         ({"sources": [{"reader": "cursor", "files": "~/x/*.jsonl"}]}, "reader is one of"), ({"sources": [{"reader": "codex"}]}, "a reader and files")):
+                         ({"sources": [{"reader": "cursor", "files": "~/x/*.jsonl"}]}, "reader is one of"), ({"sources": [{"reader": "codex"}]}, "a reader and files"),
+                         ({"sources": [{"reader": ["codex"], "files": "~/x/*.jsonl"}]}, "reader is one of"), ({"sources": None}, "are lists"),
+                         ({"unknown_folders": "drop"}, "send or hold"), ({"unknown_folders": None}, "send or hold"),
+                         ({"unknown_folders": ["hold"]}, "send or hold")):
             with self.assertRaisesRegex(conversations.SettingsError, why):
                 conversations.read_settings(bad)
+
+    def test_unknown_folders_are_held_once_a_rule_names_a_folder_unless_the_person_says_otherwise(self):
+        by_folder, by_text = {"project": "/clients/", "store": "no"}, {"text": "^x", "store": "no"}
+        for raw, unknown in (({}, "send"), ({"rules": [by_text]}, "send"), ({"rules": [by_text, by_folder]}, "hold"),
+                             ({"rules": [by_folder], "unknown_folders": "send"}, "send"), ({"unknown_folders": "hold"}, "hold")):
+            self.assertIs(conversations.read_settings(raw).unknown, conversations.UnknownFolders(unknown), raw)
 
     def test_a_missing_file_is_no_rules_and_a_broken_one_is_refused(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -949,7 +1008,11 @@ class Taking:
 
     def __init__(self, batch=None, text=None):
         self.written, self.calls, self.opened, self.answers = [], [], 0, {}
-        self.batch, self.text, self.space = batch, text, None
+        self.batch, self.text, self.space, self.given = batch, text, None, []
+
+    @property
+    def credentials(self):
+        return conversations.load(conversations.state_dir() / "credentials.json")
 
     @property
     def bounds(self):
@@ -962,41 +1025,73 @@ class Taking:
         if TryLater in answers:
             raise TryLater("http 503")
         self.written += [write.text for write, answer in zip(writes, answers) if answer is not Outcome.REFUSED]
+        self.given += [write.arguments() for write in writes]
         return [(answer, "") for answer in answers]
 
 
-class Sending(unittest.TestCase):
-    """A state folder and folders of Claude Code sessions of the test's own; no other is read."""
-
-    LONG = ("The branch is pushed and its checks pass. " * 6).strip()
+class Machine(unittest.TestCase):
+    """A home, a state folder, session files and a clock of the test's own; no other is read."""
 
     def setUp(self):
+        self.now = 1_800_000_000.5
         held = contextlib.ExitStack()
         self.addCleanup(held.close)
         self.folder = Path(held.enter_context(tempfile.TemporaryDirectory()))
+        held.enter_context(unittest.mock.patch.dict(os.environ, {"HOME": str(self.folder)}))
         self.state, self.sessions = self.folder / "state", self.folder / "sessions"
         self.state.mkdir()
         self.read_from(self.sessions)
         held.enter_context(unittest.mock.patch.object(conversations, "state_dir", lambda: self.state))
         self.said = held.enter_context(contextlib.redirect_stdout(io.StringIO()))
         self.server = Taking()
+        held.enter_context(unittest.mock.patch.object(time, "time", lambda: self.now))
+        held.enter_context(unittest.mock.patch.object(conversations, "AT_REST", 0.002))  # longer than a write takes here
 
     def read_from(self, *folders):
         for folder in folders:
             folder.mkdir(exist_ok=True)
-        (self.state / "settings.json").write_text(json.dumps(
-            {"sources": [{"reader": "claude-code", "files": str(folder / "*.jsonl")} for folder in folders]}))
+        self.settings(sources=[self.claude_code(folder) for folder in folders])
 
-    def say(self, text, session="s-1", folder=None, at=None, kind="user"):
-        at = at or time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())
-        with open((folder or self.sessions) / f"{session}.jsonl", "a") as file:
-            file.write(json.dumps(claude(kind, text if kind == "user" else [{"type": "text", "text": text}],
-                                         uuid=f"u-{text[:20]}", sessionId=session, timestamp=at)) + "\n")
+    def claude_code(self, folder):
+        return {"reader": "claude-code", "files": str(folder / "*.jsonl")}
+
+    def settings(self, **settings):
+        (self.state / "settings.json").write_text(json.dumps(settings))
+
+    def write(self, path, *lines):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a") as file:
+            file.writelines(json.dumps(line) + "\n" for line in lines)
+        self.now += 0.001  # so that files changed one after the other are read in that order
+        os.utime(path, (self.now, self.now))
+        self.now += 0.001
+
+    def at(self):
+        """The time an app writes into a line now."""
+        return time.strftime("%Y-%m-%dT%H:%M:%S.", time.gmtime(self.now)) + f"{int(self.now * 1000) % 1000:03}Z"
+
+    def say(self, text, session="s-1", folder=None, at=None, kind="user", **more):
+        self.write((folder or self.sessions) / f"{session}.jsonl",
+                   claude(kind, text if kind == "user" else [{"type": "text", "text": text}],
+                          uuid=f"u-{text[:20]}", sessionId=session, timestamp=at or self.at(), **more))
 
     def send(self, since=None, limit=None, ends=0):
+        """What a send gives the server. The stream reads each tool since long ago unless the test turned it on or off."""
+        if not (self.state / "stream.json").exists():
+            stream = conversations.Stream.begin(0.0)
+            chosen = stream.chosen(conversations.settings_here())
+            dataclasses.replace(stream, started=tuple((source, 0.0) for source in chosen)).save()
+            conversations.save(self.state / "offsets.json", {"read": {}})
         self.assertEqual(conversations.run(since, self.server, limit, 1e9), ends)
         written, self.server.written = self.server.written, []
         return written
+
+    def told(self):
+        """What was printed since this was asked last."""
+        said = self.said.getvalue()
+        self.said.seek(0)
+        self.said.truncate()
+        return said
 
     def sign_in(self):
         conversations.save(self.state / "credentials.json", {"access_token": "t", "mcp": "https://memory.example/mcp"})
@@ -1004,6 +1099,10 @@ class Sending(unittest.TestCase):
     def turn_on(self):
         self.sign_in()
         self.assertEqual(conversations.turn_on(), 0)
+
+
+class Sending(Machine):
+    LONG = ("The branch is pushed and its checks pass. " * 6).strip()
 
     def test_the_stream_goes_on_where_it_stopped(self):
         self.say("first")
@@ -1104,17 +1203,16 @@ class Sending(unittest.TestCase):
         self.assertIn("Already on since", self.said.getvalue())
         self.assertEqual(self.send(), ["not sent yet"])
 
-    def test_a_folder_named_after_turning_on_gives_only_what_was_written_since(self):
+    def test_a_folder_named_after_turning_on_gives_only_what_was_written_since_it_was_named(self):
         other = self.folder / "other"
-        other.mkdir()
         self.say("old and done", session="done", folder=other, at="2020-01-01T00:00:00.000Z")
-        self.say("old", session="going", folder=other, at="2020-01-01T00:00:00.000Z")
         self.turn_on()
-        self.say("new", session="going", folder=other)
+        self.say("before it was named", session="going", folder=other)
         self.read_from(self.sessions, other)
-        self.assertEqual(self.send(), ["new"])
+        self.assertEqual(self.send(), [])
+        self.say("new", session="going", folder=other)
         self.say("later", session="done", folder=other)
-        self.assertEqual(self.send(), ["later"])
+        self.assertEqual(sorted(self.send()), ["later", "new"])
 
     def test_it_is_turned_on_only_when_signed_in(self):
         with self.assertRaisesRegex(Refused, "not signed in"):
@@ -1240,6 +1338,1013 @@ class Sending(unittest.TestCase):
             self.assertFalse((self.state / "send.lock").exists())
 
 
+class Apps(Machine):
+    """A machine with the apps' files at their usual places."""
+
+    USUAL = {"claude-code": ".claude/projects/-work-app/s-1.jsonl", "codex": ".codex/sessions/2026/12/11/rollout.jsonl",
+             "grok": ".grok/sessions/%2Fwork%2Fapp/5e55-10/chat_history.jsonl"}
+
+    def file(self, tool):
+        """A session file at the app's usual place in the test's home."""
+        return self.folder / self.USUAL[tool]
+
+    def source(self, tool):
+        return {"reader": tool, "files": conversations.Reader.known[tool].files}
+
+    def say_in(self, tool, text):
+        self.write(self.file(tool), {"claude-code": claude(content=text, uuid=text, timestamp=self.at()),
+                                     "codex": {**codex(text=text, id=text), "timestamp": self.at()}, "grok": grok(content=text)}[tool])
+
+    def say_everywhere(self, text):
+        for tool in self.USUAL:
+            self.say_in(tool, f"{text} in {tool}")
+
+    def everywhere(self, text):
+        return [f"{text} in {tool}" for tool in self.USUAL]
+
+
+class ChoosingTools(Apps):
+    """Which apps' files are read, and from when."""
+
+    def test_with_every_tool_off_nothing_is_read_and_nothing_is_sent(self):
+        self.settings(sources=[])
+        self.say_everywhere("before")
+        self.turn_on()
+        self.say_everywhere("after")
+        self.assertEqual(self.send(), [])
+        self.assertEqual(self.send(since=0.0), [])
+        self.assertEqual(conversations.load(self.state / "offsets.json"), {"read": {}})
+
+    def test_with_every_tool_off_no_session_file_is_opened(self):
+        self.settings(sources=[])
+        self.say_everywhere("before")
+        with unittest.mock.patch.object(conversations, "complete_lines", side_effect=AssertionError("a file was opened")):
+            self.turn_on()
+            self.send()
+            self.send(since=0.0)
+            conversations.scan(None)
+        self.assertIn("No tool is chosen", self.said.getvalue())
+
+    def test_settings_without_sources_read_each_usual_place(self):
+        self.settings()
+        self.turn_on()
+        self.say_everywhere("after")
+        self.assertEqual(self.send(), self.everywhere("after"))
+
+    def test_a_tool_added_while_the_stream_is_on_starts_when_it_was_added(self):
+        for tool in ("codex", "grok"):  # a Grok turn carries no time: only its place shows when it was written
+            self.settings(sources=[self.source("claude-code")])
+            (self.state / "stream.json").unlink(missing_ok=True)
+            self.turn_on()
+            self.say_in(tool, "before it was added")
+            self.settings(sources=[self.source("claude-code"), self.source(tool)])
+            self.assertEqual(conversations.turn_on(), 0)
+            self.say_in(tool, "after it was added")
+            self.assertEqual(self.send(), ["after it was added"], tool)
+
+    def test_the_first_send_that_finds_an_added_tool_starts_it_too(self):
+        self.settings(sources=[self.source("claude-code")])
+        self.turn_on()
+        self.say_in("grok", "before the send that finds it")
+        self.settings(sources=[self.source("claude-code"), self.source("grok")])
+        self.assertEqual(self.send(), [])
+        self.say_in("grok", "after it")
+        self.assertEqual(self.send(), ["after it"])
+
+    def test_a_tool_switched_off_and_on_again_does_not_send_what_was_said_while_it_was_off(self):
+        both = [self.source("claude-code"), self.source("grok")]
+        self.settings(sources=both)
+        self.turn_on()
+        self.say_in("grok", "while on")
+        self.assertEqual(self.send(), ["while on"])
+        self.settings(sources=both[:1])
+        self.assertEqual(conversations.turn_on(), 0)
+        self.say_in("grok", "while off")
+        self.assertEqual(self.send(), [])
+        self.settings(sources=both)
+        self.assertEqual(conversations.turn_on(), 0)
+        self.say_in("grok", "on again")
+        self.assertEqual(self.send(), ["on again"])
+
+    def test_a_file_a_tool_that_goes_on_covers_keeps_its_place(self):
+        narrow = {"reader": "claude-code", "files": str(self.folder / ".claude/projects/-work-app/*.jsonl")}
+        self.settings(sources=[self.source("claude-code")])
+        self.turn_on()
+        self.say_in("claude-code", "not sent yet")
+        self.settings(sources=[narrow, self.source("claude-code")])
+        self.assertEqual(conversations.turn_on(), 0)
+        self.assertEqual(self.send(), ["not sent yet"])
+
+    def test_the_same_place_written_out_is_the_same_tool(self):
+        self.settings()
+        self.turn_on()
+        self.say_in("claude-code", "not sent yet")
+        self.settings(sources=[{"reader": "claude-code", "files": str(self.folder / ".claude/projects/*/*.jsonl")}])
+        self.assertEqual(self.send(), ["not sent yet"])
+
+    def test_a_tool_a_later_version_reads_waits_until_the_person_chooses_it(self):
+        self.settings()
+        self.turn_on()
+
+        class Later(conversations.TurnFile):
+            name, files = "later-app", "~/later/*.jsonl"
+
+        self.addCleanup(conversations.Reader.known.pop, "later-app")
+        say = lambda text: self.write(self.folder / "later" / "a.jsonl", {
+            "conversation": "c", "id": text, "speaker": "user", "text": text, "at": self.at()})
+        say("not chosen")
+        self.assertEqual(self.send(), [])
+        self.assertEqual(conversations.turn_on(), 0)
+        say("on again is no choice of it")
+        self.assertEqual(self.send(), [])
+        self.assertEqual(self.send(since=0.0), [])
+        self.settings(sources=[{"reader": "later-app", "files": "~/later/*.jsonl"}])
+        self.assertEqual(conversations.turn_on(), 0)
+        say("chosen")
+        self.assertEqual(self.send(), ["chosen"])
+
+    def test_an_earlier_versions_stream_does_not_take_a_later_tool_for_one_it_read(self):
+        class Later(conversations.TurnFile):
+            name, files = "later-app", "~/later/*.jsonl"
+
+        self.addCleanup(conversations.Reader.known.pop, "later-app")
+        self.settings()
+        conversations.save(self.state / "stream.json", {"on": True, "since": 0.0})
+        self.assertEqual([source.reader for source in conversations.Stream.here().chosen(conversations.settings_here())], list(self.USUAL))
+
+    def test_a_stream_file_of_another_shape_starts_no_tool_earlier_than_now(self):
+        self.settings(sources=[self.source("grok")])
+        for tools in ("odd", [7], [{"reader": "grok"}], [{**self.source("grok"), "since": "long ago"}]):
+            (self.state / "stream.json").write_text(json.dumps({"on": True, "since": 0.0, "tools": tools}))
+            self.say_in("grok", "before")
+            self.assertEqual(self.send(), [], tools)
+        for since in ("long ago", None, True):
+            (self.state / "stream.json").write_text(json.dumps({"on": True, "since": since}))
+            self.assertFalse(conversations.Stream.here().on, since)
+
+    def test_a_send_does_not_turn_a_stream_on_again_that_was_turned_off_meanwhile(self):
+        self.settings(sources=[self.source("grok")])
+        self.turn_on()
+        self.settings(sources=[self.source("codex")])
+        off = threading.Thread(target=conversations.turn_off)
+
+        def taken_up(stream, settings, places, now, real=conversations.Stream.taken_up):
+            off.start()
+            self.addCleanup(off.join)  # also where the send breaks off: it must not outlive the test's state folder
+            off.join(0.05)  # it waits until the send has written the stream
+            return real(stream, settings, places, now)
+
+        with unittest.mock.patch.object(conversations.Stream, "taken_up", taken_up):
+            self.send()
+        off.join()
+        self.assertEqual(conversations.load(self.state / "stream.json"), {"on": False})
+
+    def test_a_stream_that_was_turned_off_since_the_send_began_sends_nothing(self):
+        self.settings()
+        self.turn_on()
+        self.say_everywhere("new")
+        conversations.turn_off()
+        self.assertEqual(self.send(), [])
+
+    def test_a_shrunk_file_gives_nothing_from_before_its_tool_was_started(self):
+        self.settings(sources=[self.source("claude-code"), self.source("grok")])
+        long_ago = "2020-01-01T00:00:00.000Z"
+        self.write(self.file("claude-code"), claude(content="a long prompt " * 20, timestamp=long_ago))
+        self.write(self.file("grok"), grok(content="a long prompt " * 20))
+        self.turn_on()
+        for tool in ("claude-code", "grok"):
+            self.file(tool).unlink()
+        self.write(self.file("claude-code"), claude(content="old", timestamp=long_ago))
+        self.write(self.file("grok"), grok(content="nothing says when"))
+        self.say_in("claude-code", "new")
+        self.assertEqual(self.send(), ["new"])
+        self.assertIn("undated: 1 turns", self.said.getvalue())
+
+    def test_a_day_can_be_named_for_one_tool(self):
+        self.settings(sources=[self.source("claude-code"), self.source("codex")])
+        self.say_everywhere("old")
+        run = lambda *tools: conversations.run(0.0, self.server, None, 1e9, tools=tools)
+        self.assertEqual(run("codex"), 0)
+        self.assertEqual(self.server.written, ["old in codex"])
+        for tool in ("grok", "nonesuch"):
+            with self.assertRaisesRegex(Refused, rf"{tool} is not one of the chosen tools \(claude-code, codex\)"):
+                run(tool)
+        self.assertEqual(run(), 0)
+        self.assertEqual(self.server.written, ["old in codex", "old in claude-code"])
+
+    def test_a_turn_without_a_time_is_left_out_of_a_send_since_a_day_unless_asked_for(self):
+        self.settings()
+        self.say_everywhere("new")
+        day = time.time() - 3600
+        self.assertEqual(self.send(since=day), ["new in claude-code", "new in codex"])
+        self.assertIn("undated: 1 turns", self.said.getvalue())
+        self.assertEqual(conversations.run(day, self.server, None, 1e9, take_undated=True), 0)
+        self.assertEqual(self.server.written, self.everywhere("new"))  # the turn passed over before is not lost
+        self.server.written.clear()
+        self.assertEqual(conversations.run(day, self.server, None, 1e9, take_undated=True), 0)
+        self.assertEqual(self.server.written, [])
+
+    def test_a_send_since_a_day_whose_record_names_no_choices_starts_over(self):
+        self.settings(sources=[self.source("claude-code")])
+        self.say_in("claude-code", "sent or held")
+        conversations.save(self.state / "history.json", {"since": 5.0, "read": {str(self.file("claude-code")): self.file("claude-code").stat().st_size}})
+        self.assertEqual(self.send(since=5.0), ["sent or held"])
+        self.assertEqual(self.send(since=5.0), [])
+
+    def test_a_tool_named_for_one_run_and_not_the_next_loses_and_repeats_nothing(self):
+        self.settings()
+        self.say_everywhere("new")
+        run = lambda *tools, limit=None: conversations.run(5.0, self.server, limit, 1e9, tools=tools)
+        for step in (run("codex"), run("codex"), run(limit=1), run("claude-code"), run()):
+            self.assertEqual(step, 0)
+        self.assertEqual(self.server.written, ["new in codex", "new in claude-code"])
+        self.assertIn("Everything codex wrote since that day is sent.\n", self.said.getvalue())
+        self.assertIn("Everything written since that day is sent, but for 1 turns that stayed here (1 undated).\n", self.said.getvalue())
+
+
+class Proving(Apps):
+    """A turn goes only where something shows that it is new: its own time, or its place in a file
+    whose content before it is still what was read. Any other stays, and that is said."""
+
+    def setUp(self):
+        super().setUp()
+        self.settings(sources=[self.source("grok")])
+
+    def rewrite(self, tool, *texts):
+        """The app writes its file anew, with these turns."""
+        self.file(tool).unlink()
+        for text in texts:
+            self.say_in(tool, text)
+
+    def test_a_version_before_kept_no_starts_so_each_tool_starts_now_and_is_named(self):
+        for start_them in (self.send, lambda: [] if conversations.turn_on() == 0 else None):
+            self.settings()
+            self.say_everywhere("sent by it")
+            self.sign_in()
+            turned_on = self.now
+            conversations.save(self.state / "stream.json", {"on": True, "since": turned_on})
+            conversations.save(self.state / "offsets.json", {str(self.file(tool)): self.file(tool).stat().st_size for tool in self.USUAL})
+            self.now += 60
+            self.say_everywhere("while it was not chosen, for all the state says")
+            self.assertEqual(start_them(), [])
+            told = self.told()
+            self.assertIn("did not keep when each tool was chosen", told)
+            for tool in self.USUAL:
+                self.assertIn(f"What {tool} writes to", told)
+            kept = conversations.load(self.state / "stream.json")
+            self.assertEqual((kept["on"], kept["since"], kept["usual"]), (True, turned_on, list(self.USUAL)))
+            self.assertEqual([tool["reader"] for tool in kept["tools"] if tool["since"] >= turned_on + 60], list(self.USUAL))
+            self.now += 60
+            self.say_everywhere("new")
+            self.assertEqual(self.send(), self.everywhere("new"))
+
+    def test_where_the_places_are_lost_a_turn_goes_by_its_time_or_stays(self):
+        self.settings(sources=[self.source("claude-code"), self.source("grok")])
+        finished = self.folder / ".grok/sessions/%2Fwork%2Fapp/finished/chat_history.jsonl"
+        for damage in (None, "", "[]", "{}", '{"read": []}', '{"read'):
+            with self.subTest(damage):
+                self.write(finished, grok(content="finished"))
+                self.say_in("claude-code", "before")
+                conversations.turn_off()
+                self.now += 60
+                self.turn_on()
+                self.now += 60
+                self.say_in("claude-code", "sent")
+                self.say_in("grok", "sent")
+                self.assertEqual(self.send(), ["sent", "sent"])
+                (self.state / "offsets.json").unlink() if damage is None else (self.state / "offsets.json").write_text(damage)
+                self.say_in("claude-code", "new")
+                self.say_in("grok", "new")
+                self.told()
+                self.assertEqual(self.send(), ["sent", "new"])  # Claude Code's; the server stores none twice
+                told = self.told()
+                self.assertIn("The record of how far your session files were read is gone.", told)
+                self.assertRegex(told, r"undated: \d+ turns, nothing shows that they were written since then")
+                self.assertEqual(self.send(), [])
+                self.assertNotIn("is gone", self.told())
+                self.say_in("grok", "next")
+                self.write(finished, grok(content="taken up again"))
+                self.assertEqual(self.send(), ["next", "taken up again"])
+
+    def test_a_file_written_anew_and_longer_gives_nothing_that_no_time_shows_to_be_new(self):
+        self.say_in("grok", "first")
+        self.turn_on()
+        for start in ("marked", "read"):
+            self.rewrite("grok", "first, in more words than it had", "second, as old as it")
+            self.told()
+            self.assertEqual(self.send(), [], start)
+            self.assertIn("undated: 2 turns", self.told())
+            self.say_in("grok", "new")
+            self.assertEqual(self.send(), ["new"], start)
+
+    def test_a_file_older_than_the_start_that_appears_later_is_not_new(self):
+        self.turn_on()
+        self.say_in("grok", "brought here from elsewhere")
+        os.utime(self.file("grok"), (self.now - 3600, self.now - 3600))
+        self.assertEqual(self.send(), [])
+        self.assertIn("undated: 1 turns", self.told())
+        self.say_in("grok", "new")
+        self.assertEqual(self.send(), ["new"])
+
+    def test_a_file_read_while_an_app_writes_it_anew_gives_nothing_of_what_was_there(self):
+        for steps in (1, 20):  # it is done within the time a send waits, or long after
+            self.say_in("grok", "a turn from before " * 30)
+            self.turn_on()
+            self.rewrite("grok", "anew 0")
+            rest = [f"anew {number}" for number in range(1, steps + 1)]
+
+            def goes_on(seconds):
+                if rest:
+                    self.say_in("grok", rest.pop(0))
+
+            with unittest.mock.patch.object(time, "sleep", goes_on):
+                self.assertEqual(self.send(), [], steps)
+                while rest:
+                    goes_on(0)
+                self.assertEqual(self.send(), [], steps)
+            self.say_in("grok", "new")
+            self.assertEqual(self.send(), ["new"], steps)
+            conversations.turn_off()
+
+    def test_what_is_said_while_a_tool_is_started_goes_and_the_wait_is_one_for_all_files(self):
+        self.settings(sources=[self.source("claude-code"), self.source("grok")])
+        busy = [self.folder / f".claude/projects/-work-app/busy-{number}.jsonl" for number in range(30)]
+        busy_grok = self.folder / ".grok/sessions/%2Fwork%2Fapp/busy/chat_history.jsonl"
+        say = lambda path, text: self.write(path, claude(content=text, uuid=f"{path.name} {text}", timestamp=self.at()))
+        waits = []
+
+        def sleep(seconds):
+            if seconds < 0.1:  # between two calls of a send
+                return
+            waits.append(seconds)
+            self.now += seconds / 2
+            if len(waits) == 1:
+                self.say_everywhere("meanwhile")
+                self.write(busy_grok, grok(content="meanwhile, in a file that may be half written"))
+            for path in busy:
+                say(path, f"meanwhile {len(waits)}")
+            self.now += seconds / 2
+
+        for start in (conversations.turn_on, self.send):
+            with self.subTest(start), unittest.mock.patch.object(conversations, "AT_REST", 1.0), unittest.mock.patch.object(time, "sleep", sleep):
+                conversations.turn_off()
+                self.sign_in()
+                self.say_everywhere("before")
+                self.now += 60
+                if start == self.send:
+                    conversations.Stream.begin(self.now).save()
+                    conversations.save(self.state / "offsets.json", {"read": {}})
+                for path in busy:
+                    say(path, "before")
+                self.write(busy_grok, grok(content="before"))
+                waits.clear()
+                sent = start() or []  # `turn_on` gives 0
+                self.assertLessEqual(len(waits), 2)  # one to start, and in a send one more for what was still changing
+                self.now += 60
+                sent += self.send()
+                self.assertEqual(sorted(set(sent) - {"meanwhile 2"}), ["meanwhile 1", "meanwhile in claude-code", "meanwhile in grok"])
+                self.assertRegex(self.told(), "undated: [1-9]")
+                self.assertEqual(self.send(), [])
+
+    def test_what_is_said_between_the_start_and_the_first_look_at_the_files_is_not_passed_over(self):
+        self.settings(sources=[self.source("claude-code"), self.source("grok")])
+
+        def files_of(source, *since, real=conversations.files_of):
+            if self.typing:  # the start is taken, and no file is looked at yet
+                self.typing = False
+                self.now += 0.2
+                self.say_in("claude-code", "said")
+                self.say_in("grok", "said")
+            return real(source, *since)
+
+        def added():  # a send that starts both tools
+            conversations.Stream.begin(self.now).save()
+            conversations.save(self.state / "offsets.json", {"read": {}})
+            return self.send()
+
+        self.sign_in()
+        for start in (conversations.turn_on, added):
+            with self.subTest(start), unittest.mock.patch.object(conversations, "files_of", files_of):
+                conversations.turn_off()
+                self.typing = False
+                self.say_in("claude-code", "before")
+                self.say_in("grok", "before")
+                self.now += 60
+                self.typing = True
+                self.told()
+                self.assertEqual((start() or []) + self.send(), ["said"])  # Claude Code's
+                self.assertRegex(self.told(), "undated: [1-9]")  # Grok's among them
+
+    def test_a_file_written_anew_between_two_lines_of_a_send_is_left_to_the_next(self):
+        self.turn_on()
+        for text in ("first", "second", "third"):
+            self.say_in("grok", text)
+
+        def write(writes, real=self.server.write):
+            if self.file("grok").stat().st_size:
+                self.file("grok").write_text("")
+                self.say_in("grok", "of another time, and longer than what stood there before it was written anew")
+            return real(writes)
+
+        with unittest.mock.patch.object(self.server, "write", write):
+            self.assertEqual(self.send(), ["first"])
+        self.assertEqual(self.send(), [])
+
+    def test_what_a_file_written_anew_holds_stays_when_the_send_is_cut_off(self):
+        turns = self.folder / "turns.jsonl"
+        say = lambda text, **more: self.write(turns, {"conversation": "c", "id": text, "speaker": "user", "text": text, **more})
+        self.settings(sources=[{"reader": "turns", "files": str(turns)}])
+        say("a turn from before " * 30)
+        self.turn_on()
+        turns.unlink()
+        say("first", at=self.at())
+        say("second", at=self.at())
+        say("no time")
+        self.assertEqual(self.send(limit=1), ["first"])
+        self.assertEqual(self.send(limit=1), ["second"])
+        say("written after it")
+        self.assertEqual(self.send(), ["written after it"])
+
+    def test_new_turns_in_a_file_written_anew_are_not_lost(self):
+        self.settings(sources=[self.source("claude-code")])
+        self.turn_on()
+        self.say_in("claude-code", "first")
+        self.assertEqual(self.send(), ["first"])
+        self.rewrite("claude-code", "a", "b", "c")
+        self.assertEqual(self.send(), ["a", "b", "c"])
+
+    def test_a_start_ahead_of_the_clock_stops_the_send_until_the_person_starts_it_again(self):
+        self.settings(sources=[self.source("claude-code"), self.source("grok")])
+        self.now += 86400
+        self.turn_on()
+        self.now -= 86000
+        self.say_everywhere("meanwhile")
+        kept = (self.state / "offsets.json").read_bytes()
+        why = "clock has not reached .*run `off` and then `on`.*send --since DAY"
+        for command in (self.send, conversations.turn_on):
+            with self.assertRaisesRegex(Refused, why):
+                command()
+        self.assertEqual((self.state / "offsets.json").read_bytes(), kept)
+        self.told()
+        conversations.status()
+        self.assertRegex(self.told(), "nothing is sent: .*" + why)
+        conversations.turn_off()
+        self.assertEqual(conversations.turn_on(), 0)
+        self.now += 60
+        self.say_everywhere("again")
+        self.assertEqual(self.send(), ["again in claude-code", "again in grok"])
+        self.assertEqual(self.send(since=self.now - 3600), ["meanwhile in claude-code", "again in claude-code"])
+
+    def test_turns_from_before_a_start_the_clock_has_passed_are_counted(self):
+        self.settings(sources=[self.source("claude-code")])
+        self.now += 86400
+        self.turn_on()
+        self.now -= 86000
+        self.say_in("claude-code", "meanwhile")
+        self.now += 2 * 86400
+        self.assertEqual(self.send(), [])
+        self.assertIn("written earlier: 1 turns", self.told())
+
+    def ahead(self, text, tool="claude-code"):
+        """Something said while the clock was 40 minutes ahead. The line and the file have that time."""
+        self.now += 2400
+        self.say_in(tool, text)
+        self.now -= 2400
+
+    def test_what_was_said_before_the_start_with_the_clock_ahead_is_not_sent(self):
+        self.settings(sources=[self.source("claude-code")])
+
+        def off_and_on():
+            conversations.turn_on()
+            self.ahead("said with the clock ahead, while it was on")
+            conversations.turn_off()
+            return conversations.turn_on()
+
+        def added():  # a send that starts the tool
+            self.settings(sources=[])
+            conversations.turn_on()
+            self.settings(sources=[self.source("claude-code")])
+            return self.assertEqual(self.send(), [])
+
+        self.sign_in()
+        for start in (conversations.turn_on, off_and_on, added):
+            for later in (300, 2700):  # the next send comes before the clock has reached the line's time, or after
+                with self.subTest(start, later=later):
+                    conversations.turn_off()
+                    self.now += 86400
+                    self.ahead("said with the clock ahead")
+                    self.told()
+                    start()
+                    self.now += later
+                    self.assertEqual(self.send(), [])
+                    self.assertRegex(self.told(), "undated: [1-9]")
+                    self.say_in("claude-code", "new")
+                    self.assertEqual(self.send(), ["new"])
+
+    def test_a_prompt_before_the_first_look_goes_and_a_line_from_before_a_set_back_clock_beside_it_stays(self):
+        self.settings(sources=[self.source("claude-code")])
+        self.sign_in()
+        self.ahead("said with the clock ahead")
+
+        def files_of(source, *since, real=conversations.files_of):
+            if self.typing:  # the start is taken, and no file is looked at yet
+                self.typing = False
+                self.now += 0.2
+                self.say_in("claude-code", "said")
+            return real(source, *since)
+
+        self.typing = True
+        with unittest.mock.patch.object(conversations, "files_of", files_of):
+            self.assertEqual(conversations.turn_on(), 0)
+        self.now += 2700
+        self.told()
+        self.assertEqual(self.send(), ["said"])
+        self.assertIn("undated: 1 turns", self.told())
+
+    def test_a_tool_added_later_has_a_start_of_its_own(self):
+        self.turn_on()
+        self.now += 60
+        self.say_in("claude-code", "between the start of the stream and its own, " * 9)
+        self.now += 60
+        self.settings(sources=[self.source("grok"), self.source("claude-code")])
+        self.assertEqual(conversations.turn_on(), 0)
+        self.now -= 60
+        self.rewrite("claude-code", "between")
+        self.now += 120
+        self.say_in("claude-code", "since its own")
+        self.assertEqual(self.send(), ["since its own"])
+
+    def test_a_tool_counts_as_started_only_with_its_files_marked(self):
+        full = OSError(28, "No space left on device")
+
+        def save(path, value, real=conversations.save):
+            if path.name == "offsets.json":
+                raise full
+            real(path, value)
+
+        self.sign_in()
+        for begun in (False, True):
+            self.settings(sources=[self.source("grok"), self.source("claude-code")] if begun else [self.source("grok")])
+            self.say_in("claude-code" if begun else "grok", "before")
+            kept = conversations.Stream.here()
+            for start in (conversations.turn_on, *([self.send] if begun else [])):
+                with unittest.mock.patch.object(conversations, "save", save), self.assertRaises(OSError):
+                    start()
+                self.assertEqual(conversations.Stream.here(), kept)
+            self.assertEqual(conversations.turn_on(), 0)
+            self.assertEqual(self.send(), [])
+
+    def test_a_choice_made_while_signed_out_counts_from_then(self):
+        self.turn_on()
+        (self.state / "credentials.json").unlink()
+        self.settings(sources=[self.source("codex")])
+        with self.assertRaisesRegex(Refused, "not signed in"):
+            conversations.turn_on()
+        self.now += 60
+        self.say_in("codex", "since the choice")
+        self.sign_in()
+        self.assertEqual(self.send(), ["since the choice"])
+
+    def test_settings_behind_a_link_that_leads_nowhere_are_refused(self):
+        self.say_everywhere("any")
+        self.turn_on()
+        (self.state / "settings.json").unlink()
+        (self.state / "settings.json").symlink_to(self.folder / "not there")
+        with self.assertRaisesRegex(Refused, "settings.json: cannot be read"):
+            self.send(since=5.0)
+        conversations.status()
+        self.assertIn("settings.json cannot be read", self.told())
+
+
+class Forking(Apps):
+    """A line Claude Code copied into the file of a fork is the original session's. The shape is that
+    of the app at 2.1.354 and of `forkSession` in its SDK at 0.3.341: only copies carry `forkedFrom`."""
+
+    def setUp(self):
+        super().setUp()
+        self.original, self.fork = (self.folder / f".claude/projects/-work-app/{name}.jsonl" for name in ("s-1", "s-2"))
+        self.choose()
+
+    def choose(self, *rules):
+        self.settings(sources=[self.source("claude-code")], rules=list(rules))
+
+    def line(self, path, text, kind="user", cwd="/work/app", **more):
+        self.write(path, claude(kind, text if kind == "user" else [{"type": "text", "text": text}], cwd=cwd,
+                                **{"uuid": f"{path.stem} {text}", "sessionId": path.stem, "timestamp": self.at(), **more}))
+
+    def forked(self, new_ids=True):
+        """The app writes the fork: each line under new ids and the last with the time of now, or, as `/branch` does, neither."""
+        lines = [json.loads(line) for line in self.original.read_text().splitlines()]
+        for line in lines:
+            line.update(sessionId="s-2", forkedFrom={"sessionId": "s-1", "messageUuid": line["uuid"]})
+            if new_ids:
+                line["uuid"] = f"copy of {line['uuid']}"
+        if new_ids:
+            lines[-1]["timestamp"] = self.at()
+        self.write(self.fork, *lines)
+
+    def test_a_copy_that_carries_the_time_of_the_fork_is_not_new(self):
+        self.line(self.original, "before")
+        self.line(self.original, "answered before", "assistant")
+        self.now += 60
+        self.turn_on()
+        self.now += 60
+        self.forked()
+        self.assertEqual(self.send(), [])
+        self.assertIn("'forked': 2", self.told())
+        self.line(self.fork, "said in the fork")
+        self.assertEqual(self.send(), ["said in the fork"])
+
+    def test_a_send_since_a_day_takes_each_turn_of_a_session_and_its_fork_once(self):
+        for new_ids in (True, False):
+            self.original.unlink(missing_ok=True)
+            self.fork.unlink(missing_ok=True)
+            self.line(self.original, "asked")
+            self.line(self.original, "answered", "assistant")
+            self.forked(new_ids)
+            self.line(self.original, "on in the original")
+            self.line(self.fork, "on in the fork")
+            self.server.given.clear()
+            self.assertEqual(sorted(self.send(since=5.0 + new_ids)), ["answered", "asked", "on in the fork", "on in the original"])
+            self.assertEqual({write["text"]: write["conversation_id"] for write in self.server.given}, {
+                "asked": "claude-code/s-1", "answered": "claude-code/s-1", "on in the original": "claude-code/s-1", "on in the fork": "claude-code/s-2"})
+
+    def test_a_copied_line_counts_for_the_folders_of_what_is_said_after_it(self):
+        away = lambda: self.line(self.original, "Looking.", "assistant", cwd="/clients/acme", stop_reason="tool_use")
+        ask = lambda: self.line(self.original, "asked")
+        begin = lambda: self.line(self.original, "began", cwd="/clients/acme")
+        self.choose({"project": "/clients/acme/", "store": "no"})
+        for name, before, sent in (("passed since the prompt", (ask, away), ["then"]), ("passed before the prompt", (ask, away, ask), ["answered", "then"]),
+                                   ("began there", (begin, ask), [])):
+            for sent_between in (False, True):  # the read of what is said begins after the copies, or at the start of the file
+                with self.subTest(name, sent_between=sent_between):
+                    conversations.turn_off()
+                    self.original.unlink(missing_ok=True)
+                    self.fork.unlink(missing_ok=True)
+                    for step in before:
+                        step()
+                    self.now += 60
+                    self.turn_on()
+                    self.forked()
+                    if sent_between:
+                        self.assertEqual(self.send(), [])
+                    self.line(self.fork, "answered", "assistant")
+                    self.line(self.fork, "then")
+                    self.assertEqual(self.send(), sent)
+
+
+class SendingOfItsOwn(Apps):
+    """The record of a send since a day, or of turn files, holds for exactly the send it was made
+    for, and its last word counts each turn that stayed."""
+
+    ALL = "Everything written since that day is sent"
+
+    def setUp(self):
+        super().setUp()
+        self.settings(sources=[self.source("claude-code")])
+
+    def word(self):
+        """The last word of a send, from its `Everything` on."""
+        said = self.said.getvalue()
+        return said[said.rindex("Everything") :]
+
+    def test_another_server_sign_in_or_space_gets_all_of_it(self):
+        self.say_in("claude-code", "hello")
+        self.sign_in()
+        self.assertEqual(self.send(since=5.0), ["hello"])
+        self.assertNotIn("starts over", self.said.getvalue())
+        for signed_in, space in (({"mcp": "https://other.example/mcp"}, None), ({"mcp": "https://other.example/mcp"}, "s-9"),
+                                 ({"mcp": "https://other.example/mcp", "client_id": "c-2"}, "s-9")):
+            conversations.save(self.state / "credentials.json", {"access_token": "t", **signed_in})
+            self.server.space = space
+            self.assertEqual(self.send(since=5.0), ["hello"], (signed_in, space))
+            self.assertIn("This send starts over", self.said.getvalue())
+            self.assertEqual(self.send(since=5.0), [], (signed_in, space))
+        self.told()
+        self.assertEqual(self.send(since=6.0), ["hello"])
+        self.assertNotIn("starts over", self.told())  # a send of another day is no other start of this one
+
+    def test_a_turn_the_server_refused_is_counted_by_every_run(self):
+        for text in ("refused", "taken", "last"):
+            self.say_in("claude-code", text)
+        self.server.answers["refused"] = Outcome.REFUSED
+        self.assertEqual(self.send(since=5.0, limit=2), ["taken"])
+        self.assertEqual(self.send(since=5.0), ["last"])
+        self.assertTrue(self.word().startswith(f"{self.ALL}, but for 1 turns that stayed here (1 refused).\n"), self.word())
+
+    def test_a_record_that_cannot_be_read_is_none_and_the_send_says_that_it_starts_over(self):
+        self.say_in("claude-code", "hello")
+        self.assertEqual(self.send(since=5.0), ["hello"])
+        whole = conversations.load(self.state / "history.json")
+        for broken in ("", "[]", '{"since": 5.0, "read": []}', '{"made_for": 7, "read": 7}', json.dumps({**whole, "read": []}),
+                       json.dumps({**whole, "stayed": {"x": 1}}), json.dumps({**whole, "read": {name: "far" for name in whole["read"]}})):
+            with self.subTest(broken):
+                (self.state / "history.json").write_text(broken)
+                self.told()
+                self.assertEqual(self.send(since=5.0), ["hello"])
+                if "far" not in broken:  # the record holds, but for the place in one file
+                    self.assertIn("This send starts over", self.said.getvalue())
+
+    def test_turn_files_sent_again_under_other_settings_give_what_stayed(self):
+        path = self.folder / "export.jsonl"
+        for name, folder in (("one", "/work/app"), ("two", "/clients/acme")):
+            self.write(path, {"conversation": "c", "id": name, "speaker": "user", "text": name, "project": folder})
+
+        sent = []
+        for rules in ([{"project": "/clients/acme/", "store": "no"}],) * 2 + ([],) * 2:
+            self.settings(rules=rules)
+            self.assertEqual(conversations.run(None, self.server, None, 1e9, files=[str(path)]), 0)
+            sent.append(self.server.written)
+            self.server.written = []
+        self.assertEqual(sent, [["one"], [], ["one", "two"], []])
+        self.assertIn("Everything in the turn files is sent, but for 1 turns that stayed here (1 rule).\n", self.said.getvalue())
+        self.assertEqual(self.word(), "Everything in the turn files is sent.\n")
+
+    def test_a_send_of_turn_files_leaves_the_places_of_the_stream_alone(self):
+        path = self.folder / "export.jsonl"
+        self.settings(sources=[self.source("claude-code"), {"reader": "turns", "files": str(path)}])
+        self.turn_on()
+        self.write(path, {"conversation": "c", "id": "one", "speaker": "user", "text": "one"})
+        self.assertEqual(self.send(), ["one"])
+        kept = (self.state / "offsets.json").read_bytes()
+        self.assertEqual(conversations.run(None, self.server, None, 1e9, files=[str(path)]), 0)
+        self.assertEqual((self.state / "offsets.json").read_bytes(), kept)
+        self.assertEqual(list(conversations.load(self.state / "files.json")["read"]), [str(path)])
+
+    def test_a_turn_the_server_holds_with_other_content_is_counted_and_not_pointed_to(self):
+        answer = "The branch is pushed and its checks pass. " * 6
+        self.write(self.file("claude-code"), claude("assistant", [{"type": "text", "text": answer}], timestamp=self.at()))
+        self.server.answers[answer.strip()] = Outcome.CONFLICT
+        self.send(since=5.0)
+        self.assertTrue(self.word().startswith(f"{self.ALL}, but for 1 turns that stayed here (1 conflict).\n"), self.word())
+        quoted = self.folder / ".claude/projects/-work-app/s-2.jsonl"
+        self.write(quoted, claude(content=f"it said: {answer}", uuid="u-2", sessionId="s-2", timestamp=self.at()))
+        self.assertEqual(self.send(since=5.0), [f"it said: {answer}".strip()])
+
+    def test_an_answer_is_pointed_to_only_where_this_server_and_space_hold_it(self):
+        answer = ("The branch is pushed and its checks pass. " * 6).strip()
+        self.write(self.file("claude-code"), claude("assistant", [{"type": "text", "text": answer}], timestamp=self.at()))
+        self.sign_in()
+        self.assertEqual(self.send(since=5.0), [answer])
+        self.now += 60
+        quoted = self.folder / ".claude/projects/-work-app/s-2.jsonl"
+        self.write(quoted, claude(content=f"it said: {answer}", uuid="u-2", sessionId="s-2", timestamp=self.at()))
+        later, whole, pointed = self.now - 30, [f"it said: {answer}"], ["it said: [copy of an answer in claude-code/s-1]"]
+        self.assertEqual(self.send(since=later), pointed)
+        self.server.space = "s-9"
+        self.assertEqual(self.send(since=later), whole)
+        self.server.space = None
+        kept = conversations.load(self.state / "answers.json")
+        conversations.save(self.state / "credentials.json", {"access_token": "t", "mcp": "https://other.example/mcp"})
+        self.assertEqual(self.send(since=later), whole)
+        conversations.save(self.state / "answers.json", {"answers": kept["answers"]})  # as a version before kept them
+        self.assertEqual(self.send(since=later + 1), whole)
+
+    def test_what_stayed_is_told_again_where_a_full_disk_kept_it_from_being_told(self):
+        self.settings(sources=[self.source("claude-code")], unknown_folders="hold")
+        self.turn_on()
+        self.write(self.file("claude-code"), claude(cwd=None, timestamp=self.at()))
+
+        def save(path, value, real=conversations.save):
+            if path.name == "answers.json":
+                raise OSError(28, "No space left on device")
+            real(path, value)
+
+        with unittest.mock.patch.object(conversations, "save", save), self.assertRaises(OSError):
+            self.send()
+        self.told()
+        self.assertEqual(self.send(), [])
+        self.assertIn("held: 1 turns", self.told())
+
+    def test_what_stayed_in_a_file_written_anew_is_counted_anew(self):
+        self.settings(sources=[self.source("claude-code")], unknown_folders="hold")
+        say = lambda text: self.write(self.file("claude-code"), claude(content=text, uuid=text, cwd=None, timestamp=self.at()))
+        say("one of two that stay")
+        say("two of two that stay")
+        self.assertEqual(self.send(since=5.0), [])
+        self.assertIn("but for 2 turns that stayed here (2 held)", self.word())
+        self.file("claude-code").unlink()
+        say("only one")
+        self.assertEqual(self.send(since=5.0), [])
+        self.assertIn("but for 1 turns that stayed here (1 held)", self.word())
+
+
+class ChoosingFolders(Machine):
+    """Which turns leave by the folders their session was in."""
+
+    ACME = {"project": "/clients/acme/", "store": "no"}
+
+    def setUp(self):
+        super().setUp()
+        self.choose(self.ACME)
+
+    def choose(self, *rules, **more):
+        self.settings(sources=[self.claude_code(self.sessions), {"reader": "codex", "files": str(self.folder / "codex/*.jsonl")}],
+                      rules=list(rules), **more)
+
+    def test_a_turn_whose_folder_is_unknown_is_held_where_a_rule_names_a_folder(self):
+        self.say("somewhere", cwd=None)
+        self.say("in the app", cwd="/work/app")
+        self.assertEqual(self.send(), ["in the app"])
+        self.assertIn("held: 1 turns", self.said.getvalue())
+
+    def test_without_a_rule_on_folders_or_when_told_so_it_is_sent(self):
+        self.say("somewhere", cwd=None)
+        self.choose()
+        self.assertEqual(self.send(since=0.0), ["somewhere"])
+        self.choose(self.ACME, unknown_folders="send")
+        self.assertEqual(self.send(since=1.0), ["somewhere"])
+
+    def test_the_order_of_the_rules_does_not_send_a_relayed_message_of_a_folder_left_out(self):
+        self.choose({"text": "^relayed", "store": "agent"}, self.ACME)
+        self.say("relayed at the client", cwd="/clients/acme/app")
+        self.say("relayed in the app", cwd="/work/app", session="s-2")
+        self.assertEqual(self.send(), ["relayed in the app"])
+
+    def test_a_folder_allowed_after_a_send_goes_with_the_next_since_the_same_day(self):
+        self.say("held", cwd=None, session="s-1")
+        self.say("at the client", cwd="/clients/acme", session="s-2")
+        self.say("in the app", cwd="/work/app", session="s-3")
+        self.assertEqual(self.send(since=5.0), ["in the app"])
+        self.assertIn("is sent, but for 2 turns that stayed here (1 held, 1 rule).\n", self.said.getvalue())
+        self.assertEqual(self.send(since=5.0), [])
+        self.choose(self.ACME, unknown_folders="send")
+        self.assertEqual(self.send(since=5.0), ["held", "in the app"])
+        self.choose()
+        self.assertEqual(self.send(since=5.0), ["held", "at the client", "in the app"])
+        self.assertEqual(self.said.getvalue().splitlines()[-1], "Everything written since that day is sent.")
+        self.assertEqual(self.send(since=5.0), [])
+
+    def test_the_last_word_counts_what_stayed_in_every_run_of_a_send_once(self):
+        self.say("held", cwd=None)
+        self.say("first", cwd="/work/app")
+        self.say("held too", cwd=None)
+        self.say("second", cwd="/work/app")
+        self.server.answers["second"] = TryLater
+        self.assertEqual(self.send(since=5.0, limit=1), ["first"])
+        self.assertEqual(self.send(since=5.0, ends=75), [])
+        self.assertNotIn("Everything", self.said.getvalue())
+        self.assertEqual(self.send(since=5.0), ["second"])
+        self.assertIn("is sent, but for 2 turns that stayed here (2 held).\n", self.said.getvalue())
+
+    def test_every_choice_in_the_settings_is_one_a_send_since_a_day_holds_for(self):
+        stream, base = conversations.Stream.begin(None), conversations.Settings()
+        def choices(settings, since=5.0, undated=False, signed_in={"mcp": "https://a", "client_id": "c"}, space=None):
+            return conversations.places_of_send(since, None, settings, stream, undated, signed_in, space).made_for
+        self.assertEqual(json.loads(json.dumps(choices(base))), choices(base))
+        for other in ({"since": 6.0}, {"undated": True}, {"signed_in": {"mcp": "https://b", "client_id": "c"}},
+                      {"signed_in": {"mcp": "https://a", "client_id": "d"}}, {"space": "s-9"}):
+            self.assertNotEqual(choices(base, **other), choices(base), other)
+        for changed in ({"sources": [{"reader": "grok", "files": "~/g"}]}, {"sources": []}, {"unknown_folders": "hold"}, {"rules": [self.ACME]},
+                        {"cut": [{"name": "c", "pattern": "y"}]}, {"redact": [{"kind": "k", "pattern": "z"}]}, {"blocks": [{"find": "(x)", "lines": ["{a}"]}]}):
+            self.assertNotEqual(choices(conversations.read_settings(changed)), choices(base), changed)
+        self.assertEqual({field.name for field in dataclasses.fields(base)} | {"since", "undated", "server", "client", "space"}, set(choices(base)))
+        written_out = [{"reader": source.reader, "files": source.place.files} for source in conversations.usual_places()]
+        self.assertEqual(choices(conversations.read_settings({"sources": written_out})), choices(base))
+
+    def test_an_answer_stays_where_its_session_was_in_a_folder_left_out_since_the_prompt(self):
+        self.say("look at the offer", cwd="/work/app")
+        self.say("on it", cwd="/clients/acme", kind="assistant", stop_reason="tool_use")
+        self.say("the offer says so", cwd="/work/app", kind="assistant")
+        self.say("and now the app", cwd="/work/app")
+        self.say("the app is fine", cwd="/work/app", kind="assistant")
+        self.assertEqual(self.send(), ["look at the offer", "and now the app", "the app is fine"])
+
+    def test_every_turn_stays_where_the_session_started_in_a_folder_left_out(self):
+        self.say("hello", cwd="/clients/acme")
+        self.say("go on in the app", cwd="/work/app")
+        self.assertEqual(self.send(), [])
+
+    def test_a_codex_turn_is_in_the_folder_its_own_turn_names(self):
+        prompt = lambda text: {**codex(text=text, id=text), "timestamp": self.at()}
+        self.write(self.folder / "codex" / "a.jsonl", codex_folder("/work/app", "session_meta"), codex_folder("/work/app"), prompt("in the app"),
+                   codex_folder("/clients/acme"), prompt("at the client"), codex_folder("/work/app"), prompt("in the app again"))
+        self.assertEqual(self.send(), ["in the app", "in the app again"])
+
+    def test_a_rule_may_name_the_home_folder_as_sources_do(self):
+        home = str(self.folder)
+        at = {"client": "/clients/acme/app", "public": "/clients/acme/public", "app": "/work/app", "other": "/work/other"}
+        for rules, sent in (([{"project": "~/clients/acme/", "store": "no"}], ["app", "other"]),
+                            ([{"project": "^~/clients/acme/public", "store": "user"}, {"project": "(/none|~/clients)/", "store": "no"}],
+                             ["public", "app", "other"]),
+                            ([{"project": "^(?!~/work/app(/|$))", "store": "no"}], ["app"])):
+            (self.state / "history.json").unlink(missing_ok=True)
+            self.choose(*rules)
+            for name, folder in at.items():
+                (self.sessions / f"{name}.jsonl").unlink(missing_ok=True)
+                self.say(name, session=name, cwd=home + folder)
+            self.assertEqual(self.send(since=5.0), sent, rules)
+        self.assertEqual(conversations.read_settings({"rules": [{"project": r"/a~b/\~/x.~", "store": "no"}]}).rules[0].project.pattern, r"/a~b/\~/x.~")
+        for never in (r"(?i)~/clients/acme/", r"~\/clients\/acme", "/work/~", "[~]", ".*/~/x", "~[^/]*", r"\A~/clients/acme/", r"\b~/clients/acme"):
+            with self.assertRaisesRegex(conversations.SettingsError, "write `~/` at the start of the pattern for the home folder", msg=never):
+                conversations.read_settings({"rules": [{"project": never, "store": "no"}]})
+        with self.assertRaisesRegex(conversations.SettingsError, "there is no home folder ~nobody-of-that-name"):
+            conversations.read_settings({"rules": [{"project": "~nobody-of-that-name/x", "store": "no"}]})
+
+    def test_a_command_of_the_app_itself_does_not_part_an_answer_from_its_prompt(self):
+        lines = (("look at both", "/work/app", "user"), ("Looking.", "/clients/acme", "assistant"),
+                 ("<command-name>/cost</command-name>", "/work/app", "user"), ("<local-command-stdout>3 cents</local-command-stdout>", "/work/app", "user"),
+                 ("<bash-input>ls</bash-input>", "/work/app", "user"), ("What the offer says.", "/work/app", "assistant"),
+                 ("and now the app", "/work/app", "user"), ("The app is fine.", "/work/app", "assistant"))
+        for at_once in (True, False):
+            sent = []
+            for text, cwd, kind in lines:
+                more = {"stop_reason": "tool_use"} if text == "Looking." else {}
+                self.say(text, session=f"s-{at_once}", cwd=cwd, kind=kind, **more)
+                sent += [] if at_once else self.send()
+            sent += self.send()
+            self.assertEqual(sent, ["look at both", "and now the app", "The app is fine."], at_once)
+
+    CLAUDE = [{"type": "summary", "summary": "no folder"}, claude(cwd="/start", uuid="1"),
+              claude("assistant", [{"type": "text", "text": "Looking."}], stop_reason="tool_use", cwd="/a", uuid="2"),
+              claude(content=[{"type": "tool_result", "content": "x"}], cwd="/b"), claude("assistant", [{"type": "text", "text": "Done."}], cwd="/a", uuid="3"),
+              claude(cwd="/c", uuid="4"), claude(isSidechain=True, cwd="/d"), claude(isMeta=True, cwd=None),
+              claude("assistant", [{"type": "text", "text": "Done."}], cwd=None, uuid="5"), claude(cwd=None, uuid="6"),
+              claude("assistant", [{"type": "text", "text": "Done."}], cwd="/e", uuid="7")]
+    CODEX = [codex_folder("/start", "session_meta"), codex_folder("/a"), codex(id="1"), codex_folder("/b"),
+             codex("AgentMessage", "Looking.", "Text", phase="commentary"), codex_folder("/a"), codex("AgentMessage", "Done.", "Text", id="2"),
+             codex(id="3"), codex("AgentMessage", "Done.", "Text", id="4"), codex_folder("/c"), codex("AgentMessage", "Done.", "Text", id="5"),
+             codex(id="6"), codex("AgentMessage", "Done.", "Text", id="7")]
+
+    def turns(self, reader, path, offset):
+        return [turn for turn, _ in conversations.turns_of(reader(str(path)), offset, collections.Counter()) if turn]
+
+    def test_a_read_from_any_place_finds_the_folders_a_read_of_the_whole_file_finds(self):
+        for reader, lines, folders in (
+                (conversations.ClaudeCode, self.CLAUDE, [("/start",), ("/start", "/b", "/a"), ("/start", "/c"), ("/start", "/c", "/d"),
+                                                         ("/start", "/d"), ("/start", "/d", "/e")]),
+                (conversations.Codex, self.CODEX, [("/start", "/a"), ("/start", "/b", "/a"), ("/start", "/a"), ("/start", "/a"),
+                                                   ("/start", "/a", "/c"), ("/start", "/c"), ("/start", "/c")])):
+            path = self.folder / f"{reader.name}.jsonl"
+            self.write(path, *lines)
+            whole = self.turns(reader, path, 0)
+            self.assertEqual([turn.folders for turn in whole], folders)
+            written = [json.dumps(line) + "\n" for line in lines]
+            for number in range(len(lines) + 1):
+                place = sum(map(len, written[:number]))
+                rest = whole[len(whole) - len(self.turns(reader, path, place)):]
+                self.assertEqual(self.turns(reader, path, place), rest, (reader.name, number))
+                if number < len(lines):  # a place within the line counts it as read
+                    after = place + len(written[number])
+                    self.assertEqual(self.turns(reader, path, place + 5), self.turns(reader, path, after), (reader.name, number))
+            self.assertEqual(self.turns(reader, path, path.stat().st_size), [])
+
+    def test_a_stream_that_sends_line_by_line_sends_what_one_that_sends_at_once_does(self):
+        for number, lines in enumerate((self.CLAUDE, self.CODEX)):
+            self.choose({"project": "/b", "store": "no"}, unknown_folders="send")
+            at_once, bit_by_bit = Taking(), Taking()
+            whole, grown = ((self.sessions if not number else self.folder / "codex") / f"{name}.jsonl" for name in ("whole", "grown"))
+            self.write(whole, *lines)
+            self.assertEqual(conversations.run(0.0, at_once, None, 1e9), 0)
+            whole.unlink()
+            for line in lines:
+                self.write(grown, line)
+                self.assertEqual(conversations.run(0.0, bit_by_bit, None, 1e9), 0)
+            grown.unlink()
+            self.assertTrue(at_once.written)
+            self.assertEqual(bit_by_bit.written, at_once.written)
+
+
+class Leaving(unittest.TestCase):
+    """`Proxiima.Conversations.turnStays`, replayed against the function every turn goes through.
+    `Proxiima.Conversations.only_what_was_chosen_leaves` says what the table holds."""
+
+    VECTORS = Path(__file__).resolve().parents[3] / "crates" / "core" / "tests" / "ledger_vectors.json"
+
+    def rows(self):
+        verdicts = {"leaves": None, "toolNotChosen": Skip.NOT_CHOSEN, "toolNotStarted": Skip.NOT_STARTED, "earlier": Skip.EARLIER,
+                    "excluded": Skip.RULE, "folderUnknown": Skip.HELD, "undated": Skip.UNDATED}
+        for row in json.loads(self.VECTORS.read_text())["Proxiima.Conversations.turnStays"]:
+            tool, moment, excluded, folder_known, unknown, take_undated = row["in"]
+            yield (conversations.Tool(tool), conversations.Moment(moment), excluded, folder_known,
+                   conversations.UnknownFolders(unknown), take_undated), verdicts[row["out"]]
+
+    def test_the_ledger_and_the_processor_answer_alike_for_every_turn(self):
+        rows = list(self.rows())
+        self.assertEqual(len(rows), 3 * 3 * 2 * 2 * 2 * 2)
+        for given, verdict in rows:
+            self.assertIs(conversations.stays(*given), verdict, given)
+
+    def test_a_turn_no_tool_or_no_moment_lets_leave_is_known_to_stay_before_it_is_read(self):
+        for (tool, moment, *more), verdict in self.rows():
+            for early in (conversations.stays(tool), conversations.stays(tool, moment)):
+                self.assertIn(early, (None, verdict), (tool, moment, *more))
+
+
+class Moments(unittest.TestCase):
+    def test_a_turn_of_the_same_second_goes_by_its_milliseconds_where_it_has_them(self):
+        for at, moment in (("00.499Z", "EARLIER"), ("00.500Z", "SINCE"), ("00.501Z", "SINCE"), ("00Z", "SINCE"), ("01Z", "SINCE")):
+            turn = Turn("k", "c", "user", "text", f"1970-01-01T00:01:{at}", None)
+            self.assertIs(conversations.moment_of(turn, 60.5004, placed=True), conversations.Moment[moment], at)
+        self.assertIs(conversations.moment_of(dataclasses.replace(turn, at="1970-01-01T00:00:59Z"), 60.5, placed=True), conversations.Moment.EARLIER)
+
+    def test_a_time_is_read_in_its_own_zone_and_one_of_another_shape_is_none(self):
+        for at, seconds in (("1970-01-01T00:01:00Z", 60), ("1970-01-01T00:01:00.900Z", 60.9), ("1970-01-01T00:01:00.0125Z", 60.012), ("1970-01-01T02:01:00+02:00", 60),
+                            ("1970-01-01t00:01:00z", 60), ("yesterday", None), ("1970-13-01T00:00:00Z", None), ("1970-01-01", None),
+                            ("", None), (None, None)):
+            self.assertEqual(conversations.seconds_of(at), seconds, at)
+
+
 class Hook(unittest.TestCase):
     def test_a_background_send_returns_at_once_says_nothing_and_logs_what_it_did(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -1267,6 +2372,16 @@ class Files(unittest.TestCase):
             lines = list(conversations.complete_lines(path, 0))
             self.assertEqual([raw for raw, _ in lines], [b'{"a":1}\n', b'{"b":2}\n'])
             self.assertEqual(list(conversations.complete_lines(path, lines[-1][1])), [])
+
+    def test_lines_are_found_going_back_whatever_is_read_at_once(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "s.jsonl")
+            Path(path).write_bytes(b"first\nsecond, a longer one\n\r\nlast\n")
+            whole = [raw.rstrip(b"\n") for raw, _ in conversations.complete_lines(path, 0)]
+            for block in range(1, 40):
+                self.assertEqual(list(conversations.lines_before(path, os.path.getsize(path), block)), whole[::-1], block)
+            self.assertEqual(list(conversations.lines_before(path, 6)), [b"first"])
+            self.assertEqual(list(conversations.lines_before(os.path.join(folder, "gone"), 6)), [])
 
     def test_a_file_yields_its_turns_and_counts_the_rest(self):
         with tempfile.TemporaryDirectory() as folder:

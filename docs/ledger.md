@@ -1920,6 +1920,188 @@ stateDiagram-v2
 
 - matches omission: The stated default must behave like omission, and the different value must reach the reader.
 
+## Conversations
+
+**Tool**: How a command of the conversations processor stands to an agent app whose session files it could read.
+
+- notChosen: The person did not choose it, or this command was asked for others only.
+- notStarted: Chosen, but the stream has recorded no start for it.
+- ready: Chosen, and what it wrote since its start may be read.
+
+**Moment**: When a turn was written, against the start asked for: the day a person names, or the moment the stream started the turn's tool.
+
+- since: Its own time says so. A turn without one is shown to be new only by its place in a file whose content before it is still what was read.
+- earlier
+- unknown: Its file gives no time, or one that was still to come when the file was looked at, and nothing shows that it was written since.
+
+**Unknown folders**: What becomes of a turn whose folder is unknown.
+
+- send
+- hold: What holds where the settings do not say and a rule names a folder.
+
+**Verdict**: Why a turn stays on the person's machine, or that it leaves.
+
+- leaves
+- toolNotChosen
+- toolNotStarted
+- earlier
+- excluded: A `no` rule leaves it out: the first rule that matches it, or, whatever stands before, the first that matches it and names a folder. A `no` rule matches any folder its session was in from the typed prompt on, or started in.
+- folderUnknown
+- undated
+
+| tool | moment | excluded | folder known | unknown | takes undated | turn stays |
+| --- | --- | --- | --- | --- | --- | --- |
+| notChosen | since | yes | yes | send | yes | toolNotChosen |
+| notChosen | since | yes | yes | send | no | toolNotChosen |
+| notChosen | since | yes | yes | hold | yes | toolNotChosen |
+| notChosen | since | yes | yes | hold | no | toolNotChosen |
+| notChosen | since | yes | no | send | yes | toolNotChosen |
+| notChosen | since | yes | no | send | no | toolNotChosen |
+| notChosen | since | yes | no | hold | yes | toolNotChosen |
+| notChosen | since | yes | no | hold | no | toolNotChosen |
+| notChosen | since | no | yes | send | yes | toolNotChosen |
+| notChosen | since | no | yes | send | no | toolNotChosen |
+| notChosen | since | no | yes | hold | yes | toolNotChosen |
+| notChosen | since | no | yes | hold | no | toolNotChosen |
+| notChosen | since | no | no | send | yes | toolNotChosen |
+| notChosen | since | no | no | send | no | toolNotChosen |
+| notChosen | since | no | no | hold | yes | toolNotChosen |
+| notChosen | since | no | no | hold | no | toolNotChosen |
+| notChosen | earlier | yes | yes | send | yes | toolNotChosen |
+| notChosen | earlier | yes | yes | send | no | toolNotChosen |
+| notChosen | earlier | yes | yes | hold | yes | toolNotChosen |
+| notChosen | earlier | yes | yes | hold | no | toolNotChosen |
+| notChosen | earlier | yes | no | send | yes | toolNotChosen |
+| notChosen | earlier | yes | no | send | no | toolNotChosen |
+| notChosen | earlier | yes | no | hold | yes | toolNotChosen |
+| notChosen | earlier | yes | no | hold | no | toolNotChosen |
+| notChosen | earlier | no | yes | send | yes | toolNotChosen |
+| notChosen | earlier | no | yes | send | no | toolNotChosen |
+| notChosen | earlier | no | yes | hold | yes | toolNotChosen |
+| notChosen | earlier | no | yes | hold | no | toolNotChosen |
+| notChosen | earlier | no | no | send | yes | toolNotChosen |
+| notChosen | earlier | no | no | send | no | toolNotChosen |
+| notChosen | earlier | no | no | hold | yes | toolNotChosen |
+| notChosen | earlier | no | no | hold | no | toolNotChosen |
+| notChosen | unknown | yes | yes | send | yes | toolNotChosen |
+| notChosen | unknown | yes | yes | send | no | toolNotChosen |
+| notChosen | unknown | yes | yes | hold | yes | toolNotChosen |
+| notChosen | unknown | yes | yes | hold | no | toolNotChosen |
+| notChosen | unknown | yes | no | send | yes | toolNotChosen |
+| notChosen | unknown | yes | no | send | no | toolNotChosen |
+| notChosen | unknown | yes | no | hold | yes | toolNotChosen |
+| notChosen | unknown | yes | no | hold | no | toolNotChosen |
+| notChosen | unknown | no | yes | send | yes | toolNotChosen |
+| notChosen | unknown | no | yes | send | no | toolNotChosen |
+| notChosen | unknown | no | yes | hold | yes | toolNotChosen |
+| notChosen | unknown | no | yes | hold | no | toolNotChosen |
+| notChosen | unknown | no | no | send | yes | toolNotChosen |
+| notChosen | unknown | no | no | send | no | toolNotChosen |
+| notChosen | unknown | no | no | hold | yes | toolNotChosen |
+| notChosen | unknown | no | no | hold | no | toolNotChosen |
+| notStarted | since | yes | yes | send | yes | toolNotStarted |
+| notStarted | since | yes | yes | send | no | toolNotStarted |
+| notStarted | since | yes | yes | hold | yes | toolNotStarted |
+| notStarted | since | yes | yes | hold | no | toolNotStarted |
+| notStarted | since | yes | no | send | yes | toolNotStarted |
+| notStarted | since | yes | no | send | no | toolNotStarted |
+| notStarted | since | yes | no | hold | yes | toolNotStarted |
+| notStarted | since | yes | no | hold | no | toolNotStarted |
+| notStarted | since | no | yes | send | yes | toolNotStarted |
+| notStarted | since | no | yes | send | no | toolNotStarted |
+| notStarted | since | no | yes | hold | yes | toolNotStarted |
+| notStarted | since | no | yes | hold | no | toolNotStarted |
+| notStarted | since | no | no | send | yes | toolNotStarted |
+| notStarted | since | no | no | send | no | toolNotStarted |
+| notStarted | since | no | no | hold | yes | toolNotStarted |
+| notStarted | since | no | no | hold | no | toolNotStarted |
+| notStarted | earlier | yes | yes | send | yes | toolNotStarted |
+| notStarted | earlier | yes | yes | send | no | toolNotStarted |
+| notStarted | earlier | yes | yes | hold | yes | toolNotStarted |
+| notStarted | earlier | yes | yes | hold | no | toolNotStarted |
+| notStarted | earlier | yes | no | send | yes | toolNotStarted |
+| notStarted | earlier | yes | no | send | no | toolNotStarted |
+| notStarted | earlier | yes | no | hold | yes | toolNotStarted |
+| notStarted | earlier | yes | no | hold | no | toolNotStarted |
+| notStarted | earlier | no | yes | send | yes | toolNotStarted |
+| notStarted | earlier | no | yes | send | no | toolNotStarted |
+| notStarted | earlier | no | yes | hold | yes | toolNotStarted |
+| notStarted | earlier | no | yes | hold | no | toolNotStarted |
+| notStarted | earlier | no | no | send | yes | toolNotStarted |
+| notStarted | earlier | no | no | send | no | toolNotStarted |
+| notStarted | earlier | no | no | hold | yes | toolNotStarted |
+| notStarted | earlier | no | no | hold | no | toolNotStarted |
+| notStarted | unknown | yes | yes | send | yes | toolNotStarted |
+| notStarted | unknown | yes | yes | send | no | toolNotStarted |
+| notStarted | unknown | yes | yes | hold | yes | toolNotStarted |
+| notStarted | unknown | yes | yes | hold | no | toolNotStarted |
+| notStarted | unknown | yes | no | send | yes | toolNotStarted |
+| notStarted | unknown | yes | no | send | no | toolNotStarted |
+| notStarted | unknown | yes | no | hold | yes | toolNotStarted |
+| notStarted | unknown | yes | no | hold | no | toolNotStarted |
+| notStarted | unknown | no | yes | send | yes | toolNotStarted |
+| notStarted | unknown | no | yes | send | no | toolNotStarted |
+| notStarted | unknown | no | yes | hold | yes | toolNotStarted |
+| notStarted | unknown | no | yes | hold | no | toolNotStarted |
+| notStarted | unknown | no | no | send | yes | toolNotStarted |
+| notStarted | unknown | no | no | send | no | toolNotStarted |
+| notStarted | unknown | no | no | hold | yes | toolNotStarted |
+| notStarted | unknown | no | no | hold | no | toolNotStarted |
+| ready | since | yes | yes | send | yes | excluded |
+| ready | since | yes | yes | send | no | excluded |
+| ready | since | yes | yes | hold | yes | excluded |
+| ready | since | yes | yes | hold | no | excluded |
+| ready | since | yes | no | send | yes | excluded |
+| ready | since | yes | no | send | no | excluded |
+| ready | since | yes | no | hold | yes | excluded |
+| ready | since | yes | no | hold | no | excluded |
+| ready | since | no | yes | send | yes | leaves |
+| ready | since | no | yes | send | no | leaves |
+| ready | since | no | yes | hold | yes | leaves |
+| ready | since | no | yes | hold | no | leaves |
+| ready | since | no | no | send | yes | leaves |
+| ready | since | no | no | send | no | leaves |
+| ready | since | no | no | hold | yes | folderUnknown |
+| ready | since | no | no | hold | no | folderUnknown |
+| ready | earlier | yes | yes | send | yes | earlier |
+| ready | earlier | yes | yes | send | no | earlier |
+| ready | earlier | yes | yes | hold | yes | earlier |
+| ready | earlier | yes | yes | hold | no | earlier |
+| ready | earlier | yes | no | send | yes | earlier |
+| ready | earlier | yes | no | send | no | earlier |
+| ready | earlier | yes | no | hold | yes | earlier |
+| ready | earlier | yes | no | hold | no | earlier |
+| ready | earlier | no | yes | send | yes | earlier |
+| ready | earlier | no | yes | send | no | earlier |
+| ready | earlier | no | yes | hold | yes | earlier |
+| ready | earlier | no | yes | hold | no | earlier |
+| ready | earlier | no | no | send | yes | earlier |
+| ready | earlier | no | no | send | no | earlier |
+| ready | earlier | no | no | hold | yes | earlier |
+| ready | earlier | no | no | hold | no | earlier |
+| ready | unknown | yes | yes | send | yes | excluded |
+| ready | unknown | yes | yes | send | no | excluded |
+| ready | unknown | yes | yes | hold | yes | excluded |
+| ready | unknown | yes | yes | hold | no | excluded |
+| ready | unknown | yes | no | send | yes | excluded |
+| ready | unknown | yes | no | send | no | excluded |
+| ready | unknown | yes | no | hold | yes | excluded |
+| ready | unknown | yes | no | hold | no | excluded |
+| ready | unknown | no | yes | send | yes | leaves |
+| ready | unknown | no | yes | send | no | undated |
+| ready | unknown | no | yes | hold | yes | leaves |
+| ready | unknown | no | yes | hold | no | undated |
+| ready | unknown | no | no | send | yes | leaves |
+| ready | unknown | no | no | send | no | undated |
+| ready | unknown | no | no | hold | yes | folderUnknown |
+| ready | unknown | no | no | hold | no | folderUnknown |
+
+- turn stays: Whether a turn leaves the machine. The first reason that holds is the one a person is told, and the tool and the moment come first: they are known before a turn's text and folders are looked at. `takesUndated` is the person's word that turns without a time go too.
+
+✓ **only what was chosen leaves**: A turn leaves only when its tool is chosen and started, no rule excludes it, its folder is known or such turns may go, and it was written since the start or the person takes turns without a time.
+
+`∀ (tool : Proxiima.Conversations.Tool) (moment : Proxiima.Conversations.Moment) (excluded folderKnown takesUndated : Bool) (unknown : Proxiima.Conversations.UnknownFolders), Proxiima.Conversations.turnStays tool moment excluded folderKnown unknown takesUndated = Proxiima.Conversations.Verdict.leaves ↔ tool = Proxiima.Conversations.Tool.ready ∧ excluded = false ∧ (folderKnown = true ∨ unknown = Proxiima.Conversations.UnknownFolders.send) ∧ (moment = Proxiima.Conversations.Moment.since ∨ moment = Proxiima.Conversations.Moment.unknown ∧ takesUndated = true)`
+
 ## Database authority
 
 **Serving admission**: Serving admission checks the role split and the live relation and definer inventory after schema validation.
