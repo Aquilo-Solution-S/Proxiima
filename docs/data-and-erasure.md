@@ -193,6 +193,15 @@ sidecar predicate or a declared timestamp matches them as it matches live
 versions. Cross-owner, foreign-schema, or unerasable references refuse before
 deletion. Reference closure and transaction bounds are part of the typed API.
 
+The erase of a version deletes the rows that a forget keeps and an owner erase
+deletes by key, the sketch among them
+([`Proxiima.ErasureExport.versionEraseDeletesKept`](ledger.md#erasure-and-export)).
+Rows that an owner erase deletes by their owner (`EraseRule::ByOwner`) can
+outlive it, such as those of an owner-pinned sidecar and the publication
+position of the series, which a later owner erase does not reach. Host state
+follows the exact-Fact disposition it declares, and its callback gets only the
+erased Facts. The erase witness stays.
+
 The erase is the unit's sole operation. Dry-run uses the same selection and
 rollback path, and reports the same page.
 

@@ -871,9 +871,10 @@ pub enum KeyShape {
     /// distinction earns its arm because the two verbs answer it
     /// differently:
     ///
-    /// - **Erase** cannot reach it. It builds one selection set per home
-    ///   table, and a key with two homes belongs to neither; all four are
-    ///   declared bespoke erase legs and [`EraseLeg::derive`] keeps
+    /// - **Owner erase** cannot reach it, though the erase of one version
+    ///   does, by the `t` it deletes. Owner erase builds one selection set
+    ///   per home table, and a key with two homes belongs to neither; all
+    ///   four are declared bespoke erase legs and [`EraseLeg::derive`] keeps
     ///   returning [`EraseLeg::Unreachable`] for this arm so a spiice that
     ///   forgot the exemption still gets a boot refusal.
     /// - **Transfer** can. Goals do not transfer at all — the refusal is
@@ -2241,6 +2242,65 @@ mod tests {
                 ForgetLeg::Unreachable => "unreachable",
             };
             assert_eq!(classification, vector.out, "{surface:?}");
+        }
+    }
+
+    #[test]
+    fn version_erase_legs_match_ledger_vectors() {
+        #[derive(Clone, Copy, serde::Deserialize)]
+        #[serde(untagged)]
+        enum Input {
+            Flag(bool),
+            Key(Key),
+        }
+
+        #[derive(Clone, Copy, serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        enum Key {
+            Memory,
+            Entity,
+            Other,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct Vector {
+            #[serde(rename = "in")]
+            inputs: [Input; 3],
+            out: bool,
+        }
+
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/ledger_vectors.json"))
+                .expect("ledger vectors are valid JSON");
+        let answers: Vec<Vector> = serde_json::from_value(
+            vectors["Proxiima.ErasureExport.versionEraseDeletesKept"].clone(),
+        )
+        .expect("the ledger emits what the erase of one version deletes");
+        assert!(!answers.is_empty());
+        for vector in answers {
+            let [Input::Flag(keeps), Input::Flag(by_key), Input::Key(key)] = vector.inputs else {
+                panic!("two flags and a key");
+            };
+            let mut surface = detail_surface();
+            surface.completeness = None;
+            surface.forget = if keeps {
+                ForgetRule::Keep { why: "fixture" }
+            } else {
+                ForgetRule::DumpThenDelete
+            };
+            surface.erase = if by_key {
+                EraseRule::ByKey
+            } else {
+                EraseRule::ByOwner
+            };
+            surface.key = match key {
+                Key::Memory => KeyShape::MemoryT { column: "parent_t" },
+                Key::Entity => KeyShape::EntityT { column: "entity_t" },
+                Key::Other => KeyShape::Custom(&["handle"]),
+            };
+            let legs = crate::owner_inverse::OwnerSurfaces::from_surfaces(vec![surface])
+                .generated_version_erase_legs();
+            assert_eq!(!legs.is_empty(), vector.out, "{surface:?}");
         }
     }
 

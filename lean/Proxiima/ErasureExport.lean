@@ -714,6 +714,25 @@ theorem an_owned_erase_without_an_owner_column_is_unreachable (sourceAttributed 
     classifyErase (.owned false sourceAttributed false) = .unreachable := by
   cases sourceAttributed <;> rfl
 
+/-- What a surface's rows are keyed on, as the erase of one version reads it. -/
+inductive VersionKey where
+  | memory
+  | entity
+  | other
+  deriving DecidableEq
+
+/-- The erase of one version also deletes rows a forget kept: those of a surface that an owner erase deletes by key, keyed by a memory or an entity version. -/
+def versionEraseDeletesKept : (forgetKeeps ownerErasesByKey : Bool) → VersionKey → Bool
+  | true, true, .memory | true, true, .entity => true
+  | true, true, .other
+  | true, false, .memory | true, false, .entity | true, false, .other
+  | false, true, .memory | false, true, .entity | false, true, .other
+  | false, false, .memory | false, false, .entity | false, false, .other => false
+
+/-- A key that may also name a goal does not spare an erased memory's kept rows. -/
+theorem an_erased_version_takes_its_entity_keyed_rows :
+    versionEraseDeletesKept true true .entity = true := rfl
+
 /-- The policy and key evidence used to derive a transfer leg. -/
 inductive TransferDeclaration where
   | follow (hasVersionKeyAndOwner bespoke : Bool)
