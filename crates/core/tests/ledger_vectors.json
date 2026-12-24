@@ -93,7 +93,7 @@
   {"out": 3, "in": [{"destructive": ["nonIdempotent"]}]}],
  "Proxiima.ToolSurface.replyWithOutputSchema":
  [{"out": true, "in": ["structured"]},
-  {"out": true, "in": ["structuredWithLinks"]},
+  {"out": true, "in": ["structuredWithContent"]},
   {"out": false, "in": ["content"]},
   {"out": true, "in": ["failure"]},
   {"out": false, "in": ["structuredFailure"]}],
@@ -112,7 +112,7 @@
   {"out": "goalWork", "in": [false, "goalWork"]}],
  "Proxiima.ToolSurface.jsonReply":
  [{"out": true, "in": ["structured"]},
-  {"out": true, "in": ["structuredWithLinks"]},
+  {"out": true, "in": ["structuredWithContent"]},
   {"out": false, "in": ["content"]},
   {"out": false, "in": ["failure"]},
   {"out": false, "in": ["structuredFailure"]}],

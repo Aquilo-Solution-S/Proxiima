@@ -50,8 +50,8 @@ pub struct HostTool {
     pub args_schema: serde_json::Value,
     /// Object schema; unions of object branches are normalized on `tools/list`.
     /// Invalid output schemas are omitted from the list with a warning.
-    /// A tool that declares one answers [`ToolReply::Structured`] or
-    /// [`ToolReply::Failure`]; a [`ToolReply::Content`] or
+    /// A tool that declares one answers [`ToolReply::Structured`],
+    /// [`ToolReply::StructuredWithContent`] or [`ToolReply::Failure`]; a [`ToolReply::Content`] or
     /// [`ToolReply::StructuredFailure`] reply from it is an internal error.
     /// `None` for a tool that answers with content or a structured failure.
     pub output_schema: Option<serde_json::Value>,
@@ -218,8 +218,8 @@ pub trait HostTools: Send + Sync + std::fmt::Debug {
     ///
     /// # Errors
     ///
-    /// Any [`ToolError`]. A [`ToolReply::Structured`] value must be a JSON
-    /// object, and a [`ToolReply::Content`] or
+    /// Any [`ToolError`]. The value of a [`ToolReply::Structured`] or a
+    /// [`ToolReply::StructuredWithContent`] must be a JSON object, and a [`ToolReply::Content`] or
     /// [`ToolReply::StructuredFailure`] reply is refused from a tool that
     /// declared an output schema; either is logged and returned as a
     /// redacted internal error.

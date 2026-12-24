@@ -9663,7 +9663,7 @@ stateDiagram-v2
 **Reply**: The typed reply forms an entered tool can produce.
 
 - structured
-- structuredWithLinks
+- structuredWithContent
 - content
 - failure
 - structuredFailure
@@ -9858,12 +9858,12 @@ stateDiagram-v2
 | reply | json reply | reply with output schema |
 | --- | --- | --- |
 | structured | yes | yes |
-| structuredWithLinks | yes | yes |
+| structuredWithContent | yes | yes |
 | content | no | no |
 | failure | no | yes |
 | structuredFailure | no | no |
 
-- json reply: Structured success variants can become a JSON-only answer.
+- json reply: Structured success variants can become a JSON-only answer, which leaves out the content blocks beside the object.
 - reply with output schema: Which reply form a tool with an output schema may return successfully.
 
 | call failure | call failure answer |
@@ -9913,6 +9913,10 @@ stateDiagram-v2
 | hostTool | other | hostOwned | yes |
 
 - wire extension admitted: Core serves its batch byte limit on the batch tool and no other `x-` keyword. A spiice or host tool serves the keywords outside the reserved prefix and none under it.
+
+✓ **an output schema admits structured successes and plain failures**: A tool with an output schema answers a structured success, with or without content blocks beside it, or a plain failure. So a client that validates against the schema finds the object in every success.
+
+`∀ (reply : Proxiima.ToolSurface.Reply), Proxiima.ToolSurface.replyWithOutputSchema reply = true ↔ Proxiima.ToolSurface.jsonReply reply = true ∨ reply = Proxiima.ToolSurface.Reply.failure`
 
 ✓ **only correctable arguments are tool errors**: The failures answered as a result are exactly `invalidInput`, `notFound`, `layeringViolation`, `idempotencyConflict`, `headMoved` and `spacesUnsearched`.
 

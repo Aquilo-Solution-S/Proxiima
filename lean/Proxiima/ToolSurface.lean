@@ -191,18 +191,23 @@ def effectHints : Effect → EffectHints
 
 /-- The typed reply forms an entered tool can produce. -/
 inductive Reply where
-  | structured | structuredWithLinks | content | failure | structuredFailure
+  | structured | structuredWithContent | content | failure | structuredFailure
   deriving DecidableEq
 
-/-- Structured success variants can become a JSON-only answer. -/
+/-- Structured success variants can become a JSON-only answer, which leaves out the content blocks beside the object. -/
 def jsonReply : Reply → Bool
-  | .structured | .structuredWithLinks => true
+  | .structured | .structuredWithContent => true
   | .content | .failure | .structuredFailure => false
 
 /-- Which reply form a tool with an output schema may return successfully. -/
 def replyWithOutputSchema : Reply → Bool
-  | .structured | .structuredWithLinks | .failure => true
+  | .structured | .structuredWithContent | .failure => true
   | .content | .structuredFailure => false
+
+/-- A tool with an output schema answers a structured success, with or without content blocks beside it, or a plain failure. So a client that validates against the schema finds the object in every success. -/
+theorem an_output_schema_admits_structured_successes_and_plain_failures (reply : Reply) :
+    replyWithOutputSchema reply = true ↔ jsonReply reply = true ∨ reply = .failure := by
+  cases reply <;> decide
 
 /-- Why an MCP tool call ends without the tool's own reply: no tool was resolved, or a resolved tool's call was refused or failed for this reason. -/
 inductive CallFailure where

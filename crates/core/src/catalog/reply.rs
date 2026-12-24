@@ -20,12 +20,7 @@ pub enum ToolContent {
     /// An `audio` block.
     Audio { data: String, mime_type: String },
     /// A `resource_link` block: a reference the client may fetch.
-    ResourceLink {
-        uri: String,
-        name: String,
-        description: Option<String>,
-        mime_type: Option<String>,
-    },
+    ResourceLink(ResourceLink),
     /// An embedded `resource` block with text contents.
     TextResource {
         uri: String,
@@ -65,8 +60,8 @@ impl ToolContent {
     }
 }
 
-/// A `resource_link` follow-up reference attached to a structured tool reply
-/// ([`ToolReply::StructuredWithLinks`]).
+/// A reference to a resource the client may fetch, as a
+/// [`ToolContent::ResourceLink`] block carries it.
 ///
 /// Built with [`Self::new`] and the `with_*` setters; the struct is
 /// `#[non_exhaustive]`, so a field added later does not break callers.
@@ -144,12 +139,15 @@ pub enum ToolReply {
     /// that only post-processes JSON matches this variant and passes the
     /// others on.
     Structured(serde_json::Value),
-    /// A JSON object sent as `structuredContent` plus its text rendering and
-    /// trailing `resource_link` blocks for follow-up reads. Allowed on tools
-    /// that declare an output schema; JSON-only surfaces unwrap `structured`.
-    StructuredWithLinks {
+    /// A JSON object, sent as `structuredContent` plus its text rendering,
+    /// and `content` after that text: an image the object describes, or
+    /// `resource_link` blocks for follow-up reads. Allowed on tools that
+    /// declare an output schema. The blocks are sent only here, so their
+    /// bytes do not belong in `structured` as well; a JSON-only surface
+    /// answers `structured` and leaves the blocks out.
+    StructuredWithContent {
         structured: serde_json::Value,
-        links: Vec<ResourceLink>,
+        content: Vec<ToolContent>,
     },
     /// Content blocks and no `structuredContent`.
     Content(Vec<ToolContent>),
@@ -172,14 +170,14 @@ pub enum ToolReply {
 impl ToolReply {
     /// A structured JSON answer paired with MCP `resource_link` follow-ups.
     #[must_use]
-    pub const fn structured_with_links(
-        structured: serde_json::Value,
-        links: Vec<ResourceLink>,
-    ) -> Self {
-        Self::StructuredWithLinks { structured, links }
+    pub fn structured_with_links(structured: serde_json::Value, links: Vec<ResourceLink>) -> Self {
+        Self::StructuredWithContent {
+            structured,
+            content: links.into_iter().map(ToolContent::ResourceLink).collect(),
+        }
     }
 
-    /// The JSON of a [`Self::Structured`] or [`Self::StructuredWithLinks`]
+    /// The JSON of a [`Self::Structured`] or [`Self::StructuredWithContent`]
     /// reply; any other reply comes back unchanged. For a surface that carries
     /// JSON only.
     ///
@@ -191,7 +189,7 @@ impl ToolReply {
         // `Proxiima.ToolSurface.jsonReply`.
         match self {
             Self::Structured(value)
-            | Self::StructuredWithLinks {
+            | Self::StructuredWithContent {
                 structured: value, ..
             } => Ok(value),
             other @ (Self::Content(_) | Self::Failure(_) | Self::StructuredFailure { .. }) => {
@@ -243,11 +241,11 @@ mod tests {
             ToolReply::Structured(json.clone()).into_structured(),
             Ok(json.clone())
         );
-        let with_links = ToolReply::structured_with_links(
-            json.clone(),
-            vec![ResourceLink::new("app://item/1", "item-1")],
-        );
-        assert_eq!(with_links.clone().into_structured(), Ok(json));
+        let with_content = ToolReply::StructuredWithContent {
+            structured: json.clone(),
+            content: vec![ToolContent::image([1_u8], "image/png")],
+        };
+        assert_eq!(with_content.clone().into_structured(), Ok(json));
         let content = ToolReply::Content(vec![ToolContent::text("x")]);
         assert_eq!(content.clone().into_structured(), Err(content));
         let failure = ToolReply::Failure(vec![ToolContent::text("x")]);
@@ -265,7 +263,7 @@ mod tests {
                 "structured",
                 ToolReply::Structured(serde_json::json!({"a": 1})),
             ),
-            ("structuredWithLinks", with_links),
+            ("structuredWithContent", with_content),
             ("content", ToolReply::Content(Vec::new())),
             ("failure", ToolReply::Failure(Vec::new())),
             ("structuredFailure", structured_failure),
