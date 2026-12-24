@@ -163,6 +163,47 @@ theorem search_recency_breaks_ties (basis : SearchTimeBasis) :
   · exact ⟨.createdAt, rfl⟩
   · exact ⟨.occurredAt, rfl⟩
 
+/-- A page's ordered keys are compared oldest first. -/
+inductive AscendingPageKey where
+  | occurredAt
+  | admissionId
+  deriving DecidableEq
+
+/-- One conversation is read in the order said: by occurrence, then by admission. -/
+def conversationPageKeys : List AscendingPageKey := [.occurredAt, .admissionId]
+
+/-- Turns said at one instant, as the parts of one long turn are, are read in the order they were admitted. -/
+theorem conversation_order_breaks_ties :
+    conversationPageKeys = [.occurredAt, .admissionId] := rfl
+
+/-- Default size of a page of one conversation. -/
+def conversationPageDefault : Nat := 20
+
+/-- Ceiling for a page of one conversation. -/
+def conversationPageMax : Nat := 50
+
+/-- Where a read of one conversation starts. A turn names its own conversation and owner, so no caller can pair a turn with another conversation. -/
+inductive ConversationStart where
+  | beginning
+  | turn
+  deriving DecidableEq
+
+/-- What admits the read is the owner's read gate, for either start. A read from a turn reads that turn first. That a Goal shows a turn to a reader admits that turn and not the conversation around it. -/
+def conversationAdmitted : ConversationStart → (ownerReadable : Bool) → (turnReadable : Bool) → Bool
+  | .beginning, true, true | .beginning, true, false | .turn, true, true => true
+  | .turn, true, false | .beginning, false, true | .beginning, false, false
+  | .turn, false, true | .turn, false, false => false
+
+/-- A turn the caller may read, in a space they may not, does not open its conversation. -/
+theorem a_shown_turn_does_not_open_its_conversation (start : ConversationStart) :
+    conversationAdmitted start false true = false := by
+  cases start <;> rfl
+
+/-- A read from a turn the caller may not read is refused, though its space is theirs to read. -/
+theorem a_read_from_a_turn_needs_the_turn (ownerReadable : Bool) :
+    conversationAdmitted .turn ownerReadable false = false := by
+  cases ownerReadable <;> rfl
+
 /-- The two wire encodings of a cursor envelope. -/
 inductive CursorEncoding where
   | json
@@ -231,24 +272,32 @@ def cursorMatchesStream : CursorKind → Stream → Bool
   | .memory, .mixed | .memory, .goal | .goal, .mixed
   | .goal, .fact | .goal, .abstraction | .goal, .perspective => false
 
-/-- A nonempty exact filter selects Goal handles, evidence or motivation pins, Fact references to Goals, or tags. -/
+/-- A nonempty exact filter selects Goal handles, evidence or motivation pins, Fact references to Goals, tags, or the turns of one conversation. -/
 inductive ExactFilter where
   | goalHandles
   | goalMemoryPins
   | referencedGoalHandles
   | tags
+  | conversation
   deriving DecidableEq
 
 /-- Nonempty exact filters are accepted only on a stream that implements them. -/
 def acceptsExactFilter : ExactFilter → Stream → Bool
   | .goalHandles, .goal | .goalMemoryPins, .goal | .referencedGoalHandles, .fact
-  | .tags, .fact | .tags, .abstraction | .tags, .perspective => true
+  | .tags, .fact | .tags, .abstraction | .tags, .perspective | .conversation, .fact => true
   | .goalHandles, .fact | .goalHandles, .abstraction | .goalHandles, .perspective
   | .goalMemoryPins, .fact | .goalMemoryPins, .abstraction | .goalMemoryPins, .perspective
   | .goalMemoryPins, .mixed
   | .referencedGoalHandles, .goal | .referencedGoalHandles, .abstraction
   | .referencedGoalHandles, .perspective | .tags, .goal
-  | .goalHandles, .mixed | .referencedGoalHandles, .mixed | .tags, .mixed => false
+  | .goalHandles, .mixed | .referencedGoalHandles, .mixed | .tags, .mixed
+  | .conversation, .mixed | .conversation, .abstraction | .conversation, .perspective
+  | .conversation, .goal => false
+
+/-- A conversation holds turns, which are Facts, so its filter cannot widen to another stream. -/
+theorem a_conversation_selects_only_facts (s : Stream) :
+    acceptsExactFilter .conversation s = true ↔ s = .fact := by
+  cases s <;> decide
 
 /-- An evidence or motivation lookup cannot widen to memories or a mixed stream. -/
 theorem goal_memory_pins_select_only_goals (s : Stream) :
