@@ -366,7 +366,8 @@ pub enum RecallSearch {
     Searched,
     /// Recall's question search leaves the schema out. Example: raw
     /// conversation turns, written in bulk, would push the notes and
-    /// conclusions out of recall's few places.
+    /// conclusions out of recall's few places, so recall answers them apart,
+    /// in `conversations`.
     LeftOut { why: &'static str },
 }
 

@@ -126,16 +126,17 @@ Each item's `idempotency_key` is unique among items of its kind and follows the 
 
 ## Reading: which surface first
 
-1. `core_recall` — cue packet (question ∪ subjects): question matches, Perspectives, and Active or InProgress Goals come from the selected space (default `current`, echoed in `space`), while each sketch's `space` names its own home. This is how Self is retrieved. When question matches fill the packet, the first eligible Goal motivated by a supplied current Perspective takes the last question slot. Its question search leaves out schemas declared out of recall, among them raw conversation turns: `core_search_memories` with their `schema_id` finds those.
-2. `core_search_memories` — precision search (tags/schema/words); neighbors default off.
+1. `core_recall` — cue packet (question ∪ subjects): question matches, Perspectives, and Active or InProgress Goals come from the selected space (default `current`, echoed in `space`), while each sketch's `space` names its own home. This is how Self is retrieved. When question matches fill the packet, the first eligible Goal motivated by a supplied current Perspective takes the last question slot. Conversation turns that match the question stand apart in `conversations`: the best few, newest first. A sketch is cut short: search before you rely on one.
+2. `core_search_memories` — precision search (tags/schema/words); neighbors default off. With a `query`, conversation turns stand apart in `conversations.turns` and take no memory's place; `schema_id: "core/utterance-v1"` pages them in `memories`, and a listing keeps them there.
 3. `proxiima://memory/{id}` — fetch one entity after search locates it; add `?neighbor_edges=structural` for immediate authored edges (`all` adds `read` pins).
-4. `core_think` — paged pin walk (ancestors/descendants/episode_siblings; `edges=structural` by default, `edges=all` adds `read` pins).
-5. `proxiima://memory/{id}/lineage` — with `direction=ancestors&depth=1` its `origin` edges name the memories a summary was made from; `direction=descendants` reaches what was made from a memory (add `&edges=all` to include `read` pins).
-6. `proxiima://goals` — list readable goal heads across spaces or in one `space`, optionally filtered by `state` (`proxiima://goals{?state,space,limit,cursor}`).
-7. `proxiima://goal/{id}` — read one Goal's full prompt `text`, `evidence`, `motivated_by`, `dependencies`, `children`, and bound `work` by series `handle` or version UUID.
-8. `proxiima://goal/{id}/surroundings` — paged bidirectional walk of declared Goal and memory links around a Goal (`depth`, `limit`, `cursor`).
-9. `proxiima://goal/{id}/versions` — a Goal's versions, newest first, each with the evidence in force at it and the version that put each handle in force (`limit`, `cursor`).
-10. `proxiima://memory/{id}/impact` — Preview which local memories and current Goals rely on this exact version. Follow `next_cursor` for more links. The preview shows the readable head that would remain after forgetting.
+4. `proxiima://conversation?from=<memory>` — one conversation's turns in the order they were said, from that turn on; `?id=<conversation_id>` starts at the beginning (percent-encode `&` and `%`). Read on from a hit when the answer is beside it. Follow `next_cursor` as `cursor`.
+5. `core_think` — paged pin walk (ancestors/descendants/episode_siblings; `edges=structural` by default, `edges=all` adds `read` pins).
+6. `proxiima://memory/{id}/lineage` — with `direction=ancestors&depth=1` its `origin` edges name the memories a summary was made from; `direction=descendants` reaches what was made from a memory (add `&edges=all` to include `read` pins).
+7. `proxiima://goals` — list readable goal heads across spaces or in one `space`, optionally filtered by `state` (`proxiima://goals{?state,space,limit,cursor}`).
+8. `proxiima://goal/{id}` — read one Goal's full prompt `text`, `evidence`, `motivated_by`, `dependencies`, `children`, and bound `work` by series `handle` or version UUID.
+9. `proxiima://goal/{id}/surroundings` — paged bidirectional walk of declared Goal and memory links around a Goal (`depth`, `limit`, `cursor`).
+10. `proxiima://goal/{id}/versions` — a Goal's versions, newest first, each with the evidence in force at it and the version that put each handle in force (`limit`, `cursor`).
+11. `proxiima://memory/{id}/impact` — Preview which local memories and current Goals rely on this exact version. Follow `next_cursor` for more links. The preview shows the readable head that would remain after forgetting.
 
 Discover available reads with `resources/list` and `resources/templates/list`. Semantic ranking needs embeddings; a space with no embedding client degrades to lexical search. When the searched spaces score on different scales the result says `ranking: "rank"`: compare `score` only within one `space`.
 
@@ -144,6 +145,10 @@ Discover available reads with `resources/list` and `resources/templates/list`. S
 **Facts and derived memories in separate lanes.** Abstractions and Perspectives match a question's words more broadly than the dated Facts under them, so in one small `limit` they push those Facts out. Search each `kind` on its own — one `core_search_memories` call with `kind: "Fact"`, one with `kind: "Abstraction"`, and one with `kind: "Perspective"` when a stance matters — each with its own bounded `limit`. When time matters, read the Facts in the order they occurred (`occurred_at`; an imported Fact's `created_at` is only when it was written): a later Fact may change what an earlier one said. The current Abstractions and Perspectives, which a search returns by default, are the reconciled synthesis over them.
 
 **Ground a summary in its Facts.** An Abstraction keeps a conclusion and often drops the exact names, numbers and dates of the Facts it was made from, and a similarity search often misses those Facts. When a retrieved Abstraction bears on a multi-step or detail-sensitive question, read `proxiima://memory/{id}/lineage?direction=ancestors&depth=1` and take the targets of the `origin` edges whose source is that Abstraction: the memories it was made from. Hydrate the readable Fact targets (no `status`) the search did not return, through `proxiima://memories?ids=…`. Keep it bounded: the top two or three Abstractions, about five to ten extra Facts. Example: "the team moved deploys to Thursdays" says when; its Facts say which release moved and who decided.
+
+## What was said in another tool
+
+A `core_search_memories` with a `query` and a `core_recall` answer the conversation turns that match in `conversations.turns`, apart from the memories. A turn's `turn` holds its `speaker`, its `conversation_id`, the `tool` it was said in and the time it was said, `said_at`; `null` means not known. An answer drawn from a turn names the tool and the day: "You told Codex on 16 December that …". Where one of them is not known, say what is known and leave the other out; `created_at` is only when the turn was stored, and so is `occurred_at` where `said_at` is `null`. When turns disagree, the one with the latest `said_at` holds. `copies` names the other turns that store the same message. The answer can stand beside the turn that matched: read on from it with `proxiima://conversation?from=<memory>`.
 
 ## Searching and listing
 

@@ -8,7 +8,8 @@ use crate::{OwnerId, StorageError};
 pub(crate) type SearchedVectorRecord = (Vec<OwnerId>, Option<Vec<f32>>);
 
 /// A memory-read port that holds nothing, except the rows a search answers;
-/// it records the Owners each search read.
+/// it records the Owners each search read, and apart from them each question
+/// for the conversation turns alone.
 #[derive(Debug, Default)]
 pub(crate) struct ReadOnlyFake {
     pub(crate) search_rows: Vec<crate::verbs::query::MemorySearchResult>,
@@ -20,6 +21,7 @@ pub(crate) struct ReadOnlyFake {
     pub(crate) refuse_vectors: bool,
     pub(crate) searched: std::sync::Mutex<Vec<Vec<OwnerId>>>,
     pub(crate) searched_vectors: std::sync::Mutex<Vec<SearchedVectorRecord>>,
+    pub(crate) searched_turns: std::sync::Mutex<Vec<SearchedVectorRecord>>,
     pub(crate) inbound_pins_by_owner: std::collections::BTreeMap<OwnerId, Vec<crate::PinNode>>,
     pub(crate) neighbor_read_owners: std::sync::Mutex<Vec<Vec<OwnerId>>>,
     /// The candidate links a Goal read names, and the Goal heads a read
@@ -96,14 +98,20 @@ impl crate::MemoryReadPort for ReadOnlyFake {
         req: &crate::verbs::query::MemorySearchRequest,
         _projections: &[crate::verbs::schema::MemorySearchProjection],
     ) -> Result<crate::verbs::query::MemorySearchPage, StorageError> {
-        self.searched
-            .lock()
-            .expect("searched lock")
-            .push(req.read_owners.clone());
-        self.searched_vectors.lock().expect("searched lock").push((
+        let record = (
             req.read_owners.clone(),
             req.semantic.as_ref().map(|v| v.values().to_vec()),
-        ));
+        );
+        let asks_turns = req
+            .schema_id
+            .as_ref()
+            .is_some_and(|id| id.as_str() == <crate::UtteranceV1 as crate::FactPayload>::SCHEMA_ID);
+        if asks_turns {
+            self.searched_turns.lock().expect("lock").push(record);
+        } else {
+            self.searched.lock().expect("lock").push(record.0.clone());
+            self.searched_vectors.lock().expect("lock").push(record);
+        }
         if self.refuse_vectors && req.semantic.is_some() {
             return Err(StorageError::RouteRevisionStale(
                 "embedding route revision below the owner's minimum".into(),
@@ -113,6 +121,10 @@ impl crate::MemoryReadPort for ReadOnlyFake {
             .search_rows
             .iter()
             .filter(|row| req.read_owners.contains(&row.owner_id))
+            .filter(|row| {
+                let asked = req.schema_id.as_ref();
+                asked.is_none_or(|asked| *asked == row.schema_id)
+            })
             .cloned()
             .collect();
         Ok(crate::verbs::query::MemorySearchPage {
@@ -208,7 +220,6 @@ impl crate::MemoryReadPort for ReadOnlyFake {
                 tags: None,
                 title: None,
                 body: None,
-                fields: Vec::new(),
                 turn: None,
             })
             .collect())

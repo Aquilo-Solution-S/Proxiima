@@ -156,6 +156,27 @@ async fn a_host_read_veto_hides_an_owner_from_every_read_and_citation_path() {
             .as_str()
             .ok_or("group abstraction handle")?
             .to_owned();
+        // A turn said at one instant in both spaces.
+        let said = |space: serde_json::Value, conversation: &str| {
+            call(
+                "core_record_utterance",
+                serde_json::json!({"space":space,"conversation_id":conversation,
+                    "speaker":"user","text":"vetoneedle said aloud",
+                    "observed_at":"2026-11-02T08:15:00Z"}),
+            )
+        };
+        let turn_p = said(serde_json::json!("current"), "codex/personal").await?["handle"]
+            .as_str()
+            .ok_or("personal turn")?
+            .to_owned();
+        let turn_g = said(serde_json::json!(shared.clone()), "codex/group").await?["handle"]
+            .as_str()
+            .ok_or("group turn")?
+            .to_owned();
+        let everywhere =
+            serde_json::json!({"query":"vetoneedle","mode":"lexical","all_spaces":true,"limit":10});
+        let turns_apart =
+            |page: &serde_json::Value| handles(&page["conversations"], "turns", "memory");
         let absent = absent_local_id(&m_p)?;
 
         let lineage_uri =
@@ -170,6 +191,9 @@ async fn a_host_read_veto_hides_an_owner_from_every_read_and_citation_path() {
 
         // Control: without the veto every path reaches the group's memories,
         // so the assertions below are about the veto and not the fixture.
+        let mut control = turns_apart(&call("core_search_memories", everywhere.clone()).await?);
+        control.sort();
+        assert_eq!(control, [turn_p.clone(), turn_g.clone()]);
         assert_eq!(
             read(format!("proxiima://memory/{m_g}")).await?["memory"],
             m_g
@@ -217,6 +241,16 @@ async fn a_host_read_veto_hides_an_owner_from_every_read_and_citation_path() {
         .await?;
         let hits = handles(&unscoped, "memories", "memory");
         assert!(!hits.contains(&m_g) && !hits.contains(&m_gf), "{unscoped}");
+        // Over every space, the group's turn stands in neither list.
+        let all = call("core_search_memories", everywhere).await?;
+        assert_eq!(turns_apart(&all), [turn_p], "{all}");
+        assert!(!all.to_string().contains(&turn_g), "{all}");
+        let asked = call(
+            "core_recall",
+            serde_json::json!({"question":"vetoneedle","space":shared.clone()}),
+        )
+        .await;
+        assert!(asked.is_err(), "recall over a vetoed space: {asked:?}");
 
         // 2. By-id read: identical to an id that does not exist.
         let vetoed = read(format!("proxiima://memory/{m_g}"))

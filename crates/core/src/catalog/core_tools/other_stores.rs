@@ -339,16 +339,23 @@ pub(crate) async fn search_remotes(
 }
 
 /// A port response belongs to the requested numbered store and its edges to
-/// its own hits and requested edge scope, or the store did not answer safely.
+/// its own hits, their copies and the requested edge scope, or the store did
+/// not answer safely.
 fn checked_remote_hits(
     store: u16,
     neighbor_edges: crate::NeighborEdges,
     result: RemoteSearchResult,
 ) -> Result<RemoteSearchResult, OtherStoresError> {
-    if result
+    let found: std::collections::HashSet<uuid::Uuid> = result
         .hits
         .iter()
-        .any(|hit| crate::memory_store_number(hit.handle) != store)
+        .flat_map(|hit| {
+            std::iter::once(hit.handle).chain(hit.copies.iter().map(|copy| copy.memory))
+        })
+        .collect();
+    if found
+        .iter()
+        .any(|memory| crate::memory_store_number(*memory) != store)
     {
         return Err(OtherStoresError::Unavailable(
             "search returned a memory from another store".into(),
@@ -377,7 +384,7 @@ fn checked_remote_hits(
     if result
         .neighbor_edges
         .iter()
-        .any(|edge| !result.hits.iter().any(|hit| edge.touches(hit.handle)))
+        .any(|edge| !found.iter().any(|memory| edge.touches(*memory)))
     {
         return Err(OtherStoresError::Unavailable(
             "search returned an edge of no memory it found".into(),

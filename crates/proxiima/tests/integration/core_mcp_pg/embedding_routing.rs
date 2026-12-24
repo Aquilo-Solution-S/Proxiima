@@ -3124,7 +3124,8 @@ async fn a_search_over_two_models_reads_them_at_once() {
         let found = fixture.search("semantic", 10, None).await?;
         assert_eq!(found["memories"].as_array().expect("memories").len(), 2);
         assert_eq!(found["ranking"], "rank", "{found}");
-        assert_eq!(index.searches(), 2, "one statement per model");
+        // The memories, and the turns apart: each lane met its peer.
+        assert_eq!(index.searches(), 2 * 2, "one statement per model");
 
         fixture.shutdown().await;
         Ok(())
@@ -3171,7 +3172,8 @@ async fn owners_on_one_space_search_in_one_statement() {
 
         let whole = fixture.search("semantic", 10, None).await?;
         assert_eq!(whole["ranking"], "score", "{whole}");
-        assert_eq!(index.searches(), 1, "one statement for both Owners");
+        // The memories, and the turns apart.
+        assert_eq!(index.searches(), 2, "one statement for both Owners");
         // Both near rows outrank the far one, whichever Owner holds them;
         // equal scores go to the later memory.
         let expected = vec![personal_near, shared_near, personal_far];
@@ -3179,7 +3181,12 @@ async fn owners_on_one_space_search_in_one_statement() {
         let (visited, pages) = fixture.search_all_pages("semantic", 1).await?;
         assert_eq!(visited, expected, "one row per page, every row once");
         assert!(pages.iter().all(|page| page["ranking"] == "score"));
-        assert_eq!(index.searches(), 1 + pages.len(), "one statement per page");
+        // The first page alone asks for the turns too.
+        assert_eq!(
+            index.searches(),
+            2 + 1 + pages.len(),
+            "one statement per page"
+        );
 
         fixture.shutdown().await;
         Ok(())

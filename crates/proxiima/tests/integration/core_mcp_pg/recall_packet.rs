@@ -193,8 +193,9 @@ async fn recall_output_reports_resolved_space_including_when_empty() {
 
 /// #805: recall's question search leaves out the schemas their contracts
 /// declare out of recall (`Proxiima.Query.questionReadsSchema`), raw
-/// conversation turns among them. A search naming the schema id still finds
-/// the turns, and recall by subjects still reads one.
+/// conversation turns among them, which stand apart. A search naming the
+/// schema id finds the turns among its memories, and recall by subjects still
+/// reads one.
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // one fixture: notes and turns, two reads compared
 async fn recall_question_leaves_out_turns_that_a_schema_search_finds() {
@@ -268,8 +269,9 @@ async fn recall_question_leaves_out_turns_that_a_schema_search_finds() {
             )
         };
 
-        // The turns match the question: a search that keeps them finds them.
-        let everything = handles(&search(Vec::new(), None).await?, "memories", "memory");
+        // The turns match the question: a search answers them apart.
+        let everything = search(Vec::new(), None).await?;
+        let everything = handles(&everything["conversations"], "turns", "memory");
         for turn in &turns {
             assert!(everything.contains(turn), "{turn} in {everything:?}");
         }
@@ -290,6 +292,9 @@ async fn recall_question_leaves_out_turns_that_a_schema_search_finds() {
         for turn in &turns {
             assert!(!recalled.contains(turn), "{turn} in {packet}");
         }
+        let mut apart = handles(&packet["conversations"], "turns", "handle");
+        apart.sort();
+        assert_eq!(apart, turns, "{packet}");
 
         // A search naming the turns' schema id finds them.
         let mut by_schema = handles(

@@ -4,7 +4,6 @@ use crate::catalog::ToolEffect;
 use futures::future::BoxFuture;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use time::format_description::well_known::Rfc3339;
 
 use crate::EmbeddingSpace;
@@ -22,7 +21,7 @@ use super::citation_of_fact::{FactCitationOutput, fact_citation_output};
 use super::memory::search::{NeighborEdge, neighbor_edges_from_rows};
 use super::memory::util::MAX_TAGS;
 use super::memory_spaces::ResolvedMemorySpace;
-use super::turn::Turn;
+use super::turn::{Listed, StoredTurn, Turn, TurnCopy, TurnPlace, merge_copies};
 
 const EMBEDDING_PROVIDER_UNAVAILABLE: &str =
     "semantic search unavailable: embedding provider error";
@@ -119,7 +118,7 @@ where
         .map_err(serde::de::Error::custom)
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct SearchMemoriesArgs {
     #[schemars(
         length(min = 1, max = crate::catalog::MAX_QUERY_CHARS),
@@ -213,6 +212,15 @@ pub struct SearchMemoriesOutput {
     /// the spaces by rank.
     pub ranking: SearchRanking,
     pub memories: Vec<SearchMemoryOutput>,
+    /// The conversation turns that match a `query`, apart from `memories`, so
+    /// that no turn takes a memory's place. On the first page of a search that
+    /// names no `schema_id` and whose filters admit turns. Absent otherwise: a
+    /// listing, and a search that names the turns' `schema_id`, answer turns in
+    /// `memories`, and a later page answers none
+    /// (`Proxiima.Query.turnPlace`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversations: Option<SearchConversations>,
+    /// One-hop edges of the hits in either list.
     pub neighbor_edges: Vec<NeighborEdge>,
     /// Opaque continuation token for the next page. Present whenever
     /// `has_more` is `true`, including empty pages from bounded recency scans
@@ -240,6 +248,18 @@ pub struct SearchMemoriesOutput {
     /// Absent when none was left out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unsearched_spaces: Vec<String>,
+}
+
+/// The turns of a search that stand apart from its memories.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SearchConversations {
+    /// At most `limit`, and never more than
+    /// `Proxiima.Search.conversationHitsMax`, in the request's `order`. Each
+    /// message once, its other turns in `copies`.
+    pub turns: Vec<SearchMemoryOutput>,
+    /// Whether more turns matched than are shown. Pass the turns' `schema_id`
+    /// to page them.
+    pub has_more: bool,
 }
 
 /// One other store that did not answer, and the port or deadline error.
@@ -296,13 +316,8 @@ pub struct SearchMemoryOutput {
     /// The memory's display title. The snippet stays the matched text.
     /// Absent when the payload has no title.
     pub title: Option<String>,
-    /// Named values the memory's schema offers a hit beside its title, such
-    /// as a turn's `speaker` and `conversation_id`. Absent when the schema
-    /// offers none, and on another store's hit.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub fields: BTreeMap<String, String>,
     /// Who said a conversation turn, where, with which tool and when. Absent
-    /// when the memory is no turn, and on another store's hit.
+    /// when the memory is no turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn: Option<Turn>,
     /// Mode score. Local lexical and semantic searches retain their raw scores;
@@ -330,6 +345,11 @@ pub struct SearchMemoryOutput {
     /// Perspective.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub citation: Option<FactCitationOutput>,
+    /// On a turn that stands for one message stored more than once, as a
+    /// forked conversation leaves it: the other turns, by admission. Absent
+    /// when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub copies: Vec<TurnCopy>,
 }
 
 impl Tool for SearchMemoriesTool {
@@ -341,7 +361,7 @@ impl Tool for SearchMemoriesTool {
         crate::ledger!(Proxiima.Search.pageSizeMax),
         ", or ",
         crate::ledger!(Proxiima.Search.listingPageSizeMax),
-        " in a listing. Hybrid score uses weighted RRF (k=20) over fixed candidate windows, comparable within its result list."
+        " in a listing. Hybrid score uses weighted RRF (k=20) over fixed candidate windows, comparable within its result list. With a query, conversation turns come apart in `conversations`; to page them pass schema_id core/utterance-v1. `turn` names the tool and the day (`said_at`): say those known in an answer drawn from one. Read on from a turn with proxiima://conversation?from=<memory>."
     );
     const EFFECT: Option<ToolEffect> = Some(ToolEffect::ReadOnly);
     // `stores` is rendered per caller (see `caller_input_schema`).
@@ -390,66 +410,208 @@ impl Tool for SearchMemoriesTool {
                 .as_deref()
                 .filter(|_| !stores.route.remotes.is_empty() && args.cursor.is_none());
             let (mut spaces, authorized) = resolve_search_spaces(&ctx, &args).await?;
-            let mut output = if stores.route.local {
+            let place = conversations::turns_answered_in(&args, query.is_some());
+            let turn_search = match place {
+                TurnPlace::Conversations => Some(conversations::TurnSearch::of(&args)),
+                TurnPlace::Memories | TurnPlace::Absent => None,
+            };
+            // A named schema already leaves the turns out.
+            if place.excluded_from_memories() && args.schema_id.is_none() {
+                conversations::exclude_turns(&mut args.exclude_schema_ids);
+            }
+            let mut page = if stores.route.local {
                 // The local search consumes its spaces; a remote ask keeps a copy.
                 let local_spaces = if remote_service.is_some() {
                     spaces.clone()
                 } else {
                     std::mem::take(&mut spaces)
                 };
-                search_local(&ctx, &args, query, since, until, local_spaces, authorized).await?
-            } else {
-                remote_only_output(&args, query.is_some())
-            };
-            if stores.inventory_unanswered {
-                output.inventory_unanswered = Some(true);
-                output.unanswered = Some(Vec::new());
-            }
-            if let Some(service) = remote_service {
-                let remote = crate::storage_ports::other_stores::RemoteSearch {
-                    query: query.map(str::to_owned),
-                    spaces,
-                    limit: search_page_limit(args.limit, query),
-                    kind: args.kind.map(EntityKind::from),
-                    schema_id: args.schema_id.clone(),
-                    exclude_schema_ids: args.exclude_schema_ids.clone(),
-                    tags: args.tags.clone(),
-                    tag_match: args.tag_match,
-                    mode: query.as_ref().map_or(SearchMode::Lexical, |_| {
-                        args.mode.unwrap_or_else(default_mode).into()
-                    }),
+                search_local(
+                    &ctx,
+                    &args,
+                    turn_search.as_ref(),
+                    place == TurnPlace::Memories,
+                    query,
                     since,
                     until,
-                    order: args.order,
-                    supersession: SupersessionStatus::from(args.supersession),
-                    min_score: args.min_score,
-                    semantic_weight: args.semantic_weight,
-                    include_body: args.include_body,
-                    body_max_chars: effective_body_max_chars(args.body_max_chars),
-                    neighbor_edges: args.neighbor_edges,
-                };
-                let (answered, unanswered) = super::other_stores::search_remotes(
-                    &ctx,
-                    service,
-                    &stores.route.remotes,
-                    &remote,
+                    local_spaces,
+                    authorized,
                 )
-                .await;
-                let unanswered = unanswered
-                    .into_iter()
-                    .map(|(store, why)| UnansweredStore { store, why })
-                    .collect();
-                merge_store_hits(
-                    &mut output,
-                    answered,
-                    unanswered,
-                    &remote,
-                    ctx.engine().store_number(),
-                );
+                .await?
+            } else {
+                Page {
+                    memories: Vec::new(),
+                    turns: turn_search.as_ref().map(|_| TurnHits::default()),
+                    output: remote_only_output(&args, query.is_some()),
+                }
+            };
+            if stores.inventory_unanswered {
+                page.output.inventory_unanswered = Some(true);
+                page.output.unanswered = Some(Vec::new());
             }
-            Ok(output)
+            if let Some(service) = remote_service {
+                let remote = remote_search(&args, query, spaces, since, until);
+                let remote_turns = turn_search.map(|turns| {
+                    let request = crate::storage_ports::other_stores::RemoteSearch {
+                        limit: turns.args.limit,
+                        schema_id: turns.args.schema_id,
+                        exclude_schema_ids: turns.args.exclude_schema_ids,
+                        ..remote.clone()
+                    };
+                    (request, turns.shown)
+                });
+                page.ask_stores(&ctx, service, &stores.route.remotes, &remote, remote_turns)
+                    .await;
+            }
+            Ok(page.finish())
         })
     }
+}
+
+/// The question another store is asked for the same request.
+fn remote_search(
+    args: &SearchMemoriesArgs,
+    query: Option<&str>,
+    spaces: Vec<super::memory_spaces::ResolvedMemorySpace>,
+    since: Option<time::OffsetDateTime>,
+    until: Option<time::OffsetDateTime>,
+) -> crate::storage_ports::other_stores::RemoteSearch {
+    crate::storage_ports::other_stores::RemoteSearch {
+        query: query.map(str::to_owned),
+        spaces,
+        limit: search_page_limit(args.limit, query),
+        kind: args.kind.map(EntityKind::from),
+        schema_id: args.schema_id.clone(),
+        // The caller's own list may be full already. Then the turns' schema,
+        // the last one, stays unsaid, and `merge_store_hits` leaves them out
+        // and names the store.
+        exclude_schema_ids: args
+            .exclude_schema_ids
+            .iter()
+            .take(MAX_EXCLUDED_SCHEMA_IDS)
+            .cloned()
+            .collect(),
+        tags: args.tags.clone(),
+        tag_match: args.tag_match,
+        mode: query.as_ref().map_or(SearchMode::Lexical, |_| {
+            args.mode.unwrap_or_else(default_mode).into()
+        }),
+        since,
+        until,
+        order: args.order,
+        supersession: SupersessionStatus::from(args.supersession),
+        min_score: args.min_score,
+        semantic_weight: args.semantic_weight,
+        include_body: args.include_body,
+        body_max_chars: effective_body_max_chars(args.body_max_chars),
+        neighbor_edges: args.neighbor_edges,
+    }
+}
+
+/// One entry of a search's answer.
+type Hit = Listed<SearchMemoryOutput>;
+
+/// The turns that stand apart from the memories.
+#[derive(Default)]
+struct TurnHits {
+    hits: Vec<Hit>,
+    has_more: bool,
+}
+
+impl TurnHits {
+    fn cut(&mut self, shown: u32) {
+        let shown = usize::try_from(shown).unwrap_or(usize::MAX);
+        self.has_more |= self.hits.len() > shown;
+        self.hits.truncate(shown);
+    }
+}
+
+/// An answer in the making: `output` without its lists, whose entries still
+/// know the turns they stand for.
+struct Page {
+    memories: Vec<Hit>,
+    turns: Option<TurnHits>,
+    output: SearchMemoriesOutput,
+}
+
+impl Page {
+    fn hits(&self) -> impl Iterator<Item = &Hit> {
+        let turns = self.turns.iter().flat_map(|turns| &turns.hits);
+        self.memories.iter().chain(turns)
+    }
+
+    /// Names a store whose answer is missing or not whole, once.
+    fn name_unanswered(&mut self, store: u16, why: String) {
+        let named = self.output.unanswered.get_or_insert_default();
+        if named.iter().all(|named| named.store != store) {
+            named.push(UnansweredStore { store, why });
+        }
+    }
+
+    /// Adds every other store's hits. `turns` is the question for the turns
+    /// that stand apart, and the most of them the answer shows.
+    async fn ask_stores(
+        &mut self,
+        ctx: &ToolCtx,
+        service: &crate::storage_ports::other_stores::OtherStoresService,
+        remotes: &[u16],
+        request: &crate::storage_ports::other_stores::RemoteSearch,
+        turns: Option<(crate::storage_ports::other_stores::RemoteSearch, u32)>,
+    ) {
+        let local_number = ctx.engine().store_number();
+        let ((answered, unanswered), turn_answers) = futures::future::join(
+            super::other_stores::search_remotes(ctx, service, remotes, request),
+            futures::future::OptionFuture::from(turns.as_ref().map(|(turns, _)| {
+                super::other_stores::search_remotes(ctx, service, remotes, turns)
+            })),
+        )
+        .await;
+        self.output.unanswered = Some(Vec::new());
+        for (store, why) in unanswered {
+            self.name_unanswered(store, why);
+        }
+        merge_store_hits(self, answered, request, local_number);
+        if let (Some((request, shown)), Some((answered, failed))) = (turns, turn_answers) {
+            for (store, why) in failed {
+                self.name_unanswered(store, why);
+            }
+            merge_store_turns(self, answered, &request, shown, local_number);
+        }
+    }
+
+    fn finish(mut self) -> SearchMemoriesOutput {
+        let survivors: std::collections::HashSet<String> = self
+            .hits()
+            .flat_map(hit_memories)
+            .map(|memory| memory.to_string())
+            .collect();
+        retain_surviving_neighbor_edges(&survivors, &mut self.output.neighbor_edges);
+        self.output.memories = shown_hits(self.memories);
+        self.output.conversations = self.turns.map(|turns| SearchConversations {
+            turns: shown_hits(turns.hits),
+            has_more: turns.has_more,
+        });
+        self.output
+    }
+}
+
+/// The memory a hit shows and the copies it names, joined here or by the
+/// store that answered it.
+fn hit_memories(hit: &Hit) -> impl Iterator<Item = uuid::Uuid> + '_ {
+    let joined_there = hit.shown().copies.iter().map(|copy| copy.memory);
+    std::iter::once(hit.shown().memory_id)
+        .chain(hit.copied_memories())
+        .chain(joined_there)
+}
+
+fn shown_hits(hits: Vec<Hit>) -> Vec<SearchMemoryOutput> {
+    hits.into_iter()
+        .map(|hit| {
+            let (mut shown, copies) = hit.into_parts();
+            shown.copies.extend(copies);
+            shown
+        })
+        .collect()
 }
 
 async fn search_stores(
@@ -538,34 +700,104 @@ fn with_stores_property(
 /// so a local hit the merge pushes past `limit` is not repeated on the next
 /// page; a caller that needs every local hit pages with an explicit local number.
 fn merge_store_hits(
-    output: &mut SearchMemoriesOutput,
-    answered: Vec<(u16, crate::storage_ports::other_stores::RemoteSearchResult)>,
-    unanswered: Vec<UnansweredStore>,
+    page: &mut Page,
+    mut answered: Vec<(u16, crate::storage_ports::other_stores::RemoteSearchResult)>,
     request: &crate::storage_ports::other_stores::RemoteSearch,
     local_number: u16,
 ) {
-    let local = std::mem::take(&mut output.memories);
+    if page.turns.is_some() {
+        for (store, result) in &mut answered {
+            let sent = result.hits.len();
+            result
+                .hits
+                .retain(|hit| !conversations::is_turns(&hit.schema_id));
+            if result.hits.len() < sent {
+                let why = "conversation turns took places of its memories: \
+                           `exclude_schema_ids` did not leave them out";
+                page.name_unanswered(*store, why.into());
+            }
+        }
+    }
+    let local = std::mem::take(&mut page.memories);
+    let (mut hits, edges) = fuse_store_hits(page, local, answered, request, local_number);
+    hits.truncate(usize::try_from(request.limit).unwrap_or(usize::MAX));
+    keep_touching_edges(&mut page.output, &hits, edges);
+    page.memories = hits;
+    page.output.ranking = if page.output.mode.is_none() {
+        SearchRanking::Score
+    } else {
+        SearchRanking::Rank
+    };
+}
+
+/// [`merge_store_hits`] for the turns that stand apart, cut to `shown`. A
+/// store that filled its list, copies counted, may hold more.
+fn merge_store_turns(
+    page: &mut Page,
+    answered: Vec<(u16, crate::storage_ports::other_stores::RemoteSearchResult)>,
+    request: &crate::storage_ports::other_stores::RemoteSearch,
+    shown: u32,
+    local_number: u16,
+) {
+    let mut turns = page.turns.take().unwrap_or_default();
+    let full = usize::try_from(request.limit).unwrap_or(usize::MAX);
+    turns.has_more |= answered.iter().any(|(_, result)| {
+        let read: usize = result.hits.iter().map(|hit| 1 + hit.copies.len()).sum();
+        read >= full
+    });
+    let (hits, edges) = fuse_store_hits(page, turns.hits, answered, request, local_number);
+    turns.hits = hits;
+    turns.cut(shown);
+    keep_touching_edges(&mut page.output, &turns.hits, edges);
+    page.turns = Some(turns);
+}
+
+/// Every store's edges, each with the store that answered it.
+type StoreEdges = Vec<(u16, crate::storage_ports::other_stores::RemoteEdge)>;
+
+/// One list of every store's hits in the request's order, uncut. A turn that
+/// its store sent without `turn` is left out and the store named, so a hit
+/// without `turn` is no turn.
+fn fuse_store_hits(
+    page: &mut Page,
+    local: Vec<Hit>,
+    answered: Vec<(u16, crate::storage_ports::other_stores::RemoteSearchResult)>,
+    request: &crate::storage_ports::other_stores::RemoteSearch,
+    local_number: u16,
+) -> (Vec<Hit>, StoreEdges) {
     let mut lists = vec![
         local
             .into_iter()
             .map(|mut hit| {
-                hit.store = Some(local_number);
+                hit.shown_mut().store = Some(local_number);
                 hit
             })
             .collect::<Vec<_>>(),
     ];
-    let mut remote_edges = Vec::new();
-    for (store, result) in answered {
-        output.degraded_to_lexical |= result.degraded_to_lexical;
+    let mut edges = Vec::new();
+    for (store, mut result) in answered {
+        let sent = result.hits.len();
+        result
+            .hits
+            .retain(|hit| hit.turn.is_some() || !conversations::is_turns(&hit.schema_id));
+        if result.hits.len() < sent {
+            page.name_unanswered(store, "it sent conversation turns without `turn`".into());
+        }
+        page.output.degraded_to_lexical |= result.degraded_to_lexical;
         if request.neighbor_edges.is_enabled() {
-            remote_edges.extend(result.neighbor_edges.into_iter().map(|edge| (store, edge)));
+            edges.extend(result.neighbor_edges.into_iter().map(|edge| (store, edge)));
         }
         lists.push(
             result
                 .hits
                 .into_iter()
                 .map(|hit| {
-                    remote_hit_output(store, hit, request.include_body, request.body_max_chars)
+                    Listed::new(remote_hit_output(
+                        store,
+                        hit,
+                        request.include_body,
+                        request.body_max_chars,
+                    ))
                 })
                 .collect(),
         );
@@ -573,22 +805,29 @@ fn merge_store_hits(
     let mut merged = crate::storage_ports::other_stores::rrf_merge(lists);
     match request.order {
         SearchOrder::Relevance => {}
-        SearchOrder::Recency => merged.sort_by_key(|(hit, _)| std::cmp::Reverse(hit.created_at)),
+        SearchOrder::Recency => {
+            merged.sort_by_key(|(hit, _)| std::cmp::Reverse(hit.shown().created_at));
+        }
     }
-    output.memories = merged
+    let ranked = page.output.mode.is_some();
+    let hits = merged
         .into_iter()
-        .take(usize::try_from(request.limit).unwrap_or(usize::MAX))
         .map(|(mut hit, score)| {
-            hit.score = if output.mode.is_none() { 0.0 } else { score };
+            hit.shown_mut().score = if ranked { score } else { 0.0 };
             hit
         })
         .collect();
-    // A store's edge stays while it touches a hit of that store the page kept.
-    let kept = remote_edges.into_iter().filter(|(store, edge)| {
-        output
-            .memories
-            .iter()
-            .any(|hit| hit.store == Some(*store) && edge.touches(hit.memory_id))
+    (hits, edges)
+}
+
+/// A store's edge stays while it touches a hit of that store the list kept,
+/// or a copy the hit names.
+fn keep_touching_edges(output: &mut SearchMemoriesOutput, hits: &[Hit], edges: StoreEdges) {
+    let kept = edges.into_iter().filter(|(store, edge)| {
+        hits.iter()
+            .filter(|hit| hit.shown().store == Some(*store))
+            .flat_map(hit_memories)
+            .any(|memory| edge.touches(memory))
     });
     output
         .neighbor_edges
@@ -597,13 +836,6 @@ fn merge_store_hits(
             target: super::wire_ref::format_remote_target(edge.target),
             kind: edge.kind,
         }));
-    retain_surviving_neighbor_edges(&output.memories, &mut output.neighbor_edges);
-    output.ranking = if output.mode.is_none() {
-        SearchRanking::Score
-    } else {
-        SearchRanking::Rank
-    };
-    output.unanswered = Some(unanswered);
 }
 
 fn remote_hit_output(
@@ -632,12 +864,10 @@ fn remote_hit_output(
         kind: hit.kind,
         schema_id: hit.schema_id,
         created_at: hit.created_at,
-        // Another store's hit reports no occurrence time.
-        occurred_at: None,
+        occurred_at: hit.occurred_at,
         snippet: hit.snippet,
-        title: None,
-        fields: BTreeMap::new(),
-        turn: None,
+        title: hit.title,
+        turn: hit.turn,
         score: 0.0,
         lexical_score: 0.0,
         similarity_score: 0.0,
@@ -646,6 +876,7 @@ fn remote_hit_output(
         body_truncated,
         store: Some(store),
         citation: hit.citation.as_ref().map(fact_citation_output),
+        copies: hit.copies,
     }
 }
 
@@ -661,6 +892,7 @@ fn remote_only_output(args: &SearchMemoriesArgs, has_query: bool) -> SearchMemor
             SearchRanking::Score
         },
         memories: Vec::new(),
+        conversations: None,
         neighbor_edges: Vec::new(),
         next_cursor: None,
         has_more: false,
@@ -670,17 +902,21 @@ fn remote_only_output(args: &SearchMemoriesArgs, has_query: bool) -> SearchMemor
     }
 }
 
-/// This store's page of one search: every Owner lane, merged.
+/// This store's page of one search: every Owner lane, merged. `turn_search`
+/// runs over the same lanes, beside it.
 #[allow(clippy::too_many_lines)] // one page in order: plan, run, degrade, page, name the left-out spaces
+#[allow(clippy::too_many_arguments)]
 async fn search_local(
     ctx: &ToolCtx,
     args: &SearchMemoriesArgs,
+    turn_search: Option<&conversations::TurnSearch>,
+    turns_in_memories: bool,
     query: Option<&str>,
     since: Option<time::OffsetDateTime>,
     until: Option<time::OffsetDateTime>,
     spaces: Vec<ResolvedMemorySpace>,
     authorized: std::collections::HashMap<crate::OwnerId, crate::engine::AuthorizedSearchOwner>,
-) -> Result<SearchMemoriesOutput, ToolError> {
+) -> Result<Page, ToolError> {
     use tracing::Instrument as _;
     let span = tracing::debug_span!(target: "proxiima::stage_timing", "memory_search",
         search = %uuid::Uuid::now_v7(), work = "query");
@@ -724,6 +960,10 @@ async fn search_local(
         body_max_chars: effective_body_max_chars(args.body_max_chars),
         limit: search_page_limit(args.limit, query),
     };
+    let turn_prepared = turn_search.map(|turns| PreparedSearch {
+        limit: turns.args.limit,
+        ..prepared.clone()
+    });
     // The statements read independent lanes, each in its own store
     // transaction: they run together, `LANE_CONCURRENCY` at a time, and the
     // search takes the slowest statements, not the sum. The results keep statement order, so the
@@ -734,16 +974,33 @@ async fn search_local(
         prepared: &prepared,
         authorized: &authorized,
         revisions: &revisions,
+        // A listing is exhaustive: it shows every turn.
+        merges_copies: turns_in_memories && query.is_some(),
     };
+    let turn_shared = turn_search
+        .zip(turn_prepared.as_ref())
+        .map(|(turns, prepared)| StatementShared {
+            args: &turns.args,
+            prepared,
+            merges_copies: true,
+            ..shared
+        });
+    let turn_statements = turn_shared.as_ref().map(|_| statements.clone());
     let mut results = per_space(
         statements
             .iter()
             .zip(&positions)
             .map(|(statement, position)| search_statement(&shared, statement, position.after))
+            .chain(turn_shared.iter().flat_map(|shared| {
+                statements
+                    .iter()
+                    .map(move |statement| search_statement(shared, statement, None))
+            }))
             .collect::<Vec<_>>(),
     )
     .instrument(span)
     .await;
+    let turn_results = results.split_off(statements.len());
     // Only page one degrades, so every list starts afresh.
     if degrade_unavailable_statements(&shared, &mut statements, &mut results).await? {
         degraded_to_lexical = true;
@@ -755,7 +1012,7 @@ async fn search_local(
     let ranked = ranked_lists(&statements, positions, results)?;
     refuse_purged_cursor(resumed.as_ref(), &ranked.purge_epochs)?;
     degraded_to_lexical |= ranked.degraded_to_lexical;
-    let (memories, has_more, next_cursor) = paginate_search_results(
+    let (mut memories, has_more, next_cursor) = paginate_search_results(
         ctx,
         args,
         merge,
@@ -773,26 +1030,50 @@ async fn search_local(
         &statements,
     )
     .await?;
-    let all_neighbor_edges = if let Some(scope) = args.neighbor_edges.scope()
-        && !memories.is_empty()
-    {
-        hydrate_neighbor_edges(ctx, &authorized, &memories, scope).await?
-    } else {
-        Vec::new()
+    if shared.merges_copies {
+        // The cursor resumes after the last row read, not the last one shown.
+        memories = merge_copies(memories);
+    }
+    let turns = match (turn_shared, turn_statements, turn_search) {
+        (Some(shared), Some(statements), Some(turns)) => {
+            let (turns, degraded) =
+                conversations::local_turns(&shared, turns.shown, statements, turn_results).await?;
+            degraded_to_lexical |= degraded;
+            Some(turns)
+        }
+        _ => None,
     };
 
-    Ok(SearchMemoriesOutput {
-        mode: query.map(|_| mode),
-        degraded_to_lexical,
-        ranking,
+    let mut page = Page {
         memories,
-        neighbor_edges: all_neighbor_edges,
-        next_cursor,
-        has_more,
-        unanswered: None,
-        inventory_unanswered: None,
-        unsearched_spaces,
-    })
+        turns,
+        output: SearchMemoriesOutput {
+            mode: query.map(|_| mode),
+            degraded_to_lexical,
+            ranking,
+            memories: Vec::new(),
+            conversations: None,
+            neighbor_edges: Vec::new(),
+            next_cursor,
+            has_more,
+            unanswered: None,
+            inventory_unanswered: None,
+            unsearched_spaces,
+        },
+    };
+    if let Some(scope) = args.neighbor_edges.scope() {
+        // Each list has its own places for links, so the turns take none of
+        // the memories'.
+        let turns = page.turns.iter().flat_map(|turns| &turns.hits);
+        let (mut edges, of_turns) = futures::future::try_join(
+            hydrate_neighbor_edges(ctx, &authorized, page.memories.iter(), scope),
+            hydrate_neighbor_edges(ctx, &authorized, turns, scope),
+        )
+        .await?;
+        edges.extend(of_turns);
+        page.output.neighbor_edges = edges;
+    }
+    Ok(page)
 }
 
 /// The keys of the covered spaces no statement reads: routing left them out
@@ -1260,7 +1541,7 @@ async fn paginate_search_results(
     existing_plan_id: Option<uuid::Uuid>,
     purge_epochs: &[(crate::OwnerId, u64)],
     statements: &[Statement],
-) -> Result<(Vec<SearchMemoryOutput>, bool, Option<String>), ToolError> {
+) -> Result<(Vec<Hit>, bool, Option<String>), ToolError> {
     let has_vector_plan = routed_query
         && statements
             .iter()
@@ -1310,22 +1591,22 @@ async fn paginate_search_results(
     Ok(page)
 }
 
-/// Hydrate one-hop neighbor edges once from the final surviving page, strictly
-/// per hit Owner so embedding-route statement grouping never changes which
-/// neighbor edges are returned.
+/// Hydrate one-hop neighbor edges once from one list's hits and the copies
+/// they name, strictly per hit Owner so embedding-route statement grouping
+/// never changes which neighbor edges are returned.
 async fn hydrate_neighbor_edges(
     ctx: &ToolCtx,
     authorized: &std::collections::HashMap<crate::OwnerId, crate::engine::AuthorizedSearchOwner>,
-    memories: &[SearchMemoryOutput],
+    hits: impl Iterator<Item = &Hit>,
     scope: crate::EdgeScope,
 ) -> Result<Vec<NeighborEdge>, ToolError> {
     let mut by_owner: std::collections::BTreeMap<crate::OwnerId, Vec<MemoryId>> =
         std::collections::BTreeMap::new();
-    for hit in memories {
+    for hit in hits {
         by_owner
-            .entry(crate::OwnerId::new(hit.owner))
+            .entry(crate::OwnerId::new(hit.shown().owner))
             .or_default()
-            .push(MemoryId::new(hit.memory_id));
+            .extend(hit_memories(hit).map(MemoryId::new));
     }
     let per_owner =
         futures::future::try_join_all(by_owner.into_iter().map(|(owner, memory_ids)| {
@@ -1343,10 +1624,10 @@ async fn hydrate_neighbor_edges(
     for rows in per_owner {
         edges.extend(neighbor_edges_from_rows(ctx, rows));
     }
-    retain_surviving_neighbor_edges(memories, &mut edges);
     Ok(edges)
 }
 
+#[derive(Clone)]
 struct PreparedSearch {
     query: Option<String>,
     since: Option<time::OffsetDateTime>,
@@ -1364,7 +1645,7 @@ struct OwnerLane {
 /// The mode an Owner's search runs in, with the rendered query wording and
 /// query embedding in that Owner's space whenever the mode reads vectors.
 /// Equal arms run one statement (`Proxiima.Search.statementKeys`).
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 enum LaneArm {
     Lexical,
     /// Hybrid was requested and this Owner runs lexically: no route, or its
@@ -1415,6 +1696,7 @@ impl LaneArm {
 /// returned query vector. Its rows are on one scale and in one order, whatever
 /// Owner each row belongs to.
 /// `Proxiima.Search.statementKeys`.
+#[derive(Clone)]
 struct Statement {
     /// At least one, sorted by Owner: the first names the statement in a
     /// ranked cursor.
@@ -1876,6 +2158,25 @@ struct RankedMemoryOutput {
     memory_id: uuid::Uuid,
     recency_at: time::OffsetDateTime,
     output: SearchMemoryOutput,
+    /// The turn's whole text, where the search lists each message once.
+    turn_text: Option<String>,
+}
+
+impl RankedMemoryOutput {
+    fn into_hit(self) -> Hit {
+        match (&self.output.turn, self.turn_text) {
+            (Some(turn), Some(text)) => {
+                let stored = StoredTurn {
+                    memory: self.memory_id,
+                    owner: crate::OwnerId::new(self.output.owner),
+                    turn: turn.clone(),
+                    text,
+                };
+                Listed::turn(self.output, stored)
+            }
+            _ => Listed::new(self.output),
+        }
+    }
 }
 
 struct SpaceSearchResult {
@@ -2141,6 +2442,8 @@ struct StatementShared<'a> {
     prepared: &'a PreparedSearch,
     authorized: &'a std::collections::HashMap<crate::OwnerId, crate::engine::AuthorizedSearchOwner>,
     revisions: &'a RouteRevisions,
+    /// Whether the search lists each message once, which needs its words.
+    merges_copies: bool,
 }
 
 async fn search_statement(
@@ -2154,6 +2457,7 @@ async fn search_statement(
         prepared,
         authorized,
         revisions,
+        merges_copies,
     } = *shared;
     let stmt_owners = statement.owners();
     let stmt_authorized: Vec<crate::engine::AuthorizedSearchOwner> = stmt_owners
@@ -2172,7 +2476,7 @@ async fn search_statement(
             &stmt_authorized,
             &SearchReadRequest {
                 search: req,
-                include_body: args.include_body,
+                include_body: args.include_body || merges_copies,
                 neighbor_edges: crate::NeighborEdges::None,
             },
         )
@@ -2213,15 +2517,21 @@ async fn search_statement(
                     "observed search returned a memory without an occurrence".into(),
                 ))
             })?;
-            Ok(ranked_hit(
-                recency_at,
-                space,
-                row,
-                payloads.get(&memory_id.into_inner()),
-                args.include_body,
-                prepared.body_max_chars,
-                citation.as_ref(),
-            ))
+            let payload = payloads.get(&memory_id.into_inner());
+            Ok(RankedMemoryOutput {
+                turn_text: payload
+                    .filter(|_| merges_copies)
+                    .and_then(|payload| payload.body.clone()),
+                ..ranked_hit(
+                    recency_at,
+                    space,
+                    row,
+                    payload,
+                    args.include_body,
+                    prepared.body_max_chars,
+                    citation.as_ref(),
+                )
+            })
         })
         .collect::<Result<_, ToolError>>()?;
     Ok(SpaceSearchResult {
@@ -2245,7 +2555,7 @@ fn paginate_merged_outputs(
     after: Option<SearchCursor>,
     fingerprint: &str,
 ) -> (Vec<SearchMemoryOutput>, bool, Option<String>) {
-    paginate_merged_outputs_with_plan(
+    let (hits, has_more, cursor) = paginate_merged_outputs_with_plan(
         all_memories,
         order,
         SearchTimeBasis::Created,
@@ -2255,7 +2565,8 @@ fn paginate_merged_outputs(
         after,
         fingerprint,
         || None,
-    )
+    );
+    (shown_hits(hits), has_more, cursor)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2269,7 +2580,7 @@ fn paginate_merged_outputs_with_plan(
     after: Option<SearchCursor>,
     fingerprint: &str,
     mint_plan_id: impl FnOnce() -> Option<uuid::Uuid>,
-) -> (Vec<SearchMemoryOutput>, bool, Option<String>) {
+) -> (Vec<Hit>, bool, Option<String>) {
     sort_ranked_outputs(&mut all_memories, order);
     let had_recency_resume =
         recency_resume_before.is_some() && matches!(order, SearchOrder::Recency);
@@ -2341,7 +2652,7 @@ fn paginate_merged_outputs_with_plan(
     };
     let memories = all_memories
         .into_iter()
-        .map(|ranked| ranked.output)
+        .map(RankedMemoryOutput::into_hit)
         .collect();
     (memories, has_more, next_cursor)
 }
@@ -2363,14 +2674,15 @@ fn paginate_rank_fused(
     any_space_has_more: bool,
     fingerprint: &str,
 ) -> (Vec<SearchMemoryOutput>, bool, Option<String>) {
-    paginate_rank_fused_with_plan(
+    let (hits, has_more, cursor) = paginate_rank_fused_with_plan(
         lists,
         SearchTimeBasis::Created,
         page_len,
         any_space_has_more,
         fingerprint,
         || None,
-    )
+    );
+    (shown_hits(hits), has_more, cursor)
 }
 
 fn paginate_rank_fused_with_plan(
@@ -2380,7 +2692,7 @@ fn paginate_rank_fused_with_plan(
     any_space_has_more: bool,
     fingerprint: &str,
     mint_plan_id: impl FnOnce() -> Option<uuid::Uuid>,
-) -> (Vec<SearchMemoryOutput>, bool, Option<String>) {
+) -> (Vec<Hit>, bool, Option<String>) {
     let mut ranked: Vec<(u32, usize, RankedMemoryOutput)> = Vec::new();
     let mut positions: Vec<(crate::OwnerId, ListPosition)> = Vec::with_capacity(lists.len());
     for (index, list) in lists.into_iter().enumerate() {
@@ -2429,7 +2741,10 @@ fn paginate_rank_fused_with_plan(
         };
         encode_cursor(&wire, fingerprint)
     });
-    let memories = ranked.into_iter().map(|(_, _, row)| row.output).collect();
+    let memories = ranked
+        .into_iter()
+        .map(|(_, _, row)| row.into_hit())
+        .collect();
     (memories, has_more, next_cursor)
 }
 
@@ -2949,15 +3264,6 @@ fn ranked_hit(
         .and_then(|payload| payload.tags.clone())
         .unwrap_or_default();
     let title = payload.and_then(|payload| payload.title.clone());
-    let fields = payload
-        .map(|payload| {
-            payload
-                .fields
-                .iter()
-                .map(|(name, value)| ((*name).to_owned(), value.clone()))
-                .collect()
-        })
-        .unwrap_or_default();
     let turn = payload
         .and_then(|payload| payload.turn.as_ref())
         .map(|words| Turn::of(words, row.occurred_at, row.created_at));
@@ -2976,10 +3282,10 @@ fn ranked_hit(
         memory_id,
         recency_at,
         output: SearchMemoryOutput {
-            fields,
             turn,
             ..search_memory_output(space, row, tags, title, body, body_truncated, citation)
         },
+        turn_text: None,
     }
 }
 
@@ -3007,7 +3313,6 @@ fn search_memory_output(
         occurred_at: row.occurred_at,
         snippet: row.snippet,
         title,
-        fields: BTreeMap::new(),
         turn: None,
         score: row.score,
         lexical_score: row.lexical_score,
@@ -3017,6 +3322,7 @@ fn search_memory_output(
         body_truncated,
         store: None,
         citation: citation.map(fact_citation_output),
+        copies: Vec::new(),
     }
 }
 
@@ -3048,15 +3354,13 @@ async fn embed_query_for_search(
 }
 
 // `Proxiima.Search.neighborEdgeEligible`.
-fn retain_surviving_neighbor_edges(memories: &[SearchMemoryOutput], edges: &mut Vec<NeighborEdge>) {
-    let surviving: std::collections::HashSet<&str> = memories
-        .iter()
-        .map(|memory| memory.memory.as_str())
-        .collect();
+fn retain_surviving_neighbor_edges(
+    surviving: &std::collections::HashSet<String>,
+    edges: &mut Vec<NeighborEdge>,
+) {
     let mut seen_edges = std::collections::HashSet::new();
     edges.retain(|edge| {
-        let touches =
-            surviving.contains(edge.source.as_str()) || surviving.contains(edge.target.as_str());
+        let touches = surviving.contains(&edge.source) || surviving.contains(&edge.target);
         // Short-circuit so only edges that touch the page are marked seen.
         touches && seen_edges.insert((edge.source.clone(), edge.target.clone(), edge.kind))
     });
@@ -3086,6 +3390,7 @@ fn parse_rfc3339(
     .transpose()
 }
 
+mod conversations;
 mod plan;
 #[cfg(test)]
 mod tests;

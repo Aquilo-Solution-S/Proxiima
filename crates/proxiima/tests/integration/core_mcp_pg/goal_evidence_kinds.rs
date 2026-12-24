@@ -343,6 +343,26 @@ impl Env {
         )
     }
 
+    /// The host erases one conversation of the env's owner, as
+    /// `docs/data-and-erasure.md` has it call.
+    pub(super) async fn erase_conversation(&self, conversation: &str) -> TestResult<()> {
+        use proxiima::spiice::{EraseMode, SeriesSelection, SidecarAtom};
+        let selection = SeriesSelection::SidecarEquals {
+            schema: proxiima_core::SchemaId::new("core/utterance-v1".into()),
+            predicates: vec![(
+                "conversation_id".into(),
+                SidecarAtom::Text(conversation.into()),
+            )],
+        };
+        let mut unit = self
+            .engine()
+            .system_unit_of_work(self.built.system_authority())?;
+        unit.erase_own_series("core", self.owner, selection, EraseMode::Erase)
+            .await?;
+        unit.commit().await?;
+        Ok(())
+    }
+
     pub(super) fn authz(&self) -> &ResolvedAuthz {
         &self.authz
     }

@@ -180,7 +180,7 @@ its JSON. It is `null` only when the owner is unknown: a node or visit with a
 and preserves each leg's order (request order for `subject`, relevance for
 `question`, newest-first for `cue_touch` and Goals). Its question leg leaves
 out the schemas whose contracts declare them out of recall, among them raw
-conversation turns; `core_search_memories` with their `schema_id` finds them.
+conversation turns, which it answers [apart](#conversation-turns-stand-apart).
 
 When question matches fill the packet, the first eligible Goal motivated
 by an explicitly supplied current Perspective can take the last question
@@ -243,8 +243,9 @@ past it. Either way in needs read access to the space: a turn that a Goal
 publishes to a guest does not open the rest of its conversation. A conversation
 with no readable turn answers an empty `turns`. The read covers this store.
 
-Every read of a turn (a search hit, a read by handle, a batch read and this
-one) carries the object `turn`:
+A search hit, a recall sketch, a read by handle, a batch read and this one
+carry the object `turn` where the memory is a conversation turn, also one of
+another store:
 
 ```json
 {"speaker": "user", "conversation_id": "codex/0198c2f4-6d1e-7a3b-9c55-2f4e8a1b7d90",
@@ -253,8 +254,50 @@ one) carries the object `turn`:
 
 All four members are present. `tool` is the listed tool that the ID names
 before its first `/` ([`Proxiima.Memory`](ledger.md#memory)), and `said_at`
-the time sent with the turn. `null` means not known. A memory that is no turn
-has no `turn`; another store's search hit carries none either.
+the time sent with the turn. `null` means not known. In the reads named here a
+memory without `turn` is no turn; others, such as a lineage, show a turn's
+words without it. `created_at` is only when a turn was stored, and
+`occurred_at` of a turn sent without a time shows that same instant.
+
+## Conversation turns stand apart
+
+A `core_search_memories` with a `query` that names no `schema_id` answers the
+turns it matches in `conversations`, not in `memories`. The memories are the
+ones the same search finds when no turn is stored: the turns are left out
+before a candidate place is spent
+([`Proxiima.Search.ranked_turn_spends_no_candidate`](ledger.md#search)).
+
+```json
+{"memories": [], "conversations": {"turns": [], "has_more": false}}
+```
+
+| Request | Turns stand in |
+|---|---|
+| a `query`, no `schema_id`, first page | `conversations`, at most 8 and at most `limit` |
+| the same, a later page | nowhere: the first page answered them |
+| `schema_id: "core/utterance-v1"` | `memories`, paged |
+| no `query` (a listing) | `memories`, so a listing stays the exhaustive read of a time window |
+| another `schema_id`, `kind` or `tags` that no turn has, or the turns' schema in `exclude_schema_ids` | nowhere |
+
+`conversations` is absent wherever the table does not name it. `turns` holds
+hits in the shape of `memories`, in the request's `order`, and `has_more` says
+that more turns matched than are shown.
+
+`core_recall` with a `question`, and with `kind` omitted or `Fact`, answers
+`conversations` too: the best three matches as sketches with `handle`, `space`,
+`sketch` and `turn`, newest first, those without a known time last. A sketch is
+cut short, so search before relying on one.
+
+A tool that forks a conversation copies its turns into the new one. A search
+with a query and a recall show such a message once on each page, by the turn
+stored first of those on it, and name the others in `copies` as
+`{memory, conversation_id}`. Two turns are
+one message only when owner, tool, speaker, text and time said agree, tool and
+time are known, and the conversations differ
+([`Proxiima.Query.sameMessage`](ledger.md#query)). Two equal remarks in one
+conversation stay two. A page of a search that names the turns' schema can
+therefore hold fewer hits than its `limit`; `has_more` says whether another
+page follows, not the count.
 
 ## Search across stores
 
@@ -288,9 +331,17 @@ An other-store search carries the caller's filters and requested mode through
 `RemoteSearch`. Each store resolves its own embedding availability and returns
 `RemoteSearchResult`, including whether it fell back to lexical even when it
 found no hits. The merged answer reports a fallback if any answer did.
+A search that answers `conversations` asks each store twice: once without the
+turns' schema, and once for it alone. Each turn comes with its `turn` and the
+`copies` its store joined; copies are not joined across stores. The turns of a
+store that sends no `turn`, as an older server does, are left out, and the store
+stands in `unanswered` beside the memories it found. So does a store whose
+turns took places of its memories because the request's own
+`exclude_schema_ids` left no room to leave the turns out.
 Requested bodies and one-hop edges are returned for other stores' hits as for
 local hits; a store that cannot serve them is listed in `unanswered`. Another
-store's edges stay only while they touch one of its own hits on the merged page.
+store's edges stay only while they touch one of its own hits on the merged page,
+or a copy that hit names.
 
 A store that cannot honor the request returns `UnsupportedSearch`; it is
 reported in `unanswered` as `{store, why}`, where `why` is that error,

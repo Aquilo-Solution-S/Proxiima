@@ -61,7 +61,9 @@ const OUTPUT_SCHEMA_URL: &str = "https://proxiima.test/core-fact-output.json";
 /// 34,480 when `core_search_memories` names a listing's larger page maximum.
 /// 35,125 when the five inputs that take `supersedes` added `if_head`, one
 /// line for all, the teaching in `proxiima://how-to`.
-const TOOLS_LIST_BUDGET: usize = 35_125;
+/// 35,436 when `core_search_memories` and `core_recall` say that turns stand in
+/// `conversations` and that an answer names their tool and day where known.
+const TOOLS_LIST_BUDGET: usize = 35_436;
 
 #[test]
 fn an_explicit_object_root_constrains_every_union_branch() {
@@ -454,11 +456,6 @@ fn assert_search_listing_schemas(
             .any(|field| field == "mode"),
         "a listing omits mode: {output}"
     );
-    let hit = &output["properties"]["memories"]["items"];
-    assert_eq!(
-        hit["properties"]["fields"]["type"], "object",
-        "a hit documents its schema's fields: {output}"
-    );
 }
 
 /// The full output schema a tool registered: what `tools/list` no longer
@@ -676,13 +673,13 @@ async fn assert_union_reply_matches_schema(
         "core_memory_spaces",
         &spaces["result"]["structuredContent"],
     );
-    assert_a_turns_hit_shows_its_fields(client, url, session_id, bearer, registry).await
+    assert_a_turn_stands_apart(client, url, session_id, bearer, registry).await
 }
 
-/// A turn's served hit shows the fields its schema offers, a note's hit
-/// shows none, and the reply validates: the registered schema documents
-/// `fields`. Runs after the two observations above are remembered.
-async fn assert_a_turns_hit_shows_its_fields(
+/// A turn is served in `conversations` with its `turn`, the notes without one
+/// in `memories`, from a search and from a recall, and both replies validate.
+/// Runs after the two observations above are remembered.
+async fn assert_a_turn_stands_apart(
     client: &reqwest::Client,
     url: &str,
     session_id: &str,
@@ -716,22 +713,27 @@ async fn assert_a_turns_hit_shows_its_fields(
     let output = &found["result"]["structuredContent"];
     assert_reply_matches_registered_schema(registry, "core_search_memories", output);
     let hits = output["memories"].as_array().expect("search hits");
-    let turn_hit = hits
-        .iter()
-        .find(|hit| hit["memory"] == turn)
-        .unwrap_or_else(|| panic!("the turn {turn} is found: {found}"));
+    let turn_hit = &output["conversations"]["turns"][0];
+    assert_eq!(turn_hit["memory"], turn, "{found}");
     assert_eq!(
-        turn_hit["fields"],
-        json!({"speaker": "user", "conversation_id": "schema-check"}),
+        turn_hit["turn"],
+        json!({"speaker": "user", "conversation_id": "schema-check", "tool": null,
+            "said_at": null}),
         "{turn_hit}"
     );
     assert!(
         hits.len() > 1
             && hits
                 .iter()
-                .filter(|hit| hit["memory"] != turn)
-                .all(|hit| hit.get("fields").is_none()),
-        "a note's hit has no fields: {found}"
+                .all(|hit| hit["memory"] != turn && hit.get("turn").is_none()),
+        "no turn stands among the memories: {found}"
+    );
+    let recalled = call(23, "core_recall", json!({"question": "observation"})).await?;
+    let output = &recalled["result"]["structuredContent"];
+    assert_reply_matches_registered_schema(registry, "core_recall", output);
+    assert_eq!(
+        output["conversations"]["turns"][0]["handle"], turn,
+        "{recalled}"
     );
     let batch = call(
         22,

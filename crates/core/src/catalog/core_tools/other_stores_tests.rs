@@ -30,25 +30,8 @@ fn a_narrowed_context_reads_another_store_as_the_owner_it_is_confined_to() {
 
 #[test]
 fn a_search_response_must_carry_the_requested_store_number() {
-    let hit = RemoteHit {
-        series: uuid::Uuid::nil(),
-        is_current: true,
-        handle: crate::new_memory_uuid(2),
-        owner: crate::OwnerId::new(uuid::Uuid::from_u128(2)),
-        writer: crate::WriterAttribution {
-            by: uuid::Uuid::from_u128(3),
-            via: None,
-        },
-        kind: crate::EntityKind::Fact,
-        schema_id: "remote/note".into(),
-        snippet: "remote result".into(),
-        created_at: time::OffsetDateTime::UNIX_EPOCH,
-        tags: Vec::new(),
-        body: None,
-        citation: None,
-    };
     let reply = RemoteSearchResult {
-        hits: vec![hit],
+        hits: vec![RemoteHit::fixture(crate::new_memory_uuid(2))],
         neighbor_edges: Vec::new(),
         degraded_to_lexical: true,
     };
@@ -71,6 +54,16 @@ fn a_search_response_must_carry_the_requested_store_number() {
         checked_remote_hits(2, crate::NeighborEdges::Structural, own.clone()),
         Ok(own)
     );
+    // A copy belongs to the store as its turn does.
+    for (store, refused) in [(2, false), (3, true)] {
+        let mut joined = reply.clone();
+        joined.hits[0].copies = vec![crate::catalog::core_tools::turn::TurnCopy {
+            memory: crate::new_memory_uuid(store),
+            conversation_id: "codex/fork".into(),
+        }];
+        let answer = checked_remote_hits(2, crate::NeighborEdges::None, joined);
+        assert_eq!(answer.is_err(), refused);
+    }
     let mut stray = reply;
     stray.neighbor_edges = vec![edge(crate::new_memory_uuid(2))];
     assert!(matches!(
@@ -830,23 +823,7 @@ fn checked_remote_hits_refuses_edges_outside_requested_neighbor_scope() {
     let hit_id = crate::new_memory_uuid(1);
     let target_id = crate::new_memory_uuid(1);
     let make_result = |kind: crate::EdgeKind| RemoteSearchResult {
-        hits: vec![RemoteHit {
-            series: hit_id,
-            is_current: true,
-            handle: hit_id,
-            owner: crate::OwnerId::new(uuid::Uuid::from_u128(1)),
-            writer: crate::WriterAttribution {
-                by: uuid::Uuid::from_u128(2),
-                via: None,
-            },
-            kind: crate::EntityKind::Fact,
-            schema_id: "remote/note".into(),
-            snippet: "s".into(),
-            created_at: time::OffsetDateTime::UNIX_EPOCH,
-            tags: Vec::new(),
-            body: None,
-            citation: None,
-        }],
+        hits: vec![RemoteHit::fixture(hit_id)],
         degraded_to_lexical: false,
         neighbor_edges: vec![RemoteEdge {
             source: hit_id,

@@ -437,9 +437,6 @@ pub struct MemoryGraphPayloadRow {
     /// Display title of the loaded sidecar. `None` when that payload has no title.
     pub title: Option<String>,
     pub body: Option<String>,
-    /// The named values the payload's display offers a search hit; empty
-    /// when it offers none or no payload was loaded.
-    pub fields: Vec<(&'static str, String)>,
     /// The words of a conversation turn, from the payload's display.
     pub turn: Option<crate::TurnWords>,
 }

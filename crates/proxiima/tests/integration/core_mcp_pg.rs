@@ -147,6 +147,9 @@ mod conditional_revision;
 #[path = "core_mcp_pg/conversation_read.rs"]
 mod conversation_read;
 
+#[path = "core_mcp_pg/conversations_apart.rs"]
+mod conversations_apart;
+
 mod embedding_failure_regressions {
     use super::*;
     use proxiima::host::{EmbedCaps, OpenAiCompatConfig, OpenAiCompatEmbeddingClient};
