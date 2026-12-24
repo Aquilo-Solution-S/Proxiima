@@ -59,7 +59,12 @@ order.
    A `null` is not known: leave that part out and do not put `created_at` or
    `occurred_at` in its place, which then say only when the turn was stored.
    Where two turns disagree, the one with the latest `said_at` holds; say what
-   it replaced when that matters.
+   it replaced when that matters. Do not save what you read again, and let your
+   last message be the whole answer, not a report on the memory. Why: it is
+   stored already, and a second note of it loses the tool and the day. A
+   conclusion you draw over several memories, or something new the person tells
+   you, is not a second note. When the person asks you to save it, or the
+   `learn` skill has you write notes from turns, save it.
 6. **Say what the memory did not answer.** If nothing found bears on the
    question, say so and carry on without it. Why: a guess presented as a
    recalled decision is worse than no recall. Example: "memory holds nothing
