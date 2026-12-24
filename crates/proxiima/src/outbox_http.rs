@@ -19,11 +19,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use proxiima_core::env::PROXIIMA_PLAINTEXT_HOSTS;
+use proxiima_core::net::error_causes;
 use proxiima_core::publication::intake::{DurableIntake, Intake, IntakeError, ReceivedEvent};
 use proxiima_core::storage_ports::publication::ConsumerName;
 use proxiima_core::{EndpointUrlPolicy, PlaintextHosts, validate_endpoint_url_for_hosts};
 
 use crate::ProxiimaError;
+use crate::http_client::endpoint_client;
 use crate::settings::{
     PROXIIMA_OUTBOX_HTTP_CA_FILE as ENV_CA_FILE, PROXIIMA_OUTBOX_HTTP_TOKEN_FILE as ENV_TOKEN_FILE,
     PROXIIMA_OUTBOX_HTTP_URL as ENV_URL,
@@ -130,33 +132,20 @@ impl HttpIntake {
                 )));
             }
             // Exclusively the configured CA: no built-in or platform roots.
-            builder().tls_certs_only(certs).build()
+            builder().tls_certs_only(certs).build().map_err(|err| {
+                ProxiimaError::Config(format!(
+                    "outbox HTTP client could not be built: {}; check {ENV_CA_FILE}",
+                    error_causes(&err)
+                ))
+            })?
         } else {
-            builder().build().or_else(|err| {
-                if url.scheme() == "http" {
-                    // A plaintext receiver needs no root, so a host without any
-                    // still starts. Any TLS, as to an HTTPS proxy, then fails.
-                    builder().tls_certs_only([]).build()
-                } else {
-                    Err(err)
-                }
-            })
-        }
-        .map_err(|err| {
-            // `Display` names only the kind of failure; the sources say why.
-            let causes =
-                std::iter::successors(Some(&err as &dyn std::error::Error), |err| (*err).source())
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(": ");
-            let way_out = match ca_file {
-                Some(_) => "check",
-                None => "install root certificates or set",
-            };
-            ProxiimaError::Config(format!(
-                "outbox HTTP client could not be built: {causes}; {way_out} {ENV_CA_FILE}"
-            ))
-        })?;
+            endpoint_client(
+                "outbox HTTP",
+                &url,
+                &format!("install root certificates or set {ENV_CA_FILE}"),
+                builder,
+            )?
+        };
         Ok(Self {
             client,
             url,
@@ -245,7 +234,7 @@ impl DurableIntake for HttpIntake {
             // `without_url`: the URL may carry a credential.
             IntakeError::new(format!(
                 "outbox receiver unreachable: {}",
-                err.without_url()
+                error_causes(&err.without_url())
             ))
         })?;
         let status = response.status();

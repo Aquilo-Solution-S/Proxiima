@@ -16,24 +16,37 @@
 use std::time::Duration;
 
 use proxiima_core::embedding::LlmError;
+use proxiima_core::net::{RootCertificates, build_endpoint_client};
 use proxiima_core::{EndpointUrlPolicy, PlaintextHosts, validate_endpoint_url_for_hosts};
 
 pub mod openai_compat;
 
 pub use openai_compat::*;
 
-pub(crate) fn build_client(timeout: Duration) -> Result<reqwest::Client, LlmError> {
-    build_http_client(reqwest::Client::builder().timeout(timeout))
+pub(crate) fn build_client(
+    endpoint: &reqwest::Url,
+    timeout: Duration,
+) -> Result<reqwest::Client, LlmError> {
+    build_http_client(endpoint, || reqwest::Client::builder().timeout(timeout))
 }
 
-fn build_http_client(builder: reqwest::ClientBuilder) -> Result<reqwest::Client, LlmError> {
-    builder
-        // An embedding request carries memory content. Following a redirect
-        // would resend it to a provider-selected endpoint, so redirects are
-        // refused at the HTTP client boundary.
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| LlmError::Internal(format!("reqwest builder: {e}")))
+fn build_http_client(
+    endpoint: &reqwest::Url,
+    builder: impl Fn() -> reqwest::ClientBuilder,
+) -> Result<reqwest::Client, LlmError> {
+    // An embedding request carries memory content. Following a redirect
+    // would resend it to a provider-selected endpoint, so redirects are
+    // refused at the HTTP client boundary.
+    let builder = || builder().redirect(reqwest::redirect::Policy::none());
+    build_endpoint_client("embedding", endpoint.scheme(), |roots| match roots {
+        RootCertificates::System => builder().build(),
+        RootCertificates::Empty => builder().tls_certs_only([]).build(),
+    })
+    .map_err(|causes| {
+        LlmError::Internal(format!(
+            "embedding client could not be built: {causes}; install root certificates"
+        ))
+    })
 }
 
 /// Append to the path component, preserving provider query parameters.

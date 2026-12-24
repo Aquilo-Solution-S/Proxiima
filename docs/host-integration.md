@@ -1126,6 +1126,18 @@ forgotten memory and another owner's memory are absent.
 | `lexical_languages` | The text-search configurations registered in the store |
 | `ingest_receipt` | One Fact admission by source id and ingest key, share-locked |
 
+## Root certificates
+
+The embedding client, the embedding router, the vector index client and the
+HTTP outbox verify an `https://` server against the system's root certificates.
+A host without any refuses to build a client for an `https://` endpoint: install
+root certificates, or, for the outbox, set `PROXIIMA_OUTBOX_HTTP_CA_FILE`. A
+client for an `http://` endpoint still starts there and logs a warning. Its
+connections that do use TLS, such as one to an HTTPS proxy, fail. The rule
+does not cover the metrics exporter, the fetch of an identity provider's keys,
+the Qdrant index or the S3 store, which have HTTP clients of their own: install
+root certificates on a host that uses one of them.
+
 ## Vector index
 
 By default a store keeps its chunk vectors in its own database, written in the
@@ -1784,9 +1796,8 @@ to that receiver without following redirects. The receiver returns 2xx, 400 or
 422 only after committing its decision, because each of those statuses settles
 the lane. Plaintext HTTP requires loopback
 or an exact host entry in `PROXIIMA_PLAINTEXT_HOSTS`, whether or not a token is
-configured. A host without root certificates still starts with an `http://`
-receiver; an `https://` receiver needs them or a CA file. See
-[configuration](configuration.md) for the token-file and CA settings.
+configured. See [configuration](configuration.md) for the token-file and CA
+settings.
 
 ## Host-state participant
 

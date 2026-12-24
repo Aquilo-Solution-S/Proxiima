@@ -39,6 +39,7 @@ use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use proxiima_core::net::error_causes;
 use proxiima_core::storage_ports::{
     CandidateBound, VectorCandidate, VectorCandidateFilter, VectorCandidatePage, VectorEntry,
     VectorEntryPage, VectorIndex, VectorKey, VectorMetadataTarget, VectorPut, VectorPutBatchError,
@@ -55,6 +56,7 @@ use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 use crate::ProxiimaError;
+use crate::http_client::endpoint_client;
 
 /// Each index call's bound: searches wait on `nearest` and remote publications
 /// wait on `put_batch`.
@@ -370,11 +372,11 @@ impl VectorIndexClient {
         }
         let path = format!("{}/v1/stores/{store}/", base.path().trim_end_matches('/'));
         base.set_path(&path);
-        let client = reqwest::Client::builder()
-            .timeout(VECTOR_INDEX_REQUEST_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|err| ProxiimaError::Config(format!("vector index client: {err}")))?;
+        let client = endpoint_client("vector index", &base, "install root certificates", || {
+            reqwest::Client::builder()
+                .timeout(VECTOR_INDEX_REQUEST_TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none())
+        })?;
         Ok(Self {
             client,
             base,
@@ -407,13 +409,19 @@ impl VectorIndexClient {
             .bearer_auth(&self.token.0)
             .header(header::CONTENT_TYPE, "application/json")
             .body(body);
-        let unavailable = |err: reqwest::Error| {
-            StorageError::Unavailable(format!("vector index {verb}: {}", err.without_url()))
-        };
-        let response = request.send().await.map_err(unavailable)?;
+        let unavailable =
+            |why: String| StorageError::Unavailable(format!("vector index {verb}: {why}"));
+        let response = request
+            .send()
+            .await
+            .map_err(|err| unavailable(error_causes(&err.without_url())))?;
         let status = response.status();
         if status.is_success() {
-            return response.json().await.map_err(unavailable);
+            // No causes here: those of a decode error can quote the answer.
+            return response
+                .json()
+                .await
+                .map_err(|err| unavailable(err.without_url().to_string()));
         }
         let reason = response
             .json::<WireError>()
@@ -444,16 +452,23 @@ impl VectorIndexClient {
             .bearer_auth(&self.token.0)
             .header(header::CONTENT_TYPE, "application/json")
             .body(body);
-        let unavailable = |err: reqwest::Error| {
+        let unavailable = |why: String| {
             (
-                StorageError::Unavailable(format!("vector index put: {}", err.without_url())),
+                StorageError::Unavailable(format!("vector index put: {why}")),
                 Vec::new(),
             )
         };
-        let response = request.send().await.map_err(unavailable)?;
+        let response = request
+            .send()
+            .await
+            .map_err(|err| unavailable(error_causes(&err.without_url())))?;
         let status = response.status();
         if status.is_success() {
-            return response.json::<Done>().await.map(drop).map_err(unavailable);
+            return response
+                .json::<Done>()
+                .await
+                .map(drop)
+                .map_err(|err| unavailable(err.without_url().to_string()));
         }
         let (reason, server_unsent) = response.json::<WireError>().await.map_or_else(
             |_| (status.to_string(), Vec::new()),

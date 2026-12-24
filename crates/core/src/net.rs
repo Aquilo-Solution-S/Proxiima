@@ -1,6 +1,7 @@
 //! Shared outbound-endpoint transport validation.
 
 use std::collections::BTreeSet;
+use std::error::Error;
 use std::net::IpAddr;
 
 use crate::env::PROXIIMA_PLAINTEXT_HOSTS;
@@ -231,6 +232,57 @@ pub fn is_loopback_endpoint(raw: &str) -> bool {
         .ok()
         .and_then(|uri| uri.host().map(is_loopback_host))
         .unwrap_or(false)
+}
+
+/// The root certificates an HTTP client verifies servers against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootCertificates {
+    /// The roots of the system the host runs on.
+    System,
+    /// None: no server certificate verifies.
+    Empty,
+}
+
+/// `err` and every cause behind it, outermost first. An HTTP client's own
+/// `Display` names only the kind of failure; the causes say why.
+#[must_use]
+pub fn error_causes(err: &(dyn Error + 'static)) -> String {
+    std::iter::successors(Some(err), |err| (*err).source())
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(": ")
+}
+
+/// Build the HTTP client `name` for an endpoint with the URL scheme `scheme`.
+///
+/// Some systems hold no root certificates, and there a client cannot be built
+/// with the system's. An `http` endpoint needs none, so its client is built
+/// with an empty root store and a warning says so. Verification stays on: a
+/// connection that does use TLS, as to an HTTPS proxy, then fails. Any other
+/// endpoint is refused.
+///
+/// # Errors
+///
+/// The causes of the failed build, as [`error_causes`] writes them.
+pub fn build_endpoint_client<C, E: Error + 'static>(
+    name: &str,
+    scheme: &str,
+    build: impl Fn(RootCertificates) -> Result<C, E>,
+) -> Result<C, String> {
+    build(RootCertificates::System)
+        .or_else(|err| {
+            if scheme != "http" {
+                return Err(err);
+            }
+            let client = build(RootCertificates::Empty)?;
+            tracing::warn!(
+                client = name,
+                cause = %error_causes(&err),
+                "HTTP client built without root certificates: any TLS connection will fail"
+            );
+            Ok(client)
+        })
+        .map_err(|err| error_causes(&err))
 }
 
 #[cfg(test)]
