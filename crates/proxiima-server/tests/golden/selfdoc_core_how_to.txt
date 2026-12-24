@@ -39,6 +39,7 @@ In multi-space hosts, call `core_memory_spaces` before durable memory writes. Us
 | You want to… | Use |
 |---|---|
 | Record an observation / something that happened / a fact you learned | `core_remember` → Fact |
+| Record a decision the user made | `core_decide` → Fact, with the exact sentences it rests on |
 | Derive a conclusion from Facts or prior Abstractions | `core_derive` kind=**Abstraction**, `source_handles`=a nonempty set of Facts and/or Abstractions |
 | Record or update a stance / self-model ("how I see X", "who I am") | `core_derive` kind=**Perspective**, `source_handles`=Abstractions |
 | **Relate / connect memories** | derive an Abstraction/Perspective over them — there is no connect verb |
@@ -50,6 +51,15 @@ In multi-space hosts, call `core_memory_spaces` before durable memory writes. Us
 | Precision search (tags/schema/words) | `core_search_memories` → `proxiima://memory/{id}` (`?neighbor_edges=structural`) |
 
 A generalization stored as a Fact flattens the hierarchy and loses its grounding — derive it instead.
+
+## Recording a decision
+
+When the user decides something, call `core_decide` in the same turn, without asking first. Say the decision in one sentence as it holds from now on, and give in `rests_on` the sentences that carry it: the reason and the choice, word for word, with their `speaker`. Add the `conversation_id` only when you know it, never a made-up one. After a "yes" to your question, give your question first and the "yes" with `answers`. A sentence that stands in a stored turn is marked `proven`, any other `noted`. An exchange an agent started by itself is never stored, so its sentences stay `noted`. A turn recorded in a group's space cannot be quoted by its ID, and its words become `noted`.
+
+- **Not a decision:** an open question, an idea, a preference about style, something already recorded, or a task you are being given.
+- **A changed mind** names the earlier decision in `supersedes`. Its sentences are kept unless `drop` lists them.
+- **A decision a group holds** is corrected in your own space. The group sees nothing of it.
+- **A refusal** writes nothing and names the item to mend. When `too_many_sentences` counts kept sentences you cannot read, write a new decision without `supersedes`.
 
 ## Edge kinds
 
@@ -136,7 +146,8 @@ Each item's `idempotency_key` is unique among items of its kind and follows the 
 8. `proxiima://goal/{id}` — read one Goal's full prompt `text`, `evidence`, `motivated_by`, `dependencies`, `children`, and bound `work` by series `handle` or version UUID.
 9. `proxiima://goal/{id}/surroundings` — paged bidirectional walk of declared Goal and memory links around a Goal (`depth`, `limit`, `cursor`).
 10. `proxiima://goal/{id}/versions` — a Goal's versions, newest first, each with the evidence in force at it and the version that put each handle in force (`limit`, `cursor`).
-11. `proxiima://memory/{id}/impact` — Preview which local memories and current Goals rely on this exact version. Follow `next_cursor` for more links. The preview shows the readable head that would remain after forgetting.
+11. `proxiima://memory/{id}/why` — why a decision was made: the sentences it rests on that you may read, what it replaced and what came of it.
+12. `proxiima://memory/{id}/impact` — Preview which local memories and current Goals rely on this exact version. Follow `next_cursor` for more links. The preview shows the readable head that would remain after forgetting.
 
 Discover available reads with `resources/list` and `resources/templates/list`. Semantic ranking needs embeddings; a space with no embedding client degrades to lexical search. When the searched spaces score on different scales the result says `ranking: "rank"`: compare `score` only within one `space`.
 

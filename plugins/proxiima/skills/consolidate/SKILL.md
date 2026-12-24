@@ -15,7 +15,7 @@ named here. This skill only puts them in order.
    ids, numbers) match the summary: the search also returns other sessions'
    memories that merely resemble them, such as another build's failures. Then
    name what the session established that no memory you read already states:
-   observations (a measured result, a decision, an error and its cause) and
+   observations (a measured result, an error and its cause), decisions and
    the conclusions they support together, drawn now if nobody drew them yet;
    Facts the session stored that no Abstraction covers are the usual source. A
    conclusion says what none of its observations says alone; observations that
@@ -28,6 +28,17 @@ named here. This skill only puts them in order.
    yet, call `core_remember`. Judgment: store what a later session could not
    re-derive from the repository. Example: "the user retired agent-memory in
    favour of the Proxiima plugins", not "edited run.py".
+
+   Record a decision the user made that is not stored yet with `core_decide`
+   when it is advertised, without asking first: the decision in one sentence
+   as it holds from now on, and in `rests_on` the exact sentences it rests
+   on, word for word, an agent's question before the "yes" that answers it.
+   When it replaces a stored decision, name that one in `supersedes`. Why:
+   later the user sees what was decided and also what they said that led to
+   it. An open question, an idea, a preference about style, something already
+   recorded and a task being done are no decisions. Example: "Pickup slots
+   are 15 minutes", resting on "With 30 minutes the queue goes out the door.
+   Make it 15."
 3. **Derive one Abstraction per conclusion, superseding contradicted ones.**
    For each conclusion from step 1, first search with `core_search_memories`
    (`kind: "Abstraction"`, `schema_id: "core/agent-derivation-v1"`,
