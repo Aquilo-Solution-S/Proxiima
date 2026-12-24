@@ -63,6 +63,11 @@ Each turn is one memory of the person's space. `keep` sets the server's retentio
 conversation turns of that space, whoever sent them, and for no other schema. A turn ages from
 when it was said, or from when it was sent where an app's file gives no time, as Grok's does not.
 
+At a session start Claude Code and Codex run `session`, which tells the agent the id its
+conversation is stored under, the `Turn.conversation` of the turns to come. It says nothing where
+the stream would not send them: signed out, off, during a pause, a tool or folder not chosen, or a
+session another program writes in. It sends and calls nothing.
+
     conversations.py connect ADDRESS       start a sign-in at the server's MCP address
     conversations.py connect               finish it, once the person allowed it on the server's page
     conversations.py scan [--since DAY]    count what the session files hold, send nothing
@@ -80,6 +85,8 @@ when it was said, or from when it was sent where an app's file gives no time, as
     conversations.py keep DAYS | forever   ask it to keep them that long
     conversations.py status                signed in or not, on or off, the tools, the settings, the
                                            last background send
+    conversations.py session               what an app's hook runs at a session start: from the hook's
+                                           input on stdin, the agent's conversation id on stdout
     conversations.py disconnect            forget the sign-in on this machine
 
 With `--since`, `scan`, `preview` and `send` leave out exchanges whose file gives no time, and say
@@ -96,7 +103,8 @@ State is kept in $PROXIIMA_CONVERSATIONS_HOME (default ~/.proxiima-conversations
 (`credentials.json`, readable by its owner alone), how far the stream read each session file
 (`offsets.json`), how far a send since a day got (`history.json`) and one of turn files
 (`files.json`), the answers the server holds (`answers.json`), whether the stream is on and since
-when for each tool (`stream.json`), and what the last background send did (`last-send.json`).
+when for each tool (`stream.json`), what the last background send did (`last-send.json`), and why
+the last session start could not tell its agent the id, where it could not (`session-start.json`).
 
 One message of the person from before the start, or without a time that shows it, keeps its whole
 exchange here. The stream takes a turn as new by its own time, and one without a time by its place:
@@ -207,7 +215,8 @@ not say it.
     status   {"server": ADDRESS, "signed_in", "stream": {"on", "since", "stopped": why it sends nothing
                although it is on, or null}, "tools": [{"tool", "files", "since": when the stream
                started it}] that are chosen, "settings": the settings in effect in the form above, or
-               {"error": WHY}, "last_send": LAST or null}
+               {"error": WHY}, "last_send": LAST or null, "session_start": {"at", "failure"} where the
+               last session start broke off, or null}
       LAST     {"at", "ended": null while it runs or where it was killed, "sent": {OUTCOME: COUNT},
                "waiting": turns it had read that the server had not taken when it ended, null where
                it broke off, "failure": in plain words, or null}, and where it did not break off
@@ -239,11 +248,12 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Callable, Iterable, Iterator, NamedTuple, NoReturn
 
 DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
 TURNS = "core/utterance-v1"  # the schema `core_record_utterance` writes
+CONVERSATION = re.compile(r"[a-z-]+/[A-Za-z0-9_-]{1,128}")  # a `Turn.conversation` that `session` tells an agent
 FULL = {"holder_cap_memories": "this person may keep no more memories on the server",
         "space_cap_memories": "this space may hold no more memories"}  # the server's words for it
 PROTOCOL = "2025-06-18"
@@ -536,6 +546,17 @@ class Reader(abc.ABC):
     def turn(self, line: dict, at: int) -> Turn | Skip:
         """The line that starts at byte `at` of the file, as a turn or as why it is none."""
 
+    @classmethod
+    def conversation_of(cls, session: str) -> str:
+        """The `Turn.conversation` of the turns of the session the app calls `session`."""
+        return f"{cls.name}/{session}"
+
+    def at_start(self, session: str) -> str | None:
+        """Reads the file as a session starts that the app's hook calls `session`: sets `began` and
+        `program` to what holds for the turns to come, and gives their `Turn.conversation`. None for
+        an app whose hook can tell its agent nothing at a start."""
+        return None
+
     def folder(self, line: dict) -> str | None:
         """The folder the session is in from this line on, where the line names one."""
         return None
@@ -683,6 +704,20 @@ class ClaudeCode(Reader):
         super().note(line)
         self.program = line.get("entrypoint") in self._PROGRAMS
 
+    def at_start(self, session: str) -> str | None:
+        readable = None  # whether a line could be read; the file of a new session is not there yet
+        for raw, _ in complete_lines(self.path, 0):
+            line = line_of(raw)
+            readable = bool(readable) or line is not None
+            self.note(line or {})
+            if self.began:
+                break
+        if readable is False:
+            raise Refused("no line of the session file can be read")
+        # The process that runs the hook writes the lines to come, and this is their `entrypoint`.
+        self.program = os.environ.get("CLAUDE_CODE_ENTRYPOINT") in self._PROGRAMS
+        return self.conversation_of(session)
+
     def is_command(self, turn: Turn) -> bool:
         return self._COMMAND.match(turn.text) is not None
 
@@ -740,7 +775,7 @@ class ClaudeCode(Reader):
         text = text.strip()
         if not text:
             return Skip.NO_TEXT
-        return Turn(key=f"claude-code/{event}", conversation=f"claude-code/{session}",
+        return Turn(key=f"claude-code/{event}", conversation=self.conversation_of(session),
                     speaker="user" if kind == "user" else "agent", text=text, at=self.time(line), project=self.folder(line),
                     message=_str(message.get("id")) if kind == "assistant" else None)
 
@@ -782,6 +817,21 @@ class Codex(Reader):
         turn = payload.get("turn_attribution")
         return (turn.get("turn_trigger") if isinstance(turn, dict) else None) not in (None, "user", "goal", "daemon_recovery")
 
+    def at_start(self, session: str) -> str | None:
+        # The hook's `session_id` names the tree a thread belongs to. The turns carry the thread's
+        # own id, which the first line holds.
+        for raw, _ in itertools.islice(complete_lines(self.path, 0), 1):
+            self.note(line_of(raw) or {})
+        thread = _str(self.meta.get("id")) if self.meta else None
+        if thread is None:
+            raise Refused("the session file does not begin with its `session_meta`")
+        for raw, _ in lines_before(self.path, os.path.getsize(self.path)):
+            line = self._telling(raw)
+            if self._program_starts(line) is not None:  # the turn that is starting, or the last one
+                self.note(line)
+                break
+        return self.conversation_of(thread)
+
     def resume(self, offset: int) -> int:
         start = super().resume(offset)
         for raw, at in lines_before(self.path, start):  # to the start of the turn that goes on there, if one does
@@ -815,7 +865,7 @@ class Codex(Reader):
             return Skip.NO_TEXT
         if speaker == "agent" and item.get("phase") != "final_answer":
             return Skip.NARRATION
-        return Turn(key=f"codex/{thread}/{event}", conversation=f"codex/{thread}", speaker=speaker,
+        return Turn(key=f"codex/{thread}/{event}", conversation=self.conversation_of(thread), speaker=speaker,
                     text=text, at=self.time(line), project=self.passed[-1] if self.passed else None,
                     message=_str(payload.get("turn_id")) if speaker == "agent" else None)
 
@@ -876,7 +926,7 @@ class Grok(Reader):
         text = text.strip()
         if not text:
             return Skip.NO_TEXT
-        return Turn(key=f"grok/{self.session}/{at}", conversation=f"grok/{self.session}",
+        return Turn(key=f"grok/{self.session}/{at}", conversation=self.conversation_of(self.session),
                     speaker="user" if kind == "user" else "agent", text=text, at=None, project=self.project)
 
 
@@ -3223,6 +3273,11 @@ def sent_lines(sent: dict) -> list[str]:
     return lines
 
 
+def sends_unasked() -> bool:
+    """Whether an app's hook sends what is said: the stream is on and this machine is signed in."""
+    return Stream.here().on and bool(saved_credentials().get("access_token"))
+
+
 def send(since: float | None, limit: int | None, rate: float, files: list[str] | None, space: str | None,
          background: bool, seconds: float | None = None, tools: tuple[str, ...] = (), take_undated: bool = False,
          as_json: bool = False, credentials: dict | None = None, written_settings: Settings | None = None) -> int:
@@ -3232,7 +3287,7 @@ def send(since: float | None, limit: int | None, rate: float, files: list[str] |
     streams = since is None and not files
     on = Stream.here().on
     if background:
-        if not streams or not on or not saved_credentials().get("access_token"):
+        if not streams or not sends_unasked():
             return 0
         if os.fork():
             return 0
@@ -3275,15 +3330,74 @@ def recorded() -> Iterator[dict]:
         record["failure"] = str(why)
         raise
     except BaseException as error:
-        at = error.__traceback__
-        while at.tb_next:
-            at = at.tb_next
-        where = f"line {at.tb_lineno} of {os.path.basename(at.tb_frame.f_code.co_filename)}"
-        record["failure"] = f"an error in the processor ({type(error).__name__} at {where}): {error}"
+        record["failure"] = error_words(error)
         raise
     finally:
         record["ended"] = stamp(time.time())
         save(path, record)
+
+
+def error_words(error: BaseException) -> str:
+    """An error nobody expected, as a record keeps it: its kind, where it was raised and its words."""
+    at = error.__traceback__
+    while at.tb_next:
+        at = at.tb_next
+    where = f"line {at.tb_lineno} of {os.path.basename(at.tb_frame.f_code.co_filename)}"
+    return f"an error in the processor ({type(error).__name__} at {where}): {error}"
+
+
+def folder_goes(settings: Settings, began: str | None, folder: str | None) -> bool:
+    """Whether what a person says in `folder` to a session that started in `began`, and the answer,
+    go by what the settings say of folders and speakers. A rule by text says nothing before there
+    is a text."""
+    without_text = Settings(rules=tuple(rule for rule in settings.rules if rule.text is None))
+    said = Turn(key="", conversation="", speaker="user", text="?", at=None, project=folder, folders=tuple(filter(None, (began, folder))))
+    message, answer = (seat(dataclasses.replace(said, speaker=speaker), without_text) for speaker in ("user", "agent"))
+    if isinstance(message, LeftOut) or message.speaker != "user" or (isinstance(answer, LeftOut) and answer.by_folder):
+        return False
+    return stays(Tool.READY, folder_known=folder is not None, unknown=settings.unknown) is None
+
+
+def conversation_line(hook: object) -> str | None:
+    """What the agent is told at a start of the session `hook` describes, or None where the stream
+    would not send its turns."""
+    stream, now = Stream.here(), time.time()
+    if not sends_unasked() or stream.ahead(now):
+        return None
+    settings = settings_here()
+    if not isinstance(hook, dict) or _str(hook.get("session_id")) is None:
+        raise Refused("the hook's input names no session")
+    path = _str(hook.get("transcript_path"))  # none in a session the app keeps no file of
+    if path is None or stays(Tool.READY, moment_of(stamp(now), None, placed=True, pauses=settings.pauses)):
+        return None
+    for source in stream.chosen(settings):
+        files = os.path.expanduser(source.files)
+        if os.path.isabs(files) and PurePath(path).match(files):
+            break
+    else:
+        return None
+    reader = Reader.known[source.reader](path)
+    conversation = reader.at_start(hook["session_id"])
+    if conversation is None or reader.program or not folder_goes(settings, reader.began, _str(hook.get("cwd"))):
+        return None
+    if not CONVERSATION.fullmatch(conversation):  # it goes into the agent's context
+        raise Refused("the session's id is not one")
+    return f"Proxiima conversation_id: {conversation}. This is the id this conversation is stored under, where it is stored."
+
+
+def session_start() -> int:
+    """`session`, as an app's hook runs it: it prints the agent's line or nothing, and never fails
+    the start. Why it could not is kept in `session-start.json`."""
+    trace = state_dir() / "session-start.json"
+    try:
+        line = conversation_line(json.load(sys.stdin))
+        trace.unlink(missing_ok=True)
+        if line:
+            print(line)
+    except Exception as error:
+        with contextlib.suppress(OSError):
+            save(trace, {"at": stamp(time.time()), "failure": str(error) if isinstance(error, Refused) else error_words(error)})
+    return 0
 
 
 def last_send() -> dict | None:
@@ -3417,7 +3531,7 @@ def status(as_json: bool = False) -> int:
         "stream": {"on": stream.on, "since": stamp(stream.since), "stopped": stream.ahead(time.time())},
         "tools": [{"tool": source.reader, "files": source.files, "since": stamp(stream.start_of(source) if stream.on else None)}
                   for source in chosen],
-        "settings": effect, "last_send": last_send()}, as_json, status_lines)
+        "settings": effect, "last_send": last_send(), "session_start": load(state_dir() / "session-start.json") or None}, as_json, status_lines)
 
 
 def status_lines(value: dict) -> list[str]:
@@ -3429,7 +3543,9 @@ def status_lines(value: dict) -> list[str]:
             *([f"  nothing is sent: {stream['stopped']}"] if stream["stopped"] else []),
             *(f"  {tool['tool']:12} {tool['files']} {'since ' + tool['since'] if tool['since'] else 'not started'}" for tool in value["tools"]),
             f"settings: {settings['error']}" if "error" in settings else f"settings: {counted}, {sources}; unknown folders: {settings['unknown_folders']}",
-            "last background send: " + ("\n".join(last_send_lines(last)) if last else "none yet")]
+            "last background send: " + ("\n".join(last_send_lines(last)) if last else "none yet"),
+            *([f"the last session start told its agent no conversation id ({value['session_start']['at']}): "
+               f"{value['session_start']['failure']}"] if value["session_start"] else [])]
 
 
 def day(text: str) -> float:
@@ -3491,7 +3607,7 @@ def arguments() -> argparse.Namespace:
     on_cmd = commands.add_parser("on")
     on_cmd.add_argument("--server", help="the server's MCP address, paired with --token-fd")
     on_cmd.add_argument("--token-fd", type=count, help="file descriptor carrying the bearer token; writes no credentials file; needs a settings.json")
-    for name in ("disconnect", "off"):
+    for name in ("disconnect", "off", "session"):
         commands.add_parser(name)
     commands.add_parser("status").add_argument("--json", action="store_true", help="one JSON object")
     args = parser.parse_args()
@@ -3538,6 +3654,8 @@ def main() -> int:
             return status(args.json)
         if args.command == "keep":
             return keep(args.asked, args.space, credentials=credentials)
+        if args.command == "session":
+            return session_start()
         if args.command == "send":
             return send(args.since, args.limit, args.rate, args.file, args.space, args.background, args.seconds,
                         args.tool, args.include_undated, as_json=args.json, credentials=credentials,

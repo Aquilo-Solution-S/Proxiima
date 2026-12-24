@@ -3696,7 +3696,7 @@ class Asking(Machine):
             "server": None, "signed_in": False, "stream": {"on": False, "since": None, "stopped": None},
             "tools": [{"tool": "claude-code", "files": str(self.sessions / "*.jsonl"), "since": None}],
             "settings": {"sources": [self.claude_code(self.sessions)], "rules": [{"name": "/clients/", "project": "/clients/", "store": "no"}],
-                         "unknown_folders": "hold", "cut": [], "redact": [], "blocks": [], "pauses": []}, "last_send": None})
+                         "unknown_folders": "hold", "cut": [], "redact": [], "blocks": [], "pauses": []}, "last_send": None, "session_start": None})
         self.turn_on()
         on = self.ask_for("status")
         self.assertEqual((on["server"], on["signed_in"], on["stream"]["on"]), ("https://memory.example/mcp", True, True))
@@ -3769,7 +3769,257 @@ class Asking(Machine):
             self.assertIn(told, "\n".join(conversations.status_lines(self.ask_for("status"))))
 
 
+def codex_meta(thread="t-1", folder="/work/app", **more):
+    """A Codex rollout's first line, with the id of its thread."""
+    line = codex_folder(folder, "session_meta")
+    line["payload"].update(id=thread, **more)
+    return line
+
+
+class SessionStart(Apps):
+    """What an agent is told at a start of its session: the id its turns are sent under, or nothing."""
+
+    TOOLS = ("claude-code", "codex")
+
+    def setUp(self):
+        super().setUp()
+        entrypoint = unittest.mock.patch.dict(os.environ, {"CLAUDE_CODE_ENTRYPOINT": "cli"})
+        entrypoint.start()
+        self.addCleanup(entrypoint.stop)
+
+    def session_file(self, tool, thread):
+        name = {"claude-code": f".claude/projects/-work-app/{thread}.jsonl", "codex": f".codex/sessions/2026/12/11/rollout-{thread}.jsonl"}
+        return self.folder / name[tool]
+
+    def open_session(self, tool, thread, folder="/work/app", *first):
+        """The file as the app has it when a new session starts: Claude Code none, Codex its first line."""
+        if tool == "codex":
+            self.write(self.session_file(tool, thread), codex_meta(thread, folder), *first)
+
+    def exchange(self, tool, thread, text, folder="/work/app"):
+        """A person says something in the session, and the agent answers."""
+        if tool == "claude-code":
+            common = {"sessionId": thread, "cwd": folder, "timestamp": self.at()}
+            lines = [claude(content=text, uuid=text, **common),
+                     claude("assistant", [{"type": "text", "text": f"answer to {text}"}], uuid=f"answer to {text}", **common)]
+        else:
+            lines = [codex_folder(folder), codex(text=text, id=text),
+                     codex("AgentMessage", f"answer to {text}", id=f"answer to {text}", phase="final_answer"), codex_event("task_complete")]
+            for line in lines[1:3]:
+                line["payload"]["thread_id"] = thread
+            lines = [{**line, "timestamp": self.at()} for line in lines]
+        self.write(self.session_file(tool, thread), *lines)
+
+    def start(self, tool, thread="s-1", source="startup", **hook):
+        """What the hook prints at a start of the session. Codex names a session by the tree its thread belongs to."""
+        given = {"session_id": thread if tool == "claude-code" else f"tree of {thread}", "cwd": "/work/app",
+                 "transcript_path": str(self.session_file(tool, thread)), "hook_event_name": "SessionStart", "source": source, **hook}
+        return self.run_hook(json.dumps(given))
+
+    def run_hook(self, given):
+        self.told()
+        with unittest.mock.patch.object(sys, "argv", ["conversations.py", "session"]), unittest.mock.patch.object(sys, "stdin", io.StringIO(given)):
+            self.assertEqual(conversations.main(), 0)
+        return self.told()
+
+    def line_for(self, conversation):
+        return f"Proxiima conversation_id: {conversation}. This is the id this conversation is stored under, where it is stored.\n"
+
+    def trace(self):
+        return conversations.load(self.state / "session-start.json").get("failure")
+
+    def sent_under(self):
+        """The conversations of what the next send gives the server."""
+        self.server.given = []
+        self.send()
+        return {write["conversation_id"] for write in self.server.given}
+
+    def chosen(self, **settings):
+        """The stream on, with these settings, from before all that is written next."""
+        self.settings(**settings)
+        (self.state / "stream.json").unlink(missing_ok=True)
+        self.turn_on()
+
+    def test_the_id_told_at_each_start_is_the_one_the_turns_are_sent_under(self):
+        self.chosen()
+        for tool in self.TOOLS:
+            for source, thread in (("startup", "a"), ("resume", "a"), ("compact", "a"), ("clear", "b")):
+                thread = f"{tool}-{thread}"
+                if source in ("startup", "clear"):
+                    self.open_session(tool, thread)
+                told = self.start(tool, thread, source)
+                self.exchange(tool, thread, f"{source} in {tool}")
+                (conversation,) = self.sent_under()
+                self.assertEqual(told, self.line_for(conversation), (tool, source))
+                self.assertEqual(conversation, f"{tool}/{thread}")
+
+    def test_a_fork_is_told_its_own_id_and_not_the_one_it_was_copied_from(self):
+        self.chosen()
+        for tool in self.TOOLS:
+            parent, fork = f"{tool}-parent", f"{tool}-fork"
+            self.open_session(tool, parent)
+            self.exchange(tool, parent, f"parent in {tool}")
+            self.assertEqual(self.sent_under(), {f"{tool}/{parent}"})
+            if tool == "claude-code":
+                self.write(self.session_file(tool, fork), claude(content="copied", uuid="copied", sessionId=fork, forkedFrom={"sessionId": parent}))
+            else:  # the copy of the parent's first line follows the fork's own
+                self.write(self.session_file(tool, fork), codex_meta(fork, forked_from_id=parent), codex_meta(parent))
+            told = self.start(tool, fork, "fork")
+            self.exchange(tool, fork, f"fork in {tool}")
+            self.assertEqual(self.sent_under(), {f"{tool}/{fork}"})
+            self.assertEqual(told, self.line_for(f"{tool}/{fork}"))
+
+    def test_nothing_is_told_where_the_tool_is_not_chosen_or_the_stream_would_not_send(self):
+        for tool in self.TOOLS:
+            self.open_session(tool, "s-1")
+            other = next(name for name in self.TOOLS if name != tool)
+            for sources in ([], [self.source(other)]):
+                self.chosen(sources=sources)
+                self.assertEqual(self.start(tool), "", (tool, sources))
+            self.chosen(sources=[self.source(tool)])
+            self.assertEqual(self.start(tool), self.line_for(f"{tool}/s-1"))
+            self.assertEqual(self.start(tool, transcript_path=None), "")
+            self.assertEqual(self.start(tool, transcript_path=str(self.folder / "elsewhere.jsonl")), "")
+            self.now -= 3600  # the clock was set back behind the start of the tool, so the stream stops
+            self.assertEqual(self.start(tool), "")
+            self.now += 3600
+            conversations.turn_off()
+            self.assertEqual(self.start(tool), "", tool)
+            self.chosen(sources=[self.source(tool)])
+            (self.state / "credentials.json").unlink()
+            self.assertEqual(self.start(tool), "", tool)
+            self.assertIsNone(self.trace())
+
+    def test_the_id_is_told_in_a_folder_exactly_where_what_is_said_there_is_sent(self):
+        here = "/work/app"
+        out = {"project": "^/work/app$", "store": "no"}
+        users = {"project": "^/work/app$", "speaker": "user", "store": "user"}
+        agents = {"project": "^/work/app$", "speaker": "agent", "store": "agent"}
+        for goes, rules in ((True, []), (False, [out]), (False, [{"project": "/work/", "store": "no"}]),
+                            (True, [{"project": "/clients/", "store": "no"}]), (True, [users, agents, out]), (False, [users, out]),
+                            (False, [{**out, "speaker": "agent"}]), (False, [{"project": here, "store": "agent"}]),
+                            (False, [{"speaker": "user", "store": "no"}]), (True, [{"speaker": "agent", "store": "no"}]),
+                            (True, [{**out, "text": "^secret"}]), (True, [{**out, "text": "[?]"}]), (False, [{"text": ".", "store": "user"}, out])):
+            for number, tool in enumerate(self.TOOLS):
+                thread = f"{tool}-{len(self.server.holds)}-{number}-{self.now}".replace(".", "-")
+                self.chosen(rules=rules)
+                self.open_session(tool, thread)
+                told = self.start(tool, thread)
+                self.exchange(tool, thread, f"said to {thread}")
+                self.assertEqual((bool(told), bool(self.sent_under())), (goes, goes), (tool, rules))
+
+    def test_the_id_is_told_at_a_time_exactly_where_what_is_said_then_is_sent(self):
+        def pause(begins, ends=None):
+            return {"from": conversations.stamp(self.now + begins), **({} if ends is None else {"to": conversations.stamp(self.now + ends)})}
+
+        for goes, times in ((True, []), (False, [(-3600,)]), (False, [(-3600, 3600)]), (False, [(0, 60)]), (True, [(-3600, -60)]),
+                            (True, [(-3600, 0)]), (True, [(3600,)]), (False, [(-7200, -3600), (-60, 60)])):
+            for tool in self.TOOLS:
+                thread = f"{tool}-{self.now}".replace(".", "-")
+                self.chosen(pauses=[pause(*bounds) for bounds in times])
+                self.open_session(tool, thread)
+                told = self.start(tool, thread)
+                self.exchange(tool, thread, f"said to {thread}")
+                self.assertEqual((bool(told), bool(self.sent_under())), (goes, goes), (tool, times))
+                self.assertIsNone(self.trace())
+                self.now += 10
+
+    def test_a_session_that_started_in_a_folder_left_out_is_told_nothing_in_another(self):
+        for tool in self.TOOLS:
+            self.chosen(rules=[{"project": "/clients/", "store": "no"}])
+            self.open_session(tool, "s-1", "/clients/acme")
+            self.exchange(tool, "s-1", f"for a client in {tool}", "/clients/acme")
+            self.exchange(tool, "s-1", f"elsewhere in {tool}")
+            for source in ("resume", "compact"):
+                self.assertEqual(self.start(tool, source=source), "", (tool, source))
+            self.assertEqual(self.sent_under(), set())
+
+    def test_an_unknown_folder_is_left_out_where_the_settings_hold_it(self):
+        for tool in self.TOOLS:
+            thread = f"{tool}-s"
+            self.open_session(tool, thread, None)
+            self.chosen(unknown_folders="hold")
+            self.assertEqual(self.start(tool, thread, cwd=None), "", tool)
+            self.chosen()
+            self.assertEqual(self.start(tool, thread, cwd=None), self.line_for(f"{tool}/{thread}"))
+
+    def test_a_session_another_program_writes_in_is_told_nothing(self):
+        self.chosen()
+        self.open_session("claude-code", "s-1")
+        for entrypoint, told in (("t3-code", False), ("sdk-cli", False), ("sdk-ts", True), ("cli", True)):
+            os.environ["CLAUDE_CODE_ENTRYPOINT"] = entrypoint
+            self.assertEqual(bool(self.start("claude-code")), told, entrypoint)
+        for number, more in enumerate(({"originator": "T3 Code"}, {"source": "exec"}, {"source": {"subagent": {}}})):
+            self.write(self.session_file("codex", f"p-{number}"), codex_meta(f"p-{number}", **more), codex_start("user"))
+            self.assertEqual(self.start("codex", f"p-{number}"), "", more)
+        self.open_session("codex", "t-1", "/work/app", codex_start("exec"))
+        self.assertEqual(self.start("codex", "t-1", "resume"), "")
+        self.write(self.session_file("codex", "t-1"), codex_start("user", "turn-2"))
+        self.assertEqual(self.start("codex", "t-1", "compact"), self.line_for("codex/t-1"))
+
+    def test_a_broken_file_tells_nothing_and_leaves_why_until_a_start_goes_well(self):
+        self.chosen()
+        for tool, broken in (("claude-code", "{not json\n"), ("codex", "{not json\n"), ("codex", ""),
+                             ("codex", json.dumps(codex()) + "\n"), ("codex", None)):
+            path = self.session_file(tool, "s-1")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.unlink(missing_ok=True)
+            if broken is not None:
+                path.write_text(broken)
+            self.assertEqual(self.start(tool), "", (tool, broken))
+            self.assertRegex(self.trace(), "session file")
+        with unittest.mock.patch.object(sys, "argv", ["conversations.py", "status"]):
+            conversations.main()
+        self.assertIn(f"told its agent no conversation id", self.told())
+        self.session_file("codex", "s-1").write_text(json.dumps(codex_meta("s-1")) + "\n")
+        self.assertEqual(self.start("codex"), self.line_for("codex/s-1"))
+        self.assertFalse((self.state / "session-start.json").exists())
+
+    def test_no_error_fails_the_start(self):
+        self.chosen()
+        for given in ("", "not json", "[]", json.dumps({"transcript_path": "x"})):
+            self.assertEqual(self.run_hook(given), "", given)
+            self.assertIsNotNone(self.trace(), given)
+        self.assertEqual(self.start("claude-code", "no good\nid"), "")
+        self.assertEqual(self.trace(), "the session's id is not one")
+        (self.state / "settings.json").write_text("{")
+        self.assertEqual(self.start("claude-code"), "")
+        self.assertIn("settings.json", self.trace())
+        self.settings()
+        with unittest.mock.patch.object(conversations.ClaudeCode, "at_start", side_effect=OSError("unreadable")):
+            self.assertEqual(self.start("claude-code"), "")
+        self.assertIn("OSError", self.trace())
+
+    def test_a_start_calls_nothing_and_changes_nothing_but_its_own_record(self):
+        self.chosen()
+        for tool in self.TOOLS:
+            self.open_session(tool, "s-1")
+            self.exchange(tool, "s-1", f"waiting in {tool}")
+        before = {path.name: path.read_bytes() for path in self.state.iterdir()}
+        with unittest.mock.patch.object(conversations, "post", side_effect=AssertionError("called")) as post, \
+                unittest.mock.patch.object(conversations, "_open", side_effect=AssertionError("called")) as opened:
+            for tool in self.TOOLS:
+                self.assertEqual(self.start(tool), self.line_for(f"{tool}/s-1"))
+        self.assertEqual((post.call_count, opened.call_count), (0, 0))
+        self.assertEqual({path.name: path.read_bytes() for path in self.state.iterdir()}, before)
+
+
 class Hook(unittest.TestCase):
+    def test_the_apps_hook_at_a_session_start_prints_the_line(self):
+        plugin = PROCESSOR.parents[2]
+        (hook,), = (group["hooks"] for group in json.loads((plugin / "hooks/hooks.json").read_text())["hooks"]["SessionStart"])
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder)
+            (state / "credentials.json").write_text(json.dumps({"access_token": "t", "mcp": "https://memory.example/mcp"}))
+            (state / "stream.json").write_text(json.dumps({"on": True, "since": time.time()}))
+            given = json.dumps({"session_id": "s-1", "transcript_path": f"{folder}/.claude/projects/-work-app/s-1.jsonl",
+                                "cwd": "/work/app", "hook_event_name": "SessionStart", "source": "startup"})
+            ran = subprocess.run(["sh", "-c", hook["command"]], input=given.encode(), capture_output=True, timeout=60,
+                                 env={**os.environ, "HOME": folder, "PROXIIMA_CONVERSATIONS_HOME": folder, "CLAUDE_PLUGIN_ROOT": str(plugin),
+                                      "CLAUDE_CODE_ENTRYPOINT": "cli"})
+            self.assertEqual((ran.returncode, ran.stderr), (0, b""))
+            self.assertEqual(ran.stdout.decode(), "Proxiima conversation_id: claude-code/s-1. This is the id this conversation is stored under, where it is stored.\n")
+
     def test_a_background_send_returns_at_once_says_nothing_and_keeps_what_it_did(self):
         with tempfile.TemporaryDirectory() as folder:
             state = Path(folder)
