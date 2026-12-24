@@ -245,7 +245,7 @@ pub fn build_instructions(
     }
     out.push_str(
         " when a memory shaped your answer, say so in one line; for words from another \
-         tool, name the tool and day if known. ",
+         tool, name the tool and day if known; re-save a memory only if asked. ",
     );
 
     out.push_str(
@@ -1778,7 +1778,7 @@ mod tests {
             "Proxiima is the user's memory, shared by all their agents. Use it without being asked:"
         ));
         let loop_end = instructions
-            .find("name the tool and the day.")
+            .find("re-save a memory only if asked.")
             .expect("the loop's last step");
         assert!(loop_end < instructions.find("three layers").expect("the structure"));
     }
