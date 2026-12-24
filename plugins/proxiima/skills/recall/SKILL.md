@@ -18,13 +18,18 @@ order.
    - A question or a situation, and no handle yet: `core_recall`. It returns
      short sketches (no bodies) of what the situation is about, the
      Perspectives about it and the Active or InProgress Goals, and it is how your own
-     stance comes back. Its question search leaves out raw conversation
-     turns.
+     stance comes back. What was said in a conversation stands apart in
+     `conversations`: up to three turns, newest first, each cut short.
    - Words, a tag, a schema or a time range: `core_search_memories`, one
      call per `kind`. Why: Abstractions and Perspectives match a question's
      words more broadly than the dated Facts under them, so in one small
-     `limit` they push those Facts out. Search what was said in a
-     conversation with the turns' `schema_id` from `proxiima://schemas`.
+     `limit` they push those Facts out. A search with a `query` answers
+     conversation turns apart, in `conversations.turns`, and they take no
+     memory's place. To page them, pass `schema_id: "core/utterance-v1"`.
+   - A turn that comes close and does not hold the answer:
+     `proxiima://conversation?from=<memory>` reads the conversation on from
+     that turn. Example: the turn that matched asks the question, and the next
+     one answers it.
    - A memory you already hold: `core_think` walks its provenance (ancestors,
      descendants, episode siblings) page by page. It is not a search.
 
@@ -46,7 +51,16 @@ order.
    `read` pins: they are what the writer had read, and they ground nothing.
    When time matters, read those Facts in the order they occurred: a later
    Fact may change what an earlier one said.
-5. **Say what the memory did not answer.** If nothing found bears on the
+5. **Name the tool and the day of what was said elsewhere.** A turn's `turn`
+   holds the `tool` it was said in and the time, `said_at`. When your answer
+   rests on one, say both in the same sentence, though nobody asked. Why: the
+   person remembers the conversation, not the memory, and can go back to it.
+   Example: "You told Codex on 16 December to renew the passport in March."
+   A `null` is not known: leave that part out and do not put `created_at` or
+   `occurred_at` in its place, which then say only when the turn was stored.
+   Where two turns disagree, the one with the latest `said_at` holds; say what
+   it replaced when that matters.
+6. **Say what the memory did not answer.** If nothing found bears on the
    question, say so and carry on without it. Why: a guess presented as a
    recalled decision is worse than no recall. Example: "memory holds nothing
    on the retry policy" beats a plausible policy.

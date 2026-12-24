@@ -9,6 +9,7 @@ import http.server
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import stat
@@ -278,6 +279,19 @@ class Readers(unittest.TestCase):
     def test_no_sources_and_an_empty_list_of_sources_are_two_things(self):
         self.assertIsNone(conversations.read_settings({}).sources)
         self.assertEqual(conversations.read_settings({"sources": []}).sources, ())
+
+
+class ToolNames(unittest.TestCase):
+    """`Proxiima.Memory.conversationTools`: a server names a turn's tool by the conversation's prefix."""
+
+    def test_the_server_lists_each_app_that_is_read(self):
+        emitted = (PROCESSOR.parents[4] / "crates" / "core" / "src" / "ledger.rs").read_text(encoding="utf-8")
+        listed = re.search(r"\(Proxiima\.Memory\.conversationTools\) => \{\s*(\[[^]]*\])", emitted)
+        self.assertIsNotNone(listed, "the ledger's arm")
+        # `turns` reads a turn file, whose conversations name themselves.
+        apps = {name for name, reader in conversations.Reader.known.items() if reader is not conversations.TurnFile}
+        self.assertTrue(apps)
+        self.assertLessEqual(apps, set(json.loads(listed.group(1))))
 
 
 class TurnFiles(unittest.TestCase):

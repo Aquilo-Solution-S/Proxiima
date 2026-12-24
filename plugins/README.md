@@ -66,8 +66,9 @@ decides on:
   nothing and needs no sign-in. A program gets the same, and the counts of
   `scan` and the state of `status`, as JSON with `--json`.
 - **Where it goes:** the person's own space, as Facts of `core/utterance-v1`.
-  `core_recall`'s question search leaves them out; `core_search_memories`
-  with `schema_id: "core/utterance-v1"` finds them.
+  A `core_search_memories` with a query and a `core_recall` answer them apart
+  from the notes, in `conversations`, each with the tool and the day; with
+  `schema_id: "core/utterance-v1"` a search pages them.
 - **How long:** as long as the person says. `keep` sets the server's
   [retention](../docs/data-and-erasure.md#retention) for the conversation
   turns of that space, whoever sent them, and for no other schema. The host
@@ -102,9 +103,10 @@ decides on:
   is built in.
 - **Another agent app** is a `Reader` subclass in the processor: its name,
   where the app keeps its files, how one line becomes a turn, which lines
-  name a folder, and what says that the agent's work ended. Whoever turned
-  the stream on without naming apps does not get a new one until they choose
-  it.
+  name a folder, and what says that the agent's work ended. Its name joins
+  `Proxiima.Memory.conversationTools`, or a read of its turns names no tool.
+  Whoever turned the stream on without naming apps does not get a new one
+  until they choose it.
 
 Its tests need no CLI and no server:
 
