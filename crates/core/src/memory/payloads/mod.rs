@@ -18,5 +18,5 @@ pub use interpretation::{
     MisalignedInterpretationSubjects,
 };
 pub use upload::UploadV1;
-pub use utterance::{Speaker, UtteranceV1};
+pub use utterance::{ConversationTool, SaidAt, Speaker, UtteranceV1};
 pub use write_act::WriteActV1;

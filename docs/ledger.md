@@ -6594,6 +6594,21 @@ stateDiagram-v2
 - supplied
 - admissionTime
 
+**Conversation tool**: The tool a conversation turn was typed in.
+
+- claudeCode
+- codex
+- grok
+- unknown
+
+**Conversation prefix**: What stands before the first slash of a conversation ID.
+
+- claudeCode
+- codex
+- grok
+- unlisted: A name that `conversationTools` does not list.
+- absent: The ID has no slash.
+
 **Stateful version**: Version states in the caller's readable view of a series.
 
 - latestReadable
@@ -6615,6 +6630,8 @@ stateDiagram-v2
 - ToA
 - AtoP
 - AtoGoal
+
+**conversation tools** = \["claude-code", "codex", "grok"]: The prefixes that name a tool, spelled as the conversation readers write them.
 
 **future occurrence minutes** = 5: The greatest allowed future occurrence offset, in minutes relative to the admission clock.
 
@@ -6689,6 +6706,23 @@ stateDiagram-v2
 
 - occurrence source: Facts use the supplied occurrence or the write time encoded by their admission ID, and derived Memory has no occurrence time.
 
+| occurrence source | said at |
+| --- | --- |
+| supplied | supplied |
+| admissionTime | — |
+
+- said at: When a stored Fact was said: the supplied time, and unknown where the store filled in the time of storing.
+
+| conversation prefix | conversation tool |
+| --- | --- |
+| claudeCode | claudeCode |
+| codex | codex |
+| grok | grok |
+| unlisted | unknown |
+| absent | unknown |
+
+- conversation tool: The tool a conversation ID names by its prefix.
+
 | stateful version | stateful head visible |
 | --- | --- |
 | latestReadable | yes |
@@ -6730,6 +6764,18 @@ stateDiagram-v2
 ✓ **only a required head refuses**: A revision is refused only when it requires the head and names another version.
 
 `∀ (keyCommitted requiresHead namedIsHead : Bool), Proxiima.Memory.revisionAction keyCommitted requiresHead namedIsHead = Proxiima.Memory.RevisionAction.refuseMovedHead → requiresHead = true ∧ namedIsHead = false`
+
+✓ **storing time is never a said time**: A reader is never told the time of storing as the time something was said.
+
+`∀ (source : Proxiima.Memory.OccurrenceSource), Proxiima.Memory.saidAt source ≠ some Proxiima.Memory.OccurrenceSource.admissionTime`
+
+✓ **no prefix is unknown**: An ID without a prefix names no tool.
+
+`Proxiima.Memory.conversationTool Proxiima.Memory.ConversationPrefix.absent = Proxiima.Memory.ConversationTool.unknown`
+
+✓ **unlisted prefix is unknown**: A prefix that is not listed names no tool, so a host's own IDs are never read as one of the listed tools.
+
+`Proxiima.Memory.conversationTool Proxiima.Memory.ConversationPrefix.unlisted = Proxiima.Memory.ConversationTool.unknown`
 
 ## Migrations
 

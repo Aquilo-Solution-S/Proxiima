@@ -1275,6 +1275,9 @@
   {"out": true, "in": ["latestReadableTombstone"]},
   {"out": false, "in": ["forgotten"]},
   {"out": false, "in": ["olderReadable"]}],
+ "Proxiima.Memory.saidAt":
+ [{"out": "supplied", "in": ["supplied"]},
+  {"out": null, "in": ["admissionTime"]}],
  "Proxiima.Memory.revisionAction":
  [{"out": "replayStoredVersion", "in": [true, true, true]},
   {"out": "replayStoredVersion", "in": [true, true, false]},
@@ -1322,6 +1325,12 @@
   {"out": "probeForgotten", "in": [false, true, false]},
   {"out": "probeForgotten", "in": [false, false, true]},
   {"out": "probeForgotten", "in": [false, false, false]}],
+ "Proxiima.Memory.conversationTool":
+ [{"out": "claudeCode", "in": ["claudeCode"]},
+  {"out": "codex", "in": ["codex"]},
+  {"out": "grok", "in": ["grok"]},
+  {"out": "unknown", "in": ["unlisted"]},
+  {"out": "unknown", "in": ["absent"]}],
  "Proxiima.Identity.versionWriter":
  [{"out": "attested", "in": ["admission"]},
   {"out": "attested", "in": ["revision"]},
