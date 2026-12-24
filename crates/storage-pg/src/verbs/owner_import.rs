@@ -653,7 +653,9 @@ async fn planned_writes(
         .filter(|surface| {
             matches!(
                 surface.import,
-                ImportRule::Taken | ImportRule::Rebuilt(Rebuild::SeriesHead)
+                ImportRule::Taken
+                    | ImportRule::TakenWithVersion { .. }
+                    | ImportRule::Rebuilt(Rebuild::SeriesHead)
             )
         })
         .map(|surface| surface.table)

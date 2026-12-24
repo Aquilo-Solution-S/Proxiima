@@ -35,6 +35,10 @@
 {"content_hash":"\\x0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b","content_id":"<id039>","owner_id":"<id026>","schema_id":"core/agent-note-v1"}
 {"content_hash":"\\x0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b","content_id":"<id040>","owner_id":"<id024>","schema_id":"core/agent-note-v1"}
 {"content_hash":"\\x0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c","content_id":"<id041>","owner_id":"<id024>","schema_id":"core/agent-note-v1"}
+## proxiima_core.decision_sentence (0)
+## proxiima_core.decision_sentence_original (0)
+## proxiima_core.decision_statement (0)
+## proxiima_core.decision_v1 (0)
 ## proxiima_core.delegated_authority_grants (1)
 {"action_name":null,"by":"<id042>","delegation_id":"<id043>","expires_at":"<ts031>","issued_at":"<ts030>","owner_id":"<id026>","read_ceiling":"fact","revoked_at":null,"revoked_by_user_id":null,"subject_user_id":"<id026>","tool_name":"core_remember","via":null,"write_ceiling":"fact"}
 ## proxiima_core.embedding_heads (9)
@@ -143,9 +147,10 @@
 {"cursor":"\\x3333333333333333","owner_id":"<id026>","source":"src-a","updated_at":"<ts073>"}
 {"cursor":"\\x3333333333333333","owner_id":"<id044>","source":"src-a","updated_at":"<ts073>"}
 {"cursor":"\\x3333333333333333","owner_id":"<id026>","source":"src-b","updated_at":"<ts073>"}
-## proxiima_core.spiice_surface (8)
+## proxiima_core.spiice_surface (9)
 {"spiice_id":"core","table_name":"proxiima_core.agent_derivation_v1"}
 {"spiice_id":"core","table_name":"proxiima_core.agent_note_v1"}
+{"spiice_id":"core","table_name":"proxiima_core.decision_v1"}
 {"spiice_id":"core","table_name":"proxiima_core.goal_change_v1"}
 {"spiice_id":"core","table_name":"proxiima_core.interpretation_v1"}
 {"spiice_id":"core","table_name":"proxiima_core.task_goal_v1"}

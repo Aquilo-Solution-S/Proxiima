@@ -475,6 +475,8 @@ pub fn schema_only_key(schema_id: &str, schema_version: u32) -> Vec<u8> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SearchProjectionColumnKind {
     Text,
+    /// Text that finds a row and is shown in no snippet of it.
+    SearchOnlyText,
     TextArray,
 }
 

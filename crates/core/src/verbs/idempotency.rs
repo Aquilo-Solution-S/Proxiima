@@ -90,6 +90,7 @@ impl IdempotencyKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum KeyScope {
     Note,
+    Decision,
     Utterance,
     Abstraction,
     Perspective,
@@ -103,6 +104,7 @@ impl KeyScope {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Note => "note",
+            Self::Decision => "decision",
             Self::Utterance => "utterance",
             Self::Abstraction => "abstraction",
             Self::Perspective => "perspective",
@@ -125,7 +127,11 @@ impl KeyScope {
                     subject.into_inner()
                 )
             }
-            Self::Note | Self::Utterance | Self::Abstraction | Self::Perspective => {
+            Self::Note
+            | Self::Decision
+            | Self::Utterance
+            | Self::Abstraction
+            | Self::Perspective => {
                 format!("{PREFIX}{}", self.as_str())
             }
         }
@@ -664,12 +670,13 @@ mod tests {
             vectors["Proxiima.Admission.requestScopeUsesGoalAndSubject"].clone(),
         )
         .unwrap();
-        assert_eq!(rows.len(), 6);
+        assert_eq!(rows.len(), 7);
         let goal = crate::GoalHandle::new(Uuid::from_u128(1));
         let subject = crate::UserId::new(Uuid::from_u128(2));
         for Vector { input: [name], out } in rows {
             let scope = match name.as_str() {
                 "note" => KeyScope::Note,
+                "decision" => KeyScope::Decision,
                 "utterance" => KeyScope::Utterance,
                 "abstraction" => KeyScope::Abstraction,
                 "perspective" => KeyScope::Perspective,

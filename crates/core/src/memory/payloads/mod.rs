@@ -1,5 +1,6 @@
 pub mod agent_derivation;
 pub mod agent_note;
+pub mod decision;
 pub mod goal_change;
 pub mod interpretation;
 pub mod upload;
@@ -8,6 +9,9 @@ pub mod write_act;
 
 pub use agent_derivation::AgentDerivationV1;
 pub use agent_note::AgentNoteV1;
+pub use decision::{
+    DecisionBasis, DecisionV1, NewSentence, Sentence, SentenceProof, SentenceSpeaker,
+};
 pub use goal_change::{
     GoalChange, GoalChangeColumnsError, GoalChangeKind, GoalChangeV1, GoalNote, GoalRevisionChange,
     GoalRevisionColumnsError, InvalidGoalNote, InvalidPauseReason, MAX_GOAL_NOTE_CHARS,

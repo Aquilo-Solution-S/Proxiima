@@ -1370,6 +1370,10 @@ async fn restore_in_lifecycle(
 /// Runs in the lifecycle scope, so an owner-scope caller erases a forgotten
 /// admission too, and leaves it before returning.
 ///
+/// A sentence that a newer version of a decision keeps from this one stays in
+/// that version's `decision_v1.given_text`. No host reaches this path; one
+/// that does must write that text again.
+///
 /// # Errors
 ///
 /// Returns storage errors from the delete statements.

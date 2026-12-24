@@ -333,6 +333,41 @@ pub trait MemoryReadPort: Send + Sync {
         sidecar_table: &str,
         columns: &[(&str, crate::verbs::query::SidecarAtom)],
     ) -> Result<Option<uuid::Uuid>, StorageError>;
+
+    /// The live turns `writer` recorded in the conversation `wanted` names,
+    /// in `owner`'s space, in the order said. The turns `writer` recorded in that
+    /// conversation that another of `read_owners` holds count for what comes
+    /// next and for `may_be_a_piece`, and are never returned. What somebody
+    /// else recorded there counts for nothing.
+    ///
+    /// Defaults to refusing, so a backend written before decisions keeps
+    /// compiling and says so instead of pretending.
+    async fn conversation_turns(
+        &self,
+        _owner_scope: Option<&OwnerScope>,
+        _owner: &OwnerId,
+        _read_owners: &[OwnerId],
+        _writer: uuid::Uuid,
+        _wanted: crate::verbs::decision::TurnsWanted<'_>,
+    ) -> Result<Vec<crate::verbs::decision::StoredTurn>, StorageError> {
+        Err(StorageError::Internal(
+            "storage backend does not implement conversation turns".into(),
+        ))
+    }
+
+    /// What stands around the readable memory `memory_id`: the version before
+    /// it, and for a decision its sentences as `read_owners` may read them.
+    /// A sentence nobody of `read_owners` may read is a row without words.
+    async fn why_rows(
+        &self,
+        _owner_scope: Option<&OwnerScope>,
+        _read_owners: &[OwnerId],
+        _memory_id: MemoryId,
+    ) -> Result<crate::verbs::decision::WhyRows, StorageError> {
+        Err(StorageError::Internal(
+            "storage backend does not implement the why read".into(),
+        ))
+    }
 }
 
 #[async_trait::async_trait]

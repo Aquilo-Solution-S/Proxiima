@@ -48,6 +48,10 @@
 ## proxiima_core.cold_purge_pending (0)
 ## proxiima_core.content (1)
 {"content_hash":"\\x0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d","content_id":"<id041>","owner_id":"<id039>","schema_id":"core/test-fact-v1"}
+## proxiima_core.decision_sentence (0)
+## proxiima_core.decision_sentence_original (0)
+## proxiima_core.decision_statement (0)
+## proxiima_core.decision_v1 (0)
 ## proxiima_core.delegated_authority_grants (1)
 {"action_name":null,"by":"<id009>","delegation_id":"<id042>","expires_at":"<ts010>","issued_at":"<ts011>","owner_id":"<id039>","read_ceiling":"fact","revoked_at":null,"revoked_by_user_id":null,"subject_user_id":"<id039>","tool_name":"core_remember","via":null,"write_ceiling":"fact"}
 ## proxiima_core.embedding_heads (1)
@@ -92,7 +96,7 @@
 {"kind":"goal","owner_id":"<id039>","t":"<id043>","text":"goal sketch"}
 ## proxiima_core.source_cursors (1)
 {"cursor":"\\x3333333333333333","owner_id":"<id039>","source":"src-a","updated_at":"<ts034>"}
-## proxiima_core.spiice_surface (8)
+## proxiima_core.spiice_surface (9)
 {"spiice_id":"core","table_name":"proxiima_core.agent_derivation_v1"}
 {"spiice_id":"core","table_name":"proxiima_core.agent_note_v1"}
 {"spiice_id":"core","table_name":"proxiima_core.interpretation_v1"}
@@ -101,6 +105,7 @@
 {"spiice_id":"core","table_name":"proxiima_core.write_act_v1"}
 {"spiice_id":"core","table_name":"proxiima_core.goal_change_v1"}
 {"spiice_id":"core","table_name":"proxiima_core.upload_v1"}
+{"spiice_id":"core","table_name":"proxiima_core.decision_v1"}
 ## proxiima_core.task_goal_v1 (1)
 {"due_at":"<ts035>","priority":null,"t":"<id043>"}
 ## proxiima_core.upload_v1 (0)

@@ -1209,13 +1209,20 @@ impl ExportRule {
 /// [`ExportRule`]: the import is the export's inverse, so every surface says
 /// what becomes of it, and the importer reads this instead of a table name.
 ///
-/// The first three are for a surface whose export carries rows, the last two
+/// The first four are for a surface whose export carries rows, the last two
 /// for one whose export carries none; freeze refuses any other pairing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ImportRule {
     /// The stream's rows are written as they are. Where the export omits the
     /// surface's owner column, the importing owner is bound into it.
     Taken,
+    /// The rows whose `column` names a version the stream holds are written.
+    /// The others are left out and counted, like [`Self::Left`]: `why` says
+    /// how the export carries them.
+    TakenWithVersion {
+        column: &'static str,
+        why: &'static str,
+    },
     /// The stream's rows are checked against the owner and counted, and
     /// never written: `why` says what the receiving store decides instead.
     Left { why: &'static str },
@@ -1235,7 +1242,10 @@ impl ImportRule {
     /// exactly when the surface's [`ExportRule`] carries them.
     #[must_use]
     pub const fn reads_rows(self) -> bool {
-        matches!(self, Self::Taken | Self::Left { .. } | Self::Refused { .. })
+        matches!(
+            self,
+            Self::Taken | Self::TakenWithVersion { .. } | Self::Left { .. } | Self::Refused { .. }
+        )
     }
 
     /// Whether this rule agrees with the surface's `export`; freeze refuses
@@ -1243,7 +1253,10 @@ impl ImportRule {
     #[must_use]
     pub const fn agrees_with(self, export: ExportRule) -> bool {
         match self {
-            Self::Taken | Self::Left { .. } | Self::Refused { .. } => export.carries_rows(),
+            Self::Taken
+            | Self::TakenWithVersion { .. }
+            | Self::Left { .. }
+            | Self::Refused { .. } => export.carries_rows(),
             Self::Rebuilt(Rebuild::SeriesHead) => matches!(export, ExportRule::DerivedFrom { .. }),
             Self::Rebuilt(Rebuild::LexicalProjection) | Self::NotWritten { .. } => {
                 !export.carries_rows()

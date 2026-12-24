@@ -845,7 +845,10 @@ async fn the_connect_default_resolves_surfaces_through_the_registry() {
 async fn every_declared_key_that_is_unique_is_unique_in_the_catalog() {
     /// Declared keys with no unique index behind them, and why each is
     /// tolerable. Alphabetical.
-    const NOT_UNIQUE: [&str; 10] = [
+    const NOT_UNIQUE: [&str; 11] = [
+        // PK is (t, slot): one version introduces several sentences.
+        // Exported; the PK breaks the ties.
+        "proxiima_core.decision_sentence",
         // One catch-up per write; the key names the Owner. Not exported.
         "proxiima_core.embedding_catch_ups",
         // One row per (entity, model, version); the key names the entity.

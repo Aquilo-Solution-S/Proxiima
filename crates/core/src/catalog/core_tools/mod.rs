@@ -26,6 +26,7 @@ pub mod memory;
 pub mod memory_counts;
 pub mod memory_impact;
 pub mod memory_spaces;
+pub mod memory_why;
 pub(crate) mod other_stores;
 pub mod retention;
 pub mod retracted_grounds;
@@ -41,8 +42,8 @@ pub use fact::CoreFactTool;
 pub use goal::CoreGoalTool;
 pub use membership::{CoreListMembersTool, CoreMembershipTool};
 pub use memory::{
-    DeriveTool, ForgetTool, ForkTool, InterpretTool, RecordUtteranceBatchTool, RecordUtteranceTool,
-    RememberTool, RestoreTool,
+    DecideTool, DeriveTool, ForgetTool, ForkTool, InterpretTool, RecordUtteranceBatchTool,
+    RecordUtteranceTool, RememberTool, RestoreTool,
 };
 pub use memory_spaces::MemorySpacesTool;
 pub use recall::RecallTool;
@@ -103,6 +104,7 @@ fn install_substrate_tools(
     registry.try_add_tool::<ThinkTool>("core")?;
     registry.try_add_tool::<MemorySpacesTool>("core")?;
     registry.try_add_tool::<RememberTool>("core")?;
+    registry.try_add_tool::<DecideTool>("core")?;
     registry.try_add_tool::<EpisodeCommitTool>("core")?;
     registry.try_add_tool::<ForgetTool>("core")?;
     registry.try_add_tool::<RestoreTool>("core")?;

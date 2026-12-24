@@ -7,6 +7,7 @@ pub mod tool {
     pub const CORE_THINK: &str = "core_think";
     pub const CORE_MEMORY_SPACES: &str = "core_memory_spaces";
     pub const CORE_REMEMBER: &str = "core_remember";
+    pub const CORE_DECIDE: &str = "core_decide";
     pub const CORE_EPISODE_COMMIT: &str = "core_episode_commit";
     pub const CORE_RECORD_UTTERANCE: &str = "core_record_utterance";
     pub const CORE_RECORD_UTTERANCE_BATCH: &str = "core_record_utterance_batch";
@@ -62,6 +63,7 @@ pub mod resource {
     pub const MEMORIES: &str = "resource:memories";
     pub const CONVERSATION: &str = "resource:conversation";
     pub const MEMORY_IMPACT: &str = "resource:memory-impact";
+    pub const MEMORY_WHY: &str = "resource:memory-why";
     pub const MEMORY_LINEAGE: &str = "resource:memory-lineage";
     pub const MEMORY_COUNTS: &str = "resource:memory-counts";
     pub const MEMORY_RETRACTED_GROUNDS: &str = "resource:memory-retracted-grounds";

@@ -369,6 +369,141 @@ impl PgMemoryPayload for proxiima_core::GoalChangeV1 {
     }
 }
 
+/// A decision and the sentences its version introduces.
+///
+/// Hand-written because the sentences have two tables of their own, written
+/// in the same transaction: the row that follows the decision and the
+/// original that stays with its sayer. A decision is written to its sayer's
+/// own space, so both start with the memory's owner.
+#[derive(Debug, sqlx::FromRow)]
+struct DecisionPayloadRow {
+    t: uuid::Uuid,
+    statement: String,
+    tool: Option<String>,
+}
+
+impl PgMemorySidecar for proxiima_core::DecisionV1 {
+    fn insert_memory_sidecar<'t>(
+        &'t self,
+        tx: &'t mut Transaction<'_, Postgres>,
+        memory_id: MemoryId,
+        _permit: SidecarInsertPermit,
+    ) -> PgSidecarFuture<'t> {
+        Box::pin(async move {
+            for new in &self.basis.new {
+                insert_sentence(tx, memory_id, new).await?;
+            }
+            let slots: Vec<_> = self
+                .basis
+                .kept
+                .iter()
+                .copied()
+                .chain(self.basis.new.iter().map(|new| new.slot))
+                .collect();
+            sqlx::query(
+                "WITH shown AS (
+                     INSERT INTO proxiima_core.decision_statement
+                        (t, statement, tool, sentence_count)
+                     VALUES ($1, $2, $3, cardinality($4::uuid[]))
+                 )
+                 INSERT INTO proxiima_core.decision_v1
+                    (t, statement, sentences, corrects, given_text)
+                 SELECT m.t, $2, ARRAY(SELECT unnest($4::uuid[]) ORDER BY 1), $5,
+                        (SELECT string_agg(s.words, E'\n' ORDER BY s.\"position\")
+                           FROM proxiima_core.decision_sentence s
+                          WHERE s.slot = ANY($4::uuid[]) AND s.owner_id = m.owner_id)
+                   FROM proxiima_core.memory_including_forgotten m
+                  WHERE m.t = $1",
+            )
+            .bind(memory_id.into_inner())
+            .bind(&self.statement)
+            .bind(self.tool.name())
+            .bind(slots)
+            .bind(self.basis.corrects.map(MemoryId::into_inner))
+            .execute(tx.as_mut())
+            .await
+            .map_err(crate::error::map_err)?;
+            Ok(())
+        })
+    }
+}
+
+async fn insert_sentence(
+    tx: &mut Transaction<'_, Postgres>,
+    memory_id: MemoryId,
+    new: &proxiima_core::NewSentence,
+) -> Result<(), StorageError> {
+    let sentence = &new.sentence;
+    sqlx::query(
+        "WITH following AS (
+             INSERT INTO proxiima_core.decision_sentence
+                (t, slot, owner_id, words, speaker, proof, said_at, tool, answers,
+                 recorded_apart, \"position\")
+             SELECT m.t, $2, m.owner_id, $3, $4, $5, $6, $7, $8, $9, $10
+               FROM proxiima_core.memory_including_forgotten m
+              WHERE m.t = $1
+             RETURNING *
+         )
+         INSERT INTO proxiima_core.decision_sentence_original
+            (t, slot, owner_id, words, speaker, proof, said_at, tool, answers,
+             recorded_apart, \"position\", turn, conversation_id, noted_in)
+         SELECT following.*, $11, $12, following.t FROM following",
+    )
+    .bind(memory_id.into_inner())
+    .bind(new.slot)
+    .bind(&sentence.words)
+    .bind(sentence.speaker.as_str())
+    .bind(sentence.proof.as_str())
+    .bind(sentence.said_at)
+    .bind(sentence.tool.name())
+    .bind(sentence.answers)
+    .bind(sentence.recorded_apart)
+    .bind(sentence.position)
+    .bind(new.turn.map(MemoryId::into_inner))
+    .bind(&new.conversation_id)
+    .execute(tx.as_mut())
+    .await
+    .map_err(crate::error::map_err)?;
+    Ok(())
+}
+
+impl PgMemoryPayload for proxiima_core::DecisionV1 {
+    // Freeze holds the key column equal to the contract `Surface`'s
+    // `KeyShape::MemoryT { column }` for proxiima_core.decision_v1.
+    const OWNER: crate::sidecars::SidecarOwnerMode = crate::sidecars::SidecarOwnerMode::None;
+    const MEMORY_KEY_COLUMN: &'static str = "t";
+
+    fn load_batch<'t>(
+        ctx: PgSidecarReadCtx<'t>,
+        _kind: PayloadKind,
+        memory_ids: &'t [MemoryId],
+    ) -> PgMemoryPayloadBatchFuture<'t> {
+        Box::pin(async move {
+            let rows: Vec<DecisionPayloadRow> = ctx
+                .fetch_all_by_memory_ids(
+                    "SELECT t, statement, tool
+                       FROM proxiima_core.decision_statement
+                      WHERE t = ANY($1::uuid[])",
+                    memory_ids,
+                )
+                .await?;
+            Ok(rows
+                .into_iter()
+                .map(|row| {
+                    (
+                        MemoryId::new(row.t),
+                        SidecarPayload::fact(proxiima_core::DecisionV1 {
+                            statement: row.statement,
+                            tool: row.tool.into(),
+                            basis: proxiima_core::DecisionBasis::default(),
+                        }),
+                    )
+                })
+                .collect())
+        })
+    }
+}
+
 /// Frozen core sidecar registry used by plain substrate `PgStorage`.
 ///
 /// # Panics
@@ -392,6 +527,7 @@ pub fn register_core_pg_sidecars(registry: &mut PgSidecarRegistry) {
     registry.add_fact::<proxiima_core::WriteActV1>();
     registry.add_fact::<proxiima_core::GoalChangeV1>();
     registry.add_fact::<proxiima_core::AgentNoteV1>();
+    registry.add_fact::<proxiima_core::DecisionV1>();
     registry.add_fact::<proxiima_core::UtteranceV1>();
     registry.add_fact::<proxiima_core::UploadV1>();
     registry.add_abstraction::<proxiima_core::AgentDerivationV1>();

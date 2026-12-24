@@ -61,7 +61,8 @@ const OUTPUT_SCHEMA_URL: &str = "https://proxiima.test/core-fact-output.json";
 /// 34,480 when `core_search_memories` names a listing's larger page maximum.
 /// 35,125 when the five inputs that take `supersedes` added `if_head`, one
 /// line for all, the teaching in `proxiima://how-to`.
-const TOOLS_LIST_BUDGET: usize = 35_125;
+/// 37,278 when `core_decide` arrived.
+const TOOLS_LIST_BUDGET: usize = 37_278;
 
 #[test]
 fn an_explicit_object_root_constrains_every_union_branch() {
@@ -745,7 +746,8 @@ async fn assert_a_turns_hit_shows_its_fields(
     assert_reply_matches_registered_schema(registry, "core_record_utterance_batch", output);
     assert_eq!(output["results"][0]["idempotent_replay"], false);
     assert_the_conversation_is_served(client, url, session_id, bearer, &turn, &turn_hit["turn"])
-        .await
+        .await?;
+    assert_a_decision_is_served_with_its_why(client, url, session_id, bearer, registry).await
 }
 
 /// The conversation read is listed as a resource template and answers over
@@ -789,6 +791,76 @@ async fn assert_the_conversation_is_served(
         on_the_hit["said_at"],
         serde_json::Value::Null,
         "{on_the_hit}"
+    );
+    Ok(())
+}
+
+/// A client records a decision with a proven and a noted sentence and reads
+/// its why. Runs after the turn above is stored.
+async fn assert_a_decision_is_served_with_its_why(
+    client: &reqwest::Client,
+    url: &str,
+    session_id: &str,
+    bearer: &str,
+    registry: &proxiima_core::SpiiceRegistryFrozen,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let request = |id: u64, method: &str, params: serde_json::Value| {
+        let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        async move { post_rpc(client, url, Some(session_id), bearer, request).await }
+    };
+    let decide = |id, rests_on: serde_json::Value| {
+        request(
+            id,
+            "tools/call",
+            json!({"name": "core_decide", "arguments": {
+                "statement": "Every observation is kept", "rests_on": rests_on,
+            }}),
+        )
+    };
+    let listed = request(29, "tools/list", json!({})).await?;
+    let tools = listed["result"]["tools"].as_array().ok_or("tools")?;
+    assert!(tools.iter().any(|tool| tool["name"] == "core_decide"));
+    let stored = "a third observation, said in a turn";
+    let decided = decide(
+        30,
+        json!([
+            {"said": stored, "speaker": "person", "conversation_id": "schema-check"},
+            {"said": "Keep them all.", "speaker": "person"},
+        ]),
+    )
+    .await?;
+    let output = &decided["result"]["structuredContent"];
+    assert_reply_matches_registered_schema(registry, "core_decide", output);
+    let decision = output["handle"].as_str().ok_or("handle")?;
+    let refused = decide(
+        31,
+        json!([{"turn": Uuid::now_v7(), "anchor": "observation"}]),
+    )
+    .await?;
+    let output = &refused["result"]["structuredContent"];
+    assert_reply_matches_registered_schema(registry, "core_decide", output);
+    assert_eq!(output["refusals"][0]["code"], "turn_not_usable");
+
+    let read = request(
+        32,
+        "resources/read",
+        json!({"uri": format!("proxiima://memory/{decision}/why")}),
+    )
+    .await?;
+    let text = read["result"]["contents"][0]["text"]
+        .as_str()
+        .ok_or("the why is served")?;
+    let why: serde_json::Value = serde_json::from_str(text)?;
+    let sentences: Vec<_> = why["sentences"]["items"]
+        .as_array()
+        .ok_or("sentences")?
+        .iter()
+        .map(|item| json!([item["text"], item["proof"], item["tool"]]))
+        .collect();
+    assert_eq!(
+        json!(sentences),
+        json!([[stored, "proven", null], ["Keep them all.", "noted", null]]),
+        "{why}"
     );
     Ok(())
 }

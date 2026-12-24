@@ -124,9 +124,19 @@ impl Env {
         subject: OwnerId,
         role: Role,
     ) -> TestResult<ResolvedAuthz> {
+        self.stored_in(subject, self.owner, role).await
+    }
+
+    /// `subject`'s authority with `role` on `group`, its membership stored.
+    pub(super) async fn stored_in(
+        &self,
+        subject: OwnerId,
+        group: OwnerId,
+        role: Role,
+    ) -> TestResult<ResolvedAuthz> {
         super::stored(
             self.split_db.name(),
-            space_authz(subject, vec![subject, self.owner], role),
+            space_authz(subject, vec![subject, group], role),
         )
         .await
     }
@@ -284,6 +294,11 @@ impl Env {
             }),
         )
         .await
+    }
+
+    /// A pool of the role the host runs as, which row security binds.
+    pub(super) async fn runtime(&self) -> TestResult<sqlx::PgPool> {
+        Ok(sqlx::PgPool::connect(self.split_db.runtime_url()).await?)
     }
 
     pub(super) async fn admin(&self) -> TestResult<sqlx::PgPool> {

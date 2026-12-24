@@ -30,6 +30,7 @@
 **Memory request scope**: The independent request-key namespaces of Memory writes.
 
 - note
+- decision
 - utterance
 - abstraction
 - perspective
@@ -253,6 +254,7 @@
 | memory request scope | request scope uses goal and subject |
 | --- | --- |
 | note | no |
+| decision | no |
 | utterance | no |
 | abstraction | no |
 | perspective | no |
@@ -2230,6 +2232,280 @@ stateDiagram-v2
 
 - storage error category: Reads collapse storage failures to internal; writes distinguish caller-fixable conflicts and constraints from exhausted retries.
 
+## Decisions
+
+**Word before**: What stands before a full stop, back to white space or an opening bracket.
+
+- plain
+- innerStop: It has a full stop inside, as "e.g".
+- oneCharacter: One character, or none.
+- shortNumber: A number of at most three digits, as in a date or a long list.
+- shortForm: A word of `shortForms`.
+
+**End mark**: The mark that may end a sentence.
+
+- sure: An exclamation mark, a question mark or an ellipsis.
+- fullStop
+
+**Text after**: What follows the mark and its closing quotes and brackets.
+
+- noSpace: No white space. The end of the text needs no mark.
+- nothing: White space and nothing else.
+- lowercase
+- digit
+- listItem: The start of a list item: a sign that opens no sentence, or a number or letter with a full stop, a colon or a bracket after it.
+- other
+
+**Other turn**: When another turn of the conversation was said, seen from a stored turn.
+
+- sameTime: At the same supplied time, as the pieces of one long message are stored.
+- nextToItUntimed: Next to it in the order said, and one of the two has no supplied time.
+- apart
+
+**Proof**: What a reader is told about where a sentence comes from. It never says who said it.
+
+- proven: The words stand in a stored turn.
+- noted: An agent wrote the words down and no stored turn holds them.
+- typed: The person typed the words into a card, attested by the host.
+
+**Quoted**: How a sentence an agent quotes stands to the stored turns.
+
+- standsInOwnTurn: Whole units inside one turn of the caller's own space, which the caller recorded.
+- inNoTurn: No such turn holds the words as whole units.
+- mayGoOnElsewhere: They touch an edge of their turn, and another turn may hold the rest (`mayHoldTheRest`).
+- recordedByQuotingSession: The turn was recorded by the attested session that quotes it.
+- notTheNextTurn: An answer from another turn than the person's directly after its question. Any other turn between them breaks the link, also an agent's turn with the same time as the answer, a forgotten one and one the caller recorded that another space they read holds now.
+
+**Sessions**: The attested sessions of the call that recorded a turn and the call that quotes it.
+
+- same
+- different
+- unattested: A host attested one of them or none.
+
+**Superseded**: What `supersedes` names in a decision write.
+
+- nothing
+- ownHead
+- ownOlder
+- groupHead
+- groupOlder
+
+**Decision write**: What a decision write does. Every row it writes belongs to the caller's own space.
+
+- startSeries
+- appendToOwnSeries
+- correctPrivately: Start a private series that names the group's version it corrects. The group's series stays as it is.
+- refuseMovedHead
+
+**Sentence**: One sentence of a decision, in the row that follows the decision's owner.
+
+- filled: The row holds the words.
+- blank: The row holds nothing. Only the original with its sayer has the words.
+
+**Original**: The row of a sentence that stays with the person who said it.
+
+- held
+- deleted: The mark of a deleted sentence: the row holds nothing.
+
+**Reader**: Who reads a decision.
+
+- sayer: The person whose space holds the original of the sentence.
+- spaceReader: A reader of the space that holds the decision.
+- goalAudience: A reader who sees the decision through a Goal it is published to.
+
+**Shown**: What a reader learns of one sentence.
+
+- words
+- deleted: One of a number of sentences the reader deleted.
+- countOnly: One of a bare number of sentences that cannot be read.
+
+**sentence max** = 8: The most sentences one version of a decision rests on, the kept ones included.
+
+**sentence max chars** = 1000: The longest sentence in characters.
+
+**conversation window** = 500: The most stored turns of one conversation a quoted sentence is looked for in.
+
+**came of max** = 20: The most later uses of a memory one why answer lists. A longer list is cut and says so.
+
+**short forms** = "approx ca etc vs dr mr mrs ms prof st fr hr nr bzw evtl ggf inkl max min usw tel str": The words after which a full stop is no sure end, in lower case and with a space between two.
+
+| end mark | text after | ends unit |
+| --- | --- | --- |
+| sure | noSpace | no |
+| sure | nothing | yes |
+| sure | lowercase | no |
+| sure | digit | yes |
+| sure | listItem | no |
+| sure | other | yes |
+| fullStop (plain) | noSpace | no |
+| fullStop (plain) | nothing | yes |
+| fullStop (plain) | lowercase | no |
+| fullStop (plain) | digit | no |
+| fullStop (plain) | listItem | no |
+| fullStop (plain) | other | yes |
+| fullStop (innerStop) | noSpace | no |
+| fullStop (innerStop) | nothing | yes |
+| fullStop (innerStop) | lowercase | no |
+| fullStop (innerStop) | digit | no |
+| fullStop (innerStop) | listItem | no |
+| fullStop (innerStop) | other | no |
+| fullStop (oneCharacter) | noSpace | no |
+| fullStop (oneCharacter) | nothing | yes |
+| fullStop (oneCharacter) | lowercase | no |
+| fullStop (oneCharacter) | digit | no |
+| fullStop (oneCharacter) | listItem | no |
+| fullStop (oneCharacter) | other | no |
+| fullStop (shortNumber) | noSpace | no |
+| fullStop (shortNumber) | nothing | yes |
+| fullStop (shortNumber) | lowercase | no |
+| fullStop (shortNumber) | digit | no |
+| fullStop (shortNumber) | listItem | no |
+| fullStop (shortNumber) | other | no |
+| fullStop (shortForm) | noSpace | no |
+| fullStop (shortForm) | nothing | yes |
+| fullStop (shortForm) | lowercase | no |
+| fullStop (shortForm) | digit | no |
+| fullStop (shortForm) | listItem | no |
+| fullStop (shortForm) | other | no |
+
+- ends unit: Whether a unit of quotation ends at a mark. A doubtful full stop ends none, and a list item stays with the sentence that introduces its list.
+
+**may hold the rest**: Whether the other turn may hold the rest of the message. A forgotten turn counts like a stored one, and so does one the caller recorded that another space they read holds now. The pieces may be stored in any order.
+
+```mermaid
+stateDiagram-v2
+  state "yes" as s0
+  state "no" as s1
+  s0 --> s0 : sameTime
+  s0 --> s0 : nextToItUntimed
+  s0 --> s1 : apart
+  s1 --> s1 : sameTime
+  s1 --> s1 : nextToItUntimed
+  s1 --> s1 : apart
+```
+
+| quoted | quoted proof |
+| --- | --- |
+| standsInOwnTurn | proven |
+| inNoTurn | noted |
+| mayGoOnElsewhere | noted |
+| recordedByQuotingSession | noted |
+| notTheNextTurn | noted |
+
+- quoted proof: The proof an agent's sentence gets.
+
+| sessions | recorded apart |
+| --- | --- |
+| same | — |
+| different | yes |
+| unattested | — |
+
+- recorded apart: What a reader is told about the two sessions: `true`, or nothing.
+
+| superseded | decision write |
+| --- | --- |
+| nothing | startSeries |
+| ownHead | appendToOwnSeries |
+| ownOlder | refuseMovedHead |
+| groupHead | correctPrivately |
+| groupOlder | refuseMovedHead |
+
+- decision write: A decision of a group is corrected privately, and a version that is no longer the head is not corrected at all.
+
+| question | answer | keeps answer |
+| --- | --- | --- |
+| yes | yes | yes |
+| yes | no | yes |
+| no | yes | no |
+| no | no | yes |
+
+- keeps answer: Whether a version may keep an answer with or without the question it answers.
+
+| sentence | original | reader | shows |
+| --- | --- | --- | --- |
+| filled | held | sayer | words |
+| filled | held | spaceReader | words |
+| filled | held | goalAudience | countOnly |
+| filled | deleted | sayer | words |
+| filled | deleted | spaceReader | words |
+| filled | deleted | goalAudience | countOnly |
+| blank | held | sayer | words |
+| blank | held | spaceReader | countOnly |
+| blank | held | goalAudience | countOnly |
+| blank | deleted | sayer | deleted |
+| blank | deleted | spaceReader | countOnly |
+| blank | deleted | goalAudience | countOnly |
+
+- shows: What the why read shows of a sentence.
+
+| sentence | reader | found by words |
+| --- | --- | --- |
+| filled | sayer | yes |
+| filled | spaceReader | yes |
+| filled | goalAudience | no |
+| blank | sayer | no |
+| blank | spaceReader | no |
+| blank | goalAudience | no |
+
+- found by words: Whether a text search finds the decision by the words of a sentence.
+
+| owner kind | sentence | after move |
+| --- | --- | --- |
+| personal | filled | blank |
+| personal | blank | blank |
+| group | filled | filled |
+| group | blank | blank |
+
+- after move: What a move of the decision to another owner leaves of a sentence, by the owner it leaves.
+
+✓ **doubt only joins**: A full stop ends a unit only where a sure mark would, so doubt can join sentences and never cut one.
+
+`∀ (word : Proxiima.Decisions.WordBefore) (after : Proxiima.Decisions.TextAfter), Proxiima.Decisions.endsUnit (Proxiima.Decisions.EndMark.fullStop word) after = true → Proxiima.Decisions.endsUnit Proxiima.Decisions.EndMark.sure after = true`
+
+✓ **a list stays with its introduction**: A list is never quoted without the sentence that introduces it.
+
+`∀ (mark : Proxiima.Decisions.EndMark), Proxiima.Decisions.endsUnit mark Proxiima.Decisions.TextAfter.listItem = false`
+
+✓ **an unknown time leaves a doubt**: Without the two times nobody can tell that a message is complete.
+
+`Proxiima.Decisions.mayHoldTheRest true Proxiima.Decisions.OtherTurn.nextToItUntimed = true`
+
+✓ **only a stored unit is proven**: Only a stored unit is proven: what may go on in another turn, a turn the quoting session recorded itself and a "Yes." to another question all prove nothing.
+
+`∀ (quoted : Proxiima.Decisions.Quoted), Proxiima.Decisions.quotedProof quoted = Proxiima.Decisions.Proof.proven ↔ quoted = Proxiima.Decisions.Quoted.standsInOwnTurn`
+
+✓ **an agent cannot mark typed**: No agent can pass its own words off as typed by the person.
+
+`∀ (quoted : Proxiima.Decisions.Quoted), Proxiima.Decisions.quotedProof quoted ≠ Proxiima.Decisions.Proof.typed`
+
+✓ **an unattested session is not called apart**: Without two attested sessions the reader is told nothing.
+
+`Proxiima.Decisions.recordedApart Proxiima.Decisions.Sessions.unattested = none`
+
+✓ **a write without a share changes nothing a group reads**: Only the caller's own series gets another version, so a group reads nothing new before somebody shares.
+
+`∀ (named : Proxiima.Decisions.Superseded), Proxiima.Decisions.decisionWrite named = Proxiima.Decisions.DecisionWrite.appendToOwnSeries → named = Proxiima.Decisions.Superseded.ownHead`
+
+✓ **a yes keeps its question**: A "yes" is never kept without what it answers.
+
+`Proxiima.Decisions.keepsAnswer false true = false`
+
+✓ **others learn only a count**: Of a blank sentence everybody but its sayer learns that there is one, and nothing else: not even whether it was deleted.
+
+`∀ (original : Proxiima.Decisions.Original) (reader : Proxiima.Decisions.Reader), reader ≠ Proxiima.Decisions.Reader.sayer → Proxiima.Decisions.shows Proxiima.Decisions.Sentence.blank original reader = Proxiima.Decisions.Shown.countOnly`
+
+✓ **a found word is a shown word**: Nobody finds a decision by words the read would not show them.
+
+`∀ (sentence : Proxiima.Decisions.Sentence) (original : Proxiima.Decisions.Original) (reader : Proxiima.Decisions.Reader), Proxiima.Decisions.foundByWords sentence reader = true → Proxiima.Decisions.shows sentence original reader = Proxiima.Decisions.Shown.words`
+
+✓ **a move out of a personal space gives nothing**: A decision that leaves a person's space takes no word along, however it moves.
+
+`∀ (sentence : Proxiima.Decisions.Sentence), Proxiima.Decisions.afterMove Proxiima.OwnerAuthority.OwnerKind.personal sentence = Proxiima.Decisions.Sentence.blank`
+
+✓ **leaving a group changes no sentence**: A decision that leaves a group keeps what the group had, and nothing more.
+
+`∀ (sentence : Proxiima.Decisions.Sentence), Proxiima.Decisions.afterMove Proxiima.OwnerAuthority.OwnerKind.group sentence = sentence`
+
 ## Edges
 
 **Pin kind**: The kinds of pins, in projection order.
@@ -3480,6 +3756,7 @@ stateDiagram-v2
 
 - ownSpaceMemory: A memory or goal version in the person's own space, of every kind and schema, core schemas included.
 - citedFile: A file an own-space memory cites: its rows, its stored object, and the embeddings and search entries derived from the memories.
+- sentenceOriginal: The original of a sentence the person said, also where a group holds the decision that rests on it.
 - uncitedUpload: An upload of the person no own-space memory cites, such as one staged and not yet cited.
 - otherSpaceMemory: A memory the person wrote into another owner's space.
 - registration: The person's owner row, which no erase deletes.
@@ -3613,6 +3890,7 @@ stateDiagram-v2
 **Import rule**: What an owner import does with one declared surface.
 
 - taken
+- takenWithVersion: The rows of the versions the stream holds are taken and the others left.
 - left
 - refused
 - rebuiltSeriesHead
@@ -3833,6 +4111,7 @@ stateDiagram-v2
 | --- | --- | --- |
 | removal | ownSpaceMemory | yes |
 | removal | citedFile | yes |
+| removal | sentenceOriginal | yes |
 | removal | uncitedUpload | yes |
 | removal | otherSpaceMemory | no |
 | removal | registration | no |
@@ -3842,6 +4121,7 @@ stateDiagram-v2
 | removal | copyProvenanceElsewhere | yes |
 | content | ownSpaceMemory | yes |
 | content | citedFile | yes |
+| content | sentenceOriginal | yes |
 | content | uncitedUpload | no |
 | content | otherSpaceMemory | no |
 | content | registration | no |
@@ -4014,18 +4294,21 @@ stateDiagram-v2
 | export carries | import rule | import inverse |
 | --- | --- | --- |
 | rows | taken | yes |
+| rows | takenWithVersion | yes |
 | rows | left | yes |
 | rows | refused | yes |
 | rows | rebuiltSeriesHead | no |
 | rows | rebuiltLexicalProjection | no |
 | rows | notWritten | no |
 | derivedFrom | taken | no |
+| derivedFrom | takenWithVersion | no |
 | derivedFrom | left | no |
 | derivedFrom | refused | no |
 | derivedFrom | rebuiltSeriesHead | yes |
 | derivedFrom | rebuiltLexicalProjection | yes |
 | derivedFrom | notWritten | yes |
 | excluded | taken | no |
+| excluded | takenWithVersion | no |
 | excluded | left | no |
 | excluded | refused | no |
 | excluded | rebuiltSeriesHead | no |
@@ -4082,9 +4365,9 @@ stateDiagram-v2
 
 `∀ (route : Proxiima.ErasureExport.AuthorityRoute), Proxiima.ErasureExport.inverseAuthority (Proxiima.ErasureExport.shownRoute route) ≠ Proxiima.ErasureExport.AuthorityAction.grant`
 
-✓ **a content erase keeps the person and leaves no content**: #891: a content erase deletes exactly the person's own-space memories and the files they cite, every other row of the person stays (an upload no erased memory cites among them), and it does not mark the person removed, so the person goes on writing. A second run finds no such row left and erases nothing.
+✓ **a content erase keeps the person and leaves no content**: #891: a content erase deletes exactly the person's own-space memories, the files they cite and the originals of the sentences they said, every other row of the person stays (an upload no erased memory cites among them), and it does not mark the person removed, so the person goes on writing. A second run finds no such row left and erases nothing.
 
-`(∀ (row : Proxiima.ErasureExport.PersonRow), Proxiima.ErasureExport.PersonalErase.content.erases row = true ↔ row = Proxiima.ErasureExport.PersonRow.ownSpaceMemory ∨ row = Proxiima.ErasureExport.PersonRow.citedFile) ∧ Proxiima.ErasureExport.PersonalErase.content.takes Proxiima.ErasureExport.RemovedOwnerStep.markRemoved = false`
+`(∀ (row : Proxiima.ErasureExport.PersonRow), Proxiima.ErasureExport.PersonalErase.content.erases row = true ↔ row = Proxiima.ErasureExport.PersonRow.ownSpaceMemory ∨ row = Proxiima.ErasureExport.PersonRow.citedFile ∨ row = Proxiima.ErasureExport.PersonRow.sentenceOriginal) ∧ Proxiima.ErasureExport.PersonalErase.content.takes Proxiima.ErasureExport.RemovedOwnerStep.markRemoved = false`
 
 ✓ **a content erase takes nothing written after its cutoff**: #891: a write after the cutoff is never erased, so a retry after a lost reply leaves a returning person's new memories; a retry after a completed erase finds nothing and completes.
 
@@ -7121,6 +7404,7 @@ stateDiagram-v2
 - applyVetoes
 - resolveDestinationEmbeddings
 - moveSeries: Ensure the destination owner row and move the series in the same transaction.
+- withholdSentences: In the same transaction, blank the sentences of a decision that leaves a personal space (`Proxiima.Decisions.afterMove`).
 - recheckCurrentRoles: Re-read the caller's stored Group roles on both endpoints under the membership fences before commit (`recheckedAtCommit`).
 
 **Transfer class**: The Memory series eligibility checked by transfer admission.
@@ -7168,7 +7452,7 @@ stateDiagram-v2
 
 **owner list order** = \[personalFirst, ownerId]: Ordering across read, write and Goal owner lists.
 
-**transfer order** = \[checkEntityKind, refuseOwnPersonalDestination, findVisibleSource, authorizeSource, authorizeDestination, checkSchema, refuseSameOwner, applyVetoes, resolveDestinationEmbeddings, moveSeries, recheckCurrentRoles]: Owner transfer admission steps, in order.
+**transfer order** = \[checkEntityKind, refuseOwnPersonalDestination, findVisibleSource, authorizeSource, authorizeDestination, checkSchema, refuseSameOwner, applyVetoes, resolveDestinationEmbeddings, moveSeries, withholdSentences, recheckCurrentRoles]: Owner transfer admission steps, in order.
 
 **captured transfer** = \[lockBothOwners, lockSeriesVersions, requireSelectedVersion, compareHeadOwner]: A stale capture cannot transfer a replacement series at the same handle.
 
@@ -10788,6 +11072,52 @@ Causa — Compliance
 ✓ **hard erase goal result well formed** (axioms: `propext`)
 
 `∀ (memories : Causa.Set Causa.Memory) (goals : Causa.Set Causa.Goal) (targets : Causa.Set Causa.ErasedPinTarget) (target : Causa.Goal) (memories' : Causa.Set Causa.Memory) (goals' : Causa.Set Causa.Goal) (targets' : Causa.Set Causa.ErasedPinTarget), Causa.HardEraseGoalTransition memories goals targets target memories' goals' targets' → Causa.ErasedPinTargetIdUnique targets' ∧ Causa.ErasedTargetsDisjointMemories targets' memories' ∧ Causa.ErasedTargetsDisjointGoals targets' goals'`
+
+Causa — Decisions: the quote of a sentence, over the rule of `Proxiima.Decisions.endsUnit`
+
+✓ **all sentences fit one answer** (axioms: none): Every sentence of a version fits the text one answer may carry, so no reader is told of a sentence that was cut away.
+
+`Proxiima.Decisions.sentenceMax * Proxiima.Decisions.sentenceMaxChars ≤ Proxiima.Search.textMaxChars`
+
+✓ **a transfer withholds before it commits** (axioms: none): A transfer withholds the sentences of a decision right after it moved the series, before it checks the roles and commits.
+
+`List.idxOf Proxiima.OwnerAuthority.TransferStep.withholdSentences Proxiima.OwnerAuthority.transferOrder = List.idxOf Proxiima.OwnerAuthority.TransferStep.moveSeries Proxiima.OwnerAuthority.transferOrder + 1`
+
+- Definition **closes**: `Char → Bool`
+
+- Definition **word before**: `List Char → Proxiima.Decisions.WordBefore`
+
+- Definition **end mark**: The mark that ends the text read so far, given last character first.
+
+- Definition **starts item**: Whether the text starts as a list item: with a sign, or with a counter as "2.", "1:", "b)" or "(3)".
+
+- Definition **text after**: `List Char → Proxiima.Decisions.TextAfter`
+
+- Definition **ends**: `List Char → List Char → Bool`
+
+- Definition **units**: Cut a turn into its units of quotation. `seen` is the text before it, last character first.
+
+✓ **units flatten** (axioms: `propext`, `Classical.choice`, `Quot.sound`): Nothing of the turn is lost or changed by cutting it.
+
+`∀ (seen turn : List Char), (Causa.Decisions.units seen turn).flatten = turn`
+
+- Definition **quote**: The stored quote: `n` units from unit `i` on.
+
+✓ **a quote is whole units** (axioms: `propext`)
+
+`∀ (us : List (List Char)) (i n : Nat), ∃ pre post, us = pre ++ Causa.Decisions.quote us i n ++ post`
+
+✓ **a quote stands in its turn** (axioms: `propext`, `Classical.choice`, `Quot.sound`): The stored words stand in the turn as one piece.
+
+`∀ (seen turn : List Char) (i n : Nat), ∃ before after, turn = before ++ (Causa.Decisions.quote (Causa.Decisions.units seen turn) i n).flatten ++ after`
+
+- Definition **item**: A sentence a reader gets, by its slot, or one the reader only gets counted.
+
+- Definition **answers at**: The position of a question among the sentences the reader gets.
+
+✓ **a withheld sentence moves no position** (axioms: `propext`): A withheld sentence changes no position, so the position never shows where one is missing.
+
+`∀ {Slot : Type} [inst : DecidableEq Slot] (question : Slot) (before after : List (Causa.Decisions.Item Slot)), Causa.Decisions.answersAt question (before ++ none :: after) = Causa.Decisions.answersAt question (before ++ after)`
 
 Causa — Goal collaboration authority
 

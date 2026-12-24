@@ -478,9 +478,7 @@ impl OwnerImport {
         let endpoints = endpoints(&pins, &versions)?;
         let replay = replay_order(&staged, &pins, &versions)?;
         let uploads = super::files::split_uploads(&mut staged)?;
-        let (left, staged) = staged
-            .into_iter()
-            .partition(|surface| matches!(surface.surface.import, ImportRule::Left { .. }));
+        let (left, staged) = left_out(staged, &versions);
         Ok(StagedOwnerImport {
             rows: ImportRows {
                 header,
@@ -679,6 +677,33 @@ fn check_owner(
         }
     }
     Ok(())
+}
+
+/// The rows an import reads and leaves out, and the rows it writes.
+fn left_out(
+    staged: Vec<StagedSurface>,
+    versions: &BTreeSet<Uuid>,
+) -> (Vec<StagedSurface>, Vec<StagedSurface>) {
+    let (mut left, mut taken) = (Vec::new(), Vec::new());
+    for StagedSurface { surface, rows } in staged {
+        let (written, other): (Vec<_>, Vec<_>) =
+            rows.into_iter().partition(|row| match surface.import {
+                ImportRule::Left { .. } => false,
+                ImportRule::TakenWithVersion { column, .. } => {
+                    uuid_field(row, column).is_some_and(|t| versions.contains(&t))
+                }
+                ImportRule::Taken
+                | ImportRule::Refused { .. }
+                | ImportRule::Rebuilt(_)
+                | ImportRule::NotWritten { .. } => true,
+            });
+        for (to, rows) in [(&mut left, other), (&mut taken, written)] {
+            if !rows.is_empty() {
+                to.push(StagedSurface { surface, rows });
+            }
+        }
+    }
+    (left, taken)
 }
 
 /// Every row keyed by a memory or goal version names one the stream holds:

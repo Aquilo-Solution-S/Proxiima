@@ -1777,7 +1777,7 @@ fn generated_declaration_triggers_are_the_migration_text() {
         .expect("core's declaration triggers");
     assert_eq!(
         artifacts.len(),
-        7,
+        8,
         "the retired call sidecar no longer receives a declaration trigger"
     );
     for artifact in &artifacts {
@@ -1875,12 +1875,12 @@ fn generated_presence_triggers_are_the_migration_text() {
         .count();
     assert_eq!(
         (presence, orphan),
-        (7, 7),
-        "spiice #0 registers eight memory sidecars, one of them owner-pinned; only the other \
-         seven get a presence trigger and an orphan guard"
+        (8, 8),
+        "spiice #0 registers nine memory sidecars, one of them owner-pinned; only the other \
+         eight get a presence trigger and an orphan guard"
     );
     assert_eq!(
-        repoint, 7,
+        repoint, 8,
         "every surviving registered memory sidecar gets the UPDATE-of-key guard"
     );
     assert_eq!(

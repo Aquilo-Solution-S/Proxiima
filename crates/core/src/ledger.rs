@@ -261,6 +261,26 @@ macro_rules! ledger {
     (Proxiima.DatabaseAuthority.transientSqlstates) => {
         ["40P01", "40001", "55P03"]
     };
+    // The most sentences one version of a decision rests on, the kept ones included.
+    (Proxiima.Decisions.sentenceMax) => {
+        8
+    };
+    // The longest sentence in characters.
+    (Proxiima.Decisions.sentenceMaxChars) => {
+        1000
+    };
+    // The most stored turns of one conversation a quoted sentence is looked for in.
+    (Proxiima.Decisions.conversationWindow) => {
+        500
+    };
+    // The most later uses of a memory one why answer lists. A longer list is cut and says so.
+    (Proxiima.Decisions.cameOfMax) => {
+        20
+    };
+    // The words after which a full stop is no sure end, in lower case and with a space between two.
+    (Proxiima.Decisions.shortForms) => {
+        "approx ca etc vs dr mr mrs ms prof st fr hr nr bzw evtl ggf inkl max min usw tel str"
+    };
     // The largest host read set, counted in distinct exact versions.
     (Proxiima.Edges.maxReadPins) => {
         1024

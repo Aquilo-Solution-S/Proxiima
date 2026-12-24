@@ -1246,7 +1246,7 @@ fn import_rules_agree_with_exports_as_the_ledger_vectors_say() {
     let rows = vectors["Proxiima.ErasureExport.importInverse"]
         .as_array()
         .expect("import inverse vectors");
-    assert_eq!(rows.len(), 18);
+    assert_eq!(rows.len(), 21);
     for row in rows {
         let export = match row["in"][0].as_str() {
             Some("rows") => ExportRule::Rows,
@@ -1259,6 +1259,10 @@ fn import_rules_agree_with_exports_as_the_ledger_vectors_say() {
         };
         let import = match row["in"][1].as_str() {
             Some("taken") => ImportRule::Taken,
+            Some("takenWithVersion") => ImportRule::TakenWithVersion {
+                column: "t",
+                why: "a vector",
+            },
             Some("left") => ImportRule::Left { why: "a vector" },
             Some("refused") => ImportRule::Refused { why: "a vector" },
             Some("rebuiltSeriesHead") => ImportRule::Rebuilt(Rebuild::SeriesHead),

@@ -108,8 +108,12 @@ BEGIN
                 memory_key := proxiima_core.owner_rls_memory_key(caller,target_schema,target_table);
             END IF;
             IF memory_key IS NOT NULL THEN
-                read_expr := format($expr$(%s) OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL AND EXISTS (SELECT 1 FROM proxiima_core.memory parent WHERE parent.t=%I.%I.%I AND parent.owner_id=%I.%I.%I AND proxiima_core.goal_memory_read_admitted(parent.t)))$expr$,
-                    read_expr,target_schema,target_table,memory_key,target_schema,target_table,owner_column);
+                -- The searched words of a decision are for the readers of its
+                -- space alone (`Proxiima.Decisions.foundByWords`).
+                read_expr := format($expr$(%s) OR (NULLIF(current_setting('app.goal_subject', true), '') IS NOT NULL AND EXISTS (SELECT 1 FROM proxiima_core.memory parent WHERE parent.t=%I.%I.%I AND parent.owner_id=%I.%I.%I AND proxiima_core.goal_memory_read_admitted(parent.t)%s))$expr$,
+                    read_expr,target_schema,target_table,memory_key,target_schema,target_table,owner_column,
+                    CASE WHEN target_schema = 'proxiima_core' AND target_table = 'projection'
+                         THEN $expr$ AND parent.schema_id <> 'core/decision-v1'$expr$ ELSE '' END);
             END IF;
         WHEN 'memory_owner' THEN
             memory_key := proxiima_core.owner_rls_memory_key(caller,target_schema,target_table);
@@ -341,6 +345,32 @@ ALTER POLICY proxiima_owner_read ON proxiima_core.erased_pin_target USING (
                    OR pinning.reads @> ARRAY[erased_pin_target.t]
                    OR pinning.forked_from = erased_pin_target.t)
 );
+
+-- decision_statement
+SELECT proxiima_core.owner_rls_apply_class('policies.sql', 'class fk_parent', 'proxiima_core', 'decision_statement', 'fk_parent', NULL);
+
+-- decision_v1: the searched words, the slots and the corrected version are
+-- for the readers of its space, as the sentences are. The class would show
+-- them to the audience of a Goal too, which reads `decision_statement`.
+SELECT proxiima_core.owner_rls_apply_class('policies.sql', 'class fk_parent', 'proxiima_core', 'decision_v1', 'fk_parent', NULL);
+
+ALTER POLICY proxiima_owner_read ON proxiima_core.decision_v1 USING (
+    EXISTS (SELECT 1 FROM proxiima_core.memory m
+             WHERE m.t = decision_v1.t
+               AND m.owner_id = ANY ((SELECT COALESCE(NULLIF(current_setting('app.owner', true), '')::uuid[], '{}'::uuid[]))::uuid[]))
+);
+
+-- decision_sentence: read by the readers of its space alone. The class also
+-- admits the audience of a Goal its memory is published to, and that audience
+-- gets no row here (`Proxiima.Decisions.shows`).
+SELECT proxiima_core.owner_rls_apply_class('policies.sql', 'class owner_id', 'proxiima_core', 'decision_sentence', 'owner_id', 'owner_id');
+
+ALTER POLICY proxiima_owner_read ON proxiima_core.decision_sentence USING (
+    owner_id = ANY ((SELECT COALESCE(NULLIF(current_setting('app.owner', true), '')::uuid[], '{}'::uuid[]))::uuid[])
+);
+
+-- decision_sentence_original: its sayer's alone.
+SELECT proxiima_core.owner_rls_apply_class('policies.sql', 'class owner_id', 'proxiima_core', 'decision_sentence_original', 'owner_id', 'owner_id');
 
 -- spiice_surface
 SELECT proxiima_core.owner_rls_apply_class('policies.sql', 'class ownerless', 'proxiima_core', 'spiice_surface', 'ownerless', NULL);

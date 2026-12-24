@@ -356,6 +356,8 @@ inductive TransferStep where
   | resolveDestinationEmbeddings
   /-- Ensure the destination owner row and move the series in the same transaction. -/
   | moveSeries
+  /-- In the same transaction, blank the sentences of a decision that leaves a personal space (`Proxiima.Decisions.afterMove`). -/
+  | withholdSentences
   /-- Re-read the caller's stored Group roles on both endpoints under the membership fences before commit (`recheckedAtCommit`). -/
   | recheckCurrentRoles
   deriving DecidableEq
@@ -364,7 +366,7 @@ inductive TransferStep where
 def transferOrder : List TransferStep :=
   [.checkEntityKind, .refuseOwnPersonalDestination, .findVisibleSource, .authorizeSource, .authorizeDestination,
    .checkSchema, .refuseSameOwner, .applyVetoes, .resolveDestinationEmbeddings, .moveSeries,
-   .recheckCurrentRoles]
+   .withholdSentences, .recheckCurrentRoles]
 
 /-- The Memory series eligibility checked by transfer admission. -/
 inductive TransferClass where
