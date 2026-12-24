@@ -7,6 +7,7 @@ use super::{
     server_issued_group_space_selector, space_authz, storage,
 };
 use proxiima_core::error::ErrorCode;
+use proxiima_core::{ConversationTool, SaidAt, UtteranceV1};
 use proxiima_server::ToolInvocationError;
 use serde_json::{Value, json};
 
@@ -234,5 +235,38 @@ async fn a_late_conflict_rolls_back_the_named_space_and_names_the_stored_turn() 
     );
     assert_eq!(handle_of(&call(SINGLE, first).await?)?, personal);
     built.shutdown().await;
+    Ok(())
+}
+
+/// `Proxiima.Memory.conversationTool` and `Proxiima.Memory.saidAt` over what
+/// a real store keeps of a turn.
+#[tokio::test]
+async fn a_stored_turn_tells_its_tool_and_a_time_only_where_one_was_sent() -> TestResult {
+    const SENT: &str = "2021-03-02T11:00:00.123456Z";
+    let env = Env::new("proxiima_turn_origin").await?;
+    let untimed = turn("untimed", "codex/7f3a", "The bridge is open.");
+    let mut timed = turn("timed", "bridge", "The bridge is closed.");
+    timed["observed_at"] = json!(SENT);
+    let rfc3339 = &time::format_description::well_known::Rfc3339;
+    let sent = time::OffsetDateTime::parse(SENT, rfc3339)?;
+
+    for (stored, tool, said) in [
+        (untimed, ConversationTool::Codex, SaidAt::Unknown),
+        (timed, ConversationTool::Unknown, SaidAt::Known(sent)),
+    ] {
+        let handle = handle_of(&env.call(SINGLE, stored).await?)?;
+        let read = env.read(&format!("proxiima://memory/{handle}")).await?;
+        let turn: UtteranceV1 = serde_json::from_value(read["payload"].clone())?;
+        let time = |field: &str| {
+            time::OffsetDateTime::parse(read[field].as_str().unwrap_or_default(), rfc3339)
+        };
+        assert_eq!(turn.tool(), tool, "{read}");
+        assert_eq!(
+            SaidAt::of(time("occurred_at")?, time("created_at")?),
+            said,
+            "{read}"
+        );
+    }
+    env.shutdown().await;
     Ok(())
 }

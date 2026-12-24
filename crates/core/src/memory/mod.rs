@@ -3,11 +3,12 @@
 pub mod payloads;
 
 pub use payloads::{
-    AgentDerivationV1, AgentNoteV1, GoalChange, GoalChangeColumnsError, GoalChangeKind,
-    GoalChangeV1, GoalNote, GoalRevisionChange, GoalRevisionColumnsError, InterpretationConfidence,
-    InterpretationV1, InvalidGoalNote, InvalidInterpretationConfidence, InvalidPauseReason,
-    MAX_GOAL_NOTE_CHARS, MAX_GOAL_PAUSE_REASON_CHARS, MisalignedInterpretationSubjects,
-    PauseReason, PendingWork, Speaker, UNRECORDED_PAUSE_REASON, UploadV1, UtteranceV1, WriteActV1,
+    AgentDerivationV1, AgentNoteV1, ConversationTool, GoalChange, GoalChangeColumnsError,
+    GoalChangeKind, GoalChangeV1, GoalNote, GoalRevisionChange, GoalRevisionColumnsError,
+    InterpretationConfidence, InterpretationV1, InvalidGoalNote, InvalidInterpretationConfidence,
+    InvalidPauseReason, MAX_GOAL_NOTE_CHARS, MAX_GOAL_PAUSE_REASON_CHARS,
+    MisalignedInterpretationSubjects, PauseReason, PendingWork, SaidAt, Speaker,
+    UNRECORDED_PAUSE_REASON, UploadV1, UtteranceV1, WriteActV1,
 };
 
 use crate::SpiiceRegistry;

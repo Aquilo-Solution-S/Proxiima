@@ -29,6 +29,84 @@ pub struct UtteranceV1 {
     pub text: String,
 }
 
+/// The tool a conversation turn was typed in. `Proxiima.Memory.conversationTool`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ConversationTool {
+    ClaudeCode,
+    Codex,
+    Grok,
+    Unknown,
+}
+
+impl ConversationTool {
+    /// The name the conversation readers write, or `None` for an unknown tool.
+    #[must_use]
+    pub const fn name(self) -> Option<&'static str> {
+        const NAMES: [&str; 3] = crate::ledger!(Proxiima.Memory.conversationTools);
+        match self {
+            Self::ClaudeCode => Some(NAMES[0]),
+            Self::Codex => Some(NAMES[1]),
+            Self::Grok => Some(NAMES[2]),
+            Self::Unknown => None,
+        }
+    }
+}
+
+impl UtteranceV1 {
+    /// The tool this turn was typed in: the text before the first `/` of its
+    /// conversation ID, where that is a listed tool
+    /// (`Proxiima.Memory.no_prefix_is_unknown`,
+    /// `Proxiima.Memory.unlisted_prefix_is_unknown`).
+    #[must_use]
+    pub fn tool(&self) -> ConversationTool {
+        let Some((prefix, _)) = self.conversation_id.split_once('/') else {
+            return ConversationTool::Unknown;
+        };
+        [
+            ConversationTool::ClaudeCode,
+            ConversationTool::Codex,
+            ConversationTool::Grok,
+        ]
+        .into_iter()
+        .find(|tool| tool.name() == Some(prefix))
+        .unwrap_or(ConversationTool::Unknown)
+    }
+}
+
+/// When a stored turn was said, or that nobody supplied the time.
+/// `Proxiima.Memory.saidAt`, `Proxiima.Memory.storing_time_is_never_a_said_time`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaidAt {
+    Known(time::OffsetDateTime),
+    Unknown,
+}
+
+impl SaidAt {
+    /// Reads the two times of a stored Fact. The store fills an occurrence
+    /// time that was not supplied with the time of storing, so two equal
+    /// times mean that nobody supplied one.
+    ///
+    /// Turns have one schema version today. A schema evolution that copied
+    /// `occurred_at` and minted a new id would make a time that was never
+    /// supplied look supplied.
+    #[must_use]
+    pub fn of(occurred_at: time::OffsetDateTime, created_at: time::OffsetDateTime) -> Self {
+        if occurred_at == created_at {
+            Self::Unknown
+        } else {
+            Self::Known(occurred_at)
+        }
+    }
+
+    #[must_use]
+    pub const fn known(self) -> Option<time::OffsetDateTime> {
+        match self {
+            Self::Known(at) => Some(at),
+            Self::Unknown => None,
+        }
+    }
+}
+
 impl FactPayload for UtteranceV1 {
     const SCHEMA_ID: &'static str = "core/utterance-v1";
     const SCHEMA_VERSION: u32 = 1;
@@ -142,5 +220,58 @@ mod projection_tests {
             value.durable().expect("durable").canonical_bytes(),
             crate::canonical_json_bytes(&serde_json::to_value(&value).expect("wire"))
         );
+    }
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::*;
+
+    fn rows(rule: &str) -> Vec<serde_json::Value> {
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/ledger_vectors.json"))
+                .expect("ledger vectors are valid JSON");
+        vectors[rule].as_array().expect("ledger rows").clone()
+    }
+
+    #[test]
+    fn a_turns_tool_matches_ledger_vectors() {
+        for row in rows("Proxiima.Memory.conversationTool") {
+            let id = match row["in"][0].as_str().expect("a prefix") {
+                "claudeCode" => "claude-code/7f3a",
+                "codex" => "codex/7f3a/claude-code",
+                "grok" => "grok/7f3a",
+                "unlisted" => "Codex/7f3a",
+                "absent" => "codex",
+                other => panic!("unknown prefix {other}"),
+            };
+            let turn = UtteranceV1 {
+                speaker: Speaker::User,
+                conversation_id: id.into(),
+                text: "Make it 15.".into(),
+            };
+            let tool = match turn.tool() {
+                ConversationTool::ClaudeCode => "claudeCode",
+                ConversationTool::Codex => "codex",
+                ConversationTool::Grok => "grok",
+                ConversationTool::Unknown => "unknown",
+            };
+            assert_eq!(row["out"], tool, "{id}");
+        }
+    }
+
+    #[test]
+    fn a_turns_said_time_matches_ledger_vectors() {
+        let stored = time::OffsetDateTime::UNIX_EPOCH + time::Duration::days(1);
+        let supplied = time::OffsetDateTime::UNIX_EPOCH;
+        for row in rows("Proxiima.Memory.saidAt") {
+            let said = match row["in"][0].as_str().expect("a source") {
+                "supplied" => SaidAt::of(supplied, stored),
+                "admissionTime" => SaidAt::of(stored, stored),
+                other => panic!("unknown source {other}"),
+            };
+            let expected = row["out"].as_str().map(|_| supplied);
+            assert_eq!(said.known(), expected, "{row}");
+        }
     }
 }

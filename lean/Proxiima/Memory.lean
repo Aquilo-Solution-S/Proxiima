@@ -106,6 +106,46 @@ def occurrenceSource : Kind → (supplied : Bool) → Option OccurrenceSource
   | .Fact, false => some .admissionTime
   | .Abstraction, true | .Abstraction, false | .Perspective, true | .Perspective, false => none
 
+/-- When a stored Fact was said: the supplied time, and unknown where the store filled in the time of storing. -/
+def saidAt : OccurrenceSource → Option OccurrenceSource
+  | .supplied => some .supplied
+  | .admissionTime => none
+
+/-- A reader is never told the time of storing as the time something was said. -/
+theorem storing_time_is_never_a_said_time (source : OccurrenceSource) :
+    saidAt source ≠ some .admissionTime := by
+  cases source <;> decide
+
+/-- The tool a conversation turn was typed in. -/
+inductive ConversationTool where
+  | claudeCode | codex | grok | unknown
+  deriving DecidableEq
+
+/-- What stands before the first slash of a conversation ID. -/
+inductive ConversationPrefix where
+  | claudeCode | codex | grok
+  /-- A name that `conversationTools` does not list. -/
+  | unlisted
+  /-- The ID has no slash. -/
+  | absent
+  deriving DecidableEq
+
+/-- The prefixes that name a tool, spelled as the conversation readers write them. -/
+def conversationTools : List String := ["claude-code", "codex", "grok"]
+
+/-- The tool a conversation ID names by its prefix. -/
+def conversationTool : ConversationPrefix → ConversationTool
+  | .claudeCode => .claudeCode
+  | .codex => .codex
+  | .grok => .grok
+  | .unlisted | .absent => .unknown
+
+/-- An ID without a prefix names no tool. -/
+theorem no_prefix_is_unknown : conversationTool .absent = .unknown := rfl
+
+/-- A prefix that is not listed names no tool, so a host's own IDs are never read as one of the listed tools. -/
+theorem unlisted_prefix_is_unknown : conversationTool .unlisted = .unknown := rfl
+
 /-- The greatest allowed future occurrence offset, in minutes relative to the admission clock. -/
 def futureOccurrenceMinutes : Nat := 5
 
