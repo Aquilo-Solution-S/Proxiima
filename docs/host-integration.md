@@ -989,7 +989,11 @@ supplies the stored owner, payload and occurrence time; display text and writer
 attribution do not establish ownership. A Fact carries its occurrence time,
 including a backdated observation. Single and batch reads preserve these fields.
 A search hit of a citing Fact names its cited object (`RemoteHit::citation`),
-as a local `core_search_memories` hit does. The extra-store transaction is separate from a Proxiima
+as a local `core_search_memories` hit does. Every search with a query that names
+no schema also excludes the conversation turns' schema (`exclude_schema_ids`),
+and a second question asks for the turns alone. An adapter passes the exclusion
+on and returns what the store answers of a turn: `RemoteHit::turn`, `copies`,
+`title` and `occurred_at`. The extra-store transaction is separate from a Proxiima
 `UnitOfWork`; use host-state participation when the change must be atomic with
 a Fact write.
 

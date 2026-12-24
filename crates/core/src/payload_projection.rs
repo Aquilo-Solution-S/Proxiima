@@ -22,11 +22,6 @@ pub struct PayloadDisplay {
     pub sketch: Option<String>,
     /// Declared filterable tags.
     pub tags: Vec<String>,
-    /// Named values a search hit shows beside the title, so a reader can
-    /// place the memory without a full read. Empty unless the schema offers some.
-    /// Each name once: a hit shows them as one object, which keeps the later
-    /// of two values under one name.
-    pub fields: Vec<(&'static str, String)>,
     /// The words of a conversation turn. `None` for every payload that is
     /// none; only core can build a [`TurnWords`](crate::TurnWords).
     pub turn: Option<crate::TurnWords>,

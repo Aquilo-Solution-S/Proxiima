@@ -174,10 +174,6 @@ impl PayloadProjection for UtteranceV1 {
             title,
             body: Some(self.text.clone()),
             sketch: Some(self.text.clone()),
-            fields: vec![
-                ("speaker", self.speaker.as_str().to_owned()),
-                ("conversation_id", self.conversation_id.clone()),
-            ],
             turn: Some(TurnWords {
                 speaker: self.speaker.clone(),
                 conversation_id: self.conversation_id.clone(),
@@ -219,13 +215,9 @@ mod projection_tests {
             text: "what the agent said".into(),
         }
         .display();
-        assert_eq!(
-            display.fields,
-            [
-                ("speaker", "agent".to_owned()),
-                ("conversation_id", "conversation".to_owned()),
-            ]
-        );
+        let words = display.turn.expect("a turn's words");
+        assert_eq!(words.speaker(), &Speaker::Agent);
+        assert_eq!(words.conversation_id(), "conversation");
     }
     #[test]
     fn title_is_the_first_line_cut_to_the_title_limit() {

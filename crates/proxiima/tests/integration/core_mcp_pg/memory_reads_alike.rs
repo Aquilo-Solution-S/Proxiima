@@ -175,16 +175,16 @@ async fn a_memory_reads_the_same_from_search_and_by_id() {
             )
             .await?,
         )?;
-        let utterance_hit = find(&facts_for("alikequestion").await?, "memories", &m_u).clone();
+        let asked = facts_for("alikequestion").await?;
+        let utterance_hit = find(&asked["conversations"], "turns", &m_u).clone();
         assert_eq!(utterance_hit["title"], question, "{utterance_hit}");
-        // #806: a turn's hit shows who spoke and in which conversation, as
-        // stored; a note, whose schema offers no fields, has no `fields`.
+        // A turn's hit shows who spoke and in which conversation in `turn`
+        // alone; neither schema offers `fields`.
+        assert_eq!(utterance_hit["turn"]["speaker"], "user", "{utterance_hit}");
         assert_eq!(
-            utterance_hit["fields"],
-            serde_json::json!({"speaker": "user", "conversation_id": "alike"}),
+            utterance_hit["turn"]["conversation_id"], "alike",
             "{utterance_hit}"
         );
-        assert_eq!(note_hit.get("fields"), None, "{note_hit}");
         let utterance_read = read(format!("proxiima://memory/{m_u}")).await?;
         assert_eq!(utterance_read["title"], question, "{utterance_read}");
 
@@ -433,11 +433,36 @@ async fn every_read_of_a_turn_carries_the_same_turn() {
             serde_json::json!({"query": "turnneedle", "mode": "lexical", "limit": 10}),
         )
         .await?;
+        let named = call(
+            "core_search_memories",
+            serde_json::json!({"query": "turnneedle", "mode": "lexical", "limit": 10,
+                "schema_id": "core/utterance-v1"}),
+        )
+        .await?;
         let listed = call(
             "core_search_memories",
             serde_json::json!({"order": "recency", "limit": 10}),
         )
         .await?;
+        let subjects: Vec<&str> = recorded
+            .iter()
+            .map(|(_, handle, _)| handle.as_str())
+            .chain([note.as_str()])
+            .collect();
+        let recalled = call(
+            "core_recall",
+            serde_json::json!({"question": "turnneedle", "subjects": subjects}),
+        )
+        .await?;
+        serde_json::from_value::<RecallOutput>(recalled.clone())?;
+        let sketched = |list: &serde_json::Value, handle: &str| -> serde_json::Value {
+            list.as_array()
+                .into_iter()
+                .flatten()
+                .find(|row| row["handle"] == handle)
+                .unwrap_or_else(|| panic!("{handle} in {list}"))
+                .clone()
+        };
         let ids = recorded
             .iter()
             .map(|(_, handle, _)| handle.as_str())
@@ -452,7 +477,16 @@ async fn every_read_of_a_turn_carries_the_same_turn() {
             let by_id = read(format!("proxiima://conversation?id={id}")).await?;
             let from = read(format!("proxiima://conversation?from={handle}")).await?;
             for (name, turn) in [
-                ("ranked", &find(&ranked, "memories", handle)["turn"]),
+                (
+                    "ranked",
+                    &find(&ranked["conversations"], "turns", handle)["turn"],
+                ),
+                ("named", &find(&named, "memories", handle)["turn"]),
+                (
+                    "recalled",
+                    &sketched(&recalled["conversations"]["turns"], handle)["turn"],
+                ),
+                ("subject", &sketched(&recalled["sketches"], handle)["turn"]),
                 ("listed", &find(&listed, "memories", handle)["turn"]),
                 ("by handle", &by_handle["turn"]),
                 ("batch", &find(&batch, "memories", handle)["turn"]),
@@ -467,6 +501,7 @@ async fn every_read_of_a_turn_carries_the_same_turn() {
             find(&ranked, "memories", &note),
             find(&listed, "memories", &note),
             find(&batch, "memories", &note),
+            &sketched(&recalled["sketches"], &note),
             &by_handle,
         ] {
             assert_eq!(row.get("turn"), None, "{row}");

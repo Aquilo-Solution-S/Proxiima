@@ -249,9 +249,10 @@ const AGENT_NOTE_V1: SchemaContract = SchemaContract {
     natural_key_columns: crate::NaturalKeyDeclaration::of::<crate::AgentNoteV1>(),
 };
 
-/// Utterances are a search surface with core's band set, and recall's
-/// question search leaves them out: a search naming their `schema_id`
-/// reads them.
+/// Utterances are a search surface with core's band set. Recall's question
+/// search leaves them out of its sketches: a recall and a search with a query
+/// answer the turns they match apart, in `conversations`, and a search naming
+/// their `schema_id` pages them.
 const UTTERANCE_V1: SchemaContract = SchemaContract {
     id: SchemaRef::new(SPIICE_ID, "utterance", 1),
     kind: PayloadKind::Fact,
@@ -270,8 +271,8 @@ const UTTERANCE_V1: SchemaContract = SchemaContract {
         substring: SubstringArm::MemoryFirstNestedLoop,
         recall: RecallSearch::LeftOut {
             why: "raw conversation turns are written in bulk and would fill recall's few \
-                  places before the notes and conclusions; core_search_memories with \
-                  this schema_id finds them",
+                  places before the notes and conclusions; core_recall and \
+                  core_search_memories answer them apart, in conversations",
         },
     },
     embedding: EmbeddingRecipe::Units(&[EmbedUnit::stored("embed_text", SLOT_DEFAULT)]),

@@ -9,7 +9,7 @@ use futures::future::BoxFuture;
 use proxiima::host::{
     OtherStores, OtherStoresError, OtherStoresService, ReadAt, RemoteAncestors,
     RemoteAncestorsPage, RemoteBody, RemoteEdge, RemoteGraphRead, RemoteHit, RemoteMemory,
-    RemoteRead, RemoteSearch, RemoteSearchResult, StoreCaller, StoreInfo,
+    RemoteRead, RemoteSearch, RemoteSearchResult, StoreCaller, StoreInfo, Turn, TurnCopy,
 };
 use proxiima::spiice::ResolvedMemorySpace;
 use proxiima::{Proxiima, SpiiceServices};
@@ -31,6 +31,8 @@ enum Entry {
     Erased,
     /// The store fails the read instead of answering it.
     Unavailable,
+    /// A turn, and what a search answers of it beside a memory's own fields.
+    Turn(Box<RemoteMemory>, Turn, Vec<TurnCopy>),
 }
 
 #[derive(Default)]
@@ -206,26 +208,30 @@ impl OtherStores for FakeStores {
                     .entries
                     .values()
                     .filter_map(|entry| match entry {
-                        Entry::Readable(memory) if remote_matches(memory, args) => {
-                            Some(RemoteHit {
-                                series: uuid::Uuid::nil(),
-                                is_current: true,
-                                handle: memory.handle,
-                                owner: memory.owner,
-                                writer: memory.writer,
-                                kind: memory.kind,
-                                schema_id: memory.schema_id.clone(),
-                                snippet: memory.body.clone(),
-                                created_at: memory.created_at,
-                                tags: memory.tags.clone(),
-                                body: args.include_body.then(|| RemoteBody {
-                                    text: memory.body.clone(),
-                                    truncated: false,
-                                }),
-                                citation: None,
-                            })
+                        Entry::Readable(memory) => Some((memory, None, Vec::new())),
+                        Entry::Turn(memory, turn, copies) => {
+                            Some((memory, Some(turn.clone()), copies.clone()))
                         }
                         _ => None,
+                    })
+                    .filter(|(memory, ..)| remote_matches(memory, args))
+                    .map(|(memory, turn, copies)| RemoteHit {
+                        owner: memory.owner,
+                        writer: memory.writer,
+                        kind: memory.kind,
+                        schema_id: memory.schema_id.clone(),
+                        snippet: memory.body.clone(),
+                        created_at: memory.created_at,
+                        tags: memory.tags.clone(),
+                        body: args.include_body.then(|| RemoteBody {
+                            text: memory.body.clone(),
+                            truncated: false,
+                        }),
+                        title: memory.title.clone(),
+                        occurred_at: memory.occurred_at,
+                        turn,
+                        copies,
+                        ..RemoteHit::fixture(memory.handle)
                     })
                     .collect();
                 (fake.delay, hits, fake.degraded_to_lexical)
@@ -266,6 +272,7 @@ impl OtherStores for FakeStores {
                     Some(Entry::Readable(memory))
                 }
                 Some(Entry::ReadableBy(..)) => Some(Entry::Denied),
+                Some(Entry::Turn(memory, ..)) => Some(Entry::Readable(memory)),
                 entry => entry,
             };
             Ok(match entry {
@@ -286,9 +293,10 @@ impl OtherStores for FakeStores {
                         .unwrap_or(memory),
                 }),
                 Some(Entry::Erased) => RemoteRead::Erased,
-                Some(Entry::Denied | Entry::ReadableBy(..) | Entry::Unavailable) | None => {
-                    RemoteRead::NotFound
-                }
+                Some(
+                    Entry::Denied | Entry::ReadableBy(..) | Entry::Unavailable | Entry::Turn(..),
+                )
+                | None => RemoteRead::NotFound,
             })
         })
     }
@@ -1084,6 +1092,190 @@ async fn search_fans_out_tags_stores_and_reports_the_slow_one_unanswered() {
     }
     .await;
     result.expect("search fan-out test failed");
+}
+
+/// A turn of another store, its words in the payload and not in the body.
+fn remote_turn(handle: Uuid, conversation: &str, text: &str) -> Box<RemoteMemory> {
+    Box::new(RemoteMemory {
+        schema_id: "core/utterance-v1".into(),
+        payload: serde_json::json!({
+            "speaker": "agent", "conversation_id": conversation, "text": text
+        }),
+        created_at: time::OffsetDateTime::UNIX_EPOCH + time::Duration::days(9),
+        ..*fact(handle, text)
+    })
+}
+
+/// Another store's turns stand apart as this store's do, each with the `turn`
+/// a read by handle shows and the copies its store joined. A store that sends
+/// no `turn` loses its turns and is named, and its notes stay, so a hit without
+/// `turn` is no turn, in a listing too.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one fixture: apart, named, listed, and an older store
+async fn another_stores_turns_stand_apart_and_carry_their_turn() {
+    let split_db = clone_split_core_db("proxiima_other_stores_turns")
+        .await
+        .expect("PG required for tests");
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+        let (note, turn, fork) = (remote_id(1, "n"), remote_id(1, "t"), remote_id(1, "f"));
+        let copies = vec![TurnCopy {
+            memory: fork,
+            conversation_id: "codex/far-fork".into(),
+        }];
+        let said: Turn = serde_json::from_value(serde_json::json!({
+            "speaker": "agent", "conversation_id": "codex/far", "tool": "codex",
+            "said_at": "1969-12-31T00:00:00Z"
+        }))?;
+        let fake = Arc::new(
+            FakeStores::default()
+                .with(1, note, Entry::Readable(fact(note, "a zebra note")))
+                .with(
+                    1,
+                    turn,
+                    Entry::Turn(
+                        remote_turn(turn, "codex/far", "a zebra turn"),
+                        said,
+                        copies.clone(),
+                    ),
+                )
+                .declares(1, "core/utterance-v1"),
+        );
+        let built = Proxiima::<AgentMemoryApp>::app()
+            .configure(|b| {
+                b.database_url(split_db.runtime_url())
+                    .store_number(0)
+                    .platform_database_url(split_db.platform_url())
+                    .owner(owner)
+                    .served_surface(proxiima_core::ServedSurface::All)
+                    .services(SpiiceServices::with(OtherStoresService::new(fake.clone())))
+            })
+            .build()
+            .await?;
+        let tools = built.host().core_mcp_tools();
+        let authz = space_authz(owner, vec![owner], Role::admin());
+        let call = |name: &'static str, args: serde_json::Value| {
+            call_test_model_tool(&tools, authz.clone(), owner, name, args)
+        };
+        let ids = |list: &serde_json::Value| -> std::collections::BTreeSet<String> {
+            list.as_array()
+                .expect("a list")
+                .iter()
+                .map(|hit| hit["memory"].as_str().expect("memory").to_owned())
+                .collect()
+        };
+        let set = |ids: &[&str]| -> std::collections::BTreeSet<String> {
+            ids.iter().map(|id| (*id).to_owned()).collect()
+        };
+        let (note, turn_id) = (note.to_string(), turn.to_string());
+        let local = call(
+            "core_record_utterance",
+            serde_json::json!({"speaker": "user", "conversation_id": "grok/near",
+                "text": "a zebra nearby"}),
+        )
+        .await?;
+        let local = local["handle"].as_str().ok_or("handle")?.to_owned();
+        let query = serde_json::json!({"query": "zebra", "mode": "lexical", "limit": 5});
+
+        let found = call("core_search_memories", query.clone()).await?;
+        assert_eq!(ids(&found["memories"]), set(&[&note]), "{found}");
+        assert_eq!(found["unanswered"], serde_json::json!([]), "{found}");
+        let turns = &found["conversations"]["turns"];
+        assert_eq!(ids(turns), set(&[&local, &turn_id]), "{found}");
+        let by_handle = read_test_model_resource(
+            &tools,
+            authz.clone(),
+            owner,
+            &format!("proxiima://memory/{turn_id}"),
+        )
+        .await?;
+        let far = turns
+            .as_array()
+            .and_then(|turns| turns.iter().find(|hit| hit["store"] == 1))
+            .ok_or("the far turn")?;
+        assert_eq!(far["turn"], by_handle["turn"], "{far}");
+        assert_eq!(far["turn"]["tool"], "codex", "{far}");
+        assert_eq!(far["occurred_at"], by_handle["occurred_at"], "{far}");
+        assert_eq!(far["title"], by_handle["title"], "{far}");
+        assert_eq!(far["copies"], serde_json::json!(copies), "{far}");
+        // Two questions to the store: the memories without the turns, then
+        // the turns alone.
+        let mut asked: Vec<_> = fake
+            .searches()
+            .into_iter()
+            .map(|(_, request)| (request.schema_id, request.exclude_schema_ids, request.limit))
+            .collect();
+        asked.sort();
+        let turns_schema = "core/utterance-v1".to_owned();
+        assert_eq!(
+            asked,
+            [
+                (None, vec![turns_schema.clone()], 5),
+                (Some(turns_schema.clone()), Vec::new(), 20)
+            ]
+        );
+
+        // Named, and in a listing, they stand among the memories, each with
+        // its `turn`; the note has none.
+        let mut named = query.clone();
+        named["schema_id"] = serde_json::json!(turns_schema);
+        let named = call("core_search_memories", named).await?;
+        assert_eq!(ids(&named["memories"]), set(&[&local, &turn_id]), "{named}");
+        let listed = call(
+            "core_search_memories",
+            serde_json::json!({"order": "recency", "limit": 50}),
+        )
+        .await?;
+        let everything = set(&[&local, &note, &turn_id]);
+        assert_eq!(ids(&listed["memories"]), everything, "{listed}");
+        for page in [&named, &listed] {
+            for hit in page["memories"].as_array().ok_or("memories")? {
+                let is_turn = hit["schema_id"] == "core/utterance-v1";
+                assert_eq!(hit.get("turn").is_some(), is_turn, "{hit}");
+            }
+        }
+
+        // A server from before `turn` sends the turn without it.
+        fake.put(
+            1,
+            turn,
+            Entry::Readable(remote_turn(turn, "codex/far", "a zebra turn")),
+        );
+        for (request, notes, kept) in [
+            (query.clone(), set(&[&note]), Some(set(&[&local]))),
+            (
+                serde_json::json!({"order": "recency", "limit": 50}),
+                set(&[&local, &note]),
+                None,
+            ),
+        ] {
+            let answer = call("core_search_memories", request).await?;
+            assert!(!answer.to_string().contains(&turn_id), "{answer}");
+            assert_eq!(answer["unanswered"][0]["store"], 1, "{answer}");
+            assert_eq!(answer["unanswered"].as_array().map(Vec::len), Some(1));
+            assert_eq!(ids(&answer["memories"]), notes, "{answer}");
+            let turns = answer
+                .get("conversations")
+                .map(|apart| ids(&apart["turns"]));
+            assert_eq!(turns, kept, "{answer}");
+        }
+
+        // Asked alone, the other store answers in the same two lists.
+        let mut alone = query;
+        alone["stores"] = serde_json::json!([1]);
+        let alone = call("core_search_memories", alone).await?;
+        assert_eq!(ids(&alone["memories"]), set(&[&note]), "{alone}");
+        assert_eq!(
+            alone["conversations"]["turns"],
+            serde_json::json!([]),
+            "{alone}"
+        );
+
+        built.shutdown().await;
+        Ok(())
+    }
+    .await;
+    result.expect("another store's turns stand apart");
 }
 
 /// A listing that skips its newest rows is a window over this store, as a

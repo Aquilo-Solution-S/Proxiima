@@ -15,6 +15,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::catalog::core_tools::memory_spaces::ResolvedMemorySpace;
+use crate::catalog::core_tools::turn::{Turn, TurnCopy};
 use crate::verbs::query::{EntityKind, SearchMode, SearchOrder, SupersessionStatus, TagMatch};
 use crate::{AuthzContext, EdgeKind, OwnerId, SchemaVersion, WriterAttribution};
 
@@ -157,7 +158,8 @@ pub struct RemoteSearch {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RemoteSearchResult {
     pub hits: Vec<RemoteHit>,
-    /// One-hop edges, each touching one of `hits`; empty unless requested.
+    /// One-hop edges, each touching one of `hits` or a copy it names; empty
+    /// unless requested.
     pub neighbor_edges: Vec<RemoteEdge>,
     pub degraded_to_lexical: bool,
 }
@@ -190,6 +192,44 @@ pub struct RemoteHit {
     pub tags: Vec<String>,
     /// The object the hit cites, when it is a Fact that cites one.
     pub citation: Option<crate::verbs::query::FactCitationReadback>,
+    pub title: Option<String>,
+    /// When the observation occurred, as [`RemoteMemory::occurred_at`].
+    pub occurred_at: Option<time::OffsetDateTime>,
+    /// Who said a conversation turn, where, with which tool and when. A hit
+    /// of schema `core/utterance-v1` without it is left out of the answer and
+    /// its store reported as unanswered.
+    pub turn: Option<Turn>,
+    /// The other turns that store this turn's message, as the store joined
+    /// them.
+    pub copies: Vec<TurnCopy>,
+}
+
+impl RemoteHit {
+    /// A Fact of its own one-version series, for tests that need a valid hit
+    /// and name only the fields they care about.
+    #[cfg(any(test, feature = "testkit"))]
+    #[must_use]
+    pub fn fixture(handle: Uuid) -> Self {
+        let memory = RemoteMemory::fixture(handle);
+        Self {
+            handle,
+            series: memory.series,
+            is_current: true,
+            owner: memory.owner,
+            writer: memory.writer,
+            kind: memory.kind,
+            schema_id: memory.schema_id,
+            snippet: memory.body,
+            body: None,
+            created_at: memory.created_at,
+            tags: memory.tags,
+            citation: None,
+            title: memory.title,
+            occurred_at: memory.occurred_at,
+            turn: None,
+            copies: Vec::new(),
+        }
+    }
 }
 
 /// One remote memory, as read.
@@ -519,6 +559,11 @@ pub trait OtherStores: Send + Sync {
     /// `exclude_schema_ids`, `include_body`, `body_max_chars` and
     /// `neighbor_edges`, must be honored or refused with
     /// [`OtherStoresError::UnsupportedSearch`]; never retry a weaker request.
+    ///
+    /// Every question with a query that names no schema also excludes the
+    /// schema of the conversation turns, and a second question asks for that
+    /// schema alone. An adapter passes the exclusion on, and returns `turn`
+    /// and `copies` of each turn as the store answers them.
     fn search<'a>(
         &'a self,
         caller: StoreCaller<'a>,

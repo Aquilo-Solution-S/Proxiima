@@ -142,7 +142,6 @@ fn stores_require_numbers_in_the_store_number_range() {
 #[test]
 fn another_stores_hit_names_the_owner_its_store_reported() {
     use crate::storage_ports::other_stores::RemoteHit;
-    use crate::verbs::query::EntityKind;
 
     let owner = crate::OwnerId::new(uuid::Uuid::from_u128(7));
     let hit = super::remote_hit_output(
@@ -150,19 +149,8 @@ fn another_stores_hit_names_the_owner_its_store_reported() {
         RemoteHit {
             series: uuid::Uuid::from_u128(9),
             is_current: false,
-            handle: crate::new_memory_uuid(1),
             owner,
-            writer: crate::WriterAttribution {
-                by: uuid::Uuid::from_u128(3),
-                via: None,
-            },
-            kind: EntityKind::Fact,
-            schema_id: "remote/note".into(),
-            snippet: "stored remote note".into(),
-            created_at: time::OffsetDateTime::UNIX_EPOCH,
-            tags: Vec::new(),
-            body: None,
-            citation: None,
+            ..RemoteHit::fixture(crate::new_memory_uuid(1))
         },
         false,
         crate::MAX_TEXT_CAP_CHARS,
@@ -220,18 +208,8 @@ fn local_and_remote_search_outputs_keep_the_recorded_writer() {
         let remote = super::remote_hit_output(
             store,
             RemoteHit {
-                series: uuid::Uuid::nil(),
-                is_current: true,
-                handle: crate::new_memory_uuid(store),
-                owner: crate::OwnerId::new(uuid::Uuid::from_u128(2)),
                 writer,
-                kind: EntityKind::Fact,
-                schema_id: "remote/note".into(),
-                snippet: "stored remote note".into(),
-                created_at: time::OffsetDateTime::UNIX_EPOCH,
-                tags: Vec::new(),
-                body: None,
-                citation: None,
+                ..RemoteHit::fixture(crate::new_memory_uuid(store))
             },
             false,
             crate::MAX_TEXT_CAP_CHARS,
@@ -291,18 +269,8 @@ fn a_citing_hit_names_its_cited_object_and_an_uncited_hit_has_no_citation() {
         super::remote_hit_output(
             1,
             RemoteHit {
-                series: uuid::Uuid::nil(),
-                is_current: true,
-                handle: crate::new_memory_uuid(1),
-                owner: crate::OwnerId::new(uuid::Uuid::from_u128(2)),
-                writer,
-                kind: EntityKind::Fact,
-                schema_id: "remote/note".into(),
-                snippet: "stored remote note".into(),
-                created_at: time::OffsetDateTime::UNIX_EPOCH,
-                tags: Vec::new(),
-                body: None,
                 citation,
+                ..RemoteHit::fixture(crate::new_memory_uuid(1))
             },
             false,
             crate::MAX_TEXT_CAP_CHARS,
@@ -371,7 +339,6 @@ fn note_payload(title: &str) -> crate::MemoryGraphPayloadRow {
         tags: Some(Vec::new()),
         title: Some(title.into()),
         body: None,
-        fields: Vec::new(),
         turn: None,
     }
 }
@@ -384,41 +351,6 @@ fn a_hit_whose_snippet_differs_from_its_title_carries_the_title() {
     assert_eq!(hit.output.title.as_deref(), Some(title));
     assert_eq!(hit.output.snippet, snippet);
     assert_ne!(hit.output.snippet, title);
-}
-
-#[test]
-fn a_hit_shows_the_fields_its_payload_offers() {
-    let payload = crate::MemoryGraphPayloadRow {
-        fields: vec![
-            ("speaker", "user".into()),
-            ("conversation_id", "conversation".into()),
-        ],
-        ..note_payload("what the person said")
-    };
-    let wire = serde_json::to_value(ranked_note_hit(&payload, "said").output).expect("wire");
-    assert_eq!(
-        wire["fields"],
-        serde_json::json!({"speaker": "user", "conversation_id": "conversation"}),
-        "{wire}"
-    );
-}
-
-#[test]
-fn a_hit_of_a_schema_that_offers_no_fields_has_no_fields_member() {
-    let wire =
-        serde_json::to_value(ranked_note_hit(&note_payload("note"), "note").output).expect("wire");
-    assert_eq!(wire.get("fields"), None, "{wire}");
-}
-
-#[test]
-fn search_output_schema_documents_the_optional_fields() {
-    let schema = crate::catalog::schema::mcp_output_schema::<super::SearchMemoryOutput>()
-        .expect("search output schema");
-    let fields = &schema["properties"]["fields"];
-    assert_eq!(fields["type"], "object", "{schema}");
-    assert_eq!(fields["additionalProperties"]["type"], "string", "{schema}");
-    let required = schema["required"].as_array().expect("required fields");
-    assert!(!required.contains(&serde_json::json!("fields")), "{schema}");
 }
 
 #[test]
@@ -1202,6 +1134,12 @@ async fn continuation_reuses_first_page_query_vectors_despite_provider_variation
         assert_eq!(recorded.len(), 4, "2 statements on page 1 + 2 on page 2");
         assert_eq!(recorded[0], recorded[2]);
         assert_eq!(recorded[1], recorded[3]);
+        let turns = read_split.searched_turns.lock().unwrap();
+        assert_eq!(
+            *turns,
+            recorded[..2],
+            "page 1 alone asks for the turns, by the same vectors"
+        );
     }
 
     // 3. A forged/unknown server-side plan handle fails closed even when the
@@ -1722,6 +1660,7 @@ fn ranked_row(owner: u128, id: u128, score: f32) -> super::RankedMemoryOutput {
             None,
             None,
         ),
+        turn_text: None,
     }
 }
 
@@ -2463,7 +2402,7 @@ mod other_stores {
     use futures::future::BoxFuture;
 
     use super::super::{
-        MemoryKind, SearchMemoriesMode, SearchMemoriesOutput, SearchMemoriesSupersession,
+        MemoryKind, Page, SearchMemoriesMode, SearchMemoriesOutput, SearchMemoriesSupersession,
         SearchMemoriesTool, SearchMemoryOutput, SearchRanking, UnansweredStore,
         caller_input_schema, merge_store_hits,
     };
@@ -2494,7 +2433,6 @@ mod other_stores {
             occurred_at: Some(time::OffsetDateTime::UNIX_EPOCH),
             snippet: String::new(),
             title: None,
-            fields: std::collections::BTreeMap::new(),
             score: 1.0,
             lexical_score: 1.0,
             similarity_score: 0.0,
@@ -2503,26 +2441,40 @@ mod other_stores {
             body_truncated: None,
             store: None,
             citation: None,
+            copies: Vec::new(),
         }
     }
 
     fn remote_hit(store: u16) -> RemoteHit {
+        RemoteHit::fixture(crate::new_memory_uuid(store))
+    }
+
+    /// A turn of another store, with `copies` that its store joined.
+    fn remote_turn(store: u16, copies: usize) -> RemoteHit {
         RemoteHit {
-            series: uuid::Uuid::nil(),
-            is_current: true,
-            handle: crate::new_memory_uuid(store),
-            owner: crate::OwnerId::new(uuid::Uuid::from_u128(2)),
-            writer: crate::WriterAttribution {
-                by: uuid::Uuid::from_u128(20),
-                via: Some(uuid::Uuid::from_u128(21)),
-            },
-            kind: EntityKind::Fact,
-            schema_id: "remote/note".into(),
-            snippet: String::new(),
-            created_at: time::OffsetDateTime::UNIX_EPOCH,
-            tags: Vec::new(),
-            body: None,
-            citation: None,
+            schema_id: "core/utterance-v1".into(),
+            turn: Some(crate::catalog::core_tools::turn::Turn {
+                speaker: crate::Speaker::User,
+                conversation_id: "codex/far".into(),
+                tool: Some("codex".into()),
+                said_at: None,
+            }),
+            copies: (0..copies)
+                .map(|fork| crate::catalog::core_tools::turn::TurnCopy {
+                    memory: crate::new_memory_uuid(store),
+                    conversation_id: format!("codex/fork-{fork}"),
+                })
+                .collect(),
+            ..remote_hit(store)
+        }
+    }
+
+    fn page_of(mut output: SearchMemoriesOutput) -> Page {
+        let memories = std::mem::take(&mut output.memories);
+        Page {
+            memories: memories.into_iter().map(super::super::Hit::new).collect(),
+            turns: None,
+            output,
         }
     }
 
@@ -2560,20 +2512,21 @@ mod other_stores {
             crm[0].handle.to_string(),
             local[1].memory.clone(),
         ];
-        let mut output = SearchMemoriesOutput {
+        let mut page = page_of(SearchMemoriesOutput {
             mode: Some(SearchMode::Lexical),
             degraded_to_lexical: false,
             ranking: SearchRanking::Score,
             memories: local,
+            conversations: None,
             neighbor_edges: Vec::new(),
             next_cursor: None,
             has_more: false,
             unanswered: None,
             inventory_unanswered: None,
             unsearched_spaces: Vec::new(),
-        };
+        });
         merge_store_hits(
-            &mut output,
+            &mut page,
             vec![
                 (
                     1,
@@ -2592,13 +2545,10 @@ mod other_stores {
                     },
                 ),
             ],
-            vec![UnansweredStore {
-                store: 3,
-                why: "deadline has elapsed".into(),
-            }],
             &remote_request(4, SearchOrder::Relevance),
             0,
         );
+        let output = page.finish();
         let order: Vec<&str> = output
             .memories
             .iter()
@@ -2608,13 +2558,6 @@ mod other_stores {
         assert_eq!(order, expected);
         assert!(output.memories.iter().all(|hit| hit.store.is_some()));
         assert_eq!(output.ranking, SearchRanking::Rank);
-        assert_eq!(
-            output.unanswered,
-            Some(vec![UnansweredStore {
-                store: 3,
-                why: "deadline has elapsed".into(),
-            }])
-        );
     }
 
     #[test]
@@ -2633,20 +2576,21 @@ mod other_stores {
             local[0].memory.clone(),
             wiki[1].handle.to_string(),
         ];
-        let mut output = SearchMemoriesOutput {
+        let mut page = page_of(SearchMemoriesOutput {
             mode: Some(SearchMode::Hybrid),
             degraded_to_lexical: true,
             ranking: SearchRanking::Score,
             memories: local,
+            conversations: None,
             neighbor_edges: Vec::new(),
             next_cursor: Some("opaque-local-cursor".into()),
             has_more: true,
             unanswered: None,
             inventory_unanswered: None,
             unsearched_spaces: Vec::new(),
-        };
+        });
         merge_store_hits(
-            &mut output,
+            &mut page,
             vec![
                 (
                     1,
@@ -2665,10 +2609,10 @@ mod other_stores {
                     },
                 ),
             ],
-            Vec::new(),
             &remote_request(4, SearchOrder::Recency),
             0,
         );
+        let output = page.finish();
         assert_eq!(
             output
                 .memories
@@ -2690,10 +2634,11 @@ mod other_stores {
         let mut remote = remote_hit(1);
         remote.created_at = local.created_at + time::Duration::seconds(1);
         let remote_id = remote.handle;
-        let mut output = SearchMemoriesOutput {
+        let mut page = page_of(SearchMemoriesOutput {
             mode: Some(SearchMode::Lexical),
             degraded_to_lexical: false,
             ranking: SearchRanking::Score,
+            conversations: None,
             neighbor_edges: vec![super::super::NeighborEdge {
                 source: local.memory.clone(),
                 target: crate::new_memory_uuid(0).to_string(),
@@ -2705,9 +2650,9 @@ mod other_stores {
             unanswered: None,
             inventory_unanswered: None,
             unsearched_spaces: Vec::new(),
-        };
+        });
         merge_store_hits(
-            &mut output,
+            &mut page,
             vec![(
                 1,
                 RemoteSearchResult {
@@ -2716,10 +2661,10 @@ mod other_stores {
                     neighbor_edges: Vec::new(),
                 },
             )],
-            Vec::new(),
             &remote_request(1, SearchOrder::Recency),
             0,
         );
+        let output = page.finish();
         assert_eq!(output.memories[0].memory_id, remote_id);
         assert!(output.neighbor_edges.is_empty());
         assert_eq!(output.next_cursor.as_deref(), Some("local-cursor"));
@@ -2754,6 +2699,7 @@ mod other_stores {
                 page.push(target);
             }
             let prior_present = row["in"][2].as_bool().unwrap() && !page.is_empty();
+            let page = page.into_iter().map(|hit| hit.memory).collect();
             super::super::retain_surviving_neighbor_edges(&page, &mut edges);
             let expected = usize::from(prior_present) + usize::from(row["out"].as_bool().unwrap());
             assert_eq!(edges.len(), expected, "{row}");
@@ -2799,7 +2745,22 @@ mod other_stores {
             args: &'a RemoteSearch,
         ) -> BoxFuture<'a, Result<RemoteSearchResult, OtherStoresError>> {
             self.requests.lock().unwrap().push(args.clone());
-            Box::pin(async { self.reply.clone() })
+            Box::pin(async {
+                self.reply.clone().map(|mut reply| {
+                    reply
+                        .hits
+                        .retain(|hit| !args.exclude_schema_ids.contains(&hit.schema_id));
+                    let mut found = Vec::new();
+                    for hit in &reply.hits {
+                        found.push(hit.handle);
+                        found.extend(hit.copies.iter().map(|copy| copy.memory));
+                    }
+                    reply
+                        .neighbor_edges
+                        .retain(|edge| found.iter().any(|memory| edge.touches(*memory)));
+                    reply
+                })
+            })
         }
         fn read<'a>(
             &'a self,
@@ -2928,13 +2889,15 @@ mod other_stores {
         request.spaces = vec![group_key.clone(), "current".into(), own.to_string()];
         SearchMemoriesTool::call(ctx, request).await.unwrap();
         let requests = port.requests.lock().unwrap();
-        assert_eq!(requests.len(), 1);
-        let asked: Vec<_> = requests[0]
-            .spaces
-            .iter()
-            .map(|space| (space.key.as_str(), space.owner))
-            .collect();
-        assert_eq!(asked, [(group_key.as_str(), group), ("current", own)]);
+        assert_eq!(requests.len(), 2, "the memories, and the turns apart");
+        for request in requests.iter() {
+            let asked: Vec<_> = request
+                .spaces
+                .iter()
+                .map(|space| (space.key.as_str(), space.owner))
+                .collect();
+            assert_eq!(asked, [(group_key.as_str(), group), ("current", own)]);
+        }
     }
 
     /// A host that resolves a space's Owner to another Owner changes what a
@@ -3198,22 +3161,84 @@ mod other_stores {
         assert_eq!(output.memories[0].body_truncated, None);
     }
 
-    /// Another store reports no payload display, so its hit has no `fields`,
-    /// as it has no `title`, and the search still answers it.
+    /// The turns are left out of the question for the memories once, and
+    /// never as one name more than a store accepts. Where the caller's own
+    /// list is full, the answer leaves them out instead and names the store,
+    /// whose memories may have lost their places to them.
     #[tokio::test]
-    async fn another_stores_hit_has_no_fields() {
-        let port = Arc::new(CapturingStore::new(Ok(RemoteSearchResult {
-            hits: vec![remote_hit(1)],
-            degraded_to_lexical: false,
-            neighbor_edges: Vec::new(),
-        })));
-        let output =
-            SearchMemoriesTool::call(remote_ctx(&port), remote_args(SearchMemoriesMode::Lexical))
+    async fn another_store_is_asked_within_the_exclusion_limit() {
+        let turns = || "core/utterance-v1".to_owned();
+        let full: Vec<String> = (0..super::super::MAX_EXCLUDED_SCHEMA_IDS)
+            .map(|index| format!("remote/kind-{index}"))
+            .collect();
+        for (named, asked, apart, whole) in [
+            (Vec::new(), vec![vec![turns()], Vec::new()], true, true),
+            (vec![turns()], vec![vec![turns()]], false, true),
+            (full.clone(), vec![full.clone(), full], true, false),
+        ] {
+            let turn = remote_turn(1, 0);
+            let port = Arc::new(CapturingStore::new(Ok(RemoteSearchResult {
+                hits: vec![turn.clone()],
+                degraded_to_lexical: false,
+                neighbor_edges: Vec::new(),
+            })));
+            let mut request = remote_args(SearchMemoriesMode::Lexical);
+            request.exclude_schema_ids = named;
+            let output = SearchMemoriesTool::call(remote_ctx(&port), request)
                 .await
-                .expect("another store's hit is answered");
-        let wire = serde_json::to_value(&output.memories[0]).expect("wire output");
-        assert_eq!(wire["store"], serde_json::json!(1), "{wire}");
-        assert_eq!(wire.get("fields"), None, "{wire}");
+                .expect("the search is answered");
+            let sent = port.requests.lock().unwrap();
+            let sent: Vec<_> = sent
+                .iter()
+                .map(|request| request.exclude_schema_ids.clone())
+                .collect();
+            assert_eq!(sent, asked);
+            assert_eq!(
+                output.unanswered.map(|stores| stores.is_empty()),
+                Some(whole)
+            );
+            if apart {
+                assert!(output.memories.is_empty());
+                let turns = output.conversations.expect("the turns stand apart").turns;
+                assert_eq!(turns.len(), 1);
+                assert_eq!(turns[0].memory_id, turn.handle);
+            }
+        }
+    }
+
+    /// The copies another store joined are listed, a link of one belongs to
+    /// the answer, and they count among the rows that store read.
+    #[tokio::test]
+    async fn the_copies_another_store_joined_count_as_its_turns() {
+        // A `limit` of one reads four rows of the turns.
+        for (copies, more) in [(2, false), (3, true)] {
+            let turn = remote_turn(1, copies);
+            let edge = RemoteEdge {
+                source: crate::new_memory_uuid(1),
+                target: RemoteEdgeTarget::Visible(turn.copies[1].memory),
+                kind: crate::EdgeKind::Origin,
+            };
+            let port = Arc::new(CapturingStore::new(Ok(RemoteSearchResult {
+                hits: vec![turn.clone()],
+                degraded_to_lexical: false,
+                neighbor_edges: vec![edge],
+            })));
+            let mut request = remote_args(SearchMemoriesMode::Lexical);
+            request.limit = 1;
+            request.neighbor_edges = crate::NeighborEdges::Structural;
+            let output = SearchMemoriesTool::call(remote_ctx(&port), request)
+                .await
+                .expect("the search is answered");
+            let turns = output.conversations.expect("the turns stand apart");
+            assert_eq!(turns.turns[0].copies, turn.copies);
+            assert_eq!(turns.has_more, more, "{copies} copies");
+            assert_eq!(output.unanswered, Some(Vec::new()));
+            assert_eq!(output.neighbor_edges.len(), 1);
+            assert_eq!(
+                output.neighbor_edges[0].target,
+                turn.copies[1].memory.to_string()
+            );
+        }
     }
 
     #[test]
@@ -3228,24 +3253,25 @@ mod other_stores {
                 target,
                 kind: crate::EdgeKind::Reference,
             };
-            let mut output = SearchMemoriesOutput {
+            let mut page = page_of(SearchMemoriesOutput {
                 mode: Some(SearchMode::Lexical),
                 degraded_to_lexical: false,
                 ranking: SearchRanking::Score,
                 memories: vec![local],
+                conversations: None,
                 neighbor_edges: Vec::new(),
                 next_cursor: None,
                 has_more: false,
                 unanswered: None,
                 inventory_unanswered: None,
                 unsearched_spaces: Vec::new(),
-            };
+            });
             let request = RemoteSearch {
                 neighbor_edges,
                 ..remote_request(2, SearchOrder::Relevance)
             };
             merge_store_hits(
-                &mut output,
+                &mut page,
                 vec![(
                     1,
                     RemoteSearchResult {
@@ -3259,10 +3285,10 @@ mod other_stores {
                         ],
                     },
                 )],
-                Vec::new(),
                 &request,
                 0,
             );
+            let output = page.finish();
             let mut kept: Vec<_> = output.memories.iter().map(|hit| hit.memory_id).collect();
             let mut expected_kept = vec![local_id, first_id];
             kept.sort_unstable();
@@ -3341,7 +3367,8 @@ mod other_stores {
             }
             assert!(result.degraded_to_lexical);
             assert_eq!(result.unanswered, Some(Vec::new()));
-            assert_eq!(port.requests.lock().unwrap().len(), 1);
+            // The memories, and the turns apart.
+            assert_eq!(port.requests.lock().unwrap().len(), 2);
         }
     }
 
@@ -4055,7 +4082,7 @@ fn mixed_recency_full_page_uses_last_emitted_row_instead_of_older_resume_frontie
         || None,
     );
     assert_eq!(page1.len(), 1);
-    assert_eq!(page1[0].memory_id.as_u128(), 100);
+    assert_eq!(page1[0].shown().memory_id.as_u128(), 100);
     assert!(has_more1);
     assert_eq!(
         recency_cursor(cursor1.clone()),
@@ -4080,7 +4107,7 @@ fn mixed_recency_full_page_uses_last_emitted_row_instead_of_older_resume_frontie
         || None,
     );
     assert_eq!(page2.len(), 1);
-    assert_eq!(page2[0].memory_id.as_u128(), 90);
+    assert_eq!(page2[0].shown().memory_id.as_u128(), 90);
     assert!(
         has_more2,
         "older degraded statement still has unscanned rows"
@@ -4127,7 +4154,7 @@ fn mixed_recency_full_page_uses_last_emitted_row_instead_of_older_resume_frontie
         || None,
     );
     assert_eq!(page4.len(), 1);
-    assert_eq!(page4[0].memory_id.as_u128(), 70);
+    assert_eq!(page4[0].shown().memory_id.as_u128(), 70);
     assert!(!has_more4);
     assert!(cursor4.is_none());
 }

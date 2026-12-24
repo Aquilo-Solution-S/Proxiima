@@ -147,21 +147,9 @@ impl proxiima::host::OtherStores for ForwardTo {
                         .parse()
                         .ok()?;
                     Some(proxiima::host::RemoteHit {
-                        series: uuid::Uuid::nil(),
-                        is_current: true,
-                        handle,
                         owner: self.owner,
-                        writer: proxiima_core::WriterAttribution {
-                            by: self.owner.into_inner(),
-                            via: None,
-                        },
-                        kind: proxiima_core::verbs::query::EntityKind::Fact,
-                        schema_id: "core/fact".into(),
                         snippet: hit.to_string(),
-                        created_at: time::OffsetDateTime::UNIX_EPOCH,
-                        tags: Vec::new(),
-                        body: None,
-                        citation: None,
+                        ..proxiima::host::RemoteHit::fixture(handle)
                     })
                 })
                 .collect();

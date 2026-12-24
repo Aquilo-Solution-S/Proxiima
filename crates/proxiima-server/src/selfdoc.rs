@@ -243,7 +243,10 @@ pub fn build_instructions(
              Abstraction over the Facts it rests on;",
         );
     }
-    out.push_str(" when a memory shaped your answer, say so in one line. ");
+    out.push_str(
+        " when a memory shaped your answer, say so in one line; for words from another \
+         tool, name the tool and day if known. ",
+    );
 
     out.push_str(
         "Memory has three layers: Facts (observations), Abstractions (conclusions over Facts or \
@@ -363,6 +366,7 @@ pub fn how_to_markdown(
     push_consolidating(&mut out, s);
     push_reading(&mut out, s);
     push_tiered_recall(&mut out, s);
+    push_conversations(&mut out, s);
     push_search_arguments(&mut out, s);
     push_forgetting(&mut out, s);
     push_upload(&mut out, s, advertised_tools);
@@ -966,12 +970,10 @@ fn push_reading(out: &mut String, s: Surface) {
     out.push_str("## Reading: which surface first\n\n");
     let mut n = 1u8;
     if s.recall {
-        let turns = if s.search {
-            " Its question search leaves out schemas declared out of recall, among them raw \
-             conversation turns: `core_search_memories` with their `schema_id` finds those."
+        let search_first = if s.search {
+            " A sketch is cut short: search before you rely on one."
         } else {
-            " Its question search leaves out schemas declared out of recall, among them raw \
-             conversation turns."
+            ""
         };
         let _ = writeln!(
             out,
@@ -979,14 +981,19 @@ fn push_reading(out: &mut String, s: Surface) {
              Perspectives, and Active or InProgress Goals come from the selected space (default `current`, \
              echoed in `space`), while each sketch's `space` names its own home. This is how \
              Self is retrieved. When question matches fill the packet, the first eligible \
-             Goal motivated by a supplied current Perspective takes the last question slot.{turns}"
+             Goal motivated by a supplied current Perspective takes the last question slot. \
+             Conversation turns that match the question stand apart in `conversations`: the \
+             best few, newest first.{search_first}"
         );
         n += 1;
     }
     if s.search {
         let _ = writeln!(
             out,
-            "{n}. `core_search_memories` — precision search (tags/schema/words); neighbors default off."
+            "{n}. `core_search_memories` — precision search (tags/schema/words); neighbors default off. \
+             With a `query`, conversation turns stand apart in `conversations.turns` and take no \
+             memory's place; `schema_id: \"core/utterance-v1\"` pages them in `memories`, and a \
+             listing keeps them there."
         );
         n += 1;
     }
@@ -1003,8 +1010,8 @@ fn push_reading(out: &mut String, s: Surface) {
             out,
             "{n}. `proxiima://conversation?from=<memory>` — one conversation's turns in the \
              order they were said, from that turn on; `?id=<conversation_id>` starts at the \
-             beginning (percent-encode `&` and `%`). Each turn's `turn` names the speaker, the \
-             `tool` and `said_at`; `null` means not known. Follow `next_cursor` as `cursor`."
+             beginning (percent-encode `&` and `%`). Read on from a hit when the answer is beside \
+             it. Follow `next_cursor` as `cursor`."
         );
         n += 1;
     }
@@ -1139,6 +1146,34 @@ fn push_tiered_recall(out: &mut String, s: Surface) {
              says when; its Facts say which release moved and who decided.\n\n"
         );
     }
+}
+
+fn push_conversations(out: &mut String, s: Surface) {
+    let reads = match (s.search, s.recall) {
+        (true, true) => "A `core_search_memories` with a `query` and a `core_recall` answer",
+        (true, false) => "A `core_search_memories` with a `query` answers",
+        (false, true) => "A `core_recall` answers",
+        (false, false) => return,
+    };
+    let _ = write!(
+        out,
+        "## What was said in another tool\n\n\
+         {reads} the conversation turns that match in `conversations.turns`, apart from the \
+         memories. A turn's `turn` holds its `speaker`, its `conversation_id`, the `tool` it was \
+         said in and the time it was said, `said_at`; `null` means not known. An answer drawn \
+         from a turn names the tool and the day: \"You told Codex on 16 December that …\". Where \
+         one of them is not known, say what is known and leave the other out; `created_at` is \
+         only when the turn was stored, and so is `occurred_at` where `said_at` is `null`. When \
+         turns disagree, the one with the latest `said_at` \
+         holds. `copies` names the other turns that store the same message."
+    );
+    if s.conversation {
+        out.push_str(
+            " The answer can stand beside the turn that matched: read on from it with \
+             `proxiima://conversation?from=<memory>`.",
+        );
+    }
+    out.push_str("\n\n");
 }
 
 fn push_forgetting(out: &mut String, s: Surface) {
@@ -1306,6 +1341,7 @@ mod tests {
             protocol_resource::MEMORY_RETRACTED_GROUNDS,
             protocol_resource::MEMORY_LINEAGE,
             protocol_resource::MEMORY_IMPACT,
+            protocol_resource::CONVERSATION,
             protocol_resource::GOALS,
             protocol_resource::GOAL,
             protocol_resource::GOAL_SURROUNDINGS,
@@ -1742,7 +1778,7 @@ mod tests {
             "Proxiima is the user's memory, shared by all their agents. Use it without being asked:"
         ));
         let loop_end = instructions
-            .find("say so in one line.")
+            .find("name the tool and the day.")
             .expect("the loop's last step");
         assert!(loop_end < instructions.find("three layers").expect("the structure"));
     }
