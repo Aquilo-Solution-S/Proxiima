@@ -56,6 +56,10 @@ decides on:
   not. Credentials in known formats, and values named as a password, secret,
   token or key, are replaced by their kind before a turn leaves the machine;
   a password written in prose is not found.
+- **What it looks like first:** `preview` shows the next turns as they
+  would be stored, and where in them something was replaced. It sends
+  nothing and needs no sign-in. A program gets the same, and the counts of
+  `scan` and the state of `status`, as JSON with `--json`.
 - **Where it goes:** the person's own space, as Facts of `core/utterance-v1`.
   `core_recall`'s question search leaves them out; `core_search_memories`
   with `schema_id: "core/utterance-v1"` finds them.

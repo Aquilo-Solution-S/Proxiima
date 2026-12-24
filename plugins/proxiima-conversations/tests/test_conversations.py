@@ -956,12 +956,10 @@ class Calls(unittest.TestCase):
     def test_a_batch_call_whose_byte_limit_is_not_said_is_named_once_and_writes_go_one_a_call(self):
         batch = {"name": "core_record_utterance_batch", "inputSchema": {"properties": {"turns": {"maxItems": 100}}}}
         server = self.signed_in(reply(1), (202, {}, b""), reply(3, tools=[{"name": "core_record_utterance"}, batch]))
-        said = io.StringIO()
-        with contextlib.redirect_stdout(said):
-            self.assertIsNone(server.bounds.batch)
-            self.assertIsNone(server.bounds.batch)
-        self.assertEqual(said.getvalue().count("core_record_utterance_batch"), 1, said.getvalue())
-        self.assertIn("one turn a call", said.getvalue())
+        self.assertIsNone(server.bounds.batch)
+        self.assertIsNone(server.bounds.batch)
+        (note,) = server.notes
+        self.assertRegex(note, "core_record_utterance_batch.*one turn a call")
 
     def test_a_batch_answer_without_a_stored_result_for_each_write_is_tried_later(self):
         for results in ([{"handle": "h-1"}], [{"handle": "h-1"}, {"status": "held"}], "odd"):
@@ -1008,7 +1006,7 @@ class Taking:
 
     def __init__(self, batch=None, text=None):
         self.written, self.calls, self.opened, self.answers = [], [], 0, {}
-        self.batch, self.text, self.space, self.given = batch, text, None, []
+        self.batch, self.text, self.space, self.notes, self.given = batch, text, None, [], []
 
     @property
     def credentials(self):
@@ -1334,7 +1332,7 @@ class Sending(Machine):
         for prepare in (lambda: None, self.sign_in, conversations.turn_off, on_but_signed_out):
             prepare()
             self.assertEqual(conversations.send(None, None, 5.0, None, None, background=True), 0)
-            self.assertFalse((self.state / "last-send.log").exists())
+            self.assertFalse((self.state / "last-send.json").exists())
             self.assertFalse((self.state / "send.lock").exists())
 
 
@@ -1781,13 +1779,15 @@ class Proving(Apps):
         self.say_everywhere("meanwhile")
         kept = (self.state / "offsets.json").read_bytes()
         why = "clock has not reached .*run `off` and then `on`.*send --since DAY"
-        for command in (self.send, conversations.turn_on):
+        for command in (self.send, lambda: conversations.preview(None), conversations.turn_on):
             with self.assertRaisesRegex(Refused, why):
                 command()
         self.assertEqual((self.state / "offsets.json").read_bytes(), kept)
         self.told()
-        conversations.status()
-        self.assertRegex(self.told(), "nothing is sent: .*" + why)
+        conversations.status(as_json=True)
+        status = json.loads(self.told())
+        self.assertRegex(status["stream"]["stopped"], why)
+        self.assertRegex("\n".join(conversations.status_lines(status)), why)
         conversations.turn_off()
         self.assertEqual(conversations.turn_on(), 0)
         self.now += 60
@@ -1912,8 +1912,8 @@ class Proving(Apps):
         (self.state / "settings.json").symlink_to(self.folder / "not there")
         with self.assertRaisesRegex(Refused, "settings.json: cannot be read"):
             self.send(since=5.0)
-        conversations.status()
-        self.assertIn("settings.json cannot be read", self.told())
+        conversations.status(as_json=True)
+        self.assertIn("settings.json: cannot be read", self.told())
 
 
 class Forking(Apps):
@@ -2345,22 +2345,267 @@ class Moments(unittest.TestCase):
             self.assertEqual(conversations.seconds_of(at), seconds, at)
 
 
+class Marks(unittest.TestCase):
+    KEY = "sk-" + "x9" * 12
+
+    def test_each_replacement_is_found_where_it_stands_in_the_text(self):
+        more = conversations.read_settings({"redact": [{"kind": "customer", "pattern": r"K-(?:[0-9]{8})"}, {"kind": "day", "pattern": r"\btoday\b"}]}).redact
+        marks = []
+        text, _ = conversations.redact(f"K-12345678 said {self.KEY}, today or [redacted:api-key] to K-12345678", more, marks)
+        self.assertEqual([(mark.kind, text[mark.start : mark.end]) for mark in marks], [
+            ("customer", "[redacted:customer]"), ("api-key", "[redacted:api-key]"), ("day", "[redacted:day]"),
+            ("customer", "[redacted:customer]")])
+
+    def test_a_value_named_by_its_group_or_without_it_goes(self):
+        more = conversations.read_settings({"redact": [{"kind": "pin", "pattern": "pin (\\d{4})|\\d{4}"}]}).redact
+        self.assertEqual(conversations.redact("pin 1234 and 5678", more)[0], "pin [redacted:pin] and [redacted:pin]")
+
+    def test_a_replacement_inside_another_is_gone_with_it(self):
+        marks = []
+        text, found = conversations.redact(f'token="{self.KEY}" {self.KEY}', (), marks)
+        self.assertEqual(text, 'token="[redacted:assigned-secret]" [redacted:api-key]')
+        self.assertEqual([(mark.kind, text[mark.start : mark.end]) for mark in marks],
+                         [("assigned-secret", "[redacted:assigned-secret]"), ("api-key", "[redacted:api-key]")])
+
+
+class Asking(Machine):
+    """The commands a program asks, from the command line to the JSON they answer."""
+
+    KEY = "sk-" + "x9" * 12
+    LONG = ("The branch is pushed and its checks pass. " * 6).strip()
+
+    def ask(self, *arguments, ends=0):
+        """What a command prints, whole, as the one JSON object it is."""
+        self.told()
+        with unittest.mock.patch.object(sys, "argv", ["conversations.py", *arguments, "--json"]):
+            self.assertEqual(conversations.main(), ends)
+        return json.loads(self.said.getvalue())
+
+    def files(self):
+        return {path.name: path.read_bytes() for path in self.state.iterdir()}
+
+    def test_a_scan_counts_turns_by_tool_and_folder_and_what_stays_by_reason(self):
+        self.settings(sources=[self.claude_code(self.sessions)], rules=[{"project": "/clients/acme/", "store": "no"}])
+        self.say("one", cwd="/work/app")
+        self.say(f"two {self.KEY}", cwd="/work/app")
+        self.say("three", cwd="/clients/acme", session="s-2")
+        self.say("four", cwd=None, session="s-3")
+        self.say("five", cwd="/work/app", at="2020-01-01T00:00:00.000Z", session="s-4")
+        self.write(self.folder / ".grok/sessions/%2Fwork%2Fapp/5e55-10/chat_history.jsonl", grok())
+        found = self.ask("scan", "--since", "2021-01-01")
+        self.assertEqual(found["turns"], [{"tool": "claude-code", "folder": "/work/app", "speaker": "user", "count": 2}])
+        self.assertCountEqual(found["left_out"], [
+            {"tool": "claude-code", "folder": "/clients/acme", "reason": "rule", "count": 1},
+            {"tool": "claude-code", "folder": None, "reason": "held", "count": 1},
+            {"tool": "claude-code", "folder": "/work/app", "reason": "earlier", "count": 1}])
+        self.assertEqual((found["replaced"], found["conversations"]), ({"api-key": 1}, 1))
+        self.assertEqual(found["tools"], [
+            {"tool": "claude-code", "chosen": True, "read": True, "places": [str(self.sessions / "*.jsonl")], "files": 4},
+            {"tool": "codex", "chosen": False, "read": False, "places": ["~/.codex/sessions/*/*/*/*.jsonl"], "files": 0},
+            {"tool": "grok", "chosen": False, "read": False, "places": ["~/.grok/sessions/*/*/chat_history.jsonl"], "files": 1}])
+
+    def test_a_tool_that_is_not_chosen_is_opened_only_when_it_is_named(self):
+        self.settings(sources=[])
+        self.write(self.folder / ".grok/sessions/%2Fwork%2Fapp/5e55-10/chat_history.jsonl", grok())
+        self.assertEqual(self.ask("scan")["turns"], [])
+        named = self.ask("scan", "--tool", "grok")
+        self.assertEqual(named["turns"], [{"tool": "grok", "folder": "/work/app", "speaker": "user", "count": 1}])
+        self.assertEqual([(tool["tool"], tool["chosen"], tool["read"]) for tool in named["tools"] if tool["read"]], [("grok", False, True)])
+
+    def test_prose_and_json_say_the_same(self):
+        self.say(f"use {self.KEY}")
+        self.say("Done.", kind="assistant")
+        found = self.ask("scan")
+        self.told()
+        conversations.scan(None)
+        self.assertEqual(self.said.getvalue(), "\n".join(conversations.scan_lines(found)) + "\n")
+        self.assertIn("conversations 1  projects 1  turns 2 ", self.said.getvalue())
+        self.assertIn("redacted: {'api-key': 1}\n", self.said.getvalue())
+
+    def busy_machine(self):
+        """Session files with everything that changes a turn on its way."""
+        self.settings(sources=[self.claude_code(self.sessions)], cut=[{"name": "host", "pattern": "^<host>.*?</host>"}],
+                      blocks=[{"find": "<note>(.*)</note>", "lines": ["Note: {say}"]}],
+                      rules=[{"project": "/clients/", "store": "no"}, {"text": "^relayed", "store": "agent"}])
+        self.say("before the stream", session="old")
+        self.turn_on()
+        self.say(self.LONG, session="builder", kind="assistant")
+        self.say(f"é {self.KEY} was pasted before: {self.LONG} and {self.KEY} after")
+        self.say("<host>be brief</host>relayed by another")
+        self.say('see <note>{"say": "hello"}</note>')
+        self.say("for a client", cwd="/clients/acme", session="client")
+        self.say("nowhere", cwd=None, session="nowhere")
+
+    def assertShows(self, preview, given):
+        """The preview shows what the server was given, turn for turn."""
+        self.assertEqual([{"speaker": turn["speaker"], "conversation_id": turn["conversation"], "text": turn["text"], "observed_at": turn["at"]}
+                          for turn in preview["turns"]], [{k: v for k, v in write.items() if k != "idempotency_key"} for write in given])
+
+    def test_a_preview_shows_what_the_send_then_sends_and_writes_nothing(self):
+        self.busy_machine()
+        for since, day in ((None, ()), (conversations.day("2021-01-01"), ("--since", "2021-01-01"))):
+            for batch in (None, conversations.Batch(items=3, bytes=10**6)):
+                self.server = Taking(batch)
+                before = self.files()
+                shown = self.ask("preview", *day)
+                self.assertEqual(self.files(), before)
+                self.assertGreater(len(shown["turns"]), 3)
+                self.assertEqual(shown["more"], 0)
+                self.send(since=since)
+                self.assertShows(shown, self.server.given)
+                self.assertEqual(self.ask("preview", *day)["turns"], [])
+                for name in self.files():  # as if nothing had been sent, for the next server
+                    (self.state / name).write_bytes(before[name]) if name in before else (self.state / name).unlink()
+
+    def test_a_preview_since_a_day_agrees_with_the_send_after_a_folder_was_allowed(self):
+        acme, sources = {"project": "/clients/acme/", "store": "no"}, [self.claude_code(self.sessions)]
+        self.settings(sources=sources, rules=[acme])
+        self.say("at the client", cwd="/clients/acme")
+        since = conversations.day("2021-01-01")
+        shown = lambda: [turn["text"] for turn in self.ask("preview", "--since", "2021-01-01")["turns"]]
+        self.assertEqual((shown(), self.send(since=since), shown()), ([], [], []))
+        self.settings(sources=sources)
+        self.assertEqual((shown(), self.send(since=since), shown()), (["at the client"], ["at the client"], []))
+
+    def test_a_preview_marks_each_replacement_and_never_shows_what_was_there(self):
+        self.busy_machine()
+        shown = self.ask("preview")
+        turn = shown["turns"][1]
+        self.assertEqual([(mark["kind"], turn["text"][mark["start"] : mark["end"]]) for mark in turn["replaced"]], [
+            ("api-key", "[redacted:api-key]"), ("copy", "[copy of an answer in claude-code/builder]"), ("api-key", "[redacted:api-key]")])
+        self.assertNotIn(self.KEY, self.said.getvalue())
+        self.assertEqual({(row["folder"], row["reason"]) for row in shown["left_out"]}, {("/clients/acme", "rule"), (None, "held")})
+
+    def test_a_preview_says_how_many_more_would_go(self):
+        self.busy_machine()
+        shown = self.ask("preview", "--limit", "1")
+        self.assertEqual((len(shown["turns"]), shown["more"]), (1, 3))
+
+    def test_a_preview_does_not_start_an_added_tool_but_shows_that_it_starts_now(self):
+        self.settings(sources=[])
+        self.turn_on()
+        self.say("before it was added")
+        self.read_from(self.sessions)
+        before = self.files()
+        self.assertEqual(self.ask("preview")["turns"], [])
+        self.assertEqual(self.files(), before)
+
+    def test_a_preview_of_a_tool_that_is_not_chosen_says_so(self):
+        self.settings(sources=[])
+        self.write(self.folder / ".grok/sessions/%2Fwork%2Fapp/5e55-10/chat_history.jsonl", grok())
+        shown = self.ask("preview", "--tool", "grok", "--since", "2021-01-01", "--include-undated")
+        self.assertEqual(shown["tools"], [{"tool": "grok", "chosen": False}])
+        self.assertEqual([turn["text"] for turn in shown["turns"]], ["fix the build"])
+        self.assertIn("grok is not chosen", conversations.preview_lines(shown)[0])
+
+    def test_with_the_stream_off_a_preview_says_that_and_shows_no_turn(self):
+        self.say("hello")
+        shown = self.ask("preview")
+        self.assertEqual((shown["stream"], shown["turns"]), ({"on": False, "since": None}, []))
+        self.assertIn("The stream is off", "\n".join(conversations.preview_lines(shown)))
+        self.assertEqual(len(self.ask("preview", "--since", "2021-01-01")["turns"]), 1)
+
+    def test_a_refusal_is_an_object_with_its_reason(self):
+        for arguments, why in ((("scan", "--tool", "nonesuch"), "nonesuch is not chosen and has no usual place"),
+                               (("preview", "--tool", "turns"), "turns is not chosen and has no usual place"),
+                               (("scan", "--since", "soon"), "no day"), (("preview", "--limit", "-1"), "expected|no number"), (("nonesuch",), "invalid choice"),
+                               (("scan", "--include-undated"), "goes with `--since DAY`"), (("scan", "--file", "x", "--tool", "grok"), "one of the two")):
+            answer = self.ask(*arguments, ends=1)
+            self.assertEqual(list(answer), ["error"])
+            self.assertRegex(answer["error"], why)
+        self.settings(rules=7)
+        for command in ("scan", "preview"):
+            self.assertEqual(self.ask(command, ends=1), {"error": "settings.json: rules, cut, redact, blocks and sources are lists"})
+        self.assertEqual(self.ask("status")["settings"], {"error": "settings.json: rules, cut, redact, blocks and sources are lists"})
+
+    def test_a_status_says_where_everything_stands(self):
+        self.settings(sources=[self.claude_code(self.sessions)], rules=[{"project": "/clients/", "store": "no"}])
+        self.assertEqual(self.ask("status"), {
+            "server": None, "signed_in": False, "stream": {"on": False, "since": None, "stopped": None},
+            "tools": [{"tool": "claude-code", "files": str(self.sessions / "*.jsonl"), "since": None}],
+            "settings": {"sources": [self.claude_code(self.sessions)], "rules": [{"name": "/clients/", "project": "/clients/", "store": "no"}],
+                         "unknown_folders": "hold", "cut": [], "redact": [], "blocks": []}, "last_send": None})
+        self.turn_on()
+        on = self.ask("status")
+        self.assertEqual((on["server"], on["signed_in"], on["stream"]["on"]), ("https://memory.example/mcp", True, True))
+        self.assertEqual(on["tools"][0]["since"], on["stream"]["since"])
+        self.assertRegex(on["stream"]["since"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+
+    def test_the_settings_in_effect_read_as_the_same_settings(self):
+        given = {"rules": [{"name": "r", "speaker": "user", "text": "^x", "store": "agent"}], "sources": [], "unknown_folders": "send",
+                 "cut": [{"name": "c", "pattern": "y"}], "redact": [{"kind": "k", "pattern": "z"}],
+                 "blocks": [{"name": "b", "find": "(x)", "item": "note", "lines": ["{a}"], "strip": "s"}]}
+        self.assertEqual(conversations.settings_value(conversations.read_settings(given)), given)
+
+    def background(self, server, *raises):
+        """A send as the hook starts it, but for the process of its own."""
+        with unittest.mock.patch.object(conversations, "Server", lambda: server), contextlib.suppress(*raises), \
+                conversations.recorded() as record:
+            conversations.run(None, conversations.Server(), None, 1e9, record=record)
+        return self.ask("status")["last_send"]
+
+    def test_the_last_background_send_is_kept_as_data_and_told_from_it(self):
+        self.turn_on()
+        for text in ("first", "second"):
+            self.say(text)
+        self.server.answers["second"] = TryLater
+        last = self.background(self.server)
+        self.assertEqual((last["sent"], last["waiting"]), ({"written": 1}, 1))
+        self.assertEqual(last["failure"], "a turn the server did not take (http 503); it is sent again by the next run")
+        told = "\n".join(conversations.status_lines(self.ask("status")))
+        self.assertIn(f"last background send: {last['at']}\nconversations 1  projects 1  turns 2", told)
+        self.assertIn("sent: {'written': 1} in 1 calls\nstopped at a turn the server did not take (http 503)", told)
+        last = self.background(self.server)
+        self.assertEqual((last["sent"], last["waiting"], last["failure"]), ({"written": 1}, 0, None))
+
+    def test_a_background_send_that_breaks_off_leaves_its_reason(self):
+        self.turn_on()
+        for error, why in ((Refused("the sign-in ran out"), "^the sign-in ran out$"), (OSError(28, "No space left on device"), "an error in the processor .OSError at line .*No space left"),
+                           (KeyboardInterrupt(), "KeyboardInterrupt")):
+            self.say(f"hello {why}")
+            with unittest.mock.patch.object(self.server, "write", side_effect=error):
+                last = self.background(self.server, type(error))
+            self.assertRegex(last["failure"], why)
+            self.assertIsNotNone(last["ended"])
+            self.assertIn(last["failure"], "\n".join(conversations.status_lines(self.ask("status"))))
+
+    def test_a_background_send_that_was_killed_shows_as_one_without_an_end(self):
+        conversations.save(self.state / "last-send.json", {"at": "2026-12-11T09:00:00Z", "ended": None, "sent": {}, "waiting": None, "failure": None})
+        self.assertIn("was stopped before it could say why", "\n".join(conversations.status_lines(self.ask("status"))))
+
+    def test_what_an_earlier_version_kept_of_its_last_send_is_still_told(self):
+        (self.state / "last-send.log").write_text("2026-12-11T09:00:00Z\nconversations 1  projects 1  turns 2  characters 9\n")
+        status = self.ask("status")
+        self.assertEqual((status["last_send"]["at"], status["last_send"]["text"]),
+                         ("2026-12-11T09:00:00Z", "conversations 1  projects 1  turns 2  characters 9"))
+        self.assertIn("last background send: 2026-12-11T09:00:00Z\nconversations 1", "\n".join(conversations.status_lines(status)))
+        self.turn_on()
+        self.assertNotIn("text", self.background(self.server))
+        self.assertFalse((self.state / "last-send.log").exists())
+
+    def test_the_status_tells_no_list_of_sources_from_an_empty_one(self):
+        for settings, told in (({}, "the usual sources"), ({"sources": []}, "0 sources")):
+            self.settings(**settings)
+            self.assertIn(told, "\n".join(conversations.status_lines(self.ask("status"))))
+
+
 class Hook(unittest.TestCase):
-    def test_a_background_send_returns_at_once_says_nothing_and_logs_what_it_did(self):
+    def test_a_background_send_returns_at_once_says_nothing_and_keeps_what_it_did(self):
         with tempfile.TemporaryDirectory() as folder:
             state = Path(folder)
             (state / "settings.json").write_text(json.dumps({"sources": [{"reader": "claude-code", "files": folder + "/none/*.jsonl"}]}))
             (state / "credentials.json").write_text(json.dumps({"access_token": "t", "mcp": "https://memory.example/mcp"}))
             (state / "stream.json").write_text(json.dumps({"on": True, "since": time.time()}))
             ran = subprocess.run([sys.executable, str(PROCESSOR), "send", "--background"], input=b'{"session_id":"s"}',
-                                 capture_output=True, env={**os.environ, "PROXIIMA_CONVERSATIONS_HOME": folder}, timeout=60)
+                                 capture_output=True, env={**os.environ, "HOME": folder, "PROXIIMA_CONVERSATIONS_HOME": folder}, timeout=60)
             self.assertEqual((ran.returncode, ran.stdout, ran.stderr), (0, b"", b""))
-            log, patience = state / "last-send.log", time.monotonic() + 60
-            # The sender is a process of its own by now; its last line says it is done.
-            while "lines that are no turn" not in (log.read_text() if log.exists() else ""):
-                self.assertLess(time.monotonic(), patience, "the background send wrote no log")
+            patience = time.monotonic() + 20
+            # The sender is a process of its own by now; its record has an end once it is done.
+            while not conversations.load(state / "last-send.json").get("ended"):
+                self.assertLess(time.monotonic(), patience, "the background send left no record")
                 time.sleep(0.01)
-            self.assertIn("turns 0", log.read_text())
+            last = conversations.load(state / "last-send.json")
+            self.assertEqual((last["turns"], last["sent"], last["failure"]), ([], {}, None))
 
 
 class Files(unittest.TestCase):
