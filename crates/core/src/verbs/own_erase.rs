@@ -1,12 +1,13 @@
 //! Spiice-scoped erase — typed surface only.
 //!
 //! [`crate::UnitOfWork::erase_own_series`] hard-erases whole series of ONE
-//! spiice's own memory schemas under ONE owner (docs/data-and-erasure.md
-//! erase). The storage body lives in `proxiima-storage-pg`.
+//! spiice's own memory schemas, or of core's conversation turns for the host,
+//! under ONE owner (docs/data-and-erasure.md erase). The storage body lives in
+//! `proxiima-storage-pg`.
 
 use crate::error::ProtocolError;
 use crate::verbs::query::SidecarAtom;
-use crate::{MemoryId, OwnerId, SchemaId};
+use crate::{FactPayload as _, MemoryId, OwnerId, SchemaId};
 
 /// Series one call selects: the most seeds a paged selection takes, and the
 /// most series an `Ids` list may close over. The series that reference a
@@ -27,8 +28,8 @@ pub const MAX_ERASE_VERSIONS_PER_CALL: usize =
 /// What one [`crate::UnitOfWork::erase_own_series`] call selects.
 ///
 /// Every selected admission is expanded to its WHOLE series, live and forgotten:
-/// the erase never prunes a series' history. Every variant but `Ids` names
-/// one own schema, selects only `owner`'s series of it, and pages: a call
+/// the erase never prunes a series' history. Every variant but `Ids` means
+/// one schema, selects only `owner`'s series of it, and pages: a call
 /// erases the next page of the selection, oldest series first, and sets
 /// [`SeriesEraseReceipt::more_remaining`] while any of it waits.
 ///
@@ -89,18 +90,50 @@ pub enum SeriesSelection {
         schema: SchemaId,
         cutoff: time::OffsetDateTime,
     },
+    /// Core's conversation turns ([`crate::UtteranceV1`]) said before
+    /// `cutoff`, by the clock of [`Self::OccurredBefore`], forgotten ones
+    /// included. Oldest first, in pages. A turn with any version in one of
+    /// `kept_conversations` stays whole; an empty list keeps none. Only the
+    /// host selects this way, and it is the one selection by age that
+    /// reaches turns (`Proxiima.ErasureExport.admitTurnErase`).
+    ConversationTurnsBefore {
+        cutoff: time::OffsetDateTime,
+        /// The `conversation_id`s to keep, such as those the host records
+        /// for its own use.
+        kept_conversations: Vec<String>,
+    },
 }
 
 impl SeriesSelection {
-    /// The own schema the selection names; `None` for `Ids`.
+    /// The schema the selection means; `None` for `Ids`.
     #[must_use]
-    pub const fn schema(&self) -> Option<&SchemaId> {
+    pub fn schema(&self) -> Option<&str> {
         match self {
             Self::Ids(_) => None,
             Self::AdmittedBefore { schema, .. }
             | Self::SidecarEquals { schema, .. }
             | Self::DeclaredBefore { schema, .. }
-            | Self::OccurredBefore { schema, .. } => Some(schema),
+            | Self::OccurredBefore { schema, .. } => Some(schema.as_str()),
+            Self::ConversationTurnsBefore { .. } => Some(crate::UtteranceV1::SCHEMA_ID),
+        }
+    }
+
+    /// Whether a host may erase core series this way: conversation turns,
+    /// and only when it names them, their conversation, or what it keeps. An
+    /// id says its schema only in the store, which refuses any but a turn's.
+    /// `Proxiima.ErasureExport.admitTurnErase`.
+    pub(crate) fn names_conversation_turns(&self) -> bool {
+        match self {
+            Self::Ids(_) | Self::ConversationTurnsBefore { .. } => true,
+            Self::SidecarEquals { schema, predicates } => {
+                schema.as_str() == crate::UtteranceV1::SCHEMA_ID
+                    && predicates
+                        .iter()
+                        .any(|(column, _)| column == "conversation_id")
+            }
+            Self::AdmittedBefore { .. }
+            | Self::DeclaredBefore { .. }
+            | Self::OccurredBefore { .. } => false,
         }
     }
 }
@@ -148,8 +181,8 @@ pub struct SeriesEraseReceipt {
 /// Why a selection was refused. Nothing was deleted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeriesEraseRefusalKind {
-    /// A version is not one of the named spiice's memory schemas: a core
-    /// schema, or another spiice's.
+    /// A version is not of a schema this erase may reach: a core schema
+    /// other than the conversation turns the host names, or another spiice's.
     ForeignSchema,
     /// A selected id, a version of a selected series, or a row referencing
     /// the erase set belongs to another owner.
@@ -170,7 +203,7 @@ impl SeriesEraseRefusalKind {
     #[must_use]
     pub const fn message(self) -> &'static str {
         match self {
-            Self::ForeignSchema => "selection reaches a schema the spiice does not declare",
+            Self::ForeignSchema => "selection reaches a schema outside this erase",
             Self::CrossOwner => "selection reaches rows of another owner",
             Self::UnerasableReference => {
                 "selection is referenced from a table that is not a memory sidecar"
@@ -256,8 +289,8 @@ pub enum SeriesEraseSelection<'a> {
 /// The backend half of one erase: what the engine resolved and authorized.
 #[derive(Debug, Clone, Copy)]
 pub struct SeriesEraseRequest<'a> {
-    /// The named spiice's memory schema ids. Every erased version's series
-    /// must carry one of them.
+    /// The schema ids the named spiice and the unit's authority open to this
+    /// erase. Every erased version's series must carry one of them.
     pub own_schemas: &'a [String],
     pub selection: SeriesEraseSelection<'a>,
     /// The selection schema's sidecar table, off the spiice contract. Set

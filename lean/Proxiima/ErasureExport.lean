@@ -199,18 +199,81 @@ def seriesAuthority : SeriesAuthority → Bool
   | .ownerAdmin | .system => true
   | .hostState | .goalWork => false
 
+/-- Whose Memory schemas a series erase names. -/
+inductive SeriesSchema where
+  /-- A schema the named spiice, other than core, declares. -/
+  | spiice
+  /-- The core schema of recorded conversation turns. -/
+  | conversationTurn
+  /-- Any other core schema. -/
+  | otherCore
+  deriving DecidableEq
+
+/-- Which schemas an access route may erase series of. Of core's schemas only the conversation turns, and only the host's system authority: the host keeps how long a person stores what was said and what they asked to delete, and no erase call of a person, an agent or a role in the space stands in for the host's. A retention row, which an owner administrator writes with `core_set_retention`, states the wish: it erases nothing until the host carries it out. -/
+def admitSeriesSchema : SeriesAuthority → SeriesSchema → Bool
+  | .ownerAdmin, .spiice | .system, .spiice | .system, .conversationTurn => true
+  | .ownerAdmin, .conversationTurn | .ownerAdmin, .otherCore | .system, .otherCore
+  | .hostState, .spiice | .hostState, .conversationTurn | .hostState, .otherCore
+  | .goalWork, .spiice | .goalWork, .conversationTurn | .goalWork, .otherCore => false
+
+/-- A series erase reaches a core schema exactly when the host's system authority names the conversation turns. -/
+theorem only_the_host_erases_a_core_series_and_only_a_turn (route : SeriesAuthority)
+    (schema : SeriesSchema) (core : schema ≠ .spiice) :
+    admitSeriesSchema route schema = true ↔ route = .system ∧ schema = .conversationTurn := by
+  cases route <;> cases schema <;> simp_all [admitSeriesSchema]
+
+/-- Opening core's turns to the host changes no route's reach over a spiice's own schemas. -/
+theorem a_spiice_series_follows_the_erase_authority (route : SeriesAuthority) :
+    admitSeriesSchema route .spiice = seriesAuthority route := by
+  cases route <;> rfl
+
+/-- How a series erase says which conversation turns it means. -/
+inductive TurnSelection where
+  /-- The ids of single turns. -/
+  | ids
+  /-- The turns of one conversation. -/
+  | oneConversation
+  /-- The turns said before a cutoff, beside a list of the conversations to keep. -/
+  | ageKeepingConversations
+  /-- The turns before a cutoff, as any schema's series are aged, with no word on what to keep. -/
+  | age
+  /-- The turns that share a value other than their conversation. -/
+  | otherValue
+  deriving DecidableEq
+
+/-- Which selections of conversation turns an access route may erase. A sweep that ages every schema with a retention row alike reaches no turn: a host may record conversations of its own as turns, so it names the turns, their conversation, or what it keeps. -/
+def admitTurnErase : SeriesAuthority → TurnSelection → Bool
+  | .system, .ids | .system, .oneConversation | .system, .ageKeepingConversations => true
+  | .system, .age | .system, .otherValue | .ownerAdmin, .ids
+  | .ownerAdmin, .oneConversation | .ownerAdmin, .ageKeepingConversations | .ownerAdmin, .age
+  | .ownerAdmin, .otherValue | .hostState, .ids | .hostState, .oneConversation
+  | .hostState, .ageKeepingConversations | .hostState, .age | .hostState, .otherValue
+  | .goalWork, .ids | .goalWork, .oneConversation | .goalWork, .ageKeepingConversations
+  | .goalWork, .age | .goalWork, .otherValue => false
+
+/-- An erase by age that does not say which conversations stay takes no turn, whoever asks. -/
+theorem no_turn_is_erased_by_age_alone (route : SeriesAuthority) :
+    admitTurnErase route .age = false := by
+  cases route <;> rfl
+
+/-- Turns are erased exactly when the host names them, their conversation, or the conversations it keeps. -/
+theorem the_host_says_which_turns_it_erases (route : SeriesAuthority) (selection : TurnSelection) :
+    admitTurnErase route selection = true ↔ route = .system ∧
+      (selection = .ids ∨ selection = .oneConversation ∨ selection = .ageKeepingConversations) := by
+  cases route <;> cases selection <;> simp [admitTurnErase]
+
 /-- The required parts of scoped erase admission. -/
 inductive SeriesScopeCheck where
   | oneOwner
-  | nonCoreSpiice
+  | schemaOpenToRoute
   | ownMemorySchemas
   | invokingActionIsDeclaredDestructive
   | noUnerasableReferences
   deriving DecidableEq
 
-/-- The scoped inverse checks the owner's footprint and the invoking spiice and action. -/
+/-- The scoped inverse checks the owner's footprint, the schemas open to its route (`admitSeriesSchema`), and the invoking spiice and action. -/
 def seriesScope : List SeriesScopeCheck :=
-  [.oneOwner, .nonCoreSpiice, .ownMemorySchemas, .invokingActionIsDeclaredDestructive,
+  [.oneOwner, .schemaOpenToRoute, .ownMemorySchemas, .invokingActionIsDeclaredDestructive,
    .noUnerasableReferences]
 
 /-- How a scoped inverse handles its exclusive transaction. -/
@@ -241,12 +304,13 @@ inductive Selector where
   | occurredBefore
   | sidecarEquals
   | declaredBefore
+  | conversationTurnsBefore
   deriving DecidableEq
 
 /-- The seed versions considered by each selector before expansion. -/
 def seedVersions : Selector → SelectionVersions
   | .ids => .explicit
-  | .admittedBefore | .occurredBefore => .newestIncludingForgotten
+  | .admittedBefore | .occurredBefore | .conversationTurnsBefore => .newestIncludingForgotten
   | .sidecarEquals => .oldestMatchingSidecar
   | .declaredBefore => .newestWithDeclaredClock
 
@@ -262,12 +326,13 @@ inductive AgeSelector where
   | admittedBefore
   | occurredBefore
   | declaredBefore
+  | conversationTurnsBefore
   deriving DecidableEq
 
 /-- The effective clock for each time-based selector. -/
 def ageClock : AgeSelector → AgeClock
   | .admittedBefore => .admission
-  | .occurredBefore => .occurrenceOrAdmission
+  | .occurredBefore | .conversationTurnsBefore => .occurrenceOrAdmission
   | .declaredBefore => .declared
 
 /-- The steps that close and erase a scoped relational footprint. -/

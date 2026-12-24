@@ -1369,11 +1369,22 @@ async fn retention_erase(
     bearer: &str,
     cutoff: time::OffsetDateTime,
 ) -> TestResult<(StatusCode, Value)> {
+    let schema = <proxiima_example::NoteV1 as proxiima_core::FactPayload>::SCHEMA_ID;
+    retention_erase_of(client, base, bearer, schema, cutoff).await
+}
+
+async fn retention_erase_of(
+    client: &reqwest::Client,
+    base: &str,
+    bearer: &str,
+    schema: &str,
+    cutoff: time::OffsetDateTime,
+) -> TestResult<(StatusCode, Value)> {
     let response = client
         .post(format!("{base}{}", proxiima::host::RETENTION_ERASE_PATH))
         .header("Authorization", bearer)
         .json(&json!({
-            "schema_id": <proxiima_example::NoteV1 as proxiima_core::FactPayload>::SCHEMA_ID,
+            "schema_id": schema,
             "cutoff": cutoff.format(&time::format_description::well_known::Rfc3339)?,
         }))
         .send()
@@ -1485,6 +1496,52 @@ async fn the_host_route_erases_only_the_vouched_owners_aged_series() {
             present(&stack, other_old).await?,
             "another owner's note stays"
         );
+        running.shutdown().await;
+        Ok(())
+    }
+    .await;
+    stack.cleanup();
+    result.expect("the retention route");
+}
+
+/// The route ages out no core schema, conversation turns included: the host
+/// that asks says nothing about the conversations it keeps
+/// (`Proxiima.ErasureExport.no_turn_is_erased_by_age_alone`).
+#[tokio::test]
+async fn the_host_route_erases_no_core_schema() {
+    let stack = Stack::new().await;
+    migrated_app::migrate_app::<(SpiiceHost, proxiima_example::ExampleSpiice)>(
+        stack.database.platform_url(),
+    )
+    .await;
+    let result: TestResult = async {
+        let (running, base) = stack
+            .boot_app::<(SpiiceHost, proxiima_example::ExampleSpiice)>(&[])
+            .await?;
+        let client = reqwest::Client::new();
+        let now = time::OffsetDateTime::now_utc();
+        let person = stack.new_person().await?;
+        let turn = proxiima_core::UtteranceV1 {
+            speaker: proxiima_core::Speaker::User,
+            conversation_id: "harbour".into(),
+            text: "said ten days ago".into(),
+        };
+        let write = proxiima_core::FactWrite::new(
+            proxiima_core::OwnerId::new(person),
+            "retention-route",
+            &turn,
+        )
+        .observed_at(now - time::Duration::days(10));
+        let authz = proxiima::testkit::personal_authz(proxiima_core::UserId::new(person));
+        let said = running.host().engine().ingest_fact(&authz, write).await?;
+        let bearer = stack.idp.bearer_vouched(person, json!("retention"))?;
+        let cutoff = now - time::Duration::days(5);
+        for schema in ["core/utterance-v1", "core/agent-note-v1"] {
+            let (status, body) =
+                retention_erase_of(&client, &base, &bearer, schema, cutoff).await?;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{schema}: {body}");
+        }
+        assert!(present(&stack, said.memory_id).await?, "the turn stays");
         running.shutdown().await;
         Ok(())
     }

@@ -3339,10 +3339,24 @@ stateDiagram-v2
 - hostState
 - goalWork
 
+**Series schema**: Whose Memory schemas a series erase names.
+
+- spiice: A schema the named spiice, other than core, declares.
+- conversationTurn: The core schema of recorded conversation turns.
+- otherCore: Any other core schema.
+
+**Turn selection**: How a series erase says which conversation turns it means.
+
+- ids: The ids of single turns.
+- oneConversation: The turns of one conversation.
+- ageKeepingConversations: The turns said before a cutoff, beside a list of the conversations to keep.
+- age: The turns before a cutoff, as any schema's series are aged, with no word on what to keep.
+- otherValue: The turns that share a value other than their conversation.
+
 **Series scope check**: The required parts of scoped erase admission.
 
 - oneOwner
-- nonCoreSpiice
+- schemaOpenToRoute
 - ownMemorySchemas
 - invokingActionIsDeclaredDestructive
 - noUnerasableReferences
@@ -3367,6 +3381,7 @@ stateDiagram-v2
 - occurredBefore
 - sidecarEquals
 - declaredBefore
+- conversationTurnsBefore
 
 **Age clock**: The selected series age clock.
 
@@ -3379,6 +3394,7 @@ stateDiagram-v2
 - admittedBefore
 - occurredBefore
 - declaredBefore
+- conversationTurnsBefore
 
 **Closure step**: The steps that close and erase a scoped relational footprint.
 
@@ -3679,7 +3695,7 @@ stateDiagram-v2
 
 **completion order** = \[settleHostIndex, commitDatabaseAndColdDebt, attemptColdPurge, reportOutstandingDebt]: The order of index settlement, database commit, cold purge attempt and debt reporting.
 
-**series scope** = \[oneOwner, nonCoreSpiice, ownMemorySchemas, invokingActionIsDeclaredDestructive, noUnerasableReferences]: The scoped inverse checks the owner's footprint and the invoking spiice and action.
+**series scope** = \[oneOwner, schemaOpenToRoute, ownMemorySchemas, invokingActionIsDeclaredDestructive, noUnerasableReferences]: The scoped inverse checks the owner's footprint, the schemas open to its route (`admitSeriesSchema`), and the invoking spiice and action.
 
 **closure order** = \[expandWholeSeries, includeKeyedRestrictReferrers, orderDependantsBeforeTargets, lockAndRecheck, deleteInternalReferenceRows, deleteVersions]: Whole series and keyed restricting referrers form the closure checked before delete.
 
@@ -3768,6 +3784,48 @@ stateDiagram-v2
 
 - series authority: Owner administrators and system authority can issue scoped erasure.
 
+| series authority | series schema | admit series schema |
+| --- | --- | --- |
+| ownerAdmin | spiice | yes |
+| ownerAdmin | conversationTurn | no |
+| ownerAdmin | otherCore | no |
+| system | spiice | yes |
+| system | conversationTurn | yes |
+| system | otherCore | no |
+| hostState | spiice | no |
+| hostState | conversationTurn | no |
+| hostState | otherCore | no |
+| goalWork | spiice | no |
+| goalWork | conversationTurn | no |
+| goalWork | otherCore | no |
+
+- admit series schema: Which schemas an access route may erase series of. Of core's schemas only the conversation turns, and only the host's system authority: the host keeps how long a person stores what was said and what they asked to delete, and no erase call of a person, an agent or a role in the space stands in for the host's. A retention row, which an owner administrator writes with `core_set_retention`, states the wish: it erases nothing until the host carries it out.
+
+| series authority | turn selection | admit turn erase |
+| --- | --- | --- |
+| ownerAdmin | ids | no |
+| ownerAdmin | oneConversation | no |
+| ownerAdmin | ageKeepingConversations | no |
+| ownerAdmin | age | no |
+| ownerAdmin | otherValue | no |
+| system | ids | yes |
+| system | oneConversation | yes |
+| system | ageKeepingConversations | yes |
+| system | age | no |
+| system | otherValue | no |
+| hostState | ids | no |
+| hostState | oneConversation | no |
+| hostState | ageKeepingConversations | no |
+| hostState | age | no |
+| hostState | otherValue | no |
+| goalWork | ids | no |
+| goalWork | oneConversation | no |
+| goalWork | ageKeepingConversations | no |
+| goalWork | age | no |
+| goalWork | otherValue | no |
+
+- admit turn erase: Which selections of conversation turns an access route may erase. A sweep that ages every schema with a retention row alike reaches no turn: a host may record conversations of its own as turns, so it names the turns, their conversation, or what it keeps.
+
 | unused | dry run | series transaction |
 | --- | --- | --- |
 | yes | yes | runAndRollback |
@@ -3784,6 +3842,7 @@ stateDiagram-v2
 | occurredBefore | newestIncludingForgotten |
 | sidecarEquals | oldestMatchingSidecar |
 | declaredBefore | newestWithDeclaredClock |
+| conversationTurnsBefore | newestIncludingForgotten |
 
 - seed versions: The seed versions considered by each selector before expansion.
 
@@ -3792,6 +3851,7 @@ stateDiagram-v2
 | admittedBefore | admission |
 | occurredBefore | occurrenceOrAdmission |
 | declaredBefore | declared |
+| conversationTurnsBefore | occurrenceOrAdmission |
 
 - age clock: The effective clock for each time-based selector.
 
@@ -4081,6 +4141,22 @@ stateDiagram-v2
 ✓ **a shown context grants no owner inverse**: A context shown to a resolver or a hook grants no owner export, import or erase, no group-admin bootstrap and no operator maintenance.
 
 `∀ (route : Proxiima.ErasureExport.AuthorityRoute), Proxiima.ErasureExport.inverseAuthority (Proxiima.ErasureExport.shownRoute route) ≠ Proxiima.ErasureExport.AuthorityAction.grant`
+
+✓ **only the host erases a core series and only a turn**: A series erase reaches a core schema exactly when the host's system authority names the conversation turns.
+
+`∀ (route : Proxiima.ErasureExport.SeriesAuthority) (schema : Proxiima.ErasureExport.SeriesSchema), schema ≠ Proxiima.ErasureExport.SeriesSchema.spiice → (Proxiima.ErasureExport.admitSeriesSchema route schema = true ↔ route = Proxiima.ErasureExport.SeriesAuthority.system ∧ schema = Proxiima.ErasureExport.SeriesSchema.conversationTurn)`
+
+✓ **a spiice series follows the erase authority**: Opening core's turns to the host changes no route's reach over a spiice's own schemas.
+
+`∀ (route : Proxiima.ErasureExport.SeriesAuthority), Proxiima.ErasureExport.admitSeriesSchema route Proxiima.ErasureExport.SeriesSchema.spiice = Proxiima.ErasureExport.seriesAuthority route`
+
+✓ **no turn is erased by age alone**: An erase by age that does not say which conversations stay takes no turn, whoever asks.
+
+`∀ (route : Proxiima.ErasureExport.SeriesAuthority), Proxiima.ErasureExport.admitTurnErase route Proxiima.ErasureExport.TurnSelection.age = false`
+
+✓ **the host says which turns it erases**: Turns are erased exactly when the host names them, their conversation, or the conversations it keeps.
+
+`∀ (route : Proxiima.ErasureExport.SeriesAuthority) (selection : Proxiima.ErasureExport.TurnSelection), Proxiima.ErasureExport.admitTurnErase route selection = true ↔ route = Proxiima.ErasureExport.SeriesAuthority.system ∧ (selection = Proxiima.ErasureExport.TurnSelection.ids ∨ selection = Proxiima.ErasureExport.TurnSelection.oneConversation ∨ selection = Proxiima.ErasureExport.TurnSelection.ageKeepingConversations)`
 
 ✓ **a content erase keeps the person and leaves no content**: #891: a content erase deletes exactly the person's own-space memories and the files they cite, every other row of the person stays (an upload no erased memory cites among them), and it does not mark the person removed, so the person goes on writing. A second run finds no such row left and erases nothing.
 
