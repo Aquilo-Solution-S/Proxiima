@@ -8906,6 +8906,17 @@ stateDiagram-v2
 - commitEachOwnerPage
 - resumeFromRemainingAdmissions
 
+**Retired fact table**: What a retirement declares about the Fact's stamped table. A table that an active schema or another retirement declares is outside this rule. That declaration decides what happens to its rows.
+
+- named
+- neverHadOne
+- leftOut
+
+**Retired fact start**: What a host start does with a retired Fact.
+
+- drain
+- refuse
+
 **schedule inputs** = \[owningMigrationAnchors, explicitDependencies, crossSchemaProducers, earlierAnchorsInOwningLane]: The inputs that order one composed host's evolution steps.
 
 **conversion inputs** = \[ownedSourceAdmissionsIncludingForgotten, earlierMappingsForOwner, earlierForeignMappingsForReferencedTargets]: The transform receives one owner's historical admissions and only the earlier mappings it may inspect.
@@ -8933,6 +8944,18 @@ stateDiagram-v2
 **rebuild parts** = \[projections, sketches, embeddingJobsForMappedSpaces, discardObsoleteVectorsAndClaims]: Generated payload state is rebuilt and embedding spaces follow the mapping without carrying old vectors or claims. A memory keeps the search projection of its current schema and no other: the source schema's row goes also where the target has no projection or no table. Host vector publication and this rebuild serialize on the admission tables. A publication that follows the rebuild must still match the live schema before it commits its head.
 
 **retired drain** = \[inventoryRawAdmissionsByAscendingOwnerPages, commitEachOwnerPage, resumeFromRemainingAdmissions]: Retired Fact drain uses raw admissions and resumes at committed page boundaries.
+
+| retired fact table | retired fact start |
+| --- | --- |
+| named | drain |
+| neverHadOne | drain |
+| leftOut | refuse |
+
+- retired fact start: A Fact that never had a table is retired by its schema alone. A declaration that leaves out a stamped table that no active schema or other retirement declares does not start, so no row of it stays behind.
+
+✓ **retired fact drains iff complete**: A start drains exactly the declarations that leave no stamped table out.
+
+`∀ (table : Proxiima.SchemaEvolution.RetiredFactTable), Proxiima.SchemaEvolution.retiredFactStart table = Proxiima.SchemaEvolution.RetiredFactStart.drain ↔ table ≠ Proxiima.SchemaEvolution.RetiredFactTable.leftOut`
 
 ## Search
 

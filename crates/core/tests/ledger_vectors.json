@@ -334,6 +334,10 @@
   {"out": false, "in": [false, true, false]},
   {"out": false, "in": [false, false, true]},
   {"out": false, "in": [false, false, false]}],
+ "Proxiima.SchemaEvolution.retiredFactStart":
+ [{"out": "drain", "in": ["named"]},
+  {"out": "drain", "in": ["neverHadOne"]},
+  {"out": "refuse", "in": ["leftOut"]}],
  "Proxiima.Repository.versionAccepted":
  [{"out": true, "in": ["initial"]},
   {"out": true, "in": ["unchanged"]},

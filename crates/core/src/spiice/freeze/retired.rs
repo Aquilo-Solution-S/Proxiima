@@ -2,7 +2,7 @@ use super::{SpiiceRegistry, SpiiceRegistryError};
 use crate::spiice::{EraseRule, KeyShape};
 
 impl SpiiceRegistry {
-    // A retired Fact schema must be inactive and retain a by-key inverse.
+    // A retired Fact schema must be inactive, and every table it names a by-key inverse.
     pub(super) fn validate_retired_facts(&self) -> Result<(), SpiiceRegistryError> {
         let mut schemas = std::collections::HashSet::new();
         let mut tables = std::collections::HashSet::new();
@@ -95,9 +95,9 @@ impl SpiiceRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spiice::contract::retired_fact_fixture;
+    use crate::spiice::contract::{retired_fact_fixture, retired_sidecar_fixture};
     use crate::spiice::freeze::tests::fixtures::contract;
-    use crate::spiice::{RetiredFactContract, SchemaRef, Surface};
+    use crate::spiice::{RetiredFactContract, RetiredSidecar, SchemaRef, Surface};
     use crate::verbs::schema::PayloadKind;
     use crate::{SchemaVersion, SpiiceRegistryFrozen};
 
@@ -109,6 +109,24 @@ mod tests {
             .try_add_contract(Box::leak(Box::new(declaration)))
             .unwrap();
         registry
+    }
+
+    fn retiring(sidecar: &RetiredSidecar) -> RetiredFactContract {
+        RetiredFactContract {
+            sidecar: Some(*sidecar),
+            ..retired_fact_fixture()
+        }
+    }
+
+    /// One retirement with a table and one by its schema alone.
+    fn with_and_without_a_table() -> [RetiredFactContract; 2] {
+        [
+            retired_fact_fixture(),
+            RetiredFactContract {
+                sidecar: None,
+                ..retired_fact_fixture()
+            },
+        ]
     }
 
     fn frozen() -> SpiiceRegistryFrozen {
@@ -158,92 +176,95 @@ mod tests {
                 .contracts()
                 .iter()
                 .flat_map(|contract| contract.all_surfaces())
-                .all(|surface| surface.table != retired.sidecar.table)
+                .all(|surface| surface.table != retired_sidecar_fixture().surface.table)
         );
         assert!(crate::composed_schema_names(&frozen).contains(&"test_spiice".to_owned()));
     }
 
     #[test]
     fn duplicate_and_active_retirement_are_refused() {
-        let retired = retired_fact_fixture();
-        let mut duplicate = registry(&retired);
-        let mut second = contract(8, &[], &[], &[]);
-        second.retired_facts = Box::leak(vec![retired].into_boxed_slice());
-        duplicate
-            .try_add_contract(Box::leak(Box::new(second)))
-            .unwrap();
-        assert!(matches!(
-            duplicate.try_freeze(),
-            Err(SpiiceRegistryError::DuplicateRetiredFact { .. })
-        ));
+        for retired in with_and_without_a_table() {
+            let mut duplicate = registry(&retired);
+            let mut second = contract(8, &[], &[], &[]);
+            second.retired_facts = Box::leak(vec![retired].into_boxed_slice());
+            duplicate
+                .try_add_contract(Box::leak(Box::new(second)))
+                .unwrap();
+            assert!(matches!(
+                duplicate.try_freeze(),
+                Err(SpiiceRegistryError::DuplicateRetiredFact { .. })
+            ));
 
-        let mut overlap = registry(&retired);
-        let mut active = crate::spiice::freeze::tests::fixtures::schema(
-            retired.id,
-            crate::spiice::TransferRule::StaysOnKey,
-        );
-        active.kind = PayloadKind::Fact;
-        let active = contract(8, Box::leak(vec![active].into_boxed_slice()), &[], &[]);
-        overlap
-            .try_add_contract(Box::leak(Box::new(active)))
-            .unwrap();
-        assert!(matches!(
-            overlap.try_freeze(),
-            Err(SpiiceRegistryError::ActiveRetiredFactOverlap { .. })
-        ));
+            let mut overlap = registry(&retired);
+            let mut active = crate::spiice::freeze::tests::fixtures::schema(
+                retired.id,
+                crate::spiice::TransferRule::StaysOnKey,
+            );
+            active.kind = PayloadKind::Fact;
+            let active = contract(8, Box::leak(vec![active].into_boxed_slice()), &[], &[]);
+            overlap
+                .try_add_contract(Box::leak(Box::new(active)))
+                .unwrap();
+            assert!(matches!(
+                overlap.try_freeze(),
+                Err(SpiiceRegistryError::ActiveRetiredFactOverlap { .. })
+            ));
+        }
     }
 
     #[test]
     fn foreign_schema_and_foreign_or_core_tables_are_refused() {
-        let mut foreign = retired_fact_fixture();
-        foreign.id = SchemaRef::new("another-spiice", "retired", 1);
-        assert!(matches!(
-            registry(&foreign).try_freeze(),
-            Err(SpiiceRegistryError::RetiredFactOwnership { .. })
-        ));
+        for mut foreign in with_and_without_a_table() {
+            foreign.id = SchemaRef::new("another-spiice", "retired", 1);
+            assert!(matches!(
+                registry(&foreign).try_freeze(),
+                Err(SpiiceRegistryError::RetiredFactOwnership { .. })
+            ));
+        }
         for table in [
             "another_spiice.retired_v1",
             "proxiima_core.memory",
             "retired_v1",
         ] {
-            let mut retired = retired_fact_fixture();
-            retired.sidecar.table = table;
+            let mut sidecar = retired_sidecar_fixture();
+            sidecar.surface.table = table;
             assert!(matches!(
-                registry(&retired).try_freeze(),
+                registry(&retiring(&sidecar)).try_freeze(),
                 Err(SpiiceRegistryError::RetiredFactOwnership { .. })
             ));
         }
-        let mut core = retired_fact_fixture();
-        core.id = SchemaRef::new("core", "retired", 1);
-        let mut contract = crate::SPIICE_0;
-        contract.retired_facts = Box::leak(vec![core].into_boxed_slice());
-        let mut core_registry = SpiiceRegistry::new();
-        core_registry.contracts[0] = Box::leak(Box::new(contract));
-        assert!(matches!(
-            core_registry.try_freeze(),
-            Err(SpiiceRegistryError::RetiredFactOwnership { .. })
-        ));
+        for mut core in with_and_without_a_table() {
+            core.id = SchemaRef::new("core", "retired", 1);
+            let mut contract = crate::SPIICE_0;
+            contract.retired_facts = Box::leak(vec![core].into_boxed_slice());
+            let mut core_registry = SpiiceRegistry::new();
+            core_registry.contracts[0] = Box::leak(Box::new(contract));
+            assert!(matches!(
+                core_registry.try_freeze(),
+                Err(SpiiceRegistryError::RetiredFactOwnership { .. })
+            ));
+        }
     }
 
     #[test]
     fn retirement_tables_have_one_canonical_spelling() {
-        let mut retired = retired_fact_fixture();
-        retired.sidecar.table = "test_spiice.RETIRED_V1";
+        let mut sidecar = retired_sidecar_fixture();
+        sidecar.surface.table = "test_spiice.RETIRED_V1";
         assert!(matches!(
-            registry(&retired).try_freeze(),
+            registry(&retiring(&sidecar)).try_freeze(),
             Err(SpiiceRegistryError::RetiredFactInverse { .. })
         ));
 
-        let mut retired = retired_fact_fixture();
-        retired.inverse_surfaces = Box::leak(
+        let mut sidecar = retired_sidecar_fixture();
+        sidecar.inverse_surfaces = Box::leak(
             vec![Surface {
                 table: "test_spiice.RETIRED_V1",
-                ..retired.sidecar
+                ..sidecar.surface
             }]
             .into_boxed_slice(),
         );
         assert!(matches!(
-            registry(&retired).try_freeze(),
+            registry(&retiring(&sidecar)).try_freeze(),
             Err(SpiiceRegistryError::RetiredFactInverse { .. })
         ));
     }
@@ -265,7 +286,7 @@ mod tests {
                 active.state_surfaces = Box::leak(
                     vec![Surface {
                         table: "test_spiice.RETIRED_V1",
-                        ..retired.sidecar
+                        ..retired_sidecar_fixture().surface
                     }]
                     .into_boxed_slice(),
                 );
@@ -282,33 +303,34 @@ mod tests {
 
     #[test]
     fn unusable_or_duplicate_inverse_metadata_is_refused() {
-        for sidecar in [
+        let usable = retired_sidecar_fixture().surface;
+        for surface in [
             Surface {
                 key: KeyShape::Custom(&[]),
-                ..retired_fact_fixture().sidecar
+                ..usable
             },
             Surface {
                 key: KeyShape::MemoryT { column: "" },
-                ..retired_fact_fixture().sidecar
+                ..usable
             },
             Surface {
                 erase: EraseRule::Never {
                     why: "cannot erase",
                 },
-                ..retired_fact_fixture().sidecar
+                ..usable
             },
         ] {
-            let mut retired = retired_fact_fixture();
-            retired.sidecar = sidecar;
+            let mut sidecar = retired_sidecar_fixture();
+            sidecar.surface = surface;
             assert!(matches!(
-                registry(&retired).try_freeze(),
+                registry(&retiring(&sidecar)).try_freeze(),
                 Err(SpiiceRegistryError::RetiredFactInverse { .. })
             ));
         }
-        let mut retired = retired_fact_fixture();
-        retired.inverse_surfaces = Box::leak(vec![retired.sidecar].into_boxed_slice());
+        let mut sidecar = retired_sidecar_fixture();
+        sidecar.inverse_surfaces = Box::leak(vec![sidecar.surface].into_boxed_slice());
         assert!(matches!(
-            registry(&retired).try_freeze(),
+            registry(&retiring(&sidecar)).try_freeze(),
             Err(SpiiceRegistryError::RetiredFactInverse { .. })
         ));
     }

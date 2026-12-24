@@ -720,7 +720,8 @@ fn expected_declaration_triggers(
 }
 
 /// The `(relation, trigger)` pairs in `found` that guard a table without a
-/// registration. A registered table can have a surplus trigger too: one that
+/// registration. A retired Fact registers the table it names, and no other. A
+/// registered table can have a surplus trigger too: one that
 /// became owner-pinned keeps its presence trigger and delete guard until
 /// `install_sidecar` runs again.
 fn triggers_of_unused_tables<'a>(
@@ -842,10 +843,13 @@ pub async fn ensure_declaration_triggers(
             String::new()
         } else {
             format!(
-                ". No registered schema uses the table that {unused:?} guard. If a schema \
-                 evolution left it, add a migration after that step: drop the \
-                 memory_declares_ trigger on {MEMORY_TABLE}, drop the table, and delete its row \
-                 from proxiima_core.spiice_surface"
+                ". No registered schema uses the table that {unused:?} guard. If it belongs to \
+                 a Fact that the spiice removed without an evolution, name it in \
+                 `RetiredFactContract::sidecar` (`Proxiima.SchemaEvolution.retiredFactStart`), \
+                 and do not drop it while it holds rows. If a schema evolution left it, add a \
+                 migration after that step: drop the memory_declares_ trigger on {MEMORY_TABLE}, \
+                 drop the table, and delete its row from proxiima_core.spiice_surface. \
+                 Otherwise keep the table and start a release that registers it"
             )
         };
         return Err(StorageError::Internal(format!(
@@ -1091,7 +1095,7 @@ mod tests {
         use proxiima_core::SpiiceRegistry;
         use proxiima_core::spiice::{
             CounterRule, EraseRule, ExportRule, ForgetRule, KeyShape, ProjectionDecl,
-            RetiredFactContract, SchemaRef, SpiiceContract, Surface, TransferRule,
+            RetiredFactContract, RetiredSidecar, SchemaRef, SpiiceContract, Surface, TransferRule,
         };
 
         const FOLLOW: Surface = Surface {
@@ -1114,20 +1118,24 @@ mod tests {
             retired_facts: &[
                 RetiredFactContract {
                     id: SchemaRef::new("test-retired", "follow", 1),
-                    sidecar: FOLLOW,
-                    inverse_surfaces: &[],
+                    sidecar: Some(RetiredSidecar {
+                        surface: FOLLOW,
+                        inverse_surfaces: &[],
+                    }),
                 },
                 RetiredFactContract {
                     id: SchemaRef::new("test-retired", "pinned", 1),
-                    sidecar: Surface {
-                        table: "test_retired.pinned_v1",
-                        transfer: TransferRule::RetainAtSource { why: "audit owner" },
-                        forget: ForgetRule::Keep {
-                            why: "audit record",
+                    sidecar: Some(RetiredSidecar {
+                        surface: Surface {
+                            table: "test_retired.pinned_v1",
+                            transfer: TransferRule::RetainAtSource { why: "audit owner" },
+                            forget: ForgetRule::Keep {
+                                why: "audit record",
+                            },
+                            ..FOLLOW
                         },
-                        ..FOLLOW
-                    },
-                    inverse_surfaces: &[],
+                        inverse_surfaces: &[],
+                    }),
                 },
             ],
             state_surfaces: &[],

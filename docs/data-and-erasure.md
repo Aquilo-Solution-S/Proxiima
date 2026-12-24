@@ -173,8 +173,9 @@ the host must route deletion and export obligations to those systems itself.
 
 ## Spiice-scoped erase and retention
 
-An inverse-only `RetiredFactContract` retains table/key/owner metadata without
-the removed payload's active capabilities. See [build a spiice](build-a-spiice.md#3-declare-and-register-the-contract)
+An inverse-only `RetiredFactContract` retains the table/key/owner metadata of
+the tables the Fact had, if any, without the removed payload's active
+capabilities. See [build a spiice](build-a-spiice.md#3-declare-and-register-the-contract)
 for declaration and frozen metadata access. A retired Fact schema's stored
 data must be erased before the schema is dropped; declaring retirement
 executes no erase. The rollout is in [Contributing](contributing.md#migrations).

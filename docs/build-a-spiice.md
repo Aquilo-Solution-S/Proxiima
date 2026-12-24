@@ -247,9 +247,6 @@ and [evolve the stored rows](#evolve-a-persisted-schema). Adding a table under
 the same version makes every row already written fail on read. The fields of
 rows written without a table are not recoverable.
 
-A `RetiredFactContract` needs a sidecar, so a Fact without a table cannot be
-retired that way: keep its schema declared, or erase its series while it is.
-
 ## 3. Declare and register the contract
 
 ### Evolve a persisted schema
@@ -323,12 +320,25 @@ DELETE FROM proxiima_core.spiice_surface
 `memory_declares_<schema>_<table>`, so it does not go with the table. A table
 with its own owner column that does not follow its memory has no such trigger;
 use `DROP TRIGGER IF EXISTS` there. Keep a table another registered schema
-still stores in.
+still stores in. Keep a table that holds rows of a retired Fact too, and name
+it in the retirement.
 
 For a removed Fact, put a `RetiredFactContract` in the contract's
 `retired_facts` slice and remove its type from the active schema lists.
-The declaration needs only its `SchemaRef`, the old `Surface` as `sidecar`,
-and any additional `inverse_surfaces`; it needs no payload type or PG trait.
+It needs no payload type or PG trait. Name the Fact by its `SchemaRef` and say
+what tables it had:
+
+- A Fact that had a table takes `sidecar: Some(RetiredSidecar { .. })`, with the
+  old `Surface` as `surface` and any additional `inverse_surfaces`.
+- A Fact [without a table](#a-fact-without-a-table) takes `sidecar: None`.
+
+`None` is only for a schema whose `surfaces` was empty, or whose tables are all
+declared by active schemas. Of two retired schemas that shared their tables, one
+names them and the other takes `None`. A side table that nobody declares keeps
+its rows. A host does not start when the declaration leaves out a stamped table
+that no active schema or other retirement declares
+([`retiredFactStart`](ledger.md#schema-evolution)).
+
 Each surface must declare a by-key memory inverse in the spiice's own SQL
 namespace (the spiice id with hyphens replaced by underscores). Freeze refuses
 active overlap, duplicate declarations, foreign ownership and unsupported
@@ -338,14 +348,15 @@ inverse shapes. Use `retired_facts: &[]` when none are declared.
 PG freeze derives `PgRetiredFactSidecar` metadata from it automatically;
 do not add a typed sidecar registration for the retired schema. The frozen
 core registry's `retired_facts()` and the PG registry's
-`retired_fact_sidecars()` expose inverse metadata separately from active
-catalogs, readers and writers. `retired_fact_surface(table)` resolves only
+`retired_fact_sidecars()`, which lists those with a table, expose inverse
+metadata separately from active catalogs, readers and writers. `retired_fact_surface(table)` resolves only
 declared inverse tables; stored table names alone grant no capability.
 Restore refuses a retired schema.
 
 The declaration performs no erase. A retired Fact schema's stored data must
 be erased before the schema is dropped; the rollout is in
-[Contributing](contributing.md#migrations).
+[Contributing](contributing.md#migrations). A Fact without a table needs no
+migration; keep the declaration until each store has started with it.
 
 Each schema in the example contract declares kind,
 sidecar, search projection, embedding recipe, provenance, and transfer behavior.

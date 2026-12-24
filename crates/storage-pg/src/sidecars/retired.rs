@@ -1,10 +1,12 @@
 //! Erase-only backend metadata derived from the frozen spiice contract.
 
-use proxiima_core::spiice::{KeyShape, RetiredFactContract, Surface};
+use proxiima_core::SchemaId;
+use proxiima_core::spiice::{KeyShape, RetiredSidecar, SchemaRef, Surface};
 
 use super::{PayloadKind, PgIdent, PgSidecarKey, StorageError};
 
-/// A retired Fact's validated `PostgreSQL` inverse metadata.
+/// A retired Fact's validated `PostgreSQL` inverse metadata. A retired Fact
+/// without a table has none.
 ///
 /// Constructed only while freezing the PG registry against the core registry.
 /// This is deliberately distinct from [`super::PgSidecarEntry`]: it carries
@@ -19,30 +21,29 @@ pub struct PgRetiredFactSidecar {
 }
 
 impl PgRetiredFactSidecar {
-    pub(super) fn from_contract(retired: &RetiredFactContract) -> Result<Self, StorageError> {
+    pub(super) fn from_contract(
+        id: SchemaRef,
+        sidecar: &RetiredSidecar,
+    ) -> Result<Self, StorageError> {
         let mut surfaces = Vec::new();
-        for surface in retired.surfaces() {
+        for surface in std::iter::once(&sidecar.surface).chain(sidecar.inverse_surfaces) {
             PgIdent::table(surface.table)?;
             for column in surface.key.columns() {
                 PgIdent::column(column)?;
             }
-            surfaces.push(surface);
+            surfaces.push(*surface);
         }
-        let KeyShape::MemoryT { column } = retired.sidecar.key else {
+        let KeyShape::MemoryT { column } = sidecar.surface.key else {
             return Err(StorageError::ConstraintViolation(format!(
                 "retired Fact {} does not declare a memory-keyed sidecar",
-                retired.id.render()
+                id.render()
             )));
         };
         Ok(Self {
-            key: PgSidecarKey::new(
-                PayloadKind::Fact,
-                retired.id.schema_id(),
-                retired.id.schema_version(),
-            ),
-            sidecar_table: retired.sidecar.table,
+            key: PgSidecarKey::new(PayloadKind::Fact, id.schema_id(), id.schema_version()),
+            sidecar_table: sidecar.surface.table,
             memory_key_column: column,
-            owner_column: retired.sidecar.owner_column,
+            owner_column: sidecar.surface.owner_column,
             surfaces,
         })
     }
@@ -74,13 +75,28 @@ impl PgRetiredFactSidecar {
     }
 }
 
+/// Every retired schema, and the metadata of those that name a table.
+pub(super) fn from_registry(
+    registry: &proxiima_core::SpiiceRegistryFrozen,
+) -> Result<(Vec<SchemaId>, Vec<PgRetiredFactSidecar>), StorageError> {
+    let mut schema_ids = Vec::new();
+    let mut tables = Vec::new();
+    for retired in registry.retired_facts() {
+        schema_ids.push(retired.id.schema_id());
+        if let Some(sidecar) = &retired.sidecar {
+            tables.push(PgRetiredFactSidecar::from_contract(retired.id, sidecar)?);
+        }
+    }
+    Ok((schema_ids, tables))
+}
+
 #[cfg(test)]
 mod tests {
+    use proxiima_core::SpiiceRegistry;
     use proxiima_core::spiice::{
         CounterRule, EraseRule, ExportRule, ForgetRule, ProjectionDecl, RetiredFactContract,
-        SchemaRef, SpiiceContract, TransferRule,
+        SpiiceContract, TransferRule,
     };
-    use proxiima_core::{SchemaId, SpiiceRegistry};
 
     use super::*;
     use crate::sidecars::{PgSidecarRegistry, PgSidecarRegistryFrozen, register_core_pg_sidecars};
@@ -112,8 +128,10 @@ mod tests {
     ) -> RetiredFactContract {
         RetiredFactContract {
             id: SchemaRef::new(SPIICE, "removed", 1),
-            sidecar: *sidecar,
-            inverse_surfaces,
+            sidecar: Some(RetiredSidecar {
+                surface: *sidecar,
+                inverse_surfaces,
+            }),
         }
     }
 
@@ -189,8 +207,12 @@ mod tests {
         use proxiima_core::storage_ports::{FactIngestPort, MemoryAuthoringPort, OwnerWritePermit};
         use proxiima_core::{MemoryKind, OwnerId, UserId};
 
-        static CONTRACT: SpiiceContract = contract(&[retirement(&surface(TABLE), &[])]);
-        let frozen = freeze(&CONTRACT).unwrap();
+        static WITH_TABLE: SpiiceContract = contract(&[retirement(&surface(TABLE), &[])]);
+        static WITHOUT: SpiiceContract = contract(&[RetiredFactContract {
+            id: SchemaRef::new(SPIICE, "removed", 1),
+            sidecar: None,
+        }]);
+        let registries = [&WITH_TABLE, &WITHOUT].map(|contract| freeze(contract).unwrap());
         let (pg, _database) = crate::test_fixtures::fresh_pg("retired_restore").await;
         let owner = OwnerId::from(UserId::new(uuid::Uuid::now_v7()));
         let permit = OwnerWritePermit::new_for_tests(owner, MemoryKind::Fact);
@@ -204,30 +226,32 @@ mod tests {
             if forgotten {
                 pg.forget_memory(&permit, memory.memory_id).await.unwrap();
             }
-            let mut tx = pg.pool_for_tests().begin().await.unwrap();
-            let result = restore_marked(
-                &mut tx,
-                &frozen,
-                memory.memory_id.into_inner(),
-                &Reach::of(&permit),
-                RouteSpaces {
-                    spaces: &proxiima_core::WriteSpaces::declined(),
-                    non_embeddable_schemas: &[],
-                },
-            )
-            .await;
-            assert!(
-                matches!(result, Err(StorageError::ConstraintViolation(ref message)) if message.contains("retired Fact"))
-            );
-            tx.commit().await.unwrap();
-            let still_forgotten: bool = sqlx::query_scalar(
-                "SELECT forgotten_at IS NOT NULL FROM proxiima_core.memory WHERE t = $1",
-            )
-            .bind(memory.memory_id.into_inner())
-            .fetch_one(pg.pool_for_tests())
-            .await
-            .unwrap();
-            assert_eq!(still_forgotten, forgotten);
+            for frozen in &registries {
+                let mut tx = pg.pool_for_tests().begin().await.unwrap();
+                let result = restore_marked(
+                    &mut tx,
+                    frozen,
+                    memory.memory_id.into_inner(),
+                    &Reach::of(&permit),
+                    RouteSpaces {
+                        spaces: &proxiima_core::WriteSpaces::declined(),
+                        non_embeddable_schemas: &[],
+                    },
+                )
+                .await;
+                assert!(
+                    matches!(result, Err(StorageError::ConstraintViolation(ref message)) if message.contains("retired Fact"))
+                );
+                tx.commit().await.unwrap();
+                let still_forgotten: bool = sqlx::query_scalar(
+                    "SELECT forgotten_at IS NOT NULL FROM proxiima_core.memory WHERE t = $1",
+                )
+                .bind(memory.memory_id.into_inner())
+                .fetch_one(pg.pool_for_tests())
+                .await
+                .unwrap();
+                assert_eq!(still_forgotten, forgotten);
+            }
         }
     }
 

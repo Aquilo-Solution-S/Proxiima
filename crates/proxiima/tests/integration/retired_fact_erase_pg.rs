@@ -12,7 +12,7 @@ use std::sync::Arc;
 use proxiima::spiice::{PgSidecarRegistry, SpiiceBundle, register_core_pg_sidecars};
 use proxiima_core::spiice::{
     CounterRule, EraseRule, ExportRule, ForgetRule, KeyShape, ProjectionDecl, RetiredFactContract,
-    SchemaRef, SpiiceContract, Surface, TransferRule,
+    RetiredSidecar, SchemaRef, SpiiceContract, Surface, TransferRule,
 };
 use proxiima_core::verbs::own_erase::{
     EraseMode, MAX_ERASE_SERIES_PER_CALL, SeriesEraseError, SeriesEraseRefusalKind, SeriesSelection,
@@ -53,8 +53,10 @@ static CONTRACT: SpiiceContract = SpiiceContract {
     schemas: &[],
     retired_facts: &[RetiredFactContract {
         id: SchemaRef::new(SPIICE, "removed", 1),
-        sidecar: surface(TABLE, "memory_t"),
-        inverse_surfaces: &[surface(DETAIL, "fact_t")],
+        sidecar: Some(RetiredSidecar {
+            surface: surface(TABLE, "memory_t"),
+            inverse_surfaces: &[surface(DETAIL, "fact_t")],
+        }),
     }],
     state_surfaces: &[],
     scopes: &[],

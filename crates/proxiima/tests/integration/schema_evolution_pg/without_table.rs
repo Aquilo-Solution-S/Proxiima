@@ -483,9 +483,16 @@ async fn a_host_starts_once_the_table_its_evolution_left_is_dropped() {
         panic!("the host started beside the table its evolution left");
     };
     let refused = refused.to_string();
-    for named in ["memory_declares_evolution_test_fact_v1", "drop the table"] {
+    for named in [
+        "memory_declares_evolution_test_fact_v1",
+        "drop the table",
+        "Otherwise keep the table",
+    ] {
         assert!(refused.contains(named), "{named} is missing in: {refused}");
     }
+    let retired = refused.find("do not drop it while it holds rows");
+    let evolved = refused.find("If a schema evolution left it");
+    assert!(retired.is_some() && retired < evolved, "{refused}");
     start::<true>(&seeded)
         .await
         .expect("the host starts")

@@ -1814,29 +1814,50 @@ impl SchemaContract {
 /// An inverse-only Fact declaration. No payload type, parser, loader,
 /// search recipe or publication capability is retained.
 ///
-/// `sidecar` is the previously stamped primary surface; `inverse_surfaces`
-/// are any additional memory-keyed surfaces the erase must reach. Freeze
-/// validates ownership and by-key reach before exposing this declaration.
-/// The other lifecycle fields on [`Surface`] grant no active capability here.
+/// `sidecar` is `None` only when the schema's `surfaces` was empty, its tables
+/// are all declared by active schemas, or another retirement names the tables it
+/// shared. A side table that nobody declares keeps its rows. A host does not
+/// start when a stamped table that no active schema or other retirement
+/// declares is left out (`Proxiima.SchemaEvolution.retiredFactStart`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetiredFactContract {
     pub id: SchemaRef,
-    pub sidecar: Surface,
-    pub inverse_surfaces: &'static [Surface],
+    pub sidecar: Option<RetiredSidecar>,
 }
 
 impl RetiredFactContract {
-    /// All declared inverse surfaces, including the primary stamped sidecar.
+    /// All surfaces the erase must reach. Empty without a sidecar.
     pub fn surfaces(&self) -> impl Iterator<Item = Surface> {
-        std::iter::once(self.sidecar).chain(self.inverse_surfaces.iter().copied())
+        self.sidecar.into_iter().flat_map(|sidecar| {
+            std::iter::once(sidecar.surface).chain(sidecar.inverse_surfaces.iter().copied())
+        })
     }
+}
+
+/// The tables of a retired Fact. `surface` is the one its memories are stamped
+/// with. The erase finds `inverse_surfaces` through that stamp, so they cannot
+/// be declared without it.
+///
+/// Freeze validates ownership and by-key reach. The other lifecycle fields on
+/// [`Surface`] grant no active capability here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetiredSidecar {
+    pub surface: Surface,
+    pub inverse_surfaces: &'static [Surface],
 }
 
 #[cfg(test)]
 pub(crate) const fn retired_fact_fixture() -> RetiredFactContract {
     RetiredFactContract {
         id: SchemaRef::new("test-spiice", "retired", 1),
-        sidecar: Surface {
+        sidecar: Some(retired_sidecar_fixture()),
+    }
+}
+
+#[cfg(test)]
+pub(crate) const fn retired_sidecar_fixture() -> RetiredSidecar {
+    RetiredSidecar {
+        surface: Surface {
             table: "test_spiice.retired_v1",
             key: KeyShape::MemoryT {
                 column: "memory_id",

@@ -157,4 +157,27 @@ inductive RetiredDrainStep where
 def retiredDrain : List RetiredDrainStep :=
   [.inventoryRawAdmissionsByAscendingOwnerPages, .commitEachOwnerPage, .resumeFromRemainingAdmissions]
 
+/-- What a retirement declares about the Fact's stamped table. A table that an active schema or another retirement declares is outside this rule. That declaration decides what happens to its rows. -/
+inductive RetiredFactTable where
+  | named
+  | neverHadOne
+  | leftOut
+  deriving DecidableEq
+
+/-- What a host start does with a retired Fact. -/
+inductive RetiredFactStart where
+  | drain
+  | refuse
+  deriving DecidableEq
+
+/-- A Fact that never had a table is retired by its schema alone. A declaration that leaves out a stamped table that no active schema or other retirement declares does not start, so no row of it stays behind. -/
+def retiredFactStart : RetiredFactTable → RetiredFactStart
+  | .named | .neverHadOne => .drain
+  | .leftOut => .refuse
+
+/-- A start drains exactly the declarations that leave no stamped table out. -/
+theorem retiredFact_drains_iff_complete (table : RetiredFactTable) :
+    retiredFactStart table = .drain ↔ table ≠ .leftOut := by
+  cases table <;> decide
+
 end Proxiima.SchemaEvolution
