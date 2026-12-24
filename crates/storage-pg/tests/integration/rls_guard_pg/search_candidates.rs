@@ -184,3 +184,38 @@ async fn candidate_policy_is_read_only_and_requires_a_projection_shape() {
         .await
         .unwrap();
 }
+
+/// The Goal reader sees every memory, so the guard refuses its lookup by pin
+/// when everyone may call it or when another role owns it.
+#[tokio::test]
+async fn the_pin_lookup_is_refused_with_public_execution_or_another_owner() {
+    let (pg, _database) = fresh_pg("pin_lookup_catalog").await;
+    let admin = pg.pool_for_tests();
+    let runtime = pg.clone_pool_for_backend();
+    let refusal = "memories_naming(targets uuid[]) must use isolated Goal read authority";
+    execute(
+        admin,
+        "GRANT EXECUTE ON FUNCTION proxiima_core.memories_naming(uuid[]) TO PUBLIC",
+    )
+    .await;
+    assert_refused(&runtime, refusal).await;
+    execute(
+        admin,
+        "REVOKE EXECUTE ON FUNCTION proxiima_core.memories_naming(uuid[]) FROM PUBLIC",
+    )
+    .await;
+    execute(
+        admin,
+        "ALTER FUNCTION proxiima_core.memories_naming(uuid[]) OWNER TO proxiima_search",
+    )
+    .await;
+    assert_refused(&runtime, refusal).await;
+    execute(
+        admin,
+        "ALTER FUNCTION proxiima_core.memories_naming(uuid[]) OWNER TO proxiima_goal_reader",
+    )
+    .await;
+    assert_runtime_rls(&runtime, &["proxiima_core"])
+        .await
+        .unwrap();
+}

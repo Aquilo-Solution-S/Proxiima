@@ -1,21 +1,32 @@
 //! Goal series selectors, mutation-safe paging, and Fact reference filters.
 #![allow(clippy::missing_errors_doc, clippy::too_many_lines)]
 
+use std::collections::HashSet;
+
 use proxiima_core::read_models::MemorySchemaSpec;
-use proxiima_core::storage_ports::{FactIngestPort, MemoryReadPort, OwnerWritePermit};
-use proxiima_core::test_fixtures::owner_scope_for_tests;
+use proxiima_core::storage_ports::{
+    FactIngestPort, MemoryAuthoringPort, MemoryReadPort, OwnerWritePermit,
+};
+use proxiima_core::test_fixtures::{authenticated_context, owner_scope_for_tests};
 use proxiima_core::verbs::fact_ingest::{
     AuthorizedFactWrite, AuthorizedNodeLinks, FactWriteCommand,
 };
 use proxiima_core::verbs::goal_write::GoalState;
-use proxiima_core::verbs::query::{EntityKind, QueryRequest, SupersessionStatus};
+use proxiima_core::verbs::query::{EntityKind, PinStar, QueryRequest, SupersessionStatus};
 use proxiima_core::{
-    EdgeEndpoint, GoalId, MemoryId, MemoryKind, OwnerId, SchemaId, SchemaVersion, UserId,
+    AccessCeiling, AuthPath, AuthzContext, EdgeEndpoint, EntityRef, GoalAccess, GoalId, MemoryId,
+    MemoryKind, OwnerId, OwnerScope, Role, SchemaId, SchemaVersion, SqlText, UserId,
 };
-use proxiima_storage_pg::PgStorage;
-use proxiima_storage_pg::test_fixtures::{TestGoal, create_group, fresh_pg};
+use proxiima_storage_pg::pin_fields::any_overlap;
+use proxiima_storage_pg::test_fixtures::{
+    TestGoal, create_external_origin, create_group, create_user, fresh_pg, insert_goal_grant,
+};
 use proxiima_storage_pg::verbs::goal_timeseries::{GoalWriteCommand, GoalWriteOutcome, write_goal};
+use proxiima_storage_pg::verbs::query::surrounding_pins_sql_for_tests;
+use proxiima_storage_pg::{PgStorage, begin_owner_transaction};
 use uuid::Uuid;
+
+use super::hot_path_plans::{memory_tuples_read, seed_projection_corpus};
 
 const FACT_SCHEMA: &str = "core/test-fact-v1";
 const OTHER_SCHEMA: &str = "core/other-test-fact-v1";
@@ -325,19 +336,10 @@ async fn fact_goal_series_filters_match_all_versions_before_paging_and_respect_s
 }
 
 /// Around a Goal read by its series, a memory that names any version is listed
-/// with the version it names, and both Goal pin columns are matched through
-/// their GIN index. Around one version, only a memory that names it is.
-///
-/// The plan is measured without row-level security, on the administrator's
-/// connection. `&&` is not `LEAKPROOF`, so under forced row-level security
-/// PostgreSQL may not use the indexes.
+/// with the version it names. Around one version, only a memory that names it
+/// is.
 #[tokio::test]
-async fn a_goal_series_star_matches_every_version_through_the_pin_indexes() -> Result<(), TestError>
-{
-    use super::hot_path_plans::{gin_index_cond, seed_projection_corpus};
-    use proxiima_core::EntityRef;
-    use proxiima_core::verbs::query::PinStar;
-
+async fn a_goal_series_star_matches_every_version() -> Result<(), TestError> {
     let (pg, _db) = fresh_pg("proxiima_goal_series_star").await;
     let reader = owner();
     let scope = owner_scope_for_tests(&[reader]);
@@ -371,30 +373,281 @@ async fn a_goal_series_star_matches_every_version_through_the_pin_indexes() -> R
             .collect();
         assert_eq!(named, expected, "{star:?}");
     }
+    Ok(())
+}
 
-    let pool = pg.pool_for_tests();
-    seed_projection_corpus(pool, reader, "haystack", 5000).await?;
-    // Flush the GIN pending lists and count the rows the planner weighs.
-    sqlx::query("VACUUM (ANALYZE) proxiima_core.memory, proxiima_core.memory_head")
-        .execute(pool)
-        .await?;
-    let mut explained = proxiima_core::SqlText::new("EXPLAIN (FORMAT JSON) ");
-    explained.push_text(&proxiima_storage_pg::verbs::query::surrounding_pins_sql_for_tests(series));
-    let plan: serde_json::Value = sqlx::query_scalar(explained)
-        .bind(head.t)
-        .bind(vec![reader.into_inner()])
-        .bind(0_i64)
-        .bind(100_i64)
-        .fetch_one(pool)
-        .await?;
-    for (index, column) in [
-        ("memory_goal_refs_gin", "goal_refs &&"),
-        ("memory_guided_by_gin", "guided_by &&"),
-    ] {
-        let cond = gin_index_cond(&plan, index)
-            .unwrap_or_else(|| panic!("the plan never reaches {index}: {plan}"));
-        assert!(cond.contains(column), "{index}: {cond}");
+/// A memory of `kind` that names the Goal version `goal`, made from `origins`;
+/// a version of `handle` where one is given.
+async fn naming(
+    pg: &PgStorage,
+    owner: OwnerId,
+    kind: MemoryKind,
+    handle: Option<Uuid>,
+    origins: Vec<EdgeEndpoint>,
+    goal: Uuid,
+) -> MemoryId {
+    let authorized = AuthorizedFactWrite::new_with_links_for_tests(
+        OwnerWritePermit::admin_for_tests(owner),
+        FactWriteCommand {
+            kind,
+            ..fact_draft(FACT_SCHEMA, handle)
+        },
+        None,
+        Vec::new(),
+        AuthorizedNodeLinks::new_for_tests(origins, vec![EdgeEndpoint::goal(GoalId::new(goal))]),
+    );
+    pg.ingest_authorized_fact_atomic(&authorized, &proxiima_core::WriteSpaces::declined())
+        .await
+        .unwrap()
+        .memory_id
+}
+
+fn scope_of(subject: UserId, roles: &[(OwnerId, Role)]) -> OwnerScope {
+    authenticated_context(AuthzContext::for_subject_with_role(
+        subject,
+        roles.iter().copied(),
+        AuthPath::HostBearer,
+    ))
+    .owner_scope()
+    .expect("a sealed scope")
+    .clone()
+}
+
+/// Around a star the serving role reads the memories that name it and the
+/// star itself, however many others its owner holds, each with an external
+/// origin of its own. The Goal has many versions, from which PostgreSQL
+/// expects many matches. Repeated in one session, so a plan that PostgreSQL
+/// keeps after some runs is held as well.
+#[tokio::test]
+async fn surroundings_read_only_the_memories_around_the_star() -> Result<(), TestError> {
+    const REVISIONS: i32 = 20;
+    const OTHER_MEMORIES: i32 = 4_000;
+    const READ_AT_MOST: i64 = 60;
+    let (pg, _db) = fresh_pg("proxiima_surroundings_work").await;
+    let reader = owner();
+    let first = goal(&pg, reader, None, GoalState::Active).await;
+    let mut head = goal(&pg, reader, Some(first.handle), GoalState::Paused).await;
+    for revision in 1..REVISIONS {
+        let state = if revision % 2 == 0 {
+            GoalState::Paused
+        } else {
+            GoalState::Active
+        };
+        head = goal(&pg, reader, Some(first.handle), state).await;
     }
+    let source = naming(&pg, reader, MemoryKind::Fact, None, Vec::new(), first.t).await;
+    let from_source = vec![EdgeEndpoint::memory(MemoryKind::Fact, source)];
+    let derived = naming(
+        &pg,
+        reader,
+        MemoryKind::Abstraction,
+        None,
+        from_source,
+        head.t,
+    )
+    .await;
+    seed_projection_corpus(pg.pool_for_tests(), reader, "haystack", OTHER_MEMORIES).await?;
+    // Raw INSERT on purpose: bulk volume.
+    sqlx::query(
+        "INSERT INTO proxiima_core.memory_external_origin (t, memory, edge_kind)
+         SELECT t, uuidv7(), 'origin' FROM proxiima_core.memory",
+    )
+    .execute(pg.pool_for_tests())
+    .await?;
+    create_external_origin(pg.pool_for_tests(), derived, source.into_inner()).await?;
+    // Flush the GIN pending lists and count the rows the planner weighs.
+    sqlx::query(
+        "VACUUM (ANALYZE) proxiima_core.memory, proxiima_core.memory_head, \
+         proxiima_core.memory_external_origin",
+    )
+    .execute(pg.pool_for_tests())
+    .await?;
+
+    let goal_head = GoalId::new(head.t);
+    let mut tx = begin_owner_transaction(
+        &pg.clone_pool_for_backend(),
+        &owner_scope_for_tests(&[reader]),
+    )
+    .await?;
+    for (star, id, pins) in [
+        (PinStar::GoalSeries(goal_head), head.t, 2),
+        (PinStar::Version(EntityRef::Goal(goal_head)), head.t, 1),
+        // Its own Goal pin and external origin, and the Abstraction's origin
+        // in either table.
+        (
+            PinStar::Version(EntityRef::Memory(source)),
+            source.into_inner(),
+            4,
+        ),
+    ] {
+        for run in 0..8 {
+            let before = memory_tuples_read(&mut tx).await?;
+            let found = sqlx::query(surrounding_pins_sql_for_tests(star))
+                .bind(id)
+                .bind(vec![reader.into_inner()])
+                .bind(0_i64)
+                .bind(100_i64)
+                .fetch_all(&mut *tx)
+                .await?;
+            let read = memory_tuples_read(&mut tx).await? - before;
+            assert_eq!(found.len(), pins, "{star:?}, run {run}");
+            assert!(
+                read <= READ_AT_MOST,
+                "{star:?}, run {run}: read {read} memory rows beside {OTHER_MEMORIES} others"
+            );
+        }
+    }
+    tx.rollback().await?;
+    Ok(())
+}
+
+/// `proxiima_core.memories_naming` runs as a role that reads every memory. A
+/// direct call by the serving role returns exactly the ids that the row
+/// policy shows the same caller. The surroundings list the heads among them.
+/// A head is shown to the readers of its owner alone, so the holder of a Goal
+/// grant finds the published memory by id and in no surroundings.
+#[tokio::test]
+async fn memories_naming_returns_the_ids_its_caller_reads_and_no_other() -> Result<(), TestError> {
+    let (pg, _db) = fresh_pg("proxiima_memories_naming").await;
+    let (home, elsewhere, guest) = (owner(), owner(), UserId::new(Uuid::now_v7()));
+    let named = goal(&pg, home, None, GoalState::Active).await;
+    let fact_of = |owner, handle| naming(&pg, owner, MemoryKind::Fact, handle, Vec::new(), named.t);
+    let observed = fact_of(home, None).await;
+    let derived = naming(
+        &pg,
+        home,
+        MemoryKind::Abstraction,
+        None,
+        vec![EdgeEndpoint::memory(MemoryKind::Fact, observed)],
+        named.t,
+    )
+    .await;
+    let judged = naming(
+        &pg,
+        home,
+        MemoryKind::Perspective,
+        None,
+        vec![EdgeEndpoint::memory(MemoryKind::Abstraction, derived)],
+        named.t,
+    )
+    .await;
+    let change = fact(&pg, home, "core/goal-change-v1", &[named.t]).await;
+    let revised = fact_of(home, None).await;
+    let series: Uuid = sqlx::query_scalar("SELECT handle FROM proxiima_core.memory WHERE t = $1")
+        .bind(revised.into_inner())
+        .fetch_one(pg.pool_for_tests())
+        .await?;
+    let revision = fact_of(home, Some(series)).await;
+    let forgotten = fact_of(home, None).await;
+    pg.forget_memory(&OwnerWritePermit::admin_for_tests(home), forgotten)
+        .await?;
+    let foreign = fact_of(elsewhere, None).await;
+    share_with_guest(&pg, named.handle, home, guest, observed).await?;
+
+    let someone = || UserId::new(Uuid::now_v7());
+    let cases = [
+        (
+            "reader",
+            scope_of(someone(), &[(home, Role::viewer())]),
+            vec![observed, derived, judged, change, revised, revision],
+            vec![observed, derived, judged, change, revision],
+        ),
+        (
+            "reader of Facts",
+            scope_of(someone(), &[(home, Role::ingest())]),
+            vec![observed, revised, revision],
+            vec![observed, revision],
+        ),
+        (
+            "holder of a Goal grant",
+            scope_of(guest, &[]),
+            vec![observed],
+            Vec::new(),
+        ),
+        (
+            "stranger",
+            scope_of(someone(), &[(elsewhere, Role::viewer())]),
+            vec![foreign],
+            vec![foreign],
+        ),
+    ];
+    let pool = pg.clone_pool_for_backend();
+    let ids = |rows: Vec<Uuid>| rows.into_iter().map(MemoryId::new).collect::<HashSet<_>>();
+    let mut by_policy = SqlText::new("SELECT m.t FROM proxiima_core.live_memory m WHERE ");
+    by_policy.push_text(&any_overlap("m."));
+    for (caller, scope, named_ids, heads) in cases {
+        let mut tx = begin_owner_transaction(&pool, &scope).await?;
+        for targets in [
+            vec![named.t],
+            vec![observed.into_inner(), derived.into_inner()],
+        ] {
+            let direct: Vec<Uuid> = sqlx::query_scalar("SELECT proxiima_core.memories_naming($1)")
+                .bind(&targets)
+                .fetch_all(&mut *tx)
+                .await?;
+            let readable: Vec<Uuid> = sqlx::query_scalar(by_policy.clone())
+                .bind(&targets)
+                .fetch_all(&mut *tx)
+                .await?;
+            assert_eq!(ids(direct.clone()), ids(readable), "{caller}");
+            if targets == [named.t] {
+                assert_eq!(ids(direct), named_ids.iter().copied().collect(), "{caller}");
+            }
+        }
+        tx.rollback().await?;
+
+        let star = PinStar::Version(EntityRef::Goal(GoalId::new(named.t)));
+        let listed: HashSet<_> = pg
+            .surrounding_pins(Some(&scope), &[home, elsewhere], star, 0, 100)
+            .await?
+            .into_iter()
+            .map(|pin| pin.source)
+            .collect();
+        let heads = heads.into_iter().map(EntityRef::Memory).collect();
+        assert_eq!(listed, heads, "{caller}");
+    }
+    let unscoped: Vec<Uuid> = sqlx::query_scalar("SELECT proxiima_core.memories_naming($1)")
+        .bind(vec![named.t])
+        .fetch_all(&pool)
+        .await?;
+    assert_eq!(unscoped, Vec::<Uuid>::new(), "without an owner scope");
+    Ok(())
+}
+
+/// Grant `guest` the Goal series `goal` of `home` and publish `memory` there.
+async fn share_with_guest(
+    pg: &PgStorage,
+    goal: Uuid,
+    home: OwnerId,
+    guest: UserId,
+    memory: MemoryId,
+) -> Result<(), TestError> {
+    create_user(pg.pool_for_tests(), guest).await?;
+    let mut platform = pg.platform_scope_for_host().begin().await?;
+    insert_goal_grant(
+        &mut *platform,
+        goal,
+        guest.into_inner(),
+        home.into_inner(),
+        Role::new(AccessCeiling::Perspective, AccessCeiling::None)?.with_goals(GoalAccess::Reads),
+    )
+    .await?;
+    // Raw INSERT: no write path for goal_memory_publication is reachable from
+    // the test fixtures.
+    sqlx::query(
+        "INSERT INTO proxiima_core.goal_memory_publication
+             (goal_handle, memory_t, source_owner, source_generation,
+              controller_generation, permitted_use, published_by)
+         SELECT gh.handle, mh.t, mh.owner_id, mh.authority_generation,
+                gh.authority_generation, 'read', gh.owner_id
+           FROM proxiima_core.goal_head gh, proxiima_core.memory_head mh
+          WHERE gh.handle = $1 AND mh.t = $2",
+    )
+    .bind(goal)
+    .bind(memory.into_inner())
+    .execute(&mut *platform)
+    .await?;
+    platform.commit().await?;
     Ok(())
 }
 
@@ -417,7 +670,7 @@ impl proxiima_core::Authenticator for Verifier {
 #[tokio::test]
 async fn goal_reference_filters_preserve_kind_and_owner_nondisclosure_under_rls()
 -> Result<(), TestError> {
-    use proxiima_core::{Credentials, GroupId, OwnerRoles, Role};
+    use proxiima_core::{Credentials, GroupId, OwnerRoles};
     use proxiima_pg_testkit::SplitRoleDb;
     use proxiima_storage_pg::{PgPoolConfig, PgTuning};
 

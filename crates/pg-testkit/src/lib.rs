@@ -1723,16 +1723,16 @@ pub async fn provision_goal_reader(
         .push_ident(&runtime)
         .push(
             ";
-         DO $grant_goal_reader$ DECLARE function_name text;
+         DO $grant_goal_reader$ DECLARE reader_function regprocedure;
          BEGIN
-           FOREACH function_name IN ARRAY ARRAY['goal_grants_held()', 'goal_memory_read_routes()', 'goal_visible_memory_ids()', 'goal_visible_memory_heads()', 'goal_memory_read_admitted(uuid)', 'goal_read_admitted(uuid)', 'goal_children_open(uuid)'] LOOP
-             IF to_regprocedure('proxiima_core.' || function_name) IS NOT NULL THEN
-               EXECUTE format('GRANT EXECUTE ON FUNCTION proxiima_core.%s TO ",
+           FOR reader_function IN
+             SELECT oid FROM pg_proc WHERE proowner = 'proxiima_goal_reader'::regrole
+           LOOP
+             EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO ",
         )
         .push_ident(&runtime)
         .push(
-            "', function_name);
-             END IF;
+            "', reader_function);
            END LOOP;
          END $grant_goal_reader$",
         );

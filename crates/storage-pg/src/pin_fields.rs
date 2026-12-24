@@ -106,6 +106,17 @@ pub fn inbound_overlap(
     sql
 }
 
+/// Whether `row` pins any of `$1`, a Memory or a Goal, in any pin column.
+#[must_use]
+pub fn any_overlap(row: &'static str) -> SqlText {
+    join_terms(
+        [PinTargetKind::Memory, PinTargetKind::Goal]
+            .into_iter()
+            .map(|target| inbound_overlap(row, target, InboundPinFilter::Scope(EdgeScope::All))),
+        " OR ",
+    )
+}
+
 /// The Memory-target pin columns that a lineage walk follows under `scope`,
 /// concatenated into one array (`EdgeScope::local_descendant_kinds`).
 #[must_use]
@@ -279,6 +290,8 @@ pub fn definition_artifacts() -> Vec<SqlText> {
         memory_pins_declaration(),
         goal_pins_declaration(),
         grounding_pins_declaration(),
+        // functions.sql: `memories_naming`.
+        any_overlap("m."),
         // triggers.sql: the pin-check update trigger.
         update_trigger_columns(),
         // policies.sql: the erased-target read policy.

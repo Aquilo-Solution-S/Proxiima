@@ -663,6 +663,7 @@ async fn definers(
                     (p.proname IN ('goal_memory_read_admitted', 'goal_read_admitted', 'goal_children_open')
                      AND p.pronargs = 1 AND p.proargtypes[0] = 'uuid'::regtype
                      AND p.prorettype = 'boolean'::regtype AND NOT p.proretset)
+                    OR (p.proname = 'memories_naming' AND p.pronargs = 1 AND p.proargtypes[0] = 'uuid[]'::regtype AND p.prorettype = 'uuid'::regtype AND p.proretset)
                     OR (p.proname = 'goal_memory_read_routes' AND p.pronargs = 0
                         AND p.proretset AND p.prorettype = 'record'::regtype
                         AND p.proallargtypes = ARRAY['uuid'::regtype::oid, 'uuid'::regtype::oid, 'uuid'::regtype::oid, 'uuid'::regtype::oid, 'uuid'::regtype::oid]
