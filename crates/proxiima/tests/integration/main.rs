@@ -49,6 +49,7 @@ pub mod memory_fork_pg;
 pub mod migration_policy_pg;
 pub mod not_transferable_pg;
 pub mod object_purge_runtime_pg;
+pub mod owner_column_boot_pg;
 pub mod owner_inverse_reach_pg;
 pub mod owner_rls_boot_pg;
 pub mod owner_rls_installer_pg;

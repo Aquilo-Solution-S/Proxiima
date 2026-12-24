@@ -993,6 +993,54 @@ fn freeze_refuses_an_owned_erase_without_an_owner_column() {
     assert!(message.contains("test_spiice.thing_v1"), "{message}");
 }
 
+/// An owner column that is no identifier is refused, on an active surface and
+/// on a retired one, and the refusal says which table.
+#[test]
+fn freeze_refuses_an_owner_column_that_is_no_identifier() {
+    use super::fixtures::{contract, state_surface};
+    use crate::spiice::contract::retired_fact_fixture;
+    use crate::spiice::{EraseRule, ExportRule, KeyShape, RetiredFactContract, Surface};
+
+    const ACTIVE: Surface = state_surface(
+        "test_spiice.active",
+        KeyShape::Custom(&["id"]),
+        EraseRule::Never { why: "fixture" },
+        ExportRule::Rows,
+    );
+    for column in ["", "owner id"] {
+        let active = Surface {
+            owner_column: Some(column),
+            ..ACTIVE
+        };
+        let mut retired = retired_fact_fixture();
+        retired.sidecar.owner_column = Some(column);
+        for (table, state, retirements) in [
+            (
+                active.table,
+                vec![active],
+                Vec::<RetiredFactContract>::new(),
+            ),
+            (retired.sidecar.table, Vec::new(), vec![retired]),
+        ] {
+            let mut declared = contract(7, &[], &[], &[]);
+            declared.state_surfaces = Box::leak(state.into_boxed_slice());
+            declared.retired_facts = Box::leak(retirements.into_boxed_slice());
+            let mut registry = SpiiceRegistry::new();
+            registry.contracts.push(Box::leak(Box::new(declared)));
+            let Err(err) = registry.try_freeze() else {
+                panic!("owner column {column:?} of {table} must not freeze");
+            };
+            let message = err.to_string();
+            assert!(
+                matches!(err, SpiiceRegistryError::InvalidOwnerColumn { .. }),
+                "{message}"
+            );
+            assert!(message.contains(table), "{message}");
+            assert!(message.contains(&format!("{column:?}")), "{message}");
+        }
+    }
+}
+
 /// The two "no leg can perform" refusals name what a spiice MAY declare,
 /// not a hand-written leg it may not.
 #[test]

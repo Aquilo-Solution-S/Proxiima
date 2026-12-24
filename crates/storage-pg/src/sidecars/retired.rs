@@ -26,9 +26,6 @@ impl PgRetiredFactSidecar {
             for column in surface.key.columns() {
                 PgIdent::column(column)?;
             }
-            if let Some(column) = surface.owner_column {
-                PgIdent::column(column)?;
-            }
             surfaces.push(surface);
         }
         let KeyShape::MemoryT { column } = retired.sidecar.key else {
@@ -247,19 +244,6 @@ mod tests {
         static CONTRACT: SpiiceContract = contract(&[retirement(
             &Surface {
                 key: KeyShape::MemoryT { column: "bad-key" },
-                ..surface(TABLE)
-            },
-            &[],
-        )]);
-        let error = freeze(&CONTRACT).unwrap_err();
-        assert!(error.to_string().contains("invalid column identifier"));
-    }
-
-    #[test]
-    fn pg_freeze_refuses_invalid_retired_owner_identifier() {
-        static CONTRACT: SpiiceContract = contract(&[retirement(
-            &Surface {
-                owner_column: Some("bad-owner"),
                 ..surface(TABLE)
             },
             &[],

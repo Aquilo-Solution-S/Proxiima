@@ -78,12 +78,11 @@ impl SpiiceRegistry {
                     }
                     if !matches!(surface.key, KeyShape::MemoryT { column } if !column.is_empty())
                         || surface.erase != EraseRule::ByKey
-                        || surface.owner_column.is_some_and(str::is_empty)
                     {
                         return Err(SpiiceRegistryError::RetiredFactInverse {
                             schema_id,
                             table: surface.table,
-                            why: "retirement requires a by-key memory inverse with usable key and owner columns",
+                            why: "retirement requires a by-key memory inverse with a usable key column",
                         });
                     }
                 }
@@ -290,10 +289,6 @@ mod tests {
             },
             Surface {
                 key: KeyShape::MemoryT { column: "" },
-                ..retired_fact_fixture().sidecar
-            },
-            Surface {
-                owner_column: Some(""),
                 ..retired_fact_fixture().sidecar
             },
             Surface {

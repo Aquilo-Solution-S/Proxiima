@@ -1395,6 +1395,8 @@ const fn static_str_eq(left: &str, right: &str) -> bool {
 /// adding a table without saying what forget does is a compile error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Surface {
+    /// Write the table with its schema: a name without one resolves on the
+    /// search path of the role that runs the statement.
     pub table: &'static str,
     pub key: KeyShape,
     /// The one column carrying this surface's owner. `None` IS A CLAIM, not
@@ -1408,6 +1410,11 @@ pub struct Surface {
     /// one table models each as a mapping surface of its own: its own table,
     /// its own single owner column, keyed to the parent. `Option` is what
     /// makes the alternative unrepresentable rather than merely refused.
+    ///
+    /// The name is a column of `table`. The freeze refuses a name that is no
+    /// identifier. The start of a host refuses one the table does not have,
+    /// compared in lower case, as unquoted SQL reads it. On a host-state
+    /// surface whose transfer is not `Follow` the exact spelling counts too.
     pub owner_column: Option<&'static str>,
     pub transfer: TransferRule,
     pub erase: EraseRule,
@@ -1956,6 +1963,15 @@ impl SpiiceContract {
             .chain(state.iter().copied())
             .chain(kernel.iter().copied())
             .chain(projection.map(|spec| spec.surface()))
+    }
+
+    /// Every surface that names an owner column, with that name, the surfaces
+    /// of retired Facts included.
+    pub fn owner_columns(&self) -> impl Iterator<Item = (Surface, &'static str)> {
+        let retired: &'static [RetiredFactContract] = self.retired_facts;
+        self.all_surfaces()
+            .chain(retired.iter().flat_map(RetiredFactContract::surfaces))
+            .filter_map(|surface| surface.owner_column.map(|column| (surface, column)))
     }
 
     /// The [`Surface`] declaring one physical table, wherever in this
