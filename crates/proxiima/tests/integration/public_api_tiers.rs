@@ -558,6 +558,246 @@ fn host_api_can_build_a_batch_memory_read_request() {
     let _: fn(&proxiima::GetMemoriesReadResponse) -> &[proxiima::MemorySnapshot] = memories;
 }
 
+/// A host that wraps or implements the Memory read port writes every type of
+/// its signatures through the facade.
+struct ForwardingMemoryReads(proxiima::MemoryReadHandle);
+
+#[async_trait::async_trait]
+impl proxiima::MemoryReadPort for ForwardingMemoryReads {
+    fn store_number(&self) -> u16 {
+        self.0.store_number()
+    }
+
+    async fn surrounding_pins(
+        &self,
+        owner_scope: Option<&proxiima::OwnerScope>,
+        read_owners: &[proxiima::OwnerId],
+        star: proxiima::PinStar,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Vec<proxiima::SurroundingPin>, proxiima::StorageError> {
+        self.0
+            .surrounding_pins(owner_scope, read_owners, star, offset, limit)
+            .await
+    }
+
+    async fn goal_link_rows(
+        &self,
+        owner_scope: Option<&proxiima::OwnerScope>,
+        goal: uuid::Uuid,
+    ) -> Result<proxiima::GoalLinkRows, proxiima::StorageError> {
+        self.0.goal_link_rows(owner_scope, goal).await
+    }
+
+    async fn load_fact_text(
+        &self,
+        owner_scope: Option<&proxiima::OwnerScope>,
+        owner: &proxiima::OwnerId,
+        memory_id: proxiima::MemoryId,
+    ) -> Result<Option<String>, proxiima::StorageError> {
+        self.0.load_fact_text(owner_scope, owner, memory_id).await
+    }
+
+    async fn load_memory_graph_payloads(
+        &self,
+        owner_scope: Option<&proxiima::OwnerScope>,
+        identities: &[proxiima::MemoryGraphIdentity],
+        schemas: &[proxiima::MemorySchemaSpec],
+        include_body: bool,
+    ) -> Result<Vec<proxiima::MemoryGraphPayloadRow>, proxiima::StorageError> {
+        self.0
+            .load_memory_graph_payloads(owner_scope, identities, schemas, include_body)
+            .await
+    }
+
+    async fn load_sketches(
+        &self,
+        owner_scope: Option<&proxiima::OwnerScope>,
+        read_owners: &[proxiima::OwnerId],
+        memory_ids: &[proxiima::MemoryId],
+    ) -> Result<Vec<proxiima::MemorySketch>, proxiima::StorageError> {
+        self.0
+            .load_sketches(owner_scope, read_owners, memory_ids)
+            .await
+    }
+
+    async fn load_pin_nodes(
+        &self,
+        owner_scope: Option<&proxiima::OwnerScope>,
+        read_owners: &[proxiima::OwnerId],
+        memory_ids: &[proxiima::MemoryId],
+    ) -> Result<Vec<proxiima::PinNode>, proxiima::StorageError> {
+        self.0
+            .load_pin_nodes(owner_scope, read_owners, memory_ids)
+            .await
+    }
+
+    async fn load_visible_goal_ids(
+        &self,
+        owner_scope: Option<&proxiima::OwnerScope>,
+        read_owners: &[proxiima::OwnerId],
+        goal_ids: &[proxiima::GoalId],
+    ) -> Result<Vec<proxiima::GoalId>, proxiima::StorageError> {
+        self.0
+            .load_visible_goal_ids(owner_scope, read_owners, goal_ids)
+            .await
+    }
+
+    async fn load_inbound_pin_nodes(
+        &self,
+        owner_scope: Option<&proxiima::OwnerScope>,
+        read_owners: &[proxiima::OwnerId],
+        query: proxiima::InboundPinQuery<'_>,
+    ) -> Result<Vec<proxiima::PinNode>, proxiima::StorageError> {
+        self.0
+            .load_inbound_pin_nodes(owner_scope, read_owners, query)
+            .await
+    }
+
+    async fn query_memories(
+        &self,
+        owner_scope: Option<&proxiima::OwnerScope>,
+        read_owners: &[proxiima::OwnerId],
+        req: &proxiima::QueryRequest,
+        schemas: &[proxiima::MemorySchemaSpec],
+    ) -> Result<proxiima::QueryResponse, proxiima::StorageError> {
+        self.0
+            .query_memories(owner_scope, read_owners, req, schemas)
+            .await
+    }
+
+    async fn sidecar_heads_by_key(
+        &self,
+        owner_scope: Option<&proxiima::OwnerScope>,
+        read_owners: &[proxiima::OwnerId],
+        query: &proxiima::ResolvedSidecarHeads<'_>,
+    ) -> Result<proxiima::SidecarHeadsPage, proxiima::StorageError> {
+        self.0
+            .sidecar_heads_by_key(owner_scope, read_owners, query)
+            .await
+    }
+
+    async fn count_memories(
+        &self,
+        owner_scope: Option<&proxiima::OwnerScope>,
+        read_owners: &[proxiima::OwnerId],
+    ) -> Result<proxiima::MemoryCounts, proxiima::StorageError> {
+        self.0.count_memories(owner_scope, read_owners).await
+    }
+
+    async fn search_memories(
+        &self,
+        owner_scope: Option<&proxiima::OwnerScope>,
+        req: &proxiima::MemorySearchRequest,
+        projections: &[proxiima::MemorySearchProjection],
+    ) -> Result<proxiima::MemorySearchPage, proxiima::StorageError> {
+        self.0.search_memories(owner_scope, req, projections).await
+    }
+
+    async fn walk_memory_lineage(
+        &self,
+        owner_scope: Option<&proxiima::OwnerScope>,
+        read_owners: &[proxiima::OwnerId],
+        req: &proxiima::MemoryLineageRequest,
+    ) -> Result<proxiima::MemoryLineageResponse, proxiima::StorageError> {
+        self.0
+            .walk_memory_lineage(owner_scope, read_owners, req)
+            .await
+    }
+
+    async fn external_edges(
+        &self,
+        owner_scope: Option<&proxiima::OwnerScope>,
+        read_owners: &[proxiima::OwnerId],
+        memory_ids: &[proxiima::MemoryId],
+    ) -> Result<Vec<(proxiima::MemoryId, uuid::Uuid, proxiima::EdgeKind)>, proxiima::StorageError>
+    {
+        self.0
+            .external_edges(owner_scope, read_owners, memory_ids)
+            .await
+    }
+
+    async fn lineage_nodes(
+        &self,
+        owner_scope: Option<&proxiima::OwnerScope>,
+        read_owners: &[proxiima::OwnerId],
+        memory_ids: &[proxiima::MemoryId],
+    ) -> Result<Vec<proxiima::MemoryLineageNode>, proxiima::StorageError> {
+        self.0
+            .lineage_nodes(owner_scope, read_owners, memory_ids)
+            .await
+    }
+
+    async fn unread_targets(
+        &self,
+        owner_scope: Option<&proxiima::OwnerScope>,
+        read_owners: &[proxiima::OwnerId],
+        memory_ids: &[proxiima::MemoryId],
+    ) -> Result<proxiima::UnreadTargets, proxiima::StorageError> {
+        self.0
+            .unread_targets(owner_scope, read_owners, memory_ids)
+            .await
+    }
+
+    async fn list_retracted_grounds(
+        &self,
+        owner_scope: Option<&proxiima::OwnerScope>,
+        read_owners: &[proxiima::OwnerId],
+        req: &proxiima::RetractedGroundsRequest,
+        grounding: &[proxiima::GroundingSchemaSpec],
+        schemas: &[proxiima::MemorySchemaSpec],
+    ) -> Result<proxiima::RetractedGroundsPage, proxiima::StorageError> {
+        self.0
+            .list_retracted_grounds(owner_scope, read_owners, req, grounding, schemas)
+            .await
+    }
+
+    async fn retracted_grounds_for(
+        &self,
+        owner_scope: Option<&proxiima::OwnerScope>,
+        read_owners: &[proxiima::OwnerId],
+        memory_ids: &[proxiima::MemoryId],
+        grounding: &[proxiima::GroundingSchemaSpec],
+        schemas: &[proxiima::MemorySchemaSpec],
+    ) -> Result<
+        std::collections::HashMap<proxiima::MemoryId, proxiima::RetractedGroundsSummary>,
+        proxiima::StorageError,
+    > {
+        self.0
+            .retracted_grounds_for(owner_scope, read_owners, memory_ids, grounding, schemas)
+            .await
+    }
+
+    async fn owned_series_handle(
+        &self,
+        owner_scope: Option<&proxiima::OwnerScope>,
+        owner: proxiima::OwnerId,
+        schema_id: &proxiima::SchemaId,
+        sidecar_table: &str,
+        columns: &[(&str, proxiima::SidecarAtom)],
+    ) -> Result<Option<uuid::Uuid>, proxiima::StorageError> {
+        self.0
+            .owned_series_handle(owner_scope, owner, schema_id, sidecar_table, columns)
+            .await
+    }
+}
+
+#[test]
+fn host_api_names_every_memory_read_port_type() {
+    fn wrap(inner: proxiima::MemoryReadHandle) -> proxiima::MemoryReadHandle {
+        std::sync::Arc::new(ForwardingMemoryReads(inner))
+    }
+    std::hint::black_box(wrap);
+    // The types a host reaches through a field of those signatures.
+    let _: fn(&proxiima::InboundPinQuery<'_>) -> proxiima::PinTargetKind =
+        |query| query.target_kind;
+    let _: fn(proxiima::SidecarHeadsPage) -> Vec<proxiima::SidecarHead> = |page| page.heads;
+    // The vector and space types of the ports live under `proxiima::embedding`.
+    let _: Option<proxiima::embedding::SpaceVector> = None;
+    let _: Option<proxiima::embedding::EmbeddingSpace> = None;
+    let _: Option<proxiima::embedding::WriteSpaces> = None;
+}
+
 #[test]
 fn spiice_sdk_imports_from_spiice_module() {
     use proxiima::spiice::{
