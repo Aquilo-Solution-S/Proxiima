@@ -526,6 +526,9 @@ async fn ensure_pg_sidecars(
     proxiima_storage_pg::integrity::ensure_declaration_triggers(&pool, pg_sidecars)
         .await
         .map_err(storage_error)?;
+    proxiima_storage_pg::surface_columns::ensure_owner_columns(&pool, registry.contracts())
+        .await
+        .map_err(storage_error)?;
     Ok(())
 }
 

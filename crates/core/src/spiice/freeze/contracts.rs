@@ -297,6 +297,16 @@ impl SpiiceRegistry {
     ) -> Result<(), SpiiceRegistryError> {
         use crate::spiice::contract::EraseRule;
 
+        // Statements splice the name, so it has to be an identifier.
+        for (surface, column) in contract.owner_columns() {
+            if crate::PgIdent::column(column).is_err() {
+                return Err(SpiiceRegistryError::InvalidOwnerColumn {
+                    spiice_id: contract.spiice_id,
+                    table: surface.table,
+                    column,
+                });
+            }
+        }
         for surface in contract.all_surfaces() {
             if matches!(surface.erase, EraseRule::HostState { .. }) {
                 // The column that names the owner of each row is how an erase

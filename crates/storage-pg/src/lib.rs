@@ -74,6 +74,7 @@ mod session_admission;
 pub mod settings;
 pub mod sidecars;
 mod store_wide;
+pub mod surface_columns;
 pub mod vector_index;
 pub use store_wide::STORE_WIDE_TABLES;
 #[cfg(any(test, feature = "testkit"))]

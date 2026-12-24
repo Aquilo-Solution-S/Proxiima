@@ -148,6 +148,13 @@ spiice's `fixtures/` directory shows a baseline;
 [the SQL contract](host-integration.md#sql-contract) lists what a migration
 may name.
 
+A surface's `owner_column` names a column of its table. The freeze refuses a
+name that is no identifier. The start of a host refuses a surface with an
+owner column when its table is missing or lacks that column. It compares the
+names in lower case, as unquoted SQL reads them. The host's own callbacks
+erase and export a host-state surface, so there the exact spelling counts
+too, unless its transfer is `Follow`.
+
 For a one-row payload, the typed helper connects fields to the sidecar:
 
 ```rust

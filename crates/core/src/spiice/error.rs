@@ -366,6 +366,15 @@ pub enum SpiiceRegistryError {
         table: &'static str,
     },
     #[error(
+        "spiice {spiice_id} declares owner_column {column:?} for {table}, which is no column \
+         identifier: name one column of the table, or None where the surface's rules allow it"
+    )]
+    InvalidOwnerColumn {
+        spiice_id: &'static str,
+        table: &'static str,
+        column: &'static str,
+    },
+    #[error(
         "spiice {spiice_id} declares {table} as host-state lifecycle state but no \
          owner_column; an erase fences one owner's rows through that column, so a \
          host-state surface names the column that carries its owner"
