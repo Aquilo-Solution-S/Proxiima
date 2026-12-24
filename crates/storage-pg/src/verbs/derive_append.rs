@@ -753,6 +753,60 @@ async fn load_stored_pins(
     ))
 }
 
+/// What a replay of `request` answers, read from the request ledger and the
+/// row it claims. It names no input of the write, so it answers whatever has
+/// happened to them since.
+///
+/// # Errors
+///
+/// `IdempotencyConflict` when the key names other content. Storage errors from
+/// Postgres.
+pub(crate) async fn stored_replay_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: &OwnerId,
+    request: &proxiima_core::RequestKey,
+) -> Result<Option<proxiima_core::AuthorDerivedOutcome>, StorageError> {
+    let proxiima_core::verbs::idempotency::KeyVerdict::Replay(replay) =
+        super::request_keys::judge_request(tx, owner, request).await?
+    else {
+        return Ok(None);
+    };
+    let t = replay.memory_id;
+    // The row may be forgotten since.
+    let lifecycle = crate::lifecycle_scope::PgLifecycleScope::enter(tx.as_mut()).await?;
+    let edge_count = stored_edge_count(tx, t).await;
+    let edge_count = lifecycle.finish(tx.as_mut(), edge_count).await?;
+    Ok(Some(proxiima_core::AuthorDerivedOutcome {
+        memory_id: MemoryId::new(t),
+        idempotent_replay: true,
+        forgotten: replay.forgotten,
+        displaced: None,
+        edge_count,
+        embedding_deferred: false,
+    }))
+}
+
+/// The count [`assert_derived_index_rows`] and [`record_external_edges`]
+/// answered for the write of `t`.
+async fn stored_edge_count(
+    tx: &mut Transaction<'_, Postgres>,
+    t: uuid::Uuid,
+) -> Result<usize, StorageError> {
+    let (origins, refs, goal_refs, guided_by) = load_stored_pins(tx, t).await?;
+    let external: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM proxiima_core.memory_external_origin
+          WHERE t = $1 AND edge_kind <> $2",
+    )
+    .bind(t)
+    .bind(EdgeKind::Read.as_str())
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(map_err)?;
+    let external = usize::try_from(external)
+        .map_err(|_| crate::error::internal("negative external edge count"))?;
+    Ok(origins.len() + refs.len() + goal_refs.len() + guided_by.len() + external)
+}
+
 /// Record the other-store edges of a fresh derived row (`origin` for its
 /// remote sources, `reference` for its remote subjects, #480), or check a
 /// replay declares the same rows, kinds included, as its first write. No

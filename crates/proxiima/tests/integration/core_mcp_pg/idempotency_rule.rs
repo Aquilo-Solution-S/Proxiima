@@ -1,11 +1,15 @@
 //! Acceptance 1–4 for Proxiima#477: one meaning for `idempotency_key`.
 
-use proxiima::Proxiima;
+use proxiima::{BuiltProxiima, CoreMcpError, CoreMcpTools, Proxiima, testkit::SplitRoleDb};
 use proxiima_core::{OwnerId, Role, UserId};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::split_core_db::clone_split_core_db;
-use super::{AgentMemoryApp, call_test_model_tool, read_test_model_resource, space_authz};
+use super::{
+    AgentMemoryApp, AuthzContext, GroupId, PgStorage, Relation, call_test_model_tool,
+    read_test_model_resource, seed_group_membership, space_authz,
+};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -953,4 +957,396 @@ async fn concurrent_same_key_different_content_one_wins() -> TestResult {
     );
     built.shutdown().await;
     Ok(())
+}
+
+/// Every keyed Memory write that reads a memory it names before it writes.
+#[derive(Debug, Clone, Copy)]
+enum Surface {
+    Remember,
+    Derive,
+    EpisodeRemember,
+    EpisodeDerive,
+}
+
+impl Surface {
+    /// The call that writes `body` under the key `body`. A note surface has
+    /// no source, so `source` is read by the derive surfaces only.
+    fn call(self, body: &str, source: &str, supersedes: Option<&str>) -> (&'static str, Value) {
+        let mut item = match self {
+            Self::Remember | Self::EpisodeRemember => {
+                json!({"title": body, "body": body, "idempotency_key": body})
+            }
+            Self::Derive | Self::EpisodeDerive => json!({
+                "title": body, "body": body, "idempotency_key": body,
+                "source_handles": [source], "model_id": "test-model",
+            }),
+        };
+        if let Some(prior) = supersedes {
+            item["supersedes"] = json!(prior);
+        }
+        match self {
+            Self::Remember => ("core_remember", item),
+            Self::Derive => {
+                item["kind"] = json!("Abstraction");
+                ("core_derive", item)
+            }
+            // The keyless derive reads the note's slot, so the episode must
+            // still know the kind of a note that replays forgotten.
+            Self::EpisodeRemember => (
+                "core_episode_commit",
+                json!({"remember": [item], "derive": {
+                    "title": "slot", "body": format!("{body} slot"),
+                    "source_handles": ["remember:0"], "model_id": "test-model",
+                }}),
+            ),
+            Self::EpisodeDerive => ("core_episode_commit", json!({ "derive": item })),
+        }
+    }
+
+    fn handle(self, answer: &Value) -> String {
+        let value = match self {
+            Self::Remember | Self::Derive => &answer["handle"],
+            Self::EpisodeRemember => &answer["remembered"][0],
+            Self::EpisodeDerive => &answer["derived"],
+        };
+        value.as_str().expect("a handle").to_owned()
+    }
+
+    /// Whether `answer` replays `handle`, and as a forgotten memory or a live
+    /// one.
+    fn replays(self, answer: &Value, handle: &str, forgotten: bool) -> bool {
+        let names = |field: &str| {
+            answer[field]
+                .as_array()
+                .is_some_and(|list| list.iter().any(|item| item == handle))
+        };
+        self.handle(answer) == handle
+            && match self {
+                Self::Remember | Self::Derive => {
+                    answer["idempotent_replay"] == true
+                        && answer["forgotten"].as_bool().unwrap_or(false) == forgotten
+                }
+                Self::EpisodeRemember | Self::EpisodeDerive => {
+                    names("replayed") && names("forgotten") == forgotten
+                }
+            }
+    }
+}
+
+struct Keyed {
+    built: BuiltProxiima,
+    tools: CoreMcpTools,
+    authz: AuthzContext,
+    owner: OwnerId,
+    /// Every answer that was not the expected one, so one run shows them all.
+    wrong: Vec<String>,
+    db: SplitRoleDb,
+}
+
+impl Keyed {
+    async fn new(prefix: &str) -> Self {
+        let db = clone_split_core_db(prefix)
+            .await
+            .expect("PG required for tests");
+        let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
+        let built = Proxiima::<AgentMemoryApp>::app()
+            .configure(|b| {
+                b.database_url(db.runtime_url().to_owned())
+                    .store_number(0)
+                    .platform_database_url(db.platform_url().to_owned())
+                    .owner(owner)
+                    .served_surface(proxiima_core::ServedSurface::All)
+            })
+            .build()
+            .await
+            .expect("the host boots");
+        Self {
+            tools: built.host().core_mcp_tools(),
+            authz: space_authz(owner, vec![owner], Role::admin()),
+            built,
+            owner,
+            wrong: Vec::new(),
+            db,
+        }
+    }
+
+    async fn call(&self, (tool, args): (&str, Value)) -> Result<Value, CoreMcpError> {
+        call_test_model_tool(&self.tools, self.authz.clone(), self.owner, tool, args).await
+    }
+
+    async fn admit(&self, call: (&str, Value)) -> Value {
+        let (tool, args) = call.clone();
+        self.call(call)
+            .await
+            .unwrap_or_else(|err| panic!("{tool} {args}: {err}"))
+    }
+
+    async fn fact(&self, body: &str) -> String {
+        let args = json!({"title": body, "body": body});
+        Surface::Remember.handle(&self.admit(("core_remember", args)).await)
+    }
+
+    async fn forget(&self, memory: &str) {
+        self.admit(("core_forget", json!({ "memory": memory })))
+            .await;
+    }
+
+    async fn replays(
+        &mut self,
+        surface: Surface,
+        call: (&'static str, Value),
+        handle: &str,
+        forgotten: bool,
+    ) -> Option<Value> {
+        match self.call(call).await {
+            Ok(answer) if surface.replays(&answer, handle, forgotten) => return Some(answer),
+            Ok(answer) => self.wrong.push(format!("{surface:?} {handle}: {answer}")),
+            Err(err) => self.wrong.push(format!("{surface:?} {handle}: {err}")),
+        }
+        None
+    }
+
+    async fn conflicts(&mut self, call: (&'static str, Value), existing: &str) {
+        match self.call(call).await {
+            Err(err) if is_idempotency_conflict(&err) && err.to_string().contains(existing) => {}
+            answer => self
+                .wrong
+                .push(format!("expected a conflict with {existing}: {answer:?}")),
+        }
+    }
+
+    async fn refuses(&mut self, call: (&'static str, Value)) {
+        match self.call(call).await {
+            Err(err) if !is_idempotency_conflict(&err) => {}
+            answer => self.wrong.push(format!("expected a refusal: {answer:?}")),
+        }
+    }
+
+    async fn finish(self) {
+        self.built.shutdown().await;
+        assert!(self.wrong.is_empty(), "{:#?}", self.wrong);
+    }
+}
+
+#[tokio::test]
+async fn a_keyed_revision_replays_after_the_version_it_names_was_forgotten() {
+    let mut keyed = Keyed::new("proxiima_replay_superseded").await;
+    let source = keyed.fact("source").await;
+    for surface in [
+        Surface::Remember,
+        Surface::Derive,
+        Surface::EpisodeRemember,
+        Surface::EpisodeDerive,
+    ] {
+        let body = |version: &str| format!("{surface:?} {version}");
+        let prior = surface.handle(&keyed.admit(surface.call(&body("a"), &source, None)).await);
+        let revision = surface.call(&body("b"), &source, Some(&prior));
+        let first = keyed.admit(revision.clone()).await;
+        let written = surface.handle(&first);
+        keyed.forget(&prior).await;
+
+        if let Some(again) = keyed
+            .replays(surface, revision.clone(), &written, false)
+            .await
+        {
+            assert_eq!(again["edge_count"], first["edge_count"], "{surface:?}");
+        }
+        let (tool, mut changed) = revision.clone();
+        match surface {
+            Surface::Remember | Surface::Derive => changed["title"] = json!("changed"),
+            Surface::EpisodeRemember => changed["remember"][0]["title"] = json!("changed"),
+            Surface::EpisodeDerive => changed["derive"]["title"] = json!("changed"),
+        }
+        keyed.conflicts((tool, changed), &written).await;
+        keyed
+            .refuses(surface.call(&body("c"), &source, Some(&prior)))
+            .await;
+        // The step the conflict's text names works: a new key, over the
+        // handle it names.
+        let next = keyed
+            .admit(surface.call(&body("d"), &source, Some(&written)))
+            .await;
+        keyed.forget(&surface.handle(&next)).await;
+
+        // The whole series.
+        keyed.forget(&written).await;
+        keyed.replays(surface, revision, &written, true).await;
+    }
+    keyed.finish().await;
+}
+
+#[tokio::test]
+async fn a_keyed_derive_replays_after_a_source_was_forgotten() {
+    let mut keyed = Keyed::new("proxiima_replay_source").await;
+    for surface in [Surface::Derive, Surface::EpisodeDerive] {
+        let source = keyed.fact(&format!("{surface:?} source")).await;
+        let body = format!("{surface:?} derived");
+        let derive = surface.call(&body, &source, None);
+        let first = keyed.admit(derive.clone()).await;
+        let written = surface.handle(&first);
+        keyed.forget(&source).await;
+
+        if let Some(again) = keyed
+            .replays(surface, derive.clone(), &written, false)
+            .await
+        {
+            assert_eq!(again["edge_count"], first["edge_count"], "{surface:?}");
+        }
+        let (tool, mut changed) = derive;
+        match surface {
+            Surface::EpisodeDerive => changed["derive"]["title"] = json!("changed"),
+            _ => changed["title"] = json!("changed"),
+        }
+        keyed.conflicts((tool, changed), &written).await;
+        keyed
+            .refuses(surface.call(&format!("{body} anew"), &source, None))
+            .await;
+    }
+
+    // A Goal that guided a Perspective moves on; its version stays named.
+    let fact = keyed.fact("guided fact").await;
+    let abstraction =
+        Surface::Derive.handle(&keyed.admit(Surface::Derive.call("abs", &fact, None)).await);
+    let mut stance = Surface::Derive.call("stance", &abstraction, None);
+    stance.1["kind"] = json!("Perspective");
+    let target = Surface::Derive.handle(&keyed.admit(stance.clone()).await);
+    let goal = Surface::Remember.handle(
+        &keyed
+            .admit((
+                "core_goal",
+                json!({
+                    "action": "set", "schema_id": "core/simple-text-v1",
+                    "title": "guide", "text": "guide", "body": {},
+                    "evidence": [fact], "motivated_by": [target],
+                    "idempotency_key": "guide-set",
+                }),
+            ))
+            .await,
+    );
+    let mut guided = stance;
+    guided.1["title"] = json!("guided");
+    guided.1["idempotency_key"] = json!("guided");
+    guided.1["guided_by"] = json!([goal]);
+    let written = Surface::Derive.handle(&keyed.admit(guided.clone()).await);
+    keyed
+        .admit((
+            "core_goal",
+            json!({
+                "action": "pause", "goal": goal, "pending": "keep",
+                "reason": "later", "idempotency_key": "guide-pause",
+            }),
+        ))
+        .await;
+    keyed.forget(&abstraction).await;
+    keyed
+        .replays(Surface::Derive, guided, &written, false)
+        .await;
+    keyed.finish().await;
+}
+
+/// The request names its sources as a set, the stored row as a list.
+#[tokio::test]
+async fn a_keyed_derive_replays_with_its_sources_in_another_order() {
+    let mut keyed = Keyed::new("proxiima_replay_order").await;
+    for surface in [Surface::Derive, Surface::EpisodeDerive] {
+        let first_source = keyed.fact(&format!("{surface:?} one")).await;
+        let second_source = keyed.fact(&format!("{surface:?} two")).await;
+        let (tool, mut args) = surface.call(&format!("{surface:?} of two"), "", None);
+        let sources = match surface {
+            Surface::EpisodeDerive => "/derive/source_handles",
+            _ => "/source_handles",
+        };
+        *args.pointer_mut(sources).expect("source handles") = json!([first_source, second_source]);
+        let first = keyed.admit((tool, args.clone())).await;
+        *args.pointer_mut(sources).expect("source handles") = json!([second_source, first_source]);
+        let written = surface.handle(&first);
+        if let Some(again) = keyed.replays(surface, (tool, args), &written, false).await {
+            assert_eq!(again["edge_count"], first["edge_count"], "{surface:?}");
+        }
+    }
+    keyed.finish().await;
+}
+
+#[tokio::test]
+async fn a_keyed_repeat_replays_only_for_a_caller_who_may_still_write() {
+    let mut keyed = Keyed::new("proxiima_replay_authority").await;
+    let writer = keyed.owner;
+    let group = OwnerId::from(GroupId::new(Uuid::now_v7()));
+    let scope = proxiima_storage_pg::PgPlatformScope::new(
+        sqlx::PgPool::connect(keyed.db.platform_url())
+            .await
+            .expect("platform pool"),
+        &["proxiima_core"],
+    )
+    .await
+    .expect("platform scope");
+    let pg = PgStorage::connect_with_config(
+        keyed.db.runtime_url(),
+        proxiima_storage_pg::PgPoolConfig::from_env().expect("pool config"),
+        proxiima_storage_pg::PgTuning::from_env().expect("tuning"),
+        scope,
+        0,
+    )
+    .await
+    .expect("storage");
+    seed_group_membership(&pg, &group, Relation::Admin, &writer).await;
+    // The group is now the session's current space.
+    keyed.owner = group;
+    keyed.authz = space_authz(writer, vec![writer, group], Role::admin());
+
+    let prior = keyed.fact("group a").await;
+    let revision = Surface::Remember.call("group b", "", Some(&prior));
+    let written = Surface::Remember.handle(&keyed.admit(revision.clone()).await);
+    keyed.forget(&prior).await;
+
+    let admin = keyed.authz.clone();
+    keyed.authz = space_authz(writer, vec![writer, group], Role::viewer());
+    keyed.refuses(revision.clone()).await;
+    keyed.authz = admin;
+    keyed
+        .replays(Surface::Remember, revision.clone(), &written, false)
+        .await;
+
+    // Removed since the context was sealed: it still says admin.
+    let keeper = OwnerId::from(UserId::new(Uuid::now_v7()));
+    seed_group_membership(&pg, &group, Relation::Admin, &keeper).await;
+    let remove = json!({
+        "action": "remove_member",
+        "group": group.into_inner().to_string(),
+        "member": writer.into_inner().to_string(),
+    });
+    call_test_model_tool(
+        &keyed.tools,
+        space_authz(keeper, vec![keeper, group], Role::admin()),
+        keeper,
+        "core_membership",
+        remove,
+    )
+    .await
+    .expect("the keeper removes the writer");
+    keyed.refuses(revision).await;
+    keyed.finish().await;
+}
+
+#[tokio::test]
+async fn a_bound_episode_item_with_changed_content_is_refused_as_bound() {
+    let mut keyed = Keyed::new("proxiima_replay_bound").await;
+    let source = keyed.fact("source").await;
+    for (surface, slot, field) in [
+        (Surface::EpisodeRemember, "remember:0", "remember"),
+        (Surface::EpisodeDerive, "derive", "derive"),
+    ] {
+        let (tool, mut args) = surface.call(slot, &source, None);
+        args["bind"] = json!([slot]);
+        keyed.admit((tool, args.clone())).await;
+        match field {
+            "remember" => args["remember"][0]["title"] = json!("changed"),
+            _ => args["derive"]["title"] = json!("changed"),
+        }
+        match keyed.call((tool, args)).await {
+            Err(err) if err.to_string().contains("bind requires a new admission") => {}
+            answer => keyed.wrong.push(format!("{surface:?}: {answer:?}")),
+        }
+    }
+    keyed.finish().await;
 }

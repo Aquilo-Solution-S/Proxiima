@@ -384,10 +384,9 @@ impl EpisodeWrite<'_> {
         items: Vec<(&EpisodeRememberItem, Option<IdempotencyKey>)>,
     ) -> Result<(), ToolError> {
         let bind = self.bind;
-        let act_id = self.act_id;
         let ctx = self.ctx;
         for (idx, (item, idempotency_key)) in items.into_iter().enumerate() {
-            let prepared = remember::prepare_note_write(
+            let note = remember::parse_note_write(
                 ctx,
                 NoteWriteInput {
                     title: &item.title,
@@ -400,51 +399,70 @@ impl EpisodeWrite<'_> {
                     observed_at: None,
                     language: None,
                 },
-            )
-            .await?;
-            // The typed append reuses the prepared note's identity and source.
+            )?;
             let pin = bind.remember.contains(&idx);
-            let draft = &prepared.draft;
-            let payload = prepared.payload.clone();
-            let mut spec = crate::FactWrite::new(self.owner, remember::SOURCE_ID, &payload);
-            if let Some(handle) = draft.handle {
-                spec = spec.handle(crate::SeriesHandle::new(handle));
-            }
-            spec = spec.requiring_head(prepared.required_head);
-            if let Some(request) = draft.request.clone() {
-                spec = spec.request_key(request);
-            }
-            if pin {
-                spec = spec.refs([act_id]);
-            }
-            let outcome = self
-                .uow
-                .ingest_fact(spec)
-                .await
-                .map_err(|err| match self.slots.revised_earlier(&err) {
-                    Some(earlier) => ToolError::InvalidInput(format!(
-                        "remember:{idx} sets if_head on a series that remember:{earlier} revises in this call; revise a series once per call, or leave if_head out"
-                    )),
-                    None => map_bound_fact_error(err, "remember", pin),
-                })?;
-            reject_bound_replay(pin, outcome.idempotent_replay, "remember")?;
-            let handle = outcome.memory_id.into_inner().to_string();
-            self.slots.admitted(
-                &handle,
-                outcome.idempotent_replay,
-                outcome.forgotten,
-                outcome.displaced,
-            );
+            // A bound item accepts no replay, so its refusal stands.
+            let request = note.request.clone().filter(|_| !pin);
+            let (id, replayed, forgotten, displaced) = match self.write_note(idx, note, pin).await {
+                Ok(outcome) => (
+                    outcome.memory_id,
+                    outcome.idempotent_replay,
+                    outcome.forgotten,
+                    outcome.displaced,
+                ),
+                Err(refusal) => {
+                    let replay = self
+                        .uow
+                        .replay_or(&self.owner, MemoryKind::Fact, request.as_ref(), refusal)
+                        .await?;
+                    (replay.memory_id, true, replay.forgotten, None)
+                }
+            };
+            reject_bound_replay(pin, replayed, "remember")?;
+            let handle = id.into_inner().to_string();
+            self.slots.admitted(&handle, replayed, forgotten, displaced);
             if pin {
                 self.bound.push(handle.clone());
             }
             self.slots.remember.push(Slot {
-                id: outcome.memory_id,
+                id,
                 handle,
                 class: MemoryKind::Fact,
             });
         }
         Ok(())
+    }
+
+    async fn write_note(
+        &mut self,
+        idx: usize,
+        note: remember::ParsedNote<'_>,
+        pin: bool,
+    ) -> Result<crate::FactIngestOutcome, ToolError> {
+        let prepared = remember::prepare_note_write(self.ctx, note).await?;
+        // The typed append reuses the prepared note's identity and source.
+        let draft = &prepared.draft;
+        let payload = prepared.payload.clone();
+        let mut spec = crate::FactWrite::new(self.owner, remember::SOURCE_ID, &payload);
+        if let Some(handle) = draft.handle {
+            spec = spec.handle(crate::SeriesHandle::new(handle));
+        }
+        spec = spec.requiring_head(prepared.required_head);
+        if let Some(request) = draft.request.clone() {
+            spec = spec.request_key(request);
+        }
+        if pin {
+            spec = spec.refs([self.act_id]);
+        }
+        self.uow
+            .ingest_fact(spec)
+            .await
+            .map_err(|err| match self.slots.revised_earlier(&err) {
+                Some(earlier) => ToolError::InvalidInput(format!(
+                    "remember:{idx} sets if_head on a series that remember:{earlier} revises in this call; revise a series once per call, or leave if_head out"
+                )),
+                None => map_bound_fact_error(err, "remember", pin),
+            })
     }
 
     async fn write_derive(
@@ -453,9 +471,8 @@ impl EpisodeWrite<'_> {
         idempotency_key: Option<IdempotencyKey>,
     ) -> Result<String, ToolError> {
         let ctx = self.ctx;
-        let owner = self.owner;
-        let act_id = self.act_id;
         let pin = self.bind.derive;
+        let kind = DerivedKind::Abstraction;
         let authored = derive::authored_derivation(
             ctx,
             derive::DerivationFields {
@@ -471,63 +488,37 @@ impl EpisodeWrite<'_> {
                 "source_handles must contain at most {MAX_SOURCE_HANDLES} handles"
             )));
         }
-        let sources = dedup_resolved(
-            &item.source_handles,
-            MAX_SOURCE_HANDLES,
-            "source_handles",
-            "source_handles must be nonempty for operator derivation",
-            |handle| Box::pin(resolve_memory_source(ctx, &self.slots, handle)),
-        )
-        .await?;
-        let lexical_language = crate::lexical_language::resolve_lexical_language(
-            item.language.as_deref(),
-            &format!("{}\n{}", authored.title, authored.body),
-        )
-        .map_err(|err| ToolError::InvalidInput(err.to_string()))?;
-        let kind = DerivedKind::Abstraction;
-        let origins = sources.iter().map(|(id, _class)| *id).collect::<Vec<_>>();
-        let supersedes = derive::resolve_supersedes(
-            ctx,
-            kind,
-            authored
-                .idempotency_key
-                .as_ref()
-                .map(IdempotencyKey::as_str),
-            parse_revised_version(item.supersedes.as_deref(), item.if_head)?,
-        )
-        .await?;
-        let request = derive::derive_request_key(kind, &authored, &origins, &[], supersedes, &[])?;
-        let derive::DerivationPlan {
-            memory_id,
-            sidecar,
-            authored,
-        } = derive::plan_derivation(ctx, owner.into_inner(), kind, authored, &sources, &request)?;
-        let extra_refs = pin.then_some(act_id).into_iter().collect::<Vec<_>>();
-        let identity = DerivationIdentity::new(
-            core_derive_operator_id(kind),
-            core_derive_input_contract_id(kind),
-        );
-        let target = supersedes.map_or(
-            crate::MemoryTarget::Series(SeriesHandle::new(memory_id.into_inner())),
-            crate::MemoryTarget::from,
-        );
-        let outcome = self
-            .uow
-            .derive_memory(
-                DerivedMemory::abstraction(
-                    target,
-                    owner,
-                    authored.body.clone(),
-                    sidecar,
-                    origins,
-                    identity,
-                )?
-                .refs(extra_refs)
-                .lexical_language(lexical_language)
-                .request_key(request),
-            )
-            .await
-            .map_err(|err| map_bound_derived_error(err, "derive", pin))?;
+        let supersedes = parse_revised_version(item.supersedes.as_deref(), item.if_head)?;
+        // The request names the sources and reads none of them.
+        let named = item
+            .source_handles
+            .iter()
+            .map(|handle| {
+                Ok(match resolve_local_slot(&self.slots, handle)? {
+                    Some(slot) => slot.id,
+                    None => MemoryId::new(crate::catalog::parse_wire_uuid(handle)?),
+                })
+            })
+            .collect::<Result<Vec<_>, ToolError>>()?;
+        let request = derive::derive_request_key(kind, &authored, &named, &[], supersedes, &[])?;
+        // A bound item accepts no replay, so its refusal stands.
+        let asked = (authored.idempotency_key.is_some() && !pin).then(|| request.clone());
+        let written = self
+            .write_abstraction(item, authored, supersedes, request)
+            .await;
+        let outcome = match written {
+            Ok(outcome) => outcome,
+            Err(refusal) => {
+                self.uow
+                    .replay_or(
+                        &self.owner,
+                        MemoryKind::Abstraction,
+                        asked.as_ref(),
+                        refusal,
+                    )
+                    .await?
+            }
+        };
         reject_bound_replay(pin, outcome.idempotent_replay, "derive")?;
         let handle = outcome.memory_id.into_inner().to_string();
         self.slots.admitted(
@@ -545,6 +536,74 @@ impl EpisodeWrite<'_> {
             class: MemoryKind::Abstraction,
         });
         Ok(handle)
+    }
+
+    /// Read what the derive item names, then admit it.
+    async fn write_abstraction(
+        &mut self,
+        item: &EpisodeDeriveItem,
+        authored: derive::AuthoredDerivation,
+        supersedes: Option<crate::RevisedVersion>,
+        request: crate::RequestKey,
+    ) -> Result<crate::DerivedMemoryOutcome, ToolError> {
+        let ctx = self.ctx;
+        let owner = self.owner;
+        let pin = self.bind.derive;
+        let kind = DerivedKind::Abstraction;
+        let sources = dedup_resolved(
+            &item.source_handles,
+            MAX_SOURCE_HANDLES,
+            "source_handles",
+            "source_handles must be nonempty for operator derivation",
+            |handle| Box::pin(resolve_memory_source(ctx, &self.slots, handle)),
+        )
+        .await?;
+        let lexical_language = crate::lexical_language::resolve_lexical_language(
+            item.language.as_deref(),
+            &format!("{}\n{}", authored.title, authored.body),
+        )
+        .map_err(|err| ToolError::InvalidInput(err.to_string()))?;
+        let origins = sources.iter().map(|(id, _class)| *id).collect::<Vec<_>>();
+        let supersedes = derive::resolve_supersedes(
+            ctx,
+            kind,
+            authored
+                .idempotency_key
+                .as_ref()
+                .map(IdempotencyKey::as_str),
+            supersedes,
+        )
+        .await?;
+        let derive::DerivationPlan {
+            memory_id,
+            sidecar,
+            authored,
+        } = derive::plan_derivation(ctx, owner.into_inner(), kind, authored, &sources, &request)?;
+        let extra_refs = pin.then_some(self.act_id).into_iter().collect::<Vec<_>>();
+        let identity = DerivationIdentity::new(
+            core_derive_operator_id(kind),
+            core_derive_input_contract_id(kind),
+        );
+        let target = supersedes.map_or(
+            crate::MemoryTarget::Series(SeriesHandle::new(memory_id.into_inner())),
+            crate::MemoryTarget::from,
+        );
+        self.uow
+            .derive_memory(
+                DerivedMemory::abstraction(
+                    target,
+                    owner,
+                    authored.body.clone(),
+                    sidecar,
+                    origins,
+                    identity,
+                )?
+                .refs(extra_refs)
+                .lexical_language(lexical_language)
+                .request_key(request),
+            )
+            .await
+            .map_err(|err| map_bound_derived_error(err, "derive", pin))
     }
 
     async fn write_stances(&mut self, items: &[EpisodeStanceItem]) -> Result<(), ToolError> {

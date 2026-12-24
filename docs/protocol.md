@@ -285,6 +285,9 @@ handle; with changed content it fails with `idempotency_conflict` naming
 that handle. Resend it unchanged to replay, or use a new key for a new write
 and, where the refused tool or item takes `supersedes`, name the handle there to
 revise it. See the [admission rules](ledger.md#admission) in `Proxiima.Admission`.
+`core_fork`, and `core_derive` with `working_goal`, are the exceptions: they
+read what the call names before the key is judged, so their repeat is refused
+once a memory it names was forgotten.
 
 `supersedes` names any live version of a series and the new version becomes the
 head. With `if_head: true` beside it, the write is admitted only while the named

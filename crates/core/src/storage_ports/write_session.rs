@@ -242,6 +242,20 @@ pub trait WriteSession: Send {
         memory_id: MemoryId,
     ) -> Result<(), StorageError>;
 
+    /// The first call's answer for `request`, when the permit owner's request
+    /// ledger holds it; a conflict when the key names other content. Writes
+    /// nothing, and the session's commit checks the permit's role again.
+    ///
+    /// Defaults to holding none. A store that wraps `PgStorage`'s sessions
+    /// without forwarding this keeps the old refusal of a repeat.
+    async fn replayed_request(
+        &mut self,
+        _request: &crate::RequestKey,
+        _permit: &OwnerWritePermit,
+    ) -> Result<Option<AuthorDerivedOutcome>, StorageError> {
+        Ok(None)
+    }
+
     /// Probe replay before Engine target admission, including Goal writes earlier in this session.
     async fn resolve_goal_replay(
         &mut self,

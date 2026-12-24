@@ -155,6 +155,13 @@ pub enum DerivedKind {
 }
 
 impl DerivedKind {
+    const fn memory_kind(self) -> MemoryKind {
+        match self {
+            Self::Abstraction => MemoryKind::Abstraction,
+            Self::Perspective => MemoryKind::Perspective,
+        }
+    }
+
     const fn entity_kind(self) -> crate::EntityKind {
         match self {
             Self::Abstraction => crate::EntityKind::Abstraction,
@@ -224,11 +231,6 @@ async fn resolve_derive_sources(
     source_handles: &[String],
     retained: &[(crate::MemoryId, MemoryKind)],
 ) -> Result<(Vec<(crate::MemoryId, MemoryKind)>, Vec<ResolvedMemory>), ToolError> {
-    if source_handles.len() > MAX_SOURCE_HANDLES {
-        return Err(ToolError::InvalidInput(format!(
-            "source_handles must contain at most {MAX_SOURCE_HANDLES} handles"
-        )));
-    }
     let resolved =
         other_stores::resolve_references_with_retained(ctx, source_handles, retained).await?;
     let sources = resolved
@@ -293,34 +295,112 @@ fn build_derived_memory(
     })
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "derive preparation keeps retained revision sources and identity together"
-)]
+/// The sources as the call names them, split into this store's and other
+/// stores': what the request ledger judges, read from the handles alone.
+fn named_sources(
+    store_number: u16,
+    source_handles: &[String],
+) -> Result<(Vec<MemoryId>, Vec<uuid::Uuid>), ToolError> {
+    if source_handles.len() > MAX_SOURCE_HANDLES {
+        return Err(ToolError::InvalidInput(format!(
+            "source_handles must contain at most {MAX_SOURCE_HANDLES} handles"
+        )));
+    }
+    let (mut local, mut external) = (Vec::new(), Vec::new());
+    for raw in source_handles {
+        let id = crate::catalog::parse_wire_uuid(raw)?;
+        if crate::memory_store_number(id) == store_number {
+            local.push(MemoryId::new(id));
+        } else {
+            external.push(id);
+        }
+    }
+    Ok((local, external))
+}
+
 async fn derive_call(ctx: ToolCtx, args: DeriveArgs) -> Result<DeriveOutput, ToolError> {
-    let engine = ctx.engine();
-    let supersedes = resolve_supersedes(
-        &ctx,
-        args.kind,
-        args.idempotency_key.as_deref(),
-        parse_revised_version(args.supersedes.as_deref(), args.if_head)?,
-    )
-    .await?;
     let destination = super::util::resolve_destination(
         &ctx,
         args.space.as_deref(),
         args.working_goal.as_deref(),
     )?;
+    let supersedes = parse_revised_version(args.supersedes.as_deref(), args.if_head)?;
+    let authored = authored_derivation(
+        &ctx,
+        DerivationFields {
+            title: &args.title,
+            body: &args.body,
+            tags: &args.tags,
+            model_id: args.model_id.as_deref(),
+            idempotency_key: parse_idempotency_key(args.idempotency_key.as_deref())?,
+        },
+    )?;
+    let guided_by = resolve_guided_goals(&ctx, args.kind, &args.guided_by)?;
+    let (origins, external_ids) = named_sources(ctx.engine().store_number(), &args.source_handles)?;
+    let request = derive_request_key(
+        args.kind,
+        &authored,
+        &origins,
+        &external_ids,
+        supersedes,
+        &guided_by,
+    )?;
+    // Goal work keys are judged under the Goal's permit, not the owner's.
+    let replayable = match destination {
+        crate::MemoryDestination::Owner(owner) if authored.idempotency_key.is_some() => Some(owner),
+        _ => None,
+    };
+    let written = write_derivation(
+        &ctx,
+        &args,
+        destination,
+        supersedes,
+        authored,
+        guided_by,
+        request.clone(),
+    )
+    .await;
+    let outcome = match (written, replayable) {
+        (Ok(outcome), _) => outcome,
+        (Err(refusal), None) => return Err(refusal),
+        (Err(refusal), Some(owner)) => {
+            let kind = args.kind.memory_kind();
+            ctx.engine()
+                .replay_or(ctx.authz(), &owner, kind, Some(&request), refusal)
+                .await?
+        }
+    };
+
+    Ok(DeriveOutput {
+        handle: outcome.memory_id.into_inner().to_string(),
+        idempotent_replay: outcome.idempotent_replay,
+        forgotten: outcome.forgotten,
+        superseded: outcome.displaced.map(|head| head.into_inner().to_string()),
+        edge_count: outcome.edge_count,
+        embedding_deferred: outcome.embedding_deferred,
+    })
+}
+
+/// Read what the write names, then admit it.
+async fn write_derivation(
+    ctx: &ToolCtx,
+    args: &DeriveArgs,
+    destination: crate::MemoryDestination,
+    supersedes: Option<RevisedVersion>,
+    authored: AuthoredDerivation,
+    guided_by: Vec<crate::GoalId>,
+    request: crate::RequestKey,
+) -> Result<crate::DerivedMemoryOutcome, ToolError> {
+    let engine = ctx.engine();
+    let supersedes =
+        resolve_supersedes(ctx, args.kind, args.idempotency_key.as_deref(), supersedes).await?;
     let retained = match supersedes {
         Some(revised) => engine
             .retained_revision_sources(
                 ctx.authz(),
                 destination,
                 revised.memory_id(),
-                match args.kind {
-                    DerivedKind::Abstraction => crate::EntityKind::Abstraction,
-                    DerivedKind::Perspective => crate::EntityKind::Perspective,
-                },
+                args.kind.entity_kind(),
             )
             .await?
             .into_iter()
@@ -328,8 +408,12 @@ async fn derive_call(ctx: ToolCtx, args: DeriveArgs) -> Result<DeriveOutput, Too
             .collect::<Vec<_>>(),
         None => Vec::new(),
     };
-    let (authored, sources, resolved, lexical_language) =
-        prepare_derivation(&ctx, &args, &retained).await?;
+    let (sources, resolved) = resolve_derive_sources(ctx, &args.source_handles, &retained).await?;
+    let lexical_language = crate::lexical_language::resolve_lexical_language(
+        args.language.as_deref(),
+        &format!("{}\n{}", authored.title, authored.body),
+    )
+    .map_err(|err| ToolError::InvalidInput(err.to_string()))?;
     let origins = sources
         .iter()
         .map(|(id, _class)| *id)
@@ -342,29 +426,16 @@ async fn derive_call(ctx: ToolCtx, args: DeriveArgs) -> Result<DeriveOutput, Too
             ResolvedMemory::Remote(origin) => Some(origin),
         })
         .collect::<Vec<_>>();
-    let external_ids: Vec<uuid::Uuid> = external
-        .iter()
-        .map(crate::storage_ports::other_stores::ReadOrigin::handle)
-        .collect();
     let identity = DerivationIdentity::new(
         core_derive_operator_id(args.kind),
         core_derive_input_contract_id(args.kind),
     );
-    let guided_by = resolve_guided_goals(&ctx, args.kind, &args.guided_by)?;
-    let request = derive_request_key(
-        args.kind,
-        &authored,
-        &origins,
-        &external_ids,
-        supersedes,
-        &guided_by,
-    )?;
     let planning_namespace = match destination {
         crate::MemoryDestination::Owner(owner) => owner.into_inner(),
-        crate::MemoryDestination::WorkingGoal(goal) => goal_planning_namespace(&ctx, goal),
+        crate::MemoryDestination::WorkingGoal(goal) => goal_planning_namespace(ctx, goal),
     };
     let plan = plan_derivation(
-        &ctx,
+        ctx,
         planning_namespace,
         args.kind,
         authored,
@@ -388,48 +459,7 @@ async fn derive_call(ctx: ToolCtx, args: DeriveArgs) -> Result<DeriveOutput, Too
     .lexical_language(lexical_language)
     .external_origins(external)
     .request_key(request);
-    let outcome = engine.derive_memory(ctx.authz(), memory).await?;
-
-    Ok(DeriveOutput {
-        handle: outcome.memory_id.into_inner().to_string(),
-        idempotent_replay: outcome.idempotent_replay,
-        forgotten: outcome.forgotten,
-        superseded: outcome.displaced.map(|head| head.into_inner().to_string()),
-        edge_count: outcome.edge_count,
-        embedding_deferred: outcome.embedding_deferred,
-    })
-}
-
-async fn prepare_derivation(
-    ctx: &ToolCtx,
-    args: &DeriveArgs,
-    retained: &[(crate::MemoryId, MemoryKind)],
-) -> Result<
-    (
-        AuthoredDerivation,
-        Vec<(crate::MemoryId, MemoryKind)>,
-        Vec<ResolvedMemory>,
-        String,
-    ),
-    ToolError,
-> {
-    let authored = authored_derivation(
-        ctx,
-        DerivationFields {
-            title: &args.title,
-            body: &args.body,
-            tags: &args.tags,
-            model_id: args.model_id.as_deref(),
-            idempotency_key: parse_idempotency_key(args.idempotency_key.as_deref())?,
-        },
-    )?;
-    let (sources, resolved) = resolve_derive_sources(ctx, &args.source_handles, retained).await?;
-    let lexical_language = crate::lexical_language::resolve_lexical_language(
-        args.language.as_deref(),
-        &format!("{}\n{}", authored.title, authored.body),
-    )
-    .map_err(|err| ToolError::InvalidInput(err.to_string()))?;
-    Ok((authored, sources, resolved, lexical_language))
+    Ok(engine.derive_memory(ctx.authz(), memory).await?)
 }
 
 /// What a `core_derive` request carries once it is validated: the authored
@@ -557,11 +587,7 @@ pub(crate) async fn resolve_supersedes(
         ));
     }
     let (_, class) = ctx.resolve_memory_id_with_kind(revised.memory_id()).await?;
-    let expected = match kind {
-        DerivedKind::Abstraction => MemoryKind::Abstraction,
-        DerivedKind::Perspective => MemoryKind::Perspective,
-    };
-    if class != expected {
+    if class != kind.memory_kind() {
         return Err(ToolError::InvalidInput(format!(
             "supersedes must name a live {} memory",
             kind.as_str()
