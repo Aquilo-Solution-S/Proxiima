@@ -34,8 +34,11 @@ kind of rule. Read them before you answer a question about it.
 4. **Ask one question:** only what is said from now on, or also what is there
    since some day? For the second, run `send --since <that day> --seconds 90`.
    It goes on where it stopped, so run the same command again until it says
-   "Everything written since that day is sent." If it says another send is
-   running, wait a moment and run it again. A day further back than the days
+   "Everything written since that day is sent". It adds how many turns stayed
+   here and why, which you tell the user. If it says another send is running,
+   wait a moment and run it again. If it left out turns without a time (Grok
+   writes none), ask before you add `--include-undated`: they can
+   be older than that day. A day further back than the days
    kept is sent and then erased again.
 5. **Turn it on:** `on`. From then a send starts by itself whenever a turn
    ends in an app that has this plugin, and takes along what other agent apps
@@ -49,16 +52,32 @@ The user's rules are in `settings.json` in the state folder,
 another. The first lines of `conversations.py` show each kind with an
 example. What users ask for most:
 
-- leave a project out: a rule with `project`, a regular expression on the
-  folder, and `"store": "no"`;
+- choose which apps are read: `sources` lists them, and an empty list means
+  none. Run `on` again after such a change while the stream is on: it says
+  what starts and what ends, and the change counts from then. What an app
+  wrote before it was added stays unsent;
+- leave a folder out: a rule with `project`, a regular expression on the
+  folder, and `"store": "no"`. No rule by text or speaker sends what it
+  leaves out, wherever that one stands. A turn also stays when its session
+  started in that folder or went through it on the way to the answer. For a
+  folder in it that may go, put two rules with its `project` before it, one
+  for each speaker, as the first lines of `conversations.py` say;
+- send these folders and no other: one rule, shown there too;
+- decide about turns whose folder the app's file does not say:
+  `unknown_folders`. They are held as soon as a rule names a folder;
 - leave a kind of message out, or store it as an agent's and not the user's:
   a rule with `text`;
 - replace a format of their own, such as a customer number: `redact`.
 
 After an edit run `scan --since <today>`. It refuses a file it cannot read
-and says why, and its line "rules and blocks applied" shows whether the rule
-matched. A rule acts on what is sent from then on. It changes nothing the
-server already holds.
+and says why, its line "rules and blocks applied" shows whether the rule
+matched, and it says how many turns were held. A rule
+acts on what is sent from then on, and changes nothing the server already
+holds. What stayed here under the settings before goes with
+`send --since <day>`, which starts over when the settings, the sign-in or
+the space changed; the server stores no turn twice. It sends all that was
+written since that day, also what was said before the stream was on or while
+it was off, so name no earlier day than the user wants.
 
 ## How long turns stay
 
@@ -71,7 +90,10 @@ longer be read: run `learn` before turns grow older than the days kept.
 
 - `off` stops the sends; one that is running ends first. What the stream had
   not sent by then, and what is said while it is off, stays unsent when it is
-  turned on again. `send --since <day>` sends it if the user wants it.
+  turned on again. `send --since <day>` sends it if the user wants it, and
+  `--tool <name>` with it only what that app wrote.
+- To stop one app only, take it out of `sources` and run `on` again. Chosen
+  again later, it starts from then.
 - `disconnect` forgets the sign-in on this machine.
 
 What was sent stays on the server until the user removes it there.
@@ -79,8 +101,13 @@ What was sent stays on the server until the user removes it there.
 ## When nothing arrives
 
 Run `status`. It says whether this machine is signed in, whether the stream
-is on, and what the last send in the background did. `send` sends now what
-the stream has not sent yet and shows what happened. A turn the server did
+is on, since when for each app, and what the last send in the background
+did. "Nothing is sent" there means that this machine's clock was set back
+behind the start: run `off` and `on`, and `send --since <day>` for what was
+said meanwhile. "Undated" turns stay because nothing shows when they were
+written, as when an app wrote its file anew; ask before you send them with
+`send --since <day> --include-undated`. `send` sends now what the stream has
+not sent yet and shows what happened. A turn the server did
 not take is sent again by the next run, and the reason is in that output.
 "The sign-in is no longer valid" or "ran out" means `connect` again. "May keep no more
 memories" or "may hold no more memories" means the server takes no memory there, a turn or any

@@ -8,14 +8,18 @@ to a tool call. It replaces credentials by their kind and writes each turn once:
 through `core_record_utterance` where it lists no batch call. An answer that shows up again in
 another conversation is stored once and pointed to from there. A turn's key is the app's own
 id for it, so the server stores no turn twice: the places this keeps are a saving, not what
-makes it correct. Each turn is one memory of the person's space. `keep` sets the server's retention for the conversation turns of
-that space, whoever sent them, and for no other schema. A turn ages from when it was said, or
-from when it was sent where an app's file gives no time, as Grok's does not.
+makes it correct.
+
+Each turn is one memory of the person's space. `keep` sets the server's retention for the
+conversation turns of that space, whoever sent them, and for no other schema. A turn ages from
+when it was said, or from when it was sent where an app's file gives no time, as Grok's does not.
 
     conversations.py connect ADDRESS       start a sign-in at the server's MCP address
     conversations.py connect               finish it, once the person allowed it on the server's page
     conversations.py scan [--since DAY]    count what the session files hold, send nothing
-    conversations.py on | off              from now on, send what is said when a turn ends; or stop
+    conversations.py on                    from now on, send what is said when a turn ends; run it
+                                           again after a change of the tools, so that it counts at once
+    conversations.py off                   stop
     conversations.py send                  send now what the stream has not sent yet
     conversations.py send --since DAY      send what was written since a day; run again to go on
                                            (`--seconds N` or `--limit N` ends a run early)
@@ -24,28 +28,74 @@ from when it was sent where an app's file gives no time, as Grok's does not.
     conversations.py status                signed in or not, on or off, the last background send
     conversations.py disconnect            forget the sign-in on this machine
 
+With `--since`, `scan` and `send` leave out turns whose file gives no time, and say how many;
+`--include-undated` takes them. `--tool NAME`, given once or more, reads only those of the
+chosen tools.
+
 Python 3.9 or newer on macOS or Linux, standard library only. It runs no other program, follows
 no redirect, and calls no address but the server's and the sign-in addresses that server names.
 State is kept in $PROXIIMA_CONVERSATIONS_HOME (default ~/.proxiima-conversations): the sign-in
 (`credentials.json`, readable by its owner alone), how far the stream read each session file
-(`offsets.json`), how far a send since a day got (`history.json`), the answers the server holds
-(`answers.json`), whether the stream is on (`stream.json`), and `last-send.log`.
+(`offsets.json`), how far a send since a day got (`history.json`) and one of turn files
+(`files.json`), the answers the server holds (`answers.json`), whether the stream is on and since
+when for each tool (`stream.json`), and `last-send.log`.
 
-`settings.json` there holds the person's own rules, none by default. A rule names turns by
-regular expressions on their text or their project folder and says how they are stored: as
-the person's (`user`), as an agent's (`agent`), or not at all (`no`). The first rule that
-matches a turn decides. `cut` names text a host puts around what was said, which is taken
-out before the rules look. `redact` adds formats to replace. `blocks` describes JSON a host puts
-into a prompt and how it reads as plain text. `sources` says where session files are, in
-place of each app's usual place:
+The stream takes a turn as new by its own time, and one without a time by its place: past what was
+read of its file, or in a file that was not there before and changed since the start of its tool,
+so a Grok session copied in from elsewhere with a new file time counts as new. Where an app wrote
+a file anew, or `offsets.json` is gone, turns go by their time alone, and those without one, or
+with one that was still to come when the file was looked at, stay and are counted as "undated".
+Where the clock was set back behind the start of a tool, the stream stops and says so until the
+clock has passed the start, or it is turned off and on again. The record of a send since a day, or
+of turn files, holds for exactly that send: with other settings, another sign-in or another space
+it starts over.
 
-    {"rules": [{"name": "relayed", "speaker": "user", "text": "^\\[Host: agent ", "store": "agent"},
-               {"project": "/clients/acme/", "store": "no"}],
+Where Claude Code copied turns from another session, as a fork of it, they are that session's: they
+are counted as "forked" and not sent, also where the app has deleted that session's file.
+
+`settings.json` there holds what the person chose. Every part may be missing.
+
+`sources` names the tools and where their session files are. Without it each app is read at its
+usual place; an empty list means no tool, so nothing is read. A tool added while the stream is
+on starts at the next send, or at once with `on`: what it wrote before stays unsent, as does
+what it wrote while it was not chosen. A stream turned on without `sources` keeps the apps that
+had a usual place then, whatever a later version of this file reads.
+
+`rules` name turns by regular expressions on their text or their project folder and say how they
+are stored: as the person's (`user`), as an agent's (`agent`), or not at all (`no`). The first
+rule that matches a turn says how it is stored. A folder is asked about on its own: of the rules
+that match the turn and name a `project`, the first says whether it may go, whatever rule by
+text or speaker stands before. So a folder left out stays here, and an exception to it, such as
+`/clients/acme/public`, stands before it: one rule with `"speaker": "user", "store": "user"` and
+one with `agent` for both, since `store` says whose words a turn is.
+
+A `no` rule looks at every folder the session was in, the one it started in and each from the
+typed prompt to the answer (a command of the app itself, such as `/cost`, is no such prompt), and
+`/clients/acme/` names the folder itself and all in it. Any other rule looks at the folder the
+turn was written in, so with an exception for `/clients/acme/public` an answer written there goes
+even if its session passed `/clients/acme/private` on the way. Write a folder as the app's files
+do, since upper and lower case and links count; `~` at the start of a path is the home folder.
+Where a file does not say the folder,
+`unknown_folders` decides: `send`, or `hold`, which keeps the turn here. If it is missing, such
+turns are held as soon as a rule names a `project`.
+
+`cut` names text a host puts around what was said, which is taken out before the rules look.
+`redact` adds formats to replace. `blocks` describes JSON a host puts into a prompt and how it
+reads as plain text.
+
+    {"sources": [{"reader": "claude-code", "files": "~/.claude/projects/*/*.jsonl"}],
+     "rules": [{"project": "/clients/acme/", "store": "no"},
+               {"name": "relayed", "speaker": "user", "text": "^\\[Host: agent ", "store": "agent"}],
+     "unknown_folders": "hold",
      "cut": [{"name": "host instructions", "pattern": "(?s)^<instructions>.*?</instructions>\\s*"}],
      "redact": [{"kind": "customer-number", "pattern": "\\bK-[0-9]{8}\\b"}],
      "blocks": [{"name": "comments", "find": "(?s)<comments>(\\[.*\\])</comments>", "item": "note",
-                 "lines": ["On \\"{passage}\\": {comment}", "Quoted: \\"{passage}\\""], "strip": "\\[note-\\d+\\] ?"}],
-     "sources": [{"reader": "claude-code", "files": "~/.claude/projects/*/*.jsonl"}]}
+                 "lines": ["On \\"{passage}\\": {comment}", "Quoted: \\"{passage}\\""], "strip": "\\[note-\\d+\\] ?"}]}
+
+To choose the other way round, only these folders and no other, one rule leaves out every folder
+that is none of them:
+
+    {"project": "^(?!/work/app(/|$)|/work/notes(/|$))", "store": "no"}
 """
 
 from __future__ import annotations
@@ -53,7 +103,9 @@ from __future__ import annotations
 import abc
 import argparse
 import collections
+import contextlib
 import dataclasses
+import datetime
 import enum
 import fcntl
 import glob
@@ -69,7 +121,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, NamedTuple
 
 DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
 TURNS = "core/utterance-v1"  # the schema `core_record_utterance` writes
@@ -83,7 +135,7 @@ class Refused(Exception):
 
 
 class Skip(enum.Enum):
-    """Why a line of a session file is no turn."""
+    """Why a line of a session file is no turn, or why a turn is not sent."""
 
     NOT_A_TURN = "another kind of record"
     INJECTED = "written by the harness, not typed"
@@ -94,6 +146,55 @@ class Skip(enum.Enum):
     NARRATION = "what the agent said on its way to a tool call"
     RULE = "left out by a rule of the settings"
     MALFORMED = "not the shape this reads"
+    FORKED = "copied from another session, in whose file its original stands"
+    NOT_CHOSEN = "its tool is not chosen"
+    NOT_STARTED = "the stream has not started its tool"
+    EARLIER = "written before the day asked for, or before its tool was added"
+    HELD = "held, since its file does not say its folder"
+    UNDATED = "without a time, so nothing shows that it was written since then"
+
+
+class Tool(enum.Enum):
+    """How a command stands to an agent app: `Proxiima.Conversations.Tool`."""
+
+    NOT_CHOSEN = "notChosen"
+    NOT_STARTED = "notStarted"
+    READY = "ready"
+
+
+class Moment(enum.Enum):
+    """When a turn was written, against the start asked for: `Proxiima.Conversations.Moment`."""
+
+    SINCE = "since"
+    EARLIER = "earlier"
+    UNKNOWN = "unknown"
+
+
+class UnknownFolders(enum.Enum):
+    """What becomes of a turn whose folder is unknown: `Proxiima.Conversations.UnknownFolders`."""
+
+    SEND = "send"
+    HOLD = "hold"
+
+
+def stays(tool: Tool, moment: Moment = Moment.SINCE, excluded: bool = False, folder_known: bool = True,
+          unknown: UnknownFolders = UnknownFolders.SEND, take_undated: bool = True) -> Skip | None:
+    """Why a turn stays on this machine, or None where it leaves: `Proxiima.Conversations.turnStays`.
+    What is not given is taken as what lets a turn leave. So asked with the tool alone, or with
+    the tool and the moment, it says which files and turns need no further look."""
+    if tool is Tool.NOT_CHOSEN:
+        return Skip.NOT_CHOSEN
+    if tool is Tool.NOT_STARTED:
+        return Skip.NOT_STARTED
+    if moment is Moment.EARLIER:
+        return Skip.EARLIER
+    if excluded:
+        return Skip.RULE
+    if not folder_known and unknown is UnknownFolders.HOLD:
+        return Skip.HELD
+    if moment is Moment.UNKNOWN and not take_undated:
+        return Skip.UNDATED
+    return None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -105,7 +206,8 @@ class Turn:
     speaker: str  # "user" or "agent"
     text: str
     at: str | None  # RFC 3339, when it was written
-    project: str | None  # the folder the session ran in
+    project: str | None  # the folder it was written in
+    folders: tuple[str, ...] = ()  # each folder a `no` rule looks at, as `Reader.read` gives them
 
 
 def _texts(blocks: list, kinds: tuple[str, ...]) -> str:
@@ -130,11 +232,12 @@ class Format:
 
 class Reader(abc.ABC):
     """How one agent app's session files are read; one reader reads one file. A new agent is a
-    new subclass: the settings can name it as a source from then on, and with `files` its
-    usual place is read without any setting."""
+    new subclass: the settings can name it as a source from then on. With `files`, it is also
+    read where the settings name no sources, by each stream that is turned on from then on."""
 
     name: str  # how the settings name the app, and how its turns' keys begin
     files: str | None = None  # where the app usually keeps its session files
+    tells: tuple[bytes, ...] = ()  # where lines name folders: one of these is in each such line and each typed prompt
     known: dict[str, type[Reader]] = {}
 
     def __init_subclass__(cls, **more) -> None:
@@ -143,16 +246,88 @@ class Reader(abc.ABC):
 
     def __init__(self, path: str) -> None:
         self.path = path
+        self.tail = b""  # the last bytes before where the file is read
+        self.began: str | None = None  # the folder the session started in
+        self.passed: list[str] = []  # each folder since the last typed prompt, the present one last
 
     @abc.abstractmethod
     def turn(self, line: dict, at: int) -> Turn | Skip:
         """The line that starts at byte `at` of the file, as a turn or as why it is none."""
+
+    def folder(self, line: dict) -> str | None:
+        """The folder the session is in from this line on, where the line names one."""
+        return None
+
+    def is_prompt(self, turn: Turn) -> bool:
+        """Whether `turn` is a prompt, from which on the folders of its answer count."""
+        return turn.speaker == "user"
+
+    def is_copy(self, line: dict) -> bool:
+        """Whether the app copied `line` from the file of another session. Its folder counts, and
+        so does the prompt it holds, but the turn is the other session's."""
+        return False
+
+    def read(self, line: dict, at: int) -> Turn | Skip:
+        """`turn` for the next line of the file, with the folders the turn belongs to: the one
+        the session started in, and each from the typed prompt to this line."""
+        folder = self.folder(line)
+        if folder:
+            self.began = self.began or folder
+            self.passed = [passed for passed in self.passed if passed != folder] + [folder]
+        turn = self.turn(line, at)
+        if isinstance(turn, Skip):
+            return turn
+        if self.is_prompt(turn):
+            self.passed = self.passed[-1:]
+        if self.is_copy(line):
+            return Skip.FORKED
+        folders = (self.began, *self.passed, turn.project)
+        return dataclasses.replace(turn, folders=tuple(dict.fromkeys(filter(None, folders))))
+
+    def resume(self, offset: int) -> None:
+        """Puts a new reader where a read of the whole file stands at `offset`, which is the end
+        of a line. It looks for the first folder from the file's start, and from `offset` back to
+        the last typed prompt and the folder that one was typed in."""
+        if not self.tells or not offset:
+            return
+        for raw, after in complete_lines(self.path, 0):
+            if after > offset or self.began:
+                break
+            self.began = self.folder(self._telling(raw))
+        latest_first, typed = [], False
+        for raw in lines_before(self.path, offset):
+            line = self._telling(raw)
+            folder = self.folder(line)
+            if folder and folder not in latest_first:
+                latest_first.append(folder)
+            if not typed:
+                turn = self.turn(line, 0)
+                typed = isinstance(turn, Turn) and self.is_prompt(turn)
+            if typed and folder:
+                break
+        self.passed = latest_first[::-1]
+
+    def _telling(self, raw: bytes) -> dict:
+        """The line, or an empty one where its bytes show that it says nothing `resume` looks for."""
+        return (line_of(raw) or {}) if any(mark in raw for mark in self.tells) else {}
 
 
 class ClaudeCode(Reader):
     """A Claude Code session file."""
 
     name, files = "claude-code", "~/.claude/projects/*/*.jsonl"
+    tells = (b'"cwd"', b'"user"')
+    _OWN_COMMAND = re.compile(r"\s*<(?:command|local-command|bash)-")  # how the app writes `/cost` or `!ls` down
+
+    def folder(self, line: dict) -> str | None:
+        return _str(line.get("cwd"))
+
+    def is_prompt(self, turn: Turn) -> bool:
+        return super().is_prompt(turn) and not self._OWN_COMMAND.match(turn.text)
+
+    def is_copy(self, line: dict) -> bool:
+        # A fork names the line's original so, and gives its last copy the time of the fork.
+        return line.get("forkedFrom") is not None
 
     def turn(self, line: dict, at: int) -> Turn | Skip:
         kind = line.get("type")
@@ -191,37 +366,22 @@ class ClaudeCode(Reader):
             return Skip.NO_TEXT
         return Turn(key=f"claude-code/{event}", conversation=f"claude-code/{session}",
                     speaker="user" if kind == "user" else "agent", text=text,
-                    at=_str(line.get("timestamp")), project=_str(line.get("cwd")))
+                    at=_str(line.get("timestamp")), project=self.folder(line))
 
 
 class Codex(Reader):
-    """A Codex rollout file. Its first line says which folder the session ran in, so a read
-    that starts further down looks there once."""
+    """A Codex rollout file. Its first line names the folder the session started in, and a
+    `turn_context` before each prompt the folder of that turn."""
 
     name, files = "codex", "~/.codex/sessions/*/*/*/*.jsonl"
+    tells = (b'"session_meta"', b'"turn_context"', b'"UserMessage"')
 
-    def __init__(self, path: str) -> None:
-        super().__init__(path)
-        self.project: str | None = None
-        self._looked = False
-
-    def _folder(self) -> str | None:
-        if self.project is None and not self._looked:
-            self._looked = True
-            try:
-                with open(self.path, "rb") as file:
-                    first = json.loads(file.readline())
-            except (OSError, ValueError):
-                return None
-            payload = first.get("payload") if isinstance(first, dict) else None
-            if isinstance(payload, dict) and first.get("type") == "session_meta":
-                self.project = _str(payload.get("cwd"))
-        return self.project
+    def folder(self, line: dict) -> str | None:
+        payload = line.get("payload")
+        return _str(payload.get("cwd")) if line.get("type") in ("session_meta", "turn_context") and isinstance(payload, dict) else None
 
     def turn(self, line: dict, at: int) -> Turn | Skip:
         payload = line.get("payload")
-        if line.get("type") == "session_meta" and isinstance(payload, dict):
-            self.project = _str(payload.get("cwd")) or self.project
         if line.get("type") != "event_msg" or not isinstance(payload, dict):
             return Skip.NOT_A_TURN
         if payload.get("type") != "item_completed":
@@ -241,7 +401,7 @@ class Codex(Reader):
         if speaker == "agent" and item.get("phase") == "commentary":
             return Skip.NARRATION
         return Turn(key=f"codex/{thread}/{event}", conversation=f"codex/{thread}", speaker=speaker,
-                    text=text, at=_str(line.get("timestamp")), project=self._folder())
+                    text=text, at=_str(line.get("timestamp")), project=self.passed[-1] if self.passed else None)
 
 
 class Grok(Reader):
@@ -255,7 +415,19 @@ class Grok(Reader):
         super().__init__(path)
         session = os.path.dirname(os.path.abspath(path))
         self.session = os.path.basename(session)
-        self.project = urllib.parse.unquote(os.path.basename(os.path.dirname(session))) or None
+        self.project = self._folder_of(os.path.dirname(session))
+
+    @staticmethod
+    def _folder_of(group: str) -> str | None:
+        """The folder whose sessions `group` holds. Grok names a group by the folder's path,
+        URL-encoded; a path too long for that stands in the group's `.cwd` file."""
+        named = urllib.parse.unquote(os.path.basename(group))
+        if not os.path.isabs(named):
+            try:
+                named = Path(group, ".cwd").read_text(encoding="utf-8").rstrip("\r\n")
+            except (OSError, ValueError):
+                return None
+        return named if os.path.isabs(named) else None
 
     def turn(self, line: dict, at: int) -> Turn | Skip:
         kind, content = line.get("type"), line.get("content")
@@ -287,23 +459,37 @@ class Grok(Reader):
 
 class TurnFile(Reader):
     """A turn file, the form another app's export is converted to:
-    `{"conversation": ..., "id": ..., "speaker": "user"|"agent", "text": ..., "at": ...}`."""
+    `{"conversation": ..., "id": ..., "speaker": "user"|"agent", "text": ..., "at": ...}`, and
+    `"project": FOLDER` where the app knows the folder. Each line speaks for its own turn alone."""
 
     name = "turns"
 
     def turn(self, line: dict, at: int) -> Turn | Skip:
         conversation, event, speaker, text = (line.get(k) for k in ("conversation", "id", "speaker", "text"))
-        if _str(conversation) is None or _str(event) is None or speaker not in ("user", "agent") or not isinstance(text, str):
+        if (_str(conversation) is None or _str(event) is None or speaker not in ("user", "agent")
+                or not isinstance(text, str) or not isinstance(line.get("project"), (str, type(None)))):
             return Skip.MALFORMED
         if not text.strip():
             return Skip.NO_TEXT
         return Turn(key=f"file/{conversation}/{event}", conversation=conversation, speaker=speaker,
-                    text=text.strip(), at=_str(line.get("at")), project=None)
+                    text=text.strip(), at=_str(line.get("at")), project=_str(line.get("project")))
 
 
-def usual_places() -> tuple[tuple[str, str], ...]:
+class Source(NamedTuple):
+    """An agent app and where its session files are."""
+
+    reader: str
+    files: str
+
+    @property
+    def place(self) -> Source:
+        """The same source with `~` written out, which tells whether two are the same."""
+        return Source(self.reader, os.path.expanduser(self.files))
+
+
+def usual_places() -> tuple[Source, ...]:
     """Each reader that has a usual place for its files, with that place."""
-    return tuple((name, reader.files) for name, reader in Reader.known.items() if reader.files)
+    return tuple(Source(name, reader.files) for name, reader in Reader.known.items() if reader.files)
 
 
 class Store(enum.Enum):
@@ -327,7 +513,16 @@ class Rule:
     def matches(self, turn: Turn) -> bool:
         return ((self.speaker is None or self.speaker == turn.speaker)
                 and (self.text is None or self.text.search(turn.text) is not None)
-                and (self.project is None or (turn.project is not None and self.project.search(turn.project) is not None)))
+                and (self.project is None or any(map(self.project.search, self._folders(turn)))))
+
+    def _folders(self, turn: Turn) -> list[str]:
+        """The folders `project` looks at. A `no` rule looks at every folder of the turn, and at
+        each with a slash after it, so that a rule for what is in a folder holds for the folder
+        too. Any other rule looks at the turn's own folder as it is: matching more, it could
+        store what a later rule leaves out."""
+        if self.store is Store.NO:
+            return [form for folder in filter(None, (turn.project, *turn.folders)) for form in (folder, folder + "/")]
+        return [turn.project] if turn.project is not None else []
 
 
 @dataclasses.dataclass(frozen=True)
@@ -365,7 +560,16 @@ class Settings:
     cut: tuple[Format, ...] = ()
     redact: tuple[Format, ...] = ()
     blocks: tuple[Block, ...] = ()
-    sources: tuple[tuple[str, str], ...] = ()  # (reader, files); none named: each reader's usual place
+    sources: tuple[Source, ...] | None = None  # None where the file names none; `Stream.chosen` says what that means
+    unknown_folders: UnknownFolders | None = None  # None where the file does not say
+
+    @property
+    def unknown(self) -> UnknownFolders:
+        """What becomes of a turn whose folder is unknown. Unless the person says so, it is held
+        once a rule names a folder, since nothing shows that the rule does not mean it."""
+        if self.unknown_folders is not None:
+            return self.unknown_folders
+        return UnknownFolders.HOLD if any(rule.project for rule in self.rules) else UnknownFolders.SEND
 
 
 class SettingsError(Exception):
@@ -381,13 +585,33 @@ def _pattern(value: object, where: str) -> re.Pattern:
         raise SettingsError(f"{where} is not a regular expression: {error}") from None
 
 
+def _folder_pattern(value: object, where: str) -> re.Pattern:
+    """A pattern on folders. `~` where a path begins in it is the home folder, as in `sources`.
+    One that stands elsewhere, but within a name, would match no folder, so it is refused."""
+    def home(match: re.Match) -> str:
+        found = match.group(0)
+        if match.lastgroup == "other":
+            raise SettingsError(f"{where}: write `~/` at the start of the pattern for the home folder, or `\\~` for the character `~`")
+        if found.startswith("\\"):
+            return found
+        if os.path.expanduser(found) == found:
+            raise SettingsError(f"{where}: there is no home folder {found}")
+        return re.escape(os.path.expanduser(found))
+    _pattern(value, where)  # refused as the person wrote it
+    return _pattern(re.sub(r"(?s)(?<![^\^(|!:=])~[\w.-]*(?=[/$)|]|\Z)|(?P<other>\\.~|(?<![\w.-])~)|\\.", home, value), where)
+
+
 def read_settings(raw: object) -> Settings:
     """The settings file as rules, or the reason it cannot be used."""
-    if not isinstance(raw, dict) or set(raw) - {"rules", "cut", "redact", "blocks", "sources"}:
-        raise SettingsError("the file holds rules, cut, redact, blocks and sources, nothing else")
+    if not isinstance(raw, dict) or set(raw) - {"rules", "cut", "redact", "blocks", "sources", "unknown_folders"}:
+        raise SettingsError("the file holds rules, cut, redact, blocks, sources and unknown_folders, nothing else")
     rules, cuts, formats, described, places = (raw.get(key, []) for key in ("rules", "cut", "redact", "blocks", "sources"))
     if not all(isinstance(value, list) for value in (rules, cuts, formats, described, places)):
         raise SettingsError("rules, cut, redact, blocks and sources are lists")
+    try:
+        unknown = UnknownFolders(raw["unknown_folders"]) if "unknown_folders" in raw else None
+    except ValueError:
+        raise SettingsError("unknown_folders is send or hold") from None
     cut: list[Format] = []
     for number, entry in enumerate(cuts, start=1):
         where = f"cut {number}"
@@ -408,7 +632,7 @@ def read_settings(raw: object) -> Settings:
         except ValueError:
             raise SettingsError(f"{where}: store is user, agent or no") from None
         text = _pattern(entry["text"], f"{where}: text") if "text" in entry else None
-        project = _pattern(entry["project"], f"{where}: project") if "project" in entry else None
+        project = _folder_pattern(entry["project"], f"{where}: project") if "project" in entry else None
         name = entry.get("name", entry.get("text") or entry.get("project") or entry.get("speaker"))
         if not isinstance(name, str):
             raise SettingsError(f"{where}: name is text")
@@ -444,15 +668,16 @@ def read_settings(raw: object) -> Settings:
             raise SettingsError(f"{where}: name and item are text")
         blocks.append(Block(name=name, find=find, item=item, lines=tuple(lines),
                             strip=_pattern(entry["strip"], f"{where}: strip") if "strip" in entry else None))
-    sources: list[tuple[str, str]] = []
+    sources: list[Source] = []
     for number, entry in enumerate(places, start=1):
         where = f"source {number}"
         if not isinstance(entry, dict) or set(entry) != {"reader", "files"} or not _str(entry["files"]):
             raise SettingsError(f"{where} holds a reader and files")
-        if entry["reader"] not in Reader.known:
+        if not isinstance(entry["reader"], str) or entry["reader"] not in Reader.known:
             raise SettingsError(f"{where}: reader is one of {', '.join(sorted(Reader.known))}")
-        sources.append((entry["reader"], entry["files"]))
-    return Settings(tuple(read), tuple(cut), tuple(kinds), tuple(blocks), tuple(sources))
+        sources.append(Source(entry["reader"], entry["files"]))
+    return Settings(tuple(read), tuple(cut), tuple(kinds), tuple(blocks),
+                    tuple(sources) if "sources" in raw else None, unknown)
 
 
 def plain(text: str, blocks: tuple[Block, ...], applied: collections.Counter | None = None) -> str:
@@ -474,18 +699,22 @@ def plain(text: str, blocks: tuple[Block, ...], applied: collections.Counter | N
 
 def settings_at(path: Path) -> Settings:
     """The settings in `path`; none when there is no such file. A file that cannot be read as
-    settings is refused, never taken for an empty one."""
-    if not path.exists():
-        return Settings()
+    settings is refused, never taken for an empty one, and so is a link that leads nowhere."""
     try:
         return read_settings(json.loads(path.read_text()))
+    except FileNotFoundError as error:
+        if not path.is_symlink():
+            return Settings()
+        raise SettingsError(f"cannot be read: {error}") from None
     except (OSError, ValueError) as error:
         raise SettingsError(f"cannot be read: {error}") from None
 
 
 def seat(turn: Turn, settings: Settings = Settings(), applied: collections.Counter | None = None) -> Turn | Skip:
     """The turn as the person's settings store it: whose words it is and how its blocks read,
-    or that it is left out."""
+    or that it is left out. The first rule that matches it decides, but for its folder: there
+    the first that matches and names one does, so a rule by text does not send what a folder
+    keeps here."""
     text = turn.text
     for wrapper in settings.cut:
         text, taken = wrapper.pattern.subn("", text)
@@ -494,14 +723,15 @@ def seat(turn: Turn, settings: Settings = Settings(), applied: collections.Count
     if not text.strip():
         return Skip.NO_TEXT
     turn = dataclasses.replace(turn, text=text.strip())
-    for rule in settings.rules:
-        if rule.matches(turn):
-            if applied is not None:
-                applied[rule.name] += 1
-            if rule.store is Store.NO:
-                return Skip.RULE
-            turn = dataclasses.replace(turn, speaker=rule.store.value)
-            break
+    matching = [rule for rule in settings.rules if rule.matches(turn)]
+    of_folder = next((rule for rule in matching if rule.project), None)
+    deciding = of_folder if of_folder and of_folder.store is Store.NO else next(iter(matching), None)
+    if deciding:
+        if applied is not None:
+            applied[deciding.name] += 1
+        if deciding.store is Store.NO:
+            return Skip.RULE
+        turn = dataclasses.replace(turn, speaker=deciding.store.value)
     text = plain(turn.text, settings.blocks, applied)
     return dataclasses.replace(turn, text=text) if text else Skip.NO_TEXT
 
@@ -633,10 +863,11 @@ class Answers:
     head = 64  # its first characters, which find it
     kept = 20_000  # how many answers are remembered between runs
 
-    def __init__(self, path: Path | None) -> None:
-        self.path = path
+    def __init__(self, path: Path | None, held_at: dict | None = None) -> None:
+        self.path, self.held_at = path, held_at  # `destination`: another server or space holds none of them
         self.seen: dict[str, tuple[int, str, str]] = {}  # head -> (length, sha256, conversation)
-        for entry in (load(path).get("answers") or []) if path else []:
+        kept = load(path) if path else {}
+        for entry in (kept.get("answers") or []) if kept.get("held_at") == held_at else []:
             if isinstance(entry, list) and len(entry) == 4:
                 self.seen[entry[0]] = (entry[1], entry[2], entry[3])
 
@@ -671,7 +902,7 @@ class Answers:
     def save(self) -> None:
         if self.path:
             newest = list(self.seen.items())[-self.kept :]
-            save(self.path, {"answers": [[head, *known] for head, known in newest]})
+            save(self.path, {"held_at": self.held_at, "answers": [[head, *known] for head, known in newest]})
 
 
 def complete_lines(path: str, offset: int) -> Iterator[tuple[bytes, int]]:
@@ -690,55 +921,192 @@ def complete_lines(path: str, offset: int) -> Iterator[tuple[bytes, int]]:
             yield raw, offset
 
 
+def lines_before(path: str, end: int, block: int = 1 << 20) -> Iterator[bytes]:
+    """Each line of `path` before `end`, which is the end of a line, the last one first."""
+    try:
+        file = open(path, "rb")
+    except FileNotFoundError:  # an app removed it since it was listed
+        return
+    with file:
+        begun = b""  # the end of a line whose start is further up
+        while end:
+            size = min(block, end)
+            end -= size
+            file.seek(end)
+            begun, *whole = (file.read(size) + begun).split(b"\n")
+            yield from filter(None, reversed(whole))
+        if begun:
+            yield begun
+
+
+def line_of(raw: bytes) -> dict | None:
+    """The line as the object it holds, or None where it holds none."""
+    try:
+        line = json.loads(raw)
+    except ValueError:
+        return None
+    return line if isinstance(line, dict) else None
+
+
+def line_end(path: str, offset: int) -> int:
+    """`offset`, or the end of the line it lies in: turning the stream on marks a file by its
+    size, which an app may have reached in the middle of a line."""
+    try:
+        with open(path, "rb") as file:
+            file.seek(max(offset - 1, 0))
+            return offset - 1 + len(file.readline()) if offset else 0
+    except FileNotFoundError:  # an app removed it since it was listed
+        return offset
+
+
+def tail_of(path: str, end: int) -> bytes | None:
+    """The last bytes of `path` before `end`; None where the file does not reach that far."""
+    begin = max(end - Place.TAIL, 0)
+    try:
+        with open(path, "rb") as file:
+            file.seek(begin)
+            tail = file.read(end - begin)
+    except FileNotFoundError:  # an app removed it since it was listed
+        return None
+    return tail if len(tail) == end - begin else None
+
+
+def look_at(path: str) -> tuple[int, int] | None:
+    """The size of `path` and when it last changed, in nanoseconds; None where it is gone."""
+    try:
+        seen = os.stat(path)
+    except FileNotFoundError:  # an app removed it since it was listed
+        return None
+    return seen.st_size, seen.st_mtime_ns
+
+
+AT_REST = 1.0  # seconds without a change after which a file counts as written
+
+
+class Place(NamedTuple):
+    """How far a file was read, and what shows which of its turns are new. All before `end` was
+    there when the file was looked at, which was at `seen`, so a later time in it shows nothing.
+    While `mark` still fits what stands before `end`, all after it was written since. Where it does
+    not, an app wrote the file anew, and no place in it says when a turn was written."""
+
+    TAIL = 4096  # how many bytes before `end` the mark is made of
+
+    read: int
+    end: int
+    mark: str
+    seen: float
+
+    @staticmethod
+    def mark_of(tail: bytes) -> str:
+        return hashlib.sha256(tail).hexdigest()[:32]
+
+    @staticmethod
+    def new() -> Place:
+        """The place in a file that is new as a whole."""
+        return Place(0, 0, Place.mark_of(b""), 0.0)
+
+    @staticmethod
+    def at(path: str, end: int, read: int, seen: float) -> Place:
+        """The place at `read` with all before `end` there already at `seen`."""
+        tail = tail_of(path, end)
+        return NOWHERE if tail is None else Place(read, end, Place.mark_of(tail), seen)
+
+    @staticmethod
+    def kept(value: object) -> Place:
+        """The place a record holds, or `NOWHERE`."""
+        if (isinstance(value, list) and len(value) == 4 and _whole(value[0]) and _whole(value[1]) and value[0] <= value[1]
+                and isinstance(value[2], str) and _number(value[3])):
+            return Place(*value)
+        return NOWHERE
+
+    def fits(self, path: str) -> bool:
+        tail = tail_of(path, self.end)
+        return tail is not None and self.mark == Place.mark_of(tail)
+
+    def past(self, after: int, tail: bytes) -> Place:
+        """The place after a line that ends at `after`, with the bytes read up to there."""
+        return self._replace(read=after) if after < self.end else Place(after, after, Place.mark_of(tail), self.seen)
+
+
+NOWHERE = Place(0, 0, "", 0.0)  # fits no file
+
+
+def _whole(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
 def encodable(turn: Turn) -> Turn:
     """`turn` with each lone surrogate, half a pair JSON can carry and UTF-8 cannot, replaced
     by U+FFFD, so that every later step can encode it."""
     def whole(value: object) -> object:
+        if isinstance(value, tuple):
+            return tuple(map(whole, value))
         return value.encode("utf-16", "surrogatepass").decode("utf-16", "replace") if isinstance(value, str) else value
     return Turn(*(whole(getattr(turn, field.name)) for field in dataclasses.fields(Turn)))
 
 
-def turns_of(reader: Reader, offset: int, skipped: collections.Counter, settings: Settings = Settings(),
-             applied: collections.Counter | None = None) -> Iterator[tuple[Turn | None, int]]:
+def turns_of(reader: Reader, offset: int, skipped: collections.Counter) -> Iterator[tuple[Turn | None, int]]:
     """The turns of a reader's file from `offset`, each with the offset after its line. A line
     that is no turn yields `None`, so the caller can still move past it."""
+    offset = line_end(reader.path, offset)
+    reader.resume(offset)
+    reader.tail = tail_of(reader.path, offset) or b""
     for raw, after in complete_lines(reader.path, offset):
-        try:
-            line = json.loads(raw)
-        except ValueError:
-            line = None
-        if not isinstance(line, dict):
-            skipped[Skip.MALFORMED] += 1
-            yield None, after
-            continue
-        turn = reader.turn(line, after - len(raw))
-        turn = turn if isinstance(turn, Skip) else seat(encodable(turn), settings, applied)
+        reader.tail = (reader.tail + raw[-Place.TAIL :])[-Place.TAIL :]
+        line = line_of(raw)
+        turn = Skip.MALFORMED if line is None else reader.read(line, after - len(raw))
         if isinstance(turn, Skip):
             skipped[turn] += 1
             yield None, after
         else:
-            yield turn, after
+            yield encodable(turn), after
 
 
-def session_files(since: float, sources: tuple[tuple[str, str], ...], files: list[str] | None = None) -> Iterator[Reader]:
-    """A reader for each session file changed since `since`, oldest change first. Turn files
-    named on the command line are read in place of the apps' files."""
-    for name, pattern in ([(TurnFile.name, path) for path in files] if files else sources):
-        changed = []
-        for path in glob.glob(os.path.expanduser(pattern)):
-            try:
-                changed.append((os.path.getmtime(path), path))
-            except FileNotFoundError:  # an app removed it since it was listed
-                continue
-        for moment, path in sorted(changed):
-            if files or moment >= since:
-                yield Reader.known[name](path)
+def files_of(source: Source, since: float = 0.0) -> list[str]:
+    """The files of `source` changed since `since`, oldest change first. It opens none."""
+    changed = []
+    for path in glob.glob(os.path.expanduser(source.files)):
+        try:
+            changed.append((os.path.getmtime(path), path))
+        except FileNotFoundError:  # an app removed it since it was listed
+            continue
+    return [path for moment, path in sorted(changed) if moment >= since]
 
 
-def is_since(turn: Turn, since_text: str | None) -> bool:
-    # RFC 3339 times in UTC compare as text; a turn without a time is kept.
-    return since_text is None or turn.at is None or turn.at >= since_text
+def session_files(since: float, sources: tuple[Source, ...]) -> Iterator[Reader]:
+    """A reader for each session file changed since `since`, a source at a time."""
+    for source in sources:
+        for path in files_of(source, since):
+            yield Reader.known[source.reader](path)
 
+
+_TIME = re.compile(r"(\d{4}-\d\d-\d\d)[Tt ](\d\d:\d\d:\d\d)(?:\.(\d{1,3})\d*)?([Zz]|[+-]\d\d:\d\d)", re.ASCII)
+
+
+def seconds_of(at: str | None) -> float | None:
+    """An RFC 3339 time in seconds since 1970, down to the millisecond; None for one that is missing
+    or no such time."""
+    parts = _TIME.fullmatch(at or "")
+    if parts is None:
+        return None
+    day_of, clock, fraction, zone = parts.groups()
+    try:
+        return datetime.datetime.fromisoformat(f"{day_of}T{clock}{'+00:00' if zone in 'Zz' else zone}").timestamp() + int((fraction or "0").ljust(3, "0")) / 1000
+    except (ValueError, OverflowError):
+        return None
+
+
+def moment_of(turn: Turn, start: float | None, placed: bool, seen: float | None = None) -> Moment:
+    """When `turn` was written, against `start`. A turn without a time counts by its place in
+    the file where that shows it was written after `start` (`placed`). So does one that was there
+    when the file was looked at, at `seen`, and gives a later time: the clock was ahead then."""
+    if start is None:
+        return Moment.SINCE
+    written = seconds_of(turn.at)
+    if written is None or (seen is not None and round(written * 1000) > int(seen * 1000)):
+        return Moment.SINCE if placed else Moment.UNKNOWN
+    unit = 1000 if written % 1 else 1  # a time in whole seconds may be any within its second
+    return Moment.SINCE if round(written * unit) >= int(start * unit) else Moment.EARLIER
 
 
 # ---- the server -------------------------------------------------------------------------------
@@ -1243,41 +1611,391 @@ def settings_here() -> Settings:
         raise Refused(f"settings.json: {error}") from None
 
 
-def only_sender() -> int | None:
-    """The lock that makes this the one process that sends, or None while another holds it. It
-    ends with the process, so none is left behind."""
-    path = state_dir() / "send.lock"
+def _lock(name: str, wait: bool) -> int | None:
+    """The lock `name` in the state folder, or None while another process holds it and this one
+    does not wait. It ends with the process, so none is left behind."""
+    path = state_dir() / name
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     handle = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
     try:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(handle, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
     except BlockingIOError:
         os.close(handle)
         return None
     return handle
 
 
+def only_sender() -> int | None:
+    """The lock that makes this the one process that sends, or None while another holds it."""
+    return _lock("send.lock", wait=False)
+
+
+@contextlib.contextmanager
+def changing_the_stream() -> Iterator[None]:
+    """Held from reading `stream.json` to writing it, so that a send that records the start of a
+    tool does not turn a stream on again that was turned off meanwhile."""
+    handle = _lock("stream.lock", wait=True)
+    try:
+        yield
+    finally:
+        os.close(handle)
+
+
 def stamp(moment: float) -> str:
-    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(moment))
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(moment))
 
 
 class Places:
-    """How far each session file was read, kept between runs. The stream has one such record.
-    A send since a day has its own, so that it goes on where it stopped when run again and
-    leaves the stream's alone; a send since another day starts a new one."""
+    """How far each session file was read, kept between runs. The stream has one such record. A
+    send since a day and a send of turn files have one each, so that they go on where they stopped
+    and leave the stream's alone. Theirs hold for exactly the send they were `made_for`: they
+    passed over the turns that one kept here, so any other starts over. The server stores no turn
+    twice."""
 
     every = 50  # writes between two saves, so a run that is cut off repeats few
 
-    def __init__(self, since: float | None) -> None:
-        self.path = state_dir() / ("offsets.json" if since is None else "history.json")
-        self.since = since
+    def __init__(self, name: str = "offsets.json", made_for: dict | None = None) -> None:
+        self.path, self.made_for = state_dir() / name, made_for
+        self.read: dict[str, Place] = {}
+        self.stayed: dict[str, dict[str, int]] = {}  # how many turns stayed here, by file and why
+        self.notes: list[str] = []
         kept = load(self.path)
-        if since is not None:
-            kept = kept.get("read") if kept.get("since") == since and isinstance(kept.get("read"), dict) else {}
-        self.read: dict = kept
+        read = kept.get("read")
+        if made_for is None:
+            read = read if isinstance(read, dict) else None
+        elif kept.get("made_for") != made_for or not isinstance(read, dict) or not _counts(kept.get("stayed")):
+            read, earlier = None, kept.get("made_for") if isinstance(kept.get("made_for"), dict) else kept
+            if self.path.exists() and earlier.get("since", made_for["since"]) == made_for["since"]:
+                self.notes.append("This send starts over: the record of the one before cannot be read, or was made with other"
+                                  " settings, for another sign-in or for another space. The server stores no turn twice.")
+        else:
+            self.stayed = kept["stayed"]
+        self.lost = made_for is None and read is None
+        self.read = {path: Place.kept(value) for path, value in (read or {}).items()}
+
+    def _shown(self, path: str, start: float | None) -> Place | None:
+        """The place in `path` after which all is new; None where nothing shows one. In a send of
+        its own a file written anew is read anew. In the stream none is shown in such a file, nor
+        in one without a place that is older than the start of its tool."""
+        place = self.read.get(path)
+        if place is not None and place.fits(path):
+            return place
+        if self.made_for is not None:
+            self.stayed.pop(path, None)
+            return Place.new()
+        with contextlib.suppress(FileNotFoundError):  # an app removed it since it was listed
+            if place is None and os.path.getmtime(path) >= int(start):  # a file's clock can lag a little
+                return Place.new()
+        return None
+
+    def settle(self, starts: dict[str, float]) -> None:
+        """Has the turns go by their own time in each file of the stream that shows no place."""
+        self.mark({path: 0 for path, start in starts.items() if self._shown(path, start) is None}, time.time())
+
+    def in_file(self, path: str, start: float | None) -> Place | None:
+        """Where to read `path` on; None where it holds no more, or where an app is writing it
+        anew, so that this run leaves it to the next."""
+        place = self._shown(path, start)
+        if place is None:
+            return None
+        self.read[path] = place
+        seen = look_at(path)
+        return None if seen is None or seen[0] == place.read else place
+
+    def mark(self, files: dict[str, int | None], now: float) -> None:
+        """Keeps that all each file held at `now` was there already: it is passed over, or, with a
+        `read` of 0, its turns go by their own time. So do those of a file that changed between
+        `now` and this look at it. It is one step, so it holds for the runs after one that is cut
+        off. A file that changed just now may be half of what an app is writing. If it still
+        changes after a wait, which is one for all, it gets no place, and the next run has its
+        turns go by their own time."""
+        first = {path: seen for path, seen in ((path, look_at(path)) for path in files) if seen}
+        looked = time.time()
+        for path, (size, changed) in first.items():
+            read = 0 if changed / 1e9 >= now else files[path]
+            self.read[path] = Place.at(path, size, size if read is None else read, looked)
+        moving = [path for path, seen in first.items() if now - seen[1] / 1e9 <= AT_REST]
+        if moving:
+            time.sleep(AT_REST)
+            self.read.update({path: NOWHERE for path in moving if look_at(path) != first[path]})
+
+    def pass_line(self, path: str, place: Place, stayed: str | None) -> None:
+        """Counts a line as read, and as a turn that stays here for the reason `stayed`."""
+        self.read[path] = place
+        if stayed:
+            of_file = self.stayed.setdefault(path, {})
+            of_file[stayed] = of_file.get(stayed, 0) + 1
 
     def save(self) -> None:
-        save(self.path, self.read if self.since is None else {"since": self.since, "read": self.read})
+        save(self.path, {"read": self.read} if self.made_for is None else
+             {"made_for": self.made_for, "read": self.read, "stayed": self.stayed})
+
+
+def _counts(value: object) -> bool:
+    return isinstance(value, dict) and all(isinstance(of_file, dict) and all(map(_whole, of_file.values())) for of_file in value.values())
+
+
+@dataclasses.dataclass(frozen=True)
+class Stream:
+    """Whether what is said is sent as it is said, and since when for each tool."""
+
+    before_records = ("claude-code", "codex", "grok")  # what a missing `sources` meant when no stream kept `usual`
+
+    on: bool
+    since: float | None
+    usual: tuple[str, ...]  # the tools a missing `sources` stands for, so that one a later version reads waits to be chosen
+    started: tuple[tuple[Source, float], ...] | None  # None in a file of a version that kept none
+
+    @staticmethod
+    def begin(now: float | None) -> Stream:
+        """A stream turned on at `now` that has started no tool yet; one that is off for None."""
+        return Stream(now is not None, now, tuple(name for name, _ in usual_places()), ())
+
+    @staticmethod
+    def here() -> Stream:
+        """The stream as `stream.json` holds it. One that does not say since when it is on is off."""
+        kept = load(state_dir() / "stream.json")
+        since, usual, tools = kept.get("since"), kept.get("usual", Stream.before_records), kept.get("tools")
+        if kept.get("on") is not True or not _number(since):
+            return Stream.begin(None)
+        started = tuple((Source(tool["reader"], tool["files"]), tool["since"]) for tool in (tools if isinstance(tools, list) else [])
+                        if isinstance(tool, dict) and _str(tool.get("reader")) and _str(tool.get("files")) and _number(tool.get("since")))
+        return Stream(True, since, tuple(usual) if isinstance(usual, (list, tuple)) else (), started if "tools" in kept else None)
+
+    def save(self) -> None:
+        save(state_dir() / "stream.json", {"on": False} if not self.on else {
+            "on": True, "since": self.since, "usual": self.usual,
+            "tools": [{"reader": source.reader, "files": source.files, "since": since} for source, since in self.started or ()]})
+
+    def chosen(self, settings: Settings) -> tuple[Source, ...]:
+        """The tools the person chose: those `sources` names, none where it is an empty list.
+        Where the settings name none, each usual place this stream was turned on with."""
+        named = settings.sources
+        if named is None:
+            named = tuple(source for source in usual_places() if source.reader in self.usual)
+        return tuple({source.place: source for source in named}.values())
+
+    def ahead(self, now: float) -> str | None:
+        """Why the stream cannot go on where the clock was set back behind a start: what is
+        written now would count as written before it."""
+        latest = max((since for _, since in self.started or ()), default=0.0)
+        if int(latest) <= now:
+            return None
+        return (f"the stream was started at {stamp(latest)}, which this machine's clock has not reached ({stamp(now)}): run `off`"
+                " and then `on`. `send --since DAY` sends what was written meanwhile")
+
+    def start_of(self, source: Source) -> float | None:
+        """When the stream started `source`; None where it has not."""
+        return next((since for started, since in self.started or () if started.place == source.place), None)
+
+    def taken_up(self, settings: Settings, places: Places, now: float) -> Stream:
+        """The stream with exactly the chosen tools started at `now`. What the files of a tool it
+        starts held then counts in `places` as read, but for a file that a tool it goes on with covers,
+        since its place is known. Where the places are lost, the files of the tools it goes on
+        with go by the time of each turn. The notes of `places` say both."""
+        chosen = self.chosen(settings)
+        added = tuple(source for source in chosen if self.start_of(source) is None)
+        covered = {path: self.start_of(source) for source in chosen if source not in added for path in files_of(source)}
+        marked = dict.fromkeys({path for source in added for path in files_of(source)} - covered.keys())
+        if places.lost and covered:
+            places.notes.append("The record of how far your session files were read is gone. What says when it was written goes by that"
+                                " time. What does not stays here: `send --since DAY --include-undated` sends it.")
+            for path, start in covered.items():
+                with contextlib.suppress(FileNotFoundError):  # an app removed it since it was listed
+                    marked[path] = None if os.path.getmtime(path) < int(start) else 0
+        places.mark(marked, now)
+        if self.started is None and added:
+            places.notes.append("The version of this program that ran before did not keep when each tool was chosen, so each starts now."
+                                " What was written since its last send stays unsent too. To send it, name the day of that send: an earlier"
+                                " day also sends what was said before the stream was on, or while it was off.")
+        for source in added:
+            places.notes.append(f"What {source.reader} writes to {source.files} is sent from now on. What it wrote before stays unsent;"
+                                " `send --since DAY` sends it.")
+        started = tuple((source, now if source in added else self.start_of(source)) for source in chosen)
+        return dataclasses.replace(self, started=started)
+
+
+def _number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def take_up(settings: Settings, places: Places, now: float, begin: bool = False) -> Stream:
+    """The stream after it started each chosen tool it had not at `now`, and dropped each it no longer
+    has: one that is chosen again later starts again. One that is off is turned on with `begin`, and
+    is otherwise left as it is."""
+    with changing_the_stream():
+        before = stream = Stream.here()
+        if stream.on or begin:
+            stream = (stream if stream.on else Stream.begin(now)).taken_up(settings, places, now)
+            if stream != before or places.lost:
+                places.save()  # first, so that a tool counts as started only with its files marked
+                stream.save()
+    return stream
+
+
+def settings_value(settings: Settings) -> dict:
+    """The settings in effect, in the form of the file, with what a missing entry means."""
+    given = lambda **entry: {name: value for name, value in entry.items() if value is not None}
+    pattern = lambda found: found.pattern if found else None
+    return {
+        "sources": None if settings.sources is None else [source._asdict() for source in settings.sources],
+        "rules": [given(name=rule.name, speaker=rule.speaker, text=pattern(rule.text), project=pattern(rule.project), store=rule.store.value)
+                  for rule in settings.rules],
+        "unknown_folders": settings.unknown.value,
+        "cut": [{"name": cut.kind, "pattern": cut.pattern.pattern} for cut in settings.cut],
+        "redact": [{"kind": added.kind, "pattern": added.pattern.pattern} for added in settings.redact],
+        "blocks": [given(name=block.name, find=block.find.pattern, item=block.item, lines=[line for line, _ in block.lines],
+                         strip=pattern(block.strip)) for block in settings.blocks]}
+
+
+def destination(sign_in: dict, space: str | None) -> dict:
+    """Where a send goes to. What the server holds is known for this server, sign-in and space alone."""
+    return {"server": sign_in.get("mcp"), "client": sign_in.get("client_id"), "space": space}
+
+
+def places_of_send(since: float | None, files: list[str] | None, settings: Settings, stream: Stream, take_undated: bool,
+                   sign_in: dict, space: str | None) -> Places:
+    """The record of a send that is not the stream's. It is made for all that says which turns go
+    and where to: the settings with the tools they come to and their places, the day, whether
+    turns without a time go, the sign-in and the space."""
+    chosen = tuple(source.place for source in stream.chosen(settings))
+    return Places("files.json" if files else "history.json", {
+        **settings_value(dataclasses.replace(settings, sources=chosen)), "since": since, "undated": take_undated,
+        **destination(sign_in, space)})
+
+
+@dataclasses.dataclass(frozen=True)
+class Reading:
+    """One source as a command reads it."""
+
+    source: Source
+    tool: Tool
+    start: float | None  # only what was written since then; None for all of it
+
+
+def readings(settings: Settings, stream: Stream, since: float | None, asked: tuple[str, ...] = ()) -> tuple[Reading, ...]:
+    """What a command reads since a day, or from the start of each file for None: each chosen
+    tool, or of those only the ones `asked` names."""
+    chosen = stream.chosen(settings)
+    for name in asked:
+        if name not in {source.reader for source in chosen}:
+            raise Refused(f"{name} is not one of the chosen tools ({', '.join(sorted({s.reader for s in chosen})) or 'none'})")
+    return tuple(Reading(source, Tool.READY if not asked or source.reader in asked else Tool.NOT_CHOSEN, since)
+                 for source in chosen)
+
+
+def stream_readings(settings: Settings, stream: Stream) -> tuple[Reading, ...]:
+    """What the stream reads: each chosen tool it has started, since it was started."""
+    starts = {source: stream.start_of(source) if stream.on else None for source in stream.chosen(settings)}
+    return tuple(Reading(source, Tool.NOT_STARTED if start is None else Tool.READY, start) for source, start in starts.items())
+
+
+@dataclasses.dataclass(frozen=True)
+class Ready:
+    """A turn that leaves, as it is stored but for the copies in it."""
+
+    tool: str
+    turn: Turn
+    redacted: collections.Counter
+
+
+class Tally:
+    """What a read of session files found."""
+
+    def __init__(self) -> None:
+        self.not_turns: collections.Counter = collections.Counter()  # by `Skip`
+        self.left: collections.Counter = collections.Counter()  # turns that stay, by tool, folder and `Skip`
+        self.applied: collections.Counter = collections.Counter()  # by the name of the rule, block or cut
+        self.turns: collections.Counter = collections.Counter()  # by tool, folder and speaker
+        self.redacted: collections.Counter = collections.Counter()  # by kind
+        self.conversations: set[str] = set()
+        self.characters = self.copies = 0
+
+    def take(self, ready: Ready, answers: Answers) -> Turn:
+        """Counts a turn that leaves, and gives it as it is sent: with a pointer for each answer
+        the server holds."""
+        shown, copies = answers.without_copies(ready.turn)
+        self.copies += copies
+        self.redacted.update(ready.redacted)
+        self.turns[(ready.tool, ready.turn.project, ready.turn.speaker)] += 1
+        self.conversations.add(ready.turn.conversation)
+        self.characters += len(shown.text)
+        return shown
+
+    def print(self) -> None:
+        folders = {folder for _, folder, _ in self.turns}
+        print(f"conversations {len(self.conversations)}  projects {len(folders)}  turns {sum(self.turns.values())}  "
+              f"characters {self.characters}")
+        speakers: collections.Counter = collections.Counter()
+        for (tool, _, speaker), count in self.turns.items():
+            speakers[(tool, speaker)] += count
+        for (tool, speaker), count in sorted(speakers.items()):
+            print(f"  {tool:12} {speaker:5} {count}")
+        print("redacted:", dict(self.redacted) or "nothing")
+        print("answers stored once and pointed to:", self.copies)
+        print("rules and blocks applied:", dict(self.applied) or "none")
+        why = collections.Counter(self.not_turns)
+        for (_, _, skip), count in self.left.items():
+            why[skip] += count
+        earlier = why.pop(Skip.EARLIER, 0)
+        print("lines that are no turn:", {skip.name.lower(): count for skip, count in why.most_common()})
+        for skip in (Skip.HELD, Skip.UNDATED):
+            if why[skip]:
+                print(f"{skip.name.lower()}: {why[skip]} turns, {WHAT_TO_DO[skip.name.lower()]}.")
+        if earlier:
+            print(f"written earlier: {earlier} turns, before the day asked for or before their tool was started."
+                  " `send --since DAY` takes them with an earlier day.")
+
+
+WHAT_TO_DO = {"rule": "a rule in the settings leaves them out",
+              "held": 'their file does not say their folder. `"unknown_folders": "send"` in the settings sends such turns',
+              "undated": "nothing shows that they were written since then. `send --since DAY --include-undated` takes them",
+              "refused": "the server does not take them as they are",
+              "conflict": "the server holds them with other content, and keeps that"}
+
+
+def leaving(read: tuple[Reading, ...], settings: Settings, tally: Tally, places: Places | None = None,
+            streams: bool = False, take_undated: bool = False) -> Iterator[tuple[str, Place, Ready | Skip | None]]:
+    """Every line the sources hold past their places, as its file, the place after it and the
+    turn that leaves, or why it stays; None for a line that is no turn. `tally` counts the rest.
+    A file two sources name is read once, for the earlier start."""
+    files: dict[str, tuple[Reader, Reading]] = {}
+    for reading in read:
+        if stays(reading.tool) is None:
+            for reader in session_files(0.0 if streams else reading.start or 0.0, (reading.source,)):
+                known = files.get(reader.path)
+                if known is None or (reading.start or 0.0) < (known[1].start or 0.0):
+                    files[reader.path] = (reader, reading)
+    if places and streams:
+        places.settle({path: reading.start for path, (_, reading) in files.items()})
+    for path, (reader, reading) in files.items():
+        start = reading.start
+        place = places.in_file(path, start) if places else Place.new()
+        if place is None:
+            continue
+        for turn, after in turns_of(reader, place.read, tally.not_turns):
+            if streams and not place.fits(path):  # it is being written anew: what was just read may be old
+                break
+            result, past = None, place.past(after, reader.tail)
+            if turn is not None:
+                # In the stream, what stands past the end the file had was written after its tool started.
+                there = streams and place.read < place.end
+                moment = moment_of(turn, start, placed=streams and not there, seen=place.seen if there else None)
+                stay = stays(reading.tool, moment)
+                if stay is None:
+                    seated = seat(turn, settings, tally.applied)
+                    stay = seated if seated is Skip.NO_TEXT else stays(
+                        reading.tool, moment, seated is Skip.RULE, turn.project is not None, settings.unknown, take_undated)
+                if stay is Skip.NO_TEXT:
+                    tally.not_turns[stay] += 1
+                elif stay is not None:
+                    tally.left[(reader.name, turn.project, stay)] += 1
+                    result = stay
+                else:
+                    text, found = redact(seated.text, settings.redact)
+                    result = Ready(reader.name, dataclasses.replace(seated, text=text), found)
+            place = past
+            yield path, place, result
 
 
 @dataclasses.dataclass
@@ -1285,10 +2003,11 @@ class _Line:
     """A line of a session file whose writes are not all answered yet."""
 
     path: str
-    after: int  # the file's place once the line is done
+    place: Place  # the file's, once the line is done
     turn: Turn | None  # the answer it holds, remembered once the server holds every write of it
     waiting: int
-    held: bool = True
+    stays: Skip | None = None  # why a turn in it is not sent
+    declined: Outcome | None = None  # what the server said of one it does not hold as it was sent
 
 
 class Outbox:
@@ -1314,9 +2033,9 @@ class Outbox:
             return 1, None
         return batch.items, batch.bytes - len((self.server.space or "").encode())
 
-    def add(self, path: str, after: int, turn: Turn | None, writes: list[Write]) -> None:
-        """A line read up to `after`, and its writes; none for a line that is no turn to send."""
-        self.lines.append(_Line(path, after, turn, len(writes)))
+    def add(self, path: str, place: Place, turn: Turn | None, writes: list[Write], stays: Skip | None = None) -> None:
+        """A line read up to `place`, and its writes; none for a line that is no turn to send."""
+        self.lines.append(_Line(path, place, turn, len(writes), stays))
         for write in writes:
             if (self.limit is not None and self.sent + len(self.writes) >= self.limit) or (
                     self.until is not None and time.monotonic() >= self.until):
@@ -1351,7 +2070,8 @@ class Outbox:
                 while not line.waiting:
                     line = next(waiting)
                 line.waiting -= 1
-                line.held = line.held and outcome is not Outcome.REFUSED
+                if outcome in (Outcome.CONFLICT, Outcome.REFUSED):
+                    line.declined = outcome
                 self.outcomes[outcome] += 1
                 if reason:
                     self.reasons[reason] += 1
@@ -1364,95 +2084,92 @@ class Outbox:
     def _settle(self) -> None:
         while self.lines and not self.lines[0].waiting:
             line = self.lines.popleft()
-            if line.turn is not None and line.held:
+            why = line.declined or line.stays
+            if line.turn is not None and why is None:
                 self.answers.remember(line.turn)
-            self.places.read[line.path] = line.after
+            self.places.pass_line(line.path, line.place, None if why in (None, Skip.EARLIER) else why.name.lower())
 
     def save(self) -> None:
-        self.places.save()
         self.answers.save()
+        self.places.save()  # last, so that a line counts as passed only with all that is told of it kept
         self.saved = self.sent
 
 
-def run(since: float | None, server: Server | None, limit: int | None, rate: float, files: list[str] | None = None,
-        seconds: float | None = None) -> int:
-    """Reads what the session files hold and, with a server, sends it.
+def scan(since: float | None, files: list[str] | None = None, tools: tuple[str, ...] = (), take_undated: bool = False) -> int:
+    """Counts what the session files hold, all of it or since `since`, and sends nothing."""
+    settings, answers, tally = settings_here(), Answers(None), Tally()
+    read = named_files(files, since) if files else readings(settings, Stream.here(), since, tools)
+    for _, _, ready in leaving(read, settings, tally, take_undated=take_undated):
+        if isinstance(ready, Ready):
+            tally.take(ready, answers)
+            answers.remember(ready.turn)
+    tally.print()
+    return 0
 
-    Without a server it only counts: every file, or those changed since `since`. With one and
-    `since`, it sends what was written since that day. With one alone it is the stream: it goes
-    on from each file's place, and of a file it has no place for it sends only what was written
-    after the stream was turned on."""
+
+def named_files(files: list[str], since: float | None) -> tuple[Reading, ...]:
+    """The turn files a command names, read in place of the chosen tools' files."""
+    return tuple(Reading(Source(TurnFile.name, path), Tool.READY, since) for path in files)
+
+
+def run(since: float | None, server: Server, limit: int | None, rate: float, files: list[str] | None = None,
+        seconds: float | None = None, tools: tuple[str, ...] = (), take_undated: bool = False) -> int:
+    """Sends what the session files hold: with `since`, what was written since that day; with
+    `files`, what those hold; with neither it is the stream, which goes on from each file's
+    place."""
     settings = settings_here()
-    places = Places(since) if server else None
-    began = load(state_dir() / "stream.json").get("since") if server and since is None and not files else None
-    answers = Answers(state_dir() / "answers.json" if server else None)
-    until = time.monotonic() + seconds if seconds is not None else None
-    outbox = Outbox(server, places, answers, limit, until, rate) if server else None
-    applied: collections.Counter = collections.Counter()
-    skipped: collections.Counter = collections.Counter()
-    turns: collections.Counter = collections.Counter()
-    redacted: collections.Counter = collections.Counter()
-    conversations, projects, characters, stopped, later, copies = set(), set(), 0, None, False, 0
+    streams = since is None and not files
+    stream = Stream.here()
+    if streams:
+        places, now = Places(), time.time()
+        ahead = stream.ahead(now)
+        if ahead:
+            raise Refused(ahead)
+        read = stream_readings(settings, take_up(settings, places, now))
+    else:
+        places = places_of_send(since, files, settings, stream, take_undated, server.credentials, server.space)
+        read = named_files(files, since) if files else readings(settings, stream, since, tools)
+    answers, tally = Answers(state_dir() / "answers.json", destination(server.credentials, server.space)), Tally()
+    outbox = Outbox(server, places, answers, limit, time.monotonic() + seconds if seconds is not None else None, rate)
+    stopped, later = None, False
     try:
-        for reader in session_files(since or 0.0, settings.sources or usual_places(), files):
-            provider, path = reader.name, reader.path
-            try:
-                size, changed = os.path.getsize(path), os.path.getmtime(path)
-            except FileNotFoundError:  # an app removed it since it was listed
-                continue
-            read = places.read.get(path) if places else 0
-            fresh = read is None  # the stream meets this file for the first time
-            if fresh and began is not None and changed < began:
-                places.read[path] = size  # nothing was written to it since the stream was turned on
-                continue
-            start = 0 if fresh or size < read else read
-            if start == size:
-                continue
-            first = stamp(began) if fresh and began is not None else stamp(since) if since is not None else None
-            for turn, after in turns_of(reader, start, skipped, settings, applied):
-                if turn is None or not is_since(turn, first):
-                    if outbox:
-                        outbox.add(path, after, None, [])
-                    continue
-                text, found = redact(turn.text, settings.redact)
-                turn = dataclasses.replace(turn, text=text)
-                if outbox:
-                    outbox.before(turn)
-                shown, copied = answers.without_copies(turn)
-                copies += copied
-                redacted.update(found)
-                turns[(provider, turn.speaker)] += 1
-                conversations.add(turn.conversation)
-                projects.add(turn.project)
-                characters += len(shown.text)
-                if outbox:
-                    outbox.add(path, after, turn, parts(shown, server.bounds))
-                else:
-                    answers.remember(turn)
-        if outbox:
-            outbox.flush()
+        for path, place, ready in leaving(read, settings, tally, places, streams, take_undated):
+            if not isinstance(ready, Ready):
+                outbox.add(path, place, None, [], ready)
+            else:
+                outbox.before(ready.turn)
+                outbox.add(path, place, ready.turn, parts(tally.take(ready, answers), server.bounds))
+        outbox.flush()
     except LimitReached:
         stopped = f"its limit after {outbox.sent} writes; run again to go on"
     except TryLater as why:
         stopped, later = f"a turn the server did not take ({why}); it is sent again by the next run", True
-    if outbox:
-        outbox.save()
-    print(f"conversations {len(conversations)}  projects {len(projects)}  turns {sum(turns.values())}  "
-          f"characters {characters}")
-    for (provider, speaker), count in sorted(turns.items()):
-        print(f"  {provider:12} {speaker:5} {count}")
-    print("redacted:", dict(redacted) or "nothing")
-    print("answers stored once and pointed to:", copies)
-    print("rules and blocks applied:", dict(applied) or "none")
-    print("lines that are no turn:", {skip.name.lower(): count for skip, count in skipped.most_common()})
-    if outbox:
-        print("sent:", {outcome.value: count for outcome, count in outbox.outcomes.items()},
-              f"in {outbox.calls} calls", dict(outbox.reasons) or "")
+    outbox.save()
+    if places.notes:
+        print(*places.notes, sep="\n")
+    tally.print()
+    print("sent:", {outcome.value: count for outcome, count in outbox.outcomes.items()},
+          f"in {outbox.calls} calls", dict(outbox.reasons) or "")
     if stopped:
         print("stopped at", stopped)
-    elif server and since is not None:
-        print("Everything written since that day is sent.")
+    elif not streams:
+        print(*all_sent(places, read, tools), sep="\n")
     return 75 if later else 0
+
+
+def all_sent(places: Places, read: tuple[Reading, ...], tools: tuple[str, ...]) -> list[str]:
+    """The word that a send of its own is done, with the turns of its files that did not go,
+    whichever of its runs passed them."""
+    stayed: collections.Counter = collections.Counter()
+    for path in {path for reading in read if reading.tool is Tool.READY for path in files_of(reading.source)}:
+        stayed.update(places.stayed.get(path, {}))
+    what = f"{' and '.join(dict.fromkeys(tools))} wrote" if tools else "written"
+    what = "Everything in the turn files" if places.made_for["since"] is None else f"Everything {what} since that day"
+    if not stayed:
+        return [f"{what} is sent."]
+    why = ", ".join(f"{count} {reason}" for reason, count in sorted(stayed.items()))
+    return [f"{what} is sent, but for {sum(stayed.values())} turns that stayed here ({why}).",
+            *(f"  {reason}: {WHAT_TO_DO[reason]}." for reason in sorted(stayed))]
 
 
 def _onto(path: object, flags: int, *streams: int) -> None:
@@ -1466,12 +2183,12 @@ def _onto(path: object, flags: int, *streams: int) -> None:
 
 
 def send(since: float | None, limit: int | None, rate: float, files: list[str] | None, space: str | None,
-         background: bool, seconds: float | None = None) -> int:
+         background: bool, seconds: float | None = None, tools: tuple[str, ...] = (), take_undated: bool = False) -> int:
     """Sends: what was written since a day, the turn files named, or, with neither, what the
     stream has not sent yet. In the background, as an app's hook starts it, it leaves its caller
     at once, says nothing and writes what it did to `last-send.log`."""
     streams = since is None and not files
-    on = bool(load(state_dir() / "stream.json").get("on"))
+    on = Stream.here().on
     if background:
         if not streams or not on or not load(state_dir() / "credentials.json").get("access_token"):
             return 0
@@ -1488,46 +2205,50 @@ def send(since: float | None, limit: int | None, rate: float, files: list[str] |
     try:
         if background:
             _onto(state_dir() / "last-send.log", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 1, 2)
-            print(stamp(time.time()) + "Z")
+            print(stamp(time.time()))
         server = Server()
         server.space = space
-        return run(since, server, limit, rate, files, seconds)
+        return run(since, server, limit, rate, files, seconds, tools, take_undated)
     finally:
         os.close(sender)
 
 
 def turn_on() -> int:
-    """Turns the stream on from now: each session file the apps hold is marked as read to its
-    end, so what was said before or while it was off, and what the stream had not sent when it
-    was turned off, stays unsent."""
-    if not load(state_dir() / "credentials.json").get("access_token"):
-        raise Refused("not signed in: run `connect ADDRESS` first")
-    stream = load(state_dir() / "stream.json")
-    if stream.get("on"):
-        print(f"Already on since {stamp(stream['since'])}Z.")
-        return 0
-    settings = settings_here()
+    """Turns the stream on from now, or, where it is on, makes a change of the chosen tools count
+    from now. Each session file of a tool it starts is marked as read to its end, so what was
+    said before, or while the tool or the stream was off, stays unsent."""
+    signed_in, settings = bool(load(state_dir() / "credentials.json").get("access_token")), settings_here()
+    signed_out = Refused("not signed in: run `connect ADDRESS` first")
+    if not signed_in and not Stream.here().on:
+        raise signed_out
     sender = only_sender()
     if sender is None:
         raise Refused("a send is running: try again in a moment")
+    now, places = time.time(), Places()
     try:
-        places = Places(None)
-        for reader in session_files(0.0, settings.sources or usual_places()):
-            try:
-                places.read[reader.path] = os.path.getsize(reader.path)
-            except FileNotFoundError:  # an app removed it since it was listed
-                continue
-        places.save()
-        save(state_dir() / "stream.json", {"on": True, "since": time.time()})
+        before = Stream.here()
+        stream = take_up(settings, places, now, begin=True)
     finally:
         os.close(sender)
-    print("On. What is said from now on is sent when a turn ends. What was said before stays unsent;"
-          " `send --since DAY` sends it.")
+    if before.on:
+        print(f"Already on since {stamp(before.since)}.", *places.notes, sep="\n")
+        for source in (source for source, _ in before.started or () if stream.start_of(source) is None):
+            print(f"What {source.reader} writes to {source.files} is no longer sent.")
+    else:
+        print("On. What is said from now on is sent when a turn ends. What was said before stays unsent;"
+              " `send --since DAY` sends it.")
+    if not stream.started:
+        print("No tool is chosen: `sources` in the settings is an empty list, so nothing is read or sent.")
+    if not signed_in:  # what was chosen counts from now all the same
+        raise signed_out
+    if stream.ahead(now):
+        raise Refused(stream.ahead(now))
     return 0
 
 
 def turn_off() -> int:
-    save(state_dir() / "stream.json", {"on": False})
+    with changing_the_stream():
+        Stream.begin(None).save()
     print("Off. Nothing is sent until it is turned on again. What was sent stays on the server.")
     return 0
 
@@ -1587,14 +2308,22 @@ def keep(asked: Keep | None, space: str | None) -> int:
 
 def status() -> int:
     """Says where this stands, without calling the server."""
-    credentials, stream = load(state_dir() / "credentials.json"), load(state_dir() / "stream.json")
+    credentials, stream = load(state_dir() / "credentials.json"), Stream.here()
     print("server:", f"{credentials.get('mcp')} (signed in)" if credentials.get("access_token") else "not signed in")
-    print("stream:", f"on since {stamp(stream['since'])}Z" if stream.get("on") else "off")
+    print("stream:", f"on since {stamp(stream.since)}" if stream.on else "off")
     try:
         settings = settings_at(state_dir() / "settings.json")
-        print("settings:", ", ".join(f"{len(getattr(settings, field.name))} {field.name}" for field in dataclasses.fields(settings)))
     except SettingsError as error:
         print("settings: settings.json", error)
+    else:
+        ahead = stream.ahead(time.time())
+        if ahead:
+            print("  nothing is sent:", ahead)
+        for source in stream.chosen(settings):
+            start = stream.start_of(source) if stream.on else None
+            print(f"  {source.reader:12} {source.files}", f"since {stamp(start)}" if start is not None else "not started")
+        counted = ", ".join(f"{len(getattr(settings, name) or ())} {name}" for name in ("rules", "cut", "redact", "blocks", "sources"))
+        print(f"settings: {counted}; unknown folders: {settings.unknown.value}")
     try:
         print("last background send:", (state_dir() / "last-send.log").read_text().strip() or "nothing written")
     except OSError:
@@ -1615,6 +2344,8 @@ def main() -> int:
     for name in ("scan", "send"):
         command = commands.add_parser(name)
         command.add_argument("--since", type=day, help="what was written since this day (YYYY-MM-DD)")
+        command.add_argument("--tool", action="append", default=[], help="only this one of the chosen tools; may be given again")
+        command.add_argument("--include-undated", action="store_true", help="with --since, also turns whose file gives no time")
         command.add_argument("--file", action="append", help="a turn file to read in place of the apps' session files")
         if name == "send":
             command.add_argument("--limit", type=int, help="stop after this many writes")
@@ -1632,17 +2363,24 @@ def main() -> int:
         commands.add_parser(name)
     args = parser.parse_args()
     try:
+        if args.command in ("scan", "send") and args.file and args.tool:
+            raise Refused("`--tool` names an app and `--file` a turn file: give one of the two")
+        if args.command == "send" and args.since is None and args.tool:
+            raise Refused("`--tool` goes with `--since DAY`: the stream sends what every chosen tool wrote")
+        if args.command in ("scan", "send") and args.since is None and args.include_undated:
+            raise Refused("`--include-undated` goes with `--since DAY`: without a day no turn is left out for its time")
         if args.command == "connect":
             if args.address:
                 connect(args.address)
                 return 0
             return finish(args.wait)
         if args.command == "scan":
-            return run(args.since, None, None, 1.0, args.file)
+            return scan(args.since, args.file, tuple(args.tool), args.include_undated)
         if args.command == "keep":
             return keep(args.asked, args.space)
         if args.command == "send":
-            return send(args.since, args.limit, args.rate, args.file, args.space, args.background, args.seconds)
+            return send(args.since, args.limit, args.rate, args.file, args.space, args.background, args.seconds,
+                        tuple(args.tool), args.include_undated)
         return {"disconnect": disconnect, "on": turn_on, "off": turn_off, "status": status}[args.command]()
     except Refused as refused:
         print(refused, file=sys.stderr)
