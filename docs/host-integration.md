@@ -535,8 +535,10 @@ let (judged, reply) = handler.call_tool_observed(request, &context).await;
 // `judged: Option<ScopeKey>`, also when `reply` is `Err`.
 ```
 
-A tool's failure and a refused argument are `Ok` with `is_error` set, so a host
-that counts outcomes reads that field too.
+A tool's failure and a refusal the caller can correct, such as a refused
+argument or an idempotency conflict, are `Ok` with `is_error` set, so a host
+that counts outcomes reads that field too. [Protocol](protocol.md#errors) lists
+these refusals.
 
 Such a host mounts its handler with `McpEdge::mcp_service_wrapping`, which
 builds the same service as `McpEdge::mcp_service` and passes each session's

@@ -800,6 +800,8 @@ fn not_found_maps_by_surface() {
 
 #[test]
 fn failed_calls_match_ledger_vectors() {
+    use proxiima_core::StorageError;
+    let [named, head] = [1, 2].map(|id| MemoryId::new(uuid::Uuid::from_u128(id)));
     let vectors: serde_json::Value =
         serde_json::from_str(include_str!("../../../core/tests/ledger_vectors.json")).unwrap();
     let registry = proxiima_core::SpiiceRegistry::new().freeze_or_panic_for_tests();
@@ -807,28 +809,60 @@ fn failed_calls_match_ledger_vectors() {
         .as_array()
         .unwrap()
     {
-        let failure = match row["in"][0].as_str().unwrap() {
-            "unresolved" => ToolInvocationError::ToolNotFound("x".into()),
-            "notAuthorized" => ToolError::NotAuthorized("x".into()).into(),
-            "invalidInput" => ToolError::InvalidInput("x".into()).into(),
-            "notFound" => ToolError::NotFound("x".into()).into(),
-            "invalidRequest" => ToolError::Unavailable("x".into()).into(),
-            "capacityExhausted" => {
-                ToolError::Protocol(proxiima_core::error::ProtocolError::capacity_exhausted("x"))
+        // Every spelling of a failure takes the row's way.
+        let failures: Vec<ToolInvocationError> = match row["in"][0].as_str().unwrap() {
+            "unresolved" => vec![ToolInvocationError::ToolNotFound("x".into())],
+            "notAuthorized" => vec![ToolError::NotAuthorized("x".into()).into()],
+            "invalidInput" => vec![ToolError::InvalidInput("x".into()).into()],
+            "notFound" => vec![ToolError::NotFound("x".into()).into()],
+            "layeringViolation" => vec![ToolError::LayeringViolation("x".into()).into()],
+            "idempotencyConflict" => vec![
+                ToolError::Protocol(ProtocolError::idempotency_conflict("k", None)).into(),
+                ToolError::Storage(StorageError::IdempotencyConflict {
+                    request_id: "k".into(),
+                    existing: None,
+                })
+                .into(),
+                ToolError::Storage(StorageError::ReplayChanged(
+                    proxiima_core::ReplayDrift::FactRefs,
+                ))
+                .into(),
+            ],
+            "headMoved" => vec![
+                ToolError::Protocol(ProtocolError::head_moved(named, head)).into(),
+                ToolError::Storage(StorageError::HeadMoved { named, head }).into(),
+            ],
+            "spacesUnsearched" => [None, Some("x".into())]
+                .map(|provider_failure| {
+                    ToolError::SpacesUnsearched {
+                        unsearched_spaces: vec!["current".into()],
+                        provider_failure,
+                    }
                     .into()
+                })
+                .into(),
+            "invalidRequest" => vec![
+                ToolError::Unavailable("x".into()).into(),
+                ToolError::Protocol(ProtocolError::forbidden("x")).into(),
+                ToolError::Storage(StorageError::Suppressed("x".into())).into(),
+            ],
+            "capacityExhausted" => {
+                vec![ToolError::Protocol(ProtocolError::capacity_exhausted("x")).into()]
             }
-            "storeUnavailable" => ToolError::StoreUnavailable { store: 1 }.into(),
-            "internal" => ToolError::Other("x".into()).into(),
+            "storeUnavailable" => vec![ToolError::StoreUnavailable { store: 1 }.into()],
+            "internal" => vec![ToolError::Other("x".into()).into()],
             name => panic!("unknown call failure vector input {name}"),
         };
-        let answer = match failed_call(&registry, failure, None) {
-            Ok(result) => {
-                assert_eq!(result.is_error, Some(true), "{row}");
-                "toolError"
-            }
-            Err(_) => "protocolError",
-        };
-        assert_eq!(answer, row["out"], "{row}");
+        for failure in failures {
+            let answer = match failed_call(&registry, failure, None) {
+                Ok(result) => {
+                    assert_eq!(result.is_error, Some(true), "{row}");
+                    "toolError"
+                }
+                Err(_) => "protocolError",
+            };
+            assert_eq!(answer, row["out"], "{row}");
+        }
     }
 }
 

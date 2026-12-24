@@ -206,8 +206,9 @@ def replyWithOutputSchema : Reply → Bool
 
 /-- Why an MCP tool call ends without the tool's own reply: no tool was resolved, or a resolved tool's call was refused or failed for this reason. -/
 inductive CallFailure where
-  | unresolved | notAuthorized | invalidInput | notFound | invalidRequest
-  | capacityExhausted | storeUnavailable | internal
+  | unresolved | notAuthorized | invalidInput | notFound
+  | layeringViolation | idempotencyConflict | headMoved | spacesUnsearched
+  | invalidRequest | capacityExhausted | storeUnavailable | internal
   deriving DecidableEq
 
 /-- How MCP carries a failed tool call: a result marked as an error, whose text the model reads, or a JSON-RPC error, which the client handles. -/
@@ -215,15 +216,18 @@ inductive CallFailureAnswer where
   | toolError | protocolError
   deriving DecidableEq
 
-/-- A refused argument and a reference to nothing the caller can see are results, so the model reads the reason and corrects the call. Every other failure is a protocol error. -/
+/-- These failures are results, so the model reads the reason and corrects the call: a refused argument, a reference to nothing the caller can see, a source of a kind the new memory may not be made from, a request key that names other content, a revision of a version that is no longer the head, and a semantic search of spaces that have no embedding route. Every other failure is a protocol error. -/
 def callFailureAnswer : CallFailure → CallFailureAnswer
-  | .invalidInput | .notFound => .toolError
+  | .invalidInput | .notFound
+  | .layeringViolation | .idempotencyConflict | .headMoved | .spacesUnsearched => .toolError
   | .unresolved | .notAuthorized | .invalidRequest
   | .capacityExhausted | .storeUnavailable | .internal => .protocolError
 
-/-- The failures answered as a result are exactly `invalidInput` and `notFound`. -/
+/-- The failures answered as a result are exactly `invalidInput`, `notFound`, `layeringViolation`, `idempotencyConflict`, `headMoved` and `spacesUnsearched`. -/
 theorem only_correctable_arguments_are_tool_errors (failure : CallFailure) :
-    callFailureAnswer failure = .toolError ↔ failure = .invalidInput ∨ failure = .notFound := by
+    callFailureAnswer failure = .toolError ↔
+      failure = .invalidInput ∨ failure = .notFound ∨ failure = .layeringViolation ∨
+      failure = .idempotencyConflict ∨ failure = .headMoved ∨ failure = .spacesUnsearched := by
   cases failure <;> decide
 
 /-- The URI scheme reserved for core substrate resources. -/

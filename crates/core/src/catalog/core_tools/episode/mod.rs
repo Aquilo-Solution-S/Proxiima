@@ -11,7 +11,6 @@ use serde::{Deserialize, Serialize};
 use super::goal::{GoalPayloadArgs, OPERATOR_AUTHORSHIP, encode_goal_payload};
 use super::memory::derive::{
     self, DerivedKind, MAX_SOURCE_HANDLES, core_derive_input_contract_id, core_derive_operator_id,
-    map_derive_authoring_error,
 };
 use super::memory::interpret::{
     self, MAX_CLAIM_CHARS, MAX_SUBJECTS, default_confidence, interpretation_memory_id,
@@ -730,7 +729,7 @@ fn map_bound_derived_error(err: crate::error::ProtocolError, kind: &str, pin: bo
     if pin && err.code == ErrorCode::IdempotencyConflict {
         return bound_replay_refusal(kind, "memory");
     }
-    map_derive_authoring_error(err)
+    ToolError::from(err)
 }
 
 async fn resolve_memory_source(

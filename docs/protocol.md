@@ -282,14 +282,15 @@ truth. Source ingestion deduplicates using its owner, source, and ingestion
 key; keyless admissions mint a new version. An `idempotency_key` names one
 request: the same key with the same content replays and returns the same
 handle; with changed content it fails with `idempotency_conflict` naming
-that handle; write a new version with a new key and `supersedes`. See
-the [admission rules](ledger.md#admission) in `Proxiima.Admission`.
+that handle. Resend it unchanged to replay, or use a new key for a new write
+and, where the refused tool or item takes `supersedes`, name the handle there to
+revise it. See the [admission rules](ledger.md#admission) in `Proxiima.Admission`.
 
 `supersedes` names any live version of a series and the new version becomes the
 head. With `if_head: true` beside it, the write is admitted only while the named
 version is the head. Otherwise nothing is written and the answer is a conflict
-that names the head as `existing`: over MCP a JSON-RPC error with `data.code`
-`head_moved`, over REST `409` with type `head-moved`. A repeat with its
+that names the head as `existing`: over MCP a result with `isError: true` and
+the code `head_moved`, over REST `409` with type `head-moved`. A repeat with its
 `idempotency_key` replays even when the head has moved on; `core_interpret`
 takes no key, so its repeat is refused and `existing` can be the version the
 first call wrote ([`Proxiima.Memory.revisionAction`](ledger.md#memory)). In
@@ -466,10 +467,23 @@ reason and correct the call: arguments that do not parse, that are refused
 before the tool runs, or that the tool refuses with `ToolError::InvalidInput`,
 and a reference to a memory or another entity that is missing or invisible. A
 blob over the store's cap adds `{"code": "blob_too_large", "max_bytes": N}` to
-the result's `_meta` under `dev.proxiima/error`. An unknown tool (`-32602`), a
-malformed request, a refused authorization and every other `ToolError` stay
-JSON-RPC errors ([`callFailureAnswer`](ledger.md#tool-surface)). REST keeps its
-own status for each, listed below.
+the result's `_meta` under `dev.proxiima/error`.
+
+So are four refusals of a well-formed call that other arguments mend. The text
+says what to change, and `_meta` holds under `dev.proxiima/error`:
+
+| Refusal | `dev.proxiima/error` |
+|---|---|
+| A source of a kind the new memory may not be made from | `{"code": "layering_violation"}` |
+| A request key that already names other content | `{"code": "idempotency_conflict", "existing": "<handle>"}` |
+| A revision with `if_head` of a version that is not the head | `{"code": "head_moved", "existing": "<handle>"}` |
+| A semantic search of spaces it cannot search by meaning | `{"code": "spaces_unsearched", "unsearched_spaces": [...]}` |
+
+`existing` is left out where the version is not known. An unknown tool
+(`-32602`), a malformed request, a refused authorization and every other
+`ToolError` stay JSON-RPC errors
+([`callFailureAnswer`](ledger.md#tool-surface)). REST keeps its own status for
+each, listed below.
 
 A successful tool that returns a compact summary alongside follow-up
 MCP `resource_link` blocks answers `ToolReply::StructuredWithLinks`; JSON-only
@@ -517,14 +531,13 @@ A write a host's holder or space cap refuses fails over MCP with JSON-RPC
 `space-cap-memories`).
 
 A semantic `core_search_memories` that can search none of its spaces by
-meaning, or that names a space it cannot, fails over MCP with JSON-RPC `-32600`
-and `error.data` `{"code": "spaces_unsearched", "unsearched_spaces": [...]}`,
-every such space's key (REST `503`, type `spaces-unsearched`). Over
+meaning, or that names a space it cannot, is refused with every such space's key
+in `unsearched_spaces` (REST `503`, type `spaces-unsearched`). Over
 `all_spaces` with another space searched, the result names them in
 `unsearched_spaces` instead. When the provider of the spaces it kept then
 fails on the query, the refusal still names the spaces it left out and adds
-the provider's failure as `error.data.provider_failure`; that failure may
-clear on a retry.
+the provider's failure as `provider_failure`; that failure may clear on a
+retry.
 
 A memory on another store that the store did not answer for (it failed, timed
 out, or answered for a different memory) is never reported as missing: nothing

@@ -6,7 +6,8 @@ use super::{
     call_test_model_tool, clone_split_core_db, seed_group_membership,
     server_issued_group_space_selector, space_authz, storage,
 };
-use proxiima_server::tool_invocation_error_to_error_data;
+use proxiima_core::error::ErrorCode;
+use proxiima_server::ToolInvocationError;
 use serde_json::{Value, json};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -150,7 +151,7 @@ async fn an_identical_turn_with_a_padded_duplicate_key_refuses_the_whole_batch()
 }
 
 #[tokio::test]
-async fn a_late_conflict_rolls_back_the_named_space_and_preserves_the_mcp_code() -> TestResult {
+async fn a_late_conflict_rolls_back_the_named_space_and_names_the_stored_turn() -> TestResult {
     let db = clone_split_core_db("proxiima_turn_conflict").await?;
     let owner = OwnerId::from(UserId::new(Uuid::now_v7()));
     let group = OwnerId::from(GroupId::new(Uuid::now_v7()));
@@ -177,7 +178,7 @@ async fn a_late_conflict_rolls_back_the_named_space_and_preserves_the_mcp_code()
     let mut seed = second.clone();
     seed["space"] = json!(shared);
     let existing = handle_of(&call(SINGLE, seed).await?)?;
-    // The facade erases the structured error data that an MCP client needs to recover.
+    // The facade erases the version a conflict names, which a client needs to recover.
     let handler = tools.clone().into_dynamic_handler();
     let auth = proxiima::AuthContext {
         owner,
@@ -200,11 +201,16 @@ async fn a_late_conflict_rolls_back_the_named_space_and_preserves_the_mcp_code()
             )
             .await
             .expect_err(field);
-        let wire = tool_invocation_error_to_error_data(handler.server.registry(), err, Some(&auth));
-        assert!(wire.message.contains("turns[1]"), "{field}: {wire:?}");
-        let data = wire.data.ok_or("missing MCP conflict data")?;
-        assert_eq!(data["code"], "idempotency_conflict");
-        assert_eq!(data["existing"], existing);
+        let ToolInvocationError::Tool(err) = err else {
+            panic!("{field}: {err:?}")
+        };
+        let conflict = err.version_conflict().ok_or("not a conflict")?;
+        assert!(conflict.message.contains("turns[1]"), "{field}: {conflict}");
+        assert_eq!(conflict.code, ErrorCode::IdempotencyConflict);
+        assert_eq!(
+            conflict.existing.map(|id| id.to_string()),
+            Some(existing.clone())
+        );
     }
 
     let page = call(

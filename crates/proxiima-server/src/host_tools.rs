@@ -212,11 +212,9 @@ pub trait HostTools: Send + Sync + std::fmt::Debug {
     /// for a failure the model should read and retry, or
     /// [`ToolReply::StructuredFailure`] when the failure also carries an
     /// object a program reads. The `Err` side is for a call the tool refuses
-    /// or cannot answer. An error of kind
-    /// [`InvalidInput`](proxiima_core::ToolErrorKind::InvalidInput) or
-    /// [`NotFound`](proxiima_core::ToolErrorKind::NotFound) reaches the model
-    /// as a result too; [`ToolError`] says how MCP answers each error, a
-    /// registry tool's and a host tool's alike.
+    /// or cannot answer. Some of these reach the model as a result too, such
+    /// as [`ToolError::InvalidInput`]; [`ToolError`] says how MCP answers each
+    /// error, a registry tool's and a host tool's alike.
     ///
     /// # Errors
     ///

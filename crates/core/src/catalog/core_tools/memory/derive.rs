@@ -68,14 +68,17 @@ fn check_sources_admitted(
         ));
     }
     let admitted = crate::MemoryPinField::Origins.admitted(kind.entity_kind());
-    if let Some((_memory_id, class)) = sources
+    if let Some((memory, class)) = sources
         .iter()
         .find(|(_memory_id, class)| !admitted.contains(&class.entity_kind()))
     {
+        let admitted: Vec<_> = admitted.iter().map(|kind| kind.as_str()).collect();
         return Err(ToolError::LayeringViolation(format!(
-            "{} cannot be derived from {} sources",
+            "{} cannot be derived from {} {}; name only {} sources",
             kind.as_str(),
-            class.entity_kind().as_str()
+            class.entity_kind().as_str(),
+            memory.into_inner(),
+            admitted.join(" or ")
         )));
     }
     Ok(())
@@ -385,10 +388,7 @@ async fn derive_call(ctx: ToolCtx, args: DeriveArgs) -> Result<DeriveOutput, Too
     .lexical_language(lexical_language)
     .external_origins(external)
     .request_key(request);
-    let outcome = engine
-        .derive_memory(ctx.authz(), memory)
-        .await
-        .map_err(map_derive_authoring_error)?;
+    let outcome = engine.derive_memory(ctx.authz(), memory).await?;
 
     Ok(DeriveOutput {
         handle: outcome.memory_id.into_inner().to_string(),
@@ -641,20 +641,6 @@ fn ordered_goal_ids(guided_by: &[crate::GoalId]) -> Vec<u8> {
         bytes.extend_from_slice(goal.into_inner().as_bytes());
     }
     bytes
-}
-
-pub(crate) fn map_derive_authoring_error(err: crate::error::ProtocolError) -> ToolError {
-    if err.code == crate::error::ErrorCode::InvalidArgument
-        && err.message.contains("layering violation")
-    {
-        return ToolError::LayeringViolation(
-            err.message
-                .strip_prefix("invalid argument derived_from: ")
-                .unwrap_or(err.message.as_str())
-                .to_string(),
-        );
-    }
-    err.into()
 }
 
 fn derived_memory_id(namespace: uuid::Uuid, kind: &str, key: &str) -> uuid::Uuid {

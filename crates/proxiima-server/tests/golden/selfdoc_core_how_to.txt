@@ -69,7 +69,7 @@ Use `core_record_utterance_batch` to import conversation history into one space.
 
 ## Idempotency
 
-An `idempotency_key` names one request: the same key with the same content replays and returns the same handle; with changed content it fails with `idempotency_conflict` naming that handle; write a new version with a new key and `supersedes` (`core_remember`, `core_derive`, episode remember).
+An `idempotency_key` names one request: the same key with the same content replays and returns the same handle; with changed content it fails with `idempotency_conflict` naming that handle; use a new key for a new write, and name that handle in `supersedes` to revise it (`core_remember`, `core_derive`, episode remember).
 
 ## Conditional revision
 

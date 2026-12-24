@@ -99,12 +99,7 @@ fn tool_problem(err: &ToolError, instance: &str) -> Problem {
 /// The version a conflict names: the one a request key already wrote, or the
 /// head of the series.
 fn conflicting_version(err: &ToolError) -> Option<uuid::Uuid> {
-    match err {
-        ToolError::Protocol(inner) => inner.existing,
-        ToolError::Storage(StorageError::IdempotencyConflict { existing, .. }) => *existing,
-        ToolError::Storage(StorageError::HeadMoved { head, .. }) => Some(head.into_inner()),
-        _ => None,
-    }
+    err.version_conflict()?.existing
 }
 
 const fn protocol_status(code: ErrorCode) -> (Status, &'static str, &'static str) {
