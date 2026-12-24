@@ -26,11 +26,12 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const TOKEN: &str = "host-token";
 const GATE_TOOL: &str = "host_gate";
 
-/// The idle timeout of these tests: short enough to keep them quick, long
-/// enough that the heartbeat (idle / 2) leaves a margin on a loaded runner.
-const IDLE: Duration = Duration::from_secs(1);
-/// Several idle timeouts, so the session's idle timer has certainly run.
-const PAST_IDLE: Duration = Duration::from_secs(4);
+/// The idle timeout of these tests. A beat is due every two seconds (idle / 2),
+/// so a loaded runner may delay one by two seconds before the session closes.
+const IDLE: Duration = Duration::from_secs(4);
+/// Long enough for the idle timer to run out, with three seconds to spare for
+/// a loaded runner.
+const PAST_IDLE: Duration = Duration::from_secs(7);
 /// The longest any step may take before the test fails.
 const WAIT: Duration = Duration::from_secs(30);
 
@@ -69,6 +70,16 @@ impl SpiiceApp for HostApp {
 struct GateTools {
     entered: Notify,
     release: Semaphore,
+    /// A call has ended, with an answer or without one.
+    ended: Notify,
+}
+
+struct NotifyOnDrop<'a>(&'a Notify);
+
+impl Drop for NotifyOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
 }
 
 impl GateTools {
@@ -76,6 +87,7 @@ impl GateTools {
         Arc::new(Self {
             entered: Notify::new(),
             release: Semaphore::new(0),
+            ended: Notify::new(),
         })
     }
 }
@@ -96,6 +108,7 @@ impl HostTools for GateTools {
     }
 
     async fn call(&self, _call: ToolCall) -> Result<ToolReply, ToolError> {
+        let _ended = NotifyOnDrop(&self.ended);
         self.entered.notify_one();
         self.release
             .acquire()
@@ -123,9 +136,14 @@ impl Authenticator for StubAuth {
     }
 }
 
-fn mcp_post(client: &reqwest::Client, base: &str, subject: UserId) -> reqwest::RequestBuilder {
+fn mcp_request(
+    client: &reqwest::Client,
+    method: reqwest::Method,
+    base: &str,
+    subject: UserId,
+) -> reqwest::RequestBuilder {
     client
-        .post(format!("{base}/mcp"))
+        .request(method, format!("{base}/mcp"))
         .header("Origin", "http://localhost")
         .header("Authorization", format!("Bearer {TOKEN}"))
         .header(
@@ -133,8 +151,12 @@ fn mcp_post(client: &reqwest::Client, base: &str, subject: UserId) -> reqwest::R
             proxiima_server::owner_key(proxiima_core::OwnerId::from(subject)),
         )
         .header("MCP-Protocol-Version", "2025-03-26")
-        .header("Content-Type", "application/json")
         .header("Accept", "application/json, text/event-stream")
+}
+
+fn mcp_post(client: &reqwest::Client, base: &str, subject: UserId) -> reqwest::RequestBuilder {
+    mcp_request(client, reqwest::Method::POST, base, subject)
+        .header("Content-Type", "application/json")
 }
 
 async fn sse_json(response: reqwest::Response) -> TestResult<Value> {
@@ -170,6 +192,25 @@ async fn sse_stream(
         TestResult::Ok(messages)
     };
     within("the SSE stream did not end", read).await?
+}
+
+/// Read an SSE response up to the end of its first event and return its id.
+async fn first_event_id(response: &mut reqwest::Response) -> TestResult<String> {
+    let mut text = String::new();
+    let read = async {
+        while let Some(chunk) = response.chunk().await? {
+            text.push_str(std::str::from_utf8(&chunk)?);
+            if let Some((event, _)) = text.split_once("\n\n") {
+                return event
+                    .lines()
+                    .find_map(|line| line.strip_prefix("id:"))
+                    .map(|id| id.trim().to_owned())
+                    .ok_or_else(|| format!("the first event has no id: {event:?}").into());
+            }
+        }
+        Err("the SSE stream ended before its first event".into())
+    };
+    within("the first SSE event did not arrive", read).await?
 }
 
 async fn open_session(client: &reqwest::Client, base: &str, subject: UserId) -> TestResult<String> {
@@ -221,8 +262,8 @@ async fn post_gate_call(
     Ok((session, response))
 }
 
-/// The one request a test makes to ask whether a session answers. Each
-/// request restarts the session's idle timer.
+/// Ask whether a session answers. A test asks once, since each request
+/// restarts the session's idle timer.
 async fn list_tools(
     client: &reqwest::Client,
     base: &str,
@@ -314,6 +355,30 @@ impl GateHost {
         .await
     }
 
+    /// Start the gate call and drop its connection while the call runs. Returns
+    /// the session and the id of the last event the client read.
+    async fn lose_client_during_call(&self, meta: &Value) -> TestResult<(String, String)> {
+        let (session, mut response) = self.call_gate(meta).await?;
+        let last_event_id = first_event_id(&mut response).await?;
+        self.entered().await?;
+        drop(response);
+        Ok((session, last_event_id))
+    }
+
+    /// Open a GET stream on `session`, or resume the stream of `last_event_id`.
+    async fn get_stream(
+        &self,
+        session: &str,
+        last_event_id: Option<&str>,
+    ) -> TestResult<reqwest::Response> {
+        let mut get = mcp_request(&self.client, reqwest::Method::GET, &self.base, self.subject)
+            .header("Mcp-Session-Id", session);
+        if let Some(id) = last_event_id {
+            get = get.header("Last-Event-ID", id);
+        }
+        Ok(within("the GET was not answered", get.send()).await??)
+    }
+
     async fn shutdown(self) -> TestResult {
         within("the host did not shut down", self.running.shutdown()).await
     }
@@ -396,6 +461,63 @@ async fn a_session_with_no_open_call_or_stream_closes_after_the_idle_timeout() -
         reqwest::StatusCode::NOT_FOUND,
         "the idle session was not closed"
     );
+    host.shutdown().await
+}
+
+/// [`a_session_with_no_open_call_or_stream_closes_after_the_idle_timeout`]
+/// shows that the same wait closes the session without the stream.
+#[tokio::test]
+async fn a_session_with_a_connected_get_stream_outlives_the_idle_timeout() -> TestResult {
+    let host = GateHost::serve(Some(IDLE)).await?;
+    let session = open_session(&host.client, &host.base, host.subject).await?;
+    let stream = host.get_stream(&session, None).await?;
+    assert!(stream.status().is_success(), "{}", stream.status());
+    // The session has to stay open, so there is no event to wait for.
+    tokio::time::sleep(PAST_IDLE).await;
+    let held = list_tools(&host.client, &host.base, host.subject, &session).await?;
+    assert!(
+        held.status().is_success(),
+        "the session closed under its GET stream: {}",
+        held.status()
+    );
+    let listed = sse_json(held).await?;
+    assert!(listed["result"]["tools"].is_array(), "{listed}");
+    drop(stream);
+    host.shutdown().await
+}
+
+/// [`a_client_lost_during_a_call_without_a_progress_token_loses_its_session`]
+/// shows that only the beats keep this session.
+#[tokio::test]
+async fn a_client_lost_during_a_call_with_a_progress_token_resumes_it_after_the_idle_timeout()
+-> TestResult {
+    let host = GateHost::serve(Some(IDLE)).await?;
+    let (session, last_event_id) = host
+        .lose_client_during_call(&json!({"progressToken": "ingest-1"}))
+        .await?;
+    // Nothing to wait on: the beats go to a client that is gone, and asking
+    // for the session would keep it.
+    tokio::time::sleep(PAST_IDLE).await;
+    let resumed = host.get_stream(&session, Some(&last_event_id)).await?;
+    assert!(resumed.status().is_success(), "{}", resumed.status());
+    host.gate.release.add_permits(1);
+    let messages = sse_stream(resumed, |_| {}).await?;
+    assert_released(&messages)?;
+    host.shutdown().await
+}
+
+#[tokio::test]
+async fn a_client_lost_during_a_call_without_a_progress_token_loses_its_session() -> TestResult {
+    let host = GateHost::serve(Some(IDLE)).await?;
+    let (session, last_event_id) = host.lose_client_during_call(&json!({})).await?;
+    // The call is never released: only the end of its session ends it.
+    within(
+        "the lost client's session did not close",
+        host.gate.ended.notified(),
+    )
+    .await?;
+    let resumed = host.get_stream(&session, Some(&last_event_id)).await?;
+    assert_eq!(resumed.status(), reqwest::StatusCode::NOT_FOUND);
     host.shutdown().await
 }
 
