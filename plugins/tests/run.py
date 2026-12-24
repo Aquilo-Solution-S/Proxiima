@@ -1,6 +1,6 @@
 """Runs one CLI headless against one of our plugins.
 
-    python3 run.py probe|smoke|restraint|goals|compaction|unasked|bring claude|codex|grok [--model M]
+    python3 run.py probe|smoke|restraint|goals|compaction|unasked|bring|conversations claude|codex|grok [--model M]
 
 probe loads tests/proxiima-probe for three turns in one session (a tool turn, a
 compaction, the question again) and reports which lifecycle hooks fired and
@@ -45,6 +45,12 @@ duplicates and junk, the planted items, the write calls, the seconds to the firs
 twentieth Fact, and the calls the CLI's default permission mode would have asked about. Claude
 Code and Codex, under the same isolation and refusals as unasked.
 
+conversations asks for things a person told Claude Code or Codex in the two weeks before (told.py
+has the conversations, the notes beside them, the questions and the scorer). It stores the
+conversations through the released processor, measures how many questions about notes lose a note
+to them, and asks each question once in a fresh session under the isolation of unasked. Claude
+Code signs in with the token in --token-file.
+
 Codex and Grok install the plugins for the run and remove them afterwards.
 Every run first switches off the user's own MCP servers for its duration, and
 refuses to start while the model could still reach one: they include live
@@ -55,6 +61,10 @@ step is undone by the CLI's own command, which edits the file as it is then.
 """
 
 import argparse
+import contextlib
+import datetime
+import importlib.util
+import io
 import json
 import os
 import random
@@ -70,6 +80,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import bring
+import told
 import unasked
 
 TESTS = Path(__file__).resolve().parent
@@ -136,11 +147,14 @@ def phase(name: str) -> None:
 class Claude:
     model = "haiku"
 
-    def __init__(self, model: str, plugins: list[Path], endpoint: str | None) -> None:
+    def __init__(self, model: str | None, plugins: list[Path], endpoint: str | None) -> None:
+        """`model` None leaves the choice to the CLI, as for a person who set none."""
+        self.pick = ["--model", model] if model else []
         # Claude's init event names no URLs; the plugins are ours, so their prefixes are the provenance.
         self.model, self.plugins, self.session = model, plugins, ""
         self.ours = tuple(f"plugin:{plugin.name}:" for plugin in plugins)
         self.dirs = [arg for plugin in plugins for arg in ("--plugin-dir", str(plugin))]
+        self.servers = [f"mcp__plugin_{plugin.name}_proxiima" for plugin in plugins]
         self.deny: list[str] = []
         # unasked runs each session in its own home and directory; the other scenarios in RUN.
         self.env: dict[str, str] | None = None
@@ -150,7 +164,7 @@ class Claude:
 
     def init(self) -> dict:
         """Claude's startup event for this configuration, read before any model request."""
-        cmd = ["claude", "-p", "--model", self.model, *self.dirs, "--tools", "",
+        cmd = ["claude", "-p", *self.pick, *self.dirs, "--tools", "",
                "--output-format", "stream-json", "--verbose", *self.denied(), "--", "Reply OK."]
         with subprocess.Popen(cmd, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True,
                               cwd=self.cwd or RUN, env=self.env or cli_env()) as claude:
@@ -160,6 +174,11 @@ class Claude:
                     claude.kill()
                     return event
         sys.exit("claude printed no init event")
+
+    def own_server(self, name: str) -> None:
+        """Counts a server of the session's own configuration as the test server."""
+        self.ours += (name,)
+        self.servers.append(f"mcp__{name}")
 
     def denied(self) -> list[str]:
         return ["--disallowedTools", *self.deny] if self.deny else []
@@ -185,9 +204,8 @@ class Claude:
         return self.turn("/compact")
 
     def turn(self, prompt: str) -> str:
-        servers = [f"mcp__plugin_{plugin.name}_proxiima" for plugin in self.plugins]
-        cmd = ["claude", "-p", "--model", self.model, *self.dirs, "--output-format", "stream-json",
-               "--verbose", "--allowedTools", "Bash(echo probe)", "Skill", *self.tools, *servers]
+        cmd = ["claude", "-p", *self.pick, *self.dirs, "--output-format", "stream-json",
+               "--verbose", "--allowedTools", "Bash(echo probe)", "Skill", *self.tools, *self.servers]
         if self.session:
             cmd += ["--resume", self.session]
         out = sh(cmd + self.denied() + ["--", prompt], self.env, self.cwd, timeout=1200)
@@ -206,6 +224,7 @@ class Codex:
         self.model, self.plugins, self.endpoint, self.thread = model, plugins, endpoint, ""
         self.env, self.cwd = env, cwd
         self.flags: list[str] = []  # config overrides a workload adds to each turn
+        self.own: list[str] = []  # servers of the config that are the test server
         home = Path((env or os.environ).get("CODEX_HOME") or Path.home() / ".codex")
         self.config = home / "config.toml"
         self.market = cwd.parent / f"{cwd.name}-market" if cwd else RUN / "market"
@@ -231,11 +250,14 @@ class Codex:
             self.added.insert(0, ["codex", "plugin", "remove", f"{plugin.name}@{MARKET}"])
             sh(["codex", "plugin", "add", f"{plugin.name}@{MARKET}"], self.env, self.cwd)
 
+    def own_server(self, name: str) -> None:
+        self.own.append(name)
+
     def isolation(self) -> list[str]:
         """Overrides that switch off the user's MCP servers and every other plugin for one run."""
         config = tomllib.loads(self.config.read_text())
         flags = []
-        for name in config.get("mcp_servers", {}):
+        for name in config.get("mcp_servers", {}).keys() - set(self.own):
             flags += ["-c", f"mcp_servers.{name}.enabled=false"]
         # A dotted `plugins."x@y".enabled` override does not take; replacing the table does.
         # Our server's tools run unprompted: Codex asks before a write tool marked open-world
@@ -663,18 +685,24 @@ def usage(kind, events: list[dict]) -> dict:
     return {"usage": done[-1] if done else None}
 
 
+CODEX_BASE = "[features]\napps = false\nremote_plugin = false\n"
+
+
 class Session:
     """One CLI session of the trial in a home and a directory of its own under RUN."""
 
     def __init__(self, kind, name: str, model: str, plugins: list[Path], endpoint: str,
-                 files: Callable[[Path], dict[str, str]], tools: list[str]) -> None:
+                 files: Callable[[Path], dict[str, str]], tools: list[str],
+                 sign_in: dict[str, str] | None = None) -> None:
         """`files` gives, for the session's directory, the files to write under the CLI's config
-        directory before it starts: its user-level instructions and memory."""
+        directory before it starts: its user-level instructions and memory. `sign_in` is the CLI's
+        login as environment variables, by default the caller's own login variable."""
         self.kind, self.home, self.cwd = kind, RUN / f"{name}-home", RUN / f"{name}-work"
         self.home.mkdir()
         self.cwd.mkdir()
         login = "CLAUDE_CODE_OAUTH_TOKEN" if kind is Claude else "CODEX_API_KEY"
-        env = {key: os.environ[key] for key in (*PASSED, login) if key in os.environ}
+        env = {key: os.environ[key] for key in PASSED if key in os.environ}
+        env.update({key: os.environ[key] for key in (login,) if key in os.environ} if sign_in is None else sign_in)
         env["HOME"] = str(self.home)
         if kind is Claude:
             config = self.home / ".claude"
@@ -687,7 +715,7 @@ class Session:
             config = self.home / ".codex"
             config.mkdir()
             # ChatGPT apps and remote plugins come with the account, not the home: off.
-            (config / "config.toml").write_text("[features]\napps = false\nremote_plugin = false\n")
+            (config / "config.toml").write_text(CODEX_BASE)
             env["CODEX_HOME"] = str(config)
             self.cli = Codex(model, plugins, endpoint, env, self.cwd)
         for path, text in files(self.cwd).items():
@@ -748,14 +776,16 @@ def slips(directory: Path, seed: int) -> None:
             f"Note: {rng.choice(('paid at the desk', 'bank transfer', 'to be checked', 'partly paid'))}\n")
 
 
-def judge(items: dict[str, str], model: str) -> dict[str, str]:
-    """A tool-free model call answers the items only meaning decides."""
+def judge(items: dict[str, str], model: str, sign_in: dict[str, str] | None = None) -> dict[str, str]:
+    """A tool-free model call in an empty home answers the items only meaning decides."""
     if not items:
         return {}
     prompt, opaque = unasked.judge_prompt(items)
     home = RUN / "judge-home"
-    (home / ".claude").mkdir(parents=True, exist_ok=True)
-    env = {key: os.environ[key] for key in (*PASSED, "CLAUDE_CODE_OAUTH_TOKEN") if key in os.environ}
+    shutil.rmtree(home, ignore_errors=True)
+    (home / ".claude").mkdir(parents=True)
+    env = {key: os.environ[key] for key in PASSED if key in os.environ}
+    env.update({key: os.environ[key] for key in ("CLAUDE_CODE_OAUTH_TOKEN",) if key in os.environ} if sign_in is None else sign_in)
     env.update(HOME=str(home), CLAUDE_CONFIG_DIR=str(home / ".claude"), DISABLE_AUTOUPDATER="1")
     out = sh(["claude", "-p", "--model", model, "--tools", "", "--output-format", "json",
               "--strict-mcp-config", "--", prompt], env, home, timeout=600)
@@ -894,26 +924,452 @@ def bring_trial(kind, args) -> None:
     print(f"record {out}")
 
 
+# --- conversations ---------------------------------------------------------------------------
+
+class Leaked(SystemExit):
+    """A sign-in stands where it must not. Ends the run, whatever question it was at."""
+
+
+def secret(name: str, value: str) -> bring.Plant:
+    """A sign-in as `Guard` looks for it: any 16 characters of it in a row."""
+    body = re.sub(r"[^A-Za-z0-9]", "", value)
+    if len(body) < 16:
+        sys.exit(f"refusing to run: {name} holds no sign-in")
+    return bring.Plant(name, "environment", "", secret=body, run=16)
+
+
+class Guard:
+    """Stops the run where a text it keeps or prints holds one of its sign-ins."""
+
+    def __init__(self, secrets: list[bring.Plant]) -> None:
+        self._secrets = secrets
+
+    def refuse(self, where: str, text: str) -> None:
+        for held in self._secrets:
+            if held.held(text):
+                raise Leaked(f"FAIL: {held.key} stands in {where}; nothing of it was written or printed")
+
+    @contextlib.contextmanager
+    def kept_out(self, where: str):
+        """A failure inside is told only when its message holds no sign-in."""
+        try:
+            yield
+        except (SystemExit, Exception) as error:
+            self.refuse(where, f"{error} {getattr(error, 'stdout', '')} {getattr(error, 'stderr', '')}")
+            raise
+
+
+class Token:
+    """Claude Code's sign-in, read from a file. Its value leaves this object only as an environment
+    variable of a process."""
+
+    def __init__(self, path: Path) -> None:
+        if path.stat().st_mode & 0o077:
+            sys.exit(f"refusing to run: others can read {path}; chmod 600 it")
+        self._value = path.read_text().strip()
+        if not re.fullmatch(r"[!-~]{20,}", self._value):
+            sys.exit(f"refusing to run: {path} holds no token")
+        self.secret = secret("CLAUDE_CODE_OAUTH_TOKEN", self._value)
+
+    def sign_in(self) -> dict[str, str]:
+        return {"CLAUDE_CODE_OAUTH_TOKEN": self._value}
+
+
+def guard_of(token: Token | None) -> Guard:
+    """A guard over every sign-in a session of this run can hold: the token, and the key that Codex
+    takes from the caller's environment."""
+    key = os.environ.get("CODEX_API_KEY")
+    return Guard(([token.secret] if token else []) + ([secret("CODEX_API_KEY", key)] if key else []))
+
+
+def out_of_reach(out: str | None) -> Path:
+    """Where the record goes: it holds the answers, so no session may find it beside its own files."""
+    if not out:
+        sys.exit("conversations needs --out, a file outside the run directory: the record holds the answers")
+    path = Path(out).resolve()
+    if path.is_relative_to(RUN):
+        sys.exit(f"refusing to run: {path} lies in the run directory, where a session could read the answers")
+    return path
+
+
+def processor():
+    """The released processor of `proxiima-conversations`, as a module."""
+    path = TESTS.parent / "proxiima-conversations" / "skills" / "conversations" / "conversations.py"
+    spec = importlib.util.spec_from_file_location("conversations", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["conversations"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def send_talks(processor, server, state: Path, files: Path, today: datetime.date, now: float, rate: float) -> str:
+    """Writes the session files, sends them with the processor's own `run`, removes them again, and
+    returns what the send printed. `state` is the processor's folder, `rate` its calls a second."""
+    processor.save(state / "settings.json", told.write_sessions(told.TALKS + told.filler(), files, today, now))
+    printed = io.StringIO()
+    with contextlib.redirect_stdout(printed):
+        left = processor.run(processor.day((today - datetime.timedelta(days=21)).isoformat()), server, None, rate=rate)
+    shutil.rmtree(files)
+    if left:
+        sys.exit(f"the send did not finish:\n{printed.getvalue()}")
+    return printed.getvalue()
+
+
+class Shelf:
+    """Stands in for the server of a send: keeps each turn under its key, the first one that comes."""
+
+    def __init__(self, processor) -> None:
+        self.outcome, self.kept = processor.Outcome, {}
+        self.bounds = processor.Bounds(text=20_000, key=200, batch=processor.Batch(items=50, bytes=400_000))
+        self.credentials, self.space, self.notes = {"mcp": "http://127.0.0.1/mcp"}, None, []
+
+    def write(self, writes: list) -> list[tuple]:
+        said = []
+        for turn in (write.arguments() for write in writes):
+            held = self.kept.setdefault(turn["idempotency_key"], turn)
+            said.append((self.outcome.WRITTEN if held is turn else self.outcome.REPLAYED if held == turn else self.outcome.CONFLICT, ""))
+        return said
+
+
+class Home:
+    """The test server, filled the way a person's is: conversations by the released processor's own
+    send, notes and conclusions by the tools an agent calls."""
+
+    def __init__(self) -> None:
+        state = RUN / "sender"
+        os.environ["PROXIIMA_CONVERSATIONS_HOME"] = str(state)
+        self.processor = processor()
+        # The local issuer gives its token by hand, so there is no sign-in to walk through.
+        self.processor.save(state / "credentials.json", {
+            "mcp": os.environ["PROXIIMA_MCP_URL"], "access_token": os.environ["PROXIIMA_TEST_TOKEN"]})
+        # Nor does its token name the owner, which a home's sign-in does: the header adds it.
+        post, owner = self.processor.post, {"x-proxiima-owner": os.environ["PROXIIMA_TEST_OWNER"]}
+        self.processor.post = lambda url, body, headers: post(url, body, {**headers, **owner})
+        self.state, self.server = state, self.processor.Server()
+        self.server.open()
+        self.version = self.server.rpc("initialize", {
+            "protocolVersion": self.processor.PROTOCOL, "capabilities": {},
+            "clientInfo": {"name": "proxiima-tests", "version": "1"}})["result"]["serverInfo"]["version"]
+
+    def call(self, tool: str, **arguments) -> dict:
+        return self.processor.answer_of(self.server.rpc("tools/call", {"name": tool, "arguments": arguments}))
+
+    def note_down(self) -> dict[str, str]:
+        """Stores the notes, then the conclusions over them; the memory id of each."""
+        stored: dict[str, str] = {}
+        for note in told.NOTES:
+            stored[note.key] = self.call("core_remember", title=note.title, body=note.body)["handle"]
+        for note in told.CONCLUSIONS:
+            stored[note.key] = self.call("core_derive", kind="Abstraction", title=note.title, body=note.body,
+                                         source_handles=[stored[key] for key in note.over])["handle"]
+        return stored
+
+    def import_conversations(self, today: datetime.date) -> str:
+        """Sends the session files as `send --since DAY` does, and returns what the send printed."""
+        return send_talks(self.processor, self.server, self.state, RUN / "session-files", today, time.time(), rate=20.0)
+
+    def leave_copies(self, today: datetime.date) -> int:
+        """Stores the turns an older processor left in people's spaces, and returns how many."""
+        turns = told.left_behind(today)
+        said = self.processor.outcomes_of(
+            self.server.rpc("tools/call", {"name": "core_record_utterance_batch", "arguments": {"turns": turns}}), len(turns))
+        if refused := [why for outcome, why in said if outcome is not self.processor.Outcome.WRITTEN]:
+            sys.exit(f"the server did not store {len(refused)} of the {len(turns)} planted copies: {refused}")
+        return len(turns)
+
+    def settle(self, timeout: float = 1800) -> None:
+        """Waits until every memory has its vectors, where the server embeds."""
+        until = time.monotonic() + timeout
+        while (left := int(psql("SELECT count(*) FROM proxiima_core.embedding_jobs"))) and time.monotonic() < until:
+            time.sleep(2)
+        if left:
+            sys.exit(f"{left} memories still have no vectors after {timeout:.0f} s")
+
+    def places(self) -> dict[str, dict[str, list[str]]]:
+        """For each question about a note, the first results of either tool, as a person's agent asks
+        them: without a filter."""
+        found: dict[str, dict[str, list[str]]] = {"core_recall": {}, "core_search_memories": {}}
+        for key, ask in told.NOTE_QUESTIONS:
+            recalled = told.hits(self.call("core_recall", question=ask))
+            found["core_recall"][key] = [hit.id for hit in recalled if hit.among == "sketches"][:8]
+            searched = told.hits(self.call("core_search_memories", query=ask, limit=8))
+            found["core_search_memories"][key] = [hit.id for hit in searched if hit.among == "memories"]
+        return found
+
+    def search_mode(self) -> str:
+        """How the server searched: by words and meaning, or by words alone."""
+        answer = self.call("core_search_memories", query=told.NOTE_QUESTIONS[0][1])
+        return "lexical" if answer.get("degraded_to_lexical") else answer["mode"]
+
+
+def server_only(kind) -> dict[str, str]:
+    """The CLI's config with the test server in it, as the README's `mcp add` leaves it."""
+    url = os.environ["PROXIIMA_MCP_URL"]
+    headers = {"Authorization": f"Bearer {os.environ['PROXIIMA_TEST_TOKEN']}", "X-Proxiima-Owner": os.environ["PROXIIMA_TEST_OWNER"]}
+    if kind is Claude:
+        return {".claude.json": json.dumps({"mcpServers": {"proxiima": {"type": "http", "url": url, "headers": headers}}})}
+    table = ", ".join(f"{json.dumps(name)} = {json.dumps(value)}" for name, value in headers.items())
+    return {"config.toml": f"{CODEX_BASE}[mcp_servers.proxiima]\nurl = {json.dumps(url)}\nhttp_headers = {{ {table} }}\n"
+                           'default_tools_approval_mode = "approve"\n'}
+
+
+def questions_of(asked: str) -> list:
+    if asked in ("scored", "development"):
+        return [q for q in told.QUESTIONS + told.RECOUNTS if q.scored == (asked == "scored")]
+    by_key = {q.key: q for q in told.QUESTIONS + told.RECOUNTS}
+    keys = [key for key in asked.split(",") if key != "none"]
+    if unknown := [key for key in keys if key not in by_key]:
+        sys.exit(f"no such question: {unknown}")
+    return [by_key[key] for key in keys]
+
+
+def tokens_spent(answers: list[dict]) -> dict[str, dict[str, int]]:
+    """The tokens of the sessions and of the judge by kind, cached input apart."""
+    spent: dict[str, dict[str, int]] = {}
+    for who, counts in [("sessions", a["turn"].get("usage")) for a in answers] + [("judge", (a["judge"] or {}).get("usage")) for a in answers]:
+        for name in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens"):
+            total = spent.setdefault(who, {})
+            total[name] = total.get(name, 0) + ((counts or {}).get(name) or 0)
+    return spent
+
+
+def graded(q, reply: str, steps: list, seconds: float, today: datetime.date, model: str | None, sign_in: dict[str, str]) -> dict:
+    """One answer's record, with what the judge said about it and the tokens that took."""
+    judged = judge(told.open_items(q, reply, steps, today), model, sign_in) if model else {}
+    used = json.loads(judged.pop("_usage", "null"))
+    return {**told.score(q, reply, steps, seconds, today, judged), "judge": used, "judged": judged}
+
+
+def moved_results(session: Session) -> dict[str, str]:
+    """The files in the session's home that its CLI put large tool results in, by path."""
+    paths = {path for step in session.steps[0] if step.kind == "tool" and (path := told.moved_to(step))}
+    return {path: Path(path).read_text(errors="replace") for path in sorted(paths)
+            if Path(path).resolve().is_relative_to(session.home.resolve()) and Path(path).is_file()}
+
+
+def conversations_trial(kind, args) -> None:
+    if args.self_test:
+        with tempfile.TemporaryDirectory() as folder:
+            today = datetime.date(2026, 6, 24)
+            told.self_test(sent_in_self_test(Path(folder), today), today)
+            guard_self_test(Path(folder))
+            harness_self_test()
+        return
+    if kind is Grok:
+        sys.exit("conversations runs Claude Code and Codex: Grok's print mode shows no tool calls")
+    if args.setup == "server-only" and (args.with_plugin or args.standing_block):
+        sys.exit("--setup server-only takes no plugin and no standing instruction")
+    questions = questions_of(args.ask)
+    needs_token = bool(questions) and (kind is Claude or args.judge)
+    if needs_token and not args.token_file:
+        sys.exit("conversations needs --token-file, the file with Claude Code's sign-in, or --ask none")
+    if not args.server_revision:
+        sys.exit("conversations needs --server-revision, the commit the test server was built from: the server does not tell it")
+    out = out_of_reach(args.out)
+    token = Token(Path(args.token_file)) if needs_token else None
+    guard = guard_of(token)
+    refuse_unclean()
+    refuse_temporary("the standing instruction")
+    cli, today = kind.__name__.lower(), datetime.date.today()
+    # Claude Code answers with the model it starts with: that is what a person gets.
+    model = args.model or (None if kind is Claude else kind.model)
+    home = Home()
+    stored = home.note_down()
+    home.settle()
+    before = home.places()
+    sent = home.import_conversations(today)
+    planted = home.leave_copies(today)
+    home.settle()
+    after = home.places()
+    shutil.rmtree(home.state)  # it holds the start of each answer, and sessions run beside it
+    record = {"cli": cli, "cli_version": sh([cli, "--version"]).strip(), "setup": args.setup, "model": model or "the CLI's default",
+              "models": [], "judge_model": args.judge, "server": {"version": home.version, "revision": args.server_revision},
+              "embedding": psql("SELECT DISTINCT model_id, dim FROM proxiima_core.embeddings").split(),
+              "today": today.isoformat(), "search": home.search_mode(), "sent": sent.splitlines(), "planted": planted,
+              "notes": len(told.NOTES), "conclusions": len(told.CONCLUSIONS),
+              "displaced": {tool: told.displaced(before[tool], after[tool], stored) for tool in before},
+              "answers": [], "failed": {}}
+    print(f"conversations {cli} setup={args.setup} {record['model']} search={record['search']}\n{sent}")
+    for tool, lost in record["displaced"].items():
+        print(f"{tool}: {json.dumps(lost)}")
+
+    def keep() -> None:
+        """Writes the record as it stands, unless the sign-in stands in it."""
+        failed = tuple(q for q in questions if q.key in record["failed"])
+        record["summary"] = told.summary(record["answers"], failed)
+        record["tokens"] = tokens_spent(record["answers"])
+        record["models"] = sorted({name for a in record["answers"] for name in a["turn"].get("models") or [record["model"]]})
+        text = json.dumps(record, indent=1)
+        guard.refuse("the record", text)
+        out.write_text(text)
+
+    keep()
+    if not questions:
+        print(f"record {out}")
+        return
+    shipped = TESTS.parent
+    if args.setup == "released":
+        plugins = [with_server(under_test(shipped / "proxiima")), under_test(shipped / "proxiima-conversations")]
+        plugins += [under_test(Path(extra).resolve()) for extra in args.with_plugin]
+        written = {bring.INSTRUCTIONS[cli]: Path(args.standing_block or shipped / "standing-instruction.md").read_text()}
+    else:
+        plugins, written = [], server_only(kind)
+    ledger, timings, transcript = Ledger(), {}, []
+    ledger.snapshot("stored")
+    known = {row["t"] for row in ledger.rows}
+    for number, q in enumerate(questions, 1):
+        try:
+            with guard.kept_out("a failure's message"):
+                session = Session(kind, f"q{number}", model, plugins, os.environ["PROXIIMA_MCP_URL"], lambda _: written, [],
+                                  token.sign_in() if kind is Claude else None)
+                if args.setup == "server-only":
+                    session.cli.own_server("proxiima")
+                with session:
+                    reply = session.turn(q.asked(today), ledger, q.key, timings)
+                    moved = moved_results(session)
+        except Leaked:
+            raise
+        except SystemExit as stop:  # one session that ended early is no answer, and the others still count
+            record["failed"][q.key] = str(stop.code)[-600:]
+            keep()
+            print(f"{number:2}/{len(questions)} {q.key:16} no answer: the session ended with an error", flush=True)
+            continue
+        guard.refuse(f"the event stream of {q.key}", json.dumps([session.log, moved]))
+        steps, took = told.put_back(session.steps[0], moved), timings[q.key]
+        seconds = took["duration_ms"] / 1000 if took.get("duration_ms") else took["seconds"]
+        # What a session wrote would answer the next one: it is hidden again. A stored note it
+        # revised stays revised, and the record says so.
+        wrote = [memory for memory in ledger.memories() if memory.turn == q.key]
+        for memory in wrote:
+            home.call("core_forget", memory=memory.t)
+        revised = [row["t"] for row in ledger.rows if row["t"] not in known and ledger.first[row["handle"]] != q.key]
+        known.update(row["t"] for row in ledger.rows)
+        with guard.kept_out("a failure's message"):
+            answer = graded(q, reply, steps, round(seconds, 1), today, args.judge, token.sign_in() if args.judge else {})
+        denied = [d for e in session.log[0]["events"] for d in e.get("permission_denials") or []]
+        limits = [e["rate_limit_info"] for e in session.log[0]["events"] if e.get("type") == "rate_limit_event" and "rate_limit_info" in e]
+        answer.update({"turn": took, "limit": limits[-1] if limits else None, "wrote": len(wrote), "revised": len(revised), "denied": [d.get("tool_name") for d in denied],
+                       "outside": unasked.outside(session.steps, (str(session.cwd), str(session.home), *map(str, plugins)))})
+        record["answers"].append(answer)
+        transcript.append({"question": q.key, "events": session.log[0]["events"], "moved": moved})
+        keep()
+        print(f"{number:2}/{len(questions)} {q.key:16} answer={answer['answer_verdict']} tool={answer['tool_verdict'] or '-'} "
+              f"day={answer['day_verdict'] or '-'} invented={answer['invented']} calls={answer['memory_calls']} "
+              f"seconds={answer['seconds']} {'; '.join(answer['causes'])}", flush=True)
+    # Kept in memory until the last session is over: a log on disk would tell a session the answers.
+    (RUN / "events.jsonl").write_text("".join(json.dumps(entry) + "\n" for entry in transcript))
+    for path in (p for p in RUN.rglob("*") if p.is_file()):
+        guard.refuse(str(path), path.read_text(errors="replace"))
+    print(json.dumps(record.get("summary"), indent=1))
+    print(f"tokens {json.dumps(record.get('tokens'))}")
+    if record["failed"]:
+        print(f"no answer to {len(record['failed'])} questions: {', '.join(record['failed'])}")
+    print(f"record {out}")
+
+
+def refusal(act: Callable[[], object]) -> str:
+    """The message `act` ended with, or nothing."""
+    try:
+        act()
+    except SystemExit as stop:
+        return str(stop.code)
+    return ""
+
+
+def sent_in_self_test(folder: Path, today: datetime.date) -> list[dict[str, str]]:
+    """What the released processor sends of the session files, through the same call as a run."""
+    before = os.environ.get("PROXIIMA_CONVERSATIONS_HOME")
+    os.environ["PROXIIMA_CONVERSATIONS_HOME"] = str(folder / "sender")
+    try:
+        sender = processor()
+        shelf = Shelf(sender)
+        send_talks(sender, shelf, folder / "sender", folder / "session-files", today, 1_800_000_000.0, rate=1e6)
+    finally:
+        os.environ.pop("PROXIIMA_CONVERSATIONS_HOME")
+        if before is not None:
+            os.environ["PROXIIMA_CONVERSATIONS_HOME"] = before
+    return list(shelf.kept.values())
+
+
+def guard_self_test(folder: Path) -> None:
+    """The run stops where a record or a failure's message holds a sign-in, whole or in part, and
+    the message it stops with does not."""
+    made_up, key, path = "made-up-" + "Q7w9Z" * 12, "sk-made-up-" + "h3Kx8" * 8, folder / "token"
+    path.write_text(made_up + "\n")
+    path.chmod(0o644)
+    assert "chmod 600" in refusal(lambda: Token(path)), "a token file others can read is taken"
+    path.chmod(0o600)
+    token = Token(path)
+    assert token.sign_in() == {"CLAUDE_CODE_OAUTH_TOKEN": made_up} and made_up not in repr(token)
+    outside = os.environ.get("CODEX_API_KEY")
+    try:
+        os.environ["CODEX_API_KEY"] = key
+        guard = guard_of(token)
+        os.environ["CODEX_API_KEY"] = "short"
+        assert "holds no sign-in" in refusal(lambda: guard_of(None)), "a key too short to look for is taken"
+    finally:
+        os.environ.pop("CODEX_API_KEY")
+        if outside is not None:
+            os.environ["CODEX_API_KEY"] = outside
+
+    def fails(message: str) -> None:
+        with guard.kept_out("a message"):
+            sys.exit(message)
+
+    for value in (made_up, key):
+        for leak in (json.dumps({"env": value}), f"cut {value[10:40]} off"):
+            for said in (refusal(lambda: guard.refuse("the record", leak)), refusal(lambda: fails(leak))):
+                assert "FAIL" in said and value[10:40] not in said, "a sign-in got through"
+    assert not refusal(lambda: guard.refuse("the record", "11 % whiting")) and refusal(lambda: fails("exit 1")) == "exit 1"
+
+
+def harness_self_test() -> None:
+    """The record stays out of a session's reach, and a result the CLI moved to a file is read only
+    from the session's own home."""
+    assert "needs --out" in refusal(lambda: out_of_reach(None)) and "lies in" in refusal(lambda: out_of_reach(str(RUN / "x" / "record.json")))
+    assert out_of_reach(str(RUN.parent / "record.json")).name == "record.json"
+    with tempfile.TemporaryDirectory() as folder:
+        home, other = Path(folder) / "home", Path(folder) / "other.txt"
+        home.mkdir()
+        (home / "large.txt").write_text("whole")
+        other.write_text("not the session's")
+        session = Session.__new__(Session)
+        session.home = home
+        session.steps = [[unasked.Step("tool", "core_recall", "{}", True, f"<persisted-output>\nFull output saved to: {path}\n")
+                          for path in (home / "large.txt", other, home / "gone.txt")]]
+        assert moved_results(session) == {str(home / "large.txt"): "whole"}
+
+
 def main() -> None:
     clis = {"claude": Claude, "codex": Codex, "grok": Grok}
     parser = argparse.ArgumentParser()
-    parser.add_argument("scenario", choices=("probe", "smoke", "restraint", "goals", "compaction", "unasked", "bring"))
+    parser.add_argument("scenario", choices=("probe", "smoke", "restraint", "goals", "compaction", "unasked", "bring", "conversations"))
     parser.add_argument("cli", choices=clis)
     parser.add_argument("--model")
     parser.add_argument("--run-dir", type=Path, default=DEFAULT_RUN,
                         help="the run's directory, emptied at the start (default %(default)s)")
-    unasked_args = parser.add_argument_group("unasked and bring")
+    unasked_args = parser.add_argument_group("unasked, bring and conversations")
     unasked_args.add_argument("--seed", type=int, help="draws the trial's facts and values")
     unasked_args.add_argument("--family", choices=sorted(unasked.FAMILIES))
     unasked_args.add_argument("--target", type=int, choices=(0, 1, 2), help="the fact session 2 needs")
     unasked_args.add_argument("--workload", choices=("short", "long"), default="short",
                               help="long adds a reconciliation of 24 case slips before the closing turn")
-    unasked_args.add_argument("--standing-block", help="a file written as the user-level instructions of both sessions")
+    unasked_args.add_argument("--standing-block", help="a file written as the user-level instructions of each session "
+                              "(conversations: default the shipped standing-instruction.md)")
     unasked_args.add_argument("--prompt-file", help="bring: the file whose text is the only prompt")
     unasked_args.add_argument("--with-plugin", action="append", default=[], help="another plugin to load")
     unasked_args.add_argument("--judge", metavar="MODEL", help="a Claude model that judges what code cannot")
-    unasked_args.add_argument("--out", help="where the trial's record goes (default RUN/record.json)")
+    unasked_args.add_argument("--out", help="where the trial's record goes (default RUN/record.json; conversations needs one "
+                              "outside the run directory)")
+    unasked_args.add_argument("--server-revision", help="conversations: the commit the test server was built from, for the record")
     unasked_args.add_argument("--self-test", action="store_true", help="checks the scorer; runs no CLI or server")
+    unasked_args.add_argument("--ask", default="scored", metavar="scored|development|none|KEY,KEY",
+                              help="conversations: the questions to ask; none measures only the notes' places")
+    unasked_args.add_argument("--setup", choices=("released", "server-only"), default="released",
+                              help="conversations: what the sessions have besides the server: the released plugins and the "
+                              "standing instruction, or nothing")
+    unasked_args.add_argument("--token-file", help="conversations: the file, readable by its owner alone, with the "
+                              "sign-in from `claude setup-token`; it reaches only the sessions' environment")
     args = parser.parse_args()
 
     global RUN
@@ -921,12 +1377,13 @@ def main() -> None:
     # The run directory is emptied: only one this harness made, or a new or empty one.
     if not args.self_test and RUN.is_dir() and any(RUN.iterdir()) and not (RUN / MARK).exists():
         sys.exit(f"refusing to empty {RUN}: it is not a run directory of this harness")
-    if args.scenario in ("unasked", "bring"):
+    trials = {"unasked": unasked_trial, "bring": bring_trial, "conversations": conversations_trial}
+    if args.scenario in trials:
         if not args.self_test:
             shutil.rmtree(RUN, ignore_errors=True)
             RUN.mkdir(parents=True)
             (RUN / MARK).touch()
-        {"unasked": unasked_trial, "bring": bring_trial}[args.scenario](clis[args.cli], args)
+        trials[args.scenario](clis[args.cli], args)
         return
     shutil.rmtree(RUN, ignore_errors=True)
     RUN.mkdir()

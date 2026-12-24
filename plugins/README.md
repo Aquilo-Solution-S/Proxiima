@@ -152,6 +152,23 @@ Its docstring describes the scenarios:
   host. [`tests/bring.py`](tests/bring.py) holds the seeds, where
   each CLI finds them, and the scorer; `--self-test` checks it without a CLI
   or server. Claude Code and Codex only.
+- `conversations` asks for what a person told another tool. It fills an empty
+  memory with notes, conclusions, two weeks of made-up conversations in Claude
+  Code and Codex and one full day of others, the conversations through the
+  released `proxiima-conversations` processor. Then it does two things. It asks
+  each note question of `core_recall` and `core_search_memories` before and after
+  the conversations are stored, and counts the questions that lose a note from
+  the first three and the first eight results. And it asks each question once in
+  a fresh session with the released `proxiima` and `proxiima-conversations`
+  plugins and `standing-instruction.md`: is the answer right, does it name the
+  tool and the day it was said, does it invent something, how many memory calls
+  and seconds did it take, and was one message shown twice. `right` is about the
+  answer alone. No question asks for the tool or the day, so those two figures
+  measure what an agent volunteers. Some questions ask
+  for what nobody said, and one asks what was talked about on a weekday; it is
+  reported on its own line. [`tests/told.py`](tests/told.py) holds the
+  conversations, the notes, the questions and the scorer; `--self-test` checks
+  them without a CLI or server. Claude Code and Codex only.
 
 `unasked` runs each session in a fresh home under the run directory, so no
 user-level instructions file, CLI memory or other plugin reaches the model,
@@ -175,11 +192,45 @@ index; Codex in `AGENTS.md` and its memory summary, which the run switches
 on with `-c` overrides (recorded as `codex_flags`), so Codex numbers are for
 a Codex with memories on.
 
+`conversations` runs under the same isolation and refusals as `bring`. Claude
+Code and the judge sign in with the token in `--token-file`, a file only its
+owner can read; the run passes it to their processes alone. It fails if a
+record, an event stream or a failure's message holds that token or
+`CODEX_API_KEY`. `--out` names the record's file and must lie outside the run
+directory, because the record holds the answers. `--judge MODEL` is needed for
+a result: code alone never calls an answer right, and what the judge would
+decide stays undecided without it. `--ask` chooses the questions: `scored` (the
+default), `development`, some by key, or `none` for the notes' places alone.
+Work on the wording of a skill or a tool looks at the development questions
+only. `--setup server-only` gives the sessions the server and nothing else: no
+plugin, no skill, no standing instruction.
+
+Five turns do not come from the session files: the harness plants them through
+`core_record_utterance_batch`. The processor no longer sends the turns a forked
+Claude Code session copied, but an older one stored them, so people's spaces
+hold them and a server still has to join them. Four are such copies, with the
+speaker, text and time of their originals under the fork's conversation. The
+fifth has the same words and speaker at another time, and must not be joined.
+
+The record names what was tested: the setup, the server's version and the
+commit you give in `--server-revision`, the CLI's version, the embedding model,
+and the models that answered. Claude Code answers with its own default model
+unless `--model` names one; name it when you compare two runs. The record also
+says whether the server searched by meaning too (`hybrid`) or by words alone
+(`lexical`), which is not what a home with an embedding service does. For each
+question it lists the tools whose results held conversation turns
+(`turns_from`) and counts the results the scorer could not read
+(`unread_results`). A question whose session ended with an error counts as
+asked and not right. What a session writes is hidden again before the next
+question. Give the server an empty database for each run.
+
 ```sh
 python3 plugins/tests/run.py probe claude
 python3 plugins/tests/run.py compaction codex
 python3 plugins/tests/run.py unasked claude
 python3 plugins/tests/run.py bring codex --prompt-file setup-prompt.txt
+python3 plugins/tests/run.py conversations claude --token-file FILE --judge sonnet \
+  --server-revision COMMIT --out FILE
 ```
 
 Every scenario switches off your own MCP servers for the run and refuses to
