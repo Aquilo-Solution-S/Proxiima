@@ -84,6 +84,9 @@ decides on:
   only when the person asks for what was written since a day. An exchange whose
   file gives no time is left out then, unless the person asks for those too,
   and the stream leaves it out where the app wrote its file anew.
+  At a session start in Claude Code and Codex (`SessionStart`) the agent is told
+  the id its conversation is stored under, which `core_decide` takes, and is told
+  nothing where the stream would not send that session, as during a pause.
 - **Sign-in:** its own, by OAuth device grant (RFC 8628), found through the
   server's [OAuth discovery](../docs/host-integration.md#oauth-discovery).
   The issuer must offer a device authorization endpoint and dynamic client
