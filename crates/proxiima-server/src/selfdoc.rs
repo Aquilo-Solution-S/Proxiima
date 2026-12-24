@@ -537,7 +537,7 @@ fn push_idempotency(out: &mut String, s: Surface) {
         return;
     }
     out.push_str(
-        "## Idempotency\n\nAn `idempotency_key` names one request: the same key with the same content replays and returns the same handle; with changed content it fails with `idempotency_conflict` naming that handle; write a new version with a new key and `supersedes`",
+        "## Idempotency\n\nAn `idempotency_key` names one request: the same key with the same content replays and returns the same handle; with changed content it fails with `idempotency_conflict` naming that handle; use a new key for a new write",
     );
     let mut named = Vec::new();
     if s.remember {
@@ -554,7 +554,7 @@ fn push_idempotency(out: &mut String, s: Surface) {
     if named.is_empty() {
         out.push_str(".\n\n");
     } else {
-        out.push_str(" (");
+        out.push_str(", and name that handle in `supersedes` to revise it (");
         out.push_str(&named.join(", "));
         out.push_str(").\n\n");
     }

@@ -461,7 +461,9 @@ class Writes(unittest.TestCase):
         self.assertEqual(conversations.outcome_of(said('{"handle":"h","idempotent_replay":true}')), (Outcome.REPLAYED, ""))
         self.assertEqual(conversations.outcome_of({"result": {"structuredContent": {"handle": "h", "idempotent_replay": True}}}), (Outcome.REPLAYED, ""))
         for conflict in (failed(-32600, "IdempotencyConflict: the key names other content", code="idempotency_conflict"),
-                         said("conflict: the key names other content", True), said("idempotency_conflict: other content", True)):
+                         said("conflict: the key names other content", True), said("idempotency_conflict: other content", True),
+                         {"result": {"isError": True, "content": [{"type": "text", "text": "the key names other content"}],
+                                     "_meta": {"dev.proxiima/error": {"code": "idempotency_conflict", "existing": "h-1"}}}}):
             self.assertEqual(conversations.outcome_of(conflict), (Outcome.CONFLICT, ""))
         self.assertEqual(conversations.outcome_of(failed(-32602, "Text too long: 20001")), (Outcome.REFUSED, "text too long 20001"))
         self.assertEqual(conversations.outcome_of(said("malformed: the speaker is unknown", True)), (Outcome.REFUSED, "malformed the speaker is unknown"))
@@ -484,6 +486,9 @@ class Writes(unittest.TestCase):
                             (said("refused: this way may not write"), "refused this way may not write"),
                             (said("storage: retryable storage error: SQLSTATE 40001"), "storage retryable storage error"),
                             (said("invalid session: sign in again"), "invalid session sign in again"), (said(""), "without a reason"),
+                            ({"result": {"isError": True, "content": [{"type": "text", "text": "busy"}], "_meta": "odd"}}, "busy"),
+                            ({"result": {"isError": True, "content": [{"type": "text", "text": "busy"}],
+                                         "_meta": {"dev.proxiima/error": "odd"}}}, "busy"),
                             ({"result": None}, "without a result"), ({}, "without a result")):
             with self.assertRaisesRegex(TryLater, why, msg=answer):
                 conversations.outcome_of(answer)
@@ -863,6 +868,16 @@ class Calls(unittest.TestCase):
                                     "invalid input text too long")):
             server = self.signed_in(batch, reply(2, structuredContent={"handle": "h-1"}), single)
             self.assertEqual(server.write(self.writes("one", "two")), [(Outcome.WRITTEN, ""), (Outcome.REFUSED, why)])
+            self.assertEqual([call["name"] for call in self.called()],
+                             ["core_record_utterance_batch", "core_record_utterance", "core_record_utterance"])
+
+    def test_a_batch_with_a_turn_the_server_holds_otherwise_goes_again_one_write_a_call(self):
+        conflict = lambda number, text: reply(number, isError=True, content=[{"type": "text", "text": text}],
+                                              _meta={"dev.proxiima/error": {"code": "idempotency_conflict", "existing": "h-0"}})
+        # The text a server of this release says, and one that no longer holds the word.
+        for text in ("idempotency_conflict: idempotency_key k-two already names h-0 with other content", "the key names other content"):
+            server = self.signed_in(conflict(1, f"turns[1]: {text}"), reply(2, structuredContent={"handle": "h-1"}), conflict(3, text))
+            self.assertEqual(server.write(self.writes("one", "two")), [(Outcome.WRITTEN, ""), (Outcome.CONFLICT, "")], msg=text)
             self.assertEqual([call["name"] for call in self.called()],
                              ["core_record_utterance_batch", "core_record_utterance", "core_record_utterance"])
 

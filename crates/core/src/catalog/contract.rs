@@ -629,10 +629,12 @@ pub fn validate_search_query(query: &str) -> Result<&str, ToolError> {
 
 /// Why a call did not answer.
 ///
-/// Over MCP an error of kind [`InvalidInput`](crate::ToolErrorKind::InvalidInput)
-/// or [`NotFound`](crate::ToolErrorKind::NotFound), and a [`Self::Failure`],
-/// answers `tools/call` with a result marked `isError: true` whose text is
-/// the message, so the model can correct the call. Every other error is a
+/// Over MCP these answer `tools/call` with a result marked `isError: true`,
+/// whose text the model reads, so that it can correct the call: an error of
+/// kind [`InvalidInput`](crate::ToolErrorKind::InvalidInput) or
+/// [`NotFound`](crate::ToolErrorKind::NotFound), a
+/// [`Self::LayeringViolation`], a [`Self::SpacesUnsearched`], a
+/// [`Self::version_conflict`] and a [`Self::Failure`]. Every other error is a
 /// JSON-RPC error, as is every error of a resource read.
 #[derive(Debug, thiserror::Error)]
 pub enum ToolError {
@@ -656,6 +658,9 @@ pub enum ToolError {
     /// [`ToolError::memory_not_found`].
     #[error("{0}")]
     Protocol(crate::error::ProtocolError),
+    /// The call would derive a memory from a source of a kind it may not be
+    /// made from. Say which kinds it takes: the model reads this text and
+    /// corrects the call. REST answers 422.
     #[error("layering violation: {0}")]
     LayeringViolation(String),
     #[error("storage: {0}")]
@@ -674,7 +679,8 @@ pub enum ToolError {
     /// [`Self::Unavailable`], a permanent precondition, not a retryable
     /// outage. With one, the search left these spaces out and then the
     /// embedding provider of the spaces it kept failed on the query: the
-    /// search's provider-unavailable text, and a retry may succeed.
+    /// search's provider-unavailable text, and a retry may succeed. A tool
+    /// call over MCP adds what the caller can change.
     #[error(
         "semantic search unavailable: no usable embedding route for {}{}",
         unsearched_spaces.join(", "),

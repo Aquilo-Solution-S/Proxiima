@@ -72,8 +72,9 @@ async fn a_perspective_is_refused_a_fact_source_alone_or_in_a_mix() {
                 .await
                 .expect_err("a Perspective derives from Abstractions only");
             assert!(
-                err.to_string()
-                    .contains("Perspective cannot be derived from Fact sources"),
+                err.to_string().contains(&format!(
+                    "Perspective cannot be derived from Fact {fact}; name only Abstraction sources"
+                )),
                 "{sources:?}: {err}"
             );
         }

@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crate::ToolError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +132,39 @@ impl ToolError {
             },
             Self::StoreUnavailable { .. } => ToolErrorKind::StoreUnavailable,
             Self::Other(_) => ToolErrorKind::Internal,
+        }
+    }
+
+    /// The conflict with another version this error is, `idempotency_conflict`
+    /// or `head_moved`, in the engine's words. A tool that passes the
+    /// storage's own error on raises the same conflict as one that goes
+    /// through the engine.
+    #[must_use]
+    pub fn version_conflict(&self) -> Option<Cow<'_, crate::error::ProtocolError>> {
+        use crate::StorageError;
+        use crate::error::{ErrorCode, ProtocolError};
+        match self {
+            Self::Protocol(err)
+                if matches!(
+                    err.code,
+                    ErrorCode::IdempotencyConflict | ErrorCode::HeadMoved
+                ) =>
+            {
+                Some(Cow::Borrowed(err))
+            }
+            Self::Storage(StorageError::IdempotencyConflict {
+                request_id,
+                existing,
+            }) => Some(Cow::Owned(ProtocolError::idempotency_conflict(
+                request_id, *existing,
+            ))),
+            Self::Storage(StorageError::HeadMoved { named, head }) => {
+                Some(Cow::Owned(ProtocolError::head_moved(*named, *head)))
+            }
+            Self::Storage(StorageError::ReplayChanged(drift)) => {
+                Some(Cow::Owned(ProtocolError::replay_changed(*drift)))
+            }
+            _ => None,
         }
     }
 

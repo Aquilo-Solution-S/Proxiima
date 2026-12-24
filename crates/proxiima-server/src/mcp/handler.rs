@@ -15,6 +15,7 @@ use proxiima_core::catalog::{
     ToolErrorKind, ToolReply, all_core_resources, core_action_meta, mcp_wire_output_schema,
     normalize_mcp_output_schema, provider_safe_tool_name, tool_name_matches,
 };
+use proxiima_core::error::ProtocolError;
 use proxiima_core::{
     MemoryId, SpiiceRegistryFrozen, UNKNOWN_OPERATOR_LABEL, resolve_operator_label,
 };
@@ -88,8 +89,9 @@ impl DynamicHandler {
     /// success or refusal. `None` when the request failed before its context
     /// existed or the gate derived no key.
     ///
-    /// `Ok` is not success: a tool's failure and a refused argument are
-    /// results with `is_error` set.
+    /// `Ok` is not success: a tool's failure and a refusal the caller can
+    /// correct (`Proxiima.ToolSurface.callFailureAnswer`) are results with
+    /// `is_error` set.
     ///
     /// # Errors
     ///
@@ -639,8 +641,9 @@ async fn with_progress_heartbeat<F: Future>(
 }
 
 /// What `tools/call` answers when the call of a resolved tool fails: the
-/// reason as a result the model reads for a refused argument or a reference to
-/// nothing the caller can see, else a JSON-RPC error.
+/// reason as a result the model reads for a refused argument, a reference to
+/// nothing the caller can see and a [`mendable_refusal`], else a JSON-RPC
+/// error.
 fn failed_call(
     registry: &SpiiceRegistryFrozen,
     err: ToolInvocationError,
@@ -650,16 +653,14 @@ fn failed_call(
     match err {
         ToolInvocationError::Tool(inner) => match inner.kind() {
             // `Proxiima.ToolSurface.only_correctable_arguments_are_tool_errors`.
-            ToolErrorKind::InvalidInput | ToolErrorKind::NotFound => {
-                let mut result =
-                    CallToolResult::error(vec![ContentBlock::text(inner.client_message())]);
-                result.meta = blob_too_large_data(&inner).map(|data| {
-                    MetaObject(JsonObject::from_iter([(ERROR_META_KEY.to_owned(), data)]))
-                });
-                Ok(result)
-            }
-            ToolErrorKind::InvalidRequest
-            | ToolErrorKind::CapacityExhausted
+            ToolErrorKind::InvalidInput | ToolErrorKind::NotFound => Ok(refused_call(
+                inner.client_message(),
+                blob_too_large_data(&inner),
+            )),
+            ToolErrorKind::InvalidRequest => mendable_refusal(&inner)
+                .map(|(text, data)| refused_call(text, Some(data)))
+                .ok_or_else(|| mcp_tool_error_to_error_data(&inner)),
+            ToolErrorKind::CapacityExhausted
             | ToolErrorKind::StoreUnavailable
             | ToolErrorKind::Internal => Err(mcp_tool_error_to_error_data(&inner)),
         },
@@ -669,11 +670,66 @@ fn failed_call(
     }
 }
 
+/// A refusal the model reads: `text` as the result's content and `data` in
+/// its `_meta`.
+fn refused_call(text: String, data: Option<serde_json::Value>) -> CallToolResult {
+    let mut result = CallToolResult::error(vec![ContentBlock::text(text)]);
+    result.meta =
+        data.map(|data| MetaObject(JsonObject::from_iter([(ERROR_META_KEY.to_owned(), data)])));
+    result
+}
+
+/// The text and the details of an
+/// [`InvalidRequest`](ToolErrorKind::InvalidRequest) the caller mends with
+/// other arguments; `None` for every other one. The text says what to change.
+/// A conflict's begins with its code, the word the tool descriptions and the
+/// guide use for it.
+fn mendable_refusal(err: &ToolError) -> Option<(String, serde_json::Value)> {
+    match err {
+        ToolError::LayeringViolation(_) => Some((
+            err.client_message(),
+            serde_json::json!({ "code": LAYERING_VIOLATION_CODE }),
+        )),
+        ToolError::SpacesUnsearched {
+            unsearched_spaces,
+            provider_failure,
+        } => {
+            let change = if provider_failure.is_some() {
+                "a retry may succeed; `mode` lexical searches without the provider, and hybrid falls \
+                 back to words"
+            } else {
+                "set `mode` to hybrid or lexical to search them by their words, or search only \
+                 spaces that have an embedding route"
+            };
+            Some((
+                format!("{}; {change}", err.client_message()),
+                spaces_unsearched_data(unsearched_spaces, provider_failure.as_deref()),
+            ))
+        }
+        ToolError::Protocol(_) | ToolError::Storage(_) => {
+            let conflict = err.version_conflict()?;
+            Some((
+                format!("{}: {}", conflict.code.as_str(), conflict.message),
+                version_conflict_data(&conflict),
+            ))
+        }
+        ToolError::InputNotAdmitted
+        | ToolError::InvalidInput(_)
+        | ToolError::NotFound(_)
+        | ToolError::NotAuthorized(_)
+        | ToolError::Unavailable(_)
+        | ToolError::StoreUnavailable { .. }
+        | ToolError::Failure(_)
+        | ToolError::Other(_) => None,
+    }
+}
+
 /// Map a tool-invocation failure to a typed JSON-RPC error so external
 /// agents can tell bad input from a server fault, instead of every failure
 /// collapsing to `internal_error` (-32603). A not-authorized message lists
-/// the caller's still-allowed actions. `tools/call` does not use it for the
-/// arguments a resolved tool refuses: those go out as a result.
+/// the caller's still-allowed actions. `tools/call` does not use it for what
+/// the caller of a resolved tool can correct
+/// (`Proxiima.ToolSurface.callFailureAnswer`): that goes out as a result.
 #[must_use]
 pub fn tool_invocation_error_to_error_data(
     registry: &SpiiceRegistryFrozen,
@@ -781,13 +837,17 @@ const CAPACITY_EXHAUSTED_CODE: &str = "capacity_exhausted";
 /// `error.data.code` for another store that did not answer: retryable, and
 /// never -32602 (a client would read that as "no such memory").
 const STORE_UNAVAILABLE_CODE: &str = "store_unavailable";
-/// `error.data.code` of a semantic search that could not search its spaces,
-/// with their keys as `data.unsearched_spaces`, and, when the provider of the
-/// spaces it kept failed on the query, the failure as `data.provider_failure`.
+/// The `code` of a semantic search that could not search its spaces, with
+/// their keys as `unsearched_spaces`, and, when the provider of the spaces it
+/// kept failed on the query, the failure as `provider_failure`.
 const SPACES_UNSEARCHED_CODE: &str = "spaces_unsearched";
 
 /// `error.data.code` of a blob over the store's cap, with the cap in bytes as `data.max_bytes`.
 const BLOB_TOO_LARGE_CODE: &str = "blob_too_large";
+
+/// The `code` of a derivation from a kind the new memory may not be made
+/// from, in a result's `_meta`.
+const LAYERING_VIOLATION_CODE: &str = "layering_violation";
 
 /// The `_meta` key under which a refusal answered as a result carries what
 /// `error.data` carries on a JSON-RPC error. Not `structuredContent`, which
@@ -813,14 +873,20 @@ pub fn mcp_tool_error_to_error_data(err: &ToolError) -> ErrorData {
             ErrorData::invalid_params(err.client_message(), blob_too_large_data(err))
         }
         ToolErrorKind::InvalidRequest => {
-            if let Some(data) = version_conflict_data(err)
-                .or_else(|| cap_data(err))
-                .or_else(|| spaces_unsearched_data(err))
-            {
-                ErrorData::invalid_request(err.client_message(), Some(data))
-            } else {
-                ErrorData::invalid_request(err.client_message(), None)
-            }
+            let data = match err {
+                ToolError::SpacesUnsearched {
+                    unsearched_spaces,
+                    provider_failure,
+                } => Some(spaces_unsearched_data(
+                    unsearched_spaces,
+                    provider_failure.as_deref(),
+                )),
+                _ => err
+                    .version_conflict()
+                    .map(|conflict| version_conflict_data(&conflict))
+                    .or_else(|| cap_data(err)),
+            };
+            ErrorData::invalid_request(err.client_message(), data)
         }
         ToolErrorKind::CapacityExhausted => ErrorData::new(
             SERVER_ERROR,
@@ -871,23 +937,18 @@ fn cap_data(err: &ToolError) -> Option<serde_json::Value> {
     Some(serde_json::json!({ "code": code }))
 }
 
-fn spaces_unsearched_data(err: &ToolError) -> Option<serde_json::Value> {
-    match err {
-        ToolError::SpacesUnsearched {
-            unsearched_spaces,
-            provider_failure,
-        } => {
-            let mut data = serde_json::json!({
-                "code": SPACES_UNSEARCHED_CODE,
-                "unsearched_spaces": unsearched_spaces,
-            });
-            if let Some(failure) = provider_failure {
-                data["provider_failure"] = failure.as_str().into();
-            }
-            Some(data)
-        }
-        _ => None,
+fn spaces_unsearched_data(
+    unsearched_spaces: &[String],
+    provider_failure: Option<&str>,
+) -> serde_json::Value {
+    let mut data = serde_json::json!({
+        "code": SPACES_UNSEARCHED_CODE,
+        "unsearched_spaces": unsearched_spaces,
+    });
+    if let Some(failure) = provider_failure {
+        data["provider_failure"] = failure.into();
     }
+    data
 }
 
 fn blob_too_large_data(err: &ToolError) -> Option<serde_json::Value> {
@@ -899,41 +960,15 @@ fn blob_too_large_data(err: &ToolError) -> Option<serde_json::Value> {
     }
 }
 
-/// `error.data` of a write that met another version: `idempotency_conflict`
+/// The details of a write that met another version: `idempotency_conflict`
 /// with the one its key already wrote, or `head_moved` with the head, as
-/// `data.existing`.
-fn version_conflict_data(err: &ToolError) -> Option<serde_json::Value> {
-    use proxiima_core::StorageError;
-    use proxiima_core::error::ErrorCode;
-    let (code, existing) = match err {
-        ToolError::Protocol(inner)
-            if matches!(
-                inner.code,
-                ErrorCode::IdempotencyConflict | ErrorCode::HeadMoved
-            ) =>
-        {
-            (inner.code, inner.existing)
-        }
-        ToolError::Storage(StorageError::IdempotencyConflict { existing, .. }) => {
-            (ErrorCode::IdempotencyConflict, *existing)
-        }
-        ToolError::Storage(StorageError::HeadMoved { head, .. }) => {
-            (ErrorCode::HeadMoved, Some(head.into_inner()))
-        }
-        _ => return None,
-    };
-    let mut data = serde_json::Map::new();
-    data.insert(
-        "code".into(),
-        serde_json::Value::String(code.as_str().to_string()),
-    );
-    if let Some(existing) = existing {
-        data.insert(
-            "existing".into(),
-            serde_json::Value::String(existing.to_string()),
-        );
+/// `existing`.
+fn version_conflict_data(conflict: &ProtocolError) -> serde_json::Value {
+    let mut data = serde_json::json!({ "code": conflict.code.as_str() });
+    if let Some(existing) = conflict.existing {
+        data["existing"] = existing.to_string().into();
     }
-    Some(serde_json::Value::Object(data))
+    data
 }
 
 fn generic_internal_error(err: impl std::fmt::Display) -> ErrorData {

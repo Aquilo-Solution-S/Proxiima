@@ -844,9 +844,23 @@ async fn sse_json(
     Err(format!("missing JSON SSE data in {text:?}").into())
 }
 
-/// #477: a changed-content replay returns `idempotency_conflict` with
-/// `error.data.existing` on MCP and `existing` on the REST problem body, and
-/// so does a revision whose required head has moved, as `head_moved`.
+/// The details of a refusal answered as a result whose text says `change`.
+fn refusal_details(
+    message: &serde_json::Value,
+    change: &str,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let result = &message["result"];
+    let text = result["content"][0]["text"].as_str().unwrap_or_default();
+    if message.get("error").is_some() || result["isError"] != true || !text.contains(change) {
+        return Err(format!("not a result that says {change:?}: {message}").into());
+    }
+    Ok(result["_meta"]["dev.proxiima/error"].clone())
+}
+
+/// #477: a changed-content replay returns `idempotency_conflict`, over MCP as
+/// a result the model reads with `existing` in its `_meta`, over REST with
+/// `existing` in the problem body, and so does a revision whose required head
+/// has moved, as `head_moved`.
 #[allow(clippy::too_many_lines)]
 #[tokio::test]
 async fn a_version_conflict_names_existing_on_mcp_and_rest()
@@ -945,12 +959,14 @@ async fn a_version_conflict_names_existing_on_mcp_and_rest()
         }),
     )
     .await?;
-    let err = conflict
-        .get("error")
-        .ok_or_else(|| format!("expected error: {conflict}"))?;
-    assert_eq!(err["code"], -32600, "{conflict}");
-    assert_eq!(err["data"]["code"], "idempotency_conflict", "{conflict}");
-    assert_eq!(err["data"]["existing"], handle, "{conflict}");
+    assert_eq!(
+        refusal_details(
+            &conflict,
+            &format!("where the refused tool or item takes `supersedes`, name {handle} there")
+        )?,
+        json!({"code": "idempotency_conflict", "existing": handle}),
+        "{conflict}"
+    );
 
     #[cfg(feature = "rest")]
     {
@@ -1009,10 +1025,8 @@ async fn a_version_conflict_names_existing_on_mcp_and_rest()
     assert!(head.is_string(), "{revised}");
     let stale = revise(13, "e2e-stale", true);
     let moved = post_rpc(&client, &mcp_url, Some(&session_id), &bearer, stale.clone()).await?;
-    let err = &moved["error"];
-    assert_eq!(err["code"], -32600, "{moved}");
     assert_eq!(
-        err["data"],
+        refusal_details(&moved, "before you revise it")?,
         json!({"code": "head_moved", "existing": head}),
         "{moved}"
     );
@@ -1036,6 +1050,95 @@ async fn a_version_conflict_names_existing_on_mcp_and_rest()
             "{problem}"
         );
         assert_eq!(problem["existing"], head, "{problem}");
+    }
+
+    // A batch names the turn whose key holds another text.
+    let turn = |key: &str, text: &str| json!({"idempotency_key": key, "conversation_id": "c", "speaker": "user", "text": text});
+    let batch = |id: u64, second: &str| {
+        json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {
+                "name": "core_record_utterance_batch",
+                "arguments": {"turns": [turn("e2e-turn-1", "one"), turn("e2e-turn-2", second)]},
+            },
+        })
+    };
+    let stored = post_rpc(
+        &client,
+        &mcp_url,
+        Some(&session_id),
+        &bearer,
+        batch(20, "two"),
+    )
+    .await?;
+    let stored = &stored["result"]["structuredContent"]["results"][1]["handle"];
+    assert!(stored.is_string());
+    let changed = post_rpc(
+        &client,
+        &mcp_url,
+        Some(&session_id),
+        &bearer,
+        batch(21, "other"),
+    )
+    .await?;
+    assert_eq!(
+        refusal_details(&changed, "idempotency_conflict: turns[1]: ")?,
+        json!({"code": "idempotency_conflict", "existing": stored}),
+        "{changed}"
+    );
+
+    // The core tools' other two refusals that other arguments mend, and the
+    // call each names.
+    let call = |id: u64, name: &str, arguments: serde_json::Value| {
+        json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        })
+    };
+    let derive = |id: u64, kind: &str| {
+        let args = json!({"kind": kind, "title": "t", "body": "b", "source_handles": [handle]});
+        call(id, "core_derive", args)
+    };
+    let layered = post_rpc(
+        &client,
+        &mcp_url,
+        Some(&session_id),
+        &bearer,
+        derive(14, "Perspective"),
+    )
+    .await?;
+    assert_eq!(
+        refusal_details(
+            &layered,
+            &format!("from Fact {handle}; name only Abstraction sources")
+        )?,
+        json!({"code": "layering_violation"}),
+        "{layered}"
+    );
+    let search = |id: u64, mode: &str| {
+        let args = json!({"query": "idem", "mode": mode});
+        call(id, "core_search_memories", args)
+    };
+    let unsearched = post_rpc(
+        &client,
+        &mcp_url,
+        Some(&session_id),
+        &bearer,
+        search(15, "semantic"),
+    )
+    .await?;
+    assert_eq!(
+        refusal_details(&unsearched, "set `mode` to hybrid or lexical")?,
+        json!({"code": "spaces_unsearched", "unsearched_spaces": ["current"]}),
+        "{unsearched}"
+    );
+    for mended in [
+        derive(16, "Abstraction"),
+        search(17, "hybrid"),
+        search(18, "lexical"),
+    ] {
+        let reply = post_rpc(&client, &mcp_url, Some(&session_id), &bearer, mended).await?;
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
     }
 
     running.shutdown().await;

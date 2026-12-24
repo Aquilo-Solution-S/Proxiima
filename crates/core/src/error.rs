@@ -100,16 +100,30 @@ impl ProtocolError {
         Self::with(ErrorCode::Forbidden, message)
     }
 
+    /// What the caller of a write whose key names other content can do. Every
+    /// write that takes a key says this, and not every one takes `supersedes`.
+    fn after_a_conflict(version: &str) -> String {
+        format!(
+            "resend it unchanged to replay, or use a new key for a new write and, where the \
+             refused tool or item takes `supersedes`, name {version} there to revise it"
+        )
+    }
+
     /// A replay declared something other than the admission its request key
     /// names: the same key with other content, so an idempotency conflict.
     #[must_use]
     pub fn replay_changed(drift: crate::ReplayDrift) -> Self {
-        Self::with(
-            ErrorCode::IdempotencyConflict,
-            format!(
-                "{drift}; resend it unchanged to replay, or write a new version with a new key and supersedes"
-            ),
-        )
+        use crate::ReplayDrift as Drift;
+        let change = match drift {
+            // Only a write without a key meets this one: what it says is its key.
+            Drift::DerivedRefs => "this memory is already stored with other references; leave it \
+                                   out, or change what it says"
+                .to_owned(),
+            Drift::FactRefs | Drift::DerivedIndexRows | Drift::DerivedExternalEdges => {
+                Self::after_a_conflict("the version")
+            }
+        };
+        Self::with(ErrorCode::IdempotencyConflict, format!("{drift}; {change}"))
     }
 
     pub fn unknown_schema(schema_id: impl AsRef<str>, version: u32) -> Self {
@@ -125,14 +139,14 @@ impl ProtocolError {
     ) -> Self {
         let key = key.as_ref();
         let existing = existing.into();
-        let message = match existing {
-            Some(handle) => format!(
-                "idempotency_key {key} already names {handle} with other content; resend it unchanged to replay, or write a new version with a new key and supersedes: {handle}"
-            ),
-            None => format!(
-                "idempotency_key {key} already names a write with other content; resend it unchanged to replay, or write a new version with a new key and supersedes"
-            ),
+        let (named, version) = match existing {
+            Some(handle) => (handle.to_string(), handle.to_string()),
+            None => ("a write".to_owned(), "the version".to_owned()),
         };
+        let message = format!(
+            "idempotency_key {key} already names {named} with other content; {}",
+            Self::after_a_conflict(&version)
+        );
         Self {
             existing,
             ..Self::with(ErrorCode::IdempotencyConflict, message)

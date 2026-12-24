@@ -74,12 +74,11 @@ pub enum CoreMcpError {
     /// ([`proxiima_core::ToolError::SpacesUnsearched`]), with the embedding
     /// provider's failure when the provider of the spaces it kept failed.
     #[error(
-        "semantic search unavailable: no usable embedding route for {}{}",
-        unsearched_spaces.join(", "),
-        provider_failure
-            .as_deref()
-            .map(|failure| format!("; the embedding provider failed: {failure}"))
-            .unwrap_or_default()
+        "{}",
+        proxiima_core::ToolError::SpacesUnsearched {
+            unsearched_spaces: unsearched_spaces.clone(),
+            provider_failure: provider_failure.clone(),
+        }
     )]
     SpacesUnsearched {
         unsearched_spaces: Vec<String>,

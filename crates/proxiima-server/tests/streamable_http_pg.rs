@@ -1324,17 +1324,24 @@ async fn goal_in_progress_start_release_filter_and_recall_over_mcp()
         }),
     )
     .await?;
-    let conflict_err = resume_same_key
-        .get("error")
-        .ok_or_else(|| format!("expected JSON-RPC error: {resume_same_key}"))?;
-    assert_eq!(conflict_err["code"], -32600, "{resume_same_key}");
     assert_eq!(
-        conflict_err["data"]["code"], "idempotency_conflict",
+        resume_same_key["result"]["isError"], true,
         "{resume_same_key}"
     );
     assert_eq!(
-        conflict_err["data"]["existing"], released["handle"],
+        resume_same_key["result"]["_meta"]["dev.proxiima/error"],
+        json!({"code": "idempotency_conflict", "existing": released["handle"]}),
         "{resume_same_key}"
+    );
+    // core_goal takes no `supersedes`, so the text offers it only where it is taken.
+    let text = resume_same_key["result"]["content"][0]["text"]
+        .as_str()
+        .ok_or("refusal text")?;
+    assert!(
+        text.starts_with("idempotency_conflict: ")
+            && text
+                .contains("use a new key for a new write and, where the refused tool or item takes `supersedes`"),
+        "{text}"
     );
 
     let restarted = tool_result(

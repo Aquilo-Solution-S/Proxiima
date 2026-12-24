@@ -782,6 +782,8 @@ def _later(said: str) -> TryLater:
     return TryLater(_words(said))
 
 
+# Where a result marked `isError` holds what `error.data` holds on a JSON-RPC error.
+ERROR_META = "dev.proxiima/error"
 # How a result marked `isError` begins when it refuses what was asked.
 REFUSED = re.compile(r"(malformed|invalid[ _]input|invalid_params|InvalidArgument|NotFound|memory \S+ not found)\b",
                      re.IGNORECASE)
@@ -790,8 +792,8 @@ REFUSED = re.compile(r"(malformed|invalid[ _]input|invalid_params|InvalidArgumen
 def answer_of(reply: dict) -> dict:
     """What a tool call answered. A server refuses in one of two shapes. A reply that is an error
     names its kind in `error.data.code` or by the JSON-RPC code, of which invalid params is the
-    refusal of what was asked. A result marked `isError` begins with its kind, of which those
-    in `REFUSED` are. Every other answer that is none is `TryLater`, since it is not about what
+    refusal of what was asked. A result marked `isError` names its kind in `_meta` or begins
+    with it, of which those in `REFUSED` are. Every other answer that is none is `TryLater`, since it is not about what
     was asked: the store is busy or down, the sign-in may not do it, the person's space is full."""
     if "error" in reply:
         error = reply["error"] if isinstance(reply["error"], dict) else {}
@@ -809,8 +811,10 @@ def answer_of(reply: dict) -> dict:
     text = "".join(block["text"] for block in result.get("content") or []
                    if isinstance(block, dict) and isinstance(block.get("text"), str))
     if result.get("isError"):
+        meta = result.get("_meta") if isinstance(result.get("_meta"), dict) else {}
+        data = meta.get(ERROR_META) if isinstance(meta.get(ERROR_META), dict) else {}
         word = re.match(r"[A-Za-z_]*", text).group(0).lower()
-        if word == "conflict" or "idempotency_conflict" in text:
+        if data.get("code") == "idempotency_conflict" or word == "conflict" or "idempotency_conflict" in text:
             raise Conflict(_words(text))
         if REFUSED.match(text):
             raise Declined(_words(text))

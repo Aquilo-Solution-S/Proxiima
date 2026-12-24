@@ -9674,6 +9674,10 @@ stateDiagram-v2
 - notAuthorized
 - invalidInput
 - notFound
+- layeringViolation
+- idempotencyConflict
+- headMoved
+- spacesUnsearched
 - invalidRequest
 - capacityExhausted
 - storeUnavailable
@@ -9868,12 +9872,16 @@ stateDiagram-v2
 | notAuthorized | protocolError |
 | invalidInput | toolError |
 | notFound | toolError |
+| layeringViolation | toolError |
+| idempotencyConflict | toolError |
+| headMoved | toolError |
+| spacesUnsearched | toolError |
 | invalidRequest | protocolError |
 | capacityExhausted | protocolError |
 | storeUnavailable | protocolError |
 | internal | protocolError |
 
-- call failure answer: A refused argument and a reference to nothing the caller can see are results, so the model reads the reason and corrects the call. Every other failure is a protocol error.
+- call failure answer: These failures are results, so the model reads the reason and corrects the call: a refused argument, a reference to nothing the caller can see, a source of a kind the new memory may not be made from, a request key that names other content, a revision of a version that is no longer the head, and a semantic search of spaces that have no embedding route. Every other failure is a protocol error.
 
 | resource scheme | host resource scheme admitted |
 | --- | --- |
@@ -9906,9 +9914,9 @@ stateDiagram-v2
 
 - wire extension admitted: Core serves its batch byte limit on the batch tool and no other `x-` keyword. A spiice or host tool serves the keywords outside the reserved prefix and none under it.
 
-✓ **only correctable arguments are tool errors**: The failures answered as a result are exactly `invalidInput` and `notFound`.
+✓ **only correctable arguments are tool errors**: The failures answered as a result are exactly `invalidInput`, `notFound`, `layeringViolation`, `idempotencyConflict`, `headMoved` and `spacesUnsearched`.
 
-`∀ (failure : Proxiima.ToolSurface.CallFailure), Proxiima.ToolSurface.callFailureAnswer failure = Proxiima.ToolSurface.CallFailureAnswer.toolError ↔ failure = Proxiima.ToolSurface.CallFailure.invalidInput ∨ failure = Proxiima.ToolSurface.CallFailure.notFound`
+`∀ (failure : Proxiima.ToolSurface.CallFailure), Proxiima.ToolSurface.callFailureAnswer failure = Proxiima.ToolSurface.CallFailureAnswer.toolError ↔ failure = Proxiima.ToolSurface.CallFailure.invalidInput ∨ failure = Proxiima.ToolSurface.CallFailure.notFound ∨ failure = Proxiima.ToolSurface.CallFailure.layeringViolation ∨ failure = Proxiima.ToolSurface.CallFailure.idempotencyConflict ∨ failure = Proxiima.ToolSurface.CallFailure.headMoved ∨ failure = Proxiima.ToolSurface.CallFailure.spacesUnsearched`
 
 ✓ **core serves only the batch byte limit**: Core serves one keyword and no other.
 

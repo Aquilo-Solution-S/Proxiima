@@ -40,6 +40,13 @@ fn a_changed_replay_is_an_idempotency_conflict_on_both_paths() {
         let engine = map_write_storage_error(StorageError::ReplayChanged(drift), "f", "nf");
         assert_eq!(engine.code, ErrorCode::IdempotencyConflict, "{drift}");
         assert!(engine.message.starts_with(&drift.to_string()), "{engine}");
+        // A derivation that meets other references was sent without a key.
+        let (change, wrong) = match drift {
+            ReplayDrift::DerivedRefs => ("leave it out, or change what it says", "key"),
+            _ => ("use a new key", "leave it out"),
+        };
+        assert!(engine.message.contains(change), "{engine}");
+        assert!(!engine.message.contains(wrong), "{engine}");
         let storage = ToolError::Storage(StorageError::ReplayChanged(drift));
         assert_eq!(
             ToolError::Protocol(engine).kind(),
