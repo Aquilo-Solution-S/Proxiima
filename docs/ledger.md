@@ -5645,6 +5645,7 @@ stateDiagram-v2
 - claudeCode
 - codex
 - grok
+- t3Code
 - unknown
 
 **Conversation prefix**: What stands before the first slash of a conversation ID.
@@ -5652,6 +5653,7 @@ stateDiagram-v2
 - claudeCode
 - codex
 - grok
+- t3Code
 - unlisted: A name that `conversationTools` does not list.
 - absent: The ID has no slash.
 
@@ -5677,7 +5679,7 @@ stateDiagram-v2
 - AtoP
 - AtoGoal
 
-**conversation tools** = \["claude-code", "codex", "grok"]: The prefixes that name a tool, spelled as the conversation readers write them.
+**conversation tools** = \["claude-code", "codex", "grok", "t3-code"]: The prefixes that name a tool, spelled as the senders of its conversations write them.
 
 **future occurrence minutes** = 5: The greatest allowed future occurrence offset, in minutes relative to the admission clock.
 
@@ -5764,6 +5766,7 @@ stateDiagram-v2
 | claudeCode | claudeCode |
 | codex | codex |
 | grok | grok |
+| t3Code | t3Code |
 | unlisted | unknown |
 | absent | unknown |
 

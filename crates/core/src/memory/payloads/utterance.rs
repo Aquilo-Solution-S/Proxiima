@@ -35,18 +35,21 @@ pub enum ConversationTool {
     ClaudeCode,
     Codex,
     Grok,
+    T3Code,
     Unknown,
 }
 
 impl ConversationTool {
-    /// The name the conversation readers write, or `None` for an unknown tool.
+    /// The name the senders of its conversations write, or `None` for an
+    /// unknown tool.
     #[must_use]
     pub const fn name(self) -> Option<&'static str> {
-        const NAMES: [&str; 3] = crate::ledger!(Proxiima.Memory.conversationTools);
+        const NAMES: [&str; 4] = crate::ledger!(Proxiima.Memory.conversationTools);
         match self {
             Self::ClaudeCode => Some(NAMES[0]),
             Self::Codex => Some(NAMES[1]),
             Self::Grok => Some(NAMES[2]),
+            Self::T3Code => Some(NAMES[3]),
             Self::Unknown => None,
         }
     }
@@ -66,6 +69,7 @@ impl UtteranceV1 {
             ConversationTool::ClaudeCode,
             ConversationTool::Codex,
             ConversationTool::Grok,
+            ConversationTool::T3Code,
         ]
         .into_iter()
         .find(|tool| tool.name() == Some(prefix))
@@ -241,6 +245,7 @@ mod origin_tests {
                 "claudeCode" => "claude-code/7f3a",
                 "codex" => "codex/7f3a/claude-code",
                 "grok" => "grok/7f3a",
+                "t3Code" => "t3-code/7f3a",
                 "unlisted" => "Codex/7f3a",
                 "absent" => "codex",
                 other => panic!("unknown prefix {other}"),
@@ -254,6 +259,7 @@ mod origin_tests {
                 ConversationTool::ClaudeCode => "claudeCode",
                 ConversationTool::Codex => "codex",
                 ConversationTool::Grok => "grok",
+                ConversationTool::T3Code => "t3Code",
                 ConversationTool::Unknown => "unknown",
             };
             assert_eq!(row["out"], tool, "{id}");
