@@ -118,26 +118,27 @@ theorem storing_time_is_never_a_said_time (source : OccurrenceSource) :
 
 /-- The tool a conversation turn was typed in. -/
 inductive ConversationTool where
-  | claudeCode | codex | grok | unknown
+  | claudeCode | codex | grok | t3Code | unknown
   deriving DecidableEq
 
 /-- What stands before the first slash of a conversation ID. -/
 inductive ConversationPrefix where
-  | claudeCode | codex | grok
+  | claudeCode | codex | grok | t3Code
   /-- A name that `conversationTools` does not list. -/
   | unlisted
   /-- The ID has no slash. -/
   | absent
   deriving DecidableEq
 
-/-- The prefixes that name a tool, spelled as the conversation readers write them. -/
-def conversationTools : List String := ["claude-code", "codex", "grok"]
+/-- The prefixes that name a tool, spelled as the senders of its conversations write them. -/
+def conversationTools : List String := ["claude-code", "codex", "grok", "t3-code"]
 
 /-- The tool a conversation ID names by its prefix. -/
 def conversationTool : ConversationPrefix → ConversationTool
   | .claudeCode => .claudeCode
   | .codex => .codex
   | .grok => .grok
+  | .t3Code => .t3Code
   | .unlisted | .absent => .unknown
 
 /-- An ID without a prefix names no tool. -/

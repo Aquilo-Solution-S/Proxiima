@@ -1329,6 +1329,7 @@
  [{"out": "claudeCode", "in": ["claudeCode"]},
   {"out": "codex", "in": ["codex"]},
   {"out": "grok", "in": ["grok"]},
+  {"out": "t3Code", "in": ["t3Code"]},
   {"out": "unknown", "in": ["unlisted"]},
   {"out": "unknown", "in": ["absent"]}],
  "Proxiima.Identity.versionWriter":

@@ -601,9 +601,9 @@ macro_rules! ledger {
     (Proxiima.Identity.uuidCounterBits) => {
         12
     };
-    // The prefixes that name a tool, spelled as the conversation readers write them.
+    // The prefixes that name a tool, spelled as the senders of its conversations write them.
     (Proxiima.Memory.conversationTools) => {
-        ["claude-code", "codex", "grok"]
+        ["claude-code", "codex", "grok", "t3-code"]
     };
     // The greatest allowed future occurrence offset, in minutes relative to the admission clock.
     (Proxiima.Memory.futureOccurrenceMinutes) => {
